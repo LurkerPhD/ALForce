@@ -41,7 +41,7 @@ def lower_bound_stmt_func_decl(
         names[name.lower()] = name
         parameter = guarded_parameter(program, arena, plan.guard, [
             (case.guard, CppParam(name=name, cpp_name=name,
-                                  type=type_expr_to_cpp(case.value, int_width, real_width), is_void_ptr=False))
+                                  type=type_expr_to_cpp(case.value, int_width, real_width, program=program), is_void_ptr=False))
             for case in type_value.cases])
         if parameter is None:
             raise ValueError("statement-function dummy lacks a covered type")
@@ -51,7 +51,7 @@ def lower_bound_stmt_func_decl(
     from src.hir.semantic_values import GuardID
     returns: list[tuple[GuardID, list[CppStatement]]] = []
     for case in plan.return_type.cases:
-        result_type = type_expr_to_cpp(case.value, int_width, real_width)
+        result_type = type_expr_to_cpp(case.value, int_width, real_width, program=program)
         expression = CppStaticCast(target_type=emit_type(result_type), inner=result)
         returns.append((case.guard, [CppReturn(value_expr=expression)]))
     body = guarded_statements(program, arena, plan.guard, returns)
@@ -60,12 +60,12 @@ def lower_bound_stmt_func_decl(
     return CppLambda(name=program.names_for(plan.entity)[0].emitted_name, params=params, body=body)
 
 
-def _cpp_type(typ: object, int_width: int, real_width: int) -> CppType:
+def _cpp_type(typ: object, int_width: int, real_width: int, *, program: BoundProgram | None = None) -> CppType:
     from src.cpp_ir.cpp_types import CppFundamentalType
     from src.hir.semantic_plans import NoTypeExpr
     if typ is None or isinstance(typ, NoTypeExpr):
         return CppFundamentalType("void", 0)
-    return type_expr_to_cpp(typ, int_width, real_width)  # type: ignore[arg-type]
+    return type_expr_to_cpp(typ, int_width, real_width, program=program)  # type: ignore[arg-type]
 
 
 def _length(expr: CppExpression, arg: object) -> CppExpression:
@@ -113,7 +113,7 @@ def _slot_parts(
     before: list[CppStatement] = []
     after: list[CppStatement] = []
     slot = f"_f2c_arg_{number}"
-    dummy_type = _cpp_type(arg.dummy_type, int_width, real_width)
+    dummy_type = _cpp_type(arg.dummy_type, int_width, real_width, program=program)
     if isinstance(binding.actual, AbsentActual):
         empty = (CppStaticCast(target_type=emit_type(dummy_type), inner=CppLiteral(value="0"))
                  if arg.representation is PassingKind.BY_VALUE else CppLiteral(value="nullptr"))
@@ -212,7 +212,7 @@ def _slot_parts(
                                 target=CppUnaryOp(op="*", operand=CppVariableRef(name=copy_name)),
                                 method="copy_to", args=[expr]))]))
                 else:
-                    elem_cpp = emit_type(_cpp_type(arg.actual_type, int_width, real_width))
+                    elem_cpp = emit_type(_cpp_type(arg.actual_type, int_width, real_width, program=program))
                     rank = arg.actual_rank or arg.dummy_rank
                     from src.type_mapping import arr_type_name
                     before.append(CppVarDecl(name=copy_name,
@@ -233,7 +233,7 @@ def _slot_parts(
             else:
                 rank = arg.actual_rank or arg.dummy_rank
                 elem_type = (fstring_type_name(0) if arg.actual_is_char_array
-                             else emit_type(_cpp_type(arg.actual_type, int_width, real_width)))
+                             else emit_type(_cpp_type(arg.actual_type, int_width, real_width, program=program)))
                 desc_type = fortran_descriptor_type_name(elem_type, rank)
                 desc_name = slot + "_desc"
                 before.append(CppVarDecl(name=desc_name, type=CppTemplateType(kind="optional", name=f"std::optional<{desc_type}>")))
@@ -350,7 +350,7 @@ def _slot_parts(
                                      init_expr=CppFunctionCall(name=fstring_dyn_type_name(), args=[
                                          CppFunctionCall(name=char_value_fn_name(), args=[expr])])))
         else:
-            val_cpp = _cpp_type(arg.actual_type, int_width, real_width)
+            val_cpp = _cpp_type(arg.actual_type, int_width, real_width, program=program)
             if val_cpp == CppFundamentalType("void", 0):
                 val_cpp = dummy_type
             value_type = (
@@ -600,9 +600,9 @@ def _lower_elemental_loop_call(
             slot_vars.append((vname, True))
         else:
             sname_val = f"_f2c_el_s{number}"
-            val_cpp = _cpp_type(active.actual_type, int_width, real_width)
+            val_cpp = _cpp_type(active.actual_type, int_width, real_width, program=program)
             if val_cpp == CppFundamentalType("void", 0):
-                val_cpp = _cpp_type(active.dummy_type, int_width, real_width)
+                val_cpp = _cpp_type(active.dummy_type, int_width, real_width, program=program)
             sc_t: CppType = (
                 CppReferenceType(pointee_type=CppFundamentalType("auto", 0))
                 if active.actual_is_definable
@@ -790,7 +790,7 @@ def lower_bound_user_func_call(
         from src.lowering.bound_array import type_expr_to_cpp
         res_p = variant.result
         elem_cpp_t = (
-            type_expr_to_cpp(res_p.type.cases[0].value, int_width, real_width)
+            type_expr_to_cpp(res_p.type.cases[0].value, int_width, real_width, program=program)
             if isinstance(res_p, ResultProtocol) and res_p.type.cases
             else None
         )
@@ -905,7 +905,7 @@ def lower_bound_user_func_call(
                         for formal_guard, _, formal in entry:
                             for type_case in formal.type.cases:
                                 guard = arena.and_(formal_guard, type_case.guard)
-                                dummy_type = _cpp_type(type_case.value, int_width, real_width)
+                                dummy_type = _cpp_type(type_case.value, int_width, real_width, program=program)
                                 init: CppExpression = (CppVariableRef(name=slot_name)
                                     if formal.representation is PassingKind.BY_VALUE else
                                     CppPtrDeref(ptr_name=slot_name, target_type=emit_type(dummy_type)))
@@ -964,7 +964,7 @@ def lower_bound_user_func_call(
                                                 ctor_args=extents, is_aggregate=True)
         lower_array = CppTemplateInstantiation(template_name="std::array", template_args=["int", str(rank)],
                                                ctor_args=lower_bounds, is_aggregate=True)
-        element_type = emit_type(_cpp_type(selected_result_type, int_width, real_width))
+        element_type = emit_type(_cpp_type(selected_result_type, int_width, real_width, program=program))
         buffer_type = arr_type_name(element_type, rank)
         buffer = "_f2c_call_result"
         before.append(CppVarDecl(name=buffer, type=CppNamedType(name=buffer_type),
@@ -977,7 +977,7 @@ def lower_bound_user_func_call(
                            return_type=CppNamedType(name=buffer_type))
     if result.kind is not ResultKind.VALUE:
         raise ValueError("unsupported function result protocol")
-    result_type = _cpp_type(selected_result_type, int_width, real_width)
+    result_type = _cpp_type(selected_result_type, int_width, real_width, program=program)
     variable = "_f2c_call_result"
     return CppIifeExpr(stmts=[*before, CppVarDecl(name=variable, type=CppFundamentalType("auto", 0),
                                                  init_expr=invocation), *after,
@@ -1042,8 +1042,8 @@ def _external_contract_fwd_function(
                             if arena.satisfiable(arena.and_(domain, case.guard)) is not Proof.NO]
             if not active_types:
                 raise ValueError("external result has no type under its variant guard")
-            return_type = _cpp_type(active_types[0].value, int_width, real_width)
-            return_cases = [(case.guard, _cpp_type(case.value, int_width, real_width))
+            return_type = _cpp_type(active_types[0].value, int_width, real_width, program=program)
+            return_cases = [(case.guard, _cpp_type(case.value, int_width, real_width, program=program))
                             for case in active_types]
             if any(typ != return_type for _, typ in return_cases):
                 guarded_return_type = guarded_parameter(program, arena, domain,
@@ -1065,7 +1065,7 @@ def _external_contract_fwd_function(
             arg = case.value
             visible_cases.append((case.guard, CppParam(
                 name=pname, cpp_name=pname,
-                type=_cpp_type(arg.dummy_type, int_width, real_width)
+                type=_cpp_type(arg.dummy_type, int_width, real_width, program=program)
                 if arg.representation is PassingKind.BY_VALUE else CppFundamentalType("void", 0),
                 is_void_ptr=arg.representation is not PassingKind.BY_VALUE)))
             presence_cases.append((case.guard, CppParam(

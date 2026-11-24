@@ -12,6 +12,8 @@ from src.cpp_ir.nodes import (
     CppFunction,
     CppGlobalVar,
     CppStatement,
+    CppStructDef,
+    CppStructMember,
     CppTranslationUnit,
     CppVarDecl,
 )
@@ -19,14 +21,15 @@ from src.cpp_ir.validation import validate_translation_unit
 from src.hir.bound_program import BoundProgram
 from src.hir.guards import GuardArena
 from src.hir.semantic_builder import source_scalar_str, source_single_field
-from src.hir.semantic_values import EntityID, FileID, NodeID
-from src.hir.semantic_values import OperationID
-from src.hir.semantic_plans import CallPlan, LinkageKind
+from src.hir.semantic_values import DerivedTypeExpr, EntityID, EntityKind, FileID, NodeID, OperationID, ScalarConstValue, ScopeKind
+from src.hir.semantic_plans import CallPlan, Initializer, LinkageKind, ShapeSpec, TypeLayout
 from src.hir.source_model import (
     SourceUnitBodyPhase,
     SourceUnitBodySyntax,
 )
+from src.lowering.bound_array import shape_to_cpp_array_type, type_expr_to_cpp
 from src.lowering.bound_context import EmissionContext
+from src.lowering.bound_expr import lower_bound_expr, lower_scalar_const_value
 from src.lowering.bound_proc import lower_bound_internal_lambdas, lower_bound_procedure
 from src.lowering.bound_stmt import (
     BoundLoweringState,
@@ -197,9 +200,86 @@ def lower_bound_program(
                     source_unit=unit_name,
                 )
             )
+        file_layouts = [
+            ly for ly in program.layouts
+            if ly.type_id.defining_entity.kind is EntityKind.DERIVED_TYPE
+            and ly.type_id.defining_entity.scope.file_id == file_id
+        ]
+        layout_by_tid = {ly.type_id: ly for ly in file_layouts}
+        ordered_layouts: list[TypeLayout] = []
+        visited_tids: set[object] = set()
+
+        def _visit_layout(ly: TypeLayout) -> None:
+            if ly.type_id in visited_tids:
+                return
+            visited_tids.add(ly.type_id)
+            for m_gv in ly.members:
+                if m_gv.cases:
+                    comp_t = m_gv.cases[0].value.type.cases[0].value if m_gv.cases[0].value.type.cases else None
+                    if isinstance(comp_t, DerivedTypeExpr) and comp_t.type_id in layout_by_tid:
+                        _visit_layout(layout_by_tid[comp_t.type_id])
+            ordered_layouts.append(ly)
+
+        for ly in file_layouts:
+            _visit_layout(ly)
+
+        struct_defs: list[CppStructDef] = []
+        for ly in ordered_layouts:
+            def_eid = ly.type_id.defining_entity
+            s_name = program.names_for(def_eid)[0].emitted_name
+            mod_name_str = ""
+            if def_eid.scope.kind is ScopeKind.MODULE:
+                owner_node = program.node(def_eid.scope.owner_node)
+                mod_name_str = source_scalar_str(owner_node.syntax.source, "name", "").lower()
+            cpp_members: list[CppStructMember] = []
+            for m_gv in ly.members:
+                if not m_gv.cases:
+                    continue
+                comp = m_gv.cases[0].value
+                comp_name = source_scalar_str(
+                    program.node(comp.entity.declaration_node).syntax.source, "name"
+                ).strip().lower()
+                comp_t = comp.type.cases[0].value if comp.type.cases else None
+                if comp_t is None:
+                    continue
+                elem_cpp = type_expr_to_cpp(comp_t, int_width, real_width, program=program)
+                comp_shape = comp.shape.cases[0].value if comp.shape.cases else None
+                m_cpp_type = (
+                    shape_to_cpp_array_type(elem_cpp, comp_shape)
+                    if isinstance(comp_shape, ShapeSpec)
+                    else elem_cpp
+                )
+                comp_decls = program.entity(comp.entity).declarations
+                init_expr = None
+                if comp_decls and comp_decls[0].initializer.cases:
+                    init_val = comp_decls[0].initializer.cases[0].value
+                    if isinstance(init_val, Initializer) and init_val.source_nodes:
+                        init_nid = init_val.source_nodes[0]
+                        cval = program.expr_constant(init_nid)
+                        if isinstance(cval, ScalarConstValue):
+                            init_expr = lower_scalar_const_value(cval, comp_t, real_width)
+                        else:
+                            init_expr = lower_bound_expr(
+                                program, init_nid, int_width, real_width
+                            )
+                cpp_members.append(
+                    CppStructMember(
+                        name=comp_name,
+                        type=m_cpp_type,
+                        init_expr=init_expr,
+                    )
+                )
+            struct_defs.append(
+                CppStructDef(
+                    name=s_name,
+                    members=cpp_members,
+                    module=mod_name_str,
+                )
+            )
+
         tu = CppTranslationUnit(
             source_path=source_path,
-            header_name=f"{Path(source_path).stem}.h" if (has_module_unit or any(not fn.is_program for fn in functions)) else "",
+            header_name=f"{Path(source_path).stem}.h" if (has_module_unit or any(not fn.is_program for fn in functions) or bool(struct_defs)) else "",
             includes=[],
             cpp_includes=[],
             extern_c_blocks=[CppExternBlock(functions=functions)] if functions else [],
@@ -207,7 +287,7 @@ def lower_bound_program(
             common_blocks=[],
             forward_decls=[emit_fwd_decl(fn, param_void_ptr_name) for fn in functions if not fn.is_program],
             constructor_functions=[],
-            struct_defs=[],
+            struct_defs=struct_defs,
         )
         from src.lowering.bound_call import build_external_contract_fwd_decl
         from src.output_layout import assign_dirs

@@ -13,12 +13,15 @@ from src.abi.names import (
     real_cast_type_name,
 )
 from src.cpp_ir.expressions import (
+    CppAggregateInit,
     CppBinaryOp,
     CppExpression,
     CppFunctionCall,
     CppLiteral,
+    CppMemberAccess,
     CppMethodCall,
     CppParenExpr,
+    CppSliceRange,
     CppStringLiteral,
     CppUnaryOp,
     CppVariableRef,
@@ -26,6 +29,7 @@ from src.cpp_ir.expressions import (
 from src.cpp_ir.transform import constant_fold_string_concat
 from src.hir.bound_program import BoundProgram
 from src.hir.semantic_builder import (
+    source_array_subscripts,
     source_field,
     source_actual_variants,
     source_has_guarded_actuals,
@@ -33,8 +37,10 @@ from src.hir.semantic_builder import (
     source_scalar_str,
     source_single_field,
 )
+from src.hir.semantic_plans import Initializer, ShapeSpec
 from src.hir.semantic_values import (
     ConstArrayValue,
+    DerivedTypeExpr,
     EntityID,
     EntityKind,
     GuardID,
@@ -481,6 +487,115 @@ def lower_bound_expr(
             return CppParenExpr(inner=res_b)
         return res_b
 
+    if tag in ("MemberAccess", "MemberArrayRef"):
+        tgt_f = source_single_field(syntax, "target")
+        assert isinstance(tgt_f, SourceChild)
+        tgt_expr = lower_bound_expr(
+            program,
+            tgt_f.node_id,
+            int_width,
+            real_width,
+            local_vars,
+            is_lhs=is_lhs,
+            optional_bindings=optional_bindings,
+        )
+        tgt_type = program.expr_type(tgt_f.node_id)
+        tgt_rank = program.expr_rank(tgt_f.node_id)
+        member_name = source_scalar_str(syntax, "member").strip().lower()
+        if isinstance(tgt_type, IntrinsicTypeExpr):
+            if member_name == "kind":
+                kw = _explicit_kind_width(tgt_type)
+                if kw is None:
+                    if tgt_type.category in (IntrinsicCategory.REAL, IntrinsicCategory.COMPLEX):
+                        kw = real_width
+                    elif tgt_type.category is IntrinsicCategory.CHARACTER:
+                        kw = 1
+                    else:
+                        kw = int_width
+                return CppLiteral(value=str(kw), lit_type="INTEGER")
+            if member_name == "len":
+                return CppFunctionCall(
+                    name="static_cast<int>",
+                    args=[CppMethodCall(target=tgt_expr, method="len")],
+                    is_intrinsic=True,
+                )
+            if member_name in ("re", "im") and tgt_type.category is IntrinsicCategory.COMPLEX:
+                rw = _explicit_kind_width(tgt_type) or real_width
+                real_t = default_real_type_name(rw)
+                idx_slot = 0 if member_name == "re" else 1
+                if tgt_rank > 0:
+                    acc = f"[&](auto& _e) -> decltype(auto) {{ return reinterpret_cast<{real_t}*>(&_e)[{idx_slot}]; }}"
+                    return CppFunctionCall(name=runtime_name("PART_REF"), args=[tgt_expr, CppLiteral(value=acc)], is_intrinsic=True)
+                if is_lhs:
+                    return CppLiteral(value=f"reinterpret_cast<{real_t}*>(&({tgt_expr.render()}))[{idx_slot}]")
+                return CppFunctionCall(
+                    name="std::real" if member_name == "re" else "std::imag",
+                    args=[tgt_expr],
+                    is_intrinsic=True,
+                )
+        if not isinstance(tgt_type, DerivedTypeExpr):
+            raise ValueError(f"member access on non-derived type: {tgt_type!r}")
+        layout = program.type_layout(tgt_type.type_id)
+        comp = next(
+            (
+                mc.value
+                for mgv in layout.members
+                for mc in mgv.cases
+                if source_scalar_str(
+                    program.node(mc.value.entity.declaration_node).syntax.source, "name"
+                ).strip().lower() == member_name
+            ),
+            None,
+        )
+        if comp is None:
+            raise ValueError(f"unknown component '{member_name}' on type {tgt_type.type_id}")
+        cpp_member = program.names_for(comp.entity)[0].emitted_name
+        idx_exprs: list[CppExpression] = []
+        slice_args: list[CppExpression] = []
+        has_slice = False
+        if tag == "MemberArrayRef":
+            from src.abi.names import open_section_arg
+            arr_parts = source_array_subscripts(syntax)
+            if arr_parts is not None:
+                for sub in arr_parts[1]:
+                    if sub.is_range:
+                        has_slice = True
+                        lo_s = (
+                            lower_bound_expr(program, sub.lower_node, int_width, real_width, local_vars, optional_bindings=optional_bindings).render()
+                            if sub.lower_node is not None
+                            else None
+                        )
+                        hi_s = (
+                            lower_bound_expr(program, sub.upper_node, int_width, real_width, local_vars, optional_bindings=optional_bindings).render()
+                            if sub.upper_node is not None
+                            else None
+                        )
+                        if sub.step_node is not None:
+                            st_s = lower_bound_expr(program, sub.step_node, int_width, real_width, local_vars, optional_bindings=optional_bindings).render()
+                            slice_args.append(CppLiteral(value=f"{{{lo_s or '1'}, {hi_s or '0'}, {st_s}}}"))
+                        else:
+                            slice_args.append(CppLiteral(value=open_section_arg(lo_s, hi_s)))
+                    elif sub.expr_node is not None:
+                        idx_e = lower_bound_expr(program, sub.expr_node, int_width, real_width, local_vars, optional_bindings=optional_bindings)
+                        idx_exprs.append(idx_e)
+                        slice_args.append(idx_e)
+            else:
+                for idx_item in source_field(syntax, "indices"):
+                    if isinstance(idx_item, SourceChild):
+                        idx_exprs.append(
+                            lower_bound_expr(program, idx_item.node_id, int_width, real_width, local_vars, optional_bindings=optional_bindings)
+                        )
+        use_indices = slice_args if has_slice else idx_exprs
+        if tgt_rank > 0:
+            acc_node = CppMemberAccess(target=CppVariableRef(name="_e"), member=cpp_member, indices=use_indices)
+            acc = f"[&](auto& _e) -> decltype(auto) {{ return {acc_node.render()}; }}"
+            res_m: CppExpression = CppFunctionCall(name=runtime_name("PART_REF"), args=[tgt_expr, CppLiteral(value=acc)], is_intrinsic=True)
+        else:
+            res_m = CppMemberAccess(target=tgt_expr, member=cpp_member, indices=use_indices)
+        if source_scalar_bool(syntax, "parenthesized", False):
+            return CppParenExpr(inner=res_m)
+        return res_m
+
     if tag == "FunctionCall":
         call_plan = program.call_plan_for_node(node_id)
         if call_plan is not None:
@@ -584,6 +699,52 @@ def lower_bound_expr(
             if source_scalar_bool(syntax, "parenthesized", False):
                 return CppParenExpr(inner=res_c)
             return res_c
+
+        expr_t_ctor = program.expr_type(node_id)
+        if isinstance(expr_t_ctor, DerivedTypeExpr) and program.expr_rank(node_id) == 0:
+            layout = program.type_layout(expr_t_ctor.type_id)
+            struct_cpp_name = program.names_for(expr_t_ctor.type_id.defining_entity)[0].emitted_name
+            ordered_comps = sorted(
+                (mgv.cases[0].value for mgv in layout.members if mgv.cases),
+                key=lambda c: c.source_order,
+            )
+            comp_names = [
+                source_scalar_str(
+                    program.node(c.entity.declaration_node).syntax.source, "name"
+                ).strip().lower()
+                for c in ordered_comps
+            ]
+            ctor_actuals = list(_actuals_override) if _actuals_override is not None else _extract_call_actuals(syntax)
+            bound_vals: list[CppExpression | None] = [None] * len(ordered_comps)
+            pos = 0
+            for ctor_kw, arg_nid in ctor_actuals:
+                arg_expr = lower_bound_expr(
+                    program, arg_nid, int_width, real_width, local_vars, optional_bindings=optional_bindings
+                )
+                if ctor_kw is not None:
+                    slot_idx = comp_names.index(ctor_kw.lower())
+                else:
+                    slot_idx = pos
+                    pos += 1
+                bound_vals[slot_idx] = arg_expr
+            field_exprs: list[CppExpression] = []
+            for idx_c, comp in enumerate(ordered_comps):
+                val_e = bound_vals[idx_c]
+                if val_e is None:
+                    cdecls = program.entity(comp.entity).declarations
+                    if cdecls and cdecls[0].initializer.cases:
+                        ival = cdecls[0].initializer.cases[0].value
+                        if isinstance(ival, Initializer) and ival.source_nodes:
+                            val_e = lower_bound_expr(
+                                program, ival.source_nodes[0], int_width, real_width, local_vars, optional_bindings=optional_bindings
+                            )
+                    if val_e is None:
+                        val_e = CppLiteral(value="{}")
+                field_exprs.append(val_e)
+            res_agg: CppExpression = CppAggregateInit(type_name=struct_cpp_name, elements=field_exprs)
+            if source_scalar_bool(syntax, "parenthesized", False):
+                return CppParenExpr(inner=res_agg)
+            return res_agg
 
         fn_name = (
             source_scalar_str(syntax, "name") or source_scalar_str(syntax, "base_name")

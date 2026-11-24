@@ -21,6 +21,7 @@ from src.cpp_ir.expressions import (
     CppFortranArrayRef,
     CppFunctionCall,
     CppLiteral,
+    CppMemberAccess,
     CppMethodCall,
     CppStringLiteral,
     CppStaticCast,
@@ -60,6 +61,7 @@ from src.hir.semantic_builder import (
 from src.hir.semantic_plans import Initializer, NoInitializer, ShapeSpec
 from src.hir.semantic_values import (
     ConstArrayValue,
+    DerivedTypeExpr,
     EntityID,
     GuardID,
     IntrinsicCategory,
@@ -227,8 +229,14 @@ def _fortran_fmt_to_cpp(fmt: str) -> str:
     return f'"{escaped}"'
 
 
-def _type_expr_to_cpp(type_expr: TypeExpr, int_width: int, real_width: int) -> CppType:
-    return type_expr_to_cpp(type_expr, int_width, real_width)
+def _type_expr_to_cpp(
+    type_expr: TypeExpr,
+    int_width: int,
+    real_width: int,
+    *,
+    program: BoundProgram | None = None,
+) -> CppType:
+    return type_expr_to_cpp(type_expr, int_width, real_width, program=program)
 
 
 def _cpp_type_key(cpp_t: CppType) -> tuple[object, ...]:
@@ -521,7 +529,7 @@ def _lower_declaration(
                 if arena.satisfiable(arena.and_(emit_guard, cc.guard)) is not Proof.NO
             ]
             for tc in active_cases:
-                elem_cpp = _type_expr_to_cpp(tc.value, int_width, real_width)
+                elem_cpp = _type_expr_to_cpp(tc.value, int_width, real_width, program=program)
                 for sc in active_shapes:
                     ts_guard = arena.and_(emit_guard, tc.guard, sc.guard)
                     if arena.satisfiable(ts_guard) is Proof.NO:
@@ -550,7 +558,7 @@ def _lower_declaration(
         else:
             init_expr, is_scalar_fill = _get_init_expr()
             for tc in active_cases:
-                elem_cpp = _type_expr_to_cpp(tc.value, int_width, real_width)
+                elem_cpp = _type_expr_to_cpp(tc.value, int_width, real_width, program=program)
                 for sc in active_shapes:
                     ts_guard = arena.and_(emit_guard, tc.guard, sc.guard)
                     if arena.satisfiable(ts_guard) is Proof.NO:
@@ -603,7 +611,7 @@ def lower_bound_implicit_decls(
         emitted_name = program.names_for(eid)[0].emitted_name
         entries: list[tuple[GuardID, CppType, CppExpression | None, bool]] = []
         for c in bdecl.type.cases:
-            elem_cpp = _type_expr_to_cpp(c.value, int_width, real_width)
+            elem_cpp = _type_expr_to_cpp(c.value, int_width, real_width, program=program)
             for sc in bdecl.shape.cases:
                 inter = arena.and_(c.guard, sc.guard)
                 if arena.satisfiable(inter) is Proof.NO:
@@ -792,7 +800,7 @@ def _lower_do_loop(
     target_eid = bref.targets.cases[0].value
     var_cpp = program.names_for(target_eid)[0].emitted_name
     loop_type_expr = bref.value_type.cases[0].value
-    loop_cpp_type = _type_expr_to_cpp(loop_type_expr, int_width, real_width)
+    loop_cpp_type = _type_expr_to_cpp(loop_type_expr, int_width, real_width, program=program)
 
     start_fld = source_single_field(syntax, "start")
     end_fld = source_single_field(syntax, "end")
@@ -1103,6 +1111,9 @@ def lower_bound_stmt(
     if tag == "Assignment" and program.stmt_func_plan_for_node(node_id) is not None:
         return []
 
+    if tag in ("TypeDeclaration", "StructureDeclaration"):
+        return []
+
     if tag == "Declaration":
         return _lower_declaration(
             program,
@@ -1219,11 +1230,41 @@ def lower_bound_stmt(
         cpp_unit = "6" if raw_unit in ("", "*", "6") else raw_unit
         raw_fmt = source_scalar_str(syntax, "fmt", "*").strip()
         cpp_fmt = "*" if raw_fmt in ("", "*") else _fortran_fmt_to_cpp(raw_fmt)
-        item_exprs = [
-            lower_bound_expr(program, item.node_id, int_width, real_width, in_io_list=True, optional_bindings=active_state.optional_bindings)
-            for item in source_field(syntax, "io_list")
-            if isinstance(item, SourceChild)
-        ]
+        def _expand_io_expr(expr_c: CppExpression, tex: TypeExpr | None, rk: int) -> list[CppExpression]:
+            if isinstance(tex, DerivedTypeExpr) and rk == 0:
+                ly = program.type_layout(tex.type_id)
+                out_e: list[CppExpression] = []
+                for m_gv in sorted(
+                    ly.members,
+                    key=lambda g: g.cases[0].value.source_order if g.cases else 0,
+                ):
+                    if not m_gv.cases:
+                        continue
+                    comp = m_gv.cases[0].value
+                    cname = program.names_for(comp.entity)[0].emitted_name
+                    c_t = comp.type.cases[0].value if comp.type.cases else None
+                    c_s = comp.shape.cases[0].value if comp.shape.cases else None
+                    c_rk = len(c_s.dimensions) if isinstance(c_s, ShapeSpec) else 0
+                    out_e.extend(
+                        _expand_io_expr(CppMemberAccess(target=expr_c, member=cname), c_t, c_rk)
+                    )
+                return out_e
+            return [expr_c]
+
+        item_exprs: list[CppExpression] = []
+        for item in source_field(syntax, "io_list"):
+            if isinstance(item, SourceChild):
+                item_e = lower_bound_expr(
+                    program,
+                    item.node_id,
+                    int_width,
+                    real_width,
+                    in_io_list=True,
+                    optional_bindings=active_state.optional_bindings,
+                )
+                item_exprs.extend(
+                    _expand_io_expr(item_e, program.expr_type(item.node_id), program.expr_rank(item.node_id))
+                )
         stmts = [
             CppWriteStmt(
                 unit=cpp_unit,

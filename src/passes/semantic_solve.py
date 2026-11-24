@@ -16,6 +16,7 @@ from src.hir.semantic_builder import (
     StageToken,
     interface_type_str_to_expr,
     make_guarded_value,
+    normalize_derived_type_spelling,
     source_actual_nodes,
     source_actual_variants,
     source_has_guarded_actuals,
@@ -44,10 +45,12 @@ from src.hir.semantic_plans import (
 )
 from src.hir.semantic_values import (
     AssumedCharacterLength,
+    AssumedTypeExpr,
     BoundReference,
     ConstArrayValue,
     CoverageEvidenceKind,
     DefaultKind,
+    DerivedTypeExpr,
     EntityID,
     EntityKind,
     ExplicitCharacterLength,
@@ -72,6 +75,7 @@ from src.hir.semantic_values import (
     StorageID,
     StorageKind,
     TypeExpr,
+    UnlimitedPolymorphicTypeExpr,
 )
 from src.hir.source_model import (
     ActualKeywordToken,
@@ -793,6 +797,246 @@ class SemanticSolvePass(Pass):
         stmt_func_entities = {sf.entity_id for sf in builder.stmt_funcs()}
         stmt_func_dummies = {entity for sf in builder.stmt_funcs() for entity in sf.dummy_entities}
 
+        def _resolve_derived_type_expr(
+            scope_id: ScopeID,
+            var_type: str,
+            guard: GuardID,
+            node_id: NodeID,
+        ) -> TypeExpr | None:
+            norm = normalize_derived_type_spelling(var_type)
+            upper = norm.upper()
+            if upper == "TYPE(*)":
+                return AssumedTypeExpr()
+            if upper == "CLASS(*)":
+                return UnlimitedPolymorphicTypeExpr()
+            is_poly = upper.startswith("CLASS(")
+            if (upper.startswith("TYPE(") or is_poly) and norm.endswith(")"):
+                inner = norm[5:-1].strip() if upper.startswith("TYPE(") else norm[6:-1].strip()
+                dt_rec = builder.resolve_derived_type_in_scope(scope_id, inner, guard)
+                if dt_rec is not None:
+                    return DerivedTypeExpr(
+                        type_id=dt_rec.type_id,
+                        polymorphic=is_poly,
+                        parameters=(),
+                    )
+            _emit_conf(
+                CellKey(node_id, "R2", "derived_type"),
+                "E_UNBOUND",
+                f"derived type '{var_type}' could not be resolved",
+                guard=guard,
+                node_id=node_id,
+            )
+            return None
+
+        def _solve_arm_type_cases(
+            arm: CollectedDeclArm,
+            scope_id: ScopeID,
+            var_name: str,
+            allow_assumed_char: bool,
+        ) -> list[GuardedCase[TypeExpr]]:
+            norm_vt = normalize_derived_type_spelling(arm.var_type)
+            if norm_vt.upper().startswith(("TYPE(", "CLASS(")):
+                dt_expr = _resolve_derived_type_expr(scope_id, norm_vt, arm.guard, arm.decl_node_id)
+                if dt_expr is not None:
+                    return [GuardedCase(arm.guard, dt_expr, (arm.origin,))]
+                return []
+            cat = intrinsic_category(arm.var_type)
+            kind_cases: list[tuple[GuardID, int | None, tuple[OriginID, ...]]] = []
+            if arm.var_type == "DOUBLE PRECISION":
+                kind_cases.append((arm.guard, KIND_DOUBLE, (arm.origin,)))
+            elif arm.var_type == "DOUBLE COMPLEX":
+                kind_cases.append((arm.guard, KIND_DOUBLE, (arm.origin,)))
+            elif arm.kind_selector_node is not None:
+                kvals = evaluator.eval_const_under_guard(arm.kind_selector_node, scope_id, arm.guard)
+                covered_k = arena.or_(*(kg for kg, _kv, _kp in kvals)) if kvals else arena.false()
+                if arena.implies(arm.guard, covered_k) is not Proof.YES:
+                    msg = f"kind selector for '{var_name}' is not covered/constant across guard"
+                    builder.record_unbound_reference(
+                        ReferenceID(scope_id, arm.kind_selector_node, ("kind_selector",)),
+                        arm.guard,
+                        msg,
+                        node_id=arm.kind_selector_node,
+                    )
+                    dc.error("E_UNBOUND", msg)
+                    return []
+                bad_k = False
+                for kg, kv, kprov in kvals:
+                    if not isinstance(kv, int) or isinstance(kv, bool) or kv not in ALLOWED_KINDS[cat]:
+                        _emit_unsup(
+                            CellKey(arm.kind_selector_node, "R2", "kind"),
+                            "R2",
+                            f"unsupported kind selector value {kv!r} for {cat.name}",
+                            arm.kind_selector_node,
+                        )
+                        bad_k = True
+                        continue
+                    kind_cases.append((kg, kv, (*kprov, arm.origin)))
+                if bad_k and not kind_cases:
+                    return []
+            elif arm.kind_name:
+                nk_cases = evaluator.named_kind_cases(arm.kind_name, scope_id, arm.guard)
+                covered_k = arena.or_(*(kg for kg, _kv, _kp in nk_cases)) if nk_cases else arena.false()
+                if arena.implies(arm.guard, covered_k) is not Proof.YES:
+                    msg = f"kind selector '{arm.kind_name}' for '{var_name}' is unbound or non-constant"
+                    builder.record_unbound_reference(
+                        ReferenceID(scope_id, arm.decl_node_id, ("kind_name",)),
+                        arm.guard,
+                        msg,
+                        node_id=arm.decl_node_id,
+                    )
+                    dc.error("E_UNBOUND", msg)
+                    return []
+                for kg, kv, kprov in nk_cases:
+                    if kv not in ALLOWED_KINDS[cat]:
+                        _emit_unsup(
+                            CellKey(arm.decl_node_id, "R2", "kind"),
+                            "R2",
+                            f"unsupported kind value {kv!r} for {cat.name}",
+                            arm.decl_node_id,
+                        )
+                        continue
+                    kind_cases.append((kg, kv, (*kprov, arm.origin)))
+            elif arm.kind_selector_token.isdigit():
+                kw = int(arm.kind_selector_token)
+                if kw not in ALLOWED_KINDS[cat]:
+                    _emit_unsup(
+                        CellKey(arm.decl_node_id, "R2", "kind"),
+                        "R2",
+                        f"unsupported kind selector {kw} for {cat.name}",
+                        arm.decl_node_id,
+                    )
+                    return []
+                kind_cases.append((arm.guard, kw, (arm.origin,)))
+            elif arm.kind_value > 0:
+                if arm.kind_value not in ALLOWED_KINDS[cat]:
+                    _emit_unsup(
+                        CellKey(arm.decl_node_id, "R2", "kind"),
+                        "R2",
+                        f"unsupported kind value {arm.kind_value} for {cat.name}",
+                        arm.decl_node_id,
+                    )
+                    return []
+                kind_cases.append((arm.guard, arm.kind_value, (arm.origin,)))
+            else:
+                kind_cases.append((arm.guard, None, (arm.origin,)))
+
+            out_cases: list[GuardedCase[TypeExpr]] = []
+            if cat is IntrinsicCategory.CHARACTER and arm.char_len_is_assumed and allow_assumed_char:
+                for kg, k_val, kp in kind_cases:
+                    typ = replace(make_intrinsic_type(cat, k_val), character_length=AssumedCharacterLength())
+                    out_cases.append(GuardedCase(kg, typ, kp))
+            elif cat is IntrinsicCategory.CHARACTER:
+                len_cases = evaluator.resolve_arm_char_len_cases(arm, scope_id, arm.guard)
+                covered_l = arena.or_(*(lg for lg, _lv, _lp in len_cases)) if len_cases else arena.false()
+                if arena.implies(arm.guard, covered_l) is not Proof.YES:
+                    msg = f"CHARACTER length for '{var_name}' is unbound or non-constant"
+                    builder.record_unbound_reference(
+                        ReferenceID(scope_id, arm.char_len_expr_node or arm.decl_node_id, ("char_len",)),
+                        arm.guard,
+                        msg,
+                        node_id=arm.char_len_expr_node or arm.decl_node_id,
+                    )
+                    dc.error("E_UNBOUND", msg)
+                    return []
+                for kg, k_val, kp in kind_cases:
+                    for lg, clen, lp in len_cases:
+                        ig = arena.and_(kg, lg)
+                        if arena.satisfiable(ig) is not Proof.NO:
+                            out_cases.append(
+                                GuardedCase(ig, make_intrinsic_type(cat, k_val, clen), (*kp, *lp))
+                            )
+            else:
+                for kg, k_val, kp in kind_cases:
+                    out_cases.append(GuardedCase(kg, make_intrinsic_type(cat, k_val), kp))
+            return out_cases
+
+        for dt in builder.derived_types():
+            builder.add_entity(BoundEntity(entity_id=dt.entity_id, declarations=()))
+            for mem in dt.members:
+                mem_origin = mem.origin or dt.origin
+                mem_arm = CollectedDeclArm(
+                    entity_id=mem.entity_id,
+                    scope_id=dt.scope_id,
+                    var_name=mem.name,
+                    guard=mem.guard,
+                    var_type=mem.var_type,
+                    kind_value=mem.kind_value,
+                    kind_name=mem.kind_name,
+                    kind_selector_node=mem.kind_selector_node,
+                    kind_selector_token=mem.kind_selector_token,
+                    is_parameter=False,
+                    initializer_node=mem.initializer_node,
+                    decl_node_id=mem.node_id,
+                    origin=mem_origin,
+                    char_len_value=mem.char_len_value,
+                    char_len_name=mem.char_len_name,
+                    char_len_inquiry=bool(mem.char_len_inquiry),
+                    char_len_expr_node=mem.char_len_expr_node,
+                    char_len_is_assumed=mem.char_len_assumed,
+                    dim_specs=mem.dim_specs,
+                    is_pointer=mem.is_pointer,
+                )
+                m_type_cases = _solve_arm_type_cases(mem_arm, dt.scope_id, mem.name, False)
+                m_type_gv = make_guarded_value(
+                    arena, mem.guard, tuple(m_type_cases),
+                    kind=CoverageEvidenceKind.SCOPE_RESOLUTION, input_ids=(mem.entity_id,),
+                )
+                m_shape_gv = _solve_entity_shape(mem.entity_id, mem.name, [mem_arm])
+                evaluator.entity_shapes[mem.entity_id] = m_shape_gv
+                m_role = Role(
+                    entity_kind=EntityKind.DATA,
+                    parameter=False,
+                    statement_function=False,
+                    dummy=False,
+                    result=False,
+                    component=True,
+                    optional=False,
+                    value=False,
+                    intent=IntentMode.UNSPECIFIED,
+                    allocatable=mem.is_allocatable,
+                    pointer=mem.is_pointer,
+                    target=False,
+                    polymorphic=mem.is_polymorphic,
+                    save=False,
+                    external=False,
+                    intrinsic=False,
+                    contiguous=False,
+                    volatile=False,
+                    asynchronous=False,
+                )
+                m_role_gv = make_guarded_value(
+                    arena, mem.guard, (GuardedCase(mem.guard, m_role, (mem_origin,)),),
+                    kind=CoverageEvidenceKind.SCOPE_RESOLUTION, input_ids=(mem.entity_id,),
+                )
+                m_init_val: Initializer | NoInitializer = (
+                    Initializer((mem.initializer_node,))
+                    if mem.initializer_node is not None
+                    else NoInitializer()
+                )
+                m_init_gv = make_guarded_value(
+                    arena, mem.guard, (GuardedCase(mem.guard, m_init_val, (mem_origin,)),),
+                    kind=CoverageEvidenceKind.SCOPE_RESOLUTION, input_ids=(mem.entity_id,),
+                )
+                m_storage_gv = make_guarded_value(
+                    arena, mem.guard, (GuardedCase(mem.guard, NoStorage(), (mem_origin,)),),
+                    kind=CoverageEvidenceKind.SCOPE_RESOLUTION, input_ids=(mem.entity_id,),
+                )
+                entity_type_gvs[mem.entity_id] = m_type_gv
+                m_bdecl = BoundDeclaration(
+                    entity=mem.entity_id,
+                    guard=mem.guard,
+                    type=m_type_gv,
+                    shape=m_shape_gv,
+                    role=m_role_gv,
+                    owner=dt.scope_id,
+                    initializer=m_init_gv,
+                    storage=m_storage_gv,
+                    name_plan_id=PlanID(mem.entity_id, PlanFamily.NAME),
+                )
+                builder.add_bound_declaration(mem.entity_id, m_bdecl)
+                builder.add_entity(BoundEntity(entity_id=mem.entity_id, declarations=builder.bound_declarations(mem.entity_id)))
+                builder.solve_cell(CellKey(mem.entity_id, "R2", "type"), m_type_gv, domain="types")
+
         for (scope_id, var_name), arms in decls_by_key.items():
             if not arms:
                 continue
@@ -821,7 +1065,6 @@ class SemanticSolvePass(Pass):
 
             for arm in arms:
                 arm_guards.append(arm.guard)
-                cat = intrinsic_category(arm.var_type)
                 role = Role(
                     entity_kind=eid.kind,
                     parameter=arm.is_parameter,
@@ -856,113 +1099,7 @@ class SemanticSolvePass(Pass):
                     else StorageID(scope_id, StorageKind.LOCAL, eid.declaration_node)
                 )
                 storage_cases.append(GuardedCase(arm.guard, storage_val, (arm.origin,)))
-
-                kind_cases: list[tuple[GuardID, int | None, tuple[OriginID, ...]]] = []
-                if arm.var_type == "DOUBLE PRECISION":
-                    kind_cases.append((arm.guard, KIND_DOUBLE, (arm.origin,)))
-                elif arm.var_type == "DOUBLE COMPLEX":
-                    kind_cases.append((arm.guard, KIND_DOUBLE, (arm.origin,)))
-                elif arm.kind_selector_node is not None:
-                    kvals = evaluator.eval_const_under_guard(arm.kind_selector_node, scope_id, arm.guard)
-                    covered_k = arena.or_(*(kg for kg, _kv, _kp in kvals)) if kvals else arena.false()
-                    if arena.implies(arm.guard, covered_k) is not Proof.YES:
-                        msg = f"kind selector for '{var_name}' is not covered/constant across guard"
-                        builder.record_unbound_reference(
-                            ReferenceID(scope_id, arm.kind_selector_node, ("kind_selector",)),
-                            arm.guard,
-                            msg,
-                            node_id=arm.kind_selector_node,
-                        )
-                        dc.error("E_UNBOUND", msg)
-                        continue
-                    bad_k = False
-                    for kg, kv, kprov in kvals:
-                        if not isinstance(kv, int) or isinstance(kv, bool) or kv not in ALLOWED_KINDS[cat]:
-                            _emit_unsup(
-                                CellKey(arm.kind_selector_node, "R2", "kind"),
-                                "R2",
-                                f"unsupported kind selector value {kv!r} for {cat.name}",
-                                arm.kind_selector_node,
-                            )
-                            bad_k = True
-                            continue
-                        kind_cases.append((kg, kv, (*kprov, arm.origin)))
-                    if bad_k and not kind_cases:
-                        continue
-                elif arm.kind_name:
-                    nk_cases = evaluator.named_kind_cases(arm.kind_name, scope_id, arm.guard)
-                    covered_k = arena.or_(*(kg for kg, _kv, _kp in nk_cases)) if nk_cases else arena.false()
-                    if arena.implies(arm.guard, covered_k) is not Proof.YES:
-                        msg = f"kind selector '{arm.kind_name}' for '{var_name}' is unbound or non-constant"
-                        builder.record_unbound_reference(
-                            ReferenceID(scope_id, arm.decl_node_id, ("kind_name",)),
-                            arm.guard,
-                            msg,
-                            node_id=arm.decl_node_id,
-                        )
-                        dc.error("E_UNBOUND", msg)
-                        continue
-                    for kg, kv, kprov in nk_cases:
-                        if kv not in ALLOWED_KINDS[cat]:
-                            _emit_unsup(
-                                CellKey(arm.decl_node_id, "R2", "kind"),
-                                "R2",
-                                f"unsupported kind value {kv!r} for {cat.name}",
-                                arm.decl_node_id,
-                            )
-                            continue
-                        kind_cases.append((kg, kv, (*kprov, arm.origin)))
-                elif arm.kind_selector_token.isdigit():
-                    kw = int(arm.kind_selector_token)
-                    if kw not in ALLOWED_KINDS[cat]:
-                        _emit_unsup(
-                            CellKey(arm.decl_node_id, "R2", "kind"),
-                            "R2",
-                            f"unsupported kind selector {kw} for {cat.name}",
-                            arm.decl_node_id,
-                        )
-                        continue
-                    kind_cases.append((arm.guard, kw, (arm.origin,)))
-                elif arm.kind_value > 0:
-                    if arm.kind_value not in ALLOWED_KINDS[cat]:
-                        _emit_unsup(
-                            CellKey(arm.decl_node_id, "R2", "kind"),
-                            "R2",
-                            f"unsupported kind value {arm.kind_value} for {cat.name}",
-                            arm.decl_node_id,
-                        )
-                        continue
-                    kind_cases.append((arm.guard, arm.kind_value, (arm.origin,)))
-                else:
-                    kind_cases.append((arm.guard, None, (arm.origin,)))
-
-                if cat is IntrinsicCategory.CHARACTER and arm.char_len_is_assumed and (is_dummy or is_result):
-                    for kg, k_val, kp in kind_cases:
-                        typ = replace(make_intrinsic_type(cat, k_val), character_length=AssumedCharacterLength())
-                        type_cases.append(GuardedCase(kg, typ, kp))
-                elif cat is IntrinsicCategory.CHARACTER:
-                    len_cases = evaluator.resolve_arm_char_len_cases(arm, scope_id, arm.guard)
-                    covered_l = arena.or_(*(lg for lg, _lv, _lp in len_cases)) if len_cases else arena.false()
-                    if arena.implies(arm.guard, covered_l) is not Proof.YES:
-                        msg = f"CHARACTER length for '{var_name}' is unbound or non-constant"
-                        builder.record_unbound_reference(
-                            ReferenceID(scope_id, arm.char_len_expr_node or arm.decl_node_id, ("char_len",)),
-                            arm.guard,
-                            msg,
-                            node_id=arm.char_len_expr_node or arm.decl_node_id,
-                        )
-                        dc.error("E_UNBOUND", msg)
-                        continue
-                    for kg, k_val, kp in kind_cases:
-                        for lg, clen, lp in len_cases:
-                            ig = arena.and_(kg, lg)
-                            if arena.satisfiable(ig) is not Proof.NO:
-                                type_cases.append(
-                                    GuardedCase(ig, make_intrinsic_type(cat, k_val, clen), (*kp, *lp))
-                                )
-                else:
-                    for kg, k_val, kp in kind_cases:
-                        type_cases.append(GuardedCase(kg, make_intrinsic_type(cat, k_val), kp))
+                type_cases.extend(_solve_arm_type_cases(arm, scope_id, var_name, is_dummy or is_result))
 
             shape_gv = evaluator.entity_shapes.get(eid)
             if shape_gv is None:
@@ -1122,7 +1259,7 @@ class SemanticSolvePass(Pass):
             ref_src = builder.source_node(ref.node_id)
             ref_st = ref_src.node_id.structural_path
             ref_tag = str(ref_st[1]) if len(ref_st) > 1 else ""
-            if isinstance(first_type, IntrinsicTypeExpr) and ref_tag == "Identifier":
+            if isinstance(first_type, (IntrinsicTypeExpr, DerivedTypeExpr)) and ref_tag == "Identifier":
                 ent_sgv = evaluator.entity_shapes.get(eid)
                 ent_r = 0
                 if ent_sgv is not None:
@@ -1300,14 +1437,15 @@ class SemanticSolvePass(Pass):
             t_gv = entity_type_gvs.get(eid)
             ent_type = (
                 t_gv.cases[0].value
-                if t_gv is not None and t_gv.cases and isinstance(t_gv.cases[0].value, IntrinsicTypeExpr)
+                if t_gv is not None and t_gv.cases and isinstance(t_gv.cases[0].value, (IntrinsicTypeExpr, DerivedTypeExpr))
                 else None
             )
             if ent_type is None:
                 return None
             if ent_rank == 0:
                 if (
-                    ent_type.category is IntrinsicCategory.CHARACTER
+                    isinstance(ent_type, IntrinsicTypeExpr)
+                    and ent_type.category is IntrinsicCategory.CHARACTER
                     and str(node.node_id.structural_path[1]) == "ArrayRef"
                     and len(sub_items) == 1
                     and sub_items[0][0]
@@ -1361,8 +1499,30 @@ class SemanticSolvePass(Pass):
                         )
                         return None
                     res_rank += ef[1]
-            builder.set_solved_expr(SolvedExprFact(node_id, guard, ent_type, None, rank=res_rank))
-            return ent_type, res_rank
+            guarded_sub_t = make_guarded_value(
+                arena,
+                guard,
+                (GuardedCase(guard, ent_type, (node.origin,)),),
+                input_ids=(node_id,),
+            )
+            guarded_sub_r = make_guarded_value(
+                arena,
+                guard,
+                (GuardedCase(guard, res_rank, (node.origin,)),),
+                input_ids=(node_id,),
+            )
+            builder.set_solved_expr(
+                SolvedExprFact(
+                    node_id,
+                    guard,
+                    ent_type,
+                    None,
+                    rank=res_rank,
+                    guarded_type=guarded_sub_t,
+                    guarded_rank=guarded_sub_r,
+                )
+            )
+            return ent_type, res_rank  # type: ignore[return-value]
 
         def _solve_call_expr(
             node: SourceNode,
@@ -1379,6 +1539,36 @@ class SemanticSolvePass(Pass):
             ).strip()
             low_fn = raw_fn.lower()
             actuals = list(actuals_override) if actuals_override is not None else extract_call_actuals(node)
+            dt_ctor = builder.resolve_derived_type_in_scope(scope_id, low_fn, guard)
+            if dt_ctor is not None and not any(
+                sf.scope_id == scope_id and sf.name == low_fn for sf in builder.stmt_funcs()
+            ):
+                for _kw, aid in actuals:
+                    if solve_expr_fact(aid, scope_id, local_types) is None:
+                        return None
+                dt_expr = DerivedTypeExpr(
+                    type_id=dt_ctor.type_id,
+                    polymorphic=False,
+                    parameters=(),
+                )
+                guarded_dt = make_guarded_value(
+                    arena, guard, (GuardedCase(guard, dt_expr, (node.origin,)),), input_ids=(node_id,)
+                )
+                guarded_r0 = make_guarded_value(
+                    arena, guard, (GuardedCase(guard, 0, (node.origin,)),), input_ids=(node_id,)
+                )
+                builder.set_solved_expr(
+                    SolvedExprFact(
+                        node_id,
+                        guard,
+                        dt_expr,
+                        None,
+                        rank=0,
+                        guarded_type=guarded_dt,
+                        guarded_rank=guarded_r0,
+                    )
+                )
+                return dt_expr, 0  # type: ignore[return-value]
             collected_call = next((call for call in builder.calls()
                                    if call.node_id == node_id and call.scope_id == scope_id), None)
             if collected_call is not None:
@@ -1514,6 +1704,32 @@ class SemanticSolvePass(Pass):
                                            guarded_type=guarded_iface_t, guarded_rank=guarded_iface_r)
                         )
                         return iface_res_t, 0
+                if target is None and iface_proc is None:
+                    dt_ctor = builder.resolve_derived_type_in_scope(scope_id, low_fn, guard)
+                    if dt_ctor is not None:
+                        dt_expr = DerivedTypeExpr(
+                            type_id=dt_ctor.type_id,
+                            polymorphic=False,
+                            parameters=(),
+                        )
+                        guarded_dt = make_guarded_value(
+                            arena, guard, (GuardedCase(guard, dt_expr, (node.origin,)),), input_ids=(node_id,)
+                        )
+                        guarded_r0 = make_guarded_value(
+                            arena, guard, (GuardedCase(guard, 0, (node.origin,)),), input_ids=(node_id,)
+                        )
+                        builder.set_solved_expr(
+                            SolvedExprFact(
+                                node_id,
+                                guard,
+                                dt_expr,
+                                None,
+                                rank=0,
+                                guarded_type=guarded_dt,
+                                guarded_rank=guarded_r0,
+                            )
+                        )
+                        return dt_expr, 0  # type: ignore[return-value]
                 if not result_arms:
                     _emit_conf(CellKey(node_id, "R4", "call_result"), "E_UNBOUND",
                                f"function '{raw_fn}' has no known result type", node_id=node_id)
@@ -1527,7 +1743,7 @@ class SemanticSolvePass(Pass):
                 if not active_results:
                     return None
                 result_type = active_results[0].value
-                if not isinstance(result_type, IntrinsicTypeExpr):
+                if not isinstance(result_type, (IntrinsicTypeExpr, DerivedTypeExpr)):
                     return None
                 if target is not None:
                     caller_arms = decls_by_key.get((scope_id, low_fn), ())
@@ -1567,7 +1783,8 @@ class SemanticSolvePass(Pass):
                                    f"assumed-length function '{raw_fn}' requires a caller result length",
                                    node_id=node_id)
                         return None
-                    if (result_type.category is IntrinsicCategory.CHARACTER
+                    if (isinstance(result_type, IntrinsicTypeExpr)
+                            and result_type.category is IntrinsicCategory.CHARACTER
                             and isinstance(result_type.character_length, AssumedCharacterLength)):
                         matching = next((case.value for case in explicit_cases
                                          if arena.satisfiable(arena.and_(active_results[0].guard, case.guard))
@@ -1609,7 +1826,7 @@ class SemanticSolvePass(Pass):
                 result_rank = rank_cases[0].value
                 builder.set_solved_expr(SolvedExprFact(node_id, guard, result_type, None, rank=result_rank,
                                                        guarded_type=guarded_type, guarded_rank=guarded_rank))
-                return result_type, result_rank
+                return result_type, result_rank  # type: ignore[return-value]
             if actuals_override is None and source_has_guarded_actuals(node):
                 variant_types: list[GuardedCase[TypeExpr]] = []
                 variant_ranks: list[GuardedCase[int]] = []
@@ -2474,6 +2691,107 @@ class SemanticSolvePass(Pass):
                     b_val = unique_const_if_covered(arena, guard, b_cases)
                 builder.set_solved_expr(SolvedExprFact(node_id, guard, res_t, b_val, rank=res_r))
                 return res_t, res_r
+            if tag in ("MemberAccess", "MemberArrayRef"):
+                tgt_field = source_single_field(node, "target")
+                if not isinstance(tgt_field, SourceChild):
+                    return None
+                tgt_fact = solve_expr_fact(tgt_field.node_id, scope_id, local_types)
+                if tgt_fact is None:
+                    return None
+                tgt_type, tgt_rank = tgt_fact
+                member_name = source_scalar_str(node, "member").strip().lower()
+                comp_type: TypeExpr | None = None
+                res_rank = tgt_rank
+                if isinstance(tgt_type, IntrinsicTypeExpr):
+                    if member_name in ("kind", "len"):
+                        comp_type = make_intrinsic_type(IntrinsicCategory.INTEGER, None)
+                        res_rank = 0
+                    elif member_name in ("re", "im") and tgt_type.category is IntrinsicCategory.COMPLEX:
+                        kw_r = (
+                            tgt_type.kind.expression.value
+                            if isinstance(tgt_type.kind, ExplicitKind)
+                            and isinstance(tgt_type.kind.expression, IntegerLiteral)
+                            else None
+                        )
+                        comp_type = make_intrinsic_type(IntrinsicCategory.REAL, kw_r)
+                        res_rank = tgt_rank
+                elif isinstance(tgt_type, DerivedTypeExpr):
+                    dt_rec = builder.derived_type_for_id(tgt_type.type_id)
+                    if dt_rec is not None:
+                        matched_m = next((m for m in dt_rec.members if m.name == member_name), None)
+                        if matched_m is not None:
+                            m_tgv = entity_type_gvs.get(matched_m.entity_id)
+                            if m_tgv is not None and m_tgv.cases:
+                                comp_type = m_tgv.cases[0].value
+                            comp_rank = _entity_rank_under_guard(matched_m.entity_id, guard)
+                            if tag == "MemberArrayRef":
+                                sec_rank = 0
+                                arr_parts = source_array_subscripts(node)
+                                if arr_parts is not None:
+                                    for sub in arr_parts[1]:
+                                        if sub.is_range:
+                                            for bid in (sub.lower_node, sub.upper_node, sub.step_node):
+                                                if bid is not None:
+                                                    solve_expr_fact(bid, scope_id, local_types)
+                                            sec_rank += 1
+                                        elif sub.expr_node is not None:
+                                            ef = solve_expr_fact(sub.expr_node, scope_id, local_types)
+                                            if ef is not None:
+                                                sec_rank += ef[1]
+                                else:
+                                    for idx_item in source_field(node, "indices"):
+                                        if isinstance(idx_item, SourceChild):
+                                            ef = solve_expr_fact(idx_item.node_id, scope_id, local_types)
+                                            if ef is not None:
+                                                sec_rank += ef[1]
+                                res_rank = tgt_rank + sec_rank
+                            else:
+                                res_rank = tgt_rank + comp_rank
+                if comp_type is None:
+                    _emit_conf(
+                        CellKey(node_id, "R2", "member_access"),
+                        "E_UNBOUND",
+                        f"unknown member '{member_name}' in derived-type access",
+                        node_id=node_id,
+                    )
+                    return None
+                ref_id = ReferenceID(scope_id, node_id, ("name",))
+                bref = resolved_refs.get(ref_id)
+                if bref is not None:
+                    comp_gv = make_guarded_value(
+                        arena,
+                        guard,
+                        (GuardedCase(guard, comp_type, (node.origin,)),),
+                        kind=CoverageEvidenceKind.SCOPE_RESOLUTION,
+                        input_ids=(ref_id,),
+                    )
+                    updated_bref = replace(bref, value_type=comp_gv, object_type=comp_gv)
+                    builder.add_reference(ref_id, updated_bref)
+                    resolved_refs[ref_id] = updated_bref
+                guarded_mt = make_guarded_value(
+                    arena,
+                    guard,
+                    (GuardedCase(guard, comp_type, (node.origin,)),),
+                    input_ids=(node_id,),
+                )
+                guarded_mr = make_guarded_value(
+                    arena,
+                    guard,
+                    (GuardedCase(guard, res_rank, (node.origin,)),),
+                    input_ids=(node_id,),
+                )
+                builder.set_solved_expr(
+                    SolvedExprFact(
+                        node_id,
+                        guard,
+                        comp_type,
+                        None,
+                        rank=res_rank,
+                        guarded_type=guarded_mt,
+                        guarded_rank=guarded_mr,
+                    )
+                )
+                return comp_type, res_rank  # type: ignore[return-value]
             if tag == "ArrayRef":
                 arr_parts = source_array_subscripts(node)
                 if arr_parts is not None:
@@ -2680,12 +2998,23 @@ class SemanticSolvePass(Pass):
                                     active = arena.and_(stmt_guard, left_guard, right_guard)
                                     if arena.satisfiable(active) is Proof.NO:
                                         continue
-                                    if (not isinstance(left_type, IntrinsicTypeExpr)
-                                            or not isinstance(right_type, IntrinsicTypeExpr)
-                                            or (left_type.category is IntrinsicCategory.LOGICAL)
-                                               != (right_type.category is IntrinsicCategory.LOGICAL)
+                                    if (
+                                        isinstance(left_type, IntrinsicTypeExpr)
+                                        and isinstance(right_type, IntrinsicTypeExpr)
+                                    ):
+                                        if (
+                                            (left_type.category is IntrinsicCategory.LOGICAL)
+                                            != (right_type.category is IntrinsicCategory.LOGICAL)
                                             or (left_type.category is IntrinsicCategory.CHARACTER)
-                                               != (right_type.category is IntrinsicCategory.CHARACTER)):
+                                            != (right_type.category is IntrinsicCategory.CHARACTER)
+                                        ):
+                                            _emit_conf(CellKey(child_id, "R2", "assign_guard_type"), "E_TYPE",
+                                                       "incompatible assignment types", guard=active, node_id=child_id)
+                                    elif not (
+                                        isinstance(left_type, DerivedTypeExpr)
+                                        and isinstance(right_type, DerivedTypeExpr)
+                                        and left_type.type_id == right_type.type_id
+                                    ):
                                         _emit_conf(CellKey(child_id, "R2", "assign_guard_type"), "E_TYPE",
                                                    "incompatible assignment types", guard=active, node_id=child_id)
                             for left_guard, left_rank in assignment_ranks(tgt.node_id, lr):
@@ -2696,19 +3025,38 @@ class SemanticSolvePass(Pass):
                                         _emit_conf(CellKey(child_id, "R3", "assign_guard_rank"), "E_TYPE",
                                                    "incompatible assignment array ranks", guard=active, node_id=child_id)
                             return
-                        ok_log = (
-                            (lt.category is IntrinsicCategory.LOGICAL)
-                            == (rt.category is IntrinsicCategory.LOGICAL)
-                        )
-                        ok_chr = (
-                            (lt.category is IntrinsicCategory.CHARACTER)
-                            == (rt.category is IntrinsicCategory.CHARACTER)
-                        )
-                        if not (ok_log and ok_chr):
+                        if isinstance(lt, IntrinsicTypeExpr) and isinstance(rt, IntrinsicTypeExpr):
+                            ok_log = (
+                                (lt.category is IntrinsicCategory.LOGICAL)
+                                == (rt.category is IntrinsicCategory.LOGICAL)
+                            )
+                            ok_chr = (
+                                (lt.category is IntrinsicCategory.CHARACTER)
+                                == (rt.category is IntrinsicCategory.CHARACTER)
+                            )
+                            if not (ok_log and ok_chr):
+                                _emit_conf(
+                                    CellKey(child_id, "R2", "assign_type"),
+                                    "E_TYPE",
+                                    f"incompatible assignment types {lt.category.value} = {rt.category.value}",
+                                    node_id=child_id,
+                                )
+                            elif rr > 0 and lr != rr:
+                                _emit_conf(
+                                    CellKey(child_id, "R3", "assign_rank"),
+                                    "E_TYPE",
+                                    f"incompatible assignment array ranks ({lr} = {rr})",
+                                    node_id=child_id,
+                                )
+                        elif not (
+                            isinstance(lt, DerivedTypeExpr)
+                            and isinstance(rt, DerivedTypeExpr)
+                            and lt.type_id == rt.type_id
+                        ):
                             _emit_conf(
                                 CellKey(child_id, "R2", "assign_type"),
                                 "E_TYPE",
-                                f"incompatible assignment types {lt.category.value} = {rt.category.value}",
+                                "incompatible derived-type assignment",
                                 node_id=child_id,
                             )
                         elif rr > 0 and lr != rr:
@@ -2900,6 +3248,26 @@ class SemanticSolvePass(Pass):
                                 )
                 if not arm.is_parameter and arm.initializer_node is not None:
                     solve_expr_type(arm.initializer_node, arm.scope_id)
+
+        for dt in builder.derived_types():
+            for mem in dt.members:
+                if mem.initializer_node is not None:
+                    mf = solve_expr_fact(mem.initializer_node, dt.scope_id)
+                    if mf is not None and mf[1] == 0:
+                        m_const_cases = evaluator.eval_const_under_guard(
+                            mem.initializer_node, dt.scope_id, mem.guard
+                        )
+                        m_cval = unique_const_if_covered(arena, mem.guard, m_const_cases)
+                        if m_cval is not None:
+                            builder.set_solved_expr(
+                                SolvedExprFact(
+                                    mem.initializer_node,
+                                    mem.guard,
+                                    mf[0],
+                                    m_cval,
+                                    rank=0,
+                                )
+                            )
 
         for unit in builder.units():
             unit_node = builder.source_node(unit.unit_node_id)

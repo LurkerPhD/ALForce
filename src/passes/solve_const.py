@@ -813,6 +813,8 @@ class GuardConstEvaluator:
             for arm in arms:
                 if arm.is_attr_only or arm.var_type in ("PARAMETER", "DIMENSION"):
                     continue
+                if arm.var_type.upper().startswith(("TYPE(", "CLASS(", "RECORD")):
+                    continue
                 cat = intrinsic_category(arm.var_type)
                 kcases = self.resolve_arm_kind_cases(arm, scope_id, active_guard)
                 if cat is IntrinsicCategory.CHARACTER:
@@ -875,6 +877,11 @@ class GuardConstEvaluator:
                 return self.infer_expr_type_under_guard(
                     op_child.node_id, scope_id, active_guard, local_types=local_types
                 )
+            return []
+        if tag in ("MemberAccess", "MemberArrayRef"):
+            solved_m = self.builder.solved_expr(node_id)
+            if solved_m is not None and isinstance(solved_m.type_expr, IntrinsicTypeExpr):
+                return [(active_guard, solved_m.type_expr, (node.origin,))]
             return []
         if tag == "BinaryOp":
             op = source_scalar_str(node, "op").strip().upper()

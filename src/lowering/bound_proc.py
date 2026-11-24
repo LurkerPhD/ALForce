@@ -139,11 +139,11 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                         if arena.satisfiable(arena.and_(domain, case.guard)) is not Proof.NO]
         if not active_types:
             raise ValueError('procedure result has no type under its ABI guard')
-        result_type = type_expr_to_cpp(active_types[0].value, int_width, real_width)
+        result_type = type_expr_to_cpp(active_types[0].value, int_width, real_width, program=program)
         if result_case.kind is ResultKind.VALUE:
             return_type = result_type
             return_name = result_name
-            type_cases = [(case.guard, type_expr_to_cpp(case.value, int_width, real_width))
+            type_cases = [(case.guard, type_expr_to_cpp(case.value, int_width, real_width, program=program))
                           for case in active_types]
             if any(typ != return_type for _, typ in type_cases):
                 guarded_return_type = guarded_parameter(program, arena, domain, [
@@ -183,7 +183,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                     guard = arena.and_(domain, type_case.guard, shape_case.guard)
                     if arena.satisfiable(guard) is Proof.NO or not isinstance(shape_case.value, ShapeSpec):
                         continue
-                    elem = emit_type(type_expr_to_cpp(type_case.value, int_width, real_width))
+                    elem = emit_type(type_expr_to_cpp(type_case.value, int_width, real_width, program=program))
                     extents, lbs = _array_dimensions(program, shape_case.value, int_width, real_width)
                     data = CppFunctionCall(name=array_result_data_name(elem, len(extents)),
                                            args=[CppVariableRef(name=ptr)])
@@ -214,7 +214,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
         selected_types = [case.value for case in types if arena.satisfiable(arena.and_(formal_guard, case.guard)) is not Proof.NO]
         if not selected_types:
             raise ValueError("formal slot has no type under its guard")
-        first_type = type_expr_to_cpp(type_choice or selected_types[0], int_width, real_width)
+        first_type = type_expr_to_cpp(type_choice or selected_types[0], int_width, real_width, program=program)
         if slot.representation is PassingKind.BY_VALUE:
             param = CppParam(name=name, cpp_name=name, type=first_type,
                              is_void_ptr=False, is_value=True, is_optional=slot.optional)
@@ -235,7 +235,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             absent_entries: list[tuple[GuardID, CppType, CppExpression | None, bool]] = []
             init: CppExpression
             for case in types:
-                cpp_type = type_expr_to_cpp(case.value, int_width, real_width)
+                cpp_type = type_expr_to_cpp(case.value, int_width, real_width, program=program)
                 for shape_case in declaration.shape.cases:
                     guard = arena.and_(formal_guard, case.guard, shape_case.guard)
                     if arena.satisfiable(guard) is Proof.NO:
@@ -418,7 +418,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                     sib_res_name = program.names_for(sib_reid)[0].emitted_name
                     sib_t_expr = res_case.value.type.cases[0].value if res_case.value.type.cases else None
                     if sib_t_expr is not None:
-                        sib_cpp_t = type_expr_to_cpp(sib_t_expr, int_width, real_width)
+                        sib_cpp_t = type_expr_to_cpp(sib_t_expr, int_width, real_width, program=program)
                         if sib_cpp_t == return_type:
                             emitted.add(sib_reid)
                             result_bindings.append(
@@ -443,7 +443,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                     d_name = program.names_for(s_slot.dummy_entity)[0].emitted_name
                     t_expr = s_slot.type.cases[0].value if s_slot.type.cases else None
                     cpp_t = (
-                        type_expr_to_cpp(t_expr, int_width, real_width)
+                        type_expr_to_cpp(t_expr, int_width, real_width, program=program)
                         if t_expr is not None
                         else CppFundamentalType(default_int_type_name(int_width), int_width)
                     )
@@ -484,7 +484,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                     guard = arena.and_(formal_case.guard, type_case.guard)
                     if arena.satisfiable(guard) is Proof.NO:
                         continue
-                    is_character = isinstance(type_expr_to_cpp(type_case.value, int_width, real_width), CppStringType)
+                    is_character = isinstance(type_expr_to_cpp(type_case.value, int_width, real_width, program=program), CppStringType)
                     length_param = (CppParam(name=length_name, cpp_name=length_name,
                                       type=CppNamedType(name=f2c_len_type_name()), is_void_ptr=False)
                              if is_character else None)

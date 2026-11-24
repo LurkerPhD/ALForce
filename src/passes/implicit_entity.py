@@ -369,6 +369,13 @@ def _collect_designators_in_node(
             )
         return
 
+    if tag in ("MemberAccess", "MemberArrayRef"):
+        _walk_source_fields(
+            builder, node, dc, out, seen,
+            known_names=known_names, local_vars=local_vars, in_array_ctor=in_array_ctor,
+        )
+        return
+
     if node.kind is SourceNodeKind.DESIGNATOR:
         if source_field(node, "subscripts"):
             err = builder.mark_unsupported(
@@ -774,15 +781,25 @@ class ImplicitEntityPass(Pass):
                     and not explicit_external
                     and (name.upper() in _SUPPORTED_INTRINSIC_SUBROUTINES or explicit_intrinsic)
                 )
+                is_derived_type_ctor = (
+                    tag == "FunctionCall"
+                    and builder.resolve_derived_type_in_scope(
+                        unit.unit_scope, name, builder.node_guard(nid)
+                    ) is not None
+                    and not builder.visible_generics_in_scope(unit.unit_scope, name)
+                )
                 is_user = (
-                    (tag == "Call" and not is_builtin_sub)
-                    or explicit_external
-                    or name in stmt_func_names
-                    or (
-                        not is_array
-                        and not is_data_dummy
-                        and not explicit_intrinsic
-                        and name.upper() not in _SUPPORTED_INTRINSIC_FUNCTIONS
+                    not is_derived_type_ctor
+                    and (
+                        (tag == "Call" and not is_builtin_sub)
+                        or explicit_external
+                        or name in stmt_func_names
+                        or (
+                            not is_array
+                            and not is_data_dummy
+                            and not explicit_intrinsic
+                            and name.upper() not in _SUPPORTED_INTRINSIC_FUNCTIONS
+                        )
                     )
                 )
                 if name and is_user:

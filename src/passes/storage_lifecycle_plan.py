@@ -10,6 +10,7 @@ from src.hir.semantic_plans import (
     StorageLifetime,
     StorageMember,
     StoragePlan,
+    TypeComponent,
     TypeLayout,
 )
 from src.hir.semantic_values import (
@@ -18,6 +19,7 @@ from src.hir.semantic_values import (
     ExplicitCharacterLength,
     ExplicitKind,
     GuardedCase,
+    GuardedValue,
     IntegerLiteral,
     IntrinsicCategory,
     IntrinsicTypeExpr,
@@ -83,15 +85,80 @@ class StorageLifecyclePlanPass(Pass):
         int_w = int(ctx.int_width)
         real_w = int(ctx.real_width)
 
+        for dt in builder.derived_types():
+            type_id = dt.type_id
+            comp_gvs: list[GuardedValue[TypeComponent]] = []
+            total_sz = 0
+            max_align = 1
+            for idx, mem in enumerate(dt.members):
+                m_decls = builder.bound_declarations(mem.entity_id)
+                if not m_decls:
+                    continue
+                m_decl = m_decls[0]
+                comp = TypeComponent(
+                    entity=mem.entity_id,
+                    source_order=idx,
+                    type=m_decl.type,
+                    shape=m_decl.shape,
+                )
+                comp_gvs.append(
+                    make_guarded_value(
+                        arena,
+                        mem.guard,
+                        (GuardedCase(mem.guard, comp, (mem.origin or dt.origin,)),),
+                        kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                        input_ids=(type_id, mem.entity_id),
+                    )
+                )
+                elem_sz = (
+                    _scalar_size_bytes(m_decl.type.cases[0].value, int_w, real_w)
+                    if m_decl.type.cases and isinstance(m_decl.type.cases[0].value, IntrinsicTypeExpr)
+                    else int_w
+                )
+                count = (
+                    _shape_element_count(m_decl.shape.cases[0].value)
+                    if m_decl.shape.cases and isinstance(m_decl.shape.cases[0].value, ShapeSpec)
+                    else 1
+                )
+                total_sz += elem_sz * count
+                max_align = max(max_align, elem_sz)
+            dt_size_gv = make_guarded_value(
+                arena,
+                dt.guard,
+                (GuardedCase(dt.guard, max(1, total_sz), (dt.origin,)),),
+                kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                input_ids=(dt.entity_id, type_id),
+            )
+            dt_align_gv = make_guarded_value(
+                arena,
+                dt.guard,
+                (GuardedCase(dt.guard, max_align, (dt.origin,)),),
+                kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                input_ids=(dt.entity_id, type_id),
+            )
+            builder.add_layout(
+                TypeLayout(
+                    type_id=type_id,
+                    guard=dt.guard,
+                    parent_types=(),
+                    members=tuple(comp_gvs),
+                    bindings=(),
+                    generics=(),
+                    finals=(),
+                    size=dt_size_gv,
+                    alignment=dt_align_gv,
+                )
+            )
+
         for entity in builder.entities():
             eid = entity.entity_id
-            if eid.kind in (EntityKind.PROCEDURE, EntityKind.SYNTHETIC):
+            if eid.kind in (EntityKind.PROCEDURE, EntityKind.SYNTHETIC, EntityKind.DERIVED_TYPE):
                 continue
             decls = entity.declarations
             if not decls:
                 continue
             bdecl = decls[0]
-            if any(c.value.parameter for c in bdecl.role.cases):
+            if any(c.value.parameter or c.value.component for c in bdecl.role.cases):
                 continue
 
             type_id = TypeID(defining_entity=eid, declaration_node=eid.declaration_node)

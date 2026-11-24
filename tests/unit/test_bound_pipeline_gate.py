@@ -2313,6 +2313,82 @@ end program m6c_runtime
     assert dut_out.stdout == ref_out.stdout, (dut_out.stdout, ref_out.stdout)
 
 
+def test_m7a_derived_type_layout_structure_ctor_vax_and_abi_runtime(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+    from src.hir.semantic_plans import TypeLayout
+    from src.hir.semantic_values import DerivedTypeExpr
+
+    gfortran = shutil.which("gfortran")
+    gxx = shutil.which("g++")
+    if gfortran is None or gxx is None:
+        pytest.skip("requires gfortran and g++")
+
+    src = REPO_ROOT / "tests" / "e2e_single" / "gap_branch_rebuild_derived_types.F90"
+    ctx, res, _ = _run_bound_pipeline(src, fail_fast=False)
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    program = ctx.bound_program
+    assert program is not None
+    assert any(isinstance(ly, TypeLayout) and len(ly.members) >= 2 for ly in program.layouts)
+    assert any(
+        isinstance(c.value, DerivedTypeExpr)
+        for ent in program.entities
+        for d in ent.declarations
+        for c in d.type.cases
+    )
+
+    # Also verify VAX STRUCTURE / RECORD layout and runtime parity
+    vax_src = tmp_path / "vax_rec.f90"
+    vax_src.write_text(
+        "program vax_rec\n"
+        "  implicit none\n"
+        "  structure /pair_s/\n"
+        "    integer :: a\n"
+        "    real :: b\n"
+        "  end structure\n"
+        "  record /pair_s/ p\n"
+        "  p.a = 12\n"
+        "  p.b = 3.5\n"
+        "  print *, p.a, p.b\n"
+        "end program vax_rec\n",
+        encoding="utf-8",
+    )
+    vax_ctx, vax_res, _ = _run_bound_pipeline(vax_src, fail_fast=False)
+    assert vax_res.ok, [d.message for d in vax_res.diagnostics.errors()]
+    assert vax_ctx.bound_program is not None
+    assert any(ly.members for ly in vax_ctx.bound_program.layouts)
+
+    ref_exe = tmp_path / "ref"
+    subprocess.run([gfortran, str(src), "-o", str(ref_exe)], check=True)
+    ref_out = subprocess.run([str(ref_exe)], capture_output=True, text=True, check=True)
+
+    cpp_path = tmp_path / "gap_branch_rebuild_derived_types.cpp"
+    h_path = tmp_path / "gap_branch_rebuild_derived_types.h"
+    cpp_path.write_text(ctx._emitted[str(src)]["cpp"], encoding="utf-8")
+    h_path.write_text(ctx._emitted[str(src)]["h"], encoding="utf-8")
+    dut_exe = tmp_path / "dut"
+    subprocess.run(
+        [
+            gxx,
+            "-std=c++17",
+            "-fno-strict-aliasing",
+            "-DF2C_NO_BLAS",
+            f"-I{tmp_path}",
+            f"-I{REPO_ROOT / 'src'}",
+            str(cpp_path),
+            "-lm",
+            "-o",
+            str(dut_exe),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    dut_out = subprocess.run([str(dut_exe)], capture_output=True, text=True, check=True)
+    assert dut_out.stdout == ref_out.stdout, (dut_out.stdout, ref_out.stdout)
+
+
+
 
 
 

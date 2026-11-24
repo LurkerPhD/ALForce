@@ -10,6 +10,7 @@ from src.hir.semantic_plans import (BoundProcedureTarget, CallPlan, ExportPlan, 
                                     NameKind, NamePlan, ProcedurePlan, Visibility)
 from src.hir.semantic_values import (
     CoverageEvidenceKind,
+    DerivedTypeExpr,
     EntityKind,
     GuardedCase,
     OperationID,
@@ -70,6 +71,7 @@ class NameExportPlanPass(Pass):
                 )
             )
 
+        seen_type_names_by_file: dict[object, set[str]] = {}
         for entity in builder.entities():
             eid = entity.entity_id
             if eid.kind is EntityKind.SYNTHETIC:
@@ -79,7 +81,28 @@ class NameExportPlanPass(Pass):
             domain = proc.guard if proc is not None else decls[0].guard if decls else arena.true()
             raw_name = builder.entity_name(eid)
             mod_name = ""
-            if proc is not None and proc.module_name:
+            is_component = any(
+                role.value.component for decl in decls for role in decl.role.cases
+            )
+            if eid.kind is EntityKind.DERIVED_TYPE:
+                base_name = abi.safe_ident(raw_name.lower())
+                file_seen = seen_type_names_by_file.setdefault(eid.scope.file_id, set())
+                if base_name in file_seen:
+                    scope_unit = units_by_scope.get(eid.scope)
+                    suffix = abi.safe_ident(scope_unit.name.lower()) if scope_unit is not None else "local"
+                    emitted_name = f"{base_name}_{suffix}"
+                    while emitted_name in file_seen:
+                        emitted_name = f"{emitted_name}_t"
+                else:
+                    emitted_name = base_name
+                file_seen.add(emitted_name)
+                name_kind = NameKind.ALLOCATED
+                vis_cases = [GuardedCase(domain, Visibility.EXPORTED if eid.scope.kind is ScopeKind.MODULE else Visibility.INTERNAL, ())]
+            elif is_component:
+                emitted_name = abi.safe_ident(raw_name.lower())
+                name_kind = NameKind.ALLOCATED
+                vis_cases = [GuardedCase(domain, Visibility.INTERNAL, ())]
+            elif proc is not None and proc.module_name:
                 mod_name = proc.module_name
                 emitted_name = raw_name.lower()
                 name_kind = NameKind.FIXED_ABI
@@ -132,7 +155,7 @@ class NameExportPlanPass(Pass):
                                for decl in decls for role in decl.role.cases)
             is_external = any(role.value.external for decl in decls for role in decl.role.cases)
             is_stmt_dummy = any(eid in sf.dummy_entities for sf in builder.stmt_funcs())
-            if eid.kind is not EntityKind.PROCEDURE and not (is_stmt_func or is_external or is_stmt_dummy):
+            if eid.kind not in (EntityKind.PROCEDURE, EntityKind.DERIVED_TYPE) and not (is_component or is_stmt_func or is_external or is_stmt_dummy):
                 unit_decls.setdefault(eid.scope, []).append(eid)
 
         for unit in builder.units():
@@ -161,6 +184,13 @@ class NameExportPlanPass(Pass):
                     dep_unit = units_by_scope.get(dep_scope)
                     if dep_unit is not None and dep_unit.file_id != unit.file_id:
                         header_deps.add(dep_unit.file_id)
+            for ent_id in unit_decls.get(unit.unit_scope, ()):
+                for bdecl in builder.bound_declarations(ent_id):
+                    for tc in bdecl.type.cases:
+                        if isinstance(tc.value, DerivedTypeExpr):
+                            def_file = tc.value.type_id.defining_entity.scope.file_id
+                            if def_file != unit.file_id:
+                                header_deps.add(def_file)
             if unit.unit_kind in ("Module", "Submodule"):
                 mod_procs = tuple(
                     p.plan_id for p in builder.procedure_plans()

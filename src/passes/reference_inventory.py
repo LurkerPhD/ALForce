@@ -23,6 +23,7 @@ from src.hir.source_model import (
     SourceChild,
     SourceChoice,
     SourceFieldValueChoice,
+    SourceMappingValue,
     SourceNode,
     SourceNodeKind,
     SourceSequenceValue,
@@ -228,7 +229,12 @@ def _collect_refs_recursive(
         is_intrinsic_decl = any(
             arm.is_intrinsic for arm in decls_by_key.get((scope_id, fn_name.lower()), ())
         )
-        has_visible_decl = not is_intrinsic_decl and (
+        is_type_name = (
+            builder.resolve_derived_type_in_scope(
+                scope_id, fn_name.lower(), builder.node_guard(node_id)
+            ) is not None
+        )
+        has_visible_decl = not is_intrinsic_decl and not is_type_name and (
             (scope_id, fn_name.lower()) in decls_by_key
             or bool(
                 builder.resolve_name_in_scope(
@@ -249,6 +255,61 @@ def _collect_refs_recursive(
             )
             builder.add_ref_record(rec)
             builder.associate_node_record(node_id, ref_id)
+    elif tag in ("MemberAccess", "MemberArrayRef"):
+        write_here = is_write_ctx if is_write_ctx is not None else (str(st[-1]) == "target")
+        cur_node: SourceNode | None = node
+        root_name = ""
+        while cur_node is not None:
+            ctag = str(cur_node.node_id.structural_path[1]) if len(cur_node.node_id.structural_path) > 1 else ""
+            if ctag in ("MemberAccess", "MemberArrayRef"):
+                t_fld = source_single_field(cur_node, "target")
+                cur_node = builder.source_node(t_fld.node_id) if isinstance(t_fld, SourceChild) and builder.has_source_node(t_fld.node_id) else None
+            else:
+                root_name = (
+                    source_scalar_str(cur_node, "name")
+                    or source_scalar_str(cur_node, "base_name")
+                ).strip()
+                break
+        if root_name and root_name.lower() not in local_vars:
+            ref_id = ReferenceID(owner=scope_id, node_id=node_id, field_path=("name",))
+            rec = CollectedRefRecord(
+                reference_id=ref_id,
+                scope_id=scope_id,
+                node_id=node_id,
+                name=root_name.lower(),
+                guard=builder.node_guard(node_id),
+                origin=node.origin,
+                is_write=write_here,
+            )
+            builder.add_ref_record(rec)
+            builder.associate_node_record(node_id, ref_id)
+        tgt_fld = source_single_field(node, "target")
+        if isinstance(tgt_fld, SourceChild):
+            _collect_refs_recursive(
+                builder, scope_id, tgt_fld.node_id, dc, seen,
+                decls_by_key=decls_by_key, local_vars=local_vars,
+                in_array_ctor=in_array_ctor, is_write_ctx=write_here,
+                stmt_func_dummies=stmt_func_dummies,
+            )
+        if tag == "MemberArrayRef":
+            def _visit_member_sub(val: object) -> None:
+                if isinstance(val, SourceChild):
+                    _collect_refs_recursive(
+                        builder, scope_id, val.node_id, dc, seen,
+                        decls_by_key=decls_by_key, local_vars=local_vars,
+                        in_array_ctor=in_array_ctor, is_write_ctx=False,
+                        stmt_func_dummies=stmt_func_dummies,
+                    )
+                elif isinstance(val, SourceSequenceValue):
+                    for seq_sub in val.items:
+                        _visit_member_sub(seq_sub)
+                elif isinstance(val, SourceMappingValue):
+                    for entry in val.entries:
+                        _visit_member_sub(entry.value)
+            for fld_name in ("indices", "keyword_args"):
+                for sub_item in source_field(node, fld_name):
+                    _visit_member_sub(sub_item)
+        return
     elif node.kind is SourceNodeKind.DESIGNATOR:
         if source_field(node, "subscripts") or source_field(node, "components"):
             return
@@ -395,6 +456,35 @@ class ReferenceInventoryPass(Pass):
                     _collect_refs_recursive(builder, unit.unit_scope, stmt_func.body_node_id, dc,
                                             seen_nodes, decls_by_key=decls_by_key,
                                             stmt_func_dummies=dummy_map)
+                    continue
+                if child.kind is SourceNodeKind.TYPE_SPECIFICATION and phase in (
+                    SourceUnitBodyPhase.SPECIFICATION,
+                    SourceUnitBodyPhase.GUARDED,
+                ):
+                    for mem_item in source_field(child, "members"):
+                        if isinstance(mem_item, SourceChild) and builder.has_source_node(mem_item.node_id):
+                            mnode = builder.source_node(mem_item.node_id)
+                            _collect_selector_refs(
+                                builder, unit.unit_scope, source_single_field(mnode, "kind_selector"),
+                                dc, seen_nodes, decls_by_key,
+                            )
+                            _collect_selector_refs(
+                                builder, unit.unit_scope, source_single_field(mnode, "length_selector"),
+                                dc, seen_nodes, decls_by_key,
+                            )
+                            for dspec in source_decl_dimensions(mnode, mnode):
+                                for cid in (dspec.lower_node, dspec.upper_node):
+                                    if cid is not None:
+                                        _collect_refs_recursive(
+                                            builder, unit.unit_scope, cid, dc, seen_nodes,
+                                            decls_by_key=decls_by_key,
+                                        )
+                            init_m = source_single_field(mnode, "initial_value")
+                            if isinstance(init_m, SourceChild):
+                                _collect_refs_recursive(
+                                    builder, unit.unit_scope, init_m.node_id, dc, seen_nodes,
+                                    decls_by_key=decls_by_key,
+                                )
                     continue
                 if child.kind is SourceNodeKind.DECLARATION and phase in (
                     SourceUnitBodyPhase.SPECIFICATION,

@@ -206,6 +206,12 @@ def validate_bound_program(
         for case in bref.targets.cases:
             program.entity(case.value)
 
+    for layout in program.layouts:
+        program.entity(layout.type_id.defining_entity)
+        for member_gv in layout.members:
+            for mc in member_gv.cases:
+                program.entity(mc.value.entity)
+
 
 def iter_post_seal_consumer_paths(src_root: Path) -> list[Path]:
     """Return every post-seal consumer Python module that must obey legacy isolation."""

@@ -20,10 +20,12 @@ from src.hir.semantic_builder import (
     source_scalar_bool,
     source_scalar_int,
     source_scalar_str,
+    source_single_field,
     source_substring_parts,
 )
 from src.hir.semantic_values import (
     CoverageEvidenceKind,
+    DerivedTypeExpr,
     IntrinsicCategory,
     IntrinsicTypeExpr,
     EntityID,
@@ -97,6 +99,7 @@ from src.hir.source_model import (
     SourceChild,
     SourceChoice,
     SourceFieldValueChoice,
+    SourceNode,
     SourceNodeKind,
     SourceScalarValue,
     SourceSequenceValue,
@@ -242,7 +245,37 @@ class OperationPlanPass(Pass):
             st = ref_node.node_id.structural_path
             ref_tag = str(st[1]) if len(st) > 1 else ""
             dims: tuple[DimensionPlan, ...] = ()
-            if ref_tag == "SubstringRef":
+            comp_path: tuple[EntityID, ...] = ()
+            if ref_tag in ("MemberAccess", "MemberArrayRef"):
+                op_kind = AccessKind.MEMBER
+                # Walk member chain from innermost target outward
+                chain: list[tuple[SourceNode, str]] = []
+                cur_n: SourceNode | None = ref_node
+                while cur_n is not None:
+                    cur_st = cur_n.node_id.structural_path
+                    cur_tag = str(cur_st[1]) if len(cur_st) > 1 else ""
+                    if cur_tag not in ("MemberAccess", "MemberArrayRef"):
+                        break
+                    chain.append((cur_n, source_scalar_str(cur_n, "member").strip().lower()))
+                    tgt_f = source_single_field(cur_n, "target")
+                    cur_n = builder.source_node(tgt_f.node_id) if isinstance(tgt_f, SourceChild) and builder.has_source_node(tgt_f.node_id) else None
+                chain.reverse()
+                cur_t: TypeExpr | None = b_decls[0].type.cases[0].value if b_decls and b_decls[0].type.cases else None
+                resolved_comps: list[EntityID] = []
+                for _mn, mname in chain:
+                    if not isinstance(cur_t, DerivedTypeExpr):
+                        break
+                    dt_rec = builder.derived_type_for_id(cur_t.type_id)
+                    if dt_rec is None:
+                        break
+                    matched_m = next((m for m in dt_rec.members if m.name == mname), None)
+                    if matched_m is None:
+                        break
+                    resolved_comps.append(matched_m.entity_id)
+                    m_decls = builder.bound_declarations(matched_m.entity_id)
+                    cur_t = m_decls[0].type.cases[0].value if m_decls and m_decls[0].type.cases else None
+                comp_path = tuple(resolved_comps)
+            elif ref_tag == "SubstringRef":
                 op_kind = AccessKind.SUBSTRING
             elif ref_tag in ("ArrayRef", "FunctionCall"):
                 if shape_specs:
@@ -262,7 +295,7 @@ class OperationPlanPass(Pass):
                 entity=eid_gv,
                 guard=ref.guard,
                 kind=op_kind,
-                component_path=(),
+                component_path=comp_path,
                 rank=rank_gv,
                 dimensions=dims,
                 descriptor=desc_gv,
@@ -604,6 +637,13 @@ class OperationPlanPass(Pass):
                                             procedure = builder.procedure_plan_for_scope(t_u.unit_scope)
                                     break
             labels = alternate_labels(call.node_id)
+            if (
+                sf_target is None
+                and procedure is None
+                and iface_proc is None
+                and builder.resolve_derived_type_in_scope(call.scope_id, call.callee_name, call.guard) is not None
+            ):
+                continue
             if procedure and len(labels) != procedure.alternate_return_count:
                 dc.error("E_CONFLICT", f"alternate-return count differs for '{call.callee_name}'")
 

@@ -58,6 +58,7 @@ from src.hir.semantic_values import (
     ScopeKind,
     SemanticConstValue,
     TypeExpr,
+    TypeID,
 )
 from src.hir.source_model import (
     ActualKeywordToken,
@@ -733,13 +734,15 @@ def _decode_triplet_items(
 def source_array_subscripts(
     node: SourceNode,
 ) -> tuple[str | None, tuple[SourceSubscriptSpec, ...]] | None:
-    """Decode an ArrayRef SourceNode into (base_name, subscript_specs)."""
+    """Decode an ArrayRef or MemberArrayRef SourceNode into (base_name, subscript_specs)."""
     st = node.node_id.structural_path
     tag = str(st[1]) if len(st) > 1 else ""
-    if tag != "ArrayRef":
+    if tag not in ("ArrayRef", "MemberArrayRef"):
         return None
     base_name = (
-        source_scalar_str(node, "name") or source_scalar_str(node, "base_name")
+        source_scalar_str(node, "name")
+        or source_scalar_str(node, "base_name")
+        or (source_scalar_str(node, "member") if tag == "MemberArrayRef" else "")
     ).strip() or None
     if base_name is None:
         return None
@@ -747,8 +750,13 @@ def source_array_subscripts(
     if (
         len(idx_field) == 1
         and isinstance(idx_field[0], SourceSequenceValue)
-        and idx_field[0].items
-        and all(isinstance(it, SourceMappingValue) for it in idx_field[0].items)
+        and (
+            tag == "MemberArrayRef"
+            or (
+                idx_field[0].items
+                and all(isinstance(it, SourceMappingValue) for it in idx_field[0].items)
+            )
+        )
     ):
         raw_items = idx_field[0].items
     else:
@@ -927,6 +935,68 @@ class CollectedInterfaceProcedure:
     bind_c_params: tuple[tuple[str, str, bool], ...]
     bind_c_result: str
     guard: GuardID
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedTypeMemberRecord:
+    """Collected component of a derived type or VAX STRUCTURE before semantic solving."""
+
+    entity_id: EntityID
+    name: str
+    raw_name: str
+    node_id: NodeID
+    guard: GuardID
+    var_type: str
+    kind_value: int
+    kind_name: str
+    kind_selector_node: NodeID | None
+    kind_selector_token: str
+    char_len_value: int
+    char_len_name: str
+    char_len_inquiry: str
+    char_len_expr_node: NodeID | None
+    char_len_assumed: bool
+    dim_specs: tuple[SourceDimSpec, ...]
+    initializer_node: NodeID | None
+    is_pointer: bool = False
+    is_allocatable: bool = False
+    is_polymorphic: bool = False
+    nopass: bool = False
+    pass_arg: str = ""
+    origin: OriginID | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedDerivedTypeRecord:
+    """Collected derived TYPE or VAX STRUCTURE definition before semantic solving."""
+
+    type_id: TypeID
+    entity_id: EntityID
+    scope_id: ScopeID
+    name: str
+    raw_name: str
+    node_id: NodeID
+    guard: GuardID
+    is_sequence: bool
+    extends_name: str
+    access: str
+    members: tuple[CollectedTypeMemberRecord, ...]
+    origin: OriginID
+
+
+def normalize_derived_type_spelling(raw_type: str) -> str:
+    """Normalize TYPE(...) / CLASS(...) / RECORD /name/ spellings."""
+    text = raw_type.strip()
+    upper = text.upper()
+    if upper.startswith("RECORD"):
+        rest = text[6:].strip()
+        if rest.startswith("/") and rest.endswith("/") and len(rest) >= 2:
+            return f"TYPE({rest[1:-1].strip()})"
+    if upper.startswith("TYPE(") and text.endswith(")"):
+        return f"TYPE({text[5:-1].strip()})"
+    if upper.startswith("CLASS(") and text.endswith(")"):
+        return f"CLASS({text[6:-1].strip()})"
+    return upper
 
 
 @dataclass(frozen=True, slots=True)
@@ -1115,7 +1185,7 @@ class SolvedExprFact:
 
     node_id: NodeID
     guard: GuardID
-    type_expr: IntrinsicTypeExpr | None
+    type_expr: TypeExpr | None
     const_value: SemanticConstValue | None = None
     rank: int = 0
     guarded_type: GuardedValue[TypeExpr] | None = None
@@ -1207,6 +1277,9 @@ class SemanticBuilder:
     _module_deps: dict[ScopeID, tuple[ScopeID, ...]] = field(default_factory=dict)
     _interfaces: dict[ScopeID, list[CollectedInterfaceRecord]] = field(default_factory=dict)
     _generic_use_map: dict[ScopeID, dict[str, list[tuple[CollectedInterfaceRecord, GuardID]]]] = field(default_factory=dict)
+    _derived_types: list[CollectedDerivedTypeRecord] = field(default_factory=list)
+    _derived_types_by_id: dict[TypeID, CollectedDerivedTypeRecord] = field(default_factory=dict)
+    _derived_types_by_entity: dict[EntityID, CollectedDerivedTypeRecord] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self._arena = GuardArena.from_snapshot(self.guard_domain)
@@ -1908,6 +1981,44 @@ class SemanticBuilder:
         self._generic_use_map.setdefault(scope_id, {}).setdefault(generic_name.lower(), []).append(
             (record, guard)
         )
+
+    def add_derived_type(self, record: CollectedDerivedTypeRecord) -> None:
+        self._require_open_write("entities")
+        self._derived_types.append(record)
+        self._derived_types_by_id[record.type_id] = record
+        self._derived_types_by_entity[record.entity_id] = record
+
+    def derived_types(self) -> tuple[CollectedDerivedTypeRecord, ...]:
+        self._require_open_read()
+        return tuple(self._derived_types)
+
+    def derived_type_for_id(self, type_id: TypeID) -> CollectedDerivedTypeRecord | None:
+        self._require_open_read()
+        return self._derived_types_by_id.get(type_id)
+
+    def derived_type_for_entity(self, entity_id: EntityID) -> CollectedDerivedTypeRecord | None:
+        self._require_open_read()
+        return self._derived_types_by_entity.get(entity_id)
+
+    def resolve_derived_type_in_scope(
+        self, scope_id: ScopeID, type_name: str, guard: GuardID
+    ) -> CollectedDerivedTypeRecord | None:
+        self._require_open_read()
+        low = type_name.strip().lower()
+        res = self.resolve_name_in_scope(scope_id, low, guard)
+        for rc in res.cases:
+            dt = self._derived_types_by_entity.get(rc.entity_id)
+            if dt is not None:
+                return dt
+        walk: ScopeID | None = scope_id
+        visited: set[ScopeID] = set()
+        while walk is not None and walk not in visited:
+            visited.add(walk)
+            for dt in self._derived_types:
+                if dt.scope_id == walk and dt.name == low:
+                    return dt
+            walk = self.parent_scope_of(walk)
+        return None
 
     def visible_generics_in_scope(
         self, scope_id: ScopeID, generic_name: str

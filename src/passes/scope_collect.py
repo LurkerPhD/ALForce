@@ -332,7 +332,8 @@ def _collect_unit_node(
                 ).error
                 dc.error("E_CONFLICT", str(cerr))
                 return None
-            pr_type = source_scalar_str(node, "return_type").strip().upper()
+            from src.hir.semantic_builder import normalize_derived_type_spelling
+            pr_type = normalize_derived_type_spelling(source_scalar_str(node, "return_type").strip().upper())
             if re.fullmatch(r"CHARACTER\s*\*\s*\(\s*\*\s*\)", pr_type):
                 pr_type = "CHARACTER"
                 pr_len_assumed = True

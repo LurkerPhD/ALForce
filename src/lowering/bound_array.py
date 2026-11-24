@@ -18,6 +18,7 @@ from src.abi.types import type_to_string
 from src.cpp_ir.cpp_types import (
     CppArrayType,
     CppFundamentalType,
+    CppNamedType,
     CppStringType,
     CppType,
 )
@@ -51,6 +52,7 @@ from src.hir.semantic_builder import (
 from src.hir.semantic_plans import ShapeSpec
 from src.hir.semantic_values import (
     ConstArrayValue,
+    DerivedTypeExpr,
     EntityID,
     ExplicitCharacterLength,
     ExplicitKind,
@@ -120,8 +122,20 @@ def explicit_kind_width(type_expr: TypeExpr | None) -> int | None:
     return None
 
 
-def type_expr_to_cpp(type_expr: TypeExpr, int_width: int, real_width: int) -> CppType:
-    """Convert an IntrinsicTypeExpr into its scalar CppType representation."""
+def type_expr_to_cpp(
+    type_expr: TypeExpr,
+    int_width: int,
+    real_width: int,
+    *,
+    program: BoundProgram | None = None,
+) -> CppType:
+    """Convert a TypeExpr into its scalar CppType representation."""
+    if isinstance(type_expr, DerivedTypeExpr):
+        if program is not None:
+            names = program.names_for(type_expr.type_id.defining_entity)
+            if names:
+                return CppNamedType(name=names[0].emitted_name)
+        return CppNamedType(name=f"type_{type_expr.type_id.defining_entity.item_position}")
     if not isinstance(type_expr, IntrinsicTypeExpr):
         raise ValueError(f"unsupported TypeExpr in bound lowering: {type_expr!r}")
     kw = explicit_kind_width(type_expr) or 0
@@ -639,7 +653,7 @@ def lower_array_constructor(
     if elem_t is None and val_nodes:
         elem_t = program.expr_type(val_nodes[0])
     elem_cpp_t = (
-        type_expr_to_cpp(elem_t, int_width, real_width)
+        type_expr_to_cpp(elem_t, int_width, real_width, program=program)
         if elem_t is not None
         else CppFundamentalType(name=default_int_type_name(int_width), size=int_width)
     )
@@ -918,7 +932,7 @@ def lower_array_or_elemental_call(
             fn_name, arg_types, res_type, int_width, real_width
         )
         ret_cpp_t = (
-            type_expr_to_cpp(res_type, int_width, real_width)
+            type_expr_to_cpp(res_type, int_width, real_width, program=program)
             if res_type is not None
             else CppFundamentalType(name=default_real_type_name(real_width), size=real_width)
         )

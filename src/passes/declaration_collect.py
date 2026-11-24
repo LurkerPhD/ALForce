@@ -11,13 +11,16 @@ from src.hir.guards import Proof
 from src.hir.semantic_builder import (
     CellKey,
     CollectedDeclArm,
+    CollectedDerivedTypeRecord,
     CollectedImplicitRule,
     CollectedInterfaceProcedure,
     CollectedInterfaceRecord,
     CollectedStmtFuncRecord,
+    CollectedTypeMemberRecord,
     SemanticBuilder,
     SourceDimSpec,
     StageToken,
+    normalize_derived_type_spelling,
     source_decl_dimensions,
     source_array_subscripts,
     source_field,
@@ -26,7 +29,7 @@ from src.hir.semantic_builder import (
     source_scalar_str,
     source_single_field,
 )
-from src.hir.semantic_values import EntityID, EntityKind, NodeID, ScopeID, ScopeKind
+from src.hir.semantic_values import EntityID, EntityKind, NodeID, ScopeID, ScopeKind, TypeID
 from src.hir.source_model import (
     NoSourceValue,
     SourceChild,
@@ -73,6 +76,177 @@ _SUPPORTED_ATTRS = frozenset({
     "INTENT(OUT)",
     "INTENT(INOUT)",
 })
+
+
+def _is_supported_decl_type(var_type: str) -> bool:
+    return (
+        var_type in _SUPPORTED_DECL_TYPES
+        or var_type.startswith("TYPE(")
+        or var_type.startswith("CLASS(")
+    )
+
+
+def _collect_derived_type(
+    builder: SemanticBuilder,
+    node: SourceNode,
+    scope_id: ScopeID,
+    dc: DiagnosticCollector,
+) -> None:
+    raw_tname = source_scalar_str(node, "name").strip()
+    tname = raw_tname.lower()
+    if not tname:
+        return
+    tguard = builder.node_guard(node.node_id)
+    type_eid = EntityID(
+        kind=EntityKind.DERIVED_TYPE,
+        scope=scope_id,
+        declaration_node=node.node_id,
+        item_position=0,
+    )
+    type_id = TypeID(defining_entity=type_eid, declaration_node=node.node_id)
+    builder.set_entity_name(type_eid, raw_tname)
+    builder.associate_node_record(node.node_id, type_eid)
+
+    access = source_scalar_str(node, "access").strip().upper()
+    if access in ("PUBLIC", "PRIVATE"):
+        builder.add_accessibility_record(
+            CollectedAccessibilityRecord(
+                scope_id=scope_id,
+                node_id=node.node_id,
+                access=access,
+                names=(tname,),
+                guard=tguard,
+            )
+        )
+
+    members: list[CollectedTypeMemberRecord] = []
+
+    def _visit_members(item: object) -> None:
+        if isinstance(item, SourceChild):
+            if not builder.has_source_node(item.node_id):
+                return
+            mnode = builder.source_node(item.node_id)
+            mtag = mnode.node_id.structural_path[1] if len(mnode.node_id.structural_path) > 1 else ""
+            if mtag != "TypeMember":
+                return
+            raw_mname = source_scalar_str(mnode, "name").strip()
+            mname = raw_mname.lower()
+            if not mname:
+                return
+            m_vtype = normalize_derived_type_spelling(
+                source_scalar_str(mnode, "var_type").strip().upper()
+            )
+            m_kind = source_scalar_int(mnode, "kind", 0)
+            if m_vtype == "BYTE":
+                m_vtype = "INTEGER"
+                if m_kind == 0:
+                    m_kind = 1
+            elif m_vtype == "DOUBLEPRECISION":
+                m_vtype = "DOUBLE PRECISION"
+            elif m_vtype == "DOUBLECOMPLEX":
+                m_vtype = "DOUBLE COMPLEX"
+            m_kname = source_scalar_str(mnode, "kind_name").strip().lower()
+            m_ks_node: NodeID | None = None
+            m_ks_tok = ""
+            ks_fld = source_single_field(mnode, "kind_selector")
+            if isinstance(ks_fld, SourceTypeSelectorSyntax):
+                if isinstance(ks_fld.expression, SourceChild):
+                    m_ks_node = ks_fld.expression.node_id
+                elif isinstance(ks_fld.expression, SourceToken):
+                    m_ks_tok = ks_fld.expression.spelling.strip()
+            m_clen = source_scalar_int(mnode, "char_len", 0)
+            m_clen_name = source_scalar_str(mnode, "length_name").strip().lower()
+            m_clen_inq = source_scalar_str(mnode, "length_inquiry").strip().lower()
+            m_clen_expr_node: NodeID | None = None
+            m_clen_assumed = False
+            ls_fld = source_single_field(mnode, "length_selector")
+            if isinstance(ls_fld, SourceTypeSelectorSyntax):
+                ls_expr = ls_fld.expression
+                first = (
+                    ls_expr.items[0]
+                    if isinstance(ls_expr, SourceSequenceValue) and ls_expr.items
+                    else ls_expr
+                )
+                if isinstance(first, SourceChild):
+                    m_clen_expr_node = first.node_id
+                elif isinstance(first, SourceToken):
+                    tok_s = first.spelling.strip()
+                    if tok_s == "*":
+                        m_clen_assumed = True
+                    elif tok_s.isdigit():
+                        m_clen = int(tok_s)
+            cl_expr_fld = source_single_field(mnode, "length_expr")
+            if m_clen_expr_node is None and isinstance(cl_expr_fld, SourceChild):
+                m_clen_expr_node = cl_expr_fld.node_id
+            m_dims = source_decl_dimensions(mnode, mnode)
+            if not _validate_decl_dims(
+                builder, m_dims, mnode.node_id, raw_mname, dc, is_dummy=False
+            ):
+                return
+            init_fld = source_single_field(mnode, "initial_value")
+            init_nid = init_fld.node_id if isinstance(init_fld, SourceChild) else None
+            comp_eid = EntityID(
+                kind=EntityKind.DATA,
+                scope=scope_id,
+                declaration_node=mnode.node_id,
+                item_position=len(members),
+            )
+            builder.set_entity_name(comp_eid, raw_mname)
+            builder.associate_node_record(mnode.node_id, comp_eid)
+            members.append(
+                CollectedTypeMemberRecord(
+                    entity_id=comp_eid,
+                    name=mname,
+                    raw_name=raw_mname,
+                    node_id=mnode.node_id,
+                    guard=builder.node_guard(mnode.node_id),
+                    var_type=m_vtype,
+                    kind_value=m_kind,
+                    kind_name=m_kname,
+                    kind_selector_node=m_ks_node,
+                    kind_selector_token=m_ks_tok,
+                    char_len_value=m_clen,
+                    char_len_name=m_clen_name,
+                    char_len_inquiry=m_clen_inq,
+                    char_len_expr_node=m_clen_expr_node,
+                    char_len_assumed=m_clen_assumed,
+                    dim_specs=m_dims,
+                    initializer_node=init_nid,
+                    is_pointer=source_scalar_bool(mnode, "is_pointer", False),
+                    is_allocatable=source_scalar_bool(mnode, "is_allocatable", False),
+                    is_polymorphic=source_scalar_bool(mnode, "is_polymorphic", False),
+                    nopass=source_scalar_bool(mnode, "nopass", False),
+                    pass_arg=source_scalar_str(mnode, "pass_arg").strip().lower(),
+                    origin=mnode.origin,
+                )
+            )
+        elif isinstance(item, SourceSequenceValue):
+            for sub in item.items:
+                _visit_members(sub)
+        elif isinstance(item, SourceChoice):
+            for alt in item.alternatives:
+                for sub in alt.items:
+                    _visit_members(sub)
+
+    for mem_item in source_field(node, "members"):
+        _visit_members(mem_item)
+
+    builder.add_derived_type(
+        CollectedDerivedTypeRecord(
+            type_id=type_id,
+            entity_id=type_eid,
+            scope_id=scope_id,
+            name=tname,
+            raw_name=raw_tname,
+            node_id=node.node_id,
+            guard=tguard,
+            is_sequence=source_scalar_bool(node, "is_sequence", False),
+            extends_name=source_scalar_str(node, "extends").strip().lower(),
+            access=access,
+            members=tuple(members),
+            origin=node.origin,
+        )
+    )
 
 
 def _unsupported_family_for_type(var_type: str) -> str:
@@ -371,7 +545,8 @@ class DeclarationCollectPass(Pass):
             )
             seen_header_char_decl = False
             if unit.unit_kind == "Function" and unit.prefix_return_type:
-                if unit.prefix_return_type not in _SUPPORTED_DECL_TYPES:
+                norm_pr_type = normalize_derived_type_spelling(unit.prefix_return_type)
+                if not _is_supported_decl_type(norm_pr_type):
                     family = _unsupported_family_for_type(unit.prefix_return_type)
                     err = builder.mark_unsupported(
                         CellKey(unit.unit_node_id, family, "return_type"),
@@ -427,6 +602,9 @@ class DeclarationCollectPass(Pass):
                     )
                     return
                 tag = child.node_id.structural_path[1] if len(child.node_id.structural_path) > 1 else ""
+                if tag in ("TypeDeclaration", "StructureDeclaration"):
+                    _collect_derived_type(builder, child, target_scope, dc)
+                    return
                 if child.kind is SourceNodeKind.INTERFACE_BLOCK or tag == "InterfaceBlock":
                     _collect_interface_block(builder, child, target_scope)
                     return
@@ -456,7 +634,9 @@ class DeclarationCollectPass(Pass):
                     )
                     return
 
-                var_type = source_scalar_str(child, "var_type").strip().upper()
+                var_type = normalize_derived_type_spelling(
+                    source_scalar_str(child, "var_type").strip().upper()
+                )
                 decl_guard = builder.node_guard(child_id)
 
                 if var_type == "IMPLICIT":
@@ -786,7 +966,7 @@ class DeclarationCollectPass(Pass):
                         builder.associate_node_record(child_id, entity_id)
                     return
 
-                if var_type not in _SUPPORTED_DECL_TYPES:
+                if not _is_supported_decl_type(var_type):
                     family = _unsupported_family_for_type(var_type)
                     err = builder.mark_unsupported(
                         CellKey(child_id, family, "type"),

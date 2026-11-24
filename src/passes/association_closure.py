@@ -58,6 +58,8 @@ def _collect_local_entity_map(
                 local.setdefault(unit.parent_scope, {}).setdefault(ent.name, []).append(
                     (ent.proc_entity_id, arena.and_(g, ent.guard))
                 )
+    for dt in builder.derived_types():
+        local.setdefault(dt.scope_id, {}).setdefault(dt.name, []).append((dt.entity_id, dt.guard))
     return local
 
 

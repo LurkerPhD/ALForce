@@ -24,6 +24,8 @@ from src.parser.production_machine import (
     CallStmtPhase,
     CharacterLengthFrame,
     ContinueProductionEffect,
+    DeclarationFrame,
+    DeclarationPhase,
     DoConstructFrame,
     DoConstructPhase,
     ExpressionFrame,
@@ -101,11 +103,29 @@ def _boundary_for_keyword(word: str) -> BoundaryKind | None:
         return BoundaryKind.ELSE_WHERE
     if word in ("ENDIF", "ENDDO", "ENDSELECT", "ENDWHERE", "ENDBLOCK", "ENDASSOCIATE", "END"):
         return BoundaryKind.CONSTRUCT_END
+    if word in ("ENDPROGRAM", "ENDSUBROUTINE", "ENDFUNCTION", "ENDMODULE", "ENDBLOCKDATA"):
+        return BoundaryKind.UNIT_END
     if word == "CONTAINS":
         return BoundaryKind.CONTAINS
     if word == "CASE":
         return BoundaryKind.CASE
     return None
+
+
+_DECL_STARTER_KEYWORDS = frozenset({
+    "USE",
+    "IMPLICIT",
+    "PUBLIC",
+    "PRIVATE",
+    "IMPORT",
+    "INTEGER",
+    "REAL",
+    "DOUBLE",
+    "COMPLEX",
+    "LOGICAL",
+    "CHARACTER",
+    "CLASS",
+})
 
 
 def _stmt_result(node: SyntaxNode) -> ReturnValueEffect:
@@ -335,6 +355,19 @@ class StatementKernel:
             if frame.allow_case_boundary and obs.kind is TokenKind.IDENTIFIER and obs.value.upper() == "CASE":
                 return _boundary_result(BoundaryKind.CASE, frame.stmt_label)
 
+            if obs.kind is TokenKind.IDENTIFIER and obs.value.upper() in ("PUBLIC", "PRIVATE", "IMPORT"):
+                _, nxt_cur = item.cursor.advance()
+                nxt_tok = nxt_cur.peek()
+                if (nxt_tok is None or (not isinstance(nxt_tok, CanonicalTokenChoice)
+                        and nxt_tok.kind in (TokenKind.EOL, TokenKind.EOF, TokenKind.DELIMITER, TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+                        and nxt_tok.value != "(")):
+                    ident = machine.child_identity(
+                        item, ProductionID.PARSE_DECLARATION, CallSiteID.STMT_BODY_CHILD, obs)
+                    decl_child = DeclarationFrame(
+                        ident, DeclarationPhase.ENTER, stmt_label=frame.stmt_label)
+                    return CallProductionEffect(
+                        decl_child, ident.return_port, frame.evolve(phase=SimpleStatementPhase.RETURN))
+
             if obs.kind is TokenKind.KEYWORD:
                 word = obs.value.upper()
                 bkind = _boundary_for_keyword(word)
@@ -389,6 +422,23 @@ class StatementKernel:
                         ident, CallStmtPhase.ENTER, stmt_label=frame.stmt_label)
                     return CallProductionEffect(
                         child, ident.return_port, frame.evolve(phase=SimpleStatementPhase.RETURN))
+                if word in _DECL_STARTER_KEYWORDS or word == "TYPE":
+                    if word == "TYPE":
+                        _, nxt_cur = item.cursor.advance()
+                        nxt_tok = nxt_cur.peek()
+                        is_type_decl = (
+                            nxt_tok is not None and not isinstance(nxt_tok, CanonicalTokenChoice)
+                            and nxt_tok.kind is TokenKind.DELIMITER and nxt_tok.value == "("
+                        )
+                    else:
+                        is_type_decl = True
+                    if is_type_decl:
+                        ident = machine.child_identity(
+                            item, ProductionID.PARSE_DECLARATION, CallSiteID.STMT_BODY_CHILD, obs)
+                        decl_child = DeclarationFrame(
+                            ident, DeclarationPhase.ENTER, stmt_label=frame.stmt_label)
+                        return CallProductionEffect(
+                            decl_child, ident.return_port, frame.evolve(phase=SimpleStatementPhase.RETURN))
                 if word in ("NULLIFY", "DEALLOCATE"):
                     return ContinueProductionEffect(frame.evolve(
                         phase=SimpleStatementPhase.WAIT_LIST_ITEM, leaf_kind=word))
@@ -682,11 +732,6 @@ class StatementKernel:
             if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
                 return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == "THEN":
-                return ReadTokenEffect(consume=True)
-            if (item.last_token is not None and item.last_token.kind is TokenKind.KEYWORD
-                    and item.last_token.value.upper() == "THEN"):
-                if obs is not None and obs.kind is TokenKind.EOL:
-                    return ReadTokenEffect(consume=True)
                 return ContinueProductionEffect(frame.evolve(phase=IfConstructPhase.BODY_LOOP))
             if obs is not None and obs.kind is TokenKind.INTEGER_LIT:
                 return ContinueProductionEffect(frame.evolve(phase=IfConstructPhase.WAIT_ARITH_IF))
@@ -740,6 +785,8 @@ class StatementKernel:
             ))
 
         if frame.phase is IfConstructPhase.BODY_LOOP:
+            if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == "THEN":
+                return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind is TokenKind.EOL:
                 return ReadTokenEffect(consume=True)
             if obs is None:

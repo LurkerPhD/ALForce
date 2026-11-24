@@ -14,27 +14,36 @@ from src.ast_nodes import (
     ASTNode,
     BinaryOp,
     BlockConstruct,
+    BlockData,
     Call,
     ComputedGoto,
     Deallocate,
     Declaration,
     DoLoop,
+    Function,
     FunctionCall,
     Goto,
     Identifier,
     IfBlock,
     ImpliedDo,
+    ImportStmt,
     Literal,
     MemberAccess,
+    Module,
     NodeType,
     NullifyStmt,
     PointerAssignment,
+    Program,
     Return,
     SelectCase,
     Stop,
+    Subroutine,
     SubstringRef,
     UnaryOp,
+    UseStmt,
+    VariableInfo,
     WhereConstruct,
+    AccessibilityStmt,
 )
 from src.hir.source_model import SOURCE_AST_FIELD_REGISTRY, SourceSyntaxClass
 from src.lexer.lexer import TokenKind
@@ -155,6 +164,7 @@ def _apply_length_selector(
 
 
 _AST_NODE_TYPES: dict[SourceSyntaxClass, type[Any]] = {
+    SourceSyntaxClass.ACCESSIBILITYSTMT: AccessibilityStmt,
     SourceSyntaxClass.ARITHMETICIF: ArithmeticIf,
     SourceSyntaxClass.ASTNODE: ASTNode,
     SourceSyntaxClass.ARRAYCONSTRUCTOR: ArrayConstructor,
@@ -164,29 +174,38 @@ _AST_NODE_TYPES: dict[SourceSyntaxClass, type[Any]] = {
     SourceSyntaxClass.ASSOCIATION: Association,
     SourceSyntaxClass.BINARYOP: BinaryOp,
     SourceSyntaxClass.BLOCKCONSTRUCT: BlockConstruct,
+    SourceSyntaxClass.BLOCKDATA: BlockData,
     SourceSyntaxClass.CALL: Call,
     SourceSyntaxClass.COMPUTEDGOTO: ComputedGoto,
     SourceSyntaxClass.DEALLOCATE: Deallocate,
     SourceSyntaxClass.DECLARATION: Declaration,
     SourceSyntaxClass.DOLOOP: DoLoop,
+    SourceSyntaxClass.FUNCTION: Function,
     SourceSyntaxClass.FUNCTIONCALL: FunctionCall,
     SourceSyntaxClass.GOTO: Goto,
     SourceSyntaxClass.IDENTIFIER: Identifier,
     SourceSyntaxClass.IFBLOCK: IfBlock,
     SourceSyntaxClass.IMPLIEDDO: ImpliedDo,
+    SourceSyntaxClass.IMPORTSTMT: ImportStmt,
     SourceSyntaxClass.LITERAL: Literal,
     SourceSyntaxClass.MEMBERACCESS: MemberAccess,
+    SourceSyntaxClass.MODULE: Module,
     SourceSyntaxClass.NULLIFYSTMT: NullifyStmt,
     SourceSyntaxClass.POINTERASSIGNMENT: PointerAssignment,
+    SourceSyntaxClass.PROGRAM: Program,
     SourceSyntaxClass.RETURN: Return,
     SourceSyntaxClass.SELECTCASE: SelectCase,
     SourceSyntaxClass.STOP: Stop,
+    SourceSyntaxClass.SUBROUTINE: Subroutine,
     SourceSyntaxClass.SUBSTRINGREF: SubstringRef,
     SourceSyntaxClass.UNARYOP: UnaryOp,
+    SourceSyntaxClass.USESTMT: UseStmt,
+    SourceSyntaxClass.VARIABLEINFO: VariableInfo,
     SourceSyntaxClass.WHERECONSTRUCT: WhereConstruct,
 }
 
 _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
+    SourceSyntaxClass.ACCESSIBILITYSTMT: frozenset({"access", "names"}),
     SourceSyntaxClass.ARITHMETICIF: frozenset({"expression", "neg_label", "zero_label", "pos_label"}),
     SourceSyntaxClass.ASTNODE: frozenset({"node_type"}),
     SourceSyntaxClass.ARRAYCONSTRUCTOR: frozenset({"values", "type_spec"}),
@@ -196,6 +215,7 @@ _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
     SourceSyntaxClass.ASSOCIATION: frozenset({"name", "target", "selector_parenthesized"}),
     SourceSyntaxClass.BINARYOP: frozenset({"op", "left", "right"}),
     SourceSyntaxClass.BLOCKCONSTRUCT: frozenset({"name", "body"}),
+    SourceSyntaxClass.BLOCKDATA: frozenset({"name", "body"}),
     SourceSyntaxClass.CALL: frozenset({
         "name", "args", "alternate_return_labels", "is_intrinsic",
         "keyword_args", "called_via", "paren_args", "by_val_args",
@@ -209,6 +229,11 @@ _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
         "var_name", "start", "end", "step", "body", "stmt_label",
         "is_do_while", "while_condition", "construct_name",
     }),
+    SourceSyntaxClass.FUNCTION: frozenset({
+        "name", "params", "body", "contains", "entries", "return_type",
+        "return_kind", "is_elemental", "is_pure", "is_bind_c",
+        "bind_c_name", "result_name", "module_scope",
+    }),
     SourceSyntaxClass.FUNCTIONCALL: frozenset({
         "name", "args", "is_intrinsic", "keyword_args", "paren_args",
     }),
@@ -220,17 +245,33 @@ _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
         "condition", "then_body", "else_if_blocks", "else_body", "endif_label",
     }),
     SourceSyntaxClass.IMPLIEDDO: frozenset({"body", "var", "start", "end", "step"}),
+    SourceSyntaxClass.IMPORTSTMT: frozenset({"mode", "names"}),
     SourceSyntaxClass.LITERAL: frozenset({
         "value", "lit_type", "raw", "kind", "kind_name",
     }),
     SourceSyntaxClass.MEMBERACCESS: frozenset({"target", "member"}),
+    SourceSyntaxClass.MODULE: frozenset({
+        "name", "body", "contains", "private_default", "private_names", "public_names",
+    }),
     SourceSyntaxClass.NULLIFYSTMT: frozenset({"targets"}),
     SourceSyntaxClass.POINTERASSIGNMENT: frozenset({"target", "value"}),
+    SourceSyntaxClass.PROGRAM: frozenset({"name", "body", "contains"}),
     SourceSyntaxClass.RETURN: frozenset({"alternate_index", "alternate_var"}),
     SourceSyntaxClass.SELECTCASE: frozenset({"expression", "cases", "default_body", "end_label"}),
     SourceSyntaxClass.STOP: frozenset({"message", "code_expr"}),
+    SourceSyntaxClass.SUBROUTINE: frozenset({
+        "name", "params", "body", "contains", "entries", "alternate_returns",
+        "is_entry", "result_name", "is_elemental", "is_pure", "is_bind_c",
+        "bind_c_name", "module_scope", "body_pos",
+    }),
     SourceSyntaxClass.SUBSTRINGREF: frozenset({"target", "start", "end"}),
     SourceSyntaxClass.UNARYOP: frozenset({"op", "operand"}),
+    SourceSyntaxClass.USESTMT: frozenset({
+        "module_name", "only_flag", "rename_pairs", "module_nature",
+    }),
+    SourceSyntaxClass.VARIABLEINFO: frozenset({
+        "name", "dimension", "initial_value", "char_len", "fortran_type",
+    }),
     SourceSyntaxClass.WHERECONSTRUCT: frozenset({"mask_expr", "body", "elsewhere_body"}),
 }
 
@@ -363,6 +404,10 @@ def _project_value(
                     kwargs["allocations"] = [
                         {"name": a[0], "shape": a[1], "target": a[2]}
                         for a in kwargs["allocations"]
+                    ]
+                if node.syntax_class is SourceSyntaxClass.USESTMT and "rename_pairs" in kwargs:
+                    kwargs["rename_pairs"] = [
+                        (p[0], p[1]) for p in kwargs["rename_pairs"]
                     ]
                 if (node.syntax_class is SourceSyntaxClass.DECLARATION
                         and node.projection_source_file):

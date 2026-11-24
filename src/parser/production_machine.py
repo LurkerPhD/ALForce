@@ -113,6 +113,9 @@ class ProductionID(Enum):
     PARSE_BLOCK_CONSTRUCT = "parse_block_construct"
     PARSE_ASSOCIATE_CONSTRUCT = "parse_associate_construct"
     PARSE_CALL_STMT = "parse_call_stmt"
+    PARSE_DECLARATION = "parse_declaration"
+    PARSE_UNIT = "parse_unit"
+    PARSE_PROGRAM_FILE = "parse_program_file"
 
 
 class CallSiteID(Enum):
@@ -161,6 +164,12 @@ class CallSiteID(Enum):
     GOTO_EXPR = "goto_expr"
     NULLIFY_TARGET = "nullify_target"
     DEALLOCATE_ITEM = "deallocate_item"
+    DECL_KIND_SELECTOR = "decl_kind_selector"
+    DECL_LEN_SELECTOR = "decl_len_selector"
+    DECL_INIT_EXPR = "decl_init_expr"
+    UNIT_BODY_STMT = "unit_body_stmt"
+    UNIT_CONTAINED = "unit_contained"
+    PROGRAM_UNIT = "program_unit"
 
 
 class ControlKind(Enum):
@@ -371,6 +380,12 @@ _CALL_SITE_RETURN_PORT = {
     CallSiteID.GOTO_EXPR: ReturnPortID.EXPRESSION_PRIMARY,
     CallSiteID.NULLIFY_TARGET: ReturnPortID.EXPRESSION_PRIMARY,
     CallSiteID.DEALLOCATE_ITEM: ReturnPortID.EXPRESSION_PRIMARY,
+    CallSiteID.DECL_KIND_SELECTOR: ReturnPortID.SELECTOR_VALUE,
+    CallSiteID.DECL_LEN_SELECTOR: ReturnPortID.SELECTOR_VALUE,
+    CallSiteID.DECL_INIT_EXPR: ReturnPortID.EXPRESSION_PRIMARY,
+    CallSiteID.UNIT_BODY_STMT: ReturnPortID.STATEMENT_RESULT,
+    CallSiteID.UNIT_CONTAINED: ReturnPortID.STATEMENT_RESULT,
+    CallSiteID.PROGRAM_UNIT: ReturnPortID.STATEMENT_RESULT,
 }
 
 
@@ -1209,12 +1224,138 @@ class CallStmtFrame(_EvolvableFrame):
             raise TypeError("call-stmt args must retain typed syntax")
 
 
+class DeclarationPhase(Enum):
+    ENTER = "enter"
+    WAIT_KIND = "wait_kind"
+    WAIT_LEN = "wait_len"
+    WAIT_DERIVED_NAME = "wait_derived_name"
+    ATTRS = "attrs"
+    VAR_LIST = "var_list"
+    WAIT_DIM = "wait_dim"
+    WAIT_INIT = "wait_init"
+    USE_STMT = "use_stmt"
+    ACCESS_STMT = "access_stmt"
+    IMPORT_STMT = "import_stmt"
+    IMPLICIT_STMT = "implicit_stmt"
+    RETURN = "return"
+
+
+@dataclass(frozen=True, slots=True)
+class DeclarationFrame(_EvolvableFrame):
+    identity: FrameIdentity
+    phase: DeclarationPhase
+    stmt_label: int = 0
+    decl_kind: str = ""
+    var_type: str = ""
+    kind_selector: SelectorProductionResult | None = None
+    length_selector: SelectorProductionResult | None = None
+    attributes: tuple[str, ...] = ()
+    variables: tuple[SyntaxNode, ...] = ()
+    current_var_name: str = ""
+    current_dims: tuple[SyntaxBuildValue, ...] = ()
+    current_init: SyntaxBuildValue | None = None
+    has_double_colon: bool = False
+    is_polymorphic: bool = False
+    # USE / ACCESS / IMPORT / IMPLICIT fields
+    module_name: str = ""
+    module_nature: str = ""
+    only_flag: bool = False
+    rename_pairs: tuple[tuple[str, str], ...] = ()
+    pending_local_name: str = ""
+    access_names: tuple[str, ...] = ()
+    import_mode: str = "ALL"
+
+    def __post_init__(self) -> None:
+        if self.identity.production is not ProductionID.PARSE_DECLARATION:
+            raise ValueError("DeclarationFrame has a non-declaration identity")
+        if type(self.phase) is not DeclarationPhase:
+            raise TypeError("declaration phase must be registered")
+        if type(self.stmt_label) is not int or self.stmt_label < 0:
+            raise ValueError("declaration label must be non-negative")
+        for s in (self.decl_kind, self.var_type, self.current_var_name,
+                  self.module_name, self.module_nature, self.pending_local_name, self.import_mode):
+            if type(s) is not str:
+                raise TypeError("declaration string metadata must be concrete")
+        for b in (self.has_double_colon, self.is_polymorphic, self.only_flag):
+            if type(b) is not bool:
+                raise TypeError("declaration flags must be concrete booleans")
+
+
+class UnitPhase(Enum):
+    PREFIX = "prefix"
+    NAME = "name"
+    PARAMS = "params"
+    PARAMS_ALT = "params_alt"
+    SUFFIX = "suffix"
+    BODY_LOOP = "body_loop"
+    AFTER_BODY_CHILD = "after_body_child"
+    CONTAINS_LOOP = "contains_loop"
+    AFTER_CONTAINED = "after_contained"
+    CLOSE = "close"
+
+
+@dataclass(frozen=True, slots=True)
+class UnitFrame(_EvolvableFrame):
+    identity: FrameIdentity
+    phase: UnitPhase
+    unit_kind: str = ""
+    name: str = ""
+    params: tuple[str, ...] = ()
+    alternate_returns: int = 0
+    return_type: str = ""
+    return_kind: int = 0
+    result_name: str = ""
+    is_elemental: bool = False
+    is_pure: bool = False
+    is_bind_c: bool = False
+    bind_c_name: str = ""
+    body: tuple[SyntaxBuildValue, ...] = ()
+    contains: tuple[SyntaxBuildValue, ...] = ()
+    in_contains: bool = False
+    stmt_label: int = 0
+
+    def __post_init__(self) -> None:
+        if self.identity.production is not ProductionID.PARSE_UNIT:
+            raise ValueError("UnitFrame has a non-unit identity")
+        if type(self.phase) is not UnitPhase:
+            raise TypeError("unit phase must be registered")
+        for s in (self.unit_kind, self.name, self.return_type, self.result_name, self.bind_c_name):
+            if type(s) is not str:
+                raise TypeError("unit string metadata must be concrete")
+        for b in (self.is_elemental, self.is_pure, self.is_bind_c, self.in_contains):
+            if type(b) is not bool:
+                raise TypeError("unit flags must be concrete booleans")
+        if type(self.alternate_returns) is not int or type(self.return_kind) is not int or type(self.stmt_label) is not int:
+            raise TypeError("unit integer metadata must be concrete")
+
+
+class ProgramFilePhase(Enum):
+    NEXT_UNIT = "next_unit"
+    AFTER_UNIT = "after_unit"
+    RETURN = "return"
+
+
+@dataclass(frozen=True, slots=True)
+class ProgramFileFrame(_EvolvableFrame):
+    identity: FrameIdentity
+    phase: ProgramFilePhase
+    units: tuple[SyntaxBuildValue, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.identity.production is not ProductionID.PARSE_PROGRAM_FILE:
+            raise ValueError("ProgramFileFrame has a non-program-file identity")
+        if type(self.phase) is not ProgramFilePhase:
+            raise TypeError("program-file phase must be registered")
+        if type(self.units) is not tuple or any(type(v) not in _SYNTAX_VALUE_TYPES for v in self.units):
+            raise TypeError("program-file units must retain typed syntax")
+
+
 ProductionFrame: TypeAlias = (
     ExpressionFrame | PrimaryFrame | LiteralFrame | TypeKindFrame | LengthValueFrame
     | CharacterLengthFrame | ExpressionListFrame | TypeSpecFrame | TypeParameterKeywordFrame
     | SimpleStatementFrame | IfConstructFrame | DoConstructFrame | StatementBodyFrame
     | SelectCaseFrame | WhereConstructFrame | BlockConstructFrame | AssociateConstructFrame
-    | CallStmtFrame)
+    | CallStmtFrame | DeclarationFrame | UnitFrame | ProgramFileFrame)
 
 _RECURSIVE_STATE_TYPES = (
     ExpressionFrame,
@@ -1235,6 +1376,9 @@ _RECURSIVE_STATE_TYPES = (
     BlockConstructFrame,
     AssociateConstructFrame,
     CallStmtFrame,
+    DeclarationFrame,
+    UnitFrame,
+    ProgramFileFrame,
     SyntaxNode,
     SyntaxField,
     SyntaxSequence,
@@ -1541,7 +1685,7 @@ _PRODUCTION_FRAME_TYPES: frozenset[type[Any]] = frozenset({
     TypeSpecFrame, TypeParameterKeywordFrame,
     SimpleStatementFrame, IfConstructFrame, DoConstructFrame, StatementBodyFrame,
     SelectCaseFrame, WhereConstructFrame, BlockConstructFrame, AssociateConstructFrame,
-    CallStmtFrame,
+    CallStmtFrame, DeclarationFrame, UnitFrame, ProgramFileFrame,
 })
 
 
@@ -3041,6 +3185,61 @@ class ProductionMachine:
             CallSiteID.ROOT, ("root-call-stmt", *activation.structural_key),
         )
         root = CallStmtFrame(identity, CallStmtPhase.ENTER, stmt_label=stmt_label)
+        stack = self.stack_table.push(None, root)
+        return MachineWorkItem(
+            cursor, stack, active_guard, source_paths=self.initial_source_paths)
+
+    def start_declaration(
+        self,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+        *,
+        stmt_label: int = 0,
+    ) -> MachineWorkItem:
+        activation = self._validate_start_inputs(
+            cursor, lexical_scope, active_guard, "declaration")
+        identity = FrameIdentity(
+            ProductionID.PARSE_DECLARATION, activation, lexical_scope, None,
+            CallSiteID.ROOT, ("root-declaration", *activation.structural_key),
+        )
+        root = DeclarationFrame(identity, DeclarationPhase.ENTER, stmt_label=stmt_label)
+        stack = self.stack_table.push(None, root)
+        return MachineWorkItem(
+            cursor, stack, active_guard, source_paths=self.initial_source_paths)
+
+    def start_unit(
+        self,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+        *,
+        stmt_label: int = 0,
+    ) -> MachineWorkItem:
+        activation = self._validate_start_inputs(
+            cursor, lexical_scope, active_guard, "unit")
+        identity = FrameIdentity(
+            ProductionID.PARSE_UNIT, activation, lexical_scope, None,
+            CallSiteID.ROOT, ("root-unit", *activation.structural_key),
+        )
+        root = UnitFrame(identity, UnitPhase.PREFIX, stmt_label=stmt_label)
+        stack = self.stack_table.push(None, root)
+        return MachineWorkItem(
+            cursor, stack, active_guard, source_paths=self.initial_source_paths)
+
+    def start_program_file(
+        self,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+    ) -> MachineWorkItem:
+        activation = self._validate_start_inputs(
+            cursor, lexical_scope, active_guard, "program-file")
+        identity = FrameIdentity(
+            ProductionID.PARSE_PROGRAM_FILE, activation, lexical_scope, None,
+            CallSiteID.ROOT, ("root-program-file", *activation.structural_key),
+        )
+        root = ProgramFileFrame(identity, ProgramFilePhase.NEXT_UNIT)
         stack = self.stack_table.push(None, root)
         return MachineWorkItem(
             cursor, stack, active_guard, source_paths=self.initial_source_paths)

@@ -1,0 +1,170 @@
+"""Contract tests for the unified iterative UnitKernel (M3.c.1)."""
+
+from __future__ import annotations
+
+from src.ast_nodes import (
+    BlockData,
+    Declaration,
+    Function,
+    IfBlock,
+    Module,
+    Program,
+    Subroutine,
+    UseStmt,
+)
+from src.hir.guards import GuardArena
+from src.hir.source_event_builder import build_source_event_bundle, token_dag_from_source_bundle
+from src.lexer.lexer import FortranLexer
+from src.parser.production_cursor import AstOnlyTokenInput, BranchCursor, ProductionCursor
+from src.parser.production_machine import (
+    ActivationAnchor,
+    FrameTable,
+    MachineScopeRef,
+    MachineStackTable,
+    ParserScopeKind,
+    ParserScopeTable,
+    ProductionMachine,
+)
+from src.parser.production_values import (
+    StatementProductionResult,
+    StatementResultKind,
+    SyntaxChoice,
+    syntax_field,
+)
+from src.parser.source_cursor_adapter import build_canonical_source_input
+from src.parser.unit_kernel import UnitKernel
+
+
+def _ast_machine(text: str):
+    source_path = "unit-kernel.f90"
+    tokens = FortranLexer(text, source_path, free_format=True).tokenize()
+    cursor = BranchCursor(ProductionCursor(AstOnlyTokenInput(tokens, source_path)))
+    scope = MachineScopeRef(None, source_path, 0)
+    scopes = ParserScopeTable(scope)
+    lexical_scope = scopes.intern(
+        None, ParserScopeKind.FILE, ActivationAnchor(None, ("file", source_path)))
+    frames = FrameTable(scope)
+    stacks = MachineStackTable(scope, frames)
+    machine = ProductionMachine(frames, stacks, GuardArena())
+    return machine, cursor, lexical_scope
+
+
+def _canonical_machine(tmp_path, source_text: str):
+    src_file = tmp_path / "unit_matrix.F90"
+    src_file.write_text(source_text, encoding="utf-8")
+    arena = GuardArena()
+    bundle = build_source_event_bundle(
+        source_text,
+        str(src_file),
+        lambda *_a: None,
+        lambda _p: source_text,
+        guard_arena=arena,
+    )
+    dag = token_dag_from_source_bundle(
+        bundle, fixed_form=False, fc="gfortran", fpp=False)
+    canonical_input = build_canonical_source_input(dag, str(src_file), dag.normalization)
+    cursor = BranchCursor(ProductionCursor(canonical_input))
+    scope = MachineScopeRef(dag.source_id, str(src_file), 0)
+    scopes = ParserScopeTable(scope)
+    lexical_scope = scopes.intern(
+        None, ParserScopeKind.FILE, ActivationAnchor(dag.source_id, ("file", str(src_file))))
+    frames = FrameTable(scope)
+    stacks = MachineStackTable(scope, frames)
+    machine = ProductionMachine(frames, stacks, arena)
+    return machine, cursor, lexical_scope
+
+
+def test_unit_kernel_multi_unit_program_file() -> None:
+    """Parse MODULE, PROGRAM, CONTAINS PURE FUNCTION / SUBROUTINE(*), BLOCK DATA via UnitKernel."""
+    src = """\
+module m_defs
+  implicit none
+  public :: add_one, helper
+  integer, parameter :: wp = 8
+contains
+  pure function add_one(x) result(r)
+    integer, intent(in) :: x
+    integer :: r
+    r = x + 1
+  end function add_one
+  subroutine helper(a, *)
+    integer :: a
+    return 1
+  end subroutine helper
+end module m_defs
+
+program main
+  use m_defs, only: add_one
+  implicit none
+  integer :: v
+  v = add_one(2)
+  if (v > 0) then
+    call helper(v)
+  end if
+contains
+  subroutine local_sub()
+    v = v + 1
+  end subroutine local_sub
+end program main
+
+block data bd_init
+  integer :: g
+end block data bd_init
+"""
+    machine, cursor, lexical_scope = _ast_machine(src)
+    completed = UnitKernel().parse_program_file(
+        machine, cursor, lexical_scope, machine.guards.true())
+    assert len(completed) == 1
+    units = machine.project_completed_result(completed[0])
+    assert len(units) == 3
+    mod, prog, bd = units
+    assert isinstance(mod, Module) and mod.name == "m_defs"
+    assert len(mod.contains) == 2
+    fn, sub = mod.contains
+    assert isinstance(fn, Function) and fn.is_pure and fn.result_name == "r"
+    assert isinstance(sub, Subroutine) and sub.alternate_returns == 1
+    assert isinstance(prog, Program) and prog.name == "main"
+    assert any(isinstance(s, UseStmt) and s.module_name == "m_defs" and s.only_flag for s in prog.body)
+    assert any(isinstance(s, Declaration) and s.var_type == "INTEGER" for s in prog.body)
+    assert any(isinstance(s, IfBlock) for s in prog.body)
+    assert len(prog.contains) == 1 and isinstance(prog.contains[0], Subroutine)
+    assert isinstance(bd, BlockData) and bd.name == "bd_init"
+
+
+def test_unit_kernel_guarded_choices_in_decls_body_and_contains(tmp_path) -> None:
+    """Guarded #ifdef choices inside declarations, unit body, and CONTAINS join linearly."""
+    src = """\
+module m_cfg
+  implicit none
+#ifdef USE_DOUBLE
+  real(8) :: x
+#else
+  real(4) :: x
+#endif
+contains
+  subroutine step()
+#ifdef USE_FAST
+    x = 1
+#else
+    x = 2
+#endif
+  end subroutine step
+end module m_cfg
+"""
+    machine, cursor, lexical_scope = _canonical_machine(tmp_path, src)
+    completed = UnitKernel().parse_program_file(
+        machine, cursor, lexical_scope, machine.guards.true())
+    assert len(completed) == 1
+    res = completed[0].last_return.value
+    assert isinstance(res, StatementProductionResult)
+    assert res.kind is StatementResultKind.STATEMENT_SEGMENT
+    units = res.value.items
+    assert len(units) == 1
+    mod_node = units[0]
+    body_seq = syntax_field(mod_node, "body")
+    assert len(body_seq.items) == 2
+    assert isinstance(body_seq.items[1], SyntaxChoice)
+    contains_seq = syntax_field(mod_node, "contains")
+    assert len(contains_seq.items) == 1
+    sub_body = syntax_field(contains_seq.items[0], "body")
+    assert len(sub_body.items) == 1 and isinstance(sub_body.items[0], SyntaxChoice)

@@ -2652,3 +2652,41 @@ end program
 
 
 
+
+
+def test_m5e_m7_wave1_spec_expr_derived_array_ctor_and_internal_array_result(tmp_path: Path) -> None:
+    """Verify spec-expr SourceField.items, derived ArrayConstructor, and internal ARRAY_BUFFER calls."""
+    src = tmp_path / "wave1_gate.f90"
+    src.write_text(
+        """\
+program main
+  implicit none
+  type :: box_t
+    integer :: v
+  end type box_t
+  type(box_t) :: arr(2)
+  integer :: out_arr(2)
+  arr = [box_t(10), box_t(20)]
+  out_arr = make_pair(arr(1)%v, arr(2)%v)
+  print *, out_arr(1), out_arr(2), trim(dup_str('ab'))
+contains
+  function make_pair(a, b) result(r)
+    integer, intent(in) :: a, b
+    integer :: r(2)
+    r(1) = a + 1
+    r(2) = b + 2
+  end function make_pair
+  function dup_str(s) result(res)
+    character(len=*), intent(in) :: s
+    character(len=len(s)) :: res
+    res = s
+  end function dup_str
+end program main
+""",
+        encoding="utf-8",
+    )
+    ctx, res, _ = _run_bound_pipeline(src)
+    assert res.ok, res.diagnostics.errors()
+    cpp = ctx._emitted[str(src)]["cpp"]
+    assert "make_pair" in cpp
+    assert "dup_str" in cpp

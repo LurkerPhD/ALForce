@@ -5,11 +5,18 @@ from __future__ import annotations
 from typing import Any, cast
 
 from src.ast_nodes import (
+    ArithmeticIf,
     ArrayConstructor,
     ArrayRef,
     Assignment,
+    AssociateConstruct,
+    Association,
     ASTNode,
     BinaryOp,
+    BlockConstruct,
+    Call,
+    ComputedGoto,
+    Deallocate,
     Declaration,
     DoLoop,
     FunctionCall,
@@ -20,11 +27,14 @@ from src.ast_nodes import (
     Literal,
     MemberAccess,
     NodeType,
+    NullifyStmt,
     PointerAssignment,
     Return,
+    SelectCase,
     Stop,
     SubstringRef,
     UnaryOp,
+    WhereConstruct,
 )
 from src.hir.source_model import SOURCE_AST_FIELD_REGISTRY, SourceSyntaxClass
 from src.lexer.lexer import TokenKind
@@ -145,11 +155,18 @@ def _apply_length_selector(
 
 
 _AST_NODE_TYPES: dict[SourceSyntaxClass, type[Any]] = {
+    SourceSyntaxClass.ARITHMETICIF: ArithmeticIf,
     SourceSyntaxClass.ASTNODE: ASTNode,
     SourceSyntaxClass.ARRAYCONSTRUCTOR: ArrayConstructor,
     SourceSyntaxClass.ARRAYREF: ArrayRef,
     SourceSyntaxClass.ASSIGNMENT: Assignment,
+    SourceSyntaxClass.ASSOCIATECONSTRUCT: AssociateConstruct,
+    SourceSyntaxClass.ASSOCIATION: Association,
     SourceSyntaxClass.BINARYOP: BinaryOp,
+    SourceSyntaxClass.BLOCKCONSTRUCT: BlockConstruct,
+    SourceSyntaxClass.CALL: Call,
+    SourceSyntaxClass.COMPUTEDGOTO: ComputedGoto,
+    SourceSyntaxClass.DEALLOCATE: Deallocate,
     SourceSyntaxClass.DECLARATION: Declaration,
     SourceSyntaxClass.DOLOOP: DoLoop,
     SourceSyntaxClass.FUNCTIONCALL: FunctionCall,
@@ -159,19 +176,32 @@ _AST_NODE_TYPES: dict[SourceSyntaxClass, type[Any]] = {
     SourceSyntaxClass.IMPLIEDDO: ImpliedDo,
     SourceSyntaxClass.LITERAL: Literal,
     SourceSyntaxClass.MEMBERACCESS: MemberAccess,
+    SourceSyntaxClass.NULLIFYSTMT: NullifyStmt,
     SourceSyntaxClass.POINTERASSIGNMENT: PointerAssignment,
     SourceSyntaxClass.RETURN: Return,
+    SourceSyntaxClass.SELECTCASE: SelectCase,
     SourceSyntaxClass.STOP: Stop,
     SourceSyntaxClass.SUBSTRINGREF: SubstringRef,
     SourceSyntaxClass.UNARYOP: UnaryOp,
+    SourceSyntaxClass.WHERECONSTRUCT: WhereConstruct,
 }
 
 _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
+    SourceSyntaxClass.ARITHMETICIF: frozenset({"expression", "neg_label", "zero_label", "pos_label"}),
     SourceSyntaxClass.ASTNODE: frozenset({"node_type"}),
     SourceSyntaxClass.ARRAYCONSTRUCTOR: frozenset({"values", "type_spec"}),
     SourceSyntaxClass.ARRAYREF: frozenset({"name", "indices"}),
     SourceSyntaxClass.ASSIGNMENT: frozenset({"target", "value", "is_assign_stmt"}),
+    SourceSyntaxClass.ASSOCIATECONSTRUCT: frozenset({"name", "associations", "body"}),
+    SourceSyntaxClass.ASSOCIATION: frozenset({"name", "target", "selector_parenthesized"}),
     SourceSyntaxClass.BINARYOP: frozenset({"op", "left", "right"}),
+    SourceSyntaxClass.BLOCKCONSTRUCT: frozenset({"name", "body"}),
+    SourceSyntaxClass.CALL: frozenset({
+        "name", "args", "alternate_return_labels", "is_intrinsic",
+        "keyword_args", "called_via", "paren_args", "by_val_args",
+    }),
+    SourceSyntaxClass.COMPUTEDGOTO: frozenset({"labels", "expression"}),
+    SourceSyntaxClass.DEALLOCATE: frozenset({"allocations", "stat_var", "errmsg"}),
     SourceSyntaxClass.DECLARATION: frozenset(
         SOURCE_AST_FIELD_REGISTRY[SourceSyntaxClass.DECLARATION]
     ) - frozenset({"node_type", "line", "col", "source_file", "label"}),
@@ -194,11 +224,14 @@ _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
         "value", "lit_type", "raw", "kind", "kind_name",
     }),
     SourceSyntaxClass.MEMBERACCESS: frozenset({"target", "member"}),
+    SourceSyntaxClass.NULLIFYSTMT: frozenset({"targets"}),
     SourceSyntaxClass.POINTERASSIGNMENT: frozenset({"target", "value"}),
     SourceSyntaxClass.RETURN: frozenset({"alternate_index", "alternate_var"}),
+    SourceSyntaxClass.SELECTCASE: frozenset({"expression", "cases", "default_body", "end_label"}),
     SourceSyntaxClass.STOP: frozenset({"message", "code_expr"}),
     SourceSyntaxClass.SUBSTRINGREF: frozenset({"target", "start", "end"}),
     SourceSyntaxClass.UNARYOP: frozenset({"op", "operand"}),
+    SourceSyntaxClass.WHERECONSTRUCT: frozenset({"mask_expr", "body", "elsewhere_body"}),
 }
 
 _AST_LOCATION_FIELDS = frozenset({"line", "col", "source_file", "label"})
@@ -292,13 +325,17 @@ def _project_value(
                         if not isinstance(child, list) or len(child) != 2:
                             raise SyntaxProjectionError("character selector lost its value ports")
                         length_selector_args = (fields[key], child[0], child[1])
-                    elif (node.syntax_class is SourceSyntaxClass.FUNCTIONCALL
+                    elif (node.syntax_class in (SourceSyntaxClass.FUNCTIONCALL, SourceSyntaxClass.CALL)
                             and key == "args"
                             and type(fields[key]) is SyntaxActualArgumentSequence):
                         args, keywords, parens = child
                         kwargs[key] = args
                         kwargs["keyword_args"] = keywords
                         kwargs["paren_args"] = parens
+                    elif (node.syntax_class in (SourceSyntaxClass.FUNCTIONCALL, SourceSyntaxClass.CALL)
+                            and key in ("keyword_args", "paren_args")
+                            and type(fields.get("args")) is SyntaxActualArgumentSequence):
+                        continue
                     elif key == "value" and complex_value:
                         kwargs[key] = tuple(child)
                     else:
@@ -316,6 +353,16 @@ def _project_value(
                 if node.syntax_class is SourceSyntaxClass.IFBLOCK and "else_if_blocks" in kwargs:
                     kwargs["else_if_blocks"] = [
                         (b[0], b[1]) for b in kwargs["else_if_blocks"]
+                    ]
+                if node.syntax_class is SourceSyntaxClass.SELECTCASE and "cases" in kwargs:
+                    kwargs["cases"] = [
+                        ([{"low": s[0], "high": s[1]} for s in c[0]], c[1])
+                        for c in kwargs["cases"]
+                    ]
+                if node.syntax_class is SourceSyntaxClass.DEALLOCATE and "allocations" in kwargs:
+                    kwargs["allocations"] = [
+                        {"name": a[0], "shape": a[1], "target": a[2]}
+                        for a in kwargs["allocations"]
                     ]
                 if (node.syntax_class is SourceSyntaxClass.DECLARATION
                         and node.projection_source_file):
@@ -428,7 +475,7 @@ def _project_value(
                 for key in reversed(keys):
                     child = fields[key]
                     child_allow_choice = not (
-                        current.syntax_class is SourceSyntaxClass.FUNCTIONCALL
+                        current.syntax_class in (SourceSyntaxClass.FUNCTIONCALL, SourceSyntaxClass.CALL)
                         and key == "args"
                         and type(child) is SyntaxActualArgumentSequence)
                     if key == "value" and complex_value:

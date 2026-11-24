@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
 from src.hir.semantic_values import GuardID
 from src.hir.source_model import SourceSyntaxClass
@@ -14,14 +14,21 @@ from src.parser.production_cursor import (
     CanonicalTokenChoice,
 )
 from src.parser.production_machine import (
+    AssociateConstructFrame,
+    AssociateConstructPhase,
+    BlockConstructFrame,
+    BlockConstructPhase,
     CallProductionEffect,
     CallSiteID,
+    CallStmtFrame,
+    CallStmtPhase,
     CharacterLengthFrame,
     ContinueProductionEffect,
     DoConstructFrame,
     DoConstructPhase,
     ExpressionFrame,
     ExpressionListFrame,
+    ExpressionListPhase,
     IfConstructFrame,
     IfConstructPhase,
     LengthValueFrame,
@@ -36,6 +43,8 @@ from src.parser.production_machine import (
     ReadTokenEffect,
     ReturnPortID,
     ReturnValueEffect,
+    SelectCaseFrame,
+    SelectCasePhase,
     SimpleStatementFrame,
     SimpleStatementPhase,
     StatementBodyFrame,
@@ -43,6 +52,8 @@ from src.parser.production_machine import (
     TypeKindFrame,
     TypeParameterKeywordFrame,
     TypeSpecFrame,
+    WhereConstructFrame,
+    WhereConstructPhase,
 )
 from src.parser.production_values import (
     BoundaryKind,
@@ -50,6 +61,7 @@ from src.parser.production_values import (
     StatementProductionResult,
     StatementResultKind,
     SyntaxAbsent,
+    SyntaxActualArgumentSequence,
     SyntaxBoundary,
     SyntaxBuildValue,
     SyntaxField,
@@ -87,7 +99,7 @@ def _boundary_for_keyword(word: str) -> BoundaryKind | None:
         return BoundaryKind.ELSE
     if word == "ELSEWHERE":
         return BoundaryKind.ELSE_WHERE
-    if word in ("ENDIF", "ENDDO", "END"):
+    if word in ("ENDIF", "ENDDO", "ENDSELECT", "ENDWHERE", "ENDBLOCK", "ENDASSOCIATE", "END"):
         return BoundaryKind.CONSTRUCT_END
     if word == "CONTAINS":
         return BoundaryKind.CONTAINS
@@ -154,6 +166,16 @@ class StatementKernel:
             return self._step_do_construct(machine, item, cast(DoConstructFrame, frame))
         if frame_t is StatementBodyFrame:
             return self._step_statement_body(machine, item, cast(StatementBodyFrame, frame))
+        if frame_t is SelectCaseFrame:
+            return self._step_select_case(machine, item, cast(SelectCaseFrame, frame))
+        if frame_t is WhereConstructFrame:
+            return self._step_where_construct(machine, item, cast(WhereConstructFrame, frame))
+        if frame_t is BlockConstructFrame:
+            return self._step_block_construct(machine, item, cast(BlockConstructFrame, frame))
+        if frame_t is AssociateConstructFrame:
+            return self._step_associate_construct(machine, item, cast(AssociateConstructFrame, frame))
+        if frame_t is CallStmtFrame:
+            return self._step_call_stmt(machine, item, cast(CallStmtFrame, frame))
         raise TypeError("statement kernel received an unregistered frame")
 
     def parse_simple_statement(
@@ -209,6 +231,77 @@ class StatementKernel:
         root = machine.start_statement_body(cursor, lexical_scope, active_guard)
         return machine._drive((root,), lambda item: self.step(machine, item))
 
+    def parse_select_case(
+        self,
+        machine: ProductionMachine,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+        *,
+        stmt_label: int = 0,
+        construct_name: str = "",
+    ) -> tuple[MachineWorkItem, ...]:
+        root = machine.start_select_case(
+            cursor, lexical_scope, active_guard,
+            stmt_label=stmt_label, construct_name=construct_name)
+        return machine._drive((root,), lambda item: self.step(machine, item))
+
+    def parse_where_construct(
+        self,
+        machine: ProductionMachine,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+        *,
+        stmt_label: int = 0,
+        construct_name: str = "",
+    ) -> tuple[MachineWorkItem, ...]:
+        root = machine.start_where_construct(
+            cursor, lexical_scope, active_guard,
+            stmt_label=stmt_label, construct_name=construct_name)
+        return machine._drive((root,), lambda item: self.step(machine, item))
+
+    def parse_block_construct(
+        self,
+        machine: ProductionMachine,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+        *,
+        stmt_label: int = 0,
+        name: str = "",
+    ) -> tuple[MachineWorkItem, ...]:
+        root = machine.start_block_construct(
+            cursor, lexical_scope, active_guard, stmt_label=stmt_label, name=name)
+        return machine._drive((root,), lambda item: self.step(machine, item))
+
+    def parse_associate_construct(
+        self,
+        machine: ProductionMachine,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+        *,
+        stmt_label: int = 0,
+        name: str = "",
+    ) -> tuple[MachineWorkItem, ...]:
+        root = machine.start_associate_construct(
+            cursor, lexical_scope, active_guard, stmt_label=stmt_label, name=name)
+        return machine._drive((root,), lambda item: self.step(machine, item))
+
+    def parse_call_stmt(
+        self,
+        machine: ProductionMachine,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+        *,
+        stmt_label: int = 0,
+    ) -> tuple[MachineWorkItem, ...]:
+        root = machine.start_call_stmt(
+            cursor, lexical_scope, active_guard, stmt_label=stmt_label)
+        return machine._drive((root,), lambda item: self.step(machine, item))
+
     def _step_simple_statement(
         self,
         machine: ProductionMachine,
@@ -239,6 +332,9 @@ class StatementKernel:
             if obs.kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT) and frame.stmt_label > 0:
                 return ReadTokenEffect(consume=True)
 
+            if frame.allow_case_boundary and obs.kind is TokenKind.IDENTIFIER and obs.value.upper() == "CASE":
+                return _boundary_result(BoundaryKind.CASE, frame.stmt_label)
+
             if obs.kind is TokenKind.KEYWORD:
                 word = obs.value.upper()
                 bkind = _boundary_for_keyword(word)
@@ -258,6 +354,44 @@ class StatementKernel:
                         ident, DoConstructPhase.ENTER, stmt_label=frame.stmt_label)
                     return CallProductionEffect(
                         child, ident.return_port, frame.evolve(phase=SimpleStatementPhase.RETURN))
+                if word == "SELECT":
+                    ident = machine.child_identity(
+                        item, ProductionID.PARSE_SELECT_CASE, CallSiteID.STMT_BODY_CHILD, obs)
+                    child = SelectCaseFrame(
+                        ident, SelectCasePhase.ENTER, stmt_label=frame.stmt_label)
+                    return CallProductionEffect(
+                        child, ident.return_port, frame.evolve(phase=SimpleStatementPhase.RETURN))
+                if word == "WHERE":
+                    ident = machine.child_identity(
+                        item, ProductionID.PARSE_WHERE_CONSTRUCT, CallSiteID.STMT_BODY_CHILD, obs)
+                    child = WhereConstructFrame(
+                        ident, WhereConstructPhase.ENTER, stmt_label=frame.stmt_label)
+                    return CallProductionEffect(
+                        child, ident.return_port, frame.evolve(phase=SimpleStatementPhase.RETURN))
+                if word == "BLOCK":
+                    ident = machine.child_identity(
+                        item, ProductionID.PARSE_BLOCK_CONSTRUCT, CallSiteID.STMT_BODY_CHILD, obs)
+                    child = BlockConstructFrame(
+                        ident, BlockConstructPhase.ENTER, stmt_label=frame.stmt_label)
+                    return CallProductionEffect(
+                        child, ident.return_port, frame.evolve(phase=SimpleStatementPhase.RETURN))
+                if word == "ASSOCIATE":
+                    ident = machine.child_identity(
+                        item, ProductionID.PARSE_ASSOCIATE_CONSTRUCT, CallSiteID.STMT_BODY_CHILD, obs)
+                    child = AssociateConstructFrame(
+                        ident, AssociateConstructPhase.ENTER, stmt_label=frame.stmt_label)
+                    return CallProductionEffect(
+                        child, ident.return_port, frame.evolve(phase=SimpleStatementPhase.RETURN))
+                if word == "CALL":
+                    ident = machine.child_identity(
+                        item, ProductionID.PARSE_CALL_STMT, CallSiteID.STMT_BODY_CHILD, obs)
+                    child = CallStmtFrame(
+                        ident, CallStmtPhase.ENTER, stmt_label=frame.stmt_label)
+                    return CallProductionEffect(
+                        child, ident.return_port, frame.evolve(phase=SimpleStatementPhase.RETURN))
+                if word in ("NULLIFY", "DEALLOCATE"):
+                    return ContinueProductionEffect(frame.evolve(
+                        phase=SimpleStatementPhase.WAIT_LIST_ITEM, leaf_kind=word))
                 if word in ("CONTINUE", "CYCLE", "EXIT", "RETURN", "PAUSE", "GOTO", "ASSIGN"):
                     return ContinueProductionEffect(frame.evolve(
                         phase=SimpleStatementPhase.WAIT_LEAF_END, leaf_kind=word))
@@ -273,6 +407,12 @@ class StatementKernel:
 
         if frame.phase is SimpleStatementPhase.WAIT_LEAF_END:
             return self._step_leaf_statement(item, frame)
+
+        if frame.phase is SimpleStatementPhase.WAIT_LIST_ITEM:
+            return self._step_list_statement(machine, item, frame)
+
+        if frame.phase is SimpleStatementPhase.WAIT_GOTO_EXPR:
+            return self._step_goto_expr(machine, item, frame)
 
         if frame.phase is SimpleStatementPhase.WAIT_STOP_EXPR:
             return self._step_stop_stmt(machine, item, frame)
@@ -324,6 +464,10 @@ class StatementKernel:
         if frame.phase is SimpleStatementPhase.RETURN:
             if item.last_return is None:
                 raise ValueError("construct child return missing")
+            if frame.consume_eol and isinstance(item.last_return.value, StatementProductionResult):
+                res_v = item.last_return.value
+                if res_v.kind is StatementResultKind.ONE_STATEMENT and type(res_v.value) is SyntaxNode:
+                    return ContinueProductionEffect(frame.evolve(pending_result=res_v.value))
             return ReturnValueEffect(item.last_return.value)
 
         raise NotImplementedError(f"simple-statement phase {frame.phase.value}")
@@ -387,8 +531,15 @@ class StatementKernel:
             ))
 
         if kind == "GOTO":
-            if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == "GOTO":
+            if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == "GOTO" and not (
+                    just_consumed and consumed is not None and consumed.value.upper() == "GOTO"):
                 return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
+                return ContinueProductionEffect(frame.evolve(
+                    phase=SimpleStatementPhase.WAIT_GOTO_EXPR))
+            if obs is not None and obs.kind is TokenKind.IDENTIFIER and not frame.leaf_name:
+                return ContinueProductionEffect(frame.evolve(
+                    phase=SimpleStatementPhase.WAIT_GOTO_EXPR, leaf_name=obs.value))
             if just_consumed and consumed is not None and consumed.kind in (
                     TokenKind.INTEGER_LIT, TokenKind.LABEL) and frame.leaf_int == 0:
                 return ContinueProductionEffect(frame.evolve(leaf_int=int(consumed.value)))
@@ -537,6 +688,8 @@ class StatementKernel:
                 if obs is not None and obs.kind is TokenKind.EOL:
                     return ReadTokenEffect(consume=True)
                 return ContinueProductionEffect(frame.evolve(phase=IfConstructPhase.BODY_LOOP))
+            if obs is not None and obs.kind is TokenKind.INTEGER_LIT:
+                return ContinueProductionEffect(frame.evolve(phase=IfConstructPhase.WAIT_ARITH_IF))
             if obs is None:
                 raise ValueError("unexpected EOF in single-line IF")
             ident = machine.child_identity(
@@ -545,6 +698,28 @@ class StatementKernel:
             return CallProductionEffect(
                 child, ident.return_port,
                 frame.evolve(phase=IfConstructPhase.WAIT_SINGLE_STMT))
+
+        if frame.phase is IfConstructPhase.WAIT_ARITH_IF:
+            consumed = item.last_token
+            just_consumed = consumed is not None and consumed != obs
+            if just_consumed and consumed is not None and consumed.kind is TokenKind.INTEGER_LIT:
+                return ContinueProductionEffect(frame.evolve(
+                    arith_labels=(*frame.arith_labels, int(consumed.value))))
+            if obs is not None and obs.kind in (TokenKind.INTEGER_LIT, TokenKind.DELIMITER) and (
+                    obs.kind is TokenKind.INTEGER_LIT or obs.value == ","):
+                return ReadTokenEffect(consume=True)
+            if frame.condition is None or len(frame.arith_labels) != 3:
+                raise ValueError("arithmetic IF requires condition and 3 integer labels")
+            return _stmt_result(_node_stmt(
+                SourceSyntaxClass.ARITHMETICIF,
+                (
+                    SyntaxField("expression", frame.condition),
+                    SyntaxField("neg_label", SyntaxScalar(frame.arith_labels[0])),
+                    SyntaxField("zero_label", SyntaxScalar(frame.arith_labels[1])),
+                    SyntaxField("pos_label", SyntaxScalar(frame.arith_labels[2])),
+                ),
+                label=frame.stmt_label,
+            ))
 
         if frame.phase is IfConstructPhase.WAIT_SINGLE_STMT:
             if item.last_return is None:
@@ -934,6 +1109,696 @@ class StatementKernel:
                     StatementResultKind.STATEMENT_SEGMENT, SyntaxSequence(frame.items)))
             return ContinueProductionEffect(frame.evolve(phase=StatementBodyPhase.NEXT_STMT))
         raise NotImplementedError(f"statement-body phase {frame.phase.value}")
+
+    def _finish_simple_stmt(self, frame: SimpleStatementFrame, node: SyntaxNode) -> ProductionEffect:
+        if frame.consume_eol:
+            return ContinueProductionEffect(frame.evolve(pending_result=node))
+        return _stmt_result(node)
+
+    def _step_list_statement(
+        self,
+        machine: ProductionMachine,
+        item: MachineWorkItem,
+        frame: SimpleStatementFrame,
+    ) -> ProductionEffect:
+        obs = item.cursor.peek()
+        if isinstance(obs, CanonicalTokenChoice):
+            return ReadTokenEffect(consume=False)
+        kind = frame.leaf_kind
+        if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == kind:
+            return ReadTokenEffect(consume=True)
+        if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(" and item.last_token is not None and item.last_token.value.upper() == kind:
+            return ReadTokenEffect(consume=True)
+        if frame.lhs is not None:
+            if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "=":
+                return ReadTokenEffect(consume=True)
+            if item.last_return is not None and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY:
+                val = cast(SyntaxBuildValue, item.last_return.value)
+                if frame.leaf_name == "STAT":
+                    svar = _expr_base_name(val)
+                    return ContinueProductionEffect(frame.evolve(
+                        lhs=None, leaf_name="", stat_var=svar))
+                if frame.leaf_name == "ERRMSG":
+                    return ContinueProductionEffect(frame.evolve(
+                        lhs=None, leaf_name="", errmsg_expr=val))
+            if obs is None:
+                raise ValueError("unexpected EOF in DEALLOCATE specifier")
+            return _call_expression(
+                machine, item, frame, obs, CallSiteID.DEALLOCATE_ITEM,
+                stop_at_logical=False, min_precedence=0,
+            )
+        if item.last_return is not None and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY:
+            val = cast(SyntaxBuildValue, item.last_return.value)
+            if (kind == "DEALLOCATE" and obs is not None and obs.kind is TokenKind.OPERATOR
+                    and obs.value == "=" and type(val) is SyntaxNode
+                    and val.syntax_class is SourceSyntaxClass.IDENTIFIER):
+                kw = ""
+                for f in val.fields:
+                    if f.key == "name" and hasattr(f.value, "token"):
+                        kw = cast(Any, f.value).token.value.upper()
+                if kw in ("STAT", "ERRMSG"):
+                    return ContinueProductionEffect(frame.evolve(lhs=val, leaf_name=kw))
+            if not frame.list_items or frame.list_items[-1] is not val:
+                return ContinueProductionEffect(frame.evolve(list_items=(*frame.list_items, val)))
+        if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ",":
+            return ReadTokenEffect(consume=True)
+        if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
+            return ReadTokenEffect(consume=True)
+        if item.last_token is not None and item.last_token.kind is TokenKind.DELIMITER and item.last_token.value == ")":
+            if kind == "NULLIFY":
+                return self._finish_simple_stmt(frame, _node_stmt(
+                    SourceSyntaxClass.NULLIFYSTMT,
+                    (SyntaxField("targets", SyntaxSequence(frame.list_items)),),
+                    label=frame.stmt_label,
+                ))
+            alloc_seqs = tuple(
+                SyntaxSequence((
+                    SyntaxScalar(_expr_base_name(it)),
+                    SyntaxSequence(()),
+                    it,
+                ))
+                for it in frame.list_items
+            )
+            return self._finish_simple_stmt(frame, _node_stmt(
+                SourceSyntaxClass.DEALLOCATE,
+                (
+                    SyntaxField("allocations", SyntaxSequence(alloc_seqs)),
+                    SyntaxField("stat_var", SyntaxScalar(frame.stat_var)),
+                    SyntaxField("errmsg", SyntaxAbsent() if frame.errmsg_expr is None else frame.errmsg_expr),
+                ),
+                label=frame.stmt_label,
+            ))
+        if obs is None or obs.kind in (TokenKind.EOL, TokenKind.EOF):
+            raise ValueError(f"unclosed {kind} list")
+        cs = CallSiteID.NULLIFY_TARGET if kind == "NULLIFY" else CallSiteID.DEALLOCATE_ITEM
+        return _call_expression(
+            machine, item, frame, obs, cs, stop_at_logical=False, min_precedence=2,
+        )
+
+    def _step_goto_expr(
+        self,
+        machine: ProductionMachine,
+        item: MachineWorkItem,
+        frame: SimpleStatementFrame,
+    ) -> ProductionEffect:
+        obs = item.cursor.peek()
+        if isinstance(obs, CanonicalTokenChoice):
+            return ReadTokenEffect(consume=False)
+        consumed = item.last_token
+        just_consumed = consumed is not None and consumed != obs
+        if frame.leaf_name:
+            # Assigned GOTO var [(l1, l2, ...)]
+            if (obs is not None and obs.kind is TokenKind.IDENTIFIER
+                    and obs.value == frame.leaf_name and not just_consumed):
+                return ReadTokenEffect(consume=True)
+            if just_consumed and consumed is not None and consumed.kind in (TokenKind.INTEGER_LIT, TokenKind.LABEL):
+                return ContinueProductionEffect(frame.evolve(
+                    extra_labels=(*frame.extra_labels, int(consumed.value))))
+            if obs is not None and (
+                    obs.kind in (TokenKind.INTEGER_LIT, TokenKind.LABEL)
+                    or (obs.kind is TokenKind.DELIMITER and obs.value in ("(", ",", ")"))
+                    or (obs.kind is TokenKind.KEYWORD and obs.value.upper() == "TO")):
+                return ReadTokenEffect(consume=True)
+            return self._finish_simple_stmt(frame, _node_stmt(
+                SourceSyntaxClass.GOTO,
+                (
+                    SyntaxField("target_label", SyntaxScalar(0)),
+                    SyntaxField("is_assigned", SyntaxScalar(True)),
+                    SyntaxField("label_variable", SyntaxScalar(frame.leaf_name)),
+                    SyntaxField("allowed_labels", SyntaxSequence(tuple(
+                        SyntaxScalar(lbl) for lbl in frame.extra_labels))),
+                ),
+                label=frame.stmt_label,
+            ))
+        # Computed GOTO (l1, l2, ...) [,] expr
+        if item.last_return is not None and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY:
+            expr = cast(SyntaxBuildValue, item.last_return.value)
+            return self._finish_simple_stmt(frame, _node_stmt(
+                SourceSyntaxClass.COMPUTEDGOTO,
+                (
+                    SyntaxField("labels", SyntaxSequence(tuple(
+                        SyntaxScalar(lbl) for lbl in frame.extra_labels))),
+                    SyntaxField("expression", expr),
+                ),
+                label=frame.stmt_label,
+            ))
+        if not frame.is_pointer_assign:
+            # is_pointer_assign doubles as "closed label list ')' seen"
+            if just_consumed and consumed is not None and consumed.kind in (TokenKind.INTEGER_LIT, TokenKind.LABEL):
+                return ContinueProductionEffect(frame.evolve(
+                    extra_labels=(*frame.extra_labels, int(consumed.value))))
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
+                return ContinueProductionEffect(frame.evolve(is_pointer_assign=True))
+            if obs is not None and (
+                    obs.kind in (TokenKind.INTEGER_LIT, TokenKind.LABEL)
+                    or (obs.kind is TokenKind.DELIMITER and obs.value in ("(", ","))):
+                return ReadTokenEffect(consume=True)
+            raise ValueError("malformed computed GOTO label list")
+        if obs is not None and (
+                (obs.kind is TokenKind.DELIMITER and obs.value in (")", ","))
+                or (obs.kind is TokenKind.KEYWORD and obs.value.upper() == "TO")):
+            return ReadTokenEffect(consume=True)
+        if obs is None:
+            raise ValueError("unexpected EOF in computed GOTO expression")
+        return _call_expression(
+            machine, item, frame, obs, CallSiteID.GOTO_EXPR,
+            stop_at_logical=False, min_precedence=0,
+        )
+
+    def _step_select_case(
+        self,
+        machine: ProductionMachine,
+        item: MachineWorkItem,
+        frame: SelectCaseFrame,
+    ) -> ProductionEffect:
+        obs = item.cursor.peek()
+        if isinstance(obs, CanonicalTokenChoice):
+            return ReadTokenEffect(consume=False)
+        if frame.phase is SelectCasePhase.ENTER:
+            if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() in ("SELECT", "CASE"):
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
+                return ReadTokenEffect(consume=True)
+            if obs is None:
+                raise ValueError("unexpected EOF in SELECT CASE")
+            return _call_expression(
+                machine, item, frame.evolve(phase=SelectCasePhase.WAIT_EXPR),
+                obs, CallSiteID.SELECT_EXPR, stop_at_logical=False, min_precedence=0,
+            )
+        if frame.phase is SelectCasePhase.WAIT_EXPR:
+            if item.last_return is None:
+                raise ValueError("SELECT CASE expression missing")
+            return ContinueProductionEffect(frame.evolve(
+                phase=SelectCasePhase.AFTER_EXPR,
+                expr=cast(SyntaxBuildValue, item.last_return.value),
+            ))
+        if frame.phase is SelectCasePhase.AFTER_EXPR:
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.EOL:
+                return ReadTokenEffect(consume=True)
+            return ContinueProductionEffect(frame.evolve(phase=SelectCasePhase.BODY_LOOP))
+        if frame.phase is SelectCasePhase.BODY_LOOP:
+            if obs is not None and obs.kind is TokenKind.EOL:
+                return ReadTokenEffect(consume=True)
+            if obs is None:
+                raise ValueError("unclosed SELECT CASE at EOF")
+            ident = machine.child_identity(
+                item, ProductionID.PARSE_SIMPLE_STATEMENT, CallSiteID.SELECT_BODY_STMT, obs)
+            child = SimpleStatementFrame(
+                ident, SimpleStatementPhase.ENTER, consume_eol=True, allow_case_boundary=True)
+            return CallProductionEffect(
+                child, ident.return_port, frame.evolve(phase=SelectCasePhase.AFTER_CHILD))
+        if frame.phase is SelectCasePhase.AFTER_CHILD:
+            if item.last_return is None:
+                raise ValueError("SELECT CASE child missing")
+            res = cast(StatementProductionResult, item.last_return.value)
+            if res.kind is StatementResultKind.ONE_STATEMENT:
+                return ContinueProductionEffect(frame.evolve(
+                    phase=SelectCasePhase.BODY_LOOP,
+                    current_body=(*frame.current_body, res.value),
+                ))
+            if res.kind is StatementResultKind.BOUNDARY:
+                b = cast(SyntaxBoundary, res.value)
+                cases = frame.cases
+                def_body = frame.default_body
+                if frame.in_default:
+                    def_body = (*def_body, *frame.current_body)
+                elif frame.has_current_case:
+                    cases = (*cases, (frame.current_selectors, frame.current_body))
+                if b.kind is BoundaryKind.CASE:
+                    return ContinueProductionEffect(frame.evolve(
+                        phase=SelectCasePhase.CASE_HEADER,
+                        cases=cases, default_body=def_body,
+                        current_selectors=(), current_low=None, current_body=(),
+                        has_current_case=False, in_default=False,
+                    ))
+                if b.kind is BoundaryKind.CONSTRUCT_END:
+                    return ContinueProductionEffect(frame.evolve(
+                        phase=SelectCasePhase.RETURN,
+                        cases=cases, default_body=def_body,
+                        current_selectors=(), current_low=None, current_body=(),
+                        has_current_case=False, in_default=False,
+                        end_label=b.label or 0,
+                    ))
+                raise ValueError(f"unexpected boundary {b.kind.value} inside SELECT CASE")
+            return ContinueProductionEffect(frame.evolve(phase=SelectCasePhase.BODY_LOOP))
+        if frame.phase is SelectCasePhase.CASE_HEADER:
+            if obs is not None and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) and obs.value.upper() == "CASE":
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == "DEFAULT" and not frame.in_default:
+                return ContinueProductionEffect(frame.evolve(in_default=True))
+            if frame.in_default:
+                if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == "DEFAULT":
+                    return ReadTokenEffect(consume=True)
+                if obs is not None and obs.kind is TokenKind.EOL:
+                    return ReadTokenEffect(consume=True)
+                return ContinueProductionEffect(frame.evolve(phase=SelectCasePhase.BODY_LOOP))
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
+                return ContinueProductionEffect(frame.evolve(
+                    phase=SelectCasePhase.WAIT_CASE_VAL, has_current_case=True))
+            raise ValueError(f"unexpected token after CASE: {obs}")
+        if frame.phase is SelectCasePhase.WAIT_CASE_VAL:
+            if (item.last_return is not None
+                    and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY):
+                lo = cast(SyntaxBuildValue, item.last_return.value)
+                if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ":":
+                    return ContinueProductionEffect(frame.evolve(
+                        phase=SelectCasePhase.WAIT_CASE_HI, current_low=lo))
+                if not frame.current_selectors or frame.current_selectors[-1][0] is not lo:
+                    return ContinueProductionEffect(frame.evolve(
+                        current_selectors=(*frame.current_selectors, (lo, lo))))
+            if item.last_token is not None and item.last_token.kind is TokenKind.DELIMITER and item.last_token.value == ")":
+                return ContinueProductionEffect(frame.evolve(phase=SelectCasePhase.BODY_LOOP))
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in ("(", ","):
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ":":
+                return ContinueProductionEffect(frame.evolve(
+                    phase=SelectCasePhase.WAIT_CASE_HI, current_low=SyntaxAbsent()))
+            if obs is None:
+                raise ValueError("unexpected EOF in CASE selector")
+            return _call_expression(
+                machine, item, frame, obs, CallSiteID.SELECT_CASE_VALUE,
+                stop_at_logical=False, min_precedence=0,
+            )
+        if frame.phase is SelectCasePhase.WAIT_CASE_HI:
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ":":
+                return ReadTokenEffect(consume=True)
+            lo_val = frame.current_low if frame.current_low is not None else SyntaxAbsent()
+            if item.last_return is not None and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY:
+                hi_val = cast(SyntaxBuildValue, item.last_return.value)
+                return ContinueProductionEffect(frame.evolve(
+                    phase=SelectCasePhase.WAIT_CASE_VAL,
+                    current_selectors=(*frame.current_selectors, (lo_val, hi_val)),
+                    current_low=None,
+                ))
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in (",", ")"):
+                return ContinueProductionEffect(frame.evolve(
+                    phase=SelectCasePhase.WAIT_CASE_VAL,
+                    current_selectors=(*frame.current_selectors, (lo_val, SyntaxAbsent())),
+                    current_low=None,
+                ))
+            if obs is None:
+                raise ValueError("unexpected EOF in CASE range")
+            return _call_expression(
+                machine, item, frame, obs, CallSiteID.SELECT_CASE_VALUE,
+                stop_at_logical=False, min_precedence=0,
+            )
+        if frame.phase is SelectCasePhase.RETURN:
+            if item.last_token is not None and item.last_token.kind is TokenKind.EOL:
+                return self._finish_select_case(frame)
+            if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() in ("ENDSELECT", "END", "SELECT"):
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.IDENTIFIER and frame.construct_name and obs.value.lower() == frame.construct_name.lower():
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.EOL:
+                return ReadTokenEffect(consume=True)
+            return self._finish_select_case(frame)
+        raise NotImplementedError(f"select-case phase {frame.phase.value}")
+
+    @staticmethod
+    def _finish_select_case(frame: SelectCaseFrame) -> ProductionEffect:
+        if frame.expr is None:
+            raise ValueError("SELECT CASE missing selector expression")
+        cases_seq = SyntaxSequence(tuple(
+            SyntaxSequence((
+                SyntaxSequence(tuple(SyntaxSequence((lo, hi)) for lo, hi in sels)),
+                SyntaxSequence(body),
+            ))
+            for sels, body in frame.cases
+        ))
+        return _stmt_result(_node_stmt(
+            SourceSyntaxClass.SELECTCASE,
+            (
+                SyntaxField("expression", frame.expr),
+                SyntaxField("cases", cases_seq),
+                SyntaxField("default_body", SyntaxSequence(frame.default_body)),
+                SyntaxField("end_label", SyntaxScalar(frame.end_label)),
+            ),
+            label=frame.stmt_label,
+        ))
+
+    def _step_where_construct(
+        self,
+        machine: ProductionMachine,
+        item: MachineWorkItem,
+        frame: WhereConstructFrame,
+    ) -> ProductionEffect:
+        obs = item.cursor.peek()
+        if isinstance(obs, CanonicalTokenChoice):
+            return ReadTokenEffect(consume=False)
+        if frame.phase is WhereConstructPhase.ENTER:
+            if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == "WHERE":
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
+                return ReadTokenEffect(consume=True)
+            if obs is None:
+                raise ValueError("unexpected EOF in WHERE mask")
+            return _call_expression(
+                machine, item, frame.evolve(phase=WhereConstructPhase.WAIT_MASK),
+                obs, CallSiteID.WHERE_MASK, stop_at_logical=False, min_precedence=0,
+            )
+        if frame.phase is WhereConstructPhase.WAIT_MASK:
+            if item.last_return is None:
+                raise ValueError("WHERE mask missing")
+            return ContinueProductionEffect(frame.evolve(
+                phase=WhereConstructPhase.AFTER_MASK,
+                mask_expr=cast(SyntaxBuildValue, item.last_return.value),
+            ))
+        if frame.phase is WhereConstructPhase.AFTER_MASK:
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.EOL:
+                return ReadTokenEffect(consume=True)
+            if item.last_token is not None and item.last_token.kind is TokenKind.EOL:
+                return ContinueProductionEffect(frame.evolve(phase=WhereConstructPhase.BODY_LOOP))
+            if obs is None:
+                raise ValueError("unexpected EOF in single-line WHERE")
+            ident = machine.child_identity(
+                item, ProductionID.PARSE_SIMPLE_STATEMENT, CallSiteID.WHERE_BODY_STMT, obs)
+            child = SimpleStatementFrame(ident, SimpleStatementPhase.ENTER, consume_eol=True)
+            return CallProductionEffect(
+                child, ident.return_port, frame.evolve(phase=WhereConstructPhase.WAIT_SINGLE_STMT))
+        if frame.phase is WhereConstructPhase.WAIT_SINGLE_STMT:
+            if item.last_return is None or frame.mask_expr is None:
+                raise ValueError("single-line WHERE missing statement or mask")
+            res = cast(StatementProductionResult, item.last_return.value)
+            return _stmt_result(_node_stmt(
+                SourceSyntaxClass.WHERECONSTRUCT,
+                (
+                    SyntaxField("mask_expr", frame.mask_expr),
+                    SyntaxField("body", SyntaxSequence((res.value,))),
+                    SyntaxField("elsewhere_body", SyntaxSequence(())),
+                ),
+                label=frame.stmt_label,
+            ))
+        if frame.phase is WhereConstructPhase.BODY_LOOP:
+            if obs is not None and obs.kind is TokenKind.EOL:
+                return ReadTokenEffect(consume=True)
+            if obs is None:
+                raise ValueError("unclosed WHERE construct at EOF")
+            ident = machine.child_identity(
+                item, ProductionID.PARSE_SIMPLE_STATEMENT, CallSiteID.WHERE_BODY_STMT, obs)
+            child = SimpleStatementFrame(ident, SimpleStatementPhase.ENTER, consume_eol=True)
+            return CallProductionEffect(
+                child, ident.return_port, frame.evolve(phase=WhereConstructPhase.AFTER_CHILD))
+        if frame.phase is WhereConstructPhase.AFTER_CHILD:
+            if item.last_return is None:
+                raise ValueError("WHERE child missing")
+            res = cast(StatementProductionResult, item.last_return.value)
+            if res.kind is StatementResultKind.ONE_STATEMENT:
+                if frame.in_elsewhere:
+                    return ContinueProductionEffect(frame.evolve(
+                        phase=WhereConstructPhase.BODY_LOOP,
+                        elsewhere_body=(*frame.elsewhere_body, res.value),
+                    ))
+                return ContinueProductionEffect(frame.evolve(
+                    phase=WhereConstructPhase.BODY_LOOP,
+                    body=(*frame.body, res.value),
+                ))
+            if res.kind is StatementResultKind.BOUNDARY:
+                b = cast(SyntaxBoundary, res.value)
+                if b.kind in (BoundaryKind.ELSE_WHERE, BoundaryKind.ELSE):
+                    return ContinueProductionEffect(frame.evolve(
+                        phase=WhereConstructPhase.ELSEWHERE_HEADER, in_elsewhere=True))
+                if b.kind is BoundaryKind.CONSTRUCT_END:
+                    return ContinueProductionEffect(frame.evolve(phase=WhereConstructPhase.RETURN))
+                raise ValueError(f"unexpected boundary {b.kind.value} inside WHERE")
+            return ContinueProductionEffect(frame.evolve(phase=WhereConstructPhase.BODY_LOOP))
+        if frame.phase is WhereConstructPhase.ELSEWHERE_HEADER:
+            if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() in ("ELSEWHERE", "ELSE", "WHERE"):
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.EOL:
+                return ReadTokenEffect(consume=True)
+            return ContinueProductionEffect(frame.evolve(phase=WhereConstructPhase.BODY_LOOP))
+        if frame.phase is WhereConstructPhase.RETURN:
+            if item.last_token is not None and item.last_token.kind is TokenKind.EOL:
+                return self._finish_where(frame)
+            if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() in ("ENDWHERE", "END", "WHERE"):
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.EOL:
+                return ReadTokenEffect(consume=True)
+            return self._finish_where(frame)
+        raise NotImplementedError(f"where-construct phase {frame.phase.value}")
+
+    @staticmethod
+    def _finish_where(frame: WhereConstructFrame) -> ProductionEffect:
+        if frame.mask_expr is None:
+            raise ValueError("WHERE construct missing mask")
+        return _stmt_result(_node_stmt(
+            SourceSyntaxClass.WHERECONSTRUCT,
+            (
+                SyntaxField("mask_expr", frame.mask_expr),
+                SyntaxField("body", SyntaxSequence(frame.body)),
+                SyntaxField("elsewhere_body", SyntaxSequence(frame.elsewhere_body)),
+            ),
+            label=frame.stmt_label,
+        ))
+
+    def _step_block_construct(
+        self,
+        machine: ProductionMachine,
+        item: MachineWorkItem,
+        frame: BlockConstructFrame,
+    ) -> ProductionEffect:
+        obs = item.cursor.peek()
+        if isinstance(obs, CanonicalTokenChoice):
+            return ReadTokenEffect(consume=False)
+        if frame.phase is BlockConstructPhase.ENTER:
+            if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == "BLOCK":
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.EOL:
+                return ReadTokenEffect(consume=True)
+            return ContinueProductionEffect(frame.evolve(phase=BlockConstructPhase.BODY_LOOP))
+        if frame.phase is BlockConstructPhase.BODY_LOOP:
+            if obs is not None and obs.kind is TokenKind.EOL:
+                return ReadTokenEffect(consume=True)
+            if obs is None:
+                raise ValueError("unclosed BLOCK construct at EOF")
+            ident = machine.child_identity(
+                item, ProductionID.PARSE_SIMPLE_STATEMENT, CallSiteID.BLOCK_BODY_STMT, obs)
+            child = SimpleStatementFrame(ident, SimpleStatementPhase.ENTER, consume_eol=True)
+            return CallProductionEffect(
+                child, ident.return_port, frame.evolve(phase=BlockConstructPhase.AFTER_CHILD))
+        if frame.phase is BlockConstructPhase.AFTER_CHILD:
+            if item.last_return is None:
+                raise ValueError("BLOCK child missing")
+            res = cast(StatementProductionResult, item.last_return.value)
+            if res.kind is StatementResultKind.ONE_STATEMENT:
+                return ContinueProductionEffect(frame.evolve(
+                    phase=BlockConstructPhase.BODY_LOOP, body=(*frame.body, res.value)))
+            if res.kind is StatementResultKind.BOUNDARY:
+                b = cast(SyntaxBoundary, res.value)
+                if b.kind is BoundaryKind.CONSTRUCT_END:
+                    return ContinueProductionEffect(frame.evolve(phase=BlockConstructPhase.RETURN))
+                raise ValueError(f"unexpected boundary {b.kind.value} inside BLOCK")
+            return ContinueProductionEffect(frame.evolve(phase=BlockConstructPhase.BODY_LOOP))
+        if frame.phase is BlockConstructPhase.RETURN:
+            if item.last_token is not None and item.last_token.kind is TokenKind.EOL:
+                return _stmt_result(_node_stmt(
+                    SourceSyntaxClass.BLOCKCONSTRUCT,
+                    (SyntaxField("name", SyntaxScalar(frame.name)),
+                     SyntaxField("body", SyntaxSequence(frame.body))),
+                    label=frame.stmt_label,
+                ))
+            if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() in ("ENDBLOCK", "END", "BLOCK"):
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.IDENTIFIER and frame.name and obs.value.lower() == frame.name.lower():
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.EOL:
+                return ReadTokenEffect(consume=True)
+            return _stmt_result(_node_stmt(
+                SourceSyntaxClass.BLOCKCONSTRUCT,
+                (SyntaxField("name", SyntaxScalar(frame.name)),
+                 SyntaxField("body", SyntaxSequence(frame.body))),
+                label=frame.stmt_label,
+            ))
+        raise NotImplementedError(f"block-construct phase {frame.phase.value}")
+
+    def _step_associate_construct(
+        self,
+        machine: ProductionMachine,
+        item: MachineWorkItem,
+        frame: AssociateConstructFrame,
+    ) -> ProductionEffect:
+        obs = item.cursor.peek()
+        if isinstance(obs, CanonicalTokenChoice):
+            return ReadTokenEffect(consume=False)
+        if frame.phase is AssociateConstructPhase.ENTER:
+            if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == "ASSOCIATE":
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
+                return ContinueProductionEffect(frame.evolve(phase=AssociateConstructPhase.ASSOC_HEADER))
+            raise ValueError(f"expected '(' after ASSOCIATE, got {obs}")
+        if frame.phase is AssociateConstructPhase.ASSOC_HEADER:
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in ("(", ","):
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.EOL:
+                return ReadTokenEffect(consume=True)
+            if item.last_token is not None and item.last_token.kind is TokenKind.EOL:
+                return ContinueProductionEffect(frame.evolve(phase=AssociateConstructPhase.BODY_LOOP))
+            if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and not frame.current_assoc_name:
+                return ContinueProductionEffect(frame.evolve(
+                    phase=AssociateConstructPhase.WAIT_TARGET, current_assoc_name=obs.value))
+            raise ValueError(f"unexpected token in ASSOCIATE header: {obs}")
+        if frame.phase is AssociateConstructPhase.WAIT_TARGET:
+            if (obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+                    and obs.value == frame.current_assoc_name and item.last_token != obs):
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value in ("=", ">"):
+                return ReadTokenEffect(consume=True)
+            if item.last_return is not None and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY:
+                sel = cast(SyntaxBuildValue, item.last_return.value)
+                return ContinueProductionEffect(frame.evolve(
+                    phase=AssociateConstructPhase.ASSOC_HEADER,
+                    associations=(*frame.associations, (frame.current_assoc_name, sel, frame.current_paren)),
+                    current_assoc_name="",
+                    current_paren=False,
+                ))
+            if obs is None:
+                raise ValueError("unexpected EOF in ASSOCIATE selector")
+            return _call_expression(
+                machine, item, frame, obs, CallSiteID.ASSOCIATE_SELECTOR,
+                stop_at_logical=False, min_precedence=0,
+            )
+        if frame.phase is AssociateConstructPhase.BODY_LOOP:
+            if obs is not None and obs.kind is TokenKind.EOL:
+                return ReadTokenEffect(consume=True)
+            if obs is None:
+                raise ValueError("unclosed ASSOCIATE construct at EOF")
+            ident = machine.child_identity(
+                item, ProductionID.PARSE_SIMPLE_STATEMENT, CallSiteID.ASSOCIATE_BODY_STMT, obs)
+            child = SimpleStatementFrame(ident, SimpleStatementPhase.ENTER, consume_eol=True)
+            return CallProductionEffect(
+                child, ident.return_port, frame.evolve(phase=AssociateConstructPhase.AFTER_CHILD))
+        if frame.phase is AssociateConstructPhase.AFTER_CHILD:
+            if item.last_return is None:
+                raise ValueError("ASSOCIATE child missing")
+            res = cast(StatementProductionResult, item.last_return.value)
+            if res.kind is StatementResultKind.ONE_STATEMENT:
+                return ContinueProductionEffect(frame.evolve(
+                    phase=AssociateConstructPhase.BODY_LOOP, body=(*frame.body, res.value)))
+            if res.kind is StatementResultKind.BOUNDARY:
+                b = cast(SyntaxBoundary, res.value)
+                if b.kind is BoundaryKind.CONSTRUCT_END:
+                    return ContinueProductionEffect(frame.evolve(phase=AssociateConstructPhase.RETURN))
+                raise ValueError(f"unexpected boundary {b.kind.value} inside ASSOCIATE")
+            return ContinueProductionEffect(frame.evolve(phase=AssociateConstructPhase.BODY_LOOP))
+        if frame.phase is AssociateConstructPhase.RETURN:
+            if item.last_token is not None and item.last_token.kind is TokenKind.EOL:
+                return self._finish_associate(frame)
+            if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() in ("ENDASSOCIATE", "END", "ASSOCIATE"):
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.IDENTIFIER and frame.name and obs.value.lower() == frame.name.lower():
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.EOL:
+                return ReadTokenEffect(consume=True)
+            return self._finish_associate(frame)
+        raise NotImplementedError(f"associate-construct phase {frame.phase.value}")
+
+    @staticmethod
+    def _finish_associate(frame: AssociateConstructFrame) -> ProductionEffect:
+        assoc_nodes = tuple(
+            _node(
+                SourceSyntaxClass.ASSOCIATION,
+                (
+                    SyntaxField("name", SyntaxScalar(aname)),
+                    SyntaxField("target", asel),
+                    SyntaxField("selector_parenthesized", SyntaxScalar(aparen)),
+                ),
+            )
+            for aname, asel, aparen in frame.associations
+        )
+        return _stmt_result(_node_stmt(
+            SourceSyntaxClass.ASSOCIATECONSTRUCT,
+            (
+                SyntaxField("name", SyntaxScalar(frame.name)),
+                SyntaxField("associations", SyntaxSequence(assoc_nodes)),
+                SyntaxField("body", SyntaxSequence(frame.body)),
+            ),
+            label=frame.stmt_label,
+        ))
+
+    def _step_call_stmt(
+        self,
+        machine: ProductionMachine,
+        item: MachineWorkItem,
+        frame: CallStmtFrame,
+    ) -> ProductionEffect:
+        obs = item.cursor.peek()
+        if isinstance(obs, CanonicalTokenChoice):
+            return ReadTokenEffect(consume=False)
+        if frame.phase is CallStmtPhase.ENTER:
+            if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == "CALL":
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                return ContinueProductionEffect(frame.evolve(
+                    phase=CallStmtPhase.WAIT_NAME, name=obs.value))
+            raise ValueError(f"expected subroutine name after CALL, got {obs}")
+        if frame.phase is CallStmtPhase.WAIT_NAME:
+            if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and obs.value == frame.name:
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
+                return ContinueProductionEffect(frame.evolve(phase=CallStmtPhase.WAIT_ARGS))
+            return self._finish_call(frame, SyntaxSequence(()))
+        if frame.phase is CallStmtPhase.WAIT_ARGS:
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
+                return ReadTokenEffect(consume=True)
+            if item.last_return is not None and item.last_return.return_port is ReturnPortID.LIST_ITEM:
+                args_val = cast(SyntaxBuildValue, item.last_return.value)
+                return ContinueProductionEffect(frame.evolve(
+                    phase=CallStmtPhase.RETURN, args=args_val))
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
+                return ContinueProductionEffect(frame.evolve(
+                    phase=CallStmtPhase.RETURN, args=SyntaxSequence(())))
+            if obs is None:
+                raise ValueError("unclosed CALL argument list")
+            ident = machine.child_identity(
+                item, ProductionID.PARSE_EXPRESSION_LIST, CallSiteID.CALL_ARGS, obs)
+            child = ExpressionListFrame(
+                ident, ExpressionListPhase.ENTER, allow_implied_do=False,
+                allow_keywords=True, keyword_offset=0)
+            return CallProductionEffect(child, ident.return_port, frame)
+        if frame.phase is CallStmtPhase.RETURN:
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
+                return ReadTokenEffect(consume=True)
+            args_v = frame.args if frame.args is not None else SyntaxSequence(())
+            return self._finish_call(frame, args_v)
+        raise NotImplementedError(f"call-stmt phase {frame.phase.value}")
+
+    @staticmethod
+    def _finish_call(frame: CallStmtFrame, args_v: SyntaxBuildValue) -> ProductionEffect:
+        if type(args_v) is not SyntaxActualArgumentSequence:
+            pass
+        return _stmt_result(_node_stmt(
+            SourceSyntaxClass.CALL,
+            (
+                SyntaxField("name", SyntaxScalar(frame.name)),
+                SyntaxField("args", args_v),
+                SyntaxField("alternate_return_labels", SyntaxSequence(())),
+                SyntaxField("is_intrinsic", SyntaxScalar(False)),
+                SyntaxField("keyword_args", SyntaxSequence(())),
+                SyntaxField("called_via", SyntaxScalar("")),
+                SyntaxField("paren_args", SyntaxSequence(())),
+                SyntaxField("by_val_args", SyntaxSequence(())),
+            ),
+            label=frame.stmt_label,
+        ))
+
+
+def _expr_base_name(val: SyntaxBuildValue) -> str:
+    if type(val) is SyntaxNode and val.syntax_class is SourceSyntaxClass.IDENTIFIER:
+        for f in val.fields:
+            if f.key == "name":
+                if hasattr(f.value, "token"):
+                    return cast(Any, f.value).token.value
+                if isinstance(f.value, SyntaxScalar) and isinstance(f.value.value, str):
+                    return f.value.value
+    return ""
 
 
 __all__ = ["StatementKernel"]

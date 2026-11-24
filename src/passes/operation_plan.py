@@ -1262,6 +1262,8 @@ class OperationPlanPass(Pass):
             op_index[ov_call_id] = ov_plan
 
         for unit in builder.units():
+            if builder.is_external_file(unit.unit_node_id.origin.file_id):
+                continue
             unit_node = builder.source_node(unit.unit_node_id)
             stmt_ids: list[NodeID] = []
             for phase, top_child_id in iter_unit_body_nodes(builder, unit_node):

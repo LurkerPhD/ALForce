@@ -1404,6 +1404,8 @@ class DeclarationCollectPass(Pass):
 
             # Statement functions occur in the specification portion, before
             # the first executable statement, and have their own dummy scope.
+            if builder.is_external_file(unit.unit_node_id.origin.file_id):
+                continue
             arena = builder.guard_arena()
             executable_guard = arena.false()
             for phase, stmt_id in iter_unit_body_nodes(builder, unit_node):

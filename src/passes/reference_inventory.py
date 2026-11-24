@@ -622,7 +622,10 @@ class ReferenceInventoryPass(Pass):
                             seen_nodes,
                             decls_by_key=decls_by_key,
                         )
+            is_ext_file = builder.is_external_file(unit.unit_node_id.origin.file_id)
             for phase, child_id in iter_unit_body_nodes(builder, unit_node):
+                if is_ext_file and phase in (SourceUnitBodyPhase.EXECUTION, SourceUnitBodyPhase.GUARDED):
+                    continue
                 child = builder.source_node(child_id)
                 stmt_func = next((sf for sf in builder.stmt_funcs()
                                   if sf.scope_id == unit.unit_scope and sf.stmt_node_id == child_id), None)

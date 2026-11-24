@@ -112,8 +112,21 @@ def lower_bound_program(
     for root_node in program.root_nodes():
         by_file.setdefault(root_node.node_id.origin.file_id, []).append(root_node.node_id)
 
+    external_file_set = frozenset(program.external_file_ids)
+    ext_structs: dict[FileID, list[CppStructDef]] = {}
+    ext_globals: dict[FileID, list[CppGlobalVar]] = {}
+    ext_fwd_decls: dict[FileID, list[str]] = {}
+    ext_deps: dict[FileID, tuple[FileID, ...]] = {}
+
     units: list[CppTranslationUnit] = []
-    for file_id, root_ids in by_file.items():
+    # Process external module files first so converted units can inline their externs/structs/fwd_decls.
+    ordered_files = [
+        (fid, rids) for fid, rids in by_file.items() if fid in external_file_set
+    ] + [
+        (fid, rids) for fid, rids in by_file.items() if fid not in external_file_set
+    ]
+    for file_id, root_ids in ordered_files:
+        is_ext_file = file_id in external_file_set
         source_path = program.source_path(file_id)
         functions: list[CppFunction] = []
         global_vars: list[CppGlobalVar] = []
@@ -149,6 +162,18 @@ def lower_bound_program(
                                         )
                                     )
                                 elif isinstance(ms, CppVarDecl) and not ms.is_constexpr:
+                                    if is_ext_file:
+                                        mod_gvs.append(
+                                            CppGlobalVar(
+                                                name=ms.name,
+                                                type=ms.type,
+                                                is_extern=True,
+                                                is_static=False,
+                                                module_name=mod_name,
+                                                init=None,
+                                            )
+                                        )
+                                        continue
                                     gv_init = ms.init
                                     if not gv_init:
                                         if ms.init_expr is not None:
@@ -175,36 +200,51 @@ def lower_bound_program(
                                         )
                                     )
                 global_vars.extend(_prune_and_collapse_global_vars(mod_gvs))
-                mod_scope = next(
-                    (sp.owner for sp in program.storage if sp.owner.owner_node == root_id),
-                    None,
-                )
-                mod_data_stmts = (
-                    lower_scope_data_initializations(
-                        program, arena, mod_scope, int_width, real_width, wrap_static_once=False
+                if not is_ext_file:
+                    mod_scope = next(
+                        (sp.owner for sp in program.storage if sp.owner.owner_node == root_id),
+                        None,
                     )
-                    if mod_scope is not None
-                    else []
-                )
-                if mod_data_stmts:
-                    mod_init_iife = CppIifeExpr(
-                        stmts=[*mod_data_stmts, CppReturn(value_expr=CppLiteral(value="true"))],
-                        return_type=CppFundamentalType("bool", 1),
-                        capture="",
-                    )
-                    global_vars.append(
-                        CppGlobalVar(
-                            name=f"_f2c_tu_data_init_{len(global_vars)}",
-                            type=CppFundamentalType("bool", 1),
-                            is_extern=False,
-                            is_static=True,
-                            init=mod_init_iife.render(),
+                    mod_data_stmts = (
+                        lower_scope_data_initializations(
+                            program, arena, mod_scope, int_width, real_width, wrap_static_once=False
                         )
+                        if mod_scope is not None
+                        else []
                     )
+                    if mod_data_stmts:
+                        mod_init_iife = CppIifeExpr(
+                            stmts=[*mod_data_stmts, CppReturn(value_expr=CppLiteral(value="true"))],
+                            return_type=CppFundamentalType("bool", 1),
+                            capture="",
+                        )
+                        global_vars.append(
+                            CppGlobalVar(
+                                name=f"_f2c_tu_data_init_{len(global_vars)}",
+                                type=CppFundamentalType("bool", 1),
+                                is_extern=False,
+                                is_static=True,
+                                init=mod_init_iife.render(),
+                            )
+                        )
                 continue
             proc = program.procedure_plan_for_node(root_id)
             if proc is not None:
                 if proc.linkage is LinkageKind.INTERNAL:
+                    continue
+                if is_ext_file:
+                    functions.append(
+                        lower_bound_procedure(
+                            program,
+                            arena,
+                            root_id,
+                            proc,
+                            int_width,
+                            real_width,
+                            source_path,
+                            skip_body=True,
+                        )
+                    )
                     continue
                 hoisted_map: dict[EntityID, str] = {}
                 if proc.entry_entities:
@@ -586,6 +626,15 @@ def lower_bound_program(
                 )
             )
 
+        dependency_ids = {dependency for _, export in program.exports
+                          if export.owner.owner_node in root_ids
+                          for dependency in export.header_dependencies}
+        if is_ext_file:
+            ext_structs[file_id] = struct_defs
+            ext_globals[file_id] = global_vars
+            ext_fwd_decls[file_id] = [emit_fwd_decl(fn, param_void_ptr_name) for fn in functions if not fn.is_program]
+            ext_deps[file_id] = tuple(sorted(dependency_ids, key=lambda item: repr(item.key)))
+            continue
         tu = CppTranslationUnit(
             source_path=source_path,
             header_name=f"{Path(source_path).stem}.h" if (has_module_unit or any(not fn.is_program for fn in functions) or bool(struct_defs)) else "",
@@ -602,15 +651,47 @@ def lower_bound_program(
         from src.output_layout import assign_dirs
         source_paths = [Path(path).resolve() for _, path in program.file_paths if path]
         layout = assign_dirs(source_paths, None)
-        dependency_ids = {dependency for _, export in program.exports
-                          if export.owner.owner_node in root_ids
-                          for dependency in export.header_dependencies}
+        visited_ext: set[FileID] = set()
+        ordered_ext_deps: list[FileID] = []
+
+        def _collect_ext_closure(dep_fid: FileID) -> None:
+            if dep_fid in visited_ext:
+                return
+            visited_ext.add(dep_fid)
+            for sub_dep in ext_deps.get(dep_fid, ()):
+                if sub_dep in external_file_set:
+                    _collect_ext_closure(sub_dep)
+            ordered_ext_deps.append(dep_fid)
+
         for dependency in sorted(dependency_ids, key=lambda item: repr(item.key)):
+            if dependency in external_file_set:
+                _collect_ext_closure(dependency)
+                continue
             dependency_path = Path(program.source_path(dependency)).resolve()
             directory = layout.get(dependency_path, "")
             header = (Path(directory) / f"{dependency_path.stem}.h").as_posix()
             if header not in tu.cpp_includes:
                 tu.cpp_includes.append(header)
+        if ordered_ext_deps:
+            seen_struct_names = {s.name for s in tu.struct_defs}
+            prepended_structs: list[CppStructDef] = []
+            seen_gv_keys = {(g.module_name, g.name) for g in tu.global_vars if g.name}
+            for ext_fid in ordered_ext_deps:
+                for sd in ext_structs.get(ext_fid, ()):
+                    if sd.name not in seen_struct_names:
+                        seen_struct_names.add(sd.name)
+                        prepended_structs.append(sd)
+                for gv in ext_globals.get(ext_fid, ()):
+                    key = (gv.module_name, gv.name)
+                    if not gv.name or key not in seen_gv_keys:
+                        if gv.name:
+                            seen_gv_keys.add(key)
+                        tu.global_vars.append(gv)
+                for fd in ext_fwd_decls.get(ext_fid, ()):
+                    if fd and fd not in tu.cpp_forward_decls and fd not in tu.forward_decls:
+                        tu.cpp_forward_decls.append(fd)
+            if prepended_structs:
+                tu.struct_defs = [*prepended_structs, *tu.struct_defs]
         for plan_id, operation in program.operations:
             if (not isinstance(operation, CallPlan) or not isinstance(plan_id.owner, OperationID)
                     or plan_id.owner.node_id.origin.file_id != file_id):

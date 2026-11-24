@@ -211,6 +211,7 @@ class PassContext:
     source_program: Any = None
     source_programs: List[Any] = field(default_factory=list)
     source_file_paths: Dict[Any, str] = field(default_factory=dict)
+    external_module_file_ids: frozenset[Any] = frozenset()
     source_validated: Any = None
     guard_domain: Any = None
     abi_target: Any = None

@@ -205,6 +205,7 @@ class BoundProgram:
     expr_ranks: tuple[tuple[NodeID, int], ...] = ()
     expr_guarded_types: tuple[tuple[NodeID, GuardedValue[TypeExpr]], ...] = ()
     expr_guarded_ranks: tuple[tuple[NodeID, GuardedValue[int]], ...] = ()
+    external_file_ids: tuple[FileID, ...] = ()
     _node_map: dict[NodeID, BoundNode] = field(init=False, repr=False, compare=False)
     _entity_map: dict[EntityID, BoundEntity] = field(init=False, repr=False, compare=False)
     _reference_map: dict[ReferenceID, BoundReference] = field(init=False, repr=False, compare=False)
@@ -460,4 +461,9 @@ def validate_and_seal(builder: Any) -> BoundProgram:
         expr_ranks=expr_ranks,
         expr_guarded_types=expr_guarded_types,
         expr_guarded_ranks=expr_guarded_ranks,
+        external_file_ids=(
+            copy.deepcopy(builder.external_file_ids())
+            if hasattr(builder, "external_file_ids")
+            else ()
+        ),
     )

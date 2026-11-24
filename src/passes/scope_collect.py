@@ -464,6 +464,7 @@ class ScopeCollectPass(Pass):
 
         compilation_id = _compute_compilation_id(programs, ctx)
         builder = SemanticBuilder(compilation_id=compilation_id, guard_domain=guard_domain)
+        builder.set_external_file_ids(getattr(ctx, "external_module_file_ids", frozenset()))
         builder.register_source_programs(
             programs,
             guard_map,

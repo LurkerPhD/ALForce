@@ -4036,6 +4036,8 @@ class SemanticSolvePass(Pass):
                             )
 
         for unit in builder.units():
+            if builder.is_external_file(unit.unit_node_id.origin.file_id):
+                continue
             unit_node = builder.source_node(unit.unit_node_id)
             seen_stmts: set[NodeID] = set()
             for phase, child_id in iter_unit_body_nodes(builder, unit_node):

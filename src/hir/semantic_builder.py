@@ -1376,6 +1376,16 @@ class SemanticBuilder:
     _derived_types: list[CollectedDerivedTypeRecord] = field(default_factory=list)
     _derived_types_by_id: dict[TypeID, CollectedDerivedTypeRecord] = field(default_factory=dict)
     _derived_types_by_entity: dict[EntityID, CollectedDerivedTypeRecord] = field(default_factory=dict)
+    _external_file_ids: set[FileID] = field(default_factory=set)
+
+    def set_external_file_ids(self, file_ids: frozenset[FileID] | set[FileID]) -> None:
+        self._external_file_ids = set(file_ids)
+
+    def is_external_file(self, file_id: FileID) -> bool:
+        return file_id in self._external_file_ids
+
+    def external_file_ids(self) -> tuple[FileID, ...]:
+        return tuple(sorted(self._external_file_ids, key=lambda f: repr(f.key)))
 
     def __post_init__(self) -> None:
         self._arena = GuardArena.from_snapshot(self.guard_domain)

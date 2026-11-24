@@ -401,6 +401,163 @@ class FortranASTToHIRPass(Pass):
             return "?"
         return str(arg)
 
+    def _discover_external_module_programs(
+        self,
+        decoded_programs: Sequence[Any],
+        source_file_paths: Dict[Any, str],
+        ctx: PassContext,
+    ) -> tuple[list[Any], dict[Any, str], set[Any]]:
+        """Discover and parse unconverted native Fortran modules referenced via USE."""
+        import re
+        import tempfile
+        from collections import deque
+        from pathlib import Path
+        from src.hir.source_program_builder import source_program_from_data
+        from src.steps.step2_preproc import _build_preproc_file_record
+        from src.steps.step3_parse import _parse_file_worker
+
+        _INTRINSIC_MODS = frozenset({
+            "iso_c_binding",
+            "iso_fortran_env",
+            "ieee_arithmetic",
+            "ieee_exceptions",
+            "ieee_features",
+            "omp_lib",
+        })
+        _TEST_ROOT_BASENAMES = frozenset({
+            "e2e_single",
+            "e2e_multi",
+            "codegen_check",
+            "codegen_check_multi",
+            "tests",
+        })
+        _MOD_DEF_RE = re.compile(r"^\s*module\s+([a-zA-Z_]\w*)\b", re.IGNORECASE | re.MULTILINE)
+        _FORTRAN_EXTS = frozenset({".f", ".for", ".ftn", ".f90", ".f95", ".f03", ".f08", ".F", ".F90", ".F95", ".F03", ".F08"})
+        _SKIP_DIRS = frozenset({"CMakeFiles", "__pycache__", ".git", ".venv", "build", "modules", "ref", "cpp"})
+
+        defined_mods: set[str] = set()
+        used_mods: set[str] = set()
+
+        def _scalar_text(node: Any, fname: str) -> str:
+            for fld in getattr(node, "fields", ()):
+                if getattr(fld.name, "value", fld.name) == fname:
+                    for it in fld.items:
+                        val = getattr(it, "value", None)
+                        if isinstance(val, str):
+                            return val
+            return ""
+
+        def _collect_from_program(prog: Any) -> None:
+            for nd in getattr(prog, "nodes", ()):
+                sp: tuple[Any, ...] = getattr(nd.node_id, "structural_path", ())
+                tag = str(sp[1]) if len(sp) > 1 else ""
+                if tag == "Module":
+                    mname = (_scalar_text(nd, "name") or _scalar_text(nd, "base_name")).strip().lower()
+                    if mname:
+                        defined_mods.add(mname)
+                elif tag == "UseStmt":
+                    uname = _scalar_text(nd, "module_name").strip().lower()
+                    if uname:
+                        used_mods.add(uname)
+
+        for prog in decoded_programs:
+            _collect_from_program(prog)
+
+        unresolved = [m for m in sorted(used_mods) if m not in defined_mods and m not in _INTRINSIC_MODS]
+        if not unresolved:
+            return [], {}, set()
+
+        converted_abs = {os.path.abspath(p) for p in source_file_paths.values() if p}
+        tier1_dirs = sorted({
+            os.path.dirname(p)
+            for p in converted_abs
+            if os.path.isdir(os.path.dirname(p))
+            and os.path.basename(os.path.dirname(p)) not in _TEST_ROOT_BASENAMES
+        })
+        if not tier1_dirs:
+            return [], {}, set()
+
+        mod_index: dict[str, str] = {}
+
+        def _scan_roots(roots: Sequence[str]) -> None:
+            for root_dir in roots:
+                for dirpath, dirnames, filenames in os.walk(root_dir):
+                    dirnames[:] = sorted(
+                        d for d in dirnames
+                        if not d.startswith(".") and not d.startswith("build") and d not in _SKIP_DIRS
+                    )
+                    for fname in sorted(filenames):
+                        if Path(fname).suffix not in _FORTRAN_EXTS:
+                            continue
+                        fpath = os.path.abspath(os.path.join(dirpath, fname))
+                        if fpath in converted_abs:
+                            continue
+                        try:
+                            text = Path(fpath).read_text(encoding="utf-8", errors="replace")
+                        except OSError:
+                            continue
+                        for m in _MOD_DEF_RE.finditer(text):
+                            mname = m.group(1).lower()
+                            if mname != "procedure" and mname not in mod_index:
+                                mod_index[mname] = fpath
+
+        _scan_roots(tier1_dirs)
+        if any(m not in mod_index for m in unresolved):
+            home_dir = os.path.expanduser("~")
+            tmp_dir = os.path.abspath(tempfile.gettempdir())
+            tier2_dirs: list[str] = []
+            for d in tier1_dirs:
+                parent = os.path.dirname(d)
+                if (
+                    parent
+                    and parent not in ("/", tmp_dir, home_dir)
+                    and os.path.basename(parent) not in _TEST_ROOT_BASENAMES
+                    and not os.path.exists(os.path.join(parent, ".git"))
+                    and os.path.isdir(parent)
+                ):
+                    tier2_dirs.append(parent)
+            if tier2_dirs:
+                _scan_roots(sorted(set(tier2_dirs)))
+
+        queue: deque[str] = deque(unresolved)
+        parsed_files: set[str] = set()
+        ext_programs: list[Any] = []
+        ext_paths: dict[Any, str] = {}
+        ext_fids: set[Any] = set()
+
+        while queue:
+            mname = queue.popleft()
+            if mname in defined_mods or mname in _INTRINSIC_MODS:
+                continue
+            fpath = mod_index.get(mname)
+            if not fpath or fpath in parsed_files:
+                continue
+            parsed_files.add(fpath)
+            try:
+                preproc = _build_preproc_file_record(
+                    {"id": Path(fpath).stem, "path": fpath, "flags": {}},
+                    [os.path.dirname(fpath)],
+                    ctx.fortran_compiler,
+                )
+                parsed = _parse_file_worker(preproc)
+            except (OSError, ValueError, RuntimeError) as exc:
+                self._dc.note("N004", f"Skipped external module {fpath}: {exc}")
+                continue
+            if parsed.get("status") != "ok" or "source_program" not in parsed:
+                continue
+            ext_prog = source_program_from_data(parsed["source_program"])
+            ext_programs.append(ext_prog)
+            for sf in ext_prog.files:
+                ext_fids.add(sf.file_id)
+                ext_paths[sf.file_id] = fpath
+            before_used = set(used_mods)
+            _collect_from_program(ext_prog)
+            for new_u in sorted(used_mods - before_used):
+                if new_u not in defined_mods and new_u not in _INTRINSIC_MODS:
+                    queue.append(new_u)
+
+        return ext_programs, ext_paths, ext_fids
+
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         from src.abi.target import AbiTarget
         from src.hir.source_program_builder import source_program_from_data
@@ -485,6 +642,19 @@ class FortranASTToHIRPass(Pass):
                     continue
                 pending_directives = []
                 all_units.append(hir_unit)
+
+        if decoded_programs:
+            ext_progs, ext_paths, ext_fids = self._discover_external_module_programs(
+                decoded_programs, source_file_paths, ctx
+            )
+            if ext_progs:
+                decoded_programs.extend(ext_progs)
+                source_file_paths.update(ext_paths)
+                ctx.external_module_file_ids = frozenset(ext_fids)
+            else:
+                ctx.external_module_file_ids = frozenset()
+        else:
+            ctx.external_module_file_ids = frozenset()
 
         ctx.source_programs = decoded_programs
         ctx.source_program = decoded_programs[0] if decoded_programs else None

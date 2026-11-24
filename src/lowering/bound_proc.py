@@ -100,7 +100,8 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                           entry_plan: ProcedurePlan | None = None,
                           entry_index: int = -1,
                           entry_name: str = '',
-                          hoisted_save_entities: Mapping[EntityID, str] | None = None) -> CppFunction:
+                          hoisted_save_entities: Mapping[EntityID, str] | None = None,
+                          skip_body: bool = False) -> CppFunction:
     """Lower one external procedure (or ENTRY point) from its sealed semantic plans."""
     unit = program.node(unit_node_id).syntax.source
     unit_name = entry_name or source_scalar_str(unit, 'name').lower()
@@ -549,6 +550,21 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             parameter = guarded_parameter(program, arena, domain, length_cases)
             if parameter is not None:
                 params.append(parameter)
+
+    if skip_body:
+        return CppFunction(
+            name=active_plan.fixed_abi_name if is_bind_c else unit_name,
+            module_name=active_plan.module_name,
+            return_type=return_type,
+            guarded_return_type=guarded_return_type,
+            params=params,
+            body=[],
+            early_decls=[],
+            is_program=False,
+            is_bind_c=is_bind_c,
+            source_file=source_path,
+            source_unit=unit_name,
+        )
 
     state = BoundLoweringState(unit_name=unit_name, is_function=return_name is not None,
                                return_var_name=return_name, optional_bindings=optional,

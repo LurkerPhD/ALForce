@@ -2840,3 +2840,44 @@ end subroutine run_caller
     assert "F2C_ABI_MODULE(ext_mod, counter)" in hdr
     assert "struct ext_box" in hdr
     assert "F2C_ABI_MODULE(ext_mod, bump)" in cpp
+
+
+def test_wave4b_ext_mod_auto_bound_intrinsic_mods_and_implied_shape_param(tmp_path: Path) -> None:
+    """Verify external module auto-array bounds, intrinsic module procs, and PARAMETER implied-shape."""
+    bound_mod = tmp_path / "bound_mod.f90"
+    bound_mod.write_text(
+        """\
+module bound_mod
+  implicit none
+  integer :: n = 4
+end module bound_mod
+""",
+        encoding="utf-8",
+    )
+    sub = tmp_path / "sub_wave4b.f90"
+    sub.write_text(
+        """\
+subroutine sub_wave4b(x)
+  use bound_mod, only: n
+  use ieee_arithmetic, only: ieee_is_nan, ieee_is_finite, ieee_support_inf
+  use iso_c_binding, only: c_sizeof
+  implicit none
+  real, intent(in) :: x
+  integer :: arr(n)
+  integer, parameter :: a(2, 3) = 0
+  integer, parameter :: p(11:*, 12:*) = a
+  arr(1) = lbound(p, 1) + ubound(p, 2) + int(c_sizeof(x))
+  if (ieee_support_inf(x) .and. ieee_is_finite(x) .and. .not. ieee_is_nan(x)) then
+    print *, arr(1)
+  end if
+end subroutine sub_wave4b
+""",
+        encoding="utf-8",
+    )
+    ctx, res, _ = _run_bound_pipeline(sub)
+    assert res.ok, res.diagnostics.errors()
+    cpp = ctx._emitted[str(sub)]["cpp"]
+    assert "f2c::ieee_is_nan" in cpp
+    assert "f2c::ieee_is_finite" in cpp
+    assert "f2c::ieee_support_inf" in cpp
+    assert "f2c::c_sizeof" in cpp

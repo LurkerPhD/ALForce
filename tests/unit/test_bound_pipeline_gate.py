@@ -2881,3 +2881,45 @@ end subroutine sub_wave4b
     assert "f2c::ieee_is_finite" in cpp
     assert "f2c::ieee_support_inf" in cpp
     assert "f2c::c_sizeof" in cpp
+
+
+def test_wave4c_iso_c_ptr_type_and_proc_ptr_component_call(tmp_path: Path) -> None:
+    """Verify iso_c_binding c_ptr/c_funptr types and procedure-pointer component CALLs."""
+    src = tmp_path / "wave4c_gate.f90"
+    src.write_text(
+        """\
+module wave4c_mod
+  implicit none
+  type :: box_t
+    procedure(sub_i), pointer, nopass :: ppc => null()
+  end type box_t
+contains
+  subroutine sub_i(v)
+    integer, intent(in) :: v
+    print *, v
+  end subroutine sub_i
+end module wave4c_mod
+
+program main
+  use wave4c_mod
+  use iso_c_binding, only: c_ptr, c_funptr, c_null_ptr, c_loc, c_associated
+  implicit none
+  type(c_ptr) :: p
+  type(c_funptr) :: fp
+  integer, target :: x
+  type(box_t) :: b
+  x = 7
+  p = c_null_ptr
+  p = c_loc(x)
+  print *, c_associated(p)
+  b%ppc => sub_i
+  call b%ppc(x)
+end program main
+""",
+        encoding="utf-8",
+    )
+    ctx, res, _ = _run_bound_pipeline(src)
+    assert res.ok, res.diagnostics.errors()
+    cpp = ctx._emitted[str(src)]["cpp"]
+    assert "void*" in cpp
+    assert "b.ppc" in cpp

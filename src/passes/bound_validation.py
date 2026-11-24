@@ -44,6 +44,13 @@ _FORBIDDEN_CTX_ATTRS = frozenset({
     "struct_defs",
     "interface_map",
     "entry_info",
+    "blockdata_inits",
+    "cray_pointer_names",
+    "cray_pointee_names",
+    "_cray_pointer_map",
+    "common_blocks_ir",
+    "file_common_blocks",
+    "_common_data_init",
 })
 
 _FORBIDDEN_LEGACY_MODULE_PREFIXES = (
@@ -76,6 +83,14 @@ _FORBIDDEN_LEGACY_MODULE_PREFIXES = (
     "src.hir.finalize",
     "src.passes.save_param_pass",
     "src.passes.param_collect_pass",
+    "src.passes.common_layout",
+    "src.passes.common_lowering",
+    "src.passes.equiv_analyzer",
+    "src.passes.blockdata_pass",
+    "src.passes.blockdata_gen_pass",
+    "src.passes.cray_pointer_resolver",
+    "src.passes.cray_fixup",
+    "src.passes.common_data_init",
 )
 
 
@@ -311,6 +326,24 @@ def validate_bound_program(
             for sc in decl.storage.cases:
                 if isinstance(sc.value, _ValStorageID):
                     program.storage_plan(sc.value)
+
+    from src.hir.semantic_plans import NameKind as _NameKind
+    seen_alloc_names: dict[tuple[object, str], list[tuple[EntityID, GuardID]]] = {}
+    for np in program.names:
+        if np.name_kind is not _NameKind.ALLOCATED:
+            continue
+        if np.entity.kind in (_ValEntityKind.DERIVED_TYPE, _ValEntityKind.SYNTHETIC):
+            continue
+        ent_n = program.entity(np.entity)
+        if any(rc.value.component for d in ent_n.declarations for rc in d.role.cases):
+            continue
+        ns_key = (np.namespace_scope, np.emitted_name)
+        for prev_eid, prev_g in seen_alloc_names.get(ns_key, ()):
+            if prev_eid != np.entity and arena.satisfiable(arena.and_(prev_g, np.guard)) is not Proof.NO:
+                raise BoundValidationError(
+                    f"duplicate NamePlan emitted_name '{np.emitted_name}' in scope {np.namespace_scope}"
+                )
+        seen_alloc_names.setdefault(ns_key, []).append((np.entity, np.guard))
 
 
 def iter_post_seal_consumer_paths(src_root: Path) -> list[Path]:

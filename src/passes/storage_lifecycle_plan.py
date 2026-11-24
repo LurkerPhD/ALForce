@@ -763,6 +763,10 @@ class StorageLifecyclePlanPass(Pass):
                 and sc.value.kind in (StorageKind.COMMON, StorageKind.EQUIVALENCE)
                 for sc in bdecl.storage.cases
             )
+            has_cray_pointee_storage = any(
+                isinstance(sc.value, StorageID) and sc.value.kind is StorageKind.CRAY_POINTEE
+                for sc in bdecl.storage.cases
+            )
 
             def _role_allows_dynamic(
                 r: Role,
@@ -770,9 +774,12 @@ class StorageLifecyclePlanPass(Pass):
                 _is_mod: bool = is_mod_storage,
                 _sk: ScopeKind = scope_kind,
                 _ce: bool = has_common_or_equiv_storage,
+                _cp: bool = has_cray_pointee_storage,
             ) -> bool:
                 if _ce:
                     return False
+                if _cp:
+                    return True
                 return bool(r.dummy) or (
                     not _is_mod
                     and not r.save
@@ -1246,6 +1253,44 @@ class StorageLifecyclePlanPass(Pass):
                             initialization=(),
                         )
                     )
+
+            for cprec in builder.cray_pointers_for_scope(scope_id):
+                ptee_eid = scope_var_entities.get((scope_id, cprec.pointee_name))
+                ptr_eid = scope_var_entities.get((scope_id, cprec.pointer_name))
+                if ptee_eid is None or ptr_eid is None or ptee_eid not in ent_layout_info or ptee_eid in handled_entities:
+                    continue
+                bdecl_p, sz_gv_p, al_gv_p = ent_layout_info[ptee_eid]
+                cp_storage_id = StorageID(scope_id, StorageKind.CRAY_POINTEE, ptee_eid.declaration_node)
+                off_gv_p = make_guarded_value(
+                    arena,
+                    bdecl_p.guard,
+                    (GuardedCase(bdecl_p.guard, 0, ()),),
+                    kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                    input_ids=(ptee_eid, cp_storage_id),
+                )
+                cp_member = StorageMember(
+                    entity=ptee_eid,
+                    guard=bdecl_p.guard,
+                    type=bdecl_p.type,
+                    shape=bdecl_p.shape,
+                    byte_size=sz_gv_p,
+                    byte_offset=off_gv_p,
+                    alignment=al_gv_p,
+                    alias_anchor=ptr_eid,
+                )
+                builder.add_storage(
+                    StoragePlan(
+                        storage_id=cp_storage_id,
+                        owner=scope_id,
+                        guard=bdecl_p.guard,
+                        members=(cp_member,),
+                        lifetime=StorageLifetime.AUTOMATIC,
+                        byte_size=sz_gv_p,
+                        alignment=al_gv_p,
+                        initialization=(),
+                    )
+                )
+                handled_entities.add(ptee_eid)
 
         for eid, (bdecl, size_gv, align_gv) in ent_layout_info.items():
             if eid in handled_entities:

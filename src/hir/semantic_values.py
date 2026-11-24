@@ -82,6 +82,7 @@ class StorageKind(Enum):
     MODULE = "module"
     SAVED = "saved"
     ENTRY_SHARED = "entry_shared"
+    CRAY_POINTEE = "cray_pointee"
     HOST = "host"
 
 

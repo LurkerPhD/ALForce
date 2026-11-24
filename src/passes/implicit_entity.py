@@ -224,6 +224,7 @@ _SUPPORTED_INTRINSIC_FUNCTIONS = frozenset({
     "STORAGE_SIZE",
     "TRANSFER",
     "LOC",
+    "MALLOC",
     "MVBITS",
     "ALLOCATED",
     "ASSOCIATED",
@@ -484,6 +485,29 @@ def _collect_designators_in_node(
         return
 
     if node.kind is SourceNodeKind.STATEMENT:
+        if tag == "PointerStmt":
+            for fld in node.fields:
+                for item in fld.items:
+                    if not isinstance(item, SourceMappingValue):
+                        continue
+                    entries = {e.key: e.value for e in item.entries}
+                    for k in ("pointer", "pointee"):
+                        v = entries.get(k)
+                        if isinstance(v, SourceScalarValue) and isinstance(v.value, str):
+                            vn = v.value.strip()
+                            if vn and vn.lower() not in local_vars:
+                                out.append((node_id, vn))
+                    dims_v = entries.get("dims")
+                    if isinstance(dims_v, SourceSequenceValue):
+                        for d_item in dims_v.items:
+                            if isinstance(d_item, SourceSequenceValue):
+                                for b in d_item.items:
+                                    if isinstance(b, SourceChild):
+                                        _collect_designators_in_node(
+                                            builder, b.node_id, dc, out, seen,
+                                            known_names=known_names, local_vars=local_vars, in_array_ctor=False,
+                                        )
+            return
         if tag == "Equivalence":
             for grp in source_field(node, "groups"):
                 if not isinstance(grp, SourceSequenceValue):
@@ -1038,6 +1062,30 @@ class ImplicitEntityPass(Pass):
                 desig_origin = builder.source_node(desig_id).origin
                 first_char = key_name[:1]
                 matching_rules = [r for r in custom_rules if r.letter == first_char]
+                cray_ptr_names = {
+                    cp.pointer_name for cp in builder.cray_pointers_for_scope(unit.unit_scope)
+                }
+                if key_name in cray_ptr_names:
+                    cp_guard = builder.node_guard(desig_id)
+                    builder.add_decl_arm(
+                        CollectedDeclArm(
+                            entity_id=entity_id,
+                            scope_id=unit.unit_scope,
+                            var_name=key_name,
+                            guard=cp_guard,
+                            var_type="INTEGER",
+                            kind_value=8,
+                            kind_name="",
+                            kind_selector_node=None,
+                            kind_selector_token="",
+                            is_parameter=False,
+                            initializer_node=None,
+                            decl_node_id=desig_id,
+                            origin=desig_origin,
+                        )
+                    )
+                    builder.register_local_entity(unit.unit_scope, key_name, entity_id, cp_guard)
+                    continue
                 covered_custom = arena.false()
                 for rule in matching_rules:
                     rule_guard = arena.and_(implicit_allowed, rule.guard)

@@ -594,11 +594,13 @@ class SemanticSolvePass(Pass):
                     continue
                 unit = units_by_scope.get(arm.scope_id)
                 is_dyn_attr = arm.is_allocatable or arm.is_pointer
+                is_cray_ptee = (arm.scope_id, arm.var_name) in cray_pointee_by_key
                 if (any(
                         dim.form_hint in ("assumed_shape", "assumed_size")
                         or (dim.form_hint == "deferred" and not is_dyn_attr)
                         for dim in arm.dim_specs)
                         and not arm.is_parameter
+                        and not is_cray_ptee
                         and (unit is None or arm.var_name not in unit.dummy_names)):
                     _emit_unsup(CellKey(arm.decl_node_id, "R3", "shape_form"), "R3",
                                 f"assumed shape requires a dummy argument: '{var_name}'",
@@ -728,6 +730,17 @@ class SemanticSolvePass(Pass):
                     node_id=eid.declaration_node,
                 )
             return gv_s
+
+        cray_pointee_by_key: dict[tuple[ScopeID, str], list[object]] = {}
+        cray_pointer_by_key: dict[tuple[ScopeID, str], list[object]] = {}
+        for cprec in builder.cray_pointers():
+            cray_pointee_by_key.setdefault((cprec.scope_id, cprec.pointee_name), []).append(cprec)
+            cray_pointer_by_key.setdefault((cprec.scope_id, cprec.pointer_name), []).append(cprec)
+        for pk, recs in cray_pointee_by_key.items():
+            if len(recs) > 1:
+                dc.error("E_STORAGE_CONFLICT", f"Cray pointee '{pk[1]}' declared in multiple POINTER statements")
+            if pk in cray_pointer_by_key:
+                dc.error("E_STORAGE_CONFLICT", f"'{pk[1]}' cannot be both a Cray pointer and a Cray pointee")
 
         def _param_arm_type_cases(arm: CollectedDeclArm) -> list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]]:
             cat = intrinsic_category(arm.var_type)
@@ -1407,6 +1420,30 @@ class SemanticSolvePass(Pass):
                     or eid.kind in (EntityKind.PROCEDURE, EntityKind.SYNTHETIC, EntityKind.DERIVED_TYPE)
                 ):
                     storage_val: StorageBinding = NoStorage()
+                elif (scope_id, var_name) in cray_pointee_by_key:
+                    if (
+                        arm.is_allocatable
+                        or arm.is_pointer
+                        or arm.is_target
+                        or arm.is_save
+                        or (scope_id, var_name) in save_stmt_var_guards
+                        or arm.initializer_node is not None
+                    ):
+                        dc.error(
+                            "E_STORAGE_CONFLICT",
+                            f"Cray pointee '{var_name}' cannot have SAVE, ALLOCATABLE, POINTER, TARGET, or initializer",
+                        )
+                    if (scope_id, var_name) in scope_var_common or var_name in equiv_members_by_scope.get(scope_id, ()):
+                        dc.error(
+                            "E_STORAGE_CONFLICT",
+                            f"Cray pointee '{var_name}' cannot be in COMMON or EQUIVALENCE",
+                        )
+                    if (scope_id, var_name) in data_target_var_guards:
+                        dc.error(
+                            "E_STORAGE_CONFLICT",
+                            f"Cray pointee '{var_name}' cannot be initialized by DATA",
+                        )
+                    storage_val = StorageID(scope_id, StorageKind.CRAY_POINTEE, eid.declaration_node)
                 elif eq_root in comp_common:
                     cb_name = comp_common[eq_root]
                     cb_nid = scope_common_first_node[(scope_id, cb_name)]
@@ -1461,6 +1498,31 @@ class SemanticSolvePass(Pass):
                 arena, domain, tuple(storage_cases),
                 kind=CoverageEvidenceKind.SCOPE_RESOLUTION, input_ids=(eid,),
             )
+
+            if (scope_id, var_name) in cray_pointer_by_key:
+                if any(isinstance(sc.value, ShapeSpec) for sc in shape_gv.cases):
+                    dc.error("E_STORAGE_CONFLICT", f"Cray pointer '{var_name}' must be scalar")
+                ptr_is_int = all(
+                    isinstance(tc.value, IntrinsicTypeExpr) and tc.value.category is IntrinsicCategory.INTEGER
+                    for tc in type_gv.cases
+                )
+                if not ptr_is_int:
+                    dc.error("E_STORAGE_CONFLICT", f"Cray pointer '{var_name}' must have INTEGER type")
+                # Force default-kind or implicit Cray pointers to INTEGER(8) (pointer width)
+                if all(arm.var_type == "" for arm in arms) or any(
+                    isinstance(tc.value, IntrinsicTypeExpr)
+                    and tc.value.category is IntrinsicCategory.INTEGER
+                    and isinstance(tc.value.kind, DefaultKind)
+                    for tc in type_gv.cases
+                ):
+                    ptr_i8 = make_intrinsic_type(IntrinsicCategory.INTEGER, 8)
+                    type_gv = make_guarded_value(
+                        arena,
+                        domain,
+                        (GuardedCase(domain, ptr_i8, (arms[0].origin,)),),
+                        kind=CoverageEvidenceKind.SCOPE_RESOLUTION,
+                        input_ids=(eid,),
+                    )
 
             for label, gv in (("type", type_gv), ("role", role_gv), ("init", init_gv)):
                 if gv.conflict != arena.false():
@@ -2597,7 +2659,7 @@ class SemanticSolvePass(Pass):
                     "C_ASSOCIATED",
                 ):
                     res_t = make_intrinsic_type(IntrinsicCategory.LOGICAL, None)
-                elif fn_name in ("C_SIZEOF", "C_LOC", "C_FUNLOC"):
+                elif fn_name in ("C_SIZEOF", "C_LOC", "C_FUNLOC", "LOC", "MALLOC"):
                     res_t = make_intrinsic_type(IntrinsicCategory.INTEGER, 8)
             if res_t is None and fn_name in _POLYMORPHIC_ARG_INTRINSICS:
                 if fn_name in ("PACK", "UNPACK", "RESHAPE", "CSHIFT", "EOSHIFT", "TRANSPOSE", "MERGE", "SPREAD") and arg_facts:
@@ -2649,6 +2711,7 @@ class SemanticSolvePass(Pass):
                 "C_LOC",
                 "C_FUNLOC",
                 "LOC",
+                "MALLOC",
             ):
                 res_rank = 0
             elif fn_name in ("IEEE_IS_NAN", "IEEE_IS_FINITE", "IEEE_IS_NORMAL", "IEEE_VALUE", "IEEE_COPY_SIGN"):

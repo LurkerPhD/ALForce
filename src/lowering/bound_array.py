@@ -30,6 +30,7 @@ from src.cpp_ir.cpp_types import (
 )
 from src.cpp_ir.expressions import (
     CppAggregateInit,
+    CppBinaryOp,
     CppExpression,
     CppFortranArrayRef,
     CppFunctionCall,
@@ -38,12 +39,14 @@ from src.cpp_ir.expressions import (
     CppLiteral,
     CppMethodCall,
     CppParenExpr,
+    CppReinterpretCast,
     CppSliceRange,
     CppSliceRef,
     CppStaticCast,
     CppStringLiteral,
     CppSubstringRef,
     CppTemplateInstantiation,
+    CppUnaryOp,
     CppVariableRef,
 )
 from src.hir.bound_program import BoundProgram
@@ -378,6 +381,73 @@ def _lower_bound_int(
     return cast_to_c_int_if_wide(program, bid, be, int_width)
 
 
+def cray_pointee_info(
+    program: BoundProgram,
+    entity_id: EntityID,
+) -> tuple[EntityID, object] | None:
+    """Return (pointer_entity_id, StorageMember) if *entity_id* is a Cray pointee."""
+    from src.hir.semantic_values import StorageID, StorageKind
+
+    ent = program.entity(entity_id)
+    if not ent.declarations:
+        return None
+    for sc in ent.declarations[0].storage.cases:
+        if isinstance(sc.value, StorageID) and sc.value.kind is StorageKind.CRAY_POINTEE:
+            splan = program.storage_plan(sc.value)
+            if splan.members and isinstance(splan.members[0].alias_anchor, EntityID):
+                return (splan.members[0].alias_anchor, splan.members[0])
+    return None
+
+
+def cray_pointee_view_expr(
+    program: BoundProgram,
+    entity_id: EntityID,
+    int_width: int,
+    real_width: int,
+) -> CppExpression | None:
+    """Return live-dereferencing C++ view expression for a Cray pointee."""
+    from src.cpp_ir.emitter import emit_type
+    from src.hir.semantic_plans import NoShape, ShapeSpec, StorageMember
+
+    info = cray_pointee_info(program, entity_id)
+    if info is None:
+        return None
+    ptr_eid, mem_obj = info
+    assert isinstance(mem_obj, StorageMember)
+    ptr_name = program.names_for(ptr_eid)[0].emitted_name
+    texpr = mem_obj.type.cases[0].value
+    shape = mem_obj.shape.cases[0].value if mem_obj.shape.cases else NoShape()
+    ptr_uptr = CppStaticCast(target_type="uintptr_t", inner=CppVariableRef(name=ptr_name))
+
+    if isinstance(shape, ShapeSpec):
+        elem_cpp = emit_type(type_expr_to_cpp(texpr, int_width, real_width, program=program))
+        extents: list[CppExpression] = []
+        lbs: list[CppExpression] = []
+        for dim in shape.dimensions:
+            lo = int(dim.lower_value.cases[0].value) if dim.lower_value.cases else 1
+            hi = int(dim.upper_value.cases[0].value) if dim.upper_value.cases else lo
+            ext = max(1, hi - lo + 1)
+            extents.append(CppLiteral(value=str(ext), lit_type="INTEGER"))
+            lbs.append(CppLiteral(value=str(lo), lit_type="INTEGER"))
+        return CppTemplateInstantiation(
+            template_name=ARR_TEMPLATE,
+            template_args=[elem_cpp, str(len(extents))],
+            ctor_args=[
+                CppReinterpretCast(target_type=f"{elem_cpp}*", inner=ptr_uptr),
+                CppInitializerList(elements=extents),
+                CppInitializerList(elements=lbs),
+            ],
+        )
+
+    t_str = emit_type(type_expr_to_cpp(texpr, int_width, real_width, program=program))
+    return CppParenExpr(
+        inner=CppUnaryOp(
+            op="*",
+            operand=CppReinterpretCast(target_type=f"{t_str}*", inner=ptr_uptr),
+        )
+    )
+
+
 def lower_array_ref_or_call(
     program: BoundProgram,
     node_id: NodeID,
@@ -565,12 +635,52 @@ def lower_array_ref_or_call(
     )
     has_range = any(is_rng for is_rng, _e, _lo, _hi, _st in specs)
 
+    cray_view = cray_pointee_view_expr(program, eid, int_width, real_width)
     if not has_vector and not has_range:
         indices = [
             _lower_bound_int(program, expr_id, int_width, real_width, lower_expr, local_vars)
             for _ir, expr_id, _lo, _hi, _st in specs
             if expr_id is not None
         ]
+        if cray_view is not None:
+            info = cray_pointee_info(program, eid)
+            if info is not None:
+                from src.cpp_ir.emitter import emit_type
+                from src.hir.semantic_plans import ShapeForm, ShapeSpec, StorageMember
+
+                ptr_eid, mem_obj = info
+                assert isinstance(mem_obj, StorageMember)
+                shape_c = mem_obj.shape.cases[0].value if mem_obj.shape.cases else None
+                if (
+                    isinstance(shape_c, ShapeSpec)
+                    and len(indices) == 1
+                    and len(shape_c.dimensions) == 1
+                    and shape_c.form.cases
+                    and shape_c.form.cases[0].value is ShapeForm.ASSUMED_SIZE
+                ):
+                    ptr_name = program.names_for(ptr_eid)[0].emitted_name
+                    elem_cpp = emit_type(
+                        type_expr_to_cpp(mem_obj.type.cases[0].value, int_width, real_width, program=program)
+                    )
+                    lo0 = int(shape_c.dimensions[0].lower_value.cases[0].value) if shape_c.dimensions[0].lower_value.cases else 1
+                    idx_expr = (
+                        indices[0]
+                        if lo0 == 0
+                        else CppBinaryOp(
+                            left=indices[0],
+                            op=" - ",
+                            right=CppLiteral(value=str(lo0), lit_type="INTEGER"),
+                        )
+                    )
+                    ptr_cast = CppReinterpretCast(
+                        target_type=f"{elem_cpp}*",
+                        inner=CppStaticCast(target_type="uintptr_t", inner=CppVariableRef(name=ptr_name)),
+                    )
+                    return CppLiteral(
+                        value=f"({ptr_cast.render()})[{idx_expr.render()}]",
+                        lit_type="OTHER",
+                    )
+            return CppFunctionCall(name=cray_view.render(), args=indices, is_intrinsic=True)
         return CppFortranArrayRef(
             name=raw_base,
             safe_name=safe_name,
@@ -578,7 +688,9 @@ def lower_array_ref_or_call(
             module_name=mod_name,
         )
 
-    base_ref = CppVariableRef(name=raw_base, safe_name=safe_name, module_name=mod_name)
+    base_ref: CppExpression = cray_view if cray_view is not None else CppVariableRef(
+        name=raw_base, safe_name=safe_name, module_name=mod_name
+    )
 
     def _resolved_bound(
         dim_idx: int,

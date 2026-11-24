@@ -72,7 +72,55 @@ class NameExportPlanPass(Pass):
             )
 
         seen_type_names_by_file: dict[object, set[str]] = {}
-        for entity in builder.entities():
+        occupied_by_scope: dict[object, set[str]] = {}
+        for cbrec in builder.common_blocks():
+            cb_sym = f"{cbrec.block_name}_" if cbrec.block_name else "__BLNK__"
+            occupied_by_scope.setdefault(cbrec.scope_id.file_id, set()).add(cb_sym)
+
+        sorted_entities = sorted(
+            (ent for ent in builder.entities() if ent.entity_id.kind is not EntityKind.SYNTHETIC),
+            key=lambda ent: (
+                str(ent.entity_id.scope.file_id.key),
+                repr(ent.entity_id.scope.owner_node.structural_path),
+                builder.entity_name(ent.entity_id).lower(),
+                ent.entity_id.kind.value,
+                ent.entity_id.item_position,
+            ),
+        )
+        # Phase A: reserve all FIXED_ABI names in their namespace scope before ALLOCATED names.
+        fixed_names: dict[object, str] = {}
+        for entity in sorted_entities:
+            eid = entity.entity_id
+            if eid.kind is EntityKind.SYNTHETIC:
+                continue
+            raw_name = builder.entity_name(eid)
+            proc = procedures.get(eid)
+            if proc is not None and proc.module_name:
+                fixed_names[eid] = raw_name.lower()
+                occupied_by_scope.setdefault(eid.scope, set()).add(raw_name.lower())
+            elif proc is not None and proc.linkage is not LinkageKind.INTERNAL:
+                fixed_names[eid] = proc.fixed_abi_name
+                occupied_by_scope.setdefault(eid.scope.file_id, set()).add(proc.fixed_abi_name)
+            elif eid.scope.kind is ScopeKind.MODULE and eid.scope in units_by_scope and eid.kind is not EntityKind.DERIVED_TYPE:
+                decls = entity.declarations
+                is_comp = any(role.value.component for decl in decls for role in decl.role.cases)
+                if not is_comp:
+                    fixed_names[eid] = raw_name.lower()
+                    occupied_by_scope.setdefault(eid.scope, set()).add(raw_name.lower())
+
+        def _alloc_unique(ns_key: object, base: str) -> str:
+            used = occupied_by_scope.setdefault(ns_key, set())
+            if base not in used and not base.startswith("_f2c_"):
+                used.add(base)
+                return base
+            k = 1
+            while f"{base}_v{k}" in used:
+                k += 1
+            cand = f"{base}_v{k}"
+            used.add(cand)
+            return cand
+
+        for entity in sorted_entities:
             eid = entity.entity_id
             if eid.kind is EntityKind.SYNTHETIC:
                 continue
@@ -108,7 +156,7 @@ class NameExportPlanPass(Pass):
                 name_kind = NameKind.FIXED_ABI
                 vis_cases = [GuardedCase(domain, Visibility.EXPORTED, ())]
             elif proc is not None and proc.linkage is LinkageKind.INTERNAL:
-                emitted_name = abi.safe_ident(raw_name.lower())
+                emitted_name = _alloc_unique(eid.scope, abi.safe_ident(raw_name.lower()))
                 name_kind = NameKind.ALLOCATED
                 vis_cases = [GuardedCase(domain, Visibility.INTERNAL, ())]
             elif proc is not None:
@@ -130,7 +178,7 @@ class NameExportPlanPass(Pass):
                 if not vis_cases:
                     vis_cases = [GuardedCase(domain, Visibility.PRIVATE, ())]
             else:
-                emitted_name = abi.safe_ident(raw_name.lower())
+                emitted_name = _alloc_unique(eid.scope, abi.safe_ident(raw_name.lower()))
                 name_kind = NameKind.ALLOCATED
                 vis_cases = [GuardedCase(domain, Visibility.INTERNAL, ())]
             vis_gv = make_guarded_value(

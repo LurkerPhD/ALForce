@@ -361,6 +361,10 @@ def lower_bound_expr(
             raise ValueError(f"identifier node missing ReferenceID: {node_id}")
         bref = program.reference(ref_id)
         target_eid: EntityID = bref.targets.cases[0].value
+        from src.lowering.bound_array import cray_pointee_view_expr
+        cray_expr = cray_pointee_view_expr(program, target_eid, int_width, real_width)
+        if cray_expr is not None:
+            return cray_expr
         np = program.names_for(target_eid)[0]
         if target_eid.kind is EntityKind.SYNTHETIC or any(
             role.value.parameter

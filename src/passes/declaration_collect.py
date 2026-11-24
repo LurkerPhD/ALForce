@@ -13,6 +13,7 @@ from src.hir.guards import Proof
 from src.hir.semantic_builder import (
     CellKey,
     CollectedCommonBlockRecord,
+    CollectedCrayPointerRecord,
     CollectedDataStmtRecord,
     CollectedDeclArm,
     CollectedDerivedTypeRecord,
@@ -340,6 +341,7 @@ def _validate_decl_dims(
     *,
     is_dummy: bool = False,
     is_parameter: bool = False,
+    is_cray_pointee: bool = False,
 ) -> bool:
     if not dim_specs:
         return True
@@ -360,6 +362,8 @@ def _validate_decl_dims(
                 continue
             if spec.form_hint == "assumed_size" and idx == len(dim_specs) - 1:
                 continue
+        elif is_cray_pointee and spec.form_hint == "assumed_size" and idx == len(dim_specs) - 1:
+            continue
         elif is_parameter and spec.form_hint == "assumed_size":
             continue
         elif spec.form_hint == "explicit":
@@ -614,6 +618,19 @@ class DeclarationCollectPass(Pass):
             dummy_set = frozenset(unit.dummy_names) | frozenset(
                 dn for e in unit.entries for dn in e.dummy_names
             )
+            cray_pointee_names: set[str] = set()
+            for _ph_cp, _cid_cp in iter_unit_body_nodes(builder, unit_node):
+                _cn_cp = builder.source_node(_cid_cp)
+                _tg_cp = _cn_cp.node_id.structural_path[1] if len(_cn_cp.node_id.structural_path) > 1 else ""
+                if _tg_cp == "PointerStmt" and _cn_cp.fields:
+                    for _it_cp in _cn_cp.fields[0].items:
+                        if isinstance(_it_cp, SourceMappingValue):
+                            for _e_cp in _it_cp.entries:
+                                if _e_cp.key == "pointee" and isinstance(_e_cp.value, SourceScalarValue) and isinstance(_e_cp.value.value, str):
+                                    _pn_cp = _e_cp.value.value.strip().lower()
+                                    if _pn_cp:
+                                        cray_pointee_names.add(_pn_cp)
+            cray_pointee_set = frozenset(cray_pointee_names)
             seen_header_char_decl = False
             if unit.unit_kind == "Function" and unit.prefix_return_type:
                 norm_pr_type = normalize_derived_type_spelling(unit.prefix_return_type)
@@ -747,6 +764,108 @@ class DeclarationCollectPass(Pass):
                                     origin=child.origin,
                                 )
                             )
+                    return
+                if tag == "PointerStmt":
+                    ptr_guard = builder.node_guard(child_id)
+                    for pos, item in enumerate(child.fields[0].items if child.fields else ()):
+                        if not isinstance(item, SourceMappingValue):
+                            continue
+                        entries = {e.key: e.value for e in item.entries}
+                        ptr_v = entries.get("pointer")
+                        ptee_v = entries.get("pointee")
+                        if (
+                            not isinstance(ptr_v, SourceScalarValue)
+                            or not isinstance(ptr_v.value, str)
+                            or not isinstance(ptee_v, SourceScalarValue)
+                            or not isinstance(ptee_v.value, str)
+                        ):
+                            continue
+                        raw_ptr = ptr_v.value.strip()
+                        raw_ptee = ptee_v.value.strip()
+                        ptr_name = raw_ptr.lower()
+                        ptee_name = raw_ptee.lower()
+                        if not ptr_name or not ptee_name:
+                            continue
+                        dim_specs_list: list[SourceDimSpec] = []
+                        dims_v = entries.get("dims")
+                        if isinstance(dims_v, SourceSequenceValue):
+                            for d_item in dims_v.items:
+                                if not isinstance(d_item, SourceSequenceValue) or not d_item.items:
+                                    continue
+                                if len(d_item.items) == 1:
+                                    b0 = d_item.items[0]
+                                    if isinstance(b0, SourceScalarValue) and b0.value == "*":
+                                        dim_specs_list.append(
+                                            SourceDimSpec(lower_scalar=1, upper_scalar="*", form_hint="assumed_size")
+                                        )
+                                    elif isinstance(b0, SourceScalarValue) and isinstance(b0.value, int):
+                                        dim_specs_list.append(
+                                            SourceDimSpec(lower_scalar=1, upper_scalar=int(b0.value), form_hint="explicit")
+                                        )
+                                    elif isinstance(b0, SourceChild):
+                                        dim_specs_list.append(
+                                            SourceDimSpec(lower_scalar=1, upper_node=b0.node_id, form_hint="explicit")
+                                        )
+                                elif len(d_item.items) >= 2:
+                                    blo, bhi = d_item.items[0], d_item.items[-1]
+                                    lo_n = blo.node_id if isinstance(blo, SourceChild) else None
+                                    lo_s = blo.value if isinstance(blo, SourceScalarValue) and isinstance(blo.value, (int, str)) else None
+                                    hi_n = bhi.node_id if isinstance(bhi, SourceChild) else None
+                                    hi_s = bhi.value if isinstance(bhi, SourceScalarValue) and isinstance(bhi.value, (int, str)) else None
+                                    f_hint = "assumed_size" if hi_s == "*" else "explicit"
+                                    dim_specs_list.append(
+                                        SourceDimSpec(
+                                            lower_node=lo_n,
+                                            upper_node=hi_n,
+                                            lower_scalar=lo_s,
+                                            upper_scalar=hi_s,
+                                            form_hint=f_hint,
+                                        )
+                                    )
+                        dim_specs = tuple(dim_specs_list)
+                        builder.add_cray_pointer(
+                            CollectedCrayPointerRecord(
+                                scope_id=target_scope,
+                                node_id=child_id,
+                                pointer_name=ptr_name,
+                                pointee_name=ptee_name,
+                                dim_specs=dim_specs,
+                                guard=ptr_guard,
+                                origin=child.origin,
+                            )
+                        )
+                        if dim_specs:
+                            key = (target_scope, ptee_name)
+                            if key in entity_counter:
+                                ptee_eid, _preferred = entity_counter[key]
+                            else:
+                                ptee_eid = EntityID(
+                                    kind=EntityKind.DATA,
+                                    scope=target_scope,
+                                    declaration_node=child_id,
+                                    item_position=pos,
+                                )
+                                entity_counter[key] = (ptee_eid, raw_ptee)
+                                builder.set_entity_name(ptee_eid, raw_ptee)
+                            builder.add_decl_arm(
+                                CollectedDeclArm(
+                                    entity_id=ptee_eid,
+                                    scope_id=target_scope,
+                                    var_name=ptee_name,
+                                    guard=ptr_guard,
+                                    var_type="DIMENSION",
+                                    kind_value=0,
+                                    kind_name="",
+                                    kind_selector_node=None,
+                                    kind_selector_token="",
+                                    is_parameter=False,
+                                    initializer_node=None,
+                                    decl_node_id=child_id,
+                                    origin=child.origin,
+                                    dim_specs=dim_specs,
+                                )
+                            )
+                            builder.associate_node_record(child_id, ptee_eid)
                     return
                 if child.kind is not SourceNodeKind.DECLARATION:
                     return
@@ -1078,7 +1197,8 @@ class DeclarationCollectPass(Pass):
                             dc.error("E_UNSUP", str(err))
                             continue
                         if not _validate_decl_dims(builder, dim_specs, var_item.node_id, raw_name, dc,
-                                                   is_dummy=var_name in dummy_set):
+                                                   is_dummy=var_name in dummy_set,
+                                                   is_cray_pointee=var_name in cray_pointee_set):
                             continue
                         key = (target_scope, var_name)
                         if key in entity_counter:
@@ -1348,6 +1468,7 @@ class DeclarationCollectPass(Pass):
                         dc,
                         is_dummy=var_name in dummy_set,
                         is_parameter=is_parameter,
+                        is_cray_pointee=var_name in cray_pointee_set,
                     ):
                         continue
                     from_fn_hdr = False

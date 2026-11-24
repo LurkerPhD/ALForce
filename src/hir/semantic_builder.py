@@ -1210,6 +1210,19 @@ class CollectedEquivalenceGroupRecord:
     origin: OriginID
 
 
+@dataclass(frozen=True, slots=True)
+class CollectedCrayPointerRecord:
+    """One Cray POINTER(ptr, pointee) pair collected in a scope."""
+
+    scope_id: ScopeID
+    node_id: NodeID
+    pointer_name: str
+    pointee_name: str
+    dim_specs: tuple[SourceDimSpec, ...]
+    guard: GuardID
+    origin: OriginID
+
+
 def interface_type_str_to_expr(raw_type: str, char_len: int = 0) -> IntrinsicTypeExpr | None:
     """Parse an InterfaceBlock type string (e.g. 'INTEGER', 'REAL(8)', 'CHARACTER') into IntrinsicTypeExpr."""
     t = raw_type.strip().upper()
@@ -1358,6 +1371,7 @@ class SemanticBuilder:
     _data_stmt_records: list[CollectedDataStmtRecord] = field(default_factory=list)
     _common_blocks: list[CollectedCommonBlockRecord] = field(default_factory=list)
     _equivalence_groups: list[CollectedEquivalenceGroupRecord] = field(default_factory=list)
+    _cray_pointers: list[CollectedCrayPointerRecord] = field(default_factory=list)
     _solved_data_actions: dict[EntityID, tuple[GuardedValue[StorageAction], ...]] = field(default_factory=dict)
     _save_evidence: dict[EntityID, tuple[GuardedValue[SaveEvidenceKind], ...]] = field(default_factory=dict)
     _exports: dict[PlanID, ExportPlan] = field(default_factory=dict)
@@ -1756,6 +1770,18 @@ class SemanticBuilder:
     def equivalence_groups_for_scope(self, scope_id: ScopeID) -> tuple[CollectedEquivalenceGroupRecord, ...]:
         self._require_open_read()
         return tuple(r for r in self._equivalence_groups if r.scope_id == scope_id)
+
+    def add_cray_pointer(self, rec: CollectedCrayPointerRecord) -> None:
+        self._require_open_write("entities")
+        self._cray_pointers.append(rec)
+
+    def cray_pointers(self) -> tuple[CollectedCrayPointerRecord, ...]:
+        self._require_open_read()
+        return tuple(self._cray_pointers)
+
+    def cray_pointers_for_scope(self, scope_id: ScopeID) -> tuple[CollectedCrayPointerRecord, ...]:
+        self._require_open_read()
+        return tuple(r for r in self._cray_pointers if r.scope_id == scope_id)
 
     def set_solved_data_actions(
         self, entity_id: EntityID, actions: tuple[GuardedValue[StorageAction], ...]

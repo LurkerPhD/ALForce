@@ -2460,7 +2460,7 @@ def lower_bound_stmt(
         if blk_name:
             stmts.append(CppLabel(name=f"f2c_exit_{blk_name}"))
 
-    elif tag == "Equivalence":
+    elif tag in ("Equivalence", "PointerStmt"):
         stmts = []
 
     else:
@@ -2802,4 +2802,7 @@ def lower_scope_storage_bindings(
                         program, mem, f"{buf_name}.data()", int_width, real_width, iife_capture=iife_capture
                     )
                 )
+        elif skind is StorageKind.CRAY_POINTEE:
+            for mem in splan.members:
+                emitted.add(mem.entity)
     return stmts

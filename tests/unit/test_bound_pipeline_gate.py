@@ -3043,3 +3043,126 @@ def test_m8b_storage_association_negative_rejections(tmp_path: Path, fortran_src
     src.write_text(fortran_src, encoding="utf-8")
     _ctx, res, _ = _run_bound_pipeline(src, fail_fast=False)
     assert not res.ok
+
+
+def test_m8c_cray_pointer_scalar_array_and_rebind_runtime(tmp_path: Path) -> None:
+    """Verify M8.c Cray POINTER scalar/array/assumed-size, live rebind, and malloc/loc against gfortran."""
+    import shutil
+    import subprocess
+
+    src = tmp_path / "m8c_cray.f"
+    src.write_text(
+        """\
+      program main
+      integer a(4), b(4), s1, s2
+      integer aval(4), bval(*), sv
+      integer*8 mp, ap
+      integer mval(3)
+      pointer (ap, aval)
+      pointer (bp, bval)
+      pointer (sp, sv)
+      pointer (mp, mval)
+
+      a = (/10, 20, 30, 40/)
+      b = (/100, 200, 300, 400/)
+      s1 = 7
+      s2 = 99
+
+      ap = loc(a)
+      aval(2) = 25
+      ap = loc(b)
+      aval(3) = 305
+
+      bp = loc(b)
+      sp = loc(s1)
+      sv = sv + 1
+      sp = loc(s2)
+
+      mp = malloc(12)
+      mval(1) = 11
+      mval(2) = 22
+      mval(3) = 33
+
+      print *, a(2), b(3), bval(4), s1, sv, mval(1), mval(2), mval(3)
+      end
+""",
+        encoding="utf-8",
+    )
+    ctx, res, _ = _run_bound_pipeline(src)
+    assert res.ok, res.diagnostics.errors()
+    cpp_path = tmp_path / "m8c_cray.cpp"
+    h_path = tmp_path / "m8c_cray.h"
+    cpp_path.write_text(ctx._emitted[str(src)]["cpp"], encoding="utf-8")
+    h_path.write_text(ctx._emitted[str(src)]["h"], encoding="utf-8")
+    cpp_exe = tmp_path / "cpp_out"
+    comp = subprocess.run(
+        ["g++", "-std=c++17", "-I", str(REPO_ROOT / "src"), "-I", str(tmp_path), str(cpp_path), "-o", str(cpp_exe)],
+        capture_output=True,
+        text=True,
+    )
+    assert comp.returncode == 0, comp.stderr
+    cpp_run = subprocess.run([str(cpp_exe)], capture_output=True, text=True, check=True)
+    cpp_tokens = cpp_run.stdout.split()
+    assert cpp_tokens == ["25", "305", "400", "8", "99", "11", "22", "33"]
+
+    if shutil.which("gfortran"):
+        gf_exe = tmp_path / "gf_out"
+        subprocess.run(["gfortran", "-fcray-pointer", str(src), "-o", str(gf_exe)], check=True)
+        gf_run = subprocess.run([str(gf_exe)], capture_output=True, text=True, check=True)
+        assert cpp_tokens == gf_run.stdout.split()
+
+
+@pytest.mark.parametrize(
+    "fortran_src",
+    [
+        # Non-INTEGER Cray pointer
+        "      program p\n      real ptr\n      integer val\n      pointer (ptr, val)\n      end\n",
+        # Cray pointee in COMMON
+        "      program p\n      common /c/ val\n      integer val\n      pointer (ptr, val)\n      end\n",
+        # Cray pointee with SAVE
+        "      program p\n      integer val\n      save val\n      pointer (ptr, val)\n      end\n",
+        # Cray pointee initialized by DATA
+        "      program p\n      integer val\n      pointer (ptr, val)\n      data val /5/\n      end\n",
+        # Duplicate Cray pointee
+        "      program p\n      integer val\n      pointer (p1, val)\n      pointer (p2, val)\n      end\n",
+    ],
+)
+def test_m8c_cray_pointer_negative_rejections(tmp_path: Path, fortran_src: str) -> None:
+    """Verify M8.c rejects illegal Cray pointer/pointee declarations pre-seal."""
+    src = tmp_path / "m8c_neg.f"
+    src.write_text(fortran_src, encoding="utf-8")
+    _ctx, res, _ = _run_bound_pipeline(src, fail_fast=False)
+    assert not res.ok
+
+
+def test_m8c_name_plan_deterministic_and_collision_safe(tmp_path: Path) -> None:
+    """Verify NamePlan preserves fixed ABI names, escapes C++ keywords, and avoids collisions."""
+    from src.hir.semantic_plans import NameKind
+
+    src = tmp_path / "m8c_names.f90"
+    src.write_text(
+        """\
+module my_mod
+  implicit none
+  integer :: class = 3
+end module my_mod
+
+subroutine ext_sub(int, return)
+  use my_mod
+  implicit none
+  integer, intent(in) :: int
+  integer, intent(out) :: return
+  return = int + class
+end subroutine ext_sub
+""",
+        encoding="utf-8",
+    )
+    ctx, res, _ = _run_bound_pipeline(src)
+    assert res.ok, res.diagnostics.errors()
+    program = ctx.bound_program
+    assert program is not None
+    fixed_names = {np.emitted_name for np in program.names if np.name_kind is NameKind.FIXED_ABI}
+    assert "ext_sub_" in fixed_names
+    alloc_names = [np.emitted_name for np in program.names if np.name_kind is NameKind.ALLOCATED]
+    assert "int_" in alloc_names
+    assert "return_" in alloc_names

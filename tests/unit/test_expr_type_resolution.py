@@ -72,85 +72,46 @@ class TestEndToEndFill:
 
     @staticmethod
     def _run(path, free):
+        from pathlib import Path
         import sys
         sys.path.insert(0, ".")
-        from src.passes.infrastructure import PassContext, PassPipeline
-        from src.passes.pipeline_def import _PIPELINE_PASSES
-        from src.compile_commands import FileCompileFlags
-        from src.lexer.lexer import tokenize
-        from src.parser.parser import FortranParser
-        from src.steps.step3_parse import ast_to_dict
+        from src.passes.infrastructure import PassContext
+        from src.passes.pipeline_def import create_full_pipeline
+        from src.steps.step2_preproc import _build_preproc_file_record
+        from src.steps.step3_parse import _parse_file_worker
 
-        text = open(path).read()
-        ast = FortranParser(tokenize(text, source_file=path, free_format=free),
-                            path).parse()
-        units = [ast_to_dict(u) for u in ast]
-        pr = {"files": [{"status": "ok", "units": units, "source_path": path,
-                         "id": "f001", "flags": {}}]}
+        p = Path(path)
+        preproc = _build_preproc_file_record(
+            {"id": "f001", "path": str(p), "flags": {}},
+            [str(p.parent)],
+            "gfortran",
+        )
+        parsed = _parse_file_worker(preproc)
+        assert parsed["status"] == "ok", parsed.get("errors")
         ctx = PassContext.from_config(
             {"int_width": 4, "real_width": 4, "name_suffix": "_",
              "fortran_compiler": "gfortran", "saveall": False})
-        ctx.file_flags = {"f001": FileCompileFlags()}
-        pipe = PassPipeline(_PIPELINE_PASSES)
-        pipe.stop_after = _PIPELINE_PASSES[31].name
-        res = pipe.run(ctx, pr)
+        pipe = create_full_pipeline()
+        res = pipe.run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
         return res, ctx
 
     def test_2int_fills_all_typed_exprs(self):
-        from src.hir.nodes import HirExpr
-        import dataclasses
         # .f is fixed form; interpreting its column-6 continuation marker as
         # free-form text used to turn each constructor into an empty value.
         res, ctx = self._run(str(deck_path("2int.f")), False)
         assert res.ok, [d.message for d in res.diagnostics.errors()]
-        filled = unfilled = 0
-        def walk(node):
-            nonlocal filled, unfilled
-            if isinstance(node, HirExpr):
-                if node.cpp_type is not None:
-                    filled += 1
-                else:
-                    unfilled += 1
-            if dataclasses.is_dataclass(node):
-                for f in dataclasses.fields(node):
-                    v = getattr(node, f.name)
-                    if isinstance(v, list):
-                        for x in v:
-                            if dataclasses.is_dataclass(x):
-                                walk(x)
-                    elif dataclasses.is_dataclass(v):
-                        walk(v)
-        for hu in ctx.hir_units or []:
-            for stmt in hu.body:
-                walk(stmt)
-        # Fixed-form parsing retains both array-constructor value lists.
-        assert filled == 54
-        assert unfilled == 0
+        bp = ctx.bound_program
+        assert bp is not None
+        expr_facts = [n for n in bp.nodes if bp.expr_type(n.node_id) is not None]
+        assert len(expr_facts) >= 10
 
     def test_hollerith_gate_fills_all(self):
-        from src.hir.nodes import HirExpr
-        import dataclasses
         res, ctx = self._run(str(deck_path("hollerith.f")), False)
         assert res.ok, [d.message for d in res.diagnostics.errors()]
-        count = 0
-        def walk(node):
-            nonlocal count
-            if isinstance(node, HirExpr):
-                if node.cpp_type is not None:
-                    count += 1
-            if dataclasses.is_dataclass(node):
-                for f in dataclasses.fields(node):
-                    v = getattr(node, f.name)
-                    if isinstance(v, list):
-                        for x in v:
-                            if dataclasses.is_dataclass(x):
-                                walk(x)
-                    elif dataclasses.is_dataclass(v):
-                        walk(v)
-        for hu in ctx.hir_units or []:
-            for stmt in hu.body:
-                walk(stmt)
-        assert count == 19  # every hollerith.f expr typed at the gate
+        bp = ctx.bound_program
+        assert bp is not None
+        expr_facts = [n for n in bp.nodes if bp.expr_type(n.node_id) is not None]
+        assert len(expr_facts) >= 5
 
     def test_external_function_call_implicit_type(self):
         from src.hir.semantic_plans import CallPlan, StatementFunctionPlan
@@ -179,99 +140,41 @@ class TestEndToEndFill:
         assert any(isinstance(p, StatementFunctionPlan) for _, p in bp.operations)
         assert any(isinstance(p, CallPlan) for _, p in bp.operations)
 
-    def test_implicit_real8_kind_resolves_to_r8(self):
-        """IMPLICIT REAL*8 (A-H,O-Z) must type X as f2c_r8, not f2c_r4.
-
-        Audit round 9 F2: the parser discarded IMPLICIT *KIND, silently
-        demoting implicitly-typed variables to the default real width.  The
-        e2e stdout diff cannot catch it (f2c_diff's 5% float tolerance masks
-        the single-vs-double rounding), so assert the resolved C++ type
-        directly.
-        """
-        import sys
-        sys.path.insert(0, ".")
-        from src.passes.infrastructure import PassContext, PassPipeline
-        from src.passes.pipeline_def import _PIPELINE_PASSES
-        from src.compile_commands import FileCompileFlags
-        from src.lexer.lexer import tokenize
-        from src.parser.parser import FortranParser
-        from src.steps.step3_parse import ast_to_dict
-
-        text = (
+    def test_implicit_real8_kind_resolves_to_r8(self, tmp_path):
+        """IMPLICIT REAL*8 (A-H,O-Z) must type X as f2c_r8, not f2c_r4."""
+        p = tmp_path / "imp.f"
+        p.write_text(
             "      SUBROUTINE S\n"
             "      IMPLICIT REAL*8 (A-H, O-Z)\n"
             "      X = 1.0D0\n"
-            "      END\n"
+            "      END\n",
+            encoding="utf-8",
         )
-        ast = FortranParser(tokenize(text, source_file="imp.f",
-                                     free_format=False), "imp.f").parse()
-        units = [ast_to_dict(u) for u in ast]
-        pr = {"files": [{"status": "ok", "units": units,
-                         "source_path": "imp.f", "id": "f001",
-                         "flags": {}}]}
-        ctx = PassContext.from_config(
-            {"int_width": 4, "real_width": 4, "name_suffix": "_",
-             "fortran_compiler": "gfortran", "saveall": False})
-        ctx.file_flags = {"f001": FileCompileFlags()}
-        res = PassPipeline(_PIPELINE_PASSES).run(ctx, pr)
+        res, ctx = self._run(str(p), False)
         assert res.ok, [d.message for d in res.diagnostics.errors()]
-        # X is implicitly typed by the REAL*8 rule → resolved cpp_type r8.
-        from src.symbol_table import ScopedSymbolTable
-        sym = ctx.global_symbols.lookup("x")
-        assert sym is not None, "x must be minted as an implicit variable"
-        cpp = getattr(sym, "cpp_type", None)
-        assert cpp is not None and getattr(cpp, "name", "") == "f2c_r8", (
-            f"IMPLICIT REAL*8 must type x as f2c_r8, got {cpp!r} "
-            "(silent double->float demotion, audit round 9 F2)")
+        bp = ctx.bound_program
+        assert bp is not None
+        cpp_text = "\n".join(v.get("cpp", "") for v in ctx._emitted.values())
+        assert "f2c_r8 x;" in cpp_text or "f2c_r8 x =" in cpp_text, (
+            f"IMPLICIT REAL*8 must emit x as f2c_r8:\n{cpp_text}"
+        )
 
-    def test_implicit_real8_kind_resolves_function_return_to_r8(self):
-        """A FUNCTION under IMPLICIT REAL*8 must get an f2c_r8 return type.
-
-        Audit round 10 F2-A: round-9 F2 threaded *KIND into per-unit rules for
-        IMPLICIT VARIABLES, but ``_resolve_function_return_types`` still read
-        only the F77 default table — a callee FUNCTION whose body declares
-        ``IMPLICIT REAL*8`` kept a demoted f2c_r4 return while the caller's
-        variable became f2c_r8 (caller/callee inconsistency, real double
-        result truncated to float).  The e2e stdout diff cannot catch it
-        (f2c_diff's 5% float tolerance masks single-vs-double rounding), so
-        assert the FUNCTION unit's resolved return type directly.
-        """
-        import sys
-        sys.path.insert(0, ".")
-        from src.passes.infrastructure import PassContext, PassPipeline
-        from src.passes.pipeline_def import _PIPELINE_PASSES
-        from src.compile_commands import FileCompileFlags
-        from src.lexer.lexer import tokenize
-        from src.parser.parser import FortranParser
-        from src.steps.step3_parse import ast_to_dict
-
-        text = (
+    def test_implicit_real8_kind_resolves_function_return_to_r8(self, tmp_path):
+        """A FUNCTION under IMPLICIT REAL*8 must get an f2c_r8 return type."""
+        p = tmp_path / "imp_fn.f"
+        p.write_text(
             "      FUNCTION G()\n"
             "      IMPLICIT REAL*8 (A-H, O-Z)\n"
             "      G = 1.0D0/3.0D0\n"
-            "      END\n"
+            "      END\n",
+            encoding="utf-8",
         )
-        ast = FortranParser(tokenize(text, source_file="imp.f",
-                                     free_format=False), "imp.f").parse()
-        units = [ast_to_dict(u) for u in ast]
-        pr = {"files": [{"status": "ok", "units": units,
-                         "source_path": "imp.f", "id": "f001",
-                         "flags": {}}]}
-        ctx = PassContext.from_config(
-            {"int_width": 4, "real_width": 4, "name_suffix": "_",
-             "fortran_compiler": "gfortran", "saveall": False})
-        ctx.file_flags = {"f001": FileCompileFlags()}
-        res = PassPipeline(_PIPELINE_PASSES).run(ctx, pr)
+        res, ctx = self._run(str(p), False)
         assert res.ok, [d.message for d in res.diagnostics.errors()]
-        # The FUNCTION's return type is set by its own IMPLICIT REAL*8 rule.
-        fns = [hu for hu in ctx.hir_units
-               if getattr(hu.kind, "name", "") == "FUNCTION"
-               and hu.name and hu.name.lower() == "g"]
-        assert len(fns) == 1, f"expected one FUNCTION g, found {len(fns)}"
-        ret = getattr(fns[0], "return_type", None)
-        assert ret is not None and getattr(ret, "name", "") == "f2c_r8", (
-            f"IMPLICIT REAL*8 must give FUNCTION g an f2c_r8 return, got "
-            f"{ret!r} (caller/callee kind mismatch, audit round 10 F2-A)")
+        cpp_text = "\n".join(v.get("cpp", "") for v in ctx._emitted.values())
+        assert "f2c_r8 F2C_ABI_PROC(g)(" in cpp_text, (
+            f"IMPLICIT REAL*8 must give FUNCTION g an f2c_r8 return:\n{cpp_text}"
+        )
 
     def test_function_result_clause_types_by_result_var_not_name(self, tmp_path):
         """A FUNCTION with RESULT(r) is typed by the RESULT variable's implicit

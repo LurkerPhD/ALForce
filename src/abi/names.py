@@ -829,3 +829,13 @@ def hoisted_param_name(unit_name: str, name: str) -> str:
     through ``F2C_ABI_MODULE``.
     """
     return f"_f2c_pconst_{unit_name}_{name}"
+
+
+def is_internal_temp_name(name: str) -> bool:
+    """Return True if *name* uses the internal ``_f2c_`` ABI temporary prefix."""
+    return name.startswith("_f2c_")
+
+
+def raw_byte_buffer_type_name(byte_count: int) -> str:
+    """Return the C++ ``std::array<char, N>`` type spelling for raw storage buffers."""
+    return f"std::array<char, {max(1, byte_count)}>"

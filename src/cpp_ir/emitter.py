@@ -2957,7 +2957,8 @@ def _module_var_type_text(t: CppType) -> str:
 
 def _reference_type_text(t: CppReferenceType) -> str:
     """``<module variable type>&`` — the type of a storage-association view."""
-    return f"{_module_var_type_text(t.pointee_type)}&"
+    ref_op = "&&" if t.is_rvalue else "&"
+    return f"{_module_var_type_text(t.pointee_type)}{ref_op}"
 
 
 def _emit_header_global_vars(tu: CppTranslationUnit, lines: List[str]) -> None:

@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import re
 
-from src.abi.names import default_int_type_name
+from src.abi.names import default_int_type_name, raw_byte_buffer_type_name
 from src.ast_nodes import NodeType
 from src.cpp_ir.analysis import body_defines_label, body_has_goto_to
 from src.cpp_ir.cpp_types import (
@@ -273,7 +273,8 @@ def _lower_body_fields(
             out,
             state=state,
         )
-    return out
+    from src.lowering.bound_omp import reattach_pending_omp_directives
+    return reattach_pending_omp_directives(out)
 
 
 def _fortran_fmt_to_cpp(fmt: str) -> str:
@@ -1461,7 +1462,7 @@ def _lower_where_branch_stmts(
                 prelude_stmts.append(
                     CppVarDecl(
                         name=lhs_tmp,
-                        type=CppNamedType(name="auto&&"),
+                        type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0), is_rvalue=True),
                         init_expr=lhs_arr,
                     )
                 )
@@ -2785,6 +2786,7 @@ def lower_bound_stmt(
             internal_file_array = False
             internal_file_lo: int | CppExpression | None = None
             internal_file_hi: int | CppExpression | None = None
+            is_std_unit = False
             ifile_f = source_single_field(syntax, "internal_file")
             if isinstance(ifile_f, SourceChild):
                 ifile_e = lower_bound_expr(
@@ -2806,6 +2808,15 @@ def lower_bound_stmt(
                     cpp_unit = ifile_e.render()
             elif source_scalar_str(syntax, "internal_file"):
                 internal_file_name = source_scalar_str(syntax, "internal_file").strip().lower()
+            else:
+                uf_chk = source_single_field(syntax, "unit")
+                if isinstance(uf_chk, SourceScalarValue):
+                    if isinstance(uf_chk.value, int):
+                        is_std_unit = uf_chk.value in (5, 6)
+                    elif isinstance(uf_chk.value, str):
+                        is_std_unit = uf_chk.value.strip() in ("", "*", "5", "6")
+                else:
+                    is_std_unit = default_u in ("5", "6")
 
             is_unformatted = (
                 io_type in ("WRITE", "READ")
@@ -2813,7 +2824,7 @@ def lower_bound_stmt(
                 and fmt_expr_c is None
                 and (io_plan is None or not io_plan.resolved_format_text)
                 and raw_fmt == ""
-                and cpp_unit not in ("*", "5", "6")
+                and not is_std_unit
                 and internal_file_name is None
             )
 
@@ -3243,6 +3254,10 @@ def lower_bound_stmt(
         stmts = _lower_associate_construct(
             program, arena, syntax, int_width, real_width, emitted_entities, active_state
         )
+
+    elif tag == "OmpDirective":
+        from src.lowering.bound_omp import lower_omp_directive
+        stmts = lower_omp_directive(source_scalar_str(syntax, "payload"))
 
     elif tag == "Goto":
         if source_scalar_bool(syntax, "is_assigned", False):
@@ -3751,7 +3766,7 @@ def lower_scope_storage_bindings(
                 stmts.append(
                     CppVarDecl(
                         name=buf_name,
-                        type=CppNamedType(name=f"std::array<char, {max(1, sz)}>"),
+                        type=CppTemplateType(kind="raw_byte_buffer", name=raw_byte_buffer_type_name(sz)),
                         is_static=(splan.lifetime is StorageLifetime.SAVED),
                         alignas=str(align) if align > 1 else "",
                         init_expr=CppInitializerList(elements=[]),
@@ -3777,7 +3792,7 @@ def lower_scope_storage_bindings(
             stmts.append(
                 CppVarDecl(
                     name=buf_name,
-                    type=CppNamedType(name=f"std::array<char, {max(1, sz)}>"),
+                    type=CppTemplateType(kind="raw_byte_buffer", name=raw_byte_buffer_type_name(sz)),
                     alignas=str(align) if align > 1 else "",
                     init_expr=CppInitializerList(elements=[]),
                 )

@@ -136,13 +136,10 @@ class TestUseCycleDetection:
 
 
 class TestPipelineWiring:
-    def test_visibility_wired_through_ast_to_hir(self):
-        # Full pipeline from dict AST: private_default/public_names must
-        # survive AST → HIR and reach ModuleUsePass.
+    def test_visibility_wired_through_ast_to_hir(self, tmp_path):
         from src.passes.pipeline_def import create_full_pipeline
-        from src.parser.parser import FortranParser
-        from src.lexer.lexer import tokenize
-        from src.steps.step3_parse import ast_to_dict
+        from src.steps.step2_preproc import _build_preproc_file_record
+        from src.steps.step3_parse import _parse_file_worker
 
         src = (
             "module m\n"
@@ -158,20 +155,29 @@ class TestPipelineWiring:
             "  x = pub\n"
             "end program p\n"
         )
-        toks = tokenize(src, "t.f90", free_format=True)
-        p = FortranParser(toks)
-        units = [ast_to_dict(u) for u in p.parse()]
-        parse_result = {
-            "files": [{"status": "ok", "source_path": "t.f90", "id": "t",
-                       "units": units}]
-        }
+        p = tmp_path / "t.f90"
+        p.write_text(src, encoding="utf-8")
+        preproc = _build_preproc_file_record(
+            {"id": "t", "path": str(p), "flags": {}},
+            [str(tmp_path)],
+            "gfortran",
+        )
+        parsed = _parse_file_worker(preproc)
+        assert parsed["status"] == "ok", parsed.get("errors")
         ctx = PassContext()
-        pipe = create_full_pipeline()
-        pipe.run(ctx, parse_result)
-        assert ctx.module_visibility["m"]["pub"] == "public"
-        assert ctx.module_visibility["m"]["secret"] == "private"
-        imports = set()
-        for names in ctx.module_use_map.values():
-            imports.update(names)
-        assert "pub" in imports
-        assert "secret" not in imports
+        res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
+        assert res.ok, [d.message for d in res.diagnostics.errors()]
+
+        bad = tmp_path / "t_bad.f90"
+        bad.write_text(
+            src.replace("  integer :: x\n  x = pub", "  implicit none\n  integer :: x\n  x = secret"),
+            encoding="utf-8",
+        )
+        bad_pre = _build_preproc_file_record(
+            {"id": "t_bad", "path": str(bad), "flags": {}},
+            [str(tmp_path)],
+            "gfortran",
+        )
+        bad_parsed = _parse_file_worker(bad_pre)
+        bad_res = create_full_pipeline().run(PassContext(), {"step": "parse", "files": [bad_parsed]}, fail_fast=False)
+        assert not bad_res.ok

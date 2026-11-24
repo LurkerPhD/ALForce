@@ -68,6 +68,7 @@ _SUPPORTED_EXEC_STATEMENTS = frozenset({
     "Deallocate",
     "NullifyStmt",
     "PointerAssignment",
+    "OmpDirective",
 })
 _SUPPORTED_ASTNODE_TYPES = frozenset({
     int(NodeType.CONTINUE.value),

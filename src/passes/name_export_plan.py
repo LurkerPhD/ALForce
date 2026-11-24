@@ -109,8 +109,10 @@ class NameExportPlanPass(Pass):
                     occupied_by_scope.setdefault(eid.scope, set()).add(raw_name.lower())
 
         def _alloc_unique(ns_key: object, base: str) -> str:
+            from src.abi.names import is_internal_temp_name
+
             used = occupied_by_scope.setdefault(ns_key, set())
-            if base not in used and not base.startswith("_f2c_"):
+            if base not in used and not is_internal_temp_name(base):
                 used.add(base)
                 return base
             k = 1

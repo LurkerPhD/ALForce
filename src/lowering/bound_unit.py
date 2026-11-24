@@ -5,8 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 
 from src.abi.calling import param_void_ptr_name
+from src.abi.names import raw_byte_buffer_type_name
 from src.cpp_ir.emitter import emit_fwd_decl
-from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType, CppNamedType
+from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType, CppNamedType, CppTemplateType
 from src.cpp_ir.expressions import CppIifeExpr, CppLiteral
 from src.cpp_ir.nodes import (
     CppExternBlock,
@@ -380,7 +381,10 @@ def lower_bound_program(
                             global_vars.append(
                                 CppGlobalVar(
                                     name=eq_hname,
-                                    type=CppNamedType(name=f"std::array<char, {max(1, eq_sz)}>"),
+                                    type=CppTemplateType(
+                                        kind="raw_byte_buffer",
+                                        name=raw_byte_buffer_type_name(eq_sz),
+                                    ),
                                     is_extern=False,
                                     is_static=True,
                                     alignas=str(eq_al) if eq_al > 1 else "",
@@ -546,6 +550,9 @@ def lower_bound_program(
                         target,
                         state=state,
                     )
+
+            from src.lowering.bound_omp import reattach_pending_omp_directives
+            exec_stmts = reattach_pending_omp_directives(exec_stmts)
 
             implicit_stmts = lower_bound_implicit_decls(
                 program, root_id, int_width, real_width, emitted_entities, state=state

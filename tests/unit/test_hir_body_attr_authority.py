@@ -66,6 +66,7 @@ _WRAPPER_BODY_NAMES = {"cases", "else_if_blocks", "elsewhere"}
 # tests/unit/test_cpp_stmt_body_attrs.py instead.
 _EXEMPT = {
     "hir/nodes.py",
+    "hir/source_model.py",
     "cpp_ir/nodes.py",
     "passes/hir_utils.py",
 }

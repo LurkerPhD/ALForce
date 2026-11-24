@@ -128,9 +128,12 @@ def _iter_nested_stmt_ids(builder: SemanticBuilder, item: object, out: list[Node
         st = node.node_id.structural_path
         tag = str(st[1]) if len(st) > 1 else ""
         if tag == "IfBlock":
-            for fld_name in ("then_body", "else_if_blocks", "else_body"):
-                for sub in source_field(node, fld_name):
-                    _iter_nested_stmt_ids(builder, sub, out)
+            for sub in source_field(node, "then_body"):
+                _iter_nested_stmt_ids(builder, sub, out)
+            for sub in source_field(node, "else_if_blocks"):
+                _iter_nested_stmt_ids(builder, sub, out)
+            for sub in source_field(node, "else_body"):
+                _iter_nested_stmt_ids(builder, sub, out)
         elif tag == "DoLoop":
             for sub in source_field(node, "body"):
                 _iter_nested_stmt_ids(builder, sub, out)

@@ -79,6 +79,7 @@ class FortranASTToHIRPass(Pass):
         "source_file_paths",
         "abi_target",
         "mixed_build",
+        "external_module_file_ids",
     }
 
     def __init__(self) -> None:

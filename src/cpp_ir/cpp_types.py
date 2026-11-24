@@ -576,6 +576,7 @@ class CppReferenceType(CppType):
     type name (architecture: C++ syntax decisions live in the emitter).
     """
     pointee_type: CppType = field(default_factory=CppFundamentalType)
+    is_rvalue: bool = False
 
 
 # ── Runtime template types ──────────────────────────────────────────

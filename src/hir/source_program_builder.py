@@ -2161,8 +2161,12 @@ def build_source_program(
                 if first_child is None:
                     raise ValueError("guarded actual has no expression source node")
                 expression_origin = nodes[first_child.node_id].origin
-            token_index = next((index for index, token in enumerate(source_tokens)
-                                if token.origin == expression_origin), None)
+            token_index = (
+                None
+                if expression_origin == inherited
+                else next((index for index, token in enumerate(source_tokens)
+                           if token.origin == expression_origin), None)
+            )
             prefix = _actual_prefix_tokens(source_tokens, token_index)
             keyword = _actual_keyword(prefix)
             expected_keyword = keyword_by_index.get(ordinal)

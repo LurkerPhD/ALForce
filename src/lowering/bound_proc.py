@@ -639,6 +639,8 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                 execution.append(CppLabel(name=f'_f2c_entry_{e_idx}'))
         if entry_index >= 0:
             execution.insert(0, CppGoto(name=f'_f2c_entry_{entry_index}'))
+        from src.lowering.bound_omp import reattach_pending_omp_directives
+        execution = reattach_pending_omp_directives(execution)
     else:
         raise ValueError('procedure has no source-order body')
     implicit = lower_bound_implicit_decls(program, unit_node_id, int_width, real_width, emitted, state=state)

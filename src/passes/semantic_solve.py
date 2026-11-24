@@ -4037,9 +4037,12 @@ class SemanticSolvePass(Pass):
                             "IF condition must have LOGICAL type",
                             node_id=child_id,
                         )
-                for fld_name in ("then_body", "else_if_blocks", "else_body"):
-                    for item in source_field(stmt, fld_name):
-                        solve_stmt_field_value(scope_id, item, seen_stmts, local_types)
+                for item in source_field(stmt, "then_body"):
+                    solve_stmt_field_value(scope_id, item, seen_stmts, local_types)
+                for item in source_field(stmt, "else_if_blocks"):
+                    solve_stmt_field_value(scope_id, item, seen_stmts, local_types)
+                for item in source_field(stmt, "else_body"):
+                    solve_stmt_field_value(scope_id, item, seen_stmts, local_types)
             elif tag == "DoLoop":
                 if source_scalar_bool(stmt, "is_do_while", False):
                     wcond = source_single_field(stmt, "while_condition")
@@ -4210,6 +4213,8 @@ class SemanticSolvePass(Pass):
                                 assoc_locals[aname] = tf  # type: ignore[assignment]
                 for item in source_field(stmt, "body"):
                     solve_stmt_field_value(scope_id, item, seen_stmts, assoc_locals)
+            elif tag == "OmpDirective":
+                pass
             elif tag == "ComputedGoto":
                 expr_f = source_single_field(stmt, "expression")
                 if isinstance(expr_f, SourceChild):

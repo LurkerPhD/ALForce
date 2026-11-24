@@ -2327,3 +2327,13 @@ def test_context_divergent_unit_resets_guard_for_trailing_units_with_same_macro(
                 isinstance(stmt, dict) and "choice_key" in stmt
                 for stmt in unit["body"]
             ), (label, unit)
+
+
+def test_guarded_parser_no_deepcopy_or_transitional_open_routes() -> None:
+    """Enforce M3/M4: no deepcopy and no transitional _parse_open_if_choice/_parse_open_do_choice."""
+    from pathlib import Path
+
+    guarded_src = (Path(__file__).resolve().parents[2] / "src" / "parser" / "guarded.py").read_text(encoding="utf-8")
+    assert "deepcopy" not in guarded_src
+    assert "def _parse_open_if_choice" not in guarded_src
+    assert "def _parse_open_do_choice" not in guarded_src

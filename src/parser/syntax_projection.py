@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Callable, cast
 
 from src.ast_nodes import (
+    Allocate,
     ArithmeticIf,
     ArrayConstructor,
     ArrayRef,
@@ -17,10 +18,12 @@ from src.ast_nodes import (
     BlockData,
     Call,
     ComputedGoto,
+    CppDirective,
     DataStmt,
     Deallocate,
     Declaration,
     DoLoop,
+    Format,
     Function,
     FunctionCall,
     Goto,
@@ -28,11 +31,13 @@ from src.ast_nodes import (
     IfBlock,
     ImpliedDo,
     ImportStmt,
+    IoStatement,
     Literal,
     MemberAccess,
     Module,
     NodeType,
     NullifyStmt,
+    OmpDirective,
     PointerAssignment,
     Program,
     Return,
@@ -166,6 +171,7 @@ def _apply_length_selector(
 
 _AST_NODE_TYPES: dict[SourceSyntaxClass, Callable[..., Any]] = {
     SourceSyntaxClass.ACCESSIBILITYSTMT: AccessibilityStmt,
+    SourceSyntaxClass.ALLOCATE: Allocate,
     SourceSyntaxClass.ARITHMETICIF: ArithmeticIf,
     SourceSyntaxClass.ASTNODE: ASTNode,
     SourceSyntaxClass.ARRAYCONSTRUCTOR: ArrayConstructor,
@@ -178,11 +184,13 @@ _AST_NODE_TYPES: dict[SourceSyntaxClass, Callable[..., Any]] = {
     SourceSyntaxClass.BLOCKDATA: BlockData,
     SourceSyntaxClass.CALL: Call,
     SourceSyntaxClass.COMPUTEDGOTO: ComputedGoto,
+    SourceSyntaxClass.CPPDIRECTIVE: CppDirective,
     SourceSyntaxClass.DATASTMT: DataStmt,
     SourceSyntaxClass.DEALLOCATE: Deallocate,
     SourceSyntaxClass.DECLARATION: Declaration,
     SourceSyntaxClass.DOLOOP: DoLoop,
     SourceSyntaxClass.EQUIVALENCE: lambda **kw: {"__type__": "Equivalence", **kw},
+    SourceSyntaxClass.FORMAT: Format,
     SourceSyntaxClass.FUNCTION: Function,
     SourceSyntaxClass.FUNCTIONCALL: FunctionCall,
     SourceSyntaxClass.GOTO: Goto,
@@ -190,10 +198,12 @@ _AST_NODE_TYPES: dict[SourceSyntaxClass, Callable[..., Any]] = {
     SourceSyntaxClass.IFBLOCK: IfBlock,
     SourceSyntaxClass.IMPLIEDDO: ImpliedDo,
     SourceSyntaxClass.IMPORTSTMT: ImportStmt,
+    SourceSyntaxClass.IOSTATEMENT: IoStatement,
     SourceSyntaxClass.LITERAL: Literal,
     SourceSyntaxClass.MEMBERACCESS: MemberAccess,
     SourceSyntaxClass.MODULE: Module,
     SourceSyntaxClass.NULLIFYSTMT: NullifyStmt,
+    SourceSyntaxClass.OMPDIRECTIVE: OmpDirective,
     SourceSyntaxClass.POINTERASSIGNMENT: PointerAssignment,
     SourceSyntaxClass.PROGRAM: Program,
     SourceSyntaxClass.RETURN: Return,
@@ -209,6 +219,7 @@ _AST_NODE_TYPES: dict[SourceSyntaxClass, Callable[..., Any]] = {
 
 _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
     SourceSyntaxClass.ACCESSIBILITYSTMT: frozenset({"access", "names"}),
+    SourceSyntaxClass.ALLOCATE: frozenset({"allocations", "stat_var", "source", "mold", "errmsg"}),
     SourceSyntaxClass.ARITHMETICIF: frozenset({"expression", "neg_label", "zero_label", "pos_label"}),
     SourceSyntaxClass.ASTNODE: frozenset({"node_type"}),
     SourceSyntaxClass.ARRAYCONSTRUCTOR: frozenset({"values", "type_spec"}),
@@ -224,6 +235,7 @@ _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
         "keyword_args", "called_via", "paren_args", "by_val_args",
     }),
     SourceSyntaxClass.COMPUTEDGOTO: frozenset({"labels", "expression"}),
+    SourceSyntaxClass.CPPDIRECTIVE: frozenset({"text"}),
     SourceSyntaxClass.DATASTMT: frozenset({
         "targets", "values", "groups", "target_groups", "value_groups",
     }),
@@ -236,6 +248,7 @@ _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
         "is_do_while", "while_condition", "construct_name",
     }),
     SourceSyntaxClass.EQUIVALENCE: frozenset({"groups"}),
+    SourceSyntaxClass.FORMAT: frozenset({"format_string", "items"}),
     SourceSyntaxClass.FUNCTION: frozenset({
         "name", "params", "body", "contains", "entries", "return_type",
         "return_kind", "is_elemental", "is_pure", "is_bind_c",
@@ -253,6 +266,9 @@ _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
     }),
     SourceSyntaxClass.IMPLIEDDO: frozenset({"body", "var", "start", "end", "step"}),
     SourceSyntaxClass.IMPORTSTMT: frozenset({"mode", "names"}),
+    SourceSyntaxClass.IOSTATEMENT: frozenset(
+        SOURCE_AST_FIELD_REGISTRY[SourceSyntaxClass.IOSTATEMENT]
+    ) - frozenset({"node_type", "line", "col", "source_file", "label"}),
     SourceSyntaxClass.LITERAL: frozenset({
         "value", "lit_type", "raw", "kind", "kind_name",
     }),
@@ -261,6 +277,7 @@ _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
         "name", "body", "contains", "private_default", "private_names", "public_names",
     }),
     SourceSyntaxClass.NULLIFYSTMT: frozenset({"targets"}),
+    SourceSyntaxClass.OMPDIRECTIVE: frozenset({"payload"}),
     SourceSyntaxClass.POINTERASSIGNMENT: frozenset({"target", "value"}),
     SourceSyntaxClass.PROGRAM: frozenset({"name", "body", "contains"}),
     SourceSyntaxClass.RETURN: frozenset({"alternate_index", "alternate_var"}),
@@ -407,7 +424,7 @@ def _project_value(
                         ([{"low": s[0], "high": s[1]} for s in c[0]], c[1])
                         for c in kwargs["cases"]
                     ]
-                if node.syntax_class is SourceSyntaxClass.DEALLOCATE and "allocations" in kwargs:
+                if node.syntax_class in (SourceSyntaxClass.DEALLOCATE, SourceSyntaxClass.ALLOCATE) and "allocations" in kwargs:
                     kwargs["allocations"] = [
                         {"name": a[0], "shape": a[1], "target": a[2]}
                         for a in kwargs["allocations"]

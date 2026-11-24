@@ -229,3 +229,54 @@ end subroutine g
     gm, gc, gsc = _canonical_machine(tmp_path, gsrc)
     gcomp = UnitKernel().parse_program_file(gm, gc, gsc, gm.guards.true())
     assert len(gcomp) == 1
+
+
+def test_unit_kernel_m3c3_io_format_allocate_omp_and_implicit_program(tmp_path) -> None:
+    """I/O statements, FORMAT, ALLOCATE, OMP directives, and implicit main PROGRAM."""
+    from src.ast_nodes import Allocate, Format, IoStatement, OmpDirective
+
+    src = """\
+integer :: x, ios
+integer, allocatable :: a(:)
+allocate (a(10), stat=ios)
+!$omp parallel do
+do x = 1, 10
+  a(x) = x
+end do
+print *, x, ios
+open (10, file='a.txt', status='old')
+write (10, 100) x
+100 format (I5)
+read (*, *, iostat=ios) x
+close (10)
+"""
+    machine, cursor, lexical_scope = _ast_machine(src)
+    completed = UnitKernel().parse_program_file(
+        machine, cursor, lexical_scope, machine.guards.true())
+    assert len(completed) == 1
+    units = machine.project_completed_result(completed[0])
+    assert len(units) == 1
+    prog = units[0]
+    assert isinstance(prog, Program) and prog.name == "main"
+    assert any(isinstance(s, Allocate) and s.stat_var == "ios" for s in prog.body)
+    assert any(isinstance(s, OmpDirective) and "parallel do" in s.payload.lower() for s in prog.body)
+    assert any(isinstance(s, IoStatement) and s.io_type == "PRINT" and s.fmt == "*" for s in prog.body)
+    assert any(isinstance(s, IoStatement) and s.io_type == "OPEN" for s in prog.body)
+    assert any(isinstance(s, Format) and s.label == 100 for s in prog.body)
+    assert any(isinstance(s, IoStatement) and s.io_type == "READ" and s.iostat_var == "ios" for s in prog.body)
+    assert any(isinstance(s, IoStatement) and s.io_type == "CLOSE" for s in prog.body)
+
+    # Guarded #ifdef around PRINT statement
+    gsrc = """\
+program g_io
+  integer :: x
+#ifdef DBG
+  print *, x
+#else
+  write (*, *) x
+#endif
+end program g_io
+"""
+    gm, gc, gsc = _canonical_machine(tmp_path, gsrc)
+    gcomp = UnitKernel().parse_program_file(gm, gc, gsc, gm.guards.true())
+    assert len(gcomp) == 1

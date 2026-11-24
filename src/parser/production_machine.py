@@ -116,6 +116,8 @@ class ProductionID(Enum):
     PARSE_DECLARATION = "parse_declaration"
     PARSE_UNIT = "parse_unit"
     PARSE_PROGRAM_FILE = "parse_program_file"
+    PARSE_IO_STMT = "parse_io_stmt"
+    PARSE_ALLOCATE_STMT = "parse_allocate_stmt"
 
 
 class CallSiteID(Enum):
@@ -171,6 +173,9 @@ class CallSiteID(Enum):
     UNIT_BODY_STMT = "unit_body_stmt"
     UNIT_CONTAINED = "unit_contained"
     PROGRAM_UNIT = "program_unit"
+    IO_SPEC_EXPR = "io_spec_expr"
+    IO_LIST_ITEM = "io_list_item"
+    ALLOCATE_ITEM = "allocate_item"
 
 
 class ControlKind(Enum):
@@ -388,6 +393,9 @@ _CALL_SITE_RETURN_PORT = {
     CallSiteID.UNIT_BODY_STMT: ReturnPortID.STATEMENT_RESULT,
     CallSiteID.UNIT_CONTAINED: ReturnPortID.STATEMENT_RESULT,
     CallSiteID.PROGRAM_UNIT: ReturnPortID.STATEMENT_RESULT,
+    CallSiteID.IO_SPEC_EXPR: ReturnPortID.EXPRESSION_PRIMARY,
+    CallSiteID.IO_LIST_ITEM: ReturnPortID.EXPRESSION_PRIMARY,
+    CallSiteID.ALLOCATE_ITEM: ReturnPortID.EXPRESSION_PRIMARY,
 }
 
 
@@ -1370,12 +1378,90 @@ class ProgramFileFrame(_EvolvableFrame):
             raise TypeError("program-file units must retain typed syntax")
 
 
+class IoStmtPhase(Enum):
+    ENTER = "enter"
+    PRINT_FMT = "print_fmt"
+    SPEC_LIST = "spec_list"
+    SPEC_VALUE = "spec_value"
+    IO_LIST = "io_list"
+    FORMAT_BODY = "format_body"
+    RETURN = "return"
+
+
+@dataclass(frozen=True, slots=True)
+class IoStmtFrame(_EvolvableFrame):
+    identity: FrameIdentity
+    phase: IoStmtPhase
+    stmt_label: int = 0
+    io_type: str = ""
+    unit: SyntaxBuildValue | None = None
+    fmt: str = ""
+    fmt_label: int = 0
+    fmt_expr: SyntaxBuildValue | None = None
+    io_list: tuple[SyntaxBuildValue, ...] = ()
+    iostat_var: str = ""
+    end_label: int = 0
+    err_label: int = 0
+    nml_group: str = ""
+    file_expr: SyntaxBuildValue | None = None
+    status_expr: SyntaxBuildValue | None = None
+    form_expr: SyntaxBuildValue | None = None
+    access_expr: SyntaxBuildValue | None = None
+    recl_expr: SyntaxBuildValue | None = None
+    advance_expr: SyntaxBuildValue | None = None
+    pending_spec_key: str = ""
+    format_text: str = ""
+    paren_depth: int = 0
+    pos_ordinal: int = 0
+
+    def __post_init__(self) -> None:
+        if self.identity.production is not ProductionID.PARSE_IO_STMT:
+            raise ValueError("IoStmtFrame has a non-IO identity")
+        if type(self.phase) is not IoStmtPhase:
+            raise TypeError("io-stmt phase must be registered")
+        if type(self.stmt_label) is not int or self.stmt_label < 0:
+            raise ValueError("io-stmt label must be non-negative")
+
+
+class AllocateStmtPhase(Enum):
+    ENTER = "enter"
+    ITEM_LIST = "item_list"
+    ITEM_DIM = "item_dim"
+    SPEC_VALUE = "spec_value"
+    RETURN = "return"
+
+
+@dataclass(frozen=True, slots=True)
+class AllocateStmtFrame(_EvolvableFrame):
+    identity: FrameIdentity
+    phase: AllocateStmtPhase
+    stmt_label: int = 0
+    allocations: tuple[SyntaxBuildValue, ...] = ()
+    current_name: str = ""
+    current_dims: tuple[SyntaxBuildValue, ...] = ()
+    current_target: SyntaxBuildValue | None = None
+    stat_var: str = ""
+    source_expr: SyntaxBuildValue | None = None
+    mold_expr: SyntaxBuildValue | None = None
+    errmsg_expr: SyntaxBuildValue | None = None
+    pending_spec_key: str = ""
+
+    def __post_init__(self) -> None:
+        if self.identity.production is not ProductionID.PARSE_ALLOCATE_STMT:
+            raise ValueError("AllocateStmtFrame has a non-ALLOCATE identity")
+        if type(self.phase) is not AllocateStmtPhase:
+            raise TypeError("allocate-stmt phase must be registered")
+        if type(self.stmt_label) is not int or self.stmt_label < 0:
+            raise ValueError("allocate-stmt label must be non-negative")
+
+
 ProductionFrame: TypeAlias = (
     ExpressionFrame | PrimaryFrame | LiteralFrame | TypeKindFrame | LengthValueFrame
     | CharacterLengthFrame | ExpressionListFrame | TypeSpecFrame | TypeParameterKeywordFrame
     | SimpleStatementFrame | IfConstructFrame | DoConstructFrame | StatementBodyFrame
     | SelectCaseFrame | WhereConstructFrame | BlockConstructFrame | AssociateConstructFrame
-    | CallStmtFrame | DeclarationFrame | UnitFrame | ProgramFileFrame)
+    | CallStmtFrame | DeclarationFrame | UnitFrame | ProgramFileFrame
+    | IoStmtFrame | AllocateStmtFrame)
 
 _RECURSIVE_STATE_TYPES = (
     ExpressionFrame,
@@ -1399,6 +1485,8 @@ _RECURSIVE_STATE_TYPES = (
     DeclarationFrame,
     UnitFrame,
     ProgramFileFrame,
+    IoStmtFrame,
+    AllocateStmtFrame,
     SyntaxNode,
     SyntaxField,
     SyntaxSequence,
@@ -1706,6 +1794,7 @@ _PRODUCTION_FRAME_TYPES: frozenset[type[Any]] = frozenset({
     SimpleStatementFrame, IfConstructFrame, DoConstructFrame, StatementBodyFrame,
     SelectCaseFrame, WhereConstructFrame, BlockConstructFrame, AssociateConstructFrame,
     CallStmtFrame, DeclarationFrame, UnitFrame, ProgramFileFrame,
+    IoStmtFrame, AllocateStmtFrame,
 })
 
 
@@ -3260,6 +3349,44 @@ class ProductionMachine:
             CallSiteID.ROOT, ("root-program-file", *activation.structural_key),
         )
         root = ProgramFileFrame(identity, ProgramFilePhase.NEXT_UNIT)
+        stack = self.stack_table.push(None, root)
+        return MachineWorkItem(
+            cursor, stack, active_guard, source_paths=self.initial_source_paths)
+
+    def start_io_stmt(
+        self,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+        *,
+        stmt_label: int = 0,
+    ) -> MachineWorkItem:
+        activation = self._validate_start_inputs(
+            cursor, lexical_scope, active_guard, "io-stmt")
+        identity = FrameIdentity(
+            ProductionID.PARSE_IO_STMT, activation, lexical_scope, None,
+            CallSiteID.ROOT, ("root-io-stmt", *activation.structural_key),
+        )
+        root = IoStmtFrame(identity, IoStmtPhase.ENTER, stmt_label=stmt_label)
+        stack = self.stack_table.push(None, root)
+        return MachineWorkItem(
+            cursor, stack, active_guard, source_paths=self.initial_source_paths)
+
+    def start_allocate_stmt(
+        self,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+        *,
+        stmt_label: int = 0,
+    ) -> MachineWorkItem:
+        activation = self._validate_start_inputs(
+            cursor, lexical_scope, active_guard, "allocate-stmt")
+        identity = FrameIdentity(
+            ProductionID.PARSE_ALLOCATE_STMT, activation, lexical_scope, None,
+            CallSiteID.ROOT, ("root-allocate-stmt", *activation.structural_key),
+        )
+        root = AllocateStmtFrame(identity, AllocateStmtPhase.ENTER, stmt_label=stmt_label)
         stack = self.stack_table.push(None, root)
         return MachineWorkItem(
             cursor, stack, active_guard, source_paths=self.initial_source_paths)

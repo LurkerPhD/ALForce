@@ -58,6 +58,29 @@ _UNIT_END_WORDS = frozenset({
 })
 
 
+def _looks_like_unit_header(cursor: BranchCursor) -> bool:
+    """Read-only single-line scan to distinguish `INTEGER FUNCTION f()` from `INTEGER :: x`."""
+    cur = cursor
+    paren_depth = 0
+    while True:
+        tok = cur.peek()
+        if tok is None or isinstance(tok, CanonicalTokenChoice):
+            return False
+        if tok.kind in (TokenKind.EOL, TokenKind.EOF) or (
+                tok.kind is TokenKind.DELIMITER and tok.value == ";"):
+            return False
+        if tok.kind is TokenKind.DELIMITER and tok.value == "(":
+            paren_depth += 1
+        elif tok.kind is TokenKind.DELIMITER and tok.value == ")" and paren_depth > 0:
+            paren_depth -= 1
+        elif paren_depth == 0:
+            if tok.kind is TokenKind.DELIMITER and tok.value in (":", ","):
+                return False
+            if tok.kind is TokenKind.KEYWORD and tok.value.upper() in _UNIT_KINDS:
+                return True
+        _, cur = cur.advance()
+
+
 @dataclass(slots=True)
 class UnitKernel:
     """Unified iterative step kernel from ProgramFile down to Expression."""
@@ -167,6 +190,10 @@ class UnitKernel:
                 return ReadTokenEffect(consume=True)
             if obs is None or obs.kind is TokenKind.EOF:
                 raise ValueError("unexpected EOF before unit header")
+            if (not frame.unit_kind and not frame.return_type and not frame.is_pure
+                    and not frame.is_elemental and not _looks_like_unit_header(item.cursor)):
+                return ContinueProductionEffect(frame.evolve(
+                    phase=UnitPhase.BODY_LOOP, unit_kind="PROGRAM", name="main"))
             if obs.kind is TokenKind.KEYWORD:
                 word = obs.value.upper()
                 if word == "PURE":
@@ -181,7 +208,9 @@ class UnitKernel:
                 if word in _UNIT_KINDS:
                     return ContinueProductionEffect(frame.evolve(
                         phase=UnitPhase.NAME, unit_kind=word))
-            raise ValueError(f"unexpected token in unit header prefix: {obs}")
+            # Implicit main program without PROGRAM header:
+            return ContinueProductionEffect(frame.evolve(
+                phase=UnitPhase.BODY_LOOP, unit_kind="PROGRAM", name="main"))
 
         if frame.phase is UnitPhase.NAME:
             if (obs is not None and obs.kind is TokenKind.KEYWORD
@@ -238,6 +267,8 @@ class UnitKernel:
             if obs is not None and obs.kind is TokenKind.EOL:
                 return ReadTokenEffect(consume=True)
             if obs is None or obs.kind is TokenKind.EOF:
+                if frame.unit_kind == "PROGRAM":
+                    return ContinueProductionEffect(frame.evolve(phase=UnitPhase.CLOSE))
                 raise ValueError(f"unclosed {frame.unit_kind} unit at EOF")
             ident = machine.child_identity(
                 item, ProductionID.PARSE_SIMPLE_STATEMENT, CallSiteID.UNIT_BODY_STMT, obs)

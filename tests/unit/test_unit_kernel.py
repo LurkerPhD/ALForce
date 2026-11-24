@@ -168,3 +168,64 @@ end module m_cfg
     assert len(contains_seq.items) == 1
     sub_body = syntax_field(contains_seq.items[0], "body")
     assert len(sub_body.items) == 1 and isinstance(sub_body.items[0], SyntaxChoice)
+
+
+def test_unit_kernel_m3c2_star_specs_dimensions_and_standalone_specs(tmp_path) -> None:
+    """Star-kind/len, variable dimensions, and standalone PARAMETER/COMMON/NAMELIST/EQUIVALENCE/DATA."""
+    from src.ast_nodes import DataStmt
+
+    src = """\
+subroutine specs(n)
+  integer*4 :: n
+  real*8 :: a(10), b(1:n, *)
+  character*10 :: s1
+  character*(*) :: s2
+  real, dimension(5) :: c
+  parameter (p = 4)
+  common /blk/ x, y(2)
+  namelist /nl/ x, s1
+  save x
+  external ext_f
+  intrinsic sin
+  equivalence (x, y(1))
+  data x /1/
+end subroutine specs
+"""
+    machine, cursor, lexical_scope = _ast_machine(src)
+    completed = UnitKernel().parse_program_file(
+        machine, cursor, lexical_scope, machine.guards.true())
+    assert len(completed) == 1
+    units = machine.project_completed_result(completed[0])
+    assert len(units) == 1
+    sub = units[0]
+    assert isinstance(sub, Subroutine) and sub.name == "specs"
+    decls = [s for s in sub.body if isinstance(s, Declaration)]
+    assert decls[0].var_type == "INTEGER" and decls[0].kind == 4
+    assert decls[1].var_type == "REAL" and decls[1].kind == 8
+    assert len(decls[1].variables[0].dimension) == 1
+    assert len(decls[1].variables[1].dimension) == 2
+    assert decls[2].var_type == "CHARACTER" and decls[2].length == 10 and decls[2].length_specified
+    assert decls[3].var_type == "CHARACTER" and decls[3].length_specified
+    assert len(decls[4].dimension) == 1 and len(decls[4].variables[0].dimension) == 1
+    assert any(d.var_type == "PARAMETER" and d.variables[0].name == "p" for d in decls)
+    assert any(d.var_type == "COMMON" and d.common_name == "blk" for d in decls)
+    assert any(d.var_type == "NAMELIST" and d.common_name == "nl" for d in decls)
+    assert any(d.var_type == "SAVE" for d in decls)
+    assert any(d.var_type == "EXTERNAL" for d in decls)
+    assert any(d.var_type == "INTRINSIC" for d in decls)
+    assert any(isinstance(s, dict) and s.get("__type__") == "Equivalence" for s in sub.body)
+    assert any(isinstance(s, DataStmt) for s in sub.body)
+
+    # Guarded #ifdef inside dimensioned declaration
+    gsrc = """\
+subroutine g()
+#ifdef BIG
+  real*8 :: arr(100)
+#else
+  real*4 :: arr(10)
+#endif
+end subroutine g
+"""
+    gm, gc, gsc = _canonical_machine(tmp_path, gsrc)
+    gcomp = UnitKernel().parse_program_file(gm, gc, gsc, gm.guards.true())
+    assert len(gcomp) == 1

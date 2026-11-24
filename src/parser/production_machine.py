@@ -167,6 +167,7 @@ class CallSiteID(Enum):
     DECL_KIND_SELECTOR = "decl_kind_selector"
     DECL_LEN_SELECTOR = "decl_len_selector"
     DECL_INIT_EXPR = "decl_init_expr"
+    DECL_DIM_EXPR = "decl_dim_expr"
     UNIT_BODY_STMT = "unit_body_stmt"
     UNIT_CONTAINED = "unit_contained"
     PROGRAM_UNIT = "program_unit"
@@ -383,6 +384,7 @@ _CALL_SITE_RETURN_PORT = {
     CallSiteID.DECL_KIND_SELECTOR: ReturnPortID.SELECTOR_VALUE,
     CallSiteID.DECL_LEN_SELECTOR: ReturnPortID.SELECTOR_VALUE,
     CallSiteID.DECL_INIT_EXPR: ReturnPortID.EXPRESSION_PRIMARY,
+    CallSiteID.DECL_DIM_EXPR: ReturnPortID.EXPRESSION_PRIMARY,
     CallSiteID.UNIT_BODY_STMT: ReturnPortID.STATEMENT_RESULT,
     CallSiteID.UNIT_CONTAINED: ReturnPortID.STATEMENT_RESULT,
     CallSiteID.PROGRAM_UNIT: ReturnPortID.STATEMENT_RESULT,
@@ -1227,16 +1229,19 @@ class CallStmtFrame(_EvolvableFrame):
 class DeclarationPhase(Enum):
     ENTER = "enter"
     WAIT_KIND = "wait_kind"
+    WAIT_STAR_SPEC = "wait_star_spec"
     WAIT_LEN = "wait_len"
     WAIT_DERIVED_NAME = "wait_derived_name"
     ATTRS = "attrs"
     VAR_LIST = "var_list"
     WAIT_DIM = "wait_dim"
+    WAIT_DIM_HI = "wait_dim_hi"
     WAIT_INIT = "wait_init"
     USE_STMT = "use_stmt"
     ACCESS_STMT = "access_stmt"
     IMPORT_STMT = "import_stmt"
     IMPLICIT_STMT = "implicit_stmt"
+    SPEC_STMT = "spec_stmt"
     RETURN = "return"
 
 
@@ -1256,6 +1261,17 @@ class DeclarationFrame(_EvolvableFrame):
     current_init: SyntaxBuildValue | None = None
     has_double_colon: bool = False
     is_polymorphic: bool = False
+    kind_val: int = 0
+    length_val: int = 0
+    length_specified: bool = False
+    length_deferred: bool = False
+    common_name: str = ""
+    dim_low: SyntaxBuildValue | None = None
+    in_dim_range: bool = False
+    decl_dims: tuple[SyntaxBuildValue, ...] = ()
+    data_values: tuple[SyntaxBuildValue, ...] = ()
+    in_data_vals: bool = False
+    dim_for_attr: bool = False
     # USE / ACCESS / IMPORT / IMPLICIT fields
     module_name: str = ""
     module_nature: str = ""
@@ -1272,13 +1288,17 @@ class DeclarationFrame(_EvolvableFrame):
             raise TypeError("declaration phase must be registered")
         if type(self.stmt_label) is not int or self.stmt_label < 0:
             raise ValueError("declaration label must be non-negative")
-        for s in (self.decl_kind, self.var_type, self.current_var_name,
+        for s in (self.decl_kind, self.var_type, self.current_var_name, self.common_name,
                   self.module_name, self.module_nature, self.pending_local_name, self.import_mode):
             if type(s) is not str:
                 raise TypeError("declaration string metadata must be concrete")
-        for b in (self.has_double_colon, self.is_polymorphic, self.only_flag):
+        for b in (self.has_double_colon, self.is_polymorphic, self.only_flag,
+                  self.length_specified, self.length_deferred, self.in_dim_range,
+                  self.in_data_vals, self.dim_for_attr):
             if type(b) is not bool:
                 raise TypeError("declaration flags must be concrete booleans")
+        if type(self.kind_val) is not int or type(self.length_val) is not int:
+            raise TypeError("declaration kind/length ints must be concrete")
 
 
 class UnitPhase(Enum):

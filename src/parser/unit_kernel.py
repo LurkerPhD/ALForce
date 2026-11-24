@@ -325,6 +325,10 @@ class UnitKernel:
                     return ContinueProductionEffect(frame.evolve(phase=DeclarationPhase.IMPORT_STMT))
                 if w == "IMPLICIT":
                     return ContinueProductionEffect(frame.evolve(phase=DeclarationPhase.IMPLICIT_STMT))
+                if w in ("PARAMETER", "DIMENSION", "COMMON", "EQUIVALENCE", "SAVE",
+                         "EXTERNAL", "INTRINSIC", "NAMELIST", "DATA"):
+                    return ContinueProductionEffect(frame.evolve(
+                        phase=DeclarationPhase.SPEC_STMT, decl_kind=w, var_type=w))
                 if w in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "TYPE", "CLASS"):
                     return ContinueProductionEffect(frame.evolve(
                         phase=DeclarationPhase.WAIT_KIND,
@@ -342,6 +346,9 @@ class UnitKernel:
         if frame.phase is DeclarationPhase.IMPORT_STMT:
             return self._step_import_stmt(item, frame)
 
+        if frame.phase is DeclarationPhase.SPEC_STMT:
+            return self._step_spec_stmt(machine, item, frame)
+
         if frame.phase is DeclarationPhase.IMPLICIT_STMT:
             if obs is not None and obs.kind not in (TokenKind.EOL, TokenKind.EOF):
                 return ReadTokenEffect(consume=True)
@@ -357,6 +364,8 @@ class UnitKernel:
                 if obs.value.upper() == "COMPLEX" and frame.var_type == "DOUBLE PRECISION":
                     return ContinueProductionEffect(frame.evolve(var_type="DOUBLE COMPLEX"))
                 return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "*":
+                return ContinueProductionEffect(frame.evolve(phase=DeclarationPhase.WAIT_STAR_SPEC))
             if item.last_return is not None and item.last_return.return_port is ReturnPortID.SELECTOR_VALUE:
                 sel = cast(SelectorProductionResult, item.last_return.value)
                 return ContinueProductionEffect(frame.evolve(
@@ -368,6 +377,31 @@ class UnitKernel:
                     item, ProductionID.PARSE_TYPE_KIND, CallSiteID.DECL_KIND_SELECTOR, obs)
                 child = TypeKindFrame(ident, TypeKindPhase.ENTER, frame.var_type)
                 return CallProductionEffect(child, ident.return_port, frame)
+            return ContinueProductionEffect(frame.evolve(phase=DeclarationPhase.ATTRS))
+
+        if frame.phase is DeclarationPhase.WAIT_STAR_SPEC:
+            if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "*":
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in ("(", ")"):
+                if obs.value == ")":
+                    return ReadTokenEffect(consume=True)
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.INTEGER_LIT:
+                n = int(obs.value)
+                if frame.var_type == "CHARACTER":
+                    return ContinueProductionEffect(frame.evolve(
+                        length_val=n, length_specified=True)) if frame.length_val != n else ReadTokenEffect(consume=True)
+                return ContinueProductionEffect(frame.evolve(
+                    kind_val=n)) if frame.kind_val != n else ReadTokenEffect(consume=True)
+            if item.last_token is not None and item.last_token.kind is TokenKind.INTEGER_LIT:
+                return ContinueProductionEffect(frame.evolve(phase=DeclarationPhase.ATTRS))
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ",":
+                return ContinueProductionEffect(frame.evolve(phase=DeclarationPhase.ATTRS))
+            if obs is not None and obs.kind not in (TokenKind.EOL, TokenKind.EOF):
+                if frame.var_type == "CHARACTER":
+                    return ContinueProductionEffect(frame.evolve(
+                        phase=DeclarationPhase.ATTRS, length_specified=True))
+                return ReadTokenEffect(consume=True)
             return ContinueProductionEffect(frame.evolve(phase=DeclarationPhase.ATTRS))
 
         if frame.phase is DeclarationPhase.WAIT_DERIVED_NAME:
@@ -388,10 +422,15 @@ class UnitKernel:
                 return ContinueProductionEffect(frame.evolve(
                     phase=DeclarationPhase.VAR_LIST, has_double_colon=True))
             if (obs is not None and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+                    and obs.value.upper() == "DIMENSION"):
+                return ContinueProductionEffect(frame.evolve(
+                    phase=DeclarationPhase.WAIT_DIM, dim_for_attr=True))
+            if (obs is not None and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
                     and obs.value.upper() in (
                         "PARAMETER", "SAVE", "ALLOCATABLE", "POINTER", "TARGET",
                         "OPTIONAL", "VALUE", "EXTERNAL", "INTRINSIC",
-                        "INTENT", "IN", "OUT", "INOUT")):
+                        "PUBLIC", "PRIVATE", "CONTIGUOUS", "VOLATILE",
+                        "ASYNCHRONOUS", "PROTECTED", "INTENT", "IN", "OUT", "INOUT")):
                 kw_u = obs.value.upper()
                 if kw_u in ("IN", "OUT", "INOUT") and frame.attributes and frame.attributes[-1].startswith("INTENT"):
                     return ReadTokenEffect(consume=True)
@@ -410,13 +449,17 @@ class UnitKernel:
                     TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 return ContinueProductionEffect(frame.evolve(current_var_name=consumed.value))
             if frame.current_var_name:
+                if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
+                    return ContinueProductionEffect(frame.evolve(
+                        phase=DeclarationPhase.WAIT_DIM, dim_for_attr=False))
                 if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "=":
                     return ContinueProductionEffect(frame.evolve(phase=DeclarationPhase.WAIT_INIT))
+                dims_to_use = frame.current_dims or frame.decl_dims
                 vnode = _node(
                     SourceSyntaxClass.VARIABLEINFO,
                     (
                         SyntaxField("name", SyntaxScalar(frame.current_var_name)),
-                        SyntaxField("dimension", SyntaxSequence(frame.current_dims)),
+                        SyntaxField("dimension", SyntaxSequence(dims_to_use)),
                         SyntaxField("initial_value", SyntaxAbsent() if frame.current_init is None else frame.current_init),
                         SyntaxField("char_len", SyntaxScalar(0)),
                         SyntaxField("fortran_type", SyntaxAbsent()),
@@ -429,11 +472,80 @@ class UnitKernel:
                     current_init=None,
                 ))
             if obs is None or obs.kind in (TokenKind.EOL, TokenKind.EOF) or (
-                    obs.kind is TokenKind.DELIMITER and obs.value == ";"):
+                    obs.kind is TokenKind.DELIMITER and obs.value in (";", ")")):
+                if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
+                    return ReadTokenEffect(consume=True)
                 return _stmt_result(_build_decl_node(frame))
             if obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 return ReadTokenEffect(consume=True)
             raise ValueError(f"unexpected token in variable list: {obs}")
+
+        if frame.phase is DeclarationPhase.WAIT_DIM:
+            if (obs is not None and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+                    and obs.value.upper() == "DIMENSION"):
+                return ReadTokenEffect(consume=True)
+            if (item.last_return is not None
+                    and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY):
+                dim_e = cast(SyntaxBuildValue, item.last_return.value)
+                if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ":":
+                    return ContinueProductionEffect(frame.evolve(
+                        phase=DeclarationPhase.WAIT_DIM_HI, dim_low=dim_e, in_dim_range=True))
+                target_dims = frame.decl_dims if frame.dim_for_attr else frame.current_dims
+                if not target_dims or target_dims[-1] is not dim_e:
+                    if frame.dim_for_attr:
+                        return ContinueProductionEffect(frame.evolve(decl_dims=(*frame.decl_dims, dim_e)))
+                    return ContinueProductionEffect(frame.evolve(current_dims=(*frame.current_dims, dim_e)))
+            if item.last_token is not None and item.last_token.kind is TokenKind.DELIMITER and item.last_token.value == ")":
+                next_p = DeclarationPhase.ATTRS if frame.dim_for_attr else DeclarationPhase.VAR_LIST
+                return ContinueProductionEffect(frame.evolve(phase=next_p, dim_for_attr=False))
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in ("(", ",", ")"):
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ":":
+                return ContinueProductionEffect(frame.evolve(
+                    phase=DeclarationPhase.WAIT_DIM_HI, dim_low=SyntaxAbsent(), in_dim_range=True))
+            if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "*":
+                return ContinueProductionEffect(frame.evolve(
+                    phase=DeclarationPhase.WAIT_DIM_HI, dim_low=SyntaxScalar("*")))
+            if obs is None:
+                raise ValueError("unexpected EOF in dimension list")
+            return _call_expression(
+                machine, item, frame, obs, CallSiteID.DECL_DIM_EXPR,
+                stop_at_logical=False, min_precedence=0,
+            )
+
+        if frame.phase is DeclarationPhase.WAIT_DIM_HI:
+            if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "*":
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ":":
+                return ReadTokenEffect(consume=True)
+            if item.last_return is not None and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY:
+                hi_e = cast(SyntaxBuildValue, item.last_return.value)
+                lo_e = frame.dim_low if frame.dim_low is not None else SyntaxScalar(1)
+                pair = SyntaxSequence((lo_e, hi_e))
+                if frame.dim_for_attr:
+                    return ContinueProductionEffect(frame.evolve(
+                        phase=DeclarationPhase.WAIT_DIM, decl_dims=(*frame.decl_dims, pair),
+                        dim_low=None, in_dim_range=False))
+                return ContinueProductionEffect(frame.evolve(
+                    phase=DeclarationPhase.WAIT_DIM, current_dims=(*frame.current_dims, pair),
+                    dim_low=None, in_dim_range=False))
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in (",", ")"):
+                deferred_dim: SyntaxBuildValue = (
+                    SyntaxScalar("*") if frame.dim_low == SyntaxScalar("*") else SyntaxScalar(":")
+                )
+                if frame.dim_for_attr:
+                    return ContinueProductionEffect(frame.evolve(
+                        phase=DeclarationPhase.WAIT_DIM, decl_dims=(*frame.decl_dims, deferred_dim),
+                        dim_low=None, in_dim_range=False))
+                return ContinueProductionEffect(frame.evolve(
+                    phase=DeclarationPhase.WAIT_DIM, current_dims=(*frame.current_dims, deferred_dim),
+                    dim_low=None, in_dim_range=False))
+            if obs is None:
+                raise ValueError("unexpected EOF in dimension upper bound")
+            return _call_expression(
+                machine, item, frame, obs, CallSiteID.DECL_DIM_EXPR,
+                stop_at_logical=False, min_precedence=0,
+            )
 
         if frame.phase is DeclarationPhase.WAIT_INIT:
             if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "=":
@@ -515,6 +627,90 @@ class UnitKernel:
             label=frame.stmt_label,
         ))
 
+    def _step_spec_stmt(
+        self,
+        machine: ProductionMachine,
+        item: MachineWorkItem,
+        frame: DeclarationFrame,
+    ) -> ProductionEffect:
+        obs = item.cursor.peek()
+        if isinstance(obs, CanonicalTokenChoice):
+            return ReadTokenEffect(consume=False)
+        dk = frame.decl_kind
+        if obs is not None and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) and obs.value.upper() == dk and not (
+                item.last_token is not None and item.last_token.value.upper() == dk):
+            return ReadTokenEffect(consume=True)
+        if dk in ("PARAMETER", "SAVE", "EXTERNAL", "INTRINSIC", "DIMENSION"):
+            if dk == "PARAMETER" and obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
+                return ReadTokenEffect(consume=True)
+            return ContinueProductionEffect(frame.evolve(phase=DeclarationPhase.VAR_LIST))
+        if dk in ("COMMON", "NAMELIST"):
+            if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "/":
+                return ReadTokenEffect(consume=True)
+            if (item.last_token is not None and item.last_token.kind is TokenKind.OPERATOR
+                    and item.last_token.value == "/" and obs is not None
+                    and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and not frame.common_name):
+                return ContinueProductionEffect(frame.evolve(common_name=obs.value))
+            if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and obs.value == frame.common_name and frame.common_name:
+                return ReadTokenEffect(consume=True)
+            return ContinueProductionEffect(frame.evolve(phase=DeclarationPhase.VAR_LIST))
+        if dk == "DATA":
+            if item.last_return is not None and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY:
+                ev = cast(SyntaxBuildValue, item.last_return.value)
+                if frame.in_data_vals:
+                    if not frame.data_values or frame.data_values[-1] is not ev:
+                        next_in = False if (obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "/") else True
+                        return ContinueProductionEffect(frame.evolve(
+                            data_values=(*frame.data_values, ev), in_data_vals=next_in))
+                elif not frame.decl_dims or frame.decl_dims[-1] is not ev:
+                    next_in = True if (obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "/") else False
+                    return ContinueProductionEffect(frame.evolve(
+                        decl_dims=(*frame.decl_dims, ev), in_data_vals=next_in))
+            if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "/":
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ",":
+                return ReadTokenEffect(consume=True)
+            if obs is None or obs.kind in (TokenKind.EOL, TokenKind.EOF) or (
+                    obs.kind is TokenKind.DELIMITER and obs.value == ";"):
+                return _stmt_result(_node_stmt(
+                    SourceSyntaxClass.DATASTMT,
+                    (
+                        SyntaxField("targets", SyntaxSequence(frame.decl_dims)),
+                        SyntaxField("values", SyntaxSequence(frame.data_values)),
+                        SyntaxField("groups", SyntaxSequence(())),
+                        SyntaxField("target_groups", SyntaxSequence(())),
+                        SyntaxField("value_groups", SyntaxSequence(())),
+                    ),
+                    label=frame.stmt_label,
+                ))
+            return _call_expression(
+                machine, item, frame, obs, CallSiteID.DECL_INIT_EXPR,
+                stop_at_logical=False, min_precedence=10,
+            )
+        if dk == "EQUIVALENCE":
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in ("(", ",", ")"):
+                if obs.value == ")" and frame.decl_dims:
+                    grp = SyntaxSequence(frame.decl_dims)
+                    return ContinueProductionEffect(frame.evolve(
+                        data_values=(*frame.data_values, grp), decl_dims=()))
+                return ReadTokenEffect(consume=True)
+            if obs is None or obs.kind in (TokenKind.EOL, TokenKind.EOF) or (
+                    obs.kind is TokenKind.DELIMITER and obs.value == ";"):
+                return _stmt_result(_node_stmt(
+                    SourceSyntaxClass.EQUIVALENCE,
+                    (SyntaxField("groups", SyntaxSequence(frame.data_values)),),
+                    label=frame.stmt_label,
+                ))
+            if item.last_return is not None and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY:
+                ev = cast(SyntaxBuildValue, item.last_return.value)
+                if not frame.decl_dims or frame.decl_dims[-1] is not ev:
+                    return ContinueProductionEffect(frame.evolve(decl_dims=(*frame.decl_dims, ev)))
+            return _call_expression(
+                machine, item, frame, obs, CallSiteID.DECL_DIM_EXPR,
+                stop_at_logical=False, min_precedence=0,
+            )
+        raise NotImplementedError(f"spec statement {dk!r}")
+
     def _step_import_stmt(self, item: MachineWorkItem, frame: DeclarationFrame) -> ProductionEffect:
         obs = item.cursor.peek()
         if isinstance(obs, CanonicalTokenChoice):
@@ -544,6 +740,12 @@ def _build_decl_node(frame: DeclarationFrame) -> SyntaxNode:
         SyntaxField("is_polymorphic", SyntaxScalar(frame.is_polymorphic)),
         SyntaxField("variables", SyntaxSequence(frame.variables)),
         SyntaxField("attributes", SyntaxSequence(tuple(SyntaxScalar(a) for a in frame.attributes))),
+        SyntaxField("kind", SyntaxScalar(frame.kind_val)),
+        SyntaxField("length", SyntaxScalar(frame.length_val)),
+        SyntaxField("length_specified", SyntaxScalar(frame.length_specified)),
+        SyntaxField("length_deferred", SyntaxScalar(frame.length_deferred)),
+        SyntaxField("common_name", SyntaxScalar(frame.common_name)),
+        SyntaxField("dimension", SyntaxSequence(frame.decl_dims)),
     ]
     if frame.kind_selector is not None:
         fields.append(SyntaxField("kind_selector", frame.kind_selector))

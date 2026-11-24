@@ -125,6 +125,20 @@ _DECL_STARTER_KEYWORDS = frozenset({
     "LOGICAL",
     "CHARACTER",
     "CLASS",
+    "PARAMETER",
+    "DIMENSION",
+    "COMMON",
+    "EQUIVALENCE",
+    "SAVE",
+    "EXTERNAL",
+    "INTRINSIC",
+    "NAMELIST",
+    "DATA",
+})
+
+_AMBIGUOUS_SPEC_KEYWORDS = frozenset({
+    "PUBLIC", "PRIVATE", "IMPORT", "PARAMETER", "DIMENSION", "COMMON",
+    "EQUIVALENCE", "SAVE", "EXTERNAL", "INTRINSIC", "NAMELIST", "DATA",
 })
 
 
@@ -355,12 +369,15 @@ class StatementKernel:
             if frame.allow_case_boundary and obs.kind is TokenKind.IDENTIFIER and obs.value.upper() == "CASE":
                 return _boundary_result(BoundaryKind.CASE, frame.stmt_label)
 
-            if obs.kind is TokenKind.IDENTIFIER and obs.value.upper() in ("PUBLIC", "PRIVATE", "IMPORT"):
+            if obs.kind is TokenKind.IDENTIFIER and obs.value.upper() in _AMBIGUOUS_SPEC_KEYWORDS:
                 _, nxt_cur = item.cursor.advance()
                 nxt_tok = nxt_cur.peek()
-                if (nxt_tok is None or (not isinstance(nxt_tok, CanonicalTokenChoice)
-                        and nxt_tok.kind in (TokenKind.EOL, TokenKind.EOF, TokenKind.DELIMITER, TokenKind.IDENTIFIER, TokenKind.KEYWORD)
-                        and nxt_tok.value != "(")):
+                is_spec = nxt_tok is None or (
+                    not isinstance(nxt_tok, CanonicalTokenChoice)
+                    and nxt_tok.kind in (TokenKind.EOL, TokenKind.EOF, TokenKind.DELIMITER, TokenKind.IDENTIFIER, TokenKind.KEYWORD, TokenKind.OPERATOR)
+                    and not (nxt_tok.kind is TokenKind.OPERATOR and nxt_tok.value == "=")
+                )
+                if is_spec:
                     ident = machine.child_identity(
                         item, ProductionID.PARSE_DECLARATION, CallSiteID.STMT_BODY_CHILD, obs)
                     decl_child = DeclarationFrame(
@@ -423,6 +440,7 @@ class StatementKernel:
                     return CallProductionEffect(
                         child, ident.return_port, frame.evolve(phase=SimpleStatementPhase.RETURN))
                 if word in _DECL_STARTER_KEYWORDS or word == "TYPE":
+                    is_type_decl = True
                     if word == "TYPE":
                         _, nxt_cur = item.cursor.advance()
                         nxt_tok = nxt_cur.peek()
@@ -430,8 +448,13 @@ class StatementKernel:
                             nxt_tok is not None and not isinstance(nxt_tok, CanonicalTokenChoice)
                             and nxt_tok.kind is TokenKind.DELIMITER and nxt_tok.value == "("
                         )
-                    else:
-                        is_type_decl = True
+                    elif word in _AMBIGUOUS_SPEC_KEYWORDS:
+                        _, nxt_cur = item.cursor.advance()
+                        nxt_tok = nxt_cur.peek()
+                        is_type_decl = nxt_tok is None or (
+                            not isinstance(nxt_tok, CanonicalTokenChoice)
+                            and not (nxt_tok.kind is TokenKind.OPERATOR and nxt_tok.value == "=")
+                        )
                     if is_type_decl:
                         ident = machine.child_identity(
                             item, ProductionID.PARSE_DECLARATION, CallSiteID.STMT_BODY_CHILD, obs)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any, Callable, cast
 
 from src.ast_nodes import (
     ArithmeticIf,
@@ -17,6 +17,7 @@ from src.ast_nodes import (
     BlockData,
     Call,
     ComputedGoto,
+    DataStmt,
     Deallocate,
     Declaration,
     DoLoop,
@@ -163,7 +164,7 @@ def _apply_length_selector(
         kwargs["length_expr"] = len_value
 
 
-_AST_NODE_TYPES: dict[SourceSyntaxClass, type[Any]] = {
+_AST_NODE_TYPES: dict[SourceSyntaxClass, Callable[..., Any]] = {
     SourceSyntaxClass.ACCESSIBILITYSTMT: AccessibilityStmt,
     SourceSyntaxClass.ARITHMETICIF: ArithmeticIf,
     SourceSyntaxClass.ASTNODE: ASTNode,
@@ -177,9 +178,11 @@ _AST_NODE_TYPES: dict[SourceSyntaxClass, type[Any]] = {
     SourceSyntaxClass.BLOCKDATA: BlockData,
     SourceSyntaxClass.CALL: Call,
     SourceSyntaxClass.COMPUTEDGOTO: ComputedGoto,
+    SourceSyntaxClass.DATASTMT: DataStmt,
     SourceSyntaxClass.DEALLOCATE: Deallocate,
     SourceSyntaxClass.DECLARATION: Declaration,
     SourceSyntaxClass.DOLOOP: DoLoop,
+    SourceSyntaxClass.EQUIVALENCE: lambda **kw: {"__type__": "Equivalence", **kw},
     SourceSyntaxClass.FUNCTION: Function,
     SourceSyntaxClass.FUNCTIONCALL: FunctionCall,
     SourceSyntaxClass.GOTO: Goto,
@@ -221,6 +224,9 @@ _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
         "keyword_args", "called_via", "paren_args", "by_val_args",
     }),
     SourceSyntaxClass.COMPUTEDGOTO: frozenset({"labels", "expression"}),
+    SourceSyntaxClass.DATASTMT: frozenset({
+        "targets", "values", "groups", "target_groups", "value_groups",
+    }),
     SourceSyntaxClass.DEALLOCATE: frozenset({"allocations", "stat_var", "errmsg"}),
     SourceSyntaxClass.DECLARATION: frozenset(
         SOURCE_AST_FIELD_REGISTRY[SourceSyntaxClass.DECLARATION]
@@ -229,6 +235,7 @@ _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
         "var_name", "start", "end", "step", "body", "stmt_label",
         "is_do_while", "while_condition", "construct_name",
     }),
+    SourceSyntaxClass.EQUIVALENCE: frozenset({"groups"}),
     SourceSyntaxClass.FUNCTION: frozenset({
         "name", "params", "body", "contains", "entries", "return_type",
         "return_kind", "is_elemental", "is_pure", "is_bind_c",

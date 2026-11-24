@@ -336,6 +336,7 @@ def _validate_decl_dims(
     dc: DiagnosticCollector,
     *,
     is_dummy: bool = False,
+    is_parameter: bool = False,
 ) -> bool:
     if not dim_specs:
         return True
@@ -356,6 +357,8 @@ def _validate_decl_dims(
                 continue
             if spec.form_hint == "assumed_size" and idx == len(dim_specs) - 1:
                 continue
+        elif is_parameter and spec.form_hint == "assumed_size":
+            continue
         elif spec.form_hint == "explicit":
             continue
         err = builder.mark_unsupported(
@@ -1225,6 +1228,7 @@ class DeclarationCollectPass(Pass):
                         raw_name,
                         dc,
                         is_dummy=var_name in dummy_set,
+                        is_parameter=is_parameter,
                     ):
                         continue
                     from_fn_hdr = False

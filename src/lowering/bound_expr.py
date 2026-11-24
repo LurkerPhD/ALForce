@@ -801,7 +801,16 @@ def lower_bound_expr(
                                return_type=CppNamedType("decltype(auto)") if is_lhs else None)
         has_entity_ref = (
             isinstance(bound_node.records, tuple)
-            and any(isinstance(rec, ReferenceID) for rec in bound_node.records)
+            and any(
+                isinstance(rec, ReferenceID)
+                and not (
+                    tag == "FunctionCall"
+                    and (tcases := program.reference(rec).targets.cases)
+                    and tcases[0].value.kind is EntityKind.SYNTHETIC
+                    and not program.entity(tcases[0].value).declarations
+                )
+                for rec in bound_node.records
+            )
         )
         if has_entity_ref:
             arr_call = lower_array_ref_or_call(

@@ -13,6 +13,7 @@ from src.hir.semantic_values import (
     EntityKind,
     ExpansionID,
     ExplicitCharacterLength,
+    ExplicitKind,
     FileID,
     GuardID,
     IntegerLiteral,
@@ -65,7 +66,7 @@ class IntrinsicModuleEntitySpec:
 
     module_name: str
     entity_name: str
-    kind_category: Literal["kind_param", "kind_array", "const_value", "const_ref"]
+    kind_category: Literal["kind_param", "kind_array", "const_value", "const_ref", "intrinsic_proc"]
     fortran_type: IntrinsicTypeExpr
     const_value: SemanticConstValue | None
     cpp_runtime_ref: str | None
@@ -167,7 +168,7 @@ def build_intrinsic_module_specs() -> dict[str, dict[str, IntrinsicModuleEntityS
     def reg(
         mod_name: str,
         ent_name: str,
-        cat: Literal["kind_param", "kind_array", "const_value", "const_ref"],
+        cat: Literal["kind_param", "kind_array", "const_value", "const_ref", "intrinsic_proc"],
         ftype: IntrinsicTypeExpr,
         cval: SemanticConstValue | None,
         cref: str | None,
@@ -238,5 +239,30 @@ def build_intrinsic_module_specs() -> dict[str, dict[str, IntrinsicModuleEntityS
         for ent_name, cpp_ref in refs.items():
             ftype = real_default if mod_name == "IEEE_ARITHMETIC" else int_default
             reg(mod_name, ent_name, "const_ref", ftype, None, cpp_ref)
+
+    reg("ISO_C_BINDING", "c_null_ptr", "const_ref", int_default, None, "nullptr")
+    reg("ISO_C_BINDING", "c_null_funptr", "const_ref", int_default, None, "nullptr")
+    int64_t = IntrinsicTypeExpr(IntrinsicCategory.INTEGER, ExplicitKind(IntegerLiteral(8, DefaultKind())), NoCharacterLength())
+    logical_default = IntrinsicTypeExpr(IntrinsicCategory.LOGICAL, DefaultKind(), NoCharacterLength())
+    for proc_name, ptype in (
+        ("c_loc", int64_t),
+        ("c_funloc", int64_t),
+        ("c_associated", logical_default),
+        ("c_sizeof", int64_t),
+        ("c_f_pointer", int_default),
+        ("c_f_procpointer", int_default),
+    ):
+        reg("ISO_C_BINDING", proc_name, "intrinsic_proc", ptype, None, f"f2c::{proc_name}")
+    for proc_name, ptype in (
+        ("ieee_value", real_default),
+        ("ieee_is_nan", logical_default),
+        ("ieee_is_finite", logical_default),
+        ("ieee_support_inf", logical_default),
+        ("ieee_support_nan", logical_default),
+        ("ieee_is_normal", logical_default),
+        ("ieee_support_datatype", logical_default),
+        ("ieee_copy_sign", real_default),
+    ):
+        reg("IEEE_ARITHMETIC", proc_name, "intrinsic_proc", ptype, None, f"f2c::{proc_name}")
 
     return out

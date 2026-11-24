@@ -812,6 +812,18 @@ class GuardConstEvaluator:
             if local_types is not None and raw in local_types:
                 return [(active_guard, local_types[raw], (node.origin,))]
             arms = self.decls_by_key.get((scope_id, raw), ())
+            if not arms:
+                resolved = self.builder.resolve_name_in_scope(scope_id, raw, active_guard)
+                out_ext: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
+                for case in resolved.cases:
+                    for bd in self.builder.bound_declarations(case.entity_id):
+                        for tc in bd.type.cases:
+                            if isinstance(tc.value, IntrinsicTypeExpr):
+                                g_hit = self.arena.and_(active_guard, case.guard, tc.guard)
+                                if self.arena.satisfiable(g_hit) is not Proof.NO:
+                                    out_ext.append((g_hit, tc.value, (node.origin,)))
+                if out_ext:
+                    return out_ext
             out_id: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
             for arm in arms:
                 if arm.is_attr_only or arm.var_type in ("PARAMETER", "DIMENSION"):
@@ -1048,7 +1060,17 @@ class GuardConstEvaluator:
         *,
         local_types: Mapping[str, IntrinsicTypeExpr] | None = None,
     ) -> list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]]:
-        if fn_name in ("PRESENT", "ISNAN", "C_ASSOCIATED"):
+        if fn_name in (
+            "PRESENT",
+            "ISNAN",
+            "C_ASSOCIATED",
+            "IEEE_IS_NAN",
+            "IEEE_IS_FINITE",
+            "IEEE_SUPPORT_INF",
+            "IEEE_SUPPORT_NAN",
+            "IEEE_IS_NORMAL",
+            "IEEE_SUPPORT_DATATYPE",
+        ):
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.LOGICAL, None), (origin,))]
         if fn_name == "ETIME" or fn_name == "SECOND":
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.REAL, 4), (origin,))]

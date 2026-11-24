@@ -648,7 +648,7 @@ class FortranASTToHIRPass(Pass):
                 decoded_programs, source_file_paths, ctx
             )
             if ext_progs:
-                decoded_programs.extend(ext_progs)
+                decoded_programs = [*ext_progs, *decoded_programs]
                 source_file_paths.update(ext_paths)
                 ctx.external_module_file_ids = frozenset(ext_fids)
             else:

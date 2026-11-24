@@ -689,6 +689,14 @@ class OperationPlanPass(Pass):
                 "get_environment_variable",
             })
             is_intr_sub = call.callee_name.lower() in _INTRINSIC_SUBROUTINES
+            if not is_intr_sub and sf_target is None and procedure is None and iface_proc is None:
+                _res_im_op = builder.resolve_name_in_scope(call.scope_id, call.callee_name, call.guard)
+                if any(
+                    (_im_op := builder.intrinsic_module_entity(_c_op.entity_id)) is not None
+                    and _im_op.kind_category == "intrinsic_proc"
+                    for _c_op in _res_im_op.cases
+                ):
+                    continue
             if is_intr_sub:
                 resolved_intr_targets = builder.resolve_name_in_scope(
                     call.scope_id, call.callee_name, call.guard

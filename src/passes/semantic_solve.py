@@ -597,6 +597,7 @@ class SemanticSolvePass(Pass):
                         dim.form_hint in ("assumed_shape", "assumed_size")
                         or (dim.form_hint == "deferred" and not is_dyn_attr)
                         for dim in arm.dim_specs)
+                        and not arm.is_parameter
                         and (unit is None or arm.var_name not in unit.dummy_names)):
                     _emit_unsup(CellKey(arm.decl_node_id, "R3", "shape_form"), "R3",
                                 f"assumed shape requires a dummy argument: '{var_name}'",
@@ -610,13 +611,34 @@ class SemanticSolvePass(Pass):
                     ]
                 ] = [(arm.guard, (), (arm.origin,))]
                 failed_arm = False
-                for dspec in arm.dim_specs:
+                implied_param_shape: tuple[int, ...] | None = None
+                if (
+                    arm.is_parameter
+                    and arm.initializer_node is not None
+                    and any(d.form_hint == "assumed_size" for d in arm.dim_specs)
+                ):
+                    p_consts = evaluator.eval_const_under_guard(arm.initializer_node, arm.scope_id, arm.guard)
+                    if p_consts and isinstance(p_consts[0][1], ConstArrayValue):
+                        implied_param_shape = p_consts[0][1].shape
+
+                for d_idx, dspec in enumerate(arm.dim_specs):
                     lower_scalar = dspec.lower_scalar
                     if dspec.form_hint in ("assumed_shape", "deferred", "assumed_size") and dspec.lower_node is None and lower_scalar is None:
                         lower_scalar = 1
                     lbs = _eval_dim_bound_cases(dspec.lower_node, lower_scalar, arm, arm.guard)
                     ubs: list[tuple[GuardID, int | None, tuple[OriginID, ...]]]
-                    if dspec.form_hint in ("assumed_shape", "deferred", "assumed_size"):
+                    if (
+                        arm.is_parameter
+                        and dspec.form_hint == "assumed_size"
+                        and implied_param_shape is not None
+                        and d_idx < len(implied_param_shape)
+                    ):
+                        ext_d = implied_param_shape[d_idx]
+                        ubs = [
+                            (lg, (lv + ext_d - 1) if lv is not None else None, lp)
+                            for lg, lv, lp in lbs
+                        ]
+                    elif dspec.form_hint in ("assumed_shape", "deferred", "assumed_size"):
                         ubs = [(arm.guard, None, (arm.origin,))]
                     else:
                         ubs = _eval_dim_bound_cases(dspec.upper_node, dspec.upper_scalar, arm, arm.guard)
@@ -662,7 +684,8 @@ class SemanticSolvePass(Pass):
                             )
                         )
                     hints = {dim.form_hint for dim in arm.dim_specs}
-                    shape_form = (ShapeForm.ASSUMED_SIZE if "assumed_size" in hints else
+                    shape_form = (ShapeForm.EXPLICIT_SHAPE if arm.is_parameter else
+                                  ShapeForm.ASSUMED_SIZE if "assumed_size" in hints else
                                   ShapeForm.DEFERRED_SHAPE if ("deferred" in hints and (arm.is_allocatable or arm.is_pointer)) else
                                   ShapeForm.ASSUMED_SHAPE if hints & {"assumed_shape", "deferred"} else
                                   ShapeForm.EXPLICIT_SHAPE)
@@ -1671,6 +1694,16 @@ class SemanticSolvePass(Pass):
             if bref is None or not bref.targets.cases:
                 return None
             eid = bref.targets.cases[0].value
+            im_spec_sub = builder.intrinsic_module_entity(eid)
+            if im_spec_sub is not None and im_spec_sub.kind_category == "intrinsic_proc":
+                return _solve_call_expr(
+                    node,
+                    node_id,
+                    scope_id,
+                    guard,
+                    local_types,
+                    actuals_override=tuple((None, s[1]) for s in sub_items if s[1] is not None),
+                )
             ent_rank = _entity_rank_under_guard(eid, guard)
             t_gv = entity_type_gvs.get(eid)
             ent_type = (
@@ -1809,6 +1842,14 @@ class SemanticSolvePass(Pass):
                 return dt_expr, 0  # type: ignore[return-value]
             collected_call = next((call for call in builder.calls()
                                    if call.node_id == node_id and call.scope_id == scope_id), None)
+            if collected_call is not None:
+                res_im = builder.resolve_name_in_scope(scope_id, low_fn, guard)
+                if any(
+                    (im := builder.intrinsic_module_entity(rc.entity_id)) is not None
+                    and im.kind_category == "intrinsic_proc"
+                    for rc in res_im.cases
+                ):
+                    collected_call = None
             if collected_call is not None:
                 grouped_actuals: list[tuple[str | None, list[NodeID]]] = []
                 def collect_actual(item: object) -> None:
@@ -2101,7 +2142,14 @@ class SemanticSolvePass(Pass):
                                                        guarded_type=types, guarded_rank=ranks))
                 return first_type, first_rank
             ref_id_sub = builder.ref_id_for_node(node_id)
-            if (local_types is None or low_fn not in local_types) and (
+            is_intr_mod_proc = False
+            if ref_id_sub is not None and ref_id_sub in resolved_refs:
+                for tc_sub in resolved_refs[ref_id_sub].targets.cases:
+                    im_spec = builder.intrinsic_module_entity(tc_sub.value)
+                    if im_spec is not None and im_spec.kind_category == "intrinsic_proc":
+                        is_intr_mod_proc = True
+                        break
+            if not is_intr_mod_proc and (local_types is None or low_fn not in local_types) and (
                 (scope_id, low_fn) in decls_by_key
                 or (ref_id_sub is not None and ref_id_sub in resolved_refs)
             ):
@@ -2438,6 +2486,21 @@ class SemanticSolvePass(Pass):
                 fn_name, actuals, scope_id, guard, node.origin, local_types=local_elem_types
             )
             res_t: TypeExpr | None = tcases[0][1] if tcases else None
+            if res_t is None:
+                if fn_name in ("IEEE_VALUE", "IEEE_COPY_SIGN") and arg_facts:
+                    res_t = arg_facts[0][2]
+                elif fn_name in (
+                    "IEEE_IS_NAN",
+                    "IEEE_IS_FINITE",
+                    "IEEE_SUPPORT_INF",
+                    "IEEE_SUPPORT_NAN",
+                    "IEEE_IS_NORMAL",
+                    "IEEE_SUPPORT_DATATYPE",
+                    "C_ASSOCIATED",
+                ):
+                    res_t = make_intrinsic_type(IntrinsicCategory.LOGICAL, None)
+                elif fn_name in ("C_SIZEOF", "C_LOC", "C_FUNLOC"):
+                    res_t = make_intrinsic_type(IntrinsicCategory.INTEGER, 8)
             if res_t is None and fn_name in _POLYMORPHIC_ARG_INTRINSICS:
                 if fn_name in ("PACK", "UNPACK", "RESHAPE", "CSHIFT", "EOSHIFT", "TRANSPOSE", "MERGE", "SPREAD") and arg_facts:
                     res_t = arg_facts[0][2]
@@ -2489,6 +2552,10 @@ class SemanticSolvePass(Pass):
                 "C_FUNLOC",
                 "LOC",
             ):
+                res_rank = 0
+            elif fn_name in ("IEEE_IS_NAN", "IEEE_IS_FINITE", "IEEE_IS_NORMAL", "IEEE_VALUE", "IEEE_COPY_SIGN"):
+                res_rank = max((ar for _kw, _aid, _at, ar in arg_facts), default=0)
+            elif fn_name in ("IEEE_SUPPORT_INF", "IEEE_SUPPORT_NAN", "IEEE_SUPPORT_DATATYPE", "C_ASSOCIATED"):
                 res_rank = 0
             elif fn_name in ("SHAPE", "PACK"):
                 res_rank = 1

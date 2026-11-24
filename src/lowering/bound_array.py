@@ -352,7 +352,10 @@ def _entity_shape_for_node(program: BoundProgram, node_id: NodeID) -> ShapeSpec 
     if not bref.targets.cases:
         return None
     eid: EntityID = bref.targets.cases[0].value
-    bdecl = program.entity(eid).declarations[0]
+    decls = program.entity(eid).declarations
+    if not decls:
+        return None
+    bdecl = decls[0]
     for sc in bdecl.shape.cases:
         if isinstance(sc.value, ShapeSpec):
             return sc.value

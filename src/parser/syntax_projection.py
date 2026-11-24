@@ -215,6 +215,7 @@ _AST_NODE_TYPES: dict[SourceSyntaxClass, Callable[..., Any]] = {
     SourceSyntaxClass.NULLIFYSTMT: NullifyStmt,
     SourceSyntaxClass.OMPDIRECTIVE: OmpDirective,
     SourceSyntaxClass.POINTERASSIGNMENT: PointerAssignment,
+    SourceSyntaxClass.POINTERSTMT: lambda **kw: {"__type__": "PointerStmt", **kw},
     SourceSyntaxClass.PROGRAM: Program,
     SourceSyntaxClass.RETURN: Return,
     SourceSyntaxClass.SELECTCASE: SelectCase,
@@ -299,6 +300,7 @@ _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
     SourceSyntaxClass.NULLIFYSTMT: frozenset({"targets"}),
     SourceSyntaxClass.OMPDIRECTIVE: frozenset({"payload"}),
     SourceSyntaxClass.POINTERASSIGNMENT: frozenset({"target", "value"}),
+    SourceSyntaxClass.POINTERSTMT: frozenset({"pairs"}),
     SourceSyntaxClass.PROGRAM: frozenset({"name", "body", "contains"}),
     SourceSyntaxClass.RETURN: frozenset({"alternate_index", "alternate_var"}),
     SourceSyntaxClass.SELECTCASE: frozenset({"expression", "cases", "default_body", "end_label"}),
@@ -484,6 +486,11 @@ def _project_value(
                 if node.syntax_class is SourceSyntaxClass.USESTMT and "rename_pairs" in kwargs:
                     kwargs["rename_pairs"] = [
                         (p[0], p[1]) for p in kwargs["rename_pairs"]
+                    ]
+                if node.syntax_class is SourceSyntaxClass.POINTERSTMT and "pairs" in kwargs:
+                    kwargs["pairs"] = [
+                        {"pointer": p[0], "pointee": p[1], "dims": p[2]}
+                        for p in kwargs["pairs"]
                     ]
                 if (node.syntax_class is SourceSyntaxClass.DECLARATION
                         and node.projection_source_file):

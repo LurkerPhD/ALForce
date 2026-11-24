@@ -189,6 +189,7 @@ class CallSiteID(Enum):
     FORALL_BODY_STMT = "forall_body_stmt"
     SELECT_TYPE_SELECTOR = "select_type_selector"
     SELECT_TYPE_BODY_STMT = "select_type_body_stmt"
+    CALL_ARG_EXPR = "call_arg_expr"
 
 
 class ControlKind(Enum):
@@ -418,6 +419,7 @@ _CALL_SITE_RETURN_PORT = {
     CallSiteID.FORALL_BODY_STMT: ReturnPortID.STATEMENT_RESULT,
     CallSiteID.SELECT_TYPE_SELECTOR: ReturnPortID.EXPRESSION_PRIMARY,
     CallSiteID.SELECT_TYPE_BODY_STMT: ReturnPortID.STATEMENT_RESULT,
+    CallSiteID.CALL_ARG_EXPR: ReturnPortID.EXPRESSION_PRIMARY,
 }
 
 
@@ -1022,6 +1024,9 @@ class DoConstructPhase(Enum):
     ENTER = "enter"
     CONTROL = "control"
     CONCURRENT_HEADER = "concurrent_header"
+    CONCURRENT_START = "concurrent_start"
+    CONCURRENT_END = "concurrent_end"
+    CONCURRENT_STEP = "concurrent_step"
     WAIT_START = "wait_start"
     WAIT_END = "wait_end"
     WAIT_STEP = "wait_step"
@@ -1241,6 +1246,7 @@ class CallStmtPhase(Enum):
     ENTER = "enter"
     WAIT_NAME = "wait_name"
     WAIT_ARGS = "wait_args"
+    WAIT_ALT_LABEL = "wait_alt_label"
     RETURN = "return"
 
 
@@ -1251,6 +1257,9 @@ class CallStmtFrame(_EvolvableFrame):
     stmt_label: int = 0
     name: str = ""
     args: SyntaxBuildValue | None = None
+    call_args_items: tuple[SyntaxBuildValue, ...] = ()
+    alt_labels: tuple[int, ...] = ()
+    pending_kw: str = ""
 
     def __post_init__(self) -> None:
         if self.identity.production is not ProductionID.PARSE_CALL_STMT:

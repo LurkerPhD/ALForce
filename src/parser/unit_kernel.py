@@ -389,6 +389,8 @@ class UnitKernel:
             if frame.decl_kind == "ENUM":
                 return ContinueProductionEffect(frame.evolve(
                     phase=DeclarationPhase.SPEC_STMT, var_type="INTEGER", attributes=("PARAMETER",)))
+            if frame.decl_kind == "CRAY_POINTER":
+                return ContinueProductionEffect(frame.evolve(phase=DeclarationPhase.SPEC_STMT))
             if obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER):
                 w = obs.value.upper()
                 if w == "USE":
@@ -587,7 +589,11 @@ class UnitKernel:
                         return ContinueProductionEffect(frame.evolve(decl_dims=(*frame.decl_dims, dim_e)))
                     return ContinueProductionEffect(frame.evolve(current_dims=(*frame.current_dims, dim_e)))
             if item.last_token is not None and item.last_token.kind is TokenKind.DELIMITER and item.last_token.value == ")":
-                next_p = DeclarationPhase.ATTRS if frame.dim_for_attr else DeclarationPhase.VAR_LIST
+                next_p = (
+                    DeclarationPhase.SPEC_STMT if frame.decl_kind == "CRAY_POINTER"
+                    else DeclarationPhase.ATTRS if frame.dim_for_attr
+                    else DeclarationPhase.VAR_LIST
+                )
                 return ContinueProductionEffect(frame.evolve(phase=next_p, dim_for_attr=False))
             if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in ("(", ",", ")"):
                 return ReadTokenEffect(consume=True)
@@ -819,6 +825,48 @@ class UnitKernel:
                 machine, item, frame, obs, CallSiteID.DECL_INIT_EXPR,
                 stop_at_logical=False, min_precedence=10,
             )
+        if dk == "CRAY_POINTER":
+            if not frame.has_double_colon:
+                if obs is not None and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) and obs.value.upper() == "POINTER":
+                    return ContinueProductionEffect(frame.evolve(has_double_colon=True)) if (
+                        item.last_token is not None and item.last_token.value.upper() == "POINTER"
+                    ) else ReadTokenEffect(consume=True)
+                return ContinueProductionEffect(frame.evolve(has_double_colon=True))
+            consumed = item.last_token
+            just_consumed = consumed is not None and consumed != obs
+            if just_consumed and consumed is not None and consumed.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                if not frame.common_name:
+                    return ContinueProductionEffect(frame.evolve(common_name=consumed.value))
+                if not frame.current_var_name:
+                    return ContinueProductionEffect(frame.evolve(current_var_name=consumed.value))
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
+                if frame.common_name and frame.current_var_name:
+                    return ContinueProductionEffect(frame.evolve(
+                        phase=DeclarationPhase.WAIT_DIM, dim_for_attr=False))
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
+                if frame.common_name and frame.current_var_name:
+                    pair = SyntaxSequence((
+                        SyntaxScalar(frame.common_name),
+                        SyntaxScalar(frame.current_var_name),
+                        SyntaxSequence(frame.current_dims),
+                    ))
+                    return ContinueProductionEffect(frame.evolve(
+                        data_values=(*frame.data_values, pair),
+                        common_name="",
+                        current_var_name="",
+                        current_dims=(),
+                    ))
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ",":
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                return ReadTokenEffect(consume=True)
+            return _stmt_result(_node_stmt(
+                SourceSyntaxClass.POINTERSTMT,
+                (SyntaxField("pairs", SyntaxSequence(frame.data_values)),),
+                label=frame.stmt_label,
+            ))
         if dk == "EQUIVALENCE":
             if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in ("(", ",", ")"):
                 if obs.value == ")" and frame.decl_dims:

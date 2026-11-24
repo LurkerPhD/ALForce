@@ -443,19 +443,19 @@ class StatementKernel:
                     return CallProductionEffect(
                         decl_child, ident.return_port, frame.evolve(phase=SimpleStatementPhase.RETURN))
 
-            if obs.kind is TokenKind.IDENTIFIER and obs.value.upper() in ("ENUM", "ABSTRACT"):
+            if obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and obs.value.upper() in ("ENUM", "ABSTRACT", "GO", "POINTER"):
                 _, nxt_cur = item.cursor.advance()
                 nxt_tok = nxt_cur.peek()
                 if nxt_tok is not None and not isinstance(nxt_tok, CanonicalTokenChoice):
-                    if (obs.value.upper() == "ENUM" and nxt_tok.kind is TokenKind.DELIMITER
-                            and nxt_tok.value == ","):
+                    wu = obs.value.upper()
+                    if wu == "ENUM" and nxt_tok.kind is TokenKind.DELIMITER and nxt_tok.value == ",":
                         ident = machine.child_identity(
                             item, ProductionID.PARSE_DECLARATION, CallSiteID.STMT_BODY_CHILD, obs)
                         enum_child = DeclarationFrame(
                             ident, DeclarationPhase.ENTER, stmt_label=frame.stmt_label, decl_kind="ENUM")
                         return CallProductionEffect(
                             enum_child, ident.return_port, frame.evolve(phase=SimpleStatementPhase.RETURN))
-                    if (obs.value.upper() == "ABSTRACT" and nxt_tok.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+                    if (wu == "ABSTRACT" and nxt_tok.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
                             and nxt_tok.value.upper() == "INTERFACE"):
                         ident = machine.child_identity(
                             item, ProductionID.PARSE_INTERFACE, CallSiteID.STMT_BODY_CHILD, obs)
@@ -463,6 +463,17 @@ class StatementKernel:
                             ident, InterfacePhase.ENTER, stmt_label=frame.stmt_label, is_abstract=True)
                         return CallProductionEffect(
                             if_child, ident.return_port, frame.evolve(phase=SimpleStatementPhase.RETURN))
+                    if (wu == "GO" and nxt_tok.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+                            and nxt_tok.value.upper() == "TO"):
+                        return ContinueProductionEffect(frame.evolve(
+                            phase=SimpleStatementPhase.WAIT_LEAF_END, leaf_kind="GOTO"))
+                    if wu == "POINTER" and nxt_tok.kind is TokenKind.DELIMITER and nxt_tok.value == "(":
+                        ident = machine.child_identity(
+                            item, ProductionID.PARSE_DECLARATION, CallSiteID.STMT_BODY_CHILD, obs)
+                        cray_child = DeclarationFrame(
+                            ident, DeclarationPhase.ENTER, stmt_label=frame.stmt_label, decl_kind="CRAY_POINTER")
+                        return CallProductionEffect(
+                            cray_child, ident.return_port, frame.evolve(phase=SimpleStatementPhase.RETURN))
 
             if obs.kind is TokenKind.KEYWORD:
                 word = obs.value.upper()
@@ -782,8 +793,11 @@ class StatementKernel:
             ))
 
         if kind == "GOTO":
-            if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == "GOTO" and not (
-                    just_consumed and consumed is not None and consumed.value.upper() == "GOTO"):
+            if (obs is not None and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+                    and obs.value.upper() in ("GOTO", "GO", "TO")
+                    and not (just_consumed and consumed is not None
+                             and consumed.value.upper() in ("GOTO", "GO", "TO")
+                             and obs.value.upper() == consumed.value.upper())):
                 return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
                 return ContinueProductionEffect(frame.evolve(
@@ -1184,9 +1198,69 @@ class StatementKernel:
         if frame.phase is DoConstructPhase.CONCURRENT_HEADER:
             if obs is None or obs.kind is TokenKind.EOF:
                 raise ValueError("unclosed DO CONCURRENT at EOF")
+            if obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) and obs.value.upper() == "CONCURRENT":
+                return ReadTokenEffect(consume=True)
+            if obs.kind is TokenKind.DELIMITER and obs.value == "(":
+                return ReadTokenEffect(consume=True)
+            if not frame.var_name and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                _, nxt_c = item.cursor.advance()
+                nxt_t = nxt_c.peek()
+                if (nxt_t is not None and not isinstance(nxt_t, CanonicalTokenChoice)
+                        and nxt_t.kind is TokenKind.OPERATOR and nxt_t.value == "="):
+                    return ContinueProductionEffect(frame.evolve(
+                        phase=DoConstructPhase.CONCURRENT_START, var_name=obs.value))
             if item.last_token is not None and item.last_token.kind is TokenKind.EOL:
                 return ContinueProductionEffect(frame.evolve(phase=DoConstructPhase.BODY_LOOP))
             return ReadTokenEffect(consume=True)
+
+        if frame.phase is DoConstructPhase.CONCURRENT_START:
+            if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and obs.value == frame.var_name:
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "=":
+                return ReadTokenEffect(consume=True)
+            if item.last_return is not None and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY:
+                return ContinueProductionEffect(frame.evolve(
+                    phase=DoConstructPhase.CONCURRENT_END,
+                    start_expr=cast(SyntaxBuildValue, item.last_return.value),
+                ))
+            if obs is None:
+                raise ValueError("unexpected EOF in DO CONCURRENT start")
+            return _call_expression(
+                machine, item, frame, obs, CallSiteID.DO_CONTROL_EXPR,
+                stop_at_logical=False, min_precedence=0,
+            )
+
+        if frame.phase is DoConstructPhase.CONCURRENT_END:
+            if item.last_return is not None and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY:
+                end_v = cast(SyntaxBuildValue, item.last_return.value)
+                if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ":":
+                    return ContinueProductionEffect(frame.evolve(
+                        phase=DoConstructPhase.CONCURRENT_STEP, end_expr=end_v))
+                return ContinueProductionEffect(frame.evolve(
+                    phase=DoConstructPhase.CONCURRENT_HEADER, end_expr=end_v))
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ":":
+                return ReadTokenEffect(consume=True)
+            if obs is None:
+                raise ValueError("unexpected EOF in DO CONCURRENT end")
+            return _call_expression(
+                machine, item, frame, obs, CallSiteID.DO_CONTROL_EXPR,
+                stop_at_logical=False, min_precedence=0,
+            )
+
+        if frame.phase is DoConstructPhase.CONCURRENT_STEP:
+            if item.last_return is not None and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY:
+                return ContinueProductionEffect(frame.evolve(
+                    phase=DoConstructPhase.CONCURRENT_HEADER,
+                    step_expr=cast(SyntaxBuildValue, item.last_return.value),
+                ))
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ":":
+                return ReadTokenEffect(consume=True)
+            if obs is None:
+                raise ValueError("unexpected EOF in DO CONCURRENT step")
+            return _call_expression(
+                machine, item, frame, obs, CallSiteID.DO_CONTROL_EXPR,
+                stop_at_logical=False, min_precedence=0,
+            )
 
         if frame.phase is DoConstructPhase.WAIT_WHILE_COND:
             if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == "WHILE":
@@ -2004,27 +2078,52 @@ class StatementKernel:
                 return ContinueProductionEffect(frame.evolve(phase=CallStmtPhase.WAIT_ARGS))
             return self._finish_call(frame, SyntaxSequence(()))
         if frame.phase is CallStmtPhase.WAIT_ARGS:
-            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
-                return ReadTokenEffect(consume=True)
             if item.last_return is not None and item.last_return.return_port is ReturnPortID.LIST_ITEM:
                 args_val = cast(SyntaxBuildValue, item.last_return.value)
                 return ContinueProductionEffect(frame.evolve(
                     phase=CallStmtPhase.RETURN, args=args_val))
+            if item.last_return is not None and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY:
+                ev = cast(SyntaxBuildValue, item.last_return.value)
+                return ContinueProductionEffect(frame.evolve(
+                    call_args_items=(*frame.call_args_items, ev), pending_kw=""))
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in ("(", ","):
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "*":
+                return ContinueProductionEffect(frame.evolve(phase=CallStmtPhase.WAIT_ALT_LABEL))
             if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
                 return ContinueProductionEffect(frame.evolve(
-                    phase=CallStmtPhase.RETURN, args=SyntaxSequence(())))
+                    phase=CallStmtPhase.RETURN,
+                    args=(frame.args if frame.args is not None else SyntaxSequence(frame.call_args_items)),
+                ))
             if obs is None:
                 raise ValueError("unclosed CALL argument list")
-            ident = machine.child_identity(
-                item, ProductionID.PARSE_EXPRESSION_LIST, CallSiteID.CALL_ARGS, obs)
-            child = ExpressionListFrame(
-                ident, ExpressionListPhase.ENTER, allow_implied_do=False,
-                allow_keywords=True, keyword_offset=0)
-            return CallProductionEffect(child, ident.return_port, frame)
+            if not frame.call_args_items and not frame.alt_labels and not _call_has_alt_return(item.cursor):
+                ident = machine.child_identity(
+                    item, ProductionID.PARSE_EXPRESSION_LIST, CallSiteID.CALL_ARGS, obs)
+                child = ExpressionListFrame(
+                    ident, ExpressionListPhase.ENTER, allow_implied_do=False,
+                    allow_keywords=True, keyword_offset=0)
+                return CallProductionEffect(child, ident.return_port, frame)
+            return _call_expression(
+                machine, item, frame, obs, CallSiteID.CALL_ARG_EXPR,
+                stop_at_logical=False, min_precedence=0,
+            )
+        if frame.phase is CallStmtPhase.WAIT_ALT_LABEL:
+            if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "*":
+                return ReadTokenEffect(consume=True)
+            consumed = item.last_token
+            if consumed is not None and consumed != obs and consumed.kind in (TokenKind.INTEGER_LIT, TokenKind.LABEL):
+                return ContinueProductionEffect(frame.evolve(
+                    phase=CallStmtPhase.WAIT_ARGS,
+                    alt_labels=(*frame.alt_labels, int(consumed.value)),
+                ))
+            if obs is not None and obs.kind in (TokenKind.INTEGER_LIT, TokenKind.LABEL):
+                return ReadTokenEffect(consume=True)
+            raise ValueError(f"expected alternate return label after '*', got {obs}")
         if frame.phase is CallStmtPhase.RETURN:
             if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
                 return ReadTokenEffect(consume=True)
-            args_v = frame.args if frame.args is not None else SyntaxSequence(())
+            args_v = frame.args if frame.args is not None else SyntaxSequence(frame.call_args_items)
             return self._finish_call(frame, args_v)
         raise NotImplementedError(f"call-stmt phase {frame.phase.value}")
 
@@ -2037,7 +2136,9 @@ class StatementKernel:
             (
                 SyntaxField("name", SyntaxScalar(frame.name)),
                 SyntaxField("args", args_v),
-                SyntaxField("alternate_return_labels", SyntaxSequence(())),
+                SyntaxField("alternate_return_labels", SyntaxSequence(tuple(
+                    SyntaxScalar(lbl) for lbl in frame.alt_labels
+                ))),
                 SyntaxField("is_intrinsic", SyntaxScalar(False)),
                 SyntaxField("keyword_args", SyntaxSequence(())),
                 SyntaxField("called_via", SyntaxScalar("")),
@@ -2666,6 +2767,26 @@ class StatementKernel:
             ))
 
         raise NotImplementedError(f"select-type phase {frame.phase.value}")
+
+
+def _call_has_alt_return(cursor: BranchCursor) -> bool:
+    cur = cursor
+    depth = 0
+    while True:
+        tok = cur.peek()
+        if tok is None or isinstance(tok, CanonicalTokenChoice):
+            return False
+        if tok.kind in (TokenKind.EOL, TokenKind.EOF):
+            return False
+        if tok.kind is TokenKind.DELIMITER and tok.value == "(":
+            depth += 1
+        elif tok.kind is TokenKind.DELIMITER and tok.value == ")":
+            if depth == 0:
+                return False
+            depth -= 1
+        elif depth == 0 and tok.kind is TokenKind.OPERATOR and tok.value == "*":
+            return True
+        _, cur = cur.advance()
 
 
 def _expr_base_name(val: SyntaxBuildValue) -> str:

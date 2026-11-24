@@ -395,3 +395,42 @@ end program g_m3c4
     gm, gc, gsc = _canonical_machine(tmp_path, gsrc)
     gcomp = UnitKernel().parse_program_file(gm, gc, gsc, gm.guards.true())
     assert len(gcomp) == 1
+
+
+def test_unit_kernel_m4a_alt_return_spaced_goto_cray_pointer_do_concurrent() -> None:
+    """CALL *label alternate returns, spaced GO TO, Cray POINTER, and DO CONCURRENT loop control."""
+    from src.ast_nodes import Call, DoLoop, Goto, Program
+
+    src = """\
+program m4a_test
+  integer :: i, a(5), tar(4)
+  pointer (p, tar(4))
+  call sub(i, *10, *20)
+  if (i > 0) go to 10
+  go to 20
+10 do concurrent (i = 1:5:2)
+    a(i) = i
+  end do
+20 continue
+end program m4a_test
+"""
+    machine, cursor, lexical_scope = _ast_machine(src)
+    completed = UnitKernel().parse_program_file(
+        machine, cursor, lexical_scope, machine.guards.true())
+    assert len(completed) == 1
+    units = machine.project_completed_result(completed[0])
+    assert len(units) == 1
+    prog = units[0]
+    assert isinstance(prog, Program)
+    c_stmt = next(s for s in prog.body if isinstance(s, Call))
+    assert c_stmt.name == "sub"
+    assert c_stmt.alternate_return_labels == [10, 20]
+    assert len(c_stmt.args) == 1
+    assert any(isinstance(s, Goto) and s.target_label == 20 for s in prog.body)
+    d_stmt = next(s for s in prog.body if isinstance(s, DoLoop))
+    assert d_stmt.var_name == "i"
+    assert d_stmt.start is not None and d_stmt.end is not None and d_stmt.step is not None
+    cray = next(s for s in prog.body if isinstance(s, dict) and s.get("__type__") == "PointerStmt")
+    assert cray["pairs"][0]["pointer"] == "p"
+    assert cray["pairs"][0]["pointee"] == "tar"
+    assert len(cray["pairs"][0]["dims"]) == 1

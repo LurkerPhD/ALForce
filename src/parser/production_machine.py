@@ -118,6 +118,10 @@ class ProductionID(Enum):
     PARSE_PROGRAM_FILE = "parse_program_file"
     PARSE_IO_STMT = "parse_io_stmt"
     PARSE_ALLOCATE_STMT = "parse_allocate_stmt"
+    PARSE_TYPE_DECL = "parse_type_decl"
+    PARSE_INTERFACE = "parse_interface"
+    PARSE_FORALL_CONSTRUCT = "parse_forall_construct"
+    PARSE_SELECT_TYPE = "parse_select_type"
 
 
 class CallSiteID(Enum):
@@ -176,6 +180,15 @@ class CallSiteID(Enum):
     IO_SPEC_EXPR = "io_spec_expr"
     IO_LIST_ITEM = "io_list_item"
     ALLOCATE_ITEM = "allocate_item"
+    TYPE_MEMBER_DIM = "type_member_dim"
+    TYPE_MEMBER_INIT = "type_member_init"
+    TYPE_MEMBER_KIND = "type_member_kind"
+    TYPE_MEMBER_LEN = "type_member_len"
+    INTERFACE_UNIT = "interface_unit"
+    FORALL_EXPR = "forall_expr"
+    FORALL_BODY_STMT = "forall_body_stmt"
+    SELECT_TYPE_SELECTOR = "select_type_selector"
+    SELECT_TYPE_BODY_STMT = "select_type_body_stmt"
 
 
 class ControlKind(Enum):
@@ -396,6 +409,15 @@ _CALL_SITE_RETURN_PORT = {
     CallSiteID.IO_SPEC_EXPR: ReturnPortID.EXPRESSION_PRIMARY,
     CallSiteID.IO_LIST_ITEM: ReturnPortID.EXPRESSION_PRIMARY,
     CallSiteID.ALLOCATE_ITEM: ReturnPortID.EXPRESSION_PRIMARY,
+    CallSiteID.TYPE_MEMBER_DIM: ReturnPortID.EXPRESSION_PRIMARY,
+    CallSiteID.TYPE_MEMBER_INIT: ReturnPortID.EXPRESSION_PRIMARY,
+    CallSiteID.TYPE_MEMBER_KIND: ReturnPortID.SELECTOR_VALUE,
+    CallSiteID.TYPE_MEMBER_LEN: ReturnPortID.SELECTOR_VALUE,
+    CallSiteID.INTERFACE_UNIT: ReturnPortID.STATEMENT_RESULT,
+    CallSiteID.FORALL_EXPR: ReturnPortID.EXPRESSION_PRIMARY,
+    CallSiteID.FORALL_BODY_STMT: ReturnPortID.STATEMENT_RESULT,
+    CallSiteID.SELECT_TYPE_SELECTOR: ReturnPortID.EXPRESSION_PRIMARY,
+    CallSiteID.SELECT_TYPE_BODY_STMT: ReturnPortID.STATEMENT_RESULT,
 }
 
 
@@ -901,6 +923,7 @@ class SimpleStatementFrame(_EvolvableFrame):
     leaf_int: int = 0
     consume_eol: bool = False
     allow_case_boundary: bool = False
+    allow_type_guard_boundary: bool = False
     pending_result: SyntaxNode | None = None
     list_items: tuple[SyntaxBuildValue, ...] = ()
     extra_labels: tuple[int, ...] = ()
@@ -915,7 +938,8 @@ class SimpleStatementFrame(_EvolvableFrame):
         if type(self.stmt_label) is not int or self.stmt_label < 0:
             raise ValueError("statement label must be a non-negative integer")
         if (type(self.is_error_stop) is not bool or type(self.is_pointer_assign) is not bool
-                or type(self.consume_eol) is not bool or type(self.allow_case_boundary) is not bool):
+                or type(self.consume_eol) is not bool or type(self.allow_case_boundary) is not bool
+                or type(self.allow_type_guard_boundary) is not bool):
             raise TypeError("simple-statement flags must be concrete booleans")
         if self.lhs is not None and type(self.lhs) not in _SYNTAX_VALUE_TYPES:
             raise TypeError("simple-statement lhs must retain typed syntax")
@@ -997,6 +1021,7 @@ class IfConstructFrame(_EvolvableFrame):
 class DoConstructPhase(Enum):
     ENTER = "enter"
     CONTROL = "control"
+    CONCURRENT_HEADER = "concurrent_header"
     WAIT_START = "wait_start"
     WAIT_END = "wait_end"
     WAIT_STEP = "wait_step"
@@ -1020,6 +1045,7 @@ class DoConstructFrame(_EvolvableFrame):
     is_do_while: bool = False
     while_cond: SyntaxBuildValue | None = None
     body: tuple[SyntaxBuildValue, ...] = ()
+    paren_depth: int = 0
 
     def __post_init__(self) -> None:
         if self.identity.production is not ProductionID.PARSE_DO_CONSTRUCT:
@@ -1053,12 +1079,15 @@ class StatementBodyFrame(_EvolvableFrame):
     identity: FrameIdentity
     phase: StatementBodyPhase
     items: tuple[SyntaxBuildValue, ...] = ()
+    allow_type_guard_boundary: bool = False
 
     def __post_init__(self) -> None:
         if self.identity.production is not ProductionID.PARSE_STATEMENT_BODY:
             raise ValueError("StatementBodyFrame has a non-body identity")
         if type(self.phase) is not StatementBodyPhase:
             raise TypeError("statement-body phase must be registered")
+        if type(self.allow_type_guard_boundary) is not bool:
+            raise TypeError("statement-body allow_type_guard_boundary must be concrete")
         if type(self.items) is not tuple or any(
                 type(v) not in _SYNTAX_VALUE_TYPES for v in self.items):
             raise TypeError("statement-body items must retain typed syntax")
@@ -1280,6 +1309,7 @@ class DeclarationFrame(_EvolvableFrame):
     data_values: tuple[SyntaxBuildValue, ...] = ()
     in_data_vals: bool = False
     dim_for_attr: bool = False
+    in_var_star_len: bool = False
     # USE / ACCESS / IMPORT / IMPLICIT fields
     module_name: str = ""
     module_nature: str = ""
@@ -1311,6 +1341,7 @@ class DeclarationFrame(_EvolvableFrame):
 
 class UnitPhase(Enum):
     PREFIX = "prefix"
+    SUBMODULE_PARENT = "submodule_parent"
     NAME = "name"
     PARAMS = "params"
     PARAMS_ALT = "params_alt"
@@ -1328,6 +1359,9 @@ class UnitFrame(_EvolvableFrame):
     phase: UnitPhase
     unit_kind: str = ""
     name: str = ""
+    ancestor_module: str = ""
+    parent_submodule: str = ""
+    is_entry: bool = False
     params: tuple[str, ...] = ()
     alternate_returns: int = 0
     return_type: str = ""
@@ -1347,10 +1381,11 @@ class UnitFrame(_EvolvableFrame):
             raise ValueError("UnitFrame has a non-unit identity")
         if type(self.phase) is not UnitPhase:
             raise TypeError("unit phase must be registered")
-        for s in (self.unit_kind, self.name, self.return_type, self.result_name, self.bind_c_name):
+        for s in (self.unit_kind, self.name, self.ancestor_module, self.parent_submodule,
+                  self.return_type, self.result_name, self.bind_c_name):
             if type(s) is not str:
                 raise TypeError("unit string metadata must be concrete")
-        for b in (self.is_elemental, self.is_pure, self.is_bind_c, self.in_contains):
+        for b in (self.is_elemental, self.is_pure, self.is_bind_c, self.in_contains, self.is_entry):
             if type(b) is not bool:
                 raise TypeError("unit flags must be concrete booleans")
         if type(self.alternate_returns) is not int or type(self.return_kind) is not int or type(self.stmt_label) is not int:
@@ -1455,13 +1490,191 @@ class AllocateStmtFrame(_EvolvableFrame):
             raise ValueError("allocate-stmt label must be non-negative")
 
 
+class TypeDeclPhase(Enum):
+    ENTER = "enter"
+    ATTRS = "attrs"
+    ATTR_PAREN = "attr_paren"
+    NAME = "name"
+    BODY_LOOP = "body_loop"
+    MEMBER_TYPE = "member_type"
+    MEMBER_KIND = "member_kind"
+    MEMBER_WAIT_DERIVED = "member_wait_derived"
+    MEMBER_ATTRS = "member_attrs"
+    MEMBER_VAR_LIST = "member_var_list"
+    MEMBER_STAR_LEN = "member_star_len"
+    MEMBER_DIM = "member_dim"
+    MEMBER_INIT = "member_init"
+    CONTAINS_LOOP = "contains_loop"
+    BINDING_SPEC = "binding_spec"
+    BINDING_TARGET = "binding_target"
+    FINAL_LIST = "final_list"
+    SKIP_LINE = "skip_line"
+    RETURN = "return"
+
+
+@dataclass(frozen=True, slots=True)
+class TypeDeclFrame(_EvolvableFrame):
+    identity: FrameIdentity
+    phase: TypeDeclPhase
+    stmt_label: int = 0
+    name: str = ""
+    extends: str = ""
+    access: str = ""
+    is_sequence: bool = False
+    is_structure: bool = False
+    members: tuple[SyntaxBuildValue, ...] = ()
+    bindings: tuple[SyntaxBuildValue, ...] = ()
+    finals: tuple[str, ...] = ()
+    in_contains: bool = False
+    cur_var_type: str = ""
+    cur_kind: int = 0
+    cur_kind_name: str = ""
+    cur_char_len: int = 0
+    cur_length_name: str = ""
+    cur_length_expr: SyntaxBuildValue | None = None
+    cur_attrs: tuple[str, ...] = ()
+    cur_var_name: str = ""
+    cur_dims: tuple[SyntaxBuildValue, ...] = ()
+    cur_init: SyntaxBuildValue | None = None
+    cur_nopass: bool = False
+    cur_pass_arg: str = ""
+    cur_deferred: bool = False
+    cur_non_overridable: bool = False
+    cur_iface: str = ""
+    cur_bind_name: str = ""
+    cur_bind_target: str = ""
+    cur_generics: tuple[str, ...] = ()
+    cur_is_generic: bool = False
+    paren_depth: int = 0
+    dim_low: SyntaxBuildValue | None = None
+    in_dim_range: bool = False
+    has_double_colon: bool = False
+
+    def __post_init__(self) -> None:
+        if self.identity.production is not ProductionID.PARSE_TYPE_DECL:
+            raise ValueError("TypeDeclFrame has a non-type-decl identity")
+        if type(self.phase) is not TypeDeclPhase:
+            raise TypeError("type-decl phase must be registered")
+        if type(self.stmt_label) is not int or self.stmt_label < 0:
+            raise ValueError("type-decl label must be non-negative")
+
+
+class InterfacePhase(Enum):
+    ENTER = "enter"
+    HEADER = "header"
+    BODY_LOOP = "body_loop"
+    AFTER_UNIT = "after_unit"
+    MOD_PROC_LIST = "mod_proc_list"
+    RETURN = "return"
+
+
+@dataclass(frozen=True, slots=True)
+class InterfaceFrame(_EvolvableFrame):
+    identity: FrameIdentity
+    phase: InterfacePhase
+    stmt_label: int = 0
+    name: str = ""
+    is_abstract: bool = False
+    procedures: tuple[str, ...] = ()
+    module_procedures: tuple[str, ...] = ()
+    uses: tuple[str, ...] = ()
+    proc_bodies: tuple[SyntaxBuildValue, ...] = ()
+    nested: tuple[SyntaxBuildValue, ...] = ()
+    paren_depth: int = 0
+
+    def __post_init__(self) -> None:
+        if self.identity.production is not ProductionID.PARSE_INTERFACE:
+            raise ValueError("InterfaceFrame has a non-interface identity")
+        if type(self.phase) is not InterfacePhase:
+            raise TypeError("interface phase must be registered")
+        if type(self.stmt_label) is not int or self.stmt_label < 0:
+            raise ValueError("interface label must be non-negative")
+
+
+class ForallConstructPhase(Enum):
+    ENTER = "enter"
+    HEADER_VAR = "header_var"
+    HEADER_START = "header_start"
+    HEADER_END = "header_end"
+    HEADER_STEP = "header_step"
+    HEADER_MASK = "header_mask"
+    BODY_LOOP = "body_loop"
+    AFTER_CHILD = "after_child"
+    RETURN = "return"
+
+
+@dataclass(frozen=True, slots=True)
+class ForallConstructFrame(_EvolvableFrame):
+    identity: FrameIdentity
+    phase: ForallConstructPhase
+    stmt_label: int = 0
+    construct_name: str = ""
+    cur_var: str = ""
+    cur_start: SyntaxBuildValue | None = None
+    cur_end: SyntaxBuildValue | None = None
+    cur_step: SyntaxBuildValue | None = None
+    indices: tuple[tuple[str, SyntaxBuildValue, SyntaxBuildValue, SyntaxBuildValue | None], ...] = ()
+    mask: SyntaxBuildValue | None = None
+    body: tuple[SyntaxBuildValue, ...] = ()
+    single_stmt: bool = False
+
+    def __post_init__(self) -> None:
+        if self.identity.production is not ProductionID.PARSE_FORALL_CONSTRUCT:
+            raise ValueError("ForallConstructFrame has a non-FORALL identity")
+        if type(self.phase) is not ForallConstructPhase:
+            raise TypeError("forall phase must be registered")
+        if type(self.stmt_label) is not int or self.stmt_label < 0:
+            raise ValueError("forall label must be non-negative")
+
+
+class SelectTypePhase(Enum):
+    ENTER = "enter"
+    ASSOC_OR_SELECTOR = "assoc_or_selector"
+    SELECTOR = "selector"
+    BODY_LOOP = "body_loop"
+    GUARD_HEAD = "guard_head"
+    GUARD_SPEC = "guard_spec"
+    AFTER_CHILD = "after_child"
+    RETURN = "return"
+
+
+@dataclass(frozen=True, slots=True)
+class SelectTypeFrame(_EvolvableFrame):
+    identity: FrameIdentity
+    phase: SelectTypePhase
+    stmt_label: int = 0
+    construct_name: str = ""
+    is_rank: bool = False
+    assoc_name: str = ""
+    selector: SyntaxBuildValue | None = None
+    branches: tuple[tuple[str, str, int, bool, tuple[SyntaxBuildValue, ...]], ...] = ()
+    default_body: tuple[SyntaxBuildValue, ...] = ()
+    cur_guard_kind: str = ""
+    cur_guard_spec: str = ""
+    cur_guard_rank: int = -1
+    cur_guard_is_default: bool = False
+    has_current_branch: bool = False
+    in_default: bool = False
+    cur_body: tuple[SyntaxBuildValue, ...] = ()
+    paren_depth: int = 0
+
+    def __post_init__(self) -> None:
+        if self.identity.production is not ProductionID.PARSE_SELECT_TYPE:
+            raise ValueError("SelectTypeFrame has a non-SELECT-TYPE identity")
+        if type(self.phase) is not SelectTypePhase:
+            raise TypeError("select-type phase must be registered")
+        if type(self.stmt_label) is not int or self.stmt_label < 0:
+            raise ValueError("select-type label must be non-negative")
+
+
 ProductionFrame: TypeAlias = (
     ExpressionFrame | PrimaryFrame | LiteralFrame | TypeKindFrame | LengthValueFrame
     | CharacterLengthFrame | ExpressionListFrame | TypeSpecFrame | TypeParameterKeywordFrame
     | SimpleStatementFrame | IfConstructFrame | DoConstructFrame | StatementBodyFrame
     | SelectCaseFrame | WhereConstructFrame | BlockConstructFrame | AssociateConstructFrame
     | CallStmtFrame | DeclarationFrame | UnitFrame | ProgramFileFrame
-    | IoStmtFrame | AllocateStmtFrame)
+    | IoStmtFrame | AllocateStmtFrame
+    | TypeDeclFrame | InterfaceFrame | ForallConstructFrame | SelectTypeFrame)
 
 _RECURSIVE_STATE_TYPES = (
     ExpressionFrame,
@@ -1487,6 +1700,10 @@ _RECURSIVE_STATE_TYPES = (
     ProgramFileFrame,
     IoStmtFrame,
     AllocateStmtFrame,
+    TypeDeclFrame,
+    InterfaceFrame,
+    ForallConstructFrame,
+    SelectTypeFrame,
     SyntaxNode,
     SyntaxField,
     SyntaxSequence,
@@ -1795,6 +2012,7 @@ _PRODUCTION_FRAME_TYPES: frozenset[type[Any]] = frozenset({
     SelectCaseFrame, WhereConstructFrame, BlockConstructFrame, AssociateConstructFrame,
     CallStmtFrame, DeclarationFrame, UnitFrame, ProgramFileFrame,
     IoStmtFrame, AllocateStmtFrame,
+    TypeDeclFrame, InterfaceFrame, ForallConstructFrame, SelectTypeFrame,
 })
 
 
@@ -3387,6 +3605,82 @@ class ProductionMachine:
             CallSiteID.ROOT, ("root-allocate-stmt", *activation.structural_key),
         )
         root = AllocateStmtFrame(identity, AllocateStmtPhase.ENTER, stmt_label=stmt_label)
+        stack = self.stack_table.push(None, root)
+        return MachineWorkItem(
+            cursor, stack, active_guard, source_paths=self.initial_source_paths)
+
+    def start_type_decl(
+        self,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+        *,
+        stmt_label: int = 0,
+    ) -> MachineWorkItem:
+        activation = self._validate_start_inputs(
+            cursor, lexical_scope, active_guard, "type-decl")
+        identity = FrameIdentity(
+            ProductionID.PARSE_TYPE_DECL, activation, lexical_scope, None,
+            CallSiteID.ROOT, ("root-type-decl", *activation.structural_key),
+        )
+        root = TypeDeclFrame(identity, TypeDeclPhase.ENTER, stmt_label=stmt_label)
+        stack = self.stack_table.push(None, root)
+        return MachineWorkItem(
+            cursor, stack, active_guard, source_paths=self.initial_source_paths)
+
+    def start_interface(
+        self,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+        *,
+        stmt_label: int = 0,
+    ) -> MachineWorkItem:
+        activation = self._validate_start_inputs(
+            cursor, lexical_scope, active_guard, "interface")
+        identity = FrameIdentity(
+            ProductionID.PARSE_INTERFACE, activation, lexical_scope, None,
+            CallSiteID.ROOT, ("root-interface", *activation.structural_key),
+        )
+        root = InterfaceFrame(identity, InterfacePhase.ENTER, stmt_label=stmt_label)
+        stack = self.stack_table.push(None, root)
+        return MachineWorkItem(
+            cursor, stack, active_guard, source_paths=self.initial_source_paths)
+
+    def start_forall_construct(
+        self,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+        *,
+        stmt_label: int = 0,
+    ) -> MachineWorkItem:
+        activation = self._validate_start_inputs(
+            cursor, lexical_scope, active_guard, "forall")
+        identity = FrameIdentity(
+            ProductionID.PARSE_FORALL_CONSTRUCT, activation, lexical_scope, None,
+            CallSiteID.ROOT, ("root-forall", *activation.structural_key),
+        )
+        root = ForallConstructFrame(identity, ForallConstructPhase.ENTER, stmt_label=stmt_label)
+        stack = self.stack_table.push(None, root)
+        return MachineWorkItem(
+            cursor, stack, active_guard, source_paths=self.initial_source_paths)
+
+    def start_select_type(
+        self,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+        *,
+        stmt_label: int = 0,
+    ) -> MachineWorkItem:
+        activation = self._validate_start_inputs(
+            cursor, lexical_scope, active_guard, "select-type")
+        identity = FrameIdentity(
+            ProductionID.PARSE_SELECT_TYPE, activation, lexical_scope, None,
+            CallSiteID.ROOT, ("root-select-type", *activation.structural_key),
+        )
+        root = SelectTypeFrame(identity, SelectTypePhase.ENTER, stmt_label=stmt_label)
         stack = self.stack_table.push(None, root)
         return MachineWorkItem(
             cursor, stack, active_guard, source_paths=self.initial_source_paths)

@@ -280,3 +280,118 @@ end program g_io
     gm, gc, gsc = _canonical_machine(tmp_path, gsrc)
     gcomp = UnitKernel().parse_program_file(gm, gc, gsc, gm.guards.true())
     assert len(gcomp) == 1
+
+
+def test_unit_kernel_m3c4_type_interface_forall_select_type_submodule_entry(tmp_path) -> None:
+    """TYPE, INTERFACE, FORALL, DO CONCURRENT, SELECT TYPE, SUBMODULE, ENTRY, ENUM, per-var *len."""
+    from src.ast_nodes import (
+        Declaration,
+        DoLoop,
+        ForallConstruct,
+        InterfaceBlock,
+        Module,
+        SelectType,
+        Submodule,
+        Subroutine,
+        TypeDeclaration,
+    )
+
+    src = """\
+module m_m3c4
+  type, public :: base_t
+    integer :: id = 0
+    real, allocatable :: arr(:)
+  contains
+    procedure :: work => base_work
+  end type base_t
+
+  type, extends(base_t) :: child_t
+    character :: tag*8
+  end type child_t
+
+  enum, bind(c)
+    enumerator :: E_A = 1, E_B
+  end enum
+
+  interface gen
+    module procedure base_work
+  end interface gen
+
+contains
+  subroutine base_work(self)
+    class(base_t) :: self
+    integer :: i, a(5)
+    select type (p => self)
+    type is (child_t)
+      i = 1
+    class default
+      i = 2
+    end select
+    forall (i = 1:5, a(i) > 0)
+      a(i) = i
+    end forall
+    do concurrent (i = 1:5)
+      a(i) = a(i) + 1
+    end do
+  end subroutine base_work
+
+  subroutine sub_e(x)
+    integer :: x
+    entry ent_e(x)
+    x = x + 1
+  end subroutine sub_e
+end module m_m3c4
+
+submodule (m_m3c4) sub_m3c4
+contains
+  module subroutine mod_sub(y)
+    integer :: y
+    y = 0
+  end subroutine mod_sub
+end submodule sub_m3c4
+"""
+    machine, cursor, lexical_scope = _ast_machine(src)
+    completed = UnitKernel().parse_program_file(
+        machine, cursor, lexical_scope, machine.guards.true())
+    assert len(completed) == 1
+    units = machine.project_completed_result(completed[0])
+    assert len(units) == 2
+    mod, submod = units
+    assert isinstance(mod, Module) and mod.name == "m_m3c4"
+    assert isinstance(submod, Submodule) and submod.name == "sub_m3c4"
+    assert submod.ancestor_module == "m_m3c4"
+    assert len(submod.contains) == 1
+    assert any(isinstance(s, TypeDeclaration) and s.name == "base_t" and len(s.bindings) == 1 for s in mod.body)
+    child_td = next(s for s in mod.body if isinstance(s, TypeDeclaration) and s.name == "child_t")
+    assert child_td.extends == "base_t"
+    assert any(isinstance(s, InterfaceBlock) and s.name == "gen" and "base_work" in s.module_procedures for s in mod.body)
+    assert any(isinstance(s, Declaration) and "PARAMETER" in s.attributes and len(s.variables) == 2 for s in mod.body)
+
+    bw = mod.contains[0]
+    assert isinstance(bw, Subroutine) and bw.name == "base_work"
+    assert any(isinstance(s, SelectType) and s.name == "p" and len(s.branches) == 1 and len(s.default_body) == 1 for s in bw.body)
+    assert any(isinstance(s, ForallConstruct) and len(s.indices) == 1 for s in bw.body)
+    assert any(isinstance(s, DoLoop) for s in bw.body)
+
+    se = mod.contains[1]
+    assert isinstance(se, Subroutine)
+    assert any(isinstance(s, Subroutine) and s.is_entry and s.name == "ent_e" for s in se.body)
+
+    # Guarded #ifdef around TYPE / FORALL
+    gsrc = """\
+program g_m3c4
+  integer :: i, a(4)
+#ifdef ALT
+  forall (i = 1:4)
+    a(i) = 1
+  end forall
+#else
+  forall (i = 1:4)
+    a(i) = 2
+  end forall
+#endif
+end program g_m3c4
+"""
+    gm, gc, gsc = _canonical_machine(tmp_path, gsrc)
+    gcomp = UnitKernel().parse_program_file(gm, gc, gsc, gm.guards.true())
+    assert len(gcomp) == 1

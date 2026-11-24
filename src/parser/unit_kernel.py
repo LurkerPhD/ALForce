@@ -16,6 +16,8 @@ from src.parser.production_machine import (
     ContinueProductionEffect,
     DeclarationFrame,
     DeclarationPhase,
+    InterfaceFrame,
+    InterfacePhase,
     MachineWorkItem,
     ParserScopeRef,
     ProductionEffect,
@@ -28,6 +30,8 @@ from src.parser.production_machine import (
     ReturnValueEffect,
     SimpleStatementFrame,
     SimpleStatementPhase,
+    TypeDeclFrame,
+    TypeDeclPhase,
     TypeKindFrame,
     TypeKindPhase,
     UnitFrame,
@@ -48,13 +52,13 @@ from src.parser.production_values import (
 )
 from src.parser.statement_kernel import StatementKernel, _node_stmt, _stmt_result
 
-_UNIT_KINDS = frozenset({"PROGRAM", "SUBROUTINE", "FUNCTION", "MODULE", "BLOCK"})
+_UNIT_KINDS = frozenset({"PROGRAM", "SUBROUTINE", "FUNCTION", "MODULE", "SUBMODULE", "BLOCK"})
 _UNIT_PREFIX_WORDS = frozenset({
     "PURE", "ELEMENTAL", "RECURSIVE", "IMPURE",
     "INTEGER", "REAL", "DOUBLE", "PRECISION", "COMPLEX", "LOGICAL", "CHARACTER",
 })
 _UNIT_END_WORDS = frozenset({
-    "END", "ENDPROGRAM", "ENDSUBROUTINE", "ENDFUNCTION", "ENDMODULE", "ENDBLOCKDATA",
+    "END", "ENDPROGRAM", "ENDSUBROUTINE", "ENDFUNCTION", "ENDMODULE", "ENDSUBMODULE", "ENDBLOCKDATA",
 })
 
 
@@ -105,6 +109,10 @@ class UnitKernel:
             return self._step_unit(machine, item, cast(UnitFrame, frame))
         if frame_t is ProgramFileFrame:
             return self._step_program_file(machine, item, cast(ProgramFileFrame, frame))
+        if frame_t is TypeDeclFrame:
+            return self._step_type_decl(machine, item, cast(TypeDeclFrame, frame))
+        if frame_t is InterfaceFrame:
+            return self._step_interface(machine, item, cast(InterfaceFrame, frame))
         return self._stmt_kernel.step(machine, item)
 
     def parse_declaration(
@@ -205,6 +213,16 @@ class UnitKernel:
                             "INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER"):
                         return ContinueProductionEffect(frame.evolve(return_type=word))
                     return ReadTokenEffect(consume=True)
+                if word == "MODULE":
+                    _, nxt_cur = item.cursor.advance()
+                    nxt_tok = nxt_cur.peek()
+                    if (nxt_tok is not None and not isinstance(nxt_tok, CanonicalTokenChoice)
+                            and nxt_tok.kind is TokenKind.KEYWORD
+                            and nxt_tok.value.upper() in ("SUBROUTINE", "FUNCTION", *_UNIT_PREFIX_WORDS)):
+                        return ReadTokenEffect(consume=True)
+                if word == "SUBMODULE":
+                    return ContinueProductionEffect(frame.evolve(
+                        phase=UnitPhase.SUBMODULE_PARENT, unit_kind="SUBMODULE"))
                 if word in _UNIT_KINDS:
                     return ContinueProductionEffect(frame.evolve(
                         phase=UnitPhase.NAME, unit_kind=word))
@@ -212,15 +230,34 @@ class UnitKernel:
             return ContinueProductionEffect(frame.evolve(
                 phase=UnitPhase.BODY_LOOP, unit_kind="PROGRAM", name="main"))
 
+        if frame.phase is UnitPhase.SUBMODULE_PARENT:
+            if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == "SUBMODULE":
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in ("(", ":"):
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                if not frame.ancestor_module:
+                    return ContinueProductionEffect(frame.evolve(ancestor_module=obs.value))
+                if obs.value == frame.ancestor_module and item.last_token != obs:
+                    return ReadTokenEffect(consume=True)
+                if not frame.parent_submodule:
+                    return ContinueProductionEffect(frame.evolve(parent_submodule=obs.value))
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
+                return ContinueProductionEffect(frame.evolve(phase=UnitPhase.NAME))
+            raise ValueError(f"unexpected token in SUBMODULE parent identifier: {obs}")
+
         if frame.phase is UnitPhase.NAME:
             if (obs is not None and obs.kind is TokenKind.KEYWORD
                     and obs.value.upper() in (frame.unit_kind, "DATA")):
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
                 return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and not frame.name:
                 return ContinueProductionEffect(frame.evolve(name=obs.value))
             if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and obs.value == frame.name and item.last_token != obs:
                 return ReadTokenEffect(consume=True)
-            if frame.unit_kind in ("SUBROUTINE", "FUNCTION") and obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
+            if frame.unit_kind in ("SUBROUTINE", "FUNCTION", "ENTRY") and obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
                 return ContinueProductionEffect(frame.evolve(phase=UnitPhase.PARAMS))
             return ContinueProductionEffect(frame.evolve(phase=UnitPhase.SUFFIX))
 
@@ -258,8 +295,12 @@ class UnitKernel:
             if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and obs.value == frame.result_name and frame.result_name:
                 return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind is TokenKind.EOL:
+                if frame.unit_kind == "ENTRY":
+                    return _stmt_result(_build_unit_node(frame))
                 return ContinueProductionEffect(frame.evolve(phase=UnitPhase.BODY_LOOP))
-            if obs is None:
+            if obs is None or obs.kind is TokenKind.EOF:
+                if frame.unit_kind == "ENTRY":
+                    return _stmt_result(_build_unit_node(frame))
                 raise ValueError("unexpected EOF in unit header suffix")
             return ReadTokenEffect(consume=True)
 
@@ -345,6 +386,9 @@ class UnitKernel:
         if frame.phase is DeclarationPhase.ENTER:
             if obs is None or obs.kind is TokenKind.EOF:
                 raise ValueError("unexpected EOF in declaration")
+            if frame.decl_kind == "ENUM":
+                return ContinueProductionEffect(frame.evolve(
+                    phase=DeclarationPhase.SPEC_STMT, var_type="INTEGER", attributes=("PARAMETER",)))
             if obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER):
                 w = obs.value.upper()
                 if w == "USE":
@@ -480,6 +524,22 @@ class UnitKernel:
                     TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 return ContinueProductionEffect(frame.evolve(current_var_name=consumed.value))
             if frame.current_var_name:
+                if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "*":
+                    return ContinueProductionEffect(frame.evolve(in_var_star_len=True)) if not frame.in_var_star_len else ReadTokenEffect(consume=True)
+                if frame.in_var_star_len:
+                    if just_consumed and consumed is not None and consumed.kind is TokenKind.INTEGER_LIT:
+                        return ContinueProductionEffect(frame.evolve(
+                            length_val=int(consumed.value), length_specified=True,
+                            in_var_star_len=False))
+                    if obs is not None and obs.kind is TokenKind.INTEGER_LIT:
+                        return ReadTokenEffect(consume=True)
+                    if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in ("(", ")"):
+                        return ReadTokenEffect(consume=True)
+                    if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "*":
+                        return ReadTokenEffect(consume=True)
+                    if obs is not None and obs.kind not in (TokenKind.EOL, TokenKind.EOF, TokenKind.DELIMITER, TokenKind.OPERATOR):
+                        return ReadTokenEffect(consume=True)
+                    return ContinueProductionEffect(frame.evolve(in_var_star_len=False))
                 if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
                     return ContinueProductionEffect(frame.evolve(
                         phase=DeclarationPhase.WAIT_DIM, dim_for_attr=False))
@@ -492,7 +552,7 @@ class UnitKernel:
                         SyntaxField("name", SyntaxScalar(frame.current_var_name)),
                         SyntaxField("dimension", SyntaxSequence(dims_to_use)),
                         SyntaxField("initial_value", SyntaxAbsent() if frame.current_init is None else frame.current_init),
-                        SyntaxField("char_len", SyntaxScalar(0)),
+                        SyntaxField("char_len", SyntaxScalar(frame.length_val if frame.var_type == "CHARACTER" else 0)),
                         SyntaxField("fortran_type", SyntaxAbsent()),
                     ),
                 )
@@ -671,6 +731,47 @@ class UnitKernel:
         if obs is not None and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) and obs.value.upper() == dk and not (
                 item.last_token is not None and item.last_token.value.upper() == dk):
             return ReadTokenEffect(consume=True)
+        if dk == "ENUM":
+            if obs is None or obs.kind is TokenKind.EOF:
+                return _stmt_result(_build_decl_node(frame))
+            consumed = item.last_token
+            just_consumed = consumed is not None and consumed != obs
+            in_list = frame.common_name == "ENUMERATOR"
+            if (just_consumed and consumed is not None and not in_list
+                    and consumed.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+                    and consumed.value.upper() == "ENUMERATOR"):
+                return ContinueProductionEffect(frame.evolve(common_name="ENUMERATOR"))
+            if in_list and frame.current_var_name:
+                if just_consumed and consumed is not None and consumed.kind is TokenKind.INTEGER_LIT:
+                    val = int(consumed.value)
+                    return ContinueProductionEffect(frame.evolve(
+                        variables=(*frame.variables, _enumerator_node(frame.current_var_name, val)),
+                        current_var_name="", kind_val=val + 1))
+                if just_consumed and consumed is not None and consumed.value == "=":
+                    if obs.kind is not TokenKind.INTEGER_LIT:
+                        raise ValueError("ENUMERATOR value must be an integer literal")
+                    return ReadTokenEffect(consume=True)
+                if obs.kind is TokenKind.OPERATOR and obs.value == "=":
+                    return ReadTokenEffect(consume=True)
+                if obs.kind is TokenKind.EOL or (
+                        obs.kind is TokenKind.DELIMITER and obs.value == ","):
+                    return ContinueProductionEffect(frame.evolve(
+                        variables=(*frame.variables, _enumerator_node(
+                            frame.current_var_name, frame.kind_val)),
+                        current_var_name="", kind_val=frame.kind_val + 1))
+                raise ValueError(f"unexpected token in ENUMERATOR list: {obs}")
+            if (in_list and just_consumed and consumed is not None
+                    and consumed.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)):
+                return ContinueProductionEffect(frame.evolve(current_var_name=consumed.value))
+            if obs.kind is TokenKind.KEYWORD and obs.value.upper() in ("END", "ENDENUM"):
+                return ContinueProductionEffect(frame.evolve(decl_kind="ENUM_END"))
+            if in_list and obs.kind is TokenKind.EOL:
+                return ContinueProductionEffect(frame.evolve(common_name=""))
+            return ReadTokenEffect(consume=True)
+        if dk == "ENUM_END":
+            if obs is not None and obs.kind not in (TokenKind.EOL, TokenKind.EOF):
+                return ReadTokenEffect(consume=True)
+            return _stmt_result(_build_decl_node(frame.evolve(kind_val=0)))
         if dk in ("PARAMETER", "SAVE", "EXTERNAL", "INTRINSIC", "DIMENSION"):
             if dk == "PARAMETER" and obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
                 return ReadTokenEffect(consume=True)
@@ -764,6 +865,530 @@ class UnitKernel:
             label=frame.stmt_label,
         ))
 
+    def _step_type_decl(
+        self,
+        machine: ProductionMachine,
+        item: MachineWorkItem,
+        frame: TypeDeclFrame,
+    ) -> ProductionEffect:
+        obs = item.cursor.peek()
+        if isinstance(obs, CanonicalTokenChoice):
+            return ReadTokenEffect(consume=False)
+
+        if frame.phase is TypeDeclPhase.ENTER:
+            if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() in ("TYPE", "STRUCTURE"):
+                return ReadTokenEffect(consume=True)
+            if frame.is_structure:
+                return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.NAME))
+            return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.ATTRS))
+
+        if frame.phase is TypeDeclPhase.ATTRS:
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in (",", ")"):
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in ("::", ":"):
+                return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.NAME))
+            if obs is not None and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER):
+                wu = obs.value.upper()
+                if wu in ("PUBLIC", "PRIVATE"):
+                    return ContinueProductionEffect(frame.evolve(access=wu.lower())) if frame.access != wu.lower() else ReadTokenEffect(consume=True)
+                if wu == "EXTENDS":
+                    return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.ATTR_PAREN))
+                if wu in ("ABSTRACT", "BIND"):
+                    return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.ATTR_PAREN)) if wu == "BIND" else ReadTokenEffect(consume=True)
+                return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.NAME))
+            return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.NAME))
+
+        if frame.phase is TypeDeclPhase.ATTR_PAREN:
+            if obs is not None and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) and obs.value.upper() in ("EXTENDS", "BIND"):
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
+                return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.ATTRS))
+            if (obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+                    and not frame.extends and item.last_token is not None and item.last_token.value == "("):
+                if obs.value.upper() != "C":
+                    return ContinueProductionEffect(frame.evolve(extends=obs.value.lower()))
+            if obs is not None and obs.kind not in (TokenKind.EOL, TokenKind.EOF):
+                return ReadTokenEffect(consume=True)
+            return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.NAME))
+
+        if frame.phase is TypeDeclPhase.NAME:
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in ("::", ":"):
+                return ReadTokenEffect(consume=True)
+            if frame.is_structure and obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "/":
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and not frame.name:
+                return ContinueProductionEffect(frame.evolve(name=obs.value))
+            if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and obs.value == frame.name and item.last_token != obs:
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind not in (TokenKind.EOL, TokenKind.EOF):
+                return ReadTokenEffect(consume=True)
+            return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.BODY_LOOP))
+
+        if frame.phase is TypeDeclPhase.BODY_LOOP:
+            if obs is not None and obs.kind is TokenKind.EOL:
+                return ReadTokenEffect(consume=True)
+            if obs is None or obs.kind is TokenKind.EOF:
+                raise ValueError(f"unclosed TYPE/STRUCTURE {frame.name} at EOF")
+            if obs.kind is TokenKind.KEYWORD:
+                wu = obs.value.upper()
+                if wu in ("ENDTYPE", "ENDSTRUCTURE", "END"):
+                    return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.RETURN))
+                if wu == "CONTAINS":
+                    return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.CONTAINS_LOOP, in_contains=True))
+                if wu == "PRIVATE":
+                    return ReadTokenEffect(consume=True)
+                if wu == "PUBLIC":
+                    return ReadTokenEffect(consume=True)
+            if obs.kind is TokenKind.IDENTIFIER and obs.value.upper() == "SEQUENCE":
+                return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.SKIP_LINE, is_sequence=True))
+            if obs.kind in (TokenKind.OMP_DIRECTIVE, TokenKind.CPP_DIRECTIVE):
+                return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.SKIP_LINE))
+            if obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER):
+                wu = obs.value.upper()
+                if wu in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "TYPE", "CLASS", "PROCEDURE"):
+                    return ContinueProductionEffect(frame.evolve(
+                        phase=TypeDeclPhase.MEMBER_TYPE,
+                        cur_var_type=("DOUBLE PRECISION" if wu == "DOUBLE" else wu),
+                        cur_kind=0, cur_kind_name="", cur_char_len=0, cur_length_name="",
+                        cur_length_expr=None, cur_attrs=(), cur_var_name="",
+                        cur_dims=(), cur_init=None, cur_nopass=False, cur_pass_arg="",
+                        has_double_colon=False,
+                    ))
+            return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.SKIP_LINE))
+
+        if frame.phase is TypeDeclPhase.SKIP_LINE:
+            if obs is not None and obs.kind not in (TokenKind.EOL, TokenKind.EOF):
+                return ReadTokenEffect(consume=True)
+            next_p = TypeDeclPhase.CONTAINS_LOOP if frame.in_contains else TypeDeclPhase.BODY_LOOP
+            return ContinueProductionEffect(frame.evolve(phase=next_p))
+
+        if frame.phase is TypeDeclPhase.MEMBER_TYPE:
+            if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() in (
+                    "INTEGER", "REAL", "DOUBLE", "PRECISION", "COMPLEX", "LOGICAL", "CHARACTER", "TYPE", "CLASS"):
+                if obs.value.upper() == "COMPLEX" and frame.cur_var_type == "DOUBLE PRECISION":
+                    return ContinueProductionEffect(frame.evolve(cur_var_type="DOUBLE COMPLEX"))
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.IDENTIFIER and obs.value.upper() == "PROCEDURE":
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "*":
+                return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.MEMBER_KIND))
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
+                if frame.cur_var_type in ("TYPE", "CLASS", "PROCEDURE"):
+                    return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.MEMBER_WAIT_DERIVED))
+                ident = machine.child_identity(
+                    item, ProductionID.PARSE_TYPE_KIND, CallSiteID.TYPE_MEMBER_KIND, obs)
+                child = TypeKindFrame(ident, TypeKindPhase.ENTER, frame.cur_var_type)
+                return CallProductionEffect(
+                    child, ident.return_port, frame.evolve(phase=TypeDeclPhase.MEMBER_KIND))
+            return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.MEMBER_ATTRS))
+
+        if frame.phase is TypeDeclPhase.MEMBER_KIND:
+            if item.last_return is not None and item.last_return.return_port is ReturnPortID.SELECTOR_VALUE:
+                return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.MEMBER_ATTRS))
+            if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "*":
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.INTEGER_LIT:
+                n = int(obs.value)
+                if frame.cur_var_type == "CHARACTER":
+                    return ContinueProductionEffect(frame.evolve(cur_char_len=n)) if frame.cur_char_len != n else ReadTokenEffect(consume=True)
+                return ContinueProductionEffect(frame.evolve(cur_kind=n)) if frame.cur_kind != n else ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in ("(", ")"):
+                return ReadTokenEffect(consume=True)
+            return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.MEMBER_ATTRS))
+
+        if frame.phase is TypeDeclPhase.MEMBER_WAIT_DERIVED:
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                if frame.cur_var_type in ("TYPE", "CLASS", "PROCEDURE"):
+                    new_vt = f"TYPE({obs.value})" if frame.cur_var_type in ("TYPE", "CLASS") else f"PROCEDURE({obs.value})"
+                    return ContinueProductionEffect(frame.evolve(
+                        cur_var_type=new_vt,
+                        cur_attrs=((*frame.cur_attrs, "POLYMORPHIC") if frame.cur_var_type == "CLASS" else frame.cur_attrs),
+                    ))
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "*":
+                if frame.cur_var_type in ("TYPE", "CLASS"):
+                    return ContinueProductionEffect(frame.evolve(cur_var_type="CLASS(*)"))
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
+                return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.MEMBER_ATTRS))
+            raise ValueError(f"unexpected token in derived member type: {obs}")
+
+        if frame.phase is TypeDeclPhase.MEMBER_ATTRS:
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in (",", "(", ")"):
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in ("::", ":"):
+                return ContinueProductionEffect(frame.evolve(
+                    phase=TypeDeclPhase.MEMBER_VAR_LIST, has_double_colon=True))
+            if obs is not None and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER):
+                wu = obs.value.upper()
+                if wu in ("POINTER", "ALLOCATABLE", "NOPASS", "PUBLIC", "PRIVATE", "CONTIGUOUS"):
+                    if wu == "NOPASS" and not frame.cur_nopass:
+                        return ContinueProductionEffect(frame.evolve(cur_nopass=True))
+                    if not frame.cur_attrs or frame.cur_attrs[-1] != wu:
+                        return ContinueProductionEffect(frame.evolve(cur_attrs=(*frame.cur_attrs, wu)))
+                    return ReadTokenEffect(consume=True)
+                if wu == "PASS":
+                    return ReadTokenEffect(consume=True)
+                if wu == "DIMENSION":
+                    return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.MEMBER_DIM))
+            return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.MEMBER_VAR_LIST))
+
+        if frame.phase is TypeDeclPhase.MEMBER_VAR_LIST:
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in ("::", ":", ",", ")"):
+                return ReadTokenEffect(consume=True)
+            consumed = item.last_token
+            just_consumed = consumed is not None and consumed != obs
+            if not frame.cur_var_name and just_consumed and consumed is not None and consumed.kind in (
+                    TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                return ContinueProductionEffect(frame.evolve(cur_var_name=consumed.value))
+            if frame.cur_var_name:
+                if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "*":
+                    return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.MEMBER_STAR_LEN))
+                if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
+                    return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.MEMBER_DIM))
+                if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value in ("=", ">"):
+                    return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.MEMBER_INIT))
+                mnode = _node(
+                    SourceSyntaxClass.TYPEMEMBER,
+                    (
+                        SyntaxField("name", SyntaxScalar(frame.cur_var_name)),
+                        SyntaxField("var_type", SyntaxScalar(frame.cur_var_type)),
+                        SyntaxField("kind", SyntaxScalar(frame.cur_kind)),
+                        SyntaxField("kind_name", SyntaxScalar(frame.cur_kind_name)),
+                        SyntaxField("char_len", SyntaxScalar(frame.cur_char_len)),
+                        SyntaxField("length_name", SyntaxScalar(frame.cur_length_name)),
+                        SyntaxField("length_inquiry", SyntaxScalar(False)),
+                        SyntaxField("length_expr", SyntaxAbsent() if frame.cur_length_expr is None else frame.cur_length_expr),
+                        SyntaxField("dimension", SyntaxSequence(frame.cur_dims)),
+                        SyntaxField("initial_value", SyntaxAbsent() if frame.cur_init is None else frame.cur_init),
+                        SyntaxField("is_pointer", SyntaxScalar("POINTER" in frame.cur_attrs)),
+                        SyntaxField("is_allocatable", SyntaxScalar("ALLOCATABLE" in frame.cur_attrs)),
+                        SyntaxField("is_polymorphic", SyntaxScalar("POLYMORPHIC" in frame.cur_attrs)),
+                        SyntaxField("nopass", SyntaxScalar(frame.cur_nopass)),
+                        SyntaxField("pass_arg", SyntaxScalar(frame.cur_pass_arg)),
+                    ),
+                )
+                return ContinueProductionEffect(frame.evolve(
+                    members=(*frame.members, mnode),
+                    cur_var_name="", cur_dims=(), cur_init=None,
+                ))
+            if obs is None or obs.kind in (TokenKind.EOL, TokenKind.EOF):
+                return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.BODY_LOOP))
+            if obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                return ReadTokenEffect(consume=True)
+            raise ValueError(f"unexpected token in TYPE member list: {obs}")
+
+        if frame.phase is TypeDeclPhase.MEMBER_STAR_LEN:
+            consumed = item.last_token
+            if consumed is not None and consumed != obs and consumed.kind is TokenKind.INTEGER_LIT:
+                return ContinueProductionEffect(frame.evolve(
+                    phase=TypeDeclPhase.MEMBER_VAR_LIST, cur_char_len=int(consumed.value)))
+            if obs is not None and obs.kind in (TokenKind.INTEGER_LIT, TokenKind.OPERATOR, TokenKind.DELIMITER):
+                if obs.kind is TokenKind.DELIMITER and obs.value not in ("(", ")"):
+                    return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.MEMBER_VAR_LIST))
+                return ReadTokenEffect(consume=True)
+            return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.MEMBER_VAR_LIST))
+
+        if frame.phase is TypeDeclPhase.MEMBER_DIM:
+            if obs is not None and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) and obs.value.upper() == "DIMENSION":
+                return ReadTokenEffect(consume=True)
+            if item.last_return is not None and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY:
+                dim_e = cast(SyntaxBuildValue, item.last_return.value)
+                if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ":":
+                    return ContinueProductionEffect(frame.evolve(dim_low=dim_e, in_dim_range=True))
+                if frame.in_dim_range:
+                    rng = _node(SourceSyntaxClass.BINARYOP, (
+                        SyntaxField("op", SyntaxScalar(":")),
+                        SyntaxField("left", (SyntaxAbsent() if frame.dim_low is None else frame.dim_low)),
+                        SyntaxField("right", dim_e),
+                    ))
+                    return ContinueProductionEffect(frame.evolve(
+                        cur_dims=(*frame.cur_dims, rng), dim_low=None, in_dim_range=False))
+                if not frame.cur_dims or frame.cur_dims[-1] is not dim_e:
+                    return ContinueProductionEffect(frame.evolve(cur_dims=(*frame.cur_dims, dim_e)))
+            consumed = item.last_token
+            just_consumed = consumed is not None and consumed != obs
+            if (just_consumed and consumed is not None and not frame.in_dim_range
+                    and consumed.value in (":", "*")
+                    and consumed.kind in (TokenKind.DELIMITER, TokenKind.OPERATOR)):
+                bare = _node(SourceSyntaxClass.IDENTIFIER, (
+                    SyntaxField("name", SyntaxScalar(consumed.value)),))
+                return ContinueProductionEffect(frame.evolve(cur_dims=(*frame.cur_dims, bare)))
+            if (obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in (",", ")")
+                    and frame.in_dim_range):
+                half = _node(SourceSyntaxClass.BINARYOP, (
+                    SyntaxField("op", SyntaxScalar(":")),
+                    SyntaxField("left", frame.dim_low if frame.dim_low is not None else SyntaxAbsent()),
+                    SyntaxField("right", SyntaxAbsent()),
+                ))
+                return ContinueProductionEffect(frame.evolve(
+                    cur_dims=(*frame.cur_dims, half), dim_low=None, in_dim_range=False))
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in ("(", ",", ":"):
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "*":
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
+                next_p = TypeDeclPhase.MEMBER_VAR_LIST if frame.cur_var_name else TypeDeclPhase.MEMBER_ATTRS
+                return ContinueProductionEffect(frame.evolve(phase=next_p))
+            if obs is None:
+                raise ValueError("unexpected EOF in TYPE member dims")
+            return _call_expression(
+                machine, item, frame, obs, CallSiteID.TYPE_MEMBER_DIM,
+                stop_at_logical=False, min_precedence=0,
+            )
+
+        if frame.phase is TypeDeclPhase.MEMBER_INIT:
+            if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value in ("=", ">"):
+                return ReadTokenEffect(consume=True)
+            if item.last_return is not None and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY:
+                return ContinueProductionEffect(frame.evolve(
+                    phase=TypeDeclPhase.MEMBER_VAR_LIST,
+                    cur_init=cast(SyntaxBuildValue, item.last_return.value),
+                ))
+            if obs is None:
+                raise ValueError("unexpected EOF in TYPE member initializer")
+            return _call_expression(
+                machine, item, frame, obs, CallSiteID.TYPE_MEMBER_INIT,
+                stop_at_logical=False, min_precedence=0,
+            )
+
+        if frame.phase is TypeDeclPhase.CONTAINS_LOOP:
+            if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == "CONTAINS":
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.EOL:
+                return ReadTokenEffect(consume=True)
+            if obs is None or obs.kind is TokenKind.EOF:
+                raise ValueError(f"unclosed TYPE CONTAINS {frame.name} at EOF")
+            if obs.kind is TokenKind.KEYWORD and obs.value.upper() in ("ENDTYPE", "END"):
+                return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.RETURN))
+            if obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER):
+                wu = obs.value.upper()
+                if wu == "FINAL":
+                    return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.FINAL_LIST))
+                if wu in ("PROCEDURE", "GENERIC"):
+                    return ContinueProductionEffect(frame.evolve(
+                        phase=TypeDeclPhase.BINDING_SPEC,
+                        cur_nopass=False, cur_pass_arg="", cur_deferred=False,
+                        cur_non_overridable=False, cur_iface="", cur_bind_name="",
+                        cur_bind_target="", cur_generics=(), cur_is_generic=(wu == "GENERIC"),
+                    ))
+            return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.SKIP_LINE))
+
+        if frame.phase is TypeDeclPhase.FINAL_LIST:
+            if obs is not None and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) and obs.value.upper() == "FINAL":
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in ("::", ":", ","):
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                fn = obs.value.lower()
+                if not frame.finals or frame.finals[-1] != fn:
+                    return ContinueProductionEffect(frame.evolve(finals=(*frame.finals, fn)))
+                return ReadTokenEffect(consume=True)
+            return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.CONTAINS_LOOP))
+
+        if frame.phase is TypeDeclPhase.BINDING_SPEC:
+            if obs is not None and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) and obs.value.upper() in ("PROCEDURE", "GENERIC"):
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in (",", "(", ")"):
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in ("::", ":"):
+                return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.BINDING_TARGET))
+            if obs is not None and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER):
+                wu = obs.value.upper()
+                if wu == "NOPASS" and not frame.cur_nopass:
+                    return ContinueProductionEffect(frame.evolve(cur_nopass=True))
+                if wu == "DEFERRED" and not frame.cur_deferred:
+                    return ContinueProductionEffect(frame.evolve(cur_deferred=True))
+                if wu == "NON_OVERRIDABLE" and not frame.cur_non_overridable:
+                    return ContinueProductionEffect(frame.evolve(cur_non_overridable=True))
+                if item.last_token is not None and item.last_token.value == "(" and not frame.cur_iface and not frame.cur_pass_arg:
+                    return ContinueProductionEffect(frame.evolve(cur_iface=obs.value.lower()))
+                return ReadTokenEffect(consume=True)
+            return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.BINDING_TARGET))
+
+        if frame.phase is TypeDeclPhase.BINDING_TARGET:
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in ("::", ":"):
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value in ("=", ">"):
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ",":
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                if not frame.cur_bind_name:
+                    return ContinueProductionEffect(frame.evolve(cur_bind_name=obs.value.lower()))
+                if obs.value.lower() == frame.cur_bind_name and item.last_token != obs:
+                    return ReadTokenEffect(consume=True)
+                if frame.cur_is_generic:
+                    gn = obs.value.lower()
+                    if not frame.cur_generics or frame.cur_generics[-1] != gn:
+                        return ContinueProductionEffect(frame.evolve(cur_generics=(*frame.cur_generics, gn)))
+                    return ReadTokenEffect(consume=True)
+                if not frame.cur_bind_target:
+                    return ContinueProductionEffect(frame.evolve(cur_bind_target=obs.value.lower()))
+                return ReadTokenEffect(consume=True)
+            bnode = _node(
+                SourceSyntaxClass.TYPEBOUNDPROCEDURE,
+                (
+                    SyntaxField("name", SyntaxScalar(frame.cur_bind_name)),
+                    SyntaxField("target", SyntaxScalar("" if frame.cur_is_generic else (frame.cur_bind_target or frame.cur_bind_name))),
+                    SyntaxField("nopass", SyntaxScalar(frame.cur_nopass)),
+                    SyntaxField("pass_arg", SyntaxScalar(frame.cur_pass_arg)),
+                    SyntaxField("generics", SyntaxSequence(tuple(SyntaxScalar(g) for g in frame.cur_generics))),
+                    SyntaxField("deferred", SyntaxScalar(frame.cur_deferred)),
+                    SyntaxField("non_overridable", SyntaxScalar(frame.cur_non_overridable)),
+                    SyntaxField("iface", SyntaxScalar(frame.cur_iface)),
+                ),
+            )
+            return ContinueProductionEffect(frame.evolve(
+                phase=TypeDeclPhase.CONTAINS_LOOP,
+                bindings=(*frame.bindings, bnode),
+            ))
+
+        if frame.phase is TypeDeclPhase.RETURN:
+            eol_done = item.last_token is not None and item.last_token.kind is TokenKind.EOL
+            if not eol_done and obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() in ("ENDTYPE", "ENDSTRUCTURE", "END", "TYPE", "STRUCTURE"):
+                return ReadTokenEffect(consume=True)
+            if not eol_done and obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and frame.name and obs.value.lower() == frame.name.lower():
+                return ReadTokenEffect(consume=True)
+            if not eol_done and obs is not None and obs.kind is TokenKind.EOL:
+                return ReadTokenEffect(consume=True)
+            if frame.is_structure:
+                return _stmt_result(_node_stmt(
+                    SourceSyntaxClass.STRUCTUREDECLARATION,
+                    (
+                        SyntaxField("name", SyntaxScalar(frame.name)),
+                        SyntaxField("members", SyntaxSequence(frame.members)),
+                    ),
+                    label=frame.stmt_label,
+                ))
+            return _stmt_result(_node_stmt(
+                SourceSyntaxClass.TYPEDECLARATION,
+                (
+                    SyntaxField("name", SyntaxScalar(frame.name)),
+                    SyntaxField("members", SyntaxSequence(frame.members)),
+                    SyntaxField("is_sequence", SyntaxScalar(frame.is_sequence)),
+                    SyntaxField("bindings", SyntaxSequence(frame.bindings)),
+                    SyntaxField("finals", SyntaxSequence(tuple(SyntaxScalar(f) for f in frame.finals))),
+                    SyntaxField("extends", SyntaxScalar(frame.extends)),
+                    SyntaxField("access", SyntaxScalar(frame.access)),
+                ),
+                label=frame.stmt_label,
+            ))
+
+        raise NotImplementedError(f"type-decl phase {frame.phase.value}")
+
+    def _step_interface(
+        self,
+        machine: ProductionMachine,
+        item: MachineWorkItem,
+        frame: InterfaceFrame,
+    ) -> ProductionEffect:
+        obs = item.cursor.peek()
+        if isinstance(obs, CanonicalTokenChoice):
+            return ReadTokenEffect(consume=False)
+
+        if frame.phase is InterfacePhase.ENTER:
+            if obs is not None and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) and obs.value.upper() in ("ABSTRACT", "INTERFACE"):
+                return ReadTokenEffect(consume=True)
+            return ContinueProductionEffect(frame.evolve(phase=InterfacePhase.HEADER))
+
+        if frame.phase is InterfacePhase.HEADER:
+            if obs is None or obs.kind is TokenKind.EOF:
+                raise ValueError("unexpected EOF in INTERFACE header")
+            if obs.kind is TokenKind.EOL:
+                return ContinueProductionEffect(frame.evolve(phase=InterfacePhase.BODY_LOOP))
+            if obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and not frame.name:
+                return ContinueProductionEffect(frame.evolve(name=obs.value))
+            return ReadTokenEffect(consume=True)
+
+        if frame.phase is InterfacePhase.BODY_LOOP:
+            if obs is not None and obs.kind is TokenKind.EOL:
+                return ReadTokenEffect(consume=True)
+            if obs is None or obs.kind is TokenKind.EOF:
+                raise ValueError(f"unclosed INTERFACE {frame.name} at EOF")
+            if obs.kind is TokenKind.KEYWORD and obs.value.upper() in ("ENDINTERFACE", "END"):
+                return ContinueProductionEffect(frame.evolve(phase=InterfacePhase.RETURN))
+            if obs.kind is TokenKind.KEYWORD and obs.value.upper() == "MODULE":
+                _, nxt_c = item.cursor.advance()
+                nxt_t = nxt_c.peek()
+                if (nxt_t is not None and not isinstance(nxt_t, CanonicalTokenChoice)
+                        and nxt_t.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+                        and nxt_t.value.upper() == "PROCEDURE"):
+                    return ContinueProductionEffect(frame.evolve(phase=InterfacePhase.MOD_PROC_LIST))
+            ident = machine.child_identity(
+                item, ProductionID.PARSE_UNIT, CallSiteID.INTERFACE_UNIT, obs)
+            child = UnitFrame(ident, UnitPhase.PREFIX)
+            return CallProductionEffect(
+                child, ident.return_port, frame.evolve(phase=InterfacePhase.AFTER_UNIT))
+
+        if frame.phase is InterfacePhase.MOD_PROC_LIST:
+            if obs is not None and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) and obs.value.upper() in ("MODULE", "PROCEDURE"):
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in ("::", ":", ","):
+                return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                pn = obs.value
+                if not frame.module_procedures or frame.module_procedures[-1] != pn:
+                    return ContinueProductionEffect(frame.evolve(
+                        procedures=(*frame.procedures, pn),
+                        module_procedures=(*frame.module_procedures, pn),
+                    ))
+                return ReadTokenEffect(consume=True)
+            return ContinueProductionEffect(frame.evolve(phase=InterfacePhase.BODY_LOOP))
+
+        if frame.phase is InterfacePhase.AFTER_UNIT:
+            if item.last_return is None:
+                raise ValueError("INTERFACE unit return missing")
+            res = cast(StatementProductionResult, item.last_return.value)
+            if res.kind is StatementResultKind.ONE_STATEMENT:
+                uval = res.value
+                procs = frame.procedures
+                if type(uval) is SyntaxNode:
+                    for f in uval.fields:
+                        if f.key == "name" and isinstance(f.value, SyntaxScalar) and isinstance(f.value.value, str) and f.value.value:
+                            procs = (*procs, f.value.value)
+                            break
+                return ContinueProductionEffect(frame.evolve(
+                    phase=InterfacePhase.BODY_LOOP,
+                    procedures=procs,
+                    proc_bodies=(*frame.proc_bodies, uval),
+                ))
+            return ContinueProductionEffect(frame.evolve(phase=InterfacePhase.BODY_LOOP))
+
+        if frame.phase is InterfacePhase.RETURN:
+            eol_done = item.last_token is not None and item.last_token.kind is TokenKind.EOL
+            if not eol_done and obs is not None and obs.kind is not TokenKind.EOF:
+                return ReadTokenEffect(consume=True)
+            return _stmt_result(_node_stmt(
+                SourceSyntaxClass.INTERFACEBLOCK,
+                (
+                    SyntaxField("name", SyntaxScalar(frame.name)),
+                    SyntaxField("procedures", SyntaxSequence(tuple(SyntaxScalar(p) for p in frame.procedures))),
+                    SyntaxField("module_procedures", SyntaxSequence(tuple(SyntaxScalar(p) for p in frame.module_procedures))),
+                ),
+                label=frame.stmt_label,
+            ))
+
+        raise NotImplementedError(f"interface phase {frame.phase.value}")
+
+
+def _enumerator_node(name: str, value: int) -> SyntaxNode:
+    init_node = _node(SourceSyntaxClass.LITERAL, (
+        SyntaxField("value", SyntaxScalar(str(value))),
+        SyntaxField("lit_type", SyntaxScalar("INTEGER")),
+    ))
+    return _node(SourceSyntaxClass.VARIABLEINFO, (
+        SyntaxField("name", SyntaxScalar(name)),
+        SyntaxField("dimension", SyntaxSequence(())),
+        SyntaxField("initial_value", init_node),
+        SyntaxField("char_len", SyntaxScalar(0)),
+        SyntaxField("fortran_type", SyntaxAbsent()),
+    ))
+
 
 def _build_decl_node(frame: DeclarationFrame) -> SyntaxNode:
     fields: list[SyntaxField] = [
@@ -827,6 +1452,30 @@ def _build_unit_node(frame: UnitFrame) -> SyntaxNode:
                 SyntaxField("is_pure", SyntaxScalar(frame.is_pure)),
                 SyntaxField("is_bind_c", SyntaxScalar(frame.is_bind_c)),
                 SyntaxField("bind_c_name", SyntaxScalar(frame.bind_c_name)),
+            ),
+            label=frame.stmt_label,
+        )
+    if k == "ENTRY":
+        return _node_stmt(
+            SourceSyntaxClass.SUBROUTINE,
+            (
+                SyntaxField("name", SyntaxScalar(frame.name)),
+                SyntaxField("params", SyntaxSequence(tuple(SyntaxScalar(p) for p in frame.params))),
+                SyntaxField("alternate_returns", SyntaxScalar(frame.alternate_returns)),
+                SyntaxField("is_entry", SyntaxScalar(True)),
+                SyntaxField("result_name", SyntaxScalar(frame.result_name)),
+            ),
+            label=frame.stmt_label,
+        )
+    if k == "SUBMODULE":
+        return _node_stmt(
+            SourceSyntaxClass.SUBMODULE,
+            (
+                SyntaxField("name", SyntaxScalar(frame.name)),
+                SyntaxField("ancestor_module", SyntaxScalar(frame.ancestor_module)),
+                SyntaxField("parent_submodule", SyntaxScalar(frame.parent_submodule)),
+                SyntaxField("body", SyntaxSequence(frame.body)),
+                SyntaxField("contains", SyntaxSequence(frame.contains)),
             ),
             label=frame.stmt_label,
         )

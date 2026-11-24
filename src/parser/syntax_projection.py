@@ -23,6 +23,7 @@ from src.ast_nodes import (
     Deallocate,
     Declaration,
     DoLoop,
+    ForallConstruct,
     Format,
     Function,
     FunctionCall,
@@ -31,6 +32,7 @@ from src.ast_nodes import (
     IfBlock,
     ImpliedDo,
     ImportStmt,
+    InterfaceBlock,
     IoStatement,
     Literal,
     MemberAccess,
@@ -42,7 +44,13 @@ from src.ast_nodes import (
     Program,
     Return,
     SelectCase,
+    SelectType,
     Stop,
+    StructureDeclaration,
+    Submodule,
+    TypeBoundProcedure,
+    TypeDeclaration,
+    TypeMember,
     Subroutine,
     SubstringRef,
     UnaryOp,
@@ -190,6 +198,7 @@ _AST_NODE_TYPES: dict[SourceSyntaxClass, Callable[..., Any]] = {
     SourceSyntaxClass.DECLARATION: Declaration,
     SourceSyntaxClass.DOLOOP: DoLoop,
     SourceSyntaxClass.EQUIVALENCE: lambda **kw: {"__type__": "Equivalence", **kw},
+    SourceSyntaxClass.FORALLCONSTRUCT: ForallConstruct,
     SourceSyntaxClass.FORMAT: Format,
     SourceSyntaxClass.FUNCTION: Function,
     SourceSyntaxClass.FUNCTIONCALL: FunctionCall,
@@ -198,6 +207,7 @@ _AST_NODE_TYPES: dict[SourceSyntaxClass, Callable[..., Any]] = {
     SourceSyntaxClass.IFBLOCK: IfBlock,
     SourceSyntaxClass.IMPLIEDDO: ImpliedDo,
     SourceSyntaxClass.IMPORTSTMT: ImportStmt,
+    SourceSyntaxClass.INTERFACEBLOCK: InterfaceBlock,
     SourceSyntaxClass.IOSTATEMENT: IoStatement,
     SourceSyntaxClass.LITERAL: Literal,
     SourceSyntaxClass.MEMBERACCESS: MemberAccess,
@@ -208,9 +218,15 @@ _AST_NODE_TYPES: dict[SourceSyntaxClass, Callable[..., Any]] = {
     SourceSyntaxClass.PROGRAM: Program,
     SourceSyntaxClass.RETURN: Return,
     SourceSyntaxClass.SELECTCASE: SelectCase,
+    SourceSyntaxClass.SELECTTYPE: SelectType,
     SourceSyntaxClass.STOP: Stop,
+    SourceSyntaxClass.STRUCTUREDECLARATION: StructureDeclaration,
+    SourceSyntaxClass.SUBMODULE: Submodule,
     SourceSyntaxClass.SUBROUTINE: Subroutine,
     SourceSyntaxClass.SUBSTRINGREF: SubstringRef,
+    SourceSyntaxClass.TYPEBOUNDPROCEDURE: TypeBoundProcedure,
+    SourceSyntaxClass.TYPEDECLARATION: TypeDeclaration,
+    SourceSyntaxClass.TYPEMEMBER: TypeMember,
     SourceSyntaxClass.UNARYOP: UnaryOp,
     SourceSyntaxClass.USESTMT: UseStmt,
     SourceSyntaxClass.VARIABLEINFO: VariableInfo,
@@ -248,6 +264,7 @@ _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
         "is_do_while", "while_condition", "construct_name",
     }),
     SourceSyntaxClass.EQUIVALENCE: frozenset({"groups"}),
+    SourceSyntaxClass.FORALLCONSTRUCT: frozenset({"indices", "mask", "body"}),
     SourceSyntaxClass.FORMAT: frozenset({"format_string", "items"}),
     SourceSyntaxClass.FUNCTION: frozenset({
         "name", "params", "body", "contains", "entries", "return_type",
@@ -266,6 +283,9 @@ _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
     }),
     SourceSyntaxClass.IMPLIEDDO: frozenset({"body", "var", "start", "end", "step"}),
     SourceSyntaxClass.IMPORTSTMT: frozenset({"mode", "names"}),
+    SourceSyntaxClass.INTERFACEBLOCK: frozenset(
+        SOURCE_AST_FIELD_REGISTRY[SourceSyntaxClass.INTERFACEBLOCK]
+    ) - frozenset({"node_type", "line", "col", "source_file", "label"}),
     SourceSyntaxClass.IOSTATEMENT: frozenset(
         SOURCE_AST_FIELD_REGISTRY[SourceSyntaxClass.IOSTATEMENT]
     ) - frozenset({"node_type", "line", "col", "source_file", "label"}),
@@ -282,13 +302,27 @@ _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
     SourceSyntaxClass.PROGRAM: frozenset({"name", "body", "contains"}),
     SourceSyntaxClass.RETURN: frozenset({"alternate_index", "alternate_var"}),
     SourceSyntaxClass.SELECTCASE: frozenset({"expression", "cases", "default_body", "end_label"}),
+    SourceSyntaxClass.SELECTTYPE: frozenset({"selector", "name", "branches", "default_body", "is_rank"}),
     SourceSyntaxClass.STOP: frozenset({"message", "code_expr"}),
+    SourceSyntaxClass.STRUCTUREDECLARATION: frozenset({"name", "members"}),
+    SourceSyntaxClass.SUBMODULE: frozenset(
+        SOURCE_AST_FIELD_REGISTRY[SourceSyntaxClass.SUBMODULE]
+    ) - frozenset({"node_type", "line", "col", "source_file", "label"}),
     SourceSyntaxClass.SUBROUTINE: frozenset({
         "name", "params", "body", "contains", "entries", "alternate_returns",
         "is_entry", "result_name", "is_elemental", "is_pure", "is_bind_c",
         "bind_c_name", "module_scope", "body_pos",
     }),
     SourceSyntaxClass.SUBSTRINGREF: frozenset({"target", "start", "end"}),
+    SourceSyntaxClass.TYPEBOUNDPROCEDURE: frozenset(
+        SOURCE_AST_FIELD_REGISTRY[SourceSyntaxClass.TYPEBOUNDPROCEDURE]
+    ),
+    SourceSyntaxClass.TYPEDECLARATION: frozenset(
+        SOURCE_AST_FIELD_REGISTRY[SourceSyntaxClass.TYPEDECLARATION]
+    ) - frozenset({"node_type", "line", "col", "source_file", "label"}),
+    SourceSyntaxClass.TYPEMEMBER: frozenset(
+        SOURCE_AST_FIELD_REGISTRY[SourceSyntaxClass.TYPEMEMBER]
+    ),
     SourceSyntaxClass.UNARYOP: frozenset({"op", "operand"}),
     SourceSyntaxClass.USESTMT: frozenset({
         "module_name", "only_flag", "rename_pairs", "module_nature",
@@ -423,6 +457,24 @@ def _project_value(
                     kwargs["cases"] = [
                         ([{"low": s[0], "high": s[1]} for s in c[0]], c[1])
                         for c in kwargs["cases"]
+                    ]
+                if node.syntax_class is SourceSyntaxClass.SELECTTYPE and "branches" in kwargs:
+                    kwargs["branches"] = [
+                        {
+                            "guard": {
+                                "kind": b[0],
+                                "spec": b[1],
+                                "rank": b[2],
+                                "is_default": b[3],
+                            },
+                            "body": b[4],
+                        }
+                        for b in kwargs["branches"]
+                    ]
+                if node.syntax_class is SourceSyntaxClass.FORALLCONSTRUCT and "indices" in kwargs:
+                    kwargs["indices"] = [
+                        (idx[0], idx[1], idx[2], idx[3])
+                        for idx in kwargs["indices"]
                     ]
                 if node.syntax_class in (SourceSyntaxClass.DEALLOCATE, SourceSyntaxClass.ALLOCATE) and "allocations" in kwargs:
                     kwargs["allocations"] = [

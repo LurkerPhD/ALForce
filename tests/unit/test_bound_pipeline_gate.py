@@ -2793,3 +2793,50 @@ end program main
     )
     out = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
     assert out.stdout.strip().split() == ["42", "2", "3", "4"]
+
+
+def test_wave4a_external_unconverted_module_resolution(tmp_path: Path) -> None:
+    """Verify Path A discovers and lowers externs/structs/procs for unconverted USEd modules."""
+    ext_mod = tmp_path / "ext_mod.f90"
+    ext_mod.write_text(
+        """\
+module ext_mod
+  implicit none
+  integer, parameter :: k_ext = 7
+  integer :: counter = 0
+  type :: ext_box
+    integer :: v
+  end type ext_box
+contains
+  subroutine bump(x)
+    integer, intent(inout) :: x
+    x = x + k_ext
+  end subroutine bump
+end module ext_mod
+""",
+        encoding="utf-8",
+    )
+    caller = tmp_path / "caller.f90"
+    caller.write_text(
+        """\
+subroutine run_caller()
+  use ext_mod, only: k_ext, counter, ext_box, bump
+  implicit none
+  type(ext_box) :: b
+  b%v = k_ext
+  call bump(b%v)
+  counter = b%v
+end subroutine run_caller
+""",
+        encoding="utf-8",
+    )
+    ctx, res, _ = _run_bound_pipeline(caller)
+    assert res.ok, res.diagnostics.errors()
+    assert str(ext_mod) not in ctx._emitted
+    cpp = ctx._emitted[str(caller)]["cpp"]
+    hdr = ctx._emitted[str(caller)]["h"]
+    assert '#include "ext_mod.h"' not in cpp
+    assert '#include "ext_mod.h"' not in hdr
+    assert "F2C_ABI_MODULE(ext_mod, counter)" in hdr
+    assert "struct ext_box" in hdr
+    assert "F2C_ABI_MODULE(ext_mod, bump)" in cpp

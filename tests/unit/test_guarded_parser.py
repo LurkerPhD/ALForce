@@ -2,7 +2,7 @@ from copy import deepcopy
 from dataclasses import fields, is_dataclass
 from pathlib import Path
 
-from src.ast_nodes import NodeType, Program, Subroutine, ast_node_to_dict
+from src.ast_nodes import DoLoop, IfBlock, Module, NodeType, Program, Subroutine, ast_node_to_dict
 from src.hir.source_event_builder import (
     build_source_event_bundle,
     build_source_event_file,
@@ -439,7 +439,7 @@ def test_syntax_error_arm_is_retained_with_its_guard_and_valid_sibling():
                for arm in guarded_choice.alternatives)
 
 
-def test_choice_inside_nested_open_constructs_gets_unsupported_diagnostic():
+def test_choice_inside_nested_open_constructs_parses_via_unit_kernel():
     source = (
         "program sample\n"
         "if (.true.) then\n"
@@ -447,19 +447,21 @@ def test_choice_inside_nested_open_constructs_gets_unsupported_diagnostic():
         "#if FEATURE\nprint *, 1\n#else\nprint *, 2\n#endif\n"
         "end do\nend if\nend program sample\n"
     )
-    dag = token_dag_from_source_file(
-        build_source_event_file(source, "/src/open-construct-choice.F90"))
-    try:
-        parse_token_dag(dag, source_path="/src/open-construct-choice.F90",
-                        free_format=True)
-    except GuardedParseError as error:
-        message = str(error)
-    else:
-        raise AssertionError("choice inside open construct was silently selected")
-    assert "/src/open-construct-choice.F90:" in message
-    assert "under guard" in message
-    assert "open construct" in message
-    assert "IF" in message and "DO" in message
+    path = "/src/open-construct-choice.F90"
+    bundle = build_source_event_bundle(source, path, lambda _p, _i: None, lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+    parsed = parse_token_dag(dag, source_path=path, free_format=True)
+    assert len(parsed.items) == 1
+    prog = parsed.items[0]
+    assert isinstance(prog, Program)
+    if_blk = prog.body[0]
+    assert isinstance(if_blk, IfBlock)
+    do_blk = if_blk.then_body[0]
+    assert isinstance(do_blk, DoLoop)
+    assert isinstance(do_blk.body[0], GuardedSyntaxChoice)
+    assert len(do_blk.body[0].alternatives) == 2
+    sp = build_source_program(parsed, bundle, dag)
+    assert source_program_from_data(source_program_to_data(sp)) == sp
 
 
 def test_choice_inside_direct_do_body_keeps_arms_and_shared_continuation():
@@ -634,7 +636,7 @@ def test_direct_if_context_divergence_reports_choice_location_and_guards(monkeyp
     assert "context-preserving statements" in message
 
 
-def test_module_contained_procedure_if_choice_is_explicitly_unsupported():
+def test_module_contained_procedure_if_choice_parses_via_unit_kernel():
     source = (
         "module sample\ncontains\nsubroutine run()\n"
         "if (.true.) then\n"
@@ -642,21 +644,21 @@ def test_module_contained_procedure_if_choice_is_explicitly_unsupported():
         "end if\nend subroutine run\nend module sample\n"
     )
     path = "/src/module-contained-if-choice.F90"
-    dag = token_dag_from_source_file(build_source_event_file(source, path))
-    try:
-        parse_token_dag(dag, source_path=path, free_format=True)
-    except GuardedParseError as error:
-        message = str(error)
-    else:
-        raise AssertionError(
-            "module-contained IF choice bypassed the bounded parser route")
-    assert f"{path}:6:" in message
-    assert "under guard" in message
-    assert "CONTAINS procedure" in message
-    assert "CONTAINS procedure" in message
+    bundle = build_source_event_bundle(source, path, lambda _p, _i: None, lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+    parsed = parse_token_dag(dag, source_path=path, free_format=True)
+    assert len(parsed.items) == 1
+    mod = parsed.items[0]
+    assert isinstance(mod, Module) and len(mod.contains) == 1
+    if_blk = mod.contains[0].body[0]
+    assert isinstance(if_blk, IfBlock)
+    assert isinstance(if_blk.then_body[0], GuardedSyntaxChoice)
+    assert len(if_blk.then_body[0].alternatives) == 2
+    sp = build_source_program(parsed, bundle, dag)
+    assert source_program_from_data(source_program_to_data(sp)) == sp
 
 
-def test_main_program_contained_procedure_if_choice_is_explicitly_unsupported():
+def test_main_program_contained_procedure_if_choice_parses_via_unit_kernel():
     source = (
         "program host\ncontains\nsubroutine run()\n"
         "if (.true.) then\n"
@@ -664,17 +666,43 @@ def test_main_program_contained_procedure_if_choice_is_explicitly_unsupported():
         "end if\nend subroutine run\nend program host\n"
     )
     path = "/src/internal-procedure-if-choice.F90"
-    dag = token_dag_from_source_file(build_source_event_file(source, path))
-    try:
-        parse_token_dag(dag, source_path=path, free_format=True)
-    except GuardedParseError as error:
-        message = str(error)
-    else:
-        raise AssertionError(
-            "internal procedure IF choice bypassed the bounded parser route")
-    assert f"{path}:6:" in message
-    assert "under guard" in message
-    assert "CONTAINS procedure" in message
+    bundle = build_source_event_bundle(source, path, lambda _p, _i: None, lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+    parsed = parse_token_dag(dag, source_path=path, free_format=True)
+    assert len(parsed.items) == 1
+    prog = parsed.items[0]
+    assert isinstance(prog, Program) and len(prog.contains) == 1
+    if_blk = prog.contains[0].body[0]
+    assert isinstance(if_blk, IfBlock)
+    assert isinstance(if_blk.then_body[0], GuardedSyntaxChoice)
+    assert len(if_blk.then_body[0].alternatives) == 2
+    sp = build_source_program(parsed, bundle, dag)
+    assert source_program_from_data(source_program_to_data(sp)) == sp
+
+
+def test_guarded_parser_deep_nested_open_construct_choice_and_source_program():
+    source = (
+        "module m_deep\ncontains\nsubroutine s(n)\n"
+        "integer :: n, i\n"
+        "do i = 1, n\n"
+        "if (i > 0) then\n"
+        "#if DEEP\nprint *, i\n#else\nprint *, -i\n#endif\n"
+        "end if\nend do\n"
+        "end subroutine s\nend module m_deep\n"
+    )
+    path = "/src/deep-nested.F90"
+    bundle = build_source_event_bundle(source, path, lambda _p, _i: None, lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+    parsed = parse_token_dag(dag, source_path=path, free_format=True)
+    mod = parsed.items[0]
+    assert isinstance(mod, Module)
+    do_blk = mod.contains[0].body[1]
+    assert isinstance(do_blk, DoLoop)
+    if_blk = do_blk.body[0]
+    assert isinstance(if_blk, IfBlock)
+    assert isinstance(if_blk.then_body[0], GuardedSyntaxChoice)
+    sp = build_source_program(parsed, bundle, dag)
+    assert source_program_from_data(source_program_to_data(sp)) == sp
 
 
 def test_choice_inside_direct_if_else_body_keeps_else_and_shared_suffix():

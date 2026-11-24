@@ -70,6 +70,7 @@ from src.parser.production_values import (
     NumericCharacterKindPrefix,
     NumericKindSuffix,
     StatementProductionResult,
+    StatementResultKind,
     SyntaxAbsent,
     SyntaxActualArgumentSequence,
     SyntaxBuildValue,
@@ -343,6 +344,36 @@ def project_syntax(value: SyntaxBuildValue) -> Any:
     return _project_value(value)
 
 
+def project_guarded_syntax(
+    value: ProductionPortValue | SyntaxBuildValue,
+    *,
+    choice_factory: Callable[
+        [tuple[str | int, ...], tuple[tuple[Any, tuple[Any, ...]], ...]],
+        Any,
+    ],
+    source_file: str = "",
+) -> Any:
+    """Project a ProductionMachine result preserving SyntaxChoice as guarded choices."""
+    if type(value) is StatementProductionResult:
+        if value.kind is StatementResultKind.STATEMENT_SEGMENT:
+            return tuple(
+                project_guarded_syntax(item, choice_factory=choice_factory, source_file=source_file)
+                for item in cast(SyntaxSequence, value.value).items
+            )
+        if value.kind is StatementResultKind.NO_STATEMENT:
+            return ()
+        return _project_value(
+            value.value, allow_nested_choice=True,
+            choice_factory=choice_factory, source_file=source_file,
+        )
+    return _project_value(
+        cast(SyntaxBuildValue, value),
+        allow_nested_choice=True,
+        choice_factory=choice_factory,
+        source_file=source_file,
+    )
+
+
 def project_production_result(value: ProductionPortValue) -> Any:
     """Project a registered production return value for an ordinary caller."""
     if type(value) is ExpressionProductionResult:
@@ -365,7 +396,14 @@ def project_production_result(value: ProductionPortValue) -> Any:
 
 
 def _project_value(
-    value: SyntaxBuildValue, *, allow_nested_choice: bool = False,
+    value: SyntaxBuildValue,
+    *,
+    allow_nested_choice: bool = False,
+    choice_factory: Callable[
+        [tuple[str | int, ...], tuple[tuple[Any, tuple[Any, ...]], ...]],
+        Any,
+    ] | None = None,
+    source_file: str = "",
 ) -> ASTNode | Any | None:
     work: list[tuple[SyntaxBuildValue | SelectorProductionResult, bool, bool, Any]] = [
         (value, allow_nested_choice, False, None),
@@ -492,10 +530,23 @@ def _project_value(
                         {"pointer": p[0], "pointee": p[1], "dims": p[2]}
                         for p in kwargs["pairs"]
                     ]
+                if (node.syntax_class in (SourceSyntaxClass.SUBROUTINE, SourceSyntaxClass.FUNCTION)
+                        and "params" in kwargs):
+                    kwargs["params"] = [
+                        {"name": p, "type": ""} if isinstance(p, str) else p
+                        for p in kwargs["params"]
+                    ]
                 if (node.syntax_class is SourceSyntaxClass.DECLARATION
                         and node.projection_source_file):
                     kwargs["source_file"] = node.projection_source_file
+                elif source_file and "source_file" not in kwargs and issubclass(node_type, ASTNode):
+                    kwargs["source_file"] = source_file
                 projected = node_type(**kwargs)
+                if source_file and isinstance(projected, ASTNode):
+                    if not projected.source_file:
+                        projected.source_file = source_file
+                    if not projected.line:
+                        projected.line = 1
                 if node.syntax_class is SourceSyntaxClass.ASTNODE:
                     if kwargs.get("node_type") is NodeType.PAUSE:
                         projected.__dict__["__type__"] = "PAUSE"
@@ -529,7 +580,35 @@ def _project_value(
             if not allow_choice:
                 raise SyntaxProjectionError(
                     "a guarded syntax choice must be split before ordinary AST projection")
-            results.append(current)
+            if choice_factory is not None:
+                projected_arms: list[tuple[Any, tuple[Any, ...]]] = []
+                for arm in current.alternatives:
+                    av = arm.value
+                    if type(av) is StatementProductionResult:
+                        if av.kind is StatementResultKind.NO_STATEMENT:
+                            arm_items: tuple[Any, ...] = ()
+                        elif av.kind is StatementResultKind.STATEMENT_SEGMENT:
+                            arm_items = tuple(
+                                project_guarded_syntax(
+                                    it, choice_factory=choice_factory, source_file=source_file)
+                                for it in cast(SyntaxSequence, av.value).items
+                            )
+                        else:
+                            arm_items = (project_guarded_syntax(
+                                av.value, choice_factory=choice_factory, source_file=source_file),)
+                    elif type(av) is SyntaxSequence:
+                        arm_items = tuple(
+                            project_guarded_syntax(
+                                it, choice_factory=choice_factory, source_file=source_file)
+                            for it in av.items
+                        )
+                    else:
+                        arm_items = (project_guarded_syntax(
+                            av, choice_factory=choice_factory, source_file=source_file),)
+                    projected_arms.append((arm.guard, arm_items))
+                results.append(choice_factory(current.continuation_key, tuple(projected_arms)))
+            else:
+                results.append(current)
         elif type(current) in (
                 NoKindSuffix, NumericKindSuffix, NamedKindSuffix,
                 NumericCharacterKindPrefix, NamedCharacterKindPrefix):

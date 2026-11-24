@@ -222,10 +222,10 @@ class UnitKernel:
                         return ReadTokenEffect(consume=True)
                 if word == "SUBMODULE":
                     return ContinueProductionEffect(frame.evolve(
-                        phase=UnitPhase.SUBMODULE_PARENT, unit_kind="SUBMODULE"))
+                        phase=UnitPhase.SUBMODULE_PARENT, unit_kind="SUBMODULE", header_line=obs.line))
                 if word in _UNIT_KINDS:
                     return ContinueProductionEffect(frame.evolve(
-                        phase=UnitPhase.NAME, unit_kind=word))
+                        phase=UnitPhase.NAME, unit_kind=word, header_line=obs.line))
             # Implicit main program without PROGRAM header:
             return ContinueProductionEffect(frame.evolve(
                 phase=UnitPhase.BODY_LOOP, unit_kind="PROGRAM", name="main"))
@@ -1457,6 +1457,7 @@ def _build_decl_node(frame: DeclarationFrame) -> SyntaxNode:
 
 
 def _build_unit_node(frame: UnitFrame) -> SyntaxNode:
+    loc = (SyntaxField("line", SyntaxScalar(frame.header_line)),) if frame.header_line > 0 else ()
     k = frame.unit_kind
     if k == "PROGRAM":
         return _node_stmt(
@@ -1465,6 +1466,7 @@ def _build_unit_node(frame: UnitFrame) -> SyntaxNode:
                 SyntaxField("name", SyntaxScalar(frame.name)),
                 SyntaxField("body", SyntaxSequence(frame.body)),
                 SyntaxField("contains", SyntaxSequence(frame.contains)),
+                *loc,
             ),
             label=frame.stmt_label,
         )
@@ -1475,6 +1477,7 @@ def _build_unit_node(frame: UnitFrame) -> SyntaxNode:
                 SyntaxField("name", SyntaxScalar(frame.name)),
                 SyntaxField("body", SyntaxSequence(frame.body)),
                 SyntaxField("contains", SyntaxSequence(frame.contains)),
+                *loc,
             ),
             label=frame.stmt_label,
         )
@@ -1484,6 +1487,7 @@ def _build_unit_node(frame: UnitFrame) -> SyntaxNode:
             (
                 SyntaxField("name", SyntaxScalar(frame.name)),
                 SyntaxField("body", SyntaxSequence(frame.body)),
+                *loc,
             ),
             label=frame.stmt_label,
         )
@@ -1500,6 +1504,7 @@ def _build_unit_node(frame: UnitFrame) -> SyntaxNode:
                 SyntaxField("is_pure", SyntaxScalar(frame.is_pure)),
                 SyntaxField("is_bind_c", SyntaxScalar(frame.is_bind_c)),
                 SyntaxField("bind_c_name", SyntaxScalar(frame.bind_c_name)),
+                *loc,
             ),
             label=frame.stmt_label,
         )
@@ -1512,6 +1517,7 @@ def _build_unit_node(frame: UnitFrame) -> SyntaxNode:
                 SyntaxField("alternate_returns", SyntaxScalar(frame.alternate_returns)),
                 SyntaxField("is_entry", SyntaxScalar(True)),
                 SyntaxField("result_name", SyntaxScalar(frame.result_name)),
+                *loc,
             ),
             label=frame.stmt_label,
         )
@@ -1524,6 +1530,7 @@ def _build_unit_node(frame: UnitFrame) -> SyntaxNode:
                 SyntaxField("parent_submodule", SyntaxScalar(frame.parent_submodule)),
                 SyntaxField("body", SyntaxSequence(frame.body)),
                 SyntaxField("contains", SyntaxSequence(frame.contains)),
+                *loc,
             ),
             label=frame.stmt_label,
         )
@@ -1542,6 +1549,7 @@ def _build_unit_node(frame: UnitFrame) -> SyntaxNode:
                 SyntaxField("is_bind_c", SyntaxScalar(frame.is_bind_c)),
                 SyntaxField("bind_c_name", SyntaxScalar(frame.bind_c_name)),
                 SyntaxField("result_name", SyntaxScalar(frame.result_name)),
+                *loc,
             ),
             label=frame.stmt_label,
         )

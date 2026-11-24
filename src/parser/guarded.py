@@ -27,9 +27,15 @@ from src.diagnostics import DiagnosticSeverity
 from src.lexer.lexer import FortranLexer, Token, TokenKind
 from src.parser.parser import FortranParser, ParserContinuation, ParseError
 from src.parser.production_cursor import (
-    CanonicalLexicalToken, CanonicalTokenChoice, ProductionCursor,
-    ReadToken, SourceArmPathEntry,
+    BranchCursor, CanonicalLexicalToken, CanonicalTokenChoice,
+    ProductionCursor, ReadToken, SourceArmPathEntry,
 )
+from src.parser.production_machine import (
+    ActivationAnchor, FrameTable, MachineScopeRef, MachineStackTable,
+    ParserScopeKind, ParserScopeTable, ProductionMachine,
+)
+from src.parser.syntax_projection import SyntaxProjectionError, project_guarded_syntax
+from src.parser.unit_kernel import UnitKernel
 from src.parser.source_cursor_adapter import _adapt_fragment
 from src.parser._expr_mixin import (
     NativeExpressionListSlot, NativeExpressionSlot, NativeTypeSelectorSlot,
@@ -207,6 +213,53 @@ class _NativeSlotCollector:
 
 class GuardedParseError(ValueError):
     """A source DAG cannot be consumed at the current grammar boundary."""
+
+
+def _try_parse_with_unit_kernel(
+    dag: SourceTokenDAG,
+    source_path: str,
+    arena: GuardArena,
+) -> GuardedSyntaxProgram | None:
+    """Parse a guarded SourceTokenDAG through the unified UnitKernel."""
+    try:
+        canonical_input = _adapt_fragment(
+            dag, dag.items, (), source_path, dag.normalization, include_eof=True)
+        cursor = BranchCursor(ProductionCursor(canonical_input))
+        scope = MachineScopeRef(dag.source_id, source_path, 0)
+        scopes = ParserScopeTable(scope)
+        lexical_scope = scopes.intern(
+            None, ParserScopeKind.FILE, ActivationAnchor(dag.source_id, ("file", source_path)))
+        frames = FrameTable(scope)
+        stacks = MachineStackTable(scope, frames)
+        machine = ProductionMachine(frames, stacks, arena)
+        completed = UnitKernel().parse_program_file(
+            machine, cursor, lexical_scope, arena.true())
+        if len(completed) != 1 or not completed[0].completed or completed[0].result is None:
+            return None
+        end_obs = completed[0].cursor.peek()
+        if end_obs is not None and (
+                isinstance(end_obs, CanonicalTokenChoice) or end_obs.kind is not TokenKind.EOF):
+            return None
+
+        def _make_choice(
+            key: tuple[str | int, ...],
+            arms: tuple[tuple[GuardID, tuple[Any, ...]], ...],
+        ) -> GuardedSyntaxChoice:
+            return GuardedSyntaxChoice(
+                key,
+                tuple(GuardedSyntaxAlternative(g, items) for g, items in arms),
+            )
+
+        units = project_guarded_syntax(
+            completed[0].result,
+            choice_factory=_make_choice,
+            source_file=source_path,
+        )
+        if not isinstance(units, tuple):
+            units = tuple(units) if isinstance(units, list) else (units,)
+        return GuardedSyntaxProgram(dag.source_id, units, arena.snapshot())
+    except (ValueError, NotImplementedError, TypeError, SyntaxProjectionError):
+        return None
 
 
 def parse_token_dag(
@@ -428,6 +481,9 @@ def parse_token_dag(
         try:
             prefix_units = prefix_parser.parse()
         except ParseError as error:
+            unified = _try_parse_with_unit_kernel(dag, source_path, arena)
+            if unified is not None:
+                return unified
             choice = dag.items[first_choice]
             assert isinstance(choice, SourceChoice)
             origin = _first_origin(choice)
@@ -464,6 +520,9 @@ def parse_token_dag(
             if (checkpoint.open_construct_stack
                     or _has_unclosed_dummy_header(
                         prefix, source_path, free_format)):
+                unified = _try_parse_with_unit_kernel(dag, source_path, arena)
+                if unified is not None:
+                    return unified
                 raise GuardedParseError(_choice_unsupported_message(
                     choice, arena,
                     "guarded choice in a CONTAINS procedure is not supported"))
@@ -524,6 +583,9 @@ def parse_token_dag(
                     source_path=source_path,
                     free_format=free_format,
                 )
+            unified = _try_parse_with_unit_kernel(dag, source_path, arena)
+            if unified is not None:
+                return unified
             origin = _first_origin(choice)
             guard = choice.alternatives[0].guard
             raise GuardedParseError(

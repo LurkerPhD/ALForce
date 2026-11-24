@@ -1384,6 +1384,7 @@ class UnitFrame(_EvolvableFrame):
     contains: tuple[SyntaxBuildValue, ...] = ()
     in_contains: bool = False
     stmt_label: int = 0
+    header_line: int = 0
 
     def __post_init__(self) -> None:
         if self.identity.production is not ProductionID.PARSE_UNIT:
@@ -1397,7 +1398,8 @@ class UnitFrame(_EvolvableFrame):
         for b in (self.is_elemental, self.is_pure, self.is_bind_c, self.in_contains, self.is_entry):
             if type(b) is not bool:
                 raise TypeError("unit flags must be concrete booleans")
-        if type(self.alternate_returns) is not int or type(self.return_kind) is not int or type(self.stmt_label) is not int:
+        if (type(self.alternate_returns) is not int or type(self.return_kind) is not int
+                or type(self.stmt_label) is not int or type(self.header_line) is not int):
             raise TypeError("unit integer metadata must be concrete")
 
 

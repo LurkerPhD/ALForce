@@ -51,6 +51,7 @@ from src.hir.semantic_values import (
     ScalarConstValue,
     SemanticConstValue,
     TypeExpr,
+    TypeID,
 )
 from src.hir.source_model import (
     ActualKeywordToken,
@@ -297,6 +298,7 @@ def lower_bound_expr(
     is_lhs: bool = False,
     in_io_list: bool = False,
     optional_bindings: OptionalBindings | None = None,
+    non_ptr_shadows: frozenset[str] = frozenset(),
     _actuals_override: tuple[tuple[str | None, NodeID], ...] | None = None,
     _result_type_override: IntrinsicTypeExpr | None = None,
     _result_rank_override: int | None = None,
@@ -450,6 +452,13 @@ def lower_bound_expr(
         return expr
 
     if tag == "UnaryOp":
+        call_plan = program.call_plan_for_node(node_id)
+        if call_plan is not None:
+            from src.hir.guards import GuardArena
+            from src.lowering.bound_call import lower_bound_user_func_call
+            return lower_bound_user_func_call(
+                program, GuardArena.from_snapshot(program.guard_domain), node_id, call_plan,
+                int_width, real_width, local_vars, optional_bindings)
         op = source_scalar_str(syntax, "op").strip().upper()
         cpp_op = _UNARY_OP_MAP[op]
         op_child = source_single_field(syntax, "operand")
@@ -461,6 +470,13 @@ def lower_bound_expr(
         return res
 
     if tag == "BinaryOp":
+        call_plan = program.call_plan_for_node(node_id)
+        if call_plan is not None:
+            from src.hir.guards import GuardArena
+            from src.lowering.bound_call import lower_bound_user_func_call
+            return lower_bound_user_func_call(
+                program, GuardArena.from_snapshot(program.guard_domain), node_id, call_plan,
+                int_width, real_width, local_vars, optional_bindings)
         op = source_scalar_str(syntax, "op").strip().upper()
         lc = source_single_field(syntax, "left")
         rc = source_single_field(syntax, "right")
@@ -488,6 +504,13 @@ def lower_bound_expr(
         return res_b
 
     if tag in ("MemberAccess", "MemberArrayRef"):
+        call_plan = program.call_plan_for_node(node_id)
+        if call_plan is not None:
+            from src.hir.guards import GuardArena
+            from src.lowering.bound_call import lower_bound_user_func_call
+            return lower_bound_user_func_call(
+                program, GuardArena.from_snapshot(program.guard_domain), node_id, call_plan,
+                int_width, real_width, local_vars, optional_bindings)
         tgt_f = source_single_field(syntax, "target")
         assert isinstance(tgt_f, SourceChild)
         tgt_expr = lower_bound_expr(
@@ -550,9 +573,23 @@ def lower_bound_expr(
                     tgt_decls = program.entity(tgt_eid).declarations
                     if tgt_decls and tgt_decls[0].role.cases:
                         tgt_role = tgt_decls[0].role.cases[0].value
-                        if (tgt_role.allocatable or tgt_role.pointer) and (
+                        if (
+                            tgt_role.allocatable
+                            or tgt_role.pointer
+                            or (
+                                tgt_type.polymorphic
+                                and (tgt_role.dummy or tgt_role.polymorphic)
+                            )
+                        ) and (
                             not isinstance(tgt_bnode.syntax.source.node_id.structural_path, tuple)
-                            or str(tgt_bnode.syntax.source.node_id.structural_path[1]) == "Identifier"
+                            or (
+                                str(tgt_bnode.syntax.source.node_id.structural_path[1]) == "Identifier"
+                                and source_scalar_str(tgt_bnode.syntax.source, "name").strip().lower() not in non_ptr_shadows
+                            )
+                            or (
+                                tgt_type.polymorphic
+                                and str(tgt_bnode.syntax.source.node_id.structural_path[1]) in ("ArrayRef", "FunctionCall")
+                            )
                         ):
                             via_pointer = True
         layout = program.type_layout(tgt_type.type_id)
@@ -567,6 +604,37 @@ def lower_bound_expr(
             ),
             None,
         )
+        if comp is None and layout.parent_types:
+            cur_expr = tgt_expr
+            cur_via = via_pointer
+            for p_gv in layout.parent_types:
+                if not p_gv.cases:
+                    continue
+                p_tid = p_gv.cases[0].value
+                p_name = program.names_for(p_tid.defining_entity)[0].emitted_name
+                if p_name.lower() == member_name:
+                    res_p = CppMemberAccess(target=cur_expr, member=p_name, via_pointer=cur_via)
+                    if source_scalar_bool(syntax, "parenthesized", False):
+                        return CppParenExpr(inner=res_p)
+                    return res_p
+                cur_expr = CppMemberAccess(target=cur_expr, member=p_name, via_pointer=cur_via)
+                cur_via = False
+                p_layout = program.type_layout(p_tid)
+                comp = next(
+                    (
+                        mc.value
+                        for mgv in p_layout.members
+                        for mc in mgv.cases
+                        if source_scalar_str(
+                            program.node(mc.value.entity.declaration_node).syntax.source, "name"
+                        ).strip().lower() == member_name
+                    ),
+                    None,
+                )
+                if comp is not None:
+                    tgt_expr = cur_expr
+                    via_pointer = False
+                    break
         if comp is None:
             raise ValueError(f"unknown component '{member_name}' on type {tgt_type.type_id}")
         cpp_member = program.names_for(comp.entity)[0].emitted_name
@@ -608,7 +676,7 @@ def lower_bound_expr(
         use_indices = slice_args if has_slice else idx_exprs
         if tgt_rank > 0:
             acc_node = CppMemberAccess(target=CppVariableRef(name="_e"), member=cpp_member, indices=use_indices)
-            acc = f"[&](auto& _e) -> decltype(auto) {{ return {acc_node.render()}; }}"
+            acc = f"[&](auto& _e) -> decltype(auto) {{ return ({acc_node.render()}); }}"
             res_m: CppExpression = CppFunctionCall(name=runtime_name("PART_REF"), args=[tgt_expr, CppLiteral(value=acc)], is_intrinsic=True)
         else:
             res_m = CppMemberAccess(target=tgt_expr, member=cpp_member, indices=use_indices, via_pointer=via_pointer)
@@ -722,46 +790,64 @@ def lower_bound_expr(
 
         expr_t_ctor = program.expr_type(node_id)
         if isinstance(expr_t_ctor, DerivedTypeExpr) and program.expr_rank(node_id) == 0:
-            layout = program.type_layout(expr_t_ctor.type_id)
-            struct_cpp_name = program.names_for(expr_t_ctor.type_id.defining_entity)[0].emitted_name
-            ordered_comps = sorted(
-                (mgv.cases[0].value for mgv in layout.members if mgv.cases),
-                key=lambda c: c.source_order,
-            )
-            comp_names = [
-                source_scalar_str(
-                    program.node(c.entity.declaration_node).syntax.source, "name"
-                ).strip().lower()
-                for c in ordered_comps
-            ]
             ctor_actuals = list(_actuals_override) if _actuals_override is not None else _extract_call_actuals(syntax)
-            bound_vals: list[CppExpression | None] = [None] * len(ordered_comps)
-            pos = 0
+            ctor_kw_map: dict[str, CppExpression] = {}
+            ctor_pos_exprs: list[tuple[CppExpression, TypeExpr | None]] = []
             for ctor_kw, arg_nid in ctor_actuals:
                 arg_expr = lower_bound_expr(
                     program, arg_nid, int_width, real_width, local_vars, optional_bindings=optional_bindings
                 )
                 if ctor_kw is not None:
-                    slot_idx = comp_names.index(ctor_kw.lower())
+                    ctor_kw_map[ctor_kw.lower()] = arg_expr
                 else:
-                    slot_idx = pos
-                    pos += 1
-                bound_vals[slot_idx] = arg_expr
-            field_exprs: list[CppExpression] = []
-            for idx_c, comp in enumerate(ordered_comps):
-                val_e = bound_vals[idx_c]
-                if val_e is None:
-                    cdecls = program.entity(comp.entity).declarations
-                    if cdecls and cdecls[0].initializer.cases:
-                        ival = cdecls[0].initializer.cases[0].value
-                        if isinstance(ival, Initializer) and ival.source_nodes:
-                            val_e = lower_bound_expr(
-                                program, ival.source_nodes[0], int_width, real_width, local_vars, optional_bindings=optional_bindings
-                            )
+                    ctor_pos_exprs.append((arg_expr, program.expr_type(arg_nid)))
+            pos_cursor = 0
+
+            def _build_struct_init(tid: TypeID) -> CppAggregateInit:
+                nonlocal pos_cursor
+                ly = program.type_layout(tid)
+                s_cpp_name = program.names_for(tid.defining_entity)[0].emitted_name
+                elems: list[CppExpression] = []
+                if ly.parent_types and ly.parent_types[0].cases:
+                    p_tid = ly.parent_types[0].cases[0].value
+                    p_name = program.names_for(p_tid.defining_entity)[0].emitted_name.lower()
+                    if p_name in ctor_kw_map:
+                        elems.append(ctor_kw_map[p_name])
+                    elif (
+                        pos_cursor < len(ctor_pos_exprs)
+                        and isinstance(ctor_pos_exprs[pos_cursor][1], DerivedTypeExpr)
+                        and ctor_pos_exprs[pos_cursor][1].type_id == p_tid
+                    ):
+                        elems.append(ctor_pos_exprs[pos_cursor][0])
+                        pos_cursor += 1
+                    else:
+                        elems.append(_build_struct_init(p_tid))
+                ordered_comps = sorted(
+                    (mgv.cases[0].value for mgv in ly.members if mgv.cases),
+                    key=lambda c: c.source_order,
+                )
+                for comp in ordered_comps:
+                    cname = source_scalar_str(
+                        program.node(comp.entity.declaration_node).syntax.source, "name"
+                    ).strip().lower()
+                    val_e: CppExpression | None = ctor_kw_map.get(cname)
+                    if val_e is None and pos_cursor < len(ctor_pos_exprs):
+                        val_e = ctor_pos_exprs[pos_cursor][0]
+                        pos_cursor += 1
                     if val_e is None:
-                        val_e = CppLiteral(value="{}")
-                field_exprs.append(val_e)
-            res_agg: CppExpression = CppAggregateInit(type_name=struct_cpp_name, elements=field_exprs)
+                        cdecls = program.entity(comp.entity).declarations
+                        if cdecls and cdecls[0].initializer.cases:
+                            ival = cdecls[0].initializer.cases[0].value
+                            if isinstance(ival, Initializer) and ival.source_nodes:
+                                val_e = lower_bound_expr(
+                                    program, ival.source_nodes[0], int_width, real_width, local_vars, optional_bindings=optional_bindings
+                                )
+                        if val_e is None:
+                            val_e = CppLiteral(value="{}")
+                    elems.append(val_e)
+                return CppAggregateInit(type_name=s_cpp_name, elements=elems)
+
+            res_agg: CppExpression = _build_struct_init(expr_t_ctor.type_id)
             if source_scalar_bool(syntax, "parenthesized", False):
                 return CppParenExpr(inner=res_agg)
             return res_agg
@@ -770,7 +856,7 @@ def lower_bound_expr(
             source_scalar_str(syntax, "name") or source_scalar_str(syntax, "base_name")
         ).strip().upper()
         actuals = list(_actuals_override) if _actuals_override is not None else _extract_call_actuals(syntax)
-        if fn_name in ("ALLOCATED", "ASSOCIATED"):
+        if fn_name in ("ALLOCATED", "ASSOCIATED", "SAME_TYPE_AS", "EXTENDS_TYPE_OF"):
             dyn_args = [
                 lower_bound_expr(program, nid, int_width, real_width, local_vars, optional_bindings=optional_bindings)
                 for _kw, nid in actuals

@@ -3385,6 +3385,19 @@ inline f2c_l4 same_type_as(const class_desc<T>& a, const U& b) {
     return f2c_l4(ta == tb ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
+template<typename T, typename U>
+inline f2c_l4 extends_type_of(const class_desc<T>& a, const U& b) {
+    const poly_type* ta = dynamic_type_token(a);
+    const poly_type* tb = dynamic_type_token(b);
+    if (ta == nullptr || tb == nullptr) {
+        return f2c_l4(0);
+    }
+    for (const poly_type* t = ta; t != nullptr; t = t->extends) {
+        if (t == tb) return f2c_l4(F2C_LOGICAL_TRUE_4);
+    }
+    return f2c_l4(0);
+}
+
 //: SAME_TYPE_AS with BOTH operands ``class(t)`` descriptors needs no overload
 //: of its own here: the two ``intrinsics.h`` catch-alls are constrained to
 //: EXCLUDE ``class_desc``, so this one is the only viable candidate for a

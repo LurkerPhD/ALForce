@@ -49,6 +49,7 @@ from src.hir.semantic_values import (
     IntrinsicTypeExpr,
     DefaultCharacterLength,
     DefaultKind,
+    DerivedTypeExpr,
     AssumedCharacterLength,
     NodeID,
     OriginID,
@@ -59,6 +60,7 @@ from src.hir.semantic_values import (
     SemanticConstValue,
     TypeExpr,
     TypeID,
+    UnlimitedPolymorphicTypeExpr,
 )
 from src.hir.source_model import (
     ActualKeywordToken,
@@ -968,6 +970,22 @@ class CollectedTypeMemberRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class CollectedTypeBindingRecord:
+    """Collected type-bound procedure or generic binding before semantic solving."""
+
+    name: str
+    target: str
+    nopass: bool
+    pass_arg: str
+    generics: tuple[str, ...]
+    deferred: bool
+    non_overridable: bool
+    iface: str
+    guard: GuardID
+    origin: OriginID
+
+
+@dataclass(frozen=True, slots=True)
 class CollectedDerivedTypeRecord:
     """Collected derived TYPE or VAX STRUCTURE definition before semantic solving."""
 
@@ -983,6 +1001,8 @@ class CollectedDerivedTypeRecord:
     access: str
     members: tuple[CollectedTypeMemberRecord, ...]
     origin: OriginID
+    bindings: tuple[CollectedTypeBindingRecord, ...] = ()
+    finals: tuple[str, ...] = ()
 
 
 def normalize_derived_type_spelling(raw_type: str) -> str:
@@ -1211,6 +1231,22 @@ class WritePlanRecord:
     io_plan: IOPlan
 
 
+@dataclass(frozen=True, slots=True)
+class ResolvedCallOverride:
+    """Resolved target procedure & passed-object metadata for type-bound / operator / assignment nodes."""
+
+    node_id: NodeID
+    target_unit: CollectedUnitRecord | None
+    iface_proc: CollectedInterfaceProcedure | None
+    passed_obj_node: NodeID | None
+    passed_obj_type: TypeExpr | None
+    binding: CollectedTypeBindingRecord | None
+    owner_type: CollectedDerivedTypeRecord | None
+    arg_nodes: tuple[NodeID, ...]
+    keyword_args: tuple[tuple[str | None, NodeID], ...] = ()
+    is_dynamic: bool = False
+
+
 @dataclass(slots=True)
 class SemanticBuilder:
     """Mutable private semantic workspace consumed prior to BoundProgram sealing."""
@@ -1234,6 +1270,7 @@ class SemanticBuilder:
     _lifecycles: list[LifecyclePlan] = field(default_factory=list)
     _names: list[NamePlan] = field(default_factory=list)
     _exports: dict[PlanID, ExportPlan] = field(default_factory=dict)
+    _call_overrides: dict[NodeID, ResolvedCallOverride] = field(default_factory=dict)
     _stage_tokens: list[StageToken] = field(default_factory=list)
     _unsupported_constructs: list[UnsupportedConstructError] = field(default_factory=list)
     _conflicts: list[BoundConflictError] = field(default_factory=list)
@@ -1547,6 +1584,18 @@ class SemanticBuilder:
         self._require_open_write("layouts")
         self._layouts.append(layout)
 
+    def set_call_override(self, override: ResolvedCallOverride) -> None:
+        self._require_open_write("operations")
+        self._call_overrides[override.node_id] = override
+
+    def call_override(self, node_id: NodeID) -> ResolvedCallOverride | None:
+        self._require_open_read()
+        return self._call_overrides.get(node_id)
+
+    def call_overrides(self) -> tuple[ResolvedCallOverride, ...]:
+        self._require_open_read()
+        return tuple(self._call_overrides.values())
+
     def layouts(self) -> tuple[TypeLayout, ...]:
         self._require_open_read()
         return tuple(self._layouts)
@@ -1826,6 +1875,24 @@ class SemanticBuilder:
         candidates.sort(key=order)
         return candidates[0] if candidates else None
 
+    def resolve_contained_or_external_procedure(self, scope_id: ScopeID, name: str) -> CollectedUnitRecord | None:
+        """Resolve a procedure in *scope_id*, its enclosing/USE scopes, or external units."""
+        self._require_open_read()
+        low = name.lower()
+        cur: ScopeID | None = scope_id
+        while cur is not None:
+            for unit in self._units:
+                if unit.proc_entity_id is not None and unit.parent_scope == cur and unit.name == low:
+                    return unit
+            cur = cur.parent
+        res = self.resolve_name_in_scope(scope_id, low, self._arena.true())
+        if res.cases:
+            for rc in res.cases:
+                for unit in self._units:
+                    if unit.proc_entity_id == rc.entity_id:
+                        return unit
+        return self.resolve_procedure_unit(scope_id, name)
+
     def procedure_plans(self) -> tuple[ProcedurePlan, ...]:
         self._require_open_read()
         return tuple(plan for plan in self._operations.values() if isinstance(plan, ProcedurePlan))
@@ -2025,6 +2092,52 @@ class SemanticBuilder:
             walk = self.parent_scope_of(walk)
         return None
 
+    def derived_type_ancestors(
+        self, type_id: TypeID, guard: GuardID
+    ) -> tuple[tuple[GuardID, CollectedDerivedTypeRecord], ...]:
+        """Return ordered EXTENDS ancestor (intersected_guard, record) pairs from immediate parent up."""
+        self._require_open_read()
+        out: list[tuple[GuardID, CollectedDerivedTypeRecord]] = []
+        visited: set[tuple[TypeID, GuardID]] = {(type_id, guard)}
+        cur = self._derived_types_by_id.get(type_id)
+        cur_guard = guard
+        while cur is not None and cur.extends_name:
+            parent_dt = self.resolve_derived_type_in_scope(cur.scope_id, cur.extends_name, cur_guard)
+            if parent_dt is None:
+                break
+            inter = self.guard_arena().and_(cur_guard, parent_dt.guard)
+            if self.guard_arena().satisfiable(inter) is Proof.NO:
+                break
+            key = (parent_dt.type_id, inter)
+            if key in visited:
+                break
+            visited.add(key)
+            out.append((inter, parent_dt))
+            cur = parent_dt
+            cur_guard = inter
+        return tuple(out)
+
+    def resolve_type_binding(
+        self, type_id: TypeID, binding_name: str, guard: GuardID
+    ) -> tuple[CollectedTypeBindingRecord, CollectedDerivedTypeRecord] | None:
+        """Resolve a type-bound procedure or generic binding on *type_id* or its EXTENDS ancestors."""
+        self._require_open_read()
+        low = binding_name.strip().lower()
+        dt = self._derived_types_by_id.get(type_id)
+        if dt is not None:
+            for b in dt.bindings:
+                if b.name == low and self.guard_arena().satisfiable(
+                    self.guard_arena().and_(guard, b.guard)
+                ) is not Proof.NO:
+                    return b, dt
+        for anc_guard, anc_dt in self.derived_type_ancestors(type_id, guard):
+            for b in anc_dt.bindings:
+                if b.name == low and self.guard_arena().satisfiable(
+                    self.guard_arena().and_(anc_guard, b.guard)
+                ) is not Proof.NO:
+                    return b, anc_dt
+        return None
+
     def visible_generics_in_scope(
         self, scope_id: ScopeID, generic_name: str
     ) -> tuple[tuple[CollectedInterfaceRecord, GuardID], ...]:
@@ -2081,9 +2194,22 @@ class SemanticBuilder:
                 if target_unit is not None or iface_proc is not None:
                     candidates.append((sp_name, target_unit, iface_proc))
 
-        def _types_match(act_t: IntrinsicTypeExpr | None, dum_t: IntrinsicTypeExpr | None) -> bool:
+        def _types_match(act_t: TypeExpr | None, dum_t: TypeExpr | None) -> bool:
             if act_t is None or dum_t is None:
                 return True
+            if isinstance(dum_t, UnlimitedPolymorphicTypeExpr):
+                return True
+            if isinstance(act_t, DerivedTypeExpr) and isinstance(dum_t, DerivedTypeExpr):
+                if act_t.type_id == dum_t.type_id:
+                    return True
+                if dum_t.polymorphic:
+                    return any(
+                        anc_dt.type_id == dum_t.type_id
+                        for _ag, anc_dt in self.derived_type_ancestors(act_t.type_id, guard)
+                    )
+                return False
+            if not isinstance(act_t, IntrinsicTypeExpr) or not isinstance(dum_t, IntrinsicTypeExpr):
+                return False
             if act_t.category is not dum_t.category:
                 return False
             ak = act_t.kind.expression.value if isinstance(act_t.kind, ExplicitKind) and isinstance(act_t.kind.expression, IntegerLiteral) else 4
@@ -2106,8 +2232,8 @@ class SemanticBuilder:
                     dt: IntrinsicTypeExpr | None = None
                     if arms and entity_type_gvs and arms[0].entity_id in entity_type_gvs:
                         gv = entity_type_gvs[arms[0].entity_id]
-                        if gv.cases and isinstance(gv.cases[0].value, IntrinsicTypeExpr):
-                            dt = gv.cases[0].value
+                        if gv.cases:
+                            dt = gv.cases[0].value  # type: ignore[assignment]
                     elif arms:
                         dt = interface_type_str_to_expr(arms[0].var_type, arms[0].char_len_value)
                     d_type[dn] = dt

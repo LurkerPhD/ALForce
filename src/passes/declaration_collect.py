@@ -16,6 +16,7 @@ from src.hir.semantic_builder import (
     CollectedInterfaceProcedure,
     CollectedInterfaceRecord,
     CollectedStmtFuncRecord,
+    CollectedTypeBindingRecord,
     CollectedTypeMemberRecord,
     SemanticBuilder,
     SourceDimSpec,
@@ -241,6 +242,50 @@ def _collect_derived_type(
     for mem_item in source_field(node, "members"):
         _visit_members(mem_item)
 
+    bindings: list[CollectedTypeBindingRecord] = []
+
+    def _visit_bindings(item: object) -> None:
+        if isinstance(item, SourceChild):
+            if not builder.has_source_node(item.node_id):
+                return
+            bnode = builder.source_node(item.node_id)
+            btag = bnode.node_id.structural_path[1] if len(bnode.node_id.structural_path) > 1 else ""
+            if btag != "TypeBoundProcedure":
+                return
+            bname = source_scalar_str(bnode, "name").strip().lower()
+            if not bname:
+                return
+            btarget = source_scalar_str(bnode, "target").strip().lower() or bname
+            gens = tuple(_extract_str_list(bnode, "generics"))
+            if gens:
+                btarget = source_scalar_str(bnode, "target").strip().lower()
+            bindings.append(
+                CollectedTypeBindingRecord(
+                    name=bname,
+                    target=btarget,
+                    nopass=source_scalar_bool(bnode, "nopass", False),
+                    pass_arg=source_scalar_str(bnode, "pass_arg").strip().lower(),
+                    generics=gens,
+                    deferred=source_scalar_bool(bnode, "deferred", False),
+                    non_overridable=source_scalar_bool(bnode, "non_overridable", False),
+                    iface=source_scalar_str(bnode, "iface").strip().lower(),
+                    guard=builder.node_guard(bnode.node_id),
+                    origin=bnode.origin,
+                )
+            )
+        elif isinstance(item, SourceSequenceValue):
+            for sub in item.items:
+                _visit_bindings(sub)
+        elif isinstance(item, SourceChoice):
+            for alt in item.alternatives:
+                for sub in alt.items:
+                    _visit_bindings(sub)
+
+    for bind_item in source_field(node, "bindings"):
+        _visit_bindings(bind_item)
+
+    finals = tuple(_extract_str_list(node, "finals"))
+
     builder.add_derived_type(
         CollectedDerivedTypeRecord(
             type_id=type_id,
@@ -255,6 +300,8 @@ def _collect_derived_type(
             access=access,
             members=tuple(members),
             origin=node.origin,
+            bindings=tuple(bindings),
+            finals=finals,
         )
     )
 
@@ -649,6 +696,8 @@ class DeclarationCollectPass(Pass):
                 var_type = normalize_derived_type_spelling(
                     source_scalar_str(child, "var_type").strip().upper()
                 )
+                if source_scalar_bool(child, "is_polymorphic", False) and var_type.startswith("TYPE("):
+                    var_type = "CLASS(" + var_type[5:]
                 decl_guard = builder.node_guard(child_id)
 
                 if var_type == "IMPLICIT":
@@ -1001,16 +1050,6 @@ class DeclarationCollectPass(Pass):
                         CellKey(child_id, "R3", "common"),
                         "R3",
                         "COMMON blocks are not supported in M2",
-                        child_id,
-                    ).error
-                    dc.error("E_UNSUP", str(err))
-                    return
-
-                if source_scalar_bool(child, "is_polymorphic", False):
-                    err = builder.mark_unsupported(
-                        CellKey(child_id, "R4", "polymorphic"),
-                        "R4",
-                        "polymorphic declarations are not supported in M2",
                         child_id,
                     ).error
                     dc.error("E_UNSUP", str(err))

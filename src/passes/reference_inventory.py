@@ -65,6 +65,43 @@ def _collect_refs_recursive(
     if tag == "VariableInfo":
         return
 
+    if tag == "SelectType":
+        sel_fld = source_single_field(node, "selector")
+        if isinstance(sel_fld, SourceChild):
+            _collect_refs_recursive(
+                builder, scope_id, sel_fld.node_id, dc, seen,
+                decls_by_key=decls_by_key, local_vars=local_vars,
+                in_array_ctor=False, is_write_ctx=False,
+                stmt_func_dummies=stmt_func_dummies,
+            )
+        assoc_name = source_scalar_str(node, "name").strip().lower()
+        branch_local = local_vars | {assoc_name} if assoc_name else local_vars
+
+        def _visit_select_item(item: object) -> None:
+            if isinstance(item, SourceChild):
+                _collect_refs_recursive(
+                    builder, scope_id, item.node_id, dc, seen,
+                    decls_by_key=decls_by_key, local_vars=branch_local,
+                    in_array_ctor=False, is_write_ctx=None,
+                    stmt_func_dummies=stmt_func_dummies,
+                )
+            elif isinstance(item, SourceSequenceValue):
+                for s in item.items:
+                    _visit_select_item(s)
+            elif isinstance(item, SourceChoice):
+                for alt in item.alternatives:
+                    for s in alt.items:
+                        _visit_select_item(s)
+            elif isinstance(item, SourceMappingValue):
+                for e in item.entries:
+                    if e.key == "body":
+                        _visit_select_item(e.value)
+
+        for fld_name in ("branches", "default_body"):
+            for b_item in source_field(node, fld_name):
+                _visit_select_item(b_item)
+        return
+
     if tag == "BlockConstruct":
         blk = builder.block_for_node(node_id)
         target_scope = blk.block_scope if blk is not None else scope_id

@@ -44,7 +44,7 @@ from src.passes.infrastructure import (
 )
 from src.passes.scope_collect import iter_unit_body_nodes
 
-_SUPPORTED_CONSTRUCT_TAGS = frozenset({"IfBlock", "DoLoop", "SelectCase", "BlockConstruct"})
+_SUPPORTED_CONSTRUCT_TAGS = frozenset({"IfBlock", "DoLoop", "SelectCase", "SelectType", "BlockConstruct"})
 _SUPPORTED_EXEC_STATEMENTS = frozenset({
     "Assignment",
     "IoStatement",
@@ -118,6 +118,8 @@ _SUPPORTED_INTRINSIC_FUNCTIONS = frozenset({
     "DPROD",
     "FLOOR",
     "CEILING",
+    "SAME_TYPE_AS",
+    "EXTENDS_TYPE_OF",
     "NINT",
     "ANINT",
     "DNINT",
@@ -287,6 +289,38 @@ def _collect_designators_in_node(
             loop_var = source_scalar_str(node, "var_name").strip()
             if loop_var and loop_var.lower() not in local_vars:
                 out.append((node_id, loop_var))
+        if tag == "SelectType":
+            sel_fld = source_single_field(node, "selector")
+            if isinstance(sel_fld, SourceChild):
+                _collect_designators_in_node(
+                    builder, sel_fld.node_id, dc, out, seen,
+                    known_names=known_names, local_vars=local_vars, in_array_ctor=in_array_ctor,
+                )
+            assoc_name = source_scalar_str(node, "name").strip().lower()
+            branch_local = local_vars | {assoc_name} if assoc_name else local_vars
+
+            def _walk_sel_item(val: object) -> None:
+                if isinstance(val, SourceChild):
+                    _collect_designators_in_node(
+                        builder, val.node_id, dc, out, seen,
+                        known_names=known_names, local_vars=branch_local, in_array_ctor=in_array_ctor,
+                    )
+                elif isinstance(val, SourceSequenceValue):
+                    for s in val.items:
+                        _walk_sel_item(s)
+                elif isinstance(val, SourceChoice):
+                    for alt in val.alternatives:
+                        for s in alt.items:
+                            _walk_sel_item(s)
+                elif isinstance(val, SourceMappingValue):
+                    for e in val.entries:
+                        if e.key == "body":
+                            _walk_sel_item(e.value)
+
+            for fld_name in ("branches", "default_body"):
+                for item in source_field(node, fld_name):
+                    _walk_sel_item(item)
+            return
         _walk_source_fields(
             builder, node, dc, out, seen,
             known_names=known_names, local_vars=local_vars, in_array_ctor=in_array_ctor,
@@ -818,8 +852,13 @@ class ImplicitEntityPass(Pass):
                     ) is not None
                     and not builder.visible_generics_in_scope(unit.unit_scope, name)
                 )
+                is_via_call = (
+                    tag == "Call"
+                    and isinstance(source_single_field(source, "called_via"), SourceChild)
+                )
                 is_user = (
                     not is_derived_type_ctor
+                    and not is_via_call
                     and (
                         (tag == "Call" and not is_builtin_sub)
                         or explicit_external

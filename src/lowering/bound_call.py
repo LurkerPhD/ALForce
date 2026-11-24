@@ -15,7 +15,7 @@ from src.cpp_ir.nodes import CppFunction, CppLambda, CppParam, CppReturn, CppSta
 from src.hir.bound_program import BoundProgram
 from src.hir.guards import GuardArena
 from src.hir.semantic_plans import StatementFunctionPlan
-from src.hir.semantic_values import IntrinsicTypeExpr
+from src.hir.semantic_values import IntrinsicTypeExpr, TypeExpr
 from src.lowering.bound_array import type_expr_to_cpp
 from src.lowering.bound_context import OptionalBindings
 
@@ -104,7 +104,14 @@ def _slot_parts(
     from src.cpp_ir.nodes import CppExprStmt, CppVarDecl
     from src.hir.semantic_plans import (AbsentActual, AdaptationKind, ArgumentPlan, PassingKind,
                                         PresenceRule)
-    from src.hir.semantic_values import EntityID, ExplicitCharacterLength, IntegerLiteral, IntrinsicCategory, NodeID
+    from src.hir.semantic_values import (
+        EntityID,
+        ExplicitCharacterLength,
+        IntegerLiteral,
+        IntrinsicCategory,
+        NodeID,
+        SpecificationCharacterLength,
+    )
     from src.lowering.bound_expr import lower_bound_expr
     from src.type_mapping import f2c_len_type_name, fortran_descriptor_type_name, fstring_dyn_type_name, fstring_type_name
 
@@ -372,13 +379,18 @@ def _slot_parts(
 
     if arg.hidden_char_len_needed:
         length = _length(expr, arg)
+    from src.hir.semantic_values import DerivedTypeExpr as _DTE_c, UnlimitedPolymorphicTypeExpr as _UPTE_c
+    is_poly_dummy = isinstance(arg.dummy_type, _UPTE_c) or (
+        isinstance(arg.dummy_type, _DTE_c) and arg.dummy_type.polymorphic
+    )
     if (arg.representation is PassingKind.DESCRIPTOR
             and arg.dummy_rank > 0
+            and not is_poly_dummy
             and (not arg.actual_is_descriptor or arg.actual_is_section or binding.parenthesized)):
         value_name = slot + "_array"
         desc_name = slot + "_descriptor"
         array_type: CppType = (CppReferenceType(pointee_type=CppFundamentalType("auto", 0))
-                               if arg.actual_is_definable and not arg.actual_is_noncontiguous
+                               if arg.actual_is_definable and not arg.actual_is_noncontiguous and not arg.actual_is_section
                                else CppFundamentalType("auto", 0))
         before.append(CppVarDecl(name=value_name, type=array_type, init_expr=expr))
         array_expr = CppVariableRef(name=value_name)
@@ -386,7 +398,7 @@ def _slot_parts(
         if rank <= 0:
             raise ValueError("assumed-shape actual has no sealed rank")
         elem_type = (fstring_type_name(0) if arg.actual_is_char_array
-                     else emit_type(_cpp_type(arg.actual_type, int_width, real_width)))
+                     else emit_type(_cpp_type(arg.actual_type, int_width, real_width, program=program)))
         desc_type = fortran_descriptor_type_name(elem_type, rank)
         extents = CppInitializerList(elements=[CppStaticCast(target_type="ptrdiff_t", inner=CppFunctionCall(
             name=elem_extent_of_fn_name(), args=[array_expr, CppLiteral(value=str(i))])) for i in range(rank)])
@@ -395,11 +407,25 @@ def _slot_parts(
             name=elem_stride_of_fn_name(i), args=[array_expr, CppLiteral(value=str(i))])) for i in range(rank)])
         ptr = CppFunctionCall(name=char_array_elems_fn_name() if arg.actual_is_char_array else elem_ptr_of_fn_name(),
                               args=[array_expr])
-        desc_args = [ptr, extents, lower_bounds, strides]
-        if arg.actual_is_char_array and length is not None:
-            desc_args.append(length)
+        from src.hir.semantic_values import DerivedTypeExpr as _DTE_arr, UnlimitedPolymorphicTypeExpr as _UPTE_arr
+        is_poly_actual_arr = (
+            isinstance(arg.actual_type, _DTE_arr)
+            and arg.actual_type.polymorphic
+            and not (
+                isinstance(arg.dummy_type, _UPTE_arr)
+                or (isinstance(arg.dummy_type, _DTE_arr) and arg.dummy_type.polymorphic)
+            )
+        )
+        if is_poly_actual_arr:
+            desc_args = [ptr, extents, lower_bounds, CppMethodCall(target=array_expr, method="elem_bytes", args=[])]
+            factory = "::from_span"
+        else:
+            desc_args = [ptr, extents, lower_bounds, strides]
+            if arg.actual_is_char_array and length is not None:
+                desc_args.append(length)
+            factory = "::from_strides"
         before.append(CppVarDecl(name=desc_name, type=CppFundamentalType("auto", 0),
-                                 init_expr=CppFunctionCall(name=desc_type + "::from_strides", args=desc_args)))
+                                 init_expr=CppFunctionCall(name=desc_type + factory, args=desc_args)))
         expr = CppVariableRef(name=desc_name)
 
     if arg.needs_char_pad_temp:
@@ -423,7 +449,70 @@ def _slot_parts(
         else:
             out_arg = CppUnaryOp(op="&", operand=expr)
     else:
-        out_arg = CppF2CArg(inner=expr, int_width=int_width, real_width=real_width)
+        if is_poly_dummy:
+            from src.abi.call_lowering import class_descriptor_arg, poly_array_view_arg, poly_descriptor_arg
+            from src.cpp_ir.cpp_types import CppArrayType as _CAT_c, CppTemplateType as _CTT_c, KIND_CLASS_DESC as _KCD_c
+            from src.cpp_ir.expressions import CppFortranArrayRef as _CFAR_c
+            from src.abi.types import type_to_string as _tts_c
+            from src.type_mapping import (
+                class_desc_type_name as _cdtn_c,
+                unlimited_polymorphic_cpp_type as _upct_c,
+            )
+            if isinstance(arg.actual_type, _UPTE_c):
+                poly_elem_cpp: CppType = _upct_c()
+            else:
+                poly_elem_cpp = _cpp_type(arg.actual_type, int_width, real_width, program=program)
+                if isinstance(arg.actual_type, _DTE_c) and arg.actual_type.polymorphic and (
+                    arg.actual_is_descriptor or arg.actual_rank > 0
+                ):
+                    poly_elem_cpp = _CTT_c(
+                        kind=_KCD_c, name=_cdtn_c(_tts_c(poly_elem_cpp)), element_type=poly_elem_cpp
+                    )
+            act_cpp: CppType = (
+                _CAT_c(element_type=poly_elem_cpp, extents=[""] * arg.actual_rank)
+                if arg.actual_rank > 0
+                else poly_elem_cpp
+            )
+            if arg.dummy_rank > 0:
+                if isinstance(arg.dummy_type, _UPTE_c):
+                    out_arg = poly_descriptor_arg(expr, act_cpp, int_width, real_width, poly_rank=arg.dummy_rank)
+                else:
+                    out_arg = poly_array_view_arg(expr, arg.dummy_rank, act_cpp, int_width, real_width)
+            else:
+                if isinstance(arg.dummy_type, _UPTE_c):
+                    out_arg = poly_descriptor_arg(expr, act_cpp, int_width, real_width)
+                else:
+                    out_arg = class_descriptor_arg(
+                        expr, int_width, real_width, tagged=True, actual_cpp_type=act_cpp
+                    )
+            if isinstance(out_arg, CppF2CArg) and (
+                out_arg.inner != expr
+                or isinstance(expr, (_CFAR_c, CppFunctionCall))
+            ):
+                poly_desc_name = slot + "_poly_desc"
+                before.append(
+                    CppVarDecl(
+                        name=poly_desc_name,
+                        type=CppFundamentalType("auto", 0),
+                        init_expr=out_arg.inner,
+                    )
+                )
+                out_arg = CppF2CArg(
+                    inner=CppVariableRef(name=poly_desc_name),
+                    int_width=int_width,
+                    real_width=real_width,
+                )
+        elif (
+            isinstance(arg.actual_type, _DTE_c)
+            and arg.actual_type.polymorphic
+            and arg.dummy_rank == 0
+            and not is_poly_dummy
+            and not (isinstance(expr, CppVariableRef) and expr.name.endswith("_value"))
+        ):
+            unwrapped = CppUnaryOp(op="*", operand=CppMethodCall(target=expr, method="ptr", args=[]))
+            out_arg = CppF2CArg(inner=unwrapped, int_width=int_width, real_width=real_width)
+        else:
+            out_arg = CppF2CArg(inner=expr, int_width=int_width, real_width=real_width)
     return before, out_arg, flag, length, after
 
 
@@ -440,7 +529,7 @@ def _call_parts(
     selected_guard: object | None = None,
 ) -> tuple[list[CppStatement], CppExpression, list[CppStatement]]:
     from src.cpp_ir.cpp_types import CppFundamentalType
-    from src.cpp_ir.expressions import CppF2CAbiCall, CppFunctionCall, CppVariableRef
+    from src.cpp_ir.expressions import CppF2CAbiCall, CppFunctionCall, CppLiteral, CppVariableRef
     from src.cpp_ir.nodes import CppVarDecl
     from src.hir.guards import Proof
     from src.hir.semantic_plans import BoundProcedureTarget, CallPlan, CallVariant, LinkageKind, ProcedurePlan, StatementFunctionTarget
@@ -517,8 +606,65 @@ def _call_parts(
     if isinstance(variant.target, StatementFunctionTarget):
         expr: CppExpression = CppFunctionCall(name=program.names_for(variant.target.entity)[0].emitted_name, args=args)
     else:
-        from src.hir.semantic_plans import BoundProcedureTarget, ExternalContract, LinkageKind, ProcedurePlan
-        from src.hir.semantic_values import EntityID
+        from src.hir.semantic_plans import (
+            BoundProcedureTarget,
+            DispatchKind,
+            ExternalContract,
+            LinkageKind,
+            PassingKind,
+            ProcedurePlan,
+            ResultKind,
+            ResultProtocol,
+        )
+        from src.hir.semantic_values import DerivedTypeExpr, EntityID, NodeID, UnlimitedPolymorphicTypeExpr
+        if variant.dispatch is DispatchKind.DYNAMIC and plan.argument_slots:
+            from src.cpp_ir.emitter import emit_type
+            from src.hir.semantic_builder import source_scalar_str
+            from src.intrinsics import runtime_name
+            from src.lowering.bound_expr import lower_bound_expr
+            from src.type_mapping import f2c_len_type_name
+            call_src = program.node(plan.plan_id.owner.node_id).syntax.source
+            bname = (source_scalar_str(call_src, "name") or source_scalar_str(call_src, "member")).strip().lower()
+            obj_nid: NodeID | None = None
+            for grp in plan.argument_slots:
+                c0 = grp.cases[0].value
+                if isinstance(c0.actual_binding.actual, NodeID) and (
+                    isinstance(c0.actual_type, UnlimitedPolymorphicTypeExpr)
+                    or (isinstance(c0.actual_type, DerivedTypeExpr) and c0.actual_type.polymorphic)
+                ):
+                    obj_nid = c0.actual_binding.actual
+                    break
+            if obj_nid is None and isinstance(plan.argument_slots[0].cases[0].value.actual_binding.actual, NodeID):
+                obj_nid = plan.argument_slots[0].cases[0].value.actual_binding.actual
+            assert obj_nid is not None
+            obj_expr = lower_bound_expr(program, obj_nid, int_width, real_width, local_vars, optional_bindings=optional)
+            fn_ptr = CppFunctionCall(
+                name=runtime_name("POLY_BINDING_ADDR"),
+                args=[obj_expr, CppLiteral(value=f'"{bname}"')],
+                is_intrinsic=True,
+            )
+            p_types: list[str] = []
+            if isinstance(variant.result, ResultProtocol):
+                if variant.result.kind is ResultKind.CHARACTER_BUFFER:
+                    p_types.extend(["void*", f2c_len_type_name()])
+                elif variant.result.kind is ResultKind.ARRAY_BUFFER:
+                    p_types.append("void*")
+            for grp in plan.argument_slots:
+                c0 = grp.cases[0].value
+                if c0.representation is PassingKind.BY_VALUE:
+                    p_types.append(emit_type(_cpp_type(c0.dummy_type, int_width, real_width, program=program)))
+                else:
+                    p_types.append("void*")
+            p_types.extend("bool" for _ in flags)
+            p_types.extend(f2c_len_type_name() for _ in lengths)
+            ret_str = "void"
+            if isinstance(variant.result, ResultProtocol) and variant.result.kind is ResultKind.VALUE and variant.result.type.cases:
+                ret_str = emit_type(_cpp_type(variant.result.type.cases[0].value, int_width, real_width, program=program))
+            expr = CppFunctionCall(
+                name=f"reinterpret_cast<{ret_str}(*)({', '.join(p_types)})>({fn_ptr.render()})",
+                args=[*args, *flags, *lengths],
+            )
+            return before, expr, after
         target_linkage = LinkageKind.FORTRAN_ABI
         if isinstance(variant.target, BoundProcedureTarget):
             proc_plan = program.operation(variant.target.procedure_plan)
@@ -620,13 +766,61 @@ def _lower_elemental_loop_call(
     call_args: list[CppExpression] = []
     for number, (vtext, is_arr) in enumerate(slot_vars):
         sname = f"_f2c_slot_{number}"
+        act_slot = next(
+            (c.value for c in plan.argument_slots[number].cases if arena.satisfiable(arena.and_(domain, c.guard)) is not Proof.NO),
+            plan.argument_slots[number].cases[0].value,
+        )
+        from src.hir.semantic_values import DerivedTypeExpr as _DTE_el, UnlimitedPolymorphicTypeExpr as _UPTE_el
+        from src.cpp_ir.expressions import CppUnaryOp as _CUO_el
+        is_poly_el_act = isinstance(act_slot.actual_type, _DTE_el) and act_slot.actual_type.polymorphic
+        is_poly_el_dum = isinstance(act_slot.dummy_type, _UPTE_el) or (
+            isinstance(act_slot.dummy_type, _DTE_el) and act_slot.dummy_type.polymorphic
+        )
         if is_arr:
-            elem_acc: CppExpression = CppFunctionCall(name=vtext, args=idx_args)
+            raw_el: CppExpression = CppFunctionCall(name=vtext, args=idx_args)
+            if is_poly_el_act and not is_poly_el_dum:
+                raw_el = _CUO_el(op="*", operand=CppMethodCall(target=raw_el, method="ptr", args=[]))
+        else:
+            raw_el = CppVariableRef(name=vtext)
+        if is_poly_el_dum:
+            from src.abi.call_lowering import class_descriptor_arg, poly_descriptor_arg
+            from src.cpp_ir.cpp_types import CppTemplateType as _CTT_el, KIND_CLASS_DESC as _KCD_el
+            from src.abi.types import type_to_string as _tts_el
+            from src.type_mapping import (
+                class_desc_type_name as _cdtn_el,
+                unlimited_polymorphic_cpp_type as _upct_el,
+            )
+            if isinstance(act_slot.actual_type, _UPTE_el):
+                el_cpp: CppType = _upct_el()
+            else:
+                el_cpp = _cpp_type(act_slot.actual_type, int_width, real_width, program=program)
+                if is_poly_el_act:
+                    el_cpp = _CTT_el(kind=_KCD_el, name=_cdtn_el(_tts_el(el_cpp)), element_type=el_cpp)
+            if isinstance(act_slot.dummy_type, _UPTE_el):
+                el_wrapped = poly_descriptor_arg(raw_el, el_cpp, int_width, real_width)
+            else:
+                el_wrapped = class_descriptor_arg(
+                    raw_el, int_width, real_width, tagged=True, actual_cpp_type=el_cpp
+                )
+            if isinstance(el_wrapped, CppF2CArg) and (el_wrapped.inner != raw_el or is_arr):
+                el_desc_name = f"_f2c_el_desc_{number}"
+                per_elem_stmts.append(
+                    CppVarDecl(
+                        name=el_desc_name,
+                        type=CppFundamentalType("auto", 0),
+                        init_expr=el_wrapped.inner,
+                    )
+                )
+                el_wrapped = CppF2CArg(
+                    inner=CppVariableRef(name=el_desc_name),
+                    int_width=int_width,
+                    real_width=real_width,
+                )
             per_elem_stmts.append(
                 CppVarDecl(
                     name=sname,
                     type=CppFundamentalType("auto", 0),
-                    init_expr=CppF2CArg(inner=elem_acc, int_width=int_width, real_width=real_width),
+                    init_expr=el_wrapped,
                 )
             )
         else:
@@ -634,7 +828,7 @@ def _lower_elemental_loop_call(
                 CppVarDecl(
                     name=sname,
                     type=CppFundamentalType("auto", 0),
-                    init_expr=CppF2CArg(inner=CppVariableRef(name=vtext), int_width=int_width, real_width=real_width),
+                    init_expr=CppF2CArg(inner=raw_el, int_width=int_width, real_width=real_width),
                 )
             )
         call_args.append(CppVariableRef(name=sname))
@@ -756,7 +950,7 @@ def lower_bound_user_func_call(
     optional: OptionalBindings | None,
     *,
     _result_shape: object | None = None,
-    _result_type: object | None = None,
+    _result_type: TypeExpr | None = None,
     _selected_variant: object | None = None,
     _selected_guard: object | None = None,
 ) -> CppExpression:
@@ -823,7 +1017,8 @@ def lower_bound_user_func_call(
         raise ValueError("function result type does not cover its selected call variant")
     selected_result_type = _result_type or active_types[0].value
     if result.kind is ResultKind.CHARACTER_BUFFER:
-        if not isinstance(invocation, CppF2CAbiCall):
+        from src.hir.semantic_values import AssumedCharacterLength, IntrinsicCategory, SpecificationCharacterLength
+        if not isinstance(invocation, (CppF2CAbiCall, CppFunctionCall)):
             raise ValueError("character result requires a Fortran ABI call")
         result_type_expr = selected_result_type
         char_length = getattr(result_type_expr, "character_length", None)
@@ -835,6 +1030,105 @@ def lower_bound_user_func_call(
             length = CppLiteral(value="1")
             buffer_type = fstring_type_name(1)
             buffer_init = None
+        elif isinstance(char_length, SpecificationCharacterLength):
+            from src.cpp_ir.emitter import emit_type
+            from src.hir.semantic_builder import source_scalar_str
+            from src.hir.source_model import GuardedExpressionActual, SourceActual, SourceChild, SourceChoice, SourceMappingValue, SourceSequenceValue
+            from src.lowering.bound_expr import lower_bound_expr
+            target = variant.target
+            procedure = program.operation(target.procedure_plan) if isinstance(target, BoundProcedureTarget) else None
+            formal_map_c: dict[EntityID, list[tuple[GuardID, int, FormalSlot]]] = {}
+            if isinstance(procedure, ProcedurePlan):
+                for index, formal_group in enumerate(procedure.formal_slots):
+                    for formal_case in formal_group.cases:
+                        formal_map_c.setdefault(formal_case.value.dummy_entity, []).append(
+                            (formal_case.guard, index, formal_case.value))
+            aliases_c: dict[str, str] = {}
+            seen_c: set[NodeID] = set()
+
+            def _collect_char_refs(nid_c: NodeID) -> None:
+                if nid_c in seen_c:
+                    return
+                seen_c.add(nid_c)
+                bnd_c = program.node(nid_c)
+                if isinstance(bnd_c.records, tuple):
+                    for rec_c in bnd_c.records:
+                        if not isinstance(rec_c, ReferenceID):
+                            continue
+                        ref_c = program.reference(rec_c)
+                        for tc_c in ref_c.targets.cases:
+                            ent_c = formal_map_c.get(tc_c.value)
+                            if ent_c is None:
+                                continue
+                            idx_c = ent_c[0][1]
+                            rname_c = source_scalar_str(bnd_c.syntax.source, "name").lower()
+                            if not rname_c or rname_c in aliases_c:
+                                continue
+                            al_c = f"_f2c_result_bound_{idx_c}"
+                            sl_c = f"_f2c_slot_{idx_c}"
+                            ac_cases: list[tuple[GuardID, list[CppStatement]]] = []
+                            for fg_c, _, fm_c in ent_c:
+                                for ft_c in fm_c.type.cases:
+                                    gd_c = arena.and_(fg_c, ft_c.guard)
+                                    if (
+                                        isinstance(ft_c.value, IntrinsicTypeExpr)
+                                        and ft_c.value.category is IntrinsicCategory.CHARACTER
+                                        and isinstance(ft_c.value.character_length, AssumedCharacterLength)
+                                    ):
+                                        from src.type_mapping import fstring_view_type_name
+                                        vtype_c = CppNamedType(name=fstring_view_type_name())
+                                        len_arg_c: CppExpression = (
+                                            invocation.args[-1]
+                                            if invocation.args
+                                            else CppLiteral(value="0")
+                                        )
+                                        in_c: CppExpression = CppFunctionCall(
+                                            name=fstring_view_type_name(),
+                                            args=[
+                                                CppStaticCast(target_type="char*", inner=CppVariableRef(name=sl_c)),
+                                                len_arg_c,
+                                            ],
+                                        )
+                                        ac_cases.append((gd_c, [CppVarDecl(name=al_c, type=vtype_c, init_expr=in_c)]))
+                                    else:
+                                        dt_c = _cpp_type(ft_c.value, int_width, real_width, program=program)
+                                        in_c = (
+                                            CppVariableRef(name=sl_c)
+                                            if fm_c.representation is PassingKind.BY_VALUE
+                                            else CppPtrDeref(ptr_name=sl_c, target_type=emit_type(dt_c))
+                                        )
+                                        ac_cases.append((gd_c, [CppVarDecl(name=al_c, type=dt_c, init_expr=in_c)]))
+                            before.extend(guarded_statements(program, arena, domain, ac_cases))
+                            aliases_c[rname_c] = al_c
+
+                def _walk_c(it_c: object) -> None:
+                    if isinstance(it_c, SourceChild):
+                        _collect_char_refs(it_c.node_id)
+                    elif isinstance(it_c, SourceActual):
+                        if isinstance(it_c.value, GuardedExpressionActual):
+                            _walk_c(it_c.value.choice)
+                        else:
+                            _collect_char_refs(it_c.value.expression_node)
+                    elif isinstance(it_c, SourceSequenceValue):
+                        for sub_c in it_c.items:
+                            _walk_c(sub_c)
+                    elif isinstance(it_c, SourceMappingValue):
+                        for ent_c_m in it_c.entries:
+                            _walk_c(ent_c_m.value)
+                    elif isinstance(it_c, SourceChoice):
+                        for alt_c in it_c.alternatives:
+                            for sub_c in alt_c.items:
+                                _walk_c(sub_c)
+
+                for fld_c in bnd_c.syntax.source.fields:
+                    for it_c in fld_c.items:
+                        _walk_c(it_c)
+            _collect_char_refs(char_length.expression_node)
+            length = lower_bound_expr(
+                program, char_length.expression_node, int_width, real_width, aliases_c, optional_bindings=optional
+            )
+            buffer_type = fstring_dyn_type_name()
+            buffer_init = CppFunctionCall(name=buffer_type, args=[length])
         else:
             raise ValueError("character function result has no sealed explicit length")
         buffer = "_f2c_call_result"
@@ -842,7 +1136,7 @@ def lower_bound_user_func_call(
         address = CppStaticCast(target_type="void*", inner=CppMethodCall(
             target=CppVariableRef(name=buffer), method="data"))
         invocation.args[0:0] = [address, CppStaticCast(target_type=f2c_len_type_name(), inner=length)]
-        return CppIifeExpr(stmts=[result_decl, *before, CppExprStmt(expr_obj=invocation), *after,
+        return CppIifeExpr(stmts=[*before, result_decl, CppExprStmt(expr_obj=invocation), *after,
                                   CppReturn(value_expr=CppVariableRef(name=buffer))],
                            return_type=CppNamedType(name=buffer_type))
     if result.kind is ResultKind.ARRAY_BUFFER:
@@ -978,7 +1272,17 @@ def lower_bound_user_func_call(
                            return_type=CppNamedType(name=buffer_type))
     if result.kind is not ResultKind.VALUE:
         raise ValueError("unsupported function result protocol")
-    result_type = _cpp_type(selected_result_type, int_width, real_width, program=program)
+    from src.hir.semantic_plans import NoShape as _NS_res
+    from src.lowering.bound_array import decl_cpp_type as _dct_res
+    res_decls = program.entity(result.entity).declarations
+    res_role = res_decls[0].role.cases[0].value if res_decls and res_decls[0].role.cases else None
+    res_shape = res_decls[0].shape.cases[0].value if res_decls and res_decls[0].shape.cases else _NS_res()
+    res_is_dyn = bool(res_role and (res_role.allocatable or res_role.pointer or res_role.polymorphic))
+    result_type = (
+        _dct_res(selected_result_type, res_shape, res_role, int_width, real_width, program=program)
+        if res_is_dyn
+        else _cpp_type(selected_result_type, int_width, real_width, program=program)
+    )
     variable = "_f2c_call_result"
     return CppIifeExpr(stmts=[*before, CppVarDecl(name=variable, type=CppFundamentalType("auto", 0),
                                                  init_expr=invocation), *after,
@@ -1043,9 +1347,21 @@ def _external_contract_fwd_function(
                             if arena.satisfiable(arena.and_(domain, case.guard)) is not Proof.NO]
             if not active_types:
                 raise ValueError("external result has no type under its variant guard")
-            return_type = _cpp_type(active_types[0].value, int_width, real_width, program=program)
-            return_cases = [(case.guard, _cpp_type(case.value, int_width, real_width, program=program))
-                            for case in active_types]
+            from src.hir.semantic_plans import NoShape as _NS_fc
+            from src.lowering.bound_array import decl_cpp_type as _dct_fc
+            r_decls_fc = program.entity(result.entity).declarations
+            r_role_fc = r_decls_fc[0].role.cases[0].value if r_decls_fc and r_decls_fc[0].role.cases else None
+            r_shape_fc = r_decls_fc[0].shape.cases[0].value if r_decls_fc and r_decls_fc[0].shape.cases else _NS_fc()
+            r_is_dyn_fc = bool(r_role_fc and (r_role_fc.allocatable or r_role_fc.pointer or r_role_fc.polymorphic))
+            from src.hir.semantic_values import TypeExpr as _TE_fc
+            def _ret_cpp(tex: _TE_fc) -> CppType:
+                return (
+                    _dct_fc(tex, r_shape_fc, r_role_fc, int_width, real_width, program=program)
+                    if r_is_dyn_fc
+                    else _cpp_type(tex, int_width, real_width, program=program)
+                )
+            return_type = _ret_cpp(active_types[0].value)
+            return_cases = [(case.guard, _ret_cpp(case.value)) for case in active_types]
             if any(typ != return_type for _, typ in return_cases):
                 guarded_return_type = guarded_parameter(program, arena, domain,
                     [(guard, CppParam(type=typ, is_void_ptr=False)) for guard, typ in return_cases])

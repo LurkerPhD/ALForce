@@ -374,13 +374,21 @@ class DeferredCharacterLength:
 
 
 @dataclass(frozen=True, slots=True)
+class SpecificationCharacterLength:
+    """Represents a non-constant specification-expression character length."""
+
+    expression_node: NodeID
+
+
+@dataclass(frozen=True, slots=True)
 class NoCharacterLength:
     """Marks the non-character intrinsic type branch."""
 
 
 CharacterLength = (
     DefaultCharacterLength | ExplicitCharacterLength
-    | AssumedCharacterLength | DeferredCharacterLength | NoCharacterLength
+    | AssumedCharacterLength | DeferredCharacterLength
+    | SpecificationCharacterLength | NoCharacterLength
 )
 
 

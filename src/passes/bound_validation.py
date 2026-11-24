@@ -69,6 +69,9 @@ _FORBIDDEN_LEGACY_MODULE_PREFIXES = (
     "src.passes.entry_expander",
     "src.passes.char_len",
     "src.passes.array_result_pass",
+    "src.passes.type_decl_pass",
+    "src.passes.operator_overload_resolve",
+    "src.hir.finalize",
 )
 
 

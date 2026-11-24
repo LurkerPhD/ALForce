@@ -348,9 +348,11 @@ def test_semantic_type_role_contracts_are_symbolic_and_closed():
         LogicalLiteral,
         NoCharacterLength,
         NoImpliedDoStep,
+        NodeID,
         ParameterReference,
         RealLiteral,
         Role,
+        SpecificationCharacterLength,
         StructureComponentValue,
         StructureConstructor,
         TypeExpr,
@@ -401,8 +403,9 @@ def test_semantic_type_role_contracts_are_symbolic_and_closed():
     assert typing.get_type_hints(ExplicitCharacterLength)["expression"] is ConstExpr
     assert set(typing.get_args(typing.get_type_hints(IntrinsicTypeExpr)["character_length"])) == {
         DefaultCharacterLength, ExplicitCharacterLength, AssumedCharacterLength,
-        DeferredCharacterLength, NoCharacterLength,
+        DeferredCharacterLength, SpecificationCharacterLength, NoCharacterLength,
     }
+    assert typing.get_type_hints(SpecificationCharacterLength)["expression_node"] is NodeID
     assert typing.get_type_hints(ParameterReference)["entity"] is EntityID
     for literal in (IntegerLiteral, RealLiteral, CharacterLiteral, LogicalLiteral, ComplexLiteral):
         assert typing.get_type_hints(literal)["kind"] is KindSelector

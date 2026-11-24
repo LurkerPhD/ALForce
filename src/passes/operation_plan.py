@@ -45,6 +45,7 @@ from src.hir.semantic_values import (
     PlanFamily,
     PlanID,
     TypeExpr,
+    UnlimitedPolymorphicTypeExpr,
 )
 from src.hir.semantic_plans import (
     AccessKind,
@@ -343,6 +344,12 @@ class OperationPlanPass(Pass):
                         descriptor = (
                             role.allocatable
                             or role.pointer
+                            or role.polymorphic
+                            or any(
+                                isinstance(tc.value, UnlimitedPolymorphicTypeExpr)
+                                or (isinstance(tc.value, DerivedTypeExpr) and tc.value.polymorphic)
+                                for tc in decl.type.cases
+                            )
                             or (
                                 isinstance(shape_case.value, ShapeSpec)
                                 and any(
@@ -395,9 +402,18 @@ class OperationPlanPass(Pass):
                             if arena.satisfiable(g) is Proof.NO:
                                 continue
                             typ = type_case.value
-                            kind = (ResultKind.ARRAY_BUFFER if isinstance(shape_case.value, ShapeSpec)
-                                    else ResultKind.CHARACTER_BUFFER if isinstance(typ, IntrinsicTypeExpr)
-                                    and typ.category is IntrinsicCategory.CHARACTER else ResultKind.VALUE)
+                            res_is_dyn = any(
+                                rc.value.allocatable or rc.value.pointer or rc.value.polymorphic
+                                for rc in decl.role.cases
+                                if arena.satisfiable(arena.and_(g, rc.guard)) is not Proof.NO
+                            )
+                            kind = (
+                                ResultKind.VALUE if res_is_dyn
+                                else ResultKind.ARRAY_BUFFER if isinstance(shape_case.value, ShapeSpec)
+                                else ResultKind.CHARACTER_BUFFER if isinstance(typ, IntrinsicTypeExpr)
+                                and typ.category is IntrinsicCategory.CHARACTER
+                                else ResultKind.VALUE
+                            )
                             hidden: tuple[HiddenSlot, ...] = ()
                             if kind is not ResultKind.VALUE:
                                 slot_kind = (HiddenSlotKind.ARRAY_RESULT if kind is ResultKind.ARRAY_BUFFER
@@ -517,9 +533,18 @@ class OperationPlanPass(Pass):
                                 if arena.satisfiable(rg) is Proof.NO:
                                     continue
                                 rtyp = tc.value
-                                rkind = (ResultKind.ARRAY_BUFFER if isinstance(sc.value, ShapeSpec)
-                                         else ResultKind.CHARACTER_BUFFER if isinstance(rtyp, IntrinsicTypeExpr)
-                                         and rtyp.category is IntrinsicCategory.CHARACTER else ResultKind.VALUE)
+                                r_is_dyn = any(
+                                    rc.value.allocatable or rc.value.pointer or rc.value.polymorphic
+                                    for rc in rdecl.role.cases
+                                    if arena.satisfiable(arena.and_(rg, rc.guard)) is not Proof.NO
+                                )
+                                rkind = (
+                                    ResultKind.VALUE if r_is_dyn
+                                    else ResultKind.ARRAY_BUFFER if isinstance(sc.value, ShapeSpec)
+                                    else ResultKind.CHARACTER_BUFFER if isinstance(rtyp, IntrinsicTypeExpr)
+                                    and rtyp.category is IntrinsicCategory.CHARACTER
+                                    else ResultKind.VALUE
+                                )
                                 rhidden: tuple[HiddenSlot, ...] = ()
                                 if rkind is not ResultKind.VALUE:
                                     skind = (HiddenSlotKind.ARRAY_RESULT if rkind is ResultKind.ARRAY_BUFFER
@@ -806,11 +831,17 @@ class OperationPlanPass(Pass):
                                                     for rc in fd.role.cases
                                                 )
                                             )
+                                            actual_is_poly = isinstance(guarded_actual_type, UnlimitedPolymorphicTypeExpr) or (
+                                                isinstance(guarded_actual_type, DerivedTypeExpr) and guarded_actual_type.polymorphic
+                                            )
+                                            dummy_is_poly = isinstance(guarded_dummy_type, UnlimitedPolymorphicTypeExpr) or (
+                                                isinstance(guarded_dummy_type, DerivedTypeExpr) and guarded_dummy_type.polymorphic
+                                            )
                                             descriptor = (
                                                 assumed_shape_actual
                                                 or (bool(role and role.allocatable) and actual_tag == "Identifier")
                                                 or formal_alloc_or_ptr
-                                            )
+                                            ) and not (actual_is_poly and not dummy_is_poly and not formal_alloc_or_ptr)
                                             case_rank = (len(actual_shape.dimensions)
                                                          if actual_tag == "Identifier" and isinstance(actual_shape, ShapeSpec)
                                                          else selected_rank)
@@ -1009,6 +1040,185 @@ class OperationPlanPass(Pass):
             builder.associate_node_record(call.node_id, call_id)
             call_plans[call_id] = call_plan
             op_index[call_id] = call_plan
+
+        for ov in builder.call_overrides():
+            ov_node = builder.source_node(ov.node_id)
+            ov_guard = builder.node_guard(ov.node_id)
+            ov_call_id = PlanID(OperationID(ov.node_id, OperationKind.CALL, 0), PlanFamily.CALL)
+            ov_proc = (
+                builder.procedure_plan_for_scope(ov.target_unit.unit_scope)
+                if ov.target_unit is not None
+                else None
+            )
+            if ov_proc is None and ov.iface_proc is None:
+                continue
+            ov_formal_groups = ov_proc.formal_slots if ov_proc is not None else ()
+            ov_formal_names = (
+                [builder.entity_name(g.cases[0].value.dummy_entity).lower() for g in ov_formal_groups]
+                if ov_proc is not None
+                else list(ov.iface_proc.param_names if ov.iface_proc is not None else ())
+            )
+            ov_ordered: list[NodeID | None] = [None] * len(ov_formal_names)
+            pass_pos: int | None = None
+            if ov.passed_obj_node is not None and ov.binding is not None and not ov.binding.nopass:
+                if ov.binding.pass_arg and ov.binding.pass_arg in ov_formal_names:
+                    pass_pos = ov_formal_names.index(ov.binding.pass_arg)
+                elif ov_formal_names:
+                    pass_pos = 0
+                if pass_pos is not None and pass_pos < len(ov_ordered):
+                    ov_ordered[pass_pos] = ov.passed_obj_node
+            rem_nodes = list(ov.arg_nodes)
+            kw_pairs = list(ov.keyword_args)
+            if kw_pairs and len(kw_pairs) == len(rem_nodes):
+                free_pos = 0
+                for kw_s, nid_a in kw_pairs:
+                    if kw_s is not None and kw_s.lower() in ov_formal_names:
+                        ov_ordered[ov_formal_names.index(kw_s.lower())] = nid_a
+                    else:
+                        while free_pos < len(ov_ordered) and ov_ordered[free_pos] is not None:
+                            free_pos += 1
+                        if free_pos < len(ov_ordered):
+                            ov_ordered[free_pos] = nid_a
+                            free_pos += 1
+            else:
+                free_pos = 0
+                for nid_a in rem_nodes:
+                    while free_pos < len(ov_ordered) and ov_ordered[free_pos] is not None:
+                        free_pos += 1
+                    if free_pos < len(ov_ordered):
+                        ov_ordered[free_pos] = nid_a
+                        free_pos += 1
+            ov_bindings: list[ActualBinding] = []
+            ov_slots: list[GuardedValue[ArgumentPlan]] = []
+            for pos, act_nid in enumerate(ov_ordered):
+                formal_s = ov_formal_groups[pos].cases[0].value if pos < len(ov_formal_groups) else None
+                d_ent = formal_s.dummy_entity if formal_s is not None else NoDummyEntity()
+                d_type = formal_s.type.cases[0].value if formal_s is not None and formal_s.type.cases else NoTypeExpr()
+                d_intent = formal_s.intent if formal_s is not None else IntentMode.INOUT
+                d_rep = formal_s.representation if formal_s is not None else PassingKind.BY_REFERENCE
+                if formal_s is None and ov.iface_proc is not None:
+                    if pos == pass_pos and ov.owner_type is not None:
+                        d_type = DerivedTypeExpr(type_id=ov.owner_type.type_id, polymorphic=True, parameters=())
+                        d_rep = PassingKind.DESCRIPTOR
+                    elif pos < len(ov_formal_names):
+                        raw_pt = ov.iface_proc.param_types.get(ov_formal_names[pos], "").strip()
+                        if raw_pt.upper().startswith("CLASS("):
+                            d_rep = PassingKind.DESCRIPTOR
+                a_fact = builder.solved_expr(act_nid) if act_nid is not None else None
+                a_type = a_fact.type_expr if a_fact is not None else NoTypeExpr()
+                a_rank = a_fact.rank if a_fact is not None else 0
+                a_ref_id = builder.ref_id_for_node(act_nid) if act_nid is not None else None
+                a_bref = references.get(a_ref_id) if a_ref_id is not None else None
+                a_eid = a_bref.targets.cases[0].value if a_bref is not None and a_bref.targets.cases else None
+                a_decls = builder.bound_declarations(a_eid) if a_eid is not None else ()
+                a_role = a_decls[0].role.cases[0].value if a_decls and a_decls[0].role.cases else None
+                a_is_desc = bool(
+                    (a_role and (a_role.allocatable or a_role.pointer or a_role.polymorphic))
+                    or isinstance(a_type, UnlimitedPolymorphicTypeExpr)
+                    or (isinstance(a_type, DerivedTypeExpr) and a_type.polymorphic)
+                    or (formal_s is not None and formal_s.representation is PassingKind.DESCRIPTOR and isinstance(a_type, DerivedTypeExpr) and a_type.polymorphic)
+                )
+                d_decls = builder.bound_declarations(d_ent) if isinstance(d_ent, EntityID) else ()
+                if (
+                    d_decls
+                    and d_decls[0].role.cases
+                    and d_decls[0].role.cases[0].value.polymorphic
+                    and isinstance(d_type, DerivedTypeExpr)
+                    and not d_type.polymorphic
+                ):
+                    d_type = replace(d_type, polymorphic=True)
+                d_shape = d_decls[0].shape.cases[0].value if d_decls and d_decls[0].shape.cases else None
+                d_rank = len(d_shape.dimensions) if isinstance(d_shape, ShapeSpec) else 0
+                ov_bind = ActualBinding(
+                    act_nid if act_nid is not None else AbsentActual(),
+                    d_ent,
+                    pos,
+                    False,
+                    False,
+                    NoOptionalSource(),
+                    formal_s.value_mode if formal_s is not None else False,
+                )
+                ov_bindings.append(ov_bind)
+                ov_arg_plan = ArgumentPlan(
+                    actual_binding=ov_bind,
+                    representation=d_rep,
+                    conversion=ConversionKind.NONE,
+                    adaptation_steps=(),
+                    prefix_actions=(),
+                    expression_access=a_bref.access_plan_id if a_bref is not None else NoPlan(PlanFamily.ACCESS),
+                    suffix_copyback=(),
+                    temporary_lifetime=TemporaryLifetime.CALL,
+                    presence=PresenceRule.ABSENT_ACTUAL if act_nid is None else PresenceRule.REQUIRED,
+                    dummy_type=d_type,
+                    actual_type=a_type,
+                    dummy_rank=d_rank,
+                    actual_rank=a_rank,
+                    dummy_intent=d_intent,
+                    actual_is_definable=a_bref is not None,
+                    actual_is_noncontiguous=False,
+                    actual_is_descriptor=a_is_desc,
+                    actual_is_char_array=bool(
+                        isinstance(a_type, IntrinsicTypeExpr)
+                        and a_type.category is IntrinsicCategory.CHARACTER
+                        and a_rank > 0
+                    ),
+                    actual_is_substring=False,
+                    hidden_presence_needed=bool(formal_s and formal_s.optional and formal_s.value_mode),
+                    hidden_char_len_needed=bool(
+                        isinstance(d_type, IntrinsicTypeExpr)
+                        and d_type.category is IntrinsicCategory.CHARACTER
+                    ),
+                    needs_char_pad_temp=False,
+                    actual_is_section=False,
+                )
+                ov_slots.append(
+                    make_guarded_value(
+                        arena, ov_guard, (GuardedCase(ov_guard, ov_arg_plan, (ov_node.origin,)),),
+                        kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(ov_call_id,),
+                    )
+                )
+            if ov_proc is not None and ov.target_unit is not None and ov.target_unit.proc_entity_id is not None:
+                ov_target: BoundProcedureTarget | ExternalContract | StatementFunctionTarget = BoundProcedureTarget(
+                    ov.target_unit.proc_entity_id, ov_proc.plan_id
+                )
+                ov_result: ProcedureResult = ov_proc.result.cases[0].value if ov_proc.result.cases else NoResult()
+                ov_deps: tuple[PlanID, ...] = (ov_proc.plan_id,)
+            else:
+                ov_abi = (
+                    ov.iface_proc.bind_c_name
+                    if ov.iface_proc is not None and ov.iface_proc.bind_c_name
+                    else (ctx.abi_target or DEFAULT_TARGET).mangle(
+                        ov.binding.target if ov.binding is not None else "proc"
+                    )
+                )
+                ov_target = ExternalContract(LinkageKind.FORTRAN_ABI, ov_abi, NoKnownProcedure())
+                ov_result = NoResult()
+                ov_deps = ()
+            ov_dispatch = DispatchKind.DYNAMIC if ov.is_dynamic else DispatchKind.DIRECT
+            ov_variant = CallVariant(
+                ov_target,
+                tuple(ov_bindings),
+                (),
+                NoPassedObject(),
+                ov_result,
+                ov_dispatch,
+                ov_deps,
+                NormalContinuation(),
+                is_elemental_call=False,
+            )
+            ov_plan = CallPlan(
+                ov_call_id,
+                ov_guard,
+                make_guarded_value(
+                    arena, ov_guard, (GuardedCase(ov_guard, ov_variant, (ov_node.origin,)),),
+                    kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(ov_call_id,),
+                ),
+                tuple(ov_slots),
+            )
+            builder.add_operation(ov_call_id, ov_plan)
+            builder.associate_node_record(ov.node_id, ov_call_id)
+            call_plans[ov_call_id] = ov_plan
+            op_index[ov_call_id] = ov_plan
 
         for unit in builder.units():
             unit_node = builder.source_node(unit.unit_node_id)

@@ -2424,6 +2424,49 @@ def test_m7b_allocatable_pointer_dynamic_memory_and_abi_runtime(tmp_path: Path) 
     assert dut_out.stdout == ref_out.stdout, (dut_out.stdout, ref_out.stdout)
 
 
+def test_m7c_extends_polymorphic_select_type_tbp_operator_final_runtime(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    gfortran = shutil.which("gfortran")
+    gxx = shutil.which("g++")
+    assert gfortran is not None and gxx is not None
+
+    src = REPO_ROOT / "tests" / "e2e_single" / "gap_branch_rebuild_oop.F90"
+    ctx, result, _ = _run_bound_pipeline(src, fail_fast=False)
+    assert result.ok, [d.message for d in result.diagnostics.errors()]
+    assert ctx.bound_program is not None
+
+    ref_exe = tmp_path / "ref"
+    subprocess.run([gfortran, str(src), "-o", str(ref_exe)], check=True)
+    ref_out = subprocess.run([str(ref_exe)], capture_output=True, text=True, check=True)
+
+    cpp_path = tmp_path / "gap_branch_rebuild_oop.cpp"
+    h_path = tmp_path / "gap_branch_rebuild_oop.h"
+    cpp_path.write_text(ctx._emitted[str(src)]["cpp"], encoding="utf-8")
+    h_path.write_text(ctx._emitted[str(src)]["h"], encoding="utf-8")
+    dut_exe = tmp_path / "dut"
+    subprocess.run(
+        [
+            gxx,
+            "-std=c++17",
+            "-fno-strict-aliasing",
+            "-DF2C_NO_BLAS",
+            f"-I{tmp_path}",
+            f"-I{REPO_ROOT / 'src'}",
+            str(cpp_path),
+            "-lm",
+            "-o",
+            str(dut_exe),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    dut_out = subprocess.run([str(dut_exe)], capture_output=True, text=True, check=True)
+    assert dut_out.stdout == ref_out.stdout, (dut_out.stdout, ref_out.stdout)
+
+
 
 
 

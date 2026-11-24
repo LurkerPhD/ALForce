@@ -22,6 +22,8 @@ from src.cpp_ir.cpp_types import (
     CppStringType,
     CppTemplateType,
     CppType,
+    KIND_CLASS_DESC,
+    KIND_POLY,
     KIND_PTR_ARRAY,
     KIND_SCALAR_PTR,
 )
@@ -68,6 +70,7 @@ from src.hir.semantic_values import (
     Role,
     ScalarConstValue,
     TypeExpr,
+    UnlimitedPolymorphicTypeExpr,
 )
 from src.hir.source_model import (
     ActualKeywordToken,
@@ -143,6 +146,9 @@ def type_expr_to_cpp(
     program: BoundProgram | None = None,
 ) -> CppType:
     """Convert a TypeExpr into its scalar CppType representation."""
+    if isinstance(type_expr, UnlimitedPolymorphicTypeExpr):
+        from src.type_mapping import unlimited_polymorphic_cpp_type
+        return unlimited_polymorphic_cpp_type()
     if isinstance(type_expr, DerivedTypeExpr):
         if program is not None:
             names = program.names_for(type_expr.type_id.defining_entity)
@@ -212,9 +218,26 @@ def decl_cpp_type(
 
     is_ptr = bool(role and role.pointer)
     is_alloc = bool(role and role.allocatable)
+    is_poly_decl = isinstance(type_expr, UnlimitedPolymorphicTypeExpr) or (
+        isinstance(type_expr, DerivedTypeExpr)
+        and type_expr.polymorphic
+        and bool(role and (role.dummy or role.allocatable or role.pointer or role.polymorphic))
+    )
+    if isinstance(type_expr, DerivedTypeExpr) and is_poly_decl:
+        from src.type_mapping import class_desc_type_name
+        elem_cpp = CppTemplateType(
+            kind=KIND_CLASS_DESC,
+            name=class_desc_type_name(type_to_string(elem_cpp)),
+            element_type=elem_cpp,
+        )
 
     if isinstance(shape, ShapeSpec):
         rank = len(shape.dimensions)
+        if is_poly_decl:
+            return CppArrayType(
+                element_type=elem_cpp,
+                extents=["0"] * rank,
+            )
         if is_ptr:
             len_def = ptr_array_element_char_len_deferred(elem_cpp)
             p_elem = ptr_array_element_type(elem_cpp)
@@ -246,6 +269,8 @@ def decl_cpp_type(
             )
         return shape_to_cpp_array_type(elem_cpp, shape)
 
+    if is_poly_decl:
+        return elem_cpp
     if is_alloc:
         if isinstance(elem_cpp, CppStringType):
             return CppStringType(

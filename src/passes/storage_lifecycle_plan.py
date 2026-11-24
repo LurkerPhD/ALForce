@@ -5,7 +5,14 @@ from __future__ import annotations
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import SemanticBuilder, StageToken, make_guarded_value
 from src.hir.semantic_plans import (
+    DefaultInitAction,
+    LifecycleAction,
+    LifecycleActionKind,
+    LifecycleCall,
+    LifecycleOperation,
+    LifecyclePlan,
     NoAliasAnchor,
+    NoRankLoop,
     ShapeSpec,
     StorageLifetime,
     StorageMember,
@@ -15,6 +22,8 @@ from src.hir.semantic_plans import (
 )
 from src.hir.semantic_values import (
     CoverageEvidenceKind,
+    DerivedTypeExpr,
+    EntityID,
     EntityKind,
     ExplicitCharacterLength,
     ExplicitKind,
@@ -23,6 +32,8 @@ from src.hir.semantic_values import (
     IntegerLiteral,
     IntrinsicCategory,
     IntrinsicTypeExpr,
+    PlanFamily,
+    PlanID,
     ScopeKind,
     StorageID,
     StorageKind,
@@ -136,15 +147,66 @@ class StorageLifecyclePlanPass(Pass):
                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
                 input_ids=(dt.entity_id, type_id),
             )
+            anc_gvs = tuple(
+                make_guarded_value(
+                    arena,
+                    anc_g,
+                    (GuardedCase(anc_g, anc_dt.type_id, (anc_dt.origin,)),),
+                    kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                    input_ids=(type_id, anc_dt.type_id),
+                )
+                for anc_g, anc_dt in builder.derived_type_ancestors(type_id, dt.guard)
+            )
+            binding_gvs: list[GuardedValue[EntityID]] = []
+            generic_gvs: list[GuardedValue[EntityID]] = []
+            for b in dt.bindings:
+                if b.generics:
+                    for g_spec in b.generics:
+                        u_g = builder.resolve_contained_or_external_procedure(dt.scope_id, g_spec)
+                        if u_g is not None and u_g.proc_entity_id is not None:
+                            generic_gvs.append(
+                                make_guarded_value(
+                                    arena,
+                                    b.guard,
+                                    (GuardedCase(b.guard, u_g.proc_entity_id, (b.origin,)),),
+                                    kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                                    input_ids=(type_id, u_g.proc_entity_id),
+                                )
+                            )
+                elif b.target:
+                    u_b = builder.resolve_contained_or_external_procedure(dt.scope_id, b.target)
+                    if u_b is not None and u_b.proc_entity_id is not None:
+                        binding_gvs.append(
+                            make_guarded_value(
+                                arena,
+                                b.guard,
+                                (GuardedCase(b.guard, u_b.proc_entity_id, (b.origin,)),),
+                                kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                                input_ids=(type_id, u_b.proc_entity_id),
+                            )
+                        )
+            final_gvs: list[GuardedValue[EntityID]] = []
+            for fname in dt.finals:
+                u_f = builder.resolve_contained_or_external_procedure(dt.scope_id, fname)
+                if u_f is not None and u_f.proc_entity_id is not None:
+                    final_gvs.append(
+                        make_guarded_value(
+                            arena,
+                            dt.guard,
+                            (GuardedCase(dt.guard, u_f.proc_entity_id, (dt.origin,)),),
+                            kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                            input_ids=(type_id, u_f.proc_entity_id),
+                        )
+                    )
             builder.add_layout(
                 TypeLayout(
                     type_id=type_id,
                     guard=dt.guard,
-                    parent_types=(),
+                    parent_types=anc_gvs,
                     members=tuple(comp_gvs),
-                    bindings=(),
-                    generics=(),
-                    finals=(),
+                    bindings=tuple(binding_gvs),
+                    generics=tuple(generic_gvs),
+                    finals=tuple(final_gvs),
                     size=dt_size_gv,
                     alignment=dt_align_gv,
                 )

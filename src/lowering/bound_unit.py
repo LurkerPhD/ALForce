@@ -12,6 +12,7 @@ from src.cpp_ir.nodes import (
     CppFunction,
     CppGlobalVar,
     CppStatement,
+    CppStructBinding,
     CppStructDef,
     CppStructMember,
     CppTranslationUnit,
@@ -213,6 +214,9 @@ def lower_bound_program(
             if ly.type_id in visited_tids:
                 return
             visited_tids.add(ly.type_id)
+            for p_gv in ly.parent_types:
+                if p_gv.cases and p_gv.cases[0].value in layout_by_tid:
+                    _visit_layout(layout_by_tid[p_gv.cases[0].value])
             for m_gv in ly.members:
                 if m_gv.cases:
                     comp_t = m_gv.cases[0].value.type.cases[0].value if m_gv.cases[0].value.type.cases else None
@@ -282,10 +286,118 @@ def lower_bound_program(
                         init_expr=init_expr,
                     )
                 )
+            extends_name = ""
+            if ly.parent_types and ly.parent_types[0].cases:
+                p_tid = ly.parent_types[0].cases[0].value
+                p_names = program.names_for(p_tid.defining_entity)
+                if p_names:
+                    extends_name = p_names[0].emitted_name
+            from src.hir.semantic_builder import source_field, source_scalar_bool
+            from src.hir.source_model import SourceChild, SourceChoice, SourceScalarValue, SourceSequenceValue
+            dt_syntax = program.node(ly.type_id.declaration_node).syntax.source
+            cpp_bindings: list[CppStructBinding] = []
+            binding_eids_by_name: dict[str, str] = {}
+            for bgv in ly.bindings:
+                if bgv.cases:
+                    beid = bgv.cases[0].value
+                    bnp = program.names_for(beid)
+                    if bnp:
+                        binding_eids_by_name[bnp[0].emitted_name.lower()] = bnp[0].module_name
+
+            def _collect_cpp_bindings(item: object) -> None:
+                if isinstance(item, SourceChild):
+                    bnode = program.node(item.node_id).syntax.source
+                    bname = source_scalar_str(bnode, "name").strip().lower()
+                    if not bname:
+                        return
+                    btarget = source_scalar_str(bnode, "target").strip().lower() or bname
+                    gens: list[str] = []
+                    for g_item in source_field(bnode, "generics"):
+                        if isinstance(g_item, SourceScalarValue) and g_item.value:
+                            gens.append(str(g_item.value).strip().lower())
+                        elif isinstance(g_item, SourceSequenceValue):
+                            for gs in g_item.items:
+                                if isinstance(gs, SourceScalarValue) and gs.value:
+                                    gens.append(str(gs.value).strip().lower())
+                    if gens:
+                        btarget = source_scalar_str(bnode, "target").strip().lower()
+                    tmod = binding_eids_by_name.get(btarget, mod_name_str) if btarget else ""
+                    cpp_bindings.append(
+                        CppStructBinding(
+                            name=bname,
+                            target=btarget,
+                            nopass=source_scalar_bool(bnode, "nopass", False),
+                            pass_arg=source_scalar_str(bnode, "pass_arg").strip().lower(),
+                            generics=gens,
+                            iface=source_scalar_str(bnode, "iface").strip().lower(),
+                            deferred=source_scalar_bool(bnode, "deferred", False),
+                            non_overridable=source_scalar_bool(bnode, "non_overridable", False),
+                            target_module=tmod,
+                        )
+                    )
+                elif isinstance(item, SourceSequenceValue):
+                    for s in item.items:
+                        _collect_cpp_bindings(s)
+                elif isinstance(item, SourceChoice):
+                    for alt in item.alternatives:
+                        for s in alt.items:
+                            _collect_cpp_bindings(s)
+
+            for b_item in source_field(dt_syntax, "bindings"):
+                _collect_cpp_bindings(b_item)
+
+            finals_list: list[str] = []
+            scalar_final = ""
+            scalar_final_mod = ""
+            array_finals: list[tuple[str, int]] = []
+            array_finals_mod = ""
+            for f_item in source_field(dt_syntax, "finals"):
+                if isinstance(f_item, SourceScalarValue) and f_item.value:
+                    finals_list.append(str(f_item.value).strip().lower())
+                elif isinstance(f_item, SourceSequenceValue):
+                    for fs in f_item.items:
+                        if isinstance(fs, SourceScalarValue) and fs.value:
+                            finals_list.append(str(fs.value).strip().lower())
+            for fgv in ly.finals:
+                if not fgv.cases:
+                    continue
+                feid = fgv.cases[0].value
+                fnp = program.names_for(feid)
+                if not fnp:
+                    continue
+                fname = fnp[0].emitted_name
+                fmod = fnp[0].module_name
+                f_rank = 0
+                f_elem = False
+                for _pid, op in program.operations:
+                    from src.hir.semantic_plans import ProcedurePlan
+                    if isinstance(op, ProcedurePlan) and op.procedure == feid:
+                        f_elem = op.is_elemental
+                        if op.formal_slots and op.formal_slots[0].cases:
+                            fd_eid = op.formal_slots[0].cases[0].value.dummy_entity
+                            fd_decls = program.entity(fd_eid).declarations
+                            if fd_decls and fd_decls[0].shape.cases and isinstance(fd_decls[0].shape.cases[0].value, ShapeSpec):
+                                f_rank = len(fd_decls[0].shape.cases[0].value.dimensions)
+                        break
+                if (f_rank == 0 or f_elem) and not scalar_final:
+                    scalar_final = fname
+                    scalar_final_mod = fmod
+                elif f_rank > 0:
+                    array_finals.append((fname, f_rank))
+                    if not array_finals_mod:
+                        array_finals_mod = fmod
+
             struct_defs.append(
                 CppStructDef(
                     name=s_name,
                     members=cpp_members,
+                    bindings=cpp_bindings,
+                    finals=finals_list,
+                    scalar_final=scalar_final,
+                    scalar_final_module=scalar_final_mod,
+                    array_finals=array_finals,
+                    array_finals_module=array_finals_mod,
+                    extends=extends_name,
                     module=mod_name_str,
                 )
             )

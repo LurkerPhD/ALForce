@@ -16,11 +16,12 @@ from src.cpp_ir.nodes import (CppExprStmt, CppFunction, CppGoto, CppIf, CppLabel
 from src.hir.bound_program import BoundProgram
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import source_field, source_scalar_int, source_scalar_str, source_single_field
-from src.hir.semantic_plans import (BoundExpression, LinkageKind, NoResult, PassingKind,
+from src.hir.semantic_plans import (BoundExpression, LinkageKind, NoResult, NoShape, PassingKind,
                                     ProcedurePlan, ResultKind, ResultProtocol, ShapeForm,
                                     ShapeSpec)
 from src.hir.semantic_values import (AssumedCharacterLength, EntityID, ExplicitCharacterLength,
-                                     GuardID, IntegerLiteral, IntentMode, NodeID)
+                                     GuardID, IntegerLiteral, IntentMode, NodeID,
+                                     SpecificationCharacterLength)
 from src.hir.source_model import SourceChild, SourceUnitBodyPhase, SourceUnitBodySyntax
 from src.lowering.bound_array import decl_cpp_type, type_expr_to_cpp
 from src.lowering.bound_context import OptionalBindings
@@ -40,7 +41,7 @@ def _char_length(typ: object, name: str) -> CppExpression:
     length = getattr(typ, 'character_length', None)
     if isinstance(length, ExplicitCharacterLength) and isinstance(length.expression, IntegerLiteral):
         return CppLiteral(value=str(length.expression.value))
-    if isinstance(length, AssumedCharacterLength):
+    if isinstance(length, (AssumedCharacterLength, SpecificationCharacterLength)):
         return CppVariableRef(name=hidden_len_param_name(name))
     return CppLiteral(value='1')
 
@@ -139,21 +140,38 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                         if arena.satisfiable(arena.and_(domain, case.guard)) is not Proof.NO]
         if not active_types:
             raise ValueError('procedure result has no type under its ABI guard')
-        result_type = type_expr_to_cpp(active_types[0].value, int_width, real_width, program=program)
+        res_decls = program.entity(result_case.entity).declarations
+        res_role = res_decls[0].role.cases[0].value if res_decls and res_decls[0].role.cases else None
+        res_shape = res_decls[0].shape.cases[0].value if res_decls and res_decls[0].shape.cases else NoShape()
+        res_is_dyn = bool(res_role and (res_role.allocatable or res_role.pointer or res_role.polymorphic))
+        result_type = (
+            decl_cpp_type(active_types[0].value, res_shape, res_role, int_width, real_width, program=program)
+            if res_is_dyn
+            else type_expr_to_cpp(active_types[0].value, int_width, real_width, program=program)
+        )
         if result_case.kind is ResultKind.VALUE:
             return_type = result_type
             return_name = result_name
-            type_cases = [(case.guard, type_expr_to_cpp(case.value, int_width, real_width, program=program))
-                          for case in active_types]
+            type_cases = [
+                (
+                    case.guard,
+                    decl_cpp_type(case.value, res_shape, res_role, int_width, real_width, program=program)
+                    if res_is_dyn
+                    else type_expr_to_cpp(case.value, int_width, real_width, program=program),
+                )
+                for case in active_types
+            ]
+            res_is_array_dyn = res_is_dyn and isinstance(res_shape, ShapeSpec)
+            res_scalar_dyn = res_is_dyn and not res_is_array_dyn
             if any(typ != return_type for _, typ in type_cases):
                 guarded_return_type = guarded_parameter(program, arena, domain, [
                     (guard, CppParam(type=typ, is_void_ptr=False)) for guard, typ in type_cases])
                 result_bindings.extend(guarded_statements(program, arena, domain, [
-                    (guard, [CppVarDecl(name=result_name, type=typ, init_expr=CppInitializerList(elements=[]))])
+                    (guard, [CppVarDecl(name=result_name, type=typ, init_expr=None if res_scalar_dyn else CppInitializerList(elements=[]))])
                     for guard, typ in type_cases]))
             else:
                 result_bindings.append(CppVarDecl(name=result_name, type=return_type,
-                                                  init_expr=CppInitializerList(elements=[])))
+                                                  init_expr=None if res_scalar_dyn else CppInitializerList(elements=[])))
         elif result_case.kind is ResultKind.CHARACTER_BUFFER:
             slot_name = result_var_name(unit_name)
             params.append(CppParam(name=slot_name, cpp_name=slot_name,
@@ -238,7 +256,9 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                 (rc.value for rc in declaration.role.cases if arena.satisfiable(arena.and_(formal_guard, rc.guard)) is not Proof.NO),
                 None,
             )
-            is_dyn_dummy = slot_role is not None and (slot_role.allocatable or slot_role.pointer)
+            is_dyn_dummy = slot_role is not None and (
+                slot_role.allocatable or slot_role.pointer or slot_role.polymorphic
+            )
             for case in types:
                 cpp_type = type_expr_to_cpp(case.value, int_width, real_width, program=program)
                 for shape_case in declaration.shape.cases:
@@ -249,9 +269,13 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                     shape = shape_case.value
                     if slot.optional:
                         optional.optional_ptr_names[slot.dummy_entity] = ptr
-                    if is_dyn_dummy and slot_role is not None:
+                    from src.hir.semantic_values import DerivedTypeExpr as _DTE_p, UnlimitedPolymorphicTypeExpr as _UPTE_p
+                    is_poly_case = isinstance(case.value, _UPTE_p) or (
+                        isinstance(case.value, _DTE_p) and case.value.polymorphic
+                    )
+                    if (is_dyn_dummy or is_poly_case) and slot_role is not None:
                         dyn_cpp = decl_cpp_type(case.value, shape, slot_role, int_width, real_width, program=program)
-                        if isinstance(shape, ShapeSpec) and slot_role.allocatable:
+                        if isinstance(shape, ShapeSpec) and slot_role.allocatable and not is_poly_case:
                             rank = len(shape.dimensions)
                             elem = fstring_type_name(0) if isinstance(cpp_type, CppStringType) else emit_type(cpp_type)
                             desc_type = fortran_descriptor_type_name(elem, rank)

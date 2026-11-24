@@ -51,6 +51,8 @@ _FORBIDDEN_CTX_ATTRS = frozenset({
     "common_blocks_ir",
     "file_common_blocks",
     "_common_data_init",
+    "format_labels",
+    "namelists",
 })
 
 _FORBIDDEN_LEGACY_MODULE_PREFIXES = (
@@ -91,6 +93,9 @@ _FORBIDDEN_LEGACY_MODULE_PREFIXES = (
     "src.passes.cray_pointer_resolver",
     "src.passes.cray_fixup",
     "src.passes.common_data_init",
+    "src.passes.format_collector",
+    "src.passes.namelist_resolve_pass",
+    "src.passes.write_hoist",
 )
 
 

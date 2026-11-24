@@ -745,6 +745,9 @@ class IOPlan:
     format_source: GuardedValue[FormatSource]
     namelist_entities: tuple[GuardedValue[EntityID], ...]
     operation_plans: tuple[PlanID, ...]
+    io_type: str = ""
+    resolved_format_text: str = ""
+    hoisted_item_indices: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

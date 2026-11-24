@@ -365,7 +365,7 @@ FORTRAN_KEYWORDS = {
     "RETURN", "STOP", "CALL",
     # I/O
     "READ", "WRITE", "PRINT", "OPEN", "CLOSE", "REWIND",
-    "BACKSPACE", "ENDFILE", "INQUIRE", "FORMAT",
+    "BACKSPACE", "ENDFILE", "FLUSH", "INQUIRE", "FORMAT",
     # Attributes / specifiers
     "IN", "OUT", "INOUT", "ONLY", "OPERATOR", "ASSIGNMENT",
     "RESULT", "PURE", "ELEMENTAL", "IMPURE", "STAT", "ALLOCATE", "DEALLOCATE",

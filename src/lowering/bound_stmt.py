@@ -45,17 +45,25 @@ from src.cpp_ir.expressions import (
     CppVariableRef,
 )
 from src.cpp_ir.nodes import (
+    CppBackspaceStmt,
     CppBreak,
     CppCase,
+    CppCloseStmt,
     CppCompound,
     CppContinue,
+    CppEndfileStmt,
     CppExprStmt,
     CppFor,
     CppGoto,
     CppIf,
+    CppInquireStmt,
+    CppIolengthStmt,
     CppLabel,
+    CppOpenStmt,
     CppPreprocDirective,
+    CppReadStmt,
     CppReturn,
+    CppRewindStmt,
     CppStatement,
     CppSwitch,
     CppVarDecl,
@@ -115,6 +123,7 @@ from src.hir.semantic_values import (
 from src.hir.source_model import (
     ArmID,
     SourceChild,
+    SourceScalarValue,
     SourceChoice,
     SourceFieldValueChoice,
     SourceMappingValue,
@@ -2048,62 +2057,410 @@ def lower_bound_stmt(
                     stmts = [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=rhs))]
 
     elif tag == "IoStatement":
+        from src.hir.semantic_plans import IOPlan
+
         plan_id = next(
             (rec for rec in bnode.records if isinstance(rec, PlanID)),
             None,
         ) if isinstance(bnode.records, tuple) else None
+        io_plan: IOPlan | None = None
         if plan_id is not None:
-            program.operation(plan_id)
-        io_type = source_scalar_str(syntax, "io_type").strip().upper()
-        raw_unit = "*" if io_type == "PRINT" else source_scalar_str(syntax, "unit", "*").strip()
-        cpp_unit = "6" if raw_unit in ("", "*", "6") else raw_unit
-        raw_fmt = source_scalar_str(syntax, "fmt", "*").strip()
-        cpp_fmt = "*" if raw_fmt in ("", "*") else _fortran_fmt_to_cpp(raw_fmt)
-        def _expand_io_expr(expr_c: CppExpression, tex: TypeExpr | None, rk: int) -> list[CppExpression]:
-            if isinstance(tex, DerivedTypeExpr) and rk == 0:
-                ly = program.type_layout(tex.type_id)
-                out_e: list[CppExpression] = []
-                for m_gv in sorted(
-                    ly.members,
-                    key=lambda g: g.cases[0].value.source_order if g.cases else 0,
-                ):
-                    if not m_gv.cases:
-                        continue
-                    comp = m_gv.cases[0].value
-                    cname = program.names_for(comp.entity)[0].emitted_name
-                    c_t = comp.type.cases[0].value if comp.type.cases else None
-                    c_s = comp.shape.cases[0].value if comp.shape.cases else None
-                    c_rk = len(c_s.dimensions) if isinstance(c_s, ShapeSpec) else 0
-                    out_e.extend(
-                        _expand_io_expr(CppMemberAccess(target=expr_c, member=cname), c_t, c_rk)
-                    )
-                return out_e
-            return [expr_c]
+            op_rec = program.operation(plan_id)
+            if isinstance(op_rec, IOPlan):
+                io_plan = op_rec
+        io_type = (io_plan.io_type if io_plan is not None and io_plan.io_type else source_scalar_str(syntax, "io_type")).strip().upper()
 
-        item_exprs: list[CppExpression] = []
-        for item in source_field(syntax, "io_list"):
-            if isinstance(item, SourceChild):
-                item_e = lower_bound_expr(
-                    program,
-                    item.node_id,
-                    int_width,
-                    real_width,
-                    in_io_list=True,
-                    optional_bindings=active_state.optional_bindings,
+        def _io_spec_expr(fld_name: str) -> CppExpression | None:
+            fv = source_single_field(syntax, fld_name)
+            if isinstance(fv, SourceChild):
+                return lower_bound_expr(
+                    program, fv.node_id, int_width, real_width, optional_bindings=active_state.optional_bindings
                 )
-                item_exprs.extend(
-                    _expand_io_expr(item_e, program.expr_type(item.node_id), program.expr_rank(item.node_id))
+            return None
+
+        def _io_spec_var_name(fld_name: str) -> str:
+            fv = source_single_field(syntax, fld_name)
+            if isinstance(fv, SourceChild):
+                return lower_bound_expr(
+                    program, fv.node_id, int_width, real_width, optional_bindings=active_state.optional_bindings
+                ).render()
+            return source_scalar_str(syntax, fld_name).strip().lower()
+
+        def _io_unit_str(default_unit: str) -> str:
+            uf = source_single_field(syntax, "unit")
+            if isinstance(uf, SourceChild):
+                return lower_bound_expr(
+                    program, uf.node_id, int_width, real_width, optional_bindings=active_state.optional_bindings
+                ).render()
+            if isinstance(uf, SourceScalarValue) and isinstance(uf.value, int) and not isinstance(uf.value, bool):
+                return str(uf.value)
+            ru = "*" if io_type == "PRINT" else source_scalar_str(syntax, "unit", default_unit).strip()
+            if ru in ("", "*"):
+                return default_unit
+            return ru
+
+        iostat_e = _io_spec_expr("iostat_var")
+        iostat_val: str | CppExpression = iostat_e if iostat_e is not None else source_scalar_str(syntax, "iostat_var").strip().lower()
+        iomsg_e = _io_spec_expr("iomsg_var")
+        iomsg_val: str | CppExpression = iomsg_e if iomsg_e is not None else source_scalar_str(syntax, "iomsg_var").strip().lower()
+        err_lbl = source_scalar_int(syntax, "err_label", 0) or None
+        end_lbl = source_scalar_int(syntax, "end_label", 0) or None
+        eor_lbl = source_scalar_int(syntax, "eor_label", 0) or None
+
+        if io_type == "OPEN":
+            nu_var = ""
+            for fld in syntax.fields:
+                for sub in fld.items:
+                    if isinstance(sub, SourceMappingValue):
+                        for me in sub.entries:
+                            if me.key == "newunit" and isinstance(me.value, SourceScalarValue) and isinstance(me.value.value, str):
+                                nu_var = me.value.value.strip().lower()
+            stmts = [
+                CppOpenStmt(
+                    unit=_io_unit_str("6") if not nu_var else "",
+                    file=source_scalar_str(syntax, "file"),
+                    file_expr=_io_spec_expr("file"),
+                    status=source_scalar_str(syntax, "status"),
+                    status_expr=_io_spec_expr("status"),
+                    access=source_scalar_str(syntax, "access"),
+                    access_expr=_io_spec_expr("access"),
+                    form=source_scalar_str(syntax, "form"),
+                    form_expr=_io_spec_expr("form"),
+                    recl=_io_spec_var_name("recl") or None,
+                    action=source_scalar_str(syntax, "action"),
+                    action_expr=_io_spec_expr("action"),
+                    position=source_scalar_str(syntax, "position"),
+                    position_expr=_io_spec_expr("position"),
+                    delim=source_scalar_str(syntax, "delim"),
+                    delim_expr=_io_spec_expr("delim"),
+                    sign=source_scalar_str(syntax, "sign"),
+                    sign_expr=_io_spec_expr("sign"),
+                    pad=source_scalar_str(syntax, "pad"),
+                    pad_expr=_io_spec_expr("pad"),
+                    blank=source_scalar_str(syntax, "blank"),
+                    blank_expr=_io_spec_expr("blank"),
+                    iostat_var=iostat_val,
+                    newunit_var=nu_var,
+                    err_label=err_lbl,
                 )
-        stmts = [
-            CppWriteStmt(
-                unit=cpp_unit,
-                fmt=cpp_fmt,
-                items=item_exprs,
-                int_width=int_width,
-                real_width=real_width,
-                namelist_items=[],
+            ]
+        elif io_type == "CLOSE":
+            stmts = [
+                CppCloseStmt(
+                    unit=_io_unit_str("6"),
+                    status=source_scalar_str(syntax, "status"),
+                    status_expr=_io_spec_expr("status"),
+                    iostat_var=iostat_val,
+                    err_label=err_lbl,
+                )
+            ]
+        elif io_type == "REWIND":
+            stmts = [
+                CppRewindStmt(
+                    unit=_io_unit_str("6"),
+                    err_label=err_lbl,
+                    iostat_var=iostat_val,
+                    iomsg_var=iomsg_val if isinstance(iomsg_val, str) else iomsg_val.render(),
+                )
+            ]
+        elif io_type == "BACKSPACE":
+            stmts = [
+                CppBackspaceStmt(
+                    unit=_io_unit_str("6"),
+                    err_label=err_lbl,
+                    iostat_var=iostat_val,
+                    iomsg_var=iomsg_val if isinstance(iomsg_val, str) else iomsg_val.render(),
+                )
+            ]
+        elif io_type == "ENDFILE":
+            stmts = [
+                CppEndfileStmt(
+                    unit=_io_unit_str("6"),
+                    err_label=err_lbl,
+                    iostat_var=iostat_val,
+                    iomsg_var=iomsg_val if isinstance(iomsg_val, str) else iomsg_val.render(),
+                )
+            ]
+        elif io_type == "FLUSH":
+            u_s = _io_unit_str("6")
+            stmts = [
+                CppExprStmt(
+                    expr_obj=CppFunctionCall(
+                        name=runtime_name("flush"),
+                        args=[CppLiteral(value=u_s, lit_type="OTHER")],
+                        is_intrinsic=True,
+                    )
+                )
+            ]
+            if iostat_e is not None:
+                stmts.append(CppExprStmt(expr_obj=CppBinaryOp(left=iostat_e, op=" = ", right=CppLiteral(value="0", lit_type="INTEGER"))))
+            elif isinstance(iostat_val, str) and iostat_val:
+                stmts.append(CppExprStmt(expr_obj=CppBinaryOp(left=CppVariableRef(name=iostat_val), op=" = ", right=CppLiteral(value="0", lit_type="INTEGER"))))
+        elif io_type == "INQUIRE":
+            iol_target_str = _io_spec_var_name("iolength_expr")
+            if iol_target_str:
+                iol_items = [
+                    lower_bound_expr(
+                        program, it.node_id, int_width, real_width, in_io_list=True, optional_bindings=active_state.optional_bindings
+                    )
+                    for it in source_field(syntax, "io_list")
+                    if isinstance(it, SourceChild)
+                ]
+                iol_terms = [
+                    CppStaticCast(
+                        target_type="int",
+                        inner=CppFunctionCall(name="sizeof", args=[it_e], is_intrinsic=True),
+                    )
+                    for it_e in iol_items
+                ]
+                iol_len_expr: CppExpression = (
+                    iol_terms[0] if len(iol_terms) == 1 else
+                    CppLiteral(value="0", lit_type="INTEGER") if not iol_terms else
+                    CppBinaryOp(
+                        left=iol_terms[0],
+                        op=" + ",
+                        right=CppLiteral(
+                            value=" + ".join(t.render() for t in iol_terms[1:]),
+                            lit_type="OTHER",
+                        ),
+                    )
+                )
+                stmts = [CppIolengthStmt(target=iol_target_str, length=iol_len_expr, int_width=int_width)]
+            else:
+                stmts = [
+                    CppInquireStmt(
+                        unit=_io_unit_str(""),
+                        file=source_scalar_str(syntax, "file"),
+                        file_expr=_io_spec_expr("file"),
+                        exist_var=_io_spec_var_name("exist_var"),
+                        opened_var=_io_spec_var_name("opened_var"),
+                        named_var=_io_spec_var_name("named_var"),
+                        number_var=_io_spec_var_name("number_var"),
+                        recl_var=_io_spec_var_name("recl_var"),
+                        nextrec_var=_io_spec_var_name("nextrec_var"),
+                        pos_var=_io_spec_var_name("pos_var"),
+                        size_var=_io_spec_var_name("size_var"),
+                        name_var=_io_spec_var_name("name_var"),
+                        sequential_var=_io_spec_var_name("sequential_var"),
+                        direct_var=_io_spec_var_name("direct_var"),
+                        access_var=_io_spec_var_name("access_var"),
+                        blank_var=_io_spec_var_name("blank_var"),
+                        formatted_var=_io_spec_var_name("formatted_var"),
+                        form_var=_io_spec_var_name("form_var"),
+                        action_var=_io_spec_var_name("action_var"),
+                        position_var=_io_spec_var_name("position_var"),
+                        delim_var=_io_spec_var_name("delim_var"),
+                        pad_var=_io_spec_var_name("pad_var"),
+                        unformatted_var=_io_spec_var_name("unformatted_var"),
+                        stream_var=_io_spec_var_name("stream_var"),
+                        err_label=err_lbl,
+                        iostat_var=iostat_val,
+                    )
+                ]
+        else:
+            default_u = "5" if io_type == "READ" else "6"
+            cpp_unit = _io_unit_str(default_u)
+            fmt_expr_f = source_single_field(syntax, "fmt_expr")
+            fmt_expr_c: CppExpression | None = None
+            fmt_expr_is_char = True
+            fmt_expr_is_array = False
+            if isinstance(fmt_expr_f, SourceChild):
+                fmt_expr_c = lower_bound_expr(
+                    program, fmt_expr_f.node_id, int_width, real_width, optional_bindings=active_state.optional_bindings
+                )
+                ft = program.expr_type(fmt_expr_f.node_id)
+                fmt_expr_is_char = isinstance(ft, IntrinsicTypeExpr) and ft.category is IntrinsicCategory.CHARACTER
+                fmt_expr_is_array = program.expr_rank(fmt_expr_f.node_id) > 0
+            raw_fmt = source_scalar_str(syntax, "fmt", "").strip()
+            if io_plan is not None and io_plan.resolved_format_text:
+                cpp_fmt = _fortran_fmt_to_cpp(io_plan.resolved_format_text)
+            elif raw_fmt == "*":
+                cpp_fmt = "*"
+            elif raw_fmt:
+                cpp_fmt = _fortran_fmt_to_cpp(raw_fmt)
+            else:
+                cpp_fmt = "*"
+
+            nml_group = source_scalar_str(syntax, "nml_group").strip().lower()
+            internal_file_name: str | None = None
+            internal_file_array = False
+            internal_file_lo: int | CppExpression | None = None
+            internal_file_hi: int | CppExpression | None = None
+            ifile_f = source_single_field(syntax, "internal_file")
+            if isinstance(ifile_f, SourceChild):
+                ifile_e = lower_bound_expr(
+                    program, ifile_f.node_id, int_width, real_width, optional_bindings=active_state.optional_bindings
+                )
+                ifile_t = program.expr_type(ifile_f.node_id)
+                if isinstance(ifile_t, IntrinsicTypeExpr) and ifile_t.category is IntrinsicCategory.CHARACTER:
+                    if isinstance(ifile_e, CppSubstringRef):
+                        if io_type == "READ":
+                            internal_file_name = ifile_e.render()
+                        else:
+                            internal_file_name = ifile_e.name
+                            internal_file_lo = ifile_e.lo
+                            internal_file_hi = ifile_e.hi
+                    else:
+                        internal_file_name = ifile_e.render()
+                        internal_file_array = program.expr_rank(ifile_f.node_id) > 0
+                else:
+                    cpp_unit = ifile_e.render()
+            elif source_scalar_str(syntax, "internal_file"):
+                internal_file_name = source_scalar_str(syntax, "internal_file").strip().lower()
+
+            is_unformatted = (
+                io_type in ("WRITE", "READ")
+                and not nml_group
+                and fmt_expr_c is None
+                and (io_plan is None or not io_plan.resolved_format_text)
+                and raw_fmt == ""
+                and cpp_unit not in ("*", "5", "6")
+                and internal_file_name is None
             )
-        ]
+
+            def _expand_io_expr(expr_c: CppExpression, tex: TypeExpr | None, rk: int) -> list[CppExpression]:
+                if isinstance(tex, DerivedTypeExpr) and rk == 0:
+                    ly = program.type_layout(tex.type_id)
+                    out_e: list[CppExpression] = []
+                    for m_gv in sorted(
+                        ly.members,
+                        key=lambda g: g.cases[0].value.source_order if g.cases else 0,
+                    ):
+                        if not m_gv.cases:
+                            continue
+                        comp = m_gv.cases[0].value
+                        cname = program.names_for(comp.entity)[0].emitted_name
+                        c_t = comp.type.cases[0].value if comp.type.cases else None
+                        c_s = comp.shape.cases[0].value if comp.shape.cases else None
+                        c_rk = len(c_s.dimensions) if isinstance(c_s, ShapeSpec) else 0
+                        out_e.extend(
+                            _expand_io_expr(CppMemberAccess(target=expr_c, member=cname), c_t, c_rk)
+                        )
+                    return out_e
+                return [expr_c]
+
+            def _expand_nml_pairs(name_prefix: str, expr_c: CppExpression, tex: TypeExpr | None, rk: int) -> list[tuple[str, CppExpression]]:
+                if isinstance(tex, DerivedTypeExpr) and rk == 0:
+                    ly = program.type_layout(tex.type_id)
+                    out_p: list[tuple[str, CppExpression]] = []
+                    for m_gv in sorted(
+                        ly.members,
+                        key=lambda g: g.cases[0].value.source_order if g.cases else 0,
+                    ):
+                        if not m_gv.cases:
+                            continue
+                        comp = m_gv.cases[0].value
+                        cname = program.names_for(comp.entity)[0].emitted_name
+                        c_t = comp.type.cases[0].value if comp.type.cases else None
+                        c_s = comp.shape.cases[0].value if comp.shape.cases else None
+                        c_rk = len(c_s.dimensions) if isinstance(c_s, ShapeSpec) else 0
+                        out_p.extend(
+                            _expand_nml_pairs(f"{name_prefix}%{cname}", CppMemberAccess(target=expr_c, member=cname), c_t, c_rk)
+                        )
+                    return out_p
+                return [(name_prefix, expr_c)]
+
+            nml_pairs: list[tuple[str, CppExpression]] = []
+            if io_plan is not None and io_plan.namelist_entities:
+                for ent_gv in io_plan.namelist_entities:
+                    if not ent_gv.cases:
+                        continue
+                    neid = ent_gv.cases[0].value
+                    nname = program.names_for(neid)[0].emitted_name
+                    n_decl = program.entity(neid).declarations[0] if program.entity(neid).declarations else None
+                    n_t = n_decl.type.cases[0].value if n_decl and n_decl.type.cases else None
+                    n_s = n_decl.shape.cases[0].value if n_decl and n_decl.shape.cases else None
+                    n_rk = len(n_s.dimensions) if isinstance(n_s, ShapeSpec) else 0
+                    nml_pairs.extend(_expand_nml_pairs(nname, CppVariableRef(name=nname), n_t, n_rk))
+
+            hoist_stmts: list[CppStatement] = []
+            hoist_set = set(io_plan.hoisted_item_indices) if io_plan is not None else set()
+            item_exprs: list[CppExpression] = []
+            for idx, item in enumerate(source_field(syntax, "io_list")):
+                if isinstance(item, SourceChild):
+                    item_e = lower_bound_expr(
+                        program,
+                        item.node_id,
+                        int_width,
+                        real_width,
+                        in_io_list=True,
+                        optional_bindings=active_state.optional_bindings,
+                    )
+                    if idx in hoist_set:
+                        tmp_name = f"_f2c_io_tmp_{len(hoist_stmts)}"
+                        hoist_stmts.append(
+                            CppVarDecl(
+                                name=tmp_name,
+                                type=CppNamedType(name="auto"),
+                                init_expr=item_e,
+                            )
+                        )
+                        item_e = CppVariableRef(name=tmp_name)
+                    item_exprs.extend(
+                        _expand_io_expr(item_e, program.expr_type(item.node_id), program.expr_rank(item.node_id))
+                    )
+
+            rec_str = _io_spec_var_name("rec") or None
+            pos_str = _io_spec_var_name("pos") or None
+            adv_str = source_scalar_str(syntax, "advance").strip().upper()
+            if io_type == "READ":
+                size_e = _io_spec_expr("size_out_var")
+                size_val: str | CppExpression = size_e if size_e is not None else source_scalar_str(syntax, "size_out_var").strip().lower()
+                stmts = [
+                    CppReadStmt(
+                        unit=cpp_unit,
+                        fmt=cpp_fmt,
+                        fmt_expr=fmt_expr_c,
+                        fmt_expr_is_char=fmt_expr_is_char,
+                        fmt_expr_is_array=fmt_expr_is_array,
+                        items=item_exprs,
+                        int_width=int_width,
+                        real_width=real_width,
+                        iostat_var=iostat_val or None,
+                        iomsg_var=iomsg_val if isinstance(iomsg_val, str) else iomsg_val.render(),
+                        err_label=err_lbl,
+                        end_label=end_lbl,
+                        eor_label=eor_lbl,
+                        size_var=size_val,
+                        advance=adv_str,
+                        decimal=source_scalar_str(syntax, "decimal").strip().upper(),
+                        rec=rec_str,
+                        pos=pos_str,
+                        internal_file=internal_file_name,
+                        internal_file_array=internal_file_array,
+                        nml_group=nml_group,
+                        namelist_items=nml_pairs,
+                        unformatted=is_unformatted,
+                    )
+                ]
+            else:
+                write_stmt = CppWriteStmt(
+                        unit=cpp_unit,
+                        fmt=cpp_fmt,
+                        fmt_expr=fmt_expr_c,
+                        fmt_expr_is_char=fmt_expr_is_char,
+                        fmt_expr_is_array=fmt_expr_is_array,
+                        items=item_exprs,
+                        int_width=int_width,
+                        real_width=real_width,
+                        iostat_var=iostat_val or None,
+                        iomsg_var=iomsg_val or None,
+                        err_label=err_lbl,
+                        end_label=end_lbl,
+                        advance=adv_str,
+                        rec=rec_str,
+                        pos=pos_str,
+                        internal_file=internal_file_name,
+                        internal_file_array=internal_file_array,
+                        internal_file_lo=internal_file_lo,
+                        internal_file_hi=internal_file_hi,
+                        nml_group=nml_group,
+                        namelist_items=nml_pairs,
+                        unformatted=is_unformatted,
+                )
+                stmts = (
+                    [CppCompound(stmts=[*hoist_stmts, write_stmt])] if hoist_stmts else [write_stmt]
+                )
 
     elif tag == "Stop":
         stop_code = source_single_field(syntax, "message")
@@ -2460,7 +2817,7 @@ def lower_bound_stmt(
         if blk_name:
             stmts.append(CppLabel(name=f"f2c_exit_{blk_name}"))
 
-    elif tag in ("Equivalence", "PointerStmt"):
+    elif tag in ("Equivalence", "PointerStmt", "Format"):
         stmts = []
 
     else:

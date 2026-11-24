@@ -537,6 +537,8 @@ def _collect_designators_in_node(
                                 known_names=known_names, local_vars=local_vars, in_array_ctor=False,
                             )
             return
+        if tag == "Format":
+            return
         if tag == "DataStmt":
             from src.hir.semantic_builder import source_implied_do_all_parts as _sidap
             def _walk_data_tgt(tid: NodeID, active_locals: frozenset[str]) -> None:
@@ -619,6 +621,36 @@ def _collect_designators_in_node(
             alternate_var = source_scalar_str(node, "alternate_var").strip()
             if alternate_var and alternate_var.lower() not in local_vars:
                 out.append((node_id, alternate_var))
+        if node.kind is SourceNodeKind.IO_STATEMENT:
+            _IO_VAR_SPEC_KEYS = (
+                "iostat_var", "iomsg_var", "size_out_var", "exist_var", "opened_var",
+                "name_var", "named_var", "sequential_var", "direct_var", "number_var",
+                "access_var", "blank_var", "recl_var", "nextrec_var", "formatted_var",
+                "form_var", "pos_var", "size_var", "action_var", "position_var",
+                "delim_var", "pad_var", "unformatted_var", "stream_var",
+            )
+            for spec_k in _IO_VAR_SPEC_KEYS:
+                sv_str = source_scalar_str(node, spec_k).strip()
+                if sv_str and sv_str.isidentifier() and sv_str.lower() not in local_vars:
+                    out.append((node_id, sv_str))
+            for fld in node.fields:
+                for sub in fld.items:
+                    if isinstance(sub, SourceMappingValue):
+                        for me in sub.entries:
+                            if me.key == "newunit" and isinstance(me.value, SourceScalarValue) and isinstance(me.value.value, str):
+                                nu = me.value.value.strip()
+                                if nu and nu.isidentifier() and nu.lower() not in local_vars:
+                                    out.append((node_id, nu))
+                            elif isinstance(me.value, SourceChild):
+                                _collect_designators_in_node(
+                                    builder, me.value.node_id, dc, out, seen,
+                                    known_names=known_names, local_vars=local_vars, in_array_ctor=False,
+                                )
+            _walk_source_fields(
+                builder, node, dc, out, seen,
+                known_names=known_names, local_vars=local_vars, in_array_ctor=False,
+            )
+            return
         if tag not in _SUPPORTED_EXEC_STATEMENTS:
             if "Call" in tag or tag in ("ExternalStmt", "IntrinsicStmt", "EntryStmt"):
                 family = "R5"
@@ -810,11 +842,11 @@ class ImplicitEntityPass(Pass):
                         seen_nodes,
                         known_names=known_names,
                     )
-                    is_common_decl = source_scalar_str(child, "var_type").strip().upper() == "COMMON"
+                    is_common_or_nml = source_scalar_str(child, "var_type").strip().upper() in ("COMMON", "NAMELIST")
                     for var_item in source_field(child, "variables"):
                         if isinstance(var_item, SourceChild):
                             vnode = builder.source_node(var_item.node_id)
-                            if is_common_decl:
+                            if is_common_or_nml:
                                 vname = source_scalar_str(vnode, "name").strip()
                                 if vname:
                                     designators.append((var_item.node_id, vname))

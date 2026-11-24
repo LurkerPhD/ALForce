@@ -10623,7 +10623,7 @@ class FortranParser(_ExprMixin):
             self._parse_read_write_stmt(io)
         elif kw in ("OPEN", "CLOSE"):
             self._parse_open_close_stmt(io)
-        elif kw in ("REWIND", "BACKSPACE", "ENDFILE"):
+        elif kw in ("REWIND", "BACKSPACE", "ENDFILE", "FLUSH"):
             self._parse_file_position_stmt(io)
 
         return io
@@ -11478,7 +11478,7 @@ _IFACE_DECL_ATTRS = frozenset({
 })
 
 _IO_KEYWORDS = ("READ", "WRITE", "PRINT", "OPEN", "CLOSE", "REWIND",
-                "BACKSPACE", "ENDFILE", "INQUIRE")
+                "BACKSPACE", "ENDFILE", "FLUSH", "INQUIRE")
 
 # ``_CHAR_EXPR_IO_SPECS`` is imported from src.io_specifiers (see the import
 # block): it is the single authority for the specifiers whose value is a
@@ -11595,7 +11595,7 @@ _ASSIGNMENT_KEYWORDS = frozenset((
     "IF", "DO", "GOTO", "GO", "CALL", "RETURN", "STOP", "PAUSE",
     "CONTINUE", "CYCLE", "EXIT", "END", "PROGRAM", "SUBROUTINE",
     "FUNCTION", "MODULE", "READ", "WRITE", "PRINT",
-    "OPEN", "CLOSE", "REWIND", "BACKSPACE", "ENDFILE", "INQUIRE",
+    "OPEN", "CLOSE", "REWIND", "BACKSPACE", "ENDFILE", "FLUSH", "INQUIRE",
     "FORMAT", "WHERE", "FORALL", "SELECT", "ALLOCATE", "DEALLOCATE",
     "NULLIFY", "ASSIGN", "ENTRY", "NAMELIST", "ELSE", "ELSEIF", "ENDIF",
     "ENDDO", "CASE", "CONTAINS", "USE", "INCLUDE", "TYPE", "CLASS",

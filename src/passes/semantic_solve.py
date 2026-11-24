@@ -3949,9 +3949,14 @@ class SemanticSolvePass(Pass):
                                 node_id=child_id,
                             )
             elif tag == "IoStatement":
-                for item in source_field(stmt, "io_list"):
-                    if isinstance(item, SourceChild):
-                        solve_expr_fact(item.node_id, scope_id, local_types)
+                for fld in stmt.fields:
+                    for item in fld.items:
+                        if isinstance(item, SourceChild):
+                            solve_expr_fact(item.node_id, scope_id, local_types)
+                        elif isinstance(item, SourceMappingValue):
+                            for me in item.entries:
+                                if isinstance(me.value, SourceChild):
+                                    solve_expr_fact(me.value.node_id, scope_id, local_types)
             elif tag in ("Allocate", "Deallocate"):
                 for item in source_field(stmt, "allocations"):
                     if isinstance(item, SourceMappingValue):

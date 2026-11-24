@@ -19,9 +19,11 @@ from src.hir.semantic_builder import (
     CollectedDerivedTypeRecord,
     CollectedEquivalenceGroupRecord,
     CollectedEquivalenceItem,
+    CollectedFormatRecord,
     CollectedImplicitRule,
     CollectedInterfaceProcedure,
     CollectedInterfaceRecord,
+    CollectedNamelistRecord,
     CollectedSaveStmtRecord,
     CollectedStmtFuncRecord,
     CollectedTypeBindingRecord,
@@ -699,6 +701,21 @@ class DeclarationCollectPass(Pass):
                 if child.kind is SourceNodeKind.INTERFACE_BLOCK or tag == "InterfaceBlock":
                     _collect_interface_block(builder, child, target_scope)
                     return
+                if tag == "Format":
+                    fmt_lbl = source_scalar_int(child, "label", 0)
+                    fmt_str = source_scalar_str(child, "format_string")
+                    if fmt_lbl > 0:
+                        builder.add_format_record(
+                            CollectedFormatRecord(
+                                scope_id=target_scope,
+                                node_id=child_id,
+                                label=fmt_lbl,
+                                format_string=fmt_str,
+                                guard=builder.node_guard(child_id),
+                                origin=child.origin,
+                            )
+                        )
+                    return
                 if tag == "DataStmt":
                     builder.add_data_stmt_record(
                         CollectedDataStmtRecord(
@@ -1280,6 +1297,28 @@ class DeclarationCollectPass(Pass):
                             origin=child.origin,
                         )
                     )
+                    return
+
+                if var_type == "NAMELIST":
+                    nml_name = source_scalar_str(child, "common_name").strip().lower()
+                    nml_vars: list[str] = []
+                    for var_item in source_field(child, "variables"):
+                        if isinstance(var_item, SourceChild):
+                            var_node = builder.source_node(var_item.node_id)
+                            vname = source_scalar_str(var_node, "name").strip().lower()
+                            if vname:
+                                nml_vars.append(vname)
+                    if nml_name and nml_vars:
+                        builder.add_namelist_record(
+                            CollectedNamelistRecord(
+                                scope_id=target_scope,
+                                node_id=child_id,
+                                group_name=nml_name,
+                                member_names=tuple(nml_vars),
+                                guard=decl_guard,
+                                origin=child.origin,
+                            )
+                        )
                     return
 
                 if var_type == "COMMON":

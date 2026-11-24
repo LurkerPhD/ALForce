@@ -81,12 +81,14 @@ from src.hir.semantic_plans import (
     ProcedureResult,
     ShapeForm,
     DimensionPlan,
+    ExpressionFormat,
     IOControl,
     IOControlKind,
     IODirection,
     IOItem,
     IOLiteralControl,
     IOPlan,
+    LabelFormat,
     ListDirectedFormat,
     LiteralFormat,
     ShapeSpec,
@@ -1284,62 +1286,140 @@ class OperationPlanPass(Pass):
                     continue
                 stmt_guard = builder.node_guard(child_id)
                 io_type = source_scalar_str(stmt, "io_type").strip().upper()
-                if io_type not in ("PRINT", "WRITE"):
+                _IO_DIRS = {
+                    "READ": IODirection.READ,
+                    "WRITE": IODirection.WRITE,
+                    "PRINT": IODirection.WRITE,
+                    "OPEN": IODirection.OPEN,
+                    "CLOSE": IODirection.CLOSE,
+                    "INQUIRE": IODirection.INQUIRE,
+                    "REWIND": IODirection.POSITION,
+                    "BACKSPACE": IODirection.POSITION,
+                    "ENDFILE": IODirection.POSITION,
+                    "FLUSH": IODirection.OTHER,
+                }
+                if io_type not in _IO_DIRS:
                     err = builder.mark_unsupported(
                         CellKey(child_id, "R7", "io_kind"),
                         "R7",
-                        f"I/O statement '{io_type}' is not supported in M2 (only PRINT/WRITE)",
+                        f"I/O statement '{io_type}' is not supported",
                         child_id,
                     ).error
                     dc.error("E_UNSUP", str(err))
                     continue
 
-                unit_spec = "*" if io_type == "PRINT" else source_scalar_str(stmt, "unit", "*").strip()
-                if unit_spec not in ("*", "6", ""):
-                    err = builder.mark_unsupported(
-                        CellKey(child_id, "R7", "unit"),
-                        "R7",
-                        f"I/O unit '{unit_spec}' is not supported in M2 (only stdout/*)",
-                        child_id,
-                    ).error
-                    dc.error("E_UNSUP", str(err))
-                    continue
-                norm_unit = "6"
+                unit_f = source_single_field(stmt, "unit")
+                if io_type == "PRINT":
+                    unit_spec = "*"
+                elif isinstance(unit_f, SourceScalarValue) and isinstance(unit_f.value, int) and not isinstance(unit_f.value, bool):
+                    unit_spec = str(unit_f.value)
+                else:
+                    unit_spec = source_scalar_str(stmt, "unit", "*").strip()
+                norm_unit = "5" if (io_type == "READ" and unit_spec in ("", "*")) else ("6" if unit_spec in ("", "*") else unit_spec)
 
-                for bad_int_fld in ("fmt_label", "end_label", "err_label", "eor_label"):
-                    if source_scalar_int(stmt, bad_int_fld, 0) != 0:
-                        err = builder.mark_unsupported(
-                            CellKey(child_id, "R7", bad_int_fld),
-                            "R7",
-                            f"I/O specifier '{bad_int_fld}' is not supported in M2",
-                            child_id,
-                        ).error
-                        dc.error("E_UNSUP", str(err))
-                for bad_str_fld in ("iostat_var", "iomsg_var", "size_out_var", "file", "nml_group", "advance"):
-                    if source_scalar_str(stmt, bad_str_fld):
-                        err = builder.mark_unsupported(
-                            CellKey(child_id, "R7", bad_str_fld),
-                            "R7",
-                            f"I/O specifier '{bad_str_fld}' is not supported in M2",
-                            child_id,
-                        ).error
-                        dc.error("E_UNSUP", str(err))
+                fmt_label = source_scalar_int(stmt, "fmt_label", 0)
+                fmt_expr_f = source_single_field(stmt, "fmt_expr")
+                raw_fmt = source_scalar_str(stmt, "fmt", "").strip()
+                is_list_directed = raw_fmt in ("", "*") and fmt_label == 0 and not isinstance(fmt_expr_f, SourceChild)
+                resolved_fmt_text = ""
+                if fmt_label > 0:
+                    fmt_rec = next(
+                        (
+                            fr for fr in builder.format_records_for_scope(unit.unit_scope)
+                            if fr.label == fmt_label
+                            and arena.satisfiable(arena.and_(stmt_guard, fr.guard)) is not Proof.NO
+                        ),
+                        None,
+                    )
+                    if fmt_rec is None:
+                        dc.error("E_UNBOUND", f"FORMAT label {fmt_label} not found in scope")
+                        continue
+                    resolved_fmt_text = fmt_rec.format_string
+                    fmt_src: Any = LabelFormat(label=EntityID(EntityKind.SYNTHETIC, unit.unit_scope, fmt_rec.node_id, 0))
+                elif isinstance(fmt_expr_f, SourceChild):
+                    ref_f = builder.ref_id_for_node(fmt_expr_f.node_id)
+                    fmt_src = (
+                        ExpressionFormat(reference=ref_f)
+                        if ref_f is not None
+                        else LiteralFormat(source_node=fmt_expr_f.node_id)
+                    )
+                elif raw_fmt in ("", "*"):
+                    fmt_src = ListDirectedFormat()
+                else:
+                    fmt_src = LiteralFormat(source_node=child_id)
 
-                raw_fmt = source_scalar_str(stmt, "fmt", "*").strip()
-                is_list_directed = raw_fmt in ("", "*")
-                fmt_src = (
-                    ListDirectedFormat()
-                    if is_list_directed
-                    else LiteralFormat(source_node=child_id)
-                )
+                nml_group = source_scalar_str(stmt, "nml_group").strip().lower()
+                nml_entities: list[GuardedValue[EntityID]] = []
+                if nml_group:
+                    nml_recs = [
+                        nr for nr in builder.namelist_records_for_scope(unit.unit_scope)
+                        if nr.group_name == nml_group
+                        and arena.satisfiable(arena.and_(stmt_guard, nr.guard)) is not Proof.NO
+                    ]
+                    if not nml_recs:
+                        dc.error("E_UNBOUND", f"NAMELIST /{nml_group}/ not found in scope")
+                        continue
+                    seen_nml_names: set[str] = set()
+                    for nrec in nml_recs:
+                        for mname in nrec.member_names:
+                            if mname in seen_nml_names:
+                                continue
+                            seen_nml_names.add(mname)
+                            resolved_gv = builder.resolve_name_in_scope(unit.unit_scope, mname, stmt_guard)
+                            for rc in resolved_gv.cases:
+                                og = arena.and_(stmt_guard, rc.guard)
+                                if arena.satisfiable(og) is not Proof.NO:
+                                    nml_entities.append(
+                                        make_guarded_value(
+                                            arena,
+                                            og,
+                                            (GuardedCase(og, rc.entity_id, (nrec.origin,)),),
+                                            kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                                            input_ids=(rc.entity_id,),
+                                        )
+                                    )
+                                    break
+
+                user_call_nodes = {
+                    c.node_id
+                    for c in builder.calls()
+                    if not c.is_subroutine_call
+                    and c.scope_id == unit.unit_scope
+                    and (
+                        (rp := builder.resolve_contained_or_external_procedure(c.scope_id, c.callee_name)) is not None
+                        and rp.proc_entity_id is not None
+                    )
+                }
+
+                def _has_user_proc_call(root_nid: NodeID) -> bool:
+                    stack = [root_nid]
+                    while stack:
+                        cur = stack.pop()
+                        if not builder.has_source_node(cur):
+                            continue
+                        cn = builder.source_node(cur)
+                        ctag = str(cn.node_id.structural_path[1]) if len(cn.node_id.structural_path) > 1 else ""
+                        if ctag == "FunctionCall" and cur in user_call_nodes:
+                            return True
+                        for fld in cn.fields:
+                            for sub in fld.items:
+                                if isinstance(sub, SourceChild):
+                                    stack.append(sub.node_id)
+                                elif isinstance(sub, SourceActual) and hasattr(sub.value, "expression_node"):
+                                    stack.append(sub.value.expression_node)
+                    return False
 
                 item_nodes: list[NodeID] = []
                 io_items: list[GuardedCase[IOItem]] = []
                 item_op_plans: list[PlanID] = []
+                hoisted_indices: list[int] = []
+                is_input_io = io_type == "READ"
                 for idx, item in enumerate(source_field(stmt, "io_list")):
                     if not isinstance(item, SourceChild):
                         continue
                     item_nodes.append(item.node_id)
+                    if not is_input_io and _has_user_proc_call(item.node_id):
+                        hoisted_indices.append(idx)
                     item_op = PlanID(
                         OperationID(item.node_id, OperationKind.IO, idx),
                         PlanFamily.ACCESS,
@@ -1354,7 +1434,7 @@ class OperationPlanPass(Pass):
                         io_items.append(
                             GuardedCase(
                                 stmt_guard,
-                                IOItem(reference=ref_id, access_plan=item_op_id, is_input=False),
+                                IOItem(reference=ref_id, access_plan=item_op_id, is_input=is_input_io),
                                 (stmt.origin,),
                             )
                         )
@@ -1405,12 +1485,15 @@ class OperationPlanPass(Pass):
                 io_plan = IOPlan(
                     plan_id=plan_id,
                     guard=stmt_guard,
-                    direction=IODirection.WRITE,
+                    direction=_IO_DIRS[io_type],
                     controls=controls_gv,
                     items=items_gv,
                     format_source=fmt_gv,  # type: ignore[arg-type]
-                    namelist_entities=(),
+                    namelist_entities=tuple(nml_entities),
                     operation_plans=tuple(item_op_plans),
+                    io_type=io_type,
+                    resolved_format_text=resolved_fmt_text,
+                    hoisted_item_indices=tuple(hoisted_indices),
                 )
                 rec = WritePlanRecord(
                     plan_id=plan_id,

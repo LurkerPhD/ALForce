@@ -3166,3 +3166,139 @@ end subroutine ext_sub
     alloc_names = [np.emitted_name for np in program.names if np.name_kind is NameKind.ALLOCATED]
     assert "int_" in alloc_names
     assert "return_" in alloc_names
+
+
+def test_m9a_full_io_format_internal_file_open_read_write_inquire_runtime(tmp_path: Path) -> None:
+    """Verify M9.a FORMAT, internal file, OPEN/CLOSE/INQUIRE/REWIND/BACKSPACE/ENDFILE/FLUSH, and READ unit=5."""
+    import shutil
+    import subprocess
+
+    src = tmp_path / "m9a_io.f90"
+    src.write_text(
+        """\
+program main
+  implicit none
+  integer :: a, b, ios, l1, l2, u, iol
+  character(len=32) :: buf, dynfmt
+  logical :: ex, op
+  a = 42
+  b = 0
+  dynfmt = '(I4)'
+100 format('V=', I3)
+  write(buf, 100) a
+  read(buf(3:5), dynfmt) b
+  inquire(iolength=iol) a, b
+
+  open(newunit=u, status='scratch', form='formatted', iostat=ios)
+  write(u, '(I5)') 111
+  write(u, '(I5)') 222
+  flush(u)
+  rewind(u)
+  read(u, *) l1
+  read(u, *) l2
+  backspace(u)
+  read(u, *) l2
+  read(u, *, iostat=ios) l1
+  inquire(unit=u, exist=ex, opened=op)
+  close(u)
+  print *, trim(buf), b, iol, l1, l2, ex, op, (ios /= 0)
+end program main
+""",
+        encoding="utf-8",
+    )
+    ctx, res, _ = _run_bound_pipeline(src)
+    assert res.ok, res.diagnostics.errors()
+    cpp_src = ctx._emitted[str(src)]["cpp"]
+    cpp_path = tmp_path / "m9a_io.cpp"
+    h_path = tmp_path / "m9a_io.h"
+    cpp_path.write_text(cpp_src, encoding="utf-8")
+    h_path.write_text(ctx._emitted[str(src)]["h"], encoding="utf-8")
+    cpp_exe = tmp_path / "cpp_out"
+    comp = subprocess.run(
+        ["g++", "-std=c++17", "-I", str(REPO_ROOT / "src"), "-I", str(tmp_path), str(cpp_path), "-o", str(cpp_exe)],
+        capture_output=True,
+        text=True,
+    )
+    assert comp.returncode == 0, comp.stderr
+    cpp_run = subprocess.run([str(cpp_exe)], capture_output=True, text=True, check=True)
+    cpp_tokens = cpp_run.stdout.split()
+    assert cpp_tokens == ["V=", "42", "42", "8", "111", "222", "T", "T", "T"]
+
+    if shutil.which("gfortran"):
+        gf_exe = tmp_path / "gf_out"
+        subprocess.run(["gfortran", str(src), "-o", str(gf_exe)], check=True)
+        gf_run = subprocess.run([str(gf_exe)], capture_output=True, text=True, check=True)
+        assert cpp_tokens == gf_run.stdout.split()
+
+
+def test_m9a_namelist_and_write_eval_order_hoisting_runtime(tmp_path: Path) -> None:
+    """Verify M9.a NAMELIST I/O and IOPlan-driven WRITE argument hoisting against gfortran."""
+    import shutil
+    import subprocess
+
+    src = tmp_path / "m9a_nml.f90"
+    src.write_text(
+        """\
+module m9a_mod
+  implicit none
+  type :: pair_t
+    integer :: x, y
+  end type pair_t
+contains
+  integer function next_val(k)
+    integer, intent(inout) :: k
+    k = k + 10
+    next_val = k
+  end function next_val
+end module m9a_mod
+
+program main
+  use m9a_mod
+  implicit none
+  integer :: n, k
+  type(pair_t) :: p
+  namelist /my_nml/ n, p
+
+  k = 0
+  print *, next_val(k), next_val(k), k
+
+  n = 7
+  p%x = 11
+  p%y = 22
+  open(unit=12, status='scratch')
+  write(12, nml=my_nml)
+  rewind(12)
+  n = 0
+  p%x = 0
+  p%y = 0
+  read(12, nml=my_nml)
+  close(12)
+  print *, n, p%x, p%y
+end program main
+""",
+        encoding="utf-8",
+    )
+    ctx, res, _ = _run_bound_pipeline(src)
+    assert res.ok, res.diagnostics.errors()
+    cpp_src = ctx._emitted[str(src)]["cpp"]
+    assert "_f2c_io_tmp_" in cpp_src
+    cpp_path = tmp_path / "m9a_nml.cpp"
+    h_path = tmp_path / "m9a_nml.h"
+    cpp_path.write_text(cpp_src, encoding="utf-8")
+    h_path.write_text(ctx._emitted[str(src)]["h"], encoding="utf-8")
+    cpp_exe = tmp_path / "cpp_out"
+    comp = subprocess.run(
+        ["g++", "-std=c++17", "-I", str(REPO_ROOT / "src"), "-I", str(tmp_path), str(cpp_path), "-o", str(cpp_exe)],
+        capture_output=True,
+        text=True,
+    )
+    assert comp.returncode == 0, comp.stderr
+    cpp_run = subprocess.run([str(cpp_exe)], capture_output=True, text=True, check=True)
+    cpp_tokens = cpp_run.stdout.split()
+    assert cpp_tokens == ["10", "20", "20", "7", "11", "22"]
+
+    if shutil.which("gfortran"):
+        gf_exe = tmp_path / "gf_out"
+        subprocess.run(["gfortran", str(src), "-o", str(gf_exe)], check=True)
+        gf_run = subprocess.run([str(gf_exe)], capture_output=True, text=True, check=True)
+        assert cpp_tokens == gf_run.stdout.split()

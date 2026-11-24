@@ -1223,6 +1223,30 @@ class CollectedCrayPointerRecord:
     origin: OriginID
 
 
+@dataclass(frozen=True, slots=True)
+class CollectedFormatRecord:
+    """One FORMAT statement collected in a scope."""
+
+    scope_id: ScopeID
+    node_id: NodeID
+    label: int
+    format_string: str
+    guard: GuardID
+    origin: OriginID
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedNamelistRecord:
+    """One NAMELIST /group/ var1, ... declaration collected in a scope."""
+
+    scope_id: ScopeID
+    node_id: NodeID
+    group_name: str
+    member_names: tuple[str, ...]
+    guard: GuardID
+    origin: OriginID
+
+
 def interface_type_str_to_expr(raw_type: str, char_len: int = 0) -> IntrinsicTypeExpr | None:
     """Parse an InterfaceBlock type string (e.g. 'INTEGER', 'REAL(8)', 'CHARACTER') into IntrinsicTypeExpr."""
     t = raw_type.strip().upper()
@@ -1372,6 +1396,8 @@ class SemanticBuilder:
     _common_blocks: list[CollectedCommonBlockRecord] = field(default_factory=list)
     _equivalence_groups: list[CollectedEquivalenceGroupRecord] = field(default_factory=list)
     _cray_pointers: list[CollectedCrayPointerRecord] = field(default_factory=list)
+    _format_records: list[CollectedFormatRecord] = field(default_factory=list)
+    _namelist_records: list[CollectedNamelistRecord] = field(default_factory=list)
     _solved_data_actions: dict[EntityID, tuple[GuardedValue[StorageAction], ...]] = field(default_factory=dict)
     _save_evidence: dict[EntityID, tuple[GuardedValue[SaveEvidenceKind], ...]] = field(default_factory=dict)
     _exports: dict[PlanID, ExportPlan] = field(default_factory=dict)
@@ -1782,6 +1808,22 @@ class SemanticBuilder:
     def cray_pointers_for_scope(self, scope_id: ScopeID) -> tuple[CollectedCrayPointerRecord, ...]:
         self._require_open_read()
         return tuple(r for r in self._cray_pointers if r.scope_id == scope_id)
+
+    def add_format_record(self, rec: CollectedFormatRecord) -> None:
+        self._require_open_write("entities")
+        self._format_records.append(rec)
+
+    def format_records_for_scope(self, scope_id: ScopeID) -> tuple[CollectedFormatRecord, ...]:
+        self._require_open_read()
+        return tuple(r for r in self._format_records if r.scope_id == scope_id)
+
+    def add_namelist_record(self, rec: CollectedNamelistRecord) -> None:
+        self._require_open_write("entities")
+        self._namelist_records.append(rec)
+
+    def namelist_records_for_scope(self, scope_id: ScopeID) -> tuple[CollectedNamelistRecord, ...]:
+        self._require_open_read()
+        return tuple(r for r in self._namelist_records if r.scope_id == scope_id)
 
     def set_solved_data_actions(
         self, entity_id: EntityID, actions: tuple[GuardedValue[StorageAction], ...]

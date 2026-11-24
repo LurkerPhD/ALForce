@@ -1140,7 +1140,7 @@ def lower_bound_user_func_call(
                                   CppReturn(value_expr=CppVariableRef(name=buffer))],
                            return_type=CppNamedType(name=buffer_type))
     if result.kind is ResultKind.ARRAY_BUFFER:
-        if not isinstance(invocation, CppF2CAbiCall):
+        if not isinstance(invocation, (CppF2CAbiCall, CppFunctionCall)):
             raise ValueError("array result requires a Fortran ABI call")
         declarations = program.entity(result.entity).declarations
         shapes = [case for decl in declarations for case in decl.shape.cases

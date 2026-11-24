@@ -876,15 +876,25 @@ class SemanticSolvePass(Pass):
                 return True
             if stag in ("Literal", "IntLiteral", "RealLiteral", "CharLiteral", "LogicalLiteral"):
                 return True
-            for fld in sn.fields:
-                v = fld.value
+            def _walk_val(v: object) -> bool:
                 if isinstance(v, SourceChild):
-                    if not _spec_expr_is_resolvable(v.node_id, scope_id, guard):
+                    return _spec_expr_is_resolvable(v.node_id, scope_id, guard)
+                if isinstance(v, SourceActual):
+                    if isinstance(v.value, GuardedExpressionActual):
+                        return _walk_val(v.value.choice)
+                    return _spec_expr_is_resolvable(v.value.expression_node, scope_id, guard)
+                if isinstance(v, SourceSequenceValue):
+                    return all(_walk_val(item) for item in v.items)
+                if isinstance(v, SourceMappingValue):
+                    return all(_walk_val(entry.value) for entry in v.entries)
+                if isinstance(v, SourceChoice):
+                    return all(_walk_val(item) for alt in v.alternatives for item in alt.items)
+                return True
+
+            for fld in sn.fields:
+                for v in fld.items:
+                    if not _walk_val(v):
                         return False
-                elif isinstance(v, SourceSequenceValue):
-                    for item in v.items:
-                        if isinstance(item, SourceChild) and not _spec_expr_is_resolvable(item.node_id, scope_id, guard):
-                            return False
             return True
 
         def _solve_arm_type_cases(
@@ -2839,7 +2849,12 @@ class SemanticSolvePass(Pass):
                 if res_ac_t is None and elem_types:
                     cur_t = elem_types[0]
                     for nt in elem_types[1:]:
-                        if is_numeric(cur_t.category) and is_numeric(nt.category):
+                        if (
+                            isinstance(cur_t, IntrinsicTypeExpr)
+                            and isinstance(nt, IntrinsicTypeExpr)
+                            and is_numeric(cur_t.category)
+                            and is_numeric(nt.category)
+                        ):
                             pt = promote_numeric(cur_t, nt, int_w, real_w)
                             if pt is not None:
                                 cur_t = pt

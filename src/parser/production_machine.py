@@ -8,7 +8,7 @@ hash keys and can be walked without Python recursion.
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, field, fields as dataclass_fields, replace
+from dataclasses import dataclass, field, fields as dataclass_fields
 from enum import Enum
 from typing import Any, Callable, TypeAlias, cast
 
@@ -339,8 +339,17 @@ class LookaheadObservation:
             raise TypeError("registered grammar lookaheads return concrete booleans")
 
 
+class _EvolvableFrame:
+    """Zero-reflection slotted clone helper for immutable ProductionFrame subclasses."""
+
+    __slots__ = ()
+
+    def evolve(self, **changes: Any) -> Any:
+        return _evolve_slotted_frame(self, changes)
+
+
 @dataclass(frozen=True, slots=True)
-class ExpressionFrame:
+class ExpressionFrame(_EvolvableFrame):
     identity: FrameIdentity
     phase: ExpressionPhase
     stop_at_logical: bool
@@ -425,7 +434,7 @@ class ExpressionFrame:
 
 
 @dataclass(frozen=True, slots=True)
-class PrimaryFrame:
+class PrimaryFrame(_EvolvableFrame):
     identity: FrameIdentity
     phase: PrimaryPhase
     stop_at_logical: bool
@@ -559,7 +568,7 @@ class PrimaryFrame:
 
 
 @dataclass(frozen=True, slots=True)
-class LiteralFrame:
+class LiteralFrame(_EvolvableFrame):
     identity: FrameIdentity
     phase: LiteralPhase
     prefix: SyntaxTokenValue | None = None
@@ -574,7 +583,7 @@ class LiteralFrame:
 
 
 @dataclass(frozen=True, slots=True)
-class TypeKindFrame:
+class TypeKindFrame(_EvolvableFrame):
     identity: FrameIdentity
     phase: TypeKindPhase
     base_type: str
@@ -608,7 +617,7 @@ class TypeKindFrame:
 
 
 @dataclass(frozen=True, slots=True)
-class LengthValueFrame:
+class LengthValueFrame(_EvolvableFrame):
     identity: FrameIdentity
     phase: LengthValuePhase
     marker: SyntaxTokenValue | None = None
@@ -626,7 +635,7 @@ class LengthValueFrame:
 
 
 @dataclass(frozen=True, slots=True)
-class CharacterLengthFrame:
+class CharacterLengthFrame(_EvolvableFrame):
     identity: FrameIdentity
     phase: CharacterLengthPhase
     star: SyntaxTokenValue | None = None
@@ -666,7 +675,7 @@ class CharacterLengthFrame:
 
 
 @dataclass(frozen=True, slots=True)
-class ExpressionListFrame:
+class ExpressionListFrame(_EvolvableFrame):
     identity: FrameIdentity
     phase: ExpressionListPhase
     allow_implied_do: bool
@@ -716,7 +725,7 @@ class TypeParameterKeywordPhase(Enum):
 
 
 @dataclass(frozen=True, slots=True)
-class TypeParameterKeywordFrame:
+class TypeParameterKeywordFrame(_EvolvableFrame):
     identity: FrameIdentity
     phase: TypeParameterKeywordPhase
     name: SyntaxNameSyntax | None = None
@@ -734,7 +743,7 @@ class TypeParameterKeywordFrame:
 
 
 @dataclass(frozen=True, slots=True)
-class TypeSpecFrame:
+class TypeSpecFrame(_EvolvableFrame):
     identity: FrameIdentity
     phase: TypeSpecPhase
     base_tokens: tuple[SyntaxTokenValue, ...] = ()
@@ -1077,20 +1086,45 @@ _CONTROL_DEMAND_TYPES = (
 )
 
 
-_SYNTAX_VALUE_TYPES = (
+_SYNTAX_VALUE_TYPES: frozenset[type[Any]] = frozenset({
     SyntaxAbsent, SyntaxScalar, SyntaxSequence, SyntaxNode, SyntaxChoice,
     SyntaxTokenValue, SyntaxNameSyntax, NoKindSuffix, NumericKindSuffix,
     NamedKindSuffix, NumericCharacterKindPrefix, NamedCharacterKindPrefix,
     SyntaxActualArgumentSequence, SyntaxTypeParameterKeyword, SyntaxTypeParameter,
     SyntaxMissingTypeParameterValue,
-)
+})
 
-_PRODUCTION_PORT_VALUE_TYPES = (
-    *_SYNTAX_VALUE_TYPES,
+_SELECTOR_PORT_VALUE_TYPES: frozenset[type[Any]] = _SYNTAX_VALUE_TYPES | frozenset({
+    SelectorProductionResult,
+})
+
+_LIST_ITEM_PORT_VALUE_TYPES: frozenset[type[Any]] = _SYNTAX_VALUE_TYPES | frozenset({
+    ActualArgumentProductionResult,
+})
+
+_PRODUCTION_PORT_VALUE_TYPES: frozenset[type[Any]] = _SYNTAX_VALUE_TYPES | frozenset({
     ExpressionProductionResult,
     ActualArgumentProductionResult,
     SelectorProductionResult,
-)
+})
+
+_PRODUCTION_FRAME_TYPES: frozenset[type[Any]] = frozenset({
+    ExpressionFrame, PrimaryFrame, LiteralFrame, TypeKindFrame,
+    LengthValueFrame, CharacterLengthFrame, ExpressionListFrame,
+    TypeSpecFrame, TypeParameterKeywordFrame,
+})
+
+
+def _evolve_slotted_frame(frame: Any, changes: dict[str, Any]) -> Any:
+    """Clone a frozen slotted frame with *changes* without dataclasses.replace."""
+    cls = type(frame)
+    new_frame = object.__new__(cls)
+    for slot_name in cls.__slots__:
+        if slot_name in changes:
+            object.__setattr__(new_frame, slot_name, changes[slot_name])
+        else:
+            object.__setattr__(new_frame, slot_name, getattr(frame, slot_name))
+    return new_frame
 
 
 @dataclass(frozen=True, slots=True)
@@ -1641,6 +1675,7 @@ class MachineStackRecord:
     frame: ProductionFrame
     parent: MachineStackRef | None
     return_port: ReturnPortID
+    identity_ref: FrameRef
 
 
 @dataclass(frozen=True, slots=True)
@@ -1656,26 +1691,26 @@ class ProductionResume:
             raise TypeError("production resume requires a registered return port")
         if (self.caller is None) != (self.return_port is ReturnPortID.ROOT_RESULT):
             raise ValueError("root completion and root return port must agree")
-        if type(self.value) not in _PRODUCTION_PORT_VALUE_TYPES:
+        val_t = type(self.value)
+        if val_t not in _PRODUCTION_PORT_VALUE_TYPES:
             raise TypeError("production resume requires a registered typed port value")
         if (self.return_port is ReturnPortID.SELECTOR_VALUE
-                and type(self.value) not in _SYNTAX_VALUE_TYPES + (SelectorProductionResult,)):
+                and val_t not in _SELECTOR_PORT_VALUE_TYPES):
             raise TypeError(
                 f"{self.return_port.value} return port rejects "
-                f"{type(self.value).__name__}")
+                f"{val_t.__name__}")
         if (self.return_port is ReturnPortID.LIST_ITEM
-                and type(self.value) not in _SYNTAX_VALUE_TYPES + (
-                    ActualArgumentProductionResult,)):
+                and val_t not in _LIST_ITEM_PORT_VALUE_TYPES):
             raise TypeError(
                 f"{self.return_port.value} return port rejects "
-                f"{type(self.value).__name__}")
+                f"{val_t.__name__}")
         if (self.return_port not in (ReturnPortID.ROOT_RESULT,
                                      ReturnPortID.SELECTOR_VALUE,
                                      ReturnPortID.LIST_ITEM)
-                and type(self.value) not in _SYNTAX_VALUE_TYPES):
+                and val_t not in _SYNTAX_VALUE_TYPES):
             raise TypeError(
                 f"{self.return_port.value} return port rejects "
-                f"{type(self.value).__name__}")
+                f"{val_t.__name__}")
 
 
 def _iterative_state_hash(value: object) -> int:
@@ -1734,11 +1769,10 @@ class MachineStackTable:
         self,
         parent: MachineStackRef | None,
         frame: ProductionFrame,
+        *,
+        intern: bool = True,
     ) -> MachineStackRef:
-        if type(frame) not in (
-                ExpressionFrame, PrimaryFrame, LiteralFrame, TypeKindFrame,
-                LengthValueFrame, CharacterLengthFrame, ExpressionListFrame,
-                TypeSpecFrame, TypeParameterKeywordFrame):
+        if type(frame) not in _PRODUCTION_FRAME_TYPES:
             raise TypeError("runtime stack accepts registered production frames only")
         identity_ref = self.frame_table.intern(frame.identity)
         if identity_ref.scope != self.scope:
@@ -1750,16 +1784,17 @@ class MachineStackTable:
                 raise ValueError("root runtime frame must use the root result port")
         else:
             parent_record = self.record(parent)
-            parent_identity = self.frame_table.intern(parent_record.frame.identity)
-            if frame.identity.parent != parent_identity:
+            if frame.identity.parent != parent_record.identity_ref:
                 raise ValueError("child runtime frame identity omits its active parent")
-        key = (_iterative_state_hash(frame), parent, frame.identity.return_port)
-        for existing_frame, existing in self._by_state.get(key, ()):
-            if _iterative_state_equal(frame, existing_frame):
-                return existing
+        key: tuple[int, MachineStackRef | None, ReturnPortID] | None = None
+        if intern:
+            key = (_iterative_state_hash(frame), parent, frame.identity.return_port)
+            for existing_frame, existing in self._by_state.get(key, ()):
+                if _iterative_state_equal(frame, existing_frame):
+                    return existing
         reference = MachineStackRef(self.scope, len(self._records))
         record = MachineStackRecord(
-            reference, frame, parent, frame.identity.return_port)
+            reference, frame, parent, frame.identity.return_port, identity_ref)
         self._records.append(record)
         jumps: list[MachineStackRef] = []
         if parent is not None:
@@ -1773,35 +1808,46 @@ class MachineStackTable:
                 jumps.append(ancestors[level])
         self._jumps.append(tuple(jumps))
         self._depths.append(0 if parent is None else self._depths[parent.slot] + 1)
-        self._by_state.setdefault(key, []).append((frame, reference))
+        if key is not None:
+            self._by_state.setdefault(key, []).append((frame, reference))
         return reference
 
-    def update(self, reference: MachineStackRef, frame: ProductionFrame) -> MachineStackRef:
+    def update(
+        self,
+        reference: MachineStackRef,
+        frame: ProductionFrame,
+        *,
+        intern: bool = True,
+    ) -> MachineStackRef:
         record = self.record(reference)
         if type(frame) is not type(record.frame) or frame.identity != record.frame.identity:
             raise ValueError("runtime frame update must retain its production activation")
         parent = record.parent
         return_port = record.return_port
-        key = (_iterative_state_hash(frame), parent, return_port)
-        for existing_frame, existing in self._by_state.get(key, ()):
-            if _iterative_state_equal(frame, existing_frame):
-                return existing
+        key: tuple[int, MachineStackRef | None, ReturnPortID] | None = None
+        if intern:
+            key = (_iterative_state_hash(frame), parent, return_port)
+            for existing_frame, existing in self._by_state.get(key, ()):
+                if _iterative_state_equal(frame, existing_frame):
+                    return existing
         new_ref = MachineStackRef(self.scope, len(self._records))
-        new_record = MachineStackRecord(new_ref, frame, parent, return_port)
+        new_record = MachineStackRecord(
+            new_ref, frame, parent, return_port, record.identity_ref)
         self._records.append(new_record)
         self._jumps.append(self._jumps[reference.slot])
         self._depths.append(self._depths[reference.slot])
-        self._by_state.setdefault(key, []).append((frame, new_ref))
+        if key is not None:
+            self._by_state.setdefault(key, []).append((frame, new_ref))
         return new_ref
 
     def record(self, reference: MachineStackRef) -> MachineStackRecord:
-        if reference.scope != self.scope:
+        if reference.scope is not self.scope and reference.scope != self.scope:
             raise ValueError("runtime stack reference belongs to another source")
         try:
             record = self._records[reference.slot]
         except IndexError as error:
             raise ValueError("runtime stack reference is not registered") from error
-        if record.reference != reference:
+        if record.reference is not reference and record.reference != reference:
             raise ValueError("runtime stack reference does not match its record")
         return record
 
@@ -1903,6 +1949,95 @@ class MachineWorkItem:
         if self.completed and self.stack is not None:
             raise ValueError("completed work item cannot retain an active frame stack")
 
+    def _clone(
+        self,
+        *,
+        cursor: BranchCursor | None = None,
+        stack: MachineStackRef | None = ...,  # type: ignore[assignment]
+        active_guard: GuardID | None = None,
+        source_paths: tuple[tuple[SourceArmPathEntry, ...], ...] | None = None,
+        last_token: ReadToken | None = ...,  # type: ignore[assignment]
+        last_return: ProductionResume | None = ...,  # type: ignore[assignment]
+        control_answer: ControlAnswerGroup | None = ...,  # type: ignore[assignment]
+        lookahead_results: tuple[LookaheadObservation, ...] | None = None,
+        syntax_writes: tuple[SyntaxWriteResult, ...] | None = None,
+        diagnostics: tuple[EmitDiagnosticEffect, ...] | None = None,
+        completed: bool | None = None,
+        result: ProductionPortValue | None = ...,  # type: ignore[assignment]
+    ) -> MachineWorkItem:
+        obj = object.__new__(MachineWorkItem)
+        object.__setattr__(obj, "cursor", self.cursor if cursor is None else cursor)
+        object.__setattr__(obj, "stack", self.stack if stack is ... else stack)
+        object.__setattr__(obj, "active_guard", self.active_guard if active_guard is None else active_guard)
+        object.__setattr__(obj, "source_paths", self.source_paths if source_paths is None else source_paths)
+        object.__setattr__(obj, "last_token", self.last_token if last_token is ... else last_token)
+        object.__setattr__(obj, "last_return", self.last_return if last_return is ... else last_return)
+        object.__setattr__(obj, "control_answer", self.control_answer if control_answer is ... else control_answer)
+        object.__setattr__(obj, "lookahead_results", self.lookahead_results if lookahead_results is None else lookahead_results)
+        object.__setattr__(obj, "syntax_writes", self.syntax_writes if syntax_writes is None else syntax_writes)
+        object.__setattr__(obj, "diagnostics", self.diagnostics if diagnostics is None else diagnostics)
+        object.__setattr__(obj, "completed", self.completed if completed is None else completed)
+        object.__setattr__(obj, "result", self.result if result is ... else result)
+        return obj
+
+    def _with_stack(self, stack: MachineStackRef) -> MachineWorkItem:
+        obj = object.__new__(MachineWorkItem)
+        object.__setattr__(obj, "cursor", self.cursor)
+        object.__setattr__(obj, "stack", stack)
+        object.__setattr__(obj, "active_guard", self.active_guard)
+        object.__setattr__(obj, "source_paths", self.source_paths)
+        object.__setattr__(obj, "last_token", None)
+        object.__setattr__(obj, "last_return", None)
+        object.__setattr__(obj, "control_answer", None)
+        object.__setattr__(obj, "lookahead_results", self.lookahead_results)
+        object.__setattr__(obj, "syntax_writes", self.syntax_writes)
+        object.__setattr__(obj, "diagnostics", self.diagnostics)
+        object.__setattr__(obj, "completed", self.completed)
+        object.__setattr__(obj, "result", self.result)
+        return obj
+
+    def _with_token(
+        self,
+        cursor: BranchCursor,
+        token: ReadToken | None,
+        lookahead_results: tuple[LookaheadObservation, ...],
+    ) -> MachineWorkItem:
+        obj = object.__new__(MachineWorkItem)
+        object.__setattr__(obj, "cursor", cursor)
+        object.__setattr__(obj, "stack", self.stack)
+        object.__setattr__(obj, "active_guard", self.active_guard)
+        object.__setattr__(obj, "source_paths", self.source_paths)
+        object.__setattr__(obj, "last_token", token)
+        object.__setattr__(obj, "last_return", None)
+        object.__setattr__(obj, "control_answer", None)
+        object.__setattr__(obj, "lookahead_results", lookahead_results)
+        object.__setattr__(obj, "syntax_writes", self.syntax_writes)
+        object.__setattr__(obj, "diagnostics", self.diagnostics)
+        object.__setattr__(obj, "completed", self.completed)
+        object.__setattr__(obj, "result", self.result)
+        return obj
+
+    def _with_return(self, resume: ProductionResume) -> MachineWorkItem:
+        obj = object.__new__(MachineWorkItem)
+        object.__setattr__(obj, "cursor", self.cursor)
+        object.__setattr__(obj, "active_guard", self.active_guard)
+        object.__setattr__(obj, "source_paths", self.source_paths)
+        object.__setattr__(obj, "last_token", None)
+        object.__setattr__(obj, "last_return", resume)
+        object.__setattr__(obj, "control_answer", None)
+        object.__setattr__(obj, "lookahead_results", self.lookahead_results)
+        object.__setattr__(obj, "syntax_writes", self.syntax_writes)
+        object.__setattr__(obj, "diagnostics", self.diagnostics)
+        if resume.caller is None:
+            object.__setattr__(obj, "stack", None)
+            object.__setattr__(obj, "completed", True)
+            object.__setattr__(obj, "result", resume.value)
+        else:
+            object.__setattr__(obj, "stack", resume.caller)
+            object.__setattr__(obj, "completed", self.completed)
+            object.__setattr__(obj, "result", self.result)
+        return obj
+
 
 @dataclass(frozen=True, slots=True)
 class MachineEffectBatch:
@@ -1969,6 +2104,7 @@ class ProductionMachine:
         self.guards = guards
         self.initial_source_paths = initial_source_paths
         self.control_resolver = ControlDemandResolver(guards)
+        self._has_branched = False
 
     @staticmethod
     def project_completed_result(item: MachineWorkItem) -> Any:
@@ -2317,10 +2453,10 @@ class ProductionMachine:
         if type(token) is not ReadToken:
             raise TypeError("child identity requires the token anchoring its activation")
         cursor_token = item.cursor.peek()
-        if type(cursor_token) is not ReadToken or cursor_token != token:
+        if cursor_token is not token and (type(cursor_token) is not ReadToken or cursor_token != token):
             raise ValueError("child token is not the current token on its branch cursor")
-        if type(occurrence) is not tuple or any(
-                type(part) not in (str, int) for part in occurrence):
+        if type(occurrence) is not tuple or (occurrence and any(
+                type(part) not in (str, int) for part in occurrence)):
             raise TypeError("child occurrence must be a flat immutable scalar tuple")
         if token.source_id != self.stack_table.scope.source_id:
             raise ValueError("child token belongs to a different machine source")
@@ -2333,8 +2469,9 @@ class ProductionMachine:
         elif type(token.token) is not CanonicalLexicalToken:
             raise TypeError("canonical child token requires frozen lexical data")
 
-        caller = self.stack_table.record(item.stack).frame
-        caller_ref = self.frame_table.intern(caller.identity)
+        caller_rec = self.stack_table.record(item.stack)
+        caller = caller_rec.frame
+        caller_ref = caller_rec.identity_ref
         token_key = _token_activation_key(token)
         activation = ActivationAnchor(
             token.source_id,
@@ -2358,11 +2495,12 @@ class ProductionMachine:
         """Anchor a child before its first token, including a source choice."""
         if item.stack is None or call_site is CallSiteID.ROOT:
             raise ValueError("child activation requires an active parent and call site")
-        caller = self.stack_table.record(item.stack).frame
+        caller_rec = self.stack_table.record(item.stack)
+        caller = caller_rec.frame
         anchor = activation_for_cursor(item.cursor.current)
         return FrameIdentity(
             production, anchor, caller.identity.lexical_scope,
-            self.frame_table.intern(caller.identity), call_site,
+            caller_rec.identity_ref, call_site,
             ("child-cursor", call_site.value, production.value, *anchor.structural_key),
             _CALL_SITE_RETURN_PORT[call_site],
         )
@@ -2430,11 +2568,14 @@ class ProductionMachine:
         if not callable(step):
             raise TypeError("machine requires a production-kernel stepper")
         pending = deque(work_items)
+        if len(pending) > 1:
+            self._has_branched = True
         completed: list[MachineWorkItem] = []
         while pending:
             if len(pending) == 1:
                 item = pending.popleft()
             else:
+                self._has_branched = True
                 selected: int | None = None
                 for index, candidate in enumerate(pending):
                     resume = candidate.last_return
@@ -2495,11 +2636,10 @@ class ProductionMachine:
             if caller.frame.identity != effect.caller_continuation.identity:
                 raise ValueError("call effect continuation belongs to a different caller")
             updated_caller = self.stack_table.update(
-                item.stack, effect.caller_continuation)
-            child = self.stack_table.push(updated_caller, effect.child)
-            return MachineEffectBatch((replace(
-                item, stack=child, last_token=None, last_return=None,
-                control_answer=None),))
+                item.stack, effect.caller_continuation, intern=self._has_branched)
+            child = self.stack_table.push(
+                updated_caller, effect.child, intern=self._has_branched)
+            return MachineEffectBatch((item._with_stack(child),))
         if isinstance(effect, ContinueProductionEffect):
             if item.stack is None:
                 raise ValueError("a root-complete work item cannot continue a production")
@@ -2507,28 +2647,23 @@ class ProductionMachine:
             if (current.identity != effect.continuation.identity
                     or type(current) is not type(effect.continuation)):
                 raise ValueError("production continuation belongs to a different activation")
-            updated_stack = self.stack_table.update(item.stack, effect.continuation)
-            return MachineEffectBatch((replace(
-                item, stack=updated_stack, last_token=None, last_return=None,
-                control_answer=None),))
+            updated_stack = self.stack_table.update(
+                item.stack, effect.continuation, intern=self._has_branched)
+            return MachineEffectBatch((item._with_stack(updated_stack),))
         if isinstance(effect, ReturnValueEffect):
             if item.stack is None:
                 raise ValueError("a root-complete work item cannot return again")
             resume = self.stack_table.return_value(item.stack, effect.value)
-            if resume.caller is None:
-                return MachineEffectBatch((replace(
-                    item, stack=None, last_token=None, last_return=resume,
-                    control_answer=None, completed=True, result=resume.value),))
-            return MachineEffectBatch((replace(
-                item, stack=resume.caller, last_token=None, last_return=resume,
-                control_answer=None),))
+            return MachineEffectBatch((item._with_return(resume),))
         if isinstance(effect, NeedControlEffect):
             resolution = self.control_resolver.resolve(
                 effect.demand, item.active_guard,
                 current_token=item.last_token,
                 lookahead_results=item.lookahead_results)
-            return self._batch(tuple(replace(
-                item, active_guard=group.guard, control_answer=group,
+            if len(resolution.groups) > 1:
+                self._has_branched = True
+            return self._batch(tuple(item._clone(
+                active_guard=group.guard, control_answer=group,
                 source_paths=self._control_source_paths(item, group, resolution),
                 last_token=None, last_return=None)
                 for group in resolution.groups))
@@ -2536,20 +2671,20 @@ class ProductionMachine:
             updated = replace_syntax_field(
                 effect.owner, effect.port.field_key, effect.value)
             write = SyntaxWriteResult(effect.owner, effect.port, updated)
-            return MachineEffectBatch((replace(
-                item, syntax_writes=item.syntax_writes + (write,),
+            return MachineEffectBatch((item._clone(
+                syntax_writes=item.syntax_writes + (write,),
                 last_token=None, last_return=None, control_answer=None),))
         if isinstance(effect, EmitDiagnosticEffect):
-            return MachineEffectBatch((replace(
-                item, diagnostics=item.diagnostics + (effect,),
+            return MachineEffectBatch((item._clone(
+                diagnostics=item.diagnostics + (effect,),
                 last_token=None, last_return=None, control_answer=None),))
         if isinstance(effect, RecoverEffect):
             return self._recover(item, effect)
         if isinstance(effect, CompleteEffect):
             if item.stack is None or self.stack_table.record(item.stack).parent is not None:
                 raise ValueError("only the root production can complete the machine")
-            return MachineEffectBatch((replace(
-                item, stack=None, last_token=None, last_return=None,
+            return MachineEffectBatch((item._clone(
+                stack=None, last_token=None, last_return=None,
                 control_answer=None, completed=True),))
         raise AssertionError("registered production effect has no machine route")
 
@@ -2733,8 +2868,8 @@ class ProductionMachine:
                             sinks[action.sink].append(_ArrayScanOutcome(
                                 cursor, guard, paths, depth, False))
                         else:
-                            probe = replace(
-                                item, cursor=cursor, active_guard=guard, source_paths=paths)
+                            probe = item._clone(
+                                cursor=cursor, active_guard=guard, source_paths=paths)
                             for pair_guard, pair_paths, pair_tokens in self._scan_fixed(probe, 2):
                                 second = pair_tokens[1] if len(pair_tokens) > 1 else None
                                 found = (second is not None
@@ -2763,8 +2898,8 @@ class ProductionMachine:
             if self.guards.equivalent(coverage, item.active_guard) is Proof.YES:
                 previous = tuple(result for result in item.lookahead_results
                                  if result.lookahead is not lookahead)
-                return MachineEffectBatch((replace(
-                    item, last_token=None, last_return=None, control_answer=None,
+                return MachineEffectBatch((item._clone(
+                    last_token=None, last_return=None, control_answer=None,
                     lookahead_results=previous + (LookaheadObservation(
                         lookahead, scanned[0][2]),),
                 ),))
@@ -2773,8 +2908,8 @@ class ProductionMachine:
             observation = LookaheadObservation(lookahead, value)
             previous = tuple(result for result in item.lookahead_results
                              if result.lookahead is not lookahead)
-            produced.append(replace(
-                item, active_guard=guard, source_paths=paths,
+            produced.append(item._clone(
+                active_guard=guard, source_paths=paths,
                 last_token=None, last_return=None, control_answer=None,
                 lookahead_results=previous + (observation,),
             ))
@@ -2803,8 +2938,7 @@ class ProductionMachine:
             observation = LookaheadObservation(lookahead, value)
             previous = tuple(result for result in item.lookahead_results
                              if result.lookahead is not lookahead)
-            produced.append(replace(
-                item,
+            produced.append(item._clone(
                 active_guard=guard,
                 source_paths=paths,
                 last_token=None,
@@ -2825,10 +2959,11 @@ class ProductionMachine:
             current = pending.pop()
             observation = current.cursor.peek()
             if observation is None:
-                finished.append(replace(current, last_token=None,
-                                        last_return=None, control_answer=None))
+                finished.append(current._with_token(
+                    current.cursor, None, current.lookahead_results))
                 continue
             if isinstance(observation, CanonicalTokenChoice):
+                self._has_branched = True
                 for alternative in reversed(observation.alternatives):
                     domain = self.guards.and_(
                         current.active_guard,
@@ -2844,8 +2979,8 @@ class ProductionMachine:
                     selected_paths = (
                         matching_paths if matching_paths else tuple(
                             path + (entry,) for path in current.source_paths))
-                    pending.append(replace(
-                        current, cursor=branch, active_guard=domain,
+                    pending.append(current._clone(
+                        cursor=branch, active_guard=domain,
                         source_paths=selected_paths,
                         last_token=None, last_return=None, control_answer=None))
                 continue
@@ -2855,10 +2990,10 @@ class ProductionMachine:
                 token, cursor = observation, current.cursor
             if type(token) is not ReadToken:
                 raise TypeError("branch cursor returned an unregistered token result")
-            finished.append(replace(
-                current, cursor=cursor, last_token=token,
-                last_return=None, control_answer=None,
-                lookahead_results=(() if consume else current.lookahead_results)))
+            finished.append(current._with_token(
+                cursor, token, () if consume else current.lookahead_results))
+        if len(finished) == 1:
+            return MachineEffectBatch((finished[0],))
         return self._batch(tuple(finished))
 
     def _recover(
@@ -2872,10 +3007,11 @@ class ProductionMachine:
             current = pending.pop()
             observation = current.cursor.peek()
             if observation is None:
-                finished.append(replace(current, last_token=None,
-                                        last_return=None, control_answer=None))
+                finished.append(current._clone(last_token=None,
+                                               last_return=None, control_answer=None))
                 continue
             if isinstance(observation, CanonicalTokenChoice):
+                self._has_branched = True
                 for alternative in reversed(observation.alternatives):
                     domain = self.guards.and_(
                         current.active_guard,
@@ -2884,8 +3020,8 @@ class ProductionMachine:
                     if self.guards.satisfiable(domain) is Proof.NO:
                         continue
                     entry = SourceArmPathEntry(alternative.arm_id, alternative.guard)
-                    pending.append(replace(
-                        current, cursor=current.cursor.select(alternative),
+                    pending.append(current._clone(
+                        cursor=current.cursor.select(alternative),
                         active_guard=domain,
                         source_paths=tuple(path + (entry,)
                                            for path in current.source_paths),
@@ -2894,15 +3030,18 @@ class ProductionMachine:
             if not isinstance(observation, ReadToken):
                 raise TypeError("branch cursor returned an unregistered recovery token")
             if observation.kind in effect.synchronization_kinds:
-                finished.append(replace(current, last_token=observation,
-                                        last_return=None, control_answer=None))
+                finished.append(current._clone(last_token=observation,
+                                               last_return=None, control_answer=None))
                 continue
             _token, cursor = current.cursor.advance()
-            pending.append(replace(current, cursor=cursor, last_token=None,
-                                   last_return=None, control_answer=None))
+            pending.append(current._clone(cursor=cursor, last_token=None,
+                                          last_return=None, control_answer=None))
         return self._batch(tuple(finished))
 
     def _batch(self, items: tuple[MachineWorkItem, ...]) -> MachineEffectBatch:
+        if len(items) == 1:
+            return MachineEffectBatch(items)
+        self._has_branched = True
         items = self._join_return_port_choices(items)
         joined: dict[tuple[object, ...], MachineWorkItem] = {}
         order: list[tuple[object, ...]] = []
@@ -2922,8 +3061,7 @@ class ProductionMachine:
                     self.guards.or_(control.guard, item.control_answer.guard),
                     control.provenance + item.control_answer.provenance,
                 )
-            joined[key] = replace(
-                previous,
+            joined[key] = previous._clone(
                 active_guard=self.guards.or_(previous.active_guard, item.active_guard),
                 source_paths=previous.source_paths + item.source_paths,
                 control_answer=control,
@@ -3031,8 +3169,7 @@ class ProductionMachine:
                     )
                     first = group[0]
                     assert first.last_return is not None
-                    joined_item = replace(
-                        first,
+                    joined_item = first._clone(
                         cursor=cursors[key],
                         active_guard=self._factored_guard_union(tuple(
                             item.active_guard for item in group)),
@@ -3078,11 +3215,11 @@ class ProductionMachine:
         )
 
 
-_PRODUCTION_EFFECT_TYPES = (
+_PRODUCTION_EFFECT_TYPES: frozenset[type[Any]] = frozenset({
     ReadTokenEffect, ScanLookaheadEffect, CallProductionEffect,
     ContinueProductionEffect, ReturnValueEffect, NeedControlEffect, WriteSyntaxEffect,
     EmitDiagnosticEffect, RecoverEffect, CompleteEffect,
-)
+})
 
 
 @dataclass(frozen=True, slots=True)

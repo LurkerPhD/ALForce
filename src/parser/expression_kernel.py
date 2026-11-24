@@ -297,9 +297,9 @@ class ExpressionKernel:
                     raise ParseError(
                         "Invalid array-constructor type parameter", observation)
                 marker = SyntaxTokenValue.from_read_token(observation)
-                return ContinueProductionEffect(replace(frame, marker=marker))
+                return ContinueProductionEffect(frame.evolve(marker=marker))
             return _call_expression(
-                machine, item, replace(frame, phase=LengthValuePhase.WAIT_EXPRESSION),
+                machine, item, frame.evolve(phase=LengthValuePhase.WAIT_EXPRESSION),
                 observation,
                 CallSiteID.CHARACTER_LENGTH_VALUE, False, 0)
 
@@ -334,8 +334,7 @@ class ExpressionKernel:
                 if lookahead is None:
                     return ScanLookaheadEffect(LookaheadID.NAME_FOLLOWED_BY_EQUALS)
                 if lookahead.value is True:
-                    return ContinueProductionEffect(replace(
-                        frame, phase=TypeParameterKeywordPhase.NAME,
+                    return ContinueProductionEffect(frame.evolve( phase=TypeParameterKeywordPhase.NAME,
                         name=SyntaxNameSyntax(SyntaxTokenValue.from_read_token(observation))))
             return ReturnValueEffect(SyntaxSequence(()))
         if frame.phase is TypeParameterKeywordPhase.NAME:
@@ -343,14 +342,13 @@ class ExpressionKernel:
                 raise ValueError("type parameter keyword lost its name")
             if item.last_token is None or not _read_matches_syntax_token(item.last_token, frame.name.token):
                 return ReadTokenEffect(consume=True)
-            return ContinueProductionEffect(replace(frame, phase=TypeParameterKeywordPhase.EQUALS))
+            return ContinueProductionEffect(frame.evolve(phase=TypeParameterKeywordPhase.EQUALS))
         if frame.phase is TypeParameterKeywordPhase.EQUALS:
             if isinstance(observation, CanonicalTokenChoice):
                 return ReadTokenEffect(consume=False)
             if not isinstance(observation, ReadToken) or observation.value != "=":
                 raise ValueError("type parameter keyword has no equals token")
-            return ContinueProductionEffect(replace(
-                frame, phase=TypeParameterKeywordPhase.FINISH,
+            return ContinueProductionEffect(frame.evolve( phase=TypeParameterKeywordPhase.FINISH,
                 equals=SyntaxTokenValue.from_read_token(observation)))
         if frame.name is None or frame.equals is None:
             raise ValueError("type parameter keyword is incomplete")
@@ -376,14 +374,14 @@ class ExpressionKernel:
                 return ReadTokenEffect(consume=True)
             phase = (TypeSpecPhase.ENTER if frame.phase is TypeSpecPhase.PARAM_WAIT_CLOSE
                      else TypeSpecPhase.PARAM_ITEM)
-            return ContinueProductionEffect(replace(frame, phase=phase))
+            return ContinueProductionEffect(frame.evolve(phase=phase))
         if frame.phase is TypeSpecPhase.PARAM_ITEM:
             identity = machine.child_identity_at_cursor(
                 item, ProductionID.PARSE_TYPE_PARAMETER_KEYWORD,
                 CallSiteID.DERIVED_TYPE_PARAMETER_KEYWORD)
             return CallProductionEffect(
                 TypeParameterKeywordFrame(identity, TypeParameterKeywordPhase.ENTER),
-                identity.return_port, replace(frame, phase=TypeSpecPhase.PARAM_WAIT_KEYWORD))
+                identity.return_port, frame.evolve(phase=TypeSpecPhase.PARAM_WAIT_KEYWORD))
         if frame.phase is TypeSpecPhase.PARAM_WAIT_KEYWORD:
             if item.last_return is None or item.last_return.return_port is not ReturnPortID.SELECTOR_VALUE:
                 raise ValueError("type parameter keyword returned through the wrong port")
@@ -394,8 +392,7 @@ class ExpressionKernel:
                 clause = clause.items[0] if clause.items else SyntaxAbsent()
             if not isinstance(clause, (SyntaxTypeParameterKeyword, SyntaxAbsent, SyntaxChoice)):
                 raise TypeError("type parameter keyword returned invalid syntax")
-            return ContinueProductionEffect(replace(
-                frame, phase=TypeSpecPhase.PARAM_VALUE_READY, parameter_clause=clause))
+            return ContinueProductionEffect(frame.evolve( phase=TypeSpecPhase.PARAM_VALUE_READY, parameter_clause=clause))
         if frame.phase is TypeSpecPhase.PARAM_VALUE_READY:
             if isinstance(observation, CanonicalTokenChoice):
                 return ReadTokenEffect(consume=False)
@@ -406,7 +403,7 @@ class ExpressionKernel:
                 CallSiteID.DERIVED_TYPE_PARAMETER_VALUE, observation)
             return CallProductionEffect(
                 LengthValueFrame(identity, LengthValuePhase.ENTER), identity.return_port,
-                replace(frame, phase=TypeSpecPhase.PARAM_WAIT_EXPRESSION))
+                frame.evolve(phase=TypeSpecPhase.PARAM_WAIT_EXPRESSION))
         if frame.phase is TypeSpecPhase.PARAM_WAIT_EXPRESSION:
             if item.last_return is None or item.last_return.return_port is not ReturnPortID.SELECTOR_VALUE:
                 raise ValueError("type parameter expression returned through the wrong port")
@@ -416,8 +413,7 @@ class ExpressionKernel:
             keyword = frame.parameter_clause
             if not isinstance(keyword, (SyntaxTypeParameterKeyword, SyntaxAbsent, SyntaxChoice)):
                 raise ValueError("type parameter keyword clause is missing")
-            return ContinueProductionEffect(replace(
-                frame, phase=TypeSpecPhase.PARAM_SEPARATOR,
+            return ContinueProductionEffect(frame.evolve( phase=TypeSpecPhase.PARAM_SEPARATOR,
                 parameter_items=(*frame.parameter_items, SyntaxTypeParameter(keyword, value)),
                 parameter_clause=None, parameter_keyword=None, parameter_equals=None))
         if frame.phase is TypeSpecPhase.PARAM_SEPARATOR:
@@ -425,8 +421,7 @@ class ExpressionKernel:
                 return ReadTokenEffect(consume=False)
             if not isinstance(observation, ReadToken) or observation.value not in (",", ")"):
                 raise ValueError("type parameter requires a comma or closing parenthesis")
-            return ContinueProductionEffect(replace(
-                frame, phase=(TypeSpecPhase.PARAM_WAIT_COMMA if observation.value == ","
+            return ContinueProductionEffect(frame.evolve( phase=(TypeSpecPhase.PARAM_WAIT_COMMA if observation.value == ","
                               else TypeSpecPhase.PARAM_WAIT_CLOSE),
                 parameter_items=(*frame.parameter_items,
                                  SyntaxTokenValue.from_read_token(observation))))
@@ -436,8 +431,7 @@ class ExpressionKernel:
             if (item.last_return.return_port is not ReturnPortID.SELECTOR_VALUE
                     or type(item.last_return.value) is not SelectorProductionResult):
                 raise ValueError("array type selector returned through the wrong port")
-            return ContinueProductionEffect(replace(
-                frame, phase=TypeSpecPhase.ENTER, selector=item.last_return.value))
+            return ContinueProductionEffect(frame.evolve( phase=TypeSpecPhase.ENTER, selector=item.last_return.value))
         tokens = frame.base_tokens
         if item.last_token is not None:
             token = SyntaxTokenValue.from_read_token(item.last_token)
@@ -454,7 +448,7 @@ class ExpressionKernel:
                 return ReturnValueEffect(_array_constructor_type_spec(
                     tokens, frame.selector, frame.parameter_items))
             tokens = (*tokens, token)
-            return ContinueProductionEffect(replace(frame, base_tokens=tokens))
+            return ContinueProductionEffect(frame.evolve(base_tokens=tokens))
 
         if isinstance(observation, CanonicalTokenChoice):
             return ReadTokenEffect(consume=False)
@@ -468,8 +462,7 @@ class ExpressionKernel:
             and tokens[1].value == "(" and tokens[2].value.isidentifier())
         if (not frame.parameter_items and is_derived_prefix
                 and observation.kind is TokenKind.DELIMITER and observation.value == "("):
-            return ContinueProductionEffect(replace(
-                frame, phase=TypeSpecPhase.PARAM_OPEN,
+            return ContinueProductionEffect(frame.evolve( phase=TypeSpecPhase.PARAM_OPEN,
                 parameter_items=(SyntaxTokenValue.from_read_token(observation),)))
         if (frame.selector is None and len(tokens) == 1
                 and tokens[0].value.upper() in
@@ -490,7 +483,7 @@ class ExpressionKernel:
                 child = TypeKindFrame(identity, TypeKindPhase.ENTER, base)
             return CallProductionEffect(
                 child, identity.return_port,
-                replace(frame, phase=TypeSpecPhase.WAIT_SELECTOR))
+                frame.evolve(phase=TypeSpecPhase.WAIT_SELECTOR))
         depth = sum(token.value == "(" for token in tokens) - sum(
             token.value == ")" for token in tokens)
         if observation.kind is TokenKind.DELIMITER:
@@ -512,26 +505,24 @@ class ExpressionKernel:
                 if (item.last_token is not None
                         and _read_matches_syntax_token(item.last_token, frame.opening)):
                     return ContinueProductionEffect(
-                        replace(frame, phase=CharacterLengthPhase.PAREN_ITEM))
+                        frame.evolve(phase=CharacterLengthPhase.PAREN_ITEM))
                 return ReadTokenEffect(consume=True)
             if frame.star is not None:
                 if (item.last_token is not None
                         and _read_matches_syntax_token(item.last_token, frame.star)):
                     return ContinueProductionEffect(
-                        replace(frame, phase=CharacterLengthPhase.STAR_SUFFIX))
+                        frame.evolve(phase=CharacterLengthPhase.STAR_SUFFIX))
                 return ReadTokenEffect(consume=True)
             if (isinstance(observation, ReadToken)
                     and observation.kind is TokenKind.OPERATOR
                     and observation.value == "*"):
                 token = SyntaxTokenValue.from_read_token(observation)
-                return ContinueProductionEffect(replace(
-                    frame, star=token, syntax_items=(token,)))
+                return ContinueProductionEffect(frame.evolve( star=token, syntax_items=(token,)))
             if (isinstance(observation, ReadToken)
                     and observation.kind is TokenKind.DELIMITER
                     and observation.value == "("):
                 token = SyntaxTokenValue.from_read_token(observation)
-                return ContinueProductionEffect(replace(
-                    frame, opening=token, syntax_items=(token,)))
+                return ContinueProductionEffect(frame.evolve( opening=token, syntax_items=(token,)))
             return _return_character_length(frame)
 
         if frame.phase is CharacterLengthPhase.STAR_SUFFIX:
@@ -546,15 +537,13 @@ class ExpressionKernel:
                     and observation.kind in (
                         TokenKind.INTEGER_LIT, TokenKind.IDENTIFIER, TokenKind.KEYWORD)):
                 token = SyntaxTokenValue.from_read_token(observation)
-                return ContinueProductionEffect(replace(
-                    frame, length_value=token,
+                return ContinueProductionEffect(frame.evolve( length_value=token,
                     syntax_items=(*frame.syntax_items, token)))
             if (isinstance(observation, ReadToken)
                     and observation.kind is TokenKind.DELIMITER
                     and observation.value == "("):
                 token = SyntaxTokenValue.from_read_token(observation)
-                return ContinueProductionEffect(replace(
-                    frame, phase=CharacterLengthPhase.ENTER,
+                return ContinueProductionEffect(frame.evolve( phase=CharacterLengthPhase.ENTER,
                     opening=token, star_parens=True,
                     syntax_items=(*frame.syntax_items, token)))
             return _return_character_length(frame)
@@ -573,15 +562,13 @@ class ExpressionKernel:
                     and observation.kind is TokenKind.DELIMITER
                     and observation.value == ")"):
                 token = SyntaxTokenValue.from_read_token(observation)
-                return ContinueProductionEffect(replace(
-                    frame, phase=CharacterLengthPhase.WAIT_CLOSE,
+                return ContinueProductionEffect(frame.evolve( phase=CharacterLengthPhase.WAIT_CLOSE,
                     closing=token, syntax_items=(*frame.syntax_items, token)))
             if (isinstance(observation, ReadToken)
                     and observation.kind is TokenKind.DELIMITER
                     and observation.value == ","):
                 token = SyntaxTokenValue.from_read_token(observation)
-                return ContinueProductionEffect(replace(
-                    frame, phase=CharacterLengthPhase.WAIT_COMMA,
+                return ContinueProductionEffect(frame.evolve( phase=CharacterLengthPhase.WAIT_COMMA,
                     comma=token, syntax_items=(*frame.syntax_items, token)))
             if (isinstance(observation, ReadToken)
                     and observation.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)):
@@ -593,14 +580,12 @@ class ExpressionKernel:
                 category = observation.value.upper()
                 if lookahead.value is True and category in ("LEN", "KIND"):
                     name = SyntaxNameSyntax(SyntaxTokenValue.from_read_token(observation))
-                    return ContinueProductionEffect(replace(
-                        frame, phase=CharacterLengthPhase.WAIT_KEYWORD,
+                    return ContinueProductionEffect(frame.evolve( phase=CharacterLengthPhase.WAIT_KEYWORD,
                         keyword=name, category=category))
             if frame.length_value is not None and frame.kind_value is None:
                 return _call_expression(
                     machine, item,
-                    replace(
-                        frame,
+                    frame.evolve(
                         phase=CharacterLengthPhase.WAIT_VALUE,
                         category="KIND",
                     ),
@@ -608,7 +593,7 @@ class ExpressionKernel:
                     False, 0)
             return _call_len_value(
                 machine, item,
-                replace(frame, category="POSITIONAL"),
+                frame.evolve(category="POSITIONAL"),
                 cast(ReadToken, observation))
 
         if frame.phase is CharacterLengthPhase.WAIT_KEYWORD:
@@ -619,7 +604,7 @@ class ExpressionKernel:
             if (item.last_token is not None and _read_matches_syntax_token(
                     item.last_token, frame.keyword.token)):
                 return ContinueProductionEffect(
-                    replace(frame, phase=CharacterLengthPhase.WAIT_EQUALS))
+                    frame.evolve(phase=CharacterLengthPhase.WAIT_EQUALS))
             return ReadTokenEffect(consume=True)
 
         if frame.phase is CharacterLengthPhase.WAIT_EQUALS:
@@ -629,7 +614,7 @@ class ExpressionKernel:
                 if (item.last_token is not None and _read_matches_syntax_token(
                         item.last_token, frame.equals)):
                     return ContinueProductionEffect(
-                        replace(frame, phase=CharacterLengthPhase.WAIT_VALUE))
+                        frame.evolve(phase=CharacterLengthPhase.WAIT_VALUE))
                 return ReadTokenEffect(consume=True)
             if isinstance(observation, CanonicalTokenChoice):
                 return ReadTokenEffect(consume=False)
@@ -639,8 +624,7 @@ class ExpressionKernel:
                     and observation.kind is TokenKind.OPERATOR
                     and observation.value == "="):
                 token = SyntaxTokenValue.from_read_token(observation)
-                return ContinueProductionEffect(replace(
-                    frame, equals=token,
+                return ContinueProductionEffect(frame.evolve( equals=token,
                     syntax_items=(*frame.syntax_items, frame.keyword.token, token)))
             return _return_character_length(frame)
 
@@ -661,8 +645,7 @@ class ExpressionKernel:
                 else:
                     child_expression = _syntax_return(value)
                     child_syntax = child_expression
-                updated = replace(
-                    frame,
+                updated = frame.evolve(
                     phase=CharacterLengthPhase.PAREN_AFTER_VALUE,
                     length_value=(child_expression if frame.category in ("LEN", "POSITIONAL")
                                   else frame.length_value),
@@ -675,8 +658,7 @@ class ExpressionKernel:
             if frame.marker is not None:
                 if (item.last_token is not None and _read_matches_syntax_token(
                         item.last_token, frame.marker)):
-                    updated = replace(
-                        frame, phase=CharacterLengthPhase.PAREN_AFTER_VALUE,
+                    updated = frame.evolve( phase=CharacterLengthPhase.PAREN_AFTER_VALUE,
                         syntax_items=(*frame.syntax_items, frame.marker),
                         kind_value=SyntaxAbsent() if frame.category == "KIND"
                         else frame.kind_value,
@@ -690,10 +672,10 @@ class ExpressionKernel:
             if (frame.category == "KIND" and isinstance(observation, ReadToken)
                     and observation.kind is TokenKind.OPERATOR and observation.value == "*"):
                 token = SyntaxTokenValue.from_read_token(observation)
-                return ContinueProductionEffect(replace(frame, marker=token))
+                return ContinueProductionEffect(frame.evolve(marker=token))
             if frame.category == "KIND":
                 return _call_expression(
-                    machine, item, replace(frame, phase=CharacterLengthPhase.WAIT_VALUE),
+                    machine, item, frame.evolve(phase=CharacterLengthPhase.WAIT_VALUE),
                     cast(ReadToken, observation), CallSiteID.SELECTOR_EXPRESSION,
                     False, 0)
             return _call_len_value(machine, item, frame, cast(ReadToken, observation))
@@ -705,15 +687,13 @@ class ExpressionKernel:
                     and observation.kind is TokenKind.DELIMITER
                     and observation.value == ","):
                 token = SyntaxTokenValue.from_read_token(observation)
-                return ContinueProductionEffect(replace(
-                    frame, phase=CharacterLengthPhase.WAIT_COMMA,
+                return ContinueProductionEffect(frame.evolve( phase=CharacterLengthPhase.WAIT_COMMA,
                     comma=token, syntax_items=(*frame.syntax_items, token)))
             if (isinstance(observation, ReadToken)
                     and observation.kind is TokenKind.DELIMITER
                     and observation.value == ")"):
                 token = SyntaxTokenValue.from_read_token(observation)
-                return ContinueProductionEffect(replace(
-                    frame, phase=CharacterLengthPhase.WAIT_CLOSE,
+                return ContinueProductionEffect(frame.evolve( phase=CharacterLengthPhase.WAIT_CLOSE,
                     closing=token, syntax_items=(*frame.syntax_items, token)))
             return _return_character_length(frame)
 
@@ -722,8 +702,7 @@ class ExpressionKernel:
                 raise ValueError("character selector comma state lost its token")
             if (item.last_token is not None and _read_matches_syntax_token(
                     item.last_token, frame.comma)):
-                return ContinueProductionEffect(replace(
-                    frame, phase=CharacterLengthPhase.PAREN_ITEM, comma=None))
+                return ContinueProductionEffect(frame.evolve( phase=CharacterLengthPhase.PAREN_ITEM, comma=None))
             return ReadTokenEffect(consume=True)
 
         if frame.phase is CharacterLengthPhase.WAIT_CLOSE:
@@ -767,8 +746,8 @@ class ExpressionKernel:
                 current.pending_keyword if current.pending_keyword is not None else SyntaxAbsent(),
                 current.parenthesized,
             )
-            return ContinueProductionEffect(replace(
-                current, phase=ExpressionListPhase.SEPARATOR,
+            return ContinueProductionEffect(current.evolve(
+                phase=ExpressionListPhase.SEPARATOR,
                 items=(*current.items, actual), pending_keyword=None,
                 expression=None, parenthesized=False, lower=None,
                 range_upper=None, range_step=None, range_colon=None,
@@ -787,15 +766,13 @@ class ExpressionKernel:
             if observation.kind is TokenKind.DELIMITER and observation.value == ",":
                 return ReadTokenEffect(consume=True)
             if observation.kind is TokenKind.DELIMITER and observation.value == ":":
-                return ContinueProductionEffect(replace(
-                    frame, phase=ExpressionListPhase.WAIT_RANGE_UPPER,
+                return ContinueProductionEffect(frame.evolve( phase=ExpressionListPhase.WAIT_RANGE_UPPER,
                     lower=SyntaxAbsent(), range_colon=SyntaxTokenValue.from_read_token(observation),
                     pending_keyword=SyntaxAbsent(), parenthesized=False,
                 ))
             if (frame.allow_implied_do and observation.kind is TokenKind.DELIMITER
                     and observation.value == "("):
-                return call_item(replace(
-                    frame, phase=ExpressionListPhase.WAIT_ITEM,
+                return call_item(frame.evolve( phase=ExpressionListPhase.WAIT_ITEM,
                     pending_keyword=SyntaxAbsent(), parenthesized=False,
                 ), observation, implied_do=True)
             if frame.allow_keywords and observation.kind in (
@@ -805,8 +782,7 @@ class ExpressionKernel:
                 if lookahead is None:
                     return ScanLookaheadEffect(LookaheadID.NAME_FOLLOWED_BY_EQUALS)
                 if lookahead.value is True:
-                    return ContinueProductionEffect(replace(
-                        frame, phase=ExpressionListPhase.WAIT_KEYWORD_EQUALS,
+                    return ContinueProductionEffect(frame.evolve( phase=ExpressionListPhase.WAIT_KEYWORD_EQUALS,
                         pending_keyword=SyntaxNameSyntax(
                             SyntaxTokenValue.from_read_token(observation))))
             if (observation.kind in (
@@ -816,8 +792,7 @@ class ExpressionKernel:
                     TokenKind.HEX_LIT, TokenKind.OCTAL_LIT, TokenKind.BINARY_LIT)
                     or observation.kind is TokenKind.DELIMITER
                     and observation.value in ("(/", "[", "(")):
-                return call_item(replace(
-                    frame, phase=ExpressionListPhase.WAIT_ITEM,
+                return call_item(frame.evolve( phase=ExpressionListPhase.WAIT_ITEM,
                     pending_keyword=SyntaxAbsent(),
                     parenthesized=(observation.kind is TokenKind.DELIMITER
                                    and observation.value == "("),
@@ -835,8 +810,7 @@ class ExpressionKernel:
                 return ReturnValueEffect(SyntaxActualArgumentSequence(frame.items))
             if (isinstance(observation, ReadToken)
                     and observation.kind is TokenKind.OPERATOR and observation.value == "="):
-                return ContinueProductionEffect(replace(
-                    frame, phase=ExpressionListPhase.WAIT_KEYWORD_VALUE,
+                return ContinueProductionEffect(frame.evolve( phase=ExpressionListPhase.WAIT_KEYWORD_VALUE,
                 ))
             return ReturnValueEffect(SyntaxActualArgumentSequence(frame.items))
 
@@ -845,8 +819,7 @@ class ExpressionKernel:
                     and observation.kind is TokenKind.OPERATOR and observation.value == "="):
                 return ReadTokenEffect(consume=True)
             if isinstance(observation, ReadToken):
-                return call_item(replace(
-                    frame, phase=ExpressionListPhase.WAIT_ITEM,
+                return call_item(frame.evolve( phase=ExpressionListPhase.WAIT_ITEM,
                     parenthesized=(observation.kind is TokenKind.DELIMITER
                                    and observation.value == "("),
                 ), observation)
@@ -865,8 +838,7 @@ class ExpressionKernel:
             if (isinstance(observation, ReadToken)
                     and observation.kind is TokenKind.DELIMITER
                     and observation.value == ":"):
-                return ContinueProductionEffect(replace(
-                    frame, phase=ExpressionListPhase.WAIT_RANGE_UPPER,
+                return ContinueProductionEffect(frame.evolve( phase=ExpressionListPhase.WAIT_RANGE_UPPER,
                     lower=value, range_colon=SyntaxTokenValue.from_read_token(observation),
                 ))
             return append_item(frame, value)
@@ -882,13 +854,13 @@ class ExpressionKernel:
                 if item.last_return.return_port is not ReturnPortID.LIST_ITEM:
                     raise ValueError("range upper bound returned through the wrong port")
                 upper = _syntax_return(item.last_return.value)
-                current = replace(frame, range_upper=upper)
+                current = frame.evolve(range_upper=upper)
                 observation = item.cursor.peek()
                 if (isinstance(observation, ReadToken)
                         and observation.kind is TokenKind.DELIMITER
                         and observation.value == ":"):
-                    return ContinueProductionEffect(replace(
-                        current, phase=ExpressionListPhase.WAIT_RANGE_STEP,
+                    return ContinueProductionEffect(current.evolve(
+                        phase=ExpressionListPhase.WAIT_RANGE_STEP,
                         range_step_colon=SyntaxTokenValue.from_read_token(observation),
                     ))
                 return append_item(current, SyntaxSequence((
@@ -931,8 +903,7 @@ class ExpressionKernel:
         if frame.phase is ExpressionListPhase.SEPARATOR:
             if isinstance(observation, ReadToken) and observation.kind is TokenKind.DELIMITER \
                     and observation.value == ",":
-                return ContinueProductionEffect(replace(
-                    frame, phase=ExpressionListPhase.ENTER, just_comma=True,
+                return ContinueProductionEffect(frame.evolve( phase=ExpressionListPhase.ENTER, just_comma=True,
                 ))
             if isinstance(observation, CanonicalTokenChoice):
                 return ReadTokenEffect(consume=False)
@@ -950,27 +921,25 @@ class ExpressionKernel:
                 if (item.last_token is not None and _read_matches_syntax_token(
                         item.last_token, frame.opening)):
                     return ContinueProductionEffect(
-                        replace(frame, phase=TypeKindPhase.WAIT_OPEN))
+                        frame.evolve(phase=TypeKindPhase.WAIT_OPEN))
                 return ReadTokenEffect(consume=True)
             if frame.star is not None:
                 if (item.last_token is not None and _read_matches_syntax_token(
                         item.last_token, frame.star)):
                     return ContinueProductionEffect(
-                        replace(frame, phase=TypeKindPhase.WAIT_STAR_VALUE))
+                        frame.evolve(phase=TypeKindPhase.WAIT_STAR_VALUE))
                 return ReadTokenEffect(consume=True)
             if (isinstance(observation, ReadToken)
                     and observation.kind is TokenKind.DELIMITER
                     and observation.value == "("):
                 token = SyntaxTokenValue.from_read_token(observation)
-                return ContinueProductionEffect(replace(
-                    frame, opening=token,
+                return ContinueProductionEffect(frame.evolve( opening=token,
                     syntax_items=(token,)))
             if (isinstance(observation, ReadToken)
                     and observation.kind is TokenKind.OPERATOR
                     and observation.value == "*"):
                 token = SyntaxTokenValue.from_read_token(observation)
-                return ContinueProductionEffect(replace(
-                    frame, star=token,
+                return ContinueProductionEffect(frame.evolve( star=token,
                     syntax_items=(token,)))
             return self._return_type_kind(frame, SyntaxAbsent())
 
@@ -989,8 +958,7 @@ class ExpressionKernel:
                     return self._call_type_kind_selector(machine, item, frame)
                 name = SyntaxNameSyntax(SyntaxTokenValue.from_read_token(observation))
                 token = name.token
-                return ContinueProductionEffect(replace(
-                    frame, phase=TypeKindPhase.WAIT_KEYWORD, keyword=name,
+                return ContinueProductionEffect(frame.evolve( phase=TypeKindPhase.WAIT_KEYWORD, keyword=name,
                     syntax_items=(*frame.syntax_items, token)))
             return self._call_type_kind_selector(machine, item, frame)
 
@@ -1006,8 +974,7 @@ class ExpressionKernel:
                     and observation.kind is TokenKind.OPERATOR
                     and observation.value == "="):
                 token = SyntaxTokenValue.from_read_token(observation)
-                return ContinueProductionEffect(replace(
-                    frame, phase=TypeKindPhase.WAIT_EQUALS, equals=token,
+                return ContinueProductionEffect(frame.evolve( phase=TypeKindPhase.WAIT_EQUALS, equals=token,
                     syntax_items=(*frame.syntax_items, token)))
             return self._return_type_kind(frame, SyntaxAbsent())
 
@@ -1016,8 +983,7 @@ class ExpressionKernel:
                 raise ValueError("type-kind equals state has no source token")
             if (item.last_token is not None and _read_matches_syntax_token(
                     item.last_token, frame.equals)):
-                return ContinueProductionEffect(replace(
-                    frame, phase=TypeKindPhase.SELECTOR))
+                return ContinueProductionEffect(frame.evolve( phase=TypeKindPhase.SELECTOR))
             return ReadTokenEffect(consume=True)
 
         if frame.phase in (TypeKindPhase.SELECTOR, TypeKindPhase.WAIT_SELECTOR_VALUE):
@@ -1025,8 +991,7 @@ class ExpressionKernel:
                 if item.last_return.return_port is not ReturnPortID.SELECTOR_VALUE:
                     raise ValueError("type-kind expression returned through the wrong port")
                 value = _syntax_return(item.last_return.value)
-                return ContinueProductionEffect(replace(
-                    frame, phase=TypeKindPhase.WAIT_CLOSE, expression=value))
+                return ContinueProductionEffect(frame.evolve( phase=TypeKindPhase.WAIT_CLOSE, expression=value))
             return self._call_type_kind_selector(machine, item, frame)
 
         if frame.phase is TypeKindPhase.WAIT_CLOSE:
@@ -1043,11 +1008,10 @@ class ExpressionKernel:
                     and observation.kind is TokenKind.DELIMITER
                     and observation.value == ")"):
                 token = SyntaxTokenValue.from_read_token(observation)
-                return ContinueProductionEffect(replace(
-                    frame, closing=token,
+                return ContinueProductionEffect(frame.evolve( closing=token,
                     syntax_items=(*frame.syntax_items, token)))
             return self._return_type_kind(
-                replace(frame, phase=TypeKindPhase.RETURN),
+                frame.evolve(phase=TypeKindPhase.RETURN),
                 frame.expression if frame.expression is not None else SyntaxAbsent())
 
         if frame.phase is TypeKindPhase.WAIT_STAR_VALUE:
@@ -1059,8 +1023,7 @@ class ExpressionKernel:
             if (isinstance(observation, ReadToken)
                     and observation.kind is TokenKind.INTEGER_LIT):
                 token = SyntaxTokenValue.from_read_token(observation)
-                updated = replace(frame,
-                                  expression=token,
+                updated = frame.evolve(expression=token,
                                   syntax_items=(*frame.syntax_items, token))
                 return ContinueProductionEffect(updated)
             return self._return_type_kind(frame, SyntaxAbsent())
@@ -1096,7 +1059,7 @@ class ExpressionKernel:
             observation)
         child = ExpressionFrame(
             identity, ExpressionPhase.ENTER, False, 0)
-        continuation = replace(frame, phase=TypeKindPhase.SELECTOR)
+        continuation = frame.evolve(phase=TypeKindPhase.SELECTOR)
         return CallProductionEffect(child, identity.return_port, continuation)
 
     @staticmethod
@@ -1150,8 +1113,7 @@ class ExpressionKernel:
             )
             representative = completed[0]
             normalized_cursor = representative.cursor._normalized()
-            joined = replace(
-                representative,
+            joined = representative._clone(
                 cursor=normalized_cursor,
                 active_guard=source_choice.source_guard,
                 source_paths=tuple(path for item in completed
@@ -1190,8 +1152,7 @@ class ExpressionKernel:
                 if lookahead is None:
                     return ScanLookaheadEffect(LookaheadID.NEXT_TOKEN_KIND)
                 if lookahead.value is TokenKind.STRING_LIT:
-                    return ContinueProductionEffect(replace(
-                        frame,
+                    return ContinueProductionEffect(frame.evolve(
                         phase=LiteralPhase.WAIT_PREFIX,
                         prefix=SyntaxTokenValue.from_read_token(observation),
                     ))
@@ -1212,8 +1173,7 @@ class ExpressionKernel:
                 raise ValueError("character literal lost its kind prefix")
             if (item.last_token is not None
                     and _read_matches_syntax_token(item.last_token, frame.prefix)):
-                return ContinueProductionEffect(replace(
-                    frame, phase=LiteralPhase.WAIT_CHARACTER))
+                return ContinueProductionEffect(frame.evolve( phase=LiteralPhase.WAIT_CHARACTER))
             observation = item.cursor.peek()
             if (isinstance(observation, ReadToken)
                     and _read_matches_syntax_token(observation, frame.prefix)):
@@ -1250,8 +1210,7 @@ class ExpressionKernel:
             if lower is None:
                 raise ValueError("member section subscript lost its lower bound")
             bounds = (lower, upper) if step is None else (lower, upper, step)
-            return ContinueProductionEffect(replace(
-                current,
+            return ContinueProductionEffect(current.evolve(
                 phase=ExpressionPhase.WAIT_MEMBER_SEPARATOR,
                 member_indices=current.member_indices + (SyntaxSequence(bounds),),
                 member_range_lower=None,
@@ -1275,8 +1234,7 @@ class ExpressionKernel:
                 raise ValueError("expression resumed through the wrong primary port")
             if type(item.last_return.value) is SyntaxAbsent:
                 return self._return_expression(frame, item.last_return.value)
-            continuation = replace(
-                frame, phase=ExpressionPhase.OPERATOR,
+            continuation = frame.evolve( phase=ExpressionPhase.OPERATOR,
                 left=_syntax_return(item.last_return.value))
             return ContinueProductionEffect(continuation)
 
@@ -1285,8 +1243,7 @@ class ExpressionKernel:
             if token is not None and item.cursor.peek() != token:
                 if (token.kind is TokenKind.DELIMITER
                         and token.value in ("%", ".")):
-                    return ContinueProductionEffect(replace(
-                        frame,
+                    return ContinueProductionEffect(frame.evolve(
                         phase=ExpressionPhase.WAIT_MEMBER,
                         suffix=SyntaxTokenValue.from_read_token(token),
                     ))
@@ -1295,8 +1252,7 @@ class ExpressionKernel:
                 if precedence == 0:
                     return self._return_expression(
                         frame, frame.left if frame.left is not None else SyntaxAbsent())
-                continuation = replace(
-                    frame,
+                continuation = frame.evolve(
                     phase=ExpressionPhase.WAIT_RHS,
                     operator=SyntaxTokenValue.from_read_token(token),
                     right_min_precedence=precedence if op == "**" else precedence + 1,
@@ -1314,8 +1270,7 @@ class ExpressionKernel:
                 return ReadTokenEffect(consume=True)
             if (observation.kind is TokenKind.DELIMITER
                     and observation.value == "("):
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=ExpressionPhase.WAIT_SUBSTRING,
                     substring_phase=SubstringPhase.OPEN,
                     substring_open=SyntaxTokenValue.from_read_token(observation),
@@ -1351,22 +1306,19 @@ class ExpressionKernel:
                         and observation.kind is TokenKind.DELIMITER
                         and observation.value == "("):
                     opening = SyntaxTokenValue.from_read_token(observation)
-                    return ContinueProductionEffect(replace(
-                        frame,
+                    return ContinueProductionEffect(frame.evolve(
                         phase=ExpressionPhase.WAIT_MEMBER_ARGUMENT,
                         member_open=opening,
                         member_punctuation=(opening,),
                     ))
                 member = _member_access(frame.left, frame.suffix, frame.member_name)
-                return ContinueProductionEffect(replace(
-                    frame, phase=ExpressionPhase.OPERATOR, left=member,
+                return ContinueProductionEffect(frame.evolve( phase=ExpressionPhase.OPERATOR, left=member,
                     suffix=None, member_name=None,
                 ))
             observation = item.cursor.peek()
             if (isinstance(observation, ReadToken)
                     and observation.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)):
-                continuation = replace(
-                    frame,
+                continuation = frame.evolve(
                     member_name=SyntaxTokenValue.from_read_token(observation),
                 )
                 return ContinueProductionEffect(continuation)
@@ -1390,8 +1342,7 @@ class ExpressionKernel:
             if isinstance(observation, CanonicalTokenChoice):
                 return ReadTokenEffect(consume=False)
             if observation.kind is TokenKind.DELIMITER and observation.value == ")":
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=ExpressionPhase.WAIT_MEMBER_CLOSE,
                     member_close=SyntaxTokenValue.from_read_token(observation),
                     member_punctuation=frame.member_punctuation + (
@@ -1400,8 +1351,7 @@ class ExpressionKernel:
             if (observation.kind is TokenKind.DELIMITER
                     and observation.value == ":"):
                 colon = SyntaxTokenValue.from_read_token(observation)
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=ExpressionPhase.WAIT_MEMBER_RANGE_UPPER,
                     member_range_lower=SyntaxAbsent(),
                     member_range_colon=colon,
@@ -1413,15 +1363,13 @@ class ExpressionKernel:
                 if lookahead is None:
                     return ScanLookaheadEffect(LookaheadID.NAME_FOLLOWED_BY_EQUALS)
                 if lookahead.value is True:
-                    return ContinueProductionEffect(replace(
-                        frame,
+                    return ContinueProductionEffect(frame.evolve(
                         phase=ExpressionPhase.WAIT_MEMBER_KEYWORD_EQUALS,
                         member_pending_keyword=SyntaxNameSyntax(
                             SyntaxTokenValue.from_read_token(observation)),
                     ))
             return _call_expression(
-                machine, item, replace(
-                    frame,
+                machine, item, frame.evolve(
                     phase=ExpressionPhase.WAIT_MEMBER_EXPRESSION,
                     member_pending_keyword=SyntaxAbsent(),
                     member_parenthesized=(observation.kind is TokenKind.DELIMITER
@@ -1445,8 +1393,7 @@ class ExpressionKernel:
                     and observation.kind is TokenKind.OPERATOR
                     and observation.value == "="):
                 equals = SyntaxTokenValue.from_read_token(observation)
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=ExpressionPhase.WAIT_MEMBER_EXPRESSION,
                     member_punctuation=frame.member_punctuation + (keyword, equals),
                     member_parenthesized=False,
@@ -1466,7 +1413,7 @@ class ExpressionKernel:
                         return ReadTokenEffect(consume=True)
                     return self._return_expression(
                         frame, frame.left if frame.left is not None else SyntaxAbsent())
-                frame = replace(frame, member_equal_pending=False)
+                frame = frame.evolve(member_equal_pending=False)
             if item.last_return is not None:
                 if item.last_return.return_port is not ReturnPortID.MEMBER_SUFFIX:
                     raise ValueError("member argument returned through the wrong port")
@@ -1482,8 +1429,7 @@ class ExpressionKernel:
                 else:
                     arguments = frame.member_arguments
                     indices = frame.member_indices + (value,)
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=ExpressionPhase.WAIT_MEMBER_SEPARATOR,
                     member_arguments=arguments,
                     member_indices=indices,
@@ -1506,8 +1452,7 @@ class ExpressionKernel:
                 if not frame.member_indices:
                     raise ValueError("member section subscript has no lower expression")
                 colon = SyntaxTokenValue.from_read_token(observation)
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=ExpressionPhase.WAIT_MEMBER_RANGE_UPPER,
                     member_indices=frame.member_indices[:-1],
                     member_range_lower=frame.member_indices[-1],
@@ -1518,16 +1463,14 @@ class ExpressionKernel:
                     and observation.kind is TokenKind.DELIMITER
                     and observation.value == ","):
                 comma = SyntaxTokenValue.from_read_token(observation)
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=ExpressionPhase.WAIT_MEMBER_ARGUMENT,
                     member_punctuation=frame.member_punctuation + (comma,),
                 ))
             if (isinstance(observation, ReadToken)
                     and observation.kind is TokenKind.DELIMITER
                     and observation.value == ")"):
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=ExpressionPhase.WAIT_MEMBER_CLOSE,
                     member_close=SyntaxTokenValue.from_read_token(observation),
                     member_punctuation=frame.member_punctuation + (
@@ -1555,8 +1498,7 @@ class ExpressionKernel:
                         and observation.kind is TokenKind.DELIMITER
                         and observation.value == ":"):
                     step_colon = SyntaxTokenValue.from_read_token(observation)
-                    return ContinueProductionEffect(replace(
-                        frame,
+                    return ContinueProductionEffect(frame.evolve(
                         phase=ExpressionPhase.WAIT_MEMBER_RANGE_STEP,
                         member_range_upper=upper,
                         member_range_step_colon=step_colon,
@@ -1621,8 +1563,7 @@ class ExpressionKernel:
                     *(actual.expression for actual in frame.member_arguments),
                     tokens=(frame.suffix, frame.member_name, *frame.member_punctuation),
                 )
-                return ContinueProductionEffect(replace(
-                    frame, phase=ExpressionPhase.OPERATOR, left=node,
+                return ContinueProductionEffect(frame.evolve( phase=ExpressionPhase.OPERATOR, left=node,
                     suffix=None, member_name=None, member_open=None, member_close=None,
                     member_punctuation=(), member_pending_keyword=None,
                     member_arguments=(), member_indices=(),
@@ -1639,16 +1580,14 @@ class ExpressionKernel:
                     raise ValueError("substring suffix lost its opening delimiter")
                 if (item.last_token is not None
                         and _read_matches_syntax_token(item.last_token, frame.substring_open)):
-                    return ContinueProductionEffect(replace(
-                        frame, substring_phase=SubstringPhase.START))
+                    return ContinueProductionEffect(frame.evolve( substring_phase=SubstringPhase.START))
                 return ReadTokenEffect(consume=True)
 
             if frame.substring_phase is SubstringPhase.START:
                 if item.last_return is not None:
                     if item.last_return.return_port is not ReturnPortID.SUBSTRING_SUFFIX:
                         raise ValueError("substring start returned through the wrong port")
-                    return ContinueProductionEffect(replace(
-                        frame, substring_start=_syntax_return(item.last_return.value),
+                    return ContinueProductionEffect(frame.evolve( substring_start=_syntax_return(item.last_return.value),
                         substring_phase=SubstringPhase.COLON,
                     ))
                 observation = item.cursor.peek()
@@ -1657,8 +1596,7 @@ class ExpressionKernel:
                 if isinstance(observation, CanonicalTokenChoice):
                     return ReadTokenEffect(consume=False)
                 if observation.kind is TokenKind.DELIMITER and observation.value == ":":
-                    return ContinueProductionEffect(replace(
-                        frame, substring_start=SyntaxAbsent(),
+                    return ContinueProductionEffect(frame.evolve( substring_start=SyntaxAbsent(),
                         substring_phase=SubstringPhase.COLON,
                     ))
                 return _call_expression(
@@ -1672,24 +1610,21 @@ class ExpressionKernel:
                     if (isinstance(observation, ReadToken)
                             and observation.kind is TokenKind.DELIMITER
                             and observation.value == ":"):
-                        return ContinueProductionEffect(replace(
-                            frame,
+                        return ContinueProductionEffect(frame.evolve(
                             substring_colon=SyntaxTokenValue.from_read_token(observation),
                         ))
                     return ReturnValueEffect(SyntaxAbsent())
                 if (item.last_token is not None
                         and _read_matches_syntax_token(
                             item.last_token, frame.substring_colon)):
-                    return ContinueProductionEffect(replace(
-                        frame, substring_phase=SubstringPhase.END))
+                    return ContinueProductionEffect(frame.evolve( substring_phase=SubstringPhase.END))
                 return ReadTokenEffect(consume=True)
 
             if frame.substring_phase is SubstringPhase.END:
                 if item.last_return is not None:
                     if item.last_return.return_port is not ReturnPortID.SUBSTRING_SUFFIX:
                         raise ValueError("substring end returned through the wrong port")
-                    return ContinueProductionEffect(replace(
-                        frame, substring_end=_syntax_return(item.last_return.value),
+                    return ContinueProductionEffect(frame.evolve( substring_end=_syntax_return(item.last_return.value),
                         substring_phase=SubstringPhase.CLOSE,
                     ))
                 observation = item.cursor.peek()
@@ -1698,8 +1633,7 @@ class ExpressionKernel:
                 if isinstance(observation, CanonicalTokenChoice):
                     return ReadTokenEffect(consume=False)
                 if observation.kind is TokenKind.DELIMITER and observation.value == ")":
-                    return ContinueProductionEffect(replace(
-                        frame, substring_end=SyntaxAbsent(),
+                    return ContinueProductionEffect(frame.evolve( substring_end=SyntaxAbsent(),
                         substring_phase=SubstringPhase.CLOSE,
                         substring_close=SyntaxTokenValue.from_read_token(observation),
                     ))
@@ -1714,8 +1648,7 @@ class ExpressionKernel:
                     if (isinstance(observation, ReadToken)
                             and observation.kind is TokenKind.DELIMITER
                             and observation.value == ")"):
-                        return ContinueProductionEffect(replace(
-                            frame,
+                        return ContinueProductionEffect(frame.evolve(
                             substring_close=SyntaxTokenValue.from_read_token(observation),
                         ))
                     return ReturnValueEffect(SyntaxAbsent())
@@ -1737,8 +1670,7 @@ class ExpressionKernel:
                         tokens=(frame.substring_open, frame.substring_colon,
                                 frame.substring_close),
                     )
-                    return ContinueProductionEffect(replace(
-                        frame,
+                    return ContinueProductionEffect(frame.evolve(
                         phase=ExpressionPhase.OPERATOR,
                         left=node,
                         substring_phase=None,
@@ -1764,8 +1696,7 @@ class ExpressionKernel:
                      SyntaxField("right", right)),
                     frame.left, right, tokens=(frame.operator,),
                 )
-                return ContinueProductionEffect(replace(
-                    frame, phase=ExpressionPhase.OPERATOR,
+                return ContinueProductionEffect(frame.evolve( phase=ExpressionPhase.OPERATOR,
                     left=node, operator=None, right_min_precedence=0,
                     right_stops_at_comparison=False,
                 ))
@@ -1820,8 +1751,7 @@ class ExpressionKernel:
                 if observation.kind is TokenKind.INTEGER_LIT:
                     return _call_literal(machine, item, frame, observation)
                 if not frame.literal_prefix_checked:
-                    return ContinueProductionEffect(replace(
-                        frame, literal_prefix_checked=True))
+                    return ContinueProductionEffect(frame.evolve( literal_prefix_checked=True))
             return ReadTokenEffect(consume=True)
 
         if frame.phase is PrimaryPhase.WAIT_LITERAL:
@@ -1836,8 +1766,7 @@ class ExpressionKernel:
                 if item.last_return is not None:
                     if item.last_return.return_port is not ReturnPortID.PAREN_EXPRESSION:
                         raise ValueError("parenthesized expression returned on the wrong port")
-                    return ContinueProductionEffect(replace(
-                        frame, expression=_syntax_return(item.last_return.value)))
+                    return ContinueProductionEffect(frame.evolve( expression=_syntax_return(item.last_return.value)))
                 observation = item.cursor.peek()
                 if observation is None:
                     return ReturnValueEffect(SyntaxAbsent())
@@ -1852,16 +1781,14 @@ class ExpressionKernel:
             if (consumed is not None and item.cursor.peek() != consumed
                     and consumed.kind is TokenKind.DELIMITER
                     and consumed.value == ")"):
-                return ContinueProductionEffect(replace(
-                    frame, phase=PrimaryPhase.RETURN,
+                return ContinueProductionEffect(frame.evolve( phase=PrimaryPhase.RETURN,
                     expression=_parenthesized(
                         frame.expression, frame.introducer, frame.closing)))
             if (consumed is not None and item.cursor.peek() != consumed
                     and consumed.kind is TokenKind.DELIMITER
                     and consumed.value == ","):
                 if _inside_array_constructor_item(machine, item):
-                    return ContinueProductionEffect(replace(
-                        frame,
+                    return ContinueProductionEffect(frame.evolve(
                         phase=PrimaryPhase.WAIT_IMPLIED_DO_CONTROL,
                         separator=SyntaxTokenValue.from_read_token(consumed),
                         implied_do_tokens=(SyntaxTokenValue.from_read_token(consumed),),
@@ -1869,8 +1796,7 @@ class ExpressionKernel:
                         implied_do_body=(frame.expression if frame.expression is not None
                                          else SyntaxAbsent(),),
                     ))
-                return ContinueProductionEffect(replace(
-                    frame, phase=PrimaryPhase.WAIT_COMPLEX_IMAGINARY))
+                return ContinueProductionEffect(frame.evolve( phase=PrimaryPhase.WAIT_COMPLEX_IMAGINARY))
             observation = item.cursor.peek()
             if observation is None:
                 return ReturnValueEffect(frame.expression)
@@ -1878,13 +1804,11 @@ class ExpressionKernel:
                 return ReadTokenEffect(consume=False)
             if observation.kind is TokenKind.DELIMITER and observation.value == ")":
                 if frame.closing is None:
-                    return ContinueProductionEffect(replace(
-                        frame, closing=SyntaxTokenValue.from_read_token(observation)))
+                    return ContinueProductionEffect(frame.evolve( closing=SyntaxTokenValue.from_read_token(observation)))
                 return ReadTokenEffect(consume=True)
             if observation.kind is TokenKind.DELIMITER and observation.value == ",":
                 if _inside_array_constructor_item(machine, item):
-                    return ContinueProductionEffect(replace(
-                        frame,
+                    return ContinueProductionEffect(frame.evolve(
                         phase=PrimaryPhase.WAIT_IMPLIED_DO_CONTROL,
                         separator=SyntaxTokenValue.from_read_token(observation),
                         implied_do_tokens=(SyntaxTokenValue.from_read_token(observation),),
@@ -1892,8 +1816,7 @@ class ExpressionKernel:
                         implied_do_body=(frame.expression if frame.expression is not None
                                          else SyntaxAbsent(),),
                     ))
-                return ContinueProductionEffect(replace(
-                    frame, phase=PrimaryPhase.WAIT_COMPLEX_IMAGINARY,
+                return ContinueProductionEffect(frame.evolve( phase=PrimaryPhase.WAIT_COMPLEX_IMAGINARY,
                     separator=SyntaxTokenValue.from_read_token(observation),
                 ))
             return ReturnValueEffect(frame.expression)
@@ -1904,8 +1827,7 @@ class ExpressionKernel:
             if not frame.implied_do_separator_consumed:
                 if (item.last_token is not None
                         and _read_matches_syntax_token(item.last_token, frame.separator)):
-                    return ContinueProductionEffect(replace(
-                        frame, implied_do_separator_consumed=True))
+                    return ContinueProductionEffect(frame.evolve( implied_do_separator_consumed=True))
                 observation = item.cursor.peek()
                 if isinstance(observation, ReadToken) and _read_matches_syntax_token(
                         observation, frame.separator):
@@ -1916,8 +1838,7 @@ class ExpressionKernel:
             if lookahead is None:
                 return ScanLookaheadEffect(LookaheadID.IMPLIED_DO_CONTROL)
             if lookahead.value is not True:
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=PrimaryPhase.WAIT_IMPLIED_DO_BODY_ITEM,
                     separator=None,
                     implied_do_separator_consumed=False,
@@ -1926,8 +1847,7 @@ class ExpressionKernel:
             if (not isinstance(observation, ReadToken)
                     or observation.kind not in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)):
                 return ReturnValueEffect(SyntaxAbsent())
-            return ContinueProductionEffect(replace(
-                frame,
+            return ContinueProductionEffect(frame.evolve(
                 phase=PrimaryPhase.WAIT_IMPLIED_DO_EQUALS,
                 implied_do_var=SyntaxNameSyntax(
                     SyntaxTokenValue.from_read_token(observation)),
@@ -1939,8 +1859,7 @@ class ExpressionKernel:
             if item.last_return is not None:
                 if item.last_return.return_port is not ReturnPortID.LIST_ITEM:
                     raise ValueError("implied-do body item returned through the wrong port")
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=PrimaryPhase.WAIT_IMPLIED_DO_BODY_SEPARATOR,
                     implied_do_body=frame.implied_do_body + (
                         _syntax_return(item.last_return.value),),
@@ -1959,8 +1878,7 @@ class ExpressionKernel:
                     and observation.kind is TokenKind.DELIMITER
                     and observation.value == ","):
                 comma = SyntaxTokenValue.from_read_token(observation)
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=PrimaryPhase.WAIT_IMPLIED_DO_CONTROL,
                     separator=comma,
                     implied_do_tokens=frame.implied_do_tokens + (comma,),
@@ -1970,8 +1888,7 @@ class ExpressionKernel:
                     and observation.kind is TokenKind.DELIMITER
                     and observation.value == ")"
                     and len(frame.implied_do_body) == 2):
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=PrimaryPhase.WAIT_IMPLIED_DO_COMPLEX_CLOSE,
                     closing=SyntaxTokenValue.from_read_token(observation),
                 ))
@@ -2003,8 +1920,7 @@ class ExpressionKernel:
                     and observation.kind is TokenKind.OPERATOR
                     and observation.value == "="):
                 equals = SyntaxTokenValue.from_read_token(observation)
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=PrimaryPhase.WAIT_IMPLIED_DO_START,
                     implied_do_tokens=frame.implied_do_tokens + (equals,),
                     implied_do_equals_pending=True,
@@ -2021,14 +1937,12 @@ class ExpressionKernel:
                             and _read_matches_syntax_token(observation, expected_equals)):
                         return ReadTokenEffect(consume=True)
                     return ReturnValueEffect(SyntaxAbsent())
-                return ContinueProductionEffect(replace(
-                    frame, implied_do_equals_pending=False))
+                return ContinueProductionEffect(frame.evolve( implied_do_equals_pending=False))
             if frame.implied_do_start is None:
                 if item.last_return is not None:
                     if item.last_return.return_port is not ReturnPortID.SELECTOR_VALUE:
                         raise ValueError("implied-do start returned through the wrong port")
-                    return ContinueProductionEffect(replace(
-                        frame, implied_do_start=_syntax_return(item.last_return.value),
+                    return ContinueProductionEffect(frame.evolve( implied_do_start=_syntax_return(item.last_return.value),
                         phase=PrimaryPhase.WAIT_IMPLIED_DO_START_SEPARATOR,
                     ))
                 observation = item.cursor.peek()
@@ -2047,8 +1961,7 @@ class ExpressionKernel:
                 if (isinstance(observation, ReadToken)
                         and observation.kind is TokenKind.DELIMITER
                         and observation.value == ","):
-                    return ContinueProductionEffect(replace(
-                        frame,
+                    return ContinueProductionEffect(frame.evolve(
                         separator=SyntaxTokenValue.from_read_token(observation),
                         implied_do_tokens=frame.implied_do_tokens + (
                             SyntaxTokenValue.from_read_token(observation),),
@@ -2056,8 +1969,7 @@ class ExpressionKernel:
                 return ReturnValueEffect(SyntaxAbsent())
             if (item.last_token is not None
                     and _read_matches_syntax_token(item.last_token, frame.separator)):
-                return ContinueProductionEffect(replace(
-                    frame, phase=PrimaryPhase.WAIT_IMPLIED_DO_END,
+                return ContinueProductionEffect(frame.evolve( phase=PrimaryPhase.WAIT_IMPLIED_DO_END,
                 ))
             observation = item.cursor.peek()
             if isinstance(observation, ReadToken) and _read_matches_syntax_token(
@@ -2070,8 +1982,7 @@ class ExpressionKernel:
                 if item.last_return is not None:
                     if item.last_return.return_port is not ReturnPortID.SELECTOR_VALUE:
                         raise ValueError("implied-do end returned through the wrong port")
-                    return ContinueProductionEffect(replace(
-                        frame, implied_do_end=_syntax_return(item.last_return.value),
+                    return ContinueProductionEffect(frame.evolve( implied_do_end=_syntax_return(item.last_return.value),
                     ))
                 observation = item.cursor.peek()
                 if observation is None or isinstance(observation, CanonicalTokenChoice):
@@ -2084,8 +1995,7 @@ class ExpressionKernel:
             if (isinstance(observation, ReadToken)
                     and observation.kind is TokenKind.DELIMITER
                     and observation.value == ","):
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=PrimaryPhase.WAIT_IMPLIED_DO_STEP,
                     separator=SyntaxTokenValue.from_read_token(observation),
                     implied_do_step_started=False,
@@ -2094,8 +2004,7 @@ class ExpressionKernel:
             if (isinstance(observation, ReadToken)
                     and observation.kind is TokenKind.DELIMITER
                     and observation.value == ")"):
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=PrimaryPhase.WAIT_IMPLIED_DO_CLOSE,
                     closing=SyntaxTokenValue.from_read_token(observation),
                 ))
@@ -2108,23 +2017,20 @@ class ExpressionKernel:
                 if not frame.implied_do_separator_consumed:
                     if (item.last_token is not None
                             and _read_matches_syntax_token(item.last_token, frame.separator)):
-                        return ContinueProductionEffect(replace(
-                            frame, implied_do_separator_consumed=True))
+                        return ContinueProductionEffect(frame.evolve( implied_do_separator_consumed=True))
                     observation = item.cursor.peek()
                     if isinstance(observation, ReadToken) and _read_matches_syntax_token(
                             observation, frame.separator):
                         return ReadTokenEffect(consume=True)
                     return ReturnValueEffect(SyntaxAbsent())
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     implied_do_step_started=True,
                     implied_do_tokens=frame.implied_do_tokens + (frame.separator,),
                 ))
             if item.last_return is not None:
                 if item.last_return.return_port is not ReturnPortID.SELECTOR_VALUE:
                     raise ValueError("implied-do step returned through the wrong port")
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     implied_do_step=_syntax_return(item.last_return.value),
                     phase=PrimaryPhase.WAIT_IMPLIED_DO_CLOSE,
                 ))
@@ -2145,8 +2051,7 @@ class ExpressionKernel:
                 if (isinstance(observation, ReadToken)
                         and observation.kind is TokenKind.DELIMITER
                         and observation.value == ")"):
-                    return ContinueProductionEffect(replace(
-                        frame, closing=SyntaxTokenValue.from_read_token(observation)))
+                    return ContinueProductionEffect(frame.evolve( closing=SyntaxTokenValue.from_read_token(observation)))
                 return ReturnValueEffect(SyntaxAbsent())
             if (item.last_token is not None
                     and _read_matches_syntax_token(item.last_token, frame.closing)):
@@ -2184,8 +2089,7 @@ class ExpressionKernel:
                 if item.last_return is not None:
                     if item.last_return.return_port is not ReturnPortID.COMPLEX_IMAGINARY:
                         raise ValueError("complex imaginary expression returned on wrong port")
-                    return ContinueProductionEffect(replace(
-                        frame, imaginary=_syntax_return(item.last_return.value)))
+                    return ContinueProductionEffect(frame.evolve( imaginary=_syntax_return(item.last_return.value)))
                 observation = item.cursor.peek()
                 if observation is None:
                     return ReturnValueEffect(SyntaxAbsent())
@@ -2202,8 +2106,7 @@ class ExpressionKernel:
                     and consumed.value == ")"):
                 if frame.expression is None:
                     raise ValueError("complex primary lost its real expression")
-                return ContinueProductionEffect(replace(
-                    frame, phase=PrimaryPhase.RETURN,
+                return ContinueProductionEffect(frame.evolve( phase=PrimaryPhase.RETURN,
                     expression=_complex_literal(
                         frame.expression, frame.imaginary,
                         frame.introducer, frame.separator, frame.closing),
@@ -2213,8 +2116,7 @@ class ExpressionKernel:
                     and observation.kind is TokenKind.DELIMITER
                     and observation.value == ")"):
                 if frame.closing is None:
-                    return ContinueProductionEffect(replace(
-                        frame, closing=SyntaxTokenValue.from_read_token(observation)))
+                    return ContinueProductionEffect(frame.evolve( closing=SyntaxTokenValue.from_read_token(observation)))
                 return ReadTokenEffect(consume=True)
             if isinstance(observation, CanonicalTokenChoice):
                 return ReadTokenEffect(consume=False)
@@ -2227,8 +2129,7 @@ class ExpressionKernel:
                 expected = frame.name_parts[frame.name_consumed]
                 if (item.last_token is not None
                         and _read_matches_syntax_token(item.last_token, expected)):
-                    return ContinueProductionEffect(replace(
-                        frame, name_consumed=frame.name_consumed + 1))
+                    return ContinueProductionEffect(frame.evolve( name_consumed=frame.name_consumed + 1))
                 observation = item.cursor.peek()
                 if (isinstance(observation, ReadToken)
                         and _read_matches_syntax_token(observation, expected)):
@@ -2241,8 +2142,7 @@ class ExpressionKernel:
             if (isinstance(observation, ReadToken)
                     and observation.kind in (
                         TokenKind.IDENTIFIER, TokenKind.KEYWORD, TokenKind.INTEGER_LIT)):
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     name_parts=frame.name_parts + (
                         SyntaxTokenValue.from_read_token(observation),),
                 ))
@@ -2250,8 +2150,7 @@ class ExpressionKernel:
             if (isinstance(observation, ReadToken)
                     and observation.kind is TokenKind.DELIMITER
                     and observation.value == "("):
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=PrimaryPhase.WAIT_CALL_OPEN,
                     call_name=primary_name,
                 ))
@@ -2270,16 +2169,14 @@ class ExpressionKernel:
                 if lookahead is None:
                     return ScanLookaheadEffect(LookaheadID.ARRAY_CONSTRUCTOR_TYPE_SPEC)
                 if lookahead.value is True:
-                    return ContinueProductionEffect(replace(
-                        frame, phase=PrimaryPhase.WAIT_ARRAY_TYPE_SPEC,
+                    return ContinueProductionEffect(frame.evolve( phase=PrimaryPhase.WAIT_ARRAY_TYPE_SPEC,
                         array_type_checked=True,
                     ))
-                return ContinueProductionEffect(replace(frame, array_type_checked=True))
+                return ContinueProductionEffect(frame.evolve(array_type_checked=True))
             if item.last_return is not None:
                 if item.last_return.return_port is not ReturnPortID.LIST_ITEM:
                     raise ValueError("array value returned through the wrong list port")
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=PrimaryPhase.WAIT_ARRAY_SEPARATOR,
                     array_values=frame.array_values + (
                         _syntax_return(item.last_return.value),),
@@ -2291,8 +2188,7 @@ class ExpressionKernel:
                 return ReadTokenEffect(consume=False)
             if (observation.kind is TokenKind.DELIMITER
                     and observation.value == frame.array_close_spelling):
-                return ContinueProductionEffect(replace(
-                    frame, phase=PrimaryPhase.WAIT_ARRAY_CLOSE,
+                return ContinueProductionEffect(frame.evolve( phase=PrimaryPhase.WAIT_ARRAY_CLOSE,
                     array_close=SyntaxTokenValue.from_read_token(observation),
                 ))
             return _call_expression(
@@ -2307,8 +2203,7 @@ class ExpressionKernel:
                 type_spec = _syntax_return(item.last_return.value)
                 if type(type_spec) is SyntaxAbsent:
                     return ReturnValueEffect(SyntaxAbsent())
-                return ContinueProductionEffect(replace(
-                    frame, phase=PrimaryPhase.WAIT_ARRAY_VALUE,
+                return ContinueProductionEffect(frame.evolve( phase=PrimaryPhase.WAIT_ARRAY_VALUE,
                     array_type_tokens=(), array_type_spec=type_spec,
                 ))
             observation = item.cursor.peek()
@@ -2320,15 +2215,14 @@ class ExpressionKernel:
             child = TypeSpecFrame(identity, TypeSpecPhase.ENTER)
             return CallProductionEffect(
                 child, identity.return_port,
-                replace(frame, phase=PrimaryPhase.WAIT_ARRAY_TYPE_SPEC))
+                frame.evolve(phase=PrimaryPhase.WAIT_ARRAY_TYPE_SPEC))
 
         if frame.phase is PrimaryPhase.WAIT_ARRAY_SEPARATOR:
             consumed = item.last_token
             if (consumed is not None and item.cursor.peek() != consumed
                     and consumed.kind is TokenKind.DELIMITER
                     and consumed.value == ","):
-                return ContinueProductionEffect(replace(
-                    frame, phase=PrimaryPhase.WAIT_ARRAY_VALUE))
+                return ContinueProductionEffect(frame.evolve( phase=PrimaryPhase.WAIT_ARRAY_VALUE))
             observation = item.cursor.peek()
             if isinstance(observation, CanonicalTokenChoice):
                 return ReadTokenEffect(consume=False)
@@ -2339,8 +2233,7 @@ class ExpressionKernel:
             if (isinstance(observation, ReadToken)
                     and observation.kind is TokenKind.DELIMITER
                     and observation.value == frame.array_close_spelling):
-                return ContinueProductionEffect(replace(
-                    frame, phase=PrimaryPhase.WAIT_ARRAY_CLOSE,
+                return ContinueProductionEffect(frame.evolve( phase=PrimaryPhase.WAIT_ARRAY_CLOSE,
                     array_close=SyntaxTokenValue.from_read_token(observation),
                 ))
             return ReturnValueEffect(SyntaxAbsent())
@@ -2370,15 +2263,13 @@ class ExpressionKernel:
                 if (isinstance(observation, ReadToken)
                         and observation.kind is TokenKind.DELIMITER
                         and observation.value == "("):
-                    return ContinueProductionEffect(replace(
-                        frame,
+                    return ContinueProductionEffect(frame.evolve(
                         call_open=SyntaxTokenValue.from_read_token(observation),
                     ))
                 return ReturnValueEffect(SyntaxAbsent())
             if item.last_token is not None and _read_matches_syntax_token(
                     item.last_token, frame.call_open):
-                return ContinueProductionEffect(replace(
-                    frame, phase=PrimaryPhase.WAIT_CALL_ARGUMENT,
+                return ContinueProductionEffect(frame.evolve( phase=PrimaryPhase.WAIT_CALL_ARGUMENT,
                     call_parenthesized=False,
                     call_parenthesized_checked=False))
             return ReadTokenEffect(consume=True)
@@ -2392,13 +2283,11 @@ class ExpressionKernel:
             if isinstance(observation, CanonicalTokenChoice):
                 return ReadTokenEffect(consume=False)
             if observation.kind is TokenKind.DELIMITER and observation.value == ")":
-                return ContinueProductionEffect(replace(
-                    frame, phase=PrimaryPhase.WAIT_CALL_CLOSE,
+                return ContinueProductionEffect(frame.evolve( phase=PrimaryPhase.WAIT_CALL_CLOSE,
                     closing=SyntaxTokenValue.from_read_token(observation),
                 ))
             if observation.kind is TokenKind.DELIMITER and observation.value == ":":
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=PrimaryPhase.WAIT_CALL_RANGE_COLON,
                     array_ref=True,
                     array_dimensions=frame.array_dimensions + tuple(
@@ -2414,19 +2303,16 @@ class ExpressionKernel:
             if lookahead is None:
                 if observation.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                     return ScanLookaheadEffect(LookaheadID.NAME_FOLLOWED_BY_EQUALS)
-                return ContinueProductionEffect(replace(
-                    frame, phase=PrimaryPhase.WAIT_CALL_EXPRESSION,
+                return ContinueProductionEffect(frame.evolve( phase=PrimaryPhase.WAIT_CALL_EXPRESSION,
                     call_keyword=SyntaxAbsent(),
                 ))
             if lookahead.value is True:
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=PrimaryPhase.WAIT_CALL_KEYWORD_NAME,
                     call_keyword=SyntaxNameSyntax(
                         SyntaxTokenValue.from_read_token(observation)),
                 ))
-            return ContinueProductionEffect(replace(
-                frame, phase=PrimaryPhase.WAIT_CALL_EXPRESSION,
+            return ContinueProductionEffect(frame.evolve( phase=PrimaryPhase.WAIT_CALL_EXPRESSION,
                 call_keyword=SyntaxAbsent(),
             ))
 
@@ -2436,8 +2322,7 @@ class ExpressionKernel:
             if (item.last_token is not None
                     and _read_matches_syntax_token(
                         item.last_token, frame.call_keyword.token)):
-                return ContinueProductionEffect(replace(
-                    frame, phase=PrimaryPhase.WAIT_CALL_KEYWORD_EQUALS))
+                return ContinueProductionEffect(frame.evolve( phase=PrimaryPhase.WAIT_CALL_KEYWORD_EQUALS))
             observation = item.cursor.peek()
             if (isinstance(observation, ReadToken)
                     and _read_matches_syntax_token(
@@ -2449,8 +2334,7 @@ class ExpressionKernel:
             consumed = item.last_token
             if (consumed is not None and consumed.kind is TokenKind.OPERATOR
                     and consumed.value == "=" and item.cursor.peek() != consumed):
-                return ContinueProductionEffect(replace(
-                    frame, phase=PrimaryPhase.WAIT_CALL_EXPRESSION))
+                return ContinueProductionEffect(frame.evolve( phase=PrimaryPhase.WAIT_CALL_EXPRESSION))
             observation = item.cursor.peek()
             if (isinstance(observation, ReadToken)
                     and observation.kind is TokenKind.OPERATOR
@@ -2468,8 +2352,7 @@ class ExpressionKernel:
                     raise ValueError("call actual did not retain keyword presence")
                 actual = ActualArgumentProductionResult(
                     expression, keyword, frame.call_parenthesized)
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=PrimaryPhase.WAIT_CALL_SEPARATOR,
                     actuals=frame.actuals + (actual,),
                     call_keyword=None,
@@ -2482,8 +2365,7 @@ class ExpressionKernel:
             if isinstance(observation, CanonicalTokenChoice):
                 return ReadTokenEffect(consume=False)
             if not frame.call_parenthesized_checked:
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     call_parenthesized=(
                         observation.kind is TokenKind.DELIMITER
                         and observation.value == "("),
@@ -2499,8 +2381,7 @@ class ExpressionKernel:
             if (consumed is not None and item.cursor.peek() != consumed
                     and consumed.kind is TokenKind.DELIMITER
                     and consumed.value == ","):
-                return ContinueProductionEffect(replace(
-                    frame, phase=PrimaryPhase.WAIT_CALL_ARGUMENT))
+                return ContinueProductionEffect(frame.evolve( phase=PrimaryPhase.WAIT_CALL_ARGUMENT))
             observation = item.cursor.peek()
             if isinstance(observation, CanonicalTokenChoice):
                 return ReadTokenEffect(consume=False)
@@ -2509,8 +2390,7 @@ class ExpressionKernel:
                     and observation.value == ":"):
                 if not frame.actuals or isinstance(frame.actuals[-1].keyword, SyntaxNameSyntax):
                     return ReturnValueEffect(SyntaxAbsent())
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=PrimaryPhase.WAIT_CALL_RANGE_COLON,
                     array_ref=True,
                     array_dimensions=frame.array_dimensions + tuple(
@@ -2527,8 +2407,7 @@ class ExpressionKernel:
                 if frame.array_ref:
                     if not frame.actuals:
                         return ReturnValueEffect(SyntaxAbsent())
-                    return ContinueProductionEffect(replace(
-                        frame,
+                    return ContinueProductionEffect(frame.evolve(
                         phase=PrimaryPhase.WAIT_CALL_RANGE_COMMA,
                         separator=SyntaxTokenValue.from_read_token(observation),
                         array_dimensions=frame.array_dimensions + (
@@ -2540,16 +2419,14 @@ class ExpressionKernel:
                     and observation.kind is TokenKind.DELIMITER
                     and observation.value == ")"):
                 if frame.array_ref and frame.actuals:
-                    return ContinueProductionEffect(replace(
-                        frame,
+                    return ContinueProductionEffect(frame.evolve(
                         phase=PrimaryPhase.WAIT_CALL_CLOSE,
                         closing=SyntaxTokenValue.from_read_token(observation),
                         array_dimensions=frame.array_dimensions + (
                             frame.actuals[-1].expression,),
                         actuals=frame.actuals[:-1],
                     ))
-                return ContinueProductionEffect(replace(
-                    frame, phase=PrimaryPhase.WAIT_CALL_CLOSE,
+                return ContinueProductionEffect(frame.evolve( phase=PrimaryPhase.WAIT_CALL_CLOSE,
                     closing=SyntaxTokenValue.from_read_token(observation),
                 ))
             return ReturnValueEffect(SyntaxAbsent())
@@ -2559,8 +2436,7 @@ class ExpressionKernel:
                 raise ValueError("array range lost its colon")
             if (item.last_token is not None
                     and _read_matches_syntax_token(item.last_token, frame.range_colon)):
-                return ContinueProductionEffect(replace(
-                    frame, phase=PrimaryPhase.WAIT_CALL_RANGE_END))
+                return ContinueProductionEffect(frame.evolve( phase=PrimaryPhase.WAIT_CALL_RANGE_END))
             return ReadTokenEffect(consume=True)
 
         if frame.phase is PrimaryPhase.WAIT_CALL_RANGE_END:
@@ -2571,16 +2447,14 @@ class ExpressionKernel:
                 if (isinstance(following, ReadToken)
                         and following.kind is TokenKind.DELIMITER
                         and following.value == ":"):
-                    return ContinueProductionEffect(replace(
-                        frame,
+                    return ContinueProductionEffect(frame.evolve(
                         phase=PrimaryPhase.WAIT_CALL_RANGE_STEP,
                         range_end=_syntax_return(item.last_return.value),
                         range_step_colon=SyntaxTokenValue.from_read_token(following),
                         array_punctuation=frame.array_punctuation + (
                             SyntaxTokenValue.from_read_token(following),),
                     ))
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=PrimaryPhase.WAIT_CALL_RANGE_DELIMITER,
                     range_end=_syntax_return(item.last_return.value),
                 ))
@@ -2591,15 +2465,13 @@ class ExpressionKernel:
                 return ReadTokenEffect(consume=False)
             if (observation.kind is TokenKind.DELIMITER
                     and observation.value in (",", ")")):
-                return ContinueProductionEffect(replace(
-                    frame, range_end=SyntaxAbsent(),
+                return ContinueProductionEffect(frame.evolve( range_end=SyntaxAbsent(),
                     phase=PrimaryPhase.WAIT_CALL_RANGE_DELIMITER,
                     closing=(SyntaxTokenValue.from_read_token(observation)
                              if observation.value == ")" else None),
                 ))
             if observation.kind is TokenKind.DELIMITER and observation.value == ":":
-                return ContinueProductionEffect(replace(
-                    frame, range_end=SyntaxAbsent(),
+                return ContinueProductionEffect(frame.evolve( range_end=SyntaxAbsent(),
                     phase=PrimaryPhase.WAIT_CALL_RANGE_STEP,
                     range_step_colon=SyntaxTokenValue.from_read_token(observation),
                     array_punctuation=frame.array_punctuation + (
@@ -2616,16 +2488,14 @@ class ExpressionKernel:
             if (item.last_token is not None
                     and _read_matches_syntax_token(
                         item.last_token, frame.range_step_colon)):
-                return ContinueProductionEffect(replace(
-                    frame, phase=PrimaryPhase.WAIT_CALL_RANGE_STEP_EXPRESSION))
+                return ContinueProductionEffect(frame.evolve( phase=PrimaryPhase.WAIT_CALL_RANGE_STEP_EXPRESSION))
             return ReadTokenEffect(consume=True)
 
         if frame.phase is PrimaryPhase.WAIT_CALL_RANGE_STEP_EXPRESSION:
             if item.last_return is not None:
                 if item.last_return.return_port is not ReturnPortID.LIST_ITEM:
                     raise ValueError("array range stride returned through the wrong list port")
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=PrimaryPhase.WAIT_CALL_RANGE_DELIMITER,
                     range_step=_syntax_return(item.last_return.value),
                 ))
@@ -2635,8 +2505,7 @@ class ExpressionKernel:
             if isinstance(observation, CanonicalTokenChoice):
                 return ReadTokenEffect(consume=False)
             if observation.kind is TokenKind.DELIMITER and observation.value in (",", ")"):
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=PrimaryPhase.WAIT_CALL_RANGE_DELIMITER,
                     range_step=SyntaxAbsent(),
                 ))
@@ -2653,8 +2522,7 @@ class ExpressionKernel:
                     and observation.kind is TokenKind.DELIMITER
                     and observation.value == ":"
                     and frame.range_step_colon is None):
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=PrimaryPhase.WAIT_CALL_RANGE_STEP,
                     range_step_colon=SyntaxTokenValue.from_read_token(observation),
                     array_punctuation=frame.array_punctuation + (
@@ -2671,8 +2539,7 @@ class ExpressionKernel:
             if (isinstance(observation, ReadToken)
                     and observation.kind is TokenKind.DELIMITER
                     and observation.value == ","):
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=PrimaryPhase.WAIT_CALL_RANGE_COMMA,
                     separator=SyntaxTokenValue.from_read_token(observation),
                     array_dimensions=updated_dimensions,
@@ -2685,8 +2552,7 @@ class ExpressionKernel:
             if (isinstance(observation, ReadToken)
                     and observation.kind is TokenKind.DELIMITER
                     and observation.value == ")"):
-                return ContinueProductionEffect(replace(
-                    frame,
+                return ContinueProductionEffect(frame.evolve(
                     phase=PrimaryPhase.WAIT_CALL_CLOSE,
                     closing=SyntaxTokenValue.from_read_token(observation),
                     array_dimensions=updated_dimensions,
@@ -2703,8 +2569,7 @@ class ExpressionKernel:
                 raise ValueError("array range list lost its comma token")
             if (item.last_token is not None
                     and _read_matches_syntax_token(item.last_token, frame.separator)):
-                return ContinueProductionEffect(replace(
-                    frame, phase=PrimaryPhase.WAIT_CALL_ARGUMENT,
+                return ContinueProductionEffect(frame.evolve( phase=PrimaryPhase.WAIT_CALL_ARGUMENT,
                     separator=None,
                 ))
             return ReadTokenEffect(consume=True)
@@ -2797,16 +2662,14 @@ class ExpressionKernel:
         syntax_token = SyntaxTokenValue.from_read_token(token)
         if (token.kind is TokenKind.DELIMITER
                 and token.value in ("[", "(/")):
-            return ContinueProductionEffect(replace(
-                frame,
+            return ContinueProductionEffect(frame.evolve(
                 phase=PrimaryPhase.WAIT_ARRAY_VALUE,
                 array_constructor=True,
                 array_close_spelling="]" if token.value == "[" else "/)",
                 array_open=syntax_token,
             ))
         if token.kind is TokenKind.DELIMITER and token.value == "(":
-            continuation = replace(
-                frame, phase=PrimaryPhase.WAIT_PAREN_EXPRESSION,
+            continuation = frame.evolve( phase=PrimaryPhase.WAIT_PAREN_EXPRESSION,
                 introducer=syntax_token,
             )
             observation = item.cursor.peek()
@@ -2826,8 +2689,7 @@ class ExpressionKernel:
         if token.kind is TokenKind.OPERATOR and is_defined_operator(token.value):
             return self._call_unary(machine, item, frame, token, "primary")
         if token.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-            return ContinueProductionEffect(replace(
-                frame,
+            return ContinueProductionEffect(frame.evolve(
                 phase=PrimaryPhase.WAIT_PRIMARY_NAME,
                 name_parts=(syntax_token,),
                 name_consumed=1,
@@ -2842,8 +2704,7 @@ class ExpressionKernel:
         token: ReadToken,
         operand_kind: str,
     ) -> ProductionEffect:
-        continuation = replace(
-            frame,
+        continuation = frame.evolve(
             phase=PrimaryPhase.WAIT_UNARY_OPERAND,
             introducer=SyntaxTokenValue.from_read_token(token),
         )
@@ -2887,7 +2748,7 @@ class ExpressionKernel:
             identity, PrimaryPhase.ENTER,
             frame.stop_at_logical, frame.min_precedence,
             allow_implied_do=frame.allow_implied_do)
-        continuation = replace(frame, phase=ExpressionPhase.WAIT_PRIMARY)
+        continuation = frame.evolve(phase=ExpressionPhase.WAIT_PRIMARY)
         return CallProductionEffect(child, identity.return_port, continuation)
 
 
@@ -2917,7 +2778,7 @@ def _call_len_value(
         item, ProductionID.PARSE_LEN_VALUE,
         CallSiteID.CHARACTER_LENGTH_VALUE, token)
     child = LengthValueFrame(identity, LengthValuePhase.ENTER)
-    continuation = replace(caller, phase=CharacterLengthPhase.WAIT_VALUE)
+    continuation = caller.evolve(phase=CharacterLengthPhase.WAIT_VALUE)
     return CallProductionEffect(child, identity.return_port, continuation)
 
 
@@ -2956,7 +2817,7 @@ def _call_literal(
     identity = machine.child_identity(
         item, ProductionID.PARSE_LITERAL, CallSiteID.PRIMARY_LITERAL, token)
     child = LiteralFrame(identity, LiteralPhase.ENTER)
-    continuation = replace(caller, phase=PrimaryPhase.WAIT_LITERAL)
+    continuation = caller.evolve(phase=PrimaryPhase.WAIT_LITERAL)
     return CallProductionEffect(child, identity.return_port, continuation)
 
 
@@ -3275,8 +3136,7 @@ def _join_selector_choices(
         result = SelectorProductionResult(
             selector_kind, syntax, expression)
         paths = tuple(path for item in completed for path in item.source_paths)
-        return (replace(
-            representative,
+        return (representative._clone(
             cursor=BranchCursor(*continuations[0]),
             active_guard=active_guard,
             source_paths=paths,

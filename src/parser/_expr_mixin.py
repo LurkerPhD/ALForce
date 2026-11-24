@@ -125,6 +125,17 @@ class NativeTypeSelectorSlot:
             raise TypeError("native selector site anchor must preserve source name syntax")
 
 
+_EXPRESSION_KERNEL: Any = None
+
+
+def _get_expression_kernel() -> Any:
+    global _EXPRESSION_KERNEL
+    if _EXPRESSION_KERNEL is None:
+        from src.parser.expression_kernel import ExpressionKernel
+        _EXPRESSION_KERNEL = ExpressionKernel()
+    return _EXPRESSION_KERNEL
+
+
 class _ExprHost:
     """The host contract this mixin requires — declared, not just documented.
 
@@ -330,7 +341,6 @@ class _ExprMixin(_ExprHost):
     def parse_expression(self, *, stop_at_logical: bool = False,
                          min_prec: int = 0) -> Optional[ASTNode]:
         """Parse through the registered native production machine."""
-        from src.parser.expression_kernel import ExpressionKernel
         from src.parser.production_machine import activation_for_cursor
         from src.parser.production_values import (
             ExpressionProductionResult, SyntaxAbsent, SyntaxChoice,
@@ -339,7 +349,7 @@ class _ExprMixin(_ExprHost):
         machine, cursor, lexical_scope, active_guard = self._expression_machine_context()
         start_cursor = cursor
         activation = activation_for_cursor(cursor.current)
-        results = ExpressionKernel().parse(
+        results = _get_expression_kernel().parse(
             machine,
             cursor,
             lexical_scope,
@@ -395,9 +405,8 @@ class _ExprMixin(_ExprHost):
 
     def parse_primary(self) -> Optional[ASTNode]:
         """Parse a primary through the registered expression kernel."""
-        from src.parser.expression_kernel import ExpressionKernel
         machine, cursor, lexical_scope, active_guard = self._expression_machine_context()
-        results = ExpressionKernel().parse_primary(
+        results = _get_expression_kernel().parse_primary(
             machine, cursor, lexical_scope, active_guard)
         if len(results) != 1:
             raise ValueError("ordinary primary parsing produced guarded branches")
@@ -418,9 +427,8 @@ class _ExprMixin(_ExprHost):
 
     def parse_literal(self) -> Literal:
         """Parse through the separately registered literal production."""
-        from src.parser.expression_kernel import ExpressionKernel
         machine, cursor, lexical_scope, active_guard = self._expression_machine_context()
-        results = ExpressionKernel().parse_literal(
+        results = _get_expression_kernel().parse_literal(
             machine, cursor, lexical_scope, active_guard)
         if len(results) != 1:
             raise ValueError("ordinary literal parsing produced guarded branches")
@@ -441,7 +449,6 @@ class _ExprMixin(_ExprHost):
                                parens: Optional[List[int]] = None,
                                *, capture_native_slot: bool = True) -> list:
         """Parse expression-list items through the registered list kernel."""
-        from src.parser.expression_kernel import ExpressionKernel
         from src.parser.production_machine import activation_for_cursor
         from src.parser.production_values import (
             SyntaxAbsent, SyntaxActualArgumentSequence,
@@ -451,7 +458,7 @@ class _ExprMixin(_ExprHost):
         machine, cursor, lexical_scope, active_guard = self._expression_machine_context()
         start_cursor = cursor
         activation = activation_for_cursor(cursor.current)
-        results = ExpressionKernel().parse_expression_list(
+        results = _get_expression_kernel().parse_expression_list(
             machine, cursor, lexical_scope, active_guard,
             allow_implied_do=implied_do,
             allow_keywords=keywords is not None,

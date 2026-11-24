@@ -46,7 +46,7 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 
 # Same unit name in both files.  Only the declaration that matters differs:
 # `sa` is an array here (mirroring sblat1/dblat1) ...

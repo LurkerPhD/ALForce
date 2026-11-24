@@ -47,7 +47,7 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 
 # The driver: PROGRAM plus its own CHKXER in the SAME file, called from the
 # program body.  The assumed-length CHARACTER dummy is what gives both

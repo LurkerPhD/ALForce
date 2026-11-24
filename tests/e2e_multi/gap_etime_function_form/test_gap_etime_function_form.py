@@ -62,7 +62,7 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 
 # A busy loop first, so the user-time slot is genuinely non-zero: without it
 # ARRAY(1) is 0.0 and the invariant "total == user + system" holds trivially

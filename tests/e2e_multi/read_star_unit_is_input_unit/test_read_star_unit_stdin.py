@@ -41,7 +41,7 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 
 # 三个 READ 并列：只有把 `*` 和显式 5 放在一起，才能看出 `*` 被解析成了什么。
 PROG = """\

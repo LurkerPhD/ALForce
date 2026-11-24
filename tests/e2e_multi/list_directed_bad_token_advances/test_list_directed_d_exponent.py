@@ -27,7 +27,7 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 
 # 坏 token 必须被消费掉，否则任何"读直到哨兵"的循环都会空转。
 ADVANCE_PROG = """\

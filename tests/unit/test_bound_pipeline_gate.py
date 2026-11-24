@@ -2727,3 +2727,69 @@ end program main
     assert "f2c::cpu_time" in cpp
     assert "f2c::fstring<8>" in cpp
     assert "_f2c_len__ret_maknam_" in cpp
+
+
+def test_m5e_m7_wave3_chained_ptr_member_and_universal_extent(tmp_path: Path) -> None:
+    """Verify chained pointer/polymorphic member access and .extent(d) in elemental calls."""
+    import shutil
+    import subprocess
+
+    gxx = shutil.which("g++")
+    if not gxx:
+        pytest.skip("g++ not available")
+
+    src = tmp_path / "wave3_gate.f90"
+    src.write_text(
+        """\
+module wave3_mod
+  implicit none
+  type :: node
+    integer :: val
+    type(node), pointer :: next => null()
+  end type node
+contains
+  elemental integer function inc1(x)
+    integer, intent(in) :: x
+    inc1 = x + 1
+  end function inc1
+end module wave3_mod
+
+program main
+  use wave3_mod
+  implicit none
+  type(node), target :: n1, n2
+  integer, allocatable :: a(:), b(:)
+  n2%val = 42
+  n1%val = 10
+  n1%next => n2
+  allocate(a(3))
+  a = [1, 2, 3]
+  b = inc1(a)
+  print *, n1%next%val, b(1), b(2), b(3)
+end program main
+""",
+        encoding="utf-8",
+    )
+    ctx, res, _ = _run_bound_pipeline(src)
+    assert res.ok, res.diagnostics.errors()
+    cpp = ctx._emitted[str(src)]["cpp"]
+    assert "->val" in cpp
+    assert ".extent(0)" in cpp
+    assert ".dims()" not in cpp
+
+    cpp_path = tmp_path / "wave3_gate.cpp"
+    h_path = tmp_path / "wave3_gate.h"
+    cpp_path.write_text(cpp, encoding="utf-8")
+    h_path.write_text(ctx._emitted[str(src)]["h"], encoding="utf-8")
+    exe = tmp_path / "wave3_exe"
+    subprocess.run(
+        [
+            gxx, "-std=c++17", "-O3", "-fno-strict-aliasing", "-DF2C_NO_BLAS",
+            f"-I{tmp_path}", f"-I{REPO_ROOT / 'src'}", str(cpp_path), "-lm", "-o", str(exe),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    out = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+    assert out.stdout.strip().split() == ["42", "2", "3", "4"]

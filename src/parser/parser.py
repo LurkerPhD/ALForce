@@ -78,8 +78,6 @@ class ParserContinuation:
     param_values: tuple[tuple[str, int], ...]
     host_param_names: frozenset[str]
     namelist_groups: frozenset[str]
-    declared_type_names: frozenset[str]
-    output_format_names: frozenset[str]
     interface_prefix_kind: int
     interface_prefix_kind_name: str | None
     interface_result: str
@@ -228,19 +226,6 @@ class FortranParser(_ExprMixin):
         self._host_param_names: set = set()
         # Accumulated NAMELIST group names: group_name.lower() -> bool
         self._namelist_groups: set = set()
-        # Names this file's TYPE definitions introduce, lowercased.  A
-        # ``TYPE name`` statement is an OUTPUT statement or a declaration
-        # depending on whether ``name`` denotes a derived type (see
-        # ``_at_type_output_stmt``), and the definition itself is the only
-        # place to learn that — a ``TYPE`` output statement cannot introduce
-        # a type.  One set, written where the block is parsed.
-        self._declared_type_names: set = set()
-        # Format names this file has used in a ``TYPE`` OUTPUT statement.
-        # ``TYPE fmt`` with an empty output list is spelled exactly like a
-        # definition header (``type point``), and the only evidence is the
-        # name's own role — recorded here the first time the statement is
-        # recognized, so its later occurrences stay output statements too.
-        self._output_format_names: set = set()
         # Top-level cpp directives met BEFORE a unit, waiting for the unit
         # that follows (see :meth:`_flush_directives`).  A directive is not a
         # Fortran statement, so it must not start an implied program.
@@ -381,8 +366,6 @@ class FortranParser(_ExprMixin):
             tuple(sorted(self._param_values.items())),
             frozenset(self._host_param_names),
             frozenset(self._namelist_groups),
-            frozenset(self._declared_type_names),
-            frozenset(self._output_format_names),
             int(getattr(self, "_iface_prefix_kind", 0)),
             getattr(self, "_iface_prefix_kind_name", None),
             str(getattr(self, "_iface_result", "")),
@@ -421,8 +404,6 @@ class FortranParser(_ExprMixin):
         self._param_values = dict(checkpoint.param_values)
         self._host_param_names = set(checkpoint.host_param_names)
         self._namelist_groups = set(checkpoint.namelist_groups)
-        self._declared_type_names = set(checkpoint.declared_type_names)
-        self._output_format_names = set(checkpoint.output_format_names)
         self._iface_prefix_kind = checkpoint.interface_prefix_kind
         self._iface_prefix_kind_name = checkpoint.interface_prefix_kind_name
         self._iface_result = checkpoint.interface_result
@@ -1057,11 +1038,8 @@ class FortranParser(_ExprMixin):
                 return False        # TYPE name(k) — a definition header
             if j < len(toks) and toks[j].kind == TokenKind.DELIMITER \
                     and toks[j].value == ",":
-                # ``TYPE fmt, item ...`` — an output list.  Record the format
-                # name: its later ``TYPE fmt`` with an EMPTY list is spelled
-                # exactly like a definition header, and this is the only
-                # evidence that separates them.
-                self._output_format_names.add(str(t.value).lower())
+                # ``TYPE fmt, item ...`` — an output list, never a derived-type
+                # definition header.
                 return True
             # ``TYPE name`` with nothing after it on the line.  A definition
             # header is closed by ``END TYPE`` and by nothing else (F2018
@@ -3234,11 +3212,6 @@ class FortranParser(_ExprMixin):
         # every ``y%c`` stayed untyped (H008).
         if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             name = self.advance().value
-        if name:
-            # This name denotes a derived type from here on, which is what
-            # makes a later ``TYPE name`` statement a DECLARATION rather than
-            # an output statement (see ``_at_type_output_stmt``).
-            self._declared_type_names.add(name.lower())
         # The header ends at the STATEMENT end, not at the newline: a
         # one-line ``type t; integer :: x; end type`` is legal (F2018 6.3.2)
         # and skipping to EOL dropped the members AND the END TYPE, so the

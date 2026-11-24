@@ -2337,3 +2337,17 @@ def test_guarded_parser_no_deepcopy_or_transitional_open_routes() -> None:
     assert "deepcopy" not in guarded_src
     assert "def _parse_open_if_choice" not in guarded_src
     assert "def _parse_open_do_choice" not in guarded_src
+
+
+def test_parser_no_unused_semantic_caches() -> None:
+    """Enforce M3.a: FortranParser and ParserContinuation have no _declared_type_names/_output_format_names."""
+    from dataclasses import fields
+    from src.lexer.lexer import Token, TokenKind
+    from src.parser.parser import FortranParser, ParserContinuation
+
+    parser = FortranParser([Token(TokenKind.EOF, "", 1, 1, "test.f90")], "test.f90")
+    assert not hasattr(parser, "_declared_type_names")
+    assert not hasattr(parser, "_output_format_names")
+    cont_fields = {f.name for f in fields(ParserContinuation)}
+    assert "declared_type_names" not in cont_fields
+    assert "output_format_names" not in cont_fields

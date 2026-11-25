@@ -10,6 +10,7 @@ from src.cpp_ir.emitter import emit_fwd_decl
 from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType, CppNamedType, CppTemplateType
 from src.cpp_ir.expressions import CppIifeExpr, CppLiteral
 from src.cpp_ir.nodes import (
+    CppCommonBlock,
     CppExternBlock,
     CppFunction,
     CppGlobalVar,
@@ -149,6 +150,37 @@ def lower_bound_program(
         global_vars: list[CppGlobalVar] = []
         has_module_unit = False
 
+        if not is_ext_file:
+            omp_guards = [
+                bn.source_guard
+                for bn in program.nodes
+                if bn.node_id.origin.file_id == file_id
+                and bn.syntax.source.syntax_class is SourceSyntaxClass.USESTMT
+                and source_scalar_str(bn.syntax.source, "module_name", "").strip().lower() == "omp_lib"
+            ]
+            if omp_guards:
+                omp_g = arena.or_(*omp_guards)
+                if omp_g == arena.true():
+                    global_vars.append(CppGlobalVar(preproc_directive="#include <omp.h>", is_extern=False, is_static=True))
+                else:
+                    from src.lowering.bound_guards import guarded_statements
+                    from src.cpp_ir.emitter import _emit_statement
+
+                    g_stmts = guarded_statements(
+                        program,
+                        arena,
+                        arena.true(),
+                        [(omp_g, [CppPreprocDirective(text="#include <omp.h>")]), (arena.not_(omp_g), [])],
+                    )
+                    rendered_lines: list[str] = []
+                    for gs in g_stmts:
+                        _emit_statement(gs, rendered_lines, indent=0)
+                    if rendered_lines:
+                        global_vars.append(
+                            CppGlobalVar(preproc_directive="\n".join(rendered_lines), is_extern=False, is_static=True)
+                        )
+
+        tu_common_blocks: list[CppCommonBlock] = []
         if not is_ext_file and max_common_bytes:
             proc_abi_syms: set[str] = set()
             for rid in root_ids:
@@ -163,6 +195,7 @@ def lower_bound_program(
                         tu_commons.setdefault(sym, splan.common_block_name)
             for sym, bname in sorted(tu_commons.items()):
                 cb_sz = max_common_bytes.get(bname, 1)
+                tu_common_blocks.append(CppCommonBlock(name=bname, cpp_name=sym, size=cb_sz))
                 global_vars.append(
                     CppGlobalVar(
                         preproc_directive=(
@@ -254,7 +287,7 @@ def lower_bound_program(
                                 CppGlobalVar(
                                     name=ms.name,
                                     type=ms.type,
-                                    is_extern=False,
+                                    is_extern=(unit_tag != "Submodule"),
                                     is_static=(unit_tag == "Submodule"),
                                     module_name="" if unit_tag == "Submodule" else mod_name,
                                     alignas=ms.alignas,
@@ -528,6 +561,7 @@ def lower_bound_program(
                         emitted_entities,
                         include_entry_shared_results=False,
                         iife_capture="&",
+                        state=state,
                     )
                 )
 
@@ -550,6 +584,7 @@ def lower_bound_program(
                         emitted_entities,
                         target,
                         state=state,
+                        enclosing_guard=bnode.source_guard,
                     )
             else:
                 for fname, target in (("specification", spec_stmts), ("execution", exec_stmts)):
@@ -821,7 +856,7 @@ def lower_bound_program(
             cpp_includes=[],
             extern_c_blocks=[CppExternBlock(functions=functions)] if functions else [],
             global_vars=global_vars,
-            common_blocks=[],
+            common_blocks=tu_common_blocks,
             forward_decls=[emit_fwd_decl(fn, param_void_ptr_name) for fn in functions if not fn.is_program],
             constructor_functions=[],
             struct_defs=struct_defs,

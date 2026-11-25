@@ -95,9 +95,9 @@ from src.type_mapping import character_literal_payload
 
 ALLOWED_KINDS: dict[IntrinsicCategory, frozenset[int]] = {
     IntrinsicCategory.INTEGER: frozenset({1, 2, 4, 8}),
-    IntrinsicCategory.REAL: frozenset({4, 8}),
+    IntrinsicCategory.REAL: frozenset({4, 8, 16}),
     IntrinsicCategory.LOGICAL: frozenset({1, 2, 4, 8}),
-    IntrinsicCategory.COMPLEX: frozenset({4, 8}),
+    IntrinsicCategory.COMPLEX: frozenset({4, 8, 16}),
     IntrinsicCategory.CHARACTER: frozenset({KIND_CHARACTER, 4}),
 }
 
@@ -535,6 +535,9 @@ class GuardConstEvaluator:
     entity_shapes: dict[EntityID, GuardedValue[ShapeSpec | NoShape]] = field(
         default_factory=dict
     )
+    _active_ext_type_keys: set[tuple[ScopeID, str]] = field(
+        default_factory=set, init=False, repr=False
+    )
 
     def _resolve_param_eids(
         self, scope_id: ScopeID, low: str, active_guard: GuardID
@@ -788,6 +791,54 @@ class GuardConstEvaluator:
             )
         return any(bool(a.dim_specs) for a in arms)
 
+    def _resolve_arm_intrinsic_types(
+        self,
+        arms: Sequence[CollectedDeclArm],
+        scope_id: ScopeID,
+        active_guard: GuardID,
+        origin: OriginID,
+    ) -> list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]]:
+        """Resolve intrinsic types for collected declaration *arms* under *active_guard*."""
+        out_id: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
+        for arm in arms:
+            if arm.is_attr_only or arm.var_type in ("PARAMETER", "DIMENSION"):
+                continue
+            if arm.var_type.upper().startswith(("TYPE(", "CLASS(", "RECORD")):
+                continue
+            cat = intrinsic_category(arm.var_type)
+            kcases = self.resolve_arm_kind_cases(arm, scope_id, active_guard)
+            if cat is IntrinsicCategory.CHARACTER:
+                if (arm.char_len_is_assumed or arm.char_len_deferred) and not arm.is_parameter:
+                    clen_obj = DeferredCharacterLength() if arm.char_len_deferred else AssumedCharacterLength()
+                    for kg, kw, kp in kcases:
+                        k_sel = (
+                            ExplicitKind(IntegerLiteral(kw, DefaultKind()))
+                            if kw is not None and kw > 0
+                            else DefaultKind()
+                        )
+                        out_id.append(
+                            (
+                                kg,
+                                IntrinsicTypeExpr(
+                                    category=cat,
+                                    kind=k_sel,
+                                    character_length=clen_obj,
+                                ),
+                                (*kp, arm.origin, origin),
+                            )
+                        )
+                    continue
+                lcases = self.resolve_arm_char_len_cases(arm, scope_id, active_guard)
+                for kg, kw, kp in kcases:
+                    for lg, lw, lp in lcases:
+                        ig = self.arena.and_(kg, lg)
+                        if self.arena.satisfiable(ig) is not Proof.NO:
+                            out_id.append((ig, make_intrinsic_type(cat, kw, lw), (*kp, *lp, origin)))
+            else:
+                for kg, kw, kp in kcases:
+                    out_id.append((kg, make_intrinsic_type(cat, kw), (*kp, origin)))
+        return out_id
+
     def infer_expr_type_under_guard(
         self,
         node_id: NodeID,
@@ -821,53 +872,30 @@ class GuardConstEvaluator:
                 resolved = self.builder.resolve_name_in_scope(scope_id, raw, active_guard)
                 out_ext: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
                 for case in resolved.cases:
-                    for bd in self.builder.bound_declarations(case.entity_id):
-                        for tc in bd.type.cases:
-                            if isinstance(tc.value, IntrinsicTypeExpr):
-                                g_hit = self.arena.and_(active_guard, case.guard, tc.guard)
-                                if self.arena.satisfiable(g_hit) is not Proof.NO:
-                                    out_ext.append((g_hit, tc.value, (node.origin,)))
+                    bds = self.builder.bound_declarations(case.entity_id)
+                    if bds:
+                        for bd in bds:
+                            for tc in bd.type.cases:
+                                if isinstance(tc.value, IntrinsicTypeExpr):
+                                    g_hit = self.arena.and_(active_guard, case.guard, tc.guard)
+                                    if self.arena.satisfiable(g_hit) is not Proof.NO:
+                                        out_ext.append((g_hit, tc.value, (node.origin,)))
+                    else:
+                        ext_scope = case.entity_id.scope
+                        ext_name = self.builder.entity_name(case.entity_id).lower()
+                        ext_key = (ext_scope, ext_name)
+                        if ext_key not in self._active_ext_type_keys:
+                            self._active_ext_type_keys.add(ext_key)
+                            try:
+                                ext_arms = self.decls_by_key.get(ext_key, ())
+                                g_ext = self.arena.and_(active_guard, case.guard)
+                                if ext_arms and self.arena.satisfiable(g_ext) is not Proof.NO:
+                                    out_ext.extend(self._resolve_arm_intrinsic_types(ext_arms, ext_scope, g_ext, node.origin))
+                            finally:
+                                self._active_ext_type_keys.discard(ext_key)
                 if out_ext:
                     return out_ext
-            out_id: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
-            for arm in arms:
-                if arm.is_attr_only or arm.var_type in ("PARAMETER", "DIMENSION"):
-                    continue
-                if arm.var_type.upper().startswith(("TYPE(", "CLASS(", "RECORD")):
-                    continue
-                cat = intrinsic_category(arm.var_type)
-                kcases = self.resolve_arm_kind_cases(arm, scope_id, active_guard)
-                if cat is IntrinsicCategory.CHARACTER:
-                    if (arm.char_len_is_assumed or arm.char_len_deferred) and not arm.is_parameter:
-                        clen_obj = DeferredCharacterLength() if arm.char_len_deferred else AssumedCharacterLength()
-                        for kg, kw, kp in kcases:
-                            k_sel = (
-                                ExplicitKind(IntegerLiteral(kw, DefaultKind()))
-                                if kw is not None and kw > 0
-                                else DefaultKind()
-                            )
-                            out_id.append(
-                                (
-                                    kg,
-                                    IntrinsicTypeExpr(
-                                        category=cat,
-                                        kind=k_sel,
-                                        character_length=clen_obj,
-                                    ),
-                                    (*kp, arm.origin, node.origin),
-                                )
-                            )
-                        continue
-                    lcases = self.resolve_arm_char_len_cases(arm, scope_id, active_guard)
-                    for kg, kw, kp in kcases:
-                        for lg, lw, lp in lcases:
-                            ig = self.arena.and_(kg, lg)
-                            if self.arena.satisfiable(ig) is not Proof.NO:
-                                out_id.append((ig, make_intrinsic_type(cat, kw, lw), (*kp, *lp, node.origin)))
-                else:
-                    for kg, kw, kp in kcases:
-                        out_id.append((kg, make_intrinsic_type(cat, kw), (*kp, node.origin)))
-            return out_id
+            return self._resolve_arm_intrinsic_types(arms, scope_id, active_guard, node.origin)
         if tag == "ArrayConstructor":
             ts = source_single_field(node, "type_spec")
             if isinstance(ts, SourceChild):

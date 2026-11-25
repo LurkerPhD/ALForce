@@ -141,6 +141,7 @@ from src.hir.source_model import (
     SourceMappingValue,
     SourceNode,
     SourceSequenceValue,
+    SourceSyntaxClass,
     SourceTypeSelectorSyntax,
 )
 from src.intrinsics import runtime_name
@@ -186,21 +187,45 @@ def lower_bound_body_item(
     body_stmts: list[CppStatement],
     *,
     state: BoundLoweringState | None = None,
+    enclosing_guard: GuardID | None = None,
 ) -> None:
     """Lower one SourceChild, SourceChoice, SourceFieldValueChoice, or SourceSequenceValue."""
     active_state = state if state is not None else BoundLoweringState()
+    active_enclosing = enclosing_guard if enclosing_guard is not None else arena.true()
     if isinstance(item, SourceChild):
-        body_stmts.extend(
-            lower_bound_stmt(
+        if program.node(item.node_id).syntax.source.syntax_class in (
+            SourceSyntaxClass.PROGRAM,
+            SourceSyntaxClass.SUBROUTINE,
+            SourceSyntaxClass.FUNCTION,
+            SourceSyntaxClass.BLOCKDATA,
+            SourceSyntaxClass.MODULE,
+            SourceSyntaxClass.SUBMODULE,
+        ):
+            return
+        child_stmts = lower_bound_stmt(
+            program,
+            arena,
+            item.node_id,
+            int_width,
+            real_width,
+            emitted_entities,
+            state=active_state,
+        )
+        child_g = program.node(item.node_id).source_guard
+        if (
+            child_stmts
+            and arena.satisfiable(child_g) is not Proof.NO
+            and arena.implies(active_enclosing, child_g) is not Proof.YES
+        ):
+            from src.lowering.bound_guards import guarded_statements
+
+            child_stmts = guarded_statements(
                 program,
                 arena,
-                item.node_id,
-                int_width,
-                real_width,
-                emitted_entities,
-                state=active_state,
+                active_enclosing,
+                [(child_g, child_stmts), (arena.not_(child_g), [])],
             )
-        )
+        body_stmts.extend(child_stmts)
         return
     if isinstance(item, SourceSequenceValue):
         for sub in item.items:
@@ -213,6 +238,7 @@ def lower_bound_body_item(
                 emitted_entities,
                 body_stmts,
                 state=active_state,
+                enclosing_guard=active_enclosing,
             )
         return
     if isinstance(item, SourceFieldValueChoice):
@@ -233,11 +259,33 @@ def lower_bound_body_item(
                 emitted_entities,
                 body_stmts,
                 state=active_state,
+                enclosing_guard=val_alt.guard,
             )
         body_stmts.append(CppPreprocDirective(text=program.end_directive(origin)))
         return
     if isinstance(item, SourceChoice):
         if not item.alternatives:
+            return
+        sat_alts = [
+            alt
+            for alt in item.alternatives
+            if arena.satisfiable(arena.and_(active_enclosing, alt.guard)) is not Proof.NO
+        ]
+        if not sat_alts:
+            return
+        if len(sat_alts) == 1 and arena.implies(active_enclosing, sat_alts[0].guard) is Proof.YES:
+            for sub in sat_alts[0].items:
+                lower_bound_body_item(
+                    program,
+                    arena,
+                    sub,
+                    int_width,
+                    real_width,
+                    emitted_entities,
+                    body_stmts,
+                    state=active_state,
+                    enclosing_guard=active_enclosing,
+                )
             return
         first_arm = item.alternatives[0].arm_id
         assert isinstance(first_arm, ArmID)
@@ -255,6 +303,7 @@ def lower_bound_body_item(
                     emitted_entities,
                     body_stmts,
                     state=active_state,
+                    enclosing_guard=alt.guard,
                 )
         body_stmts.append(CppPreprocDirective(text=program.end_directive(origin)))
 
@@ -730,11 +779,28 @@ def _lower_declaration(
                         (ts_guard, cpp_t, use_init, isinstance(cpp_t, CppArrayType) and is_scalar_fill, is_st_entry)
                     )
 
-        stmts.extend(
-            _emit_guarded_var_decls(
-                program, arena, decl_node_id, emitted_name, decl_entries, is_param
-            )
+        var_decls = _emit_guarded_var_decls(
+            program, arena, decl_node_id, emitted_name, decl_entries, is_param
         )
+        if (
+            arena.satisfiable(already_emitted) is not Proof.NO
+            and arena.satisfiable(arena.and_(var_guard, arena.not_(emit_guard))) is not Proof.NO
+        ):
+            from src.lowering.bound_guards import guarded_statements
+
+            stmts.extend(
+                guarded_statements(
+                    program,
+                    arena,
+                    var_guard,
+                    [
+                        (emit_guard, var_decls),
+                        (arena.and_(var_guard, arena.not_(emit_guard)), []),
+                    ],
+                )
+            )
+        else:
+            stmts.extend(var_decls)
     return stmts
 
 
@@ -2128,23 +2194,53 @@ def _lower_pointer_assignment(
                         ))]
                 has_range = any(s.is_range for s in specs)
                 if has_range:
-                    is_desc = False
+                    pair_cases: list[tuple[GuardID, bool]] = []
+                    arena_pa = GuardArena.from_snapshot(program.guard_domain)
                     if isinstance(val_node.records, tuple):
                         ref_id = next((r for r in val_node.records if isinstance(r, ReferenceID)), None)
                         if ref_id is not None:
-                            b_eid = guarded_case_value(program.reference(ref_id).targets, val_node.source_guard)
-                            b_decls = program.entity(b_eid).declarations
-                            if b_decls:
-                                b_role = guarded_case_value(b_decls[0].role, val_node.source_guard)
-                                b_shape = guarded_case_value(b_decls[0].shape, val_node.source_guard)
-                                is_desc = b_role.allocatable or b_role.pointer or (
-                                    isinstance(b_shape, ShapeSpec)
-                                    and any(fc.value is ShapeForm.ASSUMED_SHAPE for fc in b_shape.form.cases)
-                                )
-                    fn_key = "PTR_ARRAY_BIND_SEC_DESIGNATOR" if is_desc else "PTR_ARRAY_BIND_SECTION"
-                    return [CppExprStmt(expr_obj=CppFunctionCall(
-                        name=runtime_name(fn_key), args=[lhs, rhs], is_intrinsic=True
-                    ))]
+                            for tc in program.reference(ref_id).targets.cases:
+                                b_decls = program.entity(tc.value).declarations
+                                if not b_decls:
+                                    continue
+                                for rc in b_decls[0].role.cases:
+                                    for sc in b_decls[0].shape.cases:
+                                        g_pair = arena_pa.and_(val_node.source_guard, tc.guard, rc.guard, sc.guard)
+                                        if arena_pa.satisfiable(g_pair) is Proof.NO:
+                                            continue
+                                        pair_is_desc = rc.value.allocatable or rc.value.pointer or (
+                                            isinstance(sc.value, ShapeSpec)
+                                            and any(fc.value is ShapeForm.ASSUMED_SHAPE for fc in sc.value.form.cases)
+                                        )
+                                        pair_cases.append((g_pair, pair_is_desc))
+                    if not pair_cases or len({d for _g, d in pair_cases}) == 1:
+                        is_desc = pair_cases[0][1] if pair_cases else False
+                        fn_key = "PTR_ARRAY_BIND_SEC_DESIGNATOR" if is_desc else "PTR_ARRAY_BIND_SECTION"
+                        return [CppExprStmt(expr_obj=CppFunctionCall(
+                            name=runtime_name(fn_key), args=[lhs, rhs], is_intrinsic=True
+                        ))]
+                    from src.lowering.bound_guards import guarded_statements
+
+                    return guarded_statements(
+                        program,
+                        arena_pa,
+                        val_node.source_guard,
+                        [
+                            (
+                                g_pair,
+                                [
+                                    CppExprStmt(
+                                        expr_obj=CppFunctionCall(
+                                            name=runtime_name("PTR_ARRAY_BIND_SEC_DESIGNATOR" if d else "PTR_ARRAY_BIND_SECTION"),
+                                            args=[lhs, rhs],
+                                            is_intrinsic=True,
+                                        )
+                                    )
+                                ],
+                            )
+                            for g_pair, d in pair_cases
+                        ],
+                    )
         return [CppExprStmt(expr_obj=CppMethodCall(target=lhs, method="bind_to", args=[rhs]))]
 
     # Scalar pointer assignment
@@ -3512,20 +3608,24 @@ def lower_bound_stmt(
         if inv_recs:
             inv_g = arena.or_(*(r.guard for r in inv_recs))
             valid_g = arena.and_(bnode.source_guard, arena.not_(inv_g))
-            if arena.satisfiable(valid_g) is not Proof.NO and arena.satisfiable(inv_g) is not Proof.NO:
+            if arena.satisfiable(inv_g) is not Proof.NO:
                 from src.cpp_ir.nodes import CppPreprocDirective
                 from src.lowering.bound_guards import guarded_statements
 
                 err_msg = inv_recs[0].reason.replace('"', '\\"')
-                stmts = guarded_statements(
-                    program,
-                    arena,
-                    bnode.source_guard,
-                    [
-                        (valid_g, stmts),
-                        (inv_g, [CppPreprocDirective(text=f'#error "{err_msg}"')]),
-                    ],
-                )
+                err_stmt: CppStatement = CppPreprocDirective(text=f'#error "{err_msg}"')
+                if arena.satisfiable(valid_g) is not Proof.NO:
+                    stmts = guarded_statements(
+                        program,
+                        arena,
+                        bnode.source_guard,
+                        [
+                            (valid_g, stmts),
+                            (inv_g, [err_stmt]),
+                        ],
+                    )
+                else:
+                    stmts = [err_stmt]
     return stmts
 
 
@@ -3535,7 +3635,9 @@ def _collect_invalid_subdomains_in_syntax(
 ) -> tuple[InvalidSubdomainRecord, ...]:
     """Return SOURCE_INVALID records on *syntax* or its non-body child expressions."""
     from src.hir.source_model import (
+        GuardedExpressionActual,
         SOURCE_CONSTRUCT_BODY_FIELDS,
+        SourceActual,
         SourceChoice,
         SourceFieldValueChoice,
         SourceMappingValue,
@@ -3561,6 +3663,15 @@ def _collect_invalid_subdomains_in_syntax(
             for fld in cur.fields:
                 if fld.name.value not in skip_fields:
                     stack.extend(fld.items)
+        elif isinstance(cur, SourceActual):
+            if isinstance(cur.value, GuardedExpressionActual):
+                stack.append(cur.value.choice)
+            else:
+                try:
+                    stack.append(program.node(cur.value.expression_node).syntax.source)
+                except KeyError:
+                    if cur.value.expression_node in by_node:
+                        found.extend(by_node[cur.value.expression_node])
         elif isinstance(cur, SourceChild):
             try:
                 stack.append(program.node(cur.node_id).syntax.source)
@@ -3585,6 +3696,8 @@ def _lower_data_designator_expr(
     program: BoundProgram,
     desig: DataTargetDesignator,
     name_overrides: Mapping[EntityID, str] | None = None,
+    guard: GuardID | None = None,
+    arena: GuardArena | None = None,
 ) -> CppExpression:
     base_eid = desig.base_entity
     if name_overrides and base_eid in name_overrides:
@@ -3596,8 +3709,8 @@ def _lower_data_designator_expr(
     cur_type: TypeExpr | None = None
     b_ent = program.entity(base_eid)
     if b_ent.declarations and b_ent.declarations[0].type.cases:
-        cur_type = guarded_case_value(b_ent.declarations[0].type)
-        b_role = guarded_case_value_or_none(b_ent.declarations[0].role)
+        cur_type = guarded_case_value_or_none(b_ent.declarations[0].type, guard, arena)
+        b_role = guarded_case_value_or_none(b_ent.declarations[0].role, guard, arena)
         if b_role is not None and b_role.polymorphic and not desig.steps:
             pass
 
@@ -3615,25 +3728,25 @@ def _lower_data_designator_expr(
                 ly = next((tly for tly in program.layouts if tly.type_id == cur_tid), None)
                 if ly is not None:
                     for m_gv in ly.members:
-                        m_val = guarded_case_value_or_none(m_gv)
+                        m_val = guarded_case_value_or_none(m_gv, guard, arena)
                         if m_val is not None and m_val.entity == step.component:
                             found_direct = True
-                            c_t = guarded_case_value_or_none(m_val.type)
+                            c_t = guarded_case_value_or_none(m_val.type, guard, arena)
                             if c_t is not None:
                                 cur_type = c_t
                             break
                     if not found_direct:
                         for p_gv in ly.parent_types:
-                            p_tid = guarded_case_value_or_none(p_gv)
+                            p_tid = guarded_case_value_or_none(p_gv, guard, arena)
                             if p_tid is not None:
                                 p_name = program.single_name_for(p_tid.defining_entity).emitted_name
                                 p_ly = next((tly for tly in program.layouts if tly.type_id == p_tid), None)
                                 if p_ly is not None:
                                     for pm in p_ly.members:
-                                        pm_val = guarded_case_value_or_none(pm)
+                                        pm_val = guarded_case_value_or_none(pm, guard, arena)
                                         if pm_val is not None and pm_val.entity == step.component:
                                             expr = CppMemberAccess(target=expr, member=p_name)
-                                            pm_t = guarded_case_value_or_none(pm_val.type)
+                                            pm_t = guarded_case_value_or_none(pm_val.type, guard, arena)
                                             if pm_t is not None:
                                                 cur_type = pm_t
                                             break
@@ -3688,13 +3801,13 @@ def lower_scope_data_initializations(
     collected.sort(key=lambda item: (item[0], item[1]))
     body_stmts: list[CppStatement] = []
     for _aord, _word, wg, wr in collected:
-        lhs = _lower_data_designator_expr(program, wr.target, name_overrides=name_overrides)
+        lhs = _lower_data_designator_expr(program, wr.target, name_overrides=name_overrides, guard=wg, arena=arena)
         if wr.kind is DataWriteKind.POINTER_NULL:
             stmt: CppStatement = CppExprStmt(
                 expr_obj=CppBinaryOp(left=lhs, op=" = ", right=CppFunctionCall(name=runtime_name("NULL"), args=[], is_intrinsic=True))
             )
         elif wr.kind is DataWriteKind.POINTER_TARGET and isinstance(wr.pointer_target, DataTargetDesignator):
-            rhs_tgt = _lower_data_designator_expr(program, wr.pointer_target, name_overrides=name_overrides)
+            rhs_tgt = _lower_data_designator_expr(program, wr.pointer_target, name_overrides=name_overrides, guard=wg, arena=arena)
             stmt = CppExprStmt(
                 expr_obj=CppBinaryOp(left=lhs, op=" = ", right=CppAddrOf(inner=rhs_tgt))
             )
@@ -3757,6 +3870,8 @@ def lower_storage_member_binding(
     real_width: int,
     *,
     iife_capture: str = "&",
+    guard: GuardID | None = None,
+    arena: GuardArena | None = None,
 ) -> CppVarDecl:
     """Lower one StorageMember to a non-owning common_ref<T> or arr<T, R> view."""
     from src.cpp_ir.emitter import emit_type
@@ -3766,10 +3881,10 @@ def lower_storage_member_binding(
 
     assert isinstance(mem, StorageMember)
     name = program.single_name_for(mem.entity).emitted_name
-    offset_v = guarded_case_value_or_none(mem.byte_offset)
+    offset_v = guarded_case_value_or_none(mem.byte_offset, guard, arena)
     offset = int(offset_v) if offset_v is not None else 0
-    texpr = guarded_case_value(mem.type)
-    shape_v = guarded_case_value_or_none(mem.shape)
+    texpr = guarded_case_value(mem.type, guard, arena)
+    shape_v = guarded_case_value_or_none(mem.shape, guard, arena)
     shape = shape_v if shape_v is not None else NoShape()
     ptr_expr = f"(({base_expr}) + {offset})" if offset else base_expr
 
@@ -3844,6 +3959,7 @@ def lower_scope_storage_bindings(
     hoisted_equiv_buffers: Mapping[object, str] | None = None,
     include_entry_shared_results: bool = True,
     iife_capture: str = "&",
+    state: BoundLoweringState | None = None,
 ) -> list[CppStatement]:
     """Emit local COMMON, EQUIVALENCE, and multi-member ENTRY_SHARED bindings in *scope_id*."""
     from src.hir.semantic_plans import StaticByteExtent, StorageLifetime
@@ -3861,11 +3977,47 @@ def lower_scope_storage_bindings(
                 if mem.entity in emitted:
                     continue
                 emitted.add(mem.entity)
-                stmts.append(
-                    lower_storage_member_binding(
-                        program, mem, f"::{sym}", int_width, real_width, iife_capture=iife_capture
+                non_common_g = arena.and_(splan.guard, arena.not_(mem.guard))
+                has_non_common_arm = arena.satisfiable(non_common_g) is not Proof.NO
+                if (
+                    len(mem.byte_offset.cases) > 1
+                    or arena.satisfiable(mem.byte_offset.missing) is not Proof.NO
+                    or has_non_common_arm
+                ):
+                    from src.lowering.bound_guards import guarded_statements
+
+                    mem_cases: list[tuple[GuardID, list[CppStatement]]] = [
+                        (
+                            oc.guard,
+                            [
+                                lower_storage_member_binding(
+                                    program,
+                                    mem,
+                                    f"::{sym}",
+                                    int_width,
+                                    real_width,
+                                    iife_capture=iife_capture,
+                                    guard=oc.guard,
+                                    arena=arena,
+                                )
+                            ],
+                        )
+                        for oc in mem.byte_offset.cases
+                    ]
+                    if arena.satisfiable(mem.byte_offset.missing) is not Proof.NO:
+                        mem_cases.append((mem.byte_offset.missing, []))
+                    if has_non_common_arm:
+                        mem_cases.append((non_common_g, []))
+                    stmts.extend(guarded_statements(program, arena, splan.guard, mem_cases))
+                    if state is not None and has_non_common_arm:
+                        prev_g = state.emitted_guards.get(mem.entity, arena.false())
+                        state.emitted_guards[mem.entity] = arena.or_(prev_g, mem.guard)
+                else:
+                    stmts.append(
+                        lower_storage_member_binding(
+                            program, mem, f"::{sym}", int_width, real_width, iife_capture=iife_capture
+                        )
                     )
-                )
         elif skind is StorageKind.EQUIVALENCE:
             buf_name = (hoisted_equiv_buffers or {}).get(splan.storage_id)
             if buf_name is None:

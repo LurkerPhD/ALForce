@@ -26,12 +26,14 @@ from src.hir.semantic_builder import (
     source_substring_parts,
 )
 from src.hir.semantic_values import (
+    ConfigDomainStatus,
     CoverageEvidenceKind,
     DeferredCharacterLength,
     DerivedTypeExpr,
     IntrinsicCategory,
     IntrinsicTypeExpr,
     EntityID,
+    ScopeID,
     EntityKind,
     AssumedCharacterLength,
     ExplicitCharacterLength,
@@ -749,6 +751,16 @@ class OperationPlanPass(Pass):
             _collect_assoc_names(SourceChild(node_id=_u.unit_node_id))
 
         for call in builder.calls():
+            inv_call_guards = [
+                rec.guard
+                for rec in builder.invalid_subdomains()
+                if rec.node_id == call.node_id
+                and rec.status is ConfigDomainStatus.SOURCE_INVALID
+            ]
+            if inv_call_guards:
+                inv_union = arena.or_(*inv_call_guards)
+                if arena.implies(call.guard, inv_union) is Proof.YES:
+                    continue
             if (
                 call.callee_name in construct_assoc_names_by_origin.get(call.node_id.origin.file_id, ())
                 and builder.resolve_procedure_unit(call.scope_id, call.callee_name) is None
@@ -763,6 +775,7 @@ class OperationPlanPass(Pass):
                               and plan.owner == call.scope_id
                               and builder.entity_name(plan.entity).lower() == call.callee_name), None)
             procedure: ProcedurePlan | None = None
+            proc_candidates: list[tuple[GuardID, ProcedurePlan]] = []
             iface_proc: CollectedInterfaceProcedure | None = None
             resolved_callee = call.callee_name
             if sf_target is None:
@@ -788,8 +801,12 @@ class OperationPlanPass(Pass):
                     proc_plans_by_eid = {p.procedure: p for p in builder.procedure_plans()}
                     for rc in res.cases:
                         if rc.entity_id in proc_plans_by_eid:
-                            procedure = proc_plans_by_eid[rc.entity_id]
-                            break
+                            cand_p = proc_plans_by_eid[rc.entity_id]
+                            ig = arena.and_(call.guard, rc.guard, cand_p.guard)
+                            if arena.satisfiable(ig) is not Proof.NO:
+                                proc_candidates.append((ig, cand_p))
+                    if proc_candidates:
+                        procedure = proc_candidates[0][1]
                     if procedure is None:
                         target_unit = builder.resolve_procedure_unit(call.scope_id, call.callee_name)
                         if target_unit is not None:
@@ -908,7 +925,14 @@ class OperationPlanPass(Pass):
                 argument_cases: list[GuardedCase[ArgumentPlan]] = []
                 nodes: list[NodeID | None] = list(source_actual_nodes(actual_opt)) if actual_opt is not None else [None]
                 alternatives: list[tuple[GuardID, FormalSlot | None]] = (
-                    [(case.guard, case.value) for case in formal_cases]
+                    [
+                        (arena.and_(pg, case.guard), case.value)
+                        for pg, pc in proc_candidates
+                        if position < len(pc.formal_slots)
+                        for case in pc.formal_slots[position].cases
+                    ]
+                    if len(proc_candidates) > 1
+                    else [(case.guard, case.value) for case in formal_cases]
                     if procedure else [(call.guard, None)])
                 for formal_guard, formal in alternatives:
                     for actual_node in nodes:
@@ -1227,11 +1251,33 @@ class OperationPlanPass(Pass):
                     for c in g.cases
                 )
             )
-            variant_cases = tuple(GuardedCase(guard, CallVariant(
-                target, tuple(bindings), (), NoPassedObject(), selected, DispatchKind.DIRECT, dependencies,
-                AlternateReturnContinuation(labels) if labels else NormalContinuation(),
-                is_elemental_call=is_elem_call), (source.origin,))
-                for guard, selected in result_alternatives)
+            if len(proc_candidates) > 1:
+                variant_cases = tuple(
+                    GuardedCase(
+                        arena.and_(call.guard, pg, rc.guard),
+                        CallVariant(
+                            BoundProcedureTarget(pc.procedure, pc.plan_id),
+                            tuple(bindings),
+                            (),
+                            NoPassedObject(),
+                            rc.value,
+                            DispatchKind.DIRECT,
+                            (pc.plan_id,),
+                            AlternateReturnContinuation(labels) if labels else NormalContinuation(),
+                            is_elemental_call=is_elem_call,
+                        ),
+                        (source.origin,),
+                    )
+                    for pg, pc in proc_candidates
+                    for rc in pc.result.cases
+                    if arena.satisfiable(arena.and_(call.guard, pg, rc.guard)) is not Proof.NO
+                )
+            else:
+                variant_cases = tuple(GuardedCase(guard, CallVariant(
+                    target, tuple(bindings), (), NoPassedObject(), selected, DispatchKind.DIRECT, dependencies,
+                    AlternateReturnContinuation(labels) if labels else NormalContinuation(),
+                    is_elemental_call=is_elem_call), (source.origin,))
+                    for guard, selected in result_alternatives)
             call_plan = CallPlan(call_id, call.guard, make_guarded_value(
                 arena, call.guard, variant_cases,
                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(call_id,)), tuple(slot_values))
@@ -1515,6 +1561,42 @@ class OperationPlanPass(Pass):
             call_plan_nodes.add(cnid)
 
         # Seal compact IntrinsicCallPlan for intrinsic FunctionCall nodes
+        unit_scope_by_node = {u.unit_node_id: u.unit_scope for u in builder.units()}
+        node_to_unit_scope: dict[NodeID, ScopeID] = {}
+
+        def _index_unit_nodes(val: object, cur_scope: ScopeID) -> None:
+            if isinstance(val, SourceChild):
+                if not builder.has_source_node(val.node_id):
+                    return
+                next_scope = unit_scope_by_node.get(val.node_id, cur_scope)
+                node_to_unit_scope[val.node_id] = next_scope
+                _sn = builder.source_node(val.node_id)
+                for _fld in _sn.fields:
+                    for _it in _fld.items:
+                        _index_unit_nodes(_it, next_scope)
+            elif hasattr(val, "source_order"):
+                for _bi in getattr(val, "source_order"):
+                    if hasattr(_bi, "child"):
+                        _index_unit_nodes(getattr(_bi, "child"), cur_scope)
+            elif isinstance(val, SourceSequenceValue):
+                for _it in val.items:
+                    _index_unit_nodes(_it, cur_scope)
+            elif isinstance(val, SourceChoice):
+                for _alt in val.alternatives:
+                    for _it in _alt.items:
+                        _index_unit_nodes(_it, cur_scope)
+            elif isinstance(val, SourceFieldValueChoice):
+                for _valt in val.alternatives:
+                    _index_unit_nodes(_valt.value, cur_scope)
+            elif hasattr(val, "entries") and isinstance(getattr(val, "entries"), tuple):
+                for _ent in getattr(val, "entries"):
+                    if hasattr(_ent, "value"):
+                        _index_unit_nodes(getattr(_ent, "value"), cur_scope)
+
+        for _u in builder.units():
+            if _u.unit_node_id not in node_to_unit_scope:
+                _index_unit_nodes(SourceChild(node_id=_u.unit_node_id), _u.unit_scope)
+
         for nid, tgv in expr_type_map.items():
             if nid in call_plan_nodes or not builder.has_source_node(nid):
                 continue
@@ -1537,6 +1619,21 @@ class OperationPlanPass(Pass):
             ic_guard = builder.node_guard(nid)
             ic_plan_id = PlanID(OperationID(nid, OperationKind.EXPRESSION, 1), PlanFamily.INTRINSIC_CALL)
             runtime_tgt = FORTRAN_INTRINSIC_TO_C.get(fn_name_ic, "")
+            if not runtime_tgt and ref_id_ic is not None and bref_ic is not None:
+                for _tc in bref_ic.targets.cases:
+                    _im_spec = builder.intrinsic_module_entity(_tc.value)
+                    if _im_spec is not None and _im_spec.cpp_runtime_ref:
+                        runtime_tgt = _im_spec.cpp_runtime_ref
+                        break
+            if not runtime_tgt:
+                _enc_scope = node_to_unit_scope.get(nid)
+                if _enc_scope is not None:
+                    _mod_res = builder.resolve_name_in_scope(_enc_scope, fn_name_ic.lower(), ic_guard)
+                    for _mc in _mod_res.cases:
+                        _im_spec = builder.intrinsic_module_entity(_mc.entity_id)
+                        if _im_spec is not None and _im_spec.cpp_runtime_ref:
+                            runtime_tgt = _im_spec.cpp_runtime_ref
+                            break
             ic_cases: list[GuardedCase[IntrinsicCallVariant]] = []
             sgv = expr_shape_map.get(nid)
             cgv = expr_const_map.get(nid)

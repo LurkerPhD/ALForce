@@ -2184,7 +2184,7 @@ def emit_header(tu: CppTranslationUnit) -> str:
 
 def _emit_header_guard(tu: CppTranslationUnit, lines: List[str]) -> str:
     """Emit the include guard and runtime includes; returns the guard name."""
-    guard = tu.header_name.upper().replace(".", "_") \
+    guard = re.sub(r"[^A-Za-z0-9_]", "_", tu.header_name.upper()) \
         if tu.header_name else "HEADER_H"
     if guard and guard[0].isdigit():
         guard = "F2C_" + guard
@@ -2964,10 +2964,10 @@ def _reference_type_text(t: CppReferenceType) -> str:
 def _emit_header_global_vars(tu: CppTranslationUnit, lines: List[str]) -> None:
     """Emit file-scope global variable declarations into the header."""
     for gv in tu.global_vars:
+        if gv.is_static and not gv.is_constexpr:
+            continue
         if gv.preproc_directive:
             lines.append(gv.preproc_directive)
-            continue
-        if gv.is_static and not gv.is_constexpr:
             continue
         if gv.is_constexpr_def:
             # A PARAMETER is DEFINED in the .cpp as a `constexpr` with internal

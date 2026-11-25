@@ -642,6 +642,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             emitted,
             hoisted_equiv_buffers=hoisted_equiv_buffers,
             include_entry_shared_results=has_hetero_entry_res,
+            state=state,
         )
     )
     body = source_single_field(unit, 'unit_body')
@@ -656,7 +657,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             non_contained_idx += 1
             dest: list[CppStatement] = []
             lower_bound_body_item(program, arena, item.child, int_width, real_width,
-                                  emitted, dest, state=state)
+                                  emitted, dest, state=state, enclosing_guard=active_plan.guard)
             if item.phase is not SourceUnitBodyPhase.SPECIFICATION:
                 execution.extend(dest)
             elif (dest and all(isinstance(stmt, CppPreprocDirective)
@@ -727,14 +728,18 @@ def lower_bound_internal_lambdas(
 
     def _collect(item: object) -> None:
         if isinstance(item, SourceChild):
-            contained_ids.append(item.node_id)
+            if program.node(item.node_id).syntax.source.syntax_class in (
+                SourceSyntaxClass.FUNCTION,
+                SourceSyntaxClass.SUBROUTINE,
+            ):
+                contained_ids.append(item.node_id)
         elif isinstance(item, SourceChoice):
             for alt in item.alternatives:
                 for sub in alt.items:
                     _collect(sub)
 
     for item in body.source_order:
-        if item.phase is SourceUnitBodyPhase.CONTAINED_UNIT:
+        if item.phase in (SourceUnitBodyPhase.CONTAINED_UNIT, SourceUnitBodyPhase.GUARDED):
             _collect(item.child)
     if not contained_ids:
         return []
@@ -751,26 +756,46 @@ def lower_bound_internal_lambdas(
         fn = lower_bound_procedure(program, arena, cid, proc, int_width, real_width, source_path)
         lname = program.single_name_for(proc.procedure).emitted_name
         if proc.is_recursive_internal:
-            fwd_decls.append(
-                CppLambda(
-                    name=lname,
-                    params=fn.params,
-                    body=[],
-                    return_type=fn.return_type,
-                    capture="&",
-                    is_recursive=True,
-                    declare_only=True,
-                )
-            )
-        defs.append(
-            CppLambda(
+            fwd_lam = CppLambda(
                 name=lname,
                 params=fn.params,
-                body=fn.body,
+                body=[],
                 return_type=fn.return_type,
                 capture="&",
-                is_recursive=proc.is_recursive_internal,
-                declare_only=False,
+                is_recursive=True,
+                declare_only=True,
             )
+            if proc.guard != arena.true():
+                from src.lowering.bound_guards import guarded_statements
+                fwd_decls.extend(
+                    guarded_statements(
+                        program,
+                        arena,
+                        arena.true(),
+                        [(proc.guard, [fwd_lam]), (arena.not_(proc.guard), [])],
+                    )
+                )
+            else:
+                fwd_decls.append(fwd_lam)
+        lam = CppLambda(
+            name=lname,
+            params=fn.params,
+            body=fn.body,
+            return_type=fn.return_type,
+            capture="&",
+            is_recursive=proc.is_recursive_internal,
+            declare_only=False,
         )
+        if proc.guard != arena.true():
+            from src.lowering.bound_guards import guarded_statements
+            defs.extend(
+                guarded_statements(
+                    program,
+                    arena,
+                    arena.true(),
+                    [(proc.guard, [lam]), (arena.not_(proc.guard), [])],
+                )
+            )
+        else:
+            defs.append(lam)
     return [*fwd_decls, *defs]

@@ -52,6 +52,7 @@ from src.hir.semantic_values import (
     AssumedCharacterLength,
     AssumedTypeExpr,
     BoundReference,
+    ConfigDomainStatus,
     ConstArrayValue,
     CoverageEvidenceKind,
     DefaultKind,
@@ -68,6 +69,7 @@ from src.hir.semantic_values import (
     IntentMode,
     IntrinsicCategory,
     IntrinsicTypeExpr,
+    InvalidSubdomainRecord,
     SpecificationCharacterLength,
     NoPlan,
     NodeID,
@@ -292,9 +294,9 @@ class SemanticSolvePass(Pass):
             promoted_original: list[CollectedDeclArm] = []
             for a in original:
                 if a.is_procedure or (a.is_external and not has_non_attr):
-                    vt = "INTEGER"
-                    kw = ctx.int_width
                     if a.procedure_interface:
+                        vt = "INTEGER"
+                        kw = ctx.int_width
                         ip = builder.find_interface_proc(scope_id, a.procedure_interface)
                         if ip is not None and ip.return_type:
                             raw_rt = ip.return_type.strip().upper()
@@ -313,6 +315,26 @@ class SemanticSolvePass(Pass):
                             if tu is not None and tu.prefix_return_type:
                                 vt = tu.prefix_return_type.strip().upper()
                                 kw = 0
+                    elif a.is_external and not a.is_procedure:
+                        first_ch = name[:1].lower()
+                        imp_rule = next(
+                            (
+                                r
+                                for r in reversed(builder.implicit_rules_for_scope(scope_id))
+                                if r.letter == first_ch
+                                and arena.satisfiable(arena.and_(a.guard, r.guard)) is not Proof.NO
+                            ),
+                            None,
+                        )
+                        if imp_rule is not None:
+                            vt = imp_rule.var_type.strip().upper()
+                            kw = imp_rule.kind_value
+                        else:
+                            vt = "INTEGER" if first_ch in "ijklmn" else "REAL"
+                            kw = 0
+                    else:
+                        vt = "INTEGER"
+                        kw = ctx.int_width
                     promoted_original.append(
                         replace(a, var_type=vt, kind_value=kw, is_attr_only=False, is_external=True)
                     )
@@ -2230,6 +2252,31 @@ class SemanticSolvePass(Pass):
                         )
                         return dt_expr, 0  # type: ignore[return-value]
                 if not result_arms:
+                    imp_none_g = builder.implicit_none_guard(scope_id)
+                    implicit_none_on_guard = (
+                        arena.satisfiable(arena.and_(guard, arena.not_(imp_none_g))) is Proof.NO
+                    )
+                    missing_use_nodes = {
+                        uc.node_id for uc in builder.unsupported_constructs() if uc.node_id is not None
+                    }
+                    has_missing_use = any(
+                        ur.node_id in missing_use_nodes for ur in builder.use_records(scope_id)
+                    )
+                    unit_rec = units_by_scope.get(scope_id)
+                    unit_g = builder.node_guard(unit_rec.unit_node_id) if unit_rec is not None else arena.true()
+                    has_valid_sibling = arena.satisfiable(arena.and_(unit_g, arena.not_(guard))) is Proof.YES
+                    if implicit_none_on_guard and not has_missing_use and has_valid_sibling:
+                        builder.add_invalid_subdomain(
+                            InvalidSubdomainRecord(
+                                guard=guard,
+                                node_id=node_id,
+                                scope_id=scope_id,
+                                status=ConfigDomainStatus.SOURCE_INVALID,
+                                reason=f"undeclared function '{raw_fn.lower()}' under IMPLICIT NONE",
+                                candidate_entities=(),
+                            )
+                        )
+                        return None
                     _emit_conf(CellKey(node_id, "R4", "call_result"), "E_UNBOUND",
                                f"function '{raw_fn}' has no known result type", node_id=node_id)
                     return None
@@ -2725,6 +2772,16 @@ class SemanticSolvePass(Pass):
                     )
                 )
                 res_t = tcases[0][1] if tcases else None
+            if res_t is None:
+                mod_res = builder.resolve_name_in_scope(scope_id, fn_name.lower(), guard)
+                for mc in mod_res.cases:
+                    spec = builder.intrinsic_module_entity(mc.entity_id)
+                    if spec is not None and spec.kind_category == "intrinsic_proc" and spec.fortran_type is not None:
+                        cg = arena.and_(guard, mc.guard)
+                        if arena.satisfiable(cg) is not Proof.NO:
+                            tcases.append((cg, spec.fortran_type, (node.origin,)))
+                            if res_t is None:
+                                res_t = spec.fortran_type
             if res_t is None:
                 if fn_name in ("IEEE_VALUE", "IEEE_COPY_SIGN") and arg_facts:
                     res_t = arg_facts[0][2]

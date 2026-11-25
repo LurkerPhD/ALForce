@@ -927,32 +927,46 @@ class StorageLifecyclePlanPass(Pass):
             for cbrec in cb_recs:
                 cb_by_name.setdefault(cbrec.block_name, []).append(cbrec)
 
-            entity_to_common: dict[EntityID, str] = {}
+            entity_to_common: dict[EntityID, list[tuple[str, GuardID]]] = {}
             for bname, recs in cb_by_name.items():
                 cb_storage_id = StorageID(scope_id, StorageKind.COMMON, recs[0].node_id)
                 cb_guard = arena.or_(*(r.guard for r in recs))
+                all_disjoint = len(recs) > 1 and all(
+                    arena.disjoint(recs[i].guard, recs[j].guard) is Proof.YES
+                    for i in range(len(recs))
+                    for j in range(i + 1, len(recs))
+                )
                 cursor = 0
                 max_align = 1
-                cb_members: list[StorageMember] = []
+                cb_members_order: list[EntityID] = []
+                cb_member_offset_cases: dict[EntityID, list[GuardedCase[int]]] = {}
+                cb_member_guards: dict[EntityID, GuardID] = {}
                 cb_member_offsets: dict[EntityID, int] = {}
                 cb_inits: list[GuardedValue[StorageAction]] = []
+                cb_size_cases: list[GuardedCase[StaticByteExtent]] = []
                 cb_ok = True
 
                 for rec in recs:
+                    if all_disjoint:
+                        cursor = 0
                     for mname in rec.member_names:
                         meid = scope_var_entities.get((scope_id, mname))
                         if meid is None or meid not in ent_layout_info:
                             dc.error("E_STORAGE_LAYOUT", f"COMMON /{bname}/ member '{mname}' has no layout")
                             cb_ok = False
                             continue
-                        if meid in entity_to_common:
+                        prev_entries = entity_to_common.get(meid, ())
+                        if any(
+                            prev_b != bname or arena.disjoint(prev_g, rec.guard) is not Proof.YES
+                            for prev_b, prev_g in prev_entries
+                        ):
                             dc.error(
                                 "E_STORAGE_CONFLICT",
                                 f"member '{mname}' declared in multiple COMMON blocks",
                             )
                             cb_ok = False
                             continue
-                        entity_to_common[meid] = bname
+                        entity_to_common.setdefault(meid, []).append((bname, rec.guard))
                         bdecl_m, sz_gv_m, al_gv_m = ent_layout_info[meid]
                         if not sz_gv_m.cases or not all(isinstance(c.value, StaticByteExtent) for c in sz_gv_m.cases):
                             dc.error("E_STORAGE_LAYOUT", f"COMMON /{bname}/ member '{mname}' must have static size")
@@ -965,30 +979,45 @@ class StorageLifecyclePlanPass(Pass):
                         cursor += m_size
                         max_align = max(max_align, m_align)
                         cb_member_offsets[meid] = m_off
-                        off_gv = make_guarded_value(
-                            arena,
-                            bdecl_m.guard,
-                            (GuardedCase(bdecl_m.guard, m_off, ()),),
-                            kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                            input_ids=(meid, cb_storage_id),
-                        )
-                        cb_members.append(
-                            StorageMember(
-                                entity=meid,
-                                guard=bdecl_m.guard,
-                                type=bdecl_m.type,
-                                shape=bdecl_m.shape,
-                                byte_size=sz_gv_m,
-                                byte_offset=off_gv,
-                                alignment=al_gv_m,
-                                alias_anchor=NoAliasAnchor(),
-                            )
-                        )
+                        m_guard = arena.and_(bdecl_m.guard, rec.guard) if all_disjoint else bdecl_m.guard
+                        if meid not in cb_member_offset_cases:
+                            cb_members_order.append(meid)
+                            cb_member_offset_cases[meid] = []
+                            cb_member_guards[meid] = m_guard
+                        else:
+                            cb_member_guards[meid] = arena.or_(cb_member_guards[meid], m_guard)
+                        cb_member_offset_cases[meid].append(GuardedCase(m_guard, m_off, ()))
                         esz_m = _elem_byte_size_from_decl(bdecl_m, layouts_by_tid, int_w, real_w) or m_size
                         cb_inits.extend(
                             _adjusted_entity_data_actions(builder, arena, meid, bdecl_m, m_off, esz_m)
                         )
                         handled_entities.add(meid)
+                    if all_disjoint:
+                        cb_size_cases.append(GuardedCase(rec.guard, StaticByteExtent(cursor), ()))
+
+                cb_members: list[StorageMember] = []
+                for meid in cb_members_order:
+                    bdecl_m, sz_gv_m, al_gv_m = ent_layout_info[meid]
+                    m_dom = cb_member_guards[meid]
+                    off_gv = make_guarded_value(
+                        arena,
+                        m_dom,
+                        tuple(cb_member_offset_cases[meid]),
+                        kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                        input_ids=(meid, cb_storage_id),
+                    )
+                    cb_members.append(
+                        StorageMember(
+                            entity=meid,
+                            guard=m_dom,
+                            type=bdecl_m.type,
+                            shape=bdecl_m.shape,
+                            byte_size=sz_gv_m,
+                            byte_offset=off_gv,
+                            alignment=al_gv_m,
+                            alias_anchor=NoAliasAnchor(),
+                        )
+                    )
 
                 # Pull in EQUIVALENCE components connected to any member of this COMMON block
                 total_size = cursor
@@ -1018,10 +1047,11 @@ class StorageLifecyclePlanPass(Pass):
                                 )
                                 cb_ok = False
                             continue
-                        if eq_eid in entity_to_common and entity_to_common[eq_eid] != bname:
+                        if any(prev_b != bname for prev_b, _ in entity_to_common.get(eq_eid, ())):
+                            other_b = next(prev_b for prev_b, _ in entity_to_common[eq_eid] if prev_b != bname)
                             dc.error(
                                 "E_STORAGE_CONFLICT",
-                                f"EQUIVALENCE associates COMMON /{bname}/ with /{entity_to_common[eq_eid]}/",
+                                f"EQUIVALENCE associates COMMON /{bname}/ with /{other_b}/",
                             )
                             cb_ok = False
                             continue
@@ -1066,7 +1096,7 @@ class StorageLifecyclePlanPass(Pass):
                 cb_size_gv = make_guarded_value(
                     arena,
                     cb_guard,
-                    (GuardedCase(cb_guard, StaticByteExtent(total_size), ()),),
+                    tuple(cb_size_cases) if all_disjoint else (GuardedCase(cb_guard, StaticByteExtent(total_size), ()),),
                     kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
                     input_ids=(cb_storage_id,),
                 )

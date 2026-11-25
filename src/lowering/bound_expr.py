@@ -28,6 +28,7 @@ from src.cpp_ir.expressions import (
 )
 from src.cpp_ir.transform import constant_fold_string_concat
 from src.hir.bound_program import BoundProgram
+from src.hir.guards import GuardArena, Proof
 from src.lowering.bound_guards import (
     expr_const_in_domain,
     expr_rank_in_domain,
@@ -45,7 +46,7 @@ from src.hir.semantic_builder import (
     source_scalar_str,
     source_single_field,
 )
-from src.hir.semantic_plans import Initializer, ShapeSpec
+from src.hir.semantic_plans import Initializer, IntrinsicCallPlan, ShapeSpec
 from src.hir.semantic_values import (
     ConstArrayValue,
     DerivedTypeExpr,
@@ -55,6 +56,8 @@ from src.hir.semantic_values import (
     IntrinsicCategory,
     IntrinsicTypeExpr,
     NodeID,
+    PlanFamily,
+    PlanID,
     ReferenceID,
     ScalarConstValue,
     SemanticConstValue,
@@ -401,73 +404,95 @@ def lower_bound_expr(
         if ref_id is None:
             raise ValueError(f"identifier node missing ReferenceID: {node_id}")
         bref = program.reference(ref_id)
-        from src.hir.guards import GuardArena, Proof
         _arena_id = GuardArena.from_snapshot(program.guard_domain)
         effective_guard = bound_node.source_guard
         if program.invalid_subdomains:
             inv_g = program.invalid_guard_for_node(node_id, _arena_id)
             if _arena_id.satisfiable(inv_g) is not Proof.NO:
                 effective_guard = _arena_id.and_(effective_guard, _arena_id.not_(inv_g))
-        target_eid: EntityID = guarded_case_value(bref.targets, effective_guard, _arena_id)
-        from src.lowering.bound_array import cray_pointee_view_expr
-        cray_expr = cray_pointee_view_expr(program, target_eid, int_width, real_width)
-        if cray_expr is not None:
-            return cray_expr
-        np = program.name_for(target_eid, effective_guard, _arena_id)
-        if target_eid.kind is EntityKind.SYNTHETIC or any(
-            role.value.parameter
-            for decl in program.entity(target_eid).declarations
-            for role in decl.role.cases
-        ):
-            cv = program.constant_value(target_eid)
-            if (
-                cv is not None
-                and cv.cases
-                and all(not isinstance(c.value, ConstArrayValue) for c in cv.cases)
-                and (target_eid.kind is EntityKind.SYNTHETIC or bool(np.module_name))
+        def _lower_id_target(target_eid: EntityID, target_guard: GuardID) -> CppExpression:
+            from src.lowering.bound_array import cray_pointee_view_expr
+            cray_expr = cray_pointee_view_expr(program, target_eid, int_width, real_width)
+            if cray_expr is not None:
+                return cray_expr
+            np = program.name_for(target_eid, target_guard, _arena_id)
+            if target_eid.kind is EntityKind.SYNTHETIC or any(
+                role.value.parameter
+                for decl in program.entity(target_eid).declarations
+                for role in decl.role.cases
             ):
-                def _const_lit(cval: object) -> CppExpression | None:
-                    if isinstance(cval, bool):
-                        return CppLiteral(value="true" if cval else "false", lit_type="LOGICAL")
-                    if isinstance(cval, int):
-                        return CppLiteral(value=str(cval), lit_type="INTEGER")
-                    if isinstance(cval, float):
-                        return CppLiteral(value=repr(cval), lit_type="REAL")
-                    if isinstance(cval, str):
-                        return CppStringLiteral(value=cval)
-                    return None
+                cv = program.constant_value(target_eid)
+                if (
+                    cv is not None
+                    and cv.cases
+                    and all(not isinstance(c.value, ConstArrayValue) for c in cv.cases)
+                    and (target_eid.kind is EntityKind.SYNTHETIC or bool(np.module_name))
+                ):
+                    def _const_lit(cval: object) -> CppExpression | None:
+                        if isinstance(cval, bool):
+                            return CppLiteral(value="true" if cval else "false", lit_type="LOGICAL")
+                        if isinstance(cval, int):
+                            return CppLiteral(value=str(cval), lit_type="INTEGER")
+                        if isinstance(cval, float):
+                            return CppLiteral(value=repr(cval), lit_type="REAL")
+                        if isinstance(cval, str):
+                            return CppStringLiteral(value=literal_to_cpp("CHARACTER", cval) or '""')
+                        return None
 
-                if len(cv.cases) == 1:
-                    lit = _const_lit(guarded_case_value(cv))
-                    if lit is not None:
-                        return lit
-                else:
-                    from src.cpp_ir.expressions import CppIifeExpr
-                    from src.cpp_ir.nodes import CppReturn, CppStatement
-                    from src.hir.guards import GuardArena, Proof
-                    from src.lowering.bound_guards import guarded_statements
-
-                    arena = GuardArena.from_snapshot(program.guard_domain)
-                    param_branches: list[tuple[GuardID, list[CppStatement]]] = []
-                    for ccase in cv.cases:
-                        active = arena.and_(bound_node.source_guard, ccase.guard)
-                        if arena.satisfiable(active) is Proof.NO:
-                            continue
-                        lit = _const_lit(ccase.value)
+                    if len(cv.cases) == 1:
+                        lit = _const_lit(guarded_case_value(cv))
                         if lit is not None:
-                            param_branches.append((active, [CppReturn(value_expr=lit)]))
-                    if param_branches:
-                        return CppIifeExpr(
-                            stmts=guarded_statements(
-                                program, arena, bound_node.source_guard, param_branches
+                            return lit
+                    else:
+                        from src.cpp_ir.expressions import CppIifeExpr
+                        from src.cpp_ir.nodes import CppReturn, CppStatement
+                        from src.lowering.bound_guards import guarded_statements
+
+                        param_branches: list[tuple[GuardID, list[CppStatement]]] = []
+                        for ccase in cv.cases:
+                            active = _arena_id.and_(target_guard, ccase.guard)
+                            if _arena_id.satisfiable(active) is Proof.NO:
+                                continue
+                            lit = _const_lit(ccase.value)
+                            if lit is not None:
+                                param_branches.append((active, [CppReturn(value_expr=lit)]))
+                        if param_branches:
+                            return CppIifeExpr(
+                                stmts=guarded_statements(
+                                    program, _arena_id, target_guard, param_branches
+                                )
                             )
-                        )
-        safe_name = np.emitted_name
-        raw_name = raw_name or safe_name
-        return CppVariableRef(
-            name=safe_name if np.module_name else raw_name,
-            safe_name=safe_name,
-            module_name=np.module_name,
+            safe_name = np.emitted_name
+            expr_raw_name = raw_name or safe_name
+            return CppVariableRef(
+                name=safe_name if np.module_name else expr_raw_name,
+                safe_name=safe_name,
+                module_name=np.module_name,
+            )
+
+        active_exprs: list[tuple[GuardID, CppExpression]] = []
+        for tc in bref.targets.cases:
+            active_g = _arena_id.and_(effective_guard, tc.guard)
+            if _arena_id.satisfiable(active_g) is Proof.NO:
+                continue
+            active_exprs.append((active_g, _lower_id_target(tc.value, active_g)))
+        if not active_exprs:
+            raise ValueError(f"identifier reference has no active target under {effective_guard}: {node_id}")
+        if len(active_exprs) == 1 or len({e.render() for _g, e in active_exprs}) == 1:
+            return active_exprs[0][1]
+        from src.cpp_ir.cpp_types import CppNamedType
+        from src.cpp_ir.expressions import CppIifeExpr
+        from src.cpp_ir.nodes import CppReturn
+        from src.lowering.bound_guards import guarded_statements
+
+        return CppIifeExpr(
+            stmts=guarded_statements(
+                program,
+                _arena_id,
+                effective_guard,
+                [(g, [CppReturn(value_expr=e)]) for g, e in active_exprs],
+            ),
+            return_type=CppNamedType(name="decltype(auto)") if is_lhs else None,
         )
 
     if tag == "Literal":
@@ -506,7 +531,6 @@ def lower_bound_expr(
     if tag == "UnaryOp":
         call_plan = program.call_plan_for_node(node_id)
         if call_plan is not None:
-            from src.hir.guards import GuardArena
             from src.lowering.bound_call import lower_bound_user_func_call
             return lower_bound_user_func_call(
                 program, GuardArena.from_snapshot(program.guard_domain), node_id, call_plan,
@@ -524,7 +548,6 @@ def lower_bound_expr(
     if tag == "BinaryOp":
         call_plan = program.call_plan_for_node(node_id)
         if call_plan is not None:
-            from src.hir.guards import GuardArena
             from src.lowering.bound_call import lower_bound_user_func_call
             return lower_bound_user_func_call(
                 program, GuardArena.from_snapshot(program.guard_domain), node_id, call_plan,
@@ -558,7 +581,6 @@ def lower_bound_expr(
     if tag in ("MemberAccess", "MemberArrayRef"):
         call_plan = program.call_plan_for_node(node_id)
         if call_plan is not None:
-            from src.hir.guards import GuardArena
             from src.lowering.bound_call import lower_bound_user_func_call
             return lower_bound_user_func_call(
                 program, GuardArena.from_snapshot(program.guard_domain), node_id, call_plan,
@@ -797,7 +819,6 @@ def lower_bound_expr(
             return arr_call
         call_plan = program.call_plan_for_node(node_id)
         if call_plan is not None:
-            from src.hir.guards import GuardArena
             from src.lowering.bound_call import lower_bound_user_func_call
             return lower_bound_user_func_call(
                 program, GuardArena.from_snapshot(program.guard_domain), node_id, call_plan,
@@ -808,7 +829,6 @@ def lower_bound_expr(
             from src.cpp_ir.cpp_types import CppNamedType
             from src.cpp_ir.expressions import CppIifeExpr
             from src.cpp_ir.nodes import CppReturn, CppStatement
-            from src.hir.guards import GuardArena, Proof
             from src.lowering.bound_guards import guarded_statements
             arena = GuardArena.from_snapshot(program.guard_domain)
             ic_branches: list[tuple[GuardID, list[CppStatement]]] = []
@@ -855,7 +875,6 @@ def lower_bound_expr(
             from src.cpp_ir.cpp_types import CppNamedType
             from src.cpp_ir.expressions import CppIifeExpr
             from src.cpp_ir.nodes import CppReturn, CppStatement
-            from src.hir.guards import GuardArena, Proof
             from src.lowering.bound_guards import guarded_statements
             arena = GuardArena.from_snapshot(program.guard_domain)
             type_facts = result_type_facts
@@ -1208,7 +1227,37 @@ def lower_bound_expr(
                 if best_rank is None or rank > best_rank:
                     best_rank, best_key = rank, tkey
             td_name = type_directed_runtime_name(fn_name, best_key) if best_key is not None else None
-            cname = td_name or runtime_name(fn_name, int_width, real_width)
+            synth_cname: str | None = None
+            if isinstance(bound_node.records, tuple):
+                _expr_arena = GuardArena.from_snapshot(program.guard_domain)
+                for _rec in bound_node.records:
+                    if isinstance(_rec, PlanID) and _rec.family is PlanFamily.INTRINSIC_CALL:
+                        _ic_plan = program.operation(_rec)
+                        if isinstance(_ic_plan, IntrinsicCallPlan):
+                            _ic_var = guarded_case_value_or_none(
+                                _ic_plan.variant,
+                                bound_node.source_guard,
+                                _expr_arena,
+                            )
+                            if _ic_var is not None and _ic_var.runtime_target and "::" not in _ic_var.runtime_target:
+                                synth_cname = _ic_var.runtime_target
+                                break
+                    elif isinstance(_rec, ReferenceID):
+                        _eid = guarded_case_value_or_none(
+                            program.reference(_rec).targets,
+                            bound_node.source_guard,
+                            _expr_arena,
+                        )
+                        if (
+                            _eid is not None
+                            and _eid.kind is EntityKind.SYNTHETIC
+                            and not program.entity(_eid).declarations
+                        ):
+                            _emitted = program.single_name_for(_eid).emitted_name
+                            if _emitted and "::" not in _emitted:
+                                synth_cname = _emitted
+                                break
+            cname = synth_cname or td_name or runtime_name(fn_name, int_width, real_width)
             res_fn = CppFunctionCall(name=cname, args=lowered_args, is_intrinsic=True)
         if source_scalar_bool(syntax, "parenthesized", False):
             return CppParenExpr(inner=res_fn)

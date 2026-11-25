@@ -22,7 +22,7 @@ class BoundLoweringPass(Pass):
     input_type = dict
     output_type = dict
     requires = {"bound_program", "bound_validated", "abi_target"}
-    produces = {"cpp_program", "_cpp_units"}
+    produces = {"cpp_program", "_cpp_units", "_shared_headers"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         dc = DiagnosticCollector()
@@ -48,6 +48,23 @@ class BoundLoweringPass(Pass):
             int_width=int(ctx.int_width),
             real_width=int(ctx.real_width),
         )
+        from src.cpp_ir.emitter import CppEmitter
+
+        seen_cb: set[str] = set()
+        unique_cbs = []
+        for tu in units:
+            for cb in tu.common_blocks:
+                if cb.cpp_name not in seen_cb:
+                    seen_cb.add(cb.cpp_name)
+                    unique_cbs.append(cb)
+        if unique_cbs:
+            emitter = CppEmitter()
+            ctx._shared_headers = {
+                "common_blocks.h": emitter.emit_common_blocks_header(unique_cbs),
+                "common_blocks.cpp": emitter.emit_common_blocks_source(unique_cbs),
+            }
+        else:
+            ctx._shared_headers = {}
         ctx._cpp_units = units
         ctx.cpp_program = units
         return PassResult.success(input_data, diagnostics=dc)

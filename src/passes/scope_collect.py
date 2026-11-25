@@ -435,8 +435,10 @@ def _collect_unit_node(
         else ""
     )
     for phase, child_id in iter_unit_body_nodes(builder, node):
-        if phase is SourceUnitBodyPhase.CONTAINED_UNIT:
-            child_node = builder.source_node(child_id)
+        child_node = builder.source_node(child_id)
+        if phase is SourceUnitBodyPhase.CONTAINED_UNIT or (
+            phase is SourceUnitBodyPhase.GUARDED and child_node.kind is SourceNodeKind.PROGRAM_UNIT
+        ):
             if (child_node.syntax_class.value == "Subroutine"
                     and source_scalar_bool(child_node, "is_entry", False)):
                 continue
@@ -494,35 +496,53 @@ class ScopeCollectPass(Pass):
         arena = builder.guard_arena()
         seen_modules: dict[str, list[CollectedUnitRecord]] = {}
 
+        def _iter_root_children(item: object) -> list[SourceChild]:
+            if isinstance(item, SourceChild):
+                return [item]
+            if isinstance(item, SourceChoice):
+                out_c: list[SourceChild] = []
+                for alt in item.alternatives:
+                    for sub in alt.items:
+                        out_c.extend(_iter_root_children(sub))
+                return out_c
+            if isinstance(item, SourceSequenceValue):
+                out_s: list[SourceChild] = []
+                for sub_seq in item.items:
+                    out_s.extend(_iter_root_children(sub_seq))
+                return out_s
+            return []
+
         for prog_idx, prog in enumerate(programs):
             for sf in prog.files:
-                for root_item in sf.root_items:
-                    if not isinstance(root_item, SourceChild):
+                for raw_root_item in sf.root_items:
+                    root_children = _iter_root_children(raw_root_item)
+                    if not root_children and not isinstance(raw_root_item, SourceChoice):
                         dc.error("E_UNSUP", "[R3] branched top-level program unit is out of scope")
                         continue
-                    node = builder.source_node(root_item.node_id)
-                    if node.kind is not SourceNodeKind.PROGRAM_UNIT:
-                        err = builder.mark_unsupported(
-                            CellKey(node.node_id, "R5", "unit"),
-                            "R5",
-                            f"unsupported root node kind {node.kind.value}",
-                            node.node_id,
-                        ).error
-                        dc.error("E_UNSUP", str(err))
-                        continue
-                    rec = _collect_unit_node(builder, prog_idx, sf.file_id, node, dc)
-                    if rec is not None and rec.unit_kind == "Module":
-                        g_new = builder.node_guard(rec.unit_node_id)
-                        for prev in seen_modules.get(rec.name, ()):
-                            g_prev = builder.node_guard(prev.unit_node_id)
-                            if arena.satisfiable(arena.and_(g_prev, g_new)) is not Proof.NO:
-                                cerr = builder.mark_conflict(
-                                    CellKey(rec.unit_node_id, "R3", "dup_module"),
-                                    f"duplicate MODULE '{rec.name}' under overlapping guards",
-                                    node_id=rec.unit_node_id,
-                                ).error
-                                dc.error("E_CONFLICT", str(cerr))
-                        seen_modules.setdefault(rec.name, []).append(rec)
+                    for root_child in root_children:
+                        node = builder.source_node(root_child.node_id)
+                        if node.kind is not SourceNodeKind.PROGRAM_UNIT:
+                            err = builder.mark_unsupported(
+                                CellKey(node.node_id, "R5", "unit"),
+                                "R5",
+                                f"unsupported root node kind {node.kind.value}",
+                                node.node_id,
+                            ).error
+                            dc.error("E_UNSUP", str(err))
+                            continue
+                        rec = _collect_unit_node(builder, prog_idx, sf.file_id, node, dc)
+                        if rec is not None and rec.unit_kind == "Module":
+                            g_new = builder.node_guard(rec.unit_node_id)
+                            for prev in seen_modules.get(rec.name, ()):
+                                g_prev = builder.node_guard(prev.unit_node_id)
+                                if arena.satisfiable(arena.and_(g_prev, g_new)) is not Proof.NO:
+                                    cerr = builder.mark_conflict(
+                                        CellKey(rec.unit_node_id, "R3", "dup_module"),
+                                        f"duplicate MODULE '{rec.name}' under overlapping guards",
+                                        node_id=rec.unit_node_id,
+                                    ).error
+                                    dc.error("E_CONFLICT", str(cerr))
+                            seen_modules.setdefault(rec.name, []).append(rec)
 
         ctx.mixed_build = not any(u.unit_kind == "Program" for u in builder.units())
         ctx.scopes_collected = StageToken("scope-collect", self.name, ())

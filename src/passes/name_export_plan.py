@@ -137,7 +137,7 @@ class NameExportPlanPass(Pass):
                 role.value.component for decl in decls for role in decl.role.cases
             )
             if eid.kind is EntityKind.DERIVED_TYPE:
-                base_name = abi.safe_ident(raw_name.lower())
+                base_name = abi.derived_type_name(raw_name.lower())
                 file_seen = seen_type_names_by_file.setdefault(eid.scope.file_id, set())
                 if base_name in file_seen:
                     scope_unit = units_by_scope.get(eid.scope)

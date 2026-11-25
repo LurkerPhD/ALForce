@@ -796,11 +796,6 @@ class UnitKernel:
             return self._step_implicit_ranges(item, frame)
 
         if frame.phase is DeclarationPhase.WAIT_KIND:
-            if (obs is not None and obs.kind is TokenKind.KEYWORD
-                    and obs.value.upper() in ("INTEGER", "REAL", "DOUBLE", "PRECISION", "COMPLEX", "LOGICAL", "CHARACTER", "TYPE", "CLASS", "PROCEDURE")):
-                if obs.value.upper() == "COMPLEX" and frame.var_type == "DOUBLE PRECISION":
-                    return ContinueProductionEffect(frame.evolve(var_type="DOUBLE COMPLEX"))
-                return ReadTokenEffect(consume=True)
             if item.last_return is not None and item.last_return.return_port is ReturnPortID.SELECTOR_VALUE:
                 sel = cast(SelectorProductionResult, item.last_return.value)
                 if sel.selector is SelectorResultKind.CHARACTER_LENGTH:
@@ -808,6 +803,29 @@ class UnitKernel:
                         phase=DeclarationPhase.ATTRS, length_selector=sel))
                 return ContinueProductionEffect(frame.evolve(
                     phase=DeclarationPhase.ATTRS, kind_selector=sel))
+            _last_kw = (
+                item.last_token.value.upper()
+                if item.last_token is not None and item.last_token.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+                else ""
+            )
+            if (obs is not None and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+                    and frame.length_selector is None and frame.kind_selector is None):
+                _obs_u = obs.value.upper()
+                if frame.var_type == "DOUBLE PRECISION" and _obs_u == "COMPLEX" and _last_kw == "DOUBLE":
+                    return ContinueProductionEffect(frame.evolve(var_type="DOUBLE COMPLEX"))
+                if (
+                    (_obs_u == frame.var_type
+                     and _obs_u in ("INTEGER", "REAL", "COMPLEX", "LOGICAL", "CHARACTER",
+                                    "TYPE", "CLASS", "BYTE", "RECORD", "PROCEDURE")
+                     and _last_kw != _obs_u)
+                    or (frame.var_type == "DOUBLE PRECISION"
+                        and _obs_u in ("DOUBLE", "DOUBLEPRECISION", "PRECISION")
+                        and _last_kw != _obs_u)
+                    or (frame.var_type == "DOUBLE COMPLEX"
+                        and _obs_u in ("DOUBLE", "DOUBLECOMPLEX", "COMPLEX")
+                        and _last_kw != _obs_u)
+                ):
+                    return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "*":
                 if frame.var_type == "CHARACTER":
                     ident = machine.child_identity(
@@ -838,9 +856,17 @@ class UnitKernel:
             if (frame.var_type == "RECORD" and item.last_token is not None
                     and item.last_token.kind is TokenKind.OPERATOR and item.last_token.value == "/"
                     and obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)):
-                return ContinueProductionEffect(frame.evolve(var_type=obs.value))
-            if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "/" and frame.var_type not in ("INTEGER", "REAL", "DOUBLE PRECISION", "DOUBLE COMPLEX", "COMPLEX", "LOGICAL", "CHARACTER", "TYPE", "CLASS", "BYTE", "RECORD", "PROCEDURE"):
-                return ContinueProductionEffect(frame.evolve(phase=DeclarationPhase.ATTRS))
+                return ContinueProductionEffect(frame.evolve(var_type=obs.value, attr_stage="RECORD_NAME"))
+            if frame.attr_stage == "RECORD_NAME":
+                if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    return ReadTokenEffect(consume=True)
+                if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "/":
+                    return ContinueProductionEffect(frame.evolve(attr_stage="RECORD_CLOSE"))
+                return ContinueProductionEffect(frame.evolve(phase=DeclarationPhase.ATTRS, attr_stage=""))
+            if frame.attr_stage == "RECORD_CLOSE":
+                if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "/":
+                    return ReadTokenEffect(consume=True)
+                return ContinueProductionEffect(frame.evolve(phase=DeclarationPhase.ATTRS, attr_stage=""))
             if frame.var_type == "PROCEDURE" and not frame.attributes:
                 return ContinueProductionEffect(frame.evolve(
                     phase=DeclarationPhase.ATTRS, attributes=("PROCEDURE()",)))
@@ -2014,11 +2040,28 @@ class UnitKernel:
             return ContinueProductionEffect(frame.evolve(phase=next_p))
 
         if frame.phase is TypeDeclPhase.MEMBER_TYPE:
-            if obs is not None and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) and obs.value.upper() in (
-                    "INTEGER", "REAL", "DOUBLE", "PRECISION", "COMPLEX", "LOGICAL", "CHARACTER", "TYPE", "CLASS", "PROCEDURE"):
-                if obs.value.upper() == "COMPLEX" and frame.cur_var_type == "DOUBLE PRECISION":
+            _mlast_kw = (
+                item.last_token.value.upper()
+                if item.last_token is not None and item.last_token.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+                else ""
+            )
+            if obs is not None and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER):
+                _mobs_u = obs.value.upper()
+                if frame.cur_var_type == "DOUBLE PRECISION" and _mobs_u == "COMPLEX" and _mlast_kw == "DOUBLE":
                     return ContinueProductionEffect(frame.evolve(cur_var_type="DOUBLE COMPLEX"))
-                return ReadTokenEffect(consume=True)
+                if (
+                    (_mobs_u == frame.cur_var_type
+                     and _mobs_u in ("INTEGER", "REAL", "COMPLEX", "LOGICAL", "CHARACTER",
+                                     "TYPE", "CLASS", "PROCEDURE")
+                     and _mlast_kw != _mobs_u)
+                    or (frame.cur_var_type == "DOUBLE PRECISION"
+                        and _mobs_u in ("DOUBLE", "PRECISION")
+                        and _mlast_kw != _mobs_u)
+                    or (frame.cur_var_type == "DOUBLE COMPLEX"
+                        and _mobs_u in ("DOUBLE", "COMPLEX")
+                        and _mlast_kw != _mobs_u)
+                ):
+                    return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "*":
                 if frame.cur_var_type == "CHARACTER":
                     ident = machine.child_identity(

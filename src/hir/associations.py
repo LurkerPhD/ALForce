@@ -267,4 +267,17 @@ def build_intrinsic_module_specs() -> dict[str, dict[str, IntrinsicModuleEntityS
     ):
         reg("IEEE_ARITHMETIC", proc_name, "intrinsic_proc", ptype, None, f"f2c::{proc_name}")
 
+    real8_t = IntrinsicTypeExpr(IntrinsicCategory.REAL, ExplicitKind(IntegerLiteral(8, DefaultKind())), NoCharacterLength())
+    for proc_name, ptype in (
+        ("omp_get_num_threads", int_default),
+        ("omp_get_max_threads", int_default),
+        ("omp_get_thread_num", int_default),
+        ("omp_get_num_procs", int_default),
+        ("omp_in_parallel", logical_default),
+        ("omp_set_num_threads", int_default),
+        ("omp_get_wtime", real8_t),
+        ("omp_get_wtick", real8_t),
+    ):
+        reg("OMP_LIB", proc_name, "intrinsic_proc", ptype, None, proc_name)
+
     return out

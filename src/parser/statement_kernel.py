@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from collections.abc import Callable
 from typing import Any, cast
 
@@ -261,7 +261,12 @@ def _stamp_statement_start(effect: ProductionEffect, line: int, col: int) -> Pro
     elif type(effect) is CallProductionEffect:
         cont = effect.caller_continuation
         if type(cont) is SimpleStatementFrame and cont.start_line == 0:
-            return replace(effect, caller_continuation=cont.evolve(start_line=line, start_col=col))
+            return CallProductionEffect(
+                effect.child,
+                effect.return_port,
+                cont.evolve(start_line=line, start_col=col),
+                effect.cursor,
+            )
     return effect
 
 

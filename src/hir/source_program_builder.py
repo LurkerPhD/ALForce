@@ -1126,16 +1126,23 @@ def build_source_program(
     native_list_slots = tuple(unique_native_list_slots_by_slot.values())
     native_slots_by_projected: dict[int, list[GuardedNativeExpressionSlot]] = {}
     native_slots_by_owner_field: dict[tuple[int, str], list[GuardedNativeExpressionSlot]] = {}
+    native_owned_fields_by_owner: dict[int, set[str]] = {}
     for _nslot in native_slots:
         native_slots_by_projected.setdefault(id(_nslot.slot.projected), []).append(_nslot)
         if _nslot.slot.owner is not None and _nslot.slot.field_key is not None:
             native_slots_by_owner_field.setdefault(
                 (id(_nslot.slot.owner), _nslot.slot.field_key), []).append(_nslot)
+            native_owned_fields_by_owner.setdefault(
+                id(_nslot.slot.owner), set()).add(_nslot.slot.field_key)
     native_list_slots_by_owner_field: dict[tuple[int, str], list[GuardedNativeExpressionListSlot]] = {}
+    native_list_slots_by_owner: dict[int, list[GuardedNativeExpressionListSlot]] = {}
     for _lslot in native_list_slots:
-        if _lslot.slot.owner is not None and _lslot.slot.field_key is not None:
-            native_list_slots_by_owner_field.setdefault(
-                (id(_lslot.slot.owner), _lslot.slot.field_key), []).append(_lslot)
+        if _lslot.slot.owner is not None:
+            native_list_slots_by_owner.setdefault(id(_lslot.slot.owner), []).append(_lslot)
+            if _lslot.slot.field_key is not None:
+                native_list_slots_by_owner_field.setdefault(
+                    (id(_lslot.slot.owner), _lslot.slot.field_key), []).append(_lslot)
+    serialized_slots_by_type: dict[str, list[GuardedNativeExpressionSlot]] | None = None
     native_selector_slots_by_owner: dict[int, list[GuardedNativeTypeSelectorSlot]] = {}
     for _sslot in native_selector_slots:
         if _sslot.slot.owner is not None:
@@ -1203,8 +1210,21 @@ def build_source_program(
                     serialized_slot_ast_cache[sid] = cached
                 return cached
 
+            nonlocal serialized_slots_by_type
+            if serialized_slots_by_type is None:
+                serialized_slots_by_type = {}
+                for _s in native_slots:
+                    _p = _s.slot.projected
+                    _tkey = "__dict__" if isinstance(_p, Mapping) else type(_p).__name__
+                    serialized_slots_by_type.setdefault(_tkey, []).append(_s)
+            _vtype = value.get("__type__")
+            _cand_slots = (
+                (*serialized_slots_by_type.get(str(_vtype), ()),
+                 *serialized_slots_by_type.get("__dict__", ()))
+                if isinstance(_vtype, str) else native_slots
+            )
             serialized_matches = tuple(
-                slot for slot in native_slots
+                slot for slot in _cand_slots
                 if _slot_dict(slot) == value)
             if serialized_matches:
                 name = value.get("name")
@@ -1847,13 +1867,8 @@ def build_source_program(
             value, guard, structural_path, arm_path)
             if syntax_class is SourceSyntaxClass.INTERFACEBLOCK else ())
         native_lists: dict[str, SourceSequenceValue] = {}
-        native_owned_fields = {
-            slot.slot.field_key for slot in native_slots
-            if slot.slot.owner is value and slot.slot.field_key is not None
-        }
-        for list_slot in native_list_slots:
-            if list_slot.slot.owner is not value:
-                continue
+        native_owned_fields = native_owned_fields_by_owner.get(id(value), ())
+        for list_slot in native_list_slots_by_owner.get(id(value), ()):
             field_key = list_slot.slot.field_key
             if field_key != "indices":
                 raise ValueError("native expression-list slot has an unregistered owner field")

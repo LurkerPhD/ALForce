@@ -6,7 +6,6 @@ stack.  This module owns only grammar transitions and frozen syntax values.
 
 from __future__ import annotations
 
-from dataclasses import replace
 from collections.abc import Callable
 from typing import Any, cast
 
@@ -3541,8 +3540,13 @@ def _array_constructor_type_spec(
         fields = (*fields, SyntaxField(key, selector))
     elif selector is not None:
         raise ValueError("array type-spec selector must retain its typed production result")
-    return replace(_node(SourceSyntaxClass.DECLARATION, fields, tokens=tokens),
-                   projection_source_file=tokens[0].source_file)
+    decl_node = _node(SourceSyntaxClass.DECLARATION, fields, tokens=tokens)
+    return SyntaxNode(
+        decl_node.syntax_class,
+        decl_node.fields,
+        decl_node.source_tokens,
+        tokens[0].source_file,
+    )
 
 
 def _inside_array_constructor_item(

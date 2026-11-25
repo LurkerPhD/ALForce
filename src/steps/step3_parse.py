@@ -226,8 +226,8 @@ _NON_CHOICE_RECORDS: frozenset[str] = frozenset((
 ))
 
 
-def _freeze_node_id_ref(nid: dict[str, Any]) -> Any:
-    if (len(nid) == 3 and nid.get("record") == "NodeID"
+def _freeze_node_id_ref(nid: Any) -> Any:
+    if (isinstance(nid, dict) and len(nid) == 3 and nid.get("record") == "NodeID"
             and "origin" in nid and "structural_path" in nid):
         orig = nid["origin"]
         if (isinstance(orig, dict) and len(orig) == 3
@@ -315,6 +315,33 @@ def _source_syntax_references(
                     ("origin", freeze_expanded(value["origin"])),
                     ("record", "NodeID"),
                     ("structural_path", tuple(value["structural_path"])),
+                )
+            if rec == "OriginID" and len(value) == 4 and "expansion_id" in value and "file_id" in value and "source_span" in value:
+                return (
+                    ("expansion_id", freeze_expanded(value["expansion_id"])),
+                    ("file_id", freeze_expanded(value["file_id"])),
+                    ("record", "OriginID"),
+                    ("source_span", freeze_expanded(value["source_span"])),
+                )
+            if rec == "SourceSpan" and len(value) == 5 and "start_line" in value and "start_column" in value and "end_line" in value and "end_column" in value:
+                return (
+                    ("end_column", value["end_column"]),
+                    ("end_line", value["end_line"]),
+                    ("record", "SourceSpan"),
+                    ("start_column", value["start_column"]),
+                    ("start_line", value["start_line"]),
+                )
+            if rec == "FileID" and len(value) == 2 and "key" in value:
+                return (
+                    ("key", tuple(value["key"])),
+                    ("record", "FileID"),
+                )
+            if rec == "ExpansionID" and len(value) == 4 and "caller" in value and "include_origin_key" in value and "source_ordinal" in value:
+                return (
+                    ("caller", freeze_expanded(value["caller"])),
+                    ("include_origin_key", tuple(value["include_origin_key"])),
+                    ("record", "ExpansionID"),
+                    ("source_ordinal", value["source_ordinal"]),
                 )
             return tuple(sorted((key, freeze_expanded(item)) for key, item in value.items()))
         if isinstance(value, (list, tuple)):
@@ -877,7 +904,7 @@ def validate_source_syntax_references(
             if record == "SourceProgramNodeRef":
                 if set(value) != {"record", "source_program", "source", "node_id"}:
                     raise ValueError("source node reference has an invalid schema")
-                node_id = freeze_data(value["node_id"])
+                node_id = _freeze_node_id_ref(value["node_id"])
                 if node_id not in nodes:
                     raise ValueError("source node reference targets an unknown NodeID")
                 expected = expected_native_node_refs.get(path)
@@ -889,7 +916,7 @@ def validate_source_syntax_references(
                 seen_native_paths.add(path)
             elif record == "SourceProgramFieldRef":
                 if set(value) == {"record", "source_program", "source", "node_id", "field_key"}:
-                    node_id = freeze_data(value["node_id"])
+                    node_id = _freeze_node_id_ref(value["node_id"])
                     field_key = freeze_data(value["field_key"])
                     node = nodes.get(node_id)
                     if node is None or not isinstance(value["field_key"], list):

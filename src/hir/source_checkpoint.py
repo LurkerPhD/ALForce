@@ -159,15 +159,13 @@ def source_checkpoint_to_data(root: Any) -> dict[str, Any]:
                 raise ValueError("source checkpoint contains a record cycle")
             kind = vtype.__name__
             is_shared = vtype in _SHARED_TYPE_SET
-            if is_shared:
-                canon_key = (vtype, value)
+            if vtype is identities.SourceSpan:
+                canon_key: Any = (vtype, value.start_line, value.start_column, value.end_line, value.end_column)
                 index = canonical.get(canon_key)
                 if index is not None:
                     reference = {"record": "SourceRef", "kind": kind, "index": index}
                     objects[obj_id] = (value, reference)
                     return reference
-            active.add(obj_id)
-            if vtype is identities.SourceSpan:
                 record = {
                     "record": "SourceSpan",
                     "start_line": value.start_line,
@@ -176,24 +174,60 @@ def source_checkpoint_to_data(root: Any) -> dict[str, Any]:
                     "end_column": value.end_column,
                 }
             elif vtype is identities.OriginID:
+                active.add(obj_id)
+                fid_r = encode(value.file_id)
+                sspan_r = encode(value.source_span)
+                eid_r = encode(value.expansion_id)
+                active.remove(obj_id)
+                canon_key = (vtype, fid_r["index"], sspan_r["index"], eid_r["index"])
+                index = canonical.get(canon_key)
+                if index is not None:
+                    reference = {"record": "SourceRef", "kind": kind, "index": index}
+                    objects[obj_id] = (value, reference)
+                    return reference
                 record = {
                     "record": "OriginID",
-                    "file_id": encode(value.file_id),
-                    "source_span": encode(value.source_span),
-                    "expansion_id": encode(value.expansion_id),
+                    "file_id": fid_r,
+                    "source_span": sspan_r,
+                    "expansion_id": eid_r,
                 }
             elif vtype is source.SourceToken:
+                active.add(obj_id)
+                orig_r = encode(value.origin)
+                mep_r = encode(value.macro_epoch)
+                contrib_r = (
+                    [encode(c) for c in value.contributing_origins]
+                    if value.contributing_origins else []
+                )
+                active.remove(obj_id)
+                canon_key = (
+                    vtype,
+                    value.spelling,
+                    orig_r["index"],
+                    mep_r["index"],
+                    tuple(c["index"] for c in contrib_r),
+                )
+                index = canonical.get(canon_key)
+                if index is not None:
+                    reference = {"record": "SourceRef", "kind": kind, "index": index}
+                    objects[obj_id] = (value, reference)
+                    return reference
                 record = {
                     "record": "SourceToken",
                     "spelling": value.spelling,
-                    "origin": encode(value.origin),
-                    "macro_epoch": encode(value.macro_epoch),
-                    "contributing_origins": (
-                        [encode(c) for c in value.contributing_origins]
-                        if value.contributing_origins else []
-                    ),
+                    "origin": orig_r,
+                    "macro_epoch": mep_r,
+                    "contributing_origins": contrib_r,
                 }
             else:
+                if is_shared:
+                    canon_key = (vtype, value)
+                    index = canonical.get(canon_key)
+                    if index is not None:
+                        reference = {"record": "SourceRef", "kind": kind, "index": index}
+                        objects[obj_id] = (value, reference)
+                        return reference
+                active.add(obj_id)
                 record = {"record": kind}
                 is_epoch_owner = isinstance(value, _EPOCH_OVERRIDE_TYPES)
                 for fname in field_names:
@@ -204,11 +238,11 @@ def source_checkpoint_to_data(root: Any) -> dict[str, Any]:
                         record[fname] = epoch_ref
                     else:
                         record[fname] = encode(member)
-            active.remove(obj_id)
-            if not is_shared:
-                return record
-            canon_key = (vtype, value)
-            index = canonical.get(canon_key)
+                active.remove(obj_id)
+                if not is_shared:
+                    return record
+                canon_key = (vtype, value)
+                index = canonical.get(canon_key)
             if index is None:
                 index = len(rows)
                 canonical[canon_key] = index
@@ -360,7 +394,11 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
             return value
         raise ValueError("incorrect source checkpoint primitive field")
 
-    def _resolve_ref(ref: Any, expected_cls: type, expected_kind: str) -> Any:
+    has_inline_shared = False
+    seen_fast: set[Any] = set()
+
+    def _resolve_ref_idx(ref: Any, expected_cls: type, expected_kind: str) -> tuple[Any, int]:
+        nonlocal has_inline_shared
         if isinstance(ref, dict) and ref.get("record") == "SourceRef":
             rkeys = ref.keys()
             if not (rkeys == _COMPACT_SOURCE_REF_KEYS or (rkeys == _SOURCE_REF_KEYS and ref["source"] == owner)):
@@ -373,8 +411,12 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
                 raise ValueError("source reference has an incorrect record kind")
             if type(target) is not expected_cls or ref["kind"] != expected_kind:
                 raise ValueError("source reference has an incorrect field type")
-            return target
-        return decode(ref, ("record_cls", expected_cls))
+            return target, index
+        if not has_inline_shared:
+            has_inline_shared = True
+            for existing in values:
+                seen.add((type(existing), existing))
+        return decode(ref, ("record_cls", expected_cls)), -1
 
     for row in rows:
         if not isinstance(row, dict):
@@ -383,36 +425,56 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
         if row_kind not in _SHARED:
             raise ValueError("unregistered shared source checkpoint record")
         row_cls = _RECORDS[row_kind]
+        fast_key: Any = None
         if row_kind == "SourceSpan" and row.keys() == _SPAN_KEYS:
             sl, sc, el, ec = row["start_line"], row["start_column"], row["end_line"], row["end_column"]
             if type(sl) is int and type(sc) is int and type(el) is int and type(ec) is int:
                 decoded: Any = identities.SourceSpan(sl, sc, el, ec)
+                if not has_inline_shared:
+                    fast_key = (row_cls, sl, sc, el, ec)
             else:
                 decoded = decode(row, ("record_cls", row_cls), defining=True)
         elif row_kind == "OriginID" and row.keys() == _ORIGIN_KEYS:
-            fid = _resolve_ref(row["file_id"], identities.FileID, "FileID")
-            sspan = _resolve_ref(row["source_span"], identities.SourceSpan, "SourceSpan")
-            eid = _resolve_ref(row["expansion_id"], identities.ExpansionID, "ExpansionID")
+            fid, fid_i = _resolve_ref_idx(row["file_id"], identities.FileID, "FileID")
+            sspan, sspan_i = _resolve_ref_idx(row["source_span"], identities.SourceSpan, "SourceSpan")
+            eid, eid_i = _resolve_ref_idx(row["expansion_id"], identities.ExpansionID, "ExpansionID")
             decoded = identities.OriginID(fid, sspan, eid)
+            if not has_inline_shared:
+                fast_key = (row_cls, fid_i, sspan_i, eid_i)
         elif row_kind == "SourceToken" and row.keys() == _TOKEN_KEYS:
             sp = row["spelling"]
             co = row["contributing_origins"]
             if type(sp) is str and isinstance(co, list):
-                orig = _resolve_ref(row["origin"], identities.OriginID, "OriginID")
-                mep = _resolve_ref(row["macro_epoch"], source.MacroEpochID, "MacroEpochID")
-                contrib = (
-                    tuple(_resolve_ref(item, identities.OriginID, "OriginID") for item in co)
-                    if co else ()
-                )
+                orig, orig_i = _resolve_ref_idx(row["origin"], identities.OriginID, "OriginID")
+                mep, mep_i = _resolve_ref_idx(row["macro_epoch"], source.MacroEpochID, "MacroEpochID")
+                if co:
+                    contrib_list = []
+                    contrib_idx_list = []
+                    for item in co:
+                        c_obj, c_idx = _resolve_ref_idx(item, identities.OriginID, "OriginID")
+                        contrib_list.append(c_obj)
+                        contrib_idx_list.append(c_idx)
+                    contrib = tuple(contrib_list)
+                    contrib_idxs = tuple(contrib_idx_list)
+                else:
+                    contrib = ()
+                    contrib_idxs = ()
                 decoded = source.SourceToken(sp, orig, mep, contrib)
+                if not has_inline_shared:
+                    fast_key = (row_cls, sp, orig_i, mep_i, contrib_idxs)
             else:
                 decoded = decode(row, ("record_cls", row_cls), defining=True)
         else:
             decoded = decode(row, ("record_cls", row_cls), defining=True)
-        dedup_key = (row_cls, decoded)
-        if dedup_key in seen:
-            raise ValueError("source checkpoint repeats a canonical identity")
-        seen.add(dedup_key)
+        if fast_key is not None:
+            if fast_key in seen_fast:
+                raise ValueError("source checkpoint repeats a canonical identity")
+            seen_fast.add(fast_key)
+        else:
+            dedup_key = (row_cls, decoded)
+            if dedup_key in seen:
+                raise ValueError("source checkpoint repeats a canonical identity")
+            seen.add(dedup_key)
         values.append(decoded)
         current_limit += 1
     epoch_ids = tuple(decode(reference, _EPOCH_ID_SPEC) for reference in metadata["epochs"])

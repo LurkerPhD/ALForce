@@ -744,15 +744,15 @@ def _build_source_token_dag_data(
     return dag
 
 
-def _build_source_models_data(
+def _build_source_models(
     filepath: str,
     include_dirs: List[str],
     *,
     fc: str,
     fixed_format: Optional[bool],
     candidate_records: object,
-) -> Tuple[Dict[str, object], Dict[str, object]]:
-    """Build the guarded source token DAG from raw source and manifest inputs."""
+) -> Tuple[Any, Any, bool]:
+    """Build the live SourceEventBundle, SourceTokenDAG, and is_free flag from raw source."""
     with open(filepath, "r", encoding="utf-8", errors="surrogateescape") as stream:
         raw_text = stream.read()
     records = candidate_records if isinstance(candidate_records, list) else []
@@ -809,6 +809,22 @@ def _build_source_models_data(
     )
     dag = token_dag_from_source_bundle(
         bundle, fixed_form=fixed_format, fc=fc, fpp=_detect_fpp(raw_text))
+    is_free = (not fixed_format) if fixed_format is not None else (not _is_fixed_format(filepath))
+    return bundle, dag, is_free
+
+
+def _build_source_models_data(
+    filepath: str,
+    include_dirs: List[str],
+    *,
+    fc: str,
+    fixed_format: Optional[bool],
+    candidate_records: object,
+) -> Tuple[Dict[str, object], Dict[str, object]]:
+    """Build the guarded source token DAG from raw source and manifest inputs."""
+    bundle, dag, _is_free = _build_source_models(
+        filepath, include_dirs, fc=fc, fixed_format=fixed_format,
+        candidate_records=candidate_records)
     return source_event_bundle_to_data(bundle), source_token_dag_to_data(dag)
 
 

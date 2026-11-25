@@ -189,29 +189,17 @@ def parse_file_to_source_program(
     compiler: str,
 ) -> Any | None:
     """Preprocess and parse *source_path* directly into a validated SourceProgram."""
-    from pathlib import Path
-    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step2_preproc import _build_source_models
 
-    finfo = _build_preproc_file_record(
-        {"id": Path(source_path).stem, "path": source_path, "flags": {}},
+    bundle, dag, is_free = _build_source_models(
+        source_path,
         include_dirs,
-        compiler,
+        fc=compiler,
+        fixed_format=None,
+        candidate_records=[],
     )
-    dag_data = finfo.get("source_token_dag")
-    bundle_data = finfo.get("source_event_bundle")
-    if not isinstance(dag_data, dict) or not isinstance(bundle_data, dict):
-        return None
-    dag = source_token_dag_from_data(dag_data)
-    bundle = source_event_bundle_from_data(bundle_data)
     if dag.diagnostics:
         return None
-    fmt = finfo.get("format", "")
-    if fmt == "fixed":
-        is_free = False
-    elif fmt == "free":
-        is_free = True
-    else:
-        is_free = source_path.endswith((".f90", ".F90", ".f95", ".F95", ".f03", ".F03", ".f08", ".F08"))
     syntax_program = parse_token_dag(dag, source_path=source_path, free_format=is_free)
     return build_source_program(syntax_program, bundle, dag)
 

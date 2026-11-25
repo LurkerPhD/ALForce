@@ -788,3 +788,43 @@ def test_bound_program_abolishes_unguarded_expression_tables():
         entry_type = typing.get_args(hints[guarded_field])[0]
         gv_type = typing.get_args(entry_type)[1]
         assert typing.get_origin(gv_type).__name__ == "GuardedValue"
+
+
+def test_no_legacy_cases_zero_or_manual_mangling_in_passes_and_bound_lowering():
+    """Static AST gate: forbid .cases[0], names_for(...)[0], and manual f'{x}_' in passes and bound lowering."""
+    import ast
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[2]
+    targets = sorted((repo_root / "src" / "passes").glob("*.py")) + sorted(
+        (repo_root / "src" / "lowering").glob("bound_*.py")
+    )
+    assert targets
+    violations: list[str] = []
+
+    for path in targets:
+        rel = path.relative_to(repo_root)
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(rel))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Subscript):
+                slice_val = node.slice
+                is_zero = isinstance(slice_val, ast.Constant) and slice_val.value == 0
+                if is_zero and isinstance(node.value, ast.Attribute) and node.value.attr == "cases":
+                    violations.append(f"{rel}:{node.lineno}: forbidden .cases[0]")
+                if (
+                    is_zero
+                    and isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Attribute)
+                    and node.value.func.attr == "names_for"
+                ):
+                    violations.append(f"{rel}:{node.lineno}: forbidden names_for(...)[0]")
+            elif isinstance(node, ast.JoinedStr) and len(node.values) >= 2:
+                if (
+                    isinstance(node.values[0], ast.FormattedValue)
+                    and isinstance(node.values[-1], ast.Constant)
+                    and node.values[-1].value == "_"
+                    and len(node.values) == 2
+                ):
+                    violations.append(f"{rel}:{node.lineno}: forbidden manual f'{{...}}_' mangling")
+
+    assert not violations, "Branch-aware contract violations:\n" + "\n".join(violations)

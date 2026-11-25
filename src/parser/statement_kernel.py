@@ -140,17 +140,17 @@ def _try_parse_body_stmt_fast_at(
     if obs.kind is TokenKind.LABEL:
         stmt_label = int(obs.value)
         pos += 1
-        obs = _peek_at(inp, pos)
-        if obs is None or isinstance(obs, CanonicalTokenChoice):
+        obs = _peek_raw_at(inp, pos)
+        if obs is None or type(obs) is CanonicalTokenChoice:
             return None
     kind = obs.kind
     if kind is TokenKind.KEYWORD:
         word = obs.value.upper()
         if word in ("CONTINUE", "CYCLE", "EXIT", "RETURN", "GOTO"):
             pos1 = pos + 1
-            t1 = _peek_at(inp, pos1)
+            t1 = _peek_raw_at(inp, pos1)
             if word == "CONTINUE" and (
-                    t1 is None or (type(t1) is ReadToken and (
+                    t1 is None or (type(t1) is not CanonicalTokenChoice and (
                         t1.kind in (TokenKind.EOL, TokenKind.EOF)
                         or (t1.kind is TokenKind.DELIMITER and t1.value == ";")))):
                 node = _node_stmt(
@@ -162,11 +162,11 @@ def _try_parse_body_stmt_fast_at(
             if word in ("CYCLE", "EXIT"):
                 loop_n = ""
                 end_p = pos1
-                if type(t1) is ReadToken and t1.kind is TokenKind.IDENTIFIER:
+                if t1 is not None and type(t1) is not CanonicalTokenChoice and t1.kind is TokenKind.IDENTIFIER:
                     loop_n = t1.value
                     end_p = pos1 + 1
-                    t1 = _peek_at(inp, end_p)
-                if t1 is None or (type(t1) is ReadToken and (
+                    t1 = _peek_raw_at(inp, end_p)
+                if t1 is None or (type(t1) is not CanonicalTokenChoice and (
                         t1.kind in (TokenKind.EOL, TokenKind.EOF)
                         or (t1.kind is TokenKind.DELIMITER and t1.value == ";"))):
                     flds: tuple[SyntaxField, ...] = (
@@ -180,15 +180,15 @@ def _try_parse_body_stmt_fast_at(
                 alt_i = 0
                 alt_v = ""
                 end_p = pos1
-                if type(t1) is ReadToken and t1.kind is TokenKind.INTEGER_LIT:
+                if t1 is not None and type(t1) is not CanonicalTokenChoice and t1.kind is TokenKind.INTEGER_LIT:
                     alt_i = int(t1.value)
                     end_p = pos1 + 1
-                    t1 = _peek_at(inp, end_p)
-                elif type(t1) is ReadToken and t1.kind is TokenKind.IDENTIFIER:
+                    t1 = _peek_raw_at(inp, end_p)
+                elif t1 is not None and type(t1) is not CanonicalTokenChoice and t1.kind is TokenKind.IDENTIFIER:
                     alt_v = t1.value
                     end_p = pos1 + 1
-                    t1 = _peek_at(inp, end_p)
-                if t1 is None or (type(t1) is ReadToken and (
+                    t1 = _peek_raw_at(inp, end_p)
+                if t1 is None or (type(t1) is not CanonicalTokenChoice and (
                         t1.kind in (TokenKind.EOL, TokenKind.EOF)
                         or (t1.kind is TokenKind.DELIMITER and t1.value == ";"))):
                     node = _node_stmt(
@@ -200,10 +200,10 @@ def _try_parse_body_stmt_fast_at(
                         label=stmt_label,
                     )
                     return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols_pos(inp, end_p))
-            if word == "GOTO" and type(t1) is ReadToken and t1.kind in (TokenKind.INTEGER_LIT, TokenKind.LABEL):
+            if word == "GOTO" and t1 is not None and type(t1) is not CanonicalTokenChoice and t1.kind in (TokenKind.INTEGER_LIT, TokenKind.LABEL):
                 end_p = pos1 + 1
-                t2 = _peek_at(inp, end_p)
-                if t2 is None or (type(t2) is ReadToken and (
+                t2 = _peek_raw_at(inp, end_p)
+                if t2 is None or (type(t2) is not CanonicalTokenChoice and (
                         t2.kind in (TokenKind.EOL, TokenKind.EOF)
                         or (t2.kind is TokenKind.DELIMITER and t2.value == ";"))):
                     node = _node_stmt(
@@ -219,8 +219,8 @@ def _try_parse_body_stmt_fast_at(
                     return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols_pos(inp, end_p))
         if word == "STOP" and StatementKernel._step_stop_stmt is _ORIG_STEP_STOP_STMT:
             pos1 = pos + 1
-            t1 = _peek_at(inp, pos1)
-            if t1 is None or (type(t1) is ReadToken and (
+            t1 = _peek_raw_at(inp, pos1)
+            if t1 is None or (type(t1) is not CanonicalTokenChoice and (
                     t1.kind in (TokenKind.EOL, TokenKind.EOF)
                     or (t1.kind is TokenKind.DELIMITER and t1.value == ";"))):
                 node = _node_stmt(
@@ -232,15 +232,17 @@ def _try_parse_body_stmt_fast_at(
                     label=stmt_label,
                 )
                 return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols_pos(inp, pos1))
-            if type(t1) is ReadToken and (
+            if t1 is not None and type(t1) is not CanonicalTokenChoice and (
                     (t1.kind is TokenKind.INTEGER_LIT and "_" not in t1.value)
                     or t1.kind is TokenKind.STRING_LIT):
                 end_p = pos1 + 1
-                t2 = _peek_at(inp, end_p)
-                if t2 is None or (type(t2) is ReadToken and (
+                t2 = _peek_raw_at(inp, end_p)
+                if t2 is None or (type(t2) is not CanonicalTokenChoice and (
                         t2.kind in (TokenKind.EOL, TokenKind.EOF)
                         or (t2.kind is TokenKind.DELIMITER and t2.value == ";"))):
-                    lit_node = _literal(t1)
+                    rt1 = t1 if type(t1) is ReadToken else _peek_at(inp, pos1)
+                    assert isinstance(rt1, ReadToken)
+                    lit_node = _literal(rt1)
                     msg = (
                         str(int(t1.value)) if t1.kind is TokenKind.INTEGER_LIT
                         else _char_token_value(t1.value)
@@ -640,6 +642,50 @@ def _stmt_has_label(val: SyntaxBuildValue, target: int) -> bool:
 
 def _looks_like_assignment_stmt(cursor: BranchCursor) -> bool:
     """Read-only single-line scan to distinguish `IF = 1` / `TYPE(1) = x` from constructs."""
+    if cursor.returns is None:
+        inp = cursor.current.input
+        pos = cursor.current.position
+        first = _peek_raw_at(inp, pos)
+        if first is None or type(first) is CanonicalTokenChoice:
+            return False
+        if first.kind not in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            return False
+        pos += 1
+        paren_depth = 0
+        expect_op_or_member = True
+        while True:
+            tok = _peek_raw_at(inp, pos)
+            if tok is None or type(tok) is CanonicalTokenChoice:
+                return False
+            if tok.kind in (TokenKind.EOL, TokenKind.EOF) or (
+                    tok.kind is TokenKind.DELIMITER and tok.value == ";"):
+                return False
+            if paren_depth == 0:
+                if tok.kind is TokenKind.OPERATOR and tok.value in ("=", "=>"):
+                    return True
+                if tok.kind is TokenKind.DELIMITER and tok.value == "(":
+                    paren_depth += 1
+                    expect_op_or_member = False
+                    pos += 1
+                    continue
+                if tok.kind is TokenKind.OPERATOR and tok.value in ("%", "."):
+                    expect_op_or_member = False
+                    pos += 1
+                    continue
+                if expect_op_or_member:
+                    return False
+                if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    expect_op_or_member = True
+                    pos += 1
+                    continue
+                return False
+            if tok.kind is TokenKind.DELIMITER and tok.value == "(":
+                paren_depth += 1
+            elif tok.kind is TokenKind.DELIMITER and tok.value == ")":
+                paren_depth -= 1
+                if paren_depth == 0:
+                    expect_op_or_member = True
+            pos += 1
     cur = cursor
     first = cur.peek()
     if first is None or isinstance(first, CanonicalTokenChoice):
@@ -686,6 +732,58 @@ def _looks_like_assignment_stmt(cursor: BranchCursor) -> bool:
 
 def _looks_like_do_stmt(cursor: BranchCursor) -> bool:
     """Read-only single-line scan to distinguish `DO ...` loops from `DO2 = ...`."""
+    if cursor.returns is None:
+        inp = cursor.current.input
+        pos = cursor.current.position
+        first = _peek_raw_at(inp, pos)
+        if first is None or type(first) is CanonicalTokenChoice:
+            return False
+        if not (first.kind is TokenKind.KEYWORD and first.value.upper() == "DO"):
+            return False
+        pos += 1
+        tok = _peek_raw_at(inp, pos)
+        if tok is None or type(tok) is CanonicalTokenChoice:
+            return False
+        if tok.kind is TokenKind.DELIMITER and tok.value == ",":
+            pos += 1
+            tok = _peek_raw_at(inp, pos)
+        if tok is None or type(tok) is CanonicalTokenChoice:
+            return False
+        if tok.kind in (TokenKind.INTEGER_LIT, TokenKind.LABEL):
+            pos += 1
+            tok = _peek_raw_at(inp, pos)
+            if tok is not None and type(tok) is not CanonicalTokenChoice and tok.kind is TokenKind.DELIMITER and tok.value == ",":
+                pos += 1
+                tok = _peek_raw_at(inp, pos)
+        if tok is None or type(tok) is CanonicalTokenChoice:
+            return False
+        if tok.kind in (TokenKind.EOL, TokenKind.EOF) or (
+                tok.kind is TokenKind.DELIMITER and tok.value == ";"):
+            return True
+        if tok.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) and tok.value.upper() in ("WHILE", "CONCURRENT"):
+            return True
+        if tok.kind not in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            return False
+        pos += 1
+        eq = _peek_raw_at(inp, pos)
+        if eq is None or type(eq) is CanonicalTokenChoice or not (eq.kind is TokenKind.OPERATOR and eq.value == "="):
+            return False
+        pos += 1
+        paren_depth = 0
+        while True:
+            t = _peek_raw_at(inp, pos)
+            if t is None or type(t) is CanonicalTokenChoice:
+                return False
+            if t.kind in (TokenKind.EOL, TokenKind.EOF) or (
+                    t.kind is TokenKind.DELIMITER and t.value == ";"):
+                return False
+            if t.kind is TokenKind.DELIMITER and t.value == "(":
+                paren_depth += 1
+            elif t.kind is TokenKind.DELIMITER and t.value == ")" and paren_depth > 0:
+                paren_depth -= 1
+            elif paren_depth == 0 and t.kind is TokenKind.DELIMITER and t.value == ",":
+                return True
+            pos += 1
     cur = cursor
     first = cur.peek()
     if first is None or isinstance(first, CanonicalTokenChoice):
@@ -4224,6 +4322,33 @@ class StatementKernel:
             return ContinueProductionEffect(frame.evolve(phase=IoStmtPhase.IO_LIST))
 
         if frame.phase is IoStmtPhase.FORMAT_BODY:
+            cur = item.cursor
+            if cur.returns is None and item.last_token is None:
+                inp = cur.current.input
+                pos = cur.current.position
+                parts = [frame.format_text] if frame.format_text else []
+                hit_choice = False
+                while True:
+                    tok = _peek_raw_at(inp, pos)
+                    if type(tok) is CanonicalTokenChoice:
+                        hit_choice = True
+                        break
+                    if tok is None or tok.kind in (TokenKind.EOL, TokenKind.EOF) or (
+                            tok.kind is TokenKind.DELIMITER and tok.value == ";"):
+                        break
+                    parts.append(tok.value)
+                    pos += 1
+                if not hit_choice:
+                    return _stmt_result(_node_stmt(
+                        SourceSyntaxClass.FORMAT,
+                        (
+                            SyntaxField("format_string", SyntaxScalar("".join(parts))),
+                            SyntaxField("items", SyntaxSequence(())),
+                        ),
+                        label=frame.stmt_label,
+                    ), cursor=cur.at_position(pos))
+                return ContinueProductionEffect(
+                    frame.evolve(format_text="".join(parts)), cursor=cur.at_position(pos))
             consumed = item.last_token
             just_consumed = consumed is not None and consumed != obs
             if just_consumed and consumed is not None:

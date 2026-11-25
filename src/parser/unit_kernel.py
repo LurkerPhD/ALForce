@@ -92,6 +92,20 @@ _ATTRIBUTE_STATEMENTS = frozenset({
     "POINTER", "TARGET", "ALLOCATABLE", "OPTIONAL", "VALUE", "INTENT",
     "CONTIGUOUS", "VOLATILE", "ASYNCHRONOUS", "PROTECTED",
 })
+_DECL_FAST_STARTERS = frozenset({
+    "USE", "IMPLICIT", "PARAMETER", "DIMENSION", "EXTERNAL", "INTRINSIC",
+    "COMMON", "TYPE", "CLASS", "INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION",
+    "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX",
+})
+
+
+def _dispatch_unit_body_decl_check(inp: Any, pos: int) -> bool:
+    tok = _peek_raw_at(inp, pos)
+    return (tok is not None and type(tok) is not CanonicalTokenChoice
+            and tok.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+            and tok.value.upper() in _DECL_FAST_STARTERS)
+
+
 _UNIT_END_WORDS = frozenset({
     "END", "ENDPROGRAM", "ENDSUBROUTINE", "ENDFUNCTION", "ENDMODULE", "ENDSUBMODULE", "ENDBLOCKDATA", "ENDPROCEDURE",
 })
@@ -147,7 +161,22 @@ _UNIT_END_WORDS = frozenset({
 })
 
 
+def _match_double_colon_pos(inp: Any, pos: int) -> int:
+    t0 = _peek_raw_at(inp, pos)
+    if t0 is not None and type(t0) is not CanonicalTokenChoice and t0.kind is TokenKind.DELIMITER:
+        if t0.value == "::":
+            return pos + 1
+        if t0.value == ":":
+            t1 = _peek_raw_at(inp, pos + 1)
+            if t1 is not None and type(t1) is not CanonicalTokenChoice and t1.kind is TokenKind.DELIMITER and t1.value == ":":
+                return pos + 2
+    return -1
+
+
 def _match_double_colon(cur: BranchCursor) -> BranchCursor | None:
+    if cur.returns is None:
+        end_p = _match_double_colon_pos(cur.current.input, cur.current.position)
+        return cur.at_position(end_p) if end_p >= 0 else None
     t0 = cur.peek()
     if type(t0) is ReadToken and t0.kind is TokenKind.DELIMITER:
         if t0.value == "::":
@@ -160,10 +189,114 @@ def _match_double_colon(cur: BranchCursor) -> BranchCursor | None:
     return None
 
 
+def _try_read_simple_dims_pos(
+    inp: Any,
+    pos: int,
+) -> tuple[tuple[SyntaxBuildValue, ...], int] | None:
+    """Parse `(d1, d2, ...)` after `(` when all bounds are simple non-choice expressions."""
+    dims: list[SyntaxBuildValue] = []
+    while True:
+        tok = _peek_raw_at(inp, pos)
+        if tok is None or type(tok) is CanonicalTokenChoice:
+            return None
+        if tok.kind is TokenKind.OPERATOR and tok.value == "*":
+            sep = _peek_raw_at(inp, pos + 1)
+            if sep is not None and type(sep) is not CanonicalTokenChoice and sep.kind is TokenKind.DELIMITER and sep.value in (",", ")"):
+                dims.append(SyntaxScalar("*"))
+                if sep.value == ")":
+                    return tuple(dims), pos + 2
+                pos += 2
+                continue
+            return None
+        if tok.kind is TokenKind.DELIMITER and tok.value == ":":
+            col_p = pos + 1
+            hi_tok = _peek_raw_at(inp, col_p)
+            if hi_tok is None or type(hi_tok) is CanonicalTokenChoice:
+                return None
+            if hi_tok.kind is TokenKind.DELIMITER and hi_tok.value in (",", ")"):
+                dims.append(SyntaxScalar(":"))
+                if hi_tok.value == ")":
+                    return tuple(dims), col_p + 1
+                pos = col_p + 1
+                continue
+            if hi_tok.kind is TokenKind.OPERATOR and hi_tok.value == "*":
+                sep = _peek_raw_at(inp, col_p + 1)
+                if sep is not None and type(sep) is not CanonicalTokenChoice and sep.kind is TokenKind.DELIMITER and sep.value in (",", ")"):
+                    dims.append(SyntaxSequence((SyntaxScalar(1), SyntaxScalar("*"))))
+                    if sep.value == ")":
+                        return tuple(dims), col_p + 2
+                    pos = col_p + 2
+                    continue
+                return None
+            hi_res = _read_simple_expr_at(inp, col_p)
+            if hi_res is None:
+                return None
+            hi_expr, after_hi_p = hi_res
+            sep = _peek_raw_at(inp, after_hi_p)
+            if sep is not None and type(sep) is not CanonicalTokenChoice and sep.kind is TokenKind.DELIMITER and sep.value in (",", ")"):
+                dims.append(SyntaxSequence((SyntaxScalar(1), hi_expr)))
+                if sep.value == ")":
+                    return tuple(dims), after_hi_p + 1
+                pos = after_hi_p + 1
+                continue
+            return None
+        lo_res = _read_simple_expr_at(inp, pos)
+        if lo_res is None:
+            return None
+        lo_expr, after_lo_p = lo_res
+        sep = _peek_raw_at(inp, after_lo_p)
+        if sep is None or type(sep) is CanonicalTokenChoice:
+            return None
+        if sep.kind is TokenKind.DELIMITER and sep.value == ":":
+            col_p = after_lo_p + 1
+            hi_tok = _peek_raw_at(inp, col_p)
+            if hi_tok is None or type(hi_tok) is CanonicalTokenChoice:
+                return None
+            if hi_tok.kind is TokenKind.DELIMITER and hi_tok.value in (",", ")"):
+                dims.append(SyntaxSequence((lo_expr, SyntaxScalar(":"))))
+                if hi_tok.value == ")":
+                    return tuple(dims), col_p + 1
+                pos = col_p + 1
+                continue
+            if hi_tok.kind is TokenKind.OPERATOR and hi_tok.value == "*":
+                sep2 = _peek_raw_at(inp, col_p + 1)
+                if sep2 is not None and type(sep2) is not CanonicalTokenChoice and sep2.kind is TokenKind.DELIMITER and sep2.value in (",", ")"):
+                    dims.append(SyntaxSequence((lo_expr, SyntaxScalar("*"))))
+                    if sep2.value == ")":
+                        return tuple(dims), col_p + 2
+                    pos = col_p + 2
+                    continue
+                return None
+            hi_res = _read_simple_expr_at(inp, col_p)
+            if hi_res is None:
+                return None
+            hi_expr, after_hi_p = hi_res
+            sep2 = _peek_raw_at(inp, after_hi_p)
+            if sep2 is not None and type(sep2) is not CanonicalTokenChoice and sep2.kind is TokenKind.DELIMITER and sep2.value in (",", ")"):
+                dims.append(SyntaxSequence((lo_expr, hi_expr)))
+                if sep2.value == ")":
+                    return tuple(dims), after_hi_p + 1
+                pos = after_hi_p + 1
+                continue
+            return None
+        if sep.kind is TokenKind.DELIMITER and sep.value in (",", ")"):
+            dims.append(lo_expr)
+            if sep.value == ")":
+                return tuple(dims), after_lo_p + 1
+            pos = after_lo_p + 1
+            continue
+        return None
+
+
 def _try_read_simple_dims(
     cur: BranchCursor,
 ) -> tuple[tuple[SyntaxBuildValue, ...], BranchCursor] | None:
     """Parse `(d1, d2, ...)` after `(` when all bounds are simple non-choice expressions."""
+    if cur.returns is None:
+        res = _try_read_simple_dims_pos(cur.current.input, cur.current.position)
+        if res is None:
+            return None
+        return res[0], cur.at_position(res[1])
     dims: list[SyntaxBuildValue] = []
     while True:
         tok = cur.peek()
@@ -983,6 +1116,8 @@ class UnitKernel:
                 if fast_res is not None:
                     stmt_node, pos = fast_res
                 else:
+                    if not _dispatch_unit_body_decl_check(inp, pos):
+                        break
                     decl_res = UnitKernel._try_parse_decl_stmt_fast(cur.at_position(pos), frame.identity)
                     if decl_res is None:
                         break
@@ -1116,14 +1251,14 @@ class UnitKernel:
                 item_init_val: SyntaxBuildValue = SyntaxAbsent()
                 if (item_nxt is not None and type(item_nxt) is not CanonicalTokenChoice
                         and item_nxt.kind is TokenKind.DELIMITER and item_nxt.value == "("):
-                    dims_res = _try_read_simple_dims(cur.at_position(item_pos + 1))
+                    dims_res = _try_read_simple_dims_pos(inp, item_pos + 1)
                     if dims_res is not None:
-                        parsed_dims, after_dim_close = dims_res
+                        parsed_dims, after_dim_pos = dims_res
                         item_dims_val = SyntaxSequence(tuple(
                             d if type(d) is SyntaxSequence else SyntaxSequence((d,))
                             for d in parsed_dims
                         ))
-                        item_pos = after_dim_close.current.position
+                        item_pos = after_dim_pos
                         item_nxt = _peek_raw_at(inp, item_pos)
                 if (item_nxt is not None and type(item_nxt) is not CanonicalTokenChoice
                         and item_nxt.kind is TokenKind.OPERATOR and item_nxt.value == "="):

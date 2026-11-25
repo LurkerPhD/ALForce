@@ -313,8 +313,7 @@ class _CheckpointEncoder:
         se_t = source.SourceEvent
         ste_t = source.SourceTextEvent
         gid_t = identities.GuardID
-        true_key = ("true",)
-        true_guard = {"record": "GuardID", "expression_key": ["true"]}
+        true_key = ("bool", 1)
         out: list[Any] = []
         out_append = out.append
         for ev in events:
@@ -325,7 +324,7 @@ class _CheckpointEncoder:
             orig_r = c_orig[1] if c_orig is not None else self.encode(ev.origin)
             g = ev.guard
             if type(g) is gid_t and g.expression_key == true_key:
-                guard_r: Any = true_guard
+                guard_r: Any = {"record": "GuardID", "expression_key": ["bool", 1]}
             else:
                 guard_r = self.encode(g)
             c_mep = objects_get(id(ev.macro_epoch))
@@ -354,8 +353,7 @@ class _CheckpointEncoder:
         sf_t = source.SourceField
         nid_t = identities.NodeID
         gid_t = identities.GuardID
-        true_key = ("true",)
-        true_guard = {"record": "GuardID", "expression_key": ["true"]}
+        true_key = ("bool", 1)
         out: list[Any] = []
         out_append = out.append
         for node in nodes:
@@ -380,7 +378,7 @@ class _CheckpointEncoder:
             orig_r = c_orig[1] if c_orig is not None else self.encode(node.origin)
             g = node.source_guard
             if type(g) is gid_t and g.expression_key == true_key:
-                guard_r: Any = true_guard
+                guard_r: Any = {"record": "GuardID", "expression_key": ["bool", 1]}
             else:
                 guard_r = self.encode(g)
             fields_r: list[Any] = []
@@ -404,6 +402,20 @@ class _CheckpointEncoder:
                             else:
                                 cnid_r = self.encode(cnid)
                             f_items_r.append({"record": "SourceChild", "node_id": cnid_r})
+                        elif isinstance(it, source.SourceNameSyntax):
+                            f_items_r.append({
+                                "record": "SourceNameSyntax",
+                                "spelling": it.spelling,
+                                "source_slices": [
+                                    {
+                                        "record": "SourceTokenSlice",
+                                        "token": ct[1] if (ct := objects_get(id(sl.token))) is not None else self.encode(sl.token),
+                                        "start": sl.start,
+                                        "end": sl.end,
+                                    } if isinstance(sl, source.SourceTokenSlice) else self.encode(sl)
+                                    for sl in it.source_slices
+                                ],
+                            })
                         else:
                             f_items_r.append(self.encode(it))
                     fields_r.append({
@@ -424,6 +436,20 @@ class _CheckpointEncoder:
                 "fields": fields_r,
                 "syntax_class": {"record": "SourceSyntaxClass", "value": node.syntax_class.value},
             })
+        return out
+
+    def _encode_origins(self, origins: tuple[Any, ...]) -> list[Any]:
+        objects_get = self.objects.get
+        orig_t = identities.OriginID
+        out: list[Any] = []
+        out_append = out.append
+        for orig in origins:
+            if type(orig) is orig_t:
+                c_orig = objects_get(id(orig))
+                if c_orig is not None:
+                    out_append(c_orig[1])
+                    continue
+            out_append(self.encode(orig))
         return out
 
     def encode(self, value: Any) -> Any:
@@ -613,8 +639,8 @@ class _CheckpointEncoder:
             return reference
         if vtype is identities.GuardID:
             ek = value.expression_key
-            if ek == ("true",):
-                return {"record": "GuardID", "expression_key": ["true"]}
+            if ek == ("bool", 1):
+                return {"record": "GuardID", "expression_key": ["bool", 1]}
             return {"record": "GuardID", "expression_key": [
                 item if type(item) in primitives else self.encode(item) for item in ek
             ]}
@@ -627,8 +653,8 @@ class _CheckpointEncoder:
             c_orig = objects_get(id(value.origin))
             orig_r = c_orig[1] if c_orig is not None else self.encode(value.origin)
             g = value.guard
-            if type(g) is identities.GuardID and g.expression_key == ("true",):
-                guard_r: Any = {"record": "GuardID", "expression_key": ["true"]}
+            if type(g) is identities.GuardID and g.expression_key == ("bool", 1):
+                guard_r: Any = {"record": "GuardID", "expression_key": ["bool", 1]}
             else:
                 guard_r = self.encode(g)
             c_mep = objects_get(id(value.macro_epoch))
@@ -715,8 +741,8 @@ class _CheckpointEncoder:
             c_orig = objects_get(id(value.origin))
             orig_r = c_orig[1] if c_orig is not None else self.encode(value.origin)
             g = value.source_guard
-            if isinstance(g, identities.GuardID) and g.expression_key == ("true",):
-                guard_r = {"record": "GuardID", "expression_key": ["true"]}
+            if isinstance(g, identities.GuardID) and g.expression_key == ("bool", 1):
+                guard_r = {"record": "GuardID", "expression_key": ["bool", 1]}
             else:
                 guard_r = self.encode(g)
             fields_r: list[Any] = []
@@ -801,6 +827,8 @@ class _CheckpointEncoder:
                     record[fname] = self._encode_source_tokens(member)
                 elif fname == "events" and vtype is source.SourceFile:
                     record[fname] = self._encode_source_events(member)
+                elif fname == "origins" and vtype is source.SourceFile:
+                    record[fname] = self._encode_origins(member)
                 elif fname == "nodes" and vtype is source.SourceProgram:
                     record[fname] = self._encode_source_nodes(member)
                 else:

@@ -668,6 +668,9 @@ def _project_actuals_ast_only(
     depth: int,
     allow_nested_choice: bool,
     choice_factory: Any,
+    slot_sink: Any = None,
+    active_guard: Any = None,
+    active_arm_path: tuple[Any, ...] = (),
 ) -> tuple[list[Any], list[Any], list[int], list[int]]:
     aitems = actuals.items
     if not aitems:
@@ -679,7 +682,8 @@ def _project_actuals_ast_only(
     for idx, ait in enumerate(aitems):
         args.append(_project_ast_only_fast(
             ait.expression, source_file, depth + 1,
-            allow_nested_choice=allow_nested_choice, choice_factory=choice_factory))
+            allow_nested_choice=allow_nested_choice, choice_factory=choice_factory,
+            slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path))
         if isinstance(ait.keyword, SyntaxNameSyntax):
             keywords.append([ait.keyword.token.value, idx])
         if ait.parenthesized:
@@ -696,12 +700,17 @@ def _project_ast_only_fast(
     *,
     allow_nested_choice: bool = False,
     choice_factory: Any = None,
+    slot_sink: Any = None,
+    active_guard: Any = None,
+    active_arm_path: tuple[Any, ...] = (),
 ) -> Any:
     """Direct recursive AST-only projector; delegates unhandled sub-nodes to _project_value."""
     if depth > 180:
         return _project_value(
             val, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory,
-            source_file=source_file, slot_sink=None, record_expr_slots=False, _skip_ast_fast=True)
+            source_file=source_file, slot_sink=slot_sink, active_guard=active_guard,
+            active_arm_path=active_arm_path, record_expr_slots=False,
+            _skip_ast_fast=True, _ast_depth=depth)
     vt = type(val)
     if vt is SyntaxScalar:
         return val.value
@@ -719,7 +728,8 @@ def _project_ast_only_fast(
         return [
             _project_ast_only_fast(
                 it, source_file, depth + 1,
-                allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
+                allow_nested_choice=allow_nested_choice, choice_factory=choice_factory,
+                slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
             for it in items
         ]
     if vt is SyntaxNode:
@@ -736,7 +746,8 @@ def _project_ast_only_fast(
                 else:
                     return _project_value(
                         val, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory,
-                        source_file=source_file, slot_sink=None, record_expr_slots=False, _skip_ast_fast=True)
+                        source_file=source_file, slot_sink=slot_sink, active_guard=active_guard,
+                        active_arm_path=active_arm_path, record_expr_slots=False, _skip_ast_fast=True)
                 if val.source_tokens:
                     sp = val.source_tokens[0].origin.source_span
                     res.line = sp.start_line
@@ -797,8 +808,8 @@ def _project_ast_only_fast(
                     break
             if (ok and type(op_v) is SyntaxScalar and left_v is not None and right_v is not None
                     and (paren_v is None or (type(paren_v) is SyntaxScalar and type(paren_v.value) is bool))):
-                lp = _project_ast_only_fast(left_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                rp = _project_ast_only_fast(right_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
+                lp = _project_ast_only_fast(left_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                rp = _project_ast_only_fast(right_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
                 bin_p = BinaryOp(op=cast(str, op_v.value), left=lp, right=rp)
                 if val.source_tokens:
                     sp = val.source_tokens[0].origin.source_span
@@ -825,7 +836,7 @@ def _project_ast_only_fast(
                     break
             if (ok and type(op_v) is SyntaxScalar and operand_v is not None
                     and (paren_v is None or (type(paren_v) is SyntaxScalar and type(paren_v.value) is bool))):
-                op_p = _project_ast_only_fast(operand_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
+                op_p = _project_ast_only_fast(operand_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
                 un_p = UnaryOp(op=cast(str, op_v.value), operand=op_p)
                 if val.source_tokens:
                     sp = val.source_tokens[0].origin.source_span
@@ -852,8 +863,8 @@ def _project_ast_only_fast(
                     break
             if (ok and tgt_v is not None and mem_v is not None
                     and (paren_v is None or (type(paren_v) is SyntaxScalar and type(paren_v.value) is bool))):
-                tp = _project_ast_only_fast(tgt_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                mp = _project_ast_only_fast(mem_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
+                tp = _project_ast_only_fast(tgt_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                mp = _project_ast_only_fast(mem_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
                 ma_p = MemberAccess(target=tp, member=mp)
                 if val.source_tokens:
                     sp = val.source_tokens[0].origin.source_span
@@ -880,11 +891,11 @@ def _project_ast_only_fast(
                     break
             if (ok and name_v is not None and idx_v is not None
                     and (paren_v is None or (type(paren_v) is SyntaxScalar and type(paren_v.value) is bool))):
-                np = _project_ast_only_fast(name_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
+                np = _project_ast_only_fast(name_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
                 if type(idx_v) is SyntaxActualArgumentSequence:
-                    idx_p = _project_actuals_ast_only(idx_v, source_file, depth, allow_nested_choice, choice_factory)[0]
+                    idx_p = _project_actuals_ast_only(idx_v, source_file, depth, allow_nested_choice, choice_factory, slot_sink, active_guard, active_arm_path)[0]
                 else:
-                    idx_p = _project_ast_only_fast(idx_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
+                    idx_p = _project_ast_only_fast(idx_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
                 ar_p = ArrayRef(name=np, indices=idx_p)
                 if val.source_tokens:
                     sp = val.source_tokens[0].origin.source_span
@@ -896,8 +907,8 @@ def _project_ast_only_fast(
         elif sc is SourceSyntaxClass.FUNCTIONCALL:
             if (len(fields) == 2 and fields[0].key == "name" and fields[1].key == "args"
                     and type(fields[1].value) is SyntaxActualArgumentSequence):
-                np = _project_ast_only_fast(fields[0].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                act = _project_actuals_ast_only(fields[1].value, source_file, depth, allow_nested_choice, choice_factory)
+                np = _project_ast_only_fast(fields[0].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                act = _project_actuals_ast_only(fields[1].value, source_file, depth, allow_nested_choice, choice_factory, slot_sink, active_guard, active_arm_path)
                 fc_p = FunctionCall(name=np, args=act[0], keyword_args=act[1], paren_args=act[2])
                 if val.source_tokens:
                     sp = val.source_tokens[0].origin.source_span
@@ -921,8 +932,8 @@ def _project_ast_only_fast(
                     ok = False
                     break
             if ok and tgt_v is not None and val_v is not None:
-                tp = _project_ast_only_fast(tgt_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                vp = _project_ast_only_fast(val_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
+                tp = _project_ast_only_fast(tgt_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                vp = _project_ast_only_fast(val_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
                 ln_v = val.line
                 cl_v = val.col
                 if val.source_tokens:
@@ -940,8 +951,8 @@ def _project_ast_only_fast(
         elif sc is SourceSyntaxClass.CALL:
             if (len(fields) == 2 and fields[0].key == "name" and fields[1].key == "args"
                     and type(fields[1].value) is SyntaxActualArgumentSequence):
-                np = _project_ast_only_fast(fields[0].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                act = _project_actuals_ast_only(fields[1].value, source_file, depth, allow_nested_choice, choice_factory)
+                np = _project_ast_only_fast(fields[0].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                act = _project_actuals_ast_only(fields[1].value, source_file, depth, allow_nested_choice, choice_factory, slot_sink, active_guard, active_arm_path)
                 ln_v = val.line
                 cl_v = val.col
                 if val.source_tokens:
@@ -960,11 +971,11 @@ def _project_ast_only_fast(
             if (len(fields) == 5 and fields[0].key == "condition" and fields[1].key == "then_body"
                     and fields[2].key == "else_if_blocks" and fields[3].key == "else_body"
                     and fields[4].key == "endif_label"):
-                cond_p = _project_ast_only_fast(fields[0].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                then_p = _project_ast_only_fast(fields[1].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                eib_raw = _project_ast_only_fast(fields[2].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                else_p = _project_ast_only_fast(fields[3].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                elbl_p = _project_ast_only_fast(fields[4].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
+                cond_p = _project_ast_only_fast(fields[0].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                then_p = _project_ast_only_fast(fields[1].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                eib_raw = _project_ast_only_fast(fields[2].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                else_p = _project_ast_only_fast(fields[3].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                elbl_p = _project_ast_only_fast(fields[4].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
                 eib_p = [IfBlock(condition=b[0], then_body=list(b[1])) for b in eib_raw]
                 ln_v = val.line
                 cl_v = val.col
@@ -987,15 +998,15 @@ def _project_ast_only_fast(
                     and fields[4].key == "body" and fields[5].key == "stmt_label"
                     and fields[6].key == "is_do_while" and fields[7].key == "while_condition"
                     and fields[8].key == "construct_name"):
-                vn_p = _project_ast_only_fast(fields[0].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                st_p = _project_ast_only_fast(fields[1].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                en_p = _project_ast_only_fast(fields[2].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                sp_p = _project_ast_only_fast(fields[3].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                bd_p = _project_ast_only_fast(fields[4].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                sl_p = _project_ast_only_fast(fields[5].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                dw_p = _project_ast_only_fast(fields[6].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                wc_p = _project_ast_only_fast(fields[7].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                cn_p = _project_ast_only_fast(fields[8].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
+                vn_p = _project_ast_only_fast(fields[0].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                st_p = _project_ast_only_fast(fields[1].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                en_p = _project_ast_only_fast(fields[2].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                sp_p = _project_ast_only_fast(fields[3].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                bd_p = _project_ast_only_fast(fields[4].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                sl_p = _project_ast_only_fast(fields[5].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                dw_p = _project_ast_only_fast(fields[6].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                wc_p = _project_ast_only_fast(fields[7].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                cn_p = _project_ast_only_fast(fields[8].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
                 ln_v = val.line
                 cl_v = val.col
                 if val.source_tokens:
@@ -1016,10 +1027,10 @@ def _project_ast_only_fast(
             if (len(fields) == 4 and fields[0].key == "target_label"
                     and fields[1].key == "is_assigned" and fields[2].key == "label_variable"
                     and fields[3].key == "allowed_labels"):
-                tl_p = _project_ast_only_fast(fields[0].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                ia_p = _project_ast_only_fast(fields[1].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                lv_p = _project_ast_only_fast(fields[2].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                al_p = _project_ast_only_fast(fields[3].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
+                tl_p = _project_ast_only_fast(fields[0].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                ia_p = _project_ast_only_fast(fields[1].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                lv_p = _project_ast_only_fast(fields[2].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                al_p = _project_ast_only_fast(fields[3].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
                 ln_v = val.line
                 cl_v = val.col
                 if val.source_tokens:
@@ -1038,8 +1049,8 @@ def _project_ast_only_fast(
         elif sc is SourceSyntaxClass.STOP:
             if len(fields) >= 2 and fields[0].key == "message" and fields[1].key == "code_expr" and (
                     len(fields) == 2 or (len(fields) == 3 and fields[2].key == "message_expr")):
-                msg_p = _project_ast_only_fast(fields[0].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                ce_p = _project_ast_only_fast(fields[1].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
+                msg_p = _project_ast_only_fast(fields[0].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                ce_p = _project_ast_only_fast(fields[1].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
                 ln_v = val.line
                 cl_v = val.col
                 if val.source_tokens:
@@ -1075,16 +1086,17 @@ def _project_ast_only_fast(
                 else:
                     ok = False
                     break
-            if ok and name_v is not None and dim_v is not None and init_v is not None:
-                np = _project_ast_only_fast(name_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                dp = _project_ast_only_fast(dim_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                ip = _project_ast_only_fast(init_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                cp = _project_ast_only_fast(clen_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory) if isinstance(clen_v, SyntaxBuildValue) else clen_v
+            if (ok and name_v is not None and dim_v is not None and init_v is not None
+                    and (slot_sink is None or (type(dim_v) is SyntaxSequence and not dim_v.items))):
+                np = _project_ast_only_fast(name_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                dp = _project_ast_only_fast(dim_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                ip = _project_ast_only_fast(init_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                cp = _project_ast_only_fast(clen_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path) if isinstance(clen_v, SyntaxBuildValue) else clen_v
                 return VariableInfo(name=np, dimension=dp, initial_value=ip, char_len=cp, fortran_type=None)
         elif sc is SourceSyntaxClass.RETURN:
             if len(fields) == 2 and fields[0].key == "alternate_index" and fields[1].key == "alternate_var":
-                ai = _project_ast_only_fast(fields[0].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                av = _project_ast_only_fast(fields[1].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
+                ai = _project_ast_only_fast(fields[0].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                av = _project_ast_only_fast(fields[1].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
                 ln_v = val.line
                 cl_v = val.col
                 if val.source_tokens:
@@ -1101,9 +1113,9 @@ def _project_ast_only_fast(
                 )
         elif sc is SourceSyntaxClass.PROGRAM:
             if len(fields) == 3 and fields[0].key == "name" and fields[1].key == "body" and fields[2].key == "contains":
-                np = _project_ast_only_fast(fields[0].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                bp = _project_ast_only_fast(fields[1].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
-                cp = _project_ast_only_fast(fields[2].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
+                np = _project_ast_only_fast(fields[0].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                bp = _project_ast_only_fast(fields[1].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                cp = _project_ast_only_fast(fields[2].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
                 ln_v = val.line
                 cl_v = val.col
                 if val.source_tokens:
@@ -1117,7 +1129,9 @@ def _project_ast_only_fast(
                 return Program(name=np, body=bp, contains=cp, label=val.label, line=ln_v, col=cl_v, source_file=source_file)
     return _project_value(
         val, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory,
-        source_file=source_file, slot_sink=None, record_expr_slots=False, _skip_ast_fast=True)
+        source_file=source_file, slot_sink=slot_sink, active_guard=active_guard,
+        active_arm_path=active_arm_path, record_expr_slots=False,
+        _skip_ast_fast=True, _ast_depth=depth + 1)
 
 
 def _project_value(
@@ -1134,11 +1148,13 @@ def _project_value(
     active_arm_path: tuple[Any, ...] = (),
     record_expr_slots: bool = True,
     _skip_ast_fast: bool = False,
+    _ast_depth: int = 0,
 ) -> ASTNode | Any | None:
-    if slot_sink is None and not _skip_ast_fast:
+    if not record_expr_slots and not _skip_ast_fast:
         return _project_ast_only_fast(
             value, source_file, 0,
-            allow_nested_choice=allow_nested_choice, choice_factory=choice_factory)
+            allow_nested_choice=allow_nested_choice, choice_factory=choice_factory,
+            slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
     expr_sink = slot_sink if record_expr_slots else None
     work: list[tuple[SyntaxBuildValue | SelectorProductionResult, bool, bool, Any, bool]] = [
         (value, allow_nested_choice, False, None, False),
@@ -1917,18 +1933,15 @@ def _project_value(
             if not items:
                 results.append([])
                 continue
-            if expr_sink is None:
-                seq_out: list[Any] = []
-                all_leaf = True
-                for item in items:
-                    leaf = _project_leaf_ast(item)
-                    if leaf is _LEAF_SENTINEL:
-                        all_leaf = False
-                        break
-                    seq_out.append(leaf)
-                if all_leaf:
-                    results.append(seq_out)
-                    continue
+            if expr_sink is None and _ast_depth < 180:
+                results.append([
+                    _project_ast_only_fast(
+                        item, source_file, _ast_depth + 1,
+                        allow_nested_choice=allow_choice, choice_factory=choice_factory,
+                        slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                    for item in items
+                ])
+                continue
             work.append((current, allow_choice, True,
                          ("sequence", len(items), None), in_expr))
             work.extend((item, allow_choice, False, None, in_expr)

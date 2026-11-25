@@ -3435,9 +3435,67 @@ def _read_simple_atom_at(
                 cur_pos += 2
             return (cur_node, cur_pos)
         if type(obs) is not ReadToken:
-            obs = _peek_at(inp, pos)
-            if obs is None or type(obs) is CanonicalTokenChoice:
-                return None
+            if nxt.kind is TokenKind.DELIMITER and nxt.value == "(":
+                if depth >= 10:
+                    return None
+                arg_pos = next_pos + 1
+                name_val = SyntaxScalar(obs.value.lower() if kind is TokenKind.KEYWORD else obs.value)
+                tok = _peek_raw_at(inp, arg_pos)
+                if tok is None or type(tok) is CanonicalTokenChoice:
+                    return None
+                if tok.kind is TokenKind.DELIMITER and tok.value == ")":
+                    return (
+                        SyntaxNode._fast(
+                            SourceSyntaxClass.FUNCTIONCALL,
+                            (SyntaxField._fast("name", name_val),
+                             SyntaxField._fast("args", SyntaxActualArgumentSequence(()))),
+                            (),
+                        ),
+                        arg_pos + 1,
+                    )
+                actuals_ast: list[ActualArgumentProductionResult] = []
+                while True:
+                    arg_tok = _peek_raw_at(inp, arg_pos)
+                    if (arg_tok is None or type(arg_tok) is CanonicalTokenChoice
+                            or (arg_tok.kind is TokenKind.DELIMITER and arg_tok.value == "(")):
+                        return None
+                    kw_name_ast: SyntaxNameSyntax | SyntaxAbsent = _SYNTAX_ABSENT
+                    expr_pos = arg_pos
+                    if arg_tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                        eq_tok = _peek_raw_at(inp, arg_pos + 1)
+                        if (eq_tok is not None and type(eq_tok) is not CanonicalTokenChoice
+                                and eq_tok.kind is TokenKind.OPERATOR and eq_tok.value == "="):
+                            val_tok = _peek_raw_at(inp, arg_pos + 2)
+                            if (val_tok is None or type(val_tok) is CanonicalTokenChoice
+                                    or (val_tok.kind is TokenKind.DELIMITER and val_tok.value == "(")):
+                                return None
+                            rt_arg = _peek_at(inp, arg_pos)
+                            assert isinstance(rt_arg, ReadToken)
+                            kw_name_ast = _combined_name((SyntaxTokenValue.from_read_token(rt_arg),))
+                            expr_pos = arg_pos + 2
+                    arg_res = _read_simple_expr_at(inp, expr_pos, min_precedence=2, depth=depth + 1)
+                    if arg_res is None:
+                        return None
+                    arg_expr, arg_pos = arg_res
+                    actuals_ast.append(ActualArgumentProductionResult(arg_expr, kw_name_ast, False))
+                    sep = _peek_raw_at(inp, arg_pos)
+                    if sep is None or type(sep) is CanonicalTokenChoice:
+                        return None
+                    if sep.kind is TokenKind.DELIMITER and sep.value == ",":
+                        arg_pos += 1
+                        continue
+                    if sep.kind is TokenKind.DELIMITER and sep.value == ")":
+                        return (
+                            SyntaxNode._fast(
+                                SourceSyntaxClass.FUNCTIONCALL,
+                                (SyntaxField._fast("name", name_val),
+                                 SyntaxField._fast("args", SyntaxActualArgumentSequence(tuple(actuals_ast)))),
+                                (),
+                            ),
+                            arg_pos + 1,
+                        )
+                    return None
+            return None
         if type(nxt) is not ReadToken:
             nxt = _peek_at(inp, next_pos)
             if nxt is None or type(nxt) is CanonicalTokenChoice:

@@ -539,7 +539,7 @@ def _project_value(
                 if (node.syntax_class is SourceSyntaxClass.DECLARATION
                         and node.projection_source_file):
                     kwargs["source_file"] = node.projection_source_file
-                elif source_file and "source_file" not in kwargs and issubclass(node_type, ASTNode):
+                elif source_file and "source_file" not in kwargs and isinstance(node_type, type) and issubclass(node_type, ASTNode):
                     kwargs["source_file"] = source_file
                 projected = node_type(**kwargs)
                 if source_file and isinstance(projected, ASTNode):

@@ -786,10 +786,11 @@ class ExpressionKernel:
                         pending_keyword=SyntaxNameSyntax(
                             SyntaxTokenValue.from_read_token(observation))))
             if (observation.kind in (
-                    TokenKind.OPERATOR, TokenKind.IDENTIFIER, TokenKind.KEYWORD,
+                    TokenKind.IDENTIFIER, TokenKind.KEYWORD,
                     TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
-                    TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT,
+                    TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT, TokenKind.HOLLERITH,
                     TokenKind.HEX_LIT, TokenKind.OCTAL_LIT, TokenKind.BINARY_LIT)
+                    or (observation.kind is TokenKind.OPERATOR and observation.value != "*")
                     or observation.kind is TokenKind.DELIMITER
                     and observation.value in ("(/", "[", "(")):
                 return call_item(frame.evolve( phase=ExpressionListPhase.WAIT_ITEM,

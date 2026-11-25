@@ -234,12 +234,13 @@ def _try_parse_with_unit_kernel(
         machine = ProductionMachine(frames, stacks, arena)
         completed = UnitKernel().parse_program_file(
             machine, cursor, lexical_scope, arena.true())
-        if len(completed) != 1 or not completed[0].completed or completed[0].result is None:
+        if not completed or any(not c.completed or c.result is None for c in completed):
             return None
-        end_obs = completed[0].cursor.peek()
-        if end_obs is not None and (
-                isinstance(end_obs, CanonicalTokenChoice) or end_obs.kind is not TokenKind.EOF):
-            return None
+        for comp in completed:
+            end_obs = comp.cursor.peek()
+            if end_obs is not None and (
+                    isinstance(end_obs, CanonicalTokenChoice) or end_obs.kind is not TokenKind.EOF):
+                return None
 
         def _make_choice(
             key: tuple[str | int, ...],
@@ -250,14 +251,30 @@ def _try_parse_with_unit_kernel(
                 tuple(GuardedSyntaxAlternative(g, items) for g, items in arms),
             )
 
-        units = project_guarded_syntax(
-            completed[0].result,
-            choice_factory=_make_choice,
-            source_file=source_path,
-        )
-        if not isinstance(units, tuple):
-            units = tuple(units) if isinstance(units, list) else (units,)
-        return GuardedSyntaxProgram(dag.source_id, units, arena.snapshot())
+        if len(completed) == 1:
+            first_result = completed[0].result
+            assert first_result is not None
+            units = project_guarded_syntax(
+                first_result,
+                choice_factory=_make_choice,
+                source_file=source_path,
+            )
+            if not isinstance(units, tuple):
+                units = tuple(units) if isinstance(units, list) else (units,)
+            return GuardedSyntaxProgram(dag.source_id, units, arena.snapshot())
+        top_choice = next((it for it in dag.items if isinstance(it, SourceChoice)), None)
+        top_key = top_choice.continuation_key if top_choice is not None else ("program-file", source_path)
+        alts = []
+        for comp in completed:
+            comp_result = comp.result
+            assert comp_result is not None
+            comp_units = project_guarded_syntax(
+                comp_result, choice_factory=_make_choice, source_file=source_path)
+            if not isinstance(comp_units, tuple):
+                comp_units = tuple(comp_units) if isinstance(comp_units, list) else (comp_units,)
+            alts.append(GuardedSyntaxAlternative(comp.active_guard, comp_units))
+        return GuardedSyntaxProgram(
+            dag.source_id, (GuardedSyntaxChoice(top_key, tuple(alts)),), arena.snapshot())
     except (ValueError, NotImplementedError, TypeError, SyntaxProjectionError):
         return None
 

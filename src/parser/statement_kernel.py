@@ -10,10 +10,16 @@ from src.hir.semantic_values import GuardID
 from src.hir.source_model import SourceSyntaxClass
 from src.io_specifiers import CHAR_EXPR_IO_SPECS
 from src.lexer.lexer import TokenKind
-from src.parser.expression_kernel import ExpressionKernel, _call_expression, _node
+from src.parser.expression_kernel import (
+    ExpressionKernel,
+    _call_expression,
+    _node,
+    _try_read_simple_atom,
+)
 from src.parser.production_cursor import (
     BranchCursor,
     CanonicalTokenChoice,
+    ReadToken,
 )
 from src.parser.production_machine import (
     AllocateStmtFrame,
@@ -186,8 +192,21 @@ _AMBIGUOUS_SPEC_KEYWORDS = frozenset({
 })
 
 
-def _stmt_result(node: SyntaxNode) -> ReturnValueEffect:
-    return ReturnValueEffect(StatementProductionResult(StatementResultKind.ONE_STATEMENT, node))
+def _consume_trailing_eols(cur: BranchCursor) -> BranchCursor:
+    while True:
+        tok = cur.peek()
+        if (tok is not None and not isinstance(tok, CanonicalTokenChoice)
+                and (tok.kind is TokenKind.EOL or (tok.kind is TokenKind.DELIMITER and tok.value == ";"))):
+            _, cur = cur.advance()
+            continue
+        return cur
+
+
+def _stmt_result(node: SyntaxNode, *, cursor: BranchCursor | None = None) -> ReturnValueEffect:
+    return ReturnValueEffect(
+        StatementProductionResult(StatementResultKind.ONE_STATEMENT, node),
+        cursor=cursor,
+    )
 
 
 def _boundary_result(kind: BoundaryKind, label: int = 0) -> ReturnValueEffect:
@@ -237,7 +256,8 @@ def _stamp_statement_start(effect: ProductionEffect, line: int, col: int) -> Pro
     if type(effect) is ContinueProductionEffect:
         cont = effect.continuation
         if type(cont) is SimpleStatementFrame and cont.start_line == 0:
-            return ContinueProductionEffect(cont.evolve(start_line=line, start_col=col))
+            return ContinueProductionEffect(
+                cont.evolve(start_line=line, start_col=col), cursor=effect.cursor)
     elif type(effect) is CallProductionEffect:
         cont = effect.caller_continuation
         if type(cont) is SimpleStatementFrame and cont.start_line == 0:
@@ -268,7 +288,7 @@ def _with_statement_location(
          SyntaxField("col", SyntaxScalar(frame.start_col))),
         node.source_tokens, node.projection_source_file)
     return ReturnValueEffect(StatementProductionResult(
-        StatementResultKind.ONE_STATEMENT, located))
+        StatementResultKind.ONE_STATEMENT, located), cursor=effect.cursor)
 
 
 def _assign_lhs_node(val: SyntaxBuildValue) -> SyntaxBuildValue:
@@ -607,7 +627,7 @@ class StatementKernel:
             if obs is None or obs.kind is TokenKind.EOF:
                 return _boundary_result(BoundaryKind.EOF, frame.stmt_label)
             if obs.kind is TokenKind.EOL or (obs.kind is TokenKind.DELIMITER and obs.value == ";"):
-                return ReadTokenEffect(consume=True)
+                return ContinueProductionEffect(frame, cursor=_consume_trailing_eols(item.cursor))
             if obs.kind is TokenKind.OMP_DIRECTIVE:
                 return ContinueProductionEffect(frame.evolve(
                     phase=SimpleStatementPhase.WAIT_LEAF_END,
@@ -628,7 +648,8 @@ class StatementKernel:
                 except ValueError:
                     lbl = 0
                 if lbl > 0:
-                    return ContinueProductionEffect(frame.evolve(stmt_label=lbl))
+                    _, after_lbl = item.cursor.advance()
+                    return ContinueProductionEffect(frame.evolve(stmt_label=lbl), cursor=after_lbl)
             if obs.kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT) and frame.stmt_label > 0:
                 return ReadTokenEffect(consume=True)
 
@@ -983,6 +1004,34 @@ class StatementKernel:
                         return ContinueProductionEffect(frame.evolve(
                             phase=SimpleStatementPhase.WAIT_STOP_EXPR, is_error_stop=True))
 
+            if obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                atom = _try_read_simple_atom(item.cursor)
+                if atom is not None:
+                    lhs_raw, after_lhs = atom
+                    eq_tok = after_lhs.peek()
+                    if isinstance(eq_tok, ReadToken) and eq_tok.kind is TokenKind.OPERATOR and eq_tok.value in ("=", "=>"):
+                        _, after_eq = after_lhs.advance()
+                        rhs_tok = after_eq.peek()
+                        is_ptr = eq_tok.value == "=>"
+                        if (not is_ptr and isinstance(rhs_tok, ReadToken)
+                                and rhs_tok.kind is TokenKind.OPERATOR and rhs_tok.value == ">"):
+                            _, after_eq = after_eq.advance()
+                            rhs_tok = after_eq.peek()
+                            is_ptr = True
+                        lhs_val = _assign_lhs_node(lhs_raw)
+                        wait_frame = frame.evolve(
+                            phase=SimpleStatementPhase.WAIT_ASSIGN_RHS,
+                            lhs=lhs_val,
+                            is_pointer_assign=is_ptr,
+                        )
+                        if isinstance(rhs_tok, ReadToken):
+                            return _call_expression(
+                                machine, item, wait_frame, rhs_tok, CallSiteID.ASSIGN_RHS,
+                                stop_at_logical=False, min_precedence=0, cursor=after_eq,
+                            )
+                        if isinstance(rhs_tok, CanonicalTokenChoice):
+                            return ContinueProductionEffect(wait_frame, cursor=after_eq)
+
             return _call_expression(
                 machine, item,
                 frame.evolve(phase=SimpleStatementPhase.AFTER_ASSIGN_LHS),
@@ -1006,11 +1055,25 @@ class StatementKernel:
                 raise ValueError("assignment lhs return missing")
             lhs_val = _assign_lhs_node(cast(SyntaxBuildValue, item.last_return.value))
             if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value in ("=", "=>"):
-                return ContinueProductionEffect(frame.evolve(
+                _, after_eq = item.cursor.advance()
+                rhs_tok = after_eq.peek()
+                is_ptr = obs.value == "=>"
+                if (not is_ptr and isinstance(rhs_tok, ReadToken)
+                        and rhs_tok.kind is TokenKind.OPERATOR and rhs_tok.value == ">"):
+                    _, after_eq = after_eq.advance()
+                    rhs_tok = after_eq.peek()
+                    is_ptr = True
+                wait_frame = frame.evolve(
                     phase=SimpleStatementPhase.WAIT_ASSIGN_RHS,
                     lhs=lhs_val,
-                    is_pointer_assign=(obs.value == "=>"),
-                ))
+                    is_pointer_assign=is_ptr,
+                )
+                if isinstance(rhs_tok, ReadToken):
+                    return _call_expression(
+                        machine, item, wait_frame, rhs_tok, CallSiteID.ASSIGN_RHS,
+                        stop_at_logical=False, min_precedence=0, cursor=after_eq,
+                    )
+                return ContinueProductionEffect(wait_frame, cursor=after_eq)
             return ContinueProductionEffect(frame.evolve(
                 phase=SimpleStatementPhase.WAIT_LEAF_END, leaf_kind="INCLUDE"))
 
@@ -1037,7 +1100,7 @@ class StatementKernel:
                     fields = (*fields, SyntaxField("is_assign_stmt", SyntaxScalar(False)))
                 stmt_node = _node_stmt(cls, fields, label=frame.stmt_label)
                 if frame.consume_eol:
-                    return ContinueProductionEffect(frame.evolve(pending_result=stmt_node))
+                    return _stmt_result(stmt_node, cursor=_consume_trailing_eols(item.cursor))
                 return _stmt_result(stmt_node)
             if obs is None:
                 raise ValueError("unexpected EOF before assignment rhs")
@@ -1052,7 +1115,7 @@ class StatementKernel:
             if frame.consume_eol and isinstance(item.last_return.value, StatementProductionResult):
                 res_v = item.last_return.value
                 if res_v.kind is StatementResultKind.ONE_STATEMENT and type(res_v.value) is SyntaxNode:
-                    return ContinueProductionEffect(frame.evolve(pending_result=res_v.value))
+                    return _stmt_result(res_v.value, cursor=_consume_trailing_eols(item.cursor))
             return ReturnValueEffect(item.last_return.value)
 
         raise NotImplementedError(f"simple-statement phase {frame.phase.value}")
@@ -1089,7 +1152,7 @@ class StatementKernel:
                  *((SyntaxField("line", SyntaxScalar(frame.leaf_int)),)
                    if frame.leaf_int > 0 else ())),
                 label=frame.stmt_label,
-            ))
+            ), cursor=item.cursor)
 
         if kind == "CPP_DIRECTIVE":
             if obs is not None and obs.kind is TokenKind.CPP_DIRECTIVE:
@@ -1100,7 +1163,7 @@ class StatementKernel:
                  *((SyntaxField("line", SyntaxScalar(frame.leaf_int)),)
                    if frame.leaf_int > 0 else ())),
                 label=frame.stmt_label,
-            ))
+            ), cursor=item.cursor)
 
         if kind in ("CONTINUE", "CYCLE", "EXIT"):
             if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == kind:
@@ -1925,8 +1988,16 @@ class StatementKernel:
             return ContinueProductionEffect(frame.evolve(phase=StatementBodyPhase.NEXT_STMT))
         raise NotImplementedError(f"statement-body phase {frame.phase.value}")
 
-    def _finish_simple_stmt(self, frame: SimpleStatementFrame, node: SyntaxNode) -> ProductionEffect:
+    def _finish_simple_stmt(
+        self,
+        frame: SimpleStatementFrame,
+        node: SyntaxNode,
+        *,
+        cursor: BranchCursor | None = None,
+    ) -> ProductionEffect:
         if frame.consume_eol:
+            if cursor is not None:
+                return _stmt_result(node, cursor=_consume_trailing_eols(cursor))
             return ContinueProductionEffect(frame.evolve(pending_result=node))
         return _stmt_result(node)
 

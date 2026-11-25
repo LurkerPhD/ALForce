@@ -2382,10 +2382,17 @@ class ExpressionKernel:
             if (isinstance(observation, ReadToken)
                     and observation.kind is TokenKind.DELIMITER
                     and observation.value == "("):
-                return ContinueProductionEffect(frame.evolve(
-                    phase=PrimaryPhase.WAIT_CALL_OPEN,
-                    call_name=primary_name,
-                ))
+                _, after_open = item.cursor.advance()
+                return ContinueProductionEffect(
+                    frame.evolve(
+                        phase=PrimaryPhase.WAIT_CALL_ARGUMENT,
+                        call_name=primary_name,
+                        call_open=SyntaxTokenValue.from_read_token(observation),
+                        call_parenthesized=False,
+                        call_parenthesized_checked=False,
+                    ),
+                    cursor=after_open,
+                )
             return ReturnValueEffect(_node(
                 SourceSyntaxClass.IDENTIFIER,
                 (SyntaxField("name", primary_name),),
@@ -2516,38 +2523,105 @@ class ExpressionKernel:
             if isinstance(observation, CanonicalTokenChoice):
                 return ReadTokenEffect(consume=False)
             if observation.kind is TokenKind.DELIMITER and observation.value == ")":
-                return ContinueProductionEffect(frame.evolve( phase=PrimaryPhase.WAIT_CALL_CLOSE,
-                    closing=SyntaxTokenValue.from_read_token(observation),
-                ))
+                _, after_close = item.cursor.advance()
+                return _finish_call_primary(
+                    frame.call_name,
+                    frame.call_open,
+                    SyntaxTokenValue.from_read_token(observation),
+                    array_ref=frame.array_ref,
+                    array_dimensions=frame.array_dimensions,
+                    array_punctuation=frame.array_punctuation,
+                    actuals=frame.actuals,
+                    cursor=after_close,
+                )
             if observation.kind is TokenKind.DELIMITER and observation.value == ":":
-                return ContinueProductionEffect(frame.evolve(
-                    phase=PrimaryPhase.WAIT_CALL_RANGE_COLON,
-                    array_ref=True,
-                    array_dimensions=frame.array_dimensions + tuple(
-                        actual.expression for actual in frame.actuals),
-                    actuals=(),
-                    range_start=SyntaxAbsent(),
-                    range_colon=SyntaxTokenValue.from_read_token(observation),
-                    array_punctuation=frame.array_punctuation + (
-                        SyntaxTokenValue.from_read_token(observation),),
-                ))
+                colon = SyntaxTokenValue.from_read_token(observation)
+                _, after_colon = item.cursor.advance()
+                return ContinueProductionEffect(
+                    frame.evolve(
+                        phase=PrimaryPhase.WAIT_CALL_RANGE_END,
+                        array_ref=True,
+                        array_dimensions=frame.array_dimensions + tuple(
+                            actual.expression for actual in frame.actuals),
+                        actuals=(),
+                        range_start=SyntaxAbsent(),
+                        range_colon=colon,
+                        array_punctuation=frame.array_punctuation + (colon,),
+                    ),
+                    cursor=after_colon,
+                )
             lookahead = next((result for result in item.lookahead_results
                               if result.lookahead.name == "NAME_FOLLOWED_BY_EQUALS"), None)
             if lookahead is None:
                 if observation.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                    return ScanLookaheadEffect(LookaheadID.NAME_FOLLOWED_BY_EQUALS)
-                return ContinueProductionEffect(frame.evolve( phase=PrimaryPhase.WAIT_CALL_EXPRESSION,
-                    call_keyword=SyntaxAbsent(),
-                ))
+                    _, after_name = item.cursor.advance()
+                    nxt = after_name.peek()
+                    if isinstance(nxt, CanonicalTokenChoice):
+                        return ScanLookaheadEffect(LookaheadID.NAME_FOLLOWED_BY_EQUALS)
+                    if nxt is not None and nxt.kind is TokenKind.OPERATOR and nxt.value == "=":
+                        _, after_eq = after_name.advance()
+                        return ContinueProductionEffect(
+                            frame.evolve(
+                                phase=PrimaryPhase.WAIT_CALL_EXPRESSION,
+                                call_keyword=SyntaxNameSyntax(
+                                    SyntaxTokenValue.from_read_token(observation)),
+                                call_parenthesized=False,
+                                call_parenthesized_checked=False,
+                            ),
+                            cursor=after_eq,
+                        )
+                    return _call_expression(
+                        machine,
+                        item,
+                        frame.evolve(
+                            phase=PrimaryPhase.WAIT_CALL_EXPRESSION,
+                            call_keyword=SyntaxAbsent(),
+                            call_parenthesized=False,
+                            call_parenthesized_checked=True,
+                        ),
+                        observation,
+                        CallSiteID.ARGUMENT_EXPRESSION,
+                        False,
+                        0,
+                    )
+                return _call_expression(
+                    machine,
+                    item,
+                    frame.evolve(
+                        phase=PrimaryPhase.WAIT_CALL_EXPRESSION,
+                        call_keyword=SyntaxAbsent(),
+                        call_parenthesized=(
+                            observation.kind is TokenKind.DELIMITER
+                            and observation.value == "("),
+                        call_parenthesized_checked=True,
+                    ),
+                    observation,
+                    CallSiteID.ARGUMENT_EXPRESSION,
+                    False,
+                    0,
+                )
             if lookahead.value is True:
                 return ContinueProductionEffect(frame.evolve(
                     phase=PrimaryPhase.WAIT_CALL_KEYWORD_NAME,
                     call_keyword=SyntaxNameSyntax(
                         SyntaxTokenValue.from_read_token(observation)),
                 ))
-            return ContinueProductionEffect(frame.evolve( phase=PrimaryPhase.WAIT_CALL_EXPRESSION,
-                call_keyword=SyntaxAbsent(),
-            ))
+            return _call_expression(
+                machine,
+                item,
+                frame.evolve(
+                    phase=PrimaryPhase.WAIT_CALL_EXPRESSION,
+                    call_keyword=SyntaxAbsent(),
+                    call_parenthesized=(
+                        observation.kind is TokenKind.DELIMITER
+                        and observation.value == "("),
+                    call_parenthesized_checked=True,
+                ),
+                observation,
+                CallSiteID.ARGUMENT_EXPRESSION,
+                False,
+                0,
+            )
 
         if frame.phase is PrimaryPhase.WAIT_CALL_KEYWORD_NAME:
             if not isinstance(frame.call_keyword, SyntaxNameSyntax):
@@ -2585,9 +2659,36 @@ class ExpressionKernel:
                     raise ValueError("call actual did not retain keyword presence")
                 actual = ActualArgumentProductionResult(
                     expression, keyword, frame.call_parenthesized)
+                new_actuals = frame.actuals + (actual,)
+                nxt = item.cursor.peek()
+                if not frame.array_ref and isinstance(nxt, ReadToken) and nxt.kind is TokenKind.DELIMITER:
+                    if nxt.value == ")" and frame.call_name is not None and frame.call_open is not None:
+                        _, after_close = item.cursor.advance()
+                        return _finish_call_primary(
+                            frame.call_name,
+                            frame.call_open,
+                            SyntaxTokenValue.from_read_token(nxt),
+                            array_ref=False,
+                            array_dimensions=frame.array_dimensions,
+                            array_punctuation=frame.array_punctuation,
+                            actuals=new_actuals,
+                            cursor=after_close,
+                        )
+                    if nxt.value == ",":
+                        _, after_comma = item.cursor.advance()
+                        return ContinueProductionEffect(
+                            frame.evolve(
+                                phase=PrimaryPhase.WAIT_CALL_ARGUMENT,
+                                actuals=new_actuals,
+                                call_keyword=None,
+                                call_parenthesized=False,
+                                call_parenthesized_checked=False,
+                            ),
+                            cursor=after_comma,
+                        )
                 return ContinueProductionEffect(frame.evolve(
                     phase=PrimaryPhase.WAIT_CALL_SEPARATOR,
-                    actuals=frame.actuals + (actual,),
+                    actuals=new_actuals,
                     call_keyword=None,
                     call_parenthesized=False,
                     call_parenthesized_checked=False,
@@ -2597,15 +2698,16 @@ class ExpressionKernel:
                 return ReturnValueEffect(SyntaxAbsent())
             if isinstance(observation, CanonicalTokenChoice):
                 return ReadTokenEffect(consume=False)
-            if not frame.call_parenthesized_checked:
-                return ContinueProductionEffect(frame.evolve(
+            caller = (
+                frame if frame.call_parenthesized_checked else frame.evolve(
                     call_parenthesized=(
                         observation.kind is TokenKind.DELIMITER
                         and observation.value == "("),
                     call_parenthesized_checked=True,
-                ))
+                )
+            )
             return _call_expression(
-                machine, item, frame, observation,
+                machine, item, caller, observation,
                 CallSiteID.ARGUMENT_EXPRESSION, False, 0,
             )
 
@@ -2647,21 +2749,32 @@ class ExpressionKernel:
                             frame.actuals[-1].expression,),
                         actuals=frame.actuals[:-1],
                     ))
-                return ReadTokenEffect(consume=True)
+                _, after_comma = item.cursor.advance()
+                return ContinueProductionEffect(
+                    frame.evolve(phase=PrimaryPhase.WAIT_CALL_ARGUMENT),
+                    cursor=after_comma,
+                )
             if (isinstance(observation, ReadToken)
                     and observation.kind is TokenKind.DELIMITER
-                    and observation.value == ")"):
-                if frame.array_ref and frame.actuals:
-                    return ContinueProductionEffect(frame.evolve(
-                        phase=PrimaryPhase.WAIT_CALL_CLOSE,
-                        closing=SyntaxTokenValue.from_read_token(observation),
-                        array_dimensions=frame.array_dimensions + (
-                            frame.actuals[-1].expression,),
-                        actuals=frame.actuals[:-1],
-                    ))
-                return ContinueProductionEffect(frame.evolve( phase=PrimaryPhase.WAIT_CALL_CLOSE,
-                    closing=SyntaxTokenValue.from_read_token(observation),
-                ))
+                    and observation.value == ")"
+                    and frame.call_name is not None
+                    and frame.call_open is not None):
+                _, after_close = item.cursor.advance()
+                dims = (
+                    frame.array_dimensions + (frame.actuals[-1].expression,)
+                    if frame.array_ref and frame.actuals else frame.array_dimensions
+                )
+                actuals = frame.actuals[:-1] if frame.array_ref and frame.actuals else frame.actuals
+                return _finish_call_primary(
+                    frame.call_name,
+                    frame.call_open,
+                    SyntaxTokenValue.from_read_token(observation),
+                    array_ref=frame.array_ref,
+                    array_dimensions=dims,
+                    array_punctuation=frame.array_punctuation,
+                    actuals=actuals,
+                    cursor=after_close,
+                )
             return ReturnValueEffect(SyntaxAbsent())
 
         if frame.phase is PrimaryPhase.WAIT_CALL_RANGE_COLON:
@@ -2990,7 +3103,108 @@ class ExpressionKernel:
         return CallProductionEffect(child, identity.return_port, continuation)
 
 
-def _try_read_simple_atom(cur: BranchCursor) -> tuple[SyntaxNode, BranchCursor] | None:
+def _finish_call_primary(
+    call_name: SyntaxNameSyntax,
+    call_open: SyntaxTokenValue,
+    closing: SyntaxTokenValue,
+    *,
+    array_ref: bool,
+    array_dimensions: tuple[SyntaxBuildValue, ...],
+    array_punctuation: tuple[SyntaxTokenValue, ...],
+    actuals: tuple[ActualArgumentProductionResult, ...],
+    cursor: BranchCursor | None = None,
+) -> ReturnValueEffect:
+    if array_ref:
+        dimensions = SyntaxSequence(array_dimensions)
+        node = _node(
+            SourceSyntaxClass.ARRAYREF,
+            (SyntaxField("name", call_name),
+             SyntaxField("indices", dimensions)),
+            *array_dimensions,
+            leading_tokens=(call_name.token, call_open),
+            tokens=(*array_punctuation, closing),
+        )
+        return ReturnValueEffect(node, cursor=cursor)
+    args = SyntaxActualArgumentSequence(actuals)
+    keyword_tokens = tuple(
+        actual.keyword.token for actual in actuals
+        if isinstance(actual.keyword, SyntaxNameSyntax))
+    node = _node(
+        SourceSyntaxClass.FUNCTIONCALL,
+        (SyntaxField("name", call_name),
+         SyntaxField("args", args)),
+        *(actual.expression for actual in actuals),
+        leading_tokens=(call_name.token, call_open),
+        tokens=(closing, *keyword_tokens),
+    )
+    return ReturnValueEffect(node, cursor=cursor)
+
+
+def _try_read_simple_expr(
+    cur: BranchCursor,
+    *,
+    min_precedence: int = 0,
+    stop_at_logical: bool = False,
+    depth: int = 0,
+) -> tuple[SyntaxNode, BranchCursor] | None:
+    atom = _try_read_simple_atom(cur, depth=depth)
+    if atom is None:
+        return None
+    left, cur = atom
+    while True:
+        nxt = cur.peek()
+        if nxt is None:
+            return (left, cur)
+        if isinstance(nxt, CanonicalTokenChoice):
+            return None
+        if nxt.kind is TokenKind.DELIMITER and nxt.value in ("%", ".", "("):
+            return None
+        if nxt.kind is not TokenKind.OPERATOR:
+            return (left, cur)
+        op = nxt.value.upper()
+        prec = _precedence(op)
+        if (prec < min_precedence or prec == 0
+                or (stop_at_logical and op in _LOGICAL_OPERATORS)):
+            return (left, cur)
+        _, after_op = cur.advance()
+        rhs_atom = _try_read_simple_atom(after_op, depth=depth)
+        if rhs_atom is None:
+            return None
+        rhs, after_rhs = rhs_atom
+        la = after_rhs.peek()
+        can_fold = False
+        if la is None:
+            can_fold = True
+        elif not isinstance(la, CanonicalTokenChoice) and not (
+                la.kind is TokenKind.DELIMITER and la.value in ("%", ".", "(")):
+            if la.kind is not TokenKind.OPERATOR:
+                can_fold = True
+            else:
+                la_op = la.value.upper()
+                la_prec = _precedence(la_op)
+                if (la_prec <= prec
+                        and (op != "**" or la_prec < prec)
+                        and not (op in _COMPARISON_OPERATORS
+                                 and la_op in _COMPARISON_OPERATORS)):
+                    can_fold = True
+        if not can_fold:
+            return None
+        op_tok = SyntaxTokenValue.from_read_token(nxt)
+        left = _node(
+            SourceSyntaxClass.BINARYOP,
+            (SyntaxField("op", SyntaxScalar(op)),
+             SyntaxField("left", left),
+             SyntaxField("right", rhs)),
+            left, rhs, tokens=(op_tok,),
+        )
+        cur = after_rhs
+
+
+def _try_read_simple_atom(
+    cur: BranchCursor,
+    *,
+    depth: int = 0,
+) -> tuple[SyntaxNode, BranchCursor] | None:
     obs = cur.peek()
     if obs is None or isinstance(obs, CanonicalTokenChoice):
         return None
@@ -3010,11 +3224,57 @@ def _try_read_simple_atom(cur: BranchCursor) -> tuple[SyntaxNode, BranchCursor] 
         nxt = next_cur.peek()
         if isinstance(nxt, CanonicalTokenChoice):
             return None
-        if nxt is not None and (
-                nxt.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD, TokenKind.INTEGER_LIT)
-                or (nxt.kind is TokenKind.DELIMITER and nxt.value == "(")):
+        if nxt is not None and nxt.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD, TokenKind.INTEGER_LIT):
             return None
         tok_val = SyntaxTokenValue.from_read_token(obs)
+        if nxt is not None and nxt.kind is TokenKind.DELIMITER and nxt.value == "(":
+            if depth >= 4:
+                return None
+            _, arg_cur = next_cur.advance()
+            call_name = _combined_name((tok_val,))
+            call_open = SyntaxTokenValue.from_read_token(nxt)
+            tok = arg_cur.peek()
+            if tok is None or isinstance(tok, CanonicalTokenChoice):
+                return None
+            if tok.kind is TokenKind.DELIMITER and tok.value == ")":
+                _, after_close = arg_cur.advance()
+                return (
+                    _node(
+                        SourceSyntaxClass.FUNCTIONCALL,
+                        (SyntaxField("name", call_name),
+                         SyntaxField("args", SyntaxActualArgumentSequence(()))),
+                        leading_tokens=(call_name.token, call_open),
+                        tokens=(SyntaxTokenValue.from_read_token(tok),),
+                    ),
+                    after_close,
+                )
+            actuals: list[ActualArgumentProductionResult] = []
+            while True:
+                arg_res = _try_read_simple_expr(arg_cur, min_precedence=2, depth=depth + 1)
+                if arg_res is None:
+                    return None
+                arg_expr, arg_cur = arg_res
+                actuals.append(ActualArgumentProductionResult(arg_expr, SyntaxAbsent(), False))
+                sep = arg_cur.peek()
+                if sep is None or isinstance(sep, CanonicalTokenChoice):
+                    return None
+                if sep.kind is TokenKind.DELIMITER and sep.value == ",":
+                    _, arg_cur = arg_cur.advance()
+                    continue
+                if sep.kind is TokenKind.DELIMITER and sep.value == ")":
+                    _, after_close = arg_cur.advance()
+                    return (
+                        _node(
+                            SourceSyntaxClass.FUNCTIONCALL,
+                            (SyntaxField("name", call_name),
+                             SyntaxField("args", SyntaxActualArgumentSequence(tuple(actuals)))),
+                            *(a.expression for a in actuals),
+                            leading_tokens=(call_name.token, call_open),
+                            tokens=(SyntaxTokenValue.from_read_token(sep),),
+                        ),
+                        after_close,
+                    )
+                return None
         return (
             _node(
                 SourceSyntaxClass.IDENTIFIER,
@@ -3036,13 +3296,14 @@ def _call_expression(
     min_precedence: int,
     *,
     allow_implied_do: bool = False,
+    cursor: BranchCursor | None = None,
 ) -> CallProductionEffect:
     identity = machine.child_identity(
-        item, ProductionID.PARSE_EXPRESSION, call_site, token)
+        item, ProductionID.PARSE_EXPRESSION, call_site, token, cursor=cursor)
     child = ExpressionFrame(
         identity, ExpressionPhase.ENTER, stop_at_logical, min_precedence,
         allow_implied_do=allow_implied_do)
-    return CallProductionEffect(child, identity.return_port, caller)
+    return CallProductionEffect(child, identity.return_port, caller, cursor=cursor)
 
 
 def _call_len_value(

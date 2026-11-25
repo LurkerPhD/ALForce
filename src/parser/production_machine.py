@@ -3925,6 +3925,8 @@ class ProductionMachine:
         call_site: CallSiteID,
         token: ReadToken,
         occurrence: tuple[str | int, ...] = (),
+        *,
+        cursor: BranchCursor | None = None,
     ) -> FrameIdentity:
         """Build a flat source identity for one child at its starting token."""
         if item.stack is None:
@@ -3935,7 +3937,13 @@ class ProductionMachine:
             raise TypeError("child identity requires a registered non-root call site")
         if type(token) is not ReadToken:
             raise TypeError("child identity requires the token anchoring its activation")
-        cursor_token = item.cursor.peek()
+        target_cursor = item.cursor
+        if cursor is not None:
+            if (cursor.current.input is not item.cursor.current.input
+                    and not _same_cursor_source(cursor.current.input, item.cursor.current.input)):
+                raise ValueError("child cursor belongs to a different source scope")
+            target_cursor = cursor
+        cursor_token = target_cursor.peek()
         if cursor_token is not token and (type(cursor_token) is not ReadToken or cursor_token != token):
             raise ValueError("child token is not the current token on its branch cursor")
         if type(occurrence) is not tuple or (occurrence and any(
@@ -3945,7 +3953,7 @@ class ProductionMachine:
                 and token.source_id != self.stack_table.scope.source_id):
             raise ValueError("child token belongs to a different machine source")
         if token.source_id is None:
-            cursor_input = item.cursor.current.input
+            cursor_input = target_cursor.current.input
             if type(cursor_input) is not AstOnlyTokenInput:
                 raise ValueError("AST-only child token is outside its input capability")
             if token.source_file != cursor_input.source_path:
@@ -3974,14 +3982,25 @@ class ProductionMachine:
         )
 
     def child_identity_at_cursor(
-        self, item: MachineWorkItem, production: ProductionID, call_site: CallSiteID,
+        self,
+        item: MachineWorkItem,
+        production: ProductionID,
+        call_site: CallSiteID,
+        *,
+        cursor: BranchCursor | None = None,
     ) -> FrameIdentity:
         """Anchor a child before its first token, including a source choice."""
         if item.stack is None or call_site is CallSiteID.ROOT:
             raise ValueError("child activation requires an active parent and call site")
+        target_cursor = item.cursor
+        if cursor is not None:
+            if (cursor.current.input is not item.cursor.current.input
+                    and not _same_cursor_source(cursor.current.input, item.cursor.current.input)):
+                raise ValueError("child cursor belongs to a different source scope")
+            target_cursor = cursor
         caller_rec = self.stack_table.record(item.stack)
         caller = caller_rec.frame
-        anchor = activation_for_cursor(item.cursor.current)
+        anchor = activation_for_cursor(target_cursor.current)
         return FrameIdentity._fast(
             production, anchor, caller.identity.lexical_scope,
             caller_rec.identity_ref, call_site,

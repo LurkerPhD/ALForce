@@ -396,6 +396,20 @@ def _source_syntax_references(
                     if isinstance(child, (dict, list)):
                         pending.append(child)
 
+    frozen_origin_cache: dict[Any, Any] = {}
+
+    def freeze_node_id(node_id: Any) -> tuple[Any, ...]:
+        origin = node_id.origin
+        frozen_origin = frozen_origin_cache.get(origin)
+        if frozen_origin is None:
+            frozen_origin = freeze(_inline_record_data(origin))
+            frozen_origin_cache[origin] = frozen_origin
+        return (
+            ("origin", frozen_origin),
+            ("record", "NodeID"),
+            ("structural_path", tuple(node_id.structural_path)),
+        )
+
     node_candidates: dict[tuple, list[dict[str, Any]]] = {}
     for node in data["nodes"]:
         key = freeze_expanded(node["node_id"])
@@ -403,7 +417,7 @@ def _source_syntax_references(
     for slot, source_value in native_slot_sources or ():
         if isinstance(source_value, SourceChild):
             candidates = node_candidates.get(
-                freeze(_inline_record_data(source_value.node_id)), [])
+                freeze_node_id(source_value.node_id), [])
             if len(candidates) != 1:
                 raise ValueError("native slot SourceChild has no unique exact SourceNode")
             reference = {
@@ -447,7 +461,7 @@ def _source_syntax_references(
             native_references.append((slot.slot.projected, reference))
 
     for slot, node_id, _selector in native_type_selector_sources or ():
-        node_key = freeze(_inline_record_data(node_id))
+        node_key = freeze_node_id(node_id)
         candidates = node_candidates.get(node_key, [])
         field_key = slot.slot.field_key
         if len(candidates) != 1 or field_key not in {
@@ -500,7 +514,7 @@ def _source_syntax_references(
         native_selector_owner_refs.append((slot.slot.owner, compatibility_field, reference))
 
     for slot, node_id, _source_value in native_expression_list_sources or ():
-        node_key = freeze(_inline_record_data(node_id))
+        node_key = freeze_node_id(node_id)
         candidates = node_candidates.get(node_key, [])
         if (len(candidates) != 1 or slot.slot.field_key != "indices"
                 or type(slot.slot.owner) is dict

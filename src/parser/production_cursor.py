@@ -252,17 +252,35 @@ class ProductionCursor:
             raise ValueError("cursor position must be a non-negative integer")
 
     def peek(self) -> CursorItem:
-        if isinstance(self.input, AstOnlyTokenInput):
-            return self.input.read_token_at(self.position)
-        if self.position >= len(self.input.items):
+        inp = self.input
+        pos = self.position
+        if isinstance(inp, AstOnlyTokenInput):
+            tokens = inp.tokens
+            if pos >= len(tokens):
+                return None
+            rt = inp._read_tokens
+            if pos < len(rt):
+                cached = rt[pos]
+                if cached is not None and cached.token is tokens[pos]:
+                    return cached
+            return inp.read_token_at(pos)
+        items = inp.items
+        if pos >= len(items):
             return None
-        return self.input.items[self.position]
+        return items[pos]
+
+    @staticmethod
+    def _fast(inp: CursorInput, pos: int) -> "ProductionCursor":
+        obj = object.__new__(ProductionCursor)
+        object.__setattr__(obj, "input", inp)
+        object.__setattr__(obj, "position", pos)
+        return obj
 
     def advance(self) -> tuple[CursorItem, "ProductionCursor"]:
         item = self.peek()
         if item is None:
             return None, self
-        return item, ProductionCursor(self.input, self.position + 1)
+        return item, ProductionCursor._fast(self.input, self.position + 1)
 
     def fork(self, position: int | None = None) -> "ProductionCursor":
         return ProductionCursor(self.input, self.position if position is None else position)
@@ -314,18 +332,36 @@ class BranchCursor:
         return BranchCursor(current, returns)
 
     def peek(self) -> CursorItem:
+        if self.returns is None:
+            return self.current.peek()
         return self._normalized().current.peek()
 
+    @staticmethod
+    def _fast(current: ProductionCursor, returns: CursorReturn | None) -> "BranchCursor":
+        obj = object.__new__(BranchCursor)
+        object.__setattr__(obj, "current", current)
+        object.__setattr__(obj, "returns", returns)
+        return obj
+
     def advance(self) -> tuple[CursorItem, "BranchCursor"]:
+        if self.returns is None:
+            cur = self.current
+            item = cur.peek()
+            if item is None:
+                return None, self
+            if type(item) is CanonicalTokenChoice:
+                raise ValueError("canonical choice must be selected before advancing")
+            return item, BranchCursor._fast(
+                ProductionCursor._fast(cur.input, cur.position + 1), None)
         normalized = self._normalized()
         item = normalized.current.peek()
         if item is None:
             return None, normalized
         if isinstance(item, CanonicalTokenChoice):
             raise ValueError("canonical choice must be selected before advancing")
-        advanced = ProductionCursor(
+        advanced = ProductionCursor._fast(
             normalized.current.input, normalized.current.position + 1)
-        return item, BranchCursor(advanced, normalized.returns)
+        return item, BranchCursor._fast(advanced, normalized.returns)
 
     def select(self, alternative: CanonicalTokenAlternative) -> "BranchCursor":
         normalized = self._normalized()

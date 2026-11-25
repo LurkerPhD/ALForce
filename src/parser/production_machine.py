@@ -2527,23 +2527,25 @@ class FrameTable:
         self._records: list[FrameRecord] = []
         self._by_identity: dict[FrameIdentity, FrameRef] = {}
 
-    def intern(self, identity: FrameIdentity) -> FrameRef:
+    def intern(self, identity: FrameIdentity, *, intern: bool = True) -> FrameRef:
         if identity.activation.source_id != self.scope.source_id:
             raise ValueError("frame activation belongs to a different source scope")
         if identity.lexical_scope.source_scope != self.scope:
             raise ValueError("frame lexical scope belongs to a different source")
         if identity.parent is not None and identity.parent.scope != self.scope:
             raise ValueError("frame parent belongs to a different source scope")
-        existing = self._by_identity.get(identity)
-        if existing is not None:
-            record = self.record(existing)
-            if record.identity != identity:
-                raise ValueError("frame identity key collision")
-            return existing
+        if intern:
+            existing = self._by_identity.get(identity)
+            if existing is not None:
+                record = self.record(existing)
+                if record.identity != identity:
+                    raise ValueError("frame identity key collision")
+                return existing
         reference = FrameRef(self.scope, len(self._records))
         record = FrameRecord(reference, identity)
         self._records.append(record)
-        self._by_identity[identity] = reference
+        if intern:
+            self._by_identity[identity] = reference
         return reference
 
     def record(self, reference: FrameRef) -> FrameRecord:
@@ -2692,7 +2694,7 @@ class MachineStackTable:
     ) -> MachineStackRef:
         if type(frame) not in _PRODUCTION_FRAME_TYPES:
             raise TypeError("runtime stack accepts registered production frames only")
-        identity_ref = self.frame_table.intern(frame.identity)
+        identity_ref = self.frame_table.intern(frame.identity, intern=intern)
         if identity_ref.scope != self.scope:
             raise ValueError("runtime frame belongs to a different source scope")
         if parent is None:
@@ -2714,17 +2716,7 @@ class MachineStackTable:
         record = MachineStackRecord(
             reference, frame, parent, frame.identity.return_port, identity_ref)
         self._records.append(record)
-        jumps: list[MachineStackRef] = []
-        if parent is not None:
-            jumps.append(parent)
-            while True:
-                previous = jumps[-1]
-                level = len(jumps) - 1
-                ancestors = self._jumps[previous.slot]
-                if level >= len(ancestors):
-                    break
-                jumps.append(ancestors[level])
-        self._jumps.append(tuple(jumps))
+        self._jumps.append(())
         self._depths.append(0 if parent is None else self._depths[parent.slot] + 1)
         if key is not None:
             self._by_state.setdefault(key, []).append((frame, reference))
@@ -2785,6 +2777,26 @@ class MachineStackTable:
             current = self.record(current).parent
         return tuple(result)
 
+    def _ensure_jumps(self, slot: int) -> tuple[MachineStackRef, ...]:
+        cached = self._jumps[slot]
+        if cached:
+            return cached
+        rec = self._records[slot]
+        parent = rec.parent
+        if parent is None:
+            return ()
+        jumps: list[MachineStackRef] = [parent]
+        while True:
+            previous = jumps[-1]
+            level = len(jumps) - 1
+            ancestors = self._ensure_jumps(previous.slot)
+            if level >= len(ancestors):
+                break
+            jumps.append(ancestors[level])
+        res = tuple(jumps)
+        self._jumps[slot] = res
+        return res
+
     def is_strict_ancestor(self, ancestor: MachineStackRef,
                            descendant: MachineStackRef) -> bool:
         """Compare canonical stack ancestry using bounded indexed jumps."""
@@ -2797,7 +2809,7 @@ class MachineStackTable:
         bit = 0
         while distance:
             if distance & 1:
-                current = self._jumps[current.slot][bit]
+                current = self._ensure_jumps(current.slot)[bit]
             distance >>= 1
             bit += 1
         return current == ancestor
@@ -2965,6 +2977,12 @@ class MachineEffectBatch:
         if type(self.work_items) is not tuple or any(
                 type(item) is not MachineWorkItem for item in self.work_items):
             raise TypeError("machine effect batch requires immutable work items")
+
+
+def _fast_batch_one(item: MachineWorkItem) -> MachineEffectBatch:
+    batch = object.__new__(MachineEffectBatch)
+    object.__setattr__(batch, "work_items", (item,))
+    return batch
 
 
 @dataclass(frozen=True, slots=True)
@@ -3876,6 +3894,66 @@ class ProductionMachine:
         if len(pending) > 1:
             self._has_branched = True
         completed: list[MachineWorkItem] = []
+        if len(pending) == 1 and not pending[0].completed:
+            item = pending.popleft()
+            stack_table = self.stack_table
+            while True:
+                effect = step(item)
+                eff_t = type(effect)
+                if isinstance(effect, ReadTokenEffect):
+                    if not effect.consume and item.cursor.returns is None:
+                        obs = item.cursor.current.peek()
+                        if isinstance(obs, ReadToken):
+                            item = item._with_token(item.cursor, obs, item.lookahead_results)
+                            continue
+                    elif effect.consume and item.cursor.returns is None:
+                        cur = item.cursor.current
+                        obs = cur.peek()
+                        if isinstance(obs, ReadToken):
+                            next_cur = BranchCursor._fast(
+                                ProductionCursor._fast(cur.input, cur.position + 1), None)
+                            item = item._with_token(next_cur, obs, ())
+                            continue
+                elif isinstance(effect, ContinueProductionEffect):
+                    if item.stack is not None:
+                        updated_stack = stack_table.update(
+                            item.stack, effect.continuation, intern=self._has_branched)
+                        item = item._with_stack(updated_stack)
+                        continue
+                elif isinstance(effect, CallProductionEffect):
+                    if item.stack is not None:
+                        updated_caller = stack_table.update(
+                            item.stack, effect.caller_continuation, intern=self._has_branched)
+                        child = stack_table.push(
+                            updated_caller, effect.child, intern=self._has_branched)
+                        item = item._with_stack(child)
+                        continue
+                elif isinstance(effect, ReturnValueEffect):
+                    if item.stack is not None:
+                        ret_resume = stack_table.return_value(item.stack, effect.value)
+                        item = item._with_return(ret_resume)
+                        if item.completed:
+                            completed.append(item)
+                            break
+                        continue
+                elif eff_t not in _PRODUCTION_EFFECT_TYPES:
+                    raise TypeError("production kernel returned an unregistered effect")
+                batch = self.apply(item, effect).work_items
+                if len(batch) == 1:
+                    updated = batch[0]
+                    if updated.completed:
+                        completed.append(updated)
+                        break
+                    item = updated
+                    continue
+                for updated in batch:
+                    if updated.completed:
+                        completed.append(updated)
+                    else:
+                        pending.append(updated)
+                if len(pending) > 1:
+                    pending = deque(self._join_return_port_choices(tuple(pending)))
+                break
         while pending:
             if len(pending) == 1:
                 item = pending.popleft()
@@ -3944,7 +4022,7 @@ class ProductionMachine:
                 item.stack, effect.caller_continuation, intern=self._has_branched)
             child = self.stack_table.push(
                 updated_caller, effect.child, intern=self._has_branched)
-            return MachineEffectBatch((item._with_stack(child),))
+            return _fast_batch_one(item._with_stack(child))
         if isinstance(effect, ContinueProductionEffect):
             if item.stack is None:
                 raise ValueError("a root-complete work item cannot continue a production")
@@ -3954,12 +4032,12 @@ class ProductionMachine:
                 raise ValueError("production continuation belongs to a different activation")
             updated_stack = self.stack_table.update(
                 item.stack, effect.continuation, intern=self._has_branched)
-            return MachineEffectBatch((item._with_stack(updated_stack),))
+            return _fast_batch_one(item._with_stack(updated_stack))
         if isinstance(effect, ReturnValueEffect):
             if item.stack is None:
                 raise ValueError("a root-complete work item cannot return again")
             resume = self.stack_table.return_value(item.stack, effect.value)
-            return MachineEffectBatch((item._with_return(resume),))
+            return _fast_batch_one(item._with_return(resume))
         if isinstance(effect, NeedControlEffect):
             resolution = self.control_resolver.resolve(
                 effect.demand, item.active_guard,
@@ -4298,7 +4376,7 @@ class ProductionMachine:
             finished.append(current._with_token(
                 cursor, token, () if consume else current.lookahead_results))
         if len(finished) == 1:
-            return MachineEffectBatch((finished[0],))
+            return _fast_batch_one(finished[0])
         return self._batch(tuple(finished))
 
     def _recover(

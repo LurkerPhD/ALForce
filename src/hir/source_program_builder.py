@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import fields, is_dataclass, replace
+from dataclasses import dataclass, fields, is_dataclass, replace
 from enum import Enum
 from typing import Any, Iterable, Mapping, cast
 
@@ -234,13 +234,44 @@ def _unit_body_phase_for_root(
     return SourceUnitBodyPhase.GUARDED
 
 
+@dataclass(frozen=True, slots=True)
+class _DagProjectionIndex:
+    original_tokens: tuple[SourceToken, ...]
+    original_ids: frozenset[int]
+    original_order: dict[int, int]
+    duplicate_ids: frozenset[int]
+    choice_index: dict[tuple[str | int, ...], list[SourceChoice]]
+
+
+def _build_dag_projection_index(items: tuple[object, ...]) -> _DagProjectionIndex:
+    original_tokens = tuple(_tokens(items))
+    original_order: dict[int, int] = {}
+    duplicate_ids: set[int] = set()
+    for index, token in enumerate(original_tokens):
+        tok_id = id(token)
+        if tok_id in original_order:
+            duplicate_ids.add(tok_id)
+        else:
+            original_order[tok_id] = index
+    return _DagProjectionIndex(
+        original_tokens=original_tokens,
+        original_ids=frozenset(original_order),
+        original_order=original_order,
+        duplicate_ids=frozenset(duplicate_ids),
+        choice_index=_choice_index(items),
+    )
+
+
 def _selector_slice_parts(
-    value: ProductionPortValue, dag: SourceTokenDAG, original_ids: set[int],
+    value: ProductionPortValue, dag: SourceTokenDAG, original_ids: set[int] | frozenset[int],
+    *, dag_index: _DagProjectionIndex | None = None,
 ) -> tuple[SourceTokenSlice, ...]:
     found: list[SourceTokenSlice] = []
-    original_order = {
-        id(token): index for index, token in enumerate(_tokens(dag.items))
-    }
+    original_order = (
+        dag_index.original_order
+        if dag_index is not None
+        else {id(token): index for index, token in enumerate(_tokens(dag.items))}
+    )
     pending: list[ProductionPortValue] = [value]
     while pending:
         item = pending.pop()
@@ -297,6 +328,7 @@ def _native_syntax_values(
     values: tuple[ProductionPortValue, ...], dag: SourceTokenDAG,
     source_guard: GuardID, arena: GuardArena,
     *, root_paths: tuple[tuple[str | int, ...], ...] | None = None,
+    dag_index: _DagProjectionIndex | None = None,
 ) -> tuple[tuple[SourceSyntaxValue, ...], tuple[SourceNode, ...]]:
     """Project native production records through their exact DAG token lineage.
 
@@ -304,10 +336,13 @@ def _native_syntax_values(
     it never searches by spelling or source coordinates and never chooses an
     arm from a guarded choice.
     """
-    original_tokens = tuple(_tokens(dag.items))
-    original_ids = {id(token) for token in original_tokens}
+    index_obj = dag_index if dag_index is not None else _build_dag_projection_index(dag.items)
+    original_tokens = index_obj.original_tokens
+    original_ids = index_obj.original_ids
+    original_order = index_obj.original_order
+    duplicate_ids = index_obj.duplicate_ids
     nodes: dict[NodeID, SourceNode] = {}
-    choice_index = _choice_index(dag.items)
+    choice_index = index_obj.choice_index
 
     def check_slice(part: SourceTokenSlice) -> None:
         if id(part.token) not in original_ids:
@@ -333,11 +368,11 @@ def _native_syntax_values(
         if last.end < len(last.token.spelling) and last.token.spelling[last.end] == "_":
             edge = SourceTokenSlice(last.token, last.end, last.end + 1)
             return (*parts, edge)
-        positions = [index for index, token in enumerate(original_tokens)
-                     if token is last.token]
-        if len(positions) != 1 or positions[0] + 1 >= len(original_tokens):
+        tok_id = id(last.token)
+        pos = original_order.get(tok_id)
+        if pos is None or tok_id in duplicate_ids or pos + 1 >= len(original_tokens):
             raise ValueError("character kind prefix has no unique following source token")
-        underscore = original_tokens[positions[0] + 1]
+        underscore = original_tokens[pos + 1]
         if underscore.spelling != "_":
             raise ValueError("character kind prefix is not followed by its source underscore")
         edge = SourceTokenSlice(underscore, 0, len(underscore.spelling))
@@ -732,7 +767,8 @@ def _native_syntax_values(
                             if node_kind is not SourceNodeKind.TYPE_SPECIFICATION:
                                 raise ValueError("nested selector requires a type-spec owner")
                             selector = field.value
-                            exact_slices = _selector_slice_parts(selector.syntax, dag, original_ids)
+                            exact_slices = _selector_slice_parts(
+                                selector.syntax, dag, original_ids, dag_index=index_obj)
                             if not exact_slices:
                                 raise ValueError("native selector has no exact source token slices")
                             field_plan.append(("selector", field.key, (
@@ -958,7 +994,7 @@ def _build_native_source_program(
     program = SourceProgram(
         bundle.source_id, files, nodes, bundle.macro_epochs, bundle.diagnostics,
         bundle.guard_domain, dag.macro_invocations, dag.normalization)
-    validate_source_program(program, syntax.guard_domain)
+    validate_source_program(program, syntax.guard_domain, _verified_canonical_dag=dag)
     return program
 
 
@@ -998,9 +1034,21 @@ def build_source_program(
         raise ValueError("SourceProgram requires at least one source file")
 
     all_origins = tuple(origin for source_file in bundle.files for origin in source_file.origins)
-    source_tokens = tuple(_tokens(dag.items))
-    original_ids = {id(token) for token in source_tokens}
+    dag_index = _build_dag_projection_index(dag.items)
+    source_tokens = dag_index.original_tokens
+    original_ids = dag_index.original_ids
     token_origins = tuple(token.origin for token in source_tokens)
+    origins_by_line: dict[int, list[OriginID]] = {}
+    for origin in token_origins:
+        origins_by_line.setdefault(origin.source_span.start_line, []).append(origin)
+    all_origins_by_line: dict[int, list[OriginID]] = {}
+    for origin in all_origins:
+        all_origins_by_line.setdefault(origin.source_span.start_line, []).append(origin)
+    token_indices_by_origin: dict[OriginID, list[int]] = {}
+    token_indices_by_line: dict[int, list[int]] = {}
+    for idx, tok in enumerate(source_tokens):
+        token_indices_by_origin.setdefault(tok.origin, []).append(idx)
+        token_indices_by_line.setdefault(tok.origin.source_span.start_line, []).append(idx)
     proof_arena = GuardArena.from_snapshot(bundle.guard_domain)
 
     def same_guard(left: GuardID, right: GuardID) -> bool:
@@ -1015,18 +1063,18 @@ def build_source_program(
     ast_object_nodes: dict[
         int, list[tuple[GuardID, tuple[SourceArmPathEntry, ...], NodeID]]
     ] = {}
-    choices = _choice_index(dag.items)
+    choices = dag_index.choice_index
     # A guarded parser can retain the same parser-owned slot each time it
     # closes a nested branch continuation. Collapse only duplicate wrappers
     # around that exact immutable slot record, and only when their provenance
     # agrees. Equal AST projections or equal spellings are not sufficient:
     # separate activations may legitimately project similar values.
-    unique_native_slots: list[GuardedNativeExpressionSlot] = []
+    unique_native_slots_by_slot: dict[int, GuardedNativeExpressionSlot] = {}
     for candidate in syntax.native_expression_slots:
-        existing = next((slot for slot in unique_native_slots
-                         if slot.slot is candidate.slot), None)
+        slot_id = id(candidate.slot)
+        existing = unique_native_slots_by_slot.get(slot_id)
         if existing is None:
-            unique_native_slots.append(candidate)
+            unique_native_slots_by_slot[slot_id] = candidate
             continue
         if (existing.outer_guard != candidate.outer_guard
                 or existing.outer_arm_path != candidate.outer_arm_path
@@ -1037,31 +1085,52 @@ def build_source_program(
                 or existing.slot.projected is not candidate.slot.projected):
             raise ValueError(
                 "repeated native expression slot has conflicting source provenance")
-    native_slots = tuple(unique_native_slots)
+    native_slots = tuple(unique_native_slots_by_slot.values())
     native_selector_slots = syntax.native_type_selector_slots
-    unique_native_list_slots: list[GuardedNativeExpressionListSlot] = []
+    unique_native_list_slots_by_slot: dict[int, GuardedNativeExpressionListSlot] = {}
     for candidate in syntax.native_expression_list_slots:
-        existing = next((slot for slot in unique_native_list_slots
-                         if slot.slot is candidate.slot), None)
-        if existing is None:
-            unique_native_list_slots.append(candidate)
+        slot_id = id(candidate.slot)
+        existing_list = unique_native_list_slots_by_slot.get(slot_id)
+        if existing_list is None:
+            unique_native_list_slots_by_slot[slot_id] = candidate
             continue
-        if (existing.outer_guard != candidate.outer_guard
-                or existing.outer_arm_path != candidate.outer_arm_path
-                or existing.slot.activation != candidate.slot.activation
-                or existing.slot.active_guard != candidate.slot.active_guard
-                or existing.slot.source_paths != candidate.slot.source_paths
-                or existing.slot.native_result != candidate.slot.native_result
-                or existing.slot.projected is not candidate.slot.projected
-                or existing.slot.owner is not candidate.slot.owner
-                or existing.slot.field_key != candidate.slot.field_key):
+        if (existing_list.outer_guard != candidate.outer_guard
+                or existing_list.outer_arm_path != candidate.outer_arm_path
+                or existing_list.slot.activation != candidate.slot.activation
+                or existing_list.slot.active_guard != candidate.slot.active_guard
+                or existing_list.slot.source_paths != candidate.slot.source_paths
+                or existing_list.slot.native_result != candidate.slot.native_result
+                or existing_list.slot.projected is not candidate.slot.projected
+                or existing_list.slot.owner is not candidate.slot.owner
+                or existing_list.slot.field_key != candidate.slot.field_key):
             raise ValueError(
                 "repeated native expression-list slot has conflicting source provenance")
-    native_list_slots = tuple(unique_native_list_slots)
+    native_list_slots = tuple(unique_native_list_slots_by_slot.values())
+    native_slots_by_projected: dict[int, list[GuardedNativeExpressionSlot]] = {}
+    native_slots_by_owner_field: dict[tuple[int, str], list[GuardedNativeExpressionSlot]] = {}
+    for _nslot in native_slots:
+        native_slots_by_projected.setdefault(id(_nslot.slot.projected), []).append(_nslot)
+        if _nslot.slot.owner is not None and _nslot.slot.field_key is not None:
+            native_slots_by_owner_field.setdefault(
+                (id(_nslot.slot.owner), _nslot.slot.field_key), []).append(_nslot)
+    native_list_slots_by_owner_field: dict[tuple[int, str], list[GuardedNativeExpressionListSlot]] = {}
+    for _lslot in native_list_slots:
+        if _lslot.slot.owner is not None and _lslot.slot.field_key is not None:
+            native_list_slots_by_owner_field.setdefault(
+                (id(_lslot.slot.owner), _lslot.slot.field_key), []).append(_lslot)
+    native_selector_slots_by_owner: dict[int, list[GuardedNativeTypeSelectorSlot]] = {}
+    for _sslot in native_selector_slots:
+        if _sslot.slot.owner is not None:
+            native_selector_slots_by_owner.setdefault(
+                id(_sslot.slot.owner), []).append(_sslot)
     consumed_native_slots: list[GuardedNativeExpressionSlot] = []
+    consumed_native_slot_ids: set[int] = set()
     native_slot_values: dict[int, SourceSyntaxValue] = {}
     consumed_native_selector_slots: list[GuardedNativeTypeSelectorSlot] = []
+    consumed_native_selector_slot_ids: set[int] = set()
     consumed_native_list_slots: list[GuardedNativeExpressionListSlot] = []
+    consumed_native_list_slot_ids: set[int] = set()
+    serialized_slot_ast_cache: dict[int, Any] = {}
     source_arm_path_guards: dict[SourceAlternativeID, set[GuardID]] = {}
     for candidates in choices.values():
         for choice in candidates:
@@ -1100,8 +1169,7 @@ def build_source_program(
         arm_path: tuple[SourceArmPathEntry, ...],
     ) -> SourceSyntaxValue | None:
         nonlocal token_cursor
-        matches = tuple(slot for slot in native_slots
-                        if slot.slot.projected is value)
+        matches = tuple(native_slots_by_projected.get(id(value), ()))
         serialized_descendants: tuple[GuardedNativeExpressionSlot, ...] = ()
         if not matches and isinstance(value, Mapping) and "__type__" in value:
             # I/O expressions are serialized into tagged dictionaries on the
@@ -1109,9 +1177,17 @@ def build_source_program(
             # serialization plus the syntax node's source-token identity.
             from src.ast_nodes import ast_node_to_dict
 
+            def _slot_dict(s: GuardedNativeExpressionSlot) -> Any:
+                sid = id(s)
+                cached = serialized_slot_ast_cache.get(sid)
+                if cached is None and sid not in serialized_slot_ast_cache:
+                    cached = ast_node_to_dict(s.slot.projected)
+                    serialized_slot_ast_cache[sid] = cached
+                return cached
+
             serialized_matches = tuple(
                 slot for slot in native_slots
-                if ast_node_to_dict(slot.slot.projected) == value)
+                if _slot_dict(slot) == value)
             if serialized_matches:
                 name = value.get("name")
                 if isinstance(name, str):
@@ -1126,8 +1202,7 @@ def build_source_program(
                                 and field.value.token.source_slices[0].token.origin == origin
                                 for field in slot.slot.native_result.expression.fields))
                 if len(serialized_matches) > 1:
-                    dag_token_indices = {
-                        id(token): index for index, token in enumerate(source_tokens)}
+                    dag_token_indices = dag_index.original_order
 
                     def source_start(candidate: GuardedNativeExpressionSlot) -> int:
                         if (canonical_arm_path(candidate.outer_arm_path) != arm_path
@@ -1174,10 +1249,12 @@ def build_source_program(
                             pending_ast.extend(item)
                         elif isinstance(item, Mapping):
                             pending_ast.extend(item.values())
-                    serialized_descendants = tuple(
-                        candidate for candidate in native_slots
-                        if candidate is not matches[0]
-                        and id(candidate.slot.projected) in descendants)
+                    desc_slots: list[GuardedNativeExpressionSlot] = []
+                    for desc_id in descendants:
+                        for candidate in native_slots_by_projected.get(desc_id, ()):
+                            if candidate is not matches[0]:
+                                desc_slots.append(candidate)
+                    serialized_descendants = tuple(desc_slots)
         if not matches:
             return None
         if len(matches) != 1:
@@ -1212,17 +1289,18 @@ def build_source_program(
             # a repeated reference to the same slot/projection may take this
             # path. Distinct activations or source tokens remain distinct.
             return prior_value
-        if any(consumed is slot for consumed in consumed_native_slots):
+        if id(slot) in consumed_native_slot_ids:
             raise ValueError("native expression slot was consumed without a source value")
         projected, native_nodes = _native_syntax_values(
             (slot.slot.native_result,), dag, slot.outer_guard, proof_arena,
-            root_paths=(structural_path,))
+            root_paths=(structural_path,), dag_index=dag_index)
         for native_node in native_nodes:
             if native_node.node_id in nodes:
                 raise ValueError("native expression field slot repeats a SourceNode identity")
             nodes[native_node.node_id] = native_node
         native_slot_values[id(slot)] = projected[0]
         consumed_native_slots.append(slot)
+        consumed_native_slot_ids.add(id(slot))
         for descendant in serialized_descendants:
             if canonical_arm_path(descendant.outer_arm_path) != arm_path:
                 raise ValueError(
@@ -1232,14 +1310,15 @@ def build_source_program(
                     is not Proof.YES):
                 raise ValueError(
                     "serialized I/O expression child slot has a different guard")
-            if any(consumed is descendant for consumed in consumed_native_slots):
+            if id(descendant) in consumed_native_slot_ids:
                 raise ValueError(
                     "serialized I/O expression child slot was consumed more than once")
             consumed_native_slots.append(descendant)
+            consumed_native_slot_ids.add(id(descendant))
         if isinstance(value, Mapping) and "__type__" in value \
                 and isinstance(slot.slot.native_result, ExpressionProductionResult):
             nested_tokens = slot.slot.native_result.expression.source_tokens
-            dag_token_indices = {id(token): index for index, token in enumerate(source_tokens)}
+            dag_token_indices = dag_index.original_order
             covered_indices = [dag_token_indices[id(token)] for token in nested_tokens
                                if id(token) in dag_token_indices]
             if covered_indices:
@@ -1253,9 +1332,7 @@ def build_source_program(
         structural_path: tuple[str | int, ...],
         arm_path: tuple[SourceArmPathEntry, ...],
     ) -> SourceSyntaxValue:
-        owned_slots = tuple(
-            slot for slot in native_slots
-            if slot.slot.owner is owner and slot.slot.field_key == field_name)
+        owned_slots = tuple(native_slots_by_owner_field.get((id(owner), field_name), ()))
 
         def visit(item: object, path: tuple[str | int, ...]) -> SourceSyntaxValue:
             matches = tuple(slot for slot in owned_slots
@@ -1310,7 +1387,7 @@ def build_source_program(
                 if item != expected_value:
                     raise ValueError(
                         f"native expression differs from its exact AST field {field_name}")
-                if any(consumed is guarded_slot for consumed in consumed_native_slots):
+                if id(guarded_slot) in consumed_native_slot_ids:
                     raise ValueError("native expression field slot was consumed more than once")
                 if canonical_arm_path(guarded_slot.outer_arm_path) != arm_path:
                     raise ValueError(
@@ -1328,13 +1405,14 @@ def build_source_program(
                                 "native expression field slot contains a foreign source arm path")
                 projected, native_nodes = _native_syntax_values(
                     (slot.native_result,), dag, guarded_slot.outer_guard, proof_arena,
-                    root_paths=(structural_path,))
+                    root_paths=(structural_path,), dag_index=dag_index)
                 for native_node in native_nodes:
                     if native_node.node_id in nodes:
                         raise ValueError(
                             "native expression field slot repeats a SourceNode identity")
                     nodes[native_node.node_id] = native_node
                 consumed_native_slots.append(guarded_slot)
+                consumed_native_slot_ids.add(id(guarded_slot))
                 if native_slot_sources is not None:
                     native_slot_sources.append((guarded_slot, projected[0]))
                 if not isinstance(projected[0], SourceChild):
@@ -1359,9 +1437,7 @@ def build_source_program(
         structural_path: tuple[str | int, ...],
         arm_path: tuple[SourceArmPathEntry, ...], field_key: str,
     ) -> SourceSequenceValue | None:
-        matches = tuple(slot for slot in native_list_slots
-                        if slot.slot.owner is owner
-                        and slot.slot.field_key == field_key)
+        matches = tuple(native_list_slots_by_owner_field.get((id(owner), field_key), ()))
         if not matches:
             return None
         if len(matches) != 1:
@@ -1370,7 +1446,7 @@ def build_source_program(
         slot = guarded_slot.slot
         if slot.projected is not value:
             raise ValueError("native expression-list slot does not own its exact AST field")
-        if any(consumed is guarded_slot for consumed in consumed_native_list_slots):
+        if id(guarded_slot) in consumed_native_list_slot_ids:
             raise ValueError("native expression-list slot was consumed more than once")
         expected_owner_field = (
             isinstance(owner, ArrayRef)
@@ -1392,7 +1468,7 @@ def build_source_program(
                         "native expression-list slot contains a foreign source arm path")
         projected, list_nodes = _native_syntax_values(
             (slot.native_result,), dag, guarded_slot.outer_guard, proof_arena,
-            root_paths=(structural_path,))
+            root_paths=(structural_path,), dag_index=dag_index)
         for list_node in list_nodes:
             if list_node.node_id in nodes:
                 raise ValueError("native expression-list repeats a SourceNode identity")
@@ -1400,6 +1476,7 @@ def build_source_program(
         if not isinstance(projected[0], SourceSequenceValue):
             raise TypeError("native expression-list result must retain a source sequence")
         consumed_native_list_slots.append(guarded_slot)
+        consumed_native_list_slot_ids.add(id(guarded_slot))
         return projected[0]
 
     def native_selector_values(
@@ -1409,7 +1486,7 @@ def build_source_program(
         selected: GuardedNativeTypeSelectorSlot | None = None,
     ) -> dict[str, SourceTypeSelectorSyntax]:
         matches = ((selected,) if selected is not None else tuple(
-            slot for slot in native_selector_slots if slot.slot.owner is owner))
+            native_selector_slots_by_owner.get(id(owner), ())))
         if not matches:
             return {}
         expected_fields = {
@@ -1435,7 +1512,7 @@ def build_source_program(
                 raise ValueError("native type selector slot has an unregistered owner field")
             if field_key in results:
                 raise ValueError("AST selector owner has duplicate native selector fields")
-            if any(consumed is guarded_slot for consumed in consumed_native_selector_slots):
+            if id(guarded_slot) in consumed_native_selector_slot_ids:
                 raise ValueError("native type selector slot was consumed more than once")
             if canonical_arm_path(guarded_slot.outer_arm_path) != arm_path:
                 raise ValueError("native type selector slot has a different inherited arm path")
@@ -1454,13 +1531,14 @@ def build_source_program(
                             "native type selector contains a foreign source arm path")
             projected, selector_nodes = _native_syntax_values(
                 (slot.native_result,), dag, guarded_slot.outer_guard, proof_arena,
-                root_paths=((*structural_path, field_key),))
+                root_paths=((*structural_path, field_key),), dag_index=dag_index)
             for selector_node in selector_nodes:
                 existing = nodes.get(selector_node.node_id)
                 if existing is not None and existing != selector_node:
                     raise ValueError("native selector repeats a SourceNode identity")
                 nodes[selector_node.node_id] = selector_node
-            exact_slices = _selector_slice_parts(slot.native_result.syntax, dag, original_ids)
+            exact_slices = _selector_slice_parts(
+                slot.native_result.syntax, dag, original_ids, dag_index=dag_index)
             if not exact_slices:
                 raise ValueError("native type selector has no exact source token slices")
             mapped = projected[0]
@@ -1478,6 +1556,7 @@ def build_source_program(
                 exact_slices, selector_syntax_value, expression,
                 guarded_slot.outer_guard)
             consumed_native_selector_slots.append(guarded_slot)
+            consumed_native_selector_slot_ids.add(id(guarded_slot))
         return results
 
     def native_selector_value(
@@ -1500,8 +1579,7 @@ def build_source_program(
         structural_path: tuple[str | int, ...],
         arm_path: tuple[SourceArmPathEntry, ...],
     ) -> tuple[tuple[GuardedNativeTypeSelectorSlot, SourceTypeSelectorSiteSyntax], ...]:
-        matches = tuple(slot for slot in native_selector_slots
-                        if slot.slot.owner is owner)
+        matches = tuple(native_selector_slots_by_owner.get(id(owner), ()))
         sites: list[tuple[GuardedNativeTypeSelectorSlot,
                           SourceTypeSelectorSiteSyntax]] = []
         for site_index, guarded_slot in enumerate(matches):
@@ -1517,7 +1595,9 @@ def build_source_program(
                 raise ValueError("interface selector slot was not converted")
             anchor_token = guarded_slot.slot.site_anchor.token
             anchor = SourceNameSyntax(
-                anchor_token.value, _selector_slice_parts(guarded_slot.slot.site_anchor, dag, original_ids))
+                anchor_token.value,
+                _selector_slice_parts(
+                    guarded_slot.slot.site_anchor, dag, original_ids, dag_index=dag_index))
             if any(existing.site_anchor.source_slices == anchor.source_slices
                    for _existing_slot, existing in sites):
                 raise ValueError("InterfaceBlock repeats an exact selector site anchor")
@@ -1536,8 +1616,8 @@ def build_source_program(
             syntax_name = type(value).__name__
         if isinstance(value, Mapping) and syntax_name == "Equivalence" and token_origins:
             keyword_matches = [
-                index for index in range(token_cursor, len(source_tokens))
-                if source_tokens[index].origin.source_span.start_line == line
+                index for index in token_indices_by_line.get(line, ())
+                if index >= token_cursor
                 and source_tokens[index].spelling.casefold() == "equivalence"
             ]
             if keyword_matches:
@@ -1558,10 +1638,7 @@ def build_source_program(
                 needle = text.strip().casefold()
                 if (inherited is not None
                         and not isinstance(value, (TypeMember, TypeBoundProcedure))):
-                    inherited_indices = [
-                        index for index, origin in enumerate(token_origins)
-                        if origin == inherited
-                    ]
+                    inherited_indices = token_indices_by_origin.get(inherited, ())
                     if inherited_indices:
                         before = [
                             index for index in inherited_indices
@@ -1599,93 +1676,95 @@ def build_source_program(
                 if token_matches:
                     token_cursor = token_matches[0]
                     return token_origins[token_cursor]
-        candidates = list(token_origins)
-        if not candidates:
-            candidates = list(all_origins)
-        if line:
-            same_line = [origin for origin in candidates
-                         if origin.source_span.start_line == line]
-            if same_line:
-                candidates = same_line
-                if col == 0 and syntax_name in _UNIT_CLASSES:
-                    keyword = {
-                        "Program": "program", "Subroutine": "subroutine",
-                        "Function": "function", "BlockData": "block",
-                        "Module": "module", "Submodule": "submodule",
-                    }[syntax_name]
+        same_line = (
+            origins_by_line.get(line) if token_origins else all_origins_by_line.get(line)
+        ) if line else None
+        if same_line:
+            candidates = list(same_line)
+            if col == 0 and syntax_name in _UNIT_CLASSES:
+                keyword = {
+                    "Program": "program", "Subroutine": "subroutine",
+                    "Function": "function", "BlockData": "block",
+                    "Module": "module", "Submodule": "submodule",
+                }[syntax_name]
 
-                    def _is_unit_header_token(index: int) -> bool:
-                        token = source_tokens[index]
-                        if token.origin.source_span.start_line != line:
-                            return False
-                        folded = token.spelling.casefold()
-                        if folded == keyword:
-                            return True
-                        if (syntax_name in {"Subroutine", "Function"}
-                                and folded == "procedure"):
-                            cursor = index - 1
-                            while cursor >= 0:
-                                prev = source_tokens[cursor]
-                                if "\n" in prev.spelling or prev.spelling.strip() == ";":
-                                    break
-                                if prev.spelling.strip():
-                                    return prev.spelling.casefold() == "module"
-                                cursor -= 1
+                def _is_unit_header_token(index: int) -> bool:
+                    token = source_tokens[index]
+                    if token.origin.source_span.start_line != line:
                         return False
+                    folded = token.spelling.casefold()
+                    if folded == keyword:
+                        return True
+                    if (syntax_name in {"Subroutine", "Function"}
+                            and folded == "procedure"):
+                        cursor = index - 1
+                        while cursor >= 0:
+                            prev = source_tokens[cursor]
+                            if "\n" in prev.spelling or prev.spelling.strip() == ";":
+                                break
+                            if prev.spelling.strip():
+                                return prev.spelling.casefold() == "module"
+                            cursor -= 1
+                    return False
 
-                    token_matches = [
-                        index for index in range(token_cursor, len(source_tokens))
-                        if _is_unit_header_token(index)
-                    ]
-                    if token_matches:
-                        token_cursor = token_matches[0]
-                        return source_tokens[token_cursor].origin
-                    fallback_matches = [
-                        index for index in range(len(source_tokens))
-                        if _is_unit_header_token(index)
-                        and (inherited is None
-                             or (source_tokens[index].origin.file_id == inherited.file_id
-                                 and source_tokens[index].origin.expansion_id
-                                 == inherited.expansion_id))
-                    ]
-                    if len(fallback_matches) == 1:
-                        return source_tokens[fallback_matches[0]].origin
-                if col:
-                    exact = [origin for origin in candidates
-                             if origin.source_span.start_column == col]
-                    if exact:
-                        candidates = exact
-                    else:
-                        candidates.sort(key=lambda origin: abs(origin.source_span.start_column - col))
-                if candidates and token_origins:
-                    # AST positions are mapped through the ordered, expanded
-                    # source-token stream. Parser AST source_file stores the
-                    # parser input path, so include expansion identity comes
-                    # from token order, not a path/line/column reverse lookup.
-                    token_matches = [
-                        index for index in range(token_cursor, len(token_origins))
-                        if token_origins[index] in candidates
-                        and (col != 0 or not source_tokens[index].spelling.isspace())
-                    ]
-                    if token_matches:
-                        token_cursor = token_matches[0]
-                        return token_origins[token_cursor]
-                    fallback_matches = [
-                        index for index in range(len(token_origins))
-                        if token_origins[index] in candidates
-                        and (col != 0 or not source_tokens[index].spelling.isspace())
-                        and (inherited is None
-                             or (token_origins[index].file_id == inherited.file_id
-                                 and token_origins[index].expansion_id
-                                 == inherited.expansion_id))
-                    ]
-                    if len(fallback_matches) == 1:
-                        return token_origins[fallback_matches[0]]
-                return candidates[0]
+                line_indices = token_indices_by_line.get(line, ())
+                token_matches = [
+                    index for index in line_indices
+                    if index >= token_cursor and _is_unit_header_token(index)
+                ]
+                if token_matches:
+                    token_cursor = token_matches[0]
+                    return source_tokens[token_cursor].origin
+                fallback_matches = [
+                    index for index in line_indices
+                    if _is_unit_header_token(index)
+                    and (inherited is None
+                         or (source_tokens[index].origin.file_id == inherited.file_id
+                             and source_tokens[index].origin.expansion_id
+                             == inherited.expansion_id))
+                ]
+                if len(fallback_matches) == 1:
+                    return source_tokens[fallback_matches[0]].origin
+            if col:
+                exact = [origin for origin in candidates
+                         if origin.source_span.start_column == col]
+                if exact:
+                    candidates = exact
+                else:
+                    candidates.sort(key=lambda origin: abs(origin.source_span.start_column - col))
+            if candidates and token_origins:
+                candidate_set = set(candidates)
+                # AST positions are mapped through the ordered, expanded
+                # source-token stream. Parser AST source_file stores the
+                # parser input path, so include expansion identity comes
+                # from token order, not a path/line/column reverse lookup.
+                token_matches = [
+                    index for index in token_indices_by_line.get(line, ())
+                    if index >= token_cursor
+                    and token_origins[index] in candidate_set
+                    and (col != 0 or not source_tokens[index].spelling.isspace())
+                ]
+                if token_matches:
+                    token_cursor = token_matches[0]
+                    return token_origins[token_cursor]
+                fallback_matches = [
+                    index for index in token_indices_by_line.get(line, ())
+                    if token_origins[index] in candidate_set
+                    and (col != 0 or not source_tokens[index].spelling.isspace())
+                    and (inherited is None
+                         or (token_origins[index].file_id == inherited.file_id
+                             and token_origins[index].expansion_id
+                             == inherited.expansion_id))
+                ]
+                if len(fallback_matches) == 1:
+                    return token_origins[fallback_matches[0]]
+            return candidates[0]
         if inherited is not None:
             return inherited
-        if candidates:
-            return candidates[0]
+        if token_origins:
+            return token_origins[0]
+        if all_origins:
+            return all_origins[0]
         raise ValueError("parser syntax node has no source origin")
 
     def node_for(value: object, guard: GuardID,
@@ -2191,12 +2270,11 @@ def build_source_program(
                 if first_child is None:
                     raise ValueError("guarded actual has no expression source node")
                 expression_origin = nodes[first_child.node_id].origin
-            token_index = (
-                None
-                if expression_origin == inherited
-                else next((index for index, token in enumerate(source_tokens)
-                           if token.origin == expression_origin), None)
-            )
+            if expression_origin == inherited:
+                token_index = None
+            else:
+                origin_indices = token_indices_by_origin.get(expression_origin)
+                token_index = origin_indices[0] if origin_indices else None
             prefix = _actual_prefix_tokens(source_tokens, token_index)
             keyword = _actual_keyword(prefix)
             expected_keyword = keyword_by_index.get(ordinal)
@@ -2426,7 +2504,7 @@ def build_source_program(
         bundle.source_id, tuple(files), tuple(nodes.values()),
         bundle.macro_epochs, bundle.diagnostics, bundle.guard_domain,
         dag.macro_invocations, dag.normalization)
-    validate_source_program(program, syntax.guard_domain)
+    validate_source_program(program, syntax.guard_domain, _verified_canonical_dag=dag)
     return program
 
 
@@ -2862,7 +2940,12 @@ def _true_guard(snapshot: GuardDomainSnapshot) -> GuardID:
     return arena.true()
 
 
-def validate_source_program(program: SourceProgram, guard_domain: GuardDomainSnapshot) -> None:
+def validate_source_program(
+    program: SourceProgram,
+    guard_domain: GuardDomainSnapshot,
+    *,
+    _verified_canonical_dag: SourceTokenDAG | None = None,
+) -> None:
     if not program.files:
         raise ValueError("SourceProgram has no source files")
     if program.guard_domain != guard_domain:
@@ -2885,9 +2968,16 @@ def validate_source_program(program: SourceProgram, guard_domain: GuardDomainSna
     token_epochs: dict[OriginID, Any] = {}
     macro_arms = validate_macro_invocations(
         program.files, program.macro_epochs, program.macro_invocations, arena, token_epochs)
-    canonical_dag = canonical_normalized_dag(SourceEventBundle(
-        program.source_id, program.files, program.macro_epochs,
-        program.diagnostics, program.guard_domain), program.normalization)
+    if (
+        _verified_canonical_dag is not None
+        and _verified_canonical_dag.source_id == program.source_id
+        and _verified_canonical_dag.normalization == program.normalization
+    ):
+        canonical_dag = _verified_canonical_dag
+    else:
+        canonical_dag = canonical_normalized_dag(SourceEventBundle(
+            program.source_id, program.files, program.macro_epochs,
+            program.diagnostics, program.guard_domain), program.normalization)
     if canonical_dag.macro_invocations != program.macro_invocations:
         raise ValueError("source syntax macro invocations differ from independent source provenance")
     canonical_order = tuple(_tokens(canonical_dag.items))
@@ -2950,15 +3040,17 @@ def validate_source_program(program: SourceProgram, guard_domain: GuardDomainSna
         if node_id not in visited_actual_nodes:
             actual_ids.extend(_source_actual_ids(
                 SourceChild(node_id), node_map, visited_actual_nodes))
-    if len(actual_ids) != len(set(actual_ids)):
+    actual_id_set = set(actual_ids)
+    field_value_id_set = set(field_value_ids)
+    if len(actual_ids) != len(actual_id_set):
         raise ValueError("SourceProgram has duplicate SourceActual NodeID")
-    if set(actual_ids) & set(node_map):
+    if actual_id_set & set(node_map):
         raise ValueError("SourceActual NodeID collides with SourceNode NodeID")
-    if len(field_value_ids) != len(set(field_value_ids)):
+    if len(field_value_ids) != len(field_value_id_set):
         raise ValueError("SourceProgram repeats a field-value syntax identity")
-    if set(field_value_ids) & set(node_map):
+    if field_value_id_set & set(node_map):
         raise ValueError("field-value syntax identity collides with SourceNode NodeID")
-    if set(field_value_ids) & set(actual_ids):
+    if field_value_id_set & actual_id_set:
         raise ValueError("field-value syntax identity collides with SourceActual NodeID")
     arm_owners = _conditional_arm_owners(program.files)
     for source_file in program.files:

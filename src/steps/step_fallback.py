@@ -136,6 +136,48 @@ def _scan_source(source_path: str) -> list:
     return names
 
 
+def run_fallback(
+    work_dir: str,
+    output_dir: str = ".f2c_output",
+    tree_roots: list[str] | None = None,
+    parse_result: dict | None = None,
+) -> dict:
+    """Generate fallback headers for unparseable files and write fallback.json."""
+    setup_logging(work_dir, "step_fallback")
+
+    survey = read_json(work_dir, "survey.json")
+    if parse_result is None:
+        parse_result = read_json(work_dir, "parse.json")
+    if not survey or not parse_result:
+        raise PipelineError("survey.json or parse.json not found", step="fallback")
+
+    failed_files = _collect_failed_files(parse_result, tree_roots)
+
+    if not failed_files:
+        print("\nNo parse failures — no fallback headers needed")
+        empty_result: dict[str, object] = {
+            "step": "fallback",
+            "files": [],
+        }
+        write_json(work_dir, "fallback.json", empty_result)
+        return empty_result
+
+    os.makedirs(output_dir, exist_ok=True)
+
+    outputs = []
+    for ff in failed_files:
+        outputs.append(_emit_fallback_file(ff, survey, output_dir))
+
+    fallback_result: dict[str, object] = {
+        "step": "fallback",
+        "files": outputs,
+        "total": len(outputs),
+    }
+    write_json(work_dir, "fallback.json", fallback_result)
+    print(f"Generated {len(outputs)} fallback file(s)")
+    return fallback_result
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Step: Generate fallback headers for unparseable files")
@@ -146,38 +188,7 @@ def main() -> None:
                         help="Root of a source tree (repeatable); a stub keeps "
                              "its source's path below the root containing it")
     args = parser.parse_args()
-
-    setup_logging(args.work_dir, "step_fallback")
-
-    # Read survey and parse results
-    survey = read_json(args.work_dir, "survey.json")
-    parse_result = read_json(args.work_dir, "parse.json")
-    if not survey or not parse_result:
-        raise PipelineError("survey.json or parse.json not found", step="fallback")
-
-    failed_files = _collect_failed_files(parse_result, args.tree_root)
-
-    if not failed_files:
-        print("\nNo parse failures — no fallback headers needed")
-        write_json(args.work_dir, "fallback.json", {
-            "step": "fallback",
-            "files": [],
-        })
-        return
-
-    os.makedirs(args.output_dir, exist_ok=True)
-
-    outputs = []
-    for ff in failed_files:
-        outputs.append(_emit_fallback_file(ff, survey, args.output_dir))
-
-    fallback_result = {
-        "step": "fallback",
-        "files": outputs,
-        "total": len(outputs),
-    }
-    write_json(args.work_dir, "fallback.json", fallback_result)
-    print(f"Generated {len(outputs)} fallback file(s)")
+    run_fallback(args.work_dir, output_dir=args.output_dir, tree_roots=args.tree_root)
 
 
 def _collect_failed_files(parse_result: dict,

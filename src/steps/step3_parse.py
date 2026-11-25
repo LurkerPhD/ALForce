@@ -244,12 +244,16 @@ def _source_syntax_references(
         if value.get("record") != "GuardID" or "expression_key" not in value:
             raise ValueError("SourceChoice contains a malformed serialized GuardID")
         return GuardID(tupleize(value["expression_key"]))
-    pending: list[Any] = [*data["nodes"],
-                          *data.get("checkpoint", {}).get("records", [])]
+    pending: list[Any] = [
+        *data["nodes"],
+        *(f.get("root_items", []) for f in data.get("files", [])),
+    ]
     while pending:
         value = pending.pop()
         if isinstance(value, list):
-            pending.extend(value)
+            for child in value:
+                if isinstance(child, (dict, list)):
+                    pending.append(child)
         elif isinstance(value, dict):
             if value.get("record") == "SourceFieldValueChoice":
                 node_id = value["node_id"]
@@ -297,7 +301,9 @@ def _source_syntax_references(
                     # branch reference after proving the complete identity.
                 else:
                     choices[key] = (value, reference)
-            pending.extend(value.values())
+            for child in value.values():
+                if isinstance(child, (dict, list)):
+                    pending.append(child)
 
     node_candidates: dict[tuple, list[dict[str, Any]]] = {}
     for node in data["nodes"]:
@@ -687,12 +693,16 @@ def validate_source_syntax_references(
         return value
     field_refs: set[tuple] = set()
     choices: set[tuple] = set()
-    pending: list[Any] = [*source_program["nodes"],
-                          *source_program.get("checkpoint", {}).get("records", [])]
+    pending: list[Any] = [
+        *source_program["nodes"],
+        *(f.get("root_items", []) for f in source_program.get("files", [])),
+    ]
     while pending:
         value = pending.pop()
         if isinstance(value, list):
-            pending.extend(value)
+            for child in value:
+                if isinstance(child, (dict, list)):
+                    pending.append(child)
         elif isinstance(value, dict):
             if value.get("record") == "SourceFieldValueChoice":
                 field_refs.add(freeze_data(value["node_id"]))
@@ -703,7 +713,9 @@ def validate_source_syntax_references(
                     "alternatives": [{"arm_id": arm["arm_id"], "guard": arm["guard"]}
                                      for arm in value["alternatives"]],
                 }))
-            pending.extend(value.values())
+            for child in value.values():
+                if isinstance(child, (dict, list)):
+                    pending.append(child)
 
     seen_native_paths: set[tuple[str | int, ...]] = set()
     seen_native_field_paths: set[tuple[str | int, ...]] = set()
@@ -833,7 +845,12 @@ def freeze_data(value: Any) -> Any:
     return value
 
 
-def run_parse(work_dir: str, force: bool = False, jobs: int = 0) -> dict:
+def run_parse(
+    work_dir: str,
+    force: bool = False,
+    jobs: int = 0,
+    preproc_result: dict | None = None,
+) -> dict:
     """Parse all preprocessed files and return parse_result dict.
 
     Files are independent, so they are parsed in parallel across worker
@@ -845,7 +862,7 @@ def run_parse(work_dir: str, force: bool = False, jobs: int = 0) -> dict:
     """
     setup_logging(work_dir, "step3_parse")
 
-    preproc = read_json(work_dir, "preproc.json")
+    preproc = preproc_result if preproc_result is not None else read_json(work_dir, "preproc.json")
     files = preproc["files"]
 
     if jobs <= 0:
@@ -876,7 +893,13 @@ def run_parse(work_dir: str, force: bool = False, jobs: int = 0) -> dict:
         status = "OK" if result["status"] == "ok" else "FAIL"
         print(f"  [{status}] {result['source_path']}")
 
-    write_json(work_dir, "parse.json", parse_result)
+    disk_files = [
+        {k: v for k, v in r.items() if k not in ("source_event_bundle", "source_token_dag")}
+        if r.get("status") == "ok" and "source_program" in r
+        else r
+        for r in results
+    ]
+    write_json(work_dir, "parse.json", {"step": "parse", "files": disk_files})
 
     ok_count = sum(1 for f in results if f["status"] == "ok")
     print(f"Parsed {ok_count}/{len(results)} file(s) successfully")

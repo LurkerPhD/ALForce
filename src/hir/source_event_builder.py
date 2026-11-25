@@ -70,9 +70,12 @@ from src.hir.source_model import (
 _LEXEME = re.compile(
     r"\s+|(?:[A-Za-z_]\w*)|(?:\d+(?:\.\d*)?(?:[EeDd][+-]?\d+)?)"
     r"|(?:'(?:(?:'')|[^'])*'|\"(?:(?:\"\")|[^\"])*\")"
-    r"|(?:##|&&|\|\||<<|>>|<=|>=|==|!=|->|::)|.",
+    r"|(?:##|&&|\|\||<<|>>|<=|>=|==|!=|->|::)"
+    r"|(?:-{3,}|\*{3,}|={3,}|~{3,})|.",
     re.DOTALL,
 )
+_IDENT_RE = re.compile(r"[A-Za-z_]\w*")
+_BANG_DIRECTIVE = re.compile(r"^!\s*(?:\$|dir\$|dec\$|gcc\$|ibm\$|pgi\$|omp\b)", re.I)
 _SOURCE_FORM_DIRECTIVE = re.compile(r"^\s*!\s*dir\$\s*(fixed|free)\s*$", re.I)
 _DEFINE = re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)(\(([^)]*)\))?(.*)$")
 _UNDEF = re.compile(r"^\s*#\s*undef\s+([A-Za-z_]\w*)\b")
@@ -244,6 +247,33 @@ def _tokens(text: str, file_id: FileID, expansion: ExpansionID,
         SourceToken(spelling, _origin(file_id, expansion, line, start, end), epoch)
         for spelling, start, end in _lexemes(text)
     )
+
+
+def _line_tokens(
+    line_text: str, file_id: FileID, expansion: ExpansionID,
+    line_number: int, epoch: MacroEpochID, *, allow_comment_coalesce: bool,
+) -> tuple[SourceToken, ...]:
+    if allow_comment_coalesce:
+        body = line_text.rstrip("\r\n")
+        stripped = body.lstrip()
+        if stripped.startswith("!") and _BANG_DIRECTIVE.match(stripped) is None:
+            eol = line_text[len(body):]
+            out: list[SourceToken] = []
+            if body:
+                out.append(SourceToken(
+                    body,
+                    _origin(file_id, expansion, line_number, 1, len(body) + 1),
+                    epoch,
+                ))
+            if eol:
+                eol_start = len(body) + 1
+                out.append(SourceToken(
+                    eol,
+                    _origin(file_id, expansion, line_number, eol_start, eol_start + len(eol)),
+                    epoch,
+                ))
+            return tuple(out)
+    return _tokens(line_text, file_id, expansion, line_number, epoch)
 
 
 class _ConditionalFrame:
@@ -422,7 +452,10 @@ def build_source_event_file(
 
         # Unknown directives stay as exact source text. Whitespace is retained
         # as lexemes so later stages can reproduce fixed/free source spelling.
-        tokens = _tokens(line, file_id, expansion, line_number, epoch)
+        tokens = _line_tokens(
+            line, file_id, expansion, line_number, epoch,
+            allow_comment_coalesce=(not external_macro_candidates and len(epoch_ids) == 1),
+        )
         events.append(SourceEvent(origin, active_guard(), epoch,
                                   SourceTextEvent(tokens)))
 
@@ -732,8 +765,10 @@ class _RecursiveEventScan:
 
             record.events.append(SourceEvent(
                 origin, active_guard(), self.epoch,
-                SourceTextEvent(_tokens(line, file_id, expansion,
-                                         line_number, self.epoch)),
+                SourceTextEvent(_line_tokens(
+                    line, file_id, expansion, line_number, self.epoch,
+                    allow_comment_coalesce=(not self.macro_slots),
+                )),
             ))
 
         if len(self.frames) > conditional_entry_depth:
@@ -1750,17 +1785,48 @@ def _normalize_expanded_source_items(
     ) -> tuple[tuple[SourceItem, ...], _NormalizationState]:
         output: list[SourceItem] = []
         widths = remaining_physical_widths(sequence, following_width)
-        for position, item in enumerate(sequence):
+        position = 0
+        seq_len = len(sequence)
+        while position < seq_len:
+            item = sequence[position]
             if isinstance(item, SourceToken):
+                if isinstance(state, _NormalizationCursor):
+                    buf: list[SourceToken] = list(state.physical_line)
+                    had_initial = bool(buf)
+                    while position < seq_len:
+                        tok = sequence[position]
+                        if not isinstance(tok, SourceToken):
+                            break
+                        spelling = tok.spelling
+                        if "\n" not in spelling and "\r" not in spelling:
+                            buf.append(tok)
+                        else:
+                            for fragment in spelling.splitlines(keepends=True):
+                                buf.append(SourceToken(
+                                    fragment, tok.origin, tok.macro_epoch,
+                                    tok.contributing_origins))
+                                if fragment.endswith(("\n", "\r")):
+                                    state, emitted = feed_line(state, tuple(buf))
+                                    output.extend(emitted)
+                                    buf.clear()
+                                    if state.physical_fragment:
+                                        state = replace(state, physical_fragment=False)
+                        position += 1
+                    if buf or had_initial:
+                        state = replace(state, physical_line=tuple(buf))
+                    continue
                 state, emitted = feed_token(state, item)
                 output.extend(emitted)
+                position += 1
                 continue
             if isinstance(item, _IncludeBoundary):
                 state, emitted = apply_include_boundary(state, item)
                 output.extend(emitted)
+                position += 1
                 continue
             if not isinstance(item, SourceChoice):
                 output.append(item)
+                position += 1
                 continue
             remaining_width = widths[position]
             state, partial_output = factor_partial_boundary(state, remaining_width)
@@ -1781,6 +1847,7 @@ def _normalize_expanded_source_items(
                     state.continuation_key,
                     arena.or_(*(branch.guard for branch in branches))))
                 state = collapse(state.continuation_key, tuple(branches))
+                position += 1
                 continue
 
             entry_state = state
@@ -1819,6 +1886,7 @@ def _normalize_expanded_source_items(
                     tuple(alternative.items for alternative in alternatives),
                     item.continuation_key,
                     None if sole_toplevel else entry_state.guard))
+            position += 1
         return tuple(output), state
 
     output, state = normalize_sequence(items, initial_state(arena.true()))
@@ -2058,7 +2126,8 @@ def _expand_macro_tokens(
                     "macro rescan exceeded the bounded expansion depth"))
             return items
         for index, token in enumerate(items):
-            if not re.fullmatch(r"[A-Za-z_]\w*", token.spelling):
+            sp = token.spelling
+            if not sp or not (sp[0].isalpha() or sp[0] == "_") or _IDENT_RE.fullmatch(sp) is None:
                 continue
             bindings = snapshot.lookup(token.macro_epoch, token.spelling)
             if not bindings:

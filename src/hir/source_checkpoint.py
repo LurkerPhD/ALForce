@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import fields, is_dataclass
 from enum import Enum
-import json
 from types import UnionType
 from typing import Any, Union, get_args, get_origin, get_type_hints
 
@@ -43,9 +42,89 @@ _SHARED = frozenset((
 _HINTS = {kind: get_type_hints(kind) for kind in _RECORDS.values()}
 _ROOTS = (source.SourceFile, source.SourceEventBundle, source.SourceTokenDAG, source.SourceProgram)
 
+_RECORD_TYPES: frozenset[type] = frozenset(
+    cls for cls in _RECORDS.values() if isinstance(cls, type) and is_dataclass(cls)
+)
+_RECORD_FIELDS_MAP: dict[type, tuple[str, ...]] = {
+    cls: tuple(f.name for f in fields(cls)) for cls in _RECORD_TYPES
+}
+_RECORD_FIELD_SET_MAP: dict[type, frozenset[str]] = {
+    cls: frozenset(names) for cls, names in _RECORD_FIELDS_MAP.items()
+}
+_SHARED_TYPE_SET: frozenset[type] = frozenset(_RECORDS[name] for name in _SHARED)
+_EPOCH_OVERRIDE_TYPES = (source.SourceFile, source.SourceTokenDAG)
+_PRIMITIVE_TYPES = (str, int, float, bool)
+_SOURCE_REF_KEYS = frozenset(("record", "source", "kind", "index"))
+_EPOCH_REF_KEYS = frozenset(("record", "source"))
+_ENUM_KEYS = frozenset(("record", "value"))
+_META_KEYS = frozenset(("version", "source", "epochs", "records"))
+_SPAN_KEYS = frozenset(("record", "start_line", "start_column", "end_line", "end_column"))
+_ORIGIN_KEYS = frozenset(("record", "file_id", "source_span", "expansion_id"))
+_TOKEN_KEYS = frozenset(("record", "spelling", "origin", "macro_epoch", "contributing_origins"))
+
+_SPEC_CACHE: dict[Any, tuple[str, Any]] = {}
+
+
+def _compile_spec(expected: Any) -> tuple[str, Any]:
+    cached = _SPEC_CACHE.get(expected)
+    if cached is not None:
+        return cached
+    spec: tuple[str, Any]
+    if expected is type(None):
+        spec = ("none", None)
+    elif expected in _PRIMITIVE_TYPES:
+        spec = ("prim", expected)
+    elif expected is identities.GuardID:
+        spec = ("guard_id", None)
+    elif isinstance(expected, type) and issubclass(expected, Enum):
+        spec = ("enum", expected)
+    elif expected in _RECORD_TYPES:
+        spec = ("record_cls", expected)
+    elif isinstance(expected, type) and is_dataclass(expected):
+        spec = ("unregistered_dataclass", None)
+    else:
+        origin = get_origin(expected)
+        args = get_args(expected)
+        if origin in (Union, UnionType):
+            allows_none = type(None) in args
+            record_map = {
+                c.__name__: _compile_spec(c)
+                for c in args
+                if isinstance(c, type) and c in _RECORD_TYPES
+            }
+            prim_set = tuple(c for c in args if c in _PRIMITIVE_TYPES)
+            tuple_specs = tuple(_compile_spec(c) for c in args if get_origin(c) is tuple)
+            candidates_set = frozenset(c for c in args if isinstance(c, type))
+            spec = ("union", (allows_none, record_map, prim_set, tuple_specs, candidates_set))
+        elif origin is tuple:
+            if args == (source.MacroEpochID, Ellipsis):
+                spec = ("epoch_tuple", _compile_spec(source.MacroEpochID))
+            elif args and args[-1] is not Ellipsis:
+                spec = ("fixed_tuple", tuple(_compile_spec(a) for a in args))
+            else:
+                spec = ("var_tuple", _compile_spec(args[0]))
+        else:
+            spec = ("other", expected)
+    _SPEC_CACHE[expected] = spec
+    return spec
+
+
+_RECORD_FIELD_SPECS: dict[type, tuple[str, bool, frozenset[str], tuple[tuple[str, tuple[str, Any]], ...]]] = {}
+for _cls in _RECORD_TYPES:
+    _hints = _HINTS[_cls]
+    _fnames = _RECORD_FIELDS_MAP[_cls]
+    _RECORD_FIELD_SPECS[_cls] = (
+        _cls.__name__,
+        _cls in _SHARED_TYPE_SET,
+        _RECORD_FIELD_SET_MAP[_cls],
+        tuple((_fn, _compile_spec(_hints[_fn])) for _fn in _fnames),
+    )
+_ROOT_SPECS = {cls: ("record_cls", cls) for cls in _ROOTS}
+_EPOCH_ID_SPEC = ("record_cls", source.MacroEpochID)
+
 
 def _epoch_ids(root: Any) -> tuple[source.MacroEpochID, ...]:
-    if isinstance(root, (source.SourceFile, source.SourceTokenDAG)):
+    if isinstance(root, _EPOCH_OVERRIDE_TYPES):
         return root.epoch_ids
     return tuple(epoch.epoch_id for epoch in root.macro_epochs)
 
@@ -57,49 +136,89 @@ def source_checkpoint_to_data(root: Any) -> dict[str, Any]:
     owner = list(root.source_id.key)
     epochs = _epoch_ids(root)
     rows: list[dict[str, Any]] = []
-    canonical: dict[str, int] = {}
+    canonical: dict[Any, int] = {}
     objects: dict[int, tuple[object, dict[str, Any]]] = {}
     active: set[int] = set()
+    epoch_ref = {"record": "SourceEpochRegistryRef", "source": owner}
 
     def encode(value: Any) -> Any:
-        if isinstance(value, Enum):
-            return {"record": type(value).__name__, "value": value.value}
-        if is_dataclass(value):
-            kind = type(value).__name__
-            if _RECORDS.get(kind) is not type(value):
-                raise TypeError(f"unregistered source checkpoint record {kind}")
-            cached = objects.get(id(value))
+        vtype = type(value)
+        if value is None or vtype in _PRIMITIVE_TYPES:
+            return value
+        if vtype is tuple:
+            return [encode(item) for item in value]
+        field_names = _RECORD_FIELDS_MAP.get(vtype)
+        if field_names is not None:
+            obj_id = id(value)
+            cached = objects.get(obj_id)
             if cached is not None:
                 return cached[1]
-            if id(value) in active:
+            if obj_id in active:
                 raise ValueError("source checkpoint contains a record cycle")
-            active.add(id(value))
-            record: dict[str, Any] = {"record": kind}
-            for field in fields(value):
-                member = getattr(value, field.name)
-                if field.name == "epoch_ids" and isinstance(value, (source.SourceFile, source.SourceTokenDAG)):
-                    if member != epochs:
-                        raise ValueError("source file/DAG has a different canonical epoch registry")
-                    record[field.name] = {"record": "SourceEpochRegistryRef", "source": owner}
-                else:
-                    record[field.name] = encode(member)
-            active.remove(id(value))
-            if kind not in _SHARED:
+            kind = vtype.__name__
+            is_shared = vtype in _SHARED_TYPE_SET
+            if is_shared:
+                canon_key = (vtype, value)
+                index = canonical.get(canon_key)
+                if index is not None:
+                    reference = {"record": "SourceRef", "source": owner, "kind": kind, "index": index}
+                    objects[obj_id] = (value, reference)
+                    return reference
+            active.add(obj_id)
+            if vtype is identities.SourceSpan:
+                record = {
+                    "record": "SourceSpan",
+                    "start_line": value.start_line,
+                    "start_column": value.start_column,
+                    "end_line": value.end_line,
+                    "end_column": value.end_column,
+                }
+            elif vtype is identities.OriginID:
+                record = {
+                    "record": "OriginID",
+                    "file_id": encode(value.file_id),
+                    "source_span": encode(value.source_span),
+                    "expansion_id": encode(value.expansion_id),
+                }
+            elif vtype is source.SourceToken:
+                record = {
+                    "record": "SourceToken",
+                    "spelling": value.spelling,
+                    "origin": encode(value.origin),
+                    "macro_epoch": encode(value.macro_epoch),
+                    "contributing_origins": (
+                        [encode(c) for c in value.contributing_origins]
+                        if value.contributing_origins else []
+                    ),
+                }
+            else:
+                record = {"record": kind}
+                is_epoch_owner = isinstance(value, _EPOCH_OVERRIDE_TYPES)
+                for fname in field_names:
+                    member = getattr(value, fname)
+                    if fname == "epoch_ids" and is_epoch_owner:
+                        if member != epochs:
+                            raise ValueError("source file/DAG has a different canonical epoch registry")
+                        record[fname] = epoch_ref
+                    else:
+                        record[fname] = encode(member)
+            active.remove(obj_id)
+            if not is_shared:
                 return record
-            key = json.dumps(record, sort_keys=True, separators=(",", ":"))
-            index = canonical.get(key)
+            canon_key = (vtype, value)
+            index = canonical.get(canon_key)
             if index is None:
                 index = len(rows)
-                canonical[key] = index
+                canonical[canon_key] = index
                 rows.append(record)
             reference = {"record": "SourceRef", "source": owner, "kind": kind, "index": index}
-            objects[id(value)] = (value, reference)
+            objects[obj_id] = (value, reference)
             return reference
-        if isinstance(value, tuple):
-            return [encode(item) for item in value]
-        if value is None or type(value) in (str, int, float, bool):
-            return value
-        raise TypeError(f"unsupported source checkpoint value {type(value).__name__}")
+        if isinstance(value, Enum):
+            return {"record": vtype.__name__, "value": value.value}
+        if is_dataclass(value):
+            raise TypeError(f"unregistered source checkpoint record {vtype.__name__}")
+        raise TypeError(f"unsupported source checkpoint value {vtype.__name__}")
 
     encoded_epochs = [encode(epoch) for epoch in epochs]
     result = encode(root)
@@ -113,7 +232,7 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
             or data.get("record") != expected_root.__name__):
         raise ValueError("unregistered or incorrect source checkpoint root")
     metadata = data.get("checkpoint")
-    if not isinstance(metadata, dict) or set(metadata) != {"version", "source", "epochs", "records"}:
+    if not isinstance(metadata, dict) or metadata.keys() != _META_KEYS:
         raise ValueError("source checkpoint has no closed reference metadata")
     if type(metadata["version"]) is not int or metadata["version"] != 1:
         raise ValueError("unsupported source checkpoint version")
@@ -125,7 +244,7 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
     values: list[Any] = []
     current_limit = 0
     epoch_ids: tuple[source.MacroEpochID, ...] = ()
-    seen: set[str] = set()
+    seen: set[Any] = set()
 
     def guard_part(value: Any) -> Any:
         if isinstance(value, list):
@@ -134,87 +253,157 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
             return value
         raise ValueError("malformed GuardID expression key")
 
-    def decode(value: Any, expected: Any, defining: bool = False) -> Any:
-        origin, args = get_origin(expected), get_args(expected)
-        if isinstance(value, dict) and value.get("record") == "SourceRef":
-            if set(value) != {"record", "source", "kind", "index"} or value["source"] != owner:
-                raise ValueError("source reference belongs to a different source scope")
-            index = value["index"]
-            if type(index) is not int or index < 0 or index >= current_limit:
-                raise ValueError("source reference is missing, forward or cyclic")
-            target = values[index]
-            if type(target).__name__ != value["kind"]:
-                raise ValueError("source reference has an incorrect record kind")
-            candidates = args if origin in (Union, UnionType) else (expected,)
-            if type(target) not in candidates:
-                raise ValueError("source reference has an incorrect field type")
-            return target
-        if isinstance(value, dict) and value.get("record") == "SourceEpochRegistryRef":
-            if (set(value) != {"record", "source"} or value["source"] != owner
-                    or origin is not tuple or args != (source.MacroEpochID, Ellipsis)):
-                raise ValueError("incorrect source epoch registry reference")
-            return epoch_ids
-        if origin in (Union, UnionType):
-            if value is None and type(None) in args:
+    def decode(value: Any, spec: tuple[str, Any], defining: bool = False) -> Any:
+        tag, payload = spec
+        if isinstance(value, dict):
+            rec_tag = value.get("record")
+            if rec_tag == "SourceRef":
+                if value.keys() != _SOURCE_REF_KEYS or value["source"] != owner:
+                    raise ValueError("source reference belongs to a different source scope")
+                index = value["index"]
+                if type(index) is not int or index < 0 or index >= current_limit:
+                    raise ValueError("source reference is missing, forward or cyclic")
+                target = values[index]
+                target_type = type(target)
+                if target_type.__name__ != value["kind"]:
+                    raise ValueError("source reference has an incorrect record kind")
+                if tag == "union":
+                    if target_type not in payload[4]:
+                        raise ValueError("source reference has an incorrect field type")
+                elif tag == "record_cls":
+                    if target_type is not payload:
+                        raise ValueError("source reference has an incorrect field type")
+                elif tag == "guard_id":
+                    if target_type is not identities.GuardID:
+                        raise ValueError("source reference has an incorrect field type")
+                elif tag == "enum":
+                    if target_type is not payload:
+                        raise ValueError("source reference has an incorrect field type")
+                else:
+                    raise ValueError("source reference has an incorrect field type")
+                return target
+            if rec_tag == "SourceEpochRegistryRef":
+                if value.keys() != _EPOCH_REF_KEYS or value["source"] != owner or tag != "epoch_tuple":
+                    raise ValueError("incorrect source epoch registry reference")
+                return epoch_ids
+        if tag == "union":
+            allows_none, record_map, prim_set, tuple_specs, _candidates = payload
+            if value is None and allows_none:
                 return None
             if isinstance(value, dict):
-                union_record_type = _RECORDS.get(str(value.get("record", "")))
-                union_candidates = [candidate for candidate in args if isinstance(candidate, type)
-                              and candidate is union_record_type]
-                if len(union_candidates) == 1:
-                    return decode(value, union_candidates[0])
+                sub_spec = record_map.get(str(value.get("record", "")))
+                if sub_spec is not None:
+                    return decode(value, sub_spec)
             else:
-                for candidate in args:
-                    if candidate in (str, int, float, bool) and type(value) is candidate:
+                vtype = type(value)
+                for candidate in prim_set:
+                    if vtype is candidate:
                         return value
-                    if get_origin(candidate) is tuple and isinstance(value, list):
-                        return decode(value, candidate)
+                if isinstance(value, list):
+                    for tspec in tuple_specs:
+                        return decode(value, tspec)
             raise ValueError("unregistered source checkpoint union tag")
-        if origin is tuple:
+        if tag == "epoch_tuple":
             if not isinstance(value, list):
                 raise ValueError("source checkpoint tuple is not an array")
-            if args and args[-1] is not Ellipsis:
-                if len(value) != len(args):
-                    raise ValueError("source checkpoint tuple has incorrect arity")
-                return tuple(decode(part, kind) for part, kind in zip(value, args, strict=True))
-            return tuple(decode(part, args[0]) for part in value)
-        if isinstance(expected, type) and issubclass(expected, Enum):
-            if not isinstance(value, dict) or set(value) != {"record", "value"} or value["record"] != expected.__name__:
+            return tuple(decode(part, payload) for part in value)
+        if tag == "var_tuple":
+            if not isinstance(value, list):
+                raise ValueError("source checkpoint tuple is not an array")
+            return tuple(decode(part, payload) for part in value)
+        if tag == "fixed_tuple":
+            if not isinstance(value, list):
+                raise ValueError("source checkpoint tuple is not an array")
+            if len(value) != len(payload):
+                raise ValueError("source checkpoint tuple has incorrect arity")
+            return tuple(decode(part, sub_spec) for part, sub_spec in zip(value, payload, strict=True))
+        if tag == "enum":
+            if not isinstance(value, dict) or value.keys() != _ENUM_KEYS or value["record"] != payload.__name__:
                 raise ValueError("malformed source checkpoint enum")
-            return expected(value["value"])
-        if isinstance(expected, type) and is_dataclass(expected):
-            record_name = expected.__name__
-            if record_name not in _RECORDS:
-                raise ValueError("unregistered source checkpoint record")
-            record_type: Any = _RECORDS[record_name]
-            if record_type.__name__ in _SHARED and not defining:
+            return payload(value["value"])
+        if tag == "guard_id":
+            if not isinstance(value, dict) or value.get("record") != "GuardID":
+                raise ValueError("expected source checkpoint record GuardID")
+            if value.keys() != frozenset(("record", "expression_key")):
+                actual = set(value) - {"record"}
+                wanted = {"expression_key"}
+                raise ValueError(f"malformed GuardID: missing={sorted(wanted - actual)}, extra={sorted(actual - wanted)}")
+            return identities.GuardID(guard_part(value["expression_key"]))
+        if tag == "record_cls":
+            record_type = payload
+            record_name, is_shared, rec_wanted, field_specs = _RECORD_FIELD_SPECS[record_type]
+            if is_shared and not defining:
                 raise ValueError("shared source record must use its canonical reference")
-            if not isinstance(value, dict) or value.get("record") != record_type.__name__:
-                raise ValueError(f"expected source checkpoint record {record_type.__name__}")
-            wanted = {field.name for field in fields(record_type)}
-            actual = set(value) - {"record"}
-            if wanted != actual:
-                raise ValueError(f"malformed {record_type.__name__}: missing={sorted(wanted-actual)}, extra={sorted(actual-wanted)}")
-            if record_type is identities.GuardID:
-                return identities.GuardID(guard_part(value["expression_key"]))
-            return record_type(**{field.name: decode(value[field.name], _HINTS[record_type][field.name])
-                               for field in fields(record_type)})
-        if expected is type(None) and value is None:
+            if not isinstance(value, dict) or value.get("record") != record_name:
+                raise ValueError(f"expected source checkpoint record {record_name}")
+            if len(value) - 1 != len(rec_wanted) or not (rec_wanted <= value.keys()):
+                actual = set(value) - {"record"}
+                wanted_set = set(rec_wanted)
+                raise ValueError(f"malformed {record_name}: missing={sorted(wanted_set - actual)}, extra={sorted(actual - wanted_set)}")
+            return record_type(*(decode(value[fname], fspec) for fname, fspec in field_specs))
+        if tag == "unregistered_dataclass":
+            raise ValueError("unregistered source checkpoint record")
+        if tag == "none" and value is None:
             return None
-        if expected in (str, int, float, bool) and type(value) is expected:
+        if tag == "prim" and type(value) is payload:
             return value
         raise ValueError("incorrect source checkpoint primitive field")
 
+    def _resolve_ref(ref: Any, expected_cls: type, expected_kind: str) -> Any:
+        if isinstance(ref, dict) and ref.get("record") == "SourceRef":
+            if ref.keys() != _SOURCE_REF_KEYS or ref["source"] != owner:
+                raise ValueError("source reference belongs to a different source scope")
+            index = ref["index"]
+            if type(index) is not int or index < 0 or index >= current_limit:
+                raise ValueError("source reference is missing, forward or cyclic")
+            target = values[index]
+            if type(target).__name__ != ref["kind"]:
+                raise ValueError("source reference has an incorrect record kind")
+            if type(target) is not expected_cls or ref["kind"] != expected_kind:
+                raise ValueError("source reference has an incorrect field type")
+            return target
+        return decode(ref, ("record_cls", expected_cls))
+
     for row in rows:
-        if not isinstance(row, dict) or row.get("record") not in _SHARED:
+        if not isinstance(row, dict):
             raise ValueError("unregistered shared source checkpoint record")
-        key = json.dumps(row, sort_keys=True, separators=(",", ":"))
-        if key in seen:
+        row_kind = row.get("record")
+        if row_kind not in _SHARED:
+            raise ValueError("unregistered shared source checkpoint record")
+        row_cls = _RECORDS[row_kind]
+        if row_kind == "SourceSpan" and row.keys() == _SPAN_KEYS:
+            sl, sc, el, ec = row["start_line"], row["start_column"], row["end_line"], row["end_column"]
+            if type(sl) is int and type(sc) is int and type(el) is int and type(ec) is int:
+                decoded: Any = identities.SourceSpan(sl, sc, el, ec)
+            else:
+                decoded = decode(row, ("record_cls", row_cls), defining=True)
+        elif row_kind == "OriginID" and row.keys() == _ORIGIN_KEYS:
+            fid = _resolve_ref(row["file_id"], identities.FileID, "FileID")
+            sspan = _resolve_ref(row["source_span"], identities.SourceSpan, "SourceSpan")
+            eid = _resolve_ref(row["expansion_id"], identities.ExpansionID, "ExpansionID")
+            decoded = identities.OriginID(fid, sspan, eid)
+        elif row_kind == "SourceToken" and row.keys() == _TOKEN_KEYS:
+            sp = row["spelling"]
+            co = row["contributing_origins"]
+            if type(sp) is str and isinstance(co, list):
+                orig = _resolve_ref(row["origin"], identities.OriginID, "OriginID")
+                mep = _resolve_ref(row["macro_epoch"], source.MacroEpochID, "MacroEpochID")
+                contrib = (
+                    tuple(_resolve_ref(item, identities.OriginID, "OriginID") for item in co)
+                    if co else ()
+                )
+                decoded = source.SourceToken(sp, orig, mep, contrib)
+            else:
+                decoded = decode(row, ("record_cls", row_cls), defining=True)
+        else:
+            decoded = decode(row, ("record_cls", row_cls), defining=True)
+        dedup_key = (row_cls, decoded)
+        if dedup_key in seen:
             raise ValueError("source checkpoint repeats a canonical identity")
-        seen.add(key)
-        values.append(decode(row, _RECORDS[row["record"]], defining=True))
+        seen.add(dedup_key)
+        values.append(decoded)
         current_limit += 1
-    epoch_ids = tuple(decode(reference, source.MacroEpochID) for reference in metadata["epochs"])
+    epoch_ids = tuple(decode(reference, _EPOCH_ID_SPEC) for reference in metadata["epochs"])
     index = SourceMacroEnvironmentIndex(tuple(source.MacroEpochSnapshot(epoch, ()) for epoch in epoch_ids))
     if {value for value in values if isinstance(value, source.MacroEpochID)} != set(epoch_ids):
         raise ValueError("source epoch identity inventory differs from its canonical registry")
@@ -222,7 +411,7 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
         if isinstance(value, source.SourceToken) and not index.contains(value.macro_epoch):
             raise ValueError("source token references an incorrect epoch")
     body = {key: value for key, value in data.items() if key != "checkpoint"}
-    root = decode(body, expected_root)
+    root = decode(body, _ROOT_SPECS[expected_root])
     if list(root.source_id.key) != owner:
         raise ValueError("source checkpoint scope differs from its source root")
     if _epoch_ids(root) != epoch_ids:
@@ -278,7 +467,9 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
     while pending:
         value = pending.pop()
         if isinstance(value, list):
-            pending.extend(value)
+            for child in value:
+                if isinstance(child, (dict, list)):
+                    pending.append(child)
         elif isinstance(value, dict):
             if value.get("record") == "SourceRef":
                 ordinal = value["index"]
@@ -286,7 +477,9 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
                     reached.add(ordinal)
                     pending.append(rows[ordinal])
             else:
-                pending.extend(value.values())
-    if reached != set(range(len(rows))):
+                for child in value.values():
+                    if isinstance(child, (dict, list)):
+                        pending.append(child)
+    if len(reached) != len(rows):
         raise ValueError("source checkpoint contains unreachable shared records")
     return root

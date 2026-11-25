@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import copy
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass
+from enum import Enum
 from types import MappingProxyType
 from typing import Any, TypeAlias
 
@@ -450,46 +450,106 @@ class BoundProgram:
         return arena.or_(*guards)
 
 
+_IMMUTABLE_PRIMITIVES = (str, int, float, bool, bytes, complex)
+_FROZEN_DC_FIELDS: dict[type, tuple[str, ...] | None] = {}
+
+
+def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
+    """Verify *value* is recursively immutable without aliasing mutable state."""
+    if value is None or type(value) in _IMMUTABLE_PRIMITIVES or isinstance(value, Enum):
+        return value
+    obj_id = id(value)
+    if obj_id in verified_ids:
+        return value
+    vtype = type(value)
+    if vtype is tuple:
+        for item in value:
+            _verify_sealed_immutable(item, verified_ids)
+        verified_ids.add(obj_id)
+        return value
+    if vtype is frozenset:
+        for item in value:
+            _verify_sealed_immutable(item, verified_ids)
+        verified_ids.add(obj_id)
+        return value
+    field_names = _FROZEN_DC_FIELDS.get(vtype)
+    if field_names is None and vtype not in _FROZEN_DC_FIELDS:
+        params = getattr(vtype, "__dataclass_params__", None)
+        if is_dataclass(vtype) and params is not None and params.frozen:
+            field_names = tuple(f.name for f in fields(vtype))
+        _FROZEN_DC_FIELDS[vtype] = field_names
+    if field_names is not None:
+        for fname in field_names:
+            _verify_sealed_immutable(getattr(value, fname), verified_ids)
+        verified_ids.add(obj_id)
+        return value
+    raise TypeError(
+        f"BoundProgram field contains mutable or non-frozen value: {vtype.__name__}"
+    )
+
+
 def validate_and_seal(builder: Any) -> BoundProgram:
-    """Deep-copy immutable semantic artifacts from *builder*, seal it, and return BoundProgram."""
-    compilation_id = copy.deepcopy(builder.compilation_id)
-    nodes = copy.deepcopy(builder.bound_nodes())
-    root_node_ids = copy.deepcopy(builder.root_node_ids())
-    entities = copy.deepcopy(builder.entities())
-    references = copy.deepcopy(builder.references())
-    operations = copy.deepcopy(builder.operations())
-    layouts = copy.deepcopy(builder.layouts())
-    storage = copy.deepcopy(builder.storage_plans())
-    names = copy.deepcopy(builder.name_plans())
-    exports = copy.deepcopy(builder.export_plans())
-    file_paths = copy.deepcopy(builder.file_paths()) if hasattr(builder, "file_paths") else ()
+    """Verify recursive immutability of semantic artifacts, seal *builder*, and return BoundProgram."""
+    verified_ids: set[int] = set()
+    compilation_id = _verify_sealed_immutable(builder.compilation_id, verified_ids)
+    nodes = _verify_sealed_immutable(builder.bound_nodes(), verified_ids)
+    root_node_ids = _verify_sealed_immutable(builder.root_node_ids(), verified_ids)
+    entities = _verify_sealed_immutable(builder.entities(), verified_ids)
+    references = _verify_sealed_immutable(builder.references(), verified_ids)
+    operations = _verify_sealed_immutable(builder.operations(), verified_ids)
+    layouts = _verify_sealed_immutable(builder.layouts(), verified_ids)
+    storage = _verify_sealed_immutable(builder.storage_plans(), verified_ids)
+    names = _verify_sealed_immutable(builder.name_plans(), verified_ids)
+    exports = _verify_sealed_immutable(builder.export_plans(), verified_ids)
+    file_paths = (
+        _verify_sealed_immutable(builder.file_paths(), verified_ids)
+        if hasattr(builder, "file_paths")
+        else ()
+    )
     arm_directives = (
-        copy.deepcopy(builder.arm_directives()) if hasattr(builder, "arm_directives") else ()
+        _verify_sealed_immutable(builder.arm_directives(), verified_ids)
+        if hasattr(builder, "arm_directives")
+        else ()
     )
     end_directives = (
-        copy.deepcopy(builder.end_directives()) if hasattr(builder, "end_directives") else ()
+        _verify_sealed_immutable(builder.end_directives(), verified_ids)
+        if hasattr(builder, "end_directives")
+        else ()
     )
     conditional_groups = (
-        copy.deepcopy(builder.conditional_groups())
+        _verify_sealed_immutable(builder.conditional_groups(), verified_ids)
         if hasattr(builder, "conditional_groups")
         else ()
     )
     constant_values = (
-        copy.deepcopy(builder.param_values()) if hasattr(builder, "param_values") else ()
+        _verify_sealed_immutable(builder.param_values(), verified_ids)
+        if hasattr(builder, "param_values")
+        else ()
     )
     expr_guarded_types = (
-        copy.deepcopy(builder.expr_guarded_types()) if hasattr(builder, "expr_guarded_types") else ()
+        _verify_sealed_immutable(builder.expr_guarded_types(), verified_ids)
+        if hasattr(builder, "expr_guarded_types")
+        else ()
     )
     expr_guarded_shapes = (
-        copy.deepcopy(builder.expr_guarded_shapes()) if hasattr(builder, "expr_guarded_shapes") else ()
+        _verify_sealed_immutable(builder.expr_guarded_shapes(), verified_ids)
+        if hasattr(builder, "expr_guarded_shapes")
+        else ()
     )
     expr_guarded_constants = (
-        copy.deepcopy(builder.expr_guarded_constants()) if hasattr(builder, "expr_guarded_constants") else ()
+        _verify_sealed_immutable(builder.expr_guarded_constants(), verified_ids)
+        if hasattr(builder, "expr_guarded_constants")
+        else ()
     )
-    guard_domain = copy.deepcopy(builder.guard_domain)
+    guard_domain = _verify_sealed_immutable(builder.guard_domain, verified_ids)
     invalid_subdomains = (
-        copy.deepcopy(builder.invalid_subdomains())
+        _verify_sealed_immutable(builder.invalid_subdomains(), verified_ids)
         if hasattr(builder, "invalid_subdomains")
+        else ()
+    )
+    external_file_ids = (
+        _verify_sealed_immutable(builder.external_file_ids(), verified_ids)
+        if hasattr(builder, "external_file_ids")
         else ()
     )
     builder.seal()
@@ -513,10 +573,6 @@ def validate_and_seal(builder: Any) -> BoundProgram:
         expr_guarded_types=expr_guarded_types,
         expr_guarded_shapes=expr_guarded_shapes,
         expr_guarded_constants=expr_guarded_constants,
-        external_file_ids=(
-            copy.deepcopy(builder.external_file_ids())
-            if hasattr(builder, "external_file_ids")
-            else ()
-        ),
+        external_file_ids=external_file_ids,
         invalid_subdomains=invalid_subdomains,
     )

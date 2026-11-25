@@ -660,6 +660,36 @@ def _build_line_map(text: str, filepath: str) -> List[Dict[str, Any]]:
     return line_map
 
 
+def run_preproc(
+    work_dir: str,
+    include_dirs: Optional[List[str]] = None,
+    fc: str = "gfortran",
+    force: bool = False,
+) -> Dict[str, Any]:
+    """Preprocess all discovered files and write preproc.json."""
+    setup_logging(work_dir, "step2_preproc")
+
+    manifest = read_json(work_dir, "manifest.json")
+    preproc: Dict[str, Any] = {
+        "step": "preproc",
+        "files": [],
+    }
+    resolved_inc = list(include_dirs or [])
+
+    for finfo in manifest["files"]:
+        filepath = finfo["path"]
+        if not os.path.exists(filepath):
+            print(f"WARNING: File not found: {filepath}", file=sys.stderr)
+            continue
+
+        preproc["files"].append(_build_preproc_file_record(
+            finfo, resolved_inc, fc))
+
+    write_json(work_dir, "preproc.json", preproc)
+    print(f"Preprocessed {len(preproc['files'])} file(s)")
+    return preproc
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Step 2: Preprocess Fortran files")
     parser.add_argument("--work-dir", default=".f2c_work", help="Working directory")
@@ -669,29 +699,7 @@ def main() -> None:
                         help="Fortran compiler (gfortran: keep column-72 padding; ifort: strip)")
     parser.add_argument("--force", action="store_true", help="Force re-run")
     args = parser.parse_args()
-
-    setup_logging(args.work_dir, "step2_preproc")
-
-    # Read manifest
-    manifest = read_json(args.work_dir, "manifest.json")
-
-    # Process each file
-    preproc: Dict[str, Any] = {
-        "step": "preproc",
-        "files": [],
-    }
-
-    for finfo in manifest["files"]:
-        filepath = finfo["path"]
-        if not os.path.exists(filepath):
-            print(f"WARNING: File not found: {filepath}", file=sys.stderr)
-            continue
-
-        preproc["files"].append(_build_preproc_file_record(
-            finfo, list(args.include_dir), args.fc))
-
-    write_json(args.work_dir, "preproc.json", preproc)
-    print(f"Preprocessed {len(preproc['files'])} file(s)")
+    run_preproc(args.work_dir, include_dirs=list(args.include_dir), fc=args.fc, force=args.force)
 
 
 def _build_preproc_file_record(

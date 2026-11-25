@@ -49,15 +49,15 @@ _STEP_SCRIPTS = {
 # in-process always names BOTH its module and its entry function; the
 # annotation states that, so the lookup below cannot yield a half-filled pair.
 _IN_PROCESS_STEPS: Dict[str, Tuple[str, str]] = {
+    "preproc":   ("src.steps.step2_preproc", "run_preproc"),
     "parse":     ("src.steps.step3_parse", "run_parse"),
+    "fallback":  ("src.steps.step_fallback", "run_fallback"),
     "transpile": ("src.steps.step6_transpile", "run_transpile"),
 }
 
-# In-process pass-through results keyed by work_dir.  parse and transpile run
-# in the SAME process, so the parse result can be handed off directly instead
-# of round-tripping through the (potentially hundreds of MB) parse.json on disk.
-# parse.json is still written for checkpoint/resume support; the in-memory
-# handoff merely skips the read-back when both steps run together.
+# In-process pass-through results keyed by (work_dir, step_name).  Adjacent
+# in-process steps share the dict representation directly instead of re-reading
+# multi-MB JSON checkpoints from disk (checkpoints are still written).
 _IN_PROCESS_RESULTS: dict = {}
 
 
@@ -97,7 +97,17 @@ def run_step(step_name: str, script: str, work_dir: str,
         if not quiet:
             print(f"[RUN ] {step_name} (in-process)")
         kwargs: Dict[str, Any] = {"work_dir": work_dir}
-        if step_name == "transpile":
+        if step_name == "preproc":
+            kwargs["include_dirs"] = include_dirs
+            kwargs["fc"] = fc
+            kwargs["force"] = force
+        elif step_name == "parse":
+            kwargs["preproc_result"] = _IN_PROCESS_RESULTS.pop((work_dir, "preproc"), None)
+        elif step_name == "fallback":
+            kwargs["output_dir"] = output_dir
+            kwargs["tree_roots"] = tree_roots
+            kwargs["parse_result"] = _IN_PROCESS_RESULTS.get((work_dir, "parse"))
+        elif step_name == "transpile":
             kwargs["output_dir"] = output_dir
             kwargs["int8"] = int8
             kwargs["real8"] = real8
@@ -113,10 +123,10 @@ def run_step(step_name: str, script: str, work_dir: str,
             kwargs["dump_ir"] = dump_ir
             kwargs["tree_roots"] = tree_roots
             # Skip re-reading parse.json when run_parse produced it in-process.
-            kwargs["parse_result"] = _IN_PROCESS_RESULTS.pop(work_dir, None)
+            kwargs["parse_result"] = _IN_PROCESS_RESULTS.pop((work_dir, "parse"), None)
         result = step_fn(**kwargs)
-        if step_name == "parse":
-            _IN_PROCESS_RESULTS[work_dir] = result
+        if step_name in ("preproc", "parse"):
+            _IN_PROCESS_RESULTS[(work_dir, step_name)] = result
         if not quiet:
             print(f"[DONE] {step_name}")
         return result

@@ -582,6 +582,12 @@ _SPECIAL_PROJECT_CLASSES: frozenset[SourceSyntaxClass] = frozenset((
 ))
 
 
+_NON_TYPE_DECLS = frozenset({
+    "COMMON", "NAMELIST", "PARAMETER", "IMPLICIT", "EXTERNAL",
+    "EQUIVALENCE", "DATA", "SAVE", "INTRINSIC", "USE", "",
+})
+
+
 def _project_value(
     value: SyntaxBuildValue,
     *,
@@ -730,6 +736,61 @@ def _project_value(
                 if source_file and not if_p.line:
                     if_p.line = 1
                 projected = if_p
+            elif kind == "iostmt":
+                (node_obj, io_t, has_unit, has_io_list, fmt_s, fmt_l,
+                 iostat_v, end_l, err_l, nml_g, file_v, status_v,
+                 form_v, access_v, advance_v, lbl_v, line_v, col_v) = metadata
+                ci = 0
+                unit_v = children[ci] if has_unit else None
+                if has_unit:
+                    ci += 1
+                io_list_v = children[ci] if has_io_list else []
+                io_p = IoStatement(
+                    io_type=io_t, unit=unit_v, fmt=fmt_s, fmt_label=fmt_l,
+                    io_list=io_list_v, iostat_var=iostat_v,
+                    end_label=end_l, err_label=err_l, nml_group=nml_g,
+                    file=file_v, status=status_v, form=form_v,
+                    access=access_v, advance=advance_v,
+                    label=lbl_v, line=line_v, col=col_v, source_file=source_file,
+                )
+                if node_obj.source_tokens:
+                    first_span = node_obj.source_tokens[0].origin.source_span
+                    if not io_p.line:
+                        io_p.line = first_span.start_line
+                    if not io_p.col:
+                        io_p.col = first_span.start_column
+                if source_file and not io_p.line:
+                    io_p.line = 1
+                projected = io_p
+            elif kind == "decl":
+                (node_obj, vt, kv, kn, ki, ln, lnm, linq, ldef,
+                 attrs_v, cname, is_poly, lbl_v, line_v, col_v, eff_src) = metadata
+                vars_v = children[0]
+                decl_p = Declaration(
+                    var_type=vt, kind=kv, kind_name=kn, kind_inquiry=ki,
+                    length=ln, length_name=lnm, length_inquiry=linq, length_deferred=ldef,
+                    attributes=attrs_v, variables=vars_v, common_name=cname,
+                    is_polymorphic=is_poly,
+                    label=lbl_v, line=line_v, col=col_v, source_file=eff_src,
+                )
+                if node_obj.source_tokens:
+                    first_span = node_obj.source_tokens[0].origin.source_span
+                    if not decl_p.line:
+                        decl_p.line = first_span.start_line
+                    if not decl_p.col:
+                        decl_p.col = first_span.start_column
+                if eff_src and not decl_p.line:
+                    decl_p.line = 1
+                if vt not in _NON_TYPE_DECLS:
+                    from src.ast_nodes import FortranType
+                    decl_p.fortran_type = FortranType.from_decl(
+                        vt, kv, ln, decl_p.dimension, deferred=ldef)
+                    for vi in decl_p.variables:
+                        if isinstance(vi, VariableInfo) and vi.fortran_type is None:
+                            vi_ln = vi.char_len if isinstance(vi.char_len, int) and vi.char_len else ln
+                            vi.fortran_type = FortranType.from_decl(
+                                vt, kv, vi_ln, vi.dimension, deferred=ldef)
+                projected = decl_p
             elif kind == "varinfo":
                 node_obj, name_s, char_len_v, dim_seq = metadata
                 vi_p = VariableInfo(
@@ -1753,6 +1814,179 @@ def _project_value(
                         work.append((if_else, allow_choice, False, None, in_expr))
                     work.append((if_then, allow_choice, False, None, in_expr))
                     work.append((if_cond, allow_choice, False, None, in_expr))
+                    continue
+            if sc is SourceSyntaxClass.IOSTATEMENT and 19 <= len(current.fields) <= 22:
+                io_t = ""
+                io_unit: Any = None
+                fmt_s = ""
+                fmt_l = 0
+                io_list_val: Any = None
+                iostat_v = ""
+                end_l = 0
+                err_l = 0
+                nml_g = ""
+                file_v = ""
+                status_v = ""
+                form_v = ""
+                access_v = ""
+                advance_v = ""
+                lbl_v = 0
+                line_v = 0
+                col_v = 0
+                io_ok = True
+                for f in current.fields:
+                    fk = f.key
+                    fval = f.value
+                    if fk == "io_type" and type(fval) is SyntaxScalar:
+                        io_t = cast(str, fval.value)
+                    elif fk == "unit":
+                        io_unit = fval
+                    elif fk in ("internal_file", "fmt_expr", "recl") and type(fval) is SyntaxAbsent:
+                        pass
+                    elif fk == "fmt" and type(fval) is SyntaxScalar:
+                        fmt_s = cast(str, fval.value)
+                    elif fk == "fmt_label" and type(fval) is SyntaxScalar:
+                        fmt_l = cast(int, fval.value)
+                    elif fk == "io_list" and type(fval) is SyntaxSequence:
+                        io_list_val = fval
+                    elif fk == "iostat_var" and type(fval) is SyntaxScalar:
+                        iostat_v = cast(str, fval.value)
+                    elif fk == "end_label" and type(fval) is SyntaxScalar:
+                        end_l = cast(int, fval.value)
+                    elif fk == "err_label" and type(fval) is SyntaxScalar:
+                        err_l = cast(int, fval.value)
+                    elif fk == "nml_group" and type(fval) is SyntaxScalar:
+                        nml_g = cast(str, fval.value)
+                    elif fk == "file" and type(fval) is SyntaxScalar:
+                        file_v = cast(str, fval.value)
+                    elif fk == "status" and type(fval) is SyntaxScalar:
+                        status_v = cast(str, fval.value)
+                    elif fk == "form" and type(fval) is SyntaxScalar:
+                        form_v = cast(str, fval.value)
+                    elif fk == "access" and type(fval) is SyntaxScalar:
+                        access_v = cast(str, fval.value)
+                    elif fk == "advance" and type(fval) is SyntaxScalar:
+                        advance_v = cast(str, fval.value)
+                    elif fk in ("extra_specs", "owned_spec_exprs") and type(fval) is SyntaxMapping and not fval.entries:
+                        pass
+                    elif fk == "label" and type(fval) is SyntaxScalar:
+                        lbl_v = cast(int, fval.value)
+                    elif fk == "line" and type(fval) is SyntaxScalar:
+                        line_v = cast(int, fval.value)
+                    elif fk == "col" and type(fval) is SyntaxScalar:
+                        col_v = cast(int, fval.value)
+                    else:
+                        io_ok = False
+                        break
+                if io_ok and io_unit is not None and io_list_val is not None:
+                    has_unit = type(io_unit) is not SyntaxAbsent
+                    has_io_list = bool(io_list_val.items)
+                    cnt = int(has_unit) + int(has_io_list)
+                    if cnt == 0:
+                        if current.source_tokens:
+                            first_span = current.source_tokens[0].origin.source_span
+                            if not line_v:
+                                line_v = first_span.start_line
+                            if not col_v:
+                                col_v = first_span.start_column
+                        if source_file and not line_v:
+                            line_v = 1
+                        results.append(IoStatement(
+                            io_type=io_t, fmt=fmt_s, fmt_label=fmt_l,
+                            iostat_var=iostat_v, end_label=end_l, err_label=err_l,
+                            nml_group=nml_g, file=file_v, status=status_v,
+                            form=form_v, access=access_v, advance=advance_v,
+                            label=lbl_v, line=line_v, col=col_v, source_file=source_file,
+                        ))
+                        continue
+                    work.append((current, allow_choice, True,
+                                 ("iostmt", cnt, (
+                                     current, io_t, has_unit, has_io_list, fmt_s, fmt_l,
+                                     iostat_v, end_l, err_l, nml_g, file_v, status_v,
+                                     form_v, access_v, advance_v, lbl_v, line_v, col_v,
+                                 )), in_expr))
+                    if has_io_list:
+                        work.append((io_list_val, allow_choice, False, None, in_expr))
+                    if has_unit:
+                        work.append((io_unit, allow_choice, False, None, in_expr))
+                    continue
+            if (sc is SourceSyntaxClass.DECLARATION and slot_sink is None
+                    and 10 <= len(current.fields) <= 22):
+                vt = ""
+                kv = 0
+                kn = ""
+                ki = ""
+                ln = 0
+                lnm = ""
+                linq = False
+                ldef = False
+                attrs_seq: Any = None
+                vars_seq: Any = None
+                cname = ""
+                is_poly = False
+                lbl_v = 0
+                line_v = 0
+                col_v = 0
+                eff_src = current.projection_source_file or source_file
+                decl_ok = True
+                for f in current.fields:
+                    fk = f.key
+                    fval = f.value
+                    if fk == "var_type" and type(fval) is SyntaxScalar:
+                        vt = cast(str, fval.value)
+                    elif fk == "kind" and type(fval) is SyntaxScalar:
+                        kv = cast(int, fval.value)
+                    elif fk == "kind_name" and type(fval) is SyntaxScalar:
+                        kn = cast(str, fval.value)
+                    elif fk == "kind_inquiry" and type(fval) is SyntaxScalar:
+                        ki = cast(str, fval.value)
+                    elif fk == "kind_expr" and type(fval) is SyntaxAbsent:
+                        pass
+                    elif fk == "length" and type(fval) is SyntaxScalar:
+                        ln = cast(int, fval.value)
+                    elif fk == "length_name" and type(fval) is SyntaxScalar:
+                        lnm = cast(str, fval.value)
+                    elif fk == "length_inquiry" and type(fval) is SyntaxScalar:
+                        linq = cast(bool, fval.value)
+                    elif fk == "length_deferred" and type(fval) is SyntaxScalar:
+                        ldef = cast(bool, fval.value)
+                    elif fk == "dimension" and type(fval) is SyntaxSequence and not fval.items:
+                        pass
+                    elif fk == "attributes" and type(fval) is SyntaxSequence:
+                        attrs_seq = fval
+                    elif fk == "variables" and type(fval) is SyntaxSequence:
+                        vars_seq = fval
+                    elif fk == "fortran_type" and type(fval) is SyntaxAbsent:
+                        pass
+                    elif fk == "common_name" and type(fval) is SyntaxScalar:
+                        cname = cast(str, fval.value)
+                    elif fk == "procedure_name" and type(fval) is SyntaxScalar and not fval.value:
+                        pass
+                    elif fk == "is_polymorphic" and type(fval) is SyntaxScalar:
+                        is_poly = cast(bool, fval.value)
+                    elif fk == "has_double_colon" and type(fval) is SyntaxScalar:
+                        pass
+                    elif fk == "source_file" and type(fval) is SyntaxScalar and fval.value:
+                        eff_src = cast(str, fval.value)
+                    elif fk == "label" and type(fval) is SyntaxScalar:
+                        lbl_v = cast(int, fval.value)
+                    elif fk == "line" and type(fval) is SyntaxScalar:
+                        line_v = cast(int, fval.value)
+                    elif fk == "col" and type(fval) is SyntaxScalar:
+                        col_v = cast(int, fval.value)
+                    else:
+                        decl_ok = False
+                        break
+                if (decl_ok and vt != "CHARACTER" and vars_seq is not None and (
+                        attrs_seq is None or all(type(a) is SyntaxScalar for a in attrs_seq.items))):
+                    attrs_v = [cast(Any, a).value for a in attrs_seq.items] if attrs_seq is not None else []
+                    work.append((current, allow_choice, True,
+                                 ("decl", 1, (
+                                     current, vt, kv, kn, ki, ln, lnm, linq, ldef,
+                                     attrs_v, cname, is_poly,
+                                     lbl_v, line_v, col_v, eff_src,
+                                 )), in_expr))
+                    work.append((vars_seq, allow_choice, False, None, in_expr))
                     continue
             if sc is SourceSyntaxClass.VARIABLEINFO and len(current.fields) == 5:
                 f0, f1, f2, f3, f4 = current.fields

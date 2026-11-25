@@ -14,6 +14,9 @@ from src.parser.expression_kernel import (
     ExpressionKernel,
     _call_expression,
     _node,
+    _peek_at,
+    _read_simple_atom_at,
+    _read_simple_expr_at,
     _try_read_simple_atom,
     _try_read_simple_expr,
 )
@@ -117,30 +120,32 @@ def _stamp_node_loc(node: SyntaxNode, line: int, col: int) -> SyntaxNode:
         node.source_tokens, node.projection_source_file)
 
 
-def _try_parse_body_stmt_fast(
-    cur: BranchCursor,
+def _try_parse_body_stmt_fast_at(
+    inp: Any,
+    pos: int,
     ident: Any = None,
-) -> tuple[SyntaxNode, BranchCursor] | None:
-    """Fast-path a non-branching simple body statement (assignment/leaf/directive)."""
-    if cur.returns is not None:
-        return None
-    obs = cur.peek()
+    *,
+    base_cur: BranchCursor | None = None,
+    allow_logical_if: bool = True,
+) -> tuple[SyntaxNode, int] | None:
+    """Fast-path a non-branching simple body statement directly over `(inp, pos)`."""
+    obs = _peek_at(inp, pos)
     if obs is None or isinstance(obs, CanonicalTokenChoice):
         return None
     first_tok = obs
     stmt_label = 0
     if obs.kind is TokenKind.LABEL:
         stmt_label = int(obs.value)
-        _, cur = cur.advance()
-        obs = cur.peek()
+        pos += 1
+        obs = _peek_at(inp, pos)
         if obs is None or isinstance(obs, CanonicalTokenChoice):
             return None
     kind = obs.kind
     if kind is TokenKind.KEYWORD:
         word = obs.value.upper()
         if word in ("CONTINUE", "CYCLE", "EXIT", "RETURN", "GOTO"):
-            _, after_kw = cur.advance()
-            t1 = after_kw.peek()
+            pos1 = pos + 1
+            t1 = _peek_at(inp, pos1)
             if word == "CONTINUE" and (
                     t1 is None or (type(t1) is ReadToken and (
                         t1.kind in (TokenKind.EOL, TokenKind.EOF)
@@ -150,14 +155,14 @@ def _try_parse_body_stmt_fast(
                     (SyntaxField._fast("node_type", SyntaxScalar("CONTINUE")),),
                     label=stmt_label,
                 )
-                return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols(after_kw))
+                return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols_pos(inp, pos1))
             if word in ("CYCLE", "EXIT"):
                 loop_n = ""
-                end_c = after_kw
+                end_p = pos1
                 if type(t1) is ReadToken and t1.kind is TokenKind.IDENTIFIER:
                     loop_n = t1.value
-                    _, end_c = after_kw.advance()
-                    t1 = end_c.peek()
+                    end_p = pos1 + 1
+                    t1 = _peek_at(inp, end_p)
                 if t1 is None or (type(t1) is ReadToken and (
                         t1.kind in (TokenKind.EOL, TokenKind.EOF)
                         or (t1.kind is TokenKind.DELIMITER and t1.value == ";"))):
@@ -167,19 +172,19 @@ def _try_parse_body_stmt_fast(
                         if loop_n else (SyntaxField._fast("node_type", SyntaxScalar(word)),)
                     )
                     node = _node_stmt(SourceSyntaxClass.ASTNODE, flds, label=stmt_label)
-                    return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols(end_c))
+                    return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols_pos(inp, end_p))
             if word == "RETURN":
                 alt_i = 0
                 alt_v = ""
-                end_c = after_kw
+                end_p = pos1
                 if type(t1) is ReadToken and t1.kind is TokenKind.INTEGER_LIT:
                     alt_i = int(t1.value)
-                    _, end_c = after_kw.advance()
-                    t1 = end_c.peek()
+                    end_p = pos1 + 1
+                    t1 = _peek_at(inp, end_p)
                 elif type(t1) is ReadToken and t1.kind is TokenKind.IDENTIFIER:
                     alt_v = t1.value
-                    _, end_c = after_kw.advance()
-                    t1 = end_c.peek()
+                    end_p = pos1 + 1
+                    t1 = _peek_at(inp, end_p)
                 if t1 is None or (type(t1) is ReadToken and (
                         t1.kind in (TokenKind.EOL, TokenKind.EOF)
                         or (t1.kind is TokenKind.DELIMITER and t1.value == ";"))):
@@ -191,10 +196,10 @@ def _try_parse_body_stmt_fast(
                         ),
                         label=stmt_label,
                     )
-                    return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols(end_c))
+                    return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols_pos(inp, end_p))
             if word == "GOTO" and type(t1) is ReadToken and t1.kind in (TokenKind.INTEGER_LIT, TokenKind.LABEL):
-                _, end_c = after_kw.advance()
-                t2 = end_c.peek()
+                end_p = pos1 + 1
+                t2 = _peek_at(inp, end_p)
                 if t2 is None or (type(t2) is ReadToken and (
                         t2.kind in (TokenKind.EOL, TokenKind.EOF)
                         or (t2.kind is TokenKind.DELIMITER and t2.value == ";"))):
@@ -208,31 +213,71 @@ def _try_parse_body_stmt_fast(
                         ),
                         label=stmt_label,
                     )
-                    return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols(end_c))
-        if word == "CALL":
-            fast_call = StatementKernel._try_parse_call_fast(cur, stmt_label=stmt_label)
+                    return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols_pos(inp, end_p))
+        if word == "IF" and allow_logical_if and StatementKernel._step_if_construct is _ORIG_STEP_IF_CONSTRUCT:
+            op_tok = _peek_at(inp, pos + 1)
+            if type(op_tok) is ReadToken and op_tok.kind is TokenKind.DELIMITER and op_tok.value == "(":
+                cond_res = _read_simple_expr_at(inp, pos + 2)
+                if cond_res is not None:
+                    cond_node, after_cond = cond_res
+                    cl_tok = _peek_at(inp, after_cond)
+                    if type(cl_tok) is ReadToken and cl_tok.kind is TokenKind.DELIMITER and cl_tok.value == ")":
+                        after_rparen = after_cond + 1
+                        body_tok = _peek_at(inp, after_rparen)
+                        if (type(body_tok) is ReadToken
+                                and body_tok.kind not in (TokenKind.EOL, TokenKind.EOF, TokenKind.INTEGER_LIT)
+                                and not (body_tok.kind is TokenKind.DELIMITER and body_tok.value == ";")
+                                and not (body_tok.kind is TokenKind.KEYWORD
+                                         and body_tok.value.upper() in ("THEN", "IF"))):
+                            body_res = _try_parse_body_stmt_fast_at(
+                                inp, after_rparen, ident=ident, base_cur=base_cur, allow_logical_if=False)
+                            if body_res is not None:
+                                body_node, after_body = body_res
+                                if_node = _node_stmt(
+                                    SourceSyntaxClass.IFBLOCK,
+                                    (
+                                        SyntaxField._fast("condition", cond_node),
+                                        SyntaxField._fast("then_body", SyntaxSequence((body_node,))),
+                                        SyntaxField._fast("else_if_blocks", SyntaxSequence(())),
+                                        SyntaxField._fast("else_body", SyntaxSequence(())),
+                                        SyntaxField._fast("endif_label", SyntaxScalar(0)),
+                                    ),
+                                    label=stmt_label,
+                                )
+                                return (_stamp_node_loc(if_node, first_tok.line, first_tok.col), after_body)
+            return None
+        if word == "CALL" and base_cur is not None:
+            fast_call = StatementKernel._try_parse_call_fast(base_cur.at_position(pos), stmt_label=stmt_label)
             if fast_call is not None:
                 cnode, after_c, _, _, _, _ = fast_call
-                return (_stamp_node_loc(cnode, first_tok.line, first_tok.col), _consume_trailing_eols(after_c))
+                return (
+                    _stamp_node_loc(cnode, first_tok.line, first_tok.col),
+                    _consume_trailing_eols_pos(inp, after_c.current.position),
+                )
             return None
-        if word in ("PRINT", "WRITE", "READ") and ident is not None and StatementKernel._step_io_stmt is _ORIG_STEP_IO_STMT:
-            fast_io = StatementKernel._try_parse_io_fast(cur, word, ident, stmt_label=stmt_label)
+        if (word in ("PRINT", "WRITE", "READ")
+                and ident is not None and base_cur is not None
+                and StatementKernel._step_io_stmt is _ORIG_STEP_IO_STMT):
+            fast_io = StatementKernel._try_parse_io_fast(
+                base_cur.at_position(pos), word, ident, stmt_label=stmt_label)
             if fast_io is not None:
                 ionode, after_io = fast_io
-                return (_stamp_node_loc(ionode, first_tok.line, first_tok.col), _consume_trailing_eols(after_io))
+                return (
+                    _stamp_node_loc(ionode, first_tok.line, first_tok.col),
+                    _consume_trailing_eols_pos(inp, after_io.current.position),
+                )
             return None
         return None
     if kind is TokenKind.IDENTIFIER:
-        atom = _try_read_simple_atom(cur)
+        atom = _read_simple_atom_at(inp, pos)
         if atom is not None:
             lhs_raw, after_lhs = atom
-            eq_tok = after_lhs.peek()
+            eq_tok = _peek_at(inp, after_lhs)
             if type(eq_tok) is ReadToken and eq_tok.kind is TokenKind.OPERATOR and eq_tok.value == "=":
-                _, after_eq = after_lhs.advance()
-                rhs_res = _try_read_simple_expr(after_eq)
+                rhs_res = _read_simple_expr_at(inp, after_lhs + 1)
                 if rhs_res is not None:
                     fast_rhs, after_rhs = rhs_res
-                    end_tok = after_rhs.peek()
+                    end_tok = _peek_at(inp, after_rhs)
                     if end_tok is None or (type(end_tok) is ReadToken and (
                             end_tok.kind in (TokenKind.EOL, TokenKind.EOF)
                             or (end_tok.kind is TokenKind.DELIMITER and end_tok.value == ";"))):
@@ -246,8 +291,23 @@ def _try_parse_body_stmt_fast(
                             ),
                             label=stmt_label,
                         )
-                        return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols(after_rhs))
+                        return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols_pos(inp, after_rhs))
     return None
+
+
+def _try_parse_body_stmt_fast(
+    cur: BranchCursor,
+    ident: Any = None,
+) -> tuple[SyntaxNode, BranchCursor] | None:
+    """Fast-path a non-branching simple body statement (assignment/leaf/directive)."""
+    if cur.returns is not None:
+        return None
+    res = _try_parse_body_stmt_fast_at(
+        cur.current.input, cur.current.position, ident=ident, base_cur=cur)
+    if res is None:
+        return None
+    node, end_pos = res
+    return node, cur.at_position(end_pos)
 
 _EXPRESSION_FRAME_TYPES = frozenset({
     ExpressionFrame,
@@ -340,7 +400,20 @@ _AMBIGUOUS_SPEC_KEYWORDS = frozenset({
 })
 
 
+def _consume_trailing_eols_pos(inp: Any, pos: int) -> int:
+    while True:
+        tok = _peek_at(inp, pos)
+        if (tok is not None and not isinstance(tok, CanonicalTokenChoice)
+                and (tok.kind is TokenKind.EOL or (tok.kind is TokenKind.DELIMITER and tok.value == ";"))):
+            pos += 1
+            continue
+        return pos
+
+
 def _consume_trailing_eols(cur: BranchCursor) -> BranchCursor:
+    if cur.returns is None:
+        pos = _consume_trailing_eols_pos(cur.current.input, cur.current.position)
+        return cur if pos == cur.current.position else cur.at_position(pos)
     while True:
         tok = cur.peek()
         if (tok is not None and not isinstance(tok, CanonicalTokenChoice)
@@ -2010,17 +2083,22 @@ class StatementKernel:
             if (cur.returns is None and StatementKernel._step_simple_statement is _ORIG_STEP_SIMPLE_STMT
                     and StatementKernel.step is _ORIG_STMT_STEP and ExpressionKernel.step is _ORIG_EXPR_STEP):
                 batch: list[SyntaxBuildValue] = []
+                inp = cur.current.input
+                pos = cur.current.position
+                nxt = raw_obs
                 while True:
-                    fast_stmt = _try_parse_body_stmt_fast(cur, ident=frame.identity)
+                    fast_stmt = _try_parse_body_stmt_fast_at(
+                        inp, pos, ident=frame.identity, base_cur=cur)
                     if fast_stmt is None:
                         break
-                    stmt_node, cur = fast_stmt
+                    stmt_node, pos = fast_stmt
+                    pos = _consume_trailing_eols_pos(inp, pos)
                     batch.append(stmt_node)
-                    cur = _consume_trailing_eols(cur)
-                    nxt = cur.peek()
+                    nxt = _peek_at(inp, pos)
                     if nxt is None or isinstance(nxt, CanonicalTokenChoice) or nxt.kind is TokenKind.EOF:
                         break
                 if batch:
+                    cur = cur.at_position(pos)
                     if frame.in_else:
                         frame = frame.evolve(else_body=(*frame.else_body, *batch))
                     elif frame.in_elseif:
@@ -2512,23 +2590,29 @@ class StatementKernel:
                     and StatementKernel.step is _ORIG_STMT_STEP and ExpressionKernel.step is _ORIG_EXPR_STEP):
                 batch: list[SyntaxBuildValue] = []
                 end_lbl = frame.end_label
+                inp = cur.current.input
+                pos = cur.current.position
+                nxt: Any = obs
                 while True:
                     if end_lbl > 0:
-                        peek_t = cur.peek()
+                        peek_t = _peek_at(inp, pos)
                         if (type(peek_t) is ReadToken
                                 and peek_t.kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT)
                                 and int(peek_t.value) == end_lbl):
+                            nxt = peek_t
                             break
-                    fast_stmt = _try_parse_body_stmt_fast(cur, ident=frame.identity)
+                    fast_stmt = _try_parse_body_stmt_fast_at(
+                        inp, pos, ident=frame.identity, base_cur=cur)
                     if fast_stmt is None:
                         break
-                    stmt_node, cur = fast_stmt
+                    stmt_node, pos = fast_stmt
+                    pos = _consume_trailing_eols_pos(inp, pos)
                     batch.append(stmt_node)
-                    cur = _consume_trailing_eols(cur)
-                    nxt = cur.peek()
-                    if nxt is None or isinstance(nxt, CanonicalTokenChoice) or nxt.kind is TokenKind.EOF:
+                    nxt = _peek_at(inp, pos)
+                    if nxt is None or type(nxt) is CanonicalTokenChoice or nxt.kind is TokenKind.EOF:
                         break
                 if batch:
+                    cur = cur.at_position(pos)
                     frame = frame.evolve(body=(*frame.body, *batch))
                     if isinstance(nxt, CanonicalTokenChoice):
                         return _call_choice_body_segment(
@@ -4850,6 +4934,7 @@ def _expr_base_name(val: SyntaxBuildValue) -> str:
 _ORIG_STMT_STEP = StatementKernel.step
 _ORIG_STEP_SIMPLE_STMT = StatementKernel._step_simple_statement
 _ORIG_STEP_IO_STMT = StatementKernel._step_io_stmt
+_ORIG_STEP_IF_CONSTRUCT = StatementKernel._step_if_construct
 
 
 __all__ = ["StatementKernel"]

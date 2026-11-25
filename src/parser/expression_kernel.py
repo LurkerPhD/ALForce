@@ -3851,22 +3851,73 @@ def _complex_literal(
     )
 
 
+_LITERAL_TYPE_MAP = {
+    TokenKind.INTEGER_LIT: "INTEGER",
+    TokenKind.REAL_LIT: "REAL",
+    TokenKind.DOUBLE_LIT: "DOUBLE",
+    TokenKind.STRING_LIT: "CHARACTER",
+    TokenKind.HEX_LIT: "INTEGER",
+    TokenKind.OCTAL_LIT: "INTEGER",
+    TokenKind.BINARY_LIT: "INTEGER",
+    TokenKind.HOLLERITH: "HOLLERITH",
+}
+_BOZ_BASE_MAP = {
+    TokenKind.HEX_LIT: 16,
+    TokenKind.OCTAL_LIT: 8,
+    TokenKind.BINARY_LIT: 2,
+}
+_BOZ_PREFIX_MAP = {16: "0x", 8: "0o", 2: "0b"}
+_NO_KIND_SUFFIX = NoKindSuffix()
+_SYNTAX_ABSENT = SyntaxAbsent()
+
+
 def _literal(token: ReadToken) -> SyntaxNode:
     kind = token.kind
     text = token.value
-    literal_type = {
-        TokenKind.INTEGER_LIT: "INTEGER",
-        TokenKind.REAL_LIT: "REAL",
-        TokenKind.DOUBLE_LIT: "DOUBLE",
-        TokenKind.STRING_LIT: "CHARACTER",
-        TokenKind.HEX_LIT: "INTEGER",
-        TokenKind.OCTAL_LIT: "INTEGER",
-        TokenKind.BINARY_LIT: "INTEGER",
-        TokenKind.HOLLERITH: "HOLLERITH",
-    }.get(kind, "UNKNOWN")
+    slices = token.source_slices
+    if not slices:
+        src_toks: tuple[SourceToken, ...] = ()
+    elif len(slices) == 1:
+        src_toks = (slices[0].token,)
+    else:
+        src_toks = tuple(dict.fromkeys(part.token for part in slices))
+    if kind is TokenKind.INTEGER_LIT and "_" not in text:
+        try:
+            int_val: str | int = int(text)
+        except ValueError:
+            int_val = text
+        return SyntaxNode._fast(
+            SourceSyntaxClass.LITERAL,
+            (SyntaxField._fast("value", SyntaxScalar(int_val)),
+             SyntaxField._fast("lit_type", SyntaxScalar("INTEGER")),
+             SyntaxField._fast("raw", _SYNTAX_ABSENT),
+             SyntaxField._fast("kind_syntax", _NO_KIND_SUFFIX)),
+            src_toks,
+        )
+    if kind is TokenKind.STRING_LIT:
+        return SyntaxNode._fast(
+            SourceSyntaxClass.LITERAL,
+            (SyntaxField._fast("value", SyntaxScalar(text)),
+             SyntaxField._fast("lit_type", SyntaxScalar("CHARACTER")),
+             SyntaxField._fast("raw", _SYNTAX_ABSENT),
+             SyntaxField._fast("kind_syntax", _NO_KIND_SUFFIX)),
+            src_toks,
+        )
+    if kind in (TokenKind.REAL_LIT, TokenKind.DOUBLE_LIT) and "_" not in text:
+        lit_t = "REAL" if kind is TokenKind.REAL_LIT else "DOUBLE"
+        val_s = text.replace("D", "E").replace("d", "e")
+        return SyntaxNode._fast(
+            SourceSyntaxClass.LITERAL,
+            (SyntaxField._fast("value", SyntaxScalar(val_s)),
+             SyntaxField._fast("lit_type", SyntaxScalar(lit_t)),
+             SyntaxField._fast("raw", _SYNTAX_ABSENT),
+             SyntaxField._fast("kind_syntax", _NO_KIND_SUFFIX)),
+            src_toks,
+        )
+    literal_type = _LITERAL_TYPE_MAP.get(kind, "UNKNOWN")
     raw: str | None = None
     value: str | int = text
-    kind_syntax: NoKindSuffix | NumericKindSuffix | NamedKindSuffix = NoKindSuffix()
+    kind_syntax: NoKindSuffix | NumericKindSuffix | NamedKindSuffix = _NO_KIND_SUFFIX
     if kind is TokenKind.INTEGER_LIT:
         number, suffix = _split_kind_suffix(text)
         try:
@@ -3878,22 +3929,21 @@ def _literal(token: ReadToken) -> SyntaxNode:
         number, suffix = _split_kind_suffix(text)
         value = number.replace("D", "E").replace("d", "e")
         kind_syntax = _kind_syntax(token, suffix)
-    elif kind in (TokenKind.HEX_LIT, TokenKind.OCTAL_LIT, TokenKind.BINARY_LIT):
-        base = {TokenKind.HEX_LIT: 16, TokenKind.OCTAL_LIT: 8,
-                TokenKind.BINARY_LIT: 2}[kind]
+    elif kind in _BOZ_BASE_MAP:
+        base = _BOZ_BASE_MAP[kind]
         raw_digits = _boz_digits(kind, text)
         try:
             value = int(raw_digits, base)
         except ValueError:
             value = text
-        raw = {16: "0x", 8: "0o", 2: "0b"}[base] + raw_digits
-    return _node(
+        raw = _BOZ_PREFIX_MAP[base] + raw_digits
+    return SyntaxNode._fast(
         SourceSyntaxClass.LITERAL,
-        (SyntaxField("value", SyntaxScalar(value)),
-         SyntaxField("lit_type", SyntaxScalar(literal_type)),
-         SyntaxField("raw", SyntaxAbsent() if raw is None else SyntaxScalar(raw)),
-         SyntaxField("kind_syntax", kind_syntax)),
-        tokens=(SyntaxTokenValue.from_read_token(token),),
+        (SyntaxField._fast("value", SyntaxScalar(value)),
+         SyntaxField._fast("lit_type", SyntaxScalar(literal_type)),
+         SyntaxField._fast("raw", _SYNTAX_ABSENT if raw is None else SyntaxScalar(raw)),
+         SyntaxField._fast("kind_syntax", kind_syntax)),
+        src_toks,
     )
 
 

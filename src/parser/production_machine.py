@@ -2104,15 +2104,29 @@ _PRODUCTION_FRAME_TYPES: frozenset[type[Any]] = frozenset({
 })
 
 
+_FRAME_SLOT_ACCESSORS: dict[type[Any], tuple[tuple[str, Any, Any], ...]] = {}
+
+
+def _frame_slot_accessors(cls: type[Any]) -> tuple[tuple[str, Any, Any], ...]:
+    acc = _FRAME_SLOT_ACCESSORS.get(cls)
+    if acc is None:
+        acc = tuple(
+            (name, getattr(cls, name).__get__, getattr(cls, name).__set__)
+            for name in cls.__slots__
+        )
+        _FRAME_SLOT_ACCESSORS[cls] = acc
+    return acc
+
+
 def _evolve_slotted_frame(frame: Any, changes: dict[str, Any]) -> Any:
     """Clone a frozen slotted frame with *changes* without dataclasses.replace."""
     cls = type(frame)
     new_frame = object.__new__(cls)
-    for slot_name in cls.__slots__:
+    for slot_name, getter, setter in _frame_slot_accessors(cls):
         if slot_name in changes:
-            object.__setattr__(new_frame, slot_name, changes[slot_name])
+            setter(new_frame, changes[slot_name])
         else:
-            object.__setattr__(new_frame, slot_name, getattr(frame, slot_name))
+            setter(new_frame, getter(frame))
     return new_frame
 
 
@@ -2413,6 +2427,17 @@ class ActivationAnchor:
     def __hash__(self) -> int:
         return self._hash
 
+    @staticmethod
+    def _fast(
+        source_id: SourceID | None, structural_key: tuple[str | int, ...],
+    ) -> "ActivationAnchor":
+        obj = object.__new__(ActivationAnchor)
+        object.__setattr__(obj, "source_id", source_id)
+        object.__setattr__(obj, "structural_key", structural_key)
+        object.__setattr__(
+            obj, "_hash", hash((ActivationAnchor, source_id, structural_key)))
+        return obj
+
 
 @dataclass(frozen=True, slots=True)
 class MachineScopeRef:
@@ -2539,6 +2564,13 @@ class FrameRef:
         if type(self.slot) is not int or self.slot < 0:
             raise ValueError("frame slot must be non-negative")
 
+    @staticmethod
+    def _fast(scope: MachineScopeRef, slot: int) -> "FrameRef":
+        obj = object.__new__(FrameRef)
+        object.__setattr__(obj, "scope", scope)
+        object.__setattr__(obj, "slot", slot)
+        return obj
+
 
 @dataclass(frozen=True, slots=True)
 class FrameIdentity:
@@ -2589,6 +2621,40 @@ class FrameIdentity:
     def __hash__(self) -> int:
         return self._hash
 
+    @staticmethod
+    def _fast(
+        production: ProductionID,
+        activation: ActivationAnchor,
+        lexical_scope: ParserScopeRef,
+        parent: FrameRef | None,
+        call_site: CallSiteID,
+        source_occurrence: tuple[str | int, ...],
+        return_port: ReturnPortID = ReturnPortID.ROOT_RESULT,
+    ) -> "FrameIdentity":
+        obj = object.__new__(FrameIdentity)
+        object.__setattr__(obj, "production", production)
+        object.__setattr__(obj, "activation", activation)
+        object.__setattr__(obj, "lexical_scope", lexical_scope)
+        object.__setattr__(obj, "parent", parent)
+        object.__setattr__(obj, "call_site", call_site)
+        object.__setattr__(obj, "source_occurrence", source_occurrence)
+        object.__setattr__(obj, "return_port", return_port)
+        object.__setattr__(
+            obj,
+            "_hash",
+            hash((
+                FrameIdentity,
+                production,
+                activation,
+                lexical_scope,
+                parent,
+                call_site,
+                source_occurrence,
+                return_port,
+            )),
+        )
+        return obj
+
 
 @dataclass(frozen=True, slots=True)
 class FrameRecord:
@@ -2605,11 +2671,15 @@ class FrameTable:
         self._by_identity: dict[FrameIdentity, FrameRef] = {}
 
     def intern(self, identity: FrameIdentity, *, intern: bool = True) -> FrameRef:
-        if identity.activation.source_id != self.scope.source_id:
+        if (identity.activation.source_id is not self.scope.source_id
+                and identity.activation.source_id != self.scope.source_id):
             raise ValueError("frame activation belongs to a different source scope")
-        if identity.lexical_scope.source_scope != self.scope:
+        if (identity.lexical_scope.source_scope is not self.scope
+                and identity.lexical_scope.source_scope != self.scope):
             raise ValueError("frame lexical scope belongs to a different source")
-        if identity.parent is not None and identity.parent.scope != self.scope:
+        if (identity.parent is not None
+                and identity.parent.scope is not self.scope
+                and identity.parent.scope != self.scope):
             raise ValueError("frame parent belongs to a different source scope")
         if intern:
             existing = self._by_identity.get(identity)
@@ -2618,7 +2688,7 @@ class FrameTable:
                 if record.identity != identity:
                     raise ValueError("frame identity key collision")
                 return existing
-        reference = FrameRef(self.scope, len(self._records))
+        reference = FrameRef._fast(self.scope, len(self._records))
         record = FrameRecord(reference, identity)
         self._records.append(record)
         if intern:
@@ -2659,6 +2729,13 @@ class MachineStackRef:
         if type(self.slot) is not int or self.slot < 0:
             raise ValueError("runtime stack slot must be non-negative")
 
+    @staticmethod
+    def _fast(scope: MachineScopeRef, slot: int) -> "MachineStackRef":
+        obj = object.__new__(MachineStackRef)
+        object.__setattr__(obj, "scope", scope)
+        object.__setattr__(obj, "slot", slot)
+        return obj
+
 
 @dataclass(frozen=True, slots=True)
 class MachineStackRecord:
@@ -2667,6 +2744,18 @@ class MachineStackRecord:
     parent: MachineStackRef | None
     return_port: ReturnPortID
     identity_ref: FrameRef
+
+
+_RETURN_PORT_ALLOWED_TYPES: dict[ReturnPortID, frozenset[type[Any]]] = {
+    port: (
+        _PRODUCTION_PORT_VALUE_TYPES if port is ReturnPortID.ROOT_RESULT
+        else _SELECTOR_PORT_VALUE_TYPES if port is ReturnPortID.SELECTOR_VALUE
+        else _LIST_ITEM_PORT_VALUE_TYPES if port is ReturnPortID.LIST_ITEM
+        else _STATEMENT_PORT_VALUE_TYPES if port is ReturnPortID.STATEMENT_RESULT
+        else _SYNTAX_VALUE_TYPES
+    )
+    for port in ReturnPortID
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -2683,28 +2772,9 @@ class ProductionResume:
         if (self.caller is None) != (self.return_port is ReturnPortID.ROOT_RESULT):
             raise ValueError("root completion and root return port must agree")
         val_t = type(self.value)
-        if val_t not in _PRODUCTION_PORT_VALUE_TYPES:
-            raise TypeError("production resume requires a registered typed port value")
-        if (self.return_port is ReturnPortID.SELECTOR_VALUE
-                and val_t not in _SELECTOR_PORT_VALUE_TYPES):
-            raise TypeError(
-                f"{self.return_port.value} return port rejects "
-                f"{val_t.__name__}")
-        if (self.return_port is ReturnPortID.LIST_ITEM
-                and val_t not in _LIST_ITEM_PORT_VALUE_TYPES):
-            raise TypeError(
-                f"{self.return_port.value} return port rejects "
-                f"{val_t.__name__}")
-        if (self.return_port is ReturnPortID.STATEMENT_RESULT
-                and val_t not in _STATEMENT_PORT_VALUE_TYPES):
-            raise TypeError(
-                f"{self.return_port.value} return port rejects "
-                f"{val_t.__name__}")
-        if (self.return_port not in (ReturnPortID.ROOT_RESULT,
-                                     ReturnPortID.SELECTOR_VALUE,
-                                     ReturnPortID.LIST_ITEM,
-                                     ReturnPortID.STATEMENT_RESULT)
-                and val_t not in _SYNTAX_VALUE_TYPES):
+        if val_t not in _RETURN_PORT_ALLOWED_TYPES[self.return_port]:
+            if val_t not in _PRODUCTION_PORT_VALUE_TYPES:
+                raise TypeError("production resume requires a registered typed port value")
             raise TypeError(
                 f"{self.return_port.value} return port rejects "
                 f"{val_t.__name__}")
@@ -2789,7 +2859,7 @@ class MachineStackTable:
             for existing_frame, existing in self._by_state.get(key, ()):
                 if _iterative_state_equal(frame, existing_frame):
                     return existing
-        reference = MachineStackRef(self.scope, len(self._records))
+        reference = MachineStackRef._fast(self.scope, len(self._records))
         record = MachineStackRecord(
             reference, frame, parent, frame.identity.return_port, identity_ref)
         self._records.append(record)
@@ -2807,7 +2877,9 @@ class MachineStackTable:
         intern: bool = True,
     ) -> MachineStackRef:
         record = self.record(reference)
-        if type(frame) is not type(record.frame) or frame.identity != record.frame.identity:
+        if (type(frame) is not type(record.frame)
+                or (frame.identity is not record.frame.identity
+                    and frame.identity != record.frame.identity)):
             raise ValueError("runtime frame update must retain its production activation")
         parent = record.parent
         return_port = record.return_port
@@ -2817,7 +2889,7 @@ class MachineStackTable:
             for existing_frame, existing in self._by_state.get(key, ()):
                 if _iterative_state_equal(frame, existing_frame):
                     return existing
-        new_ref = MachineStackRef(self.scope, len(self._records))
+        new_ref = MachineStackRef._fast(self.scope, len(self._records))
         new_record = MachineStackRecord(
             new_ref, frame, parent, return_port, record.identity_ref)
         self._records.append(new_record)
@@ -3858,7 +3930,8 @@ class ProductionMachine:
         if type(occurrence) is not tuple or (occurrence and any(
                 type(part) not in (str, int) for part in occurrence)):
             raise TypeError("child occurrence must be a flat immutable scalar tuple")
-        if token.source_id != self.stack_table.scope.source_id:
+        if (token.source_id is not self.stack_table.scope.source_id
+                and token.source_id != self.stack_table.scope.source_id):
             raise ValueError("child token belongs to a different machine source")
         if token.source_id is None:
             cursor_input = item.cursor.current.input
@@ -3873,13 +3946,13 @@ class ProductionMachine:
         caller = caller_rec.frame
         caller_ref = caller_rec.identity_ref
         token_key = _token_activation_key(token)
-        activation = ActivationAnchor(
+        activation = ActivationAnchor._fast(
             token.source_id,
             ("production-token", production.value, *token_key),
         )
         source_occurrence = (
             "child-call", call_site.value, production.value, *token_key, *occurrence)
-        return FrameIdentity(
+        return FrameIdentity._fast(
             production,
             activation,
             caller.identity.lexical_scope,
@@ -3898,7 +3971,7 @@ class ProductionMachine:
         caller_rec = self.stack_table.record(item.stack)
         caller = caller_rec.frame
         anchor = activation_for_cursor(item.cursor.current)
-        return FrameIdentity(
+        return FrameIdentity._fast(
             production, anchor, caller.identity.lexical_scope,
             caller_rec.identity_ref, call_site,
             ("child-cursor", call_site.value, production.value, *anchor.structural_key),
@@ -4163,7 +4236,8 @@ class ProductionMachine:
             if item.stack is None:
                 raise ValueError("a root-complete work item cannot call a production")
             caller = self.stack_table.record(item.stack)
-            if caller.frame.identity != effect.caller_continuation.identity:
+            if (caller.frame.identity is not effect.caller_continuation.identity
+                    and caller.frame.identity != effect.caller_continuation.identity):
                 raise ValueError("call effect continuation belongs to a different caller")
             updated_caller = self.stack_table.update(
                 item.stack, effect.caller_continuation, intern=self._has_branched)
@@ -4174,7 +4248,8 @@ class ProductionMachine:
             if item.stack is None:
                 raise ValueError("a root-complete work item cannot continue a production")
             current = self.stack_table.record(item.stack).frame
-            if (current.identity != effect.continuation.identity
+            if ((current.identity is not effect.continuation.identity
+                 and current.identity != effect.continuation.identity)
                     or type(current) is not type(effect.continuation)):
                 raise ValueError("production continuation belongs to a different activation")
             updated_stack = self.stack_table.update(

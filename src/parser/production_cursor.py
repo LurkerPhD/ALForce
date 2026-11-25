@@ -262,20 +262,18 @@ class ProductionCursor:
     def peek(self) -> CursorItem:
         inp = self.input
         pos = self.position
-        if isinstance(inp, AstOnlyTokenInput):
-            tokens = inp.tokens
-            if pos >= len(tokens):
-                return None
-            rt = inp._read_tokens
-            if pos < len(rt):
-                cached = rt[pos]
-                if cached is not None and cached.token is tokens[pos]:
-                    return cached
-            return inp.read_token_at(pos)
-        items = inp.items
-        if pos >= len(items):
+        if isinstance(inp, CanonicalSourceInput):
+            items = inp.items
+            return items[pos] if pos < len(items) else None
+        tokens = inp.tokens
+        if pos >= len(tokens):
             return None
-        return items[pos]
+        rt = inp._read_tokens
+        if pos < len(rt):
+            cached = rt[pos]
+            if cached is not None and cached.token is tokens[pos]:
+                return cached
+        return inp.read_token_at(pos)
 
     @staticmethod
     def _fast(inp: CursorInput, pos: int) -> "ProductionCursor":
@@ -341,7 +339,13 @@ class BranchCursor:
 
     def peek(self) -> CursorItem:
         if self.returns is None:
-            return self.current.peek()
+            cur = self.current
+            inp = cur.input
+            if isinstance(inp, CanonicalSourceInput):
+                pos = cur.position
+                items = inp.items
+                return items[pos] if pos < len(items) else None
+            return cur.peek()
         return self._normalized().current.peek()
 
     @staticmethod

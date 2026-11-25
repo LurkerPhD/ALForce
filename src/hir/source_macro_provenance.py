@@ -159,73 +159,117 @@ def validate_macro_invocations(
     stacks: dict[tuple[OriginID, str], tuple[str, ...]] = {}
     visiting: set[tuple[OriginID, str]] = set()
 
-    def resolve(key: tuple[OriginID, str]) -> None:
-        if key in proven:
-            return
-        if key in visiting:
-            raise ValueError("macro invocation provenance contains a parent cycle")
-        invocation = records.get(key)
-        if invocation is None:
-            raise ValueError("macro invocation has no independent source evidence")
-        visiting.add(key)
-        context = invocation.context
-        stack: tuple[str, ...]
-        if isinstance(context, SourceMacroInvocationRoot):
-            event = events.get(context.event_origin)
-            if event is None or not isinstance(event.payload, SourceTextEvent):
-                raise ValueError("macro invocation has no source text event")
-            tokens, active_guard, stack = event.payload.tokens, event.guard, ()
-        elif isinstance(context, MacroExpansionArmID):
-            parent_key = (context.invocation_origin, context.macro_name)
-            resolve(parent_key)
-            parent_arms = proven[parent_key]
-            if context not in parent_arms or context not in replacements:
-                raise ValueError("macro invocation has no rescan-capable parent binding")
-            tokens = replacements[context]
-            active_guard = parent_arms[context]
-            stack = stacks[parent_key]
-        else:
-            raise ValueError("macro invocation has an invalid source context")
-        offset = invocation.token_offset
-        if (type(offset) is not int or offset < 0 or offset >= len(tokens)
-                or tokens[offset].origin != invocation.invocation_origin
-                or tokens[offset].spelling != invocation.macro_name):
-            raise ValueError("macro invocation token differs from its source context")
-        token = tokens[offset]
-        if token.spelling in stack:
-            raise ValueError("macro invocation violates recursive rescan exclusion")
-        if not snapshots.contains(token.macro_epoch):
-            raise ValueError("macro invocation has no canonical epoch snapshot")
-        bindings = snapshots.lookup(token.macro_epoch, token.spelling)
-        if bindings is None:
-            raise ValueError("macro invocation name has no canonical epoch binding")
-        expected: dict[MacroExpansionArmID, GuardID] = {}
-        for ordinal, binding in enumerate(bindings):
-            guard = arena.and_(active_guard, binding.guard)
-            if arena.satisfiable(guard) is Proof.NO:
-                continue
-            projected = macro_binding_replacement(tokens, offset, binding.value, ordinal)
-            if projected is None:
-                continue
-            arm_id = MacroExpansionArmID(token.origin, token.macro_epoch,
-                                         token.spelling, ordinal)
-            expected[arm_id] = guard
-            if token_epochs is not None:
-                for replacement_token in projected.tokens:
-                    token_epochs[replacement_token.origin] = replacement_token.macro_epoch
-            if not isinstance(binding.value, (
-                    UndefinedMacroValue, ExternalMacroUndefinedValue, UnknownMacroValue)):
-                replacements[arm_id] = projected.tokens
-        if not expected:
-            raise ValueError("macro invocation has no applicable canonical binding")
-        proven[key] = expected
-        stacks[key] = (*stack, token.spelling)
-        visiting.remove(key)
-
     for key in records:
-        resolve(key)
+        _resolve_macro_invocation(
+            key, records, events, snapshots, arena, token_epochs,
+            proven, replacements, stacks, visiting)
     return {macro_invocation_key(next(iter(arms))): arms
             for arms in proven.values()}
+
+
+def _resolve_macro_invocation(
+    key: tuple[OriginID, str],
+    records: dict[tuple[OriginID, str], SourceMacroInvocation],
+    events: dict[OriginID, SourceEvent],
+    snapshots: SourceMacroEnvironmentIndex,
+    arena: GuardArena,
+    token_epochs: dict[OriginID, MacroEpochID] | None,
+    proven: dict[tuple[OriginID, str], dict[MacroExpansionArmID, GuardID]],
+    replacements: dict[MacroExpansionArmID, tuple[SourceToken, ...]],
+    stacks: dict[tuple[OriginID, str], tuple[str, ...]],
+    visiting: set[tuple[OriginID, str]],
+) -> None:
+    if key in proven:
+        return
+    if key in visiting:
+        raise ValueError("macro invocation provenance contains a parent cycle")
+    invocation = records.get(key)
+    if invocation is None:
+        raise ValueError("macro invocation has no independent source evidence")
+    visiting.add(key)
+    context = invocation.context
+    stack: tuple[str, ...]
+    if isinstance(context, SourceMacroInvocationRoot):
+        event = events.get(context.event_origin)
+        if event is None or not isinstance(event.payload, SourceTextEvent):
+            raise ValueError("macro invocation has no source text event")
+        tokens, active_guard, stack = event.payload.tokens, event.guard, ()
+    elif isinstance(context, MacroExpansionArmID):
+        parent_key = (context.invocation_origin, context.macro_name)
+        _resolve_macro_invocation(
+            parent_key, records, events, snapshots, arena, token_epochs,
+            proven, replacements, stacks, visiting)
+        parent_arms = proven[parent_key]
+        if context not in parent_arms or context not in replacements:
+            raise ValueError("macro invocation has no rescan-capable parent binding")
+        tokens = replacements[context]
+        active_guard = parent_arms[context]
+        stack = stacks[parent_key]
+    else:
+        raise ValueError("macro invocation has an invalid source context")
+    offset = invocation.token_offset
+    if (type(offset) is not int or offset < 0 or offset >= len(tokens)
+            or tokens[offset].origin != invocation.invocation_origin
+            or tokens[offset].spelling != invocation.macro_name):
+        raise ValueError("macro invocation token differs from its source context")
+    token = tokens[offset]
+    if token.spelling in stack:
+        raise ValueError("macro invocation violates recursive rescan exclusion")
+    if not snapshots.contains(token.macro_epoch):
+        raise ValueError("macro invocation has no canonical epoch snapshot")
+    bindings = snapshots.lookup(token.macro_epoch, token.spelling)
+    if bindings is None:
+        raise ValueError("macro invocation name has no canonical epoch binding")
+    expected: dict[MacroExpansionArmID, GuardID] = {}
+    for ordinal, binding in enumerate(bindings):
+        guard = arena.and_(active_guard, binding.guard)
+        if arena.satisfiable(guard) is Proof.NO:
+            continue
+        projected = macro_binding_replacement(tokens, offset, binding.value, ordinal)
+        if projected is None:
+            continue
+        arm_id = MacroExpansionArmID(token.origin, token.macro_epoch,
+                                     token.spelling, ordinal)
+        expected[arm_id] = guard
+        if token_epochs is not None:
+            for replacement_token in projected.tokens:
+                token_epochs[replacement_token.origin] = replacement_token.macro_epoch
+        if not isinstance(binding.value, (
+                UndefinedMacroValue, ExternalMacroUndefinedValue, UnknownMacroValue)):
+            replacements[arm_id] = projected.tokens
+    if not expected:
+        raise ValueError("macro invocation has no applicable canonical binding")
+    proven[key] = expected
+    stacks[key] = (*stack, token.spelling)
+    visiting.remove(key)
+
+
+def _visit_ordered_events(
+    file: SourceFile,
+    expansion: object,
+    file_map: dict[FileID, SourceFile],
+    active: set[tuple],
+) -> Iterator[SourceEvent]:
+    identity = (file.file_id, expansion)
+    if identity in active:
+        raise ValueError("macro source evidence contains an include cycle")
+    active.add(identity)
+    skipped: set[OriginID] = set()
+    for event in file.events:
+        if expansion is not None and event.origin.expansion_id != expansion:
+            continue
+        if event.origin in skipped and isinstance(event.payload, SourceTextEvent):
+            skipped.remove(event.origin)
+            continue
+        yield event
+        if isinstance(event.payload, (SourceMacroDefineEvent, SourceMacroUndefEvent)):
+            skipped.add(event.origin)
+        elif isinstance(event.payload, SourceIncludeEvent):
+            skipped.add(event.origin)
+            child = file_map.get(event.payload.included_file)
+            if child is not None:
+                yield from _visit_ordered_events(child, event.payload.expansion_id, file_map, active)
+    active.remove(identity)
 
 
 def _ordered_events(files: tuple[SourceFile, ...]) -> Iterator[SourceEvent]:
@@ -233,31 +277,8 @@ def _ordered_events(files: tuple[SourceFile, ...]) -> Iterator[SourceEvent]:
     if len(file_map) != len(files):
         raise ValueError("macro source evidence repeats a source file")
     active: set[tuple] = set()
-
-    def visit(file: SourceFile, expansion: object = None) -> Iterator[SourceEvent]:
-        identity = (file.file_id, expansion)
-        if identity in active:
-            raise ValueError("macro source evidence contains an include cycle")
-        active.add(identity)
-        skipped: set[OriginID] = set()
-        for event in file.events:
-            if expansion is not None and event.origin.expansion_id != expansion:
-                continue
-            if event.origin in skipped and isinstance(event.payload, SourceTextEvent):
-                skipped.remove(event.origin)
-                continue
-            yield event
-            if isinstance(event.payload, (SourceMacroDefineEvent, SourceMacroUndefEvent)):
-                skipped.add(event.origin)
-            elif isinstance(event.payload, SourceIncludeEvent):
-                skipped.add(event.origin)
-                child = file_map.get(event.payload.included_file)
-                if child is not None:
-                    yield from visit(child, event.payload.expansion_id)
-        active.remove(identity)
-
     if files:
-        yield from visit(files[0])
+        yield from _visit_ordered_events(files[0], None, file_map, active)
 
 
 def _validate_macro_epochs(

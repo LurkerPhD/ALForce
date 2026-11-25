@@ -1365,110 +1365,117 @@ def build_source_program(
             native_slot_sources.append((slot, projected[0]))
         return projected[0]
 
+    def _visit_owned_expression(
+        owner: object, field_name: str, owned_slots: tuple[GuardedNativeExpressionSlot, ...],
+        item: object, path: tuple[str | int, ...], guard: GuardID,
+        structural_path: tuple[str | int, ...], arm_path: tuple[SourceArmPathEntry, ...],
+    ) -> SourceSyntaxValue:
+        matches = tuple(slot for slot in owned_slots
+                        if slot.slot.field_path == path)
+        if matches:
+            if len(matches) != 1:
+                raise ValueError("dimension field path has multiple native expression slots")
+            guarded_slot = matches[0]
+            slot = guarded_slot.slot
+            expected_value: object
+            if (field_name == "dimension"
+                    or field_name == "proc_param_dims"
+                    and isinstance(owner, InterfaceBlock)):
+                if isinstance(slot.projected, Literal) and slot.projected.lit_type == "INTEGER":
+                    expected_value = int(slot.projected.value)
+                elif isinstance(slot.projected, Identifier):
+                    expected_value = slot.projected.name
+                elif (isinstance(slot.projected, UnaryOp)
+                      and slot.projected.op in ("-", "+")
+                      and isinstance(slot.projected.operand, Literal)
+                      and slot.projected.operand.lit_type == "INTEGER"):
+                    operand = int(slot.projected.operand.value)
+                    expected_value = -operand if slot.projected.op == "-" else operand
+                else:
+                    raise ValueError(
+                        "dimension native slot has no scalar compatibility value")
+            elif field_name == "message" and isinstance(owner, Stop):
+                if not isinstance(slot.projected, Literal):
+                    raise ValueError("STOP message native slot is not a literal")
+                literal_type = (slot.projected.lit_type or "").upper()
+                if literal_type == "INTEGER":
+                    expected_value = str(slot.projected.value)
+                elif literal_type in ("CHARACTER", "STRING"):
+                    spelling = str(slot.projected.value)
+                    quote_index = min((index for index, char in enumerate(spelling)
+                                       if char in "'\""), default=-1)
+                    if quote_index < 0 or len(spelling) <= quote_index + 1:
+                        raise ValueError("STOP message literal has no quote delimiters")
+                    quote = spelling[quote_index]
+                    if spelling[-1] != quote:
+                        raise ValueError("STOP message literal has mismatched delimiters")
+                    expected_value = spelling[quote_index + 1:-1].replace(
+                        quote + quote, quote)
+                else:
+                    raise ValueError("STOP message slot has an unsupported literal type")
+            elif (isinstance(owner, IoStatement)
+                  and field_name in owner.__dataclass_fields__
+                  and isinstance(slot.projected, ASTNode)):
+                expected_value = ast_node_to_dict(slot.projected)
+            else:
+                raise ValueError("native expression slot has an unregistered owner field")
+            if item != expected_value:
+                raise ValueError(
+                    f"native expression differs from its exact AST field {field_name}")
+            if id(guarded_slot) in consumed_native_slot_ids:
+                raise ValueError("native expression field slot was consumed more than once")
+            if canonical_arm_path(guarded_slot.outer_arm_path) != arm_path:
+                raise ValueError(
+                    "native expression field slot has a different inherited arm path")
+            if (not same_guard(guarded_slot.outer_guard, guard)
+                    or not same_guard(slot.active_guard, guard)):
+                raise ValueError("native expression field slot guard differs from its AST owner")
+            if slot.activation.source_id != dag.source_id:
+                raise ValueError(
+                    "native expression activation belongs to a different SourceID")
+            for source_path in slot.source_paths:
+                for entry in source_path:
+                    if not source_arm_path_is_owned(entry):
+                        raise ValueError(
+                            "native expression field slot contains a foreign source arm path")
+            projected, native_nodes = _native_syntax_values(
+                (slot.native_result,), dag, guarded_slot.outer_guard, proof_arena,
+                root_paths=(structural_path,), dag_index=dag_index)
+            for native_node in native_nodes:
+                if native_node.node_id in nodes:
+                    raise ValueError(
+                        "native expression field slot repeats a SourceNode identity")
+                nodes[native_node.node_id] = native_node
+            consumed_native_slots.append(guarded_slot)
+            consumed_native_slot_ids.add(id(guarded_slot))
+            if native_slot_sources is not None:
+                native_slot_sources.append((guarded_slot, projected[0]))
+            if not isinstance(projected[0], SourceChild):
+                raise TypeError("dimension bound must project to a SourceNode")
+            return projected[0]
+        if isinstance(item, (list, tuple)):
+            return SourceSequenceValue(tuple(
+                _visit_owned_expression(
+                    owner, field_name, owned_slots, child, (*path, index),
+                    guard, structural_path, arm_path)
+                for index, child in enumerate(item)))
+        if isinstance(item, Mapping) and "__type__" not in item:
+            return SourceMappingValue(tuple(
+                SourceMappingEntry(str(key), _visit_owned_expression(
+                    owner, field_name, owned_slots, child, (*path, str(key)),
+                    guard, structural_path, arm_path))
+                for key, child in item.items()))
+        return syntax_value(item, guard, (*structural_path, *path),
+                            resolve_origin(owner, None), arm_path)
+
     def native_owned_expression_value(
         owner: object, field_name: str, value: object, guard: GuardID,
         structural_path: tuple[str | int, ...],
         arm_path: tuple[SourceArmPathEntry, ...],
     ) -> SourceSyntaxValue:
         owned_slots = tuple(native_slots_by_owner_field.get((id(owner), field_name), ()))
-
-        def visit(item: object, path: tuple[str | int, ...]) -> SourceSyntaxValue:
-            matches = tuple(slot for slot in owned_slots
-                            if slot.slot.field_path == path)
-            if matches:
-                if len(matches) != 1:
-                    raise ValueError("dimension field path has multiple native expression slots")
-                guarded_slot = matches[0]
-                slot = guarded_slot.slot
-                expected_value: object
-                if (field_name == "dimension"
-                        or field_name == "proc_param_dims"
-                        and isinstance(owner, InterfaceBlock)):
-                    if isinstance(slot.projected, Literal) and slot.projected.lit_type == "INTEGER":
-                        expected_value = int(slot.projected.value)
-                    elif isinstance(slot.projected, Identifier):
-                        expected_value = slot.projected.name
-                    elif (isinstance(slot.projected, UnaryOp)
-                          and slot.projected.op in ("-", "+")
-                          and isinstance(slot.projected.operand, Literal)
-                          and slot.projected.operand.lit_type == "INTEGER"):
-                        operand = int(slot.projected.operand.value)
-                        expected_value = -operand if slot.projected.op == "-" else operand
-                    else:
-                        raise ValueError(
-                            "dimension native slot has no scalar compatibility value")
-                elif field_name == "message" and isinstance(owner, Stop):
-                    if not isinstance(slot.projected, Literal):
-                        raise ValueError("STOP message native slot is not a literal")
-                    literal_type = (slot.projected.lit_type or "").upper()
-                    if literal_type == "INTEGER":
-                        expected_value = str(slot.projected.value)
-                    elif literal_type in ("CHARACTER", "STRING"):
-                        spelling = str(slot.projected.value)
-                        quote_index = min((index for index, char in enumerate(spelling)
-                                           if char in "'\""), default=-1)
-                        if quote_index < 0 or len(spelling) <= quote_index + 1:
-                            raise ValueError("STOP message literal has no quote delimiters")
-                        quote = spelling[quote_index]
-                        if spelling[-1] != quote:
-                            raise ValueError("STOP message literal has mismatched delimiters")
-                        expected_value = spelling[quote_index + 1:-1].replace(
-                            quote + quote, quote)
-                    else:
-                        raise ValueError("STOP message slot has an unsupported literal type")
-                elif (isinstance(owner, IoStatement)
-                      and field_name in owner.__dataclass_fields__
-                      and isinstance(slot.projected, ASTNode)):
-                    expected_value = ast_node_to_dict(slot.projected)
-                else:
-                    raise ValueError("native expression slot has an unregistered owner field")
-                if item != expected_value:
-                    raise ValueError(
-                        f"native expression differs from its exact AST field {field_name}")
-                if id(guarded_slot) in consumed_native_slot_ids:
-                    raise ValueError("native expression field slot was consumed more than once")
-                if canonical_arm_path(guarded_slot.outer_arm_path) != arm_path:
-                    raise ValueError(
-                        "native expression field slot has a different inherited arm path")
-                if (not same_guard(guarded_slot.outer_guard, guard)
-                        or not same_guard(slot.active_guard, guard)):
-                    raise ValueError("native expression field slot guard differs from its AST owner")
-                if slot.activation.source_id != dag.source_id:
-                    raise ValueError(
-                        "native expression activation belongs to a different SourceID")
-                for source_path in slot.source_paths:
-                    for entry in source_path:
-                        if not source_arm_path_is_owned(entry):
-                            raise ValueError(
-                                "native expression field slot contains a foreign source arm path")
-                projected, native_nodes = _native_syntax_values(
-                    (slot.native_result,), dag, guarded_slot.outer_guard, proof_arena,
-                    root_paths=(structural_path,), dag_index=dag_index)
-                for native_node in native_nodes:
-                    if native_node.node_id in nodes:
-                        raise ValueError(
-                            "native expression field slot repeats a SourceNode identity")
-                    nodes[native_node.node_id] = native_node
-                consumed_native_slots.append(guarded_slot)
-                consumed_native_slot_ids.add(id(guarded_slot))
-                if native_slot_sources is not None:
-                    native_slot_sources.append((guarded_slot, projected[0]))
-                if not isinstance(projected[0], SourceChild):
-                    raise TypeError("dimension bound must project to a SourceNode")
-                return projected[0]
-            if isinstance(item, (list, tuple)):
-                return SourceSequenceValue(tuple(
-                    visit(child, (*path, index))
-                    for index, child in enumerate(item)))
-            if isinstance(item, Mapping) and "__type__" not in item:
-                return SourceMappingValue(tuple(
-                    SourceMappingEntry(str(key), visit(
-                        child, (*path, str(key))))
-                    for key, child in item.items()))
-            return syntax_value(item, guard, (*structural_path, *path),
-                                resolve_origin(owner, None), arm_path)
-
-        return visit(value, ())
+        return _visit_owned_expression(
+            owner, field_name, owned_slots, value, (), guard, structural_path, arm_path)
 
     def native_expression_list_value(
         owner: object, value: object, guard: GuardID,
@@ -2539,6 +2546,37 @@ def build_source_program(
         bundle.macro_epochs, bundle.diagnostics, bundle.guard_domain,
         dag.macro_invocations, dag.normalization)
     validate_source_program(program, syntax.guard_domain, _verified_canonical_dag=dag)
+    # Break closure reference cycles across local scratch containers before returning.
+    nodes.clear()
+    ast_object_nodes.clear()
+    native_slots_by_projected.clear()
+    native_slots_by_owner_field.clear()
+    native_owned_fields_by_owner.clear()
+    native_list_slots_by_owner.clear()
+    native_list_slots_by_owner_field.clear()
+    native_selector_slots_by_owner.clear()
+    serialized_slot_ast_cache.clear()
+    if serialized_slots_by_type is not None:
+        serialized_slots_by_type.clear()
+    consumed_native_slots.clear()
+    consumed_native_slot_ids.clear()
+    native_slot_values.clear()
+    consumed_native_selector_slots.clear()
+    consumed_native_selector_slot_ids.clear()
+    consumed_native_list_slots.clear()
+    consumed_native_list_slot_ids.clear()
+    origins_by_line.clear()
+    all_origins_by_line.clear()
+    token_indices_by_origin.clear()
+    token_indices_by_line.clear()
+    unique_native_slots_by_slot.clear()
+    unique_native_list_slots_by_slot.clear()
+    source_arm_path_guards.clear()
+    source_arm_guards.clear()
+    file_roots.clear()
+    nodes_by_id.clear()
+    roots_list.clear()
+    arm_owner.clear()
     return program
 
 

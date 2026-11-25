@@ -144,52 +144,47 @@ def _epoch_ids(root: Any) -> tuple[source.MacroEpochID, ...]:
     return tuple(epoch.epoch_id for epoch in root.macro_epochs)
 
 
-def source_checkpoint_to_data(root: Any) -> dict[str, Any]:
-    """Encode each full shared structure once; IDs are not replaced by hashes."""
-    if type(root) not in _ROOTS:
-        raise TypeError("unregistered source checkpoint root")
-    owner = list(root.source_id.key)
-    epochs = _epoch_ids(root)
-    rows: list[dict[str, Any]] = []
-    canonical: dict[Any, int] = {}
-    objects: dict[int, tuple[object, dict[str, Any]]] = {}
-    active: set[int] = set()
-    epoch_ref = {"record": "SourceEpochRegistryRef"}
-    objects_get = objects.get
-    canonical_get = canonical.get
-    rows_append = rows.append
-    info_get = _RECORD_ENCODE_INFO.get
-    primitives = _PRIMITIVE_TYPES
+class _CheckpointEncoder:
+    __slots__ = ("epochs", "rows", "canonical", "objects", "active", "epoch_ref")
 
-    def encode(value: Any) -> Any:
+    def __init__(self, epochs: tuple[source.MacroEpochID, ...]) -> None:
+        self.epochs = epochs
+        self.rows: list[dict[str, Any]] = []
+        self.canonical: dict[Any, int] = {}
+        self.objects: dict[int, tuple[object, dict[str, Any]]] = {}
+        self.active: set[int] = set()
+        self.epoch_ref: dict[str, str] = {"record": "SourceEpochRegistryRef"}
+
+    def encode(self, value: Any) -> Any:
+        primitives = _PRIMITIVE_TYPES
         vtype = type(value)
         if value is None or vtype in primitives:
             return value
         if vtype is tuple:
-            return [encode(item) for item in value]
+            return [self.encode(item) for item in value]
         if vtype is identities.GuardID:
             ek = value.expression_key
             if ek == ("true",):
                 return {"record": "GuardID", "expression_key": ["true"]}
             return {"record": "GuardID", "expression_key": [
-                item if type(item) in primitives else encode(item) for item in ek
+                item if type(item) in primitives else self.encode(item) for item in ek
             ]}
         if vtype is source.SourceScalarValue:
             return {"record": "SourceScalarValue", "value": value.value}
         if vtype is source.NoSourceValue:
             return {"record": "NoSourceValue"}
         if vtype is source.SourceChild:
-            return {"record": "SourceChild", "node_id": encode(value.node_id)}
+            return {"record": "SourceChild", "node_id": self.encode(value.node_id)}
         if vtype is identities.NodeID:
             return {
                 "record": "NodeID",
-                "origin": encode(value.origin),
+                "origin": self.encode(value.origin),
                 "structural_path": list(value.structural_path),
             }
         if vtype is source.SourceTokenSlice:
             return {
                 "record": "SourceTokenSlice",
-                "token": encode(value.token),
+                "token": self.encode(value.token),
                 "start": value.start,
                 "end": value.end,
             }
@@ -197,27 +192,28 @@ def source_checkpoint_to_data(root: Any) -> dict[str, Any]:
             return {
                 "record": "SourceNameSyntax",
                 "spelling": value.spelling,
-                "source_slices": [encode(s) for s in value.source_slices],
+                "source_slices": [self.encode(s) for s in value.source_slices],
             }
         if vtype is source.SourceField:
             return {
                 "record": "SourceField",
                 "field_key": list(value.field_key),
                 "name": {"record": "SourceFieldName", "value": value.name.value},
-                "items": [encode(it) for it in value.items],
+                "items": [self.encode(it) for it in value.items],
             }
         if vtype is source.SourceSequenceValue:
-            return {"record": "SourceSequenceValue", "items": [encode(it) for it in value.items]}
+            return {"record": "SourceSequenceValue", "items": [self.encode(it) for it in value.items]}
         if vtype is source.SourceTextEvent:
-            return {"record": "SourceTextEvent", "tokens": [encode(t) for t in value.tokens]}
+            return {"record": "SourceTextEvent", "tokens": [self.encode(t) for t in value.tokens]}
         if vtype is source.SourceEvent:
             return {
                 "record": "SourceEvent",
-                "origin": encode(value.origin),
-                "guard": encode(value.guard),
-                "macro_epoch": encode(value.macro_epoch),
-                "payload": encode(value.payload),
+                "origin": self.encode(value.origin),
+                "guard": self.encode(value.guard),
+                "macro_epoch": self.encode(value.macro_epoch),
+                "payload": self.encode(value.payload),
             }
+        active = self.active
         if vtype is source.SourceNode:
             obj_id = id(value)
             if obj_id in active:
@@ -225,18 +221,22 @@ def source_checkpoint_to_data(root: Any) -> dict[str, Any]:
             active.add(obj_id)
             rec_sn = {
                 "record": "SourceNode",
-                "node_id": encode(value.node_id),
+                "node_id": self.encode(value.node_id),
                 "kind": {"record": "SourceNodeKind", "value": value.kind.value},
-                "origin": encode(value.origin),
-                "source_guard": encode(value.source_guard),
-                "fields": [encode(f) for f in value.fields],
+                "origin": self.encode(value.origin),
+                "source_guard": self.encode(value.source_guard),
+                "fields": [self.encode(f) for f in value.fields],
                 "syntax_class": {"record": "SourceSyntaxClass", "value": value.syntax_class.value},
             }
             active.remove(obj_id)
             return rec_sn
-        info = info_get(vtype)
+        info = _RECORD_ENCODE_INFO.get(vtype)
         if info is not None:
             kind, is_shared, is_epoch_owner, getters = info
+            objects = self.objects
+            objects_get = objects.get
+            canonical = self.canonical
+            canonical_get = canonical.get
             obj_id = id(value)
             if is_shared:
                 cached = objects_get(obj_id)
@@ -261,11 +261,11 @@ def source_checkpoint_to_data(root: Any) -> dict[str, Any]:
             elif vtype is identities.OriginID:
                 active.add(obj_id)
                 c_fid = objects_get(id(value.file_id))
-                fid_r = c_fid[1] if c_fid is not None else encode(value.file_id)
+                fid_r = c_fid[1] if c_fid is not None else self.encode(value.file_id)
                 c_ss = objects_get(id(value.source_span))
-                sspan_r = c_ss[1] if c_ss is not None else encode(value.source_span)
+                sspan_r = c_ss[1] if c_ss is not None else self.encode(value.source_span)
                 c_eid = objects_get(id(value.expansion_id))
-                eid_r = c_eid[1] if c_eid is not None else encode(value.expansion_id)
+                eid_r = c_eid[1] if c_eid is not None else self.encode(value.expansion_id)
                 active.remove(obj_id)
                 canon_key = (vtype, fid_r["index"], sspan_r["index"], eid_r["index"])
                 index = canonical_get(canon_key)
@@ -282,11 +282,11 @@ def source_checkpoint_to_data(root: Any) -> dict[str, Any]:
             elif vtype is source.SourceToken:
                 active.add(obj_id)
                 c_orig = objects_get(id(value.origin))
-                orig_r = c_orig[1] if c_orig is not None else encode(value.origin)
+                orig_r = c_orig[1] if c_orig is not None else self.encode(value.origin)
                 c_mep = objects_get(id(value.macro_epoch))
-                mep_r = c_mep[1] if c_mep is not None else encode(value.macro_epoch)
+                mep_r = c_mep[1] if c_mep is not None else self.encode(value.macro_epoch)
                 if value.contributing_origins:
-                    contrib_r = [encode(c) for c in value.contributing_origins]
+                    contrib_r = [self.encode(c) for c in value.contributing_origins]
                     contrib_key: tuple[int, ...] = tuple(c["index"] for c in contrib_r)
                 else:
                     contrib_r = []
@@ -324,20 +324,20 @@ def source_checkpoint_to_data(root: Any) -> dict[str, Any]:
                 for fname, getter in getters:
                     member = getter(value)
                     if fname == "epoch_ids" and is_epoch_owner:
-                        if member != epochs:
+                        if member != self.epochs:
                             raise ValueError("source file/DAG has a different canonical epoch registry")
-                        record[fname] = epoch_ref
+                        record[fname] = self.epoch_ref
                     else:
-                        record[fname] = encode(member)
+                        record[fname] = self.encode(member)
                 active.remove(obj_id)
                 if not is_shared:
                     return record
                 canon_key = (vtype, value)
                 index = canonical_get(canon_key)
             if index is None:
-                index = len(rows)
+                index = len(self.rows)
                 canonical[canon_key] = index
-                rows_append(record)
+                self.rows.append(record)
             reference = {"record": "SourceRef", "kind": kind, "index": index}
             objects[obj_id] = (value, reference)
             return reference
@@ -347,41 +347,43 @@ def source_checkpoint_to_data(root: Any) -> dict[str, Any]:
             raise TypeError(f"unregistered source checkpoint record {vtype.__name__}")
         raise TypeError(f"unsupported source checkpoint value {vtype.__name__}")
 
-    encoded_epochs = [encode(epoch) for epoch in epochs]
-    result = encode(root)
-    result["checkpoint"] = {"version": 1, "source": owner, "epochs": encoded_epochs, "records": rows}
+
+def source_checkpoint_to_data(root: Any) -> dict[str, Any]:
+    """Encode each full shared structure once; IDs are not replaced by hashes."""
+    if type(root) not in _ROOTS:
+        raise TypeError("unregistered source checkpoint root")
+    owner = list(root.source_id.key)
+    epochs = _epoch_ids(root)
+    enc = _CheckpointEncoder(epochs)
+    encoded_epochs = [enc.encode(epoch) for epoch in epochs]
+    result = enc.encode(root)
+    result["checkpoint"] = {"version": 1, "source": owner, "epochs": encoded_epochs, "records": enc.rows}
     return result
 
 
-def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> Any:
-    """Decode one topological, source-owned graph; no inline legacy fallback."""
-    if (not isinstance(data, dict) or expected_root not in _ROOTS
-            or data.get("record") != expected_root.__name__):
-        raise ValueError("unregistered or incorrect source checkpoint root")
-    metadata = data.get("checkpoint")
-    if not isinstance(metadata, dict) or metadata.keys() != _META_KEYS:
-        raise ValueError("source checkpoint has no closed reference metadata")
-    if type(metadata["version"]) is not int or metadata["version"] != 1:
-        raise ValueError("unsupported source checkpoint version")
-    owner, rows = metadata["source"], metadata["records"]
-    if not isinstance(owner, list) or any(type(part) not in (str, int) for part in owner):
-        raise ValueError("malformed source checkpoint scope")
-    if not isinstance(rows, list) or not isinstance(metadata["epochs"], list):
-        raise ValueError("source checkpoint tables must be ordered arrays")
-    values: list[Any] = []
-    current_limit = 0
-    epoch_ids: tuple[source.MacroEpochID, ...] = ()
-    seen: set[Any] = set()
+def _guard_part(value: Any) -> Any:
+    if isinstance(value, list):
+        return tuple(_guard_part(part) for part in value)
+    if type(value) in (str, int):
+        return value
+    raise ValueError("malformed GuardID expression key")
 
-    def guard_part(value: Any) -> Any:
-        if isinstance(value, list):
-            return tuple(guard_part(part) for part in value)
-        if type(value) in (str, int):
-            return value
-        raise ValueError("malformed GuardID expression key")
 
-    def decode(value: Any, spec: tuple[str, Any], defining: bool = False) -> Any:
+class _CheckpointDecoder:
+    __slots__ = ("owner", "values", "current_limit", "epoch_ids", "seen", "seen_fast", "has_inline_shared")
+
+    def __init__(self, owner: list[Any]) -> None:
+        self.owner = owner
+        self.values: list[Any] = []
+        self.current_limit = 0
+        self.epoch_ids: tuple[source.MacroEpochID, ...] = ()
+        self.seen: set[Any] = set()
+        self.seen_fast: set[Any] = set()
+        self.has_inline_shared = False
+
+    def decode(self, value: Any, spec: tuple[str, Any], defining: bool = False) -> Any:
         tag, payload = spec
+        owner = self.owner
         if isinstance(value, dict):
             rec_tag = value.get("record")
             if rec_tag == "SourceRef":
@@ -393,9 +395,9 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
                 else:
                     raise ValueError("source reference belongs to a different source scope")
                 index = value["index"]
-                if type(index) is not int or index < 0 or index >= current_limit:
+                if type(index) is not int or index < 0 or index >= self.current_limit:
                     raise ValueError("source reference is missing, forward or cyclic")
-                target = values[index]
+                target = self.values[index]
                 target_type = type(target)
                 if target_type.__name__ != value["kind"]:
                     raise ValueError("source reference has an incorrect record kind")
@@ -421,7 +423,7 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
                     or tag != "epoch_tuple"
                 ):
                     raise ValueError("incorrect source epoch registry reference")
-                return epoch_ids
+                return self.epoch_ids
         if tag == "union":
             allows_none, record_map, prim_set, tuple_specs, _candidates = payload
             if value is None and allows_none:
@@ -429,7 +431,7 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
             if isinstance(value, dict):
                 sub_spec = record_map.get(str(value.get("record", "")))
                 if sub_spec is not None:
-                    return decode(value, sub_spec)
+                    return self.decode(value, sub_spec)
             else:
                 vtype = type(value)
                 for candidate in prim_set:
@@ -437,22 +439,22 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
                         return value
                 if isinstance(value, list):
                     for tspec in tuple_specs:
-                        return decode(value, tspec)
+                        return self.decode(value, tspec)
             raise ValueError("unregistered source checkpoint union tag")
         if tag == "epoch_tuple":
             if not isinstance(value, list):
                 raise ValueError("source checkpoint tuple is not an array")
-            return tuple(decode(part, payload) for part in value)
+            return tuple(self.decode(part, payload) for part in value)
         if tag == "var_tuple":
             if not isinstance(value, list):
                 raise ValueError("source checkpoint tuple is not an array")
-            return tuple(decode(part, payload) for part in value)
+            return tuple(self.decode(part, payload) for part in value)
         if tag == "fixed_tuple":
             if not isinstance(value, list):
                 raise ValueError("source checkpoint tuple is not an array")
             if len(value) != len(payload):
                 raise ValueError("source checkpoint tuple has incorrect arity")
-            return tuple(decode(part, sub_spec) for part, sub_spec in zip(value, payload, strict=True))
+            return tuple(self.decode(part, sub_spec) for part, sub_spec in zip(value, payload, strict=True))
         if tag == "enum":
             if not isinstance(value, dict) or value.keys() != _ENUM_KEYS or value["record"] != payload.__name__:
                 raise ValueError("malformed source checkpoint enum")
@@ -464,7 +466,7 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
                 actual = set(value) - {"record"}
                 wanted = {"expression_key"}
                 raise ValueError(f"malformed GuardID: missing={sorted(wanted - actual)}, extra={sorted(actual - wanted)}")
-            return identities.GuardID(guard_part(value["expression_key"]))
+            return identities.GuardID(_guard_part(value["expression_key"]))
         if tag == "record_cls":
             record_type = payload
             record_name, is_shared, rec_wanted, field_specs = _RECORD_FIELD_SPECS[record_type]
@@ -476,7 +478,7 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
                 actual = set(value) - {"record"}
                 wanted_set = set(rec_wanted)
                 raise ValueError(f"malformed {record_name}: missing={sorted(wanted_set - actual)}, extra={sorted(actual - wanted_set)}")
-            return record_type(*(decode(value[fname], fspec) for fname, fspec in field_specs))
+            return record_type(*(self.decode(value[fname], fspec) for fname, fspec in field_specs))
         if tag == "unregistered_dataclass":
             raise ValueError("unregistered source checkpoint record")
         if tag == "none" and value is None:
@@ -485,30 +487,63 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
             return value
         raise ValueError("incorrect source checkpoint primitive field")
 
-    has_inline_shared = False
-    seen_fast: set[Any] = set()
-
-    def _resolve_ref_idx(ref: Any, expected_cls: type, expected_kind: str) -> tuple[Any, int]:
-        nonlocal has_inline_shared
+    def resolve_ref_idx(self, ref: Any, expected_cls: type, expected_kind: str) -> tuple[Any, int]:
         if isinstance(ref, dict) and ref.get("record") == "SourceRef":
             rkeys = ref.keys()
-            if not (rkeys == _COMPACT_SOURCE_REF_KEYS or (rkeys == _SOURCE_REF_KEYS and ref["source"] == owner)):
+            if not (rkeys == _COMPACT_SOURCE_REF_KEYS or (rkeys == _SOURCE_REF_KEYS and ref["source"] == self.owner)):
                 raise ValueError("source reference belongs to a different source scope")
             index = ref["index"]
-            if type(index) is not int or index < 0 or index >= current_limit:
+            if type(index) is not int or index < 0 or index >= self.current_limit:
                 raise ValueError("source reference is missing, forward or cyclic")
-            target = values[index]
+            target = self.values[index]
             if type(target).__name__ != ref["kind"]:
                 raise ValueError("source reference has an incorrect record kind")
             if type(target) is not expected_cls or ref["kind"] != expected_kind:
                 raise ValueError("source reference has an incorrect field type")
             return target, index
-        if not has_inline_shared:
-            has_inline_shared = True
-            for existing in values:
+        if not self.has_inline_shared:
+            self.has_inline_shared = True
+            seen = self.seen
+            for existing in self.values:
                 seen.add((type(existing), existing))
-        return decode(ref, ("record_cls", expected_cls)), -1
+        return self.decode(ref, ("record_cls", expected_cls)), -1
 
+
+def _validate_checkpoint_bundle(
+    bundle: source.SourceEventBundle,
+    epoch_ids: tuple[source.MacroEpochID, ...],
+) -> None:
+    from src.hir.source_epochs import source_identity_from_files
+    from src.hir.source_macro_provenance import _validate_macro_epochs
+    from src.hir.guards import GuardArena
+
+    if any(file.source_id != bundle.source_id or file.epoch_ids != epoch_ids for file in bundle.files):
+        raise ValueError("source event files differ from the canonical source/epoch registry")
+    if tuple(epoch.epoch_id for epoch in bundle.macro_epochs) != epoch_ids:
+        raise ValueError("source bundle has a different canonical epoch registry")
+    _validate_macro_epochs(bundle.files, bundle.macro_epochs, GuardArena.from_snapshot(bundle.guard_domain))
+    if bundle.source_id != source_identity_from_files(
+            bundle.files, bool(bundle.source_id.key and bundle.source_id.key[0] == "source-file")):
+        raise ValueError("source scope differs from independent physical source contents")
+
+
+def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> Any:
+    """Decode one topological, source-owned graph; no inline legacy fallback."""
+    if (not isinstance(data, dict) or expected_root not in _ROOTS
+            or data.get("record") != expected_root.__name__):
+        raise ValueError("unregistered or incorrect source checkpoint root")
+    metadata = data.get("checkpoint")
+    if not isinstance(metadata, dict) or metadata.keys() != _META_KEYS:
+        raise ValueError("source checkpoint has no closed reference metadata")
+    if type(metadata["version"]) is not int or metadata["version"] != 1:
+        raise ValueError("unsupported source checkpoint version")
+    owner, rows = metadata["source"], metadata["records"]
+    if not isinstance(owner, list) or any(type(part) not in (str, int) for part in owner):
+        raise ValueError("malformed source checkpoint scope")
+    if not isinstance(rows, list) or not isinstance(metadata["epochs"], list):
+        raise ValueError("source checkpoint tables must be ordered arrays")
+
+    dec = _CheckpointDecoder(owner)
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError("unregistered shared source checkpoint record")
@@ -521,28 +556,28 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
             sl, sc, el, ec = row["start_line"], row["start_column"], row["end_line"], row["end_column"]
             if type(sl) is int and type(sc) is int and type(el) is int and type(ec) is int:
                 decoded: Any = identities.SourceSpan(sl, sc, el, ec)
-                if not has_inline_shared:
+                if not dec.has_inline_shared:
                     fast_key = (row_cls, sl, sc, el, ec)
             else:
-                decoded = decode(row, ("record_cls", row_cls), defining=True)
+                decoded = dec.decode(row, ("record_cls", row_cls), defining=True)
         elif row_kind == "OriginID" and row.keys() == _ORIGIN_KEYS:
-            fid, fid_i = _resolve_ref_idx(row["file_id"], identities.FileID, "FileID")
-            sspan, sspan_i = _resolve_ref_idx(row["source_span"], identities.SourceSpan, "SourceSpan")
-            eid, eid_i = _resolve_ref_idx(row["expansion_id"], identities.ExpansionID, "ExpansionID")
+            fid, fid_i = dec.resolve_ref_idx(row["file_id"], identities.FileID, "FileID")
+            sspan, sspan_i = dec.resolve_ref_idx(row["source_span"], identities.SourceSpan, "SourceSpan")
+            eid, eid_i = dec.resolve_ref_idx(row["expansion_id"], identities.ExpansionID, "ExpansionID")
             decoded = identities.OriginID(fid, sspan, eid)
-            if not has_inline_shared:
+            if not dec.has_inline_shared:
                 fast_key = (row_cls, fid_i, sspan_i, eid_i)
         elif row_kind == "SourceToken" and row.keys() == _TOKEN_KEYS:
             sp = row["spelling"]
             co = row["contributing_origins"]
             if type(sp) is str and isinstance(co, list):
-                orig, orig_i = _resolve_ref_idx(row["origin"], identities.OriginID, "OriginID")
-                mep, mep_i = _resolve_ref_idx(row["macro_epoch"], source.MacroEpochID, "MacroEpochID")
+                orig, orig_i = dec.resolve_ref_idx(row["origin"], identities.OriginID, "OriginID")
+                mep, mep_i = dec.resolve_ref_idx(row["macro_epoch"], source.MacroEpochID, "MacroEpochID")
                 if co:
                     contrib_list = []
                     contrib_idx_list = []
                     for item in co:
-                        c_obj, c_idx = _resolve_ref_idx(item, identities.OriginID, "OriginID")
+                        c_obj, c_idx = dec.resolve_ref_idx(item, identities.OriginID, "OriginID")
                         contrib_list.append(c_obj)
                         contrib_idx_list.append(c_idx)
                     contrib = tuple(contrib_list)
@@ -551,51 +586,42 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
                     contrib = ()
                     contrib_idxs = ()
                 decoded = source.SourceToken(sp, orig, mep, contrib)
-                if not has_inline_shared:
+                if not dec.has_inline_shared:
                     fast_key = (row_cls, sp, orig_i, mep_i, contrib_idxs)
             else:
-                decoded = decode(row, ("record_cls", row_cls), defining=True)
+                decoded = dec.decode(row, ("record_cls", row_cls), defining=True)
         else:
-            decoded = decode(row, ("record_cls", row_cls), defining=True)
+            decoded = dec.decode(row, ("record_cls", row_cls), defining=True)
         if fast_key is not None:
-            if fast_key in seen_fast:
+            if fast_key in dec.seen_fast:
                 raise ValueError("source checkpoint repeats a canonical identity")
-            seen_fast.add(fast_key)
+            dec.seen_fast.add(fast_key)
         else:
             dedup_key = (row_cls, decoded)
-            if dedup_key in seen:
+            if dedup_key in dec.seen:
                 raise ValueError("source checkpoint repeats a canonical identity")
-            seen.add(dedup_key)
-        values.append(decoded)
-        current_limit += 1
-    epoch_ids = tuple(decode(reference, _EPOCH_ID_SPEC) for reference in metadata["epochs"])
+            dec.seen.add(dedup_key)
+        dec.values.append(decoded)
+        dec.current_limit += 1
+    epoch_ids = tuple(dec.decode(reference, _EPOCH_ID_SPEC) for reference in metadata["epochs"])
+    dec.epoch_ids = epoch_ids
     epoch_id_set = set(epoch_ids)
-    if {value for value in values if isinstance(value, source.MacroEpochID)} != epoch_id_set:
+    if {value for value in dec.values if isinstance(value, source.MacroEpochID)} != epoch_id_set:
         raise ValueError("source epoch identity inventory differs from its canonical registry")
-    for value in values:
+    for value in dec.values:
         if isinstance(value, source.SourceToken) and value.macro_epoch not in epoch_id_set:
             raise ValueError("source token references an incorrect epoch")
     body = {key: value for key, value in data.items() if key != "checkpoint"}
-    root = decode(body, _ROOT_SPECS[expected_root])
+    root = dec.decode(body, _ROOT_SPECS[expected_root])
     if list(root.source_id.key) != owner:
         raise ValueError("source checkpoint scope differs from its source root")
     if _epoch_ids(root) != epoch_ids:
         raise ValueError("source checkpoint epoch registry differs from its source root")
     from src.hir.source_epochs import validate_file_epoch_order, source_identity_from_files
     from src.hir.source_macro_provenance import (
-        _validate_macro_epochs, origin_matches_epoch, validate_macro_invocations,
+        origin_matches_epoch, validate_macro_invocations,
     )
     from src.hir.guards import GuardArena
-
-    def validate_bundle(bundle: source.SourceEventBundle) -> None:
-        if any(file.source_id != bundle.source_id or file.epoch_ids != epoch_ids for file in bundle.files):
-            raise ValueError("source event files differ from the canonical source/epoch registry")
-        if tuple(epoch.epoch_id for epoch in bundle.macro_epochs) != epoch_ids:
-            raise ValueError("source bundle has a different canonical epoch registry")
-        _validate_macro_epochs(bundle.files, bundle.macro_epochs, GuardArena.from_snapshot(bundle.guard_domain))
-        if bundle.source_id != source_identity_from_files(
-                bundle.files, bool(bundle.source_id.key and bundle.source_id.key[0] == "source-file")):
-            raise ValueError("source scope differs from independent physical source contents")
 
     if isinstance(root, source.SourceFile):
         validate_file_epoch_order(root)
@@ -608,13 +634,13 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
                 root.files, bool(root.source_id.key and root.source_id.key[0] == "source-file")):
             raise ValueError("source scope differs from independent physical source contents")
     elif isinstance(root, source.SourceEventBundle):
-        validate_bundle(root)
+        _validate_checkpoint_bundle(root, epoch_ids)
     elif isinstance(root, source.SourceTokenDAG):
         from src.hir.source_macro_provenance import validate_token_dag_sequence
         bundle = root.source_bundle
         if bundle.source_id != root.source_id or bundle.guard_domain != root.guard_domain:
             raise ValueError("source DAG has a different source-event provenance owner")
-        validate_bundle(bundle)
+        _validate_checkpoint_bundle(bundle, epoch_ids)
         token_epochs: dict = {}
         coalesced_spans: dict = {}
         validate_macro_invocations(bundle.files, bundle.macro_epochs, root.macro_invocations,

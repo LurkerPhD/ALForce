@@ -1148,6 +1148,40 @@ def token_dag_from_source_file(
     return dag
 
 
+def _flatten_bundle_events(
+    file_id: FileID,
+    expansion: ExpansionID | None,
+    files: dict[FileID, SourceFile],
+    flattened: list[SourceEvent | _IncludeBoundary],
+) -> None:
+    source_file = files.get(file_id)
+    if source_file is None:
+        return
+    events = source_file.events
+    skipped_origins: set[OriginID] = set()
+    for event in events:
+        if expansion is not None and event.origin.expansion_id != expansion:
+            continue
+        if event.origin in skipped_origins:
+            skipped_origins.discard(event.origin)
+            continue
+        if isinstance(event.payload, SourceIncludeEvent):
+            skipped_origins.add(event.origin)
+            boundary = _IncludeBoundary(
+                True, event.origin, event.payload.included_file,
+                event.payload.expansion_id, event.payload.kind,
+                event.guard)
+            if event.payload.included_file in files:
+                flattened.append(boundary)
+            _flatten_bundle_events(
+                event.payload.included_file, event.payload.expansion_id,
+                files, flattened)
+            if event.payload.included_file in files:
+                flattened.append(replace(boundary, entering=False))
+            continue
+        flattened.append(event)
+
+
 def token_dag_from_source_bundle(
     bundle: SourceEventBundle, *, fixed_form: bool | None = None,
     fc: str = "gfortran", fpp: bool = True,
@@ -1167,34 +1201,7 @@ def token_dag_from_source_bundle(
     arena = GuardArena.from_snapshot(bundle.guard_domain)
     files = {source_file.file_id: source_file for source_file in bundle.files}
     flattened: list[SourceEvent | _IncludeBoundary] = []
-
-    def visit(file_id: FileID, expansion: ExpansionID | None = None) -> None:
-        source_file = files.get(file_id)
-        if source_file is None:
-            return
-        events = source_file.events
-        skipped_origins: set[OriginID] = set()
-        for event in events:
-            if expansion is not None and event.origin.expansion_id != expansion:
-                continue
-            if event.origin in skipped_origins:
-                skipped_origins.discard(event.origin)
-                continue
-            if isinstance(event.payload, SourceIncludeEvent):
-                skipped_origins.add(event.origin)
-                boundary = _IncludeBoundary(
-                    True, event.origin, event.payload.included_file,
-                        event.payload.expansion_id, event.payload.kind,
-                        event.guard)
-                if event.payload.included_file in files:
-                    flattened.append(boundary)
-                visit(event.payload.included_file, event.payload.expansion_id)
-                if event.payload.included_file in files:
-                    flattened.append(replace(boundary, entering=False))
-                continue
-            flattened.append(event)
-
-    visit(bundle.files[0].file_id)
+    _flatten_bundle_events(bundle.files[0].file_id, None, files, flattened)
     snapshots = SourceMacroEnvironmentIndex(bundle.macro_epochs)
     environment = next((event.payload for event in bundle.files[0].events
                         if isinstance(event.payload, SourceMacroEnvironmentEvent)), None)

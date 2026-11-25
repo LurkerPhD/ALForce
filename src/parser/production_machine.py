@@ -2580,9 +2580,13 @@ class FrameRef:
     @staticmethod
     def _fast(scope: MachineScopeRef, slot: int) -> "FrameRef":
         obj = object.__new__(FrameRef)
-        object.__setattr__(obj, "scope", scope)
-        object.__setattr__(obj, "slot", slot)
+        _FR_SET_SCOPE(obj, scope)
+        _FR_SET_SLOT(obj, slot)
         return obj
+
+
+_FR_SET_SCOPE = getattr(FrameRef, "scope").__set__
+_FR_SET_SLOT = getattr(FrameRef, "slot").__set__
 
 
 @dataclass(frozen=True, slots=True)
@@ -2639,20 +2643,40 @@ class FrameIdentity:
         return_port: ReturnPortID = ReturnPortID.ROOT_RESULT,
     ) -> "FrameIdentity":
         obj = object.__new__(FrameIdentity)
-        object.__setattr__(obj, "production", production)
-        object.__setattr__(obj, "activation", activation)
-        object.__setattr__(obj, "lexical_scope", lexical_scope)
-        object.__setattr__(obj, "parent", parent)
-        object.__setattr__(obj, "call_site", call_site)
-        object.__setattr__(obj, "source_occurrence", source_occurrence)
-        object.__setattr__(obj, "return_port", return_port)
+        _FI_SET_PROD(obj, production)
+        _FI_SET_ACT(obj, activation)
+        _FI_SET_LEX(obj, lexical_scope)
+        _FI_SET_PARENT(obj, parent)
+        _FI_SET_SITE(obj, call_site)
+        _FI_SET_OCC(obj, source_occurrence)
+        _FI_SET_PORT(obj, return_port)
         return obj
+
+
+_FI_SET_PROD = getattr(FrameIdentity, "production").__set__
+_FI_SET_ACT = getattr(FrameIdentity, "activation").__set__
+_FI_SET_LEX = getattr(FrameIdentity, "lexical_scope").__set__
+_FI_SET_PARENT = getattr(FrameIdentity, "parent").__set__
+_FI_SET_SITE = getattr(FrameIdentity, "call_site").__set__
+_FI_SET_OCC = getattr(FrameIdentity, "source_occurrence").__set__
+_FI_SET_PORT = getattr(FrameIdentity, "return_port").__set__
 
 
 @dataclass(frozen=True, slots=True)
 class FrameRecord:
     reference: FrameRef
     identity: FrameIdentity
+
+    @staticmethod
+    def _fast(reference: FrameRef, identity: FrameIdentity) -> "FrameRecord":
+        obj = object.__new__(FrameRecord)
+        _FREC_SET_REF(obj, reference)
+        _FREC_SET_ID(obj, identity)
+        return obj
+
+
+_FREC_SET_REF = getattr(FrameRecord, "reference").__set__
+_FREC_SET_ID = getattr(FrameRecord, "identity").__set__
 
 
 class FrameTable:
@@ -2682,7 +2706,7 @@ class FrameTable:
                     raise ValueError("frame identity key collision")
                 return existing
         reference = FrameRef._fast(self.scope, len(self._records))
-        record = FrameRecord(reference, identity)
+        record = FrameRecord._fast(reference, identity)
         self._records.append(record)
         if intern:
             self._by_identity[identity] = reference
@@ -2725,9 +2749,13 @@ class MachineStackRef:
     @staticmethod
     def _fast(scope: MachineScopeRef, slot: int) -> "MachineStackRef":
         obj = object.__new__(MachineStackRef)
-        object.__setattr__(obj, "scope", scope)
-        object.__setattr__(obj, "slot", slot)
+        _MSR_SET_SCOPE(obj, scope)
+        _MSR_SET_SLOT(obj, slot)
         return obj
+
+
+_MSR_SET_SCOPE = getattr(MachineStackRef, "scope").__set__
+_MSR_SET_SLOT = getattr(MachineStackRef, "slot").__set__
 
 
 @dataclass(frozen=True, slots=True)
@@ -2737,6 +2765,29 @@ class MachineStackRecord:
     parent: MachineStackRef | None
     return_port: ReturnPortID
     identity_ref: FrameRef
+
+    @staticmethod
+    def _fast(
+        reference: MachineStackRef,
+        frame: ProductionFrame,
+        parent: MachineStackRef | None,
+        return_port: ReturnPortID,
+        identity_ref: FrameRef,
+    ) -> "MachineStackRecord":
+        obj = object.__new__(MachineStackRecord)
+        _MSREC_SET_REF(obj, reference)
+        _MSREC_SET_FRAME(obj, frame)
+        _MSREC_SET_PARENT(obj, parent)
+        _MSREC_SET_PORT(obj, return_port)
+        _MSREC_SET_IDREF(obj, identity_ref)
+        return obj
+
+
+_MSREC_SET_REF = getattr(MachineStackRecord, "reference").__set__
+_MSREC_SET_FRAME = getattr(MachineStackRecord, "frame").__set__
+_MSREC_SET_PARENT = getattr(MachineStackRecord, "parent").__set__
+_MSREC_SET_PORT = getattr(MachineStackRecord, "return_port").__set__
+_MSREC_SET_IDREF = getattr(MachineStackRecord, "identity_ref").__set__
 
 
 _RETURN_PORT_ALLOWED_TYPES: dict[ReturnPortID, frozenset[type[Any]]] = {
@@ -2771,6 +2822,23 @@ class ProductionResume:
             raise TypeError(
                 f"{self.return_port.value} return port rejects "
                 f"{val_t.__name__}")
+
+    @staticmethod
+    def _fast(
+        caller: MachineStackRef | None,
+        return_port: ReturnPortID,
+        value: ProductionPortValue,
+    ) -> "ProductionResume":
+        obj = object.__new__(ProductionResume)
+        _PR_SET_CALLER(obj, caller)
+        _PR_SET_PORT(obj, return_port)
+        _PR_SET_VALUE(obj, value)
+        return obj
+
+
+_PR_SET_CALLER = getattr(ProductionResume, "caller").__set__
+_PR_SET_PORT = getattr(ProductionResume, "return_port").__set__
+_PR_SET_VALUE = getattr(ProductionResume, "value").__set__
 
 
 def _iterative_state_hash(value: object) -> int:
@@ -2853,7 +2921,7 @@ class MachineStackTable:
                 if _iterative_state_equal(frame, existing_frame):
                     return existing
         reference = MachineStackRef._fast(self.scope, len(self._records))
-        record = MachineStackRecord(
+        record = MachineStackRecord._fast(
             reference, frame, parent, frame.identity.return_port, identity_ref)
         self._records.append(record)
         self._jumps.append(())
@@ -2883,7 +2951,7 @@ class MachineStackTable:
                 if _iterative_state_equal(frame, existing_frame):
                     return existing
         new_ref = MachineStackRef._fast(self.scope, len(self._records))
-        new_record = MachineStackRecord(
+        new_record = MachineStackRecord._fast(
             new_ref, frame, parent, return_port, record.identity_ref)
         self._records.append(new_record)
         self._jumps.append(self._jumps[reference.slot])
@@ -2909,7 +2977,15 @@ class MachineStackTable:
         value: ProductionPortValue,
     ) -> ProductionResume:
         record = self.record(reference)
-        return ProductionResume(record.parent, record.return_port, value)
+        return_port = record.return_port
+        val_t = type(value)
+        if val_t not in _RETURN_PORT_ALLOWED_TYPES[return_port]:
+            if val_t not in _PRODUCTION_PORT_VALUE_TYPES:
+                raise TypeError("production resume requires a registered typed port value")
+            raise TypeError(
+                f"{return_port.value} return port rejects "
+                f"{val_t.__name__}")
+        return ProductionResume._fast(record.parent, return_port, value)
 
     def parent_chain(self, reference: MachineStackRef) -> tuple[MachineStackRef, ...]:
         result: list[MachineStackRef] = []
@@ -4096,21 +4172,22 @@ class ProductionMachine:
                         cur = item.cursor.current
                         inp = cur.input
                         pos = cur.position
-                        if isinstance(inp, CanonicalSourceInput):
+                        if type(inp) is CanonicalSourceInput:
                             items = inp.items
                             obs = items[pos] if pos < len(items) else None
                         else:
-                            tokens = inp.tokens
+                            ast_inp = cast(AstOnlyTokenInput, inp)
+                            tokens = ast_inp.tokens
                             if pos >= len(tokens):
                                 obs = None
                             else:
-                                rt = inp._read_tokens
+                                rt = ast_inp._read_tokens
                                 cached = rt[pos] if pos < len(rt) else None
                                 if cached is not None and cached.token is tokens[pos]:
                                     obs = cached
                                 else:
-                                    obs = inp.read_token_at(pos)
-                        if isinstance(obs, ReadToken):
+                                    obs = ast_inp.read_token_at(pos)
+                        if type(obs) is ReadToken:
                             if effect.consume:
                                 next_cur = BranchCursor._fast(
                                     ProductionCursor._fast(inp, pos + 1), None)

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import TypeAlias
+from typing import TypeAlias, cast
 
 from src.hir.semantic_values import GuardID, SourceID
 from src.hir.source_model import (
@@ -110,11 +110,17 @@ class ReadToken:
     @staticmethod
     def _fast_ast(token: Token, lexeme: str) -> "ReadToken":
         obj = object.__new__(ReadToken)
-        object.__setattr__(obj, "token", token)
-        object.__setattr__(obj, "lexeme", lexeme)
-        object.__setattr__(obj, "source_slices", ())
-        object.__setattr__(obj, "source_id", None)
+        _RT_SET_TOKEN(obj, token)
+        _RT_SET_LEXEME(obj, lexeme)
+        _RT_SET_SLICES(obj, ())
+        _RT_SET_SOURCE_ID(obj, None)
         return obj
+
+
+_RT_SET_TOKEN = getattr(ReadToken, "token").__set__
+_RT_SET_LEXEME = getattr(ReadToken, "lexeme").__set__
+_RT_SET_SLICES = getattr(ReadToken, "source_slices").__set__
+_RT_SET_SOURCE_ID = getattr(ReadToken, "source_id").__set__
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,24 +277,25 @@ class ProductionCursor:
     def peek(self) -> CursorItem:
         inp = self.input
         pos = self.position
-        if isinstance(inp, CanonicalSourceInput):
+        if type(inp) is CanonicalSourceInput:
             items = inp.items
             return items[pos] if pos < len(items) else None
-        tokens = inp.tokens
+        ast_inp = cast(AstOnlyTokenInput, inp)
+        tokens = ast_inp.tokens
         if pos >= len(tokens):
             return None
-        rt = inp._read_tokens
+        rt = ast_inp._read_tokens
         if pos < len(rt):
             cached = rt[pos]
             if cached is not None and cached.token is tokens[pos]:
                 return cached
-        return inp.read_token_at(pos)
+        return ast_inp.read_token_at(pos)
 
     @staticmethod
     def _fast(inp: CursorInput, pos: int) -> "ProductionCursor":
         obj = object.__new__(ProductionCursor)
-        object.__setattr__(obj, "input", inp)
-        object.__setattr__(obj, "position", pos)
+        _PC_SET_INPUT(obj, inp)
+        _PC_SET_POS(obj, pos)
         return obj
 
     def advance(self) -> tuple[CursorItem, "ProductionCursor"]:
@@ -299,6 +306,10 @@ class ProductionCursor:
 
     def fork(self, position: int | None = None) -> "ProductionCursor":
         return ProductionCursor(self.input, self.position if position is None else position)
+
+
+_PC_SET_INPUT = getattr(ProductionCursor, "input").__set__
+_PC_SET_POS = getattr(ProductionCursor, "position").__set__
 
 
 @dataclass(frozen=True, slots=True)
@@ -351,37 +362,54 @@ class BranchCursor:
             cur = self.current
             inp = cur.input
             pos = cur.position
-            if isinstance(inp, CanonicalSourceInput):
+            if type(inp) is CanonicalSourceInput:
                 items = inp.items
                 return items[pos] if pos < len(items) else None
-            tokens = inp.tokens
+            ast_inp = cast(AstOnlyTokenInput, inp)
+            tokens = ast_inp.tokens
             if pos >= len(tokens):
                 return None
-            rt = inp._read_tokens
+            rt = ast_inp._read_tokens
             if pos < len(rt):
                 cached = rt[pos]
                 if cached is not None and cached.token is tokens[pos]:
                     return cached
-            return inp.read_token_at(pos)
+            return ast_inp.read_token_at(pos)
         return self._normalized().current.peek()
 
     @staticmethod
     def _fast(current: ProductionCursor, returns: CursorReturn | None) -> "BranchCursor":
         obj = object.__new__(BranchCursor)
-        object.__setattr__(obj, "current", current)
-        object.__setattr__(obj, "returns", returns)
+        _BC_SET_CUR(obj, current)
+        _BC_SET_RET(obj, returns)
         return obj
 
     def advance(self) -> tuple[CursorItem, "BranchCursor"]:
         if self.returns is None:
             cur = self.current
-            item = cur.peek()
+            inp = cur.input
+            pos = cur.position
+            if type(inp) is CanonicalSourceInput:
+                items = inp.items
+                item: CursorItem = items[pos] if pos < len(items) else None
+            else:
+                ast_inp = cast(AstOnlyTokenInput, inp)
+                tokens = ast_inp.tokens
+                if pos >= len(tokens):
+                    item = None
+                else:
+                    rt = ast_inp._read_tokens
+                    cached = rt[pos] if pos < len(rt) else None
+                    if cached is not None and cached.token is tokens[pos]:
+                        item = cached
+                    else:
+                        item = ast_inp.read_token_at(pos)
             if item is None:
                 return None, self
             if type(item) is CanonicalTokenChoice:
                 raise ValueError("canonical choice must be selected before advancing")
             return item, BranchCursor._fast(
-                ProductionCursor._fast(cur.input, cur.position + 1), None)
+                ProductionCursor._fast(inp, pos + 1), None)
         normalized = self._normalized()
         item = normalized.current.peek()
         if item is None:
@@ -405,6 +433,10 @@ class BranchCursor:
             ProductionCursor(alternative.input),
             CursorReturn(parent_suffix, normalized.returns),
         )
+
+
+_BC_SET_CUR = getattr(BranchCursor, "current").__set__
+_BC_SET_RET = getattr(BranchCursor, "returns").__set__
 
 def _ast_lexeme(token: Token) -> str:
     """Return the lexer's spelling without inventing canonical source text."""

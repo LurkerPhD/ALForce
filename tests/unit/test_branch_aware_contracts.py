@@ -828,3 +828,163 @@ def test_no_legacy_cases_zero_or_manual_mangling_in_passes_and_bound_lowering():
                     violations.append(f"{rel}:{node.lineno}: forbidden manual f'{{...}}_' mangling")
 
     assert not violations, "Branch-aware contract violations:\n" + "\n".join(violations)
+
+
+def test_no_deepcopy_in_branch_aware_production_modules():
+    """Static AST gate: forbid copy.deepcopy in Path A HIR, passes, bound lowering, and guarded parser."""
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[2]
+    targets = (
+        sorted((repo_root / "src" / "hir").glob("*.py"))
+        + sorted(
+            p for p in (repo_root / "src" / "passes").glob("*.py")
+            if p.name != "module_use_pass.py"
+        )
+        + sorted((repo_root / "src" / "lowering").glob("bound_*.py"))
+        + [repo_root / "src" / "parser" / "guarded.py"]
+    )
+    violations: list[str] = []
+    for path in targets:
+        rel = path.relative_to(repo_root)
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(rel))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "copy":
+                if any(alias.name == "deepcopy" for alias in node.names):
+                    violations.append(f"{rel}:{node.lineno}: forbidden 'from copy import deepcopy'")
+            elif isinstance(node, ast.Attribute) and node.attr == "deepcopy":
+                violations.append(f"{rel}:{node.lineno}: forbidden '.deepcopy'")
+    assert not violations, "Deepcopy forbidden in branch-aware Path A:\n" + "\n".join(violations)
+
+
+def test_no_json_dumps_in_source_checkpoint_and_shared_records_are_frozen():
+    """Enforce zero json.dumps in source_checkpoint and strict frozen/disjoint _SHARED invariants."""
+    from pathlib import Path
+    from src.hir import source_checkpoint as sc
+
+    repo_root = Path(__file__).resolve().parents[2]
+    sc_path = repo_root / "src" / "hir" / "source_checkpoint.py"
+    tree = ast.parse(sc_path.read_text(encoding="utf-8"), filename="src/hir/source_checkpoint.py")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "dumps":
+            if isinstance(node.value, ast.Name) and node.value.id == "json":
+                raise AssertionError(f"source_checkpoint.py:{node.lineno}: forbidden json.dumps")
+        if isinstance(node, ast.Import) and any(a.name == "json" for a in node.names):
+            raise AssertionError(f"source_checkpoint.py:{node.lineno}: forbidden import json")
+
+    assert {"SourceFieldValueChoice", "SourceChoice"}.isdisjoint(sc._SHARED)
+    for name in sc._SHARED:
+        cls = sc._RECORDS[name]
+        assert dataclasses.is_dataclass(cls), f"{name} in _SHARED must be a dataclass"
+        params = getattr(cls, "__dataclass_params__", None)
+        assert params is not None and params.frozen, f"{name} in _SHARED must be frozen"
+        hints = typing.get_type_hints(cls)
+        for fname, hint in hints.items():
+            if typing.get_origin(hint) in (typing.Union, types.UnionType):
+                args = set(typing.get_args(hint))
+                assert not ({int, bool} <= args), (
+                    f"{name}.{fname} mixes int and bool in Union, which breaks Python value hashing"
+                )
+
+
+def test_validate_and_seal_rejects_mutable_containers_and_mapping_proxy():
+    """Enforce §3.2: validate_and_seal must reject mutable containers and MappingProxyType."""
+    from src.hir.bound_program import validate_and_seal
+    from src.hir.guards import GuardDomainSnapshot
+    from src.hir.semantic_values import CompilationID
+
+    class _FakeBuilder:
+        def __init__(self, bad_payload):
+            self.compilation_id = CompilationID(("test",), "i4r4", "ext", "dig")
+            self.guard_domain = GuardDomainSnapshot(14, (), (), (), ())
+            self._bad = bad_payload
+
+        def bound_nodes(self):
+            return ()
+
+        def root_node_ids(self):
+            return ()
+
+        def entities(self):
+            return ()
+
+        def references(self):
+            return ()
+
+        def operations(self):
+            return ()
+
+        def layouts(self):
+            return ()
+
+        def storage_plans(self):
+            return ()
+
+        def name_plans(self):
+            return ()
+
+        def export_plans(self):
+            return ()
+
+        def param_values(self):
+            return self._bad
+
+        def seal(self):
+            pass
+
+    @dataclasses.dataclass
+    class _NonFrozen:
+        x: int = 1
+
+    for bad in ([1, 2], {"a": 1}, types.MappingProxyType({"a": 1}), _NonFrozen()):
+        with pytest.raises(TypeError, match="mutable or non-frozen"):
+            validate_and_seal(_FakeBuilder(bad))
+
+
+def test_source_program_builder_scales_linearly_and_preserves_comment_spans(tmp_path):
+    """Guard against O(N^2) regressions in build_source_program and verify lossless comment spans."""
+    import time
+    from src.hir.source_event_builder import build_source_event_bundle, token_dag_from_source_bundle
+    from src.hir.source_model import SourceToken
+    from src.hir.source_program_builder import build_source_program
+    from src.parser.guarded import parse_token_dag
+
+    def _build_n(n_stmts: int) -> float:
+        body = "\n".join(f"      x = x + {i}" for i in range(n_stmts))
+        src = f"      program p\n      integer x\n      x = 0\n{body}\n      end\n"
+        path = str(tmp_path / f"scale_{n_stmts}.f")
+        bundle = build_source_event_bundle(src, path, lambda _n, _i: None, lambda _p: None)
+        dag = token_dag_from_source_bundle(bundle, fixed_form=True)
+        syntax = parse_token_dag(dag, source_path=path, free_format=False)
+        t0 = time.perf_counter()
+        build_source_program(syntax, bundle, dag)
+        return time.perf_counter() - t0
+
+    # Warm up once, then measure 100 vs 400 statements (O(N^2) would be ~16x; O(N) is ~4x)
+    _build_n(50)
+    t_100 = _build_n(100)
+    t_400 = _build_n(400)
+    assert t_400 / max(t_100, 1e-4) < 7.0, (
+        f"build_source_program scaled superlinearly: 100 stmts={t_100:.4f}s, 400 stmts={t_400:.4f}s"
+    )
+
+    # Verify "C fixed comment\n" under fixed_form=False retains per-word SourceSpan columns
+    comment_src = "C fixed comment\n      x = 1\n"
+    c_bundle = build_source_event_bundle(
+        comment_src, str(tmp_path / "comment.F90"), lambda _n, _i: None, lambda _p: None
+    )
+    c_dag = token_dag_from_source_bundle(c_bundle, fixed_form=False)
+    word_cols = {
+        tok.spelling: tok.origin.source_span.start_column
+        for tok in c_dag.items
+        if isinstance(tok, SourceToken) and tok.spelling in {"C", "fixed", "comment"}
+    }
+    assert word_cols == {"C": 1, "fixed": 3, "comment": 9}
+
+    # Verify banner line coalesces repeated rule chars into O(1) tokens
+    banner_src = "c" + "-" * 70 + "\n      end\n"
+    b_bundle = build_source_event_bundle(
+        banner_src, str(tmp_path / "banner.f"), lambda _n, _i: None, lambda _p: None
+    )
+    line1_tokens = b_bundle.files[0].events[1].payload.tokens
+    assert len(line1_tokens) <= 3

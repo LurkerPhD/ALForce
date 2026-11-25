@@ -151,7 +151,7 @@ class _CheckpointEncoder:
         self.epochs = epochs
         self.rows: list[dict[str, Any]] = []
         self.canonical: dict[Any, int] = {}
-        self.objects: dict[int, tuple[object, dict[str, Any]]] = {}
+        self.objects: dict[int, tuple[object, dict[str, Any], int]] = {}
         self.active: set[int] = set()
         self.epoch_ref: dict[str, str] = {"record": "SourceEpochRegistryRef"}
 
@@ -181,14 +181,22 @@ class _CheckpointEncoder:
             c_orig = objects_get(orig_id)
             if c_orig is not None:
                 orig_r = c_orig[1]
+                orig_idx_val = c_orig[2]
             elif type(orig) is orig_t:
-                c_fid = objects_get(id(orig.file_id))
-                fid_r = c_fid[1] if c_fid is not None else self.encode(orig.file_id)
+                fid = orig.file_id
+                fid_id = id(fid)
+                c_fid = objects_get(fid_id)
+                if c_fid is not None:
+                    fid_r, fid_idx = c_fid[1], c_fid[2]
+                else:
+                    fid_r = self.encode(fid)
+                    c_fid2 = objects_get(fid_id)
+                    fid_idx = c_fid2[2] if c_fid2 is not None else fid_r["index"]
                 sspan = orig.source_span
                 sspan_id = id(sspan)
                 c_ss = objects_get(sspan_id)
                 if c_ss is not None:
-                    sspan_r = c_ss[1]
+                    sspan_r, span_idx = c_ss[1], c_ss[2]
                 elif type(sspan) is ss_t:
                     span_key = (
                         ss_t,
@@ -197,8 +205,8 @@ class _CheckpointEncoder:
                         sspan.end_line,
                         sspan.end_column,
                     )
-                    span_idx = canonical_get(span_key)
-                    if span_idx is None:
+                    span_idx_c = canonical_get(span_key)
+                    if span_idx_c is None:
                         span_idx = len(rows)
                         canonical[span_key] = span_idx
                         rows_append({
@@ -208,29 +216,49 @@ class _CheckpointEncoder:
                             "end_line": sspan.end_line,
                             "end_column": sspan.end_column,
                         })
+                    else:
+                        span_idx = span_idx_c
                     sspan_r = {"record": "SourceRef", "kind": "SourceSpan", "index": span_idx}
-                    objects[sspan_id] = (sspan, sspan_r)
+                    objects[sspan_id] = (sspan, sspan_r, span_idx)
                 else:
                     sspan_r = self.encode(sspan)
-                c_eid = objects_get(id(orig.expansion_id))
-                eid_r = c_eid[1] if c_eid is not None else self.encode(orig.expansion_id)
-                orig_ckey = (orig_t, fid_r["index"], sspan_r["index"], eid_r["index"])
-                orig_idx = canonical_get(orig_ckey)
-                if orig_idx is None:
-                    orig_idx = len(rows)
-                    canonical[orig_ckey] = orig_idx
+                    span_idx = sspan_r["index"]
+                eid = orig.expansion_id
+                eid_id = id(eid)
+                c_eid = objects_get(eid_id)
+                if c_eid is not None:
+                    eid_r, eid_idx = c_eid[1], c_eid[2]
+                else:
+                    eid_r = self.encode(eid)
+                    c_eid2 = objects_get(eid_id)
+                    eid_idx = c_eid2[2] if c_eid2 is not None else eid_r["index"]
+                orig_ckey = (orig_t, fid_idx, span_idx, eid_idx)
+                orig_idx_c = canonical_get(orig_ckey)
+                if orig_idx_c is None:
+                    orig_idx_val = len(rows)
+                    canonical[orig_ckey] = orig_idx_val
                     rows_append({
                         "record": "OriginID",
                         "file_id": fid_r,
                         "source_span": sspan_r,
                         "expansion_id": eid_r,
                     })
-                orig_r = {"record": "SourceRef", "kind": "OriginID", "index": orig_idx}
-                objects[orig_id] = (orig, orig_r)
+                else:
+                    orig_idx_val = orig_idx_c
+                orig_r = {"record": "SourceRef", "kind": "OriginID", "index": orig_idx_val}
+                objects[orig_id] = (orig, orig_r, orig_idx_val)
             else:
                 orig_r = self.encode(orig)
-            c_mep = objects_get(id(tok.macro_epoch))
-            mep_r = c_mep[1] if c_mep is not None else self.encode(tok.macro_epoch)
+                orig_idx_val = orig_r["index"]
+            mep = tok.macro_epoch
+            mep_id = id(mep)
+            c_mep = objects_get(mep_id)
+            if c_mep is not None:
+                mep_r, mep_idx = c_mep[1], c_mep[2]
+            else:
+                mep_r = self.encode(mep)
+                c_mep2 = objects_get(mep_id)
+                mep_idx = c_mep2[2] if c_mep2 is not None else mep_r["index"]
             co = tok.contributing_origins
             if not co:
                 contrib_r: list[Any] = []
@@ -239,12 +267,18 @@ class _CheckpointEncoder:
                 c0 = co[0]
                 if c0 is orig:
                     contrib_r = [orig_r]
-                    contrib_key = (orig_r["index"],)
+                    contrib_key = (orig_idx_val,)
                 else:
-                    c_c0 = objects_get(id(c0))
-                    cr0 = c_c0[1] if c_c0 is not None else self.encode(c0)
+                    c0_id = id(c0)
+                    c_c0 = objects_get(c0_id)
+                    if c_c0 is not None:
+                        cr0, cr0_idx = c_c0[1], c_c0[2]
+                    else:
+                        cr0 = self.encode(c0)
+                        c_c02 = objects_get(c0_id)
+                        cr0_idx = c_c02[2] if c_c02 is not None else cr0["index"]
                     contrib_r = [cr0]
-                    contrib_key = (cr0["index"],)
+                    contrib_key = (cr0_idx,)
             else:
                 contrib_r = [
                     c[1] if (c := objects_get(id(item))) is not None else self.encode(item)
@@ -254,8 +288,8 @@ class _CheckpointEncoder:
             canon_key = (
                 st_t,
                 tok.spelling,
-                orig_r["index"],
-                mep_r["index"],
+                orig_idx_val,
+                mep_idx,
                 contrib_key,
             )
             index = canonical_get(canon_key)
@@ -270,8 +304,126 @@ class _CheckpointEncoder:
                     "contributing_origins": contrib_r,
                 })
             reference = {"record": "SourceRef", "kind": "SourceToken", "index": index}
-            objects[tok_id] = (tok, reference)
+            objects[tok_id] = (tok, reference, index)
             out_append(reference)
+        return out
+
+    def _encode_source_events(self, events: tuple[Any, ...]) -> list[Any]:
+        objects_get = self.objects.get
+        se_t = source.SourceEvent
+        ste_t = source.SourceTextEvent
+        gid_t = identities.GuardID
+        true_key = ("true",)
+        true_guard = {"record": "GuardID", "expression_key": ["true"]}
+        out: list[Any] = []
+        out_append = out.append
+        for ev in events:
+            if type(ev) is not se_t:
+                out_append(self.encode(ev))
+                continue
+            c_orig = objects_get(id(ev.origin))
+            orig_r = c_orig[1] if c_orig is not None else self.encode(ev.origin)
+            g = ev.guard
+            if type(g) is gid_t and g.expression_key == true_key:
+                guard_r: Any = true_guard
+            else:
+                guard_r = self.encode(g)
+            c_mep = objects_get(id(ev.macro_epoch))
+            mep_r = c_mep[1] if c_mep is not None else self.encode(ev.macro_epoch)
+            pl = ev.payload
+            if type(pl) is ste_t:
+                pl_r: Any = {
+                    "record": "SourceTextEvent",
+                    "tokens": self._encode_source_tokens(pl.tokens),
+                }
+            else:
+                pl_r = self.encode(pl)
+            out_append({
+                "record": "SourceEvent",
+                "origin": orig_r,
+                "guard": guard_r,
+                "macro_epoch": mep_r,
+                "payload": pl_r,
+            })
+        return out
+
+    def _encode_source_nodes(self, nodes: tuple[Any, ...]) -> list[Any]:
+        objects_get = self.objects.get
+        active = self.active
+        sn_t = source.SourceNode
+        sf_t = source.SourceField
+        nid_t = identities.NodeID
+        gid_t = identities.GuardID
+        true_key = ("true",)
+        true_guard = {"record": "GuardID", "expression_key": ["true"]}
+        out: list[Any] = []
+        out_append = out.append
+        for node in nodes:
+            if type(node) is not sn_t:
+                out_append(self.encode(node))
+                continue
+            obj_id = id(node)
+            if obj_id in active:
+                raise ValueError("source checkpoint contains a record cycle")
+            active.add(obj_id)
+            nid = node.node_id
+            if type(nid) is nid_t:
+                c_nid_orig = objects_get(id(nid.origin))
+                nid_r: Any = {
+                    "record": "NodeID",
+                    "origin": c_nid_orig[1] if c_nid_orig is not None else self.encode(nid.origin),
+                    "structural_path": list(nid.structural_path),
+                }
+            else:
+                nid_r = self.encode(nid)
+            c_orig = objects_get(id(node.origin))
+            orig_r = c_orig[1] if c_orig is not None else self.encode(node.origin)
+            g = node.source_guard
+            if type(g) is gid_t and g.expression_key == true_key:
+                guard_r: Any = true_guard
+            else:
+                guard_r = self.encode(g)
+            fields_r: list[Any] = []
+            for f in node.fields:
+                if type(f) is sf_t:
+                    f_items_r: list[Any] = []
+                    for it in f.items:
+                        if isinstance(it, source.SourceScalarValue):
+                            f_items_r.append({"record": "SourceScalarValue", "value": it.value})
+                        elif isinstance(it, source.NoSourceValue):
+                            f_items_r.append({"record": "NoSourceValue"})
+                        elif isinstance(it, source.SourceChild):
+                            cnid = it.node_id
+                            if type(cnid) is nid_t:
+                                c_cnid_orig = objects_get(id(cnid.origin))
+                                cnid_r: Any = {
+                                    "record": "NodeID",
+                                    "origin": c_cnid_orig[1] if c_cnid_orig is not None else self.encode(cnid.origin),
+                                    "structural_path": list(cnid.structural_path),
+                                }
+                            else:
+                                cnid_r = self.encode(cnid)
+                            f_items_r.append({"record": "SourceChild", "node_id": cnid_r})
+                        else:
+                            f_items_r.append(self.encode(it))
+                    fields_r.append({
+                        "record": "SourceField",
+                        "field_key": list(f.field_key),
+                        "name": {"record": "SourceFieldName", "value": f.name.value},
+                        "items": f_items_r,
+                    })
+                else:
+                    fields_r.append(self.encode(f))
+            active.remove(obj_id)
+            out_append({
+                "record": "SourceNode",
+                "node_id": nid_r,
+                "kind": {"record": "SourceNodeKind", "value": node.kind.value},
+                "origin": orig_r,
+                "source_guard": guard_r,
+                "fields": fields_r,
+                "syntax_class": {"record": "SourceSyntaxClass", "value": node.syntax_class.value},
+            })
         return out
 
     def encode(self, value: Any) -> Any:
@@ -324,7 +476,7 @@ class _CheckpointEncoder:
                             "end_column": sspan.end_column,
                         })
                     sspan_r = {"record": "SourceRef", "kind": "SourceSpan", "index": span_idx}
-                    objects[sspan_id] = (sspan, sspan_r)
+                    objects[sspan_id] = (sspan, sspan_r, span_idx)
                 else:
                     sspan_r = self.encode(sspan)
                 c_eid = objects_get(id(orig.expansion_id))
@@ -341,7 +493,7 @@ class _CheckpointEncoder:
                         "expansion_id": eid_r,
                     })
                 orig_r = {"record": "SourceRef", "kind": "OriginID", "index": orig_idx}
-                objects[orig_id] = (orig, orig_r)
+                objects[orig_id] = (orig, orig_r, orig_idx)
             else:
                 orig_r = self.encode(orig)
             c_mep = objects_get(id(value.macro_epoch))
@@ -376,7 +528,7 @@ class _CheckpointEncoder:
             index = canonical_get(canon_key)
             if index is not None:
                 reference = {"record": "SourceRef", "kind": "SourceToken", "index": index}
-                objects[obj_id] = (value, reference)
+                objects[obj_id] = (value, reference, index)
                 return reference
             index = len(self.rows)
             canonical[canon_key] = index
@@ -388,7 +540,7 @@ class _CheckpointEncoder:
                 "contributing_origins": contrib_r,
             })
             reference = {"record": "SourceRef", "kind": "SourceToken", "index": index}
-            objects[obj_id] = (value, reference)
+            objects[obj_id] = (value, reference, index)
             return reference
         if vtype is identities.OriginID:
             c_fid = objects_get(id(value.file_id))
@@ -418,7 +570,7 @@ class _CheckpointEncoder:
                         "end_column": sspan.end_column,
                     })
                 sspan_r = {"record": "SourceRef", "kind": "SourceSpan", "index": span_idx}
-                objects[sspan_id] = (sspan, sspan_r)
+                objects[sspan_id] = (sspan, sspan_r, span_idx)
             else:
                 sspan_r = self.encode(sspan)
             c_eid = objects_get(id(value.expansion_id))
@@ -427,7 +579,7 @@ class _CheckpointEncoder:
             index = canonical_get(canon_key)
             if index is not None:
                 reference = {"record": "SourceRef", "kind": "OriginID", "index": index}
-                objects[obj_id] = (value, reference)
+                objects[obj_id] = (value, reference, index)
                 return reference
             index = len(self.rows)
             canonical[canon_key] = index
@@ -438,14 +590,14 @@ class _CheckpointEncoder:
                 "expansion_id": eid_r,
             })
             reference = {"record": "SourceRef", "kind": "OriginID", "index": index}
-            objects[obj_id] = (value, reference)
+            objects[obj_id] = (value, reference, index)
             return reference
         if vtype is identities.SourceSpan:
             canon_key = (vtype, value.start_line, value.start_column, value.end_line, value.end_column)
             index = canonical_get(canon_key)
             if index is not None:
                 reference = {"record": "SourceRef", "kind": "SourceSpan", "index": index}
-                objects[obj_id] = (value, reference)
+                objects[obj_id] = (value, reference, index)
                 return reference
             index = len(self.rows)
             canonical[canon_key] = index
@@ -457,7 +609,7 @@ class _CheckpointEncoder:
                 "end_column": value.end_column,
             })
             reference = {"record": "SourceRef", "kind": "SourceSpan", "index": index}
-            objects[obj_id] = (value, reference)
+            objects[obj_id] = (value, reference, index)
             return reference
         if vtype is identities.GuardID:
             ek = value.expression_key
@@ -635,7 +787,7 @@ class _CheckpointEncoder:
                 index = canonical_get(canon_key)
                 if index is not None:
                     reference = {"record": "SourceRef", "kind": kind, "index": index}
-                    objects[obj_id] = (value, reference)
+                    objects[obj_id] = (value, reference, index)
                     return reference
             active.add(obj_id)
             record: dict[str, Any] = {"record": kind}
@@ -647,6 +799,10 @@ class _CheckpointEncoder:
                     record[fname] = self.epoch_ref
                 elif fname == "items" and vtype is source.SourceTokenDAG:
                     record[fname] = self._encode_source_tokens(member)
+                elif fname == "events" and vtype is source.SourceFile:
+                    record[fname] = self._encode_source_events(member)
+                elif fname == "nodes" and vtype is source.SourceProgram:
+                    record[fname] = self._encode_source_nodes(member)
                 else:
                     record[fname] = self.encode(member)
             active.remove(obj_id)
@@ -659,7 +815,7 @@ class _CheckpointEncoder:
                 canonical[canon_key] = index
                 self.rows.append(record)
             reference = {"record": "SourceRef", "kind": kind, "index": index}
-            objects[obj_id] = (value, reference)
+            objects[obj_id] = (value, reference, index)
             return reference
         if isinstance(value, Enum):
             return {"record": vtype.__name__, "value": value.value}

@@ -61,10 +61,12 @@ from src.hir.source_model import (
     NoSourceValue,
     SourceChild,
     SourceField,
+    SourceFieldName,
     SourceNameSyntax,
     SourceNode,
     SourceNodeKind,
     SourceScalarValue,
+    SourceSyntaxClass,
     SourceToken,
     SourceTokenSlice,
     validate_source_node_schema,
@@ -482,7 +484,7 @@ _IMMUTABLE_ATOMS: set[type] = {
     EntityID, ScopeID, CompilationID, PlanID, OperationID, ReferenceID,
     GuardID, StorageID, TypeID,
     SourceToken, SourceTokenSlice, SourceNameSyntax, SourceChild,
-    ConfigDomainStatus, PlanFamily, SourceNodeKind,
+    ConfigDomainStatus, PlanFamily, SourceFieldName, SourceNodeKind, SourceSyntaxClass,
 }
 _FROZEN_DC_GETTERS: dict[type, tuple[Any, ...] | None] = {}
 

@@ -257,16 +257,16 @@ def _try_parse_body_stmt_fast_at(
                     return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols_pos(inp, end_p))
             return None
         if word == "IF" and allow_logical_if and StatementKernel._step_if_construct is _ORIG_STEP_IF_CONSTRUCT:
-            op_tok = _peek_at(inp, pos + 1)
-            if type(op_tok) is ReadToken and op_tok.kind is TokenKind.DELIMITER and op_tok.value == "(":
+            op_tok = _peek_raw_at(inp, pos + 1)
+            if op_tok is not None and type(op_tok) is not CanonicalTokenChoice and op_tok.kind is TokenKind.DELIMITER and op_tok.value == "(":
                 cond_res = _read_simple_expr_at(inp, pos + 2)
                 if cond_res is not None:
                     cond_node, after_cond = cond_res
-                    cl_tok = _peek_at(inp, after_cond)
-                    if type(cl_tok) is ReadToken and cl_tok.kind is TokenKind.DELIMITER and cl_tok.value == ")":
+                    cl_tok = _peek_raw_at(inp, after_cond)
+                    if cl_tok is not None and type(cl_tok) is not CanonicalTokenChoice and cl_tok.kind is TokenKind.DELIMITER and cl_tok.value == ")":
                         after_rparen = after_cond + 1
-                        body_tok = _peek_at(inp, after_rparen)
-                        if (type(body_tok) is ReadToken
+                        body_tok = _peek_raw_at(inp, after_rparen)
+                        if (body_tok is not None and type(body_tok) is not CanonicalTokenChoice
                                 and body_tok.kind not in (TokenKind.EOL, TokenKind.EOF, TokenKind.INTEGER_LIT)
                                 and not (body_tok.kind is TokenKind.DELIMITER and body_tok.value == ";")
                                 and not (body_tok.kind is TokenKind.KEYWORD
@@ -359,13 +359,13 @@ def _try_parse_body_stmt_fast_at(
         atom = _read_simple_atom_at(inp, pos)
         if atom is not None:
             lhs_raw, after_lhs = atom
-            eq_tok = _peek_at(inp, after_lhs)
-            if type(eq_tok) is ReadToken and eq_tok.kind is TokenKind.OPERATOR and eq_tok.value == "=":
+            eq_tok = _peek_raw_at(inp, after_lhs)
+            if eq_tok is not None and type(eq_tok) is not CanonicalTokenChoice and eq_tok.kind is TokenKind.OPERATOR and eq_tok.value == "=":
                 rhs_res = _read_simple_expr_at(inp, after_lhs + 1)
                 if rhs_res is not None:
                     fast_rhs, after_rhs = rhs_res
-                    end_tok = _peek_at(inp, after_rhs)
-                    if end_tok is None or (type(end_tok) is ReadToken and (
+                    end_tok = _peek_raw_at(inp, after_rhs)
+                    if end_tok is None or (type(end_tok) is not CanonicalTokenChoice and (
                             end_tok.kind in (TokenKind.EOL, TokenKind.EOF)
                             or (end_tok.kind is TokenKind.DELIMITER and end_tok.value == ";"))):
                         lhs_val = _assign_lhs_node(lhs_raw)
@@ -2029,40 +2029,58 @@ class StatementKernel:
 
         if frame.phase is IfConstructPhase.ENTER:
             if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == "IF":
-                _, after_if = item.cursor.advance()
-                open_tok = after_if.peek()
-                if isinstance(open_tok, ReadToken) and open_tok.kind is TokenKind.DELIMITER and open_tok.value == "(":
-                    _, after_open = after_if.advance()
-                    cond_res = _try_read_simple_expr(after_open)
-                    if cond_res is not None:
-                        cond_e, after_cond = cond_res
-                        close_tok = after_cond.peek()
-                        if isinstance(close_tok, ReadToken) and close_tok.kind is TokenKind.DELIMITER and close_tok.value == ")":
-                            _, after_close = after_cond.advance()
-                            nxt = after_close.peek()
-                            if isinstance(nxt, ReadToken):
-                                if nxt.kind is TokenKind.KEYWORD and nxt.value.upper() == "THEN":
-                                    _, cur = after_close.advance()
-                                    eol_t = cur.peek()
-                                    if isinstance(eol_t, ReadToken) and eol_t.kind is TokenKind.EOL:
-                                        _, cur = cur.advance()
-                                    return ContinueProductionEffect(
-                                        frame.evolve(phase=IfConstructPhase.BODY_LOOP, condition=cond_e),
-                                        cursor=cur)
-                                if nxt.kind is TokenKind.INTEGER_LIT:
-                                    return ContinueProductionEffect(
-                                        frame.evolve(phase=IfConstructPhase.WAIT_ARITH_IF, condition=cond_e),
-                                        cursor=after_close)
-                                if nxt.kind not in (TokenKind.EOL, TokenKind.EOF):
-                                    ident = machine.child_identity(
-                                        item, ProductionID.PARSE_SIMPLE_STATEMENT,
-                                        CallSiteID.IF_BODY_STMT, nxt, cursor=after_close)
-                                    child = SimpleStatementFrame(
-                                        ident, SimpleStatementPhase.ENTER, consume_eol=True)
-                                    return CallProductionEffect(
-                                        child, ident.return_port,
-                                        frame.evolve(phase=IfConstructPhase.WAIT_SINGLE_STMT, condition=cond_e),
-                                        cursor=after_close)
+                cur0 = item.cursor
+                if cur0.returns is None:
+                    inp0 = cur0.current.input
+                    p0 = cur0.current.position
+                    open_t = _peek_raw_at(inp0, p0 + 1)
+                    if open_t is not None and type(open_t) is not CanonicalTokenChoice and open_t.kind is TokenKind.DELIMITER and open_t.value == "(":
+                        cond_res = _read_simple_expr_at(inp0, p0 + 2)
+                        if cond_res is not None:
+                            cond_e, after_cond_p = cond_res
+                            close_t = _peek_raw_at(inp0, after_cond_p)
+                            if close_t is not None and type(close_t) is not CanonicalTokenChoice and close_t.kind is TokenKind.DELIMITER and close_t.value == ")":
+                                after_close_p = after_cond_p + 1
+                                nxt = _peek_raw_at(inp0, after_close_p)
+                                if nxt is not None and type(nxt) is not CanonicalTokenChoice:
+                                    if nxt.kind is TokenKind.KEYWORD and nxt.value.upper() == "THEN":
+                                        end_p = _consume_trailing_eols_pos(inp0, after_close_p + 1)
+                                        return ContinueProductionEffect(
+                                            frame.evolve(phase=IfConstructPhase.BODY_LOOP, condition=cond_e),
+                                            cursor=cur0.at_position(end_p))
+                                    if nxt.kind is TokenKind.INTEGER_LIT:
+                                        return ContinueProductionEffect(
+                                            frame.evolve(phase=IfConstructPhase.WAIT_ARITH_IF, condition=cond_e),
+                                            cursor=cur0.at_position(after_close_p))
+                                    if nxt.kind not in (TokenKind.EOL, TokenKind.EOF):
+                                        fast_b = _try_parse_body_stmt_fast_at(
+                                            inp0, after_close_p, ident=frame.identity,
+                                            base_cur=cur0, allow_logical_if=False)
+                                        if fast_b is not None:
+                                            bnode, b_end_p = fast_b
+                                            return _stmt_result(_node_stmt(
+                                                SourceSyntaxClass.IFBLOCK,
+                                                (
+                                                    SyntaxField("condition", cond_e),
+                                                    SyntaxField("then_body", SyntaxSequence((bnode,))),
+                                                    SyntaxField("else_if_blocks", SyntaxSequence(())),
+                                                    SyntaxField("else_body", SyntaxSequence(())),
+                                                    SyntaxField("endif_label", SyntaxScalar(0)),
+                                                ),
+                                                label=frame.stmt_label,
+                                            ), cursor=cur0.at_position(b_end_p))
+                                        after_close_cur = cur0.at_position(after_close_p)
+                                        nxt_rt = _peek_at(inp0, after_close_p)
+                                        assert isinstance(nxt_rt, ReadToken)
+                                        ident = machine.child_identity(
+                                            item, ProductionID.PARSE_SIMPLE_STATEMENT,
+                                            CallSiteID.IF_BODY_STMT, nxt_rt, cursor=after_close_cur)
+                                        child = SimpleStatementFrame(
+                                            ident, SimpleStatementPhase.ENTER, consume_eol=True)
+                                        return CallProductionEffect(
+                                            child, ident.return_port,
+                                            frame.evolve(phase=IfConstructPhase.WAIT_SINGLE_STMT, condition=cond_e),
+                                            cursor=after_close_cur)
                 return ReadTokenEffect(consume=True)
             if (obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "("
                     and item.last_token is not None
@@ -2200,6 +2218,79 @@ class StatementKernel:
                         )
                     if nxt is None or nxt.kind is TokenKind.EOF:
                         raise ValueError("unclosed IF construct at EOF")
+                    if nxt.kind is TokenKind.KEYWORD:
+                        wu = nxt.value.upper()
+                        if wu == "ENDIF":
+                            t2 = _peek_raw_at(inp, pos + 1)
+                            if t2 is None or (type(t2) is not CanonicalTokenChoice and (
+                                    t2.kind in (TokenKind.EOL, TokenKind.EOF)
+                                    or (t2.kind is TokenKind.DELIMITER and t2.value == ";"))):
+                                end_p = _consume_trailing_eols_pos(inp, pos + 1)
+                                branches = frame.elseif_branches
+                                if frame.in_elseif and frame.current_elseif_cond is not None:
+                                    branches = (*branches, (frame.current_elseif_cond, frame.current_elseif_body))
+                                if frame.condition is None:
+                                    raise ValueError("IF construct missing condition")
+                                return _stmt_result(_node_stmt(
+                                    SourceSyntaxClass.IFBLOCK,
+                                    (
+                                        SyntaxField("condition", frame.condition),
+                                        SyntaxField("then_body", SyntaxSequence(frame.then_body)),
+                                        SyntaxField("else_if_blocks", SyntaxSequence(tuple(
+                                            SyntaxSequence((c, SyntaxSequence(b))) for c, b in branches
+                                        ))),
+                                        SyntaxField("else_body", SyntaxSequence(frame.else_body)),
+                                        SyntaxField("endif_label", SyntaxScalar(0)),
+                                    ),
+                                    label=frame.stmt_label,
+                                ), cursor=cur.at_position(end_p))
+                        elif wu == "END":
+                            t2 = _peek_raw_at(inp, pos + 1)
+                            t3 = _peek_raw_at(inp, pos + 2)
+                            if (t2 is not None and type(t2) is not CanonicalTokenChoice
+                                    and t2.kind is TokenKind.KEYWORD and t2.value.upper() == "IF"
+                                    and (t3 is None or (type(t3) is not CanonicalTokenChoice and (
+                                        t3.kind in (TokenKind.EOL, TokenKind.EOF)
+                                        or (t3.kind is TokenKind.DELIMITER and t3.value == ";"))))):
+                                end_p = _consume_trailing_eols_pos(inp, pos + 2)
+                                branches = frame.elseif_branches
+                                if frame.in_elseif and frame.current_elseif_cond is not None:
+                                    branches = (*branches, (frame.current_elseif_cond, frame.current_elseif_body))
+                                if frame.condition is None:
+                                    raise ValueError("IF construct missing condition")
+                                return _stmt_result(_node_stmt(
+                                    SourceSyntaxClass.IFBLOCK,
+                                    (
+                                        SyntaxField("condition", frame.condition),
+                                        SyntaxField("then_body", SyntaxSequence(frame.then_body)),
+                                        SyntaxField("else_if_blocks", SyntaxSequence(tuple(
+                                            SyntaxSequence((c, SyntaxSequence(b))) for c, b in branches
+                                        ))),
+                                        SyntaxField("else_body", SyntaxSequence(frame.else_body)),
+                                        SyntaxField("endif_label", SyntaxScalar(0)),
+                                    ),
+                                    label=frame.stmt_label,
+                                ), cursor=cur.at_position(end_p))
+                        elif wu == "ELSE" and not frame.in_else:
+                            t2 = _peek_raw_at(inp, pos + 1)
+                            if t2 is None or (type(t2) is not CanonicalTokenChoice and (
+                                    t2.kind in (TokenKind.EOL, TokenKind.EOF)
+                                    or (t2.kind is TokenKind.DELIMITER and t2.value == ";"))):
+                                end_p = _consume_trailing_eols_pos(inp, pos + 1)
+                                branches = frame.elseif_branches
+                                if frame.in_elseif and frame.current_elseif_cond is not None:
+                                    branches = (*branches, (frame.current_elseif_cond, frame.current_elseif_body))
+                                return ContinueProductionEffect(
+                                    frame.evolve(
+                                        phase=IfConstructPhase.BODY_LOOP,
+                                        elseif_branches=branches,
+                                        current_elseif_cond=None,
+                                        current_elseif_body=(),
+                                        in_else=True,
+                                        in_elseif=False,
+                                    ),
+                                    cursor=cur.at_position(end_p),
+                                )
                     assert isinstance(nxt, ReadToken)
                     ident = machine.child_identity(
                         item, ProductionID.PARSE_SIMPLE_STATEMENT, CallSiteID.IF_BODY_STMT, nxt, cursor=cur)
@@ -2207,6 +2298,81 @@ class StatementKernel:
                     return CallProductionEffect(
                         child, ident.return_port,
                         frame.evolve(phase=IfConstructPhase.AFTER_BODY_CHILD), cursor=cur)
+            if cur.returns is None and obs.kind is TokenKind.KEYWORD:
+                inp = cur.current.input
+                pos = cur.current.position
+                wu = obs.value.upper()
+                if wu == "ENDIF":
+                    t2 = _peek_raw_at(inp, pos + 1)
+                    if t2 is None or (type(t2) is not CanonicalTokenChoice and (
+                            t2.kind in (TokenKind.EOL, TokenKind.EOF)
+                            or (t2.kind is TokenKind.DELIMITER and t2.value == ";"))):
+                        end_p = _consume_trailing_eols_pos(inp, pos + 1)
+                        branches = frame.elseif_branches
+                        if frame.in_elseif and frame.current_elseif_cond is not None:
+                            branches = (*branches, (frame.current_elseif_cond, frame.current_elseif_body))
+                        if frame.condition is None:
+                            raise ValueError("IF construct missing condition")
+                        return _stmt_result(_node_stmt(
+                            SourceSyntaxClass.IFBLOCK,
+                            (
+                                SyntaxField("condition", frame.condition),
+                                SyntaxField("then_body", SyntaxSequence(frame.then_body)),
+                                SyntaxField("else_if_blocks", SyntaxSequence(tuple(
+                                    SyntaxSequence((c, SyntaxSequence(b))) for c, b in branches
+                                ))),
+                                SyntaxField("else_body", SyntaxSequence(frame.else_body)),
+                                SyntaxField("endif_label", SyntaxScalar(0)),
+                            ),
+                            label=frame.stmt_label,
+                        ), cursor=cur.at_position(end_p))
+                elif wu == "END":
+                    t2 = _peek_raw_at(inp, pos + 1)
+                    t3 = _peek_raw_at(inp, pos + 2)
+                    if (t2 is not None and type(t2) is not CanonicalTokenChoice
+                            and t2.kind is TokenKind.KEYWORD and t2.value.upper() == "IF"
+                            and (t3 is None or (type(t3) is not CanonicalTokenChoice and (
+                                t3.kind in (TokenKind.EOL, TokenKind.EOF)
+                                or (t3.kind is TokenKind.DELIMITER and t3.value == ";"))))):
+                        end_p = _consume_trailing_eols_pos(inp, pos + 2)
+                        branches = frame.elseif_branches
+                        if frame.in_elseif and frame.current_elseif_cond is not None:
+                            branches = (*branches, (frame.current_elseif_cond, frame.current_elseif_body))
+                        if frame.condition is None:
+                            raise ValueError("IF construct missing condition")
+                        return _stmt_result(_node_stmt(
+                            SourceSyntaxClass.IFBLOCK,
+                            (
+                                SyntaxField("condition", frame.condition),
+                                SyntaxField("then_body", SyntaxSequence(frame.then_body)),
+                                SyntaxField("else_if_blocks", SyntaxSequence(tuple(
+                                    SyntaxSequence((c, SyntaxSequence(b))) for c, b in branches
+                                ))),
+                                SyntaxField("else_body", SyntaxSequence(frame.else_body)),
+                                SyntaxField("endif_label", SyntaxScalar(0)),
+                            ),
+                            label=frame.stmt_label,
+                        ), cursor=cur.at_position(end_p))
+                elif wu == "ELSE" and not frame.in_else:
+                    t2 = _peek_raw_at(inp, pos + 1)
+                    if t2 is None or (type(t2) is not CanonicalTokenChoice and (
+                            t2.kind in (TokenKind.EOL, TokenKind.EOF)
+                            or (t2.kind is TokenKind.DELIMITER and t2.value == ";"))):
+                        end_p = _consume_trailing_eols_pos(inp, pos + 1)
+                        branches = frame.elseif_branches
+                        if frame.in_elseif and frame.current_elseif_cond is not None:
+                            branches = (*branches, (frame.current_elseif_cond, frame.current_elseif_body))
+                        return ContinueProductionEffect(
+                            frame.evolve(
+                                phase=IfConstructPhase.BODY_LOOP,
+                                elseif_branches=branches,
+                                current_elseif_cond=None,
+                                current_elseif_body=(),
+                                in_else=True,
+                                in_elseif=False,
+                            ),
+                            cursor=cur.at_position(end_p),
+                        )
             ident = machine.child_identity(
                 item, ProductionID.PARSE_SIMPLE_STATEMENT, CallSiteID.IF_BODY_STMT, obs)
             child = SimpleStatementFrame(ident, SimpleStatementPhase.ENTER, consume_eol=True)
@@ -2734,6 +2900,40 @@ class StatementKernel:
                         )
                     if nxt is None or nxt.kind is TokenKind.EOF:
                         raise ValueError("unclosed DO construct at EOF")
+                    if frame.end_label == 0 and not frame.construct_name and nxt.kind is TokenKind.KEYWORD:
+                        wu = nxt.value.upper()
+                        do_end_p = -1
+                        if wu == "ENDDO":
+                            t2 = _peek_raw_at(inp, pos + 1)
+                            if t2 is None or (type(t2) is not CanonicalTokenChoice and (
+                                    t2.kind in (TokenKind.EOL, TokenKind.EOF)
+                                    or (t2.kind is TokenKind.DELIMITER and t2.value == ";"))):
+                                do_end_p = _consume_trailing_eols_pos(inp, pos + 1)
+                        elif wu == "END":
+                            t2 = _peek_raw_at(inp, pos + 1)
+                            t3 = _peek_raw_at(inp, pos + 2)
+                            if (t2 is not None and type(t2) is not CanonicalTokenChoice
+                                    and t2.kind is TokenKind.KEYWORD and t2.value.upper() == "DO"
+                                    and (t3 is None or (type(t3) is not CanonicalTokenChoice and (
+                                        t3.kind in (TokenKind.EOL, TokenKind.EOF)
+                                        or (t3.kind is TokenKind.DELIMITER and t3.value == ";"))))):
+                                do_end_p = _consume_trailing_eols_pos(inp, pos + 2)
+                        if do_end_p >= 0:
+                            return _stmt_result(_node_stmt(
+                                SourceSyntaxClass.DOLOOP,
+                                (
+                                    SyntaxField("var_name", SyntaxScalar(frame.var_name)),
+                                    SyntaxField("start", SyntaxAbsent() if frame.start_expr is None else frame.start_expr),
+                                    SyntaxField("end", SyntaxAbsent() if frame.end_expr is None else frame.end_expr),
+                                    SyntaxField("step", SyntaxAbsent() if frame.step_expr is None else frame.step_expr),
+                                    SyntaxField("body", SyntaxSequence(frame.body)),
+                                    SyntaxField("stmt_label", SyntaxScalar(frame.stmt_label)),
+                                    SyntaxField("is_do_while", SyntaxScalar(frame.is_do_while)),
+                                    SyntaxField("while_condition", SyntaxAbsent() if frame.while_cond is None else frame.while_cond),
+                                    SyntaxField("construct_name", SyntaxScalar(frame.construct_name)),
+                                ),
+                                label=frame.end_label,
+                            ), cursor=cur.at_position(do_end_p))
                     assert isinstance(nxt, ReadToken)
                     ident = machine.child_identity(
                         item, ProductionID.PARSE_SIMPLE_STATEMENT, CallSiteID.DO_BODY_STMT, nxt, cursor=cur)
@@ -2741,6 +2941,42 @@ class StatementKernel:
                     return CallProductionEffect(
                         child, ident.return_port,
                         frame.evolve(phase=DoConstructPhase.AFTER_BODY_CHILD), cursor=cur)
+            if cur.returns is None and frame.end_label == 0 and not frame.construct_name and obs.kind is TokenKind.KEYWORD:
+                inp = cur.current.input
+                pos = cur.current.position
+                wu = obs.value.upper()
+                do_end_p = -1
+                if wu == "ENDDO":
+                    t2 = _peek_raw_at(inp, pos + 1)
+                    if t2 is None or (type(t2) is not CanonicalTokenChoice and (
+                            t2.kind in (TokenKind.EOL, TokenKind.EOF)
+                            or (t2.kind is TokenKind.DELIMITER and t2.value == ";"))):
+                        do_end_p = _consume_trailing_eols_pos(inp, pos + 1)
+                elif wu == "END":
+                    t2 = _peek_raw_at(inp, pos + 1)
+                    t3 = _peek_raw_at(inp, pos + 2)
+                    if (t2 is not None and type(t2) is not CanonicalTokenChoice
+                            and t2.kind is TokenKind.KEYWORD and t2.value.upper() == "DO"
+                            and (t3 is None or (type(t3) is not CanonicalTokenChoice and (
+                                t3.kind in (TokenKind.EOL, TokenKind.EOF)
+                                or (t3.kind is TokenKind.DELIMITER and t3.value == ";"))))):
+                        do_end_p = _consume_trailing_eols_pos(inp, pos + 2)
+                if do_end_p >= 0:
+                    return _stmt_result(_node_stmt(
+                        SourceSyntaxClass.DOLOOP,
+                        (
+                            SyntaxField("var_name", SyntaxScalar(frame.var_name)),
+                            SyntaxField("start", SyntaxAbsent() if frame.start_expr is None else frame.start_expr),
+                            SyntaxField("end", SyntaxAbsent() if frame.end_expr is None else frame.end_expr),
+                            SyntaxField("step", SyntaxAbsent() if frame.step_expr is None else frame.step_expr),
+                            SyntaxField("body", SyntaxSequence(frame.body)),
+                            SyntaxField("stmt_label", SyntaxScalar(frame.stmt_label)),
+                            SyntaxField("is_do_while", SyntaxScalar(frame.is_do_while)),
+                            SyntaxField("while_condition", SyntaxAbsent() if frame.while_cond is None else frame.while_cond),
+                            SyntaxField("construct_name", SyntaxScalar(frame.construct_name)),
+                        ),
+                        label=frame.end_label,
+                    ), cursor=cur.at_position(do_end_p))
             ident = machine.child_identity(
                 item, ProductionID.PARSE_SIMPLE_STATEMENT, CallSiteID.DO_BODY_STMT, obs)
             child = SimpleStatementFrame(ident, SimpleStatementPhase.ENTER, consume_eol=True)

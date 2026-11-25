@@ -1057,15 +1057,35 @@ def build_source_program(
     token_origins = tuple(token.origin for token in source_tokens)
     origins_by_line: dict[int, list[OriginID]] = {}
     for origin in token_origins:
-        origins_by_line.setdefault(origin.source_span.start_line, []).append(origin)
+        ln_k = origin.source_span.start_line
+        lst_o = origins_by_line.get(ln_k)
+        if lst_o is None:
+            origins_by_line[ln_k] = [origin]
+        else:
+            lst_o.append(origin)
     all_origins_by_line: dict[int, list[OriginID]] = {}
     for origin in all_origins:
-        all_origins_by_line.setdefault(origin.source_span.start_line, []).append(origin)
+        ln_k = origin.source_span.start_line
+        lst_ao = all_origins_by_line.get(ln_k)
+        if lst_ao is None:
+            all_origins_by_line[ln_k] = [origin]
+        else:
+            lst_ao.append(origin)
     token_indices_by_origin: dict[OriginID, list[int]] = {}
     token_indices_by_line: dict[int, list[int]] = {}
     for idx, tok in enumerate(source_tokens):
-        token_indices_by_origin.setdefault(tok.origin, []).append(idx)
-        token_indices_by_line.setdefault(tok.origin.source_span.start_line, []).append(idx)
+        orig_k = tok.origin
+        lst_to = token_indices_by_origin.get(orig_k)
+        if lst_to is None:
+            token_indices_by_origin[orig_k] = [idx]
+        else:
+            lst_to.append(idx)
+        ln_k = orig_k.source_span.start_line
+        lst_tl = token_indices_by_line.get(ln_k)
+        if lst_tl is None:
+            token_indices_by_line[ln_k] = [idx]
+        else:
+            lst_tl.append(idx)
     proof_arena = GuardArena.from_snapshot(bundle.guard_domain)
 
     def same_guard(left: GuardID, right: GuardID) -> bool:
@@ -3153,7 +3173,8 @@ def validate_source_program(
         pending: list[tuple[SourceSyntaxValue, GuardID]] = [(root_value, root_guard)]
         while pending:
             value, inherited_guard = pending.pop()
-            if isinstance(value, SourceChild):
+            vt = type(value)
+            if vt is SourceChild:
                 key = (value.node_id, inherited_guard)
                 if key in visited_provenance:
                     continue
@@ -3163,47 +3184,49 @@ def validate_source_program(
                     raise ValueError("source node guard differs from its independent syntax context")
                 for field in reversed(node.fields):
                     for item in reversed(field.items):
-                        pending.append((item, inherited_guard))
-            elif isinstance(value, (SourceFieldValueChoice, SourceChoice)):
+                        if type(item) not in (SourceScalarValue, NoSourceValue):
+                            pending.append((item, inherited_guard))
+            elif vt is SourceFieldValueChoice or vt is SourceChoice:
                 _validate_field_choice_provenance(
                     value, conditional_arms, macro_arms, inherited_guard, arena)
                 for alternative in reversed(value.alternatives):
-                    if isinstance(value, SourceFieldValueChoice):
+                    if vt is SourceFieldValueChoice:
                         assert isinstance(alternative, SourceFieldValueAlternative)
                         pending.append((alternative.value, alternative.guard))
                     else:
                         assert isinstance(alternative, SourceAlternative)
                         for item in reversed(alternative.items):
-                            if isinstance(item, (SourceChild, SourceChoice)):
+                            if type(item) in (SourceChild, SourceChoice):
                                 pending.append((item, alternative.guard))
-            elif isinstance(value, SourceDummyArgument):
+            elif vt is SourceDummyArgument:
                 if not _same_guard(arena, value.source_guard, inherited_guard):
                     raise ValueError(
                         "dummy argument guard differs from its independent syntax context")
                 pending.append((value.value, inherited_guard))
-            elif isinstance(value, SourceTypeSelectorSyntax):
+            elif vt is SourceTypeSelectorSyntax:
                 if not _same_guard(arena, value.source_guard, inherited_guard):
                     raise ValueError(
                         "type selector source guard differs from its owning syntax node")
                 pending.append((value.syntax, inherited_guard))
                 pending.append((value.expression, inherited_guard))
-            elif isinstance(value, SourceTypeSelectorSiteSyntax):
+            elif vt is SourceTypeSelectorSiteSyntax:
                 pending.append((value.selector, inherited_guard))
-            elif isinstance(value, SourceTypeParameterSyntax):
+            elif vt is SourceTypeParameterSyntax:
                 if not _same_guard(arena, value.source_guard, inherited_guard):
                     raise ValueError("type parameter guard differs from its syntax context")
                 pending.append((value.value, inherited_guard))
                 pending.append((value.keyword_clause, inherited_guard))
-            elif isinstance(value, SourceSequenceValue):
+            elif vt is SourceSequenceValue:
                 for item in reversed(value.items):
-                    pending.append((item, inherited_guard))
-            elif isinstance(value, SourceMappingValue):
+                    if type(item) not in (SourceScalarValue, NoSourceValue):
+                        pending.append((item, inherited_guard))
+            elif vt is SourceMappingValue:
                 for entry in reversed(value.entries):
                     pending.append((entry.value, inherited_guard))
-            elif isinstance(value, SourceUnitBodySyntax):
+            elif vt is SourceUnitBodySyntax:
                 for ordered in reversed(value.source_order):
                     pending.append((ordered.child, inherited_guard))
-            elif isinstance(value, SourceActual):
+            elif vt is SourceActual:
                 if isinstance(value.value, GuardedExpressionActual):
                     pending.append((value.value.choice, inherited_guard))
                 else:

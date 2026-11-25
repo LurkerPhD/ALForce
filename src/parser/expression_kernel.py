@@ -3375,34 +3375,65 @@ def _read_simple_atom_at(
             return None
         if nxt is None or not (nxt.kind is TokenKind.DELIMITER and nxt.value == "("):
             if (nxt is not None and (
-                    (nxt.kind is TokenKind.DELIMITER and nxt.value in ("%", "."))
-                    or (nxt.kind is TokenKind.OPERATOR and nxt.value in ("%", ".")))):
+                    (nxt.kind is TokenKind.DELIMITER and nxt.value == ".")
+                    or (nxt.kind is TokenKind.OPERATOR and nxt.value == "."))):
                 return None
             if type(obs) is not ReadToken or not obs.source_slices:
-                return (
-                    SyntaxNode._fast(
-                        SourceSyntaxClass.IDENTIFIER,
-                        (SyntaxField._fast(
-                            "name",
-                            SyntaxScalar(obs.value.lower() if kind is TokenKind.KEYWORD else obs.value),
-                        ),),
-                        (),
-                    ),
-                    next_pos,
+                cur_node: SyntaxNode = SyntaxNode._fast(
+                    SourceSyntaxClass.IDENTIFIER,
+                    (SyntaxField._fast(
+                        "name",
+                        SyntaxScalar(obs.value.lower() if kind is TokenKind.KEYWORD else obs.value),
+                    ),),
+                    (),
                 )
-            slices = obs.source_slices
-            if len(slices) == 1:
-                fast_id_toks: tuple[SourceToken, ...] = (slices[0].token,)
             else:
-                fast_id_toks = tuple(dict.fromkeys(part.token for part in slices))
-            return (
-                SyntaxNode._fast(
+                slices = obs.source_slices
+                if len(slices) == 1:
+                    fast_id_toks: tuple[SourceToken, ...] = (slices[0].token,)
+                else:
+                    fast_id_toks = tuple(dict.fromkeys(part.token for part in slices))
+                cur_node = SyntaxNode._fast(
                     SourceSyntaxClass.IDENTIFIER,
                     (SyntaxField._fast("name", _combined_name((SyntaxTokenValue.from_read_token(obs),))),),
                     fast_id_toks,
-                ),
-                next_pos,
-            )
+                )
+            cur_pos = next_pos
+            while True:
+                pct = _peek_raw_at(inp, cur_pos)
+                if (pct is None or type(pct) is CanonicalTokenChoice
+                        or pct.value != "%"
+                        or pct.kind not in (TokenKind.OPERATOR, TokenKind.DELIMITER)):
+                    break
+                mem = _peek_raw_at(inp, cur_pos + 1)
+                if (mem is None or type(mem) is CanonicalTokenChoice
+                        or mem.kind not in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)):
+                    return None
+                after_mem = _peek_raw_at(inp, cur_pos + 2)
+                if (after_mem is not None and type(after_mem) is not CanonicalTokenChoice
+                        and after_mem.kind is TokenKind.DELIMITER and after_mem.value == "("):
+                    return None
+                if (not cur_node.source_tokens
+                        and (type(pct) is not ReadToken or not pct.source_slices)
+                        and (type(mem) is not ReadToken or not mem.source_slices)):
+                    cur_node = SyntaxNode._fast(
+                        SourceSyntaxClass.MEMBERACCESS,
+                        (SyntaxField._fast("target", cur_node),
+                         SyntaxField._fast("member", SyntaxScalar(mem.value.lower()))),
+                        (),
+                    )
+                else:
+                    if type(pct) is not ReadToken:
+                        pct = _peek_at(inp, cur_pos)
+                    if type(mem) is not ReadToken:
+                        mem = _peek_at(inp, cur_pos + 1)
+                    cur_node = _member_access(
+                        cur_node,
+                        SyntaxTokenValue.from_read_token(cast(ReadToken, pct)),
+                        SyntaxTokenValue.from_read_token(cast(ReadToken, mem)),
+                    )
+                cur_pos += 2
+            return (cur_node, cur_pos)
         if type(obs) is not ReadToken:
             obs = _peek_at(inp, pos)
             if obs is None or type(obs) is CanonicalTokenChoice:

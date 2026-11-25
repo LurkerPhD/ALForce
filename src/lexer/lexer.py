@@ -12,7 +12,11 @@ Tokens produced:
 
 from enum import Enum, auto
 from dataclasses import dataclass
+import re
 from typing import List, Optional, Tuple
+
+
+_IDENT_RE = re.compile(r"[A-Za-z0-9_]+")
 
 
 class TokenKind(Enum):
@@ -845,6 +849,8 @@ class FortranLexer:
         *in_string* / *string_char* carry the state of a character literal
         opened on an earlier physical line (see `_string_state_at_end`).
         """
+        if "!" not in line:
+            return line.rstrip()
         result = []
         i = 0
         while i < len(line):
@@ -949,12 +955,12 @@ class FortranLexer:
 
     def _lex_identifier(self, text: str, i: int, line: int, col: int) -> int:
         """Lex an identifier/keyword token; returns next index."""
-        j = i
-        while j < len(text) and (text[j].isalnum() or text[j] == "_"):
-            j += 1
-        if text[i:j].upper() in FORTRAN_KEYWORDS:
+        m = _IDENT_RE.match(text, i)
+        j = m.end() if m is not None else i
+        raw_up = text[i:j].upper()
+        if raw_up in FORTRAN_KEYWORDS:
             self.tokens.append(Token(
-                TokenKind.KEYWORD, text[i:j].upper(), line, col,
+                TokenKind.KEYWORD, raw_up, line, col,
                 self.source_file))
             return j
 
@@ -1009,6 +1015,12 @@ class FortranLexer:
         keyword IN).
         """
         _initial_j = j
+        n = len(text)
+        k = j
+        while k < n and (text[k] == ' ' or text[k] == '\t'):
+            k += 1
+        if k >= n or not (text[k].isalnum() or text[k] == "_"):
+            return j, _initial_j
         run_end, full_upper = self._full_run_keyword(text, i, j)
         if full_upper:
             return run_end, _initial_j
@@ -1316,12 +1328,30 @@ class FortranLexer:
         if not text:
             return
         i = 0
+        n = len(text)
         line = self.line
         base_col = start_col
-        while i < len(text):
+        tokens_append = self.tokens.append
+        sf = self.source_file
+        tok_cls = Token
+        tk_delim = TokenKind.DELIMITER
+        while i < n:
             c = text[i]
-            col = base_col + i
+            if c == " " or c == "\t":
+                i += 1
+                while i < n and (text[i] == " " or text[i] == "\t"):
+                    i += 1
+                continue
             if c.isspace():
+                i += 1
+                continue
+            col = base_col + i
+            if c in "),;:":
+                tokens_append(tok_cls(tk_delim, c, line, col, sf))
+                i += 1
+                continue
+            if c == "(" and (i + 1 >= n or text[i + 1] != "/"):
+                tokens_append(tok_cls(tk_delim, "(", line, col, sf))
                 i += 1
                 continue
             # String literals
@@ -1334,7 +1364,7 @@ class FortranLexer:
                 if _hol_i is not None:
                     i = _hol_i
                     continue
-            if c in "zZxXoObB" and i + 1 < len(text) and text[i + 1] in "'\"":
+            if c in "zZxXoObB" and i + 1 < n and text[i + 1] in "'\"":
                 radix = self._lex_radix_literal(text, i, line, col, ("Z", "X"), TokenKind.HEX_LIT)
                 if radix is None:
                     radix = self._lex_radix_literal(text, i, line, col, ("O",), TokenKind.OCTAL_LIT)
@@ -1344,9 +1374,9 @@ class FortranLexer:
                     i = radix
                     continue
             # Numbers (integer, real, double)
-            if c.isdigit() or (c == "." and i + 1 < len(text) and text[i + 1].isdigit()):
+            if c.isdigit() or (c == "." and i + 1 < n and text[i + 1].isdigit()):
                 tok, end_pos = self._lex_number(text, i, line, col)
-                self.tokens.append(tok)
+                tokens_append(tok)
                 i = end_pos
                 continue
             # Identifiers and keywords

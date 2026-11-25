@@ -78,27 +78,38 @@ def _parse_file_worker(finfo: dict) -> dict:
     Standalone module-level function so it is picklable by the process pool.
     Returns the same per-file result dict run_parse assembles.
     """
+    return _parse_file_worker_live(finfo)
+
+
+def _parse_file_worker_live(
+    finfo: dict,
+    live_bundle_dag: tuple[Any, Any] | None = None,
+    live_source_programs_out: dict[str, Any] | None = None,
+) -> dict:
     source_path = finfo["source_path"]
     dag_data = finfo.get("source_token_dag")
-    if not isinstance(dag_data, dict):
-        return {
-            "id": finfo["id"],
-            "source_path": source_path,
-            "status": "error",
-            "errors": ["preprocess result is missing the authoritative SourceTokenDAG"],
-        }
-
-    dag = source_token_dag_from_data(dag_data)
     bundle_data = finfo.get("source_event_bundle")
-    if not isinstance(bundle_data, dict):
-        return {
-            "id": finfo["id"],
-            "source_path": source_path,
-            "status": "error",
-            "errors": ["preprocess result is missing the authoritative SourceEventBundle"],
-            "source_token_dag": dag_data,
-        }
-    bundle = source_event_bundle_from_data(bundle_data)
+    if live_bundle_dag is not None:
+        bundle, dag = live_bundle_dag
+    else:
+        if not isinstance(dag_data, dict):
+            return {
+                "id": finfo["id"],
+                "source_path": source_path,
+                "status": "error",
+                "errors": ["preprocess result is missing the authoritative SourceTokenDAG"],
+            }
+
+        dag = source_token_dag_from_data(dag_data)
+        if not isinstance(bundle_data, dict):
+            return {
+                "id": finfo["id"],
+                "source_path": source_path,
+                "status": "error",
+                "errors": ["preprocess result is missing the authoritative SourceEventBundle"],
+                "source_token_dag": dag_data,
+            }
+        bundle = source_event_bundle_from_data(bundle_data)
     if dag.diagnostics:
         diagnostics = [
             f"{diagnostic.code}: {diagnostic.message}"
@@ -180,6 +191,8 @@ def _parse_file_worker(finfo: dict) -> dict:
     result["source_program"] = source_program_data
     result["source_event_bundle"] = bundle_data
     result["source_token_dag"] = dag_data
+    if live_source_programs_out is not None:
+        live_source_programs_out[str(finfo["id"])] = source_program
     return result
 
 
@@ -240,13 +253,19 @@ def _source_syntax_references(
         return value
 
     checkpoint_rows = data.get("checkpoint", {}).get("records", [])
+    expanded_refs_cache: dict[int, Any] = {}
 
     def expand_refs(value: Any) -> Any:
         if isinstance(value, dict) and value.get("record") == "SourceRef":
             index = value.get("index")
             if type(index) is not int or not 0 <= index < len(checkpoint_rows):
                 raise ValueError("SourceProgram contains an invalid OriginID reference")
-            return expand_refs(checkpoint_rows[index])
+            cached = expanded_refs_cache.get(index)
+            if cached is not None:
+                return cached
+            expanded = expand_refs(checkpoint_rows[index])
+            expanded_refs_cache[index] = expanded
+            return expanded
         if isinstance(value, dict):
             return {key: expand_refs(item) for key, item in value.items()}
         if isinstance(value, list):
@@ -719,6 +738,7 @@ def validate_source_syntax_references(
     source_key = source_program["source_id"]["key"]
     nodes = {freeze_data(node["node_id"]): node for node in source_program["nodes"]}
     checkpoint_records = source_program.get("checkpoint", {}).get("records", [])
+    expanded_ckpt_cache: dict[int, Any] = {}
 
     def expand_checkpoint_refs(value: Any, active: frozenset[int] = frozenset()) -> Any:
         if isinstance(value, dict) and value.get("record") == "SourceRef":
@@ -727,8 +747,15 @@ def validate_source_syntax_references(
                 raise ValueError("interface selector contains an invalid source reference")
             if index in active:
                 raise ValueError("interface selector source references contain a cycle")
-            return expand_checkpoint_refs(
+            if not active:
+                cached = expanded_ckpt_cache.get(index)
+                if cached is not None:
+                    return cached
+            expanded = expand_checkpoint_refs(
                 checkpoint_records[index], active | frozenset((index,)))
+            if not active:
+                expanded_ckpt_cache[index] = expanded
+            return expanded
         if isinstance(value, dict):
             return {key: expand_checkpoint_refs(child, active)
                     for key, child in value.items()}
@@ -894,6 +921,8 @@ def run_parse(
     force: bool = False,
     jobs: int = 0,
     preproc_result: dict | None = None,
+    live_preproc_models: dict[str, tuple[Any, Any]] | None = None,
+    live_source_programs_out: dict[str, Any] | None = None,
 ) -> dict:
     """Parse all preprocessed files and return parse_result dict.
 
@@ -913,7 +942,14 @@ def run_parse(
         jobs = min(os.cpu_count() or 1, len(files))
 
     if jobs <= 1 or len(files) <= 1:
-        results = [_parse_file_worker(f) for f in files]
+        results = [
+            _parse_file_worker_live(
+                f,
+                live_bundle_dag=live_preproc_models.get(f.get("id", "")) if live_preproc_models else None,
+                live_source_programs_out=live_source_programs_out,
+            )
+            for f in files
+        ]
     else:
         # multiprocessing.Pool.imap is used instead of ProcessPoolExecutor.map:
         # the latter serializes each task/result through separate queues with

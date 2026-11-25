@@ -665,6 +665,7 @@ def run_preproc(
     include_dirs: Optional[List[str]] = None,
     fc: str = "gfortran",
     force: bool = False,
+    live_models_out: Optional[Dict[str, Tuple[Any, Any]]] = None,
 ) -> Dict[str, Any]:
     """Preprocess all discovered files and write preproc.json."""
     setup_logging(work_dir, "step2_preproc")
@@ -683,7 +684,7 @@ def run_preproc(
             continue
 
         preproc["files"].append(_build_preproc_file_record(
-            finfo, resolved_inc, fc))
+            finfo, resolved_inc, fc, live_models_out=live_models_out))
 
     write_json(work_dir, "preproc.json", preproc)
     print(f"Preprocessed {len(preproc['files'])} file(s)")
@@ -704,6 +705,7 @@ def main() -> None:
 
 def _build_preproc_file_record(
     finfo: Dict[str, Any], include_dirs: List[str], default_fc: str,
+    *, live_models_out: Optional[Dict[str, Tuple[Any, Any]]] = None,
 ) -> Dict[str, Any]:
     """Construct the default step-2 record only from raw source inputs."""
     filepath = str(finfo["path"])
@@ -713,17 +715,19 @@ def _build_preproc_file_record(
         if directory not in resolved_include_dirs:
             resolved_include_dirs.append(directory)
     fc = flags.compiler if finfo.get("flags") else default_fc
-    event_bundle, dag = _build_source_models_data(
+    bundle_obj, dag_obj, is_free = _build_source_models(
         filepath, resolved_include_dirs, fc=fc,
         fixed_format=flags.fixed_format,
         candidate_records=finfo.get("external_macro_candidate_sets", []))
-    fixed = (flags.fixed_format if flags.fixed_format is not None
-             else _is_fixed_format(filepath))
+    if live_models_out is not None:
+        live_models_out[str(finfo["id"])] = (bundle_obj, dag_obj)
+    event_bundle = source_event_bundle_to_data(bundle_obj)
+    dag = source_token_dag_to_data(dag_obj)
     return {
         "id": finfo["id"],
         "source_path": filepath,
         "flags": finfo.get("flags", {}),
-        "format": "fixed" if fixed else "free",
+        "format": "free" if is_free else "fixed",
         "source_event_bundle": event_bundle,
         "source_token_dag": dag,
     }

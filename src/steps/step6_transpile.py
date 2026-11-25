@@ -11,7 +11,7 @@ import shutil
 import argparse
 from pathlib import Path
 from collections.abc import Iterable
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from src.pipeline_utils import read_json, write_json, setup_logging, StepError
 from src.diagnostics import (DiagnosticCollector, E_CODEGEN_TYPE,
                              E_PARSE_UNSUPPORTED)
@@ -169,7 +169,8 @@ def _run_pipeline_and_report(work_dir: str, output_dir: str, parse_result: dict,
                              bisect_limit: Optional[int] = None,
                              debug_pipeline: bool = False,
                              source_map: bool = False, dump_ir: bool = False,
-                             tree_roots: Optional[List[str]] = None
+                             tree_roots: Optional[List[str]] = None,
+                             live_source_programs: Optional[Dict[str, Any]] = None,
                              ) -> Tuple[PassContext, DiagnosticCollector]:
     """Run the full pass pipeline and report diagnostics; returns (ctx, dc)."""
     from src.passes.infrastructure import PassContext
@@ -186,6 +187,8 @@ def _run_pipeline_and_report(work_dir: str, output_dir: str, parse_result: dict,
     ctx.work_dir = work_dir
     ctx.output_dir = output_dir
     ctx.tree_roots = [str(r) for r in (tree_roots or [])]
+    if live_source_programs:
+        ctx._live_source_programs = live_source_programs
     ctx.file_flags = {
         fi.get("id"): FileCompileFlags.from_dict(fi.get("flags", {}))
         for fi in parse_result.get("files", [])
@@ -277,7 +280,8 @@ def run_transpile(work_dir: str, output_dir: str,
                  bisect_limit: Optional[int] = None,
                  debug_pipeline: bool = False,
                  source_map: bool = False, dump_ir: bool = False,
-                 tree_roots: Optional[List[str]] = None) -> dict:
+                 tree_roots: Optional[List[str]] = None,
+                 live_source_programs: Optional[Dict[str, Any]] = None) -> dict:
     global _RUN_TRANSPILE_LOG_SETUP
     if not _RUN_TRANSPILE_LOG_SETUP:
         setup_logging(work_dir, "step6_transpile")
@@ -304,7 +308,8 @@ def run_transpile(work_dir: str, output_dir: str,
         fno_automatic, stop_after=stop_after, pass_filter=pass_filter,
         finit_local_zero=finit_local_zero,
         bisect_limit=bisect_limit, debug_pipeline=debug_pipeline,
-        source_map=source_map, dump_ir=dump_ir, tree_roots=tree_roots)
+        source_map=source_map, dump_ir=dump_ir, tree_roots=tree_roots,
+        live_source_programs=live_source_programs)
 
     # ── Emitted source text (already produced by EmitPass in pipeline) ──
     emitted, shared, errors = _collect_emitted_and_errors(

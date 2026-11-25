@@ -450,46 +450,48 @@ class BoundProgram:
         return arena.or_(*guards)
 
 
-_IMMUTABLE_PRIMITIVES = frozenset((type(None), str, int, float, bool, bytes, complex))
+_IMMUTABLE_ATOMS: set[type] = {type(None), str, int, float, bool, bytes, complex}
 _FROZEN_DC_FIELDS: dict[type, tuple[str, ...] | None] = {}
 
 
 def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
     """Verify *value* is recursively immutable without aliasing mutable state."""
-    vtype = type(value)
-    if vtype in _IMMUTABLE_PRIMITIVES or isinstance(value, Enum):
-        return value
-    obj_id = id(value)
-    if obj_id in verified_ids:
-        return value
-    if vtype is tuple:
-        for item in value:
-            if type(item) not in _IMMUTABLE_PRIMITIVES:
-                _verify_sealed_immutable(item, verified_ids)
+    atoms = _IMMUTABLE_ATOMS
+    dc_fields = _FROZEN_DC_FIELDS
+    stack: list[Any] = [value]
+    while stack:
+        cur = stack.pop()
+        vtype = type(cur)
+        if vtype in atoms:
+            continue
+        if isinstance(cur, Enum):
+            atoms.add(vtype)
+            continue
+        obj_id = id(cur)
+        if obj_id in verified_ids:
+            continue
         verified_ids.add(obj_id)
-        return value
-    if vtype is frozenset:
-        for item in value:
-            if type(item) not in _IMMUTABLE_PRIMITIVES:
-                _verify_sealed_immutable(item, verified_ids)
-        verified_ids.add(obj_id)
-        return value
-    field_names = _FROZEN_DC_FIELDS.get(vtype)
-    if field_names is None and vtype not in _FROZEN_DC_FIELDS:
-        params = getattr(vtype, "__dataclass_params__", None)
-        if is_dataclass(vtype) and params is not None and params.frozen:
-            field_names = tuple(f.name for f in fields(vtype))
-        _FROZEN_DC_FIELDS[vtype] = field_names
-    if field_names is not None:
-        for fname in field_names:
-            fval = getattr(value, fname)
-            if type(fval) not in _IMMUTABLE_PRIMITIVES:
-                _verify_sealed_immutable(fval, verified_ids)
-        verified_ids.add(obj_id)
-        return value
-    raise TypeError(
-        f"BoundProgram field contains mutable or non-frozen value: {vtype.__name__}"
-    )
+        if vtype is tuple or vtype is frozenset:
+            for item in cur:
+                if type(item) not in atoms:
+                    stack.append(item)
+            continue
+        field_names = dc_fields.get(vtype)
+        if field_names is None and vtype not in dc_fields:
+            params = getattr(vtype, "__dataclass_params__", None)
+            if is_dataclass(vtype) and params is not None and params.frozen:
+                field_names = tuple(f.name for f in fields(vtype))
+            dc_fields[vtype] = field_names
+        if field_names is not None:
+            for fname in field_names:
+                fval = getattr(cur, fname)
+                if type(fval) not in atoms:
+                    stack.append(fval)
+            continue
+        raise TypeError(
+            f"BoundProgram field contains mutable or non-frozen value: {vtype.__name__}"
+        )
+    return value
 
 
 def validate_and_seal(builder: Any) -> BoundProgram:

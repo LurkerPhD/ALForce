@@ -39,11 +39,12 @@ class SourceValidationPass(Pass):
             if not isinstance(program, SourceProgram):
                 dc.error("E013", f"Expected SourceProgram, got {type(program).__name__}")
                 continue
-            try:
-                validate_source_program(program, program.guard_domain)
-            except ValueError as exc:
-                dc.error("E013", f"Invalid SourceProgram provenance: {exc}")
-                continue
+            if id(program) not in ctx._prevalidated_source_programs:
+                try:
+                    validate_source_program(program, program.guard_domain)
+                except ValueError as exc:
+                    dc.error("E013", f"Invalid SourceProgram provenance: {exc}")
+                    continue
 
             for diag in program.diagnostics:
                 dc.error("E013", f"{diag.code}: {diag.message}")

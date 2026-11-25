@@ -72,6 +72,9 @@ def _import_step_function(step_name: str) -> Optional[Callable]:
     return getattr(module, func_name)
 
 
+_IN_PROCESS_MODELS: Dict[Tuple[str, str], Any] = {}
+
+
 def run_step(step_name: str, script: str, work_dir: str,
              paths: Optional[List[str]] = None,
              config_path: Optional[str] = None, output_dir: str = ".f2c_output",
@@ -101,8 +104,13 @@ def run_step(step_name: str, script: str, work_dir: str,
             kwargs["include_dirs"] = include_dirs
             kwargs["fc"] = fc
             kwargs["force"] = force
+            live_preproc: Dict[str, Any] = {}
+            kwargs["live_models_out"] = live_preproc
         elif step_name == "parse":
             kwargs["preproc_result"] = _IN_PROCESS_RESULTS.pop((work_dir, "preproc"), None)
+            kwargs["live_preproc_models"] = _IN_PROCESS_MODELS.pop((work_dir, "preproc"), None)
+            live_parse: Dict[str, Any] = {}
+            kwargs["live_source_programs_out"] = live_parse
         elif step_name == "fallback":
             kwargs["output_dir"] = output_dir
             kwargs["tree_roots"] = tree_roots
@@ -124,7 +132,12 @@ def run_step(step_name: str, script: str, work_dir: str,
             kwargs["tree_roots"] = tree_roots
             # Skip re-reading parse.json when run_parse produced it in-process.
             kwargs["parse_result"] = _IN_PROCESS_RESULTS.pop((work_dir, "parse"), None)
+            kwargs["live_source_programs"] = _IN_PROCESS_MODELS.pop((work_dir, "parse"), None)
         result = step_fn(**kwargs)
+        if step_name == "preproc":
+            _IN_PROCESS_MODELS[(work_dir, "preproc")] = kwargs["live_models_out"]
+        elif step_name == "parse":
+            _IN_PROCESS_MODELS[(work_dir, "parse")] = kwargs["live_source_programs_out"]
         if step_name in ("preproc", "parse"):
             _IN_PROCESS_RESULTS[(work_dir, step_name)] = result
         if not quiet:

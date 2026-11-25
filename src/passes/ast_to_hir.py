@@ -580,8 +580,20 @@ class FortranASTToHIRPass(Pass):
             if finfo.get("status") != "ok":
                 continue
             source_path = finfo.get("source_path", "")
+            fid_str = finfo.get("id", "")
+            live_prog = ctx._live_source_programs.get(fid_str) if fid_str else None
+            if live_prog is not None:
+                program = live_prog
+                ctx._prevalidated_source_programs.add(id(program))
+                decoded_programs.append(program)
+                for sf in program.files:
+                    source_file_paths[sf.file_id] = source_path or (
+                        str(sf.file_id.key[0]) if sf.file_id.key else ""
+                    )
+                continue
             if "source_program" in finfo:
                 program = source_program_from_data(finfo["source_program"])
+                ctx._prevalidated_source_programs.add(id(program))
                 decoded_programs.append(program)
                 for sf in program.files:
                     source_file_paths[sf.file_id] = source_path or (
@@ -650,6 +662,8 @@ class FortranASTToHIRPass(Pass):
                 decoded_programs, source_file_paths, ctx
             )
             if ext_progs:
+                for ep in ext_progs:
+                    ctx._prevalidated_source_programs.add(id(ep))
                 decoded_programs = [*ext_progs, *decoded_programs]
                 source_file_paths.update(ext_paths)
                 ctx.external_module_file_ids = frozenset(ext_fids)

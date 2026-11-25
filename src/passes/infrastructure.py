@@ -329,6 +329,8 @@ class PassContext:
     # Annotating the real shape lets ``.get((fid, unit), [])`` type-check.
     module_use_map: Dict[Tuple[str, str], List[str]] = field(default_factory=dict)
     module_proc_map: Dict[str, str] = field(default_factory=dict)  # proc_name_lower → module_name_lower
+    _live_source_programs: Dict[str, Any] = field(default_factory=dict)
+    _prevalidated_source_programs: Set[int] = field(default_factory=set)
     # module_name_lower → the set of its own CONTAINS procedure names.  The
     # non-flattening companion of ``module_proc_map`` (which keeps one owner
     # per bare name): lets a caller be told whether its OWN module declares a

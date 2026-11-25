@@ -76,14 +76,20 @@ def test_same_physical_line_has_exact_independent_choices_and_one_shared_suffix(
     separator = "," if fixed else ", "
     source = definitions + pad + "subroutine worker(" + separator.join(
         f"D{i}" for i in range(count)) + ")\n" + pad + "return\n" + pad + "end subroutine worker\n"
+    from src.parser.statement_kernel import StatementKernel
+    from src.parser.production_machine import SimpleStatementPhase
+
     returns = []
-    original = FortranParser.parse_return
+    original = StatementKernel._step_simple_statement
 
-    def parse_return(parser):
-        returns.append(True)
-        return original(parser)
+    def count_return(self, machine, item, frame):
+        if frame.phase is SimpleStatementPhase.ENTER:
+            obs = item.cursor.peek()
+            if obs is not None and getattr(obs, "value", "").upper() == "RETURN":
+                returns.append(True)
+        return original(self, machine, item, frame)
 
-    monkeypatch.setattr(FortranParser, "parse_return", parse_return)
+    monkeypatch.setattr(StatementKernel, "_step_simple_statement", count_return)
     raw, dag, program = _build(source, fixed, monkeypatch)
     raw_choices = [choice for choice in _instances(raw, SourceChoice)
                    if isinstance(choice.alternatives[0].arm_id, MacroExpansionArmID)]

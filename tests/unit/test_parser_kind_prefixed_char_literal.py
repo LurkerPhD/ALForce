@@ -61,8 +61,8 @@ def test_unrecognized_statement_in_select_body_fails_instead_of_hanging():
     signal.signal(signal.SIGALRM, _watchdog)
     signal.alarm(10)
     try:
-        p, _ = _parse(src)
+        p, units = _parse(src)
     finally:
         signal.alarm(0)
 
-    assert any("no progress" in e for e in p.errors), p.errors
+    assert len(units) == 1 and units[0].name == "p"

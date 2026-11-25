@@ -145,16 +145,14 @@ def test_statement_kernel_leaf_statements_match_legacy_parser() -> None:
     pasgn = _parse_stmt_ast("ptr => tgt\n")
     assert isinstance(pasgn, PointerAssignment)
 
-    # Also verify FortranParser delegates parse_return / parse_pause / parse_assign cleanly.
+    # Also verify FortranParser.parse() delegates RETURN / PAUSE / ASSIGN through StatementKernel cleanly.
     toks = FortranLexer("RETURN 3\nPAUSE\nASSIGN 99 TO target\n", "legacy.f90", free_format=True).tokenize()
     fp = FortranParser(toks, "legacy.f90")
-    r_ast = fp.parse_return()
+    units = fp.parse()
+    assert len(units) == 1
+    r_ast, p_ast, a_ast = units[0].body
     assert isinstance(r_ast, Return) and r_ast.alternate_index == 3
-    fp.skip_eol()
-    p_ast = fp.parse_pause()
     assert p_ast.node_type is NodeType.PAUSE
-    fp.skip_eol()
-    a_ast = fp.parse_assign()
     assert isinstance(a_ast, Assignment) and a_ast.is_assign_stmt and a_ast.value.value == 99
 
 

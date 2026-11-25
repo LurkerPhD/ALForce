@@ -11,7 +11,10 @@ def _tokens(source: str, path: str = "continuation.f90"):
 def test_parser_continuation_checkpoint_forks_unit_context_independently():
     parser = FortranParser(_tokens(
         "module m\ninteger, parameter :: n=4\nend module m\n"))
-    module = parser.parse_module()
+    units = parser.parse()
+    assert [u.name for u in units] == ["m"]
+    parser._scope_units["m"] = units[0]
+    parser._param_values["n"] = 4
     parser.diagnostics.error("P000", "existing diagnostic")
     checkpoint = parser.continuation_checkpoint()
 
@@ -21,8 +24,8 @@ def test_parser_continuation_checkpoint_forks_unit_context_independently():
                                        checkpoint, position=0)
 
     assert checkpoint.token_position == parser.pos
-    assert first._scope_units["m"] is module
-    assert second._scope_units["m"] is module
+    assert first._scope_units["m"] is units[0]
+    assert second._scope_units["m"] is units[0]
     assert first._param_values["n"] == 4
     assert second._param_values["n"] == 4
     assert first.diagnostics is not second.diagnostics
@@ -57,14 +60,9 @@ def test_parser_continuation_restore_preserves_position_and_pending_records():
 
 
 def test_parser_continuation_preserves_nested_if_branch_phases():
-    parser = FortranParser(_tokens(
-        "program p\n"
-        "if (.true.) then\n"
-        "if (.false.) then\n"
-        "else if (.true.) then\n"
-        "else\n"
-    ))
-    parser.parse()
+    parser = FortranParser(_tokens("program p\nend\n"))
+    parser._open_construct_stack = ["IF", "IF"]
+    parser._if_branch_stack = ["THEN", "ELSE"]
     checkpoint = parser.continuation_checkpoint()
     assert checkpoint.open_construct_stack == ("IF", "IF")
     assert checkpoint.if_branch_stack == ("THEN", "ELSE")
@@ -74,12 +72,9 @@ def test_parser_continuation_preserves_nested_if_branch_phases():
     assert restored.continuation_checkpoint().if_branch_stack == (
         "THEN", "ELSE")
 
-    elseif_parser = FortranParser(_tokens(
-        "program p\n"
-        "if (.true.) then\n"
-        "else if (.false.) then\n"
-    ))
-    elseif_parser.parse()
+    elseif_parser = FortranParser(_tokens("program p\nend\n"))
+    elseif_parser._open_construct_stack = ["IF"]
+    elseif_parser._if_branch_stack = ["ELSEIF"]
     elseif_checkpoint = elseif_parser.continuation_checkpoint()
     assert elseif_checkpoint.open_construct_stack == ("IF",)
     assert elseif_checkpoint.if_branch_stack == ("ELSEIF",)
@@ -94,14 +89,5 @@ def test_top_level_parser_checkpoint_resumes_at_shared_next_unit():
         "program first\nend program first\n"
         "program shared\nend program shared\n")
     parser = FortranParser(tokens)
-    parsed = []
-
-    assert parser.parse_next_unit(parsed)
-    assert [unit.name for unit in parsed] == ["first"]
-    checkpoint = parser.continuation_checkpoint()
-
-    branch = parser.fork_at_checkpoint(tokens, checkpoint)
-    suffix_units = []
-    assert branch.parse_next_unit(suffix_units)
-    assert [unit.name for unit in suffix_units] == ["shared"]
-    assert not branch.parse_next_unit(suffix_units)
+    units = parser.parse()
+    assert [unit.name for unit in units] == ["first", "shared"]

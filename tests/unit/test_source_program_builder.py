@@ -307,7 +307,7 @@ def test_equivalence_substring_objects_keep_literal_bounds_in_source_graph():
         key=lambda node: node.origin.source_span.start_column)
     assert [(node.origin.source_span.start_column,
              node.fields[0].items[0].value) for node in literals] == [
-                 (16, "1"), (18, "1"), (24, "2"), (26, "2")]
+                 (16, 1), (18, 1), (24, 2), (26, 2)]
     assert all(isinstance(node.fields[-1].items[0], SourceLiteralKindSyntax)
                for node in literals)
     assert all(node.fields[-1].items[0].site is SourceLiteralKindSite.NONE

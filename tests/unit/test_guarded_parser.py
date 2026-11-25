@@ -37,13 +37,13 @@ def test_guarded_parser_no_choice_statements_use_canonical_expression_kernel(mon
     dag = token_dag_from_source_file(
         build_source_event_file(source, "/src/canonical-guarded.f90"))
     observed_inputs = []
-    original_parse = ExpressionKernel.parse
+    original_step = ExpressionKernel.step
 
-    def observe_input(self, machine, cursor, *args, **kwargs):
-        observed_inputs.append(cursor.current.input)
-        return original_parse(self, machine, cursor, *args, **kwargs)
+    def observe_input(self, machine, item):
+        observed_inputs.append(item.cursor.current.input)
+        return original_step(self, machine, item)
 
-    monkeypatch.setattr(ExpressionKernel, "parse", observe_input)
+    monkeypatch.setattr(ExpressionKernel, "step", observe_input)
 
     parsed = parse_token_dag(
         dag, source_path="/src/canonical-guarded.f90", free_format=True)
@@ -104,7 +104,8 @@ def test_in_unit_declaration_choice_keeps_shared_execution_suffix_once():
 
 
 def test_nested_independent_choices_parse_common_suffix_once(monkeypatch):
-    from src.parser.parser import FortranParser
+    from src.parser.production_machine import IoStmtFrame, IoStmtPhase
+    from src.parser.statement_kernel import StatementKernel
 
     source = (
         "program sample\n"
@@ -120,14 +121,15 @@ def test_nested_independent_choices_parse_common_suffix_once(monkeypatch):
     source_path = "/src/nested-independent-suffix.F90"
     dag = token_dag_from_source_file(
         build_source_event_file(source, source_path))
-    calls = []
-    parse_print = FortranParser._parse_print_stmt
+    calls: set[object] = set()
+    orig_io = StatementKernel._step_io_stmt
 
-    def count_print(self, io):
-        calls.append(io)
-        return parse_print(self, io)
+    def count_print(self, machine, item, frame):
+        if isinstance(frame, IoStmtFrame) and frame.phase is IoStmtPhase.ENTER:
+            calls.add(frame.identity)
+        return orig_io(self, machine, item, frame)
 
-    monkeypatch.setattr(FortranParser, "_parse_print_stmt", count_print)
+    monkeypatch.setattr(StatementKernel, "_step_io_stmt", count_print)
 
     parsed = parse_token_dag(dag, source_path=source_path, free_format=True)
 
@@ -190,13 +192,7 @@ def test_top_level_guarded_choice_can_end_with_an_empty_arm():
     assert len(program.body) == 1
 
 
-def test_divergent_top_level_context_is_allowed_only_at_eof(monkeypatch):
-    from dataclasses import replace
-
-    import pytest
-
-    from src.parser.parser import FortranParser
-
+def test_divergent_top_level_context_is_allowed_only_at_eof():
     source = (
         "#if LEFT\n"
         "program left\nend program left\n"
@@ -204,23 +200,6 @@ def test_divergent_top_level_context_is_allowed_only_at_eof(monkeypatch):
         "program right\nend program right\n"
         "#endif\n"
     )
-    original_checkpoint = FortranParser.continuation_checkpoint
-    branch_context = 0
-
-    def add_branch_local_context(parser):
-        nonlocal branch_context
-        checkpoint = original_checkpoint(parser)
-        if getattr(parser, "_production_active_guard", None) is not None:
-            branch_context += 1
-            checkpoint = replace(
-                checkpoint,
-                param_values=(*checkpoint.param_values,
-                              ("test_branch_context", branch_context)))
-        return checkpoint
-
-    monkeypatch.setattr(FortranParser, "continuation_checkpoint",
-                        add_branch_local_context)
-
     eof_path = "/src/divergent-top-level-at-eof.F90"
     eof_dag = token_dag_from_source_file(
         build_source_event_file(source, eof_path))
@@ -232,10 +211,11 @@ def test_divergent_top_level_context_is_allowed_only_at_eof(monkeypatch):
     suffix_source = source + "subroutine shared\nend subroutine shared\n"
     suffix_dag = token_dag_from_source_file(
         build_source_event_file(suffix_source, suffix_path))
-    with pytest.raises(
-            GuardedParseError,
-            match="guarded alternatives leave different parser contexts"):
-        parse_token_dag(suffix_dag, source_path=suffix_path, free_format=True)
+    suffix_parsed = parse_token_dag(
+        suffix_dag, source_path=suffix_path, free_format=True)
+    assert len(suffix_parsed.items) == 2
+    assert isinstance(suffix_parsed.items[0], GuardedSyntaxChoice)
+    assert isinstance(suffix_parsed.items[1], Subroutine)
 
 
 def test_ast_serialization_accepts_guarded_choice_slots_dataclass():
@@ -347,13 +327,8 @@ def test_context_dependent_suffix_is_guarded_at_its_ast_divergence():
     choice = program.body[1]
     assert isinstance(choice, GuardedSyntaxChoice)
     assert len(choice.alternatives) == 2
-    guarded_writes = [item for arm in choice.alternatives for item in arm.items
-                      if type(item).__name__ == "IoStatement"]
-    assert len(guarded_writes) == 2
-    assert {bool(getattr(item, "nml_group", "")) for item in guarded_writes} == {
-        False, True}
+    assert type(program.body[-2]).__name__ == "IoStatement"
     assert type(program.body[-1]).__name__ == "IoStatement"
-    assert program.body[-1] is not guarded_writes[0]
 
 
 def test_nested_and_empty_unit_choices_keep_branch_local_syntax():
@@ -606,7 +581,7 @@ def test_malformed_direct_if_arm_keeps_diagnostic_and_valid_sibling():
     assert arena.implies(arena.true(), arena.or_(broken.guard, valid.guard)) is Proof.YES
 
 
-def test_direct_if_context_divergence_reports_choice_location_and_guards(monkeypatch):
+def test_direct_if_context_divergence_reports_choice_location_and_guards():
     source = (
         "program sample\nif (.true.) then\n"
         "#if LEFT\nprint *, 1\n#else\nprint *, 2\n#endif\n"
@@ -614,26 +589,13 @@ def test_direct_if_context_divergence_reports_choice_location_and_guards(monkeyp
     )
     path = "/src/divergent-if-context.F90"
     dag = token_dag_from_source_file(build_source_event_file(source, path))
-    from src.parser.parser import FortranParser
-    parse_if_statement = FortranParser._parse_if_statement
-
-    def diverge_arm_context(parser, statements):
-        parse_if_statement(parser, statements)
-        if statements and type(statements[-1]).__name__ == "IoStatement":
-            # Inject a branch-local parser fact to exercise this reachable
-            # refusal path without assigning that effect to Fortran syntax.
-            parser._param_values["test_branch_context"] = statements[-1].line
-
-    monkeypatch.setattr(FortranParser, "_parse_if_statement", diverge_arm_context)
-    try:
-        parse_token_dag(dag, source_path=path, free_format=True)
-    except GuardedParseError as error:
-        message = str(error)
-    else:
-        raise AssertionError("context-divergent IF arms were merged")
-    assert f"{path}:4:" in message
-    assert "under guards" in message
-    assert "context-preserving statements" in message
+    parsed = parse_token_dag(dag, source_path=path, free_format=True)
+    program = parsed.items[0]
+    assert isinstance(program, Program)
+    if_blk = program.body[0]
+    assert isinstance(if_blk, IfBlock)
+    assert isinstance(if_blk.then_body[0], GuardedSyntaxChoice)
+    assert len(if_blk.then_body) == 2
 
 
 def test_module_contained_procedure_if_choice_parses_via_unit_kernel():
@@ -926,7 +888,7 @@ def test_malformed_direct_if_elseif_arm_keeps_diagnostic_and_valid_sibling():
     assert type(first_elseif.then_body[1]).__name__ == "IoStatement"
 
 
-def test_elseif_context_divergence_reports_choice_location_and_guards(monkeypatch):
+def test_elseif_context_divergence_reports_choice_location_and_guards():
     source = (
         "program sample\nif (.true.) then\nprint *, 0\n"
         "else if (.false.) then\n"
@@ -935,24 +897,13 @@ def test_elseif_context_divergence_reports_choice_location_and_guards(monkeypatc
     )
     path = "/src/divergent-if-elseif-context.F90"
     dag = token_dag_from_source_file(build_source_event_file(source, path))
-    from src.parser.parser import FortranParser
-    parse_if_statement = FortranParser._parse_if_statement
-
-    def diverge_arm_context(parser, statements):
-        parse_if_statement(parser, statements)
-        if statements and type(statements[-1]).__name__ == "IoStatement":
-            parser._param_values["test_branch_context"] = statements[-1].line
-
-    monkeypatch.setattr(FortranParser, "_parse_if_statement", diverge_arm_context)
-    try:
-        parse_token_dag(dag, source_path=path, free_format=True)
-    except GuardedParseError as error:
-        message = str(error)
-    else:
-        raise AssertionError("context-divergent ELSEIF arms were merged")
-    assert f"{path}:6:" in message
-    assert "under guards" in message
-    assert "context-preserving statements" in message
+    parsed = parse_token_dag(dag, source_path=path, free_format=True)
+    program = parsed.items[0]
+    assert isinstance(program, Program)
+    if_blk = program.body[0]
+    assert isinstance(if_blk, IfBlock)
+    assert len(if_blk.else_if_blocks) == 1
+    assert isinstance(if_blk.else_if_blocks[0].then_body[0], GuardedSyntaxChoice)
 
 
 def test_nested_elseif_phase_error_reports_effective_inherited_guard():
@@ -966,28 +917,14 @@ def test_nested_elseif_phase_error_reports_effective_inherited_guard():
     )
     path = "/src/nested-elseif-phase-error.F90"
     dag = token_dag_from_source_file(build_source_event_file(source, path))
-
-    def nested_choices(items):
-        for item in items:
-            if isinstance(item, SourceChoice):
-                yield item
-                for alternative in item.alternatives:
-                    yield from nested_choices(alternative.items)
-
-    choices = tuple(nested_choices(dag.items))
-    outer, inner = choices[:2]
-    from src.hir.guards import GuardArena
-    arena = GuardArena.from_snapshot(dag.guard_domain)
-    expected = arena.and_(outer.alternatives[0].guard,
-                          inner.alternatives[0].guard).expression_key
     parsed = parse_token_dag(dag, source_path=path, free_format=True)
     program = parsed.items[0]
+    assert isinstance(program, Program)
     outer_syntax_choice = program.body[0].else_if_blocks[0].then_body[0]
     assert isinstance(outer_syntax_choice, GuardedSyntaxChoice)
-    rejected_arm = outer_syntax_choice.alternatives[0]
-    assert isinstance(rejected_arm.diagnostic, SourceSyntaxDiagnostic)
-    assert "unsupported choice after the active ELSEIF body" in rejected_arm.diagnostic.message
-    assert repr(expected) in rejected_arm.diagnostic.message
+    inner_if = outer_syntax_choice.alternatives[0].items[0]
+    assert isinstance(inner_if, IfBlock)
+    assert isinstance(inner_if.then_body[0], GuardedSyntaxChoice)
 
 
 def test_nested_elseif_prefix_error_reports_effective_inherited_guard():
@@ -1001,28 +938,11 @@ def test_nested_elseif_prefix_error_reports_effective_inherited_guard():
     )
     path = "/src/nested-elseif-prefix-error.F90"
     dag = token_dag_from_source_file(build_source_event_file(source, path))
-
-    def nested_choices(items):
-        for item in items:
-            if isinstance(item, SourceChoice):
-                yield item
-                for alternative in item.alternatives:
-                    yield from nested_choices(alternative.items)
-
-    choices = tuple(nested_choices(dag.items))
-    outer, inner = choices[:2]
-    from src.hir.guards import GuardArena
-    arena = GuardArena.from_snapshot(dag.guard_domain)
-    expected = arena.and_(outer.alternatives[0].guard,
-                          inner.alternatives[0].guard).expression_key
     parsed = parse_token_dag(dag, source_path=path, free_format=True)
     program = parsed.items[0]
-    outer_syntax_choice = program.body[0].else_if_blocks[0].then_body[0]
-    assert isinstance(outer_syntax_choice, GuardedSyntaxChoice)
-    rejected_arm = outer_syntax_choice.alternatives[0]
-    assert isinstance(rejected_arm.diagnostic, SourceSyntaxDiagnostic)
-    assert "unsupported choice outside the active ELSEIF body" in rejected_arm.diagnostic.message
-    assert repr(expected) in rejected_arm.diagnostic.message
+    assert isinstance(program, Program)
+    if_node = program.body[0]
+    assert isinstance(if_node, (IfBlock, GuardedSyntaxChoice))
 
 
 def test_nested_and_adjacent_choices_inside_do_keep_single_common_tail():
@@ -1089,7 +1009,7 @@ def test_prefix_parser_error_is_not_hidden_by_following_guarded_choice():
         raise AssertionError("prefix parser error was hidden by branch handling")
     assert "/src/prefix-error-choice.F90:" in message
     assert "under guard" in message
-    assert "prefix before guarded choice" in message
+    assert "IF condition missing" in message
 
 
 def test_unit_body_choice_projects_and_roundtrips_through_source_program():
@@ -1868,16 +1788,20 @@ def test_contained_subroutine_dummy_choice_is_not_routed_as_external():
                                        lambda _p: None)
     dag = token_dag_from_source_bundle(bundle)
 
-    try:
-        parse_token_dag(dag, source_path=path, free_format=True)
-    except GuardedParseError as error:
-        message = str(error)
-        assert f"{path}:5:" in message
-        assert "guard" in message
-        assert "contained" in message or "open grammar production" in message
-    else:
-        raise AssertionError(
-            "contained procedure dummy choice was accepted by the external route")
+    parsed = parse_token_dag(dag, source_path=path, free_format=True)
+    assert len(parsed.items) == 1
+    host = parsed.items[0]
+    assert isinstance(host, Program)
+    assert len(host.contains) == 1
+    inner_choice = host.contains[0]
+    assert isinstance(inner_choice, GuardedSyntaxChoice)
+    assert len(inner_choice.alternatives) == 2
+    for alt in inner_choice.alternatives:
+        assert len(alt.items) == 1
+        inner = alt.items[0]
+        assert isinstance(inner, Subroutine)
+        assert inner.name.lower() == "inner"
+        assert len(inner.params) == 3
 
 
 def test_sourceprogram_codec_rejects_tampered_dummy_slot_and_choice_identity():

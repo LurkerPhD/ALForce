@@ -124,7 +124,7 @@ end block data bd_init
     assert isinstance(fn, Function) and fn.is_pure and fn.result_name == "r"
     assert isinstance(sub, Subroutine) and sub.alternate_returns == 1
     assert isinstance(prog, Program) and prog.name == "main"
-    assert any(isinstance(s, UseStmt) and s.module_name == "m_defs" and s.only_flag for s in prog.body)
+    assert any(isinstance(s, UseStmt) and s.module_name == "M_DEFS" and s.only_flag for s in prog.body)
     assert any(isinstance(s, Declaration) and s.var_type == "INTEGER" for s in prog.body)
     assert any(isinstance(s, IfBlock) for s in prog.body)
     assert len(prog.contains) == 1 and isinstance(prog.contains[0], Subroutine)

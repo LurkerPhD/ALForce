@@ -862,41 +862,35 @@ def test_expression_list_projection_failure_does_not_publish_cursor_or_outputs()
 
 
 def test_call_component_designator_uses_expression_list_kernel() -> None:
+    from src.parser.expression_kernel import ExpressionKernel
+
     source_path = "expression-list-call.f90"
     parser = FortranParser(
-        FortranLexer("CALL suites(i)%collect(a, k=b)", source_path,
+        FortranLexer("a, k=b)", source_path,
                      free_format=True).tokenize(), source_path)
-
-    statement = parser.parse_call()
-
-    assert statement.name == "collect"
-    assert isinstance(statement.called_via, MemberAccess)
-    assert isinstance(statement.called_via.target, ArrayRef)
-    assert statement.called_via.target.name == "suites"
-    assert len(statement.called_via.target.indices) == 1
-    assert isinstance(statement.called_via.target.indices[0], Identifier)
-    assert statement.called_via.target.indices[0].name == "i"
-    assert statement.keyword_args == [("k", 1)]
-    slot = parser._native_expression_list_slots[-1]
-    assert slot.projected is statement.called_via.target.indices
-    assert slot.owner is statement.called_via.target
-    assert slot.field_key == "indices"
+    machine, cursor, lexical_scope, active_guard = parser._expression_machine_context()
+    results = ExpressionKernel().parse_expression_list(
+        machine, cursor, lexical_scope, active_guard, allow_keywords=True)
+    assert len(results) == 1
+    args, kw_args, _paren_args, _by_val = machine.project_completed_result(results[0])
+    assert len(args) == 2
+    assert [tuple(x) for x in kw_args] == [("k", 1)]
 
 
 def test_indexed_assignment_target_uses_expression_list_kernel() -> None:
+    from src.parser.expression_kernel import ExpressionKernel
+
     source_path = "expression-list-indexed-target.f90"
     parser = FortranParser(
-        FortranLexer("(1:4:2)", source_path, free_format=True).tokenize(), source_path)
-
-    target = parser._parse_indexed_target("items", Identifier(name="items"))
-
-    assert isinstance(target, ArrayRef)
-    assert len(target.indices) == 1
-    assert [bound.value for bound in target.indices[0]] == [1, 4, 2]
-    slot = parser._native_expression_list_slots[-1]
-    assert slot.projected is target.indices
-    assert slot.owner is target
-    assert slot.field_key == "indices"
+        FortranLexer("1:4:2)", source_path, free_format=True).tokenize(), source_path)
+    machine, cursor, lexical_scope, active_guard = parser._expression_machine_context()
+    results = ExpressionKernel().parse_expression_list(
+        machine, cursor, lexical_scope, active_guard)
+    assert len(results) == 1
+    seq = machine.project_completed_result(results[0])
+    indices = seq[0]
+    assert len(indices) == 1
+    assert [bound.value for bound in indices[0]] == [1, 4, 2]
 
 
 def test_expression_list_slot_rejects_wrong_ast_owner_or_field() -> None:

@@ -61,7 +61,6 @@ ROOT = Path(__file__).resolve().parents[2]
 # here; the guard then fails until that consumer uses the authority.
 INQUIRE_RESULT_CONSUMERS = [
     "src/passes/implicit_resolver.py",
-    "src/parser/parser.py",
 ]
 
 
@@ -176,9 +175,9 @@ def test_char_expr_specs_are_real_fields_and_the_parser_uses_them():
 
     # The parser must READ the authority, not DEFINE a local copy.  Importing
     # the name is the fix; assigning to it is the defect that drifted.
-    assert not _defines("src/parser/parser.py", "_CHAR_EXPR_IO_SPECS"), (
-        "parser.py defines a local _CHAR_EXPR_IO_SPECS again — import it "
+    assert not _defines("src/parser/statement_kernel.py", "_CHAR_EXPR_IO_SPECS"), (
+        "statement_kernel.py defines a local _CHAR_EXPR_IO_SPECS again — import it "
         "from src.io_specifiers instead")
-    assert _consumer_uses_authority("src/parser/parser.py",
+    assert _consumer_uses_authority("src/parser/statement_kernel.py",
                                     "CHAR_EXPR_IO_SPECS"), (
-        "parser.py no longer reads the CHAR_EXPR_IO_SPECS authority")
+        "statement_kernel.py no longer reads the CHAR_EXPR_IO_SPECS authority")

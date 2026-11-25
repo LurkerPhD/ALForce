@@ -29,6 +29,7 @@ from src.hir.semantic_builder import source_scalar_str, source_single_field
 from src.hir.semantic_values import DerivedTypeExpr, EntityID, EntityKind, FileID, NodeID, OperationID, Role, ScalarConstValue, ScopeKind, StorageKind
 from src.hir.semantic_plans import CallPlan, Initializer, LinkageKind, NoShape, ShapeSpec, StaticByteExtent, StorageLifetime, TypeLayout
 from src.hir.source_model import (
+    SourceSyntaxClass,
     SourceUnitBodyPhase,
     SourceUnitBodySyntax,
 )
@@ -475,10 +476,23 @@ def lower_bound_program(
                 )
                 if proc.entry_entities:
                     from src.hir.source_model import SourceChild
-                    from src.hir.semantic_builder import source_field as _sf
-                    for e_idx, e_item in enumerate(_sf(bnode.syntax.source, "entries")):
-                        if not isinstance(e_item, SourceChild):
-                            continue
+                    from src.hir.semantic_builder import source_field as _sf, source_scalar_bool as _ssb
+                    entry_items = [
+                        e_item for e_item in _sf(bnode.syntax.source, "entries")
+                        if isinstance(e_item, SourceChild)
+                    ]
+                    if not entry_items:
+                        from src.hir.semantic_builder import source_single_field as _ssf
+                        ub = _ssf(bnode.syntax.source, "unit_body")
+                        if isinstance(ub, SourceUnitBodySyntax):
+                            entry_items = [
+                                bi.child for bi in ub.source_order
+                                if bi.phase is SourceUnitBodyPhase.CONTAINED_UNIT
+                                and isinstance(bi.child, SourceChild)
+                                and program.node(bi.child.node_id).syntax.source.syntax_class is SourceSyntaxClass.SUBROUTINE
+                                and _ssb(program.node(bi.child.node_id).syntax.source, "is_entry", False)
+                            ]
+                    for e_idx, e_item in enumerate(entry_items):
                         ep = program.procedure_plan_for_node(e_item.node_id)
                         if ep is None:
                             continue

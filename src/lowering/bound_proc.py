@@ -17,14 +17,15 @@ from src.cpp_ir.nodes import (CppExprStmt, CppFunction, CppGoto, CppIf, CppLabel
                               CppPreprocDirective, CppReturn, CppStatement, CppVarDecl)
 from src.hir.bound_program import BoundProgram
 from src.hir.guards import GuardArena, Proof
-from src.hir.semantic_builder import source_field, source_scalar_int, source_scalar_str, source_single_field
+from src.hir.semantic_builder import (source_field, source_scalar_bool, source_scalar_int,
+                                      source_scalar_str, source_single_field)
 from src.hir.semantic_plans import (BoundExpression, LinkageKind, NoResult, NoShape, PassingKind,
                                     ProcedurePlan, ResultKind, ResultProtocol, ShapeForm,
                                     ShapeSpec)
 from src.hir.semantic_values import (AssumedCharacterLength, EntityID, ExplicitCharacterLength,
                                      GuardID, IntegerLiteral, IntentMode, NodeID,
                                      SpecificationCharacterLength)
-from src.hir.source_model import SourceChild, SourceUnitBodyPhase, SourceUnitBodySyntax
+from src.hir.source_model import SourceChild, SourceSyntaxClass, SourceUnitBodyPhase, SourceUnitBodySyntax
 from src.lowering.bound_array import decl_cpp_type, type_expr_to_cpp
 from src.lowering.bound_context import OptionalBindings
 from src.lowering.bound_expr import lower_bound_expr
@@ -483,11 +484,21 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
 
     if proc_plan.entry_entities:
         all_entry_plans: list[ProcedurePlan] = [proc_plan]
-        for e_item in source_field(unit, "entries"):
-            if isinstance(e_item, SourceChild):
-                ep = program.procedure_plan_for_node(e_item.node_id)
-                if ep is not None:
-                    all_entry_plans.append(ep)
+        entry_items_res = [e for e in source_field(unit, "entries") if isinstance(e, SourceChild)]
+        if not entry_items_res:
+            ub_res = source_single_field(unit, 'unit_body')
+            if isinstance(ub_res, SourceUnitBodySyntax):
+                entry_items_res = [
+                    bi.child for bi in ub_res.source_order
+                    if bi.phase is SourceUnitBodyPhase.CONTAINED_UNIT
+                    and isinstance(bi.child, SourceChild)
+                    and program.node(bi.child.node_id).syntax.source.syntax_class is SourceSyntaxClass.SUBROUTINE
+                    and source_scalar_bool(program.node(bi.child.node_id).syntax.source, 'is_entry', False)
+                ]
+        for e_item in entry_items_res:
+            ep = program.procedure_plan_for_node(e_item.node_id)
+            if ep is not None:
+                all_entry_plans.append(ep)
         for sibling_plan in all_entry_plans:
             if return_name is not None:
                 for res_case in sibling_plan.result.cases:
@@ -594,13 +605,29 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                has_alternate_returns=bool(active_plan.alternate_return_count),
                                hoisted_save_entities=hoisted_save_entities or {})
     entry_start_map: dict[int, list[int]] = {}
+    has_explicit_entries = False
     for e_idx, e_item in enumerate(source_field(unit, 'entries')):
         if not isinstance(e_item, SourceChild):
             continue
+        has_explicit_entries = True
         enode = program.node(e_item.node_id).syntax.source
         bpos = source_scalar_int(enode, 'body_pos', -1)
         corrected = max(0, bpos - e_idx) if bpos >= 0 else 0
         entry_start_map.setdefault(corrected, []).append(e_idx)
+    if not has_explicit_entries and proc_plan.entry_entities:
+        ub_ent = source_single_field(unit, 'unit_body')
+        if isinstance(ub_ent, SourceUnitBodySyntax):
+            non_c = 0
+            e_idx_u = 0
+            for bi in ub_ent.source_order:
+                if bi.phase is SourceUnitBodyPhase.CONTAINED_UNIT:
+                    if (isinstance(bi.child, SourceChild)
+                            and program.node(bi.child.node_id).syntax.source.syntax_class is SourceSyntaxClass.SUBROUTINE
+                            and source_scalar_bool(program.node(bi.child.node_id).syntax.source, 'is_entry', False)):
+                        entry_start_map.setdefault(non_c, []).append(e_idx_u)
+                        e_idx_u += 1
+                else:
+                    non_c += 1
     early.extend(
         lower_scope_storage_bindings(
             program,
@@ -711,6 +738,9 @@ def lower_bound_internal_lambdas(
     fwd_decls: list[CppStatement] = []
     defs: list[CppStatement] = []
     for cid in contained_ids:
+        csyn = program.node(cid).syntax.source
+        if csyn.syntax_class is SourceSyntaxClass.SUBROUTINE and source_scalar_bool(csyn, 'is_entry', False):
+            continue
         proc = program.procedure_plan_for_node(cid)
         if proc is None:
             continue

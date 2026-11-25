@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import cast
 
+from src.hir.guards import Proof
 from src.hir.semantic_values import GuardID
 from src.hir.source_model import SourceChoice, SourceSyntaxClass, SourceToken
 from src.lexer.lexer import TokenKind, is_defined_operator
@@ -18,6 +19,7 @@ from src.parser.production_cursor import (
 )
 from src.parser.production_machine import (
     CallProductionEffect,
+    _cursor_return_depth,
     CallSiteID,
     ContinueProductionEffect,
     CharacterLengthFrame,
@@ -745,6 +747,7 @@ class ExpressionKernel:
                 expression,
                 current.pending_keyword if current.pending_keyword is not None else SyntaxAbsent(),
                 current.parenthesized,
+                current.pending_by_val if current.pending_by_val is not None else SyntaxAbsent(),
             )
             return ContinueProductionEffect(current.evolve(
                 phase=ExpressionListPhase.SEPARATOR,
@@ -752,13 +755,66 @@ class ExpressionKernel:
                 expression=None, parenthesized=False, lower=None,
                 range_upper=None, range_step=None, range_colon=None,
                 range_step_colon=None, just_comma=False,
+                pending_by_val=None, by_val_depth=0,
             ))
 
+        def _starts_by_val(tok: ReadToken, cur: BranchCursor) -> bool:
+            uv = tok.value.upper()
+            if uv == "%VAL":
+                _, c1 = cur.advance()
+                t1 = c1.peek()
+                return isinstance(t1, ReadToken) and t1.kind is TokenKind.DELIMITER and t1.value == "("
+            if tok.value == "%":
+                _, c1 = cur.advance()
+                t1 = c1.peek()
+                if isinstance(t1, ReadToken) and t1.value.upper() == "VAL":
+                    _, c2 = c1.advance()
+                    t2 = c2.peek()
+                    return isinstance(t2, ReadToken) and t2.kind is TokenKind.DELIMITER and t2.value == "("
+            return False
+
         if frame.phase in (ExpressionListPhase.ENTER, ExpressionListPhase.KEYWORD):
+            if frame.pending_by_val is not None and frame.by_val_depth == 0:
+                if (item.last_token is not None and item.last_token != observation
+                        and item.last_token.kind is TokenKind.DELIMITER and item.last_token.value == "("):
+                    if isinstance(observation, ReadToken):
+                        return call_item(frame.evolve(
+                            phase=ExpressionListPhase.WAIT_ITEM,
+                            by_val_depth=1,
+                            parenthesized=(observation.kind is TokenKind.DELIMITER
+                                           and observation.value == "("),
+                        ), observation)
+                    return ReturnValueEffect(SyntaxActualArgumentSequence(frame.items))
+                if isinstance(observation, ReadToken) and (
+                        observation.value.upper() in ("%VAL", "%", "VAL")
+                        or (observation.kind is TokenKind.DELIMITER and observation.value == "(")):
+                    return ReadTokenEffect(consume=True)
+                return ReturnValueEffect(SyntaxActualArgumentSequence(frame.items))
+            if (isinstance(observation, CanonicalTokenChoice)
+                    and frame.choice_path_depth >= 0
+                    and len(item.source_paths[0]) <= frame.choice_path_depth
+                    and not frame.items):
+                return ReadTokenEffect(consume=False)
+            if (frame.stop_at_return_depth >= 0
+                    and _cursor_return_depth(item.cursor) <= frame.stop_at_return_depth):
+                return ReturnValueEffect(SyntaxActualArgumentSequence(frame.items))
             if observation is None:
                 return ReturnValueEffect(SyntaxActualArgumentSequence(frame.items))
             if isinstance(observation, CanonicalTokenChoice):
-                return ReadTokenEffect(consume=False)
+                # A source choice between list items is closed by its own
+                # bounded segment so its arms rejoin before the next item.
+                identity = machine.child_identity_at_cursor(
+                    item, ProductionID.PARSE_EXPRESSION_LIST,
+                    CallSiteID.EXPRESSION_LIST_ITEM)
+                segment = ExpressionListFrame(
+                    identity, ExpressionListPhase.ENTER,
+                    frame.allow_implied_do, frame.allow_keywords,
+                    frame.keyword_offset,
+                    stop_at_return_depth=_cursor_return_depth(item.cursor),
+                    choice_path_depth=len(item.source_paths[0]))
+                return CallProductionEffect(
+                    segment, identity.return_port,
+                    frame.evolve(phase=ExpressionListPhase.WAIT_CHOICE_SEGMENT))
             if observation.kind in (TokenKind.EOF, TokenKind.EOL):
                 return ReturnValueEffect(SyntaxActualArgumentSequence(frame.items))
             if observation.kind is TokenKind.DELIMITER and observation.value in (")", "]", "/)"):
@@ -785,6 +841,12 @@ class ExpressionKernel:
                     return ContinueProductionEffect(frame.evolve( phase=ExpressionListPhase.WAIT_KEYWORD_EQUALS,
                         pending_keyword=SyntaxNameSyntax(
                             SyntaxTokenValue.from_read_token(observation))))
+            if isinstance(observation, ReadToken) and _starts_by_val(observation, item.cursor):
+                return ContinueProductionEffect(frame.evolve(
+                    pending_by_val=SyntaxTokenValue.from_read_token(observation),
+                    pending_keyword=SyntaxAbsent(),
+                    by_val_depth=0,
+                ))
             if (observation.kind in (
                     TokenKind.IDENTIFIER, TokenKind.KEYWORD,
                     TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
@@ -816,9 +878,30 @@ class ExpressionKernel:
             return ReturnValueEffect(SyntaxActualArgumentSequence(frame.items))
 
         if frame.phase is ExpressionListPhase.WAIT_KEYWORD_VALUE:
+            if frame.pending_by_val is not None and frame.by_val_depth == 0:
+                if (item.last_token is not None and item.last_token != observation
+                        and item.last_token.kind is TokenKind.DELIMITER and item.last_token.value == "("):
+                    if isinstance(observation, ReadToken):
+                        return call_item(frame.evolve(
+                            phase=ExpressionListPhase.WAIT_ITEM,
+                            by_val_depth=1,
+                            parenthesized=(observation.kind is TokenKind.DELIMITER
+                                           and observation.value == "("),
+                        ), observation)
+                    return ReturnValueEffect(SyntaxActualArgumentSequence(frame.items))
+                if isinstance(observation, ReadToken) and (
+                        observation.value.upper() in ("%VAL", "%", "VAL")
+                        or (observation.kind is TokenKind.DELIMITER and observation.value == "(")):
+                    return ReadTokenEffect(consume=True)
+                return ReturnValueEffect(SyntaxActualArgumentSequence(frame.items))
             if (isinstance(observation, ReadToken)
                     and observation.kind is TokenKind.OPERATOR and observation.value == "="):
                 return ReadTokenEffect(consume=True)
+            if isinstance(observation, ReadToken) and _starts_by_val(observation, item.cursor):
+                return ContinueProductionEffect(frame.evolve(
+                    pending_by_val=SyntaxTokenValue.from_read_token(observation),
+                    by_val_depth=0,
+                ))
             if isinstance(observation, ReadToken):
                 return call_item(frame.evolve( phase=ExpressionListPhase.WAIT_ITEM,
                     parenthesized=(observation.kind is TokenKind.DELIMITER
@@ -827,6 +910,10 @@ class ExpressionKernel:
             return ReturnValueEffect(SyntaxActualArgumentSequence(frame.items))
 
         if frame.phase is ExpressionListPhase.WAIT_ITEM:
+            if frame.by_val_depth == 2 and frame.expression is not None:
+                if isinstance(observation, ReadToken) and observation.kind is TokenKind.DELIMITER and observation.value == ")":
+                    return ReadTokenEffect(consume=True)
+                return append_item(frame, frame.expression)
             if item.last_return is None:
                 if isinstance(observation, ReadToken):
                     return call_item(frame, observation)
@@ -836,6 +923,12 @@ class ExpressionKernel:
             value = _syntax_return(item.last_return.value)
             if type(value) is SyntaxAbsent:
                 return ReturnValueEffect(SyntaxActualArgumentSequence(frame.items))
+            if frame.by_val_depth == 1:
+                if isinstance(observation, ReadToken) and observation.kind is TokenKind.DELIMITER and observation.value == ")":
+                    return ContinueProductionEffect(frame.evolve(
+                        expression=value, by_val_depth=2,
+                    ))
+                return append_item(frame, value)
             if (isinstance(observation, ReadToken)
                     and observation.kind is TokenKind.DELIMITER
                     and observation.value == ":"):
@@ -901,7 +994,26 @@ class ExpressionKernel:
                 frame.lower if frame.lower is not None else SyntaxAbsent(), frame.range_upper if frame.range_upper is not None else SyntaxAbsent(),
                 SyntaxAbsent())))
 
+        if frame.phase is ExpressionListPhase.WAIT_CHOICE_SEGMENT:
+            if item.last_return is None:
+                raise ValueError("expression-list choice segment returned no value")
+            if item.last_return.return_port is not ReturnPortID.LIST_ITEM:
+                raise ValueError("expression-list segment returned through the wrong port")
+            segment_value = item.last_return.value
+            if type(segment_value) is not SyntaxActualArgumentSequence:
+                raise ValueError("expression-list segment returned a non-actual value")
+            comma_next = (isinstance(observation, ReadToken)
+                          and observation.kind is TokenKind.DELIMITER
+                          and observation.value == ",")
+            return ContinueProductionEffect(frame.evolve(
+                phase=(ExpressionListPhase.SEPARATOR if comma_next
+                       else ExpressionListPhase.ENTER),
+                items=(*frame.items, *segment_value.items)))
+
         if frame.phase is ExpressionListPhase.SEPARATOR:
+            if (frame.stop_at_return_depth >= 0
+                    and _cursor_return_depth(item.cursor) <= frame.stop_at_return_depth):
+                return ReturnValueEffect(SyntaxActualArgumentSequence(frame.items))
             if isinstance(observation, ReadToken) and observation.kind is TokenKind.DELIMITER \
                     and observation.value == ",":
                 return ContinueProductionEffect(frame.evolve( phase=ExpressionListPhase.ENTER, just_comma=True,
@@ -1094,8 +1206,16 @@ class ExpressionKernel:
                 expression_result = cast(ExpressionProductionResult, item.result)
                 values[entry.arm_id] = (
                     entry.guard, expression_result.expression)
-            if (not compatible
-                    or len(values) != len(source_choice.alternatives)
+            present_arms = tuple(
+                arm for arm in source_choice.alternatives if arm.arm_id in values)
+            if (not compatible or not present_arms
+                    or len(values) != len(present_arms)
+                    or any(values[arm.arm_id][0] != arm.guard
+                           for arm in present_arms)
+                    or any(machine.guards.satisfiable(machine.guards.and_(
+                               source_choice.source_guard, arm.guard)) is not Proof.NO
+                           for arm in source_choice.alternatives
+                           if arm.arm_id not in values)
                     or len(continuations) != len(completed)
                     or any(value != continuations[0] for value in continuations[1:])
                     or any(item.syntax_writes != completed[0].syntax_writes
@@ -1106,7 +1226,7 @@ class ExpressionKernel:
                 source_arm.arm_id,
                 source_arm.guard,
                 values[source_arm.arm_id][1],
-            ) for source_arm in source_choice.alternatives)
+            ) for source_arm in present_arms)
             choice = SyntaxChoice(
                 source_choice.continuation_key,
                 source_choice.source_guard,
@@ -2251,7 +2371,8 @@ class ExpressionKernel:
                                   if frame.array_type_spec is not None
                                   else SyntaxAbsent())),
                     *frame.array_values,
-                    tokens=(frame.array_open, frame.array_close),
+                    leading_tokens=(frame.array_open,),
+                    tokens=(frame.array_close,),
                 )
                 return ReturnValueEffect(node)
             return ReadTokenEffect(consume=True)
@@ -2587,8 +2708,8 @@ class ExpressionKernel:
                         (SyntaxField("name", frame.call_name),
                          SyntaxField("indices", dimensions)),
                         *frame.array_dimensions,
-                        tokens=(frame.call_name.token, frame.call_open,
-                                *frame.array_punctuation, frame.closing),
+                        leading_tokens=(frame.call_name.token, frame.call_open),
+                        tokens=(*frame.array_punctuation, frame.closing),
                     )
                     return ReturnValueEffect(node)
                 args = SyntaxActualArgumentSequence(frame.actuals)
@@ -2600,10 +2721,8 @@ class ExpressionKernel:
                     (SyntaxField("name", frame.call_name),
                      SyntaxField("args", args)),
                     *(actual.expression for actual in frame.actuals),
-                    tokens=(
-                        frame.call_name.token, frame.call_open, frame.closing,
-                        *keyword_tokens,
-                    ),
+                    leading_tokens=(frame.call_name.token, frame.call_open),
+                    tokens=(frame.closing, *keyword_tokens),
                 )
                 return ReturnValueEffect(node)
             return ReadTokenEffect(consume=True)
@@ -2644,7 +2763,7 @@ class ExpressionKernel:
                 SourceSyntaxClass.UNARYOP,
                 (SyntaxField("op", SyntaxScalar(operator)),
                  SyntaxField("operand", operand)),
-                operand, tokens=(frame.introducer,),
+                operand, leading_tokens=(frame.introducer,),
             )
             return ReturnValueEffect(result)
 
@@ -2761,11 +2880,14 @@ def _call_expression(
     call_site: CallSiteID,
     stop_at_logical: bool,
     min_precedence: int,
+    *,
+    allow_implied_do: bool = False,
 ) -> CallProductionEffect:
     identity = machine.child_identity(
         item, ProductionID.PARSE_EXPRESSION, call_site, token)
     child = ExpressionFrame(
-        identity, ExpressionPhase.ENTER, stop_at_logical, min_precedence)
+        identity, ExpressionPhase.ENTER, stop_at_logical, min_precedence,
+        allow_implied_do=allow_implied_do)
     return CallProductionEffect(child, identity.return_port, caller)
 
 
@@ -2884,9 +3006,16 @@ def _node(
     fields: tuple[SyntaxField, ...],
     *children: SyntaxBuildValue,
     tokens: tuple[SyntaxTokenValue, ...] = (),
+    leading_tokens: tuple[SyntaxTokenValue, ...] = (),
 ) -> SyntaxNode:
     source_tokens: list[SourceToken] = []
     seen_ids: set[int] = set()
+    for token in leading_tokens:
+        for part in token.source_slices:
+            tid = id(part.token)
+            if tid not in seen_ids:
+                seen_ids.add(tid)
+                source_tokens.append(part.token)
     pending = list(reversed(children))
     while pending:
         child = pending.pop()

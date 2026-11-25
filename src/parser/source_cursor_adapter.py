@@ -102,6 +102,17 @@ def _adapt_fragment(
         if isinstance(item, SourceToken):
             run.append(item)
             continue
+        if hasattr(item, "marker") and hasattr(item, "choice"):
+            flush()
+            span = item.choice.origin.source_span
+            canonical_items.append(ReadToken(
+                CanonicalLexicalToken(
+                    TokenKind.GUARDED_FIELD_VALUE, item.marker,
+                    span.start_line, span.start_column,
+                    str(item.choice.origin.file_id.key[0])),
+                item.marker, (), dag.source_id))
+            logical_fragment = True
+            continue
         if not isinstance(item, SourceChoice):
             raise TypeError(f"unregistered source DAG item {type(item).__name__}")
         flush()
@@ -316,6 +327,16 @@ def _token_character_offsets(
         if matches:
             return tuple(range(start, end))
     if raw.casefold() != token.value.casefold():
+        l_start = _line_column_offset(token.line, 1, text, line_starts)
+        l_end = text.find("\n", l_start)
+        if l_end < 0:
+            l_end = len(text)
+        line_str = text[l_start:l_end]
+        leading = len(line_str) - len(line_str.lstrip(" \t"))
+        adj = start + leading
+        if (adj + width <= len(text)
+                and text[adj:adj + width].casefold() == token.value.casefold()):
+            return tuple(range(adj, adj + width))
         raise ValueError("lexer token value cannot be mapped to one exact source interval")
     return tuple(range(start, end))
 

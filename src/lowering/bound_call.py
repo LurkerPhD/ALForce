@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 
 from src.cpp_ir.cpp_types import CppType
+from src.cpp_ir.emitter import emit_abi_func_name
 from src.cpp_ir.expressions import CppExpression, CppStaticCast
 from src.cpp_ir.nodes import CppFunction, CppLambda, CppParam, CppReturn, CppStatement
 from src.hir.bound_program import BoundProgram
@@ -163,7 +164,7 @@ def _slot_parts(
                         p_sym = proc_plan_act.fixed_abi_name
                     else:
                         act_np = program.names_for(act_eid)[0]
-                        p_sym = f"{act_np.emitted_name.rstrip('_')}_"
+                        p_sym = emit_abi_func_name(act_np.emitted_name.rstrip("_"))
                     same_file_defined = any(
                         isinstance(op, ProcedurePlan)
                         and op.owner.file_id == act_eid.scope.file_id

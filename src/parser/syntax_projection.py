@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from typing import Any, Callable, cast
 
 from src.ast_nodes import (
@@ -59,8 +60,14 @@ from src.ast_nodes import (
     WhereConstruct,
     AccessibilityStmt,
 )
-from src.hir.source_model import SOURCE_AST_FIELD_REGISTRY, SourceSyntaxClass
+from src.hir.source_model import (
+    NoSourceDiagnostic,
+    SOURCE_AST_FIELD_REGISTRY,
+    SourceDiagnostic,
+    SourceSyntaxClass,
+)
 from src.lexer.lexer import TokenKind
+from src.parser.production_cursor import SourceArmPathEntry
 from src.parser.production_values import (
     ActualArgumentProductionResult,
     ExpressionProductionResult,
@@ -75,6 +82,7 @@ from src.parser.production_values import (
     SyntaxActualArgumentSequence,
     SyntaxBuildValue,
     SyntaxChoice,
+    SyntaxMapping,
     SyntaxNameSyntax,
     SyntaxNode,
     SyntaxScalar,
@@ -147,6 +155,7 @@ def _apply_length_selector(
             kwargs["length_inquiry"] = False
             kwargs["length_expr"] = None
             kwargs["length_deferred"] = False
+            kwargs["length_specified"] = True
         elif marker == ":":
             kwargs["length"] = 0
             kwargs["length_name"] = ""
@@ -158,6 +167,11 @@ def _apply_length_selector(
     kwargs["length_deferred"] = False
     if isinstance(len_value, Literal) and len_value.lit_type == "INTEGER":
         kwargs["length"] = int(len_value.value)
+        kwargs["length_name"] = ""
+        kwargs["length_inquiry"] = False
+        kwargs["length_expr"] = None
+    elif isinstance(len_value, str) and len_value.isdecimal():
+        kwargs["length"] = int(len_value)
         kwargs["length_name"] = ""
         kwargs["length_inquiry"] = False
         kwargs["length_expr"] = None
@@ -195,6 +209,7 @@ _AST_NODE_TYPES: dict[SourceSyntaxClass, Callable[..., Any]] = {
     SourceSyntaxClass.COMPUTEDGOTO: ComputedGoto,
     SourceSyntaxClass.CPPDIRECTIVE: CppDirective,
     SourceSyntaxClass.DATASTMT: DataStmt,
+    SourceSyntaxClass.DATAREPEATCOUNT: lambda **kw: {"__type__": "DataRepeatCount", **kw},
     SourceSyntaxClass.DEALLOCATE: Deallocate,
     SourceSyntaxClass.DECLARATION: Declaration,
     SourceSyntaxClass.DOLOOP: DoLoop,
@@ -237,7 +252,7 @@ _AST_NODE_TYPES: dict[SourceSyntaxClass, Callable[..., Any]] = {
 
 _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
     SourceSyntaxClass.ACCESSIBILITYSTMT: frozenset({"access", "names"}),
-    SourceSyntaxClass.ALLOCATE: frozenset({"allocations", "stat_var", "source", "mold", "errmsg"}),
+    SourceSyntaxClass.ALLOCATE: frozenset({"allocations", "stat_var", "source", "mold", "errmsg", "length_selector", "alloc_char_len", "alloc_type"}),
     SourceSyntaxClass.ARITHMETICIF: frozenset({"expression", "neg_label", "zero_label", "pos_label"}),
     SourceSyntaxClass.ASTNODE: frozenset({"node_type"}),
     SourceSyntaxClass.ARRAYCONSTRUCTOR: frozenset({"values", "type_spec"}),
@@ -257,6 +272,7 @@ _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
     SourceSyntaxClass.DATASTMT: frozenset({
         "targets", "values", "groups", "target_groups", "value_groups",
     }),
+    SourceSyntaxClass.DATAREPEATCOUNT: frozenset({"count_name", "value"}),
     SourceSyntaxClass.DEALLOCATE: frozenset({"allocations", "stat_var", "errmsg"}),
     SourceSyntaxClass.DECLARATION: frozenset(
         SOURCE_AST_FIELD_REGISTRY[SourceSyntaxClass.DECLARATION]
@@ -336,6 +352,9 @@ _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
     SourceSyntaxClass.WHERECONSTRUCT: frozenset({"mask_expr", "body", "elsewhere_body"}),
 }
 
+_FIELD_VALUES: ContextVar[tuple[dict[str, Any], dict[str, int]] | None] = ContextVar(
+    "_FIELD_VALUES", default=None)
+
 _AST_LOCATION_FIELDS = frozenset({"line", "col", "source_file", "label"})
 
 
@@ -348,16 +367,22 @@ def project_guarded_syntax(
     value: ProductionPortValue | SyntaxBuildValue,
     *,
     choice_factory: Callable[
-        [tuple[str | int, ...], tuple[tuple[Any, tuple[Any, ...]], ...]],
+        [tuple[str | int, ...], tuple[tuple[Any, tuple[Any, ...], SourceDiagnostic], ...]],
         Any,
     ],
     source_file: str = "",
+    slot_sink: Callable[..., None] | None = None,
+    active_guard: Any = None,
+    active_arm_path: tuple[Any, ...] = (),
 ) -> Any:
     """Project a ProductionMachine result preserving SyntaxChoice as guarded choices."""
     if type(value) is StatementProductionResult:
         if value.kind is StatementResultKind.STATEMENT_SEGMENT:
             return tuple(
-                project_guarded_syntax(item, choice_factory=choice_factory, source_file=source_file)
+                project_guarded_syntax(
+                    item, choice_factory=choice_factory, source_file=source_file,
+                    slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path,
+                )
                 for item in cast(SyntaxSequence, value.value).items
             )
         if value.kind is StatementResultKind.NO_STATEMENT:
@@ -365,12 +390,16 @@ def project_guarded_syntax(
         return _project_value(
             value.value, allow_nested_choice=True,
             choice_factory=choice_factory, source_file=source_file,
+            slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path,
         )
     return _project_value(
         cast(SyntaxBuildValue, value),
         allow_nested_choice=True,
         choice_factory=choice_factory,
         source_file=source_file,
+        slot_sink=slot_sink,
+        active_guard=active_guard,
+        active_arm_path=active_arm_path,
     )
 
 
@@ -395,22 +424,132 @@ def project_production_result(value: ProductionPortValue) -> Any:
     return project_syntax(cast(SyntaxBuildValue, value))
 
 
+_EXPRESSION_SYNTAX_CLASSES = frozenset({
+    SourceSyntaxClass.ARRAYCONSTRUCTOR,
+    SourceSyntaxClass.ARRAYREF,
+    SourceSyntaxClass.BINARYOP,
+    SourceSyntaxClass.FUNCTIONCALL,
+    SourceSyntaxClass.IDENTIFIER,
+    SourceSyntaxClass.IMPLIEDDO,
+    SourceSyntaxClass.LITERAL,
+    SourceSyntaxClass.MEMBERACCESS,
+    SourceSyntaxClass.MEMBERARRAYREF,
+    SourceSyntaxClass.SUBSTRINGREF,
+    SourceSyntaxClass.UNARYOP,
+})
+
+
+def _scalar_dim_compat_value(ast_val: Any) -> tuple[bool, Any]:
+    if isinstance(ast_val, Literal) and ast_val.lit_type == "INTEGER":
+        return True, int(ast_val.value)
+    if isinstance(ast_val, Identifier):
+        return True, ast_val.name
+    if (isinstance(ast_val, UnaryOp) and ast_val.op in ("-", "+")
+            and isinstance(ast_val.operand, Literal) and ast_val.operand.lit_type == "INTEGER"):
+        n = int(ast_val.operand.value)
+        return True, (-n if ast_val.op == "-" else n)
+    return False, ast_val
+
+
+def _selector_source_paths(
+    selector: SelectorProductionResult,
+    active_arm_path: tuple[Any, ...],
+) -> tuple[tuple[SourceArmPathEntry, ...], ...] | None:
+    """Collect correlated SourceArmPathEntry tuples for syntax-only choices inside a selector."""
+    def _find_choices(root: Any) -> list[SyntaxChoice]:
+        found: list[SyntaxChoice] = []
+        seen_keys: set[tuple[str | int, ...]] = set()
+        stack: list[Any] = [root]
+        while stack:
+            cur = stack.pop()
+            t = type(cur)
+            if t is SyntaxChoice:
+                if cur.continuation_key not in seen_keys:
+                    seen_keys.add(cur.continuation_key)
+                    found.append(cur)
+            elif t is SyntaxSequence:
+                stack.extend(reversed(cur.items))
+            elif t is SyntaxNode:
+                stack.extend(reversed([f.value for f in cur.fields]))
+            elif t is SyntaxMapping:
+                stack.extend(reversed([v for _k, v in cur.entries]))
+            elif t is SyntaxActualArgumentSequence:
+                stack.extend(reversed([it.expression for it in cur.items]))
+            elif t is SelectorProductionResult:
+                stack.append(cur.expression)
+                stack.append(cur.syntax)
+        return found
+
+    if _find_choices(selector.expression):
+        return None
+    choices = _find_choices(selector.syntax)
+    if not choices:
+        return None
+    paths: list[tuple[SourceArmPathEntry, ...]] = [
+        tuple(SourceArmPathEntry(aid, ag) for aid, ag in active_arm_path),
+    ]
+    for choice in choices:
+        paths = [
+            (*base, SourceArmPathEntry(arm.arm_id, arm.guard))
+            for base in paths
+            for arm in choice.alternatives
+        ]
+    return tuple(dict.fromkeys(paths))
+
+
+def _project_dim_slots(
+    shape_seq: SyntaxSequence,
+    target_2d: list[list[Any]],
+    owner: Any,
+    field_key: str,
+    prefix_path: tuple[str | int, ...],
+    slot_sink: Callable[..., None],
+    active_guard: Any,
+    active_arm_path: tuple[Any, ...],
+    source_file: str,
+) -> None:
+    for i, row_syntax in enumerate(shape_seq.items):
+        if type(row_syntax) is not SyntaxSequence or i >= len(target_2d):
+            continue
+        row_list = target_2d[i]
+        for j, cell_syntax in enumerate(row_syntax.items):
+            if j >= len(row_list) or type(cell_syntax) is not SyntaxNode:
+                continue
+            cell_ast = _project_value(cell_syntax, allow_nested_choice=False, source_file=source_file)
+            is_scalar, compat = _scalar_dim_compat_value(cell_ast)
+            if is_scalar:
+                row_list[j] = compat
+                slot_sink(
+                    "expr", cell_ast, cell_syntax, active_guard, active_arm_path,
+                    owner, field_key, field_path=(*prefix_path, i, j),
+                )
+            else:
+                slot_sink(
+                    "expr", row_list[j], cell_syntax, active_guard, active_arm_path,
+                    None, None,
+                )
+
+
 def _project_value(
     value: SyntaxBuildValue,
     *,
     allow_nested_choice: bool = False,
     choice_factory: Callable[
-        [tuple[str | int, ...], tuple[tuple[Any, tuple[Any, ...]], ...]],
+        [tuple[str | int, ...], tuple[tuple[Any, tuple[Any, ...], SourceDiagnostic], ...]],
         Any,
     ] | None = None,
     source_file: str = "",
+    slot_sink: Callable[..., None] | None = None,
+    active_guard: Any = None,
+    active_arm_path: tuple[Any, ...] = (),
 ) -> ASTNode | Any | None:
-    work: list[tuple[SyntaxBuildValue | SelectorProductionResult, bool, bool, Any]] = [
-        (value, allow_nested_choice, False, None),
+    work: list[tuple[SyntaxBuildValue | SelectorProductionResult, bool, bool, Any, bool]] = [
+        (value, allow_nested_choice, False, None, False),
     ]
     results: list[Any] = []
+    lhs_member_array_ids: set[int] = set()
     while work:
-        current, allow_choice, finishing, frame = work.pop()
+        current, allow_choice, finishing, frame, in_expr = work.pop()
         if finishing:
             kind, count, metadata = frame
             children = results[-count:] if count else []
@@ -418,6 +557,8 @@ def _project_value(
                 del results[-count:]
             if kind == "sequence":
                 projected: Any = children
+            elif kind == "mapping":
+                projected = dict(zip(metadata, children))
             elif kind == "selector":
                 projected = children[0]
             elif kind == "actuals":
@@ -429,14 +570,16 @@ def _project_value(
                 ]
                 parens = [index for index, item in enumerate(actuals.items)
                           if item.parenthesized]
-                projected = children, keywords, parens
+                by_val = [index for index, item in enumerate(actuals.items)
+                          if isinstance(item.by_val, SyntaxTokenValue)]
+                projected = children, keywords, parens, by_val
             elif kind == "member-array-ref":
-                fields, keyword_is_actuals = metadata
+                fields, keyword_is_actuals, is_lhs_target = metadata
                 target, member, indices, keyword_value = children
                 if type(fields["keyword_args"]) is SyntaxAbsent:
                     keywords = []
                 elif keyword_is_actuals:
-                    keyword_values, keyword_positions, _ = keyword_value
+                    keyword_values, keyword_positions, _, _ = keyword_value
                     keywords = [[name, len(indices) + position]
                                 for name, position in keyword_positions]
                     indices = [*indices, *keyword_values]
@@ -451,28 +594,54 @@ def _project_value(
                 }
                 if keywords:
                     projected["keyword_args"] = keywords
+                if slot_sink is not None and not in_expr:
+                    if is_lhs_target and type(fields["indices"]) is SyntaxSequence:
+                        actual_seq = SyntaxActualArgumentSequence(tuple(
+                            ActualArgumentProductionResult(it, SyntaxAbsent(), False)
+                            for it in fields["indices"].items
+                        ))
+                        slot_sink(
+                            "expr_list", projected["indices"], actual_seq,
+                            active_guard, active_arm_path, projected, "indices",
+                        )
+                    else:
+                        slot_sink("expr", projected, current, active_guard, active_arm_path, None, None)
             else:
                 node, fields, node_type, keys, complex_value = metadata
                 kwargs: dict[str, Any] = {}
                 kind_selector_value: Any = None
                 length_selector_args: tuple[Any, Any, Any] | None = None
                 for key, child in zip(keys, children):
-                    if key == "kind_selector":
+                    if key in ("kind_selector", "return_kind_selector"):
                         if child is not None:
-                            kind_selector_value = child
-                    elif key == "length_selector":
+                            if key == "kind_selector":
+                                kind_selector_value = child
+                            else:
+                                tmp_rk: dict[str, Any] = {}
+                                _apply_kind_selector(tmp_rk, child)
+                                if tmp_rk.get("kind"):
+                                    kwargs["return_kind"] = tmp_rk["kind"]
+                    elif key in ("length_selector", "return_length_selector"):
                         if not isinstance(child, list) or len(child) != 2:
                             raise SyntaxProjectionError("character selector lost its value ports")
-                        length_selector_args = (fields[key], child[0], child[1])
+                        if key == "length_selector":
+                            length_selector_args = (fields[key], child[0], child[1])
                     elif (node.syntax_class in (SourceSyntaxClass.FUNCTIONCALL, SourceSyntaxClass.CALL)
                             and key == "args"
                             and type(fields[key]) is SyntaxActualArgumentSequence):
-                        args, keywords, parens = child
+                        args, keywords, parens, by_val = child
                         kwargs[key] = args
                         kwargs["keyword_args"] = keywords
                         kwargs["paren_args"] = parens
+                        if node.syntax_class is SourceSyntaxClass.CALL:
+                            kwargs["by_val_args"] = by_val
+                    elif (node.syntax_class is SourceSyntaxClass.ARRAYREF
+                            and key == "indices"
+                            and type(fields[key]) is SyntaxActualArgumentSequence):
+                        args, _keywords, _parens, _by_val = child
+                        kwargs[key] = args
                     elif (node.syntax_class in (SourceSyntaxClass.FUNCTIONCALL, SourceSyntaxClass.CALL)
-                            and key in ("keyword_args", "paren_args")
+                            and key in ("keyword_args", "paren_args", "by_val_args")
                             and type(fields.get("args")) is SyntaxActualArgumentSequence):
                         continue
                     elif key == "value" and complex_value:
@@ -480,9 +649,49 @@ def _project_value(
                     else:
                         kwargs[key] = child
                 if kind_selector_value is not None:
-                    _apply_kind_selector(kwargs, kind_selector_value)
+                    if node.syntax_class is SourceSyntaxClass.TYPEMEMBER:
+                        tmp_tm_k: dict[str, Any] = {}
+                        _apply_kind_selector(tmp_tm_k, kind_selector_value)
+                        kwargs["kind"] = tmp_tm_k.get("kind", 0)
+                        kwargs["kind_name"] = tmp_tm_k.get("kind_name", "")
+                    else:
+                        _apply_kind_selector(kwargs, kind_selector_value)
                 if length_selector_args is not None:
-                    _apply_length_selector(kwargs, *length_selector_args)
+                    if node.syntax_class is SourceSyntaxClass.VARIABLEINFO:
+                        tmp_vi: dict[str, Any] = {}
+                        _apply_length_selector(tmp_vi, *length_selector_args)
+                        if tmp_vi.get("length_deferred"):
+                            kwargs["char_len"] = ":"
+                        elif tmp_vi.get("length", 0) == -1:
+                            kwargs["char_len"] = "*"
+                        elif tmp_vi.get("length", 0) > 0:
+                            kwargs["char_len"] = tmp_vi["length"]
+                        elif tmp_vi.get("length_name"):
+                            kwargs["char_len"] = Identifier(name=tmp_vi["length_name"])
+                        elif tmp_vi.get("length_expr") is not None:
+                            kwargs["char_len"] = 0
+                    elif node.syntax_class is SourceSyntaxClass.TYPEMEMBER:
+                        tmp_tm_l: dict[str, Any] = {}
+                        _apply_length_selector(tmp_tm_l, *length_selector_args)
+                        if "kind" in tmp_tm_l:
+                            kwargs["kind"] = tmp_tm_l["kind"]
+                        if "kind_name" in tmp_tm_l:
+                            kwargs["kind_name"] = tmp_tm_l["kind_name"]
+                        if tmp_tm_l.get("length_deferred"):
+                            kwargs["char_len"] = ":"
+                        elif tmp_tm_l.get("length", 0) == -1:
+                            kwargs["char_len"] = "*"
+                        elif tmp_tm_l.get("length", 0) > 0:
+                            kwargs["char_len"] = tmp_tm_l["length"]
+                        else:
+                            kwargs["char_len"] = 0
+                        kwargs["length_name"] = tmp_tm_l.get("length_name", "")
+                        kwargs["length_inquiry"] = tmp_tm_l.get("length_inquiry", False)
+                        kwargs["length_expr"] = tmp_tm_l.get("length_expr", None)
+                    elif node.syntax_class is SourceSyntaxClass.ALLOCATE:
+                        pass
+                    else:
+                        _apply_length_selector(kwargs, *length_selector_args)
                 if node.syntax_class is SourceSyntaxClass.LITERAL:
                     _project_literal_kind(fields, kwargs)
                 if node.syntax_class is SourceSyntaxClass.ASTNODE and isinstance(
@@ -491,11 +700,12 @@ def _project_value(
                     kwargs["node_type"] = NodeType[nt_name]
                 if node.syntax_class is SourceSyntaxClass.IFBLOCK and "else_if_blocks" in kwargs:
                     kwargs["else_if_blocks"] = [
-                        (b[0], b[1]) for b in kwargs["else_if_blocks"]
+                        IfBlock(condition=b[0], then_body=list(b[1]))
+                        for b in kwargs["else_if_blocks"]
                     ]
                 if node.syntax_class is SourceSyntaxClass.SELECTCASE and "cases" in kwargs:
                     kwargs["cases"] = [
-                        ([{"low": s[0], "high": s[1]} for s in c[0]], c[1])
+                        ([{"low": s[0], "high": (s[1] if len(s) > 1 else s[0])} for s in c[0]], c[1])
                         for c in kwargs["cases"]
                     ]
                 if node.syntax_class is SourceSyntaxClass.SELECTTYPE and "branches" in kwargs:
@@ -516,11 +726,35 @@ def _project_value(
                         (idx[0], idx[1], idx[2], idx[3])
                         for idx in kwargs["indices"]
                     ]
+                alloc_char_len = kwargs.pop("alloc_char_len", None)
+                alloc_type = kwargs.pop("alloc_type", "")
+                if node.syntax_class is SourceSyntaxClass.ALLOCATE and length_selector_args is not None:
+                    tmp_kw: dict[str, Any] = {}
+                    _apply_length_selector(tmp_kw, *length_selector_args)
+                    if tmp_kw.get("length_name"):
+                        alloc_char_len = Identifier(name=tmp_kw["length_name"])
+                    elif tmp_kw.get("length_expr") is not None:
+                        alloc_char_len = tmp_kw["length_expr"]
+                    elif tmp_kw.get("length_deferred") or tmp_kw.get("length", 0) == -1:
+                        alloc_char_len = Literal(value=0, lit_type="INTEGER")
+                    elif tmp_kw.get("length", 0) > 0:
+                        alloc_char_len = Literal(value=tmp_kw["length"], lit_type="INTEGER")
+                    elif tmp_kw.get("length_specified"):
+                        alloc_char_len = Literal(value=0, lit_type="INTEGER")
+                    else:
+                        alloc_char_len = Literal(value=1, lit_type="INTEGER")
                 if node.syntax_class in (SourceSyntaxClass.DEALLOCATE, SourceSyntaxClass.ALLOCATE) and "allocations" in kwargs:
-                    kwargs["allocations"] = [
-                        {"name": a[0], "shape": a[1], "target": a[2]}
-                        for a in kwargs["allocations"]
-                    ]
+                    if node.syntax_class is SourceSyntaxClass.ALLOCATE:
+                        kwargs["allocations"] = [
+                            {"name": a[0], "shape": a[1], "target": a[2],
+                             "char_len": alloc_char_len, "alloc_type": alloc_type}
+                            for a in kwargs["allocations"]
+                        ]
+                    else:
+                        kwargs["allocations"] = [
+                            {"name": a[0], "shape": a[1], "target": a[2]}
+                            for a in kwargs["allocations"]
+                        ]
                 if node.syntax_class is SourceSyntaxClass.USESTMT and "rename_pairs" in kwargs:
                     kwargs["rename_pairs"] = [
                         (p[0], p[1]) for p in kwargs["rename_pairs"]
@@ -532,21 +766,82 @@ def _project_value(
                     ]
                 if (node.syntax_class in (SourceSyntaxClass.SUBROUTINE, SourceSyntaxClass.FUNCTION)
                         and "params" in kwargs):
-                    kwargs["params"] = [
-                        {"name": p, "type": ""} if isinstance(p, str) else p
-                        for p in kwargs["params"]
-                    ]
+                    resolved_params: list[Any] = []
+                    alt_running = 0
+                    fv = _FIELD_VALUES.get()
+                    for p in kwargs["params"]:
+                        if isinstance(p, str) and fv is not None and p in fv[0]:
+                            resolved_params.append(fv[0][p])
+                            alt_running = max(alt_running, fv[1].get(p, alt_running))
+                        elif p == "*":
+                            alt_running += 1
+                            resolved_params.append({"type": "alt_return", "index": alt_running})
+                        elif isinstance(p, str):
+                            resolved_params.append({"type": "variable", "name": p.upper()})
+                        else:
+                            resolved_params.append(p)
+                    kwargs["params"] = resolved_params
+                    if node.syntax_class is SourceSyntaxClass.SUBROUTINE:
+                        kwargs["alternate_returns"] = alt_running
                 if (node.syntax_class is SourceSyntaxClass.DECLARATION
                         and node.projection_source_file):
                     kwargs["source_file"] = node.projection_source_file
-                elif source_file and "source_file" not in kwargs and isinstance(node_type, type) and issubclass(node_type, ASTNode):
+                elif (source_file and "source_file" not in kwargs
+                      and node.syntax_class not in _EXPRESSION_SYNTAX_CLASSES
+                      and isinstance(node_type, type) and issubclass(node_type, ASTNode)):
                     kwargs["source_file"] = source_file
+                if node.syntax_class is SourceSyntaxClass.INTERFACEBLOCK:
+                    if "proc_params" in kwargs and isinstance(kwargs["proc_params"], dict):
+                        kwargs["proc_params"] = {
+                            pn: [(item[0], list(item[1])) for item in plist]
+                            for pn, plist in kwargs["proc_params"].items()
+                        }
+                    if "uses" in kwargs and isinstance(kwargs["uses"], list):
+                        kwargs["uses"] = set(kwargs["uses"])
+                extra_io_attrs: dict[str, Any] = {}
+                if node.syntax_class is SourceSyntaxClass.IOSTATEMENT and "extra_specs" in kwargs:
+                    extra = kwargs.pop("extra_specs")
+                    if isinstance(extra, dict):
+                        dc_fields = IoStatement.__dataclass_fields__
+                        for ek, ev in extra.items():
+                            if ek in dc_fields:
+                                kwargs[ek] = ev
+                            else:
+                                extra_io_attrs[ek] = ev
                 projected = node_type(**kwargs)
-                if source_file and isinstance(projected, ASTNode):
-                    if not projected.source_file:
-                        projected.source_file = source_file
-                    if not projected.line:
-                        projected.line = 1
+                for ek, ev in extra_io_attrs.items():
+                    setattr(projected, ek, ev)
+                if isinstance(projected, ASTNode):
+                    if node.source_tokens:
+                        first_span = node.source_tokens[0].origin.source_span
+                        if not projected.line:
+                            projected.line = first_span.start_line
+                        if not projected.col:
+                            projected.col = first_span.start_column
+                    if source_file and node.syntax_class not in _EXPRESSION_SYNTAX_CLASSES:
+                        if not projected.source_file:
+                            projected.source_file = source_file
+                        if not projected.line:
+                            projected.line = 1
+                if node.syntax_class is SourceSyntaxClass.DECLARATION:
+                    vt = str(kwargs.get("var_type", ""))
+                    if vt == "CHARACTER" and kwargs.get("length", 0):
+                        for vi in kwargs.get("variables", ()):
+                            if isinstance(vi, VariableInfo) and vi.char_len == 0:
+                                vi.char_len = kwargs["length"]
+                    _meta = {"COMMON", "NAMELIST", "PARAMETER", "IMPLICIT", "EXTERNAL", "EQUIVALENCE", "DATA", "SAVE", "INTRINSIC", "USE", ""}
+                    if vt not in _meta and projected.fortran_type is None:
+                        from src.ast_nodes import FortranType
+                        k = int(kwargs.get("kind", 0) or 0)
+                        ln = int(kwargs.get("length", 0) or 0)
+                        ldef = bool(kwargs.get("length_deferred", False))
+                        projected.fortran_type = FortranType.from_decl(
+                            vt, k, ln, projected.dimension, deferred=ldef)
+                        for vi in projected.variables:
+                            if isinstance(vi, VariableInfo) and vi.fortran_type is None:
+                                vi_ln = vi.char_len if isinstance(vi.char_len, int) and vi.char_len else ln
+                                vi.fortran_type = FortranType.from_decl(
+                                    vt, k, vi_ln, vi.dimension, deferred=ldef)
                 if node.syntax_class is SourceSyntaxClass.ASTNODE:
                     if kwargs.get("node_type") is NodeType.PAUSE:
                         projected.__dict__["__type__"] = "PAUSE"
@@ -560,12 +855,182 @@ def _project_value(
                         raise SyntaxProjectionError(
                             "parenthesized marker must be a concrete boolean")
                     projected.__dict__["parenthesized"] = marker.value
+                if slot_sink is not None and not in_expr:
+                    if (node.syntax_class is SourceSyntaxClass.ARRAYREF
+                            and type(fields.get("indices")) is SyntaxActualArgumentSequence):
+                        slot_sink(
+                            "expr_list", projected.indices, fields["indices"],
+                            active_guard, active_arm_path, projected, "indices",
+                        )
+                    elif node.syntax_class is SourceSyntaxClass.ARRAYREF and id(node) in lhs_member_array_ids:
+                        pass
+                    elif node.syntax_class in _EXPRESSION_SYNTAX_CLASSES and (
+                            node.syntax_class is not SourceSyntaxClass.LITERAL or bool(node.source_tokens)):
+                        slot_sink("expr", projected, node, active_guard, active_arm_path, None, None)
+                    elif (node.syntax_class is SourceSyntaxClass.STOP
+                            and "message_expr" in fields):
+                        msg_node = fields["message_expr"]
+                        msg_proj = _project_value(
+                            msg_node, allow_nested_choice=False, source_file=source_file)
+                        slot_sink(
+                            "expr", msg_proj, msg_node,
+                            active_guard, active_arm_path, projected, "message",
+                        )
+                    elif node.syntax_class is SourceSyntaxClass.ALLOCATE:
+                        ls = fields.get("length_selector")
+                        if type(ls) is SelectorProductionResult and length_selector_args is not None:
+                            tmp_ls: dict[str, Any] = {}
+                            _apply_length_selector(tmp_ls, *length_selector_args)
+                            slot_sink(
+                                "type_selector",
+                                (tmp_ls.get("length", 0), tmp_ls.get("length_name", ""),
+                                 tmp_ls.get("length_inquiry", False), tmp_ls.get("length_expr")),
+                                ls, active_guard, active_arm_path, projected, "length_selector",
+                                source_paths=_selector_source_paths(ls, active_arm_path),
+                            )
+                    elif node.syntax_class in (SourceSyntaxClass.ASSIGNMENT, SourceSyntaxClass.POINTERASSIGNMENT):
+                        val_node = fields.get("value")
+                        if type(val_node) is SyntaxChoice:
+                            slot_sink(
+                                "expr", projected.value, val_node,
+                                active_guard, active_arm_path, None, None,
+                            )
+                    elif node.syntax_class is SourceSyntaxClass.IOSTATEMENT:
+                        owned_map = fields.get("owned_spec_exprs")
+                        if type(owned_map) is SyntaxMapping:
+                            from src.ast_nodes import ast_node_to_dict
+                            for skey, snode in owned_map.entries:
+                                sproj = _project_value(
+                                    snode, allow_nested_choice=False, source_file=source_file)
+                                setattr(projected, skey, ast_node_to_dict(sproj))
+                                slot_sink(
+                                    "expr", sproj, snode,
+                                    active_guard, active_arm_path, projected, skey,
+                                )
+                    elif node.syntax_class is SourceSyntaxClass.FUNCTION:
+                        rks = fields.get("return_kind_selector")
+                        if type(rks) is SelectorProductionResult:
+                            rk_node = _project_value(
+                                rks.expression, allow_nested_choice=True,
+                                choice_factory=choice_factory, source_file=source_file)
+                            tmp_rk2: dict[str, Any] = {}
+                            _apply_kind_selector(tmp_rk2, rk_node)
+                            slot_sink(
+                                "type_selector",
+                                (tmp_rk2.get("kind", 0), tmp_rk2.get("kind_name", ""),
+                                 tmp_rk2.get("kind_inquiry", ""), tmp_rk2.get("kind_expr")),
+                                rks, active_guard, active_arm_path, projected, "return_kind_selector",
+                                source_paths=_selector_source_paths(rks, active_arm_path),
+                            )
+                        rls = fields.get("return_length_selector")
+                        if isinstance(rls, SelectorProductionResult):
+                            rl_seq = _project_value(
+                                rls.expression, allow_nested_choice=True,
+                                choice_factory=choice_factory, source_file=source_file)
+                            assert isinstance(rl_seq, (list, tuple))
+                            tmp_rl2: dict[str, Any] = {}
+                            _apply_length_selector(tmp_rl2, rls, rl_seq[0], rl_seq[1])
+                            slot_sink(
+                                "type_selector",
+                                (tmp_rl2.get("length", 0), tmp_rl2.get("length_name", ""),
+                                 tmp_rl2.get("length_inquiry", False), tmp_rl2.get("length_expr")),
+                                rls, active_guard, active_arm_path, projected, "return_length_selector",
+                                source_paths=_selector_source_paths(rls, active_arm_path),
+                            )
+                    elif node.syntax_class is SourceSyntaxClass.INTERFACEBLOCK:
+                        pb_seq = fields.get("proc_bodies")
+                        if isinstance(pb_seq, SyntaxSequence):
+                            for pnode in pb_seq.items:
+                                if isinstance(pnode, SyntaxNode) and pnode.syntax_class is SourceSyntaxClass.FUNCTION:
+                                    pf = {f.key: f.value for f in pnode.fields}
+                                    rks = pf.get("return_kind_selector")
+                                    ntok = pf.get("name_token")
+                                    if isinstance(rks, SelectorProductionResult) and isinstance(ntok, SyntaxNameSyntax):
+                                        rk_node = _project_value(
+                                            rks.expression, allow_nested_choice=True,
+                                            choice_factory=choice_factory, source_file=source_file)
+                                        tmp_rk3: dict[str, Any] = {}
+                                        _apply_kind_selector(tmp_rk3, rk_node)
+                                        slot_sink(
+                                            "type_selector",
+                                            (tmp_rk3.get("kind", 0), tmp_rk3.get("kind_name", ""),
+                                             tmp_rk3.get("kind_inquiry", ""), tmp_rk3.get("kind_expr")),
+                                            rks, active_guard, active_arm_path, projected,
+                                            "proc_return_kind_selector",
+                                            site_anchor=ntok,
+                                            source_paths=_selector_source_paths(rks, active_arm_path),
+                                        )
+                        pdims_map = fields.get("proc_param_dims")
+                        if type(pdims_map) is SyntaxMapping and isinstance(projected.proc_param_dims, dict):
+                            for pname, pdict_val in pdims_map.entries:
+                                if type(pdict_val) is not SyntaxMapping or pname not in projected.proc_param_dims:
+                                    continue
+                                for dname, shape_seq in pdict_val.entries:
+                                    if type(shape_seq) is not SyntaxSequence or dname not in projected.proc_param_dims[pname]:
+                                        continue
+                                    _project_dim_slots(
+                                        shape_seq, projected.proc_param_dims[pname][dname],
+                                        projected, "proc_param_dims", (pname, dname),
+                                        slot_sink, active_guard, active_arm_path, source_file,
+                                    )
+                    elif node.syntax_class in (SourceSyntaxClass.TYPEMEMBER, SourceSyntaxClass.VARIABLEINFO):
+                        dim_seq = fields.get("dimension")
+                        if type(dim_seq) is SyntaxSequence and getattr(projected, "dimension", None):
+                            _project_dim_slots(
+                                dim_seq, projected.dimension, projected, "dimension", (),
+                                slot_sink, active_guard, active_arm_path, source_file,
+                            )
+                        ks = fields.get("kind_selector")
+                        if type(ks) is SelectorProductionResult:
+                            slot_sink(
+                                "type_selector",
+                                (kwargs.get("kind", 0), kwargs.get("kind_name", ""),
+                                 kwargs.get("kind_inquiry", ""), kwargs.get("kind_expr")),
+                                ks, active_guard, active_arm_path, projected, "kind_selector",
+                                source_paths=_selector_source_paths(ks, active_arm_path),
+                            )
+                        ls = fields.get("length_selector")
+                        if type(ls) is SelectorProductionResult and length_selector_args is not None:
+                            tmp_ls2: dict[str, Any] = {}
+                            _apply_length_selector(tmp_ls2, *length_selector_args)
+                            slot_sink(
+                                "type_selector",
+                                (tmp_ls2.get("length", 0), tmp_ls2.get("length_name", ""),
+                                 tmp_ls2.get("length_inquiry", False), tmp_ls2.get("length_expr")),
+                                ls, active_guard, active_arm_path, projected, "length_selector",
+                                source_paths=_selector_source_paths(ls, active_arm_path),
+                            )
+                    elif node.syntax_class is SourceSyntaxClass.DECLARATION:
+                        dim_seq = fields.get("dimension")
+                        if type(dim_seq) is SyntaxSequence and getattr(projected, "dimension", None):
+                            _project_dim_slots(
+                                dim_seq, projected.dimension, projected, "dimension", (),
+                                slot_sink, active_guard, active_arm_path, source_file,
+                            )
+                        ks = fields.get("kind_selector")
+                        if type(ks) is SelectorProductionResult:
+                            slot_sink(
+                                "type_selector",
+                                (kwargs.get("kind", 0), kwargs.get("kind_name", ""),
+                                 kwargs.get("kind_inquiry", ""), kwargs.get("kind_expr")),
+                                ks, active_guard, active_arm_path, projected, "kind_selector",
+                                source_paths=_selector_source_paths(ks, active_arm_path),
+                            )
+                        ls = fields.get("length_selector")
+                        if type(ls) is SelectorProductionResult:
+                            slot_sink(
+                                "type_selector",
+                                (kwargs.get("length", 0), kwargs.get("length_name", ""),
+                                 kwargs.get("length_inquiry", False), kwargs.get("length_expr")),
+                                ls, active_guard, active_arm_path, projected, "length_selector",
+                                source_paths=_selector_source_paths(ls, active_arm_path),
+                            )
             results.append(projected)
             continue
 
         if type(current) is SelectorProductionResult:
-            work.append((current, allow_choice, True, ("selector", 1, None)))
-            work.append((current.expression, allow_choice, False, None))
+            work.append((current, allow_choice, True, ("selector", 1, None), in_expr))
+            work.append((current.expression, allow_choice, False, None, in_expr))
         elif type(current) is SyntaxAbsent:
             results.append(None)
         elif type(current) is SyntaxScalar:
@@ -581,8 +1046,11 @@ def _project_value(
                 raise SyntaxProjectionError(
                     "a guarded syntax choice must be split before ordinary AST projection")
             if choice_factory is not None:
-                projected_arms: list[tuple[Any, tuple[Any, ...]]] = []
+                arm_slot_sink = None if in_expr else slot_sink
+                projected_arms: list[tuple[Any, tuple[Any, ...], SourceDiagnostic]] = []
                 for arm in current.alternatives:
+                    arm_path_next = (*active_arm_path, (arm.arm_id, arm.guard))
+                    arm_guard_next = arm.guard
                     av = arm.value
                     if type(av) is StatementProductionResult:
                         if av.kind is StatementResultKind.NO_STATEMENT:
@@ -590,22 +1058,30 @@ def _project_value(
                         elif av.kind is StatementResultKind.STATEMENT_SEGMENT:
                             arm_items = tuple(
                                 project_guarded_syntax(
-                                    it, choice_factory=choice_factory, source_file=source_file)
+                                    it, choice_factory=choice_factory, source_file=source_file,
+                                    slot_sink=arm_slot_sink, active_guard=arm_guard_next,
+                                    active_arm_path=arm_path_next)
                                 for it in cast(SyntaxSequence, av.value).items
                             )
                         else:
                             arm_items = (project_guarded_syntax(
-                                av.value, choice_factory=choice_factory, source_file=source_file),)
+                                av.value, choice_factory=choice_factory, source_file=source_file,
+                                slot_sink=arm_slot_sink, active_guard=arm_guard_next,
+                                active_arm_path=arm_path_next),)
                     elif type(av) is SyntaxSequence:
                         arm_items = tuple(
                             project_guarded_syntax(
-                                it, choice_factory=choice_factory, source_file=source_file)
+                                it, choice_factory=choice_factory, source_file=source_file,
+                                slot_sink=arm_slot_sink, active_guard=arm_guard_next,
+                                active_arm_path=arm_path_next)
                             for it in av.items
                         )
                     else:
                         arm_items = (project_guarded_syntax(
-                            av, choice_factory=choice_factory, source_file=source_file),)
-                    projected_arms.append((arm.guard, arm_items))
+                            av, choice_factory=choice_factory, source_file=source_file,
+                            slot_sink=arm_slot_sink, active_guard=arm_guard_next,
+                            active_arm_path=arm_path_next),)
+                    projected_arms.append((arm.guard, arm_items, arm.diagnostic))
                 results.append(choice_factory(current.continuation_key, tuple(projected_arms)))
             else:
                 results.append(current)
@@ -614,15 +1090,23 @@ def _project_value(
                 NumericCharacterKindPrefix, NamedCharacterKindPrefix):
             raise SyntaxProjectionError(
                 "literal kind syntax is only projectable through its owning Literal")
+        elif type(current) is SyntaxMapping:
+            # A registered untyped dictionary: its values are source data of
+            # the owning statement, never independent expression slots.
+            work.append((current, allow_choice, True,
+                         ("mapping", len(current.entries),
+                          tuple(key for key, _value in current.entries)), in_expr))
+            work.extend((value, allow_choice, False, None, in_expr)
+                        for _key, value in reversed(current.entries))
         elif type(current) is SyntaxSequence:
             work.append((current, allow_choice, True,
-                         ("sequence", len(current.items), None)))
-            work.extend((item, allow_choice, False, None)
+                         ("sequence", len(current.items), None), in_expr))
+            work.extend((item, allow_choice, False, None, in_expr)
                         for item in reversed(current.items))
         elif type(current) is SyntaxActualArgumentSequence:
             work.append((current, allow_choice, True,
-                         ("actuals", len(current.items), None)))
-            work.extend((item.expression, allow_choice, False, None)
+                         ("actuals", len(current.items), None), in_expr))
+            work.extend((item.expression, allow_choice, False, None, in_expr)
                         for item in reversed(current.items))
         elif type(current) is SyntaxNode:
             if current.syntax_class is SourceSyntaxClass.MEMBERARRAYREF:
@@ -642,8 +1126,8 @@ def _project_value(
                     fields["keyword_args"]) is SyntaxActualArgumentSequence
                 work.append((current, allow_choice, True,
                              ("member-array-ref", len(keys),
-                              (fields, keyword_is_actuals))))
-                work.extend((fields[key], False, False, None)
+                              (fields, keyword_is_actuals, id(current) in lhs_member_array_ids)), in_expr))
+                work.extend((fields[key], False, False, None, True)
                             for key in reversed(keys))
             else:
                 node_type = _AST_NODE_TYPES.get(current.syntax_class)
@@ -656,38 +1140,103 @@ def _project_value(
                 if current.syntax_class is SourceSyntaxClass.DECLARATION:
                     allowed |= {"kind_selector", "length_selector", "derived_name",
                                 "type_parameters"}
+                if current.syntax_class in (SourceSyntaxClass.TYPEMEMBER, SourceSyntaxClass.VARIABLEINFO):
+                    allowed |= {"kind_selector", "length_selector"}
                 if current.syntax_class is SourceSyntaxClass.LITERAL:
                     allowed |= {"kind_syntax", "character_kind_prefix"}
                 if current.syntax_class is SourceSyntaxClass.ASTNODE:
                     allowed |= {"loop_name"}
+                if current.syntax_class is SourceSyntaxClass.STOP:
+                    allowed |= {"message_expr"}
+                if current.syntax_class is SourceSyntaxClass.ALLOCATE:
+                    allowed |= {"length_selector", "alloc_char_len", "alloc_type"}
+                if current.syntax_class is SourceSyntaxClass.IOSTATEMENT:
+                    allowed |= {"extra_specs", "owned_spec_exprs"}
+                if current.syntax_class is SourceSyntaxClass.SUBROUTINE:
+                    allowed |= {"is_module_proc"}
+                if current.syntax_class is SourceSyntaxClass.FUNCTION:
+                    allowed |= {"return_kind_selector", "return_length_selector", "name_token"}
+                if current.syntax_class is SourceSyntaxClass.INTERFACEBLOCK:
+                    allowed |= {"proc_bodies"}
                 unknown = fields.keys() - allowed
                 if unknown:
                     raise SyntaxProjectionError(
                         f"{current.syntax_class.value} has unprojectable fields: "
                         f"{sorted(unknown)}")
                 projection_fields = _AST_FIELDS[current.syntax_class] | _AST_LOCATION_FIELDS
-                if current.syntax_class is SourceSyntaxClass.DECLARATION:
+                if current.syntax_class in (SourceSyntaxClass.DECLARATION, SourceSyntaxClass.TYPEMEMBER, SourceSyntaxClass.VARIABLEINFO):
                     projection_fields |= {"kind_selector", "length_selector"}
+                if current.syntax_class is SourceSyntaxClass.ALLOCATE:
+                    projection_fields |= {"length_selector", "alloc_char_len", "alloc_type"}
+                if current.syntax_class is SourceSyntaxClass.IOSTATEMENT:
+                    projection_fields |= {"extra_specs"}
+                if current.syntax_class is SourceSyntaxClass.FUNCTION:
+                    projection_fields |= {"return_kind_selector", "return_length_selector"}
                 keys = tuple(key for key in projection_fields if key in fields)
                 literal_type = fields.get("lit_type")
                 literal_value = fields.get("value")
                 complex_value = (
                     current.syntax_class is SourceSyntaxClass.LITERAL
-                    and type(literal_type) is SyntaxScalar
+                    and isinstance(literal_type, SyntaxScalar)
                     and literal_type.value in ("COMPLEX", "DOUBLE_COMPLEX")
-                    and type(literal_value) is SyntaxSequence)
+                    and isinstance(literal_value, SyntaxSequence))
                 work.append((current, allow_choice, True,
                              ("node", len(keys),
-                              (current, fields, node_type, keys, complex_value))))
+                              (current, fields, node_type, keys, complex_value)), in_expr))
+                child_in_expr = in_expr or (
+                    current.syntax_class in _EXPRESSION_SYNTAX_CLASSES
+                    or current.syntax_class is SourceSyntaxClass.DATASTMT
+                )
                 for key in reversed(keys):
                     child = fields[key]
-                    child_allow_choice = not (
+                    is_call_actuals = (
                         current.syntax_class in (SourceSyntaxClass.FUNCTIONCALL, SourceSyntaxClass.CALL)
                         and key == "args"
                         and type(child) is SyntaxActualArgumentSequence)
+                    is_assign_lhs_ident = (
+                        current.syntax_class in (SourceSyntaxClass.ASSIGNMENT, SourceSyntaxClass.POINTERASSIGNMENT)
+                        and key == "target"
+                        and type(child) is SyntaxNode
+                        and child.syntax_class is SourceSyntaxClass.IDENTIFIER)
+                    if (current.syntax_class in (SourceSyntaxClass.ASSIGNMENT, SourceSyntaxClass.POINTERASSIGNMENT)
+                            and key == "target"
+                            and type(child) is SyntaxNode
+                            and child.syntax_class in (SourceSyntaxClass.ARRAYREF, SourceSyntaxClass.MEMBERARRAYREF)):
+                        lhs_member_array_ids.add(id(child))
+                    is_iface_pdims = (
+                        (current.syntax_class is SourceSyntaxClass.INTERFACEBLOCK
+                         and key == "proc_param_dims")
+                        or (current.syntax_class in (
+                            SourceSyntaxClass.DECLARATION, SourceSyntaxClass.VARIABLEINFO,
+                            SourceSyntaxClass.TYPEMEMBER)
+                            and key == "dimension")
+                    )
+                    is_decl_selector = (
+                        ((current.syntax_class in (SourceSyntaxClass.DECLARATION, SourceSyntaxClass.TYPEMEMBER, SourceSyntaxClass.VARIABLEINFO)
+                          and key in ("kind_selector", "length_selector"))
+                         or (current.syntax_class is SourceSyntaxClass.FUNCTION
+                             and key in ("return_kind_selector", "return_length_selector"))
+                         or (current.syntax_class is SourceSyntaxClass.ALLOCATE
+                             and key == "length_selector"))
+                        and type(child) is SelectorProductionResult)
+                    # A CALL statement's actuals are statement-level source
+                    # fields: each actual keeps its own expression slot and may
+                    # be a guarded choice. Function-call actuals live inside an
+                    # enclosing expression and stay on the unguarded path.
+                    is_expr_call_actuals = (
+                        is_call_actuals
+                        and current.syntax_class is SourceSyntaxClass.FUNCTIONCALL)
+                    child_allow_choice = not is_expr_call_actuals
                     if key == "value" and complex_value:
                         child_allow_choice = False
-                    work.append((child, child_allow_choice, False, None))
+                    is_assign_rhs_choice = (
+                        current.syntax_class in (SourceSyntaxClass.ASSIGNMENT, SourceSyntaxClass.POINTERASSIGNMENT)
+                        and key == "value"
+                        and type(child) is SyntaxChoice)
+                    work.append((
+                        child, child_allow_choice, False, None,
+                        child_in_expr or is_expr_call_actuals or is_assign_lhs_ident or is_assign_rhs_choice or is_decl_selector or is_iface_pdims,
+                    ))
         else:
             raise TypeError("unregistered syntax value reached AST projection")
     if len(results) != 1:

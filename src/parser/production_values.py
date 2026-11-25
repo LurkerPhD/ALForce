@@ -12,8 +12,11 @@ from typing import TypeAlias
 
 from src.hir.source_model import (
     GuardDomainSnapshot,
+    NoSourceDiagnostic,
     SourceAlternativeID,
+    SourceDiagnostic,
     SourceSyntaxClass,
+    SourceSyntaxDiagnostic,
     SourceToken,
 )
 from src.hir.semantic_values import GuardID, SourceID
@@ -61,6 +64,21 @@ class SyntaxSequence(SyntaxValue):
 
 
 @dataclass(frozen=True, slots=True)
+class SyntaxMapping(SyntaxValue):
+    """An ordered string-keyed record (a registered untyped AST dictionary)."""
+
+    entries: tuple[tuple[str, SyntaxBuildValue], ...]
+
+    def __post_init__(self) -> None:
+        if type(self.entries) is not tuple:
+            raise TypeError("syntax mapping requires an immutable tuple")
+        for entry in self.entries:
+            if type(entry) is not tuple or len(entry) != 2 or type(entry[0]) is not str:
+                raise TypeError("syntax mapping entries are (str, value) pairs")
+            _require_syntax_value(entry[1])
+
+
+@dataclass(frozen=True, slots=True)
 class SyntaxField:
     key: str
     value: SyntaxBuildValue | SelectorProductionResult
@@ -75,6 +93,8 @@ class SyntaxField:
             expected = {
                 "kind_selector": SelectorResultKind.TYPE_KIND,
                 "length_selector": SelectorResultKind.CHARACTER_LENGTH,
+                "return_kind_selector": SelectorResultKind.TYPE_KIND,
+                "return_length_selector": SelectorResultKind.CHARACTER_LENGTH,
             }.get(self.key)
             if self.value.selector is not expected:
                 raise ValueError("selector result does not match its syntax field")
@@ -131,6 +151,7 @@ class SyntaxArm:
     arm_id: SourceAlternativeID
     guard: GuardID
     value: SyntaxBuildValue
+    diagnostic: SourceDiagnostic = NoSourceDiagnostic()
     _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -139,8 +160,13 @@ class SyntaxArm:
         if type(self.guard) is not GuardID:
             raise TypeError("syntax arm requires a GuardID")
         _require_syntax_value(self.value)
+        if type(self.diagnostic) not in (NoSourceDiagnostic, SourceSyntaxDiagnostic):
+            raise TypeError("syntax arm diagnostic must be a registered SourceDiagnostic")
         object.__setattr__(
-            self, "_hash", hash((SyntaxArm, self.arm_id, self.guard, self.value)))
+            self,
+            "_hash",
+            hash((SyntaxArm, self.arm_id, self.guard, self.value, self.diagnostic)),
+        )
 
     def __hash__(self) -> int:
         return self._hash
@@ -378,6 +404,7 @@ class ActualArgumentProductionResult(SyntaxValue):
     expression: "SyntaxBuildValue"
     keyword: SyntaxNameSyntax | SyntaxAbsent
     parenthesized: bool
+    by_val: SyntaxTokenValue | SyntaxAbsent = SyntaxAbsent()
     _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -386,6 +413,8 @@ class ActualArgumentProductionResult(SyntaxValue):
             raise TypeError("actual keyword must be source name syntax or explicit absence")
         if type(self.parenthesized) is not bool:
             raise TypeError("actual parenthesized marker must be a concrete boolean")
+        if type(self.by_val) not in (SyntaxTokenValue, SyntaxAbsent):
+            raise TypeError("actual by_val marker must be source token or explicit absence")
         object.__setattr__(
             self,
             "_hash",
@@ -394,6 +423,7 @@ class ActualArgumentProductionResult(SyntaxValue):
                 self.expression,
                 self.keyword,
                 self.parenthesized,
+                self.by_val,
             )),
         )
 
@@ -567,25 +597,31 @@ class StatementProductionResult:
 
     kind: StatementResultKind
     value: "SyntaxBuildValue"
+    diagnostic: SourceDiagnostic = NoSourceDiagnostic()
     _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.kind) is not StatementResultKind:
             raise TypeError("statement result requires a registered StatementResultKind")
         _require_syntax_value(self.value)
+        if type(self.diagnostic) not in (NoSourceDiagnostic, SourceSyntaxDiagnostic):
+            raise TypeError("statement result diagnostic must be a registered SourceDiagnostic")
         if self.kind is StatementResultKind.NO_STATEMENT and type(self.value) is not SyntaxAbsent:
             raise TypeError("NO_STATEMENT result must carry SyntaxAbsent")
         if self.kind is StatementResultKind.BOUNDARY and type(self.value) is not SyntaxBoundary:
             raise TypeError("BOUNDARY result must carry SyntaxBoundary")
         object.__setattr__(
-            self, "_hash", hash((StatementProductionResult, self.kind, self.value)))
+            self,
+            "_hash",
+            hash((StatementProductionResult, self.kind, self.value, self.diagnostic)),
+        )
 
     def __hash__(self) -> int:
         return self._hash
 
 
 SyntaxBuildValue: TypeAlias = (
-    SyntaxAbsent | SyntaxScalar | SyntaxSequence | SyntaxNode | SyntaxChoice
+    SyntaxAbsent | SyntaxScalar | SyntaxSequence | SyntaxMapping | SyntaxNode | SyntaxChoice
     | SyntaxTokenValue | SyntaxNameSyntax | NoKindSuffix | NumericKindSuffix
     | NamedKindSuffix | NumericCharacterKindPrefix | NamedCharacterKindPrefix
     | SyntaxActualArgumentSequence | SyntaxTypeParameterKeyword | SyntaxTypeParameter
@@ -629,7 +665,7 @@ class NativeSyntaxProgram:
 
 def _require_syntax_value(value: SyntaxBuildValue) -> None:
     if type(value) not in (
-            SyntaxAbsent, SyntaxScalar, SyntaxSequence, SyntaxNode, SyntaxChoice,
+            SyntaxAbsent, SyntaxScalar, SyntaxSequence, SyntaxMapping, SyntaxNode, SyntaxChoice,
             SyntaxTokenValue, SyntaxNameSyntax, NoKindSuffix, NumericKindSuffix,
             NamedKindSuffix, NumericCharacterKindPrefix, NamedCharacterKindPrefix,
             SyntaxActualArgumentSequence, SyntaxTypeParameterKeyword, SyntaxTypeParameter,

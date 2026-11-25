@@ -11,7 +11,6 @@ Mixed into ``FortranParser`` via multiple inheritance.
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, List, Optional, cast
 from src.lexer.lexer import TokenKind, is_defined_operator
-from src.kind_defaults import KIND_SINGLE_REAL
 from src.parser.production_cursor import ProductionCursor
 from src.ast_nodes import (
     BinaryOp, UnaryOp, Literal, Identifier, ArrayRef, FunctionCall,

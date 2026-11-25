@@ -48,8 +48,9 @@ from src.parser.production_values import (
     SyntaxNameSyntax, SyntaxNode, SyntaxScalar, SyntaxSequence,
     SyntaxTokenValue,
     SyntaxTypeParameter, SyntaxTypeParameterKeyword, SyntaxMissingTypeParameterValue,
-    NativeSyntaxProgram,
+    SyntaxMapping, NativeSyntaxProgram,
 )
+from src.parser.syntax_projection import _EXPRESSION_SYNTAX_CLASSES
 from src.parser.production_cursor import SourceArmPathEntry
 from src.parser.guarded import (
     GuardedNativeExpressionListSlot, GuardedNativeExpressionSlot, GuardedSyntaxAlternative,
@@ -256,6 +257,9 @@ def _selector_slice_parts(
             pending.append(item.token)
         elif isinstance(item, SyntaxSequence):
             pending.extend(reversed(item.items))
+        elif isinstance(item, SyntaxMapping):
+            for _k, val in reversed(item.entries):
+                pending.append(val)
         elif isinstance(item, SyntaxNode):
             for token in reversed(item.source_tokens):
                 if token.spelling in {"(", ")", ","}:
@@ -437,6 +441,9 @@ def _native_syntax_values(
                 pending.append(item.name)
             elif isinstance(item, SyntaxSequence):
                 pending.extend(reversed(item.items))
+            elif isinstance(item, SyntaxMapping):
+                for _k, val in reversed(item.entries):
+                    pending.append(val)
             elif isinstance(item, SyntaxActualArgumentSequence):
                 pending.extend(reversed(item.items))
             elif isinstance(item, ActualArgumentProductionResult):
@@ -620,6 +627,12 @@ def _native_syntax_values(
                     work.append(("finish_type_param", tokens[0].origin, guard))
                     work.append(("eval", value.value, guard, (*path, "value")))
                     work.append(("eval", value.keyword_clause, guard, (*path, "keyword")))
+                elif isinstance(value, SyntaxMapping):
+                    keys = tuple(k for k, _v in value.entries)
+                    work.append(("finish_mapping", keys))
+                    for index in range(len(value.entries) - 1, -1, -1):
+                        k, val = value.entries[index]
+                        work.append(("eval", val, guard, (*path, k)))
                 elif isinstance(value, (SyntaxSequence, SyntaxActualArgumentSequence)):
                     work.append(("finish_sequence", len(value.items)))
                     for index in range(len(value.items) - 1, -1, -1):
@@ -781,12 +794,21 @@ def _native_syntax_values(
                             keyword_syntax.spelling, keyword_origin)
                     else:
                         kw = NoActualKeyword()
-                    actual_id = NodeID(
-                        expression_origin,
-                        ("source-actual", "native", *seq_path, ordinal))
+                    if isinstance(actual.by_val, SyntaxTokenValue):
+                        introducer = actual.by_val.source_slices[0].token.origin
+                        actual_id = NodeID(
+                            introducer,
+                            ("source-actual", "native", *seq_path, ordinal))
+                        actual_val: SourceActualValue = PercentValueActual(
+                            expression.node_id, introducer)
+                    else:
+                        actual_id = NodeID(
+                            expression_origin,
+                            ("source-actual", "native", *seq_path, ordinal))
+                        actual_val = ExpressionActual(expression.node_id)
                     actuals_out.append(SourceActual(
                         actual_id, ordinal, kw,
-                        ExpressionActual(expression.node_id), actual.parenthesized))
+                        actual_val, actual.parenthesized))
                 results.append(SourceSequenceValue(tuple(actuals_out)))
             elif step_kind == "finish_selector_result":
                 _, selector_val = entry
@@ -1054,8 +1076,16 @@ def build_source_program(
     }
 
     def source_arm_path_is_owned(entry: SourceArmPathEntry) -> bool:
-        return any(same_guard(source_guard, entry.guard)
-                   for source_guard in source_arm_path_guards.get(entry.arm_id, ()))
+        owned_guards = source_arm_path_guards.get(entry.arm_id, ())
+        if any(same_guard(source_guard, entry.guard) for source_guard in owned_guards):
+            return True
+        if len(owned_guards) > 1:
+            # A suffix duplicated under several contexts is represented once;
+            # its arm then owns the union of the duplicated arm guards.
+            union = proof_arena.or_(*owned_guards)
+            return (same_guard(union, entry.guard)
+                    or _symbolically_equivalent_guards(proof_arena, union, entry.guard))
+        return False
 
     def canonical_arm_path(
         path: tuple[SourceArmPathEntry, ...],
@@ -2350,6 +2380,13 @@ def build_source_program(
                                                  for alternative in alternatives)))
         if not is_dataclass(item) and not isinstance(item, ASTNode):
             raise TypeError(f"parser root is not registered syntax: {type(item).__name__}")
+        if _syntax_class(item) in _EXPRESSION_SYNTAX_CLASSES:
+            # A guarded expression arm (for example one actual argument inside
+            # a source choice) is itself an exact native expression slot.
+            native_root = native_expression_value(
+                item, guard, structural_path, arm_path)
+            if isinstance(native_root, (SourceChild, SourceChoice)):
+                return native_root
         return node_for(item, guard, structural_path, inherited, arm_path)
 
     roots_list: list[SourceRootItem] = []

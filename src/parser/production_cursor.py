@@ -72,7 +72,12 @@ class ReadToken:
                 and self.token.kind is TokenKind.EOF
                 and self.lexeme == ""
                 and not self.source_slices)
-            if not self.source_slices and not is_synthetic_eof:
+            is_guarded_field_marker = (
+                type(self.token) is CanonicalLexicalToken
+                and self.token.kind is TokenKind.GUARDED_FIELD_VALUE
+                and self.lexeme == self.token.value
+                and not self.source_slices)
+            if not self.source_slices and not is_synthetic_eof and not is_guarded_field_marker:
                 raise ValueError("canonical token requires exact source slices")
             if (self.source_slices
                     and "".join(part.spelling for part in self.source_slices) != self.lexeme):
@@ -107,6 +112,9 @@ class ReadToken:
 class SourceArmPathEntry:
     arm_id: SourceAlternativeID
     guard: GuardID
+    # The exact source choice, kept only when every sibling arm was proven
+    # unsatisfiable so the single live arm can still be closed as a choice.
+    sole_live_choice: SourceChoice | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.arm_id) not in SourceAlternativeID.__args__:

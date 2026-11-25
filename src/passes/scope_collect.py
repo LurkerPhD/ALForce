@@ -247,10 +247,22 @@ def _collect_unit_node(
         is_bind_c = source_scalar_bool(node, "is_bind_c", False)
         bind_c_name = source_scalar_str(node, "bind_c_name").strip()
         is_elemental = source_scalar_bool(node, "is_elemental", False)
-        for e_idx, entry_item in enumerate(source_field(node, "entries")):
-            if not isinstance(entry_item, SourceChild) or not builder.has_source_node(entry_item.node_id):
-                continue
-            enode = builder.source_node(entry_item.node_id)
+        entry_nodes: list[tuple[SourceNode, int]] = []
+        for entry_item in source_field(node, "entries"):
+            if isinstance(entry_item, SourceChild) and builder.has_source_node(entry_item.node_id):
+                enode = builder.source_node(entry_item.node_id)
+                entry_nodes.append((enode, source_scalar_int(enode, "body_pos", -1)))
+        if not entry_nodes:
+            stmts_before = 0
+            for b_phase, b_cid in iter_unit_body_nodes(builder, node):
+                bnode = builder.source_node(b_cid)
+                if (b_phase is SourceUnitBodyPhase.CONTAINED_UNIT
+                        and bnode.syntax_class.value == "Subroutine"
+                        and source_scalar_bool(bnode, "is_entry", False)):
+                    entry_nodes.append((bnode, stmts_before))
+                elif b_phase is SourceUnitBodyPhase.EXECUTION:
+                    stmts_before += 1
+        for e_idx, (enode, e_body_pos) in enumerate(entry_nodes):
             raw_ename = source_scalar_str(enode, "name").strip()
             ename = raw_ename.lower()
             if not ename:
@@ -273,7 +285,7 @@ def _collect_unit_node(
                     name=ename,
                     proc_entity_id=entry_eid,
                     node_id=enode.node_id,
-                    body_pos=source_scalar_int(enode, "body_pos", -1),
+                    body_pos=e_body_pos,
                     dummy_names=e_dnames,
                     dummy_node_ids=e_dnids,
                     alt_return_count=e_alt_ret,
@@ -422,6 +434,10 @@ def _collect_unit_node(
     )
     for phase, child_id in iter_unit_body_nodes(builder, node):
         if phase is SourceUnitBodyPhase.CONTAINED_UNIT:
+            child_node = builder.source_node(child_id)
+            if (child_node.syntax_class.value == "Subroutine"
+                    and source_scalar_bool(child_node, "is_entry", False)):
+                continue
             if is_internal_procedure:
                 err = builder.mark_conflict(
                     CellKey(child_id, "R3", "nested_contains"),
@@ -430,7 +446,6 @@ def _collect_unit_node(
                 ).error
                 dc.error("E_CONFLICT", str(err))
                 continue
-            child_node = builder.source_node(child_id)
             _collect_unit_node(
                 builder,
                 prog_idx,

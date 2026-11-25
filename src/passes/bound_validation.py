@@ -109,8 +109,13 @@ _FORBIDDEN_LEGACY_MODULE_PREFIXES = (
 )
 
 
+_VERIFIED_POST_SEAL_SOURCES: set[str] = set()
+
+
 def assert_no_legacy_post_seal_access(target: str) -> None:
     """Verify post-seal consumer code does not reference legacy AST/symbol-table state."""
+    if target in _VERIFIED_POST_SEAL_SOURCES:
+        return
     try:
         tree = ast.parse(target)
     except SyntaxError as exc:
@@ -140,6 +145,7 @@ def assert_no_legacy_post_seal_access(target: str) -> None:
                 raise BoundValidationError(
                     f"forbidden legacy post-seal context access: ctx.{node.attr}"
                 )
+    _VERIFIED_POST_SEAL_SOURCES.add(target)
 
 
 def validate_bound_program(

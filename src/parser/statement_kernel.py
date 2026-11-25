@@ -13,6 +13,7 @@ from src.lexer.lexer import TokenKind
 from src.parser.expression_kernel import (
     ExpressionKernel,
     _call_expression,
+    _literal,
     _node,
     _peek_at,
     _read_simple_atom_at,
@@ -214,6 +215,45 @@ def _try_parse_body_stmt_fast_at(
                         label=stmt_label,
                     )
                     return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols_pos(inp, end_p))
+        if word == "STOP" and StatementKernel._step_stop_stmt is _ORIG_STEP_STOP_STMT:
+            pos1 = pos + 1
+            t1 = _peek_at(inp, pos1)
+            if t1 is None or (type(t1) is ReadToken and (
+                    t1.kind in (TokenKind.EOL, TokenKind.EOF)
+                    or (t1.kind is TokenKind.DELIMITER and t1.value == ";"))):
+                node = _node_stmt(
+                    SourceSyntaxClass.STOP,
+                    (
+                        SyntaxField._fast("message", SyntaxScalar("")),
+                        SyntaxField._fast("code_expr", SyntaxAbsent()),
+                    ),
+                    label=stmt_label,
+                )
+                return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols_pos(inp, pos1))
+            if type(t1) is ReadToken and (
+                    (t1.kind is TokenKind.INTEGER_LIT and "_" not in t1.value)
+                    or t1.kind is TokenKind.STRING_LIT):
+                end_p = pos1 + 1
+                t2 = _peek_at(inp, end_p)
+                if t2 is None or (type(t2) is ReadToken and (
+                        t2.kind in (TokenKind.EOL, TokenKind.EOF)
+                        or (t2.kind is TokenKind.DELIMITER and t2.value == ";"))):
+                    lit_node = _literal(t1)
+                    msg = (
+                        str(int(t1.value)) if t1.kind is TokenKind.INTEGER_LIT
+                        else _char_token_value(t1.value)
+                    )
+                    node = _node_stmt(
+                        SourceSyntaxClass.STOP,
+                        (
+                            SyntaxField._fast("message", SyntaxScalar(msg)),
+                            SyntaxField._fast("code_expr", SyntaxAbsent()),
+                            SyntaxField._fast("message_expr", lit_node),
+                        ),
+                        label=stmt_label,
+                    )
+                    return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols_pos(inp, end_p))
+            return None
         if word == "IF" and allow_logical_if and StatementKernel._step_if_construct is _ORIG_STEP_IF_CONSTRUCT:
             op_tok = _peek_at(inp, pos + 1)
             if type(op_tok) is ReadToken and op_tok.kind is TokenKind.DELIMITER and op_tok.value == "(":
@@ -4935,6 +4975,7 @@ _ORIG_STMT_STEP = StatementKernel.step
 _ORIG_STEP_SIMPLE_STMT = StatementKernel._step_simple_statement
 _ORIG_STEP_IO_STMT = StatementKernel._step_io_stmt
 _ORIG_STEP_IF_CONSTRUCT = StatementKernel._step_if_construct
+_ORIG_STEP_STOP_STMT = StatementKernel._step_stop_stmt
 
 
 __all__ = ["StatementKernel"]

@@ -33,6 +33,7 @@ from src.hir.semantic_values import (
     CoverageEvidence,
     DefaultKind,
     EntityID,
+    ExpansionID,
     FileID,
     GuardedCase,
     GuardedValue,
@@ -54,6 +55,7 @@ from src.hir.semantic_values import (
 from src.hir.source_model import (
     ArmID,
     GuardDomainSnapshot,
+    MacroEpochID,
     NoActualKeyword,
     NoSourceDiagnostic,
     NoSourceValue,
@@ -476,6 +478,10 @@ _IMMUTABLE_ATOMS: set[type] = {
     type(None), str, int, float, bool, bytes, complex,
     NoBoundAssociations, NoShape, DefaultKind, NoActualKeyword,
     NoSourceDiagnostic, NoSourceValue,
+    SourceSpan, FileID, ExpansionID, MacroEpochID, OriginID, NodeID,
+    EntityID, ScopeID, CompilationID, PlanID, OperationID, ReferenceID,
+    GuardID, StorageID, TypeID,
+    SourceToken, SourceTokenSlice, SourceNameSyntax, SourceChild,
 }
 _FROZEN_DC_GETTERS: dict[type, tuple[Any, ...] | None] = {}
 
@@ -556,7 +562,9 @@ def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
             continue
         if vtype is SourceField:
             verified_add(obj_id)
-            stack_append(cur.field_key)
+            fk = cur.field_key
+            if not (type(fk) is tuple and all(type(x) in atoms for x in fk)):
+                stack_append(fk)
             if cur.items:
                 stack_append(cur.items)
             continue

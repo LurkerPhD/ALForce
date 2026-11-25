@@ -736,6 +736,16 @@ def _project_value(
                 if source_file and not if_p.line:
                     if_p.line = 1
                 projected = if_p
+            elif kind == "arrayctor":
+                node_obj = metadata
+                ac_p = ArrayConstructor(values=children[0])
+                if node_obj.source_tokens:
+                    first_span = node_obj.source_tokens[0].origin.source_span
+                    ac_p.line = first_span.start_line
+                    ac_p.col = first_span.start_column
+                if slot_sink is not None and not in_expr:
+                    slot_sink("expr", ac_p, node_obj, active_guard, active_arm_path, None, None)
+                projected = ac_p
             elif kind == "iostmt":
                 (node_obj, io_t, has_unit, has_io_list, fmt_s, fmt_l,
                  iostat_v, end_l, err_l, nml_g, file_v, status_v,
@@ -1987,6 +1997,51 @@ def _project_value(
                                      lbl_v, line_v, col_v, eff_src,
                                  )), in_expr))
                     work.append((vars_seq, allow_choice, False, None, in_expr))
+                    continue
+            if sc is SourceSyntaxClass.ARRAYCONSTRUCTOR and len(current.fields) == 2:
+                f0, f1 = current.fields[0], current.fields[1]
+                if (f0.key == "values" and f1.key == "type_spec"
+                        and type(f0.value) is SyntaxSequence and type(f1.value) is SyntaxAbsent):
+                    work.append((current, allow_choice, True, ("arrayctor", 1, current), in_expr))
+                    work.append((f0.value, allow_choice, False, None, True))
+                    continue
+            if sc is SourceSyntaxClass.STOP and slot_sink is None and 2 <= len(current.fields) <= 6:
+                msg_s = ""
+                lbl_v = 0
+                line_v = 0
+                col_v = 0
+                stop_ok = True
+                for f in current.fields:
+                    fk = f.key
+                    fval = f.value
+                    if fk == "message" and type(fval) is SyntaxScalar:
+                        msg_s = cast(str, fval.value)
+                    elif fk == "code_expr" and type(fval) is SyntaxAbsent:
+                        pass
+                    elif fk == "message_expr" and type(fval) is SyntaxNode and fval.syntax_class is SourceSyntaxClass.LITERAL:
+                        pass
+                    elif fk == "label" and type(fval) is SyntaxScalar:
+                        lbl_v = cast(int, fval.value)
+                    elif fk == "line" and type(fval) is SyntaxScalar:
+                        line_v = cast(int, fval.value)
+                    elif fk == "col" and type(fval) is SyntaxScalar:
+                        col_v = cast(int, fval.value)
+                    else:
+                        stop_ok = False
+                        break
+                if stop_ok:
+                    if current.source_tokens:
+                        first_span = current.source_tokens[0].origin.source_span
+                        if not line_v:
+                            line_v = first_span.start_line
+                        if not col_v:
+                            col_v = first_span.start_column
+                    if source_file and not line_v:
+                        line_v = 1
+                    results.append(Stop(
+                        message=msg_s, label=lbl_v, line=line_v, col=col_v,
+                        source_file=source_file,
+                    ))
                     continue
             if sc is SourceSyntaxClass.VARIABLEINFO and len(current.fields) == 5:
                 f0, f1, f2, f3, f4 = current.fields

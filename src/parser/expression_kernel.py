@@ -3163,7 +3163,7 @@ def _read_simple_expr_at(
     stop_at_logical: bool = False,
     depth: int = 0,
 ) -> tuple[SyntaxNode, int] | None:
-    if depth >= 12:
+    if depth >= 16:
         return None
     atom = _read_simple_atom_at(inp, pos, depth=depth)
     if atom is None:
@@ -3196,14 +3196,23 @@ def _read_simple_expr_at(
             la = _peek_at(inp, after_rhs_pos)
             if isinstance(la, ReadToken) and la.kind is TokenKind.OPERATOR and la.value.upper() in _COMPARISON_OPERATORS:
                 return None
-        op_tok = SyntaxTokenValue.from_read_token(nxt)
-        left = _node(
-            SourceSyntaxClass.BINARYOP,
-            (SyntaxField._fast("op", SyntaxScalar(op)),
-             SyntaxField._fast("left", left),
-             SyntaxField._fast("right", rhs)),
-            left, rhs, tokens=(op_tok,),
-        )
+        if not left.source_tokens and not rhs.source_tokens and not nxt.source_slices:
+            left = SyntaxNode._fast(
+                SourceSyntaxClass.BINARYOP,
+                (SyntaxField._fast("op", SyntaxScalar(op)),
+                 SyntaxField._fast("left", left),
+                 SyntaxField._fast("right", rhs)),
+                (),
+            )
+        else:
+            op_tok = SyntaxTokenValue.from_read_token(nxt)
+            left = _node(
+                SourceSyntaxClass.BINARYOP,
+                (SyntaxField._fast("op", SyntaxScalar(op)),
+                 SyntaxField._fast("left", left),
+                 SyntaxField._fast("right", rhs)),
+                left, rhs, tokens=(op_tok,),
+            )
         pos = after_rhs_pos
 
 
@@ -3234,6 +3243,16 @@ def _read_simple_atom_at(
                 return None
             operand, next_pos = op_res
             op_str = uval if is_defined_operator(uval) else obs.value
+            if not operand.source_tokens and not obs.source_slices:
+                return (
+                    SyntaxNode._fast(
+                        SourceSyntaxClass.UNARYOP,
+                        (SyntaxField._fast("op", SyntaxScalar(op_str)),
+                         SyntaxField._fast("operand", operand)),
+                        (),
+                    ),
+                    next_pos,
+                )
             return (
                 _node(
                     SourceSyntaxClass.UNARYOP,
@@ -3264,6 +3283,73 @@ def _read_simple_atom_at(
         if type(wrapped) is not SyntaxNode:
             return None
         return (wrapped, close_pos + 1)
+    if kind is TokenKind.DELIMITER and obs.value in ("[", "(/") and depth < 10:
+        close_delim = "]" if obs.value == "[" else "/)"
+        elem_pos = pos + 1
+        tok = _peek_at(inp, elem_pos)
+        if tok is None or isinstance(tok, CanonicalTokenChoice):
+            return None
+        if tok.kind is TokenKind.DELIMITER and tok.value == close_delim:
+            if not obs.source_slices and not tok.source_slices:
+                return (
+                    SyntaxNode._fast(
+                        SourceSyntaxClass.ARRAYCONSTRUCTOR,
+                        (SyntaxField._fast("values", SyntaxSequence(())),
+                         SyntaxField._fast("type_spec", _SYNTAX_ABSENT)),
+                        (),
+                    ),
+                    elem_pos + 1,
+                )
+            return (
+                _node(
+                    SourceSyntaxClass.ARRAYCONSTRUCTOR,
+                    (SyntaxField._fast("values", SyntaxSequence(())),
+                     SyntaxField._fast("type_spec", _SYNTAX_ABSENT)),
+                    leading_tokens=(SyntaxTokenValue.from_read_token(obs),),
+                    tokens=(SyntaxTokenValue.from_read_token(tok),),
+                ),
+                elem_pos + 1,
+            )
+        elems: list[SyntaxNode] = []
+        while True:
+            elem_tok = _peek_at(inp, elem_pos)
+            if (elem_tok is None or isinstance(elem_tok, CanonicalTokenChoice)
+                    or (elem_tok.kind is TokenKind.DELIMITER and elem_tok.value == "(")):
+                return None
+            elem_res = _read_simple_expr_at(inp, elem_pos, min_precedence=2, depth=depth + 1)
+            if elem_res is None:
+                return None
+            elem_node, elem_pos = elem_res
+            elems.append(elem_node)
+            sep = _peek_at(inp, elem_pos)
+            if sep is None or isinstance(sep, CanonicalTokenChoice):
+                return None
+            if sep.kind is TokenKind.DELIMITER and sep.value == ",":
+                elem_pos += 1
+                continue
+            if sep.kind is TokenKind.DELIMITER and sep.value == close_delim:
+                if not obs.source_slices and not sep.source_slices and all(not e.source_tokens for e in elems):
+                    return (
+                        SyntaxNode._fast(
+                            SourceSyntaxClass.ARRAYCONSTRUCTOR,
+                            (SyntaxField._fast("values", SyntaxSequence(tuple(elems))),
+                             SyntaxField._fast("type_spec", _SYNTAX_ABSENT)),
+                            (),
+                        ),
+                        elem_pos + 1,
+                    )
+                return (
+                    _node(
+                        SourceSyntaxClass.ARRAYCONSTRUCTOR,
+                        (SyntaxField._fast("values", SyntaxSequence(tuple(elems))),
+                         SyntaxField._fast("type_spec", _SYNTAX_ABSENT)),
+                        *elems,
+                        leading_tokens=(SyntaxTokenValue.from_read_token(obs),),
+                        tokens=(SyntaxTokenValue.from_read_token(sep),),
+                    ),
+                    elem_pos + 1,
+                )
+            return None
     if kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
         if kind is TokenKind.IDENTIFIER and obs.value.endswith("_"):
             return None
@@ -3275,7 +3361,7 @@ def _read_simple_atom_at(
             return None
         tok_val = SyntaxTokenValue.from_read_token(obs)
         if nxt is not None and nxt.kind is TokenKind.DELIMITER and nxt.value == "(":
-            if depth >= 6:
+            if depth >= 10:
                 return None
             arg_pos = next_pos + 1
             call_name = _combined_name((tok_val,))
@@ -3295,16 +3381,29 @@ def _read_simple_atom_at(
                     arg_pos + 1,
                 )
             actuals: list[ActualArgumentProductionResult] = []
+            kw_tokens: list[SyntaxTokenValue] = []
             while True:
                 arg_tok = _peek_at(inp, arg_pos)
                 if (arg_tok is None or isinstance(arg_tok, CanonicalTokenChoice)
                         or (arg_tok.kind is TokenKind.DELIMITER and arg_tok.value == "(")):
                     return None
-                arg_res = _read_simple_expr_at(inp, arg_pos, min_precedence=2, depth=depth + 1)
+                kw_name: SyntaxNameSyntax | SyntaxAbsent = _SYNTAX_ABSENT
+                expr_pos = arg_pos
+                if arg_tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    eq_tok = _peek_at(inp, arg_pos + 1)
+                    if type(eq_tok) is ReadToken and eq_tok.kind is TokenKind.OPERATOR and eq_tok.value == "=":
+                        val_tok = _peek_at(inp, arg_pos + 2)
+                        if (val_tok is None or isinstance(val_tok, CanonicalTokenChoice)
+                                or (val_tok.kind is TokenKind.DELIMITER and val_tok.value == "(")):
+                            return None
+                        kw_name = _combined_name((SyntaxTokenValue.from_read_token(arg_tok),))
+                        kw_tokens.append(kw_name.token)
+                        expr_pos = arg_pos + 2
+                arg_res = _read_simple_expr_at(inp, expr_pos, min_precedence=2, depth=depth + 1)
                 if arg_res is None:
                     return None
                 arg_expr, arg_pos = arg_res
-                actuals.append(ActualArgumentProductionResult(arg_expr, SyntaxAbsent(), False))
+                actuals.append(ActualArgumentProductionResult(arg_expr, kw_name, False))
                 sep = _peek_at(inp, arg_pos)
                 if sep is None or isinstance(sep, CanonicalTokenChoice):
                     return None
@@ -3319,16 +3418,23 @@ def _read_simple_atom_at(
                              SyntaxField._fast("args", SyntaxActualArgumentSequence(tuple(actuals)))),
                             *(a.expression for a in actuals),
                             leading_tokens=(call_name.token, call_open),
-                            tokens=(SyntaxTokenValue.from_read_token(sep),),
+                            tokens=(SyntaxTokenValue.from_read_token(sep), *kw_tokens),
                         ),
                         arg_pos + 1,
                     )
                 return None
+        slices = obs.source_slices
+        if not slices:
+            id_toks: tuple[SourceToken, ...] = ()
+        elif len(slices) == 1:
+            id_toks = (slices[0].token,)
+        else:
+            id_toks = tuple(dict.fromkeys(part.token for part in slices))
         return (
-            _node(
+            SyntaxNode._fast(
                 SourceSyntaxClass.IDENTIFIER,
                 (SyntaxField._fast("name", _combined_name((tok_val,))),),
-                tokens=(tok_val,),
+                id_toks,
             ),
             next_pos,
         )
@@ -3477,6 +3583,15 @@ def _type_kind_keyword_equals(item: MachineWorkItem) -> bool:
 def _combined_name(parts: tuple[SyntaxTokenValue, ...]) -> SyntaxNameSyntax:
     if not parts:
         raise ValueError("primary name cannot have an empty token sequence")
+    if len(parts) == 1:
+        p0 = parts[0]
+        if p0.kind is TokenKind.IDENTIFIER:
+            return SyntaxNameSyntax(p0)
+        return SyntaxNameSyntax(SyntaxTokenValue(
+            TokenKind.IDENTIFIER,
+            p0.value.lower() if p0.kind is TokenKind.KEYWORD else p0.value,
+            p0.lexeme, p0.line, p0.col, p0.source_file, p0.source_id, p0.source_slices,
+        ))
     source_id = parts[0].source_id
     if any(part.source_id != source_id for part in parts):
         raise ValueError("primary name token parts cross source identities")

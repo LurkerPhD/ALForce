@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 
 from src.hir.guards import GuardArena, Proof
 from src.hir.source_epochs import SourceMacroEnvironmentIndex, validate_file_epoch_order
-from src.hir.semantic_values import GuardID, OriginID
+from src.hir.semantic_values import ExpansionID, FileID, GuardID, OriginID
 from src.hir.source_event_builder import (
     initial_macro_slots, macro_binding_replacement, updated_macro_slot,
 )
@@ -72,10 +72,32 @@ def macro_invocation_key(arm: MacroExpansionArmID) -> _InvocationKey:
     return arm.invocation_origin, arm.macro_epoch, arm.macro_name
 
 
+def origin_matches_epoch(
+    origin: OriginID,
+    macro_epoch: MacroEpochID,
+    token_epochs: Mapping[OriginID, MacroEpochID],
+    coalesced_spans: Mapping[tuple[FileID, ExpansionID, int], list[tuple[int, int, MacroEpochID]]] | None = None,
+) -> bool:
+    """Verify *origin* belongs to *macro_epoch*, including sub-spans of coalesced comments."""
+    exact = token_epochs.get(origin)
+    if exact is not None:
+        return exact == macro_epoch
+    if coalesced_spans is not None:
+        span = origin.source_span
+        if span.start_line == span.end_line:
+            for start_col, end_col, ep in coalesced_spans.get(
+                (origin.file_id, origin.expansion_id, span.start_line), ()
+            ):
+                if start_col <= span.start_column < span.end_column <= end_col:
+                    return ep == macro_epoch
+    return False
+
+
 def validate_macro_invocations(
     files: tuple[SourceFile, ...], epochs: tuple[MacroEpochSnapshot, ...],
     invocations: tuple[SourceMacroInvocation, ...], arena: GuardArena,
     token_epochs: dict[OriginID, MacroEpochID] | None = None,
+    coalesced_spans: dict[tuple[FileID, ExpansionID, int], list[tuple[int, int, MacroEpochID]]] | None = None,
 ) -> dict[_InvocationKey, dict[MacroExpansionArmID, GuardID]]:
     """Derive arm guards without reading any projected syntax-choice guards.
 
@@ -99,6 +121,17 @@ def validate_macro_invocations(
                     if isinstance(payload, SourceMacroDefineEvent) else ())
                 for token in tokens:
                     token_epochs[token.origin] = token.macro_epoch
+                    if (
+                        coalesced_spans is not None
+                        and isinstance(payload, SourceTextEvent)
+                        and len(token.spelling) > 1
+                    ):
+                        span = token.origin.source_span
+                        if span.start_line == span.end_line:
+                            coalesced_spans.setdefault(
+                                (token.origin.file_id, token.origin.expansion_id, span.start_line),
+                                [],
+                            ).append((span.start_column, span.end_column, token.macro_epoch))
     records: dict[tuple[OriginID, str], SourceMacroInvocation] = {}
     for invocation in invocations:
         key = (invocation.invocation_origin, invocation.macro_name)

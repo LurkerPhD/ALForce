@@ -76,6 +76,9 @@ _LEXEME = re.compile(
 )
 _IDENT_RE = re.compile(r"[A-Za-z_]\w*")
 _BANG_DIRECTIVE = re.compile(r"^!\s*(?:\$|dir\$|dec\$|gcc\$|ibm\$|pgi\$|omp\b)", re.I)
+_C_CODE_LINE = re.compile(
+    r"^[cC][ \t]*(?:=|\(|%|,|::|=>)|^[cC][ \t]+(?:\+|\-|/|\*|\))"
+)
 _SOURCE_FORM_DIRECTIVE = re.compile(r"^\s*!\s*dir\$\s*(fixed|free)\s*$", re.I)
 _DEFINE = re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)(\(([^)]*)\))?(.*)$")
 _UNDEF = re.compile(r"^\s*#\s*undef\s+([A-Za-z_]\w*)\b")
@@ -252,11 +255,27 @@ def _tokens(text: str, file_id: FileID, expansion: ExpansionID,
 def _line_tokens(
     line_text: str, file_id: FileID, expansion: ExpansionID,
     line_number: int, epoch: MacroEpochID, *, allow_comment_coalesce: bool,
+    prev_continued: bool = False,
 ) -> tuple[SourceToken, ...]:
     if allow_comment_coalesce:
         body = line_text.rstrip("\r\n")
         stripped = body.lstrip()
-        if stripped.startswith("!") and _BANG_DIRECTIVE.match(stripped) is None:
+        is_pure_bang = stripped.startswith("!") and _BANG_DIRECTIVE.match(stripped) is None
+        is_col1_star = (
+            not prev_continued
+            and body.startswith("*")
+            and not body.startswith("*$")
+        )
+        is_col1_c = (
+            not prev_continued
+            and len(body) >= 1
+            and body[0] in ("c", "C")
+            and (
+                len(body) == 1
+                or (body[1] in " \t-*=!+#/" and _C_CODE_LINE.match(body) is None)
+            )
+        )
+        if is_pure_bang or is_col1_star or is_col1_c:
             eol = line_text[len(body):]
             out: list[SourceToken] = []
             if body:
@@ -338,6 +357,7 @@ def build_source_event_file(
         return _origin(file_id, expansion, line_number, 1,
                        max(1, len(line_text.rstrip("\r\n")) + 1))
 
+    prev_continued = False
     for line_number, line in enumerate(lines, 1):
         payload: SourceEventPayload
         body = line.rstrip("\r\n")
@@ -345,6 +365,7 @@ def build_source_event_file(
         origin = _origin(file_id, expansion, line_number, 1, max(1, len(body) + 1))
         origins.append(origin)
         if directive_match:
+            prev_continued = False
             directive = directive_match.group(1).lower()
             tail = directive_match.group(2).strip()
             if directive in {"if", "ifdef", "ifndef"}:
@@ -455,9 +476,13 @@ def build_source_event_file(
         tokens = _line_tokens(
             line, file_id, expansion, line_number, epoch,
             allow_comment_coalesce=(not external_macro_candidates and len(epoch_ids) == 1),
+            prev_continued=prev_continued,
         )
         events.append(SourceEvent(origin, active_guard(), epoch,
                                   SourceTextEvent(tokens)))
+        stripped_body = body.strip()
+        if stripped_body and not stripped_body.startswith("!"):
+            prev_continued = stripped_body.endswith("&")
 
     identity = SourceID(("source-file", *file_id.key, hashlib.sha256(
         source_text.encode("utf-8", errors="surrogateescape")).hexdigest()))
@@ -607,6 +632,7 @@ class _RecursiveEventScan:
                                          line_number, self.epoch)),
             ))
 
+        prev_continued = False
         for line_number, line in enumerate(lines, 1):
             body = line.rstrip("\r\n")
             origin = _origin(file_id, expansion, line_number, 1,
@@ -615,6 +641,7 @@ class _RecursiveEventScan:
             directive_match = (_CONDITIONAL.match(body)
                                if body.lstrip().startswith("#") else None)
             if directive_match:
+                prev_continued = False
                 directive = directive_match.group(1).lower()
                 tail = directive_match.group(2).strip()
                 if directive in {"if", "ifdef", "ifndef"}:
@@ -768,8 +795,12 @@ class _RecursiveEventScan:
                 SourceTextEvent(_line_tokens(
                     line, file_id, expansion, line_number, self.epoch,
                     allow_comment_coalesce=(not self.macro_slots),
+                    prev_continued=prev_continued,
                 )),
             ))
+            stripped_body = body.strip()
+            if stripped_body and not stripped_body.startswith("!"):
+                prev_continued = stripped_body.endswith("&")
 
         if len(self.frames) > conditional_entry_depth:
             for frame in self.frames[conditional_entry_depth:]:
@@ -1273,6 +1304,30 @@ def _normalize_expanded_source_items(
                     contributors.append(source)
             if not contributors:
                 continue
+            if len(contributors) == 1:
+                src_tok = contributors[0]
+                orig = src_tok.origin
+                cspan = orig.source_span
+                if cspan.start_line == cspan.end_line and len(src_tok.spelling) > len(spelling):
+                    run_start = start - 1
+                    while run_start > 0 and mapped[run_start - 1] is src_tok:
+                        run_start -= 1
+                    rel_start = (start - 1) - run_start
+                    if src_tok.spelling[rel_start:rel_start + len(spelling)] == spelling:
+                        sub_origin = OriginID(
+                            orig.file_id,
+                            SourceSpan(
+                                cspan.start_line,
+                                cspan.start_column + rel_start,
+                                cspan.start_line,
+                                cspan.start_column + rel_start + len(spelling),
+                            ),
+                            orig.expansion_id,
+                        )
+                        result.append(SourceToken(
+                            spelling, sub_origin, src_tok.macro_epoch, (sub_origin,)
+                        ))
+                        continue
             result.append(SourceToken(
                 spelling, contributors[0].origin, contributors[0].macro_epoch,
                 tuple(source.origin for source in contributors)))

@@ -55,7 +55,9 @@ _SHARED_TYPE_SET: frozenset[type] = frozenset(_RECORDS[name] for name in _SHARED
 _EPOCH_OVERRIDE_TYPES = (source.SourceFile, source.SourceTokenDAG)
 _PRIMITIVE_TYPES = (str, int, float, bool)
 _SOURCE_REF_KEYS = frozenset(("record", "source", "kind", "index"))
+_COMPACT_SOURCE_REF_KEYS = frozenset(("record", "kind", "index"))
 _EPOCH_REF_KEYS = frozenset(("record", "source"))
+_COMPACT_EPOCH_REF_KEYS = frozenset(("record",))
 _ENUM_KEYS = frozenset(("record", "value"))
 _META_KEYS = frozenset(("version", "source", "epochs", "records"))
 _SPAN_KEYS = frozenset(("record", "start_line", "start_column", "end_line", "end_column"))
@@ -139,7 +141,7 @@ def source_checkpoint_to_data(root: Any) -> dict[str, Any]:
     canonical: dict[Any, int] = {}
     objects: dict[int, tuple[object, dict[str, Any]]] = {}
     active: set[int] = set()
-    epoch_ref = {"record": "SourceEpochRegistryRef", "source": owner}
+    epoch_ref = {"record": "SourceEpochRegistryRef"}
 
     def encode(value: Any) -> Any:
         vtype = type(value)
@@ -161,7 +163,7 @@ def source_checkpoint_to_data(root: Any) -> dict[str, Any]:
                 canon_key = (vtype, value)
                 index = canonical.get(canon_key)
                 if index is not None:
-                    reference = {"record": "SourceRef", "source": owner, "kind": kind, "index": index}
+                    reference = {"record": "SourceRef", "kind": kind, "index": index}
                     objects[obj_id] = (value, reference)
                     return reference
             active.add(obj_id)
@@ -211,7 +213,7 @@ def source_checkpoint_to_data(root: Any) -> dict[str, Any]:
                 index = len(rows)
                 canonical[canon_key] = index
                 rows.append(record)
-            reference = {"record": "SourceRef", "source": owner, "kind": kind, "index": index}
+            reference = {"record": "SourceRef", "kind": kind, "index": index}
             objects[obj_id] = (value, reference)
             return reference
         if isinstance(value, Enum):
@@ -258,7 +260,12 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
         if isinstance(value, dict):
             rec_tag = value.get("record")
             if rec_tag == "SourceRef":
-                if value.keys() != _SOURCE_REF_KEYS or value["source"] != owner:
+                vkeys = value.keys()
+                if vkeys == _COMPACT_SOURCE_REF_KEYS:
+                    pass
+                elif vkeys == _SOURCE_REF_KEYS and value["source"] == owner:
+                    pass
+                else:
                     raise ValueError("source reference belongs to a different source scope")
                 index = value["index"]
                 if type(index) is not int or index < 0 or index >= current_limit:
@@ -283,7 +290,11 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
                     raise ValueError("source reference has an incorrect field type")
                 return target
             if rec_tag == "SourceEpochRegistryRef":
-                if value.keys() != _EPOCH_REF_KEYS or value["source"] != owner or tag != "epoch_tuple":
+                vkeys = value.keys()
+                if (
+                    not (vkeys == _COMPACT_EPOCH_REF_KEYS or (vkeys == _EPOCH_REF_KEYS and value["source"] == owner))
+                    or tag != "epoch_tuple"
+                ):
                     raise ValueError("incorrect source epoch registry reference")
                 return epoch_ids
         if tag == "union":
@@ -351,7 +362,8 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
 
     def _resolve_ref(ref: Any, expected_cls: type, expected_kind: str) -> Any:
         if isinstance(ref, dict) and ref.get("record") == "SourceRef":
-            if ref.keys() != _SOURCE_REF_KEYS or ref["source"] != owner:
+            rkeys = ref.keys()
+            if not (rkeys == _COMPACT_SOURCE_REF_KEYS or (rkeys == _SOURCE_REF_KEYS and ref["source"] == owner)):
                 raise ValueError("source reference belongs to a different source scope")
             index = ref["index"]
             if type(index) is not int or index < 0 or index >= current_limit:
@@ -404,11 +416,11 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
         values.append(decoded)
         current_limit += 1
     epoch_ids = tuple(decode(reference, _EPOCH_ID_SPEC) for reference in metadata["epochs"])
-    index = SourceMacroEnvironmentIndex(tuple(source.MacroEpochSnapshot(epoch, ()) for epoch in epoch_ids))
-    if {value for value in values if isinstance(value, source.MacroEpochID)} != set(epoch_ids):
+    epoch_id_set = set(epoch_ids)
+    if {value for value in values if isinstance(value, source.MacroEpochID)} != epoch_id_set:
         raise ValueError("source epoch identity inventory differs from its canonical registry")
     for value in values:
-        if isinstance(value, source.SourceToken) and not index.contains(value.macro_epoch):
+        if isinstance(value, source.SourceToken) and value.macro_epoch not in epoch_id_set:
             raise ValueError("source token references an incorrect epoch")
     body = {key: value for key, value in data.items() if key != "checkpoint"}
     root = decode(body, _ROOT_SPECS[expected_root])
@@ -417,7 +429,9 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
     if _epoch_ids(root) != epoch_ids:
         raise ValueError("source checkpoint epoch registry differs from its source root")
     from src.hir.source_epochs import validate_file_epoch_order, source_identity_from_files
-    from src.hir.source_macro_provenance import _validate_macro_epochs, validate_macro_invocations
+    from src.hir.source_macro_provenance import (
+        _validate_macro_epochs, origin_matches_epoch, validate_macro_invocations,
+    )
     from src.hir.guards import GuardArena
 
     def validate_bundle(bundle: source.SourceEventBundle) -> None:
@@ -449,13 +463,15 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
             raise ValueError("source DAG has a different source-event provenance owner")
         validate_bundle(bundle)
         token_epochs: dict = {}
+        coalesced_spans: dict = {}
         validate_macro_invocations(bundle.files, bundle.macro_epochs, root.macro_invocations,
-                                   GuardArena.from_snapshot(root.guard_domain), token_epochs)
+                                   GuardArena.from_snapshot(root.guard_domain), token_epochs,
+                                   coalesced_spans)
         pending_tokens: list = list(root.items)
         while pending_tokens:
             item = pending_tokens.pop()
             if isinstance(item, source.SourceToken):
-                if token_epochs.get(item.origin) != item.macro_epoch:
+                if not origin_matches_epoch(item.origin, item.macro_epoch, token_epochs, coalesced_spans):
                     raise ValueError("source DAG token epoch differs from its independent event/expansion provenance")
             elif isinstance(item, source.SourceChoice):
                 for alternative in item.alternatives:

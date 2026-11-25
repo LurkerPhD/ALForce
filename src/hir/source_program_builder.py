@@ -10,8 +10,8 @@ from src.ast_nodes import ArrayRef, ASTNode, Identifier, InterfaceBlock, IoState
 from src.hir.semantic_values import FileID, GuardID, NodeID, OriginID, SourceID
 from src.hir.guards import GuardArena, Proof
 from src.hir.source_macro_provenance import (
-    macro_invocation_key, validate_macro_invocations, canonical_normalized_dag,
-    validate_token_dag_sequence,
+    macro_invocation_key, origin_matches_epoch, validate_macro_invocations,
+    canonical_normalized_dag, validate_token_dag_sequence,
 )
 from src.hir.source_model import (
     ActualKeywordToken, ExpressionActual, GuardedExpressionActual, NoActualKeyword,
@@ -2966,8 +2966,10 @@ def validate_source_program(
     visited_actual_nodes: set[NodeID] = set()
     arena = GuardArena.from_snapshot(guard_domain)
     token_epochs: dict[OriginID, Any] = {}
+    coalesced_spans: dict[Any, Any] = {}
     macro_arms = validate_macro_invocations(
-        program.files, program.macro_epochs, program.macro_invocations, arena, token_epochs)
+        program.files, program.macro_epochs, program.macro_invocations,
+        arena, token_epochs, coalesced_spans)
     if (
         _verified_canonical_dag is not None
         and _verified_canonical_dag.source_id == program.source_id
@@ -3027,7 +3029,7 @@ def validate_source_program(
             for item in source_field.items:
                 _validate_syntax_value(item, node_map, arena, node.source_guard)
                 for token in _field_source_tokens(item):
-                    if token_epochs.get(token.origin) != token.macro_epoch:
+                    if not origin_matches_epoch(token.origin, token.macro_epoch, token_epochs, coalesced_spans):
                         raise ValueError("source syntax token epoch differs from its independent source provenance")
                     if token not in canonical_tokens:
                         raise ValueError("source syntax token differs from its independent normalized source")

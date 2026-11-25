@@ -223,6 +223,9 @@ _NON_CHOICE_RECORDS: frozenset[str] = frozenset((
     "SourceToken", "SourceTokenSlice", "SourceNameSyntax", "SourceScalarValue",
     "NoSourceValue", "NoSourceDiagnostic", "SourceSyntaxDiagnostic",
     "NoActualKeyword", "ActualKeywordToken", "SourceChild",
+    "SourceNodeKind", "SourceSyntaxClass", "SourceFieldName",
+    "SourceLiteralKindSyntax", "SourceTypeSelectorKind",
+    "SourceTypeParameterKeywordSyntax", "SourceTypeParameterMarkerSyntax",
 ))
 
 
@@ -540,10 +543,14 @@ def _source_syntax_references(
             ("structural_path", tuple(node_id.structural_path)),
         )
 
+    need_node_candidates = bool(native_type_selector_sources) or any(
+        isinstance(sv, SourceChild) for _s, sv in (native_slot_sources or ())
+    )
     node_candidates: dict[tuple, list[dict[str, Any]]] = {}
-    for node in data["nodes"]:
-        key = _freeze_expanded_refs(node["node_id"], checkpoint_rows, frozen_refs_cache)
-        node_candidates.setdefault(key, []).append(node)
+    if need_node_candidates:
+        for node in data["nodes"]:
+            key = _freeze_expanded_refs(node["node_id"], checkpoint_rows, frozen_refs_cache)
+            node_candidates.setdefault(key, []).append(node)
     for slot, source_value in native_slot_sources or ():
         if isinstance(source_value, SourceChild):
             candidates = node_candidates.get(
@@ -926,42 +933,17 @@ def validate_source_syntax_references(
 ) -> None:
     """Validate the closed compatibility-shell reference records."""
     source_key = source_program["source_id"]["key"]
-    nodes = {_freeze_node_id_ref(node["node_id"]): node for node in source_program["nodes"]}
-    checkpoint_records = source_program.get("checkpoint", {}).get("records", [])
-    expanded_ckpt_cache: dict[int, Any] = {}
-    field_refs: set[tuple] = set()
-    choices: set[tuple] = set()
-    pending: list[Any] = [
-        *source_program["nodes"],
-        *(f.get("root_items", []) for f in source_program.get("files", [])),
-    ]
-    while pending:
-        value = pending.pop()
-        if isinstance(value, list):
-            for child in value:
-                if isinstance(child, (dict, list)):
-                    pending.append(child)
-        elif isinstance(value, dict):
-            rec = value.get("record")
-            if rec == "SourceFieldValueChoice":
-                field_refs.add(_freeze_node_id_ref(value["node_id"]))
-            elif rec == "SourceChoice":
-                choices.add(freeze_data({
-                    "continuation_key": value["continuation_key"],
-                    "source_guard": value["source_guard"],
-                    "alternatives": [{"arm_id": arm["arm_id"], "guard": arm["guard"]}
-                                     for arm in value["alternatives"]],
-                }))
-            if rec not in _NON_CHOICE_RECORDS:
-                for child in value.values():
-                    if isinstance(child, (dict, list)):
-                        pending.append(child)
-
     seen_native_paths: set[tuple[str | int, ...]] = set()
     seen_native_field_paths: set[tuple[str | int, ...]] = set()
     seen_native_interface_paths: set[tuple[str | int, ...]] = set()
     expected_native_field_refs = expected_native_field_refs or {}
     expected_native_interface_refs = expected_native_interface_refs or {}
+
+    node_refs: list[tuple[tuple[str | int, ...], Any]] = []
+    field_key_refs: list[tuple[tuple[str | int, ...], dict[str, Any], Any, Any]] = []
+    field_val_refs: list[dict[str, Any]] = []
+    choice_refs: list[dict[str, Any]] = []
+    site_refs: list[tuple[tuple[str | int, ...], dict[str, Any]]] = []
 
     shell_pending: list[tuple[Any, tuple[str | int, ...]]] = [
         (value, (index,)) for index, value in enumerate(units)
@@ -984,49 +966,69 @@ def validate_source_syntax_references(
                 if set(value) != {"record", "source_program", "source", "node_id"}:
                     raise ValueError("source node reference has an invalid schema")
                 node_id = _freeze_node_id_ref(value["node_id"])
-                if node_id not in nodes:
-                    raise ValueError("source node reference targets an unknown NodeID")
-                expected = expected_native_node_refs.get(path)
-                if expected is None or expected != node_id:
-                    raise ValueError(
-                        "source node reference is not attached to its exact native expression field")
                 if path in seen_native_paths:
                     raise ValueError("native expression field has duplicate NodeRefs")
                 seen_native_paths.add(path)
+                node_refs.append((path, node_id))
             elif record == "SourceProgramFieldRef":
                 if set(value) == {"record", "source_program", "source", "node_id", "field_key"}:
                     node_id = _freeze_node_id_ref(value["node_id"])
                     field_key = freeze_data(value["field_key"])
-                    node = nodes.get(node_id)
-                    if node is None or not isinstance(value["field_key"], list):
-                        raise ValueError("source field reference targets an unknown node field")
-                    field_names = tuple(
-                        field["field_key"][0] for field in node.get("fields", [])
-                        if len(field.get("field_key", [])) == 1)
-                    if value["field_key"][0] not in field_names:
-                        raise ValueError("source field reference targets an unknown node field")
-                    expected = expected_native_field_refs.get(path)
-                    if expected is None or (node_id, field_key) != expected:
-                        raise ValueError("source field reference is not attached to its exact selector owner")
                     if path in seen_native_field_paths:
                         raise ValueError("native selector field has duplicate compatibility refs")
                     seen_native_field_paths.add(path)
+                    field_key_refs.append((path, value, node_id, field_key))
                 elif set(value) == {"record", "source_program", "source", "node_id"}:
-                    if freeze_data(value["node_id"]) not in field_refs:
-                        raise ValueError("source field reference targets an unknown field value")
+                    field_val_refs.append(value)
                 else:
                     raise ValueError("source field reference has an invalid schema")
             elif record == "SourceProgramChoiceRef":
                 if set(value) != {"record", "source_program", "source", "choice_key"}:
                     raise ValueError("source choice reference has an invalid schema")
-                if freeze_data(value["choice_key"]) not in choices:
-                    raise ValueError("source choice reference targets an unknown choice")
+                choice_refs.append(value)
             elif record == "SourceProgramTypeSelectorSiteRef":
                 required = {"record", "source_program", "source", "node_id",
                             "field_key", "site_anchor"}
                 if set(value) != required or value["field_key"] != [
                         "proc_return_kind_selectors"]:
                     raise ValueError("interface selector site reference has an invalid schema")
+                if path in seen_native_interface_paths:
+                    raise ValueError("interface selector site has duplicate compatibility refs")
+                seen_native_interface_paths.add(path)
+                site_refs.append((path, value))
+            else:
+                raise ValueError(f"unknown source syntax reference record {record}")
+            continue
+        if value.get("__type__") == "SyntaxChoice":
+            raise ValueError("native SyntaxChoice leaked into the compatibility shell")
+        for key, child in value.items():
+            shell_pending.append((child, (*path, key)))
+
+    if node_refs or field_key_refs or site_refs:
+        nodes = {_freeze_node_id_ref(node["node_id"]): node for node in source_program["nodes"]}
+        for path, node_id in node_refs:
+            if node_id not in nodes:
+                raise ValueError("source node reference targets an unknown NodeID")
+            expected = expected_native_node_refs.get(path)
+            if expected is None or expected != node_id:
+                raise ValueError(
+                    "source node reference is not attached to its exact native expression field")
+        for path, value, node_id, field_key in field_key_refs:
+            node = nodes.get(node_id)
+            if node is None or not isinstance(value["field_key"], list):
+                raise ValueError("source field reference targets an unknown node field")
+            field_names = tuple(
+                field["field_key"][0] for field in node.get("fields", [])
+                if len(field.get("field_key", [])) == 1)
+            if value["field_key"][0] not in field_names:
+                raise ValueError("source field reference targets an unknown node field")
+            expected_fk = expected_native_field_refs.get(path)
+            if expected_fk is None or (node_id, field_key) != expected_fk:
+                raise ValueError("source field reference is not attached to its exact selector owner")
+        if site_refs:
+            checkpoint_records = source_program.get("checkpoint", {}).get("records", [])
+            expanded_ckpt_cache: dict[int, Any] = {}
+            for path, value in site_refs:
                 node_id = freeze_data(value["node_id"])
                 node = nodes.get(node_id)
                 if node is None:
@@ -1043,20 +1045,10 @@ def validate_source_syntax_references(
                         matching_fields[0].get("items", []),
                         expected_anchor, checkpoint_records, expanded_ckpt_cache):
                     raise ValueError("interface selector site anchor is absent from its SourceProgram field")
-                expected = expected_native_interface_refs.get(path)
+                expected_site = expected_native_interface_refs.get(path)
                 reference_key = (node_id, freeze_data(value["field_key"]), anchor_key)
-                if expected is None or reference_key != expected:
+                if expected_site is None or reference_key != expected_site:
                     raise ValueError("interface selector site ref is attached to the wrong owner anchor")
-                if path in seen_native_interface_paths:
-                    raise ValueError("interface selector site has duplicate compatibility refs")
-                seen_native_interface_paths.add(path)
-            else:
-                raise ValueError(f"unknown source syntax reference record {record}")
-            continue
-        if value.get("__type__") == "SyntaxChoice":
-            raise ValueError("native SyntaxChoice leaked into the compatibility shell")
-        for key, child in value.items():
-            shell_pending.append((child, (*path, key)))
 
     if seen_native_paths != set(expected_native_node_refs):
         raise ValueError("compatibility shell is missing an exact native expression NodeRef")
@@ -1064,6 +1056,41 @@ def validate_source_syntax_references(
         raise ValueError("compatibility shell is missing an exact native selector FieldRef")
     if seen_native_interface_paths != set(expected_native_interface_refs):
         raise ValueError("compatibility shell is missing an exact interface selector site ref")
+
+    if field_val_refs or choice_refs:
+        field_refs: set[tuple] = set()
+        choices: set[tuple] = set()
+        pending: list[Any] = [
+            *source_program["nodes"],
+            *(f.get("root_items", []) for f in source_program.get("files", [])),
+        ]
+        while pending:
+            value = pending.pop()
+            if isinstance(value, list):
+                for child in value:
+                    if isinstance(child, (dict, list)):
+                        pending.append(child)
+            elif isinstance(value, dict):
+                rec = value.get("record")
+                if field_val_refs and rec == "SourceFieldValueChoice":
+                    field_refs.add(_freeze_node_id_ref(value["node_id"]))
+                elif choice_refs and rec == "SourceChoice":
+                    choices.add(freeze_data({
+                        "continuation_key": value["continuation_key"],
+                        "source_guard": value["source_guard"],
+                        "alternatives": [{"arm_id": arm["arm_id"], "guard": arm["guard"]}
+                                         for arm in value["alternatives"]],
+                    }))
+                if rec not in _NON_CHOICE_RECORDS:
+                    for child in value.values():
+                        if isinstance(child, (dict, list)):
+                            pending.append(child)
+        for value in field_val_refs:
+            if freeze_data(value["node_id"]) not in field_refs:
+                raise ValueError("source field reference targets an unknown field value")
+        for value in choice_refs:
+            if freeze_data(value["choice_key"]) not in choices:
+                raise ValueError("source choice reference targets an unknown choice")
 
 def freeze_data(value: Any) -> Any:
     if isinstance(value, dict):

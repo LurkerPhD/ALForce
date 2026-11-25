@@ -3833,7 +3833,22 @@ def _validate_syntax_value(root_value: SourceSyntaxValue,
     pending: list[tuple[SourceSyntaxValue, GuardID | None]] = [(root_value, root_guard)]
     while pending:
         value, inherited_guard = pending.pop()
-        if isinstance(value, SourceChild):
+        vtype = type(value)
+        if vtype is SourceScalarValue or vtype is NoSourceValue:
+            continue
+        if vtype is SourceChild:
+            if value.node_id not in node_map:
+                raise ValueError("SourceField references a missing node")
+        elif vtype is SourceTokenSlice:
+            if value.end > len(value.token.spelling):
+                raise ValueError("SourceTokenSlice exceeds its source token")
+        elif vtype is SourceNameSyntax:
+            if not value.source_slices or "".join(part.spelling for part in value.source_slices) != value.spelling:
+                raise ValueError("SourceNameSyntax does not match its exact source slices")
+        elif vtype is SourceSequenceValue:
+            pending.extend((sequence_item, inherited_guard)
+                           for sequence_item in reversed(value.items))
+        elif isinstance(value, SourceChild):
             if value.node_id not in node_map:
                 raise ValueError("SourceField references a missing node")
         elif isinstance(value, SourceTokenSlice):

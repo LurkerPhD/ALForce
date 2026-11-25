@@ -162,6 +162,129 @@ class _CheckpointEncoder:
             return value
         if vtype is tuple:
             return [self.encode(item) for item in value]
+        objects = self.objects
+        objects_get = objects.get
+        obj_id = id(value)
+        cached = objects_get(obj_id)
+        if cached is not None:
+            return cached[1]
+        active = self.active
+        canonical = self.canonical
+        canonical_get = canonical.get
+        if vtype is source.SourceToken:
+            if obj_id in active:
+                raise ValueError("source checkpoint contains a record cycle")
+            active.add(obj_id)
+            c_orig = objects_get(id(value.origin))
+            orig_r = c_orig[1] if c_orig is not None else self.encode(value.origin)
+            c_mep = objects_get(id(value.macro_epoch))
+            mep_r = c_mep[1] if c_mep is not None else self.encode(value.macro_epoch)
+            if value.contributing_origins:
+                contrib_r = [self.encode(c) for c in value.contributing_origins]
+                contrib_key: tuple[int, ...] = tuple(c["index"] for c in contrib_r)
+            else:
+                contrib_r = []
+                contrib_key = ()
+            active.remove(obj_id)
+            canon_key: Any = (
+                vtype,
+                value.spelling,
+                orig_r["index"],
+                mep_r["index"],
+                contrib_key,
+            )
+            index = canonical_get(canon_key)
+            if index is not None:
+                reference = {"record": "SourceRef", "kind": "SourceToken", "index": index}
+                objects[obj_id] = (value, reference)
+                return reference
+            index = len(self.rows)
+            canonical[canon_key] = index
+            self.rows.append({
+                "record": "SourceToken",
+                "spelling": value.spelling,
+                "origin": orig_r,
+                "macro_epoch": mep_r,
+                "contributing_origins": contrib_r,
+            })
+            reference = {"record": "SourceRef", "kind": "SourceToken", "index": index}
+            objects[obj_id] = (value, reference)
+            return reference
+        if vtype is identities.OriginID:
+            if obj_id in active:
+                raise ValueError("source checkpoint contains a record cycle")
+            active.add(obj_id)
+            c_fid = objects_get(id(value.file_id))
+            fid_r = c_fid[1] if c_fid is not None else self.encode(value.file_id)
+            sspan = value.source_span
+            sspan_id = id(sspan)
+            c_ss = objects_get(sspan_id)
+            if c_ss is not None:
+                sspan_r = c_ss[1]
+            elif type(sspan) is identities.SourceSpan and sspan_id not in active:
+                span_key = (
+                    identities.SourceSpan,
+                    sspan.start_line,
+                    sspan.start_column,
+                    sspan.end_line,
+                    sspan.end_column,
+                )
+                span_idx = canonical_get(span_key)
+                if span_idx is None:
+                    span_idx = len(self.rows)
+                    canonical[span_key] = span_idx
+                    self.rows.append({
+                        "record": "SourceSpan",
+                        "start_line": sspan.start_line,
+                        "start_column": sspan.start_column,
+                        "end_line": sspan.end_line,
+                        "end_column": sspan.end_column,
+                    })
+                sspan_r = {"record": "SourceRef", "kind": "SourceSpan", "index": span_idx}
+                objects[sspan_id] = (sspan, sspan_r)
+            else:
+                sspan_r = self.encode(sspan)
+            c_eid = objects_get(id(value.expansion_id))
+            eid_r = c_eid[1] if c_eid is not None else self.encode(value.expansion_id)
+            active.remove(obj_id)
+            canon_key = (vtype, fid_r["index"], sspan_r["index"], eid_r["index"])
+            index = canonical_get(canon_key)
+            if index is not None:
+                reference = {"record": "SourceRef", "kind": "OriginID", "index": index}
+                objects[obj_id] = (value, reference)
+                return reference
+            index = len(self.rows)
+            canonical[canon_key] = index
+            self.rows.append({
+                "record": "OriginID",
+                "file_id": fid_r,
+                "source_span": sspan_r,
+                "expansion_id": eid_r,
+            })
+            reference = {"record": "SourceRef", "kind": "OriginID", "index": index}
+            objects[obj_id] = (value, reference)
+            return reference
+        if vtype is identities.SourceSpan:
+            if obj_id in active:
+                raise ValueError("source checkpoint contains a record cycle")
+            canon_key = (vtype, value.start_line, value.start_column, value.end_line, value.end_column)
+            index = canonical_get(canon_key)
+            if index is not None:
+                reference = {"record": "SourceRef", "kind": "SourceSpan", "index": index}
+                objects[obj_id] = (value, reference)
+                return reference
+            index = len(self.rows)
+            canonical[canon_key] = index
+            self.rows.append({
+                "record": "SourceSpan",
+                "start_line": value.start_line,
+                "start_column": value.start_column,
+                "end_line": value.end_line,
+                "end_column": value.end_column,
+            })
+            reference = {"record": "SourceRef", "kind": "SourceSpan", "index": index}
+            objects[obj_id] = (value, reference)
+            return reference
         if vtype is identities.GuardID:
             ek = value.expression_key
             if ek == ("true",):
@@ -169,6 +292,16 @@ class _CheckpointEncoder:
             return {"record": "GuardID", "expression_key": [
                 item if type(item) in primitives else self.encode(item) for item in ek
             ]}
+        if vtype is source.SourceTextEvent:
+            return {"record": "SourceTextEvent", "tokens": [self.encode(t) for t in value.tokens]}
+        if vtype is source.SourceEvent:
+            return {
+                "record": "SourceEvent",
+                "origin": self.encode(value.origin),
+                "guard": self.encode(value.guard),
+                "macro_epoch": self.encode(value.macro_epoch),
+                "payload": self.encode(value.payload),
+            }
         if vtype is source.SourceScalarValue:
             return {"record": "SourceScalarValue", "value": value.value}
         if vtype is source.NoSourceValue:
@@ -181,19 +314,6 @@ class _CheckpointEncoder:
                 "origin": self.encode(value.origin),
                 "structural_path": list(value.structural_path),
             }
-        if vtype is source.SourceTokenSlice:
-            return {
-                "record": "SourceTokenSlice",
-                "token": self.encode(value.token),
-                "start": value.start,
-                "end": value.end,
-            }
-        if vtype is source.SourceNameSyntax:
-            return {
-                "record": "SourceNameSyntax",
-                "spelling": value.spelling,
-                "source_slices": [self.encode(s) for s in value.source_slices],
-            }
         if vtype is source.SourceField:
             return {
                 "record": "SourceField",
@@ -201,21 +321,7 @@ class _CheckpointEncoder:
                 "name": {"record": "SourceFieldName", "value": value.name.value},
                 "items": [self.encode(it) for it in value.items],
             }
-        if vtype is source.SourceSequenceValue:
-            return {"record": "SourceSequenceValue", "items": [self.encode(it) for it in value.items]}
-        if vtype is source.SourceTextEvent:
-            return {"record": "SourceTextEvent", "tokens": [self.encode(t) for t in value.tokens]}
-        if vtype is source.SourceEvent:
-            return {
-                "record": "SourceEvent",
-                "origin": self.encode(value.origin),
-                "guard": self.encode(value.guard),
-                "macro_epoch": self.encode(value.macro_epoch),
-                "payload": self.encode(value.payload),
-            }
-        active = self.active
         if vtype is source.SourceNode:
-            obj_id = id(value)
             if obj_id in active:
                 raise ValueError("source checkpoint contains a record cycle")
             active.add(obj_id)
@@ -230,110 +336,48 @@ class _CheckpointEncoder:
             }
             active.remove(obj_id)
             return rec_sn
+        if vtype is source.SourceSequenceValue:
+            return {"record": "SourceSequenceValue", "items": [self.encode(it) for it in value.items]}
+        if vtype is source.SourceTokenSlice:
+            return {
+                "record": "SourceTokenSlice",
+                "token": self.encode(value.token),
+                "start": value.start,
+                "end": value.end,
+            }
+        if vtype is source.SourceNameSyntax:
+            return {
+                "record": "SourceNameSyntax",
+                "spelling": value.spelling,
+                "source_slices": [self.encode(s) for s in value.source_slices],
+            }
         info = _RECORD_ENCODE_INFO.get(vtype)
         if info is not None:
             kind, is_shared, is_epoch_owner, getters = info
-            objects = self.objects
-            objects_get = objects.get
-            canonical = self.canonical
-            canonical_get = canonical.get
-            obj_id = id(value)
-            if is_shared:
-                cached = objects_get(obj_id)
-                if cached is not None:
-                    return cached[1]
             if obj_id in active:
                 raise ValueError("source checkpoint contains a record cycle")
-            if vtype is identities.SourceSpan:
-                canon_key: Any = (vtype, value.start_line, value.start_column, value.end_line, value.end_column)
-                index = canonical_get(canon_key)
-                if index is not None:
-                    reference = {"record": "SourceRef", "kind": kind, "index": index}
-                    objects[obj_id] = (value, reference)
-                    return reference
-                record = {
-                    "record": "SourceSpan",
-                    "start_line": value.start_line,
-                    "start_column": value.start_column,
-                    "end_line": value.end_line,
-                    "end_column": value.end_column,
-                }
-            elif vtype is identities.OriginID:
-                active.add(obj_id)
-                c_fid = objects_get(id(value.file_id))
-                fid_r = c_fid[1] if c_fid is not None else self.encode(value.file_id)
-                c_ss = objects_get(id(value.source_span))
-                sspan_r = c_ss[1] if c_ss is not None else self.encode(value.source_span)
-                c_eid = objects_get(id(value.expansion_id))
-                eid_r = c_eid[1] if c_eid is not None else self.encode(value.expansion_id)
-                active.remove(obj_id)
-                canon_key = (vtype, fid_r["index"], sspan_r["index"], eid_r["index"])
-                index = canonical_get(canon_key)
-                if index is not None:
-                    reference = {"record": "SourceRef", "kind": kind, "index": index}
-                    objects[obj_id] = (value, reference)
-                    return reference
-                record = {
-                    "record": "OriginID",
-                    "file_id": fid_r,
-                    "source_span": sspan_r,
-                    "expansion_id": eid_r,
-                }
-            elif vtype is source.SourceToken:
-                active.add(obj_id)
-                c_orig = objects_get(id(value.origin))
-                orig_r = c_orig[1] if c_orig is not None else self.encode(value.origin)
-                c_mep = objects_get(id(value.macro_epoch))
-                mep_r = c_mep[1] if c_mep is not None else self.encode(value.macro_epoch)
-                if value.contributing_origins:
-                    contrib_r = [self.encode(c) for c in value.contributing_origins]
-                    contrib_key: tuple[int, ...] = tuple(c["index"] for c in contrib_r)
-                else:
-                    contrib_r = []
-                    contrib_key = ()
-                active.remove(obj_id)
-                canon_key = (
-                    vtype,
-                    value.spelling,
-                    orig_r["index"],
-                    mep_r["index"],
-                    contrib_key,
-                )
-                index = canonical_get(canon_key)
-                if index is not None:
-                    reference = {"record": "SourceRef", "kind": kind, "index": index}
-                    objects[obj_id] = (value, reference)
-                    return reference
-                record = {
-                    "record": "SourceToken",
-                    "spelling": value.spelling,
-                    "origin": orig_r,
-                    "macro_epoch": mep_r,
-                    "contributing_origins": contrib_r,
-                }
-            else:
-                if is_shared:
-                    canon_key = (vtype, value)
-                    index = canonical_get(canon_key)
-                    if index is not None:
-                        reference = {"record": "SourceRef", "kind": kind, "index": index}
-                        objects[obj_id] = (value, reference)
-                        return reference
-                active.add(obj_id)
-                record = {"record": kind}
-                for fname, getter in getters:
-                    member = getter(value)
-                    if fname == "epoch_ids" and is_epoch_owner:
-                        if member != self.epochs:
-                            raise ValueError("source file/DAG has a different canonical epoch registry")
-                        record[fname] = self.epoch_ref
-                    else:
-                        record[fname] = self.encode(member)
-                active.remove(obj_id)
-                if not is_shared:
-                    return record
+            if is_shared:
                 canon_key = (vtype, value)
                 index = canonical_get(canon_key)
+                if index is not None:
+                    reference = {"record": "SourceRef", "kind": kind, "index": index}
+                    objects[obj_id] = (value, reference)
+                    return reference
+            active.add(obj_id)
+            record: dict[str, Any] = {"record": kind}
+            for fname, getter in getters:
+                member = getter(value)
+                if fname == "epoch_ids" and is_epoch_owner:
+                    if member != self.epochs:
+                        raise ValueError("source file/DAG has a different canonical epoch registry")
+                    record[fname] = self.epoch_ref
+                else:
+                    record[fname] = self.encode(member)
+            active.remove(obj_id)
+            if not is_shared:
+                return record
+            canon_key = (vtype, value)
+            index = canonical_get(canon_key)
             if index is None:
                 index = len(self.rows)
                 canonical[canon_key] = index

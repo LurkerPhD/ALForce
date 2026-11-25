@@ -19,6 +19,7 @@ from src.hir.semantic_plans import (
     IOPlan,
     LifecyclePlan,
     NamePlan,
+    NoShape,
     ProcedurePlan,
     ShapeState,
     StatementFunctionPlan,
@@ -30,6 +31,7 @@ from src.hir.semantic_values import (
     CompilationID,
     ConfigDomainStatus,
     CoverageEvidence,
+    DefaultKind,
     EntityID,
     FileID,
     GuardedCase,
@@ -37,6 +39,7 @@ from src.hir.semantic_values import (
     GuardID,
     InvalidSubdomainRecord,
     NodeID,
+    OperationID,
     OriginID,
     PlanFamily,
     PlanID,
@@ -51,11 +54,17 @@ from src.hir.semantic_values import (
 from src.hir.source_model import (
     ArmID,
     GuardDomainSnapshot,
+    NoActualKeyword,
+    NoSourceDiagnostic,
+    NoSourceValue,
     SourceChild,
     SourceField,
+    SourceNameSyntax,
     SourceNode,
     SourceNodeKind,
     SourceScalarValue,
+    SourceToken,
+    SourceTokenSlice,
     validate_source_node_schema,
 )
 
@@ -152,6 +161,12 @@ BoundRecordID: TypeAlias = EntityID | ReferenceID | PlanID | TypeID | StorageID
 @dataclass(frozen=True, slots=True)
 class NoBoundAssociations:
     """Explicitly classifies syntax that has no semantic record association."""
+
+    def __new__(cls) -> "NoBoundAssociations":
+        return _NO_BOUND_ASSOCIATIONS if cls is NoBoundAssociations else object.__new__(cls)
+
+
+_NO_BOUND_ASSOCIATIONS = object.__new__(NoBoundAssociations)
 
 
 BoundAssociations: TypeAlias = tuple[BoundRecordID, ...] | NoBoundAssociations
@@ -457,7 +472,11 @@ class BoundProgram:
         return arena.or_(*guards)
 
 
-_IMMUTABLE_ATOMS: set[type] = {type(None), str, int, float, bool, bytes, complex}
+_IMMUTABLE_ATOMS: set[type] = {
+    type(None), str, int, float, bool, bytes, complex,
+    NoBoundAssociations, NoShape, DefaultKind, NoActualKeyword,
+    NoSourceDiagnostic, NoSourceValue,
+}
 _FROZEN_DC_GETTERS: dict[type, tuple[Any, ...] | None] = {}
 
 
@@ -473,6 +492,26 @@ def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
         cur = stack_pop()
         vtype = type(cur)
         if vtype in atoms:
+            continue
+        if vtype is tuple:
+            if not cur:
+                continue
+            if len(cur) <= 16:
+                for item in cur:
+                    itype = type(item)
+                    if itype in atoms or ((itype is tuple or itype is frozenset) and not item):
+                        continue
+                    stack_append(item)
+                continue
+            obj_id = id(cur)
+            if obj_id in verified_ids:
+                continue
+            verified_add(obj_id)
+            for item in cur:
+                itype = type(item)
+                if itype in atoms or ((itype is tuple or itype is frozenset) and not item):
+                    continue
+                stack_append(item)
             continue
         obj_id = id(cur)
         if obj_id in verified_ids:
@@ -549,7 +588,93 @@ def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
             verified_add(obj_id)
             stack_append(cur.expression_key)
             continue
-        if vtype is tuple or vtype is frozenset:
+        if vtype is PlanID:
+            verified_add(obj_id)
+            stack_append(cur.owner)
+            stack_append(cur.family)
+            continue
+        if vtype is OperationID:
+            verified_add(obj_id)
+            stack_append(cur.node_id)
+            stack_append(cur.kind)
+            stack_append(cur.suboperation_position)
+            continue
+        if vtype is ReferenceID:
+            verified_add(obj_id)
+            stack_append(cur.owner)
+            stack_append(cur.node_id)
+            if cur.field_path:
+                stack_append(cur.field_path)
+            continue
+        if vtype is BoundNode:
+            verified_add(obj_id)
+            stack_append(cur.node_id)
+            stack_append(cur.syntax)
+            if type(cur.source_guard) is not GuardID:
+                stack_append(cur.source_guard)
+            if cur.records is not _NO_BOUND_ASSOCIATIONS:
+                stack_append(cur.records)
+            continue
+        if vtype is SourceNode:
+            verified_add(obj_id)
+            stack_append(cur.node_id)
+            stack_append(cur.origin)
+            if type(cur.source_guard) is not GuardID:
+                stack_append(cur.source_guard)
+            if cur.fields:
+                stack_append(cur.fields)
+            continue
+        if vtype is AccessPlan:
+            verified_add(obj_id)
+            stack_append(cur.plan_id)
+            stack_append(cur.entity)
+            if type(cur.guard) is not GuardID:
+                stack_append(cur.guard)
+            stack_append(cur.kind)
+            if cur.component_path:
+                stack_append(cur.component_path)
+            stack_append(cur.rank)
+            if cur.dimensions:
+                stack_append(cur.dimensions)
+            stack_append(cur.descriptor)
+            stack_append(cur.writable)
+            if cur.aliases:
+                stack_append(cur.aliases)
+            continue
+        if vtype is BoundReference:
+            verified_add(obj_id)
+            stack_append(cur.reference_id)
+            if type(cur.source_domain) is not GuardID:
+                stack_append(cur.source_domain)
+            if cur.targets:
+                stack_append(cur.targets)
+            if cur.association_path:
+                stack_append(cur.association_path)
+            stack_append(cur.access_plan_id)
+            stack_append(cur.value_type)
+            stack_append(cur.object_type)
+            continue
+        if vtype is BoundDesignatorSyntax:
+            verified_add(obj_id)
+            stack_append(cur.source)
+            continue
+        if vtype is SourceToken:
+            verified_add(obj_id)
+            stack_append(cur.origin)
+            stack_append(cur.macro_epoch)
+            if cur.contributing_origins:
+                stack_append(cur.contributing_origins)
+            continue
+        if vtype is SourceTokenSlice:
+            verified_add(obj_id)
+            stack_append(cur.token)
+            continue
+        if vtype is SourceNameSyntax:
+            verified_add(obj_id)
+            if cur.source_slices:
+                stack_append(cur.source_slices)
+            continue
+        if vtype is frozenset:
             if not cur:
                 continue
             verified_add(obj_id)

@@ -484,6 +484,12 @@ class SourceFieldName(Enum):
 class NoActualKeyword:
     """An actual argument written without a keyword."""
 
+    def __new__(cls) -> "NoActualKeyword":
+        return _NO_ACTUAL_KEYWORD if cls is NoActualKeyword else object.__new__(cls)
+
+
+_NO_ACTUAL_KEYWORD = object.__new__(NoActualKeyword)
+
 
 @dataclass(frozen=True, slots=True)
 class ActualKeywordToken:
@@ -761,6 +767,12 @@ class SourceChild:
 class NoSourceDiagnostic:
     """The source alternative parsed without a diagnostic."""
 
+    def __new__(cls) -> "NoSourceDiagnostic":
+        return _NO_SOURCE_DIAGNOSTIC if cls is NoSourceDiagnostic else object.__new__(cls)
+
+
+_NO_SOURCE_DIAGNOSTIC = object.__new__(NoSourceDiagnostic)
+
 
 @dataclass(frozen=True, slots=True)
 class SourceSyntaxDiagnostic:
@@ -884,6 +896,12 @@ class SourceFieldValueChoice:
 @dataclass(frozen=True, slots=True)
 class NoSourceValue:
     """Explicitly absent optional syntax payload."""
+
+    def __new__(cls) -> "NoSourceValue":
+        return _NO_SOURCE_VALUE if cls is NoSourceValue else object.__new__(cls)
+
+
+_NO_SOURCE_VALUE = object.__new__(NoSourceValue)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1322,6 +1340,9 @@ def _validate_type_parameter_sequence(sequence: SourceSequenceValue) -> None:
         raise ValueError("type parameter list is incomplete")
 
 
+_EXPECTED_SYNTAX_FIELDS: dict[SourceSyntaxClass, tuple[str, ...]] = {}
+
+
 def validate_source_node_schema(node: SourceNode) -> None:
     """Reject missing, extra, or reordered syntax fields for a node class."""
     if node.syntax_class is SourceSyntaxClass.GENERIC:
@@ -1350,15 +1371,27 @@ def validate_source_node_schema(node: SourceNode) -> None:
                 f"actual={actual_generic}"
             )
         return
-    expected = (*SOURCE_PROGRAM_NODE_FIELD_REGISTRY[node.syntax_class],
-                *SOURCE_AST_DYNAMIC_FIELD_REGISTRY.get(node.syntax_class, ()))
+    syntax_class = node.syntax_class
+    expected_cached = _EXPECTED_SYNTAX_FIELDS.get(syntax_class)
+    if expected_cached is None:
+        expected_cached = (*SOURCE_PROGRAM_NODE_FIELD_REGISTRY[syntax_class],
+                           *SOURCE_AST_DYNAMIC_FIELD_REGISTRY.get(syntax_class, ()))
+        if len(expected_cached) != len(set(expected_cached)):
+            raise ValueError(
+                f"source node schema contains duplicate fields for {syntax_class.value}: "
+                f"expected={expected_cached}, actual=()"
+            )
+        _EXPECTED_SYNTAX_FIELDS[syntax_class] = expected_cached
+    expected = expected_cached
+    node_fields = node.fields
+    n_fields = len(node_fields)
     actual = tuple(
-            field.field_key[0] if len(field.field_key) == 1 else None
-        for field in node.fields
+        field.field_key[0] if len(field.field_key) == 1 else None
+        for field in node_fields
     )
-    if len(expected) != len(set(expected)) or len(actual) != len(set(actual)):
+    if n_fields > 1 and len(set(actual)) != n_fields:
         raise ValueError(
-            f"source node schema contains duplicate fields for {node.syntax_class.value}: "
+            f"source node schema contains duplicate fields for {syntax_class.value}: "
             f"expected={expected}, actual={actual}"
         )
     if (node.kind is SourceNodeKind.TYPE_SPECIFICATION
@@ -1629,8 +1662,8 @@ def validate_source_node_schema(node: SourceNode) -> None:
                             "from its owner")
                 return
     if node.syntax_class is SourceSyntaxClass.INTERFACEBLOCK:
-        selector_fields = (*expected, "proc_return_kind_selectors")
-        if actual == selector_fields:
+        iface_selector_fields = (*expected_cached, "proc_return_kind_selectors")
+        if actual == iface_selector_fields:
             field = node.fields[-1]
             if (field.field_key != ("proc_return_kind_selectors",)
                     or field.name is not SourceFieldName.PROC_RETURN_KIND_SELECTORS

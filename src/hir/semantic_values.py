@@ -366,6 +366,12 @@ class BozBase(Enum):
 class DefaultKind:
     """Selects the processor default kind for an intrinsic type or literal."""
 
+    def __new__(cls) -> "DefaultKind":
+        return _DEFAULT_KIND if cls is DefaultKind else object.__new__(cls)
+
+
+_DEFAULT_KIND = object.__new__(DefaultKind)
+
 
 @dataclass(frozen=True, slots=True)
 class ExplicitKind:

@@ -988,3 +988,20 @@ def test_source_program_builder_scales_linearly_and_preserves_comment_spans(tmp_
     )
     line1_tokens = b_bundle.files[0].events[1].payload.tokens
     assert len(line1_tokens) <= 3
+
+    # Verify fixed-form comment line coalesces to <= 2 tokens and round-trips through forced free-form + checkpoint
+    fixed_comment_src = "c     this is a ten word fixed form comment line\n      end\n"
+    fc_bundle = build_source_event_bundle(
+        fixed_comment_src, str(tmp_path / "fc.f"), lambda _n, _i: None, lambda _p: None
+    )
+    assert len(fc_bundle.files[0].events[1].payload.tokens) <= 2
+
+    from src.hir.source_event_builder import source_token_dag_from_data, source_token_dag_to_data
+    encoded_c_dag = source_token_dag_to_data(c_dag)
+    first_ref = next(
+        row["origin"]
+        for row in encoded_c_dag["checkpoint"]["records"]
+        if row["record"] == "SourceToken"
+    )
+    assert "source" not in first_ref
+    assert source_token_dag_from_data(encoded_c_dag) == c_dag

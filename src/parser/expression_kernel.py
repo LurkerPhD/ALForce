@@ -1367,7 +1367,82 @@ class ExpressionKernel:
                 return ReadTokenEffect(consume=False)
             if observation is None:
                 return self._return_expression(frame, SyntaxAbsent())
-            return self._call_primary(machine, item, frame, observation)
+            atom = _try_read_simple_atom(item.cursor)
+            if atom is None:
+                return self._call_primary(machine, item, frame, observation)
+            left, cur = atom
+            while True:
+                nxt = cur.peek()
+                if nxt is None:
+                    return self._return_expression(frame, left, cursor=cur)
+                if isinstance(nxt, CanonicalTokenChoice):
+                    return ContinueProductionEffect(
+                        frame.evolve(phase=ExpressionPhase.OPERATOR, left=left),
+                        cursor=cur,
+                    )
+                if nxt.kind is TokenKind.DELIMITER and nxt.value in ("%", ".", "("):
+                    return ContinueProductionEffect(
+                        frame.evolve(phase=ExpressionPhase.OPERATOR, left=left),
+                        cursor=cur,
+                    )
+                if nxt.kind is not TokenKind.OPERATOR:
+                    return self._return_expression(frame, left, cursor=cur)
+                op = nxt.value.upper()
+                prec = _precedence(op)
+                if (prec < frame.min_precedence or prec == 0
+                        or (frame.stop_at_logical and op in _LOGICAL_OPERATORS)):
+                    return self._return_expression(frame, left, cursor=cur)
+                _, after_op = cur.advance()
+                rhs_atom = _try_read_simple_atom(after_op)
+                op_tok = SyntaxTokenValue.from_read_token(nxt)
+                if rhs_atom is None:
+                    return ContinueProductionEffect(
+                        frame.evolve(
+                            phase=ExpressionPhase.WAIT_RHS,
+                            left=left,
+                            operator=op_tok,
+                            right_min_precedence=prec if op == "**" else prec + 1,
+                            right_stops_at_comparison=op in _COMPARISON_OPERATORS,
+                        ),
+                        cursor=after_op,
+                    )
+                rhs, after_rhs = rhs_atom
+                la = after_rhs.peek()
+                can_fold = False
+                if la is None:
+                    can_fold = True
+                elif not isinstance(la, CanonicalTokenChoice) and not (
+                        la.kind is TokenKind.DELIMITER and la.value in ("%", ".", "(")):
+                    if la.kind is not TokenKind.OPERATOR:
+                        can_fold = True
+                    else:
+                        la_op = la.value.upper()
+                        la_prec = _precedence(la_op)
+                        if (la_prec <= prec
+                                and (op != "**" or la_prec < prec)
+                                and not (op in _COMPARISON_OPERATORS
+                                         and la_op in _COMPARISON_OPERATORS)):
+                            can_fold = True
+                if can_fold:
+                    left = _node(
+                        SourceSyntaxClass.BINARYOP,
+                        (SyntaxField("op", SyntaxScalar(op)),
+                         SyntaxField("left", left),
+                         SyntaxField("right", rhs)),
+                        left, rhs, tokens=(op_tok,),
+                    )
+                    cur = after_rhs
+                    continue
+                return ContinueProductionEffect(
+                    frame.evolve(
+                        phase=ExpressionPhase.WAIT_RHS,
+                        left=left,
+                        operator=op_tok,
+                        right_min_precedence=prec if op == "**" else prec + 1,
+                        right_stops_at_comparison=op in _COMPARISON_OPERATORS,
+                    ),
+                    cursor=after_op,
+                )
 
         if frame.phase is ExpressionPhase.WAIT_PRIMARY:
             if item.last_return is None:
@@ -1409,7 +1484,14 @@ class ExpressionKernel:
             if isinstance(observation, CanonicalTokenChoice):
                 return ReadTokenEffect(consume=False)
             if observation.kind is TokenKind.DELIMITER and observation.value in ("%", "."):
-                return ReadTokenEffect(consume=True)
+                _, after_delim = item.cursor.advance()
+                return ContinueProductionEffect(
+                    frame.evolve(
+                        phase=ExpressionPhase.WAIT_MEMBER,
+                        suffix=SyntaxTokenValue.from_read_token(observation),
+                    ),
+                    cursor=after_delim,
+                )
             if (observation.kind is TokenKind.DELIMITER
                     and observation.value == "("):
                 return ContinueProductionEffect(frame.evolve(
@@ -1428,7 +1510,16 @@ class ExpressionKernel:
             if frame.stop_at_logical and op in _LOGICAL_OPERATORS:
                 return self._return_expression(
                     frame, frame.left if frame.left is not None else SyntaxAbsent())
-            return ReadTokenEffect(consume=True)
+            _, after_op = item.cursor.advance()
+            return ContinueProductionEffect(
+                frame.evolve(
+                    phase=ExpressionPhase.WAIT_RHS,
+                    operator=SyntaxTokenValue.from_read_token(observation),
+                    right_min_precedence=precedence if op == "**" else precedence + 1,
+                    right_stops_at_comparison=op in _COMPARISON_OPERATORS,
+                ),
+                cursor=after_op,
+            )
 
         if frame.phase is ExpressionPhase.WAIT_MEMBER:
             if frame.left is None or frame.suffix is None:
@@ -2875,10 +2966,12 @@ class ExpressionKernel:
     def _return_expression(
         frame: ExpressionFrame,
         value: SyntaxBuildValue,
+        *,
+        cursor: BranchCursor | None = None,
     ) -> ReturnValueEffect:
         if frame.identity.return_port is ReturnPortID.ROOT_RESULT:
-            return ReturnValueEffect(ExpressionProductionResult(value))
-        return ReturnValueEffect(value)
+            return ReturnValueEffect(ExpressionProductionResult(value), cursor=cursor)
+        return ReturnValueEffect(value, cursor=cursor)
 
     @staticmethod
     def _call_primary(
@@ -2895,6 +2988,42 @@ class ExpressionKernel:
             allow_implied_do=frame.allow_implied_do)
         continuation = frame.evolve(phase=ExpressionPhase.WAIT_PRIMARY)
         return CallProductionEffect(child, identity.return_port, continuation)
+
+
+def _try_read_simple_atom(cur: BranchCursor) -> tuple[SyntaxNode, BranchCursor] | None:
+    obs = cur.peek()
+    if obs is None or isinstance(obs, CanonicalTokenChoice):
+        return None
+    kind = obs.kind
+    if kind in _PLAIN_LITERAL_KINDS:
+        if kind is TokenKind.INTEGER_LIT and obs.value.endswith("_"):
+            return None
+        _, next_cur = cur.advance()
+        return (_literal(obs), next_cur)
+    if kind is TokenKind.OPERATOR and obs.value.upper().startswith((".TRUE.", ".FALSE.")):
+        _, next_cur = cur.advance()
+        return (_logical_literal(obs), next_cur)
+    if kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+        if kind is TokenKind.IDENTIFIER and obs.value.endswith("_"):
+            return None
+        _, next_cur = cur.advance()
+        nxt = next_cur.peek()
+        if isinstance(nxt, CanonicalTokenChoice):
+            return None
+        if nxt is not None and (
+                nxt.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD, TokenKind.INTEGER_LIT)
+                or (nxt.kind is TokenKind.DELIMITER and nxt.value == "(")):
+            return None
+        tok_val = SyntaxTokenValue.from_read_token(obs)
+        return (
+            _node(
+                SourceSyntaxClass.IDENTIFIER,
+                (SyntaxField("name", _combined_name((tok_val,))),),
+                tokens=(tok_val,),
+            ),
+            next_cur,
+        )
+    return None
 
 
 def _call_expression(

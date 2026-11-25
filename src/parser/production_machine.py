@@ -38,6 +38,7 @@ from src.parser.production_cursor import (
     ProductionCursor,
     ReadToken,
     SourceArmPathEntry,
+    _same_cursor_source,
 )
 from src.parser.production_values import (
     ActualArgumentProductionResult,
@@ -1954,6 +1955,7 @@ class CallProductionEffect:
     child: ProductionFrame
     return_port: ReturnPortID
     caller_continuation: ProductionFrame
+    cursor: BranchCursor | None = None
 
     def __post_init__(self) -> None:
         if type(self.child) not in _PRODUCTION_FRAME_TYPES:
@@ -1964,24 +1966,32 @@ class CallProductionEffect:
             raise TypeError("production call requires a typed caller continuation")
         if self.child.identity.return_port is not self.return_port:
             raise ValueError("production call return port disagrees with child frame identity")
+        if self.cursor is not None and type(self.cursor) is not BranchCursor:
+            raise TypeError("effect cursor must be a BranchCursor")
 
 
 @dataclass(frozen=True, slots=True)
 class ContinueProductionEffect:
     continuation: ProductionFrame
+    cursor: BranchCursor | None = None
 
     def __post_init__(self) -> None:
         if type(self.continuation) not in _PRODUCTION_FRAME_TYPES:
             raise TypeError("production continuation requires a registered typed frame")
+        if self.cursor is not None and type(self.cursor) is not BranchCursor:
+            raise TypeError("effect cursor must be a BranchCursor")
 
 
 @dataclass(frozen=True, slots=True)
 class ReturnValueEffect:
     value: ProductionPortValue
+    cursor: BranchCursor | None = None
 
     def __post_init__(self) -> None:
         if type(self.value) not in _PRODUCTION_PORT_VALUE_TYPES:
             raise TypeError("production return requires a registered typed port value")
+        if self.cursor is not None and type(self.cursor) is not BranchCursor:
+            raise TypeError("effect cursor must be a BranchCursor")
 
 
 @dataclass(frozen=True, slots=True)
@@ -3042,16 +3052,18 @@ class MachineWorkItem:
         object.__setattr__(obj, "result", self.result if result is ... else result)
         return obj
 
-    def _with_stack(self, stack: MachineStackRef) -> MachineWorkItem:
+    def _with_stack(
+        self, stack: MachineStackRef, cursor: BranchCursor | None = None,
+    ) -> MachineWorkItem:
         obj = object.__new__(MachineWorkItem)
-        _MWI_SET_CURSOR(obj, self.cursor)
+        _MWI_SET_CURSOR(obj, self.cursor if cursor is None else cursor)
         _MWI_SET_STACK(obj, stack)
         _MWI_SET_GUARD(obj, self.active_guard)
         _MWI_SET_PATHS(obj, self.source_paths)
         _MWI_SET_LAST_TOKEN(obj, None)
         _MWI_SET_LAST_RETURN(obj, None)
         _MWI_SET_CONTROL_ANSWER(obj, None)
-        _MWI_SET_LOOKAHEAD(obj, self.lookahead_results)
+        _MWI_SET_LOOKAHEAD(obj, () if cursor is not None else self.lookahead_results)
         _MWI_SET_WRITES(obj, self.syntax_writes)
         _MWI_SET_DIAGS(obj, self.diagnostics)
         _MWI_SET_COMPLETED(obj, self.completed)
@@ -3079,15 +3091,17 @@ class MachineWorkItem:
         _MWI_SET_RESULT(obj, self.result)
         return obj
 
-    def _with_return(self, resume: ProductionResume) -> MachineWorkItem:
+    def _with_return(
+        self, resume: ProductionResume, cursor: BranchCursor | None = None,
+    ) -> MachineWorkItem:
         obj = object.__new__(MachineWorkItem)
-        _MWI_SET_CURSOR(obj, self.cursor)
+        _MWI_SET_CURSOR(obj, self.cursor if cursor is None else cursor)
         _MWI_SET_GUARD(obj, self.active_guard)
         _MWI_SET_PATHS(obj, self.source_paths)
         _MWI_SET_LAST_TOKEN(obj, None)
         _MWI_SET_LAST_RETURN(obj, resume)
         _MWI_SET_CONTROL_ANSWER(obj, None)
-        _MWI_SET_LOOKAHEAD(obj, self.lookahead_results)
+        _MWI_SET_LOOKAHEAD(obj, () if cursor is not None else self.lookahead_results)
         _MWI_SET_WRITES(obj, self.syntax_writes)
         _MWI_SET_DIAGS(obj, self.diagnostics)
         if resume.caller is None:
@@ -4049,9 +4063,14 @@ class ProductionMachine:
                 eff_t = type(effect)
                 if isinstance(effect, ContinueProductionEffect):
                     if item.stack is not None:
+                        eff_cur = effect.cursor
+                        if (eff_cur is not None
+                                and eff_cur.current.input is not item.cursor.current.input
+                                and not _same_cursor_source(eff_cur.current.input, item.cursor.current.input)):
+                            raise ValueError("effect cursor belongs to a different source scope")
                         updated_stack = stack_table.update(
                             item.stack, effect.continuation, intern=self._has_branched)
-                        item = item._with_stack(updated_stack)
+                        item = item._with_stack(updated_stack, eff_cur)
                         continue
                 elif isinstance(effect, ReadTokenEffect):
                     if item.cursor.returns is None:
@@ -4062,7 +4081,16 @@ class ProductionMachine:
                             items = inp.items
                             obs = items[pos] if pos < len(items) else None
                         else:
-                            obs = cur.peek()
+                            tokens = inp.tokens
+                            if pos >= len(tokens):
+                                obs = None
+                            else:
+                                rt = inp._read_tokens
+                                cached = rt[pos] if pos < len(rt) else None
+                                if cached is not None and cached.token is tokens[pos]:
+                                    obs = cached
+                                else:
+                                    obs = inp.read_token_at(pos)
                         if isinstance(obs, ReadToken):
                             if effect.consume:
                                 next_cur = BranchCursor._fast(
@@ -4073,6 +4101,11 @@ class ProductionMachine:
                             continue
                 elif isinstance(effect, ReturnValueEffect):
                     if item.stack is not None:
+                        eff_cur = effect.cursor
+                        if (eff_cur is not None
+                                and eff_cur.current.input is not item.cursor.current.input
+                                and not _same_cursor_source(eff_cur.current.input, item.cursor.current.input)):
+                            raise ValueError("effect cursor belongs to a different source scope")
                         ret_value = effect.value
                         if (self._has_branched and item.source_paths
                                 and item.source_paths[0]
@@ -4082,7 +4115,7 @@ class ProductionMachine:
                                 item, ret_value)
                         assert item.stack is not None
                         ret_resume = stack_table.return_value(item.stack, ret_value)
-                        item = item._with_return(ret_resume)
+                        item = item._with_return(ret_resume, eff_cur)
                         if (item.source_paths != ((),)
                                 and item.last_return is not None
                                 and item.last_return.caller is not None
@@ -4095,11 +4128,16 @@ class ProductionMachine:
                         continue
                 elif isinstance(effect, CallProductionEffect):
                     if item.stack is not None:
+                        eff_cur = effect.cursor
+                        if (eff_cur is not None
+                                and eff_cur.current.input is not item.cursor.current.input
+                                and not _same_cursor_source(eff_cur.current.input, item.cursor.current.input)):
+                            raise ValueError("effect cursor belongs to a different source scope")
                         updated_caller = stack_table.update(
                             item.stack, effect.caller_continuation, intern=self._has_branched)
                         child = stack_table.push(
                             updated_caller, effect.child, intern=self._has_branched)
-                        item = item._with_stack(child)
+                        item = item._with_stack(child, eff_cur)
                         continue
                 elif eff_t not in _PRODUCTION_EFFECT_TYPES:
                     raise TypeError("production kernel returned an unregistered effect")
@@ -4236,6 +4274,11 @@ class ProductionMachine:
         if isinstance(effect, CallProductionEffect):
             if item.stack is None:
                 raise ValueError("a root-complete work item cannot call a production")
+            eff_cur = effect.cursor
+            if (eff_cur is not None
+                    and eff_cur.current.input is not item.cursor.current.input
+                    and not _same_cursor_source(eff_cur.current.input, item.cursor.current.input)):
+                raise ValueError("effect cursor belongs to a different source scope")
             caller = self.stack_table.record(item.stack)
             if (caller.frame.identity is not effect.caller_continuation.identity
                     and caller.frame.identity != effect.caller_continuation.identity):
@@ -4244,10 +4287,15 @@ class ProductionMachine:
                 item.stack, effect.caller_continuation, intern=self._has_branched)
             child = self.stack_table.push(
                 updated_caller, effect.child, intern=self._has_branched)
-            return _fast_batch_one(item._with_stack(child))
+            return _fast_batch_one(item._with_stack(child, eff_cur))
         if isinstance(effect, ContinueProductionEffect):
             if item.stack is None:
                 raise ValueError("a root-complete work item cannot continue a production")
+            eff_cur = effect.cursor
+            if (eff_cur is not None
+                    and eff_cur.current.input is not item.cursor.current.input
+                    and not _same_cursor_source(eff_cur.current.input, item.cursor.current.input)):
+                raise ValueError("effect cursor belongs to a different source scope")
             current = self.stack_table.record(item.stack).frame
             if ((current.identity is not effect.continuation.identity
                  and current.identity != effect.continuation.identity)
@@ -4255,17 +4303,22 @@ class ProductionMachine:
                 raise ValueError("production continuation belongs to a different activation")
             updated_stack = self.stack_table.update(
                 item.stack, effect.continuation, intern=self._has_branched)
-            return _fast_batch_one(item._with_stack(updated_stack))
+            return _fast_batch_one(item._with_stack(updated_stack, eff_cur))
         if isinstance(effect, ReturnValueEffect):
             if item.stack is None:
                 raise ValueError("a root-complete work item cannot return again")
+            eff_cur = effect.cursor
+            if (eff_cur is not None
+                    and eff_cur.current.input is not item.cursor.current.input
+                    and not _same_cursor_source(eff_cur.current.input, item.cursor.current.input)):
+                raise ValueError("effect cursor belongs to a different source scope")
             value = effect.value
             if (item.source_paths and item.source_paths[0]
                     and item.source_paths[0][-1].sole_live_choice is not None):
                 item, value = self._close_sole_live_choice(item, value)
             assert item.stack is not None
             resume = self.stack_table.return_value(item.stack, value)
-            return _fast_batch_one(item._with_return(resume))
+            return _fast_batch_one(item._with_return(resume, eff_cur))
         if isinstance(effect, NeedControlEffect):
             resolution = self.control_resolver.resolve(
                 effect.demand, item.active_guard,

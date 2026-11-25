@@ -530,6 +530,25 @@ def _project_dim_slots(
                 )
 
 
+_SPECIAL_PROJECT_CLASSES: frozenset[SourceSyntaxClass] = frozenset((
+    SourceSyntaxClass.LITERAL,
+    SourceSyntaxClass.ASTNODE,
+    SourceSyntaxClass.IFBLOCK,
+    SourceSyntaxClass.SELECTCASE,
+    SourceSyntaxClass.SELECTTYPE,
+    SourceSyntaxClass.FORALLCONSTRUCT,
+    SourceSyntaxClass.ALLOCATE,
+    SourceSyntaxClass.DEALLOCATE,
+    SourceSyntaxClass.USESTMT,
+    SourceSyntaxClass.POINTERSTMT,
+    SourceSyntaxClass.SUBROUTINE,
+    SourceSyntaxClass.FUNCTION,
+    SourceSyntaxClass.DECLARATION,
+    SourceSyntaxClass.INTERFACEBLOCK,
+    SourceSyntaxClass.IOSTATEMENT,
+))
+
+
 def _project_value(
     value: SyntaxBuildValue,
     *,
@@ -692,122 +711,124 @@ def _project_value(
                         pass
                     else:
                         _apply_length_selector(kwargs, *length_selector_args)
-                if node.syntax_class is SourceSyntaxClass.LITERAL:
-                    _project_literal_kind(fields, kwargs)
-                if node.syntax_class is SourceSyntaxClass.ASTNODE and isinstance(
-                        kwargs.get("node_type"), str):
-                    nt_name = kwargs["node_type"]
-                    kwargs["node_type"] = NodeType[nt_name]
-                if node.syntax_class is SourceSyntaxClass.IFBLOCK and "else_if_blocks" in kwargs:
-                    kwargs["else_if_blocks"] = [
-                        IfBlock(condition=b[0], then_body=list(b[1]))
-                        for b in kwargs["else_if_blocks"]
-                    ]
-                if node.syntax_class is SourceSyntaxClass.SELECTCASE and "cases" in kwargs:
-                    kwargs["cases"] = [
-                        ([{"low": s[0], "high": (s[1] if len(s) > 1 else s[0])} for s in c[0]], c[1])
-                        for c in kwargs["cases"]
-                    ]
-                if node.syntax_class is SourceSyntaxClass.SELECTTYPE and "branches" in kwargs:
-                    kwargs["branches"] = [
-                        {
-                            "guard": {
-                                "kind": b[0],
-                                "spec": b[1],
-                                "rank": b[2],
-                                "is_default": b[3],
-                            },
-                            "body": b[4],
-                        }
-                        for b in kwargs["branches"]
-                    ]
-                if node.syntax_class is SourceSyntaxClass.FORALLCONSTRUCT and "indices" in kwargs:
-                    kwargs["indices"] = [
-                        (idx[0], idx[1], idx[2], idx[3])
-                        for idx in kwargs["indices"]
-                    ]
-                alloc_char_len = kwargs.pop("alloc_char_len", None)
-                alloc_type = kwargs.pop("alloc_type", "")
-                if node.syntax_class is SourceSyntaxClass.ALLOCATE and length_selector_args is not None:
-                    tmp_kw: dict[str, Any] = {}
-                    _apply_length_selector(tmp_kw, *length_selector_args)
-                    if tmp_kw.get("length_name"):
-                        alloc_char_len = Identifier(name=tmp_kw["length_name"])
-                    elif tmp_kw.get("length_expr") is not None:
-                        alloc_char_len = tmp_kw["length_expr"]
-                    elif tmp_kw.get("length_deferred") or tmp_kw.get("length", 0) == -1:
-                        alloc_char_len = Literal(value=0, lit_type="INTEGER")
-                    elif tmp_kw.get("length", 0) > 0:
-                        alloc_char_len = Literal(value=tmp_kw["length"], lit_type="INTEGER")
-                    elif tmp_kw.get("length_specified"):
-                        alloc_char_len = Literal(value=0, lit_type="INTEGER")
-                    else:
-                        alloc_char_len = Literal(value=1, lit_type="INTEGER")
-                if node.syntax_class in (SourceSyntaxClass.DEALLOCATE, SourceSyntaxClass.ALLOCATE) and "allocations" in kwargs:
-                    if node.syntax_class is SourceSyntaxClass.ALLOCATE:
-                        kwargs["allocations"] = [
-                            {"name": a[0], "shape": a[1], "target": a[2],
-                             "char_len": alloc_char_len, "alloc_type": alloc_type}
-                            for a in kwargs["allocations"]
+                sc = node.syntax_class
+                extra_io_attrs: dict[str, Any] = {}
+                if sc in _SPECIAL_PROJECT_CLASSES:
+                    if sc is SourceSyntaxClass.LITERAL:
+                        _project_literal_kind(fields, kwargs)
+                    if sc is SourceSyntaxClass.ASTNODE and isinstance(
+                            kwargs.get("node_type"), str):
+                        nt_name = kwargs["node_type"]
+                        kwargs["node_type"] = NodeType[nt_name]
+                    if sc is SourceSyntaxClass.IFBLOCK and "else_if_blocks" in kwargs:
+                        kwargs["else_if_blocks"] = [
+                            IfBlock(condition=b[0], then_body=list(b[1]))
+                            for b in kwargs["else_if_blocks"]
                         ]
-                    else:
-                        kwargs["allocations"] = [
-                            {"name": a[0], "shape": a[1], "target": a[2]}
-                            for a in kwargs["allocations"]
+                    if sc is SourceSyntaxClass.SELECTCASE and "cases" in kwargs:
+                        kwargs["cases"] = [
+                            ([{"low": s[0], "high": (s[1] if len(s) > 1 else s[0])} for s in c[0]], c[1])
+                            for c in kwargs["cases"]
                         ]
-                if node.syntax_class is SourceSyntaxClass.USESTMT and "rename_pairs" in kwargs:
-                    kwargs["rename_pairs"] = [
-                        (p[0], p[1]) for p in kwargs["rename_pairs"]
-                    ]
-                if node.syntax_class is SourceSyntaxClass.POINTERSTMT and "pairs" in kwargs:
-                    kwargs["pairs"] = [
-                        {"pointer": p[0], "pointee": p[1], "dims": p[2]}
-                        for p in kwargs["pairs"]
-                    ]
-                if (node.syntax_class in (SourceSyntaxClass.SUBROUTINE, SourceSyntaxClass.FUNCTION)
-                        and "params" in kwargs):
-                    resolved_params: list[Any] = []
-                    alt_running = 0
-                    fv = _FIELD_VALUES.get()
-                    for p in kwargs["params"]:
-                        if isinstance(p, str) and fv is not None and p in fv[0]:
-                            resolved_params.append(fv[0][p])
-                            alt_running = max(alt_running, fv[1].get(p, alt_running))
-                        elif p == "*":
-                            alt_running += 1
-                            resolved_params.append({"type": "alt_return", "index": alt_running})
-                        elif isinstance(p, str):
-                            resolved_params.append({"type": "variable", "name": p.upper()})
+                    if sc is SourceSyntaxClass.SELECTTYPE and "branches" in kwargs:
+                        kwargs["branches"] = [
+                            {
+                                "guard": {
+                                    "kind": b[0],
+                                    "spec": b[1],
+                                    "rank": b[2],
+                                    "is_default": b[3],
+                                },
+                                "body": b[4],
+                            }
+                            for b in kwargs["branches"]
+                        ]
+                    if sc is SourceSyntaxClass.FORALLCONSTRUCT and "indices" in kwargs:
+                        kwargs["indices"] = [
+                            (idx[0], idx[1], idx[2], idx[3])
+                            for idx in kwargs["indices"]
+                        ]
+                    alloc_char_len = kwargs.pop("alloc_char_len", None)
+                    alloc_type = kwargs.pop("alloc_type", "")
+                    if sc is SourceSyntaxClass.ALLOCATE and length_selector_args is not None:
+                        tmp_kw: dict[str, Any] = {}
+                        _apply_length_selector(tmp_kw, *length_selector_args)
+                        if tmp_kw.get("length_name"):
+                            alloc_char_len = Identifier(name=tmp_kw["length_name"])
+                        elif tmp_kw.get("length_expr") is not None:
+                            alloc_char_len = tmp_kw["length_expr"]
+                        elif tmp_kw.get("length_deferred") or tmp_kw.get("length", 0) == -1:
+                            alloc_char_len = Literal(value=0, lit_type="INTEGER")
+                        elif tmp_kw.get("length", 0) > 0:
+                            alloc_char_len = Literal(value=tmp_kw["length"], lit_type="INTEGER")
+                        elif tmp_kw.get("length_specified"):
+                            alloc_char_len = Literal(value=0, lit_type="INTEGER")
                         else:
-                            resolved_params.append(p)
-                    kwargs["params"] = resolved_params
-                    if node.syntax_class is SourceSyntaxClass.SUBROUTINE:
-                        kwargs["alternate_returns"] = alt_running
-                if (node.syntax_class is SourceSyntaxClass.DECLARATION
+                            alloc_char_len = Literal(value=1, lit_type="INTEGER")
+                    if sc in (SourceSyntaxClass.DEALLOCATE, SourceSyntaxClass.ALLOCATE) and "allocations" in kwargs:
+                        if sc is SourceSyntaxClass.ALLOCATE:
+                            kwargs["allocations"] = [
+                                {"name": a[0], "shape": a[1], "target": a[2],
+                                 "char_len": alloc_char_len, "alloc_type": alloc_type}
+                                for a in kwargs["allocations"]
+                            ]
+                        else:
+                            kwargs["allocations"] = [
+                                {"name": a[0], "shape": a[1], "target": a[2]}
+                                for a in kwargs["allocations"]
+                            ]
+                    if sc is SourceSyntaxClass.USESTMT and "rename_pairs" in kwargs:
+                        kwargs["rename_pairs"] = [
+                            (p[0], p[1]) for p in kwargs["rename_pairs"]
+                        ]
+                    if sc is SourceSyntaxClass.POINTERSTMT and "pairs" in kwargs:
+                        kwargs["pairs"] = [
+                            {"pointer": p[0], "pointee": p[1], "dims": p[2]}
+                            for p in kwargs["pairs"]
+                        ]
+                    if (sc in (SourceSyntaxClass.SUBROUTINE, SourceSyntaxClass.FUNCTION)
+                            and "params" in kwargs):
+                        resolved_params: list[Any] = []
+                        alt_running = 0
+                        fv = _FIELD_VALUES.get()
+                        for p in kwargs["params"]:
+                            if isinstance(p, str) and fv is not None and p in fv[0]:
+                                resolved_params.append(fv[0][p])
+                                alt_running = max(alt_running, fv[1].get(p, alt_running))
+                            elif p == "*":
+                                alt_running += 1
+                                resolved_params.append({"type": "alt_return", "index": alt_running})
+                            elif isinstance(p, str):
+                                resolved_params.append({"type": "variable", "name": p.upper()})
+                            else:
+                                resolved_params.append(p)
+                        kwargs["params"] = resolved_params
+                        if sc is SourceSyntaxClass.SUBROUTINE:
+                            kwargs["alternate_returns"] = alt_running
+                    if sc is SourceSyntaxClass.INTERFACEBLOCK:
+                        if "proc_params" in kwargs and isinstance(kwargs["proc_params"], dict):
+                            kwargs["proc_params"] = {
+                                pn: [(item[0], list(item[1])) for item in plist]
+                                for pn, plist in kwargs["proc_params"].items()
+                            }
+                        if "uses" in kwargs and isinstance(kwargs["uses"], list):
+                            kwargs["uses"] = set(kwargs["uses"])
+                    if sc is SourceSyntaxClass.IOSTATEMENT and "extra_specs" in kwargs:
+                        extra = kwargs.pop("extra_specs")
+                        if isinstance(extra, dict):
+                            dc_fields = IoStatement.__dataclass_fields__
+                            for ek, ev in extra.items():
+                                if ek in dc_fields:
+                                    kwargs[ek] = ev
+                                else:
+                                    extra_io_attrs[ek] = ev
+                if (sc is SourceSyntaxClass.DECLARATION
                         and node.projection_source_file):
                     kwargs["source_file"] = node.projection_source_file
                 elif (source_file and "source_file" not in kwargs
-                      and node.syntax_class not in _EXPRESSION_SYNTAX_CLASSES
+                      and sc not in _EXPRESSION_SYNTAX_CLASSES
                       and isinstance(node_type, type) and issubclass(node_type, ASTNode)):
                     kwargs["source_file"] = source_file
-                if node.syntax_class is SourceSyntaxClass.INTERFACEBLOCK:
-                    if "proc_params" in kwargs and isinstance(kwargs["proc_params"], dict):
-                        kwargs["proc_params"] = {
-                            pn: [(item[0], list(item[1])) for item in plist]
-                            for pn, plist in kwargs["proc_params"].items()
-                        }
-                    if "uses" in kwargs and isinstance(kwargs["uses"], list):
-                        kwargs["uses"] = set(kwargs["uses"])
-                extra_io_attrs: dict[str, Any] = {}
-                if node.syntax_class is SourceSyntaxClass.IOSTATEMENT and "extra_specs" in kwargs:
-                    extra = kwargs.pop("extra_specs")
-                    if isinstance(extra, dict):
-                        dc_fields = IoStatement.__dataclass_fields__
-                        for ek, ev in extra.items():
-                            if ek in dc_fields:
-                                kwargs[ek] = ev
-                            else:
-                                extra_io_attrs[ek] = ev
                 projected = node_type(**kwargs)
                 for ek, ev in extra_io_attrs.items():
                     setattr(projected, ek, ev)
@@ -818,12 +839,12 @@ def _project_value(
                             projected.line = first_span.start_line
                         if not projected.col:
                             projected.col = first_span.start_column
-                    if source_file and node.syntax_class not in _EXPRESSION_SYNTAX_CLASSES:
+                    if source_file and sc not in _EXPRESSION_SYNTAX_CLASSES:
                         if not projected.source_file:
                             projected.source_file = source_file
                         if not projected.line:
                             projected.line = 1
-                if node.syntax_class is SourceSyntaxClass.DECLARATION:
+                if sc is SourceSyntaxClass.DECLARATION:
                     vt = str(kwargs.get("var_type", ""))
                     if vt == "CHARACTER" and kwargs.get("length", 0):
                         for vi in kwargs.get("variables", ()):

@@ -465,16 +465,57 @@ def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
         vtype = type(cur)
         if vtype in atoms:
             continue
-        if isinstance(cur, Enum):
-            atoms.add(vtype)
+        getters = dc_getters.get(vtype)
+        if getters is None and vtype not in dc_getters:
+            if isinstance(cur, Enum):
+                atoms.add(vtype)
+                continue
+            params = getattr(vtype, "__dataclass_params__", None)
+            if is_dataclass(vtype) and params is not None and params.frozen:
+                fnames = tuple(f.name for f in fields(vtype))
+                if not fnames:
+                    atoms.add(vtype)
+                    continue
+                if hasattr(vtype, "__slots__") and all(hasattr(vtype, n) for n in fnames):
+                    getters = tuple(getattr(vtype, n).__get__ for n in fnames)
+                else:
+                    getters = tuple(operator.attrgetter(n) for n in fnames)
+            dc_getters[vtype] = getters
+        if getters is not None:
+            obj_id = id(cur)
+            if obj_id in verified_ids:
+                continue
+            verified_ids.add(obj_id)
+            for getter in getters:
+                fval = getter(cur)
+                ftype = type(fval)
+                if ftype in atoms:
+                    continue
+                if ftype is tuple:
+                    if not fval:
+                        continue
+                    if len(fval) <= 4:
+                        for item in fval:
+                            itype = type(item)
+                            if itype in atoms:
+                                continue
+                            if (itype is tuple or itype is frozenset) and not item:
+                                continue
+                            if id(item) not in verified_ids:
+                                stack.append(item)
+                        continue
+                elif ftype is frozenset and not fval:
+                    continue
+                if id(fval) not in verified_ids:
+                    stack.append(fval)
             continue
-        if (vtype is tuple or vtype is frozenset) and not cur:
-            continue
-        obj_id = id(cur)
-        if obj_id in verified_ids:
-            continue
-        verified_ids.add(obj_id)
         if vtype is tuple or vtype is frozenset:
+            if not cur:
+                continue
+            obj_id = id(cur)
+            if obj_id in verified_ids:
+                continue
+            verified_ids.add(obj_id)
             for item in cur:
                 itype = type(item)
                 if itype in atoms:
@@ -483,27 +524,6 @@ def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
                     continue
                 if id(item) not in verified_ids:
                     stack.append(item)
-            continue
-        getters = dc_getters.get(vtype)
-        if getters is None and vtype not in dc_getters:
-            params = getattr(vtype, "__dataclass_params__", None)
-            if is_dataclass(vtype) and params is not None and params.frozen:
-                fnames = tuple(f.name for f in fields(vtype))
-                if hasattr(vtype, "__slots__") and all(hasattr(vtype, n) for n in fnames):
-                    getters = tuple(getattr(vtype, n).__get__ for n in fnames)
-                else:
-                    getters = tuple(operator.attrgetter(n) for n in fnames)
-            dc_getters[vtype] = getters
-        if getters is not None:
-            for getter in getters:
-                fval = getter(cur)
-                ftype = type(fval)
-                if ftype in atoms:
-                    continue
-                if (ftype is tuple or ftype is frozenset) and not fval:
-                    continue
-                if id(fval) not in verified_ids:
-                    stack.append(fval)
             continue
         raise TypeError(
             f"BoundProgram field contains mutable or non-frozen value: {vtype.__name__}"

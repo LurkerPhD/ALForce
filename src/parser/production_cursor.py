@@ -107,6 +107,15 @@ class ReadToken:
     def is_canonical(self) -> bool:
         return self.source_id is not None
 
+    @staticmethod
+    def _fast_ast(token: Token, lexeme: str) -> "ReadToken":
+        obj = object.__new__(ReadToken)
+        object.__setattr__(obj, "token", token)
+        object.__setattr__(obj, "lexeme", lexeme)
+        object.__setattr__(obj, "source_slices", ())
+        object.__setattr__(obj, "source_id", None)
+        return obj
+
 
 @dataclass(frozen=True, slots=True)
 class SourceArmPathEntry:
@@ -187,7 +196,7 @@ class AstOnlyTokenInput:
         else:
             self._read_tokens.extend(
                 [None] * (len(self.tokens) - len(self._read_tokens)))
-        cached = ReadToken(token, _ast_lexeme(token))
+        cached = ReadToken._fast_ast(token, _ast_lexeme(token))
         self._read_tokens[position] = cached
         return cached
 
@@ -341,11 +350,19 @@ class BranchCursor:
         if self.returns is None:
             cur = self.current
             inp = cur.input
+            pos = cur.position
             if isinstance(inp, CanonicalSourceInput):
-                pos = cur.position
                 items = inp.items
                 return items[pos] if pos < len(items) else None
-            return cur.peek()
+            tokens = inp.tokens
+            if pos >= len(tokens):
+                return None
+            rt = inp._read_tokens
+            if pos < len(rt):
+                cached = rt[pos]
+                if cached is not None and cached.token is tokens[pos]:
+                    return cached
+            return inp.read_token_at(pos)
         return self._normalized().current.peek()
 
     @staticmethod

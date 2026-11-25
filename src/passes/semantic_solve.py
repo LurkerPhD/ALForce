@@ -2095,15 +2095,14 @@ class SemanticSolvePass(Pass):
                     collected_call = None
             if collected_call is not None:
                 grouped_actuals: list[tuple[str | None, list[NodeID]]] = []
-                def collect_actual(item: object) -> None:
-                    if isinstance(item, SourceActual):
-                        keyword = item.keyword.spelling.lower() if isinstance(item.keyword, ActualKeywordToken) else None
-                        grouped_actuals.append((keyword, list(source_actual_nodes(item))))
-                    elif isinstance(item, SourceSequenceValue):
-                        for sequence_item in item.items:
-                            collect_actual(sequence_item)
-                for actual_item in source_field(node, "actuals"):
-                    collect_actual(actual_item)
+                act_stack: list[object] = list(reversed(source_field(node, "actuals")))
+                while act_stack:
+                    actual_item = act_stack.pop()
+                    if isinstance(actual_item, SourceActual):
+                        keyword = actual_item.keyword.spelling.lower() if isinstance(actual_item.keyword, ActualKeywordToken) else None
+                        grouped_actuals.append((keyword, list(source_actual_nodes(actual_item))))
+                    elif isinstance(actual_item, SourceSequenceValue):
+                        act_stack.extend(reversed(actual_item.items))
                 stmt_func = next((sf for sf in builder.stmt_funcs()
                                   if sf.scope_id == scope_id and sf.name == low_fn), None)
                 if stmt_func is not None and (len(grouped_actuals) != len(stmt_func.dummy_entities)
@@ -3900,12 +3899,14 @@ class SemanticSolvePass(Pass):
                            for sf in builder.stmt_funcs()):
                         _emit_conf(CellKey(child_id, "R4", "stmt_func_call"), "E_CONFLICT",
                                    "statement function cannot be invoked by CALL", node_id=child_id)
-                def solve_actual(item: object) -> None:
+                act_solve_stack: list[object] = list(reversed(source_field(stmt, "actuals")))
+                while act_solve_stack:
+                    item = act_solve_stack.pop()
                     if isinstance(item, SourceActual):
                         if isinstance(item.value, GuardedExpressionActual):
-                            solve_actual(item.value.choice)
+                            act_solve_stack.append(item.value.choice)
                         else:
-                            solve_actual(SourceChild(item.value.expression_node))
+                            act_solve_stack.append(SourceChild(item.value.expression_node))
                     elif isinstance(item, SourceChild):
                         actual_source = builder.source_node(item.node_id)
                         actual_path = actual_source.node_id.structural_path
@@ -3916,17 +3917,13 @@ class SemanticSolvePass(Pass):
                             _emit_conf(CellKey(item.node_id, "R4", "stmt_func_actual"), "E_CONFLICT",
                                        "statement function cannot be passed as an actual argument",
                                        node_id=item.node_id)
-                            return
+                            continue
                         solve_expr_fact(item.node_id, scope_id, local_types)
                     elif isinstance(item, SourceChoice):
-                        for alternative in item.alternatives:
-                            for choice_item in alternative.items:
-                                solve_actual(choice_item)
+                        for alternative in reversed(item.alternatives):
+                            act_solve_stack.extend(reversed(alternative.items))
                     elif isinstance(item, SourceSequenceValue):
-                        for sequence_item in item.items:
-                            solve_actual(sequence_item)
-                for item in source_field(stmt, "actuals"):
-                    solve_actual(item)
+                        act_solve_stack.extend(reversed(item.items))
                 called_via_fld = source_single_field(stmt, "called_via")
                 if isinstance(called_via_fld, SourceChild):
                     sub_name = source_scalar_str(stmt, "name").strip().lower()

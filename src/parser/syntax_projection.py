@@ -407,6 +407,7 @@ def project_guarded_syntax(
     slot_sink: Callable[..., None] | None = None,
     active_guard: Any = None,
     active_arm_path: tuple[Any, ...] = (),
+    record_expr_slots: bool = True,
 ) -> Any:
     """Project a ProductionMachine result preserving SyntaxChoice as guarded choices."""
     if type(value) is StatementProductionResult:
@@ -415,6 +416,7 @@ def project_guarded_syntax(
                 project_guarded_syntax(
                     item, choice_factory=choice_factory, source_file=source_file,
                     slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path,
+                    record_expr_slots=record_expr_slots,
                 )
                 for item in cast(SyntaxSequence, value.value).items
             )
@@ -424,6 +426,7 @@ def project_guarded_syntax(
             value.value, allow_nested_choice=True,
             choice_factory=choice_factory, source_file=source_file,
             slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path,
+            record_expr_slots=record_expr_slots,
         )
     return _project_value(
         cast(SyntaxBuildValue, value),
@@ -433,6 +436,7 @@ def project_guarded_syntax(
         slot_sink=slot_sink,
         active_guard=active_guard,
         active_arm_path=active_arm_path,
+        record_expr_slots=record_expr_slots,
     )
 
 
@@ -588,6 +592,76 @@ _NON_TYPE_DECLS = frozenset({
 })
 
 
+_LEAF_SENTINEL = object()
+
+
+def _project_leaf_ast(val: Any) -> Any:
+    """Project simple leaf AST values without pushing onto the work stack (AST-only mode)."""
+    vt = type(val)
+    if vt is SyntaxScalar:
+        return val.value
+    if vt is SyntaxAbsent:
+        return None
+    if vt is SyntaxTokenValue:
+        return val.value
+    if vt is SyntaxNameSyntax:
+        tok = val.token
+        return tok.value.lower() if tok.kind is TokenKind.KEYWORD else tok.value
+    if vt is SyntaxNode:
+        sc = val.syntax_class
+        if sc is SourceSyntaxClass.IDENTIFIER and len(val.fields) == 1:
+            f0 = val.fields[0]
+            if f0.key == "name":
+                fv = f0.value
+                if type(fv) is SyntaxNameSyntax:
+                    tok = fv.token
+                    res = Identifier(name=tok.value.lower() if tok.kind is TokenKind.KEYWORD else tok.value)
+                elif type(fv) is SyntaxScalar and isinstance(fv.value, str):
+                    res = Identifier(name=fv.value)
+                else:
+                    return _LEAF_SENTINEL
+                if val.source_tokens:
+                    sp = val.source_tokens[0].origin.source_span
+                    res.line = sp.start_line
+                    res.col = sp.start_column
+                return res
+        elif sc is SourceSyntaxClass.LITERAL:
+            lv: Any = None
+            lt: Any = None
+            lr: Any = None
+            lk: Any = None
+            ok = True
+            for f in val.fields:
+                fk = f.key
+                if fk == "value":
+                    lv = f.value
+                elif fk == "lit_type":
+                    lt = f.value
+                elif fk == "raw":
+                    lr = f.value
+                elif fk == "kind_syntax":
+                    lk = f.value
+                else:
+                    ok = False
+                    break
+            if (ok and type(lt) is SyntaxScalar and isinstance(lt.value, str)
+                    and lt.value not in ("COMPLEX", "DOUBLE_COMPLEX")
+                    and type(lv) is SyntaxScalar
+                    and (lk is None or type(lk) is NoKindSuffix)
+                    and (lr is None or type(lr) is SyntaxAbsent or type(lr) is SyntaxScalar)):
+                res_lit = Literal(
+                    value=lv.value,
+                    lit_type=lt.value,
+                    raw=cast(str, lr.value if type(lr) is SyntaxScalar else None),
+                )
+                if val.source_tokens:
+                    sp = val.source_tokens[0].origin.source_span
+                    res_lit.line = sp.start_line
+                    res_lit.col = sp.start_column
+                return res_lit
+    return _LEAF_SENTINEL
+
+
 def _project_value(
     value: SyntaxBuildValue,
     *,
@@ -600,7 +674,9 @@ def _project_value(
     slot_sink: Callable[..., None] | None = None,
     active_guard: Any = None,
     active_arm_path: tuple[Any, ...] = (),
+    record_expr_slots: bool = True,
 ) -> ASTNode | Any | None:
+    expr_sink = slot_sink if record_expr_slots else None
     work: list[tuple[SyntaxBuildValue | SelectorProductionResult, bool, bool, Any, bool]] = [
         (value, allow_nested_choice, False, None, False),
     ]
@@ -621,8 +697,8 @@ def _project_value(
                     first_span = node_obj.source_tokens[0].origin.source_span
                     bin_p.line = first_span.start_line
                     bin_p.col = first_span.start_column
-                if slot_sink is not None and not in_expr:
-                    slot_sink("expr", bin_p, node_obj, active_guard, active_arm_path, None, None)
+                if expr_sink is not None and not in_expr:
+                    expr_sink("expr", bin_p, node_obj, active_guard, active_arm_path, None, None)
                 projected = bin_p
             elif kind == "unaryop":
                 node_obj, op_s = metadata
@@ -631,8 +707,8 @@ def _project_value(
                     first_span = node_obj.source_tokens[0].origin.source_span
                     un_p.line = first_span.start_line
                     un_p.col = first_span.start_column
-                if slot_sink is not None and not in_expr:
-                    slot_sink("expr", un_p, node_obj, active_guard, active_arm_path, None, None)
+                if expr_sink is not None and not in_expr:
+                    expr_sink("expr", un_p, node_obj, active_guard, active_arm_path, None, None)
                 projected = un_p
             elif kind == "arrayref":
                 node_obj, name_s, idx_seq = metadata
@@ -642,8 +718,8 @@ def _project_value(
                     first_span = node_obj.source_tokens[0].origin.source_span
                     ar_p.line = first_span.start_line
                     ar_p.col = first_span.start_column
-                if slot_sink is not None and not in_expr and id(node_obj) not in lhs_member_array_ids:
-                    slot_sink(
+                if expr_sink is not None and not in_expr and id(node_obj) not in lhs_member_array_ids:
+                    expr_sink(
                         "expr_list", ar_p.indices, idx_seq,
                         active_guard, active_arm_path, ar_p, "indices",
                     )
@@ -657,8 +733,8 @@ def _project_value(
                     first_span = node_obj.source_tokens[0].origin.source_span
                     fc_p.line = first_span.start_line
                     fc_p.col = first_span.start_column
-                if slot_sink is not None and not in_expr:
-                    slot_sink("expr", fc_p, node_obj, active_guard, active_arm_path, None, None)
+                if expr_sink is not None and not in_expr:
+                    expr_sink("expr", fc_p, node_obj, active_guard, active_arm_path, None, None)
                 projected = fc_p
             elif kind == "assign":
                 node_obj, is_assign_s, lbl_v, line_v, col_v = metadata
@@ -743,8 +819,8 @@ def _project_value(
                     first_span = node_obj.source_tokens[0].origin.source_span
                     ac_p.line = first_span.start_line
                     ac_p.col = first_span.start_column
-                if slot_sink is not None and not in_expr:
-                    slot_sink("expr", ac_p, node_obj, active_guard, active_arm_path, None, None)
+                if expr_sink is not None and not in_expr:
+                    expr_sink("expr", ac_p, node_obj, active_guard, active_arm_path, None, None)
                 projected = ac_p
             elif kind == "iostmt":
                 (node_obj, io_t, has_unit, has_io_list, fmt_s, fmt_l,
@@ -810,7 +886,8 @@ def _project_value(
                 if slot_sink is not None and not in_expr and type(dim_seq) is SyntaxSequence and vi_p.dimension:
                     _project_dim_slots(
                         dim_seq, vi_p.dimension, vi_p, "dimension", (),
-                        slot_sink, active_guard, active_arm_path, source_file,
+                        expr_sink if expr_sink is not None else (lambda *a, **kw: None),
+                        active_guard, active_arm_path, source_file,
                     )
                 projected = vi_p
             elif kind == "sequence":
@@ -852,18 +929,18 @@ def _project_value(
                 }
                 if keywords:
                     projected["keyword_args"] = keywords
-                if slot_sink is not None and not in_expr:
+                if expr_sink is not None and not in_expr:
                     if is_lhs_target and type(fields["indices"]) is SyntaxSequence:
                         actual_seq = SyntaxActualArgumentSequence(tuple(
                             ActualArgumentProductionResult(it, SyntaxAbsent(), False)
                             for it in fields["indices"].items
                         ))
-                        slot_sink(
+                        expr_sink(
                             "expr_list", projected["indices"], actual_seq,
                             active_guard, active_arm_path, projected, "indices",
                         )
                     else:
-                        slot_sink("expr", projected, current, active_guard, active_arm_path, None, None)
+                        expr_sink("expr", projected, current, active_guard, active_arm_path, None, None)
             else:
                 node, fields, node_type, keys, complex_value, slot_vals, pending_indices = metadata
                 for p_idx, p_val in zip(pending_indices, children):
@@ -1124,24 +1201,27 @@ def _project_value(
                 if slot_sink is not None and not in_expr:
                     if (node.syntax_class is SourceSyntaxClass.ARRAYREF
                             and type(fields.get("indices")) is SyntaxActualArgumentSequence):
-                        slot_sink(
-                            "expr_list", projected.indices, fields["indices"],
-                            active_guard, active_arm_path, projected, "indices",
-                        )
+                        if expr_sink is not None:
+                            expr_sink(
+                                "expr_list", projected.indices, fields["indices"],
+                                active_guard, active_arm_path, projected, "indices",
+                            )
                     elif node.syntax_class is SourceSyntaxClass.ARRAYREF and id(node) in lhs_member_array_ids:
                         pass
                     elif node.syntax_class in _EXPRESSION_SYNTAX_CLASSES and (
                             node.syntax_class is not SourceSyntaxClass.LITERAL or bool(node.source_tokens)):
-                        slot_sink("expr", projected, node, active_guard, active_arm_path, None, None)
+                        if expr_sink is not None:
+                            expr_sink("expr", projected, node, active_guard, active_arm_path, None, None)
                     elif (node.syntax_class is SourceSyntaxClass.STOP
                             and "message_expr" in fields):
-                        msg_node = fields["message_expr"]
-                        msg_proj = _project_value(
-                            msg_node, allow_nested_choice=False, source_file=source_file)
-                        slot_sink(
-                            "expr", msg_proj, msg_node,
-                            active_guard, active_arm_path, projected, "message",
-                        )
+                        if expr_sink is not None:
+                            msg_node = fields["message_expr"]
+                            msg_proj = _project_value(
+                                msg_node, allow_nested_choice=False, source_file=source_file)
+                            expr_sink(
+                                "expr", msg_proj, msg_node,
+                                active_guard, active_arm_path, projected, "message",
+                            )
                     elif node.syntax_class is SourceSyntaxClass.ALLOCATE:
                         ls = fields.get("length_selector")
                         if type(ls) is SelectorProductionResult and length_selector_args is not None:
@@ -1155,12 +1235,13 @@ def _project_value(
                                 source_paths=_selector_source_paths(ls, active_arm_path),
                             )
                     elif node.syntax_class in (SourceSyntaxClass.ASSIGNMENT, SourceSyntaxClass.POINTERASSIGNMENT):
-                        val_node = fields.get("value")
-                        if type(val_node) is SyntaxChoice:
-                            slot_sink(
-                                "expr", projected.value, val_node,
-                                active_guard, active_arm_path, None, None,
-                            )
+                        if expr_sink is not None:
+                            val_node = fields.get("value")
+                            if type(val_node) is SyntaxChoice:
+                                expr_sink(
+                                    "expr", projected.value, val_node,
+                                    active_guard, active_arm_path, None, None,
+                                )
                     elif node.syntax_class is SourceSyntaxClass.IOSTATEMENT:
                         owned_map = fields.get("owned_spec_exprs")
                         if type(owned_map) is SyntaxMapping:
@@ -1169,10 +1250,11 @@ def _project_value(
                                 sproj = _project_value(
                                     snode, allow_nested_choice=False, source_file=source_file)
                                 setattr(projected, skey, ast_node_to_dict(sproj))
-                                slot_sink(
-                                    "expr", sproj, snode,
-                                    active_guard, active_arm_path, projected, skey,
-                                )
+                                if expr_sink is not None:
+                                    expr_sink(
+                                        "expr", sproj, snode,
+                                        active_guard, active_arm_path, projected, skey,
+                                    )
                     elif node.syntax_class is SourceSyntaxClass.FUNCTION:
                         rks = fields.get("return_kind_selector")
                         if type(rks) is SelectorProductionResult:
@@ -1228,6 +1310,7 @@ def _project_value(
                                         )
                         pdims_map = fields.get("proc_param_dims")
                         if type(pdims_map) is SyntaxMapping and isinstance(projected.proc_param_dims, dict):
+                            sink_d = expr_sink if expr_sink is not None else (lambda *a, **kw: None)
                             for pname, pdict_val in pdims_map.entries:
                                 if type(pdict_val) is not SyntaxMapping or pname not in projected.proc_param_dims:
                                     continue
@@ -1237,14 +1320,15 @@ def _project_value(
                                     _project_dim_slots(
                                         shape_seq, projected.proc_param_dims[pname][dname],
                                         projected, "proc_param_dims", (pname, dname),
-                                        slot_sink, active_guard, active_arm_path, source_file,
+                                        sink_d, active_guard, active_arm_path, source_file,
                                     )
                     elif node.syntax_class in (SourceSyntaxClass.TYPEMEMBER, SourceSyntaxClass.VARIABLEINFO):
                         dim_seq = fields.get("dimension")
                         if type(dim_seq) is SyntaxSequence and getattr(projected, "dimension", None):
                             _project_dim_slots(
                                 dim_seq, projected.dimension, projected, "dimension", (),
-                                slot_sink, active_guard, active_arm_path, source_file,
+                                expr_sink if expr_sink is not None else (lambda *a, **kw: None),
+                                active_guard, active_arm_path, source_file,
                             )
                         ks = fields.get("kind_selector")
                         if type(ks) is SelectorProductionResult:
@@ -1271,7 +1355,8 @@ def _project_value(
                         if type(dim_seq) is SyntaxSequence and getattr(projected, "dimension", None):
                             _project_dim_slots(
                                 dim_seq, projected.dimension, projected, "dimension", (),
-                                slot_sink, active_guard, active_arm_path, source_file,
+                                expr_sink if expr_sink is not None else (lambda *a, **kw: None),
+                                active_guard, active_arm_path, source_file,
                             )
                         ks = fields.get("kind_selector")
                         if type(ks) is SelectorProductionResult:
@@ -1365,15 +1450,54 @@ def _project_value(
             work.extend((value, allow_choice, False, None, in_expr)
                         for _key, value in reversed(current.entries))
         elif type(current) is SyntaxSequence:
+            items = current.items
+            if not items:
+                results.append([])
+                continue
+            if expr_sink is None:
+                seq_out: list[Any] = []
+                all_leaf = True
+                for item in items:
+                    leaf = _project_leaf_ast(item)
+                    if leaf is _LEAF_SENTINEL:
+                        all_leaf = False
+                        break
+                    seq_out.append(leaf)
+                if all_leaf:
+                    results.append(seq_out)
+                    continue
             work.append((current, allow_choice, True,
-                         ("sequence", len(current.items), None), in_expr))
+                         ("sequence", len(items), None), in_expr))
             work.extend((item, allow_choice, False, None, in_expr)
-                        for item in reversed(current.items))
+                        for item in reversed(items))
         elif type(current) is SyntaxActualArgumentSequence:
+            aitems = current.items
+            if not aitems:
+                results.append(([], [], [], []))
+                continue
+            if expr_sink is None:
+                a_out: list[Any] = []
+                all_leaf = True
+                for ait in aitems:
+                    leaf = _project_leaf_ast(ait.expression)
+                    if leaf is _LEAF_SENTINEL:
+                        all_leaf = False
+                        break
+                    a_out.append(leaf)
+                if all_leaf:
+                    keywords = [
+                        [item.keyword.token.value, index]
+                        for index, item in enumerate(aitems)
+                        if isinstance(item.keyword, SyntaxNameSyntax)
+                    ]
+                    parens = [index for index, item in enumerate(aitems) if item.parenthesized]
+                    by_val = [index for index, item in enumerate(aitems) if isinstance(item.by_val, SyntaxTokenValue)]
+                    results.append((a_out, keywords, parens, by_val))
+                    continue
             work.append((current, allow_choice, True,
-                         ("actuals", len(current.items), None), in_expr))
+                         ("actuals", len(aitems), None), in_expr))
             work.extend((item.expression, allow_choice, False, None, in_expr)
-                        for item in reversed(current.items))
+                        for item in reversed(aitems))
         elif type(current) is SyntaxNode:
             sc = current.syntax_class
             if sc is SourceSyntaxClass.IDENTIFIER and len(current.fields) == 1:
@@ -1388,8 +1512,8 @@ def _project_value(
                             first_span = current.source_tokens[0].origin.source_span
                             projected_id.line = first_span.start_line
                             projected_id.col = first_span.start_column
-                        if slot_sink is not None and not in_expr:
-                            slot_sink("expr", projected_id, current, active_guard, active_arm_path, None, None)
+                        if expr_sink is not None and not in_expr:
+                            expr_sink("expr", projected_id, current, active_guard, active_arm_path, None, None)
                         results.append(projected_id)
                         continue
                     if type(name_fv) is SyntaxScalar and isinstance(name_fv.value, str):
@@ -1398,8 +1522,8 @@ def _project_value(
                             first_span = current.source_tokens[0].origin.source_span
                             projected_id.line = first_span.start_line
                             projected_id.col = first_span.start_column
-                        if slot_sink is not None and not in_expr:
-                            slot_sink("expr", projected_id, current, active_guard, active_arm_path, None, None)
+                        if expr_sink is not None and not in_expr:
+                            expr_sink("expr", projected_id, current, active_guard, active_arm_path, None, None)
                         results.append(projected_id)
                         continue
             if sc is SourceSyntaxClass.LITERAL:
@@ -1438,14 +1562,26 @@ def _project_value(
                         first_span = current.source_tokens[0].origin.source_span
                         projected_lit.line = first_span.start_line
                         projected_lit.col = first_span.start_column
-                        if slot_sink is not None and not in_expr:
-                            slot_sink("expr", projected_lit, current, active_guard, active_arm_path, None, None)
+                        if expr_sink is not None and not in_expr:
+                            expr_sink("expr", projected_lit, current, active_guard, active_arm_path, None, None)
                     results.append(projected_lit)
                     continue
             if sc is SourceSyntaxClass.BINARYOP and len(current.fields) == 3:
                 f0, f1, f2 = current.fields
                 if (f0.key == "op" and f1.key == "left" and f2.key == "right"
                         and type(f0.value) is SyntaxScalar):
+                    if expr_sink is None:
+                        l_leaf = _project_leaf_ast(f1.value)
+                        if l_leaf is not _LEAF_SENTINEL:
+                            r_leaf = _project_leaf_ast(f2.value)
+                            if r_leaf is not _LEAF_SENTINEL:
+                                bin_p = BinaryOp(op=cast(str, f0.value.value), left=l_leaf, right=r_leaf)
+                                if current.source_tokens:
+                                    first_span = current.source_tokens[0].origin.source_span
+                                    bin_p.line = first_span.start_line
+                                    bin_p.col = first_span.start_column
+                                results.append(bin_p)
+                                continue
                     work.append((current, allow_choice, True,
                                  ("binop", 2, (current, f0.value.value)), in_expr))
                     work.append((f2.value, allow_choice, False, None, True))
@@ -1455,10 +1591,34 @@ def _project_value(
                 f0, f1 = current.fields
                 if (f0.key == "op" and f1.key == "operand"
                         and type(f0.value) is SyntaxScalar):
+                    if expr_sink is None:
+                        op_leaf = _project_leaf_ast(f1.value)
+                        if op_leaf is not _LEAF_SENTINEL:
+                            un_p = UnaryOp(op=cast(str, f0.value.value), operand=op_leaf)
+                            if current.source_tokens:
+                                first_span = current.source_tokens[0].origin.source_span
+                                un_p.line = first_span.start_line
+                                un_p.col = first_span.start_column
+                            results.append(un_p)
+                            continue
                     work.append((current, allow_choice, True,
                                  ("unaryop", 1, (current, f0.value.value)), in_expr))
                     work.append((f1.value, allow_choice, False, None, True))
                     continue
+            if sc is SourceSyntaxClass.MEMBERACCESS and len(current.fields) == 2:
+                f0, f1 = current.fields
+                if (f0.key == "target" and f1.key == "member"
+                        and type(f1.value) is SyntaxScalar):
+                    if expr_sink is None:
+                        t_leaf = _project_leaf_ast(f0.value)
+                        if t_leaf is not _LEAF_SENTINEL:
+                            ma_p = MemberAccess(target=t_leaf, member=cast(str, f1.value.value))
+                            if current.source_tokens:
+                                first_span = current.source_tokens[0].origin.source_span
+                                ma_p.line = first_span.start_line
+                                ma_p.col = first_span.start_column
+                            results.append(ma_p)
+                            continue
             if sc is SourceSyntaxClass.ARRAYREF and len(current.fields) == 2:
                 f0, f1 = current.fields
                 if (f0.key == "name" and f1.key == "indices"
@@ -1920,7 +2080,7 @@ def _project_value(
                     if has_unit:
                         work.append((io_unit, allow_choice, False, None, in_expr))
                     continue
-            if (sc is SourceSyntaxClass.DECLARATION and slot_sink is None
+            if (sc is SourceSyntaxClass.DECLARATION and expr_sink is None
                     and 10 <= len(current.fields) <= 22):
                 vt = ""
                 kv = 0
@@ -2005,7 +2165,7 @@ def _project_value(
                     work.append((current, allow_choice, True, ("arrayctor", 1, current), in_expr))
                     work.append((f0.value, allow_choice, False, None, True))
                     continue
-            if sc is SourceSyntaxClass.STOP and slot_sink is None and 2 <= len(current.fields) <= 6:
+            if sc is SourceSyntaxClass.STOP and expr_sink is None and 2 <= len(current.fields) <= 6:
                 msg_s = ""
                 lbl_v = 0
                 line_v = 0

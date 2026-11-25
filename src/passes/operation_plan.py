@@ -684,35 +684,34 @@ class OperationPlanPass(Pass):
 
         def source_actuals(node_id: NodeID) -> list[SourceActual]:
             result: list[SourceActual] = []
-            def collect(item: object) -> None:
+            stack: list[object] = list(reversed(source_field(builder.source_node(node_id), "actuals")))
+            while stack:
+                item = stack.pop()
                 if isinstance(item, SourceActual):
                     result.append(item)
                 elif isinstance(item, SourceSequenceValue):
-                    for child in item.items:
-                        collect(child)
-            for item in source_field(builder.source_node(node_id), "actuals"):
-                collect(item)
+                    stack.extend(reversed(item.items))
             return result
 
         def alternate_labels(node_id: NodeID) -> tuple[int, ...]:
             labels: list[int] = []
-            def collect(item: object) -> None:
+            stack: list[object] = list(reversed(source_field(builder.source_node(node_id), "alternate_return_labels")))
+            while stack:
+                item = stack.pop()
                 if isinstance(item, SourceScalarValue) and isinstance(item.value, int):
                     labels.append(item.value)
                 elif isinstance(item, SourceSequenceValue):
-                    for child in item.items:
-                        collect(child)
-            for item in source_field(builder.source_node(node_id), "alternate_return_labels"):
-                collect(item)
+                    stack.extend(reversed(item.items))
             return tuple(labels)
 
         construct_assoc_names_by_origin: dict[object, set[str]] = {}
         _seen_assoc_walk: set[NodeID] = set()
-
-        def _collect_assoc_names(val: object) -> None:
+        _assoc_stack: list[object] = [SourceChild(node_id=_u.unit_node_id) for _u in builder.units()]
+        while _assoc_stack:
+            val = _assoc_stack.pop()
             if isinstance(val, SourceChild):
                 if val.node_id in _seen_assoc_walk or not builder.has_source_node(val.node_id):
-                    return
+                    continue
                 _seen_assoc_walk.add(val.node_id)
                 _sn = builder.source_node(val.node_id)
                 _sp = _sn.node_id.structural_path
@@ -728,29 +727,23 @@ class OperationPlanPass(Pass):
                             if _an:
                                 construct_assoc_names_by_origin.setdefault(_sn.node_id.origin.file_id, set()).add(_an)
                 for _fld in _sn.fields:
-                    for _it in _fld.items:
-                        _collect_assoc_names(_it)
+                    _assoc_stack.extend(_fld.items)
             elif hasattr(val, "source_order"):
                 for _bi in getattr(val, "source_order"):
                     if hasattr(_bi, "child"):
-                        _collect_assoc_names(getattr(_bi, "child"))
+                        _assoc_stack.append(getattr(_bi, "child"))
             elif isinstance(val, SourceSequenceValue):
-                for _it in val.items:
-                    _collect_assoc_names(_it)
+                _assoc_stack.extend(val.items)
             elif isinstance(val, SourceChoice):
                 for _alt in val.alternatives:
-                    for _it in _alt.items:
-                        _collect_assoc_names(_it)
+                    _assoc_stack.extend(_alt.items)
             elif isinstance(val, SourceFieldValueChoice):
                 for _valt in val.alternatives:
-                    _collect_assoc_names(_valt.value)
+                    _assoc_stack.append(_valt.value)
             elif hasattr(val, "entries") and isinstance(getattr(val, "entries"), tuple):
                 for _ent in getattr(val, "entries"):
                     if hasattr(_ent, "value"):
-                        _collect_assoc_names(getattr(_ent, "value"))
-
-        for _u in builder.units():
-            _collect_assoc_names(SourceChild(node_id=_u.unit_node_id))
+                        _assoc_stack.append(getattr(_ent, "value"))
 
         invalid_subdomains_by_node: dict[NodeID, list[GuardID]] = {}
         for _inv_rec in builder.invalid_subdomains():
@@ -1562,38 +1555,40 @@ class OperationPlanPass(Pass):
         unit_scope_by_node = {u.unit_node_id: u.unit_scope for u in builder.units()}
         node_to_unit_scope: dict[NodeID, ScopeID] = {}
 
-        def _index_unit_nodes(val: object, cur_scope: ScopeID) -> None:
+        _idx_stack: list[tuple[object, ScopeID]] = [
+            (SourceChild(node_id=_u.unit_node_id), _u.unit_scope)
+            for _u in builder.units()
+            if _u.unit_node_id not in node_to_unit_scope
+        ]
+        while _idx_stack:
+            val, cur_scope = _idx_stack.pop()
             if isinstance(val, SourceChild):
                 if not builder.has_source_node(val.node_id):
-                    return
+                    continue
                 next_scope = unit_scope_by_node.get(val.node_id, cur_scope)
                 node_to_unit_scope[val.node_id] = next_scope
                 _sn = builder.source_node(val.node_id)
                 for _fld in _sn.fields:
                     for _it in _fld.items:
-                        _index_unit_nodes(_it, next_scope)
+                        _idx_stack.append((_it, next_scope))
             elif hasattr(val, "source_order"):
                 for _bi in getattr(val, "source_order"):
                     if hasattr(_bi, "child"):
-                        _index_unit_nodes(getattr(_bi, "child"), cur_scope)
+                        _idx_stack.append((getattr(_bi, "child"), cur_scope))
             elif isinstance(val, SourceSequenceValue):
                 for _it in val.items:
-                    _index_unit_nodes(_it, cur_scope)
+                    _idx_stack.append((_it, cur_scope))
             elif isinstance(val, SourceChoice):
                 for _alt in val.alternatives:
                     for _it in _alt.items:
-                        _index_unit_nodes(_it, cur_scope)
+                        _idx_stack.append((_it, cur_scope))
             elif isinstance(val, SourceFieldValueChoice):
                 for _valt in val.alternatives:
-                    _index_unit_nodes(_valt.value, cur_scope)
+                    _idx_stack.append((_valt.value, cur_scope))
             elif hasattr(val, "entries") and isinstance(getattr(val, "entries"), tuple):
                 for _ent in getattr(val, "entries"):
                     if hasattr(_ent, "value"):
-                        _index_unit_nodes(getattr(_ent, "value"), cur_scope)
-
-        for _u in builder.units():
-            if _u.unit_node_id not in node_to_unit_scope:
-                _index_unit_nodes(SourceChild(node_id=_u.unit_node_id), _u.unit_scope)
+                        _idx_stack.append((getattr(_ent, "value"), cur_scope))
 
         for nid, tgv in expr_type_map.items():
             if nid in call_plan_nodes or not builder.has_source_node(nid):

@@ -1334,14 +1334,15 @@ class FortranLexer:
                 if _hol_i is not None:
                     i = _hol_i
                     continue
-            radix = self._lex_radix_literal(text, i, line, col, ("Z", "X"), TokenKind.HEX_LIT)
-            if radix is None:
-                radix = self._lex_radix_literal(text, i, line, col, ("O",), TokenKind.OCTAL_LIT)
-            if radix is None:
-                radix = self._lex_radix_literal(text, i, line, col, ("B",), TokenKind.BINARY_LIT)
-            if radix is not None:
-                i = radix
-                continue
+            if c in "zZxXoObB" and i + 1 < len(text) and text[i + 1] in "'\"":
+                radix = self._lex_radix_literal(text, i, line, col, ("Z", "X"), TokenKind.HEX_LIT)
+                if radix is None:
+                    radix = self._lex_radix_literal(text, i, line, col, ("O",), TokenKind.OCTAL_LIT)
+                if radix is None:
+                    radix = self._lex_radix_literal(text, i, line, col, ("B",), TokenKind.BINARY_LIT)
+                if radix is not None:
+                    i = radix
+                    continue
             # Numbers (integer, real, double)
             if c.isdigit() or (c == "." and i + 1 < len(text) and text[i + 1].isdigit()):
                 tok, end_pos = self._lex_number(text, i, line, col)
@@ -1352,10 +1353,11 @@ class FortranLexer:
             if c.isalpha() or c == "_":
                 i = self._lex_identifier(text, i, line, col)
                 continue
-            dotted = self._lex_dotted_operator(text, i, line, col)
-            if dotted is not None:
-                i = dotted
-                continue
+            if c == ".":
+                dotted = self._lex_dotted_operator(text, i, line, col)
+                if dotted is not None:
+                    i = dotted
+                    continue
             op = self._lex_operator(text, i, line, col)
             if op is not None:
                 i = op

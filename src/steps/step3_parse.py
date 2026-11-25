@@ -153,7 +153,7 @@ def _parse_file_worker_live(
     source_references = _source_syntax_references(
         source_program_data, native_slot_sources, syntax_program.items,
         native_type_selector_sources, native_expression_list_sources,
-        source_program.guard_domain)
+        source_program.guard_domain, source_program=source_program)
     has_guarded_choices = any(
         isinstance(item, GuardedSyntaxChoice) for item in syntax_program.items)
     result: dict[str, Any]
@@ -344,6 +344,10 @@ def _copy_sequences(item: Any) -> Any:
     return item
 
 
+_PRIMITIVE_WALK_TYPES = frozenset((type(None), str, int, float, bool, bytes))
+_DC_WALK_FIELDS: dict[type, tuple[str, ...] | None] = {}
+
+
 def collect_visible_slot_paths(
     roots: tuple[Any, ...],
     owned_by_id: dict[int, list[tuple[Any, str, tuple[str | int, ...], dict[str, Any]]]],
@@ -356,80 +360,146 @@ def collect_visible_slot_paths(
     native_interface_ref_paths: dict[tuple[str | int, ...], tuple],
 ) -> None:
     from src.hir.source_model import SourceFieldValueChoice
+    prim_types = _PRIMITIVE_WALK_TYPES
+    dc_walk_fields = _DC_WALK_FIELDS
+    has_owned = bool(owned_by_id)
+    has_list = bool(list_by_id)
+    has_cand = bool(field_cand_by_id)
+    has_iface = bool(iface_by_id)
+    has_native = bool(native_by_id)
     pending: list[tuple[Any, tuple[str | int, ...]]] = [
         (root, (index,)) for index, root in enumerate(roots)
     ]
     while pending:
         value, path = pending.pop()
+        vtype = type(value)
+        if vtype in prim_types:
+            continue
         vid = id(value)
-        for owner, field_name, field_path, reference in owned_by_id.get(vid, ()):
-            if value is owner:
-                target_path = (*path, field_name, *field_path)
-                if target_path in native_node_refs:
-                    raise ValueError("native owned field has duplicate shell references")
-                native_node_refs[target_path] = freeze_data(reference["node_id"])
-        for owner, reference in list_by_id.get(vid, ()):
-            if value is owner:
-                target_path = (*path, "indices")
-                if target_path in native_field_refs:
-                    raise ValueError("native list field has duplicate shell owners")
-                native_field_refs[target_path] = (
-                    freeze_data(reference["node_id"]), freeze_data(reference["field_key"]))
-        cand_bucket = field_cand_by_id.get(vid, ())
-        for owner, reference, selector_field_name in cand_bucket:
-            if value is owner:
-                if selector_field_name is None:
-                    dynamic_refs = [entry for entry in cand_bucket
-                                    if entry[0] is owner and entry[2] is None]
-                    index = next(i for i, entry in enumerate(dynamic_refs)
-                                 if entry[1] is reference)
-                    target_path = (*path, "native_type_selector_refs", index)
-                else:
-                    target_path = (*path, selector_field_name)
-                if target_path in native_field_refs:
-                    raise ValueError("native selector field has duplicate shell owners")
-                native_field_refs[target_path] = (
-                    freeze_data(reference["node_id"]),
-                    freeze_data(reference["field_key"]))
-        iface_bucket = iface_by_id.get(vid, ())
-        for entry_index, (owner, reference) in enumerate(iface_bucket):
-            if value is owner:
-                owner_index = sum(1 for previous_owner, _ in
-                                  iface_bucket[:entry_index]
-                                  if previous_owner is owner)
-                target_path = (*path, "native_type_selector_refs", owner_index)
-                if target_path in native_interface_ref_paths:
-                    raise ValueError("interface selector site ref has duplicate shell owner")
-                native_interface_ref_paths[target_path] = (
-                    freeze_data(reference["node_id"]),
-                    freeze_data(reference["field_key"]),
-                    freeze_data(reference["site_anchor"]))
-        matches = [reference for projected, reference in native_by_id.get(vid, ())
-                   if projected is value]
-        if matches:
-            if len(matches) != 1:
-                raise ValueError("native slot projection occurs at multiple source-shell fields")
-            reference = matches[0]
-            if reference["record"] == "SourceProgramNodeRef":
-                if path in native_node_refs:
-                    raise ValueError("native NodeRef has multiple compatibility-shell fields")
-                native_node_refs[path] = freeze_data(reference["node_id"])
+        if has_owned:
+            for owner, field_name, field_path, reference in owned_by_id.get(vid, ()):
+                if value is owner:
+                    target_path = (*path, field_name, *field_path)
+                    if target_path in native_node_refs:
+                        raise ValueError("native owned field has duplicate shell references")
+                    native_node_refs[target_path] = freeze_data(reference["node_id"])
+        if has_list:
+            for owner, reference in list_by_id.get(vid, ()):
+                if value is owner:
+                    target_path = (*path, "indices")
+                    if target_path in native_field_refs:
+                        raise ValueError("native list field has duplicate shell owners")
+                    native_field_refs[target_path] = (
+                        freeze_data(reference["node_id"]), freeze_data(reference["field_key"]))
+        if has_cand:
+            cand_bucket = field_cand_by_id.get(vid, ())
+            for owner, reference, selector_field_name in cand_bucket:
+                if value is owner:
+                    if selector_field_name is None:
+                        dynamic_refs = [entry for entry in cand_bucket
+                                        if entry[0] is owner and entry[2] is None]
+                        index = next(i for i, entry in enumerate(dynamic_refs)
+                                     if entry[1] is reference)
+                        target_path = (*path, "native_type_selector_refs", index)
+                    else:
+                        target_path = (*path, selector_field_name)
+                    if target_path in native_field_refs:
+                        raise ValueError("native selector field has duplicate shell owners")
+                    native_field_refs[target_path] = (
+                        freeze_data(reference["node_id"]),
+                        freeze_data(reference["field_key"]))
+        if has_iface:
+            iface_bucket = iface_by_id.get(vid, ())
+            for entry_index, (owner, reference) in enumerate(iface_bucket):
+                if value is owner:
+                    owner_index = sum(1 for previous_owner, _ in
+                                      iface_bucket[:entry_index]
+                                      if previous_owner is owner)
+                    target_path = (*path, "native_type_selector_refs", owner_index)
+                    if target_path in native_interface_ref_paths:
+                        raise ValueError("interface selector site ref has duplicate shell owner")
+                    native_interface_ref_paths[target_path] = (
+                        freeze_data(reference["node_id"]),
+                        freeze_data(reference["field_key"]),
+                        freeze_data(reference["site_anchor"]))
+        if has_native:
+            matches = [reference for projected, reference in native_by_id.get(vid, ())
+                       if projected is value]
+            if matches:
+                if len(matches) != 1:
+                    raise ValueError("native slot projection occurs at multiple source-shell fields")
+                reference = matches[0]
+                if reference["record"] == "SourceProgramNodeRef":
+                    if path in native_node_refs:
+                        raise ValueError("native NodeRef has multiple compatibility-shell fields")
+                    native_node_refs[path] = freeze_data(reference["node_id"])
+                continue
+        if vtype is GuardedSyntaxChoice or vtype is SourceFieldValueChoice:
             continue
-        if isinstance(value, (GuardedSyntaxChoice, SourceFieldValueChoice)):
-            continue
-        if isinstance(value, (list, tuple)):
+        if vtype is list or vtype is tuple:
             for index, child in enumerate(value):
-                pending.append((child, (*path, index)))
-        elif isinstance(value, dict):
+                if type(child) not in prim_types:
+                    pending.append((child, (*path, index)))
+        elif vtype is dict:
             for key, child in value.items():
-                pending.append((child, (*path, key)))
-        elif is_dataclass(value):
-            for field in fields(value):
-                if field.name != "node_type":
-                    pending.append((getattr(value, field.name), (*path, field.name)))
-            for key, child in getattr(value, "__dict__", {}).items():
-                if key not in value.__dataclass_fields__ and key != "node_type":
+                if type(child) not in prim_types:
                     pending.append((child, (*path, key)))
+        else:
+            fnames = dc_walk_fields.get(vtype)
+            if fnames is None and vtype not in dc_walk_fields:
+                if is_dataclass(value):
+                    fnames = tuple(f.name for f in fields(vtype) if f.name != "node_type")
+                dc_walk_fields[vtype] = fnames
+            if fnames is not None:
+                for fname in fnames:
+                    child = getattr(value, fname)
+                    if type(child) not in prim_types:
+                        pending.append((child, (*path, fname)))
+                dc_dict = getattr(value, "__dict__", None)
+                if dc_dict:
+                    dc_f = value.__dataclass_fields__
+                    for key, child in dc_dict.items():
+                        if key not in dc_f and key != "node_type" and type(child) not in prim_types:
+                            pending.append((child, (*path, key)))
+
+
+def _freeze_expansion_id_direct(eid: Any) -> Any:
+    if eid is None:
+        return None
+    return (
+        ("caller", _freeze_expansion_id_direct(eid.caller)),
+        ("include_origin_key", tuple(eid.include_origin_key)),
+        ("record", "ExpansionID"),
+        ("source_ordinal", eid.source_ordinal),
+    )
+
+
+def _freeze_origin_direct(origin: Any) -> tuple[Any, ...]:
+    ss = origin.source_span
+    return (
+        ("expansion_id", _freeze_expansion_id_direct(origin.expansion_id)),
+        ("file_id", (("key", tuple(origin.file_id.key)), ("record", "FileID"))),
+        ("record", "OriginID"),
+        ("source_span", (
+            ("end_column", ss.end_column),
+            ("end_line", ss.end_line),
+            ("record", "SourceSpan"),
+            ("start_column", ss.start_column),
+            ("start_line", ss.start_line),
+        )),
+    )
+
+
+def _source_program_has_choices(source_program: Any) -> bool:
+    from src.hir.source_model import SourceConditionalArmEvent
+    gd = source_program.guard_domain
+    if gd.atoms or gd.unknowns or source_program.macro_invocations:
+        return True
+    for sf in source_program.files:
+        for ev in sf.events:
+            if type(ev.payload) is SourceConditionalArmEvent:
+                return True
+    return False
 
 
 def _source_syntax_references(
@@ -439,6 +509,8 @@ def _source_syntax_references(
     native_type_selector_sources: list[tuple[Any, Any, Any]] | None = None,
     native_expression_list_sources: list[tuple[Any, Any, Any]] | None = None,
     guard_domain: Any | None = None,
+    *,
+    source_program: Any = None,
 ) -> "_SourceSyntaxReferenceEncoder":
     """Legacy AST shells reference canonical source fields instead of copying them."""
     from src.hir.source_model import (
@@ -465,69 +537,70 @@ def _source_syntax_references(
     proof_arena = (GuardArena.from_snapshot(guard_domain)
                    if guard_domain is not None else None)
 
-    pending: list[Any] = [
-        *data["nodes"],
-        *(f.get("root_items", []) for f in data.get("files", [])),
-    ]
-    while pending:
-        value = pending.pop()
-        if isinstance(value, list):
-            for child in value:
-                if isinstance(child, (dict, list)):
-                    pending.append(child)
-        elif isinstance(value, dict):
-            rec = value.get("record")
-            if rec == "SourceFieldValueChoice":
-                node_id = value["node_id"]
-                reference = {
-                    "record": "SourceProgramFieldRef", "source_program": "source_program",
-                    "source": list(data["source_id"]["key"]), "node_id": node_id,
-                }
-                path = tuple(node_id["structural_path"])
-                if path in references and references[path] != reference:
-                    raise ValueError("source field path has conflicting canonical identities")
-                references[path] = reference
-            elif rec == "SourceChoice":
-                reference = {
-                    "record": "SourceProgramChoiceRef", "source_program": "source_program",
-                    "source": list(data["source_id"]["key"]),
-                    "choice_key": {
-                        "continuation_key": value["continuation_key"],
-                        "source_guard": value["source_guard"],
-                        "alternatives": [{"arm_id": arm["arm_id"], "guard": arm["guard"]}
-                                         for arm in value["alternatives"]],
-                    },
-                }
-                # Canonicalize checkpoint SourceRefs before comparing branch
-                # identity. Two syntax ports can point to distinct child
-                # payload records while naming the same source-arm choice.
-                key = freeze_data(_expand_checkpoint_refs(
-                    reference["choice_key"], checkpoint_rows, expanded_refs_cache))
-                previous = choices.get(key)
-                if previous is not None:
-                    previous_record, previous_reference = previous
-                    previous_identity = freeze_data(_expand_checkpoint_refs({
-                        "continuation_key": previous_record["continuation_key"],
-                        "source_guard": previous_record["source_guard"],
-                        "alternatives": [{
-                            "arm_id": arm["arm_id"], "guard": arm["guard"],
-                        } for arm in previous_record["alternatives"]],
-                    }, checkpoint_rows, expanded_refs_cache))
-                    if previous_identity != key or previous_reference != reference:
-                        raise ValueError(
-                            "source choice key has conflicting canonical identity")
-                    # A source choice identity names the branch selection, not
-                    # the field payload. The same DAG choice can therefore
-                    # occur in multiple syntax fields whose alternatives point
-                    # at different SourceNodes (for example expression ports
-                    # and their written-syntax ports). Keep one canonical
-                    # branch reference after proving the complete identity.
-                else:
-                    choices[key] = (value, reference)
-            if rec not in _NON_CHOICE_RECORDS:
-                for child in value.values():
+    if source_program is None or _source_program_has_choices(source_program):
+        pending: list[Any] = [
+            *data["nodes"],
+            *(f.get("root_items", []) for f in data.get("files", [])),
+        ]
+        while pending:
+            value = pending.pop()
+            if isinstance(value, list):
+                for child in value:
                     if isinstance(child, (dict, list)):
                         pending.append(child)
+            elif isinstance(value, dict):
+                rec = value.get("record")
+                if rec == "SourceFieldValueChoice":
+                    node_id = value["node_id"]
+                    reference = {
+                        "record": "SourceProgramFieldRef", "source_program": "source_program",
+                        "source": list(data["source_id"]["key"]), "node_id": node_id,
+                    }
+                    path = tuple(node_id["structural_path"])
+                    if path in references and references[path] != reference:
+                        raise ValueError("source field path has conflicting canonical identities")
+                    references[path] = reference
+                elif rec == "SourceChoice":
+                    reference = {
+                        "record": "SourceProgramChoiceRef", "source_program": "source_program",
+                        "source": list(data["source_id"]["key"]),
+                        "choice_key": {
+                            "continuation_key": value["continuation_key"],
+                            "source_guard": value["source_guard"],
+                            "alternatives": [{"arm_id": arm["arm_id"], "guard": arm["guard"]}
+                                             for arm in value["alternatives"]],
+                        },
+                    }
+                    # Canonicalize checkpoint SourceRefs before comparing branch
+                    # identity. Two syntax ports can point to distinct child
+                    # payload records while naming the same source-arm choice.
+                    key = freeze_data(_expand_checkpoint_refs(
+                        reference["choice_key"], checkpoint_rows, expanded_refs_cache))
+                    previous = choices.get(key)
+                    if previous is not None:
+                        previous_record, previous_reference = previous
+                        previous_identity = freeze_data(_expand_checkpoint_refs({
+                            "continuation_key": previous_record["continuation_key"],
+                            "source_guard": previous_record["source_guard"],
+                            "alternatives": [{
+                                "arm_id": arm["arm_id"], "guard": arm["guard"],
+                            } for arm in previous_record["alternatives"]],
+                        }, checkpoint_rows, expanded_refs_cache))
+                        if previous_identity != key or previous_reference != reference:
+                            raise ValueError(
+                                "source choice key has conflicting canonical identity")
+                        # A source choice identity names the branch selection, not
+                        # the field payload. The same DAG choice can therefore
+                        # occur in multiple syntax fields whose alternatives point
+                        # at different SourceNodes (for example expression ports
+                        # and their written-syntax ports). Keep one canonical
+                        # branch reference after proving the complete identity.
+                    else:
+                        choices[key] = (value, reference)
+                if rec not in _NON_CHOICE_RECORDS:
+                    for child in value.values():
+                        if isinstance(child, (dict, list)):
+                            pending.append(child)
 
     frozen_origin_cache: dict[Any, Any] = {}
 
@@ -535,7 +608,7 @@ def _source_syntax_references(
         origin = node_id.origin
         frozen_origin = frozen_origin_cache.get(origin)
         if frozen_origin is None:
-            frozen_origin = freeze_data(_inline_record_data(origin))
+            frozen_origin = _freeze_origin_direct(origin)
             frozen_origin_cache[origin] = frozen_origin
         return (
             ("origin", frozen_origin),
@@ -548,9 +621,14 @@ def _source_syntax_references(
     )
     node_candidates: dict[tuple, list[dict[str, Any]]] = {}
     if need_node_candidates:
-        for node in data["nodes"]:
-            key = _freeze_expanded_refs(node["node_id"], checkpoint_rows, frozen_refs_cache)
-            node_candidates.setdefault(key, []).append(node)
+        if source_program is not None and len(source_program.nodes) == len(data["nodes"]):
+            for sn, node in zip(source_program.nodes, data["nodes"]):
+                key = _freeze_node_id(sn.node_id)
+                node_candidates.setdefault(key, []).append(node)
+        else:
+            for node in data["nodes"]:
+                key = _freeze_expanded_refs(node["node_id"], checkpoint_rows, frozen_refs_cache)
+                node_candidates.setdefault(key, []).append(node)
     for slot, source_value in native_slot_sources or ():
         if isinstance(source_value, SourceChild):
             candidates = node_candidates.get(

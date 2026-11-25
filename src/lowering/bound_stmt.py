@@ -2427,6 +2427,62 @@ def _lower_componentwise_defined_assign(
     return [CppCompound(stmts=stmts)]
 
 
+def _expand_io_expr_iter(
+    program: BoundProgram,
+    source_guard: GuardID,
+    expr_c: CppExpression,
+    tex: TypeExpr | None,
+    rk: int,
+) -> list[CppExpression]:
+    if isinstance(tex, DerivedTypeExpr) and rk == 0:
+        ly = program.type_layout(tex.type_id)
+        out_e: list[CppExpression] = []
+        io_comps = [
+            comp
+            for m_gv in ly.members
+            if (comp := guarded_case_value_or_none(m_gv, source_guard)) is not None
+        ]
+        io_comps.sort(key=lambda comp: comp.source_order)
+        for comp in io_comps:
+            cname = program.single_name_for(comp.entity).emitted_name
+            c_t = guarded_case_value_or_none(comp.type, source_guard)
+            c_s = guarded_case_value_or_none(comp.shape, source_guard)
+            c_rk = len(c_s.dimensions) if isinstance(c_s, ShapeSpec) else 0
+            out_e.extend(_expand_io_expr_iter(
+                program, source_guard, CppMemberAccess(target=expr_c, member=cname), c_t, c_rk))
+        return out_e
+    return [expr_c]
+
+
+def _expand_nml_pairs_iter(
+    program: BoundProgram,
+    source_guard: GuardID,
+    name_prefix: str,
+    expr_c: CppExpression,
+    tex: TypeExpr | None,
+    rk: int,
+) -> list[tuple[str, CppExpression]]:
+    if isinstance(tex, DerivedTypeExpr) and rk == 0:
+        ly = program.type_layout(tex.type_id)
+        out_p: list[tuple[str, CppExpression]] = []
+        nml_comps = [
+            comp
+            for m_gv in ly.members
+            if (comp := guarded_case_value_or_none(m_gv, source_guard)) is not None
+        ]
+        nml_comps.sort(key=lambda comp: comp.source_order)
+        for comp in nml_comps:
+            cname = program.single_name_for(comp.entity).emitted_name
+            c_t = guarded_case_value_or_none(comp.type, source_guard)
+            c_s = guarded_case_value_or_none(comp.shape, source_guard)
+            c_rk = len(c_s.dimensions) if isinstance(c_s, ShapeSpec) else 0
+            out_p.extend(_expand_nml_pairs_iter(
+                program, source_guard, f"{name_prefix}%{cname}",
+                CppMemberAccess(target=expr_c, member=cname), c_t, c_rk))
+        return out_p
+    return [(name_prefix, expr_c)]
+
+
 def lower_bound_stmt(
     program: BoundProgram,
     arena: GuardArena,
@@ -2935,47 +2991,8 @@ def lower_bound_stmt(
                 and internal_file_name is None
             )
 
-            def _expand_io_expr(expr_c: CppExpression, tex: TypeExpr | None, rk: int) -> list[CppExpression]:
-                if isinstance(tex, DerivedTypeExpr) and rk == 0:
-                    ly = program.type_layout(tex.type_id)
-                    out_e: list[CppExpression] = []
-                    io_comps = [
-                        comp
-                        for m_gv in ly.members
-                        if (comp := guarded_case_value_or_none(m_gv, bnode.source_guard)) is not None
-                    ]
-                    io_comps.sort(key=lambda comp: comp.source_order)
-                    for comp in io_comps:
-                        cname = program.single_name_for(comp.entity).emitted_name
-                        c_t = guarded_case_value_or_none(comp.type, bnode.source_guard)
-                        c_s = guarded_case_value_or_none(comp.shape, bnode.source_guard)
-                        c_rk = len(c_s.dimensions) if isinstance(c_s, ShapeSpec) else 0
-                        out_e.extend(
-                            _expand_io_expr(CppMemberAccess(target=expr_c, member=cname), c_t, c_rk)
-                        )
-                    return out_e
-                return [expr_c]
-
-            def _expand_nml_pairs(name_prefix: str, expr_c: CppExpression, tex: TypeExpr | None, rk: int) -> list[tuple[str, CppExpression]]:
-                if isinstance(tex, DerivedTypeExpr) and rk == 0:
-                    ly = program.type_layout(tex.type_id)
-                    out_p: list[tuple[str, CppExpression]] = []
-                    nml_comps = [
-                        comp
-                        for m_gv in ly.members
-                        if (comp := guarded_case_value_or_none(m_gv, bnode.source_guard)) is not None
-                    ]
-                    nml_comps.sort(key=lambda comp: comp.source_order)
-                    for comp in nml_comps:
-                        cname = program.single_name_for(comp.entity).emitted_name
-                        c_t = guarded_case_value_or_none(comp.type, bnode.source_guard)
-                        c_s = guarded_case_value_or_none(comp.shape, bnode.source_guard)
-                        c_rk = len(c_s.dimensions) if isinstance(c_s, ShapeSpec) else 0
-                        out_p.extend(
-                            _expand_nml_pairs(f"{name_prefix}%{cname}", CppMemberAccess(target=expr_c, member=cname), c_t, c_rk)
-                        )
-                    return out_p
-                return [(name_prefix, expr_c)]
+            _expand_io_expr = lambda expr_c, tex, rk: _expand_io_expr_iter(program, bnode.source_guard, expr_c, tex, rk)  # noqa: E731
+            _expand_nml_pairs = lambda name_prefix, expr_c, tex, rk: _expand_nml_pairs_iter(program, bnode.source_guard, name_prefix, expr_c, tex, rk)  # noqa: E731
 
             nml_pairs: list[tuple[str, CppExpression]] = []
             if io_plan is not None and io_plan.namelist_entities:

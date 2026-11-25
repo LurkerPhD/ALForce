@@ -258,18 +258,17 @@ def _build_dag_projection_index(items: tuple[object, ...]) -> _DagProjectionInde
         else:
             original_order[tok_id] = index
     header_locations: dict[OriginID, list[tuple[tuple[object, ...], int, SourceToken]]] = {}
-
-    def collect_headers(sequence: tuple[object, ...]) -> None:
-        for idx, item in enumerate(sequence):
+    hdr_stack: list[tuple[object, ...]] = [items]
+    while hdr_stack:
+        seq = hdr_stack.pop()
+        for idx, item in enumerate(seq):
             if isinstance(item, SourceToken):
                 if item.spelling.casefold() in _HEADER_KEYWORDS:
                     header_locations.setdefault(item.origin, []).append(
-                        (sequence, idx, item))
+                        (seq, idx, item))
             elif isinstance(item, SourceChoice):
                 for alternative in item.alternatives:
-                    collect_headers(alternative.items)
-
-    collect_headers(items)
+                    hdr_stack.append(alternative.items)
     return _DagProjectionIndex(
         original_tokens=original_tokens,
         original_ids=frozenset(original_order),
@@ -2683,19 +2682,6 @@ def _dummy_header_groups(
     needed; it never joins repeated include occurrences by physical location.
     A conditional dummy group remains one item in the returned sequence.
     """
-    def find_header(sequence: tuple[object, ...]) -> tuple[tuple[object, ...], int] | None:
-        for index, item in enumerate(sequence):
-            if (isinstance(item, SourceToken)
-                    and item.origin == header_origin
-                    and item.spelling.casefold() == keyword):
-                return sequence, index
-            if isinstance(item, SourceChoice):
-                for alternative in item.alternatives:
-                    found = find_header(alternative.items)
-                    if found is not None:
-                        return found
-        return None
-
     found: tuple[tuple[object, ...], int] | None = None
     if header_locations is not None:
         for seq, idx, tok in header_locations.get(header_origin, ()):
@@ -2703,7 +2689,18 @@ def _dummy_header_groups(
                 found = (seq, idx)
                 break
     else:
-        found = find_header(items)
+        hdr_stack: list[tuple[object, ...]] = [items]
+        while hdr_stack and found is None:
+            sequence = hdr_stack.pop()
+            for index, item in enumerate(sequence):
+                if (isinstance(item, SourceToken)
+                        and item.origin == header_origin
+                        and item.spelling.casefold() == keyword):
+                    found = (sequence, index)
+                    break
+                if isinstance(item, SourceChoice):
+                    for alternative in reversed(item.alternatives):
+                        hdr_stack.append(alternative.items)
     if found is None:
         raise ValueError("procedure header has no exact SourceToken identity")
     sequence, header_index = found

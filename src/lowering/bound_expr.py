@@ -292,8 +292,9 @@ def _lower_const_value(
 
 def _extract_call_actuals(syntax: SourceNode) -> list[tuple[str | None, NodeID]]:
     actuals: list[tuple[str | None, NodeID]] = []
-
-    def collect(item: object) -> None:
+    stack: list[object] = list(reversed(source_field(syntax, "actuals")))
+    while stack:
+        item = stack.pop()
         if isinstance(item, SourceActual):
             kw = (
                 item.keyword.spelling.strip().lower()
@@ -304,13 +305,9 @@ def _extract_call_actuals(syntax: SourceNode) -> list[tuple[str | None, NodeID]]
             if hasattr(val, "expression_node") and isinstance(getattr(val, "expression_node"), NodeID):
                 actuals.append((kw, getattr(val, "expression_node")))
         elif isinstance(item, SourceSequenceValue):
-            for sub in item.items:
-                collect(sub)
+            stack.extend(reversed(item.items))
         elif isinstance(item, SourceChild):
             actuals.append((None, item.node_id))
-
-    for fld_item in source_field(syntax, "actuals"):
-        collect(fld_item)
     return actuals
 
 

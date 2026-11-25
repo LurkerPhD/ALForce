@@ -482,6 +482,7 @@ _IMMUTABLE_ATOMS: set[type] = {
     EntityID, ScopeID, CompilationID, PlanID, OperationID, ReferenceID,
     GuardID, StorageID, TypeID,
     SourceToken, SourceTokenSlice, SourceNameSyntax, SourceChild,
+    ConfigDomainStatus, PlanFamily, SourceNodeKind,
 }
 _FROZEN_DC_GETTERS: dict[type, tuple[Any, ...] | None] = {}
 
@@ -524,22 +525,45 @@ def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
             continue
         if vtype is GuardedValue:
             verified_add(obj_id)
-            if type(cur.domain) is not GuardID:
+            if type(cur.domain) not in atoms:
                 stack_append(cur.domain)
-            if cur.cases:
-                stack_append(cur.cases)
-            if type(cur.missing) is not GuardID:
+            cases = cur.cases
+            if type(cases) is tuple and len(cases) == 1:
+                c0 = cases[0]
+                if type(c0) is GuardedCase:
+                    if type(c0.guard) not in atoms:
+                        stack_append(c0.guard)
+                    cval = c0.value
+                    if type(cval) not in atoms:
+                        stack_append(cval)
+                else:
+                    stack_append(c0)
+            elif cases:
+                stack_append(cases)
+            if type(cur.missing) not in atoms:
                 stack_append(cur.missing)
-            if type(cur.conflict) is not GuardID:
+            if type(cur.conflict) not in atoms:
                 stack_append(cur.conflict)
-            if type(cur.unknown) is not GuardID:
+            if type(cur.unknown) not in atoms:
                 stack_append(cur.unknown)
-            if cur.evidence:
-                stack_append(cur.evidence)
+            evs = cur.evidence
+            if type(evs) is tuple and len(evs) == 1:
+                ev0 = evs[0]
+                if type(ev0) is CoverageEvidence:
+                    if (type(ev0.domain) not in atoms or type(ev0.covered_domain) not in atoms
+                            or type(ev0.result) not in atoms or type(ev0.claim) not in atoms
+                            or type(ev0.kind) not in atoms):
+                        stack_append(ev0)
+                    elif ev0.input_ids and (type(ev0.input_ids) is not tuple or any(type(x) not in atoms for x in ev0.input_ids)):
+                        stack_append(ev0.input_ids)
+                else:
+                    stack_append(ev0)
+            elif evs:
+                stack_append(evs)
             continue
         if vtype is GuardedCase:
             verified_add(obj_id)
-            if type(cur.guard) is not GuardID:
+            if type(cur.guard) not in atoms:
                 stack_append(cur.guard)
             val = cur.value
             if type(val) not in atoms:
@@ -547,10 +571,16 @@ def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
             continue
         if vtype is CoverageEvidence:
             verified_add(obj_id)
-            if type(cur.domain) is not GuardID:
+            if type(cur.domain) not in atoms:
                 stack_append(cur.domain)
-            if type(cur.covered_domain) is not GuardID:
+            if type(cur.covered_domain) not in atoms:
                 stack_append(cur.covered_domain)
+            if type(cur.result) not in atoms:
+                stack_append(cur.result)
+            if type(cur.claim) not in atoms:
+                stack_append(cur.claim)
+            if type(cur.kind) not in atoms:
+                stack_append(cur.kind)
             if cur.input_ids:
                 stack_append(cur.input_ids)
             continue
@@ -565,122 +595,103 @@ def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
             fk = cur.field_key
             if not (type(fk) is tuple and all(type(x) in atoms for x in fk)):
                 stack_append(fk)
+            if type(cur.name) not in atoms:
+                stack_append(cur.name)
             if cur.items:
                 stack_append(cur.items)
             continue
-        if vtype is SourceChild:
-            verified_add(obj_id)
-            stack_append(cur.node_id)
-            continue
-        if vtype is SourceSpan:
-            verified_add(obj_id)
-            if (type(cur.start_line) is not int or type(cur.start_column) is not int
-                    or type(cur.end_line) is not int or type(cur.end_column) is not int):
-                stack_append(cur.start_line)
-                stack_append(cur.start_column)
-                stack_append(cur.end_line)
-                stack_append(cur.end_column)
-            continue
-        if vtype is OriginID:
-            verified_add(obj_id)
-            stack_append(cur.file_id)
-            stack_append(cur.source_span)
-            stack_append(cur.expansion_id)
-            continue
-        if vtype is NodeID:
-            verified_add(obj_id)
-            stack_append(cur.origin)
-            stack_append(cur.structural_path)
-            continue
-        if vtype is GuardID:
-            verified_add(obj_id)
-            stack_append(cur.expression_key)
-            continue
-        if vtype is PlanID:
-            verified_add(obj_id)
-            stack_append(cur.owner)
-            stack_append(cur.family)
-            continue
-        if vtype is OperationID:
-            verified_add(obj_id)
-            stack_append(cur.node_id)
-            stack_append(cur.kind)
-            stack_append(cur.suboperation_position)
-            continue
-        if vtype is ReferenceID:
-            verified_add(obj_id)
-            stack_append(cur.owner)
-            stack_append(cur.node_id)
-            if cur.field_path:
-                stack_append(cur.field_path)
-            continue
         if vtype is BoundNode:
             verified_add(obj_id)
-            stack_append(cur.node_id)
+            if type(cur.node_id) not in atoms:
+                stack_append(cur.node_id)
             stack_append(cur.syntax)
-            if type(cur.source_guard) is not GuardID:
+            if type(cur.source_guard) not in atoms:
                 stack_append(cur.source_guard)
             if cur.records is not _NO_BOUND_ASSOCIATIONS:
                 stack_append(cur.records)
             continue
         if vtype is SourceNode:
             verified_add(obj_id)
-            stack_append(cur.node_id)
-            stack_append(cur.origin)
-            if type(cur.source_guard) is not GuardID:
+            if type(cur.node_id) not in atoms:
+                stack_append(cur.node_id)
+            if type(cur.origin) not in atoms:
+                stack_append(cur.origin)
+            if type(cur.source_guard) not in atoms:
                 stack_append(cur.source_guard)
-            if cur.fields:
-                stack_append(cur.fields)
+            if type(cur.kind) not in atoms:
+                stack_append(cur.kind)
+            if type(cur.syntax_class) not in atoms:
+                stack_append(cur.syntax_class)
+            flds = cur.fields
+            if type(flds) is tuple:
+                for fld in flds:
+                    if type(fld) is SourceField:
+                        fk = fld.field_key
+                        if not (type(fk) is tuple and all(type(x) in atoms for x in fk)):
+                            stack_append(fk)
+                        if type(fld.name) not in atoms:
+                            stack_append(fld.name)
+                        fitems = fld.items
+                        if type(fitems) is tuple:
+                            for fit in fitems:
+                                ft = type(fit)
+                                if ft in atoms:
+                                    continue
+                                if isinstance(fit, SourceScalarValue):
+                                    if type(fit.value) not in atoms:
+                                        stack_append(fit.value)
+                                    continue
+                                stack_append(fit)
+                        else:
+                            stack_append(fitems)
+                    else:
+                        stack_append(fld)
+            elif flds:
+                stack_append(flds)
             continue
         if vtype is AccessPlan:
             verified_add(obj_id)
-            stack_append(cur.plan_id)
-            stack_append(cur.entity)
-            if type(cur.guard) is not GuardID:
+            if type(cur.plan_id) not in atoms:
+                stack_append(cur.plan_id)
+            if type(cur.entity) not in atoms:
+                stack_append(cur.entity)
+            if type(cur.guard) not in atoms:
                 stack_append(cur.guard)
-            stack_append(cur.kind)
+            if type(cur.kind) not in atoms:
+                stack_append(cur.kind)
             if cur.component_path:
                 stack_append(cur.component_path)
-            stack_append(cur.rank)
+            if type(cur.rank) not in atoms:
+                stack_append(cur.rank)
             if cur.dimensions:
                 stack_append(cur.dimensions)
-            stack_append(cur.descriptor)
-            stack_append(cur.writable)
+            if type(cur.descriptor) not in atoms:
+                stack_append(cur.descriptor)
+            if type(cur.writable) not in atoms:
+                stack_append(cur.writable)
             if cur.aliases:
                 stack_append(cur.aliases)
             continue
         if vtype is BoundReference:
             verified_add(obj_id)
-            stack_append(cur.reference_id)
-            if type(cur.source_domain) is not GuardID:
+            if type(cur.reference_id) not in atoms:
+                stack_append(cur.reference_id)
+            if type(cur.source_domain) not in atoms:
                 stack_append(cur.source_domain)
             if cur.targets:
                 stack_append(cur.targets)
             if cur.association_path:
                 stack_append(cur.association_path)
-            stack_append(cur.access_plan_id)
-            stack_append(cur.value_type)
-            stack_append(cur.object_type)
+            if type(cur.access_plan_id) not in atoms:
+                stack_append(cur.access_plan_id)
+            if type(cur.value_type) not in atoms:
+                stack_append(cur.value_type)
+            if type(cur.object_type) not in atoms:
+                stack_append(cur.object_type)
             continue
         if vtype is BoundDesignatorSyntax:
             verified_add(obj_id)
             stack_append(cur.source)
-            continue
-        if vtype is SourceToken:
-            verified_add(obj_id)
-            stack_append(cur.origin)
-            stack_append(cur.macro_epoch)
-            if cur.contributing_origins:
-                stack_append(cur.contributing_origins)
-            continue
-        if vtype is SourceTokenSlice:
-            verified_add(obj_id)
-            stack_append(cur.token)
-            continue
-        if vtype is SourceNameSyntax:
-            verified_add(obj_id)
-            if cur.source_slices:
-                stack_append(cur.source_slices)
             continue
         if vtype is frozenset:
             if not cur:

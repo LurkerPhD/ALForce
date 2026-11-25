@@ -430,19 +430,16 @@ def source_actual_nodes(actual: SourceActual) -> tuple[NodeID, ...]:
 def source_actual_slots(node: SourceNode) -> tuple[tuple[str | None, tuple[NodeID, ...]], ...]:
     """Read ordered actual slots while retaining each slot's source alternatives."""
     slots: list[tuple[str | None, tuple[NodeID, ...]]] = []
-
-    def collect(item: object) -> None:
+    stack: list[object] = list(reversed(source_field(node, "actuals")))
+    while stack:
+        item = stack.pop()
         if isinstance(item, SourceActual):
             keyword = item.keyword.spelling.strip().lower() if isinstance(item.keyword, ActualKeywordToken) else None
             slots.append((keyword, source_actual_nodes(item)))
         elif isinstance(item, SourceChild):
             slots.append((None, (item.node_id,)))
         elif isinstance(item, SourceSequenceValue):
-            for child in item.items:
-                collect(child)
-
-    for item in source_field(node, "actuals"):
-        collect(item)
+            stack.extend(reversed(item.items))
     return tuple(slots)
 
 

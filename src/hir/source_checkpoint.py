@@ -155,6 +155,125 @@ class _CheckpointEncoder:
         self.active: set[int] = set()
         self.epoch_ref: dict[str, str] = {"record": "SourceEpochRegistryRef"}
 
+    def _encode_source_tokens(self, tokens: tuple[Any, ...]) -> list[Any]:
+        rows = self.rows
+        rows_append = rows.append
+        canonical = self.canonical
+        canonical_get = canonical.get
+        objects = self.objects
+        objects_get = objects.get
+        st_t = source.SourceToken
+        orig_t = identities.OriginID
+        ss_t = identities.SourceSpan
+        out: list[Any] = []
+        out_append = out.append
+        for tok in tokens:
+            if type(tok) is not st_t:
+                out_append(self.encode(tok))
+                continue
+            tok_id = id(tok)
+            c_tok = objects_get(tok_id)
+            if c_tok is not None:
+                out_append(c_tok[1])
+                continue
+            orig = tok.origin
+            orig_id = id(orig)
+            c_orig = objects_get(orig_id)
+            if c_orig is not None:
+                orig_r = c_orig[1]
+            elif type(orig) is orig_t:
+                c_fid = objects_get(id(orig.file_id))
+                fid_r = c_fid[1] if c_fid is not None else self.encode(orig.file_id)
+                sspan = orig.source_span
+                sspan_id = id(sspan)
+                c_ss = objects_get(sspan_id)
+                if c_ss is not None:
+                    sspan_r = c_ss[1]
+                elif type(sspan) is ss_t:
+                    span_key = (
+                        ss_t,
+                        sspan.start_line,
+                        sspan.start_column,
+                        sspan.end_line,
+                        sspan.end_column,
+                    )
+                    span_idx = canonical_get(span_key)
+                    if span_idx is None:
+                        span_idx = len(rows)
+                        canonical[span_key] = span_idx
+                        rows_append({
+                            "record": "SourceSpan",
+                            "start_line": sspan.start_line,
+                            "start_column": sspan.start_column,
+                            "end_line": sspan.end_line,
+                            "end_column": sspan.end_column,
+                        })
+                    sspan_r = {"record": "SourceRef", "kind": "SourceSpan", "index": span_idx}
+                    objects[sspan_id] = (sspan, sspan_r)
+                else:
+                    sspan_r = self.encode(sspan)
+                c_eid = objects_get(id(orig.expansion_id))
+                eid_r = c_eid[1] if c_eid is not None else self.encode(orig.expansion_id)
+                orig_ckey = (orig_t, fid_r["index"], sspan_r["index"], eid_r["index"])
+                orig_idx = canonical_get(orig_ckey)
+                if orig_idx is None:
+                    orig_idx = len(rows)
+                    canonical[orig_ckey] = orig_idx
+                    rows_append({
+                        "record": "OriginID",
+                        "file_id": fid_r,
+                        "source_span": sspan_r,
+                        "expansion_id": eid_r,
+                    })
+                orig_r = {"record": "SourceRef", "kind": "OriginID", "index": orig_idx}
+                objects[orig_id] = (orig, orig_r)
+            else:
+                orig_r = self.encode(orig)
+            c_mep = objects_get(id(tok.macro_epoch))
+            mep_r = c_mep[1] if c_mep is not None else self.encode(tok.macro_epoch)
+            co = tok.contributing_origins
+            if not co:
+                contrib_r: list[Any] = []
+                contrib_key: tuple[int, ...] = ()
+            elif len(co) == 1:
+                c0 = co[0]
+                if c0 is orig:
+                    contrib_r = [orig_r]
+                    contrib_key = (orig_r["index"],)
+                else:
+                    c_c0 = objects_get(id(c0))
+                    cr0 = c_c0[1] if c_c0 is not None else self.encode(c0)
+                    contrib_r = [cr0]
+                    contrib_key = (cr0["index"],)
+            else:
+                contrib_r = [
+                    c[1] if (c := objects_get(id(item))) is not None else self.encode(item)
+                    for item in co
+                ]
+                contrib_key = tuple(c["index"] for c in contrib_r)
+            canon_key = (
+                st_t,
+                tok.spelling,
+                orig_r["index"],
+                mep_r["index"],
+                contrib_key,
+            )
+            index = canonical_get(canon_key)
+            if index is None:
+                index = len(rows)
+                canonical[canon_key] = index
+                rows_append({
+                    "record": "SourceToken",
+                    "spelling": tok.spelling,
+                    "origin": orig_r,
+                    "macro_epoch": mep_r,
+                    "contributing_origins": contrib_r,
+                })
+            reference = {"record": "SourceRef", "kind": "SourceToken", "index": index}
+            objects[tok_id] = (tok, reference)
+            out_append(reference)
+        return out
+
     def encode(self, value: Any) -> Any:
         primitives = _PRIMITIVE_TYPES
         vtype = type(value)
@@ -350,10 +469,7 @@ class _CheckpointEncoder:
         if vtype is source.SourceTextEvent:
             return {
                 "record": "SourceTextEvent",
-                "tokens": [
-                    c[1] if (c := objects_get(id(t))) is not None else self.encode(t)
-                    for t in value.tokens
-                ],
+                "tokens": self._encode_source_tokens(value.tokens),
             }
         if vtype is source.SourceEvent:
             c_orig = objects_get(id(value.origin))
@@ -369,10 +485,7 @@ class _CheckpointEncoder:
             if type(pl) is source.SourceTextEvent:
                 pl_r: Any = {
                     "record": "SourceTextEvent",
-                    "tokens": [
-                        c[1] if (c := objects_get(id(t))) is not None else self.encode(t)
-                        for t in pl.tokens
-                    ],
+                    "tokens": self._encode_source_tokens(pl.tokens),
                 }
             else:
                 pl_r = self.encode(pl)
@@ -532,6 +645,8 @@ class _CheckpointEncoder:
                     if member != self.epochs:
                         raise ValueError("source file/DAG has a different canonical epoch registry")
                     record[fname] = self.epoch_ref
+                elif fname == "items" and vtype is source.SourceTokenDAG:
+                    record[fname] = self._encode_source_tokens(member)
                 else:
                     record[fname] = self.encode(member)
             active.remove(obj_id)
@@ -551,6 +666,35 @@ class _CheckpointEncoder:
         if is_dataclass(value):
             raise TypeError(f"unregistered source checkpoint record {vtype.__name__}")
         raise TypeError(f"unsupported source checkpoint value {vtype.__name__}")
+
+
+def encode_bundle_and_dag_to_data(bundle: Any, dag: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Encode a SourceEventBundle and its owning SourceTokenDAG sharing one encoder."""
+    if type(bundle) is not source.SourceEventBundle or type(dag) is not source.SourceTokenDAG:
+        raise TypeError("encode_bundle_and_dag_to_data requires SourceEventBundle and SourceTokenDAG")
+    if dag.source_bundle is not bundle or bundle.source_id != dag.source_id:
+        return source_checkpoint_to_data(bundle), source_checkpoint_to_data(dag)
+    epochs = _epoch_ids(bundle)
+    if _epoch_ids(dag) != epochs:
+        return source_checkpoint_to_data(bundle), source_checkpoint_to_data(dag)
+    owner = list(bundle.source_id.key)
+    enc = _CheckpointEncoder(epochs)
+    encoded_epochs = [enc.encode(epoch) for epoch in epochs]
+    bundle_result = enc.encode(bundle)
+    bundle_result["checkpoint"] = {
+        "version": 1,
+        "source": list(owner),
+        "epochs": list(encoded_epochs),
+        "records": list(enc.rows),
+    }
+    dag_result = enc.encode(dag)
+    dag_result["checkpoint"] = {
+        "version": 1,
+        "source": owner,
+        "epochs": encoded_epochs,
+        "records": enc.rows,
+    }
+    return bundle_result, dag_result
 
 
 def source_checkpoint_to_data(root: Any) -> dict[str, Any]:

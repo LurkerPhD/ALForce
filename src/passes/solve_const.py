@@ -166,15 +166,19 @@ def collect_node_ref_names(
         if low_fn and low_fn not in local_vars:
             out.add(low_fn)
 
-    def visit_val(val: object) -> None:
+    stack: list[object] = []
+    for fld in node.fields:
+        stack.extend(fld.items)
+    while stack:
+        val = stack.pop()
         if isinstance(val, SourceChild):
             collect_node_ref_names(
                 builder, val.node_id, out, seen, local_vars=local_vars, in_array_ctor=False
             )
         elif isinstance(val, SourceActual):
-            visit_val(val.value)
+            stack.append(val.value)
         elif hasattr(val, "choice") and isinstance(getattr(val, "choice"), SourceChoice):
-            visit_val(getattr(val, "choice"))
+            stack.append(getattr(val, "choice"))
         elif hasattr(val, "expression_node") and isinstance(getattr(val, "expression_node"), NodeID):
             collect_node_ref_names(
                 builder, getattr(val, "expression_node"), out, seen,
@@ -190,24 +194,18 @@ def collect_node_ref_names(
                     out.add(klow)
         elif isinstance(val, SourceChoice):
             for alt in val.alternatives:
-                for sub in alt.items:
-                    visit_val(sub)
+                stack.extend(alt.items)
         elif isinstance(val, SourceFieldValueChoice):
             for val_alt in val.alternatives:
-                visit_val(val_alt.value)
+                stack.append(val_alt.value)
         elif hasattr(val, "entries") and isinstance(getattr(val, "entries"), tuple):
             for entry in getattr(val, "entries"):
                 if hasattr(entry, "value"):
-                    visit_val(getattr(entry, "value"))
+                    stack.append(getattr(entry, "value"))
         elif hasattr(val, "items") and isinstance(getattr(val, "items"), tuple):
-            for sub in getattr(val, "items"):
-                visit_val(sub)
+            stack.extend(getattr(val, "items"))
         elif hasattr(val, "expression"):
-            visit_val(getattr(val, "expression"))
-
-    for fld in node.fields:
-        for item in fld.items:
-            visit_val(item)
+            stack.append(getattr(val, "expression"))
 
 
 def eval_literal_value(node: SourceNode) -> tuple[SCALAR_VALUE | None, str]:

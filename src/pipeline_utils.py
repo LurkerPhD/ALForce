@@ -84,7 +84,7 @@ def write_json(work_dir: str, filename: str, data: dict) -> None:
     # surrogateescape) destroyed the byte as U+FFFD — the literal then
     # reached the emitted C++ as a replacement character (measured:
     # gfortran.dg/string_0xfe_0xff_1.f90).
-    text = json.dumps(data, ensure_ascii=True, separators=(",", ":"))
+    text = json.dumps(data, ensure_ascii=True, separators=(",", ":"), check_circular=False)
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
 

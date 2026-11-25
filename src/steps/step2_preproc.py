@@ -26,6 +26,7 @@ from src.hir import branch_scope
 from src.hir.guards import GuardArena
 from src.hir.semantic_values import GuardID
 from src.hir.source_model import SourceToken
+from src.hir.source_checkpoint import encode_bundle_and_dag_to_data
 from src.hir.source_event_builder import (
     build_source_event_bundle,
     external_macro_candidates_from_operation_sets,
@@ -721,8 +722,7 @@ def _build_preproc_file_record(
         candidate_records=finfo.get("external_macro_candidate_sets", []))
     if live_models_out is not None:
         live_models_out[str(finfo["id"])] = (bundle_obj, dag_obj)
-    event_bundle = source_event_bundle_to_data(bundle_obj)
-    dag = source_token_dag_to_data(dag_obj)
+    event_bundle, dag = encode_bundle_and_dag_to_data(bundle_obj, dag_obj)
     return {
         "id": finfo["id"],
         "source_path": filepath,

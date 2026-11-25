@@ -11,11 +11,13 @@ from src.hir.source_model import SourceSyntaxClass
 from src.io_specifiers import CHAR_EXPR_IO_SPECS
 from src.lexer.lexer import TokenKind
 from src.parser.expression_kernel import (
+    _EXPR_DISPATCH,
     ExpressionKernel,
     _call_expression,
     _literal,
     _node,
     _peek_at,
+    _peek_raw_at,
     _read_simple_atom_at,
     _read_simple_expr_at,
     _try_read_simple_atom,
@@ -295,6 +297,51 @@ def _try_parse_body_stmt_fast_at(
                     _consume_trailing_eols_pos(inp, after_c.current.position),
                 )
             return None
+        if word == "DEALLOCATE":
+            op_t = _peek_raw_at(inp, pos + 1)
+            if op_t is not None and type(op_t) is not CanonicalTokenChoice and op_t.kind is TokenKind.DELIMITER and op_t.value == "(":
+                p = pos + 2
+                allocs: list[SyntaxBuildValue] = []
+                while True:
+                    it_res = _read_simple_expr_at(inp, p, min_precedence=2)
+                    if it_res is None:
+                        break
+                    it_node, after_it = it_res
+                    sep_t = _peek_raw_at(inp, after_it)
+                    if sep_t is None or type(sep_t) is CanonicalTokenChoice or sep_t.kind is not TokenKind.DELIMITER:
+                        break
+                    if sep_t.value == ",":
+                        allocs.append(SyntaxSequence((
+                            SyntaxScalar(_expr_base_name(it_node)),
+                            SyntaxSequence(()),
+                            it_node,
+                        )))
+                        p = after_it + 1
+                        continue
+                    if sep_t.value == ")":
+                        allocs.append(SyntaxSequence((
+                            SyntaxScalar(_expr_base_name(it_node)),
+                            SyntaxSequence(()),
+                            it_node,
+                        )))
+                        end_p = after_it + 1
+                        end_t = _peek_raw_at(inp, end_p)
+                        if end_t is None or (type(end_t) is not CanonicalTokenChoice and (
+                                end_t.kind in (TokenKind.EOL, TokenKind.EOF)
+                                or (end_t.kind is TokenKind.DELIMITER and end_t.value == ";"))):
+                            node = _node_stmt(
+                                SourceSyntaxClass.DEALLOCATE,
+                                (
+                                    SyntaxField._fast("allocations", SyntaxSequence(tuple(allocs))),
+                                    SyntaxField._fast("stat_var", SyntaxScalar("")),
+                                    SyntaxField._fast("errmsg", SyntaxAbsent()),
+                                ),
+                                label=stmt_label,
+                            )
+                            return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols_pos(inp, end_p))
+                        break
+                    break
+            return None
         if (word in ("PRINT", "WRITE", "READ")
                 and ident is not None and base_cur is not None
                 and StatementKernel._step_io_stmt is _ORIG_STEP_IO_STMT):
@@ -442,8 +489,8 @@ _AMBIGUOUS_SPEC_KEYWORDS = frozenset({
 
 def _consume_trailing_eols_pos(inp: Any, pos: int) -> int:
     while True:
-        tok = _peek_at(inp, pos)
-        if (tok is not None and not isinstance(tok, CanonicalTokenChoice)
+        tok = _peek_raw_at(inp, pos)
+        if (tok is not None and type(tok) is not CanonicalTokenChoice
                 and (tok.kind is TokenKind.EOL or (tok.kind is TokenKind.DELIMITER and tok.value == ";"))):
             pos += 1
             continue
@@ -960,26 +1007,9 @@ class StatementKernel:
     """Step registered statement, construct, and expression frames iteratively."""
 
     _expr_kernel: ExpressionKernel
-    _dispatch: dict[type[Any], Callable[[ProductionMachine, MachineWorkItem, Any], ProductionEffect]]
 
     def __init__(self, expr_kernel: ExpressionKernel | None = None) -> None:
         self._expr_kernel = expr_kernel or ExpressionKernel()
-        self._dispatch = {
-            **self._expr_kernel._dispatch,
-            SimpleStatementFrame: self._dispatch_simple_statement,
-            IfConstructFrame: self._step_if_construct,
-            DoConstructFrame: self._step_do_construct,
-            StatementBodyFrame: self._step_statement_body,
-            SelectCaseFrame: self._step_select_case,
-            WhereConstructFrame: self._step_where_construct,
-            BlockConstructFrame: self._step_block_construct,
-            AssociateConstructFrame: self._step_associate_construct,
-            CallStmtFrame: self._step_call_stmt,
-            IoStmtFrame: self._step_io_stmt,
-            AllocateStmtFrame: self._step_allocate_stmt,
-            ForallConstructFrame: self._step_forall_construct,
-            SelectTypeFrame: self._step_select_type,
-        }
 
     def _dispatch_simple_statement(
         self, machine: ProductionMachine, item: MachineWorkItem, frame: SimpleStatementFrame,
@@ -1001,10 +1031,16 @@ class StatementKernel:
         if item.stack is None:
             raise ValueError("statement kernel cannot step a completed root")
         frame = machine.stack_table.record(item.stack).frame
-        handler = self._dispatch.get(type(frame))
-        if handler is None:
+        frame_t = type(frame)
+        if frame_t is IoStmtFrame and StatementKernel._step_io_stmt is not _ORIG_STEP_IO_STMT:
+            return StatementKernel._step_io_stmt(self, machine, item, cast(IoStmtFrame, frame))
+        expr_h = _EXPR_DISPATCH.get(frame_t)
+        if expr_h is not None:
+            return expr_h(self._expr_kernel, machine, item, frame)
+        stmt_h = _STMT_DISPATCH.get(frame_t)
+        if stmt_h is None:
             raise TypeError("statement kernel received an unregistered frame")
-        return handler(machine, item, frame)
+        return stmt_h(self, machine, item, frame)
 
     def parse_simple_statement(
         self,
@@ -2116,6 +2152,18 @@ class StatementKernel:
             if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == "THEN":
                 return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind is TokenKind.EOL:
+                cur = item.cursor
+                if cur.returns is None:
+                    inp = cur.current.input
+                    pos = cur.current.position
+                    while True:
+                        t = _peek_raw_at(inp, pos)
+                        if t is not None and type(t) is not CanonicalTokenChoice and t.kind is TokenKind.EOL:
+                            pos += 1
+                            continue
+                        break
+                    cur = cur.at_position(pos)
+                    return ContinueProductionEffect(frame, cursor=cur)
                 return ReadTokenEffect(consume=True)
             if obs is None:
                 raise ValueError("unclosed IF construct at EOF")
@@ -2286,6 +2334,19 @@ class StatementKernel:
             if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == "THEN":
                 return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind is TokenKind.EOL:
+                cur = item.cursor
+                if cur.returns is None:
+                    inp = cur.current.input
+                    pos = cur.current.position
+                    while True:
+                        t = _peek_raw_at(inp, pos)
+                        if t is not None and type(t) is not CanonicalTokenChoice and t.kind is TokenKind.EOL:
+                            pos += 1
+                            continue
+                        break
+                    cur = cur.at_position(pos)
+                    return ContinueProductionEffect(
+                        frame.evolve(phase=IfConstructPhase.BODY_LOOP), cursor=cur)
                 return ReadTokenEffect(consume=True)
             return ContinueProductionEffect(frame.evolve(phase=IfConstructPhase.BODY_LOOP))
 
@@ -2622,6 +2683,18 @@ class StatementKernel:
                     frame.evolve(phase=DoConstructPhase.AFTER_BODY_CHILD),
                 )
             if obs is not None and obs.kind is TokenKind.EOL:
+                cur = item.cursor
+                if cur.returns is None:
+                    inp = cur.current.input
+                    pos = cur.current.position
+                    while True:
+                        t = _peek_raw_at(inp, pos)
+                        if t is not None and type(t) is not CanonicalTokenChoice and t.kind is TokenKind.EOL:
+                            pos += 1
+                            continue
+                        break
+                    cur = cur.at_position(pos)
+                    return ContinueProductionEffect(frame, cursor=cur)
                 return ReadTokenEffect(consume=True)
             if obs is None:
                 raise ValueError("unclosed DO construct at EOF")
@@ -2787,6 +2860,18 @@ class StatementKernel:
         obs = None if isinstance(raw_obs, CanonicalTokenChoice) else raw_obs
         if frame.phase is StatementBodyPhase.NEXT_STMT:
             if obs is not None and obs.kind is TokenKind.EOL:
+                cur = item.cursor
+                if cur.returns is None:
+                    inp = cur.current.input
+                    pos = cur.current.position
+                    while True:
+                        t = _peek_raw_at(inp, pos)
+                        if t is not None and type(t) is not CanonicalTokenChoice and t.kind is TokenKind.EOL:
+                            pos += 1
+                            continue
+                        break
+                    cur = cur.at_position(pos)
+                    return ContinueProductionEffect(frame, cursor=cur)
                 return ReadTokenEffect(consume=True)
             if obs is None or obs.kind is TokenKind.EOF:
                 return ReturnValueEffect(StatementProductionResult(
@@ -2886,8 +2971,11 @@ class StatementKernel:
                     and val.syntax_class is SourceSyntaxClass.IDENTIFIER):
                 kw = ""
                 for f in val.fields:
-                    if f.key == "name" and hasattr(f.value, "token"):
-                        kw = cast(Any, f.value).token.value.upper()
+                    if f.key == "name":
+                        if hasattr(f.value, "token"):
+                            kw = cast(Any, f.value).token.value.upper()
+                        elif type(f.value) is SyntaxScalar and isinstance(f.value.value, str):
+                            kw = f.value.value.upper()
                 if kw in ("STAT", "ERRMSG"):
                     return ContinueProductionEffect(frame.evolve(lhs=val, leaf_name=kw))
             if not frame.list_items or frame.list_items[-1] is not val:
@@ -4970,6 +5058,22 @@ def _expr_base_name(val: SyntaxBuildValue) -> str:
                     return f.value.value
     return ""
 
+
+_STMT_DISPATCH: dict[type[Any], Callable[[StatementKernel, ProductionMachine, MachineWorkItem, Any], ProductionEffect]] = {
+    SimpleStatementFrame: StatementKernel._dispatch_simple_statement,
+    IfConstructFrame: StatementKernel._step_if_construct,
+    DoConstructFrame: StatementKernel._step_do_construct,
+    StatementBodyFrame: StatementKernel._step_statement_body,
+    SelectCaseFrame: StatementKernel._step_select_case,
+    WhereConstructFrame: StatementKernel._step_where_construct,
+    BlockConstructFrame: StatementKernel._step_block_construct,
+    AssociateConstructFrame: StatementKernel._step_associate_construct,
+    CallStmtFrame: StatementKernel._step_call_stmt,
+    IoStmtFrame: StatementKernel._step_io_stmt,
+    AllocateStmtFrame: StatementKernel._step_allocate_stmt,
+    ForallConstructFrame: StatementKernel._step_forall_construct,
+    SelectTypeFrame: StatementKernel._step_select_type,
+}
 
 _ORIG_STMT_STEP = StatementKernel.step
 _ORIG_STEP_SIMPLE_STMT = StatementKernel._step_simple_statement

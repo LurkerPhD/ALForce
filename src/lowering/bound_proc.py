@@ -725,8 +725,12 @@ def lower_bound_internal_lambdas(
     if not isinstance(body, SourceUnitBodySyntax):
         return []
     contained_ids: list[NodeID] = []
-
-    def _collect(item: object) -> None:
+    c_stack: list[object] = [
+        item.child for item in reversed(body.source_order)
+        if item.phase in (SourceUnitBodyPhase.CONTAINED_UNIT, SourceUnitBodyPhase.GUARDED)
+    ]
+    while c_stack:
+        item = c_stack.pop()
         if isinstance(item, SourceChild):
             if program.node(item.node_id).syntax.source.syntax_class in (
                 SourceSyntaxClass.FUNCTION,
@@ -734,13 +738,8 @@ def lower_bound_internal_lambdas(
             ):
                 contained_ids.append(item.node_id)
         elif isinstance(item, SourceChoice):
-            for alt in item.alternatives:
-                for sub in alt.items:
-                    _collect(sub)
-
-    for item in body.source_order:
-        if item.phase in (SourceUnitBodyPhase.CONTAINED_UNIT, SourceUnitBodyPhase.GUARDED):
-            _collect(item.child)
+            for alt in reversed(item.alternatives):
+                c_stack.extend(reversed(alt.items))
     if not contained_ids:
         return []
 

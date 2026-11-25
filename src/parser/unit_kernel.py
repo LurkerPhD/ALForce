@@ -10,10 +10,12 @@ from src.hir.semantic_values import GuardID
 from src.hir.source_model import SourceSyntaxClass
 from src.lexer.lexer import TokenKind
 from src.parser.expression_kernel import (
+    _EXPR_DISPATCH,
     ExpressionKernel,
     _call_expression,
     _node,
     _peek_at,
+    _peek_raw_at,
     _try_read_simple_expr,
 )
 from src.parser.production_cursor import BranchCursor, CanonicalTokenChoice, ReadToken
@@ -27,6 +29,7 @@ from src.parser.production_machine import (
     DeclarationPhase,
     InterfaceFrame,
     InterfacePhase,
+    IoStmtFrame,
     MachineWorkItem,
     ParserScopeRef,
     ProductionEffect,
@@ -68,6 +71,7 @@ from src.parser.production_values import (
     SyntaxSequence,
 )
 from src.parser.statement_kernel import (
+    _STMT_DISPATCH,
     StatementKernel, _consume_trailing_eols, _consume_trailing_eols_pos, _node_stmt,
     _stamp_node_loc, _stmt_result, _try_parse_body_stmt_fast_at,
 )
@@ -140,6 +144,19 @@ _ATTRIBUTE_STATEMENTS = frozenset({
 _UNIT_END_WORDS = frozenset({
     "END", "ENDPROGRAM", "ENDSUBROUTINE", "ENDFUNCTION", "ENDMODULE", "ENDSUBMODULE", "ENDBLOCKDATA", "ENDPROCEDURE",
 })
+
+
+def _match_double_colon(cur: BranchCursor) -> BranchCursor | None:
+    t0 = cur.peek()
+    if type(t0) is ReadToken and t0.kind is TokenKind.DELIMITER:
+        if t0.value == "::":
+            return cur.advance()[1]
+        if t0.value == ":":
+            _, c1 = cur.advance()
+            t1 = c1.peek()
+            if type(t1) is ReadToken and t1.kind is TokenKind.DELIMITER and t1.value == ":":
+                return c1.advance()[1]
+    return None
 
 
 def _try_read_simple_dims(
@@ -256,8 +273,8 @@ def _consume_eols(cur: BranchCursor) -> BranchCursor:
         inp = cur.current.input
         pos = cur.current.position
         while True:
-            tok = _peek_at(inp, pos)
-            if tok is not None and not isinstance(tok, CanonicalTokenChoice) and tok.kind is TokenKind.EOL:
+            tok = _peek_raw_at(inp, pos)
+            if tok is not None and type(tok) is not CanonicalTokenChoice and tok.kind is TokenKind.EOL:
                 pos += 1
                 continue
             return cur if pos == cur.current.position else cur.at_position(pos)
@@ -346,18 +363,9 @@ class UnitKernel:
     """Unified iterative step kernel from ProgramFile down to Expression."""
 
     _stmt_kernel: StatementKernel
-    _dispatch: dict[type[Any], Callable[[ProductionMachine, MachineWorkItem, Any], ProductionEffect]]
 
     def __init__(self, stmt_kernel: StatementKernel | None = None) -> None:
         self._stmt_kernel = stmt_kernel or StatementKernel()
-        self._dispatch = {
-            **self._stmt_kernel._dispatch,
-            DeclarationFrame: self._step_declaration,
-            UnitFrame: self._step_unit,
-            ProgramFileFrame: self._step_program_file,
-            TypeDeclFrame: self._step_type_decl,
-            InterfaceFrame: self._step_interface,
-        }
 
     @property
     def expr_kernel(self) -> ExpressionKernel:
@@ -368,25 +376,31 @@ class UnitKernel:
             raise ValueError("unit kernel cannot step a completed root")
         frame = machine.stack_table.record(item.stack).frame
         frame_t = type(frame)
-        if (ExpressionKernel.step is not _ORIG_EXPR_STEP
-                and frame_t in self._stmt_kernel._expr_kernel._dispatch):
-            return self._stmt_kernel._expr_kernel.step(machine, item)
-        if (StatementKernel.step is not _ORIG_STMT_STEP
-                and frame_t in self._stmt_kernel._dispatch):
-            return self._stmt_kernel.step(machine, item)
-        handler = self._dispatch.get(frame_t)
+        if frame_t in _EXPR_DISPATCH:
+            if ExpressionKernel.step is not _ORIG_EXPR_STEP:
+                return self._stmt_kernel._expr_kernel.step(machine, item)
+            return _EXPR_DISPATCH[frame_t](self._stmt_kernel._expr_kernel, machine, item, frame)
+        if frame_t in _STMT_DISPATCH:
+            if StatementKernel.step is not _ORIG_STMT_STEP:
+                return self._stmt_kernel.step(machine, item)
+            if frame_t is IoStmtFrame and StatementKernel._step_io_stmt is not _ORIG_STEP_IO_STMT:
+                return StatementKernel._step_io_stmt(self._stmt_kernel, machine, item, cast(IoStmtFrame, frame))
+            return _STMT_DISPATCH[frame_t](self._stmt_kernel, machine, item, frame)
+        handler = _UNIT_DISPATCH.get(frame_t)
         if handler is None:
             raise TypeError("unit kernel received an unregistered frame")
-        return handler(machine, item, frame)
+        return handler(self, machine, item, frame)
 
     def _fast_stepper(
         self, machine: ProductionMachine,
     ) -> Callable[[MachineWorkItem], ProductionEffect]:
         if (UnitKernel.step is not _ORIG_UNIT_STEP
                 or StatementKernel.step is not _ORIG_STMT_STEP
-                or ExpressionKernel.step is not _ORIG_EXPR_STEP):
+                or ExpressionKernel.step is not _ORIG_EXPR_STEP
+                or StatementKernel._step_io_stmt is not _ORIG_STEP_IO_STMT):
             return lambda item: self.step(machine, item)
-        dispatch = self._dispatch
+        owners = (self._stmt_kernel._expr_kernel, self._stmt_kernel, self)
+        dispatch = _FLAT_UNIT_DISPATCH
         stack_table = machine.stack_table
         records = stack_table._records
         scope = stack_table.scope
@@ -399,10 +413,11 @@ class UnitKernel:
                 frame = records[stack.slot].frame
             else:
                 frame = stack_table.record(stack).frame
-            handler = dispatch.get(type(frame))
-            if handler is None:
+            entry = dispatch.get(type(frame))
+            if entry is None:
                 raise TypeError("unit kernel received an unregistered frame")
-            return handler(machine, item, frame)
+            owner_idx, handler = entry
+            return handler(owners[owner_idx], machine, item, frame)
 
         return _step
 
@@ -1324,10 +1339,13 @@ class UnitKernel:
         w = obs.value.upper()
         if w == "USE":
             _, after_use = cur.advance()
-            t1 = after_use.peek()
-            if isinstance(t1, ReadToken) and t1.kind in (TokenKind.DELIMITER, TokenKind.OPERATOR) and t1.value in ("::", ":"):
-                _, after_use = after_use.advance()
+            if (dc_cur := _match_double_colon(after_use)) is not None:
+                after_use = dc_cur
+            else:
                 t1 = after_use.peek()
+                if isinstance(t1, ReadToken) and t1.kind in (TokenKind.DELIMITER, TokenKind.OPERATOR) and t1.value in ("::", ":"):
+                    _, after_use = after_use.advance()
+            t1 = after_use.peek()
             if isinstance(t1, ReadToken) and t1.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 _, after_mod = after_use.advance()
                 t2 = after_mod.peek()
@@ -1367,8 +1385,8 @@ class UnitKernel:
             t1 = after_kw.peek()
             if w == "PARAMETER" and isinstance(t1, ReadToken) and t1.kind is TokenKind.DELIMITER and t1.value == "(":
                 _, after_kw = after_kw.advance()
-            elif isinstance(t1, ReadToken) and t1.kind is TokenKind.DELIMITER and t1.value == "::":
-                _, after_kw = after_kw.advance()
+            elif (dc_cur := _match_double_colon(after_kw)) is not None:
+                after_kw = dc_cur
             spec_f = DeclarationFrame(
                 ident, DeclarationPhase.VAR_LIST, stmt_label=stmt_label,
                 decl_kind=w, var_type=vt_spec,
@@ -1418,8 +1436,8 @@ class UnitKernel:
             if isinstance(nxt, ReadToken):
                 vl_f: DeclarationFrame | None = None
                 vl_cur = after_vt
-                if nxt.kind is TokenKind.DELIMITER and nxt.value == "::":
-                    _, vl_cur = after_vt.advance()
+                if (dc_cur := _match_double_colon(after_vt)) is not None:
+                    vl_cur = dc_cur
                     vl_f = DeclarationFrame(
                         ident, DeclarationPhase.VAR_LIST, stmt_label=stmt_label,
                         var_type=vt, has_double_colon=True,
@@ -1431,8 +1449,8 @@ class UnitKernel:
                         kv = int(ntok.value)
                         _, after_n = after_star.advance()
                         after_tok = after_n.peek()
-                        if isinstance(after_tok, ReadToken) and after_tok.kind is TokenKind.DELIMITER and after_tok.value == "::":
-                            _, vl_cur = after_n.advance()
+                        if (dc_cur := _match_double_colon(after_n)) is not None:
+                            vl_cur = dc_cur
                             vl_f = DeclarationFrame(
                                 ident, DeclarationPhase.VAR_LIST, stmt_label=stmt_label,
                                 var_type=vt, kind_val=kv, has_double_colon=True,
@@ -1443,34 +1461,94 @@ class UnitKernel:
                                 ident, DeclarationPhase.VAR_LIST, stmt_label=stmt_label,
                                 var_type=vt, kind_val=kv,
                             )
-                elif (nxt.kind is TokenKind.DELIMITER and nxt.value == "("
-                        and vt in ("INTEGER", "REAL", "COMPLEX", "LOGICAL")):
-                    _, after_op = after_vt.advance()
-                    ntok = after_op.peek()
-                    if isinstance(ntok, ReadToken) and ntok.kind is TokenKind.INTEGER_LIT:
-                        kv = int(ntok.value)
-                        _, after_n = after_op.advance()
-                        cl = after_n.peek()
-                        if isinstance(cl, ReadToken) and cl.kind is TokenKind.DELIMITER and cl.value == ")":
-                            _, after_cl = after_n.advance()
-                            after_tok = after_cl.peek()
-                            if isinstance(after_tok, ReadToken) and after_tok.kind is TokenKind.DELIMITER and after_tok.value == "::":
-                                _, vl_cur = after_cl.advance()
-                                vl_f = DeclarationFrame(
-                                    ident, DeclarationPhase.VAR_LIST, stmt_label=stmt_label,
-                                    var_type=vt, kind_val=kv, has_double_colon=True,
-                                )
-                            elif isinstance(after_tok, ReadToken) and after_tok.kind is TokenKind.IDENTIFIER:
-                                vl_cur = after_cl
-                                vl_f = DeclarationFrame(
-                                    ident, DeclarationPhase.VAR_LIST, stmt_label=stmt_label,
-                                    var_type=vt, kind_val=kv,
-                                )
+                elif nxt.kind is TokenKind.DELIMITER and nxt.value == ",":
+                    vl_cur = after_vt
+                    vl_f = DeclarationFrame(
+                        ident, DeclarationPhase.ATTRS, stmt_label=stmt_label,
+                        var_type=vt,
+                    )
                 elif nxt.kind is TokenKind.IDENTIFIER and nxt.value.upper() != "DIMENSION":
                     vl_f = DeclarationFrame(
                         ident, DeclarationPhase.VAR_LIST, stmt_label=stmt_label,
                         var_type=vt,
                     )
+                if vl_f is not None and vl_f.phase is DeclarationPhase.ATTRS:
+                    attrs_acc: list[str] = []
+                    decl_dims_acc: tuple[SyntaxBuildValue, ...] = ()
+                    attr_cur = vl_cur
+                    attr_ok = True
+                    while True:
+                        if (dc_cur := _match_double_colon(attr_cur)) is not None:
+                            vl_cur = dc_cur
+                            vl_f = vl_f.evolve(
+                                phase=DeclarationPhase.VAR_LIST,
+                                attributes=tuple(attrs_acc),
+                                decl_dims=decl_dims_acc,
+                                has_double_colon=True,
+                            )
+                            break
+                        ctok = attr_cur.peek()
+                        if not (isinstance(ctok, ReadToken) and ctok.kind is TokenKind.DELIMITER and ctok.value == ","):
+                            attr_ok = False
+                            break
+                        _, after_c = attr_cur.advance()
+                        kw_t = after_c.peek()
+                        if not (isinstance(kw_t, ReadToken) and kw_t.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)):
+                            attr_ok = False
+                            break
+                        kw_u = kw_t.value.upper()
+                        if kw_u in (
+                                "PARAMETER", "SAVE", "ALLOCATABLE", "POINTER", "TARGET",
+                                "OPTIONAL", "VALUE", "EXTERNAL", "INTRINSIC",
+                                "PUBLIC", "PRIVATE", "CONTIGUOUS", "VOLATILE",
+                                "ASYNCHRONOUS", "PROTECTED"):
+                            attrs_acc.append(kw_u)
+                            _, attr_cur = after_c.advance()
+                        elif kw_u == "INTENT":
+                            _, after_int = after_c.advance()
+                            t_open = after_int.peek()
+                            if not (isinstance(t_open, ReadToken) and t_open.kind is TokenKind.DELIMITER and t_open.value == "("):
+                                attr_ok = False
+                                break
+                            _, after_open = after_int.advance()
+                            t_spec = after_open.peek()
+                            if not (isinstance(t_spec, ReadToken) and t_spec.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)):
+                                attr_ok = False
+                                break
+                            spec = t_spec.value.upper()
+                            if spec not in ("IN", "OUT", "INOUT"):
+                                attr_ok = False
+                                break
+                            _, after_spec = after_open.advance()
+                            t_close = after_spec.peek()
+                            if (spec == "IN" and isinstance(t_close, ReadToken)
+                                    and t_close.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+                                    and t_close.value.upper() == "OUT"):
+                                spec = "INOUT"
+                                _, after_spec = after_spec.advance()
+                                t_close = after_spec.peek()
+                            if not (isinstance(t_close, ReadToken) and t_close.kind is TokenKind.DELIMITER and t_close.value == ")"):
+                                attr_ok = False
+                                break
+                            attrs_acc.append(f"INTENT({spec})")
+                            _, attr_cur = after_spec.advance()
+                        elif kw_u == "DIMENSION" and not decl_dims_acc:
+                            _, after_dim = after_c.advance()
+                            t_open = after_dim.peek()
+                            if not (isinstance(t_open, ReadToken) and t_open.kind is TokenKind.DELIMITER and t_open.value == "("):
+                                attr_ok = False
+                                break
+                            _, after_open = after_dim.advance()
+                            d_res = _try_read_simple_dims(after_open)
+                            if d_res is None:
+                                attr_ok = False
+                                break
+                            decl_dims_acc, attr_cur = d_res
+                        else:
+                            attr_ok = False
+                            break
+                    if not attr_ok:
+                        vl_f = None
                 if vl_f is not None:
                     fast_eff = cls._step_var_list_fast(vl_f, vl_cur)
                     if isinstance(fast_eff, ReturnValueEffect):
@@ -4103,9 +4181,23 @@ def _build_unit_node(frame: UnitFrame) -> SyntaxNode:
     raise ValueError(f"unsupported unit kind {k!r}")
 
 
+_UNIT_DISPATCH: dict[type[Any], Callable[[UnitKernel, ProductionMachine, MachineWorkItem, Any], ProductionEffect]] = {
+    DeclarationFrame: UnitKernel._step_declaration,
+    UnitFrame: UnitKernel._step_unit,
+    ProgramFileFrame: UnitKernel._step_program_file,
+    TypeDeclFrame: UnitKernel._step_type_decl,
+    InterfaceFrame: UnitKernel._step_interface,
+}
+_FLAT_UNIT_DISPATCH: dict[type[Any], tuple[int, Callable[..., ProductionEffect]]] = {
+    **{k: (0, v) for k, v in _EXPR_DISPATCH.items()},
+    **{k: (1, v) for k, v in _STMT_DISPATCH.items()},
+    **{k: (2, v) for k, v in _UNIT_DISPATCH.items()},
+}
+
 _ORIG_UNIT_STEP = UnitKernel.step
 _ORIG_STMT_STEP = StatementKernel.step
 _ORIG_STEP_SIMPLE_STMT = StatementKernel._step_simple_statement
+_ORIG_STEP_IO_STMT = StatementKernel._step_io_stmt
 _ORIG_EXPR_STEP = ExpressionKernel.step
 
 

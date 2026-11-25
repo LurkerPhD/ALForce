@@ -189,6 +189,8 @@ def _is_inside_string(text: str) -> bool:
     the last quote outside a Hollerith constant is an opening quote
     (i.e., the string is still open at the end of the text).
     """
+    if "'" not in text and '"' not in text:
+        return False
     in_string = False
     sq = ''
     i = 0

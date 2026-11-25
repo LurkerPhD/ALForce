@@ -172,16 +172,12 @@ class _CheckpointEncoder:
         canonical = self.canonical
         canonical_get = canonical.get
         if vtype is source.SourceToken:
-            if obj_id in active:
-                raise ValueError("source checkpoint contains a record cycle")
-            active.add(obj_id)
             orig = value.origin
             orig_id = id(orig)
             c_orig = objects_get(orig_id)
             if c_orig is not None:
                 orig_r = c_orig[1]
-            elif type(orig) is identities.OriginID and orig_id not in active:
-                active.add(orig_id)
+            elif type(orig) is identities.OriginID:
                 c_fid = objects_get(id(orig.file_id))
                 fid_r = c_fid[1] if c_fid is not None else self.encode(orig.file_id)
                 sspan = orig.source_span
@@ -189,7 +185,7 @@ class _CheckpointEncoder:
                 c_ss = objects_get(sspan_id)
                 if c_ss is not None:
                     sspan_r = c_ss[1]
-                elif type(sspan) is identities.SourceSpan and sspan_id not in active:
+                elif type(sspan) is identities.SourceSpan:
                     span_key = (
                         identities.SourceSpan,
                         sspan.start_line,
@@ -214,7 +210,6 @@ class _CheckpointEncoder:
                     sspan_r = self.encode(sspan)
                 c_eid = objects_get(id(orig.expansion_id))
                 eid_r = c_eid[1] if c_eid is not None else self.encode(orig.expansion_id)
-                active.remove(orig_id)
                 orig_ckey = (identities.OriginID, fid_r["index"], sspan_r["index"], eid_r["index"])
                 orig_idx = canonical_get(orig_ckey)
                 if orig_idx is None:
@@ -232,13 +227,26 @@ class _CheckpointEncoder:
                 orig_r = self.encode(orig)
             c_mep = objects_get(id(value.macro_epoch))
             mep_r = c_mep[1] if c_mep is not None else self.encode(value.macro_epoch)
-            if value.contributing_origins:
-                contrib_r = [self.encode(c) for c in value.contributing_origins]
-                contrib_key: tuple[int, ...] = tuple(c["index"] for c in contrib_r)
+            co = value.contributing_origins
+            if not co:
+                contrib_r: list[Any] = []
+                contrib_key: tuple[int, ...] = ()
+            elif len(co) == 1:
+                c0 = co[0]
+                if c0 is orig:
+                    contrib_r = [orig_r]
+                    contrib_key = (orig_r["index"],)
+                else:
+                    c_c0 = objects_get(id(c0))
+                    cr0 = c_c0[1] if c_c0 is not None else self.encode(c0)
+                    contrib_r = [cr0]
+                    contrib_key = (cr0["index"],)
             else:
-                contrib_r = []
-                contrib_key = ()
-            active.remove(obj_id)
+                contrib_r = [
+                    c[1] if (c := objects_get(id(item))) is not None else self.encode(item)
+                    for item in co
+                ]
+                contrib_key = tuple(c["index"] for c in contrib_r)
             canon_key: Any = (
                 vtype,
                 value.spelling,
@@ -264,9 +272,6 @@ class _CheckpointEncoder:
             objects[obj_id] = (value, reference)
             return reference
         if vtype is identities.OriginID:
-            if obj_id in active:
-                raise ValueError("source checkpoint contains a record cycle")
-            active.add(obj_id)
             c_fid = objects_get(id(value.file_id))
             fid_r = c_fid[1] if c_fid is not None else self.encode(value.file_id)
             sspan = value.source_span
@@ -274,7 +279,7 @@ class _CheckpointEncoder:
             c_ss = objects_get(sspan_id)
             if c_ss is not None:
                 sspan_r = c_ss[1]
-            elif type(sspan) is identities.SourceSpan and sspan_id not in active:
+            elif type(sspan) is identities.SourceSpan:
                 span_key = (
                     identities.SourceSpan,
                     sspan.start_line,
@@ -299,7 +304,6 @@ class _CheckpointEncoder:
                 sspan_r = self.encode(sspan)
             c_eid = objects_get(id(value.expansion_id))
             eid_r = c_eid[1] if c_eid is not None else self.encode(value.expansion_id)
-            active.remove(obj_id)
             canon_key = (vtype, fid_r["index"], sspan_r["index"], eid_r["index"])
             index = canonical_get(canon_key)
             if index is not None:
@@ -318,8 +322,6 @@ class _CheckpointEncoder:
             objects[obj_id] = (value, reference)
             return reference
         if vtype is identities.SourceSpan:
-            if obj_id in active:
-                raise ValueError("source checkpoint contains a record cycle")
             canon_key = (vtype, value.start_line, value.start_column, value.end_line, value.end_column)
             index = canonical_get(canon_key)
             if index is not None:

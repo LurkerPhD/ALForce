@@ -85,9 +85,12 @@ class ReadToken:
                 and not self.source_slices)
             if not self.source_slices and not is_synthetic_eof and not is_guarded_field_marker:
                 raise ValueError("canonical token requires exact source slices")
-            if (self.source_slices
-                    and "".join(part.spelling for part in self.source_slices) != self.lexeme):
-                raise ValueError("canonical source slices do not spell the lexer lexeme")
+            if self.source_slices:
+                if len(self.source_slices) == 1:
+                    if self.source_slices[0].spelling != self.lexeme:
+                        raise ValueError("canonical source slices do not spell the lexer lexeme")
+                elif "".join(part.spelling for part in self.source_slices) != self.lexeme:
+                    raise ValueError("canonical source slices do not spell the lexer lexeme")
         _RT_SET_KIND(self, tok.kind)
         _RT_SET_VALUE(self, tok.value)
         _RT_SET_LINE(self, tok.line)
@@ -226,10 +229,15 @@ class CanonicalSourceInput:
         if type(self.inherited_arm_path) is not tuple or any(
                 type(entry) is not SourceArmPathEntry for entry in self.inherited_arm_path):
             raise TypeError("canonical input arm path must be immutable registered entries")
-        if self.inherited_arm_path not in _source_fragment_paths(
-                self.owner.items, self.source_items):
+        if (self.owner.items is not self.source_items or self.inherited_arm_path) and (
+                self.inherited_arm_path not in _source_fragment_paths(
+                    self.owner.items, self.source_items)):
             raise ValueError("canonical input fragment is outside its inherited source path")
-        source_tokens = frozenset(_source_tokens(self.source_items))
+        source_tokens = (
+            frozenset(self.source_items)
+            if all(type(it) is SourceToken for it in self.source_items)
+            else frozenset(_source_tokens(self.source_items))
+        )
         for item in self.items:
             if type(item) is ReadToken:
                 if item.source_id != self.owner.source_id:
@@ -421,6 +429,13 @@ class BranchCursor:
         advanced = ProductionCursor._fast(
             normalized.current.input, normalized.current.position + 1)
         return item, BranchCursor._fast(advanced, normalized.returns)
+
+    def at_position(self, pos: int) -> "BranchCursor":
+        if self.returns is None:
+            return BranchCursor._fast(
+                ProductionCursor._fast(self.current.input, pos), None)
+        return BranchCursor._fast(
+            ProductionCursor._fast(self.current.input, pos), self.returns)
 
     def select(self, alternative: CanonicalTokenAlternative) -> "BranchCursor":
         normalized = self._normalized()

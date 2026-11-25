@@ -1196,7 +1196,7 @@ def build_source_program(
         nonlocal token_cursor
         matches = tuple(native_slots_by_projected.get(id(value), ()))
         serialized_descendants: tuple[GuardedNativeExpressionSlot, ...] = ()
-        if not matches and isinstance(value, Mapping) and "__type__" in value:
+        if not matches and (type(value) is dict or isinstance(value, Mapping)) and "__type__" in value:
             # I/O expressions are serialized into tagged dictionaries on the
             # legacy IoStatement AST. Recover their native slot by exact AST
             # serialization plus the syntax node's source-token identity.
@@ -1215,7 +1215,7 @@ def build_source_program(
                 serialized_slots_by_type = {}
                 for _s in native_slots:
                     _p = _s.slot.projected
-                    _tkey = "__dict__" if isinstance(_p, Mapping) else type(_p).__name__
+                    _tkey = "__dict__" if (type(_p) is dict or isinstance(_p, Mapping)) else type(_p).__name__
                     serialized_slots_by_type.setdefault(_tkey, []).append(_s)
             _vtype = value.get("__type__")
             _cand_slots = (
@@ -1285,7 +1285,7 @@ def build_source_program(
                                 pending_ast.append(getattr(item, field.name))
                         elif isinstance(item, (list, tuple)):
                             pending_ast.extend(item)
-                        elif isinstance(item, Mapping):
+                        elif type(item) is dict or isinstance(item, Mapping):
                             pending_ast.extend(item.values())
                     desc_slots: list[GuardedNativeExpressionSlot] = []
                     for desc_id in descendants:
@@ -1353,7 +1353,7 @@ def build_source_program(
                     "serialized I/O expression child slot was consumed more than once")
             consumed_native_slots.append(descendant)
             consumed_native_slot_ids.add(id(descendant))
-        if isinstance(value, Mapping) and "__type__" in value \
+        if (type(value) is dict or isinstance(value, Mapping)) and "__type__" in value \
                 and isinstance(slot.slot.native_result, ExpressionProductionResult):
             nested_tokens = slot.slot.native_result.expression.source_tokens
             dag_token_indices = dag_index.original_order
@@ -1459,7 +1459,7 @@ def build_source_program(
                     owner, field_name, owned_slots, child, (*path, index),
                     guard, structural_path, arm_path)
                 for index, child in enumerate(item)))
-        if isinstance(item, Mapping) and "__type__" not in item:
+        if (type(item) is dict or isinstance(item, Mapping)) and "__type__" not in item:
             return SourceMappingValue(tuple(
                 SourceMappingEntry(str(key), _visit_owned_expression(
                     owner, field_name, owned_slots, child, (*path, str(key)),
@@ -1819,7 +1819,7 @@ def build_source_program(
         nonlocal token_cursor
         is_syntax_object = (
             isinstance(value, ASTNode)
-            or isinstance(value, Mapping) and "__type__" in value)
+            or (type(value) is dict or isinstance(value, Mapping)) and "__type__" in value)
         if is_syntax_object:
             for prior_guard, prior_arm_path, prior_node_id in ast_object_nodes.get(
                     id(value), ()):
@@ -1842,7 +1842,7 @@ def build_source_program(
         source_fields: list[SourceField] = []
         raw_by_name = dict(raw_fields)
         lightweight_literal = (
-            isinstance(value, Mapping)
+            (type(value) is dict or isinstance(value, Mapping))
             and syntax_class is SourceSyntaxClass.LITERAL
             and set(raw_by_name) == {"value", "lit_type"})
         if lightweight_literal:
@@ -2582,11 +2582,11 @@ def build_source_program(
 
 def _is_syntax_node(value: object) -> bool:
     return (is_dataclass(value) and value.__class__.__module__ == "src.ast_nodes") or (
-        isinstance(value, Mapping) and "__type__" in value)
+        (type(value) is dict or isinstance(value, Mapping)) and "__type__" in value)
 
 
 def _syntax_class(value: object) -> SourceSyntaxClass:
-    name = type(value).__name__ if not isinstance(value, Mapping) else str(value["__type__"])
+    name = type(value).__name__ if not (type(value) is dict or isinstance(value, Mapping)) else str(value["__type__"])
     try:
         return SourceSyntaxClass(name)
     except ValueError as error:
@@ -2594,7 +2594,7 @@ def _syntax_class(value: object) -> SourceSyntaxClass:
 
 
 def _syntax_fields(value: object, syntax_class: SourceSyntaxClass) -> tuple[tuple[str, object], ...]:
-    if (isinstance(value, Mapping)
+    if ((type(value) is dict or isinstance(value, Mapping))
             and syntax_class in _SOURCE_AST_DICTIONARY_FIELD_REGISTRY):
         expected = _SOURCE_AST_DICTIONARY_FIELD_REGISTRY[syntax_class]
         raw = {key: item for key, item in value.items() if key != "__type__"}
@@ -2615,7 +2615,7 @@ def _syntax_fields(value: object, syntax_class: SourceSyntaxClass) -> tuple[tupl
             return tuple((name, raw[name]) for name in expected)
     expected = SOURCE_AST_FIELD_REGISTRY[syntax_class]
     dynamic = SOURCE_AST_DYNAMIC_FIELD_REGISTRY.get(syntax_class, ())
-    if isinstance(value, Mapping):
+    if type(value) is dict or isinstance(value, Mapping):
         raw = {key: item for key, item in value.items() if key != "__type__"}
         dynamic_actual = set(raw) - set(expected)
         allowed = set(dynamic)

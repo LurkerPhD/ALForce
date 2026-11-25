@@ -119,14 +119,18 @@ def validate_macro_invocations(
     expansions whose one arm was elided from the normalized token DAG.
     """
     snapshots = _validate_macro_epochs(files, epochs, arena)
-    events = {event.origin: event for event in _ordered_events(files)
-              if isinstance(event.payload, SourceTextEvent)
-              and not next((token.spelling.strip() for token in event.payload.tokens
-                            if token.spelling.strip()), "").startswith("#")}
+    events = (
+        {event.origin: event for event in _ordered_events(files)
+         if isinstance(event.payload, SourceTextEvent)
+         and not next((token.spelling.strip() for token in event.payload.tokens
+                       if token.spelling.strip()), "").startswith("#")}
+        if invocations else {}
+    )
     if token_epochs is not None:
         for file in files:
             for event in file.events:
                 payload = event.payload
+                is_text = type(payload) is SourceTextEvent
                 tokens = payload.tokens if isinstance(payload, SourceTextEvent) else (
                     (*payload.parameters, *payload.replacement)
                     if isinstance(payload, SourceMacroDefineEvent) else ())
@@ -134,7 +138,7 @@ def validate_macro_invocations(
                     token_epochs[token.origin] = token.macro_epoch
                     if (
                         coalesced_spans is not None
-                        and isinstance(payload, SourceTextEvent)
+                        and is_text
                         and len(token.spelling) > 1
                     ):
                         span = token.origin.source_span

@@ -2160,6 +2160,125 @@ def macro_binding_replacement(
     return _MacroBindingReplacement(replacement, consumed, diagnostic)
 
 
+def _expand_macro_tokens_rec(
+    items: tuple[SourceToken, ...],
+    stack: tuple[str, ...],
+    active_guard: GuardID,
+    depth: int,
+    scan_context: SourceMacroInvocationRoot | MacroExpansionArmID,
+    offset: int,
+    snapshot: SourceMacroEnvironmentIndex,
+    diagnostics: list[SourceMacroCandidateDiagnostic] | None,
+    candidate_names: set[str],
+    candidate_universe_complete: bool,
+    arena: GuardArena,
+    invocations: list[SourceMacroInvocation] | None,
+    context: SourceMacroInvocationRoot | MacroExpansionArmID,
+) -> tuple[SourceItem, ...]:
+    if depth > 128:
+        if diagnostics is not None and items:
+            diagnostics.append(SourceMacroCandidateDiagnostic(
+                items[0].origin, active_guard, stack[-1] if stack else "",
+                "SOURCE_MACRO_EXPANSION_DEPTH",
+                "macro rescan exceeded the bounded expansion depth"))
+        return items
+    for index, token in enumerate(items):
+        sp = token.spelling
+        if not sp or not (sp[0].isalpha() or sp[0] == "_") or _IDENT_RE.fullmatch(sp) is None:
+            continue
+        bindings = snapshot.lookup(token.macro_epoch, token.spelling)
+        if not bindings:
+            if (not candidate_universe_complete
+                    and _is_declaration_prefix_macro(items, index)
+                    and diagnostics is not None):
+                diagnostic = SourceMacroCandidateDiagnostic(
+                    token.origin, active_guard, token.spelling,
+                    "SOURCE_MACRO_CANDIDATE_INPUT_MISSING",
+                    "an identifier occupies a declaration-prefix macro position, but the external macro candidate universe is absent or incomplete",
+                )
+                if diagnostic not in diagnostics:
+                    diagnostics.append(diagnostic)
+            continue
+        if token.spelling in stack:
+            if diagnostics is not None:
+                diagnostics.append(SourceMacroCandidateDiagnostic(
+                    token.origin, active_guard, token.spelling,
+                    "SOURCE_MACRO_RECURSIVE_EXPANSION",
+                    "recursive macro token is disabled by the expansion stack and remains unexpanded"))
+            continue
+        alternatives: list[tuple[SourceAlternative, int]] = []
+        for ordinal, binding in enumerate(bindings):
+            branch_guard = arena.and_(active_guard, binding.guard)
+            if arena.satisfiable(branch_guard) is Proof.NO:
+                continue
+            value = binding.value
+            projected = macro_binding_replacement(items, index, value, ordinal)
+            if projected is None:
+                continue
+            if not alternatives and invocations is not None:
+                invocation = SourceMacroInvocation(
+                    token.origin, token.spelling, scan_context, offset + index)
+                invocations.append(invocation)
+            replacement, consumed = projected.tokens, projected.consumed
+            if projected.diagnostic[0] and diagnostics is not None:
+                diagnostics.append(SourceMacroCandidateDiagnostic(
+                    token.origin, branch_guard, token.spelling,
+                    *projected.diagnostic))
+            if (isinstance(value, UnknownMacroValue)
+                    and token.spelling in candidate_names
+                    and not candidate_universe_complete
+                    and diagnostics is not None):
+                diagnostic = SourceMacroCandidateDiagnostic(
+                    token.origin, branch_guard, token.spelling,
+                    "SOURCE_MACRO_CANDIDATES_INCOMPLETE",
+                    "compile metadata lists candidate definitions but does not declare a complete macro universe")
+                if diagnostic not in diagnostics:
+                    diagnostics.append(diagnostic)
+            if isinstance(value, (
+                    UndefinedMacroValue, ExternalMacroUndefinedValue,
+                    UnknownMacroValue)):
+                nested_replacement: tuple[SourceItem, ...] = replacement
+            else:
+                nested_replacement = _expand_macro_tokens_rec(
+                    replacement, (*stack, token.spelling), branch_guard,
+                    depth + 1, MacroExpansionArmID(
+                        token.origin, token.macro_epoch, token.spelling, ordinal),
+                    0, snapshot, diagnostics, candidate_names,
+                    candidate_universe_complete, arena, invocations, context)
+            alternatives.append((SourceAlternative(
+                MacroExpansionArmID(
+                    token.origin, token.macro_epoch, token.spelling, ordinal),
+                branch_guard, nested_replacement), consumed))
+        if not alternatives:
+            continue
+        continuation_position = max(consumed for _alternative, consumed in alternatives)
+        completed_alternatives = tuple(
+            SourceAlternative(
+                alternative.arm_id,
+                alternative.guard,
+                (*alternative.items,
+                 *items[consumed:continuation_position]),
+            )
+            for alternative, consumed in alternatives
+        )
+        suffix = _expand_macro_tokens_rec(
+            tuple(items[continuation_position:]), stack,
+            active_guard, depth + 1, scan_context,
+            offset + continuation_position,
+            snapshot, diagnostics, candidate_names,
+            candidate_universe_complete, arena, invocations, context)
+        if (len(completed_alternatives) == 1
+                and completed_alternatives[0].guard == active_guard):
+            return (*items[:index], *completed_alternatives[0].items, *suffix)
+        choice = SourceChoice(
+            completed_alternatives,
+            macro_expansion_choice_key(token.origin, token.spelling),
+            arena.or_(*(alternative.guard
+                        for alternative in completed_alternatives)))
+        return (*items[:index], choice, *suffix)
+    return items
+
+
 def _expand_macro_tokens(
     tokens: tuple[SourceToken, ...], guard: GuardID,
     snapshot: SourceMacroEnvironmentIndex | None,
@@ -2175,116 +2294,13 @@ def _expand_macro_tokens(
         return tokens
     if arena is None:
         raise ValueError("macro expansion requires the token-DAG GuardArena")
-    candidate_names = candidate_names or set()
-
-
-    def expand(items: tuple[SourceToken, ...], stack: tuple[str, ...],
-               active_guard: GuardID, depth: int,
-               scan_context: SourceMacroInvocationRoot | MacroExpansionArmID,
-               offset: int = 0) -> tuple[SourceItem, ...]:
-        if depth > 128:
-            if diagnostics is not None and items:
-                diagnostics.append(SourceMacroCandidateDiagnostic(
-                    items[0].origin, active_guard, stack[-1] if stack else "",
-                    "SOURCE_MACRO_EXPANSION_DEPTH",
-                    "macro rescan exceeded the bounded expansion depth"))
-            return items
-        for index, token in enumerate(items):
-            sp = token.spelling
-            if not sp or not (sp[0].isalpha() or sp[0] == "_") or _IDENT_RE.fullmatch(sp) is None:
-                continue
-            bindings = snapshot.lookup(token.macro_epoch, token.spelling)
-            if not bindings:
-                if (not candidate_universe_complete
-                        and _is_declaration_prefix_macro(items, index)
-                        and diagnostics is not None):
-                    diagnostic = SourceMacroCandidateDiagnostic(
-                        token.origin, active_guard, token.spelling,
-                        "SOURCE_MACRO_CANDIDATE_INPUT_MISSING",
-                        "an identifier occupies a declaration-prefix macro position, but the external macro candidate universe is absent or incomplete",
-                    )
-                    if diagnostic not in diagnostics:
-                        diagnostics.append(diagnostic)
-                continue
-            if token.spelling in stack:
-                if diagnostics is not None:
-                    diagnostics.append(SourceMacroCandidateDiagnostic(
-                        token.origin, active_guard, token.spelling,
-                        "SOURCE_MACRO_RECURSIVE_EXPANSION",
-                        "recursive macro token is disabled by the expansion stack and remains unexpanded"))
-                continue
-            alternatives: list[tuple[SourceAlternative, int]] = []
-            for ordinal, binding in enumerate(bindings):
-                branch_guard = arena.and_(active_guard, binding.guard)
-                if arena.satisfiable(branch_guard) is Proof.NO:
-                    continue
-                value = binding.value
-                projected = macro_binding_replacement(items, index, value, ordinal)
-                if projected is None:
-                    continue
-                if not alternatives and invocations is not None:
-                    if context is None:
-                        raise ValueError("macro invocation has no source context")
-                    invocation = SourceMacroInvocation(
-                        token.origin, token.spelling, scan_context, offset + index)
-                    invocations.append(invocation)
-                replacement, consumed = projected.tokens, projected.consumed
-                if projected.diagnostic[0] and diagnostics is not None:
-                    diagnostics.append(SourceMacroCandidateDiagnostic(
-                        token.origin, branch_guard, token.spelling,
-                        *projected.diagnostic))
-                if (isinstance(value, UnknownMacroValue)
-                        and token.spelling in candidate_names
-                        and not candidate_universe_complete
-                        and diagnostics is not None):
-                    diagnostic = SourceMacroCandidateDiagnostic(
-                        token.origin, branch_guard, token.spelling,
-                        "SOURCE_MACRO_CANDIDATES_INCOMPLETE",
-                        "compile metadata lists candidate definitions but does not declare a complete macro universe")
-                    if diagnostic not in diagnostics:
-                        diagnostics.append(diagnostic)
-                if isinstance(value, (
-                        UndefinedMacroValue, ExternalMacroUndefinedValue,
-                        UnknownMacroValue)):
-                    nested_replacement: tuple[SourceItem, ...] = replacement
-                else:
-                    nested_replacement = expand(
-                        replacement, (*stack, token.spelling), branch_guard,
-                        depth + 1, MacroExpansionArmID(
-                            token.origin, token.macro_epoch, token.spelling, ordinal))
-                alternatives.append((SourceAlternative(
-                    MacroExpansionArmID(
-                        token.origin, token.macro_epoch, token.spelling, ordinal),
-                    branch_guard, nested_replacement), consumed))
-            if not alternatives:
-                continue
-            continuation_position = max(consumed for _alternative, consumed in alternatives)
-            completed_alternatives = tuple(
-                SourceAlternative(
-                    alternative.arm_id,
-                    alternative.guard,
-                    (*alternative.items,
-                     *items[consumed:continuation_position]),
-                )
-                for alternative, consumed in alternatives
-            )
-            suffix = expand(tuple(items[continuation_position:]), stack,
-                            active_guard, depth + 1, scan_context,
-                            offset + continuation_position)
-            if (len(completed_alternatives) == 1
-                    and completed_alternatives[0].guard == active_guard):
-                return (*items[:index], *completed_alternatives[0].items, *suffix)
-            choice = SourceChoice(
-                completed_alternatives,
-                macro_expansion_choice_key(token.origin, token.spelling),
-                arena.or_(*(alternative.guard
-                            for alternative in completed_alternatives)))
-            return (*items[:index], choice, *suffix)
-        return items
-
     if context is None:
         raise ValueError("macro rescan has no source event context")
-    return expand(tokens, (), guard, 0, context)
+    return _expand_macro_tokens_rec(
+        tokens, (), guard, 0, context, 0,
+        snapshot, diagnostics, candidate_names or set(),
+        candidate_universe_complete, arena, invocations, context,
+    )
 
 
 _NON_MACRO_DECLARATION_PREFIXES = frozenset({

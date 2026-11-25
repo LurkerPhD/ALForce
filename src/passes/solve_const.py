@@ -461,8 +461,9 @@ def apply_binary_const(op: str, lv: SCALAR_VALUE, rv: SCALAR_VALUE) -> SCALAR_VA
 def extract_call_actuals(node: SourceNode) -> list[tuple[str | None, NodeID]]:
     """Unwrap FunctionCall actual argument nodes along with optional lowercased keywords."""
     actuals: list[tuple[str | None, NodeID]] = []
-
-    def collect(item: object) -> None:
+    pending: list[object] = list(reversed(source_field(node, "actuals")))
+    while pending:
+        item = pending.pop()
         if isinstance(item, SourceActual):
             kw = (
                 item.keyword.spelling.strip().lower()
@@ -473,13 +474,9 @@ def extract_call_actuals(node: SourceNode) -> list[tuple[str | None, NodeID]]:
             if hasattr(val, "expression_node") and isinstance(getattr(val, "expression_node"), NodeID):
                 actuals.append((kw, getattr(val, "expression_node")))
         elif isinstance(item, SourceSequenceValue):
-            for sub in item.items:
-                collect(sub)
+            pending.extend(reversed(item.items))
         elif isinstance(item, SourceChild):
             actuals.append((None, item.node_id))
-
-    for fld_item in source_field(node, "actuals"):
-        collect(fld_item)
     return actuals
 
 

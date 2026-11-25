@@ -459,9 +459,12 @@ def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
     """Verify *value* is recursively immutable without aliasing mutable state."""
     atoms = _IMMUTABLE_ATOMS
     dc_getters = _FROZEN_DC_GETTERS
+    verified_add = verified_ids.add
     stack: list[Any] = [value]
+    stack_append = stack.append
+    stack_pop = stack.pop
     while stack:
-        cur = stack.pop()
+        cur = stack_pop()
         vtype = type(cur)
         if vtype in atoms:
             continue
@@ -485,7 +488,7 @@ def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
             obj_id = id(cur)
             if obj_id in verified_ids:
                 continue
-            verified_ids.add(obj_id)
+            verified_add(obj_id)
             for getter in getters:
                 fval = getter(cur)
                 ftype = type(fval)
@@ -494,7 +497,7 @@ def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
                 if ftype is tuple:
                     if not fval:
                         continue
-                    if len(fval) <= 4:
+                    if len(fval) <= 16:
                         for item in fval:
                             itype = type(item)
                             if itype in atoms:
@@ -502,12 +505,12 @@ def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
                             if (itype is tuple or itype is frozenset) and not item:
                                 continue
                             if id(item) not in verified_ids:
-                                stack.append(item)
+                                stack_append(item)
                         continue
                 elif ftype is frozenset and not fval:
                     continue
                 if id(fval) not in verified_ids:
-                    stack.append(fval)
+                    stack_append(fval)
             continue
         if vtype is tuple or vtype is frozenset:
             if not cur:
@@ -515,7 +518,7 @@ def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
             obj_id = id(cur)
             if obj_id in verified_ids:
                 continue
-            verified_ids.add(obj_id)
+            verified_add(obj_id)
             for item in cur:
                 itype = type(item)
                 if itype in atoms:
@@ -523,7 +526,7 @@ def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
                 if (itype is tuple or itype is frozenset) and not item:
                     continue
                 if id(item) not in verified_ids:
-                    stack.append(item)
+                    stack_append(item)
             continue
         raise TypeError(
             f"BoundProgram field contains mutable or non-frozen value: {vtype.__name__}"

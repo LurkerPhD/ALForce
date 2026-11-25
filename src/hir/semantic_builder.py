@@ -9,6 +9,12 @@ from itertools import product
 from pathlib import Path
 from typing import Any, TypeVar, cast
 
+from src.hir.associations import (
+    AssociationEdge,
+    AssociationStepKind,
+    ResolvedBindingCase,
+    ResolvedNameResult,
+)
 from src.hir.bound_program import (
     BoundAssociations,
     BoundEntity,
@@ -441,13 +447,15 @@ def source_actual_slots(node: SourceNode) -> tuple[tuple[str | None, tuple[NodeI
 
 
 def source_has_guarded_actuals(node: SourceNode) -> bool:
-    def contains(item: object) -> bool:
+    stack: list[object] = list(source_field(node, "actuals"))
+    while stack:
+        item = stack.pop()
         if isinstance(item, SourceActual):
-            return isinstance(item.value, GuardedExpressionActual)
-        if isinstance(item, SourceSequenceValue):
-            return any(contains(child) for child in item.items)
-        return False
-    return any(contains(item) for item in source_field(node, "actuals"))
+            if isinstance(item.value, GuardedExpressionActual):
+                return True
+        elif isinstance(item, SourceSequenceValue):
+            stack.extend(item.items)
+    return False
 
 
 def source_actual_variants(node: SourceNode, arena: GuardArena, domain: GuardID,
@@ -850,6 +858,21 @@ def source_implied_do_all_parts(
     return var_name, body_ids, start_f.node_id, end_f.node_id, step_id
 
 
+_TRUE_GUARD = GuardArena.true()
+_FALSE_GUARD = GuardArena.false()
+_TRUE_RESOLVED_EVIDENCE: dict[CoverageEvidenceKind, tuple[CoverageEvidence, ...]] = {
+    k: (CoverageEvidence(
+        kind=k,
+        claim=CoverageClaim.DOMAIN_COVERED_BY_CASES,
+        domain=_TRUE_GUARD,
+        covered_domain=_TRUE_GUARD,
+        input_ids=(),
+        result=CoverageState.RESOLVED,
+    ),)
+    for k in CoverageEvidenceKind
+}
+
+
 def make_guarded_value(
     arena: GuardArena,
     domain: GuardID,
@@ -859,6 +882,31 @@ def make_guarded_value(
     input_ids: tuple[CoverageInput, ...] = (),
 ) -> GuardedValue[_T]:
     """Construct a GuardedValue with exact GuardArena coverage and conflict fields."""
+    if len(cases) == 1 and cases[0].guard == domain:
+        ev_tuple = (
+            _TRUE_RESOLVED_EVIDENCE.get(kind)
+            if domain == _TRUE_GUARD and not input_ids
+            else None
+        )
+        if ev_tuple is None:
+            ev_tuple = (
+                CoverageEvidence(
+                    kind=kind,
+                    claim=CoverageClaim.DOMAIN_COVERED_BY_CASES,
+                    domain=domain,
+                    covered_domain=domain,
+                    input_ids=input_ids,
+                    result=CoverageState.RESOLVED,
+                ),
+            )
+        return GuardedValue(
+            domain=domain,
+            cases=cases,
+            missing=_FALSE_GUARD,
+            conflict=_FALSE_GUARD,
+            unknown=_FALSE_GUARD,
+            evidence=ev_tuple,
+        )
     covered = arena.or_(*(case.guard for case in cases)) if cases else arena.false()
     missing_raw = arena.and_(domain, arena.not_(covered))
     missing = (
@@ -2605,6 +2653,131 @@ class SemanticBuilder:
         self._require_open_read()
         return proc_scope in self._internal_proc_recursive.get(host_scope, frozenset())
 
+    def _import_allowed_guard(self, sid: ScopeID, low: str) -> GuardID:
+        arena = self._arena
+        imps = self._import_records.get(sid, ())
+        if not imps:
+            if sid.kind is ScopeKind.INTERFACE:
+                return arena.false()
+            return arena.true()
+        allowed = arena.true() if sid.kind is not ScopeKind.INTERFACE else arena.false()
+        none_g = arena.false()
+        only_g = arena.false()
+        only_allows = arena.false()
+        add_g = arena.false()
+        for imp in imps:
+            if imp.mode == "NONE":
+                none_g = arena.or_(none_g, imp.guard)
+            elif imp.mode == "ONLY":
+                only_g = arena.or_(only_g, imp.guard)
+                if low in imp.names:
+                    only_allows = arena.or_(only_allows, imp.guard)
+            elif imp.mode == "ALL":
+                if sid.kind is ScopeKind.INTERFACE:
+                    allowed = arena.or_(allowed, imp.guard)
+            elif imp.mode == "ADD":
+                if low in imp.names:
+                    add_g = arena.or_(add_g, imp.guard)
+        if sid.kind is ScopeKind.INTERFACE:
+            return arena.and_(
+                arena.or_(allowed, add_g, only_allows),
+                arena.not_(none_g),
+            )
+        return arena.and_(
+            arena.or_(
+                arena.and_(allowed, arena.not_(only_g)),
+                only_allows,
+                add_g,
+            ),
+            arena.not_(none_g),
+        )
+
+    def _walk_resolve_name(
+        self,
+        cur_scope: ScopeID,
+        g_rem: GuardID,
+        via_host: bool,
+        low: str,
+        cases: list[ResolvedBindingCase],
+        ambig_guards: list[GuardID],
+    ) -> GuardID:
+        arena = self._arena
+        if arena.satisfiable(g_rem) is Proof.NO:
+            return g_rem
+        # 1. Local declarations in cur_scope
+        local_entries = self._scope_local_entities.get(cur_scope, {}).get(low, [])
+        g_local_total = arena.false()
+        for eid, g_decl in local_entries:
+            g_hit = arena.and_(g_rem, g_decl)
+            if arena.satisfiable(g_hit) is not Proof.NO:
+                edge = (
+                    AssociationEdge(
+                        kind=AssociationStepKind.HOST_ASSOCIATION,
+                        source_scope=cur_scope,
+                        target_entity=eid,
+                        local_name=low,
+                        original_name=low,
+                        guard=g_hit,
+                        site_node=eid.declaration_node,
+                        path=(eid,),
+                    )
+                    if via_host
+                    else None
+                )
+                cases.append(ResolvedBindingCase(guard=g_hit, entity_id=eid, edge=edge))
+                g_local_total = arena.or_(g_local_total, g_decl)
+        g_rem = arena.and_(g_rem, arena.not_(g_local_total))
+        if arena.satisfiable(g_rem) is Proof.NO:
+            return g_rem
+
+        # 2. USE-associated entities in cur_scope
+        g_amb = self._scope_use_ambiguous.get(cur_scope, {}).get(low, arena.false())
+        g_amb_hit = arena.and_(g_rem, g_amb)
+        if arena.satisfiable(g_amb_hit) is not Proof.NO:
+            ambig_guards.append(g_amb_hit)
+        use_entries = self._scope_use_visible.get(cur_scope, {}).get(low, ())
+        g_use_total = arena.false()
+        for eid, g_u, path in use_entries:
+            g_hit = arena.and_(g_rem, g_u, arena.not_(g_amb))
+            if arena.satisfiable(g_hit) is not Proof.NO:
+                kind = (
+                    AssociationStepKind.HOST_ASSOCIATION
+                    if via_host
+                    else AssociationStepKind.USE_ASSOCIATION
+                )
+                cases.append(
+                    ResolvedBindingCase(
+                        guard=g_hit,
+                        entity_id=eid,
+                        edge=AssociationEdge(
+                            kind=kind,
+                            source_scope=cur_scope,
+                            target_entity=eid,
+                            local_name=low,
+                            original_name=low,
+                            guard=g_hit,
+                            site_node=eid.declaration_node,
+                            path=path,
+                        ),
+                    )
+                )
+                g_use_total = arena.or_(g_use_total, g_u)
+        g_rem = arena.and_(g_rem, arena.not_(arena.or_(g_use_total, g_amb_hit)))
+        if arena.satisfiable(g_rem) is Proof.NO:
+            return g_rem
+
+        # 3. Host association to parent scope
+        parent = self.parent_scope_of(cur_scope)
+        if parent is not None:
+            allowed = self._import_allowed_guard(cur_scope, low)
+            g_host = arena.and_(g_rem, allowed)
+            if arena.satisfiable(g_host) is not Proof.NO:
+                g_host_rem = self._walk_resolve_name(
+                    parent, g_host, True, low, cases, ambig_guards)
+                g_bound_in_host = arena.and_(g_host, arena.not_(g_host_rem))
+                g_rem = arena.and_(g_rem, arena.not_(g_bound_in_host))
+        return g_rem
+
     def resolve_name_in_scope(
         self,
         scope_id: ScopeID,
@@ -2612,134 +2785,12 @@ class SemanticBuilder:
         ref_guard: GuardID,
     ) -> Any:
         """Resolve *name* in *scope_id* under *ref_guard* with complement-guard shadowing."""
-        from src.hir.associations import (
-            AssociationEdge,
-            AssociationStepKind,
-            ResolvedBindingCase,
-            ResolvedNameResult,
-        )
-
         self._require_open_read()
         arena = self._arena
         low = name.lower()
         cases: list[ResolvedBindingCase] = []
         ambig_guards: list[GuardID] = []
-
-        def _import_allowed_guard(sid: ScopeID) -> GuardID:
-            imps = self._import_records.get(sid, ())
-            if not imps:
-                if sid.kind is ScopeKind.INTERFACE:
-                    return arena.false()
-                return arena.true()
-            allowed = arena.true() if sid.kind is not ScopeKind.INTERFACE else arena.false()
-            none_g = arena.false()
-            only_g = arena.false()
-            only_allows = arena.false()
-            add_g = arena.false()
-            for imp in imps:
-                if imp.mode == "NONE":
-                    none_g = arena.or_(none_g, imp.guard)
-                elif imp.mode == "ONLY":
-                    only_g = arena.or_(only_g, imp.guard)
-                    if low in imp.names:
-                        only_allows = arena.or_(only_allows, imp.guard)
-                elif imp.mode == "ALL":
-                    if sid.kind is ScopeKind.INTERFACE:
-                        allowed = arena.or_(allowed, imp.guard)
-                elif imp.mode == "ADD":
-                    if low in imp.names:
-                        add_g = arena.or_(add_g, imp.guard)
-            if sid.kind is ScopeKind.INTERFACE:
-                return arena.and_(
-                    arena.or_(allowed, add_g, only_allows),
-                    arena.not_(none_g),
-                )
-            return arena.and_(
-                arena.or_(
-                    arena.and_(allowed, arena.not_(only_g)),
-                    only_allows,
-                    add_g,
-                ),
-                arena.not_(none_g),
-            )
-
-        def _walk(cur_scope: ScopeID, g_rem: GuardID, via_host: bool) -> GuardID:
-            if arena.satisfiable(g_rem) is Proof.NO:
-                return g_rem
-            # 1. Local declarations in cur_scope
-            local_entries = self._scope_local_entities.get(cur_scope, {}).get(low, [])
-            g_local_total = arena.false()
-            for eid, g_decl in local_entries:
-                g_hit = arena.and_(g_rem, g_decl)
-                if arena.satisfiable(g_hit) is not Proof.NO:
-                    edge = (
-                        AssociationEdge(
-                            kind=AssociationStepKind.HOST_ASSOCIATION,
-                            source_scope=cur_scope,
-                            target_entity=eid,
-                            local_name=low,
-                            original_name=low,
-                            guard=g_hit,
-                            site_node=eid.declaration_node,
-                            path=(eid,),
-                        )
-                        if via_host
-                        else None
-                    )
-                    cases.append(ResolvedBindingCase(guard=g_hit, entity_id=eid, edge=edge))
-                    g_local_total = arena.or_(g_local_total, g_decl)
-            g_rem = arena.and_(g_rem, arena.not_(g_local_total))
-            if arena.satisfiable(g_rem) is Proof.NO:
-                return g_rem
-
-            # 2. USE-associated entities in cur_scope
-            g_amb = self._scope_use_ambiguous.get(cur_scope, {}).get(low, arena.false())
-            g_amb_hit = arena.and_(g_rem, g_amb)
-            if arena.satisfiable(g_amb_hit) is not Proof.NO:
-                ambig_guards.append(g_amb_hit)
-            use_entries = self._scope_use_visible.get(cur_scope, {}).get(low, ())
-            g_use_total = arena.false()
-            for eid, g_u, path in use_entries:
-                g_hit = arena.and_(g_rem, g_u, arena.not_(g_amb))
-                if arena.satisfiable(g_hit) is not Proof.NO:
-                    kind = (
-                        AssociationStepKind.HOST_ASSOCIATION
-                        if via_host
-                        else AssociationStepKind.USE_ASSOCIATION
-                    )
-                    cases.append(
-                        ResolvedBindingCase(
-                            guard=g_hit,
-                            entity_id=eid,
-                            edge=AssociationEdge(
-                                kind=kind,
-                                source_scope=cur_scope,
-                                target_entity=eid,
-                                local_name=low,
-                                original_name=low,
-                                guard=g_hit,
-                                site_node=eid.declaration_node,
-                                path=path,
-                            ),
-                        )
-                    )
-                    g_use_total = arena.or_(g_use_total, g_u)
-            g_rem = arena.and_(g_rem, arena.not_(arena.or_(g_use_total, g_amb_hit)))
-            if arena.satisfiable(g_rem) is Proof.NO:
-                return g_rem
-
-            # 3. Host association to parent scope
-            parent = self.parent_scope_of(cur_scope)
-            if parent is not None:
-                allowed = _import_allowed_guard(cur_scope)
-                g_host = arena.and_(g_rem, allowed)
-                if arena.satisfiable(g_host) is not Proof.NO:
-                    g_host_rem = _walk(parent, g_host, True)
-                    g_bound_in_host = arena.and_(g_host, arena.not_(g_host_rem))
-                    g_rem = arena.and_(g_rem, arena.not_(g_bound_in_host))
-            return g_rem
-
-        unresolved = _walk(scope_id, ref_guard, False)
+        unresolved = self._walk_resolve_name(scope_id, ref_guard, False, low, cases, ambig_guards)
         ambiguous = arena.or_(*ambig_guards) if ambig_guards else arena.false()
         return ResolvedNameResult(
             cases=tuple(cases),

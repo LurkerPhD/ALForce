@@ -77,7 +77,14 @@ def _collect_refs_recursive(
         assoc_name = source_scalar_str(node, "name").strip().lower()
         branch_local = local_vars | {assoc_name} if assoc_name else local_vars
 
-        def _visit_select_item(item: object) -> None:
+        from src.hir.source_model import SOURCE_CONSTRUCT_BODY_FIELDS
+        sel_stack: list[object] = [
+            b_item
+            for fld_name in reversed(SOURCE_CONSTRUCT_BODY_FIELDS["SelectType"])
+            for b_item in reversed(source_field(node, fld_name))
+        ]
+        while sel_stack:
+            item = sel_stack.pop()
             if isinstance(item, SourceChild):
                 _collect_refs_recursive(
                     builder, scope_id, item.node_id, dc, seen,
@@ -86,21 +93,14 @@ def _collect_refs_recursive(
                     stmt_func_dummies=stmt_func_dummies,
                 )
             elif isinstance(item, SourceSequenceValue):
-                for s in item.items:
-                    _visit_select_item(s)
+                sel_stack.extend(reversed(item.items))
             elif isinstance(item, SourceChoice):
-                for alt in item.alternatives:
-                    for s in alt.items:
-                        _visit_select_item(s)
+                for alt in reversed(item.alternatives):
+                    sel_stack.extend(reversed(alt.items))
             elif isinstance(item, SourceMappingValue):
-                for e in item.entries:
+                for e in reversed(item.entries):
                     if e.key == "body":
-                        _visit_select_item(e.value)
-
-        from src.hir.source_model import SOURCE_CONSTRUCT_BODY_FIELDS
-        for fld_name in SOURCE_CONSTRUCT_BODY_FIELDS["SelectType"]:
-            for b_item in source_field(node, fld_name):
-                _visit_select_item(b_item)
+                        sel_stack.append(e.value)
         return
 
     if tag == "ForallConstruct":
@@ -585,7 +585,11 @@ def _collect_refs_recursive(
             builder.add_ref_record(rec)
             builder.associate_node_record(node_id, ref_id)
 
-    def visit(val: object) -> None:
+    visit_stack: list[object] = [
+        item for fld in reversed(node.fields) for item in reversed(fld.items)
+    ]
+    while visit_stack:
+        val = visit_stack.pop()
         if isinstance(val, SourceChild):
             _collect_refs_recursive(
                 builder, scope_id, val.node_id, dc, seen,
@@ -593,9 +597,9 @@ def _collect_refs_recursive(
                 stmt_func_dummies=stmt_func_dummies,
             )
         elif isinstance(val, SourceActual):
-            visit(val.value)
+            visit_stack.append(val.value)
         elif hasattr(val, "choice") and isinstance(getattr(val, "choice"), SourceChoice):
-            visit(getattr(val, "choice"))
+            visit_stack.append(getattr(val, "choice"))
         elif hasattr(val, "expression_node") and isinstance(getattr(val, "expression_node"), NodeID):
             _collect_refs_recursive(
                 builder, scope_id, getattr(val, "expression_node"), dc, seen,
@@ -603,25 +607,19 @@ def _collect_refs_recursive(
                 stmt_func_dummies=stmt_func_dummies,
             )
         elif isinstance(val, SourceChoice):
-            for alt in val.alternatives:
-                for sub in alt.items:
-                    visit(sub)
+            for alt in reversed(val.alternatives):
+                visit_stack.extend(reversed(alt.items))
         elif isinstance(val, SourceFieldValueChoice):
-            for val_alt in val.alternatives:
-                visit(val_alt.value)
+            for val_alt in reversed(val.alternatives):
+                visit_stack.append(val_alt.value)
         elif hasattr(val, "entries") and isinstance(getattr(val, "entries"), tuple):
-            for entry in getattr(val, "entries"):
+            for entry in reversed(getattr(val, "entries")):
                 if hasattr(entry, "value"):
-                    visit(getattr(entry, "value"))
+                    visit_stack.append(getattr(entry, "value"))
         elif hasattr(val, "items") and isinstance(getattr(val, "items"), tuple):
-            for sub in getattr(val, "items"):
-                visit(sub)
+            visit_stack.extend(reversed(getattr(val, "items")))
         elif hasattr(val, "expression"):
-            visit(getattr(val, "expression"))
-
-    for fld in node.fields:
-        for item in fld.items:
-            visit(item)
+            visit_stack.append(getattr(val, "expression"))
 
 
 def _collect_selector_refs(

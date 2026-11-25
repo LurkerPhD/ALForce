@@ -757,41 +757,39 @@ def _walk_source_fields(
     local_vars: frozenset[str] = frozenset(),
     in_array_ctor: bool = False,
 ) -> None:
-    def visit(val: object) -> None:
+    stack: list[object] = [
+        item for fld in reversed(node.fields) for item in reversed(fld.items)
+    ]
+    while stack:
+        val = stack.pop()
         if isinstance(val, SourceChild):
             _collect_designators_in_node(
                 builder, val.node_id, dc, out, seen,
                 known_names=known_names, local_vars=local_vars, in_array_ctor=in_array_ctor,
             )
         elif isinstance(val, SourceActual):
-            visit(val.value)
+            stack.append(val.value)
         elif hasattr(val, "choice") and isinstance(getattr(val, "choice"), SourceChoice):
-            visit(getattr(val, "choice"))
+            stack.append(getattr(val, "choice"))
         elif hasattr(val, "expression_node") and isinstance(getattr(val, "expression_node"), NodeID):
             _collect_designators_in_node(
                 builder, getattr(val, "expression_node"), dc, out, seen,
                 known_names=known_names, local_vars=local_vars, in_array_ctor=in_array_ctor,
             )
         elif isinstance(val, SourceChoice):
-            for alt in val.alternatives:
-                for sub in alt.items:
-                    visit(sub)
+            for alt in reversed(val.alternatives):
+                stack.extend(reversed(alt.items))
         elif isinstance(val, SourceFieldValueChoice):
-            for val_alt in val.alternatives:
-                visit(val_alt.value)
+            for val_alt in reversed(val.alternatives):
+                stack.append(val_alt.value)
         elif hasattr(val, "entries") and isinstance(getattr(val, "entries"), tuple):
-            for entry in getattr(val, "entries"):
+            for entry in reversed(getattr(val, "entries")):
                 if hasattr(entry, "value"):
-                    visit(getattr(entry, "value"))
+                    stack.append(getattr(entry, "value"))
         elif hasattr(val, "items") and isinstance(getattr(val, "items"), tuple):
-            for sub in getattr(val, "items"):
-                visit(sub)
+            stack.extend(reversed(getattr(val, "items")))
         elif hasattr(val, "expression"):
-            visit(getattr(val, "expression"))
-
-    for fld in node.fields:
-        for item in fld.items:
-            visit(item)
+            stack.append(getattr(val, "expression"))
 
 
 def _collect_selector_designators(

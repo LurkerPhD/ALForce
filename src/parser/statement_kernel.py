@@ -2899,7 +2899,26 @@ class StatementKernel:
             return ReadTokenEffect(consume=False)
         if frame.phase is IoStmtPhase.ENTER:
             if obs is not None and obs.kind is TokenKind.KEYWORD and not frame.io_type:
-                return ContinueProductionEffect(frame.evolve(io_type=obs.value.upper()))
+                io_t = obs.value.upper()
+                _, after_kw = item.cursor.advance()
+                nxt = after_kw.peek()
+                if io_t == "FORMAT":
+                    return ContinueProductionEffect(
+                        frame.evolve(phase=IoStmtPhase.FORMAT_BODY, io_type=io_t), cursor=after_kw)
+                if io_t == "PRINT":
+                    return ContinueProductionEffect(
+                        frame.evolve(phase=IoStmtPhase.PRINT_FMT, io_type=io_t), cursor=after_kw)
+                if isinstance(nxt, ReadToken) and nxt.kind is TokenKind.DELIMITER and nxt.value == "(":
+                    _, after_open = after_kw.advance()
+                    after_open_tok = after_open.peek()
+                    if (isinstance(after_open_tok, ReadToken)
+                            and not (after_open_tok.kind is TokenKind.DELIMITER and after_open_tok.value == "(")):
+                        return ContinueProductionEffect(
+                            frame.evolve(phase=IoStmtPhase.SPEC_LIST, io_type=io_t), cursor=after_open)
+                    return ContinueProductionEffect(
+                        frame.evolve(phase=IoStmtPhase.SPEC_LIST, io_type=io_t), cursor=after_kw)
+                return ContinueProductionEffect(
+                    frame.evolve(phase=IoStmtPhase.IO_LIST, io_type=io_t), cursor=after_kw)
             if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == frame.io_type:
                 return ReadTokenEffect(consume=True)
             if frame.io_type == "FORMAT":
@@ -2932,6 +2951,26 @@ class StatementKernel:
             if item.last_return is not None and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY:
                 return ContinueProductionEffect(frame.evolve(
                     fmt_expr=cast(SyntaxBuildValue, item.last_return.value)))
+            if (not frame.fmt and frame.fmt_label == 0 and frame.fmt_expr is None
+                    and obs is not None):
+                updated_pf: IoStmtFrame | None = None
+                if obs.kind is TokenKind.OPERATOR and obs.value == "*":
+                    updated_pf = frame.evolve(fmt="*")
+                elif obs.kind is TokenKind.STRING_LIT:
+                    updated_pf = frame.evolve(fmt=obs.value)
+                elif obs.kind is TokenKind.INTEGER_LIT:
+                    updated_pf = frame.evolve(fmt_label=int(obs.value))
+                if updated_pf is not None:
+                    _, after_tok = item.cursor.advance()
+                    nxt = after_tok.peek()
+                    if isinstance(nxt, ReadToken) and nxt.kind is TokenKind.DELIMITER and nxt.value == ",":
+                        _, after_c = after_tok.advance()
+                        return ContinueProductionEffect(updated_pf.evolve(phase=IoStmtPhase.IO_LIST), cursor=after_c)
+                    if nxt is None or (isinstance(nxt, ReadToken) and (
+                            nxt.kind in (TokenKind.EOL, TokenKind.EOF)
+                            or (nxt.kind is TokenKind.DELIMITER and nxt.value == ";"))):
+                        return self._finish_io_stmt(updated_pf, cursor=after_tok)
+                    return ContinueProductionEffect(updated_pf, cursor=after_tok)
             if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "*":
                 if not frame.fmt:
                     return ContinueProductionEffect(frame.evolve(fmt="*"))
@@ -2953,7 +2992,7 @@ class StatementKernel:
                     machine, item, frame, obs, CallSiteID.IO_SPEC_EXPR,
                     stop_at_logical=False, min_precedence=0,
                 )
-            return ContinueProductionEffect(frame.evolve(phase=IoStmtPhase.RETURN))
+            return self._finish_io_stmt(frame)
 
         if frame.phase is IoStmtPhase.SPEC_LIST:
             if item.last_return is not None and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY:
@@ -3011,10 +3050,40 @@ class StatementKernel:
             if obs is not None and obs.kind in (TokenKind.DELIMITER, TokenKind.OPERATOR) and obs.value == "%":
                 return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
-                return ContinueProductionEffect(frame.evolve(phase=IoStmtPhase.IO_LIST))
+                _, after_close = item.cursor.advance()
+                t_after = after_close.peek()
+                if t_after is None or (isinstance(t_after, ReadToken) and (
+                        t_after.kind in (TokenKind.EOL, TokenKind.EOF)
+                        or (t_after.kind is TokenKind.DELIMITER and t_after.value == ";"))):
+                    return self._finish_io_stmt(frame, cursor=after_close)
+                return ContinueProductionEffect(frame.evolve(phase=IoStmtPhase.IO_LIST), cursor=after_close)
             if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "*":
                 if frame.pos_ordinal == 0 and frame.unit is None:
-                    return ContinueProductionEffect(frame.evolve(unit=SyntaxScalar("*"), pos_ordinal=1))
+                    _, cur = item.cursor.advance()
+                    fmt_val = frame.fmt
+                    pos_ord = 1
+                    t1 = cur.peek()
+                    if isinstance(t1, ReadToken) and t1.kind is TokenKind.DELIMITER and t1.value == ",":
+                        _, after_c = cur.advance()
+                        t2 = after_c.peek()
+                        if isinstance(t2, ReadToken) and t2.kind is TokenKind.OPERATOR and t2.value == "*":
+                            _, cur = after_c.advance()
+                            fmt_val = "*"
+                            pos_ord = 2
+                        elif not (isinstance(t2, ReadToken) and t2.kind is TokenKind.DELIMITER and t2.value == "("):
+                            cur = after_c
+                    t_end = cur.peek()
+                    if isinstance(t_end, ReadToken) and t_end.kind is TokenKind.DELIMITER and t_end.value == ")":
+                        _, after_close = cur.advance()
+                        t_after = after_close.peek()
+                        updated_io = frame.evolve(unit=SyntaxScalar("*"), fmt=fmt_val, pos_ordinal=pos_ord)
+                        if t_after is None or (isinstance(t_after, ReadToken) and (
+                                t_after.kind in (TokenKind.EOL, TokenKind.EOF)
+                                or (t_after.kind is TokenKind.DELIMITER and t_after.value == ";"))):
+                            return self._finish_io_stmt(updated_io, cursor=after_close)
+                        return ContinueProductionEffect(updated_io.evolve(phase=IoStmtPhase.IO_LIST), cursor=after_close)
+                    return ContinueProductionEffect(frame.evolve(
+                        unit=SyntaxScalar("*"), fmt=fmt_val, pos_ordinal=pos_ord), cursor=cur)
                 if (frame.pos_ordinal == 1 and not frame.fmt
                         and item.last_token is not None
                         and item.last_token.kind is TokenKind.DELIMITER
@@ -3025,8 +3094,24 @@ class StatementKernel:
                 _, nxt_c = item.cursor.advance()
                 nxt_t = nxt_c.peek()
                 if nxt_t is not None and not isinstance(nxt_t, CanonicalTokenChoice) and nxt_t.kind is TokenKind.OPERATOR and nxt_t.value == "=":
+                    _, after_eq = nxt_c.advance()
+                    val_tok = after_eq.peek()
+                    sk = obs.value.upper()
+                    if isinstance(val_tok, ReadToken) and val_tok.kind is TokenKind.OPERATOR and val_tok.value == "*":
+                        _, after_star = after_eq.advance()
+                        if sk == "UNIT":
+                            return ContinueProductionEffect(frame.evolve(unit=SyntaxScalar("*")), cursor=after_star)
+                        if sk == "FMT":
+                            return ContinueProductionEffect(frame.evolve(fmt="*"), cursor=after_star)
+                    if isinstance(val_tok, ReadToken):
+                        return _call_expression(
+                            machine, item,
+                            frame.evolve(phase=IoStmtPhase.SPEC_VALUE, pending_spec_key=sk),
+                            val_tok, CallSiteID.IO_SPEC_EXPR,
+                            stop_at_logical=False, min_precedence=0, cursor=after_eq,
+                        )
                     return ContinueProductionEffect(frame.evolve(
-                        phase=IoStmtPhase.SPEC_VALUE, pending_spec_key=obs.value.upper()))
+                        phase=IoStmtPhase.SPEC_VALUE, pending_spec_key=sk), cursor=after_eq)
             if obs is None or obs.kind is TokenKind.EOF:
                 raise ValueError("unclosed IO specifier list")
             return _call_expression(
@@ -3094,13 +3179,32 @@ class StatementKernel:
         if frame.phase is IoStmtPhase.IO_LIST:
             if item.last_return is not None and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY:
                 ev = cast(SyntaxBuildValue, item.last_return.value)
-                if not frame.io_list or frame.io_list[-1] is not ev:
-                    return ContinueProductionEffect(frame.evolve(io_list=(*frame.io_list, ev)))
+                new_list = (*frame.io_list, ev) if (not frame.io_list or frame.io_list[-1] is not ev) else frame.io_list
+                if obs is None or obs.kind in (TokenKind.EOL, TokenKind.EOF) or (
+                        obs.kind is TokenKind.DELIMITER and obs.value == ";"):
+                    return self._finish_io_stmt(frame.evolve(io_list=new_list))
+                if obs.kind is TokenKind.DELIMITER and obs.value == ",":
+                    _, after_c = item.cursor.advance()
+                    nxt = after_c.peek()
+                    if (isinstance(nxt, ReadToken)
+                            and nxt.kind not in (TokenKind.EOL, TokenKind.EOF)
+                            and not (nxt.kind is TokenKind.DELIMITER and nxt.value in (";", ")", ","))):
+                        return _call_expression(
+                            machine, item, frame.evolve(io_list=new_list), nxt, CallSiteID.IO_LIST_ITEM,
+                            stop_at_logical=False, min_precedence=0,
+                            allow_implied_do=(
+                                frame.io_type not in ("OPEN", "CLOSE", "INQUIRE", "REWIND", "BACKSPACE", "ENDFILE", "FLUSH")
+                                and nxt.kind is TokenKind.DELIMITER and nxt.value == "("),
+                            cursor=after_c,
+                        )
+                    return ContinueProductionEffect(frame.evolve(io_list=new_list), cursor=after_c)
+                if new_list is not frame.io_list:
+                    return ContinueProductionEffect(frame.evolve(io_list=new_list))
             if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in (")", ","):
                 return ReadTokenEffect(consume=True)
             if obs is None or obs.kind in (TokenKind.EOL, TokenKind.EOF) or (
                     obs.kind is TokenKind.DELIMITER and obs.value == ";"):
-                return ContinueProductionEffect(frame.evolve(phase=IoStmtPhase.RETURN))
+                return self._finish_io_stmt(frame)
             if frame.io_type in ("OPEN", "CLOSE", "INQUIRE", "REWIND", "BACKSPACE", "ENDFILE", "FLUSH"):
                 return _call_expression(
                     machine, item, frame, obs, CallSiteID.IO_LIST_ITEM,
@@ -3113,33 +3217,37 @@ class StatementKernel:
             )
 
         if frame.phase is IoStmtPhase.RETURN:
-            return _stmt_result(_node_stmt(
-                SourceSyntaxClass.IOSTATEMENT,
-                (
-                    SyntaxField("io_type", SyntaxScalar(frame.io_type)),
-                    SyntaxField("unit", SyntaxAbsent() if frame.unit is None else frame.unit),
-                    SyntaxField("internal_file", SyntaxAbsent() if frame.internal_file is None else frame.internal_file),
-                    SyntaxField("fmt", SyntaxScalar(frame.fmt)),
-                    SyntaxField("fmt_label", SyntaxScalar(frame.fmt_label)),
-                    SyntaxField("fmt_expr", SyntaxAbsent() if frame.fmt_expr is None else frame.fmt_expr),
-                    SyntaxField("io_list", SyntaxSequence(frame.io_list)),
-                    SyntaxField("iostat_var", SyntaxScalar(frame.iostat_var)),
-                    SyntaxField("end_label", SyntaxScalar(frame.end_label)),
-                    SyntaxField("err_label", SyntaxScalar(frame.err_label)),
-                    SyntaxField("nml_group", SyntaxScalar(frame.nml_group)),
-                    SyntaxField("file", SyntaxScalar("") if frame.file_expr is None else frame.file_expr),
-                    SyntaxField("status", SyntaxScalar("") if frame.status_expr is None else frame.status_expr),
-                    SyntaxField("form", SyntaxScalar("") if frame.form_expr is None else frame.form_expr),
-                    SyntaxField("access", SyntaxScalar("") if frame.access_expr is None else frame.access_expr),
-                    SyntaxField("recl", SyntaxAbsent() if frame.recl_expr is None else frame.recl_expr),
-                    SyntaxField("advance", SyntaxScalar("") if frame.advance_expr is None else frame.advance_expr),
-                    SyntaxField("extra_specs", SyntaxMapping(frame.extra_specs)),
-                    SyntaxField("owned_spec_exprs", SyntaxMapping(frame.owned_spec_exprs)),
-                ),
-                label=frame.stmt_label,
-            ))
+            return self._finish_io_stmt(frame)
 
         raise NotImplementedError(f"io-stmt phase {frame.phase.value}")
+
+    @staticmethod
+    def _finish_io_stmt(frame: IoStmtFrame, *, cursor: BranchCursor | None = None) -> ReturnValueEffect:
+        return _stmt_result(_node_stmt(
+            SourceSyntaxClass.IOSTATEMENT,
+            (
+                SyntaxField("io_type", SyntaxScalar(frame.io_type)),
+                SyntaxField("unit", SyntaxAbsent() if frame.unit is None else frame.unit),
+                SyntaxField("internal_file", SyntaxAbsent() if frame.internal_file is None else frame.internal_file),
+                SyntaxField("fmt", SyntaxScalar(frame.fmt)),
+                SyntaxField("fmt_label", SyntaxScalar(frame.fmt_label)),
+                SyntaxField("fmt_expr", SyntaxAbsent() if frame.fmt_expr is None else frame.fmt_expr),
+                SyntaxField("io_list", SyntaxSequence(frame.io_list)),
+                SyntaxField("iostat_var", SyntaxScalar(frame.iostat_var)),
+                SyntaxField("end_label", SyntaxScalar(frame.end_label)),
+                SyntaxField("err_label", SyntaxScalar(frame.err_label)),
+                SyntaxField("nml_group", SyntaxScalar(frame.nml_group)),
+                SyntaxField("file", SyntaxScalar("") if frame.file_expr is None else frame.file_expr),
+                SyntaxField("status", SyntaxScalar("") if frame.status_expr is None else frame.status_expr),
+                SyntaxField("form", SyntaxScalar("") if frame.form_expr is None else frame.form_expr),
+                SyntaxField("access", SyntaxScalar("") if frame.access_expr is None else frame.access_expr),
+                SyntaxField("recl", SyntaxAbsent() if frame.recl_expr is None else frame.recl_expr),
+                SyntaxField("advance", SyntaxScalar("") if frame.advance_expr is None else frame.advance_expr),
+                SyntaxField("extra_specs", SyntaxMapping(frame.extra_specs)),
+                SyntaxField("owned_spec_exprs", SyntaxMapping(frame.owned_spec_exprs)),
+            ),
+            label=frame.stmt_label,
+        ), cursor=cursor)
 
     def _step_allocate_stmt(
         self,

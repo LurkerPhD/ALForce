@@ -133,6 +133,15 @@ _UNIT_END_WORDS = frozenset({
 })
 
 
+def _consume_eols(cur: BranchCursor) -> BranchCursor:
+    while True:
+        tok = cur.peek()
+        if tok is not None and not isinstance(tok, CanonicalTokenChoice) and tok.kind is TokenKind.EOL:
+            _, cur = cur.advance()
+            continue
+        return cur
+
+
 def _implicit_selector_ahead(cursor: BranchCursor) -> bool:
     """Is the ``(`` at the cursor a type-spec selector rather than letters?"""
     cur = cursor
@@ -536,8 +545,10 @@ class UnitKernel:
                     return ContinueProductionEffect(frame.evolve(
                         phase=UnitPhase.SUBMODULE_PARENT, unit_kind="SUBMODULE", header_line=obs.line, header_col=obs.col))
                 if word in _UNIT_KINDS:
+                    _, after_kw = item.cursor.advance()
                     return ContinueProductionEffect(frame.evolve(
-                        phase=UnitPhase.NAME, unit_kind=word, header_line=obs.line, header_col=obs.col))
+                        phase=UnitPhase.NAME, unit_kind=word, header_line=obs.line, header_col=obs.col),
+                        cursor=after_kw)
             if frame.return_type or frame.is_pure or frame.is_elemental or frame.is_recursive or frame.is_module_proc:
                 return ReadTokenEffect(consume=True)
             # Implicit main program without PROGRAM header:
@@ -562,21 +573,46 @@ class UnitKernel:
             raise ValueError(f"unexpected token in SUBMODULE parent identifier: {obs}")
 
         if frame.phase is UnitPhase.NAME:
-            if (obs is not None and obs.kind is TokenKind.KEYWORD
-                    and obs.value.upper() in (frame.unit_kind, "DATA", "MODULE", "PROCEDURE")):
-                return ReadTokenEffect(consume=True)
-            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
-                return ReadTokenEffect(consume=True)
-            if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and not frame.name:
-                return ContinueProductionEffect(frame.evolve(
-                    name=obs.value,
-                    name_token=SyntaxNameSyntax(SyntaxTokenValue.from_read_token(obs)),
-                ))
-            if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and obs.value == frame.name and item.last_token != obs:
-                return ReadTokenEffect(consume=True)
-            if frame.unit_kind in ("SUBROUTINE", "FUNCTION", "ENTRY") and obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
-                return ContinueProductionEffect(frame.evolve(phase=UnitPhase.PARAMS))
-            return ContinueProductionEffect(frame.evolve(phase=UnitPhase.SUFFIX))
+            cur = item.cursor
+            tok: ReadToken | CanonicalTokenChoice | None = None
+            while True:
+                tok = cur.peek()
+                if isinstance(tok, CanonicalTokenChoice):
+                    return ContinueProductionEffect(frame, cursor=cur) if cur is not item.cursor else ReadTokenEffect(consume=False)
+                if tok is not None and ((tok.kind is TokenKind.KEYWORD and tok.value.upper() in (frame.unit_kind, "DATA", "MODULE", "PROCEDURE"))
+                                        or (tok.kind is TokenKind.DELIMITER and tok.value == ")")):
+                    _, cur = cur.advance()
+                    continue
+                break
+            if not frame.name and tok is not None and tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                name = tok.value
+                name_token = SyntaxNameSyntax(SyntaxTokenValue.from_read_token(tok))
+                _, after_name = cur.advance()
+                nxt = after_name.peek()
+                if frame.unit_kind in ("SUBROUTINE", "FUNCTION", "ENTRY") and isinstance(nxt, ReadToken) and nxt.kind is TokenKind.DELIMITER and nxt.value == "(":
+                    _, after_open = after_name.advance()
+                    return ContinueProductionEffect(
+                        frame.evolve(phase=UnitPhase.PARAMS, name=name, name_token=name_token, param_sep=True),
+                        cursor=after_open,
+                    )
+                if frame.unit_kind != "ENTRY" and isinstance(nxt, ReadToken) and nxt.kind is TokenKind.EOL:
+                    _, after_eol = after_name.advance()
+                    return ContinueProductionEffect(
+                        frame.evolve(phase=UnitPhase.BODY_LOOP, name=name, name_token=name_token),
+                        cursor=after_eol,
+                    )
+                return ContinueProductionEffect(
+                    frame.evolve(phase=UnitPhase.SUFFIX, name=name, name_token=name_token),
+                    cursor=after_name,
+                )
+            if tok is not None and tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and tok.value == frame.name and item.last_token != tok:
+                _, cur = cur.advance()
+                tok = cur.peek()
+                if isinstance(tok, CanonicalTokenChoice):
+                    return ContinueProductionEffect(frame, cursor=cur)
+            if frame.unit_kind in ("SUBROUTINE", "FUNCTION", "ENTRY") and tok is not None and tok.kind is TokenKind.DELIMITER and tok.value == "(":
+                return ContinueProductionEffect(frame.evolve(phase=UnitPhase.PARAMS), cursor=cur)
+            return ContinueProductionEffect(frame.evolve(phase=UnitPhase.SUFFIX), cursor=cur)
 
         if frame.phase is UnitPhase.PARAMS:
             consumed = item.last_token
@@ -589,12 +625,44 @@ class UnitKernel:
                     ))
                 return ContinueProductionEffect(frame.evolve(
                     params=(*frame.params, consumed.value), param_sep=False))
-            if obs is not None and obs.kind is TokenKind.EOL:
-                return ReadTokenEffect(consume=True)
-            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in ("(", ","):
-                if not frame.param_sep:
-                    return ContinueProductionEffect(frame.evolve(param_sep=True))
-                return ReadTokenEffect(consume=True)
+            cur = item.cursor
+            params = list(frame.params)
+            psep = frame.param_sep
+            while True:
+                tok = cur.peek()
+                if tok is None or isinstance(tok, CanonicalTokenChoice):
+                    break
+                if tok.kind is TokenKind.EOL:
+                    _, cur = cur.advance()
+                    continue
+                if tok.kind is TokenKind.DELIMITER and tok.value in ("(", ","):
+                    psep = True
+                    _, cur = cur.advance()
+                    continue
+                if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    if not psep and params:
+                        params[-1] = params[-1] + tok.value
+                    else:
+                        params.append(tok.value)
+                    psep = False
+                    _, cur = cur.advance()
+                    continue
+                if tok.kind is TokenKind.DELIMITER and tok.value == ")":
+                    _, after_close = cur.advance()
+                    nxt = after_close.peek()
+                    if frame.unit_kind != "ENTRY" and isinstance(nxt, ReadToken) and nxt.kind is TokenKind.EOL:
+                        _, after_eol = after_close.advance()
+                        return ContinueProductionEffect(
+                            frame.evolve(phase=UnitPhase.BODY_LOOP, params=tuple(params), param_sep=psep),
+                            cursor=after_eol,
+                        )
+                    return ContinueProductionEffect(
+                        frame.evolve(phase=UnitPhase.SUFFIX, params=tuple(params), param_sep=psep),
+                        cursor=after_close,
+                    )
+                break
+            if cur is not item.cursor:
+                return ContinueProductionEffect(frame.evolve(params=tuple(params), param_sep=psep), cursor=cur)
             if obs is not None and obs.kind is TokenKind.GUARDED_FIELD_VALUE:
                 if frame.params and frame.params[-1] == obs.value:
                     return ReadTokenEffect(consume=True)
@@ -607,10 +675,6 @@ class UnitKernel:
                     params=(*frame.params, "*"),
                     param_sep=True,
                 ))
-            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
-                return ContinueProductionEffect(frame.evolve(phase=UnitPhase.SUFFIX))
-            if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                return ReadTokenEffect(consume=True)
             raise ValueError(f"unexpected token in procedure dummy list: {obs}")
 
         if frame.phase is UnitPhase.PARAMS_ALT:
@@ -662,35 +726,21 @@ class UnitKernel:
             return ReadTokenEffect(consume=True)
 
         if frame.phase is UnitPhase.BODY_LOOP:
-            if obs is not None and obs.kind is TokenKind.EOL:
-                return ReadTokenEffect(consume=True)
-            if obs is None or obs.kind is TokenKind.EOF:
-                if frame.unit_kind == "PROGRAM":
-                    return ContinueProductionEffect(frame.evolve(phase=UnitPhase.CLOSE))
-                raise ValueError(f"unclosed {frame.unit_kind} unit at EOF")
-            ident = machine.child_identity(
-                item, ProductionID.PARSE_SIMPLE_STATEMENT, CallSiteID.UNIT_BODY_STMT, obs)
-            stmt_child = SimpleStatementFrame(ident, SimpleStatementPhase.ENTER, consume_eol=True)
-            return CallProductionEffect(
-                stmt_child, ident.return_port, frame.evolve(phase=UnitPhase.AFTER_BODY_CHILD))
+            return self._dispatch_unit_body(machine, item, frame, item.cursor)
 
         if frame.phase is UnitPhase.AFTER_BODY_CHILD:
             if item.last_return is None:
                 raise ValueError("unit body child return missing")
             res = cast(StatementProductionResult, item.last_return.value)
             if res.kind is StatementResultKind.ONE_STATEMENT:
-                return ContinueProductionEffect(frame.evolve(
-                    phase=UnitPhase.BODY_LOOP,
-                    body=(*frame.body, res.value),
-                ))
+                return self._dispatch_unit_body(
+                    machine, item, frame.evolve(body=(*frame.body, res.value)), item.cursor)
             if res.kind is StatementResultKind.STATEMENT_SEGMENT:
                 added = (
                     res.value.items if type(res.value) is SyntaxSequence else (res.value,)
                 )
-                return ContinueProductionEffect(frame.evolve(
-                    phase=UnitPhase.BODY_LOOP,
-                    body=(*frame.body, *added),
-                ))
+                return self._dispatch_unit_body(
+                    machine, item, frame.evolve(body=(*frame.body, *added)), item.cursor)
             if res.kind is StatementResultKind.BOUNDARY:
                 b = cast(SyntaxBoundary, res.value)
                 if b.kind is BoundaryKind.CONTAINS:
@@ -699,7 +749,7 @@ class UnitKernel:
                 if b.kind in (BoundaryKind.UNIT_END, BoundaryKind.CONSTRUCT_END):
                     return ContinueProductionEffect(frame.evolve(phase=UnitPhase.CLOSE))
                 raise ValueError(f"unexpected boundary {b.kind.value} inside {frame.unit_kind}")
-            return ContinueProductionEffect(frame.evolve(phase=UnitPhase.BODY_LOOP))
+            return self._dispatch_unit_body(machine, item, frame, item.cursor)
 
         if frame.phase is UnitPhase.CONTAINS_LOOP:
             if obs is not None and obs.kind in (TokenKind.CPP_DIRECTIVE, TokenKind.OMP_DIRECTIVE):
@@ -740,13 +790,51 @@ class UnitKernel:
         if frame.phase is UnitPhase.CLOSE:
             if item.last_token is not None and item.last_token.kind is TokenKind.EOL:
                 return _stmt_result(_build_unit_node(frame))
-            if obs is not None and obs.kind not in (TokenKind.EOL, TokenKind.EOF):
-                return ReadTokenEffect(consume=True)
-            if obs is not None and obs.kind is TokenKind.EOL:
-                return ReadTokenEffect(consume=True)
-            return _stmt_result(_build_unit_node(frame))
+            cur = item.cursor
+            while True:
+                tok = cur.peek()
+                if isinstance(tok, CanonicalTokenChoice):
+                    return ContinueProductionEffect(frame, cursor=cur) if cur is not item.cursor else ReadTokenEffect(consume=False)
+                if tok is None or tok.kind is TokenKind.EOF:
+                    return _stmt_result(_build_unit_node(frame), cursor=cur)
+                if tok.kind is TokenKind.EOL:
+                    _, cur = cur.advance()
+                    return _stmt_result(_build_unit_node(frame), cursor=cur)
+                _, cur = cur.advance()
 
         raise NotImplementedError(f"unit phase {frame.phase.value}")
+
+    @staticmethod
+    def _dispatch_unit_body(
+        machine: ProductionMachine,
+        item: MachineWorkItem,
+        frame: UnitFrame,
+        cur: BranchCursor,
+    ) -> ProductionEffect:
+        cur = _consume_eols(cur)
+        nxt = cur.peek()
+        if isinstance(nxt, CanonicalTokenChoice):
+            ident = machine.child_identity_at_cursor(
+                item, ProductionID.PARSE_STATEMENT_BODY, CallSiteID.UNIT_BODY_STMT, cursor=cur)
+            child_body = StatementBodyFrame(
+                ident,
+                StatementBodyPhase.NEXT_STMT,
+                stop_at_return_depth=_cursor_return_depth(cur),
+                choice_path_depth=len(item.source_paths[0]),
+            )
+            return CallProductionEffect(
+                child_body, ident.return_port,
+                frame.evolve(phase=UnitPhase.AFTER_BODY_CHILD), cursor=cur)
+        if nxt is None or nxt.kind is TokenKind.EOF:
+            if frame.unit_kind == "PROGRAM":
+                return ContinueProductionEffect(frame.evolve(phase=UnitPhase.CLOSE), cursor=cur)
+            raise ValueError(f"unclosed {frame.unit_kind} unit at EOF")
+        ident = machine.child_identity(
+            item, ProductionID.PARSE_SIMPLE_STATEMENT, CallSiteID.UNIT_BODY_STMT, nxt, cursor=cur)
+        stmt_child = SimpleStatementFrame(ident, SimpleStatementPhase.ENTER, consume_eol=True)
+        return CallProductionEffect(
+            stmt_child, ident.return_port,
+            frame.evolve(phase=UnitPhase.AFTER_BODY_CHILD), cursor=cur)
 
     def _step_declaration(
         self,
@@ -806,11 +894,59 @@ class UnitKernel:
                         "DOUBLE PRECISION" if w in ("DOUBLE", "DOUBLEPRECISION")
                         else ("DOUBLE COMPLEX" if w == "DOUBLECOMPLEX" else w)
                     )
+                    _, cur = item.cursor.advance()
+                    if w == "DOUBLE":
+                        dnxt = cur.peek()
+                        if (isinstance(dnxt, ReadToken)
+                                and dnxt.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+                                and dnxt.value.upper() in ("PRECISION", "COMPLEX")):
+                            _, cur = cur.advance()
+                            vt = "DOUBLE PRECISION" if dnxt.value.upper() == "PRECISION" else "DOUBLE COMPLEX"
+                    nxt = cur.peek()
+                    if vt not in ("TYPE", "CLASS", "PROCEDURE", "RECORD") and isinstance(nxt, ReadToken):
+                        if nxt.kind is TokenKind.DELIMITER and nxt.value == "::":
+                            _, after_dc = cur.advance()
+                            return ContinueProductionEffect(frame.evolve(
+                                phase=DeclarationPhase.VAR_LIST,
+                                var_type=vt,
+                                has_double_colon=True,
+                            ), cursor=after_dc)
+                        if nxt.kind is TokenKind.OPERATOR and nxt.value == "*" and vt != "CHARACTER":
+                            _, after_star = cur.advance()
+                            ntok = after_star.peek()
+                            if isinstance(ntok, ReadToken) and ntok.kind is TokenKind.INTEGER_LIT:
+                                kv = int(ntok.value)
+                                _, after_n = after_star.advance()
+                                after_tok = after_n.peek()
+                                if isinstance(after_tok, ReadToken) and after_tok.kind is TokenKind.DELIMITER and after_tok.value == "::":
+                                    _, after_dc = after_n.advance()
+                                    return ContinueProductionEffect(frame.evolve(
+                                        phase=DeclarationPhase.VAR_LIST,
+                                        var_type=vt,
+                                        kind_val=kv,
+                                        has_double_colon=True,
+                                    ), cursor=after_dc)
+                                if isinstance(after_tok, ReadToken) and after_tok.kind is TokenKind.IDENTIFIER and after_tok.value.upper() != "DIMENSION":
+                                    return ContinueProductionEffect(frame.evolve(
+                                        phase=DeclarationPhase.VAR_LIST,
+                                        var_type=vt,
+                                        kind_val=kv,
+                                    ), cursor=after_n)
+                                return ContinueProductionEffect(frame.evolve(
+                                    phase=DeclarationPhase.ATTRS,
+                                    var_type=vt,
+                                    kind_val=kv,
+                                ), cursor=after_n)
+                        if nxt.kind is TokenKind.IDENTIFIER and nxt.value.upper() != "DIMENSION":
+                            return ContinueProductionEffect(frame.evolve(
+                                phase=DeclarationPhase.VAR_LIST,
+                                var_type=vt,
+                            ), cursor=cur)
                     return ContinueProductionEffect(frame.evolve(
                         phase=DeclarationPhase.WAIT_KIND,
                         var_type=vt,
                         is_polymorphic=(w == "CLASS"),
-                    ))
+                    ), cursor=cur)
             raise ValueError(f"unexpected token in declaration: {obs}")
 
         if frame.phase is DeclarationPhase.USE_STMT:
@@ -834,11 +970,21 @@ class UnitKernel:
         if frame.phase is DeclarationPhase.WAIT_KIND:
             if item.last_return is not None and item.last_return.return_port is ReturnPortID.SELECTOR_VALUE:
                 sel = cast(SelectorProductionResult, item.last_return.value)
-                if sel.selector is SelectorResultKind.CHARACTER_LENGTH:
-                    return ContinueProductionEffect(frame.evolve(
-                        phase=DeclarationPhase.ATTRS, length_selector=sel))
+                sel_kw = (
+                    {"length_selector": sel}
+                    if sel.selector is SelectorResultKind.CHARACTER_LENGTH
+                    else {"kind_selector": sel}
+                )
+                if frame.decl_kind != "IMPLICIT" and isinstance(obs, ReadToken):
+                    if obs.kind is TokenKind.DELIMITER and obs.value == "::":
+                        _, after_dc = item.cursor.advance()
+                        return ContinueProductionEffect(frame.evolve(
+                            phase=DeclarationPhase.VAR_LIST, has_double_colon=True, **sel_kw), cursor=after_dc)
+                    if obs.kind is TokenKind.IDENTIFIER and obs.value.upper() != "DIMENSION":
+                        return ContinueProductionEffect(frame.evolve(
+                            phase=DeclarationPhase.VAR_LIST, **sel_kw))
                 return ContinueProductionEffect(frame.evolve(
-                    phase=DeclarationPhase.ATTRS, kind_selector=sel))
+                    phase=DeclarationPhase.ATTRS, **sel_kw))
             _last_kw = (
                 item.last_token.value.upper()
                 if item.last_token is not None and item.last_token.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
@@ -870,6 +1016,22 @@ class UnitKernel:
                     return CallProductionEffect(
                         CharacterLengthFrame(ident, CharacterLengthPhase.ENTER),
                         ident.return_port, frame)
+                if frame.decl_kind != "IMPLICIT":
+                    _, after_star = item.cursor.advance()
+                    ntok = after_star.peek()
+                    if isinstance(ntok, ReadToken) and ntok.kind is TokenKind.INTEGER_LIT:
+                        kv = int(ntok.value)
+                        _, after_n = after_star.advance()
+                        after_tok = after_n.peek()
+                        if isinstance(after_tok, ReadToken) and after_tok.kind is TokenKind.DELIMITER and after_tok.value == "::":
+                            _, after_dc = after_n.advance()
+                            return ContinueProductionEffect(frame.evolve(
+                                phase=DeclarationPhase.VAR_LIST, kind_val=kv, has_double_colon=True), cursor=after_dc)
+                        if isinstance(after_tok, ReadToken) and after_tok.kind is TokenKind.IDENTIFIER and after_tok.value.upper() != "DIMENSION":
+                            return ContinueProductionEffect(frame.evolve(
+                                phase=DeclarationPhase.VAR_LIST, kind_val=kv), cursor=after_n)
+                        return ContinueProductionEffect(frame.evolve(
+                            phase=DeclarationPhase.ATTRS, kind_val=kv), cursor=after_n)
                 return ContinueProductionEffect(frame.evolve(phase=DeclarationPhase.WAIT_STAR_SPEC))
             if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
                 if frame.decl_kind == "IMPLICIT" and not _implicit_selector_ahead(item.cursor):
@@ -906,6 +1068,13 @@ class UnitKernel:
             if frame.var_type == "PROCEDURE" and not frame.attributes:
                 return ContinueProductionEffect(frame.evolve(
                     phase=DeclarationPhase.ATTRS, attributes=("PROCEDURE()",)))
+            if frame.decl_kind != "IMPLICIT" and isinstance(obs, ReadToken):
+                if obs.kind is TokenKind.DELIMITER and obs.value == "::":
+                    _, after_dc = item.cursor.advance()
+                    return ContinueProductionEffect(frame.evolve(
+                        phase=DeclarationPhase.VAR_LIST, has_double_colon=True), cursor=after_dc)
+                if obs.kind is TokenKind.IDENTIFIER and obs.value.upper() != "DIMENSION":
+                    return ContinueProductionEffect(frame.evolve(phase=DeclarationPhase.VAR_LIST))
             return ContinueProductionEffect(frame.evolve(phase=DeclarationPhase.ATTRS))
 
         if frame.phase is DeclarationPhase.WAIT_STAR_SPEC:
@@ -1073,6 +1242,53 @@ class UnitKernel:
                         frame.attributes and obs.value.upper() == frame.attributes[-1]):
                     return ReadTokenEffect(consume=True)
                 return ContinueProductionEffect(frame.evolve(attr_stage=""))
+            if not frame.attr_stage and obs is not None:
+                if obs.kind is TokenKind.DELIMITER and obs.value == "::":
+                    _, after_dc = item.cursor.advance()
+                    return ContinueProductionEffect(frame.evolve(
+                        phase=DeclarationPhase.VAR_LIST, has_double_colon=True, attr_stage=""),
+                        cursor=after_dc)
+                if obs.kind is TokenKind.DELIMITER and obs.value == ",":
+                    _, after_c = item.cursor.advance()
+                    nxt = after_c.peek()
+                    if isinstance(nxt, ReadToken) and nxt.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER):
+                        kw_u = nxt.value.upper()
+                        if kw_u in (
+                                "PARAMETER", "SAVE", "ALLOCATABLE", "POINTER", "TARGET",
+                                "OPTIONAL", "VALUE", "EXTERNAL", "INTRINSIC",
+                                "PUBLIC", "PRIVATE", "CONTIGUOUS", "VOLATILE",
+                                "ASYNCHRONOUS", "PROTECTED"):
+                            _, after_kw = after_c.advance()
+                            return ContinueProductionEffect(frame.evolve(
+                                attributes=(*frame.attributes, kw_u)), cursor=after_kw)
+                        if kw_u == "DIMENSION":
+                            _, after_dim = after_c.advance()
+                            return ContinueProductionEffect(frame.evolve(
+                                phase=DeclarationPhase.WAIT_DIM, dim_for_attr=True), cursor=after_dim)
+                        if kw_u == "INTENT":
+                            _, after_int = after_c.advance()
+                            t_open = after_int.peek()
+                            if isinstance(t_open, ReadToken) and t_open.kind is TokenKind.DELIMITER and t_open.value == "(":
+                                _, after_open = after_int.advance()
+                                t_spec = after_open.peek()
+                                if isinstance(t_spec, ReadToken) and t_spec.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER):
+                                    spec = t_spec.value.upper()
+                                    if spec in ("IN", "OUT", "INOUT"):
+                                        _, after_spec = after_open.advance()
+                                        t_close = after_spec.peek()
+                                        if (spec == "IN" and isinstance(t_close, ReadToken)
+                                                and t_close.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+                                                and t_close.value.upper() == "OUT"):
+                                            spec = "INOUT"
+                                            _, after_spec = after_spec.advance()
+                                            t_close = after_spec.peek()
+                                        if isinstance(t_close, ReadToken) and t_close.kind is TokenKind.DELIMITER and t_close.value == ")":
+                                            _, after_close = after_spec.advance()
+                                            return ContinueProductionEffect(frame.evolve(
+                                                attributes=(*frame.attributes, f"INTENT({spec})")),
+                                                cursor=after_close)
+                            return ContinueProductionEffect(frame.evolve(attr_stage="INTENT_OPEN"), cursor=after_c)
+                    return ContinueProductionEffect(frame.evolve(attr_stage="ATTR_COMMA"), cursor=after_c)
             if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ",":
                 return ContinueProductionEffect(frame.evolve(attr_stage="ATTR_COMMA"))
             if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in ("(", ")"):
@@ -1111,6 +1327,96 @@ class UnitKernel:
                 return ReadTokenEffect(consume=True)
             consumed = item.last_token
             just_consumed = consumed is not None and consumed != obs
+            if (not frame.current_var_name and frame.decl_kind not in ("SAVE", "COMMON")
+                    and obs is not None
+                    and not (just_consumed and consumed is not None and consumed.kind in (
+                        TokenKind.IDENTIFIER, TokenKind.KEYWORD))):
+                cur = item.cursor
+                new_vars: list[SyntaxBuildValue] = []
+                dims_to_use = tuple(
+                    d if type(d) is SyntaxSequence else SyntaxSequence((d,))
+                    for d in frame.decl_dims
+                )
+                decl_dims_seq = SyntaxSequence(dims_to_use)
+                char_len_scalar = SyntaxScalar(frame.length_val if frame.var_type == "CHARACTER" else 0)
+                while True:
+                    tok = cur.peek()
+                    while (tok is not None and not isinstance(tok, CanonicalTokenChoice)
+                           and tok.kind is TokenKind.DELIMITER and tok.value in ("::", ":", ",")):
+                        _, cur = cur.advance()
+                        tok = cur.peek()
+                    if tok is None or (not isinstance(tok, CanonicalTokenChoice) and (
+                            tok.kind in (TokenKind.EOL, TokenKind.EOF)
+                            or (tok.kind is TokenKind.DELIMITER and tok.value == ";"))):
+                        if new_vars:
+                            return _decl_result(frame.evolve(variables=(*frame.variables, *new_vars)), cursor=cur)
+                        return _decl_result(frame, cursor=cur)
+                    if isinstance(tok, CanonicalTokenChoice):
+                        break
+                    if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                        lowered = frame.var_type == "" or tok.kind is TokenKind.KEYWORD
+                        vname = tok.value.lower() if lowered else tok.value
+                        _, after_name = cur.advance()
+                        nxt = after_name.peek()
+                        if nxt is None or (not isinstance(nxt, CanonicalTokenChoice) and (
+                                nxt.kind in (TokenKind.EOL, TokenKind.EOF)
+                                or (nxt.kind is TokenKind.DELIMITER and nxt.value in (",", ";")))):
+                            vnode = _node(SourceSyntaxClass.VARIABLEINFO, (
+                                SyntaxField("name", SyntaxScalar(vname)),
+                                SyntaxField("dimension", decl_dims_seq),
+                                SyntaxField("initial_value", SyntaxAbsent()),
+                                SyntaxField("char_len", char_len_scalar),
+                                SyntaxField("fortran_type", SyntaxAbsent()),
+                            ))
+                            new_vars.append(vnode)
+                            if nxt is not None and nxt.kind is TokenKind.DELIMITER and nxt.value == ",":
+                                _, cur = after_name.advance()
+                                continue
+                            return _decl_result(frame.evolve(variables=(*frame.variables, *new_vars)), cursor=after_name)
+                        if not isinstance(nxt, CanonicalTokenChoice) and nxt.kind is TokenKind.DELIMITER and nxt.value == "(":
+                            _, after_open = after_name.advance()
+                            dim_tok = after_open.peek()
+                            dim_frame = frame.evolve(
+                                phase=DeclarationPhase.WAIT_DIM,
+                                variables=(*frame.variables, *new_vars),
+                                current_var_name=vname,
+                                dim_for_attr=False,
+                            )
+                            if (isinstance(dim_tok, ReadToken)
+                                    and not (dim_tok.kind is TokenKind.DELIMITER and dim_tok.value in ("(", ")", ":", ","))
+                                    and not (dim_tok.kind is TokenKind.OPERATOR and dim_tok.value == "*")):
+                                return _call_expression(
+                                    machine, item, dim_frame, dim_tok, CallSiteID.DECL_DIM_EXPR,
+                                    stop_at_logical=False, min_precedence=0, cursor=after_open,
+                                )
+                            if isinstance(dim_tok, ReadToken) and not (dim_tok.kind is TokenKind.DELIMITER and dim_tok.value == "("):
+                                return ContinueProductionEffect(dim_frame, cursor=after_open)
+                            return ContinueProductionEffect(dim_frame, cursor=after_name)
+                        if not isinstance(nxt, CanonicalTokenChoice) and nxt.kind is TokenKind.OPERATOR and nxt.value in ("=", "=>"):
+                            _, after_eq = after_name.advance()
+                            val_tok = after_eq.peek()
+                            if nxt.value == "=" and isinstance(val_tok, ReadToken) and val_tok.kind is TokenKind.OPERATOR and val_tok.value == ">":
+                                _, after_eq = after_eq.advance()
+                                val_tok = after_eq.peek()
+                            init_frame = frame.evolve(
+                                phase=DeclarationPhase.WAIT_INIT,
+                                variables=(*frame.variables, *new_vars),
+                                current_var_name=vname,
+                            )
+                            if isinstance(val_tok, ReadToken):
+                                return _call_expression(
+                                    machine, item, init_frame, val_tok, CallSiteID.DECL_INIT_EXPR,
+                                    stop_at_logical=False, min_precedence=0, cursor=after_eq,
+                                )
+                            return ContinueProductionEffect(init_frame, cursor=after_eq)
+                        return ContinueProductionEffect(frame.evolve(
+                            variables=(*frame.variables, *new_vars),
+                            current_var_name=vname,
+                        ), cursor=after_name)
+                    break
+                if new_vars or cur is not item.cursor:
+                    return ContinueProductionEffect(
+                        frame.evolve(variables=(*frame.variables, *new_vars)), cursor=cur)
             if not frame.current_var_name and just_consumed and consumed is not None and consumed.kind in (
                     TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 lowered = frame.var_type == "" or consumed.kind is TokenKind.KEYWORD
@@ -1222,13 +1528,38 @@ class UnitKernel:
                     and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY):
                 dim_e = cast(SyntaxBuildValue, item.last_return.value)
                 if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ":":
+                    _, after_colon = item.cursor.advance()
                     return ContinueProductionEffect(frame.evolve(
-                        phase=DeclarationPhase.WAIT_DIM_HI, dim_low=dim_e, in_dim_range=True))
+                        phase=DeclarationPhase.WAIT_DIM_HI, dim_low=dim_e, in_dim_range=True), cursor=after_colon)
                 target_dims = frame.decl_dims if frame.dim_for_attr else frame.current_dims
+                updated_frame = frame
                 if not target_dims or target_dims[-1] is not dim_e:
                     if frame.dim_for_attr:
-                        return ContinueProductionEffect(frame.evolve(decl_dims=(*frame.decl_dims, dim_e)))
-                    return ContinueProductionEffect(frame.evolve(current_dims=(*frame.current_dims, dim_e)))
+                        updated_frame = frame.evolve(decl_dims=(*frame.decl_dims, dim_e))
+                    else:
+                        updated_frame = frame.evolve(current_dims=(*frame.current_dims, dim_e))
+                if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
+                    _, after_close = item.cursor.advance()
+                    next_p = (
+                        DeclarationPhase.SPEC_STMT if frame.decl_kind == "CRAY_POINTER"
+                        else DeclarationPhase.ATTRS if frame.dim_for_attr
+                        else DeclarationPhase.VAR_LIST
+                    )
+                    return ContinueProductionEffect(updated_frame.evolve(phase=next_p, dim_for_attr=False), cursor=after_close)
+                if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ",":
+                    _, after_comma = item.cursor.advance()
+                    nxt = after_comma.peek()
+                    if (isinstance(nxt, ReadToken)
+                            and not (nxt.kind is TokenKind.DELIMITER and nxt.value in ("(", ")", ":", ","))
+                            and not (nxt.kind is TokenKind.OPERATOR and nxt.value == "*")):
+                        return _call_expression(
+                            machine, item, updated_frame, nxt, CallSiteID.DECL_DIM_EXPR,
+                            stop_at_logical=False, min_precedence=0, cursor=after_comma,
+                        )
+                    if not (isinstance(nxt, ReadToken) and nxt.kind is TokenKind.DELIMITER and nxt.value == "("):
+                        return ContinueProductionEffect(updated_frame, cursor=after_comma)
+                if updated_frame is not frame:
+                    return ContinueProductionEffect(updated_frame)
             if item.last_token is not None and item.last_token.kind is TokenKind.DELIMITER and item.last_token.value == ")":
                 next_p = (
                     DeclarationPhase.SPEC_STMT if frame.decl_kind == "CRAY_POINTER"
@@ -1245,6 +1576,27 @@ class UnitKernel:
                 return ContinueProductionEffect(frame.evolve(
                     phase=DeclarationPhase.WAIT_DIM_HI, dim_low=SyntaxAbsent(), in_dim_range=True))
             if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "*":
+                _, after_star = item.cursor.advance()
+                nxt = after_star.peek()
+                if isinstance(nxt, ReadToken) and nxt.kind is TokenKind.DELIMITER and nxt.value in (",", ")"):
+                    star_dim = SyntaxScalar("*")
+                    uf = (
+                        frame.evolve(decl_dims=(*frame.decl_dims, star_dim))
+                        if frame.dim_for_attr else frame.evolve(current_dims=(*frame.current_dims, star_dim))
+                    )
+                    if nxt.value == ")":
+                        _, after_close = after_star.advance()
+                        next_p = (
+                            DeclarationPhase.SPEC_STMT if frame.decl_kind == "CRAY_POINTER"
+                            else DeclarationPhase.ATTRS if frame.dim_for_attr
+                            else DeclarationPhase.VAR_LIST
+                        )
+                        return ContinueProductionEffect(uf.evolve(phase=next_p, dim_for_attr=False), cursor=after_close)
+                    _, after_comma = after_star.advance()
+                    nxt2 = after_comma.peek()
+                    if not (isinstance(nxt2, ReadToken) and nxt2.kind is TokenKind.DELIMITER and nxt2.value == "("):
+                        return ContinueProductionEffect(uf, cursor=after_comma)
+                    return ContinueProductionEffect(uf, cursor=after_star)
                 return ContinueProductionEffect(frame.evolve(
                     phase=DeclarationPhase.WAIT_DIM_HI, dim_low=SyntaxScalar("*")))
             if obs is None:
@@ -2633,14 +2985,14 @@ def _enumerator_node(name: str, value: int) -> SyntaxNode:
     ))
 
 
-def _decl_result(frame: DeclarationFrame) -> ProductionEffect:
+def _decl_result(frame: DeclarationFrame, *, cursor: BranchCursor | None = None) -> ProductionEffect:
     node = _build_decl_node(frame)
     if frame.extra_decls:
         return ReturnValueEffect(StatementProductionResult(
             StatementResultKind.STATEMENT_SEGMENT,
             SyntaxSequence((*frame.extra_decls, node)),
-        ))
-    return _stmt_result(node)
+        ), cursor=cursor)
+    return _stmt_result(node, cursor=cursor)
 
 
 def _build_decl_node(frame: DeclarationFrame) -> SyntaxNode:

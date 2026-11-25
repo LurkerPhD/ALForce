@@ -110,6 +110,8 @@ class GuardArena:
         self._groups: dict[str, GuardGroup] = {}
         self._constraints: list[GuardID] = []
         self._unknowns: set[str] = set()
+        self._sat_cache: dict[GuardID, Proof] = {}
+        self._sat_cache_n: int = 0
 
     @classmethod
     def from_snapshot(cls, snapshot: GuardDomainSnapshot) -> GuardArena:
@@ -332,6 +334,19 @@ class GuardArena:
         return tuple(arms)
 
     def and_(self, *guards: GuardID) -> GuardID:
+        n = len(guards)
+        if n == 0:
+            return _TRUE
+        if n == 1:
+            return guards[0]
+        if n == 2:
+            a, b = guards
+            if a == _FALSE or b == _FALSE:
+                return _FALSE
+            if a == _TRUE:
+                return b
+            if b == _TRUE or a == b:
+                return a
         items: set[GuardID] = set()
         for guard in guards:
             if guard == _FALSE:
@@ -352,6 +367,19 @@ class GuardArena:
         return GuardID(("and", *sorted((g.expression_key for g in items), key=repr)))
 
     def or_(self, *guards: GuardID) -> GuardID:
+        n = len(guards)
+        if n == 0:
+            return _FALSE
+        if n == 1:
+            return guards[0]
+        if n == 2:
+            a, b = guards
+            if a == _TRUE or b == _TRUE:
+                return _TRUE
+            if a == _FALSE:
+                return b
+            if b == _FALSE or a == b:
+                return a
         items: set[GuardID] = set()
         for guard in guards:
             if guard == _TRUE:
@@ -434,18 +462,40 @@ class GuardArena:
         raise ValueError(f"unknown guard expression tag: {key[0]!r}")
 
     def satisfiable(self, guard: GuardID) -> Proof:
-        constrained = self.and_(guard, *self._constraints)
-        if self._contains_unknown(constrained):
-            return Proof.UNKNOWN
-        atoms = sorted(self._atoms_in(constrained))
-        if len(atoms) > self.max_atoms:
-            return Proof.UNKNOWN
-        for values in itertools.product((False, True), repeat=len(atoms)):
-            if self._evaluate(constrained, dict(zip(atoms, values))):
-                return Proof.YES
-        return Proof.NO
+        if guard == _FALSE:
+            return Proof.NO
+        n_constraints = len(self._constraints)
+        if n_constraints == 0 and guard == _TRUE:
+            return Proof.YES
+        if n_constraints != self._sat_cache_n:
+            self._sat_cache.clear()
+            self._sat_cache_n = n_constraints
+        cached = self._sat_cache.get(guard)
+        if cached is not None:
+            return cached
+        constrained = guard if n_constraints == 0 else self.and_(guard, *self._constraints)
+        if constrained == _TRUE:
+            res = Proof.YES
+        elif constrained == _FALSE:
+            res = Proof.NO
+        elif self._contains_unknown(constrained):
+            res = Proof.UNKNOWN
+        else:
+            atoms = sorted(self._atoms_in(constrained))
+            if len(atoms) > self.max_atoms:
+                res = Proof.UNKNOWN
+            else:
+                res = Proof.NO
+                for values in itertools.product((False, True), repeat=len(atoms)):
+                    if self._evaluate(constrained, dict(zip(atoms, values))):
+                        res = Proof.YES
+                        break
+        self._sat_cache[guard] = res
+        return res
 
     def implies(self, left: GuardID, right: GuardID) -> Proof:
+        if left == _FALSE or right == _TRUE or left == right:
+            return Proof.YES
         counterexample = self.satisfiable(self.and_(left, self.not_(right)))
         return {Proof.YES: Proof.NO, Proof.NO: Proof.YES,
                 Proof.UNKNOWN: Proof.UNKNOWN}[counterexample]

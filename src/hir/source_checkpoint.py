@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import fields, is_dataclass
 from enum import Enum
+import operator
 from types import UnionType
 from typing import Any, Union, get_args, get_origin, get_type_hints
 
@@ -112,6 +113,7 @@ def _compile_spec(expected: Any) -> tuple[str, Any]:
 
 
 _RECORD_FIELD_SPECS: dict[type, tuple[str, bool, frozenset[str], tuple[tuple[str, tuple[str, Any]], ...]]] = {}
+_RECORD_ENCODE_INFO: dict[type, tuple[str, bool, bool, tuple[tuple[str, Any], ...]]] = {}
 for _cls in _RECORD_TYPES:
     _hints = _HINTS[_cls]
     _fnames = _RECORD_FIELDS_MAP[_cls]
@@ -120,6 +122,17 @@ for _cls in _RECORD_TYPES:
         _cls in _SHARED_TYPE_SET,
         _RECORD_FIELD_SET_MAP[_cls],
         tuple((_fn, _compile_spec(_hints[_fn])) for _fn in _fnames),
+    )
+    _getters = (
+        tuple((_fn, getattr(_cls, _fn).__get__) for _fn in _fnames)
+        if hasattr(_cls, "__slots__") and all(hasattr(_cls, _fn) for _fn in _fnames)
+        else tuple((_fn, operator.attrgetter(_fn)) for _fn in _fnames)
+    )
+    _RECORD_ENCODE_INFO[_cls] = (
+        _cls.__name__,
+        _cls in _SHARED_TYPE_SET,
+        issubclass(_cls, _EPOCH_OVERRIDE_TYPES),
+        _getters,
     )
 _ROOT_SPECS = {cls: ("record_cls", cls) for cls in _ROOTS}
 _EPOCH_ID_SPEC = ("record_cls", source.MacroEpochID)
@@ -149,16 +162,22 @@ def source_checkpoint_to_data(root: Any) -> dict[str, Any]:
             return value
         if vtype is tuple:
             return [encode(item) for item in value]
-        field_names = _RECORD_FIELDS_MAP.get(vtype)
-        if field_names is not None:
+        info = _RECORD_ENCODE_INFO.get(vtype)
+        if info is not None:
+            if vtype is identities.GuardID:
+                return {"record": "GuardID", "expression_key": encode(value.expression_key)}
+            if vtype is source.SourceScalarValue:
+                return {"record": "SourceScalarValue", "value": value.value}
+            if vtype is source.NoSourceValue:
+                return {"record": "NoSourceValue"}
+            kind, is_shared, is_epoch_owner, getters = info
             obj_id = id(value)
-            cached = objects.get(obj_id)
-            if cached is not None:
-                return cached[1]
+            if is_shared:
+                cached = objects.get(obj_id)
+                if cached is not None:
+                    return cached[1]
             if obj_id in active:
                 raise ValueError("source checkpoint contains a record cycle")
-            kind = vtype.__name__
-            is_shared = vtype in _SHARED_TYPE_SET
             if vtype is identities.SourceSpan:
                 canon_key: Any = (vtype, value.start_line, value.start_column, value.end_line, value.end_column)
                 index = canonical.get(canon_key)
@@ -195,17 +214,19 @@ def source_checkpoint_to_data(root: Any) -> dict[str, Any]:
                 active.add(obj_id)
                 orig_r = encode(value.origin)
                 mep_r = encode(value.macro_epoch)
-                contrib_r = (
-                    [encode(c) for c in value.contributing_origins]
-                    if value.contributing_origins else []
-                )
+                if value.contributing_origins:
+                    contrib_r = [encode(c) for c in value.contributing_origins]
+                    contrib_key: tuple[int, ...] = tuple(c["index"] for c in contrib_r)
+                else:
+                    contrib_r = []
+                    contrib_key = ()
                 active.remove(obj_id)
                 canon_key = (
                     vtype,
                     value.spelling,
                     orig_r["index"],
                     mep_r["index"],
-                    tuple(c["index"] for c in contrib_r),
+                    contrib_key,
                 )
                 index = canonical.get(canon_key)
                 if index is not None:
@@ -229,9 +250,8 @@ def source_checkpoint_to_data(root: Any) -> dict[str, Any]:
                         return reference
                 active.add(obj_id)
                 record = {"record": kind}
-                is_epoch_owner = isinstance(value, _EPOCH_OVERRIDE_TYPES)
-                for fname in field_names:
-                    member = getattr(value, fname)
+                for fname, getter in getters:
+                    member = getter(value)
                     if fname == "epoch_ids" and is_epoch_owner:
                         if member != epochs:
                             raise ValueError("source file/DAG has a different canonical epoch registry")

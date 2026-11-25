@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from enum import Enum
 import hashlib
 from types import MappingProxyType
+from typing import Any
 
 from src.hir.semantic_values import (
     ExpansionID,
@@ -15,6 +16,7 @@ from src.hir.semantic_values import (
     NodeID,
     OriginID,
     SourceID,
+    _CachedHash,
 )
 
 
@@ -533,11 +535,27 @@ class SourceUnitBodySyntax:
 
 
 @dataclass(frozen=True, slots=True)
-class SourceToken:
+class SourceToken(_CachedHash):
     spelling: str
     origin: OriginID
     macro_epoch: MacroEpochID
     contributing_origins: tuple[OriginID, ...] = ()
+
+    def __post_init__(self) -> None:
+        try:
+            object.__setattr__(
+                self,
+                "_h",
+                hash((self.spelling, self.origin, self.macro_epoch, self.contributing_origins)),
+            )
+        except TypeError:
+            object.__setattr__(self, "_h", None)
+
+    def __reduce__(self) -> tuple[type[SourceToken], tuple[Any, ...]]:
+        return (
+            type(self),
+            (self.spelling, self.origin, self.macro_epoch, self.contributing_origins),
+        )
 
 
 @dataclass(frozen=True, slots=True)

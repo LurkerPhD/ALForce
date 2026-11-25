@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, is_dataclass
 from enum import Enum
+import operator
 from types import MappingProxyType
 from typing import Any, TypeAlias
 
@@ -451,13 +452,13 @@ class BoundProgram:
 
 
 _IMMUTABLE_ATOMS: set[type] = {type(None), str, int, float, bool, bytes, complex}
-_FROZEN_DC_FIELDS: dict[type, tuple[str, ...] | None] = {}
+_FROZEN_DC_GETTERS: dict[type, tuple[Any, ...] | None] = {}
 
 
 def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
     """Verify *value* is recursively immutable without aliasing mutable state."""
     atoms = _IMMUTABLE_ATOMS
-    dc_fields = _FROZEN_DC_FIELDS
+    dc_getters = _FROZEN_DC_GETTERS
     stack: list[Any] = [value]
     while stack:
         cur = stack.pop()
@@ -467,25 +468,41 @@ def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
         if isinstance(cur, Enum):
             atoms.add(vtype)
             continue
+        if (vtype is tuple or vtype is frozenset) and not cur:
+            continue
         obj_id = id(cur)
         if obj_id in verified_ids:
             continue
         verified_ids.add(obj_id)
         if vtype is tuple or vtype is frozenset:
             for item in cur:
-                if type(item) not in atoms:
+                itype = type(item)
+                if itype in atoms:
+                    continue
+                if (itype is tuple or itype is frozenset) and not item:
+                    continue
+                if id(item) not in verified_ids:
                     stack.append(item)
             continue
-        field_names = dc_fields.get(vtype)
-        if field_names is None and vtype not in dc_fields:
+        getters = dc_getters.get(vtype)
+        if getters is None and vtype not in dc_getters:
             params = getattr(vtype, "__dataclass_params__", None)
             if is_dataclass(vtype) and params is not None and params.frozen:
-                field_names = tuple(f.name for f in fields(vtype))
-            dc_fields[vtype] = field_names
-        if field_names is not None:
-            for fname in field_names:
-                fval = getattr(cur, fname)
-                if type(fval) not in atoms:
+                fnames = tuple(f.name for f in fields(vtype))
+                if hasattr(vtype, "__slots__") and all(hasattr(vtype, n) for n in fnames):
+                    getters = tuple(getattr(vtype, n).__get__ for n in fnames)
+                else:
+                    getters = tuple(operator.attrgetter(n) for n in fnames)
+            dc_getters[vtype] = getters
+        if getters is not None:
+            for getter in getters:
+                fval = getter(cur)
+                ftype = type(fval)
+                if ftype in atoms:
+                    continue
+                if (ftype is tuple or ftype is frozenset) and not fval:
+                    continue
+                if id(fval) not in verified_ids:
                     stack.append(fval)
             continue
         raise TypeError(

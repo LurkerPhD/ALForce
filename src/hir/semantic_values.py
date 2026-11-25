@@ -4,7 +4,27 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Generic, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, TypeAlias, TypeVar
+
+
+class _CachedHash:
+    """Immutable slot-backed cached hash for frozen identity dataclasses."""
+
+    __slots__ = ("_h",)
+    if TYPE_CHECKING:
+        _h: int | None
+
+    def __hash__(self) -> int:
+        h = self._h
+        if h is None:
+            raise TypeError(f"unhashable type: {type(self).__name__!r}")
+        return h
+
+    def __deepcopy__(self, _memo: Any) -> Any:
+        return self
+
+    def __copy__(self) -> Any:
+        return self
 
 
 GuardExpressionPart: TypeAlias = str | int | tuple["GuardExpressionPart", ...]
@@ -108,75 +128,188 @@ class CompilationID:
 
 
 @dataclass(frozen=True, slots=True)
-class SourceID:
+class SourceID(_CachedHash):
     key: tuple[str | int, ...]
+
+    def __post_init__(self) -> None:
+        try:
+            object.__setattr__(self, "_h", hash((self.key,)))
+        except TypeError:
+            object.__setattr__(self, "_h", None)
+
+    def __reduce__(self) -> tuple[type[SourceID], tuple[Any, ...]]:
+        return (type(self), (self.key,))
 
 
 @dataclass(frozen=True, slots=True)
-class FileID:
+class FileID(_CachedHash):
     key: tuple[str | int, ...]
+
+    def __post_init__(self) -> None:
+        try:
+            object.__setattr__(self, "_h", hash((self.key,)))
+        except TypeError:
+            object.__setattr__(self, "_h", None)
+
+    def __reduce__(self) -> tuple[type[FileID], tuple[Any, ...]]:
+        return (type(self), (self.key,))
 
 
 @dataclass(frozen=True, slots=True)
-class ExpansionID:
+class ExpansionID(_CachedHash):
     caller: ExpansionID | None
     include_origin_key: tuple[str | int, ...]
     source_ordinal: int
 
+    def __post_init__(self) -> None:
+        try:
+            object.__setattr__(
+                self, "_h", hash((self.caller, self.include_origin_key, self.source_ordinal)))
+        except TypeError:
+            object.__setattr__(self, "_h", None)
+
+    def __reduce__(self) -> tuple[type[ExpansionID], tuple[Any, ...]]:
+        return (type(self), (self.caller, self.include_origin_key, self.source_ordinal))
+
 
 @dataclass(frozen=True, slots=True)
-class SourceSpan:
+class SourceSpan(_CachedHash):
     start_line: int
     start_column: int
     end_line: int
     end_column: int
 
+    def __post_init__(self) -> None:
+        try:
+            object.__setattr__(
+                self,
+                "_h",
+                hash((self.start_line, self.start_column, self.end_line, self.end_column)),
+            )
+        except TypeError:
+            object.__setattr__(self, "_h", None)
+
+    def __reduce__(self) -> tuple[type[SourceSpan], tuple[Any, ...]]:
+        return (
+            type(self),
+            (self.start_line, self.start_column, self.end_line, self.end_column),
+        )
+
 
 @dataclass(frozen=True, slots=True)
-class OriginID:
+class OriginID(_CachedHash):
     file_id: FileID
     source_span: SourceSpan
     expansion_id: ExpansionID
 
+    def __post_init__(self) -> None:
+        try:
+            object.__setattr__(
+                self, "_h", hash((self.file_id, self.source_span, self.expansion_id)))
+        except TypeError:
+            object.__setattr__(self, "_h", None)
+
+    def __reduce__(self) -> tuple[type[OriginID], tuple[Any, ...]]:
+        return (type(self), (self.file_id, self.source_span, self.expansion_id))
+
 
 @dataclass(frozen=True, slots=True)
-class NodeID:
+class NodeID(_CachedHash):
     origin: OriginID
     structural_path: tuple[str | int, ...]
 
+    def __post_init__(self) -> None:
+        try:
+            object.__setattr__(self, "_h", hash((self.origin, self.structural_path)))
+        except TypeError:
+            object.__setattr__(self, "_h", None)
+
+    def __reduce__(self) -> tuple[type[NodeID], tuple[Any, ...]]:
+        return (type(self), (self.origin, self.structural_path))
+
 
 @dataclass(frozen=True, slots=True)
-class ScopeID:
+class ScopeID(_CachedHash):
     file_id: FileID
     parent: ScopeID | None
     kind: ScopeKind
     owner_node: NodeID
 
+    def __post_init__(self) -> None:
+        try:
+            object.__setattr__(
+                self, "_h", hash((self.file_id, self.parent, self.kind, self.owner_node)))
+        except TypeError:
+            object.__setattr__(self, "_h", None)
+
+    def __reduce__(self) -> tuple[type[ScopeID], tuple[Any, ...]]:
+        return (type(self), (self.file_id, self.parent, self.kind, self.owner_node))
+
 
 @dataclass(frozen=True, slots=True)
-class EntityID:
+class EntityID(_CachedHash):
     kind: EntityKind
     scope: ScopeID
     declaration_node: NodeID
     item_position: int
 
+    def __post_init__(self) -> None:
+        try:
+            object.__setattr__(
+                self,
+                "_h",
+                hash((self.kind, self.scope, self.declaration_node, self.item_position)),
+            )
+        except TypeError:
+            object.__setattr__(self, "_h", None)
+
+    def __reduce__(self) -> tuple[type[EntityID], tuple[Any, ...]]:
+        return (type(self), (self.kind, self.scope, self.declaration_node, self.item_position))
+
 
 @dataclass(frozen=True, slots=True)
-class ReferenceID:
+class ReferenceID(_CachedHash):
     owner: ScopeID
     node_id: NodeID
     field_path: tuple[str | int, ...]
 
+    def __post_init__(self) -> None:
+        try:
+            object.__setattr__(self, "_h", hash((self.owner, self.node_id, self.field_path)))
+        except TypeError:
+            object.__setattr__(self, "_h", None)
+
+    def __reduce__(self) -> tuple[type[ReferenceID], tuple[Any, ...]]:
+        return (type(self), (self.owner, self.node_id, self.field_path))
+
 
 @dataclass(frozen=True, slots=True)
-class GuardID:
+class GuardID(_CachedHash):
     expression_key: tuple[GuardExpressionPart, ...]
 
+    def __post_init__(self) -> None:
+        try:
+            object.__setattr__(self, "_h", hash((self.expression_key,)))
+        except TypeError:
+            object.__setattr__(self, "_h", None)
+
+    def __reduce__(self) -> tuple[type[GuardID], tuple[Any, ...]]:
+        return (type(self), (self.expression_key,))
+
 
 @dataclass(frozen=True, slots=True)
-class TypeID:
+class TypeID(_CachedHash):
     defining_entity: EntityID
     declaration_node: NodeID
+
+    def __post_init__(self) -> None:
+        try:
+            object.__setattr__(self, "_h", hash((self.defining_entity, self.declaration_node)))
+        except TypeError:
+            object.__setattr__(self, "_h", None)
+
+    def __reduce__(self) -> tuple[type[TypeID], tuple[Any, ...]]:
+        return (type(self), (self.defining_entity, self.declaration_node))
 
 
 class IntrinsicCategory(Enum):
@@ -456,23 +589,51 @@ TypeExpr = (
 
 
 @dataclass(frozen=True, slots=True)
-class StorageID:
+class StorageID(_CachedHash):
     owner: ScopeID
     kind: StorageKind
     declaration_node: NodeID
 
+    def __post_init__(self) -> None:
+        try:
+            object.__setattr__(self, "_h", hash((self.owner, self.kind, self.declaration_node)))
+        except TypeError:
+            object.__setattr__(self, "_h", None)
+
+    def __reduce__(self) -> tuple[type[StorageID], tuple[Any, ...]]:
+        return (type(self), (self.owner, self.kind, self.declaration_node))
+
 
 @dataclass(frozen=True, slots=True)
-class OperationID:
+class OperationID(_CachedHash):
     node_id: NodeID
     kind: OperationKind
     suboperation_position: int
 
+    def __post_init__(self) -> None:
+        try:
+            object.__setattr__(
+                self, "_h", hash((self.node_id, self.kind, self.suboperation_position)))
+        except TypeError:
+            object.__setattr__(self, "_h", None)
+
+    def __reduce__(self) -> tuple[type[OperationID], tuple[Any, ...]]:
+        return (type(self), (self.node_id, self.kind, self.suboperation_position))
+
 
 @dataclass(frozen=True, slots=True)
-class PlanID:
+class PlanID(_CachedHash):
     owner: EntityID | OperationID
     family: PlanFamily
+
+    def __post_init__(self) -> None:
+        try:
+            object.__setattr__(self, "_h", hash((self.owner, self.family)))
+        except TypeError:
+            object.__setattr__(self, "_h", None)
+
+    def __reduce__(self) -> tuple[type[PlanID], tuple[Any, ...]]:
+        return (type(self), (self.owner, self.family))
 
 
 @dataclass(frozen=True, slots=True)

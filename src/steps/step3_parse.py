@@ -217,6 +217,30 @@ def parse_file_to_source_program(
     return build_source_program(syntax_program, bundle, dag)
 
 
+_NON_CHOICE_RECORDS: frozenset[str] = frozenset((
+    "SourceRef", "SourceEpochRegistryRef", "NodeID", "GuardID", "SourceSpan",
+    "OriginID", "FileID", "ExpansionID", "MacroEpochID", "MacroEpochAnchor",
+    "SourceToken", "SourceTokenSlice", "SourceNameSyntax", "SourceScalarValue",
+    "NoSourceValue", "NoSourceDiagnostic", "SourceSyntaxDiagnostic",
+    "NoActualKeyword", "ActualKeywordToken", "SourceChild",
+))
+
+
+def _freeze_node_id_ref(nid: dict[str, Any]) -> Any:
+    if (len(nid) == 3 and nid.get("record") == "NodeID"
+            and "origin" in nid and "structural_path" in nid):
+        orig = nid["origin"]
+        if (isinstance(orig, dict) and len(orig) == 3
+                and orig.get("record") == "SourceRef"
+                and "index" in orig and "kind" in orig):
+            return (
+                ("origin", (("index", orig["index"]), ("kind", orig["kind"]), ("record", "SourceRef"))),
+                ("record", "NodeID"),
+                ("structural_path", tuple(nid["structural_path"])),
+            )
+    return freeze_data(nid)
+
+
 def _source_syntax_references(
     data: dict[str, Any],
     native_slot_sources: list[tuple[Any, Any]] | None = None,
@@ -254,6 +278,7 @@ def _source_syntax_references(
 
     checkpoint_rows = data.get("checkpoint", {}).get("records", [])
     expanded_refs_cache: dict[int, Any] = {}
+    frozen_refs_cache: dict[int, Any] = {}
 
     def expand_refs(value: Any) -> Any:
         if isinstance(value, dict) and value.get("record") == "SourceRef":
@@ -270,6 +295,30 @@ def _source_syntax_references(
             return {key: expand_refs(item) for key, item in value.items()}
         if isinstance(value, list):
             return [expand_refs(item) for item in value]
+        return value
+
+    def freeze_expanded(value: Any) -> Any:
+        if isinstance(value, dict):
+            rec = value.get("record")
+            if rec == "SourceRef":
+                index = value.get("index")
+                if type(index) is not int or not 0 <= index < len(checkpoint_rows):
+                    raise ValueError("SourceProgram contains an invalid OriginID reference")
+                cached = frozen_refs_cache.get(index)
+                if cached is not None:
+                    return cached
+                frozen = freeze_expanded(checkpoint_rows[index])
+                frozen_refs_cache[index] = frozen
+                return frozen
+            if rec == "NodeID" and len(value) == 3 and "origin" in value and "structural_path" in value:
+                return (
+                    ("origin", freeze_expanded(value["origin"])),
+                    ("record", "NodeID"),
+                    ("structural_path", tuple(value["structural_path"])),
+                )
+            return tuple(sorted((key, freeze_expanded(item)) for key, item in value.items()))
+        if isinstance(value, (list, tuple)):
+            return tuple(freeze_expanded(item) for item in value)
         return value
 
     proof_arena = (GuardArena.from_snapshot(guard_domain)
@@ -295,7 +344,8 @@ def _source_syntax_references(
                 if isinstance(child, (dict, list)):
                     pending.append(child)
         elif isinstance(value, dict):
-            if value.get("record") == "SourceFieldValueChoice":
+            rec = value.get("record")
+            if rec == "SourceFieldValueChoice":
                 node_id = value["node_id"]
                 reference = {
                     "record": "SourceProgramFieldRef", "source_program": "source_program",
@@ -305,7 +355,7 @@ def _source_syntax_references(
                 if path in references and references[path] != reference:
                     raise ValueError("source field path has conflicting canonical identities")
                 references[path] = reference
-            elif value.get("record") == "SourceChoice":
+            elif rec == "SourceChoice":
                 reference = {
                     "record": "SourceProgramChoiceRef", "source_program": "source_program",
                     "source": list(data["source_id"]["key"]),
@@ -341,13 +391,14 @@ def _source_syntax_references(
                     # branch reference after proving the complete identity.
                 else:
                     choices[key] = (value, reference)
-            for child in value.values():
-                if isinstance(child, (dict, list)):
-                    pending.append(child)
+            if rec not in _NON_CHOICE_RECORDS:
+                for child in value.values():
+                    if isinstance(child, (dict, list)):
+                        pending.append(child)
 
     node_candidates: dict[tuple, list[dict[str, Any]]] = {}
     for node in data["nodes"]:
-        key = freeze(expand_refs(node["node_id"]))
+        key = freeze_expanded(node["node_id"])
         node_candidates.setdefault(key, []).append(node)
     for slot, source_value in native_slot_sources or ():
         if isinstance(source_value, SourceChild):
@@ -736,7 +787,7 @@ def validate_source_syntax_references(
 ) -> None:
     """Validate the closed compatibility-shell reference records."""
     source_key = source_program["source_id"]["key"]
-    nodes = {freeze_data(node["node_id"]): node for node in source_program["nodes"]}
+    nodes = {_freeze_node_id_ref(node["node_id"]): node for node in source_program["nodes"]}
     checkpoint_records = source_program.get("checkpoint", {}).get("records", [])
     expanded_ckpt_cache: dict[int, Any] = {}
 
@@ -775,18 +826,20 @@ def validate_source_syntax_references(
                 if isinstance(child, (dict, list)):
                     pending.append(child)
         elif isinstance(value, dict):
-            if value.get("record") == "SourceFieldValueChoice":
-                field_refs.add(freeze_data(value["node_id"]))
-            elif value.get("record") == "SourceChoice":
+            rec = value.get("record")
+            if rec == "SourceFieldValueChoice":
+                field_refs.add(_freeze_node_id_ref(value["node_id"]))
+            elif rec == "SourceChoice":
                 choices.add(freeze_data({
                     "continuation_key": value["continuation_key"],
                     "source_guard": value["source_guard"],
                     "alternatives": [{"arm_id": arm["arm_id"], "guard": arm["guard"]}
                                      for arm in value["alternatives"]],
                 }))
-            for child in value.values():
-                if isinstance(child, (dict, list)):
-                    pending.append(child)
+            if rec not in _NON_CHOICE_RECORDS:
+                for child in value.values():
+                    if isinstance(child, (dict, list)):
+                        pending.append(child)
 
     seen_native_paths: set[tuple[str | int, ...]] = set()
     seen_native_field_paths: set[tuple[str | int, ...]] = set()

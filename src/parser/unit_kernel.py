@@ -113,6 +113,39 @@ _UNIT_END_WORDS = frozenset({
 
 def _looks_like_unit_header(cursor: BranchCursor, paren_depth: int = 0) -> bool:
     """Read-only single-line scan to distinguish `INTEGER FUNCTION f()` from `INTEGER :: x`."""
+    if cursor.returns is None and paren_depth == 0:
+        inp = cursor.current.input
+        p = cursor.current.position
+        first_tok = _peek_raw_at(inp, p)
+        if first_tok is None:
+            return False
+        if type(first_tok) is not CanonicalTokenChoice:
+            if first_tok.kind is TokenKind.KEYWORD and first_tok.value.upper() == "MODULE":
+                nt = _peek_raw_at(inp, p + 1)
+                if nt is not None and type(nt) is not CanonicalTokenChoice and nt.kind is TokenKind.KEYWORD and nt.value.upper() == "PROCEDURE":
+                    return True
+            pd = 0
+            while True:
+                tok_r = _peek_raw_at(inp, p)
+                if tok_r is None:
+                    return False
+                if type(tok_r) is CanonicalTokenChoice:
+                    return _looks_like_unit_header(cursor.at_position(p), pd)
+                if tok_r.kind in (TokenKind.EOL, TokenKind.EOF) or (
+                        tok_r.kind is TokenKind.DELIMITER and tok_r.value == ";"):
+                    return False
+                if tok_r.kind is TokenKind.DELIMITER and tok_r.value == "(":
+                    pd += 1
+                elif tok_r.kind is TokenKind.DELIMITER and tok_r.value == ")" and pd > 0:
+                    pd -= 1
+                elif pd == 0:
+                    if tok_r.kind is TokenKind.DELIMITER and tok_r.value in (":", "::", ",", "="):
+                        return False
+                    if tok_r.kind is TokenKind.OPERATOR and tok_r.value == "=":
+                        return False
+                    if tok_r.kind is TokenKind.KEYWORD and tok_r.value.upper() in _UNIT_KINDS:
+                        return True
+                p += 1
     cur = cursor
     if paren_depth == 0:
         first_tok = cur.peek()
@@ -821,6 +854,77 @@ class UnitKernel:
                     return ContinueProductionEffect(frame.evolve(
                         phase=UnitPhase.SUBMODULE_PARENT, unit_kind="SUBMODULE", header_line=obs.line, header_col=obs.col))
                 if word in _UNIT_KINDS:
+                    if (not frame.prefix_stage and not frame.unit_kind and not frame.return_type
+                            and not frame.is_pure and not frame.is_elemental and not frame.is_recursive
+                            and not frame.is_module_proc and item.cursor.returns is None):
+                        inp = item.cursor.current.input
+                        pos = item.cursor.current.position
+                        if word in ("PROGRAM", "MODULE", "SUBROUTINE"):
+                            ntok = _peek_raw_at(inp, pos + 1)
+                            if (ntok is not None and type(ntok) is not CanonicalTokenChoice
+                                    and ntok.kind is TokenKind.IDENTIFIER
+                                    and (word != "MODULE" or ntok.value.upper() not in (
+                                        "PROCEDURE", "SUBROUTINE", "FUNCTION", *_UNIT_PREFIX_WORDS))):
+                                t_after_n = _peek_raw_at(inp, pos + 2)
+                                if t_after_n is not None and type(t_after_n) is not CanonicalTokenChoice and t_after_n.kind is TokenKind.EOL:
+                                    rt_n = cast(ReadToken, ntok if type(ntok) is ReadToken else _peek_at(inp, pos + 1))
+                                    return ContinueProductionEffect(
+                                        frame.evolve(
+                                            phase=UnitPhase.BODY_LOOP,
+                                            unit_kind=word,
+                                            name=ntok.value,
+                                            name_token=SyntaxNameSyntax(SyntaxTokenValue.from_read_token(rt_n)),
+                                            header_line=obs.line,
+                                            header_col=obs.col,
+                                        ),
+                                        cursor=item.cursor.at_position(pos + 3),
+                                    )
+                                if (word == "SUBROUTINE" and t_after_n is not None and type(t_after_n) is not CanonicalTokenChoice
+                                        and t_after_n.kind is TokenKind.DELIMITER and t_after_n.value == "("):
+                                    p_pos = pos + 3
+                                    p_list: list[str] = []
+                                    p_ok = True
+                                    expect_param = True
+                                    while True:
+                                        pt = _peek_raw_at(inp, p_pos)
+                                        if pt is None or type(pt) is CanonicalTokenChoice:
+                                            p_ok = False
+                                            break
+                                        if pt.kind is TokenKind.DELIMITER and pt.value == ")":
+                                            if expect_param and p_list:
+                                                p_ok = False
+                                            break
+                                        if expect_param:
+                                            if pt.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                                                p_list.append(pt.value)
+                                                expect_param = False
+                                                p_pos += 1
+                                                continue
+                                            p_ok = False
+                                            break
+                                        if pt.kind is TokenKind.DELIMITER and pt.value == ",":
+                                            expect_param = True
+                                            p_pos += 1
+                                            continue
+                                        p_ok = False
+                                        break
+                                    if p_ok:
+                                        t_after_rp = _peek_raw_at(inp, p_pos + 1)
+                                        if t_after_rp is not None and type(t_after_rp) is not CanonicalTokenChoice and t_after_rp.kind is TokenKind.EOL:
+                                            rt_n = cast(ReadToken, ntok if type(ntok) is ReadToken else _peek_at(inp, pos + 1))
+                                            return ContinueProductionEffect(
+                                                frame.evolve(
+                                                    phase=UnitPhase.BODY_LOOP,
+                                                    unit_kind="SUBROUTINE",
+                                                    name=ntok.value,
+                                                    name_token=SyntaxNameSyntax(SyntaxTokenValue.from_read_token(rt_n)),
+                                                    params=tuple(p_list),
+                                                    param_sep=True,
+                                                    header_line=obs.line,
+                                                    header_col=obs.col,
+                                                ),
+                                                cursor=item.cursor.at_position(p_pos + 2),
+                                            )
                     _, after_kw = item.cursor.advance()
                     return ContinueProductionEffect(frame.evolve(
                         phase=UnitPhase.NAME, unit_kind=word, header_line=obs.line, header_col=obs.col),

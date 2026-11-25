@@ -1389,6 +1389,38 @@ def validate_source_node_schema(node: SourceNode) -> None:
         field.field_key[0] if len(field.field_key) == 1 else None
         for field in node_fields
     )
+    if (syntax_class not in _NATIVE_SOURCE_NODE_FIELDS
+            and not (node.kind is SourceNodeKind.TYPE_SPECIFICATION
+                     and syntax_class is SourceSyntaxClass.DECLARATION)
+            and actual == expected):
+        return
+    if syntax_class in _NATIVE_SOURCE_NODE_FIELDS:
+        if syntax_class is SourceSyntaxClass.LITERAL:
+            if actual in (
+                ("value", "lit_type", "raw", "kind_syntax"),
+                ("value", "lit_type", "kind_syntax"),
+                ("value", "lit_type", "character_kind_prefix"),
+            ):
+                lit_kind_name = actual[-1]
+                kind_field = node_fields[-1].items
+                if (len(kind_field) != 1
+                        or not isinstance(kind_field[0], SourceLiteralKindSyntax)):
+                    raise ValueError("native literal is missing its typed source kind record")
+                expected_site = (SourceLiteralKindSite.CHARACTER_PREFIX
+                                 if lit_kind_name == "character_kind_prefix"
+                                 else SourceLiteralKindSite.NONE
+                                 if kind_field[0].site is SourceLiteralKindSite.NONE
+                                 else SourceLiteralKindSite.SUFFIX)
+                if kind_field[0].site is not expected_site:
+                    raise ValueError("native literal kind record is attached to the wrong field")
+                return
+        elif actual == _NATIVE_SOURCE_NODE_FIELDS[syntax_class]:
+            if syntax_class not in (SourceSyntaxClass.MEMBERARRAYREF,
+                                    SourceSyntaxClass.MEMBERACCESS,
+                                    SourceSyntaxClass.IDENTIFIER,
+                                    SourceSyntaxClass.BINARYOP,
+                                    SourceSyntaxClass.UNARYOP):
+                return
     if n_fields > 1 and len(set(actual)) != n_fields:
         raise ValueError(
             f"source node schema contains duplicate fields for {syntax_class.value}: "

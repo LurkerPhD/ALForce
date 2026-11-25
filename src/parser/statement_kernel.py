@@ -299,6 +299,56 @@ def _try_parse_body_stmt_fast_at(
                     _consume_trailing_eols_pos(inp, after_c.current.position),
                 )
             return None
+        if word == "ALLOCATE" and StatementKernel._step_allocate_stmt is _ORIG_STEP_ALLOCATE_STMT:
+            op_t = _peek_raw_at(inp, pos + 1)
+            if op_t is not None and type(op_t) is not CanonicalTokenChoice and op_t.kind is TokenKind.DELIMITER and op_t.value == "(":
+                p = pos + 2
+                allocs_a: list[SyntaxBuildValue] = []
+                while True:
+                    it_tok = _peek_raw_at(inp, p)
+                    if it_tok is None or type(it_tok) is CanonicalTokenChoice or (
+                            it_tok.kind is TokenKind.DELIMITER and it_tok.value == "("):
+                        break
+                    if it_tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                        nxt_it = _peek_raw_at(inp, p + 1)
+                        if nxt_it is not None and type(nxt_it) is not CanonicalTokenChoice and (
+                                (nxt_it.kind is TokenKind.OPERATOR and nxt_it.value == "=")
+                                or (nxt_it.kind in (TokenKind.DELIMITER, TokenKind.OPERATOR) and nxt_it.value in ("::", ":"))):
+                            break
+                    it_res = _read_simple_expr_at(inp, p, min_precedence=2)
+                    if it_res is None:
+                        break
+                    it_node, after_it = it_res
+                    sep_t = _peek_raw_at(inp, after_it)
+                    if sep_t is None or type(sep_t) is CanonicalTokenChoice or sep_t.kind is not TokenKind.DELIMITER:
+                        break
+                    if sep_t.value == ",":
+                        allocs_a.append(_build_allocate_item(it_node))
+                        p = after_it + 1
+                        continue
+                    if sep_t.value == ")":
+                        allocs_a.append(_build_allocate_item(it_node))
+                        end_p = after_it + 1
+                        end_t = _peek_raw_at(inp, end_p)
+                        if end_t is None or (type(end_t) is not CanonicalTokenChoice and (
+                                end_t.kind in (TokenKind.EOL, TokenKind.EOF)
+                                or (end_t.kind is TokenKind.DELIMITER and end_t.value == ";"))):
+                            node = _node_stmt(
+                                SourceSyntaxClass.ALLOCATE,
+                                (
+                                    SyntaxField._fast("allocations", SyntaxSequence(tuple(allocs_a))),
+                                    SyntaxField._fast("stat_var", SyntaxScalar("")),
+                                    SyntaxField._fast("source", SyntaxAbsent()),
+                                    SyntaxField._fast("mold", SyntaxAbsent()),
+                                    SyntaxField._fast("errmsg", SyntaxAbsent()),
+                                    SyntaxField._fast("alloc_type", SyntaxScalar("")),
+                                ),
+                                label=stmt_label,
+                            )
+                            return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols_pos(inp, end_p))
+                        break
+                    break
+            return None
         if word == "DEALLOCATE":
             op_t = _peek_raw_at(inp, pos + 1)
             if op_t is not None and type(op_t) is not CanonicalTokenChoice and op_t.kind is TokenKind.DELIMITER and op_t.value == "(":
@@ -5549,6 +5599,7 @@ _ORIG_STEP_SIMPLE_STMT = StatementKernel._step_simple_statement
 _ORIG_STEP_IO_STMT = StatementKernel._step_io_stmt
 _ORIG_STEP_IF_CONSTRUCT = StatementKernel._step_if_construct
 _ORIG_STEP_STOP_STMT = StatementKernel._step_stop_stmt
+_ORIG_STEP_ALLOCATE_STMT = StatementKernel._step_allocate_stmt
 
 
 __all__ = ["StatementKernel"]

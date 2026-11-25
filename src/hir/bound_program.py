@@ -11,18 +11,31 @@ from typing import Any, TypeAlias
 
 from src.hir.guards import GuardArena
 from src.hir.semantic_plans import (
+    AccessKind,
     AccessPlan,
     BoundDeclaration,
     CallPlan,
     ExportPlan,
+    HiddenSlotKind,
     IntrinsicCallPlan,
     IOPlan,
     LifecyclePlan,
+    LinkageKind,
+    NameKind,
     NamePlan,
+    NoAliasAnchor,
+    NoHiddenSource,
+    NoResult,
     NoShape,
+    PassingKind,
+    PresenceRule,
+    ProcedureActualKind,
     ProcedurePlan,
+    ResultKind,
+    ShapeForm,
     ShapeState,
     StatementFunctionPlan,
+    StorageLifetime,
     StoragePlan,
     TypeLayout,
 )
@@ -30,17 +43,24 @@ from src.hir.semantic_values import (
     BoundReference,
     CompilationID,
     ConfigDomainStatus,
+    CoverageClaim,
     CoverageEvidence,
+    CoverageEvidenceKind,
+    CoverageState,
     DefaultKind,
     EntityID,
+    EntityKind,
     ExpansionID,
     FileID,
     GuardedCase,
     GuardedValue,
     GuardID,
+    IntentMode,
+    IntrinsicCategory,
     InvalidSubdomainRecord,
     NodeID,
     OperationID,
+    OperationKind,
     OriginID,
     PlanFamily,
     PlanID,
@@ -476,15 +496,21 @@ class BoundProgram:
         return arena.or_(*guards)
 
 
+_BOUND_SYNTAX_TYPES: frozenset[type[BoundSyntax]] = frozenset(BOUND_SYNTAX_KINDS)
 _IMMUTABLE_ATOMS: set[type] = {
     type(None), str, int, float, bool, bytes, complex,
     NoBoundAssociations, NoShape, DefaultKind, NoActualKeyword,
     NoSourceDiagnostic, NoSourceValue,
+    NoAliasAnchor, NoHiddenSource, NoResult,
     SourceSpan, FileID, ExpansionID, MacroEpochID, OriginID, NodeID,
     EntityID, ScopeID, CompilationID, PlanID, OperationID, ReferenceID,
     GuardID, StorageID, TypeID,
     SourceToken, SourceTokenSlice, SourceNameSyntax, SourceChild,
     ConfigDomainStatus, PlanFamily, SourceFieldName, SourceNodeKind, SourceSyntaxClass,
+    EntityKind, IntentMode, CoverageClaim, CoverageEvidenceKind, CoverageState,
+    IntrinsicCategory, OperationKind, AccessKind, HiddenSlotKind, LinkageKind,
+    NameKind, PassingKind, PresenceRule, ProcedureActualKind, ResultKind,
+    ShapeForm, StorageLifetime,
 }
 _FROZEN_DC_GETTERS: dict[type, tuple[Any, ...] | None] = {}
 
@@ -492,6 +518,7 @@ _FROZEN_DC_GETTERS: dict[type, tuple[Any, ...] | None] = {}
 def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
     """Verify *value* is recursively immutable without aliasing mutable state."""
     atoms = _IMMUTABLE_ATOMS
+    bound_syntax_types = _BOUND_SYNTAX_TYPES
     dc_getters = _FROZEN_DC_GETTERS
     verified_add = verified_ids.add
     stack: list[Any] = [value]
@@ -606,11 +633,22 @@ def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
             verified_add(obj_id)
             if type(cur.node_id) not in atoms:
                 stack_append(cur.node_id)
-            stack_append(cur.syntax)
+            syn = cur.syntax
+            if type(syn) in bound_syntax_types:
+                syn_id = id(syn)
+                if syn_id not in verified_ids:
+                    verified_add(syn_id)
+                    stack_append(syn.source)
+            else:
+                stack_append(syn)
             if type(cur.source_guard) not in atoms:
                 stack_append(cur.source_guard)
             if cur.records is not _NO_BOUND_ASSOCIATIONS:
                 stack_append(cur.records)
+            continue
+        if vtype in bound_syntax_types:
+            verified_add(obj_id)
+            stack_append(cur.source)
             continue
         if vtype is SourceNode:
             verified_add(obj_id)

@@ -155,9 +155,198 @@ class _CheckpointEncoder:
         self.active: set[int] = set()
         self.epoch_ref: dict[str, str] = {"record": "SourceEpochRegistryRef"}
 
+    def _encode_origin_fast(self, orig: Any) -> dict[str, Any]:
+        objects = self.objects
+        objects_get = objects.get
+        orig_id = id(orig)
+        c_orig = objects_get(orig_id)
+        if c_orig is not None:
+            return c_orig[1]
+        if type(orig) is not identities.OriginID:
+            return self.encode(orig)
+        canonical = self.canonical
+        canonical_get = canonical.get
+        rows = self.rows
+        c_fid = objects_get(id(orig.file_id))
+        if c_fid is not None:
+            fid_r, fid_idx = c_fid[1], c_fid[2]
+        else:
+            fid_r = self.encode(orig.file_id)
+            c_fid2 = objects_get(id(orig.file_id))
+            fid_idx = c_fid2[2] if c_fid2 is not None else fid_r["index"]
+        sspan = orig.source_span
+        sspan_id = id(sspan)
+        c_ss = objects_get(sspan_id)
+        if c_ss is not None:
+            sspan_r, span_idx = c_ss[1], c_ss[2]
+        elif type(sspan) is identities.SourceSpan:
+            span_key = (
+                identities.SourceSpan,
+                sspan.start_line,
+                sspan.start_column,
+                sspan.end_line,
+                sspan.end_column,
+            )
+            span_idx_c = canonical_get(span_key)
+            if span_idx_c is None:
+                span_idx = len(rows)
+                canonical[span_key] = span_idx
+                rows.append({
+                    "record": "SourceSpan",
+                    "start_line": sspan.start_line,
+                    "start_column": sspan.start_column,
+                    "end_line": sspan.end_line,
+                    "end_column": sspan.end_column,
+                })
+            else:
+                span_idx = span_idx_c
+            sspan_r = {"record": "SourceRef", "kind": "SourceSpan", "index": span_idx}
+            objects[sspan_id] = (sspan, sspan_r, span_idx)
+        else:
+            sspan_r = self.encode(sspan)
+            span_idx = sspan_r["index"]
+        c_eid = objects_get(id(orig.expansion_id))
+        if c_eid is not None:
+            eid_r, eid_idx = c_eid[1], c_eid[2]
+        else:
+            eid_r = self.encode(orig.expansion_id)
+            c_eid2 = objects_get(id(orig.expansion_id))
+            eid_idx = c_eid2[2] if c_eid2 is not None else eid_r["index"]
+        orig_ckey = (identities.OriginID, fid_idx, span_idx, eid_idx)
+        orig_idx_c = canonical_get(orig_ckey)
+        if orig_idx_c is None:
+            orig_idx = len(rows)
+            canonical[orig_ckey] = orig_idx
+            rows.append({
+                "record": "OriginID",
+                "file_id": fid_r,
+                "source_span": sspan_r,
+                "expansion_id": eid_r,
+            })
+        else:
+            orig_idx = orig_idx_c
+        orig_r = {"record": "SourceRef", "kind": "OriginID", "index": orig_idx}
+        objects[orig_id] = (orig, orig_r, orig_idx)
+        return orig_r
+
+    def _encode_node_id_fast(self, nid: Any) -> dict[str, Any]:
+        if type(nid) is not identities.NodeID:
+            return self.encode(nid)
+        c_orig = self.objects.get(id(nid.origin))
+        orig_r = c_orig[1] if c_orig is not None else self._encode_origin_fast(nid.origin)
+        return {
+            "record": "NodeID",
+            "origin": orig_r,
+            "structural_path": list(nid.structural_path),
+        }
+
+    def _encode_field_item_fast(self, it: Any) -> Any:
+        it_type = type(it)
+        if it_type is source.SourceScalarValue:
+            return {"record": "SourceScalarValue", "value": it.value}
+        if it_type is source.NoSourceValue:
+            return {"record": "NoSourceValue"}
+        if it_type is source.SourceChild:
+            return {"record": "SourceChild", "node_id": self._encode_node_id_fast(it.node_id)}
+        objects_get = self.objects.get
+        if it_type is source.SourceNameSyntax:
+            return {
+                "record": "SourceNameSyntax",
+                "spelling": it.spelling,
+                "source_slices": [
+                    {
+                        "record": "SourceTokenSlice",
+                        "token": ct[1] if (ct := objects_get(id(sl.token))) is not None else self.encode(sl.token),
+                        "start": sl.start,
+                        "end": sl.end,
+                    } if type(sl) is source.SourceTokenSlice else self.encode(sl)
+                    for sl in it.source_slices
+                ],
+            }
+        if it_type is source.SourceSequenceValue:
+            return {
+                "record": "SourceSequenceValue",
+                "items": [self._encode_field_item_fast(sub) for sub in it.items],
+            }
+        if it_type is source.SourceActual:
+            kw = it.keyword
+            if type(kw) is source.NoActualKeyword:
+                kw_r: Any = {"record": "NoActualKeyword"}
+            else:
+                kw_r = self.encode(kw)
+            val = it.value
+            if type(val) is source.ExpressionActual:
+                val_r: Any = {
+                    "record": "ExpressionActual",
+                    "expression_node": self._encode_node_id_fast(val.expression_node),
+                }
+            else:
+                val_r = self.encode(val)
+            return {
+                "record": "SourceActual",
+                "actual_id": self._encode_node_id_fast(it.actual_id),
+                "source_ordinal": it.source_ordinal,
+                "keyword": kw_r,
+                "value": val_r,
+                "parenthesized": it.parenthesized,
+            }
+        if it_type is source.SourceLiteralKindSyntax:
+            nm = it.name
+            if type(nm) is source.NoSourceValue:
+                nm_r: Any = {"record": "NoSourceValue"}
+            elif type(nm) is source.SourceNameSyntax:
+                nm_r = self._encode_field_item_fast(nm)
+            else:
+                nm_r = self.encode(nm)
+            sg = it.source_guard
+            if type(sg) is identities.GuardID and sg.expression_key == ("bool", 1):
+                sg_r: Any = {"record": "GuardID", "expression_key": ["bool", 1]}
+            else:
+                sg_r = self.encode(sg)
+            return {
+                "record": "SourceLiteralKindSyntax",
+                "site": {"record": "SourceLiteralKindSite", "value": it.site.value},
+                "form": {"record": "SourceLiteralKindForm", "value": it.form.value},
+                "spelling": it.spelling,
+                "source_slices": [
+                    {
+                        "record": "SourceTokenSlice",
+                        "token": ct[1] if (ct := objects_get(id(sl.token))) is not None else self.encode(sl.token),
+                        "start": sl.start,
+                        "end": sl.end,
+                    } if type(sl) is source.SourceTokenSlice else self.encode(sl)
+                    for sl in it.source_slices
+                ],
+                "name": nm_r,
+                "source_guard": sg_r,
+            }
+        if it_type is source.SourceMappingValue:
+            return {
+                "record": "SourceMappingValue",
+                "entries": [
+                    {
+                        "record": "SourceMappingEntry",
+                        "key": ent.key,
+                        "value": self._encode_field_item_fast(ent.value),
+                    } if type(ent) is source.SourceMappingEntry else self.encode(ent)
+                    for ent in it.entries
+                ],
+            }
+        if it_type is source.SourceUnitBodyItem:
+            return {
+                "record": "SourceUnitBodyItem",
+                "phase": {"record": "SourceUnitBodyPhase", "value": it.phase.value},
+                "child": self._encode_field_item_fast(it.child),
+                "alternative_phases": (
+                    [] if not it.alternative_phases else self.encode(it.alternative_phases)
+                ),
+            }
+        return self.encode(it)
+
     def _encode_source_tokens(self, tokens: tuple[Any, ...]) -> list[Any]:
         rows = self.rows
         rows_append = rows.append
+        rows_len = len(rows)
         canonical = self.canonical
         canonical_get = canonical.get
         objects = self.objects
@@ -165,11 +354,21 @@ class _CheckpointEncoder:
         st_t = source.SourceToken
         orig_t = identities.OriginID
         ss_t = identities.SourceSpan
+        last_fid_id = -1
+        last_fid_r: Any = None
+        last_fid_idx = -1
+        last_eid_id = -1
+        last_eid_r: Any = None
+        last_eid_idx = -1
+        last_mep_id = -1
+        last_mep_r: Any = None
+        last_mep_idx = -1
         out: list[Any] = []
         out_append = out.append
         for tok in tokens:
             if type(tok) is not st_t:
                 out_append(self.encode(tok))
+                rows_len = len(rows)
                 continue
             tok_id = id(tok)
             c_tok = objects_get(tok_id)
@@ -185,13 +384,18 @@ class _CheckpointEncoder:
             elif type(orig) is orig_t:
                 fid = orig.file_id
                 fid_id = id(fid)
-                c_fid = objects_get(fid_id)
-                if c_fid is not None:
-                    fid_r, fid_idx = c_fid[1], c_fid[2]
+                if fid_id == last_fid_id:
+                    fid_r, fid_idx = last_fid_r, last_fid_idx
                 else:
-                    fid_r = self.encode(fid)
-                    c_fid2 = objects_get(fid_id)
-                    fid_idx = c_fid2[2] if c_fid2 is not None else fid_r["index"]
+                    c_fid = objects_get(fid_id)
+                    if c_fid is not None:
+                        fid_r, fid_idx = c_fid[1], c_fid[2]
+                    else:
+                        fid_r = self.encode(fid)
+                        rows_len = len(rows)
+                        c_fid2 = objects_get(fid_id)
+                        fid_idx = c_fid2[2] if c_fid2 is not None else fid_r["index"]
+                    last_fid_id, last_fid_r, last_fid_idx = fid_id, fid_r, fid_idx
                 sspan = orig.source_span
                 sspan_id = id(sspan)
                 c_ss = objects_get(sspan_id)
@@ -207,7 +411,8 @@ class _CheckpointEncoder:
                     )
                     span_idx_c = canonical_get(span_key)
                     if span_idx_c is None:
-                        span_idx = len(rows)
+                        span_idx = rows_len
+                        rows_len += 1
                         canonical[span_key] = span_idx
                         rows_append({
                             "record": "SourceSpan",
@@ -222,20 +427,27 @@ class _CheckpointEncoder:
                     objects[sspan_id] = (sspan, sspan_r, span_idx)
                 else:
                     sspan_r = self.encode(sspan)
+                    rows_len = len(rows)
                     span_idx = sspan_r["index"]
                 eid = orig.expansion_id
                 eid_id = id(eid)
-                c_eid = objects_get(eid_id)
-                if c_eid is not None:
-                    eid_r, eid_idx = c_eid[1], c_eid[2]
+                if eid_id == last_eid_id:
+                    eid_r, eid_idx = last_eid_r, last_eid_idx
                 else:
-                    eid_r = self.encode(eid)
-                    c_eid2 = objects_get(eid_id)
-                    eid_idx = c_eid2[2] if c_eid2 is not None else eid_r["index"]
+                    c_eid = objects_get(eid_id)
+                    if c_eid is not None:
+                        eid_r, eid_idx = c_eid[1], c_eid[2]
+                    else:
+                        eid_r = self.encode(eid)
+                        rows_len = len(rows)
+                        c_eid2 = objects_get(eid_id)
+                        eid_idx = c_eid2[2] if c_eid2 is not None else eid_r["index"]
+                    last_eid_id, last_eid_r, last_eid_idx = eid_id, eid_r, eid_idx
                 orig_ckey = (orig_t, fid_idx, span_idx, eid_idx)
                 orig_idx_c = canonical_get(orig_ckey)
                 if orig_idx_c is None:
-                    orig_idx_val = len(rows)
+                    orig_idx_val = rows_len
+                    rows_len += 1
                     canonical[orig_ckey] = orig_idx_val
                     rows_append({
                         "record": "OriginID",
@@ -249,16 +461,22 @@ class _CheckpointEncoder:
                 objects[orig_id] = (orig, orig_r, orig_idx_val)
             else:
                 orig_r = self.encode(orig)
+                rows_len = len(rows)
                 orig_idx_val = orig_r["index"]
             mep = tok.macro_epoch
             mep_id = id(mep)
-            c_mep = objects_get(mep_id)
-            if c_mep is not None:
-                mep_r, mep_idx = c_mep[1], c_mep[2]
+            if mep_id == last_mep_id:
+                mep_r, mep_idx = last_mep_r, last_mep_idx
             else:
-                mep_r = self.encode(mep)
-                c_mep2 = objects_get(mep_id)
-                mep_idx = c_mep2[2] if c_mep2 is not None else mep_r["index"]
+                c_mep = objects_get(mep_id)
+                if c_mep is not None:
+                    mep_r, mep_idx = c_mep[1], c_mep[2]
+                else:
+                    mep_r = self.encode(mep)
+                    rows_len = len(rows)
+                    c_mep2 = objects_get(mep_id)
+                    mep_idx = c_mep2[2] if c_mep2 is not None else mep_r["index"]
+                last_mep_id, last_mep_r, last_mep_idx = mep_id, mep_r, mep_idx
             co = tok.contributing_origins
             if not co:
                 contrib_r: list[Any] = []
@@ -275,6 +493,7 @@ class _CheckpointEncoder:
                         cr0, cr0_idx = c_c0[1], c_c0[2]
                     else:
                         cr0 = self.encode(c0)
+                        rows_len = len(rows)
                         c_c02 = objects_get(c0_id)
                         cr0_idx = c_c02[2] if c_c02 is not None else cr0["index"]
                     contrib_r = [cr0]
@@ -284,6 +503,7 @@ class _CheckpointEncoder:
                     c[1] if (c := objects_get(id(item))) is not None else self.encode(item)
                     for item in co
                 ]
+                rows_len = len(rows)
                 contrib_key = tuple(c["index"] for c in contrib_r)
             canon_key = (
                 st_t,
@@ -294,7 +514,8 @@ class _CheckpointEncoder:
             )
             index = canonical_get(canon_key)
             if index is None:
-                index = len(rows)
+                index = rows_len
+                rows_len += 1
                 canonical[canon_key] = index
                 rows_append({
                     "record": "SourceToken",
@@ -351,7 +572,6 @@ class _CheckpointEncoder:
         active = self.active
         sn_t = source.SourceNode
         sf_t = source.SourceField
-        nid_t = identities.NodeID
         gid_t = identities.GuardID
         true_key = ("bool", 1)
         out: list[Any] = []
@@ -364,18 +584,9 @@ class _CheckpointEncoder:
             if obj_id in active:
                 raise ValueError("source checkpoint contains a record cycle")
             active.add(obj_id)
-            nid = node.node_id
-            if type(nid) is nid_t:
-                c_nid_orig = objects_get(id(nid.origin))
-                nid_r: Any = {
-                    "record": "NodeID",
-                    "origin": c_nid_orig[1] if c_nid_orig is not None else self.encode(nid.origin),
-                    "structural_path": list(nid.structural_path),
-                }
-            else:
-                nid_r = self.encode(nid)
+            nid_r = self._encode_node_id_fast(node.node_id)
             c_orig = objects_get(id(node.origin))
-            orig_r = c_orig[1] if c_orig is not None else self.encode(node.origin)
+            orig_r = c_orig[1] if c_orig is not None else self._encode_origin_fast(node.origin)
             g = node.source_guard
             if type(g) is gid_t and g.expression_key == true_key:
                 guard_r: Any = {"record": "GuardID", "expression_key": ["bool", 1]}
@@ -384,45 +595,11 @@ class _CheckpointEncoder:
             fields_r: list[Any] = []
             for f in node.fields:
                 if type(f) is sf_t:
-                    f_items_r: list[Any] = []
-                    for it in f.items:
-                        if isinstance(it, source.SourceScalarValue):
-                            f_items_r.append({"record": "SourceScalarValue", "value": it.value})
-                        elif isinstance(it, source.NoSourceValue):
-                            f_items_r.append({"record": "NoSourceValue"})
-                        elif isinstance(it, source.SourceChild):
-                            cnid = it.node_id
-                            if type(cnid) is nid_t:
-                                c_cnid_orig = objects_get(id(cnid.origin))
-                                cnid_r: Any = {
-                                    "record": "NodeID",
-                                    "origin": c_cnid_orig[1] if c_cnid_orig is not None else self.encode(cnid.origin),
-                                    "structural_path": list(cnid.structural_path),
-                                }
-                            else:
-                                cnid_r = self.encode(cnid)
-                            f_items_r.append({"record": "SourceChild", "node_id": cnid_r})
-                        elif isinstance(it, source.SourceNameSyntax):
-                            f_items_r.append({
-                                "record": "SourceNameSyntax",
-                                "spelling": it.spelling,
-                                "source_slices": [
-                                    {
-                                        "record": "SourceTokenSlice",
-                                        "token": ct[1] if (ct := objects_get(id(sl.token))) is not None else self.encode(sl.token),
-                                        "start": sl.start,
-                                        "end": sl.end,
-                                    } if isinstance(sl, source.SourceTokenSlice) else self.encode(sl)
-                                    for sl in it.source_slices
-                                ],
-                            })
-                        else:
-                            f_items_r.append(self.encode(it))
                     fields_r.append({
                         "record": "SourceField",
                         "field_key": list(f.field_key),
                         "name": {"record": "SourceFieldName", "value": f.name.value},
-                        "items": f_items_r,
+                        "items": [self._encode_field_item_fast(it) for it in f.items],
                     })
                 else:
                     fields_r.append(self.encode(f))

@@ -113,16 +113,22 @@ from src.hir.semantic_plans import (
 )
 from src.hir.source_model import (
     ActualKeywordToken,
+    NoSourceValue,
     PercentValueActual,
     SourceActual,
     SourceChild,
     SourceChoice,
     SourceFieldValueChoice,
+    SourceLiteralKindSyntax,
+    SourceMappingValue,
+    SourceNameSyntax,
     SourceNode,
     SourceNodeKind,
     SourceScalarValue,
     SourceSequenceValue,
+    SourceTokenSlice,
     SourceUnitBodyPhase,
+    SourceUnitBodySyntax,
     iter_source_nested_stmt_ids,
 )
 from src.passes.infrastructure import (
@@ -718,7 +724,6 @@ class OperationPlanPass(Pass):
             return ProcedureActualInfo(
                 ProcedureActualKind.EXTERNAL_PROCEDURE, act_eid, p_sym, not same_file_defined,
             )
-        references = dict(builder.references())
 
         def source_actuals(node_id: NodeID) -> list[SourceActual]:
             result: list[SourceActual] = []
@@ -745,6 +750,7 @@ class OperationPlanPass(Pass):
         construct_assoc_names_by_origin: dict[object, set[str]] = {}
         _seen_assoc_walk: set[NodeID] = set()
         _assoc_stack: list[object] = [SourceChild(node_id=_u.unit_node_id) for _u in builder.units()]
+        _skip_leaf_types = (SourceScalarValue, NoSourceValue, SourceNameSyntax, SourceLiteralKindSyntax, SourceTokenSlice)
         while _assoc_stack:
             val = _assoc_stack.pop()
             if isinstance(val, SourceChild):
@@ -765,23 +771,28 @@ class OperationPlanPass(Pass):
                             if _an:
                                 construct_assoc_names_by_origin.setdefault(_sn.node_id.origin.file_id, set()).add(_an)
                 for _fld in _sn.fields:
-                    _assoc_stack.extend(_fld.items)
-            elif hasattr(val, "source_order"):
-                for _bi in getattr(val, "source_order"):
-                    if hasattr(_bi, "child"):
-                        _assoc_stack.append(getattr(_bi, "child"))
+                    for _it in _fld.items:
+                        if type(_it) not in _skip_leaf_types:
+                            _assoc_stack.append(_it)
             elif isinstance(val, SourceSequenceValue):
-                _assoc_stack.extend(val.items)
+                for _it in val.items:
+                    if type(_it) not in _skip_leaf_types:
+                        _assoc_stack.append(_it)
+            elif isinstance(val, SourceUnitBodySyntax):
+                for _bi in val.source_order:
+                    _assoc_stack.append(_bi.child)
             elif isinstance(val, SourceChoice):
                 for _alt in val.alternatives:
-                    _assoc_stack.extend(_alt.items)
+                    for _it in _alt.items:
+                        if type(_it) not in _skip_leaf_types:
+                            _assoc_stack.append(_it)
             elif isinstance(val, SourceFieldValueChoice):
                 for _valt in val.alternatives:
                     _assoc_stack.append(_valt.value)
-            elif hasattr(val, "entries") and isinstance(getattr(val, "entries"), tuple):
-                for _ent in getattr(val, "entries"):
-                    if hasattr(_ent, "value"):
-                        _assoc_stack.append(getattr(_ent, "value"))
+            elif isinstance(val, SourceMappingValue):
+                for _ent in val.entries:
+                    if type(_ent.value) not in _skip_leaf_types:
+                        _assoc_stack.append(_ent.value)
 
         invalid_subdomains_by_node: dict[NodeID, list[GuardID]] = {}
         for _inv_rec in builder.invalid_subdomains():

@@ -1324,11 +1324,18 @@ def _normalize_expanded_source_items(
         mapped = line.character_sources
         fallback = next((source for source in mapped if source is not None), None)
         result: list[SourceItem] = []
+        last_run_tok: SourceToken | None = None
+        last_run_start = 0
+        last_run_scanned_end = 0
         for spelling, start, end in _lexemes(line.text):
             contributors: list[SourceToken] = []
+            last_src: SourceToken | None = None
             for source in mapped[start - 1:end - 1]:
                 source = source or fallback
-                if source is not None and all(
+                if source is None or source is last_src:
+                    continue
+                last_src = source
+                if all(
                     source.origin != previous.origin
                     or source.macro_epoch != previous.macro_epoch
                     for previous in contributors
@@ -1341,10 +1348,18 @@ def _normalize_expanded_source_items(
                 orig = src_tok.origin
                 cspan = orig.source_span
                 if cspan.start_line == cspan.end_line and len(src_tok.spelling) > len(spelling):
-                    run_start = start - 1
-                    while run_start > 0 and mapped[run_start - 1] is src_tok:
-                        run_start -= 1
-                    rel_start = (start - 1) - run_start
+                    s0 = start - 1
+                    if (src_tok is last_run_tok and last_run_start <= s0
+                            and all(mapped[k] is src_tok for k in range(last_run_scanned_end, s0))):
+                        run_start = last_run_start
+                    else:
+                        run_start = s0
+                        while run_start > 0 and mapped[run_start - 1] is src_tok:
+                            run_start -= 1
+                    last_run_tok = src_tok
+                    last_run_start = run_start
+                    last_run_scanned_end = end - 1
+                    rel_start = s0 - run_start
                     if src_tok.spelling[rel_start:rel_start + len(spelling)] == spelling:
                         sub_origin = OriginID(
                             orig.file_id,

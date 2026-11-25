@@ -145,7 +145,12 @@ def _epoch_ids(root: Any) -> tuple[source.MacroEpochID, ...]:
 
 
 class _CheckpointEncoder:
-    __slots__ = ("epochs", "rows", "canonical", "objects", "active", "epoch_ref")
+    __slots__ = (
+        "epochs", "rows", "canonical", "objects", "active", "epoch_ref",
+        "_last_fid_id", "_last_fid_r", "_last_fid_idx",
+        "_last_eid_id", "_last_eid_r", "_last_eid_idx",
+        "_last_mep_id", "_last_mep_r", "_last_mep_idx",
+    )
 
     def __init__(self, epochs: tuple[source.MacroEpochID, ...]) -> None:
         self.epochs = epochs
@@ -154,6 +159,15 @@ class _CheckpointEncoder:
         self.objects: dict[int, tuple[object, dict[str, Any], int]] = {}
         self.active: set[int] = set()
         self.epoch_ref: dict[str, str] = {"record": "SourceEpochRegistryRef"}
+        self._last_fid_id = -1
+        self._last_fid_r: Any = None
+        self._last_fid_idx = -1
+        self._last_eid_id = -1
+        self._last_eid_r: Any = None
+        self._last_eid_idx = -1
+        self._last_mep_id = -1
+        self._last_mep_r: Any = None
+        self._last_mep_idx = -1
 
     def _encode_origin_fast(self, orig: Any) -> dict[str, Any]:
         objects = self.objects
@@ -344,28 +358,45 @@ class _CheckpointEncoder:
         return self.encode(it)
 
     def _encode_source_tokens(self, tokens: tuple[Any, ...]) -> list[Any]:
+        if not tokens:
+            return []
+        objects = self.objects
+        objects_get = objects.get
+        st_t = source.SourceToken
+        out: list[Any] = []
+        out_append = out.append
+        start_idx = 0
+        n_toks = len(tokens)
+        if type(tokens[0]) is st_t and objects_get(id(tokens[0])) is not None:
+            while start_idx < n_toks:
+                t = tokens[start_idx]
+                if type(t) is not st_t:
+                    break
+                c_t = objects_get(id(t))
+                if c_t is None:
+                    break
+                out_append(c_t[1])
+                start_idx += 1
+            if start_idx == n_toks:
+                return out
         rows = self.rows
         rows_append = rows.append
         rows_len = len(rows)
         canonical = self.canonical
         canonical_get = canonical.get
-        objects = self.objects
-        objects_get = objects.get
-        st_t = source.SourceToken
         orig_t = identities.OriginID
         ss_t = identities.SourceSpan
-        last_fid_id = -1
-        last_fid_r: Any = None
-        last_fid_idx = -1
-        last_eid_id = -1
-        last_eid_r: Any = None
-        last_eid_idx = -1
-        last_mep_id = -1
-        last_mep_r: Any = None
-        last_mep_idx = -1
-        out: list[Any] = []
-        out_append = out.append
-        for tok in tokens:
+        last_fid_id = self._last_fid_id
+        last_fid_r = self._last_fid_r
+        last_fid_idx = self._last_fid_idx
+        last_eid_id = self._last_eid_id
+        last_eid_r = self._last_eid_r
+        last_eid_idx = self._last_eid_idx
+        last_mep_id = self._last_mep_id
+        last_mep_r = self._last_mep_r
+        last_mep_idx = self._last_mep_idx
+        for idx_t in range(start_idx, n_toks):
+            tok = tokens[idx_t]
             if type(tok) is not st_t:
                 out_append(self.encode(tok))
                 rows_len = len(rows)
@@ -527,6 +558,15 @@ class _CheckpointEncoder:
             reference = {"record": "SourceRef", "kind": "SourceToken", "index": index}
             objects[tok_id] = (tok, reference, index)
             out_append(reference)
+        self._last_fid_id = last_fid_id
+        self._last_fid_r = last_fid_r
+        self._last_fid_idx = last_fid_idx
+        self._last_eid_id = last_eid_id
+        self._last_eid_r = last_eid_r
+        self._last_eid_idx = last_eid_idx
+        self._last_mep_id = last_mep_id
+        self._last_mep_r = last_mep_r
+        self._last_mep_idx = last_mep_idx
         return out
 
     def _encode_source_events(self, events: tuple[Any, ...]) -> list[Any]:

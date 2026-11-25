@@ -196,6 +196,8 @@ def _lex_run(
     result: list[ReadToken] = []
     previous_end = -1
     tok_idx = 0
+    last_fid: object = None
+    last_source_file = ""
     for token in lexical_tokens:
         if token.kind is TokenKind.EOF:
             continue
@@ -235,10 +237,16 @@ def _lex_run(
         lexeme = slices[0].spelling if len(slices) == 1 else "".join(part.spelling for part in slices)
         first_source = slices[0].token
         span = first_source.origin.source_span
-        source_file_key = first_source.origin.file_id.key[0]
-        if not isinstance(source_file_key, str):
-            raise TypeError("source token FileID does not provide a textual source path")
-        source_file: str = source_file_key
+        fid = first_source.origin.file_id
+        if fid is last_fid:
+            source_file = last_source_file
+        else:
+            source_file_key = fid.key[0]
+            if not isinstance(source_file_key, str):
+                raise TypeError("source token FileID does not provide a textual source path")
+            source_file = source_file_key
+            last_fid = fid
+            last_source_file = source_file
         if type(token.value) is not str:
             raise TypeError("existing lexer produced a non-string canonical token value")
         frozen = CanonicalLexicalToken(
@@ -249,8 +257,13 @@ def _lex_run(
 
 
 def _line_starts(text: str) -> tuple[int, ...]:
-    return (0, *(index + 1 for index, character in enumerate(text)
-                 if character == "\n"))
+    starts = [0]
+    pos = text.find("\n")
+    while pos >= 0:
+        pos += 1
+        starts.append(pos)
+        pos = text.find("\n", pos)
+    return tuple(starts)
 
 
 def _line_column_offset(
@@ -303,8 +316,10 @@ def _token_span_or_offsets(
     if kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT, TokenKind.REAL_LIT, TokenKind.DOUBLE_LIT):
         val = token.value
         end = start + len(val)
-        if end <= len(text) and text[start:end].casefold() == val.casefold():
-            return (True, (start, end))
+        if end <= len(text):
+            seg = text[start:end]
+            if seg == val or seg.casefold() == val.casefold():
+                return (True, (start, end))
         return _token_character_offsets(token, text, line_starts, fixed_form=fixed_form)
     if fixed_form and kind is TokenKind.HOLLERITH:
         return _token_character_offsets(token, text, line_starts, fixed_form=fixed_form)
@@ -322,7 +337,7 @@ def _token_span_or_offsets(
             and raw[1:-2] == token.value[2:-1]):
         return (True, (start, end))
     if fixed_form and kind is not TokenKind.STRING_LIT:
-        if raw.casefold() == token.value.casefold():
+        if raw == token.value or raw.casefold() == token.value.casefold():
             return (True, (start, end))
         return _token_character_offsets(token, text, line_starts, fixed_form=fixed_form)
     if kind in (TokenKind.OCTAL_LIT, TokenKind.BINARY_LIT) and len(token.value) == len(raw):
@@ -332,7 +347,7 @@ def _token_span_or_offsets(
                 or (radix_marker in "Bb" and raw[-1:].casefold() == "b"
                     and token.value[1:].casefold() == raw[:-1].casefold())):
             return (True, (start, end))
-    if raw.casefold() == token.value.casefold():
+    if raw == token.value or raw.casefold() == token.value.casefold():
         return (True, (start, end))
     return _token_character_offsets(token, text, line_starts, fixed_form=fixed_form)
 

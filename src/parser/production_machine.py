@@ -8,7 +8,7 @@ hash keys and can be walked without Python recursion.
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, field, fields as dataclass_fields
+from dataclasses import dataclass, fields as dataclass_fields
 from enum import Enum
 from typing import Any, Callable, TypeAlias, cast
 
@@ -2104,16 +2104,22 @@ _PRODUCTION_FRAME_TYPES: frozenset[type[Any]] = frozenset({
 })
 
 
-_FRAME_SLOT_ACCESSORS: dict[type[Any], tuple[tuple[str, Any, Any], ...]] = {}
+_FRAME_SLOT_ACCESSORS: dict[
+    type[Any], tuple[tuple[tuple[Any, Any], ...], dict[str, Any]]
+] = {}
 
 
-def _frame_slot_accessors(cls: type[Any]) -> tuple[tuple[str, Any, Any], ...]:
+def _frame_slot_accessors(
+    cls: type[Any],
+) -> tuple[tuple[tuple[Any, Any], ...], dict[str, Any]]:
     acc = _FRAME_SLOT_ACCESSORS.get(cls)
     if acc is None:
-        acc = tuple(
-            (name, getattr(cls, name).__get__, getattr(cls, name).__set__)
+        pairs = tuple(
+            (getattr(cls, name).__get__, getattr(cls, name).__set__)
             for name in cls.__slots__
         )
+        setters = {name: getattr(cls, name).__set__ for name in cls.__slots__}
+        acc = (pairs, setters)
         _FRAME_SLOT_ACCESSORS[cls] = acc
     return acc
 
@@ -2122,11 +2128,13 @@ def _evolve_slotted_frame(frame: Any, changes: dict[str, Any]) -> Any:
     """Clone a frozen slotted frame with *changes* without dataclasses.replace."""
     cls = type(frame)
     new_frame = object.__new__(cls)
-    for slot_name, getter, setter in _frame_slot_accessors(cls):
-        if slot_name in changes:
-            setter(new_frame, changes[slot_name])
-        else:
-            setter(new_frame, getter(frame))
+    pairs, setters = _frame_slot_accessors(cls)
+    for getter, setter in pairs:
+        setter(new_frame, getter(frame))
+    for k, v in changes.items():
+        setter = setters.get(k)
+        if setter is not None:
+            setter(new_frame, v)
     return new_frame
 
 
@@ -2413,7 +2421,6 @@ class ActivationAnchor:
 
     source_id: SourceID | None
     structural_key: tuple[str | int, ...]
-    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.source_id is not None and type(self.source_id) is not SourceID:
@@ -2421,11 +2428,9 @@ class ActivationAnchor:
         if type(self.structural_key) is not tuple or any(
                 type(item) not in (str, int) for item in self.structural_key):
             raise TypeError("activation key must be a flat immutable scalar tuple")
-        object.__setattr__(
-            self, "_hash", hash((ActivationAnchor, self.source_id, self.structural_key)))
 
     def __hash__(self) -> int:
-        return self._hash
+        return hash((ActivationAnchor, self.source_id, self.structural_key))
 
     @staticmethod
     def _fast(
@@ -2434,8 +2439,6 @@ class ActivationAnchor:
         obj = object.__new__(ActivationAnchor)
         object.__setattr__(obj, "source_id", source_id)
         object.__setattr__(obj, "structural_key", structural_key)
-        object.__setattr__(
-            obj, "_hash", hash((ActivationAnchor, source_id, structural_key)))
         return obj
 
 
@@ -2581,7 +2584,6 @@ class FrameIdentity:
     call_site: CallSiteID
     source_occurrence: tuple[str | int, ...]
     return_port: ReturnPortID = ReturnPortID.ROOT_RESULT
-    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.production) is not ProductionID:
@@ -2603,23 +2605,18 @@ class FrameIdentity:
             raise TypeError("source occurrence identity must be a flat scalar tuple")
         if self.parent is not None and type(self.parent) is not FrameRef:
             raise TypeError("frame parent must be a FrameRef")
-        object.__setattr__(
-            self,
-            "_hash",
-            hash((
-                FrameIdentity,
-                self.production,
-                self.activation,
-                self.lexical_scope,
-                self.parent,
-                self.call_site,
-                self.source_occurrence,
-                self.return_port,
-            )),
-        )
 
     def __hash__(self) -> int:
-        return self._hash
+        return hash((
+            FrameIdentity,
+            self.production,
+            self.activation,
+            self.lexical_scope,
+            self.parent,
+            self.call_site,
+            self.source_occurrence,
+            self.return_port,
+        ))
 
     @staticmethod
     def _fast(
@@ -2639,20 +2636,6 @@ class FrameIdentity:
         object.__setattr__(obj, "call_site", call_site)
         object.__setattr__(obj, "source_occurrence", source_occurrence)
         object.__setattr__(obj, "return_port", return_port)
-        object.__setattr__(
-            obj,
-            "_hash",
-            hash((
-                FrameIdentity,
-                production,
-                activation,
-                lexical_scope,
-                parent,
-                call_site,
-                source_occurrence,
-                return_port,
-            )),
-        )
         return obj
 
 
@@ -3061,18 +3044,18 @@ class MachineWorkItem:
 
     def _with_stack(self, stack: MachineStackRef) -> MachineWorkItem:
         obj = object.__new__(MachineWorkItem)
-        object.__setattr__(obj, "cursor", self.cursor)
-        object.__setattr__(obj, "stack", stack)
-        object.__setattr__(obj, "active_guard", self.active_guard)
-        object.__setattr__(obj, "source_paths", self.source_paths)
-        object.__setattr__(obj, "last_token", None)
-        object.__setattr__(obj, "last_return", None)
-        object.__setattr__(obj, "control_answer", None)
-        object.__setattr__(obj, "lookahead_results", self.lookahead_results)
-        object.__setattr__(obj, "syntax_writes", self.syntax_writes)
-        object.__setattr__(obj, "diagnostics", self.diagnostics)
-        object.__setattr__(obj, "completed", self.completed)
-        object.__setattr__(obj, "result", self.result)
+        _MWI_SET_CURSOR(obj, self.cursor)
+        _MWI_SET_STACK(obj, stack)
+        _MWI_SET_GUARD(obj, self.active_guard)
+        _MWI_SET_PATHS(obj, self.source_paths)
+        _MWI_SET_LAST_TOKEN(obj, None)
+        _MWI_SET_LAST_RETURN(obj, None)
+        _MWI_SET_CONTROL_ANSWER(obj, None)
+        _MWI_SET_LOOKAHEAD(obj, self.lookahead_results)
+        _MWI_SET_WRITES(obj, self.syntax_writes)
+        _MWI_SET_DIAGS(obj, self.diagnostics)
+        _MWI_SET_COMPLETED(obj, self.completed)
+        _MWI_SET_RESULT(obj, self.result)
         return obj
 
     def _with_token(
@@ -3082,40 +3065,54 @@ class MachineWorkItem:
         lookahead_results: tuple[LookaheadObservation, ...],
     ) -> MachineWorkItem:
         obj = object.__new__(MachineWorkItem)
-        object.__setattr__(obj, "cursor", cursor)
-        object.__setattr__(obj, "stack", self.stack)
-        object.__setattr__(obj, "active_guard", self.active_guard)
-        object.__setattr__(obj, "source_paths", self.source_paths)
-        object.__setattr__(obj, "last_token", token)
-        object.__setattr__(obj, "last_return", None)
-        object.__setattr__(obj, "control_answer", None)
-        object.__setattr__(obj, "lookahead_results", lookahead_results)
-        object.__setattr__(obj, "syntax_writes", self.syntax_writes)
-        object.__setattr__(obj, "diagnostics", self.diagnostics)
-        object.__setattr__(obj, "completed", self.completed)
-        object.__setattr__(obj, "result", self.result)
+        _MWI_SET_CURSOR(obj, cursor)
+        _MWI_SET_STACK(obj, self.stack)
+        _MWI_SET_GUARD(obj, self.active_guard)
+        _MWI_SET_PATHS(obj, self.source_paths)
+        _MWI_SET_LAST_TOKEN(obj, token)
+        _MWI_SET_LAST_RETURN(obj, None)
+        _MWI_SET_CONTROL_ANSWER(obj, None)
+        _MWI_SET_LOOKAHEAD(obj, lookahead_results)
+        _MWI_SET_WRITES(obj, self.syntax_writes)
+        _MWI_SET_DIAGS(obj, self.diagnostics)
+        _MWI_SET_COMPLETED(obj, self.completed)
+        _MWI_SET_RESULT(obj, self.result)
         return obj
 
     def _with_return(self, resume: ProductionResume) -> MachineWorkItem:
         obj = object.__new__(MachineWorkItem)
-        object.__setattr__(obj, "cursor", self.cursor)
-        object.__setattr__(obj, "active_guard", self.active_guard)
-        object.__setattr__(obj, "source_paths", self.source_paths)
-        object.__setattr__(obj, "last_token", None)
-        object.__setattr__(obj, "last_return", resume)
-        object.__setattr__(obj, "control_answer", None)
-        object.__setattr__(obj, "lookahead_results", self.lookahead_results)
-        object.__setattr__(obj, "syntax_writes", self.syntax_writes)
-        object.__setattr__(obj, "diagnostics", self.diagnostics)
+        _MWI_SET_CURSOR(obj, self.cursor)
+        _MWI_SET_GUARD(obj, self.active_guard)
+        _MWI_SET_PATHS(obj, self.source_paths)
+        _MWI_SET_LAST_TOKEN(obj, None)
+        _MWI_SET_LAST_RETURN(obj, resume)
+        _MWI_SET_CONTROL_ANSWER(obj, None)
+        _MWI_SET_LOOKAHEAD(obj, self.lookahead_results)
+        _MWI_SET_WRITES(obj, self.syntax_writes)
+        _MWI_SET_DIAGS(obj, self.diagnostics)
         if resume.caller is None:
-            object.__setattr__(obj, "stack", None)
-            object.__setattr__(obj, "completed", True)
-            object.__setattr__(obj, "result", resume.value)
+            _MWI_SET_STACK(obj, None)
+            _MWI_SET_COMPLETED(obj, True)
+            _MWI_SET_RESULT(obj, resume.value)
         else:
-            object.__setattr__(obj, "stack", resume.caller)
-            object.__setattr__(obj, "completed", self.completed)
-            object.__setattr__(obj, "result", self.result)
+            _MWI_SET_STACK(obj, resume.caller)
+            _MWI_SET_COMPLETED(obj, self.completed)
+            _MWI_SET_RESULT(obj, self.result)
         return obj
+
+
+_MWI_SET_CURSOR = getattr(MachineWorkItem, "cursor").__set__
+_MWI_SET_STACK = getattr(MachineWorkItem, "stack").__set__
+_MWI_SET_GUARD = getattr(MachineWorkItem, "active_guard").__set__
+_MWI_SET_PATHS = getattr(MachineWorkItem, "source_paths").__set__
+_MWI_SET_LAST_TOKEN = getattr(MachineWorkItem, "last_token").__set__
+_MWI_SET_LAST_RETURN = getattr(MachineWorkItem, "last_return").__set__
+_MWI_SET_CONTROL_ANSWER = getattr(MachineWorkItem, "control_answer").__set__
+_MWI_SET_LOOKAHEAD = getattr(MachineWorkItem, "lookahead_results").__set__
+_MWI_SET_WRITES = getattr(MachineWorkItem, "syntax_writes").__set__
+_MWI_SET_DIAGS = getattr(MachineWorkItem, "diagnostics").__set__
+_MWI_SET_COMPLETED = getattr(MachineWorkItem, "completed").__set__
+_MWI_SET_RESULT = getattr(MachineWorkItem, "result").__set__
 
 
 @dataclass(frozen=True, slots=True)
@@ -4050,34 +4047,30 @@ class ProductionMachine:
             while True:
                 effect = step(item)
                 eff_t = type(effect)
-                if isinstance(effect, ReadTokenEffect):
-                    if not effect.consume and item.cursor.returns is None:
-                        obs = item.cursor.current.peek()
-                        if isinstance(obs, ReadToken):
-                            item = item._with_token(item.cursor, obs, item.lookahead_results)
-                            continue
-                    elif effect.consume and item.cursor.returns is None:
-                        cur = item.cursor.current
-                        obs = cur.peek()
-                        if isinstance(obs, ReadToken):
-                            next_cur = BranchCursor._fast(
-                                ProductionCursor._fast(cur.input, cur.position + 1), None)
-                            item = item._with_token(next_cur, obs, ())
-                            continue
-                elif isinstance(effect, ContinueProductionEffect):
+                if isinstance(effect, ContinueProductionEffect):
                     if item.stack is not None:
                         updated_stack = stack_table.update(
                             item.stack, effect.continuation, intern=self._has_branched)
                         item = item._with_stack(updated_stack)
                         continue
-                elif isinstance(effect, CallProductionEffect):
-                    if item.stack is not None:
-                        updated_caller = stack_table.update(
-                            item.stack, effect.caller_continuation, intern=self._has_branched)
-                        child = stack_table.push(
-                            updated_caller, effect.child, intern=self._has_branched)
-                        item = item._with_stack(child)
-                        continue
+                elif isinstance(effect, ReadTokenEffect):
+                    if item.cursor.returns is None:
+                        cur = item.cursor.current
+                        inp = cur.input
+                        pos = cur.position
+                        if isinstance(inp, CanonicalSourceInput):
+                            items = inp.items
+                            obs = items[pos] if pos < len(items) else None
+                        else:
+                            obs = cur.peek()
+                        if isinstance(obs, ReadToken):
+                            if effect.consume:
+                                next_cur = BranchCursor._fast(
+                                    ProductionCursor._fast(inp, pos + 1), None)
+                                item = item._with_token(next_cur, obs, ())
+                            else:
+                                item = item._with_token(item.cursor, obs, item.lookahead_results)
+                            continue
                 elif isinstance(effect, ReturnValueEffect):
                     if item.stack is not None:
                         ret_value = effect.value
@@ -4099,6 +4092,14 @@ class ProductionMachine:
                         if item.completed:
                             completed.append(item)
                             break
+                        continue
+                elif isinstance(effect, CallProductionEffect):
+                    if item.stack is not None:
+                        updated_caller = stack_table.update(
+                            item.stack, effect.caller_continuation, intern=self._has_branched)
+                        child = stack_table.push(
+                            updated_caller, effect.child, intern=self._has_branched)
+                        item = item._with_stack(child)
                         continue
                 elif eff_t not in _PRODUCTION_EFFECT_TYPES:
                     raise TypeError("production kernel returned an unregistered effect")

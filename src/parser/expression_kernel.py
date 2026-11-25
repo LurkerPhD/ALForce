@@ -7,7 +7,8 @@ stack.  This module owns only grammar transitions and frozen syntax values.
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import cast
+from collections.abc import Callable
+from typing import Any, cast
 
 from src.hir.guards import Proof
 from src.hir.semantic_values import GuardID
@@ -114,32 +115,52 @@ _COMPARISON_OPERATORS = frozenset({
 })
 
 
+_PLAIN_LITERAL_KINDS: frozenset[TokenKind] = frozenset((
+    TokenKind.INTEGER_LIT,
+    TokenKind.REAL_LIT,
+    TokenKind.DOUBLE_LIT,
+    TokenKind.STRING_LIT,
+    TokenKind.HEX_LIT,
+    TokenKind.OCTAL_LIT,
+    TokenKind.BINARY_LIT,
+    TokenKind.HOLLERITH,
+))
+
+
 class ExpressionKernel:
     """Step the current registered expression/primary frame."""
+
+    def __init__(self) -> None:
+        self._dispatch: dict[type[Any], Callable[[ProductionMachine, MachineWorkItem, Any], ProductionEffect]] = {
+            ExpressionFrame: self._step_expression,
+            PrimaryFrame: self._step_primary,
+            LiteralFrame: self._dispatch_literal,
+            TypeKindFrame: self._step_type_kind,
+            LengthValueFrame: self._step_len_value,
+            CharacterLengthFrame: self._step_character_length,
+            ExpressionListFrame: self._step_expression_list,
+            TypeParameterKeywordFrame: self._dispatch_type_param_kw,
+            TypeSpecFrame: self._step_type_spec,
+        }
+
+    def _dispatch_literal(
+        self, _machine: ProductionMachine, item: MachineWorkItem, frame: LiteralFrame,
+    ) -> ProductionEffect:
+        return self._step_literal(item, frame)
+
+    def _dispatch_type_param_kw(
+        self, _machine: ProductionMachine, item: MachineWorkItem, frame: TypeParameterKeywordFrame,
+    ) -> ProductionEffect:
+        return self._step_type_parameter_keyword(item, frame)
 
     def step(self, machine: ProductionMachine, item: MachineWorkItem) -> ProductionEffect:
         if item.stack is None:
             raise ValueError("expression kernel cannot step a completed root")
         frame = machine.stack_table.record(item.stack).frame
-        if type(frame) is ExpressionFrame:
-            return self._step_expression(machine, item, frame)
-        if type(frame) is PrimaryFrame:
-            return self._step_primary(machine, item, frame)
-        if type(frame) is LiteralFrame:
-            return self._step_literal(item, frame)
-        if type(frame) is TypeKindFrame:
-            return self._step_type_kind(machine, item, frame)
-        if type(frame) is LengthValueFrame:
-            return self._step_len_value(machine, item, frame)
-        if type(frame) is CharacterLengthFrame:
-            return self._step_character_length(machine, item, frame)
-        if type(frame) is ExpressionListFrame:
-            return self._step_expression_list(machine, item, frame)
-        if type(frame) is TypeParameterKeywordFrame:
-            return self._step_type_parameter_keyword(item, frame)
-        if type(frame) is TypeSpecFrame:
-            return self._step_type_spec(machine, item, frame)
-        raise TypeError("expression kernel received an unregistered frame")
+        handler = self._dispatch.get(type(frame))
+        if handler is None:
+            raise TypeError("expression kernel received an unregistered frame")
+        return handler(machine, item, frame)
 
     def parse(
         self,
@@ -1854,22 +1875,21 @@ class ExpressionKernel:
                 return ReturnValueEffect(SyntaxAbsent())
             if isinstance(observation, CanonicalTokenChoice):
                 return ReadTokenEffect(consume=False)
-            if (observation.kind in (
-                    TokenKind.INTEGER_LIT, TokenKind.REAL_LIT, TokenKind.DOUBLE_LIT,
-                    TokenKind.STRING_LIT, TokenKind.HEX_LIT, TokenKind.OCTAL_LIT,
-                    TokenKind.BINARY_LIT, TokenKind.HOLLERITH)
-                    or (observation.kind is TokenKind.OPERATOR
-                        and observation.value.upper().startswith((".TRUE.", ".FALSE.")))):
-                return _call_literal(machine, item, frame, observation)
-            if (observation.kind in (TokenKind.IDENTIFIER, TokenKind.INTEGER_LIT)
+            if observation.kind in _PLAIN_LITERAL_KINDS:
+                if (observation.kind is TokenKind.INTEGER_LIT
+                        and observation.value.endswith("_")):
+                    return _call_literal(machine, item, frame, observation)
+                return ReadTokenEffect(consume=True)
+            if (observation.kind is TokenKind.OPERATOR
+                    and observation.value.upper().startswith((".TRUE.", ".FALSE."))):
+                return ReadTokenEffect(consume=True)
+            if (observation.kind is TokenKind.IDENTIFIER
                     and observation.value.endswith("_")):
                 lookahead = next((result for result in item.lookahead_results
                                   if result.lookahead is LookaheadID.NEXT_TOKEN_KIND), None)
                 if not frame.literal_prefix_checked and lookahead is None:
                     return ScanLookaheadEffect(LookaheadID.NEXT_TOKEN_KIND)
                 if lookahead is not None and lookahead.value is TokenKind.STRING_LIT:
-                    return _call_literal(machine, item, frame, observation)
-                if observation.kind is TokenKind.INTEGER_LIT:
                     return _call_literal(machine, item, frame, observation)
                 if not frame.literal_prefix_checked:
                     return ContinueProductionEffect(frame.evolve( literal_prefix_checked=True))
@@ -2779,6 +2799,11 @@ class ExpressionKernel:
         frame: PrimaryFrame,
         token: ReadToken,
     ) -> ProductionEffect:
+        if token.kind in _PLAIN_LITERAL_KINDS:
+            return ReturnValueEffect(_literal(token))
+        if (token.kind is TokenKind.OPERATOR
+                and token.value.upper().startswith((".TRUE.", ".FALSE."))):
+            return ReturnValueEffect(_logical_literal(token))
         syntax_token = SyntaxTokenValue.from_read_token(token)
         if (token.kind is TokenKind.DELIMITER
                 and token.value in ("[", "(/")):

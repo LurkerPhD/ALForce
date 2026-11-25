@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import cast
+from collections.abc import Callable
+from typing import Any, cast
 
 from src.hir.semantic_values import GuardID
 from src.hir.source_model import SourceSyntaxClass
@@ -209,9 +210,18 @@ class UnitKernel:
     """Unified iterative step kernel from ProgramFile down to Expression."""
 
     _stmt_kernel: StatementKernel
+    _dispatch: dict[type[Any], Callable[[ProductionMachine, MachineWorkItem, Any], ProductionEffect]]
 
     def __init__(self, stmt_kernel: StatementKernel | None = None) -> None:
         self._stmt_kernel = stmt_kernel or StatementKernel()
+        self._dispatch = {
+            **self._stmt_kernel._dispatch,
+            DeclarationFrame: self._step_declaration,
+            UnitFrame: self._step_unit,
+            ProgramFileFrame: self._step_program_file,
+            TypeDeclFrame: self._step_type_decl,
+            InterfaceFrame: self._step_interface,
+        }
 
     @property
     def expr_kernel(self) -> ExpressionKernel:
@@ -222,17 +232,43 @@ class UnitKernel:
             raise ValueError("unit kernel cannot step a completed root")
         frame = machine.stack_table.record(item.stack).frame
         frame_t = type(frame)
-        if frame_t is DeclarationFrame:
-            return self._step_declaration(machine, item, cast(DeclarationFrame, frame))
-        if frame_t is UnitFrame:
-            return self._step_unit(machine, item, cast(UnitFrame, frame))
-        if frame_t is ProgramFileFrame:
-            return self._step_program_file(machine, item, cast(ProgramFileFrame, frame))
-        if frame_t is TypeDeclFrame:
-            return self._step_type_decl(machine, item, cast(TypeDeclFrame, frame))
-        if frame_t is InterfaceFrame:
-            return self._step_interface(machine, item, cast(InterfaceFrame, frame))
-        return self._stmt_kernel.step(machine, item)
+        if (ExpressionKernel.step is not _ORIG_EXPR_STEP
+                and frame_t in self._stmt_kernel._expr_kernel._dispatch):
+            return self._stmt_kernel._expr_kernel.step(machine, item)
+        if (StatementKernel.step is not _ORIG_STMT_STEP
+                and frame_t in self._stmt_kernel._dispatch):
+            return self._stmt_kernel.step(machine, item)
+        handler = self._dispatch.get(frame_t)
+        if handler is None:
+            raise TypeError("unit kernel received an unregistered frame")
+        return handler(machine, item, frame)
+
+    def _fast_stepper(
+        self, machine: ProductionMachine,
+    ) -> Callable[[MachineWorkItem], ProductionEffect]:
+        if (UnitKernel.step is not _ORIG_UNIT_STEP
+                or StatementKernel.step is not _ORIG_STMT_STEP
+                or ExpressionKernel.step is not _ORIG_EXPR_STEP):
+            return lambda item: self.step(machine, item)
+        dispatch = self._dispatch
+        stack_table = machine.stack_table
+        records = stack_table._records
+        scope = stack_table.scope
+
+        def _step(item: MachineWorkItem) -> ProductionEffect:
+            stack = item.stack
+            if stack is None:
+                raise ValueError("unit kernel cannot step a completed root")
+            if stack.scope is scope:
+                frame = records[stack.slot].frame
+            else:
+                frame = stack_table.record(stack).frame
+            handler = dispatch.get(type(frame))
+            if handler is None:
+                raise TypeError("unit kernel received an unregistered frame")
+            return handler(machine, item, frame)
+
+        return _step
 
     def parse_declaration(
         self,
@@ -245,7 +281,7 @@ class UnitKernel:
     ) -> tuple[MachineWorkItem, ...]:
         root = machine.start_declaration(
             cursor, lexical_scope, active_guard, stmt_label=stmt_label)
-        return machine._drive((root,), lambda item: self.step(machine, item))
+        return machine._drive((root,), self._fast_stepper(machine))
 
     def parse_unit(
         self,
@@ -258,7 +294,7 @@ class UnitKernel:
     ) -> tuple[MachineWorkItem, ...]:
         root = machine.start_unit(
             cursor, lexical_scope, active_guard, stmt_label=stmt_label)
-        return machine._drive((root,), lambda item: self.step(machine, item))
+        return machine._drive((root,), self._fast_stepper(machine))
 
     def parse_program_file(
         self,
@@ -268,7 +304,7 @@ class UnitKernel:
         active_guard: GuardID,
     ) -> tuple[MachineWorkItem, ...]:
         root = machine.start_program_file(cursor, lexical_scope, active_guard)
-        return machine._drive((root,), lambda item: self.step(machine, item))
+        return machine._drive((root,), self._fast_stepper(machine))
 
     def _step_program_file(
         self,
@@ -3041,6 +3077,11 @@ def _build_unit_node(frame: UnitFrame) -> SyntaxNode:
             label=frame.stmt_label,
         )
     raise ValueError(f"unsupported unit kind {k!r}")
+
+
+_ORIG_UNIT_STEP = UnitKernel.step
+_ORIG_STMT_STEP = StatementKernel.step
+_ORIG_EXPR_STEP = ExpressionKernel.step
 
 
 __all__ = ["UnitKernel"]

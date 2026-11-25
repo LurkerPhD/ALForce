@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from collections.abc import Callable
 from typing import Any, cast
 
 from src.hir.semantic_values import GuardID
@@ -408,56 +409,51 @@ class StatementKernel:
     """Step registered statement, construct, and expression frames iteratively."""
 
     _expr_kernel: ExpressionKernel
+    _dispatch: dict[type[Any], Callable[[ProductionMachine, MachineWorkItem, Any], ProductionEffect]]
 
     def __init__(self, expr_kernel: ExpressionKernel | None = None) -> None:
         self._expr_kernel = expr_kernel or ExpressionKernel()
+        self._dispatch = {
+            **self._expr_kernel._dispatch,
+            SimpleStatementFrame: self._dispatch_simple_statement,
+            IfConstructFrame: self._step_if_construct,
+            DoConstructFrame: self._step_do_construct,
+            StatementBodyFrame: self._step_statement_body,
+            SelectCaseFrame: self._step_select_case,
+            WhereConstructFrame: self._step_where_construct,
+            BlockConstructFrame: self._step_block_construct,
+            AssociateConstructFrame: self._step_associate_construct,
+            CallStmtFrame: self._step_call_stmt,
+            IoStmtFrame: self._step_io_stmt,
+            AllocateStmtFrame: self._step_allocate_stmt,
+            ForallConstructFrame: self._step_forall_construct,
+            SelectTypeFrame: self._step_select_type,
+        }
+
+    def _dispatch_simple_statement(
+        self, machine: ProductionMachine, item: MachineWorkItem, frame: SimpleStatementFrame,
+    ) -> ProductionEffect:
+        first = None
+        if frame.start_line == 0 and frame.phase is SimpleStatementPhase.ENTER:
+            cand = item.cursor.peek()
+            if not (cand is None or isinstance(cand, CanonicalTokenChoice)
+                    or cand.kind in (TokenKind.EOL, TokenKind.EOF)
+                    or (cand.kind is TokenKind.DELIMITER and cand.value == ";")):
+                first = cand
+        effect = self._step_simple_statement(machine, item, frame)
+        if first is not None:
+            effect = _stamp_statement_start(effect, first.line, first.col)
+            frame = frame.evolve(start_line=first.line, start_col=first.col)
+        return _with_statement_location(effect, frame)
 
     def step(self, machine: ProductionMachine, item: MachineWorkItem) -> ProductionEffect:
         if item.stack is None:
             raise ValueError("statement kernel cannot step a completed root")
         frame = machine.stack_table.record(item.stack).frame
-        frame_t = type(frame)
-        if frame_t in _EXPRESSION_FRAME_TYPES:
-            return self._expr_kernel.step(machine, item)
-        if frame_t is SimpleStatementFrame:
-            simple = cast(SimpleStatementFrame, frame)
-            first = None
-            if simple.start_line == 0 and simple.phase is SimpleStatementPhase.ENTER:
-                cand = item.cursor.peek()
-                if not (cand is None or isinstance(cand, CanonicalTokenChoice)
-                        or cand.kind in (TokenKind.EOL, TokenKind.EOF)
-                        or (cand.kind is TokenKind.DELIMITER and cand.value == ";")):
-                    first = cand
-            effect = self._step_simple_statement(machine, item, simple)
-            if first is not None:
-                effect = _stamp_statement_start(effect, first.line, first.col)
-                simple = simple.evolve(start_line=first.line, start_col=first.col)
-            return _with_statement_location(effect, simple)
-        if frame_t is IfConstructFrame:
-            return self._step_if_construct(machine, item, cast(IfConstructFrame, frame))
-        if frame_t is DoConstructFrame:
-            return self._step_do_construct(machine, item, cast(DoConstructFrame, frame))
-        if frame_t is StatementBodyFrame:
-            return self._step_statement_body(machine, item, cast(StatementBodyFrame, frame))
-        if frame_t is SelectCaseFrame:
-            return self._step_select_case(machine, item, cast(SelectCaseFrame, frame))
-        if frame_t is WhereConstructFrame:
-            return self._step_where_construct(machine, item, cast(WhereConstructFrame, frame))
-        if frame_t is BlockConstructFrame:
-            return self._step_block_construct(machine, item, cast(BlockConstructFrame, frame))
-        if frame_t is AssociateConstructFrame:
-            return self._step_associate_construct(machine, item, cast(AssociateConstructFrame, frame))
-        if frame_t is CallStmtFrame:
-            return self._step_call_stmt(machine, item, cast(CallStmtFrame, frame))
-        if frame_t is IoStmtFrame:
-            return self._step_io_stmt(machine, item, cast(IoStmtFrame, frame))
-        if frame_t is AllocateStmtFrame:
-            return self._step_allocate_stmt(machine, item, cast(AllocateStmtFrame, frame))
-        if frame_t is ForallConstructFrame:
-            return self._step_forall_construct(machine, item, cast(ForallConstructFrame, frame))
-        if frame_t is SelectTypeFrame:
-            return self._step_select_type(machine, item, cast(SelectTypeFrame, frame))
-        raise TypeError("statement kernel received an unregistered frame")
+        handler = self._dispatch.get(type(frame))
+        if handler is None:
+            raise TypeError("statement kernel received an unregistered frame")
+        return handler(machine, item, frame)
 
     def parse_simple_statement(
         self,

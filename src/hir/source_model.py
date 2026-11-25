@@ -21,15 +21,35 @@ from src.hir.semantic_values import (
 
 
 @dataclass(frozen=True, slots=True)
-class MacroEpochAnchor:
+class MacroEpochAnchor(_CachedHash):
     root_origin: OriginID
     ordinal: int
+    __hash__ = _CachedHash.__hash__
+
+    def __post_init__(self) -> None:
+        try:
+            object.__setattr__(self, "_h", hash((self.root_origin, self.ordinal)))
+        except TypeError:
+            object.__setattr__(self, "_h", None)
+
+    def __reduce__(self) -> tuple[type[MacroEpochAnchor], tuple[Any, ...]]:
+        return (type(self), (self.root_origin, self.ordinal))
 
 
 @dataclass(frozen=True, slots=True)
-class MacroEpochID:
+class MacroEpochID(_CachedHash):
     event_origin: OriginID
     predecessor: MacroEpochAnchor | None
+    __hash__ = _CachedHash.__hash__
+
+    def __post_init__(self) -> None:
+        try:
+            object.__setattr__(self, "_h", hash((self.event_origin, self.predecessor)))
+        except TypeError:
+            object.__setattr__(self, "_h", None)
+
+    def __reduce__(self) -> tuple[type[MacroEpochID], tuple[Any, ...]]:
+        return (type(self), (self.event_origin, self.predecessor))
 
     @property
     def anchor(self) -> MacroEpochAnchor:
@@ -540,6 +560,7 @@ class SourceToken(_CachedHash):
     origin: OriginID
     macro_epoch: MacroEpochID
     contributing_origins: tuple[OriginID, ...] = ()
+    __hash__ = _CachedHash.__hash__
 
     def __post_init__(self) -> None:
         try:

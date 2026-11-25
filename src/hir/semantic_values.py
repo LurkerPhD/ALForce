@@ -130,6 +130,7 @@ class CompilationID:
 @dataclass(frozen=True, slots=True)
 class SourceID(_CachedHash):
     key: tuple[str | int, ...]
+    __hash__ = _CachedHash.__hash__
 
     def __post_init__(self) -> None:
         try:
@@ -144,6 +145,7 @@ class SourceID(_CachedHash):
 @dataclass(frozen=True, slots=True)
 class FileID(_CachedHash):
     key: tuple[str | int, ...]
+    __hash__ = _CachedHash.__hash__
 
     def __post_init__(self) -> None:
         try:
@@ -160,6 +162,7 @@ class ExpansionID(_CachedHash):
     caller: ExpansionID | None
     include_origin_key: tuple[str | int, ...]
     source_ordinal: int
+    __hash__ = _CachedHash.__hash__
 
     def __post_init__(self) -> None:
         try:
@@ -178,6 +181,7 @@ class SourceSpan(_CachedHash):
     start_column: int
     end_line: int
     end_column: int
+    __hash__ = _CachedHash.__hash__
 
     def __post_init__(self) -> None:
         try:
@@ -201,6 +205,7 @@ class OriginID(_CachedHash):
     file_id: FileID
     source_span: SourceSpan
     expansion_id: ExpansionID
+    __hash__ = _CachedHash.__hash__
 
     def __post_init__(self) -> None:
         try:
@@ -217,6 +222,7 @@ class OriginID(_CachedHash):
 class NodeID(_CachedHash):
     origin: OriginID
     structural_path: tuple[str | int, ...]
+    __hash__ = _CachedHash.__hash__
 
     def __post_init__(self) -> None:
         try:
@@ -234,6 +240,7 @@ class ScopeID(_CachedHash):
     parent: ScopeID | None
     kind: ScopeKind
     owner_node: NodeID
+    __hash__ = _CachedHash.__hash__
 
     def __post_init__(self) -> None:
         try:
@@ -252,6 +259,7 @@ class EntityID(_CachedHash):
     scope: ScopeID
     declaration_node: NodeID
     item_position: int
+    __hash__ = _CachedHash.__hash__
 
     def __post_init__(self) -> None:
         try:
@@ -272,6 +280,7 @@ class ReferenceID(_CachedHash):
     owner: ScopeID
     node_id: NodeID
     field_path: tuple[str | int, ...]
+    __hash__ = _CachedHash.__hash__
 
     def __post_init__(self) -> None:
         try:
@@ -286,6 +295,7 @@ class ReferenceID(_CachedHash):
 @dataclass(frozen=True, slots=True)
 class GuardID(_CachedHash):
     expression_key: tuple[GuardExpressionPart, ...]
+    __hash__ = _CachedHash.__hash__
 
     def __post_init__(self) -> None:
         try:
@@ -301,6 +311,7 @@ class GuardID(_CachedHash):
 class TypeID(_CachedHash):
     defining_entity: EntityID
     declaration_node: NodeID
+    __hash__ = _CachedHash.__hash__
 
     def __post_init__(self) -> None:
         try:
@@ -593,6 +604,7 @@ class StorageID(_CachedHash):
     owner: ScopeID
     kind: StorageKind
     declaration_node: NodeID
+    __hash__ = _CachedHash.__hash__
 
     def __post_init__(self) -> None:
         try:
@@ -609,6 +621,7 @@ class OperationID(_CachedHash):
     node_id: NodeID
     kind: OperationKind
     suboperation_position: int
+    __hash__ = _CachedHash.__hash__
 
     def __post_init__(self) -> None:
         try:
@@ -625,6 +638,7 @@ class OperationID(_CachedHash):
 class PlanID(_CachedHash):
     owner: EntityID | OperationID
     family: PlanFamily
+    __hash__ = _CachedHash.__hash__
 
     def __post_init__(self) -> None:
         try:

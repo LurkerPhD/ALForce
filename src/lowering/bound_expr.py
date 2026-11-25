@@ -28,6 +28,12 @@ from src.cpp_ir.expressions import (
 )
 from src.cpp_ir.transform import constant_fold_string_concat
 from src.hir.bound_program import BoundProgram
+from src.lowering.bound_guards import (
+    expr_const_in_domain,
+    expr_rank_in_domain,
+    expr_type_in_domain,
+    shape_state_rank,
+)
 from src.hir.semantic_builder import (
     source_array_subscripts,
     source_field,
@@ -457,7 +463,7 @@ def lower_bound_expr(
 
     if tag == "Literal":
         lit_type = source_scalar_str(syntax, "lit_type").strip().upper()
-        solved_t = program.expr_type(node_id)
+        solved_t = expr_type_in_domain(program, node_id)
         kw = _explicit_kind_width(solved_t)
         if lit_type in ("COMPLEX", "DOUBLE_COMPLEX"):
             comp_nodes = [
@@ -559,8 +565,8 @@ def lower_bound_expr(
             is_lhs=is_lhs,
             optional_bindings=optional_bindings,
         )
-        tgt_type = program.expr_type(tgt_f.node_id)
-        tgt_rank = program.expr_rank(tgt_f.node_id)
+        tgt_type = expr_type_in_domain(program, tgt_f.node_id)
+        tgt_rank = expr_rank_in_domain(program, tgt_f.node_id)
         member_name = source_scalar_str(syntax, "member").strip().lower()
         if isinstance(tgt_type, IntrinsicTypeExpr):
             if member_name == "kind":
@@ -631,7 +637,7 @@ def lower_bound_expr(
                 outer_tgt = source_single_field(tgt_bnode.syntax.source, "target")
                 outer_mname = source_scalar_str(tgt_bnode.syntax.source, "member").strip().lower()
                 if isinstance(outer_tgt, SourceChild) and outer_mname:
-                    outer_type = program.expr_type(outer_tgt.node_id)
+                    outer_type = expr_type_in_domain(program, outer_tgt.node_id)
                     if isinstance(outer_type, DerivedTypeExpr):
                         o_layout = program.type_layout(outer_type.type_id)
                         o_comp = next(
@@ -787,10 +793,14 @@ def lower_bound_expr(
                 program, GuardArena.from_snapshot(program.guard_domain), node_id, call_plan,
                 int_width, real_width, local_vars, optional_bindings)
         result_type_facts = program.expr_guarded_type(node_id)
-        result_rank_facts = program.expr_guarded_rank(node_id)
+        result_shape_facts = program.expr_guarded_shape(node_id)
+        result_rank_cases = (
+            [(c.guard, shape_state_rank(c.value)) for c in result_shape_facts.cases]
+            if result_shape_facts is not None else ()
+        )
         if (_actuals_override is None and (source_has_guarded_actuals(syntax)
                 or (result_type_facts is not None and len(result_type_facts.cases) > 1)
-                or (result_rank_facts is not None and len(result_rank_facts.cases) > 1))):
+                or len({r for _g, r in result_rank_cases}) > 1)):
             from src.cpp_ir.cpp_types import CppNamedType
             from src.cpp_ir.expressions import CppIifeExpr
             from src.cpp_ir.nodes import CppReturn, CppStatement
@@ -798,7 +808,6 @@ def lower_bound_expr(
             from src.lowering.bound_guards import guarded_statements
             arena = GuardArena.from_snapshot(program.guard_domain)
             type_facts = result_type_facts
-            rank_facts = result_rank_facts
             branches: list[tuple[GuardID, list[CppStatement]]] = []
             for actual_guard, selected in source_actual_variants(
                     syntax, arena, bound_node.source_guard, lambda node: program.node(node).source_guard):
@@ -806,7 +815,7 @@ def lower_bound_expr(
                     (actual_guard, {}, {})]
                 for _keyword, argument_node in selected:
                     argument_types = program.expr_guarded_type(argument_node)
-                    argument_ranks = program.expr_guarded_rank(argument_node)
+                    argument_shapes = program.expr_guarded_shape(argument_node)
                     argument_bound = program.node(argument_node)
                     ref_id = (next((record for record in argument_bound.records if isinstance(record, ReferenceID)), None)
                               if isinstance(argument_bound.records, tuple) else None)
@@ -814,9 +823,9 @@ def lower_bound_expr(
                     if argument_types is None and reference is not None:
                         argument_types = reference.value_type
                     typed = ([(case.guard, case.value) for case in argument_types.cases]
-                             if argument_types else [(actual_guard, program.expr_type(argument_node))])
-                    ranked = ([(case.guard, case.value) for case in argument_ranks.cases]
-                              if argument_ranks else [(actual_guard, program.expr_rank(argument_node))])
+                             if argument_types else [(actual_guard, expr_type_in_domain(program, argument_node))])
+                    ranked = ([(case.guard, shape_state_rank(case.value)) for case in argument_shapes.cases]
+                              if argument_shapes else [(actual_guard, expr_rank_in_domain(program, argument_node))])
                     next_states = []
                     for state_guard, state_types, state_ranks in argument_states:
                         for arg_type_guard, arg_type in typed:
@@ -834,9 +843,9 @@ def lower_bound_expr(
                                 next_states.append((active, next_types, next_ranks))
                     argument_states = next_states
                 types = ([(case.guard, case.value) for case in type_facts.cases]
-                         if type_facts else [(actual_guard, program.expr_type(node_id))])
-                ranks = ([(case.guard, case.value) for case in rank_facts.cases]
-                         if rank_facts else [(actual_guard, program.expr_rank(node_id))])
+                         if type_facts else [(actual_guard, expr_type_in_domain(program, node_id))])
+                ranks = (result_rank_cases
+                         if result_rank_cases else [(actual_guard, expr_rank_in_domain(program, node_id))])
                 for state_guard, arg_types_map, arg_ranks_map in argument_states:
                     for type_guard, selected_type in types:
                         for rank_guard, selected_rank in ranks:
@@ -888,15 +897,15 @@ def lower_bound_expr(
                 return CppParenExpr(inner=arr_call)
             return arr_call
 
-        const_val = program.expr_constant(node_id)
+        const_val = expr_const_in_domain(program, node_id)
         if const_val is not None:
-            res_c = _lower_const_value(const_val, program.expr_type(node_id), int_width, real_width)
+            res_c = _lower_const_value(const_val, expr_type_in_domain(program, node_id), int_width, real_width)
             if source_scalar_bool(syntax, "parenthesized", False):
                 return CppParenExpr(inner=res_c)
             return res_c
 
-        expr_t_ctor = program.expr_type(node_id)
-        if isinstance(expr_t_ctor, DerivedTypeExpr) and program.expr_rank(node_id) == 0:
+        expr_t_ctor = expr_type_in_domain(program, node_id)
+        if isinstance(expr_t_ctor, DerivedTypeExpr) and expr_rank_in_domain(program, node_id) == 0:
             ctor_actuals = list(_actuals_override) if _actuals_override is not None else _extract_call_actuals(syntax)
             ctor_kw_map: dict[str, CppExpression] = {}
             ctor_pos_exprs: list[tuple[CppExpression, TypeExpr | None]] = []
@@ -907,7 +916,7 @@ def lower_bound_expr(
                 if ctor_kw is not None:
                     ctor_kw_map[ctor_kw.lower()] = arg_expr
                 else:
-                    ctor_pos_exprs.append((arg_expr, program.expr_type(arg_nid)))
+                    ctor_pos_exprs.append((arg_expr, expr_type_in_domain(program, arg_nid)))
             pos_cursor = 0
 
             def _build_struct_init(tid: TypeID) -> CppAggregateInit:
@@ -922,8 +931,8 @@ def lower_bound_expr(
                         elems.append(ctor_kw_map[p_name])
                     elif (
                         pos_cursor < len(ctor_pos_exprs)
-                        and isinstance(ctor_pos_exprs[pos_cursor][1], DerivedTypeExpr)
-                        and ctor_pos_exprs[pos_cursor][1].type_id == p_tid
+                        and isinstance((pos_t := ctor_pos_exprs[pos_cursor][1]), DerivedTypeExpr)
+                        and pos_t.type_id == p_tid
                     ):
                         elems.append(ctor_pos_exprs[pos_cursor][0])
                         pos_cursor += 1
@@ -1047,13 +1056,13 @@ def lower_bound_expr(
             lowered_args = [
                 (
                     CppMethodCall(target=arg_expr, method="data")
-                    if program.expr_rank(nid) > 0
+                    if expr_rank_in_domain(program, nid) > 0
                     else CppUnaryOp(op="&", operand=arg_expr)
                 )
                 for nid, arg_expr in zip(value_nodes, lowered_args)
             ]
-        arg_types = [(_argument_type_overrides or {}).get(nid, program.expr_type(nid)) for nid in value_nodes]
-        res_type = _result_type_override or program.expr_type(node_id)
+        arg_types = [(_argument_type_overrides or {}).get(nid, expr_type_in_domain(program, nid)) for nid in value_nodes]
+        res_type = _result_type_override or expr_type_in_domain(program, node_id)
         res_kw = _explicit_kind_width(res_type)
 
         if fn_name in ("CMPLX", "DCMPLX"):

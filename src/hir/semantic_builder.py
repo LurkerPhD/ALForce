@@ -25,8 +25,12 @@ from src.hir.semantic_plans import (
     IOPlan,
     LifecyclePlan,
     NamePlan,
+    NoShape,
     ProcedurePlan,
     SaveEvidenceKind,
+    ShapeForm,
+    ShapeSpec,
+    ShapeState,
     StorageAction,
     StoragePlan,
     TypeLayout,
@@ -1337,6 +1341,8 @@ class SolvedExprFact:
     rank: int = 0
     guarded_type: GuardedValue[TypeExpr] | None = None
     guarded_rank: GuardedValue[int] | None = None
+    guarded_shape: GuardedValue[ShapeState] | None = None
+    guarded_constant: GuardedValue[SemanticConstValue] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1425,9 +1431,9 @@ class SemanticBuilder:
     _node_ref_ids: dict[NodeID, ReferenceID] = field(default_factory=dict)
     _node_record_ids: dict[NodeID, list[BoundRecordID]] = field(default_factory=dict)
     _solved_exprs: dict[NodeID, SolvedExprFact] = field(default_factory=dict)
-    _expr_types: dict[NodeID, IntrinsicTypeExpr] = field(default_factory=dict)
-    _expr_ranks: dict[NodeID, int] = field(default_factory=dict)
-    _expr_constants: dict[NodeID, SemanticConstValue] = field(default_factory=dict)
+    _expr_guarded_types: dict[NodeID, GuardedValue[TypeExpr]] = field(default_factory=dict)
+    _expr_guarded_shapes: dict[NodeID, GuardedValue[ShapeState]] = field(default_factory=dict)
+    _expr_guarded_constants: dict[NodeID, GuardedValue[SemanticConstValue]] = field(default_factory=dict)
     _param_values: dict[EntityID, GuardedValue[SemanticConstValue]] = field(default_factory=dict)
     _write_plans: dict[PlanID, WritePlanRecord] = field(default_factory=dict)
     _bound_declarations: dict[EntityID, list[BoundDeclaration]] = field(default_factory=dict)
@@ -2782,17 +2788,63 @@ class SemanticBuilder:
         if record_id not in bucket:
             bucket.append(record_id)
 
+    def _wrap_single_guard_value(self, guard: GuardID, value: _T) -> GuardedValue[_T]:
+        false_g = self.guard_arena().false()
+        return GuardedValue(
+            domain=guard,
+            cases=(GuardedCase(guard, value, ()),),
+            missing=false_g,
+            conflict=false_g,
+            unknown=false_g,
+            evidence=(),
+        )
+
+    def _rank_to_shape(self, rank: int, guard: GuardID) -> ShapeState:
+        if rank <= 0:
+            return NoShape()
+        return ShapeSpec(
+            form=self._wrap_single_guard_value(guard, ShapeForm.EXPLICIT_SHAPE),
+            rank=self._wrap_single_guard_value(guard, rank),
+            dimensions=(),
+            codimensions=(),
+        )
+
     def set_solved_expr(self, fact: SolvedExprFact) -> None:
         self._require_open_write("types")
         self._solved_exprs[fact.node_id] = fact
-        if fact.type_expr is not None:
-            self._expr_types[fact.node_id] = fact.type_expr
-        if fact.rank:
-            self._expr_ranks[fact.node_id] = fact.rank
-        if fact.const_value is not None:
-            self._expr_constants[fact.node_id] = fact.const_value
+        if fact.guarded_type is not None:
+            self._expr_guarded_types[fact.node_id] = fact.guarded_type
+        elif fact.type_expr is not None:
+            self._expr_guarded_types[fact.node_id] = self._wrap_single_guard_value(
+                fact.guard, fact.type_expr
+            )
+        if fact.guarded_shape is not None:
+            self._expr_guarded_shapes[fact.node_id] = fact.guarded_shape
+        elif fact.guarded_rank is not None:
+            gr = fact.guarded_rank
+            self._expr_guarded_shapes[fact.node_id] = GuardedValue(
+                domain=gr.domain,
+                cases=tuple(
+                    GuardedCase(c.guard, self._rank_to_shape(c.value, c.guard), c.provenance)
+                    for c in gr.cases
+                ),
+                missing=gr.missing,
+                conflict=gr.conflict,
+                unknown=gr.unknown,
+                evidence=gr.evidence,
+            )
         else:
-            self._expr_constants.pop(fact.node_id, None)
+            self._expr_guarded_shapes[fact.node_id] = self._wrap_single_guard_value(
+                fact.guard, self._rank_to_shape(fact.rank, fact.guard)
+            )
+        if fact.guarded_constant is not None:
+            self._expr_guarded_constants[fact.node_id] = fact.guarded_constant
+        elif fact.const_value is not None:
+            self._expr_guarded_constants[fact.node_id] = self._wrap_single_guard_value(
+                fact.guard, fact.const_value
+            )
+        else:
+            self._expr_guarded_constants.pop(fact.node_id, None)
 
     def solved_expr(self, node_id: NodeID) -> SolvedExprFact | None:
         self._require_open_read()
@@ -2816,29 +2868,19 @@ class SemanticBuilder:
         self._require_open_read()
         return tuple(self._param_values.items())
 
-    def expr_types(self) -> tuple[tuple[NodeID, IntrinsicTypeExpr], ...]:
-        self._require_open_read()
-        return tuple(self._expr_types.items())
-
-    def expr_ranks(self) -> tuple[tuple[NodeID, int], ...]:
-        self._require_open_read()
-        return tuple(self._expr_ranks.items())
-
     def expr_guarded_types(self) -> tuple[tuple[NodeID, GuardedValue[TypeExpr]], ...]:
         self._require_open_read()
-        return tuple((node, fact.guarded_type) for node, fact in self._solved_exprs.items()
-                     if fact.guarded_type is not None)
+        return tuple(self._expr_guarded_types.items())
 
-    def expr_guarded_ranks(self) -> tuple[tuple[NodeID, GuardedValue[int]], ...]:
+    def expr_guarded_shapes(self) -> tuple[tuple[NodeID, GuardedValue[ShapeState]], ...]:
         self._require_open_read()
-        return tuple((node, fact.guarded_rank) for node, fact in self._solved_exprs.items()
-                     if fact.guarded_rank is not None)
+        return tuple(self._expr_guarded_shapes.items())
 
-    def expr_constants(
+    def expr_guarded_constants(
         self,
-    ) -> tuple[tuple[NodeID, SemanticConstValue], ...]:
+    ) -> tuple[tuple[NodeID, GuardedValue[SemanticConstValue]], ...]:
         self._require_open_read()
-        return tuple(self._expr_constants.items())
+        return tuple(self._expr_guarded_constants.items())
 
     def add_bound_declaration(self, entity_id: EntityID, decl: BoundDeclaration) -> None:
         self._require_open_write("entities")

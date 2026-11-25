@@ -75,6 +75,7 @@ from src.cpp_ir.nodes import (
     CppWriteStmt,
 )
 from src.hir.bound_program import BoundProgram
+from src.lowering.bound_guards import expr_rank_in_domain, expr_type_in_domain
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import (
     UnsupportedConstructError,
@@ -630,7 +631,7 @@ def _lower_declaration(
                     resolved_init = lower_bound_expr(
                         program, init_nid, int_width, real_width, optional_bindings=state.optional_bindings
                     )
-                    is_scalar_fill = program.expr_rank(init_nid) == 0
+                    is_scalar_fill = expr_rank_in_domain(program, init_nid) == 0
                     break
             cached_init.append((resolved_init, is_scalar_fill))
             return resolved_init, is_scalar_fill
@@ -1091,7 +1092,7 @@ def _lower_do_loop(
 
 
 def _node_is_character_expr(program: BoundProgram, node_id: NodeID) -> bool:
-    texpr = program.expr_type(node_id)
+    texpr = expr_type_in_domain(program, node_id)
     if isinstance(texpr, IntrinsicTypeExpr) and texpr.category is IntrinsicCategory.CHARACTER:
         return True
     bnode = program.node(node_id)
@@ -1312,7 +1313,7 @@ def _lower_where_elem(
     force_hoist_names: frozenset[str] = frozenset(),
 ) -> tuple[CppExpression, CppExpression | None]:
     """Lower an expression inside WHERE to an element-wise expression and optional size owner."""
-    rank = program.expr_rank(nid)
+    rank = expr_rank_in_domain(program, nid)
     lvars = state.local_vars or None
     if rank == 0:
         expr = lower_bound_expr(
@@ -1376,7 +1377,7 @@ def _lower_where_elem(
 
     state.where_tmp_counter += 1
     tmp_name = f"_f2c_wtmp_{state.where_tmp_counter}"
-    nt = program.expr_type(nid)
+    nt = expr_type_in_domain(program, nid)
     if nt is not None:
         from src.cpp_ir.emitter import emit_type
         from src.type_mapping import arr_type_name
@@ -1652,7 +1653,7 @@ def _is_associate_lvalue_target(program: BoundProgram, anode: SourceNode, tgt_id
     if ttag == "FunctionCall":
         bnode = program.node(tgt_id)
         if isinstance(bnode.records, tuple) and any(isinstance(r, ReferenceID) for r in bnode.records):
-            return program.expr_rank(tgt_id) == 0
+            return expr_rank_in_domain(program, tgt_id) == 0
         return False
     return False
 
@@ -1755,7 +1756,7 @@ def _resolve_alloc_item_target(
             base_f = source_single_field(t_syn, "target")
             mem_name = source_scalar_str(t_syn, "member").strip().lower()
             if isinstance(base_f, SourceChild):
-                base_t = program.expr_type(base_f.node_id)
+                base_t = expr_type_in_domain(program, base_f.node_id)
                 if isinstance(base_t, DerivedTypeExpr):
                     ly = program.type_layout(base_t.type_id)
                     for mgv in ly.members:
@@ -1850,7 +1851,7 @@ def _lower_allocate(
         if opt_node is not None
         else None
     )
-    opt_is_array = opt_node is not None and program.expr_rank(opt_node) > 0
+    opt_is_array = opt_node is not None and expr_rank_in_domain(program, opt_node) > 0
     source_copy = isinstance(src_f, SourceChild) and opt_cpp is not None
 
     # Statement-level length selector (e.g., ALLOCATE(CHARACTER(LEN=n) :: str))
@@ -1947,7 +1948,7 @@ def _lower_allocate(
 
         is_mold = isinstance(mold_f, SourceChild) and opt_cpp is not None and not source_copy
         if is_mold and opt_cpp is not None and (is_poly_scalar or is_poly_array):
-            mold_t = program.expr_type(opt_node) if opt_node is not None else None
+            mold_t = expr_type_in_domain(program, opt_node) if opt_node is not None else None
             if is_poly_scalar and isinstance(mold_t, UnlimitedPolymorphicTypeExpr):
                 _emit_resize(CppFunctionCall(name=class_descriptor_mould_from_poly_fn_name(), args=[tgt_expr, opt_cpp]))
             else:
@@ -2060,7 +2061,7 @@ def _lower_nullify(
             program, item.node_id, int_width, real_width,
             is_lhs=True, optional_bindings=state.optional_bindings,
         )
-        if program.expr_rank(item.node_id) > 0:
+        if expr_rank_in_domain(program, item.node_id) > 0:
             stmts.append(CppExprStmt(expr_obj=CppMethodCall(target=lhs, method="nullify", args=[])))
         else:
             stmts.append(CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=CppLiteral(value="nullptr"))))
@@ -2082,7 +2083,7 @@ def _lower_pointer_assignment(
         program, tgt_f.node_id, int_width, real_width,
         is_lhs=True, optional_bindings=state.optional_bindings,
     )
-    lhs_rank = program.expr_rank(tgt_f.node_id)
+    lhs_rank = expr_rank_in_domain(program, tgt_f.node_id)
 
     val_node = program.node(val_f.node_id)
     val_syn = val_node.syntax.source
@@ -2141,7 +2142,7 @@ def _lower_pointer_assignment(
         return [CppExprStmt(expr_obj=CppMethodCall(target=lhs, method="bind_to", args=[rhs]))]
 
     # Scalar pointer assignment
-    lhs_t = program.expr_type(tgt_f.node_id)
+    lhs_t = expr_type_in_domain(program, tgt_f.node_id)
     if isinstance(lhs_t, IntrinsicTypeExpr) and lhs_t.category is IntrinsicCategory.CHARACTER:
         if isinstance(lhs_t.character_length, DeferredCharacterLength):
             return [CppExprStmt(expr_obj=CppMethodCall(target=lhs, method="bind_to", args=[rhs]))]
@@ -2388,7 +2389,7 @@ def lower_bound_stmt(
                     )
                     for _kw, nid in actual_pairs
                 ]
-                recv_type = program.expr_type(called_via_fld.node_id)
+                recv_type = expr_type_in_domain(program, called_via_fld.node_id)
                 via_ptr = isinstance(recv_type, DerivedTypeExpr) and recv_type.polymorphic
                 if not via_ptr:
                     recv_bnode = program.node(called_via_fld.node_id)
@@ -2435,7 +2436,7 @@ def lower_bound_stmt(
                     call_args = [
                         (
                             CppMethodCall(target=a, method="data")
-                            if program.expr_rank(nid) > 0
+                            if expr_rank_in_domain(program, nid) > 0
                             else CppUnaryOp(op="&", operand=a)
                         )
                         for nid, a in zip(actual_nodes, call_args)
@@ -2523,10 +2524,10 @@ def lower_bound_stmt(
                     )
                 ]
             else:
-                lt_a = program.expr_type(tgt.node_id)
-                rt_a = program.expr_type(val.node_id)
-                lr_a = program.expr_rank(tgt.node_id)
-                rr_a = program.expr_rank(val.node_id)
+                lt_a = expr_type_in_domain(program, tgt.node_id)
+                rt_a = expr_type_in_domain(program, val.node_id)
+                lr_a = expr_rank_in_domain(program, tgt.node_id)
+                rr_a = expr_rank_in_domain(program, val.node_id)
                 if (
                     isinstance(lt_a, IntrinsicTypeExpr)
                     and lt_a.category is not IntrinsicCategory.CHARACTER
@@ -2768,9 +2769,9 @@ def lower_bound_stmt(
                 fmt_expr_c = lower_bound_expr(
                     program, fmt_expr_f.node_id, int_width, real_width, optional_bindings=active_state.optional_bindings
                 )
-                ft = program.expr_type(fmt_expr_f.node_id)
+                ft = expr_type_in_domain(program, fmt_expr_f.node_id)
                 fmt_expr_is_char = isinstance(ft, IntrinsicTypeExpr) and ft.category is IntrinsicCategory.CHARACTER
-                fmt_expr_is_array = program.expr_rank(fmt_expr_f.node_id) > 0
+                fmt_expr_is_array = expr_rank_in_domain(program, fmt_expr_f.node_id) > 0
             raw_fmt = source_scalar_str(syntax, "fmt", "").strip()
             if io_plan is not None and io_plan.resolved_format_text:
                 cpp_fmt = _fortran_fmt_to_cpp(io_plan.resolved_format_text)
@@ -2792,7 +2793,7 @@ def lower_bound_stmt(
                 ifile_e = lower_bound_expr(
                     program, ifile_f.node_id, int_width, real_width, optional_bindings=active_state.optional_bindings
                 )
-                ifile_t = program.expr_type(ifile_f.node_id)
+                ifile_t = expr_type_in_domain(program, ifile_f.node_id)
                 if isinstance(ifile_t, IntrinsicTypeExpr) and ifile_t.category is IntrinsicCategory.CHARACTER:
                     if isinstance(ifile_e, CppSubstringRef):
                         if io_type == "READ":
@@ -2803,7 +2804,7 @@ def lower_bound_stmt(
                             internal_file_hi = ifile_e.hi
                     else:
                         internal_file_name = ifile_e.render()
-                        internal_file_array = program.expr_rank(ifile_f.node_id) > 0
+                        internal_file_array = expr_rank_in_domain(program, ifile_f.node_id) > 0
                 else:
                     cpp_unit = ifile_e.render()
             elif source_scalar_str(syntax, "internal_file"):
@@ -2908,7 +2909,7 @@ def lower_bound_stmt(
                         )
                         item_e = CppVariableRef(name=tmp_name)
                     item_exprs.extend(
-                        _expand_io_expr(item_e, program.expr_type(item.node_id), program.expr_rank(item.node_id))
+                        _expand_io_expr(item_e, expr_type_in_domain(program, item.node_id), expr_rank_in_domain(program, item.node_id))
                     )
 
             rec_str = _io_spec_var_name("rec") or None
@@ -3018,7 +3019,7 @@ def lower_bound_stmt(
             local_vars=active_state.local_vars or None,
             optional_bindings=active_state.optional_bindings,
         )
-        sel_rank = program.expr_rank(sel_fld.node_id)
+        sel_rank = expr_rank_in_domain(program, sel_fld.node_id)
         assoc_name = source_scalar_str(syntax, "name").strip().lower()
         if not assoc_name:
             sel_src = program.node(sel_fld.node_id).syntax.source
@@ -3094,8 +3095,8 @@ def lower_bound_stmt(
         sel_expr = lower_bound_expr(
             program, sel_fld.node_id, int_width, real_width, optional_bindings=active_state.optional_bindings
         )
-        sel_t = program.expr_type(sel_fld.node_id)
-        sel_rank = program.expr_rank(sel_fld.node_id)
+        sel_t = expr_type_in_domain(program, sel_fld.node_id)
+        sel_rank = expr_rank_in_domain(program, sel_fld.node_id)
         assoc_name = source_scalar_str(syntax, "name").strip().lower()
         if not assoc_name:
             sel_src = program.node(sel_fld.node_id).syntax.source

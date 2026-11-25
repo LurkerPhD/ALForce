@@ -10,8 +10,9 @@ from src.cpp_ir.expressions import CppExpression, CppPreprocessorArgArm, CppPrep
 from src.cpp_ir.nodes import (CppFunction, CppParam, CppPreprocessorArm, CppPreprocessorChoice,
                               CppPreprocessorFunctionArm, CppPreprocessorParamArm, CppStatement)
 from src.hir.bound_program import BoundProgram
-from src.hir.guards import GuardArena, Proof
-from src.hir.semantic_values import GuardID, OriginID
+from src.hir.guards import GuardArena, Proof, select_guarded_case
+from src.hir.semantic_plans import NoShape, ShapeSpec, ShapeState
+from src.hir.semantic_values import GuardID, NodeID, OriginID, SemanticConstValue, TypeExpr
 from src.hir.source_model import ArmID
 
 _T = TypeVar("_T")
@@ -112,3 +113,76 @@ def guarded_argument(program: BoundProgram, arena: GuardArena, domain: GuardID,
     if all(arm.expr is None for arm in result):
         return None
     return CppPreprocessorArgChoice(arms=result, end_directive=program.end_directive(origin))
+
+
+def shape_state_rank(
+    shape: ShapeState,
+    guard: GuardID | None = None,
+    arena: GuardArena | None = None,
+) -> int:
+    """Return the scalar/array rank for *shape*, resolving guarded ranks when needed."""
+    if isinstance(shape, NoShape):
+        return 0
+    if isinstance(shape, ShapeSpec):
+        if guard is not None and arena is not None:
+            return select_guarded_case(shape.rank, guard, arena)
+        vals = {case.value for case in shape.rank.cases}
+        if len(vals) == 1:
+            return next(iter(vals))
+        raise ValueError("ambiguous guarded ShapeSpec rank without active guard")
+    return 0
+
+
+def expr_type_in_domain(
+    program: BoundProgram,
+    node_id: NodeID,
+    guard: GuardID | None = None,
+    arena: GuardArena | None = None,
+) -> TypeExpr | None:
+    """Read the guarded TypeExpr for *node_id* (exact under *guard* or uniform across arms)."""
+    gv = program.expr_guarded_type(node_id)
+    if gv is None or not gv.cases:
+        return None
+    if guard is not None and arena is not None:
+        return select_guarded_case(gv, guard, arena)
+    vals = {case.value for case in gv.cases}
+    if len(vals) == 1:
+        return next(iter(vals))
+    return None
+
+
+def expr_rank_in_domain(
+    program: BoundProgram,
+    node_id: NodeID,
+    guard: GuardID | None = None,
+    arena: GuardArena | None = None,
+) -> int:
+    """Read the guarded rank for *node_id* from expr_guarded_shapes."""
+    gv = program.expr_guarded_shape(node_id)
+    if gv is None or not gv.cases:
+        return 0
+    if guard is not None and arena is not None:
+        shape = select_guarded_case(gv, guard, arena)
+        return shape_state_rank(shape, guard, arena)
+    ranks = {shape_state_rank(case.value) for case in gv.cases}
+    if len(ranks) == 1:
+        return next(iter(ranks))
+    return 0
+
+
+def expr_const_in_domain(
+    program: BoundProgram,
+    node_id: NodeID,
+    guard: GuardID | None = None,
+    arena: GuardArena | None = None,
+) -> SemanticConstValue | None:
+    """Read the guarded SemanticConstValue for *node_id* from expr_guarded_constants."""
+    gv = program.expr_guarded_constant(node_id)
+    if gv is None or not gv.cases:
+        return None
+    if guard is not None and arena is not None:
+        return select_guarded_case(gv, guard, arena)
+    vals = {case.value for case in gv.cases}
+    if len(vals) == 1:
+        return next(iter(vals))
+    return None

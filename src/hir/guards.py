@@ -7,11 +7,12 @@ import hashlib
 import itertools
 import operator
 import re
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import Mapping
+from typing import TypeVar
 
-from src.hir.semantic_values import GuardExpressionPart, GuardID
+from src.hir.semantic_values import GuardExpressionPart, GuardedValue, GuardID
 from src.hir.source_model import (
     GuardAtomRecord, GuardDomainSnapshot, GuardGroupRecord,
 )
@@ -587,3 +588,35 @@ def _eval_cpp_ast(node: ast.AST) -> int | bool:
         return bool(_CPP_BINOPS[type(node.ops[0])](
             _eval_cpp_ast(node.left), _eval_cpp_ast(node.comparators[0])))
     raise ValueError("unsupported CPP integer expression")
+
+
+_T = TypeVar("_T")
+
+
+def iter_guarded_cases(
+    gv: GuardedValue[_T],
+    active_guard: GuardID,
+    arena: GuardArena,
+) -> Iterator[tuple[GuardID, _T]]:
+    """Yield (intersected_guard, value) for every case satisfiable under *active_guard*."""
+    for case in gv.cases:
+        combined = arena.and_(case.guard, active_guard)
+        if arena.satisfiable(combined) is not Proof.NO:
+            yield combined, case.value
+
+
+def select_guarded_case(
+    gv: GuardedValue[_T],
+    active_guard: GuardID,
+    arena: GuardArena,
+) -> _T:
+    """Return the unique value of *gv* active under *active_guard*, or raise ValueError."""
+    matched: list[_T] = []
+    for _g, val in iter_guarded_cases(gv, active_guard, arena):
+        if val not in matched:
+            matched.append(val)
+    if len(matched) != 1:
+        raise ValueError(
+            f"expected 1 active guarded case under {active_guard}, found {len(matched)}"
+        )
+    return matched[0]

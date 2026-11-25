@@ -15,6 +15,7 @@ from src.abi.names import (
     real_cast_type_name,
 )
 from src.abi.types import type_to_string
+from src.lowering.bound_guards import expr_const_in_domain, expr_rank_in_domain, expr_type_in_domain
 from src.cpp_ir.cpp_types import (
     CppArrayType,
     CppFundamentalType,
@@ -314,7 +315,7 @@ def cast_to_c_int_if_wide(
     int_width: int,
 ) -> CppExpression:
     """Cast 64-bit integer subscript/section bounds to C++ ``int`` for brace initializers."""
-    kw = explicit_kind_width(program.expr_type(node_id)) or int_width
+    kw = explicit_kind_width(expr_type_in_domain(program, node_id)) or int_width
     if kw > 4:
         return CppStaticCast(target_type="int", inner=expr)
     return expr
@@ -503,7 +504,7 @@ def lower_array_ref_or_call(
         tgt_syn = tgt_bnode.syntax.source
         tgt_st = tgt_syn.node_id.structural_path
         tgt_tag = str(tgt_st[1]) if len(tgt_st) > 1 else ""
-        if tgt_tag in ("ArrayRef", "FunctionCall") and program.expr_rank(base_target_id) == 0:
+        if tgt_tag in ("ArrayRef", "FunctionCall") and expr_rank_in_domain(program, base_target_id) == 0:
             tgt_ref_id = (
                 next((r for r in tgt_bnode.records if isinstance(r, ReferenceID)), None)
                 if isinstance(tgt_bnode.records, tuple)
@@ -541,9 +542,9 @@ def lower_array_ref_or_call(
                     module_name=np.module_name,
                 )
 
-        const_sub = program.expr_constant(node_id)
+        const_sub = expr_const_in_domain(program, node_id)
         if const_sub is not None and not isinstance(const_sub, ConstArrayValue):
-            return lower_const_scalar(const_sub, program.expr_type(node_id), real_width)
+            return lower_const_scalar(const_sub, expr_type_in_domain(program, node_id), real_width)
         parent = lower_expr(program, base_target_id, int_width, real_width, local_vars)
         if (
             isinstance(parent, CppStringLiteral)
@@ -642,7 +643,7 @@ def lower_array_ref_or_call(
         specs = [(False, aid, None, None, None) for _kw, aid in actuals]
 
     has_vector = any(
-        (not is_rng and expr_id is not None and program.expr_rank(expr_id) > 0)
+        (not is_rng and expr_id is not None and expr_rank_in_domain(program, expr_id) > 0)
         for is_rng, expr_id, _lo, _hi, _st in specs
     )
     has_range = any(is_rng for is_rng, _e, _lo, _hi, _st in specs)
@@ -741,7 +742,7 @@ def lower_array_ref_or_call(
         for dim_idx, (is_rng, expr_id, lo_id, hi_id, step_id) in enumerate(specs):
             if not is_rng and expr_id is not None:
                 sel_e = lower_expr(program, expr_id, int_width, real_width, local_vars)
-                if program.expr_rank(expr_id) == 0:
+                if expr_rank_in_domain(program, expr_id) == 0:
                     sel_e = cast_to_c_int_if_wide(program, expr_id, sel_e, int_width)
                 selectors.append(sel_e)
             else:
@@ -900,12 +901,12 @@ def lower_array_constructor(
     local_vars: Mapping[str, str] | None = None,
 ) -> CppExpression:
     """Lower ArrayConstructor into typed f2c::array<T, 1> or f2c::ac_values<T>."""
-    elem_t = program.expr_type(node_id)
+    elem_t = expr_type_in_domain(program, node_id)
     val_nodes = [
         it.node_id for it in source_field(syntax, "values") if isinstance(it, SourceChild)
     ]
     if elem_t is None and val_nodes:
-        elem_t = program.expr_type(val_nodes[0])
+        elem_t = expr_type_in_domain(program, val_nodes[0])
     elem_cpp_t = (
         type_expr_to_cpp(elem_t, int_width, real_width, program=program)
         if elem_t is not None
@@ -916,7 +917,7 @@ def lower_array_constructor(
 
     has_dynamic_piece = any(
         str(program.node(vn).syntax.source.node_id.structural_path[1]) == "ImpliedDo"
-        or program.expr_rank(vn) > 0
+        or expr_rank_in_domain(program, vn) > 0
         for vn in val_nodes
         if len(program.node(vn).syntax.source.node_id.structural_path) > 1
     )
@@ -949,7 +950,7 @@ def lower_array_constructor(
     rendered_elems: list[CppExpression] = []
     for vn in val_nodes:
         e_expr = lower_expr(program, vn, int_width, real_width, local_vars)
-        vt = program.expr_type(vn)
+        vt = expr_type_in_domain(program, vn)
         if has_type_spec and isinstance(elem_t, IntrinsicTypeExpr):
             if elem_t.category is IntrinsicCategory.CHARACTER and isinstance(elem_cpp_t, CppStringType):
                 e_expr = CppFunctionCall(
@@ -1036,15 +1037,15 @@ def lower_array_or_elemental_call(
     """Lower array-transform/reduction/inquiry calls and array-argument elemental calls."""
     if fn_name in ("LEN", "PRESENT"):
         return None
-    res_type = result_type_override or program.expr_type(node_id)
+    res_type = result_type_override or expr_type_in_domain(program, node_id)
     res_kw = explicit_kind_width(res_type)
-    res_rank = result_rank_override if result_rank_override is not None else program.expr_rank(node_id)
+    res_rank = result_rank_override if result_rank_override is not None else expr_rank_in_domain(program, node_id)
 
-    def argument_type(argument: NodeID) -> IntrinsicTypeExpr | None:
-        return (argument_type_overrides or {}).get(argument, program.expr_type(argument))
+    def argument_type(argument: NodeID) -> TypeExpr | None:
+        return (argument_type_overrides or {}).get(argument, expr_type_in_domain(program, argument))
 
     def argument_rank(argument: NodeID) -> int:
-        return (argument_rank_overrides or {}).get(argument, program.expr_rank(argument))
+        return (argument_rank_overrides or {}).get(argument, expr_rank_in_domain(program, argument))
 
     if fn_name == "RESHAPE":
         bound_rs = _bind_dummy_order(actuals, ("source", "shape", "pad", "order"))

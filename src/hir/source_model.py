@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum
 import hashlib
@@ -1747,3 +1747,89 @@ def validate_legacy_hir_field_inventory(
             "legacy HIR inventory mismatch: "
             f"unregistered={missing}, stale={stale}, field_mismatch={changed}"
         )
+
+
+SOURCE_CONSTRUCT_BODY_FIELDS: Mapping[str, tuple[str, ...]] = MappingProxyType({
+    "IfBlock": ("then_body", "else_if_blocks", "else_body"),
+    "DoLoop": ("body",),
+    "SelectCase": ("cases", "default_body"),
+    "SelectType": ("branches", "default_body"),
+    "WhereConstruct": ("body", "elsewhere_body"),
+    "ForallConstruct": ("body",),
+    "BlockConstruct": ("unit_body", "body"),
+    "AssociateConstruct": ("body",),
+})
+
+
+def _iter_branch_body_items(
+    construct_tag: str,
+    field_name: str,
+    item: object,
+) -> Iterator[object]:
+    """Extract statement-body items from structured construct branch containers."""
+    if isinstance(item, SourceChoice):
+        for alt in item.alternatives:
+            for sub in alt.items:
+                yield from _iter_branch_body_items(construct_tag, field_name, sub)
+        return
+    if isinstance(item, SourceFieldValueChoice):
+        for val_alt in item.alternatives:
+            yield from _iter_branch_body_items(construct_tag, field_name, val_alt.value)
+        return
+    if construct_tag == "SelectType" and field_name == "branches":
+        if isinstance(item, SourceMappingValue):
+            for entry in item.entries:
+                if entry.key == "body":
+                    yield entry.value
+        elif isinstance(item, SourceSequenceValue):
+            for seq_sub in item.items:
+                yield from _iter_branch_body_items(construct_tag, field_name, seq_sub)
+        return
+    if ((construct_tag == "SelectCase" and field_name == "cases")
+            or (construct_tag == "WhereConstruct" and field_name == "elsewhere_body")):
+        if isinstance(item, SourceSequenceValue) and len(item.items) >= 2:
+            yield item.items[1]
+        return
+    yield item
+
+
+def iter_source_nested_stmt_ids(
+    item: object,
+    get_node: Callable[[NodeID], SourceNode | None],
+) -> Iterator[NodeID]:
+    """Yield every nested statement/construct NodeID under *item* using SOURCE_CONSTRUCT_BODY_FIELDS."""
+    if isinstance(item, SourceChild):
+        nid = item.node_id
+        node = get_node(nid)
+        if node is None:
+            return
+        yield nid
+        st = node.node_id.structural_path
+        tag = str(st[1]) if len(st) > 1 else ""
+        body_fields = SOURCE_CONSTRUCT_BODY_FIELDS.get(tag, ())
+        if not body_fields:
+            return
+        field_map = {fld.name.value: fld.items for fld in node.fields}
+        for fname in body_fields:
+            for sub in field_map.get(fname, ()):
+                if ((tag == "SelectCase" and fname == "cases")
+                        or (tag == "WhereConstruct" and fname == "elsewhere_body")
+                        or (tag == "SelectType" and fname == "branches")):
+                    for body_sub in _iter_branch_body_items(tag, fname, sub):
+                        yield from iter_source_nested_stmt_ids(body_sub, get_node)
+                else:
+                    yield from iter_source_nested_stmt_ids(sub, get_node)
+        return
+    if isinstance(item, SourceChoice):
+        for alt in item.alternatives:
+            for sub in alt.items:
+                yield from iter_source_nested_stmt_ids(sub, get_node)
+    elif isinstance(item, SourceFieldValueChoice):
+        for val_alt in item.alternatives:
+            yield from iter_source_nested_stmt_ids(val_alt.value, get_node)
+    elif isinstance(item, SourceSequenceValue):
+        for seq_sub in item.items:
+            yield from iter_source_nested_stmt_ids(seq_sub, get_node)
+    elif isinstance(item, SourceUnitBodySyntax):
+        for body_item in item.source_order:
+            yield from iter_source_nested_stmt_ids(body_item.child, get_node)

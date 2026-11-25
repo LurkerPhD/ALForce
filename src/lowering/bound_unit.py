@@ -36,6 +36,7 @@ from src.hir.source_model import (
 from src.lowering.bound_array import decl_cpp_type, type_expr_to_cpp
 from src.lowering.bound_context import EmissionContext
 from src.lowering.bound_expr import lower_bound_expr, lower_scalar_const_value
+from src.lowering.bound_guards import expr_const_in_domain
 from src.lowering.bound_proc import lower_bound_internal_lambdas, lower_bound_procedure
 from src.lowering.bound_stmt import (
     BoundLoweringState,
@@ -683,7 +684,7 @@ def lower_bound_program(
                     init_val = comp_decls[0].initializer.cases[0].value
                     if isinstance(init_val, Initializer) and init_val.source_nodes:
                         init_nid = init_val.source_nodes[0]
-                        cval = program.expr_constant(init_nid)
+                        cval = expr_const_in_domain(program, init_nid)
                         if isinstance(cval, ScalarConstValue):
                             init_expr = lower_scalar_const_value(cval, comp_t, real_width)
                         else:

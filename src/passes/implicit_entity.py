@@ -328,7 +328,8 @@ def _collect_designators_in_node(
                         if e.key == "body":
                             _walk_sel_item(e.value)
 
-            for fld_name in ("branches", "default_body"):
+            from src.hir.source_model import SOURCE_CONSTRUCT_BODY_FIELDS
+            for fld_name in SOURCE_CONSTRUCT_BODY_FIELDS["SelectType"]:
                 for item in source_field(node, fld_name):
                     _walk_sel_item(item)
             return

@@ -17,6 +17,7 @@ from src.hir.semantic_plans import (
     LifecyclePlan,
     NamePlan,
     ProcedurePlan,
+    ShapeState,
     StatementFunctionPlan,
     StoragePlan,
     TypeLayout,
@@ -28,7 +29,6 @@ from src.hir.semantic_values import (
     FileID,
     GuardedValue,
     GuardID,
-    IntrinsicTypeExpr,
     NodeID,
     OriginID,
     PlanFamily,
@@ -200,11 +200,9 @@ class BoundProgram:
         default_factory=lambda: GuardDomainSnapshot(14, (), (), (), ())
     )
     constant_values: tuple[tuple[EntityID, GuardedValue[SemanticConstValue]], ...] = ()
-    expr_types: tuple[tuple[NodeID, IntrinsicTypeExpr], ...] = ()
-    expr_constants: tuple[tuple[NodeID, SemanticConstValue], ...] = ()
-    expr_ranks: tuple[tuple[NodeID, int], ...] = ()
     expr_guarded_types: tuple[tuple[NodeID, GuardedValue[TypeExpr]], ...] = ()
-    expr_guarded_ranks: tuple[tuple[NodeID, GuardedValue[int]], ...] = ()
+    expr_guarded_shapes: tuple[tuple[NodeID, GuardedValue[ShapeState]], ...] = ()
+    expr_guarded_constants: tuple[tuple[NodeID, GuardedValue[SemanticConstValue]], ...] = ()
     external_file_ids: tuple[FileID, ...] = ()
     _node_map: dict[NodeID, BoundNode] = field(init=False, repr=False, compare=False)
     _entity_map: dict[EntityID, BoundEntity] = field(init=False, repr=False, compare=False)
@@ -220,13 +218,11 @@ class BoundProgram:
     _constant_value_map: dict[EntityID, GuardedValue[SemanticConstValue]] = field(
         init=False, repr=False, compare=False
     )
-    _expr_type_map: dict[NodeID, IntrinsicTypeExpr] = field(init=False, repr=False, compare=False)
-    _expr_constant_map: dict[NodeID, SemanticConstValue] = field(
+    _expr_guarded_type_map: dict[NodeID, GuardedValue[TypeExpr]] = field(init=False, repr=False, compare=False)
+    _expr_guarded_shape_map: dict[NodeID, GuardedValue[ShapeState]] = field(init=False, repr=False, compare=False)
+    _expr_guarded_constant_map: dict[NodeID, GuardedValue[SemanticConstValue]] = field(
         init=False, repr=False, compare=False
     )
-    _expr_rank_map: dict[NodeID, int] = field(init=False, repr=False, compare=False)
-    _expr_guarded_type_map: dict[NodeID, GuardedValue[TypeExpr]] = field(init=False, repr=False, compare=False)
-    _expr_guarded_rank_map: dict[NodeID, GuardedValue[int]] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         node_map: dict[NodeID, BoundNode] = {}
@@ -260,11 +256,9 @@ class BoundProgram:
         object.__setattr__(self, "_arm_directive_map", arm_dir_map)
         object.__setattr__(self, "_end_directive_map", end_dir_map)
         object.__setattr__(self, "_constant_value_map", dict(self.constant_values))
-        object.__setattr__(self, "_expr_type_map", dict(self.expr_types))
-        object.__setattr__(self, "_expr_constant_map", dict(self.expr_constants))
-        object.__setattr__(self, "_expr_rank_map", dict(self.expr_ranks))
         object.__setattr__(self, "_expr_guarded_type_map", dict(self.expr_guarded_types))
-        object.__setattr__(self, "_expr_guarded_rank_map", dict(self.expr_guarded_ranks))
+        object.__setattr__(self, "_expr_guarded_shape_map", dict(self.expr_guarded_shapes))
+        object.__setattr__(self, "_expr_guarded_constant_map", dict(self.expr_guarded_constants))
 
     def node(self, node_id: NodeID) -> BoundNode:
         found = self._node_map.get(node_id)
@@ -340,22 +334,16 @@ class BoundProgram:
     ) -> GuardedValue[SemanticConstValue] | None:
         return self._constant_value_map.get(entity_id)
 
-    def expr_type(self, node_id: NodeID) -> IntrinsicTypeExpr | None:
-        return self._expr_type_map.get(node_id)
-
     def expr_guarded_type(self, node_id: NodeID) -> GuardedValue[TypeExpr] | None:
         return self._expr_guarded_type_map.get(node_id)
 
-    def expr_constant(
+    def expr_guarded_shape(self, node_id: NodeID) -> GuardedValue[ShapeState] | None:
+        return self._expr_guarded_shape_map.get(node_id)
+
+    def expr_guarded_constant(
         self, node_id: NodeID
-    ) -> SemanticConstValue | None:
-        return self._expr_constant_map.get(node_id)
-
-    def expr_rank(self, node_id: NodeID) -> int:
-        return self._expr_rank_map.get(node_id, 0)
-
-    def expr_guarded_rank(self, node_id: NodeID) -> GuardedValue[int] | None:
-        return self._expr_guarded_rank_map.get(node_id)
+    ) -> GuardedValue[SemanticConstValue] | None:
+        return self._expr_guarded_constant_map.get(node_id)
 
     def procedure_plan_for_node(self, unit_node_id: NodeID) -> ProcedurePlan | None:
         bnode = self.node(unit_node_id)
@@ -422,20 +410,14 @@ def validate_and_seal(builder: Any) -> BoundProgram:
     constant_values = (
         copy.deepcopy(builder.param_values()) if hasattr(builder, "param_values") else ()
     )
-    expr_types = (
-        copy.deepcopy(builder.expr_types()) if hasattr(builder, "expr_types") else ()
-    )
-    expr_constants = (
-        copy.deepcopy(builder.expr_constants()) if hasattr(builder, "expr_constants") else ()
-    )
-    expr_ranks = (
-        copy.deepcopy(builder.expr_ranks()) if hasattr(builder, "expr_ranks") else ()
-    )
     expr_guarded_types = (
         copy.deepcopy(builder.expr_guarded_types()) if hasattr(builder, "expr_guarded_types") else ()
     )
-    expr_guarded_ranks = (
-        copy.deepcopy(builder.expr_guarded_ranks()) if hasattr(builder, "expr_guarded_ranks") else ()
+    expr_guarded_shapes = (
+        copy.deepcopy(builder.expr_guarded_shapes()) if hasattr(builder, "expr_guarded_shapes") else ()
+    )
+    expr_guarded_constants = (
+        copy.deepcopy(builder.expr_guarded_constants()) if hasattr(builder, "expr_guarded_constants") else ()
     )
     guard_domain = copy.deepcopy(builder.guard_domain)
     builder.seal()
@@ -456,11 +438,9 @@ def validate_and_seal(builder: Any) -> BoundProgram:
         conditional_groups=conditional_groups,
         guard_domain=guard_domain,
         constant_values=constant_values,
-        expr_types=expr_types,
-        expr_constants=expr_constants,
-        expr_ranks=expr_ranks,
         expr_guarded_types=expr_guarded_types,
-        expr_guarded_ranks=expr_guarded_ranks,
+        expr_guarded_shapes=expr_guarded_shapes,
+        expr_guarded_constants=expr_guarded_constants,
         external_file_ids=(
             copy.deepcopy(builder.external_file_ids())
             if hasattr(builder, "external_file_ids")

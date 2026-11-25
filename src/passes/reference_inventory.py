@@ -97,7 +97,8 @@ def _collect_refs_recursive(
                     if e.key == "body":
                         _visit_select_item(e.value)
 
-        for fld_name in ("branches", "default_body"):
+        from src.hir.source_model import SOURCE_CONSTRUCT_BODY_FIELDS
+        for fld_name in SOURCE_CONSTRUCT_BODY_FIELDS["SelectType"]:
             for b_item in source_field(node, fld_name):
                 _visit_select_item(b_item)
         return

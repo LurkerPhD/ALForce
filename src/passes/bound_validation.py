@@ -179,8 +179,10 @@ def validate_bound_program(
             raise BoundValidationError(f"incomplete or conflicting expression facts {node_id}")
     for node_id, type_facts in program.expr_guarded_types:
         validate_expr_facts(node_id, type_facts)
-    for node_id, rank_facts in program.expr_guarded_ranks:
-        validate_expr_facts(node_id, rank_facts)
+    for node_id, shape_facts in program.expr_guarded_shapes:
+        validate_expr_facts(node_id, shape_facts)
+    for node_id, const_facts in program.expr_guarded_constants:
+        validate_expr_facts(node_id, const_facts)
     for _plan_id, plan in program.operations:
         if isinstance(plan, ProcedurePlan):
             program.entity(plan.procedure)

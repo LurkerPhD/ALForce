@@ -591,8 +591,10 @@ def _iter_block_body_node_ids(builder: SemanticBuilder, block_node: SourceNode) 
             for seq_item in item.items:
                 walk(seq_item)
 
-    for item in source_field(block_node, "unit_body"):
-        walk(item)
+    from src.hir.source_model import SOURCE_CONSTRUCT_BODY_FIELDS
+    for b_fld in SOURCE_CONSTRUCT_BODY_FIELDS["BlockConstruct"]:
+        for item in source_field(block_node, b_fld):
+            walk(item)
     return out
 
 

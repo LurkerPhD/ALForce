@@ -157,6 +157,7 @@ class OperationPlanPass(Pass):
             return PassResult.failure(dc, partial_output=input_data)
 
         arena: GuardArena = builder.guard_arena()
+        true_guard = arena.true()
         decls_by_key = builder.scope_decls_by_key()
         op_index: dict[PlanID, AccessPlan | CallPlan | IntrinsicCallPlan | IOPlan] = {}
         write_index: dict[PlanID, WritePlanRecord] = {}
@@ -164,16 +165,25 @@ class OperationPlanPass(Pass):
         expr_type_map = dict(builder.expr_guarded_types())
         expr_shape_map = dict(builder.expr_guarded_shapes())
         expr_const_map = dict(builder.expr_guarded_constants())
+        b_decls_cache: dict[EntityID, tuple[Any, ...]] = {}
+        true_entity_info_cache: dict[EntityID, tuple[list[ShapeSpec], bool, bool]] = {}
+
+        def _get_b_decls(eid: EntityID) -> tuple[Any, ...]:
+            cached = b_decls_cache.get(eid)
+            if cached is None:
+                cached = builder.bound_declarations(eid)
+                b_decls_cache[eid] = cached
+            return cached
 
         def _expr_rank_for(nid: NodeID, g: GuardID) -> int:
             sgv = expr_shape_map.get(nid)
             if sgv is None:
                 return 0
             for sc in sgv.cases:
-                if arena.satisfiable(arena.and_(g, sc.guard)) is not Proof.NO:
+                if (g == true_guard and sc.guard == true_guard) or arena.satisfiable(arena.and_(g, sc.guard)) is not Proof.NO:
                     if isinstance(sc.value, ShapeSpec):
                         for rc in sc.value.rank.cases:
-                            if arena.satisfiable(arena.and_(g, rc.guard)) is not Proof.NO:
+                            if (g == true_guard and rc.guard == true_guard) or arena.satisfiable(arena.and_(g, rc.guard)) is not Proof.NO:
                                 return rc.value
                     return 0
             return 0
@@ -203,29 +213,57 @@ class OperationPlanPass(Pass):
             writ_cases: list[GuardedCase[bool]] = []
 
             for tcase in bref.targets.cases:
-                tguard = arena.and_(ref.guard, tcase.guard)
-                if arena.satisfiable(tguard) is Proof.NO:
-                    continue
+                if ref.guard == true_guard and tcase.guard == true_guard:
+                    tguard = true_guard
+                else:
+                    tguard = arena.and_(ref.guard, tcase.guard)
+                    if arena.satisfiable(tguard) is Proof.NO:
+                        continue
                 eid = tcase.value
-                b_decls = builder.bound_declarations(eid)
+                b_decls = _get_b_decls(eid)
                 ref_rank = _expr_rank_for(ref.node_id, tguard)
-                shape_specs = [
-                    c.value
-                    for decl in b_decls
-                    for c in decl.shape.cases
-                    if isinstance(c.value, ShapeSpec)
-                    and arena.satisfiable(arena.and_(tguard, c.guard)) is not Proof.NO
-                ]
-                is_desc = any(
-                    any(form.value is ShapeForm.ASSUMED_SHAPE for form in shape.form.cases)
-                    for shape in shape_specs
-                )
-                writable_flag = ref.is_write and not any(
-                    role.value.parameter
-                    for decl in b_decls
-                    for role in decl.role.cases
-                    if arena.satisfiable(arena.and_(tguard, role.guard)) is not Proof.NO
-                )
+                if tguard == true_guard:
+                    einfo = true_entity_info_cache.get(eid)
+                    if einfo is None:
+                        s_specs = [
+                            c.value
+                            for decl in b_decls
+                            for c in decl.shape.cases
+                            if isinstance(c.value, ShapeSpec)
+                            and (c.guard == true_guard or arena.satisfiable(c.guard) is not Proof.NO)
+                        ]
+                        d_flag = any(
+                            any(form.value is ShapeForm.ASSUMED_SHAPE for form in shape.form.cases)
+                            for shape in s_specs
+                        )
+                        p_flag = any(
+                            role.value.parameter
+                            for decl in b_decls
+                            for role in decl.role.cases
+                            if role.guard == true_guard or arena.satisfiable(role.guard) is not Proof.NO
+                        )
+                        einfo = (s_specs, d_flag, p_flag)
+                        true_entity_info_cache[eid] = einfo
+                    shape_specs, is_desc, is_param = einfo
+                    writable_flag = ref.is_write and not is_param
+                else:
+                    shape_specs = [
+                        c.value
+                        for decl in b_decls
+                        for c in decl.shape.cases
+                        if isinstance(c.value, ShapeSpec)
+                        and arena.satisfiable(arena.and_(tguard, c.guard)) is not Proof.NO
+                    ]
+                    is_desc = any(
+                        any(form.value is ShapeForm.ASSUMED_SHAPE for form in shape.form.cases)
+                        for shape in shape_specs
+                    )
+                    writable_flag = ref.is_write and not any(
+                        role.value.parameter
+                        for decl in b_decls
+                        for role in decl.role.cases
+                        if arena.satisfiable(arena.and_(tguard, role.guard)) is not Proof.NO
+                    )
                 dims: tuple[DimensionPlan, ...] = ()
                 comp_path: tuple[EntityID, ...] = ()
                 if ref_tag in ("MemberAccess", "MemberArrayRef"):

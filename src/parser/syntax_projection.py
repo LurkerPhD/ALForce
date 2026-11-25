@@ -758,6 +758,9 @@ def _project_ast_only_fast(
             lt: Any = None
             lr: Any = None
             lk: Any = None
+            ckp: Any = None
+            k_v: Any = None
+            kn_v: Any = None
             ok = True
             for f in fields:
                 fk = f.key
@@ -769,6 +772,12 @@ def _project_ast_only_fast(
                     lr = f.value
                 elif fk == "kind_syntax":
                     lk = f.value
+                elif fk == "character_kind_prefix":
+                    ckp = f.value
+                elif fk == "kind":
+                    k_v = f.value
+                elif fk == "kind_name":
+                    kn_v = f.value
                 else:
                     ok = False
                     break
@@ -776,11 +785,16 @@ def _project_ast_only_fast(
                     and lt.value not in ("COMPLEX", "DOUBLE_COMPLEX")
                     and type(lv) is SyntaxScalar
                     and (lk is None or type(lk) is NoKindSuffix)
+                    and (ckp is None or type(ckp) is NoKindSuffix)
+                    and (k_v is None or type(k_v) is SyntaxScalar)
+                    and (kn_v is None or type(kn_v) is SyntaxScalar)
                     and (lr is None or type(lr) is SyntaxAbsent or type(lr) is SyntaxScalar)):
                 res_lit = Literal(
                     value=lv.value,
                     lit_type=lt.value,
                     raw=cast(str, lr.value if type(lr) is SyntaxScalar else None),
+                    kind=(cast(int, k_v.value) if type(k_v) is SyntaxScalar else 0),
+                    kind_name=(cast(str, kn_v.value) if type(kn_v) is SyntaxScalar else ""),
                 )
                 if val.source_tokens:
                     sp = val.source_tokens[0].origin.source_span
@@ -919,6 +933,9 @@ def _project_ast_only_fast(
             tgt_v = None
             val_v: Any = None
             is_asg = False
+            lbl_v = 0
+            ln_v = 0
+            cl_v = 0
             ok = True
             for f in fields:
                 fk = f.key
@@ -928,14 +945,18 @@ def _project_ast_only_fast(
                     val_v = f.value
                 elif fk == "is_assign_stmt" and type(f.value) is SyntaxScalar:
                     is_asg = bool(f.value.value)
+                elif fk == "label" and type(f.value) is SyntaxScalar:
+                    lbl_v = cast(int, f.value.value)
+                elif fk == "line" and type(f.value) is SyntaxScalar:
+                    ln_v = cast(int, f.value.value)
+                elif fk == "col" and type(f.value) is SyntaxScalar:
+                    cl_v = cast(int, f.value.value)
                 else:
                     ok = False
                     break
             if ok and tgt_v is not None and val_v is not None:
                 tp = _project_ast_only_fast(tgt_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
                 vp = _project_ast_only_fast(val_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
-                ln_v = val.line
-                cl_v = val.col
                 if val.source_tokens:
                     sp = val.source_tokens[0].origin.source_span
                     if not ln_v:
@@ -946,15 +967,55 @@ def _project_ast_only_fast(
                     ln_v = 1
                 return Assignment(
                     target=tp, value=vp, is_assign_stmt=is_asg,
-                    label=val.label, line=ln_v, col=cl_v, source_file=source_file,
+                    label=lbl_v, line=ln_v, col=cl_v, source_file=source_file,
                 )
         elif sc is SourceSyntaxClass.CALL:
-            if (len(fields) == 2 and fields[0].key == "name" and fields[1].key == "args"
-                    and type(fields[1].value) is SyntaxActualArgumentSequence):
-                np = _project_ast_only_fast(fields[0].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
-                act = _project_actuals_ast_only(fields[1].value, source_file, depth, allow_nested_choice, choice_factory, slot_sink, active_guard, active_arm_path)
-                ln_v = val.line
-                cl_v = val.col
+            cname_v = None
+            cargs_v: Any = None
+            arl_v: Any = None
+            is_intr_v: Any = None
+            cv_v: Any = None
+            lbl_v = 0
+            ln_v = 0
+            cl_v = 0
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk == "name":
+                    cname_v = f.value
+                elif fk == "args":
+                    cargs_v = f.value
+                elif fk == "alternate_return_labels":
+                    arl_v = f.value
+                elif fk == "is_intrinsic":
+                    is_intr_v = f.value
+                elif fk == "called_via":
+                    cv_v = f.value
+                elif fk in ("keyword_args", "paren_args", "by_val_args"):
+                    pass
+                elif fk == "label" and type(f.value) is SyntaxScalar:
+                    lbl_v = cast(int, f.value.value)
+                elif fk == "line" and type(f.value) is SyntaxScalar:
+                    ln_v = cast(int, f.value.value)
+                elif fk == "col" and type(f.value) is SyntaxScalar:
+                    cl_v = cast(int, f.value.value)
+                else:
+                    ok = False
+                    break
+            if ok and cname_v is not None and type(cargs_v) is SyntaxActualArgumentSequence:
+                np = _project_ast_only_fast(cname_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                act = _project_actuals_ast_only(cargs_v, source_file, depth, allow_nested_choice, choice_factory, slot_sink, active_guard, active_arm_path)
+                ckw: dict[str, Any] = {
+                    "name": np, "args": act[0], "keyword_args": act[1],
+                    "paren_args": act[2], "by_val_args": act[3],
+                    "label": lbl_v, "source_file": source_file,
+                }
+                if arl_v is not None:
+                    ckw["alternate_return_labels"] = _project_ast_only_fast(arl_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                if is_intr_v is not None:
+                    ckw["is_intrinsic"] = _project_ast_only_fast(is_intr_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                if cv_v is not None:
+                    ckw["called_via"] = _project_ast_only_fast(cv_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
                 if val.source_tokens:
                     sp = val.source_tokens[0].origin.source_span
                     if not ln_v:
@@ -963,22 +1024,47 @@ def _project_ast_only_fast(
                         cl_v = sp.start_column
                 if source_file and not ln_v:
                     ln_v = 1
-                return Call(
-                    name=np, args=act[0], keyword_args=act[1], paren_args=act[2], by_val_args=act[3],
-                    label=val.label, line=ln_v, col=cl_v, source_file=source_file,
-                )
+                ckw["line"] = ln_v
+                ckw["col"] = cl_v
+                return Call(**ckw)
         elif sc is SourceSyntaxClass.IFBLOCK:
-            if (len(fields) == 5 and fields[0].key == "condition" and fields[1].key == "then_body"
-                    and fields[2].key == "else_if_blocks" and fields[3].key == "else_body"
-                    and fields[4].key == "endif_label"):
-                cond_p = _project_ast_only_fast(fields[0].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
-                then_p = _project_ast_only_fast(fields[1].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
-                eib_raw = _project_ast_only_fast(fields[2].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
-                else_p = _project_ast_only_fast(fields[3].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
-                elbl_p = _project_ast_only_fast(fields[4].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+            cond_v = None
+            then_v = None
+            eib_v = None
+            else_v = None
+            elbl_v = None
+            lbl_v = 0
+            ln_v = 0
+            cl_v = 0
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk == "condition":
+                    cond_v = f.value
+                elif fk == "then_body":
+                    then_v = f.value
+                elif fk == "else_if_blocks":
+                    eib_v = f.value
+                elif fk == "else_body":
+                    else_v = f.value
+                elif fk == "endif_label":
+                    elbl_v = f.value
+                elif fk == "label" and type(f.value) is SyntaxScalar:
+                    lbl_v = cast(int, f.value.value)
+                elif fk == "line" and type(f.value) is SyntaxScalar:
+                    ln_v = cast(int, f.value.value)
+                elif fk == "col" and type(f.value) is SyntaxScalar:
+                    cl_v = cast(int, f.value.value)
+                else:
+                    ok = False
+                    break
+            if ok and cond_v is not None and then_v is not None and eib_v is not None and else_v is not None and elbl_v is not None:
+                cond_p = _project_ast_only_fast(cond_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                then_p = _project_ast_only_fast(then_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                eib_raw = _project_ast_only_fast(eib_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                else_p = _project_ast_only_fast(else_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                elbl_p = _project_ast_only_fast(elbl_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
                 eib_p = [IfBlock(condition=b[0], then_body=list(b[1])) for b in eib_raw]
-                ln_v = val.line
-                cl_v = val.col
                 if val.source_tokens:
                     sp = val.source_tokens[0].origin.source_span
                     if not ln_v:
@@ -990,25 +1076,61 @@ def _project_ast_only_fast(
                 return IfBlock(
                     condition=cond_p, then_body=then_p, else_if_blocks=eib_p,
                     else_body=else_p, endif_label=elbl_p,
-                    label=val.label, line=ln_v, col=cl_v, source_file=source_file,
+                    label=lbl_v, line=ln_v, col=cl_v, source_file=source_file,
                 )
         elif sc is SourceSyntaxClass.DOLOOP:
-            if (len(fields) == 9 and fields[0].key == "var_name" and fields[1].key == "start"
-                    and fields[2].key == "end" and fields[3].key == "step"
-                    and fields[4].key == "body" and fields[5].key == "stmt_label"
-                    and fields[6].key == "is_do_while" and fields[7].key == "while_condition"
-                    and fields[8].key == "construct_name"):
-                vn_p = _project_ast_only_fast(fields[0].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
-                st_p = _project_ast_only_fast(fields[1].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
-                en_p = _project_ast_only_fast(fields[2].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
-                sp_p = _project_ast_only_fast(fields[3].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
-                bd_p = _project_ast_only_fast(fields[4].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
-                sl_p = _project_ast_only_fast(fields[5].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
-                dw_p = _project_ast_only_fast(fields[6].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
-                wc_p = _project_ast_only_fast(fields[7].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
-                cn_p = _project_ast_only_fast(fields[8].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
-                ln_v = val.line
-                cl_v = val.col
+            vn_v = None
+            st_v = None
+            en_v = None
+            sp_v = None
+            bd_v = None
+            sl_v = None
+            dw_v = None
+            wc_v = None
+            cn_v = None
+            lbl_v = 0
+            ln_v = 0
+            cl_v = 0
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk == "var_name":
+                    vn_v = f.value
+                elif fk == "start":
+                    st_v = f.value
+                elif fk == "end":
+                    en_v = f.value
+                elif fk == "step":
+                    sp_v = f.value
+                elif fk == "body":
+                    bd_v = f.value
+                elif fk == "stmt_label":
+                    sl_v = f.value
+                elif fk == "is_do_while":
+                    dw_v = f.value
+                elif fk == "while_condition":
+                    wc_v = f.value
+                elif fk == "construct_name":
+                    cn_v = f.value
+                elif fk == "label" and type(f.value) is SyntaxScalar:
+                    lbl_v = cast(int, f.value.value)
+                elif fk == "line" and type(f.value) is SyntaxScalar:
+                    ln_v = cast(int, f.value.value)
+                elif fk == "col" and type(f.value) is SyntaxScalar:
+                    cl_v = cast(int, f.value.value)
+                else:
+                    ok = False
+                    break
+            if ok and vn_v is not None and st_v is not None and en_v is not None and sp_v is not None and bd_v is not None and sl_v is not None and dw_v is not None and wc_v is not None and cn_v is not None:
+                vn_p = _project_ast_only_fast(vn_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                st_p = _project_ast_only_fast(st_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                en_p = _project_ast_only_fast(en_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                sp_p = _project_ast_only_fast(sp_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                bd_p = _project_ast_only_fast(bd_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                sl_p = _project_ast_only_fast(sl_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                dw_p = _project_ast_only_fast(dw_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                wc_p = _project_ast_only_fast(wc_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                cn_p = _project_ast_only_fast(cn_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
                 if val.source_tokens:
                     sp = val.source_tokens[0].origin.source_span
                     if not ln_v:
@@ -1020,19 +1142,42 @@ def _project_ast_only_fast(
                 return DoLoop(
                     var_name=vn_p, start=st_p, end=en_p, step=sp_p, body=bd_p,
                     stmt_label=sl_p, is_do_while=dw_p, while_condition=wc_p,
-                    construct_name=cn_p, label=val.label, line=ln_v, col=cl_v,
+                    construct_name=cn_p, label=lbl_v, line=ln_v, col=cl_v,
                     source_file=source_file,
                 )
         elif sc is SourceSyntaxClass.GOTO:
-            if (len(fields) == 4 and fields[0].key == "target_label"
-                    and fields[1].key == "is_assigned" and fields[2].key == "label_variable"
-                    and fields[3].key == "allowed_labels"):
-                tl_p = _project_ast_only_fast(fields[0].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
-                ia_p = _project_ast_only_fast(fields[1].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
-                lv_p = _project_ast_only_fast(fields[2].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
-                al_p = _project_ast_only_fast(fields[3].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
-                ln_v = val.line
-                cl_v = val.col
+            tl_v = None
+            ia_v = None
+            lv_v = None
+            al_v = None
+            lbl_v = 0
+            ln_v = 0
+            cl_v = 0
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk == "target_label":
+                    tl_v = f.value
+                elif fk == "is_assigned":
+                    ia_v = f.value
+                elif fk == "label_variable":
+                    lv_v = f.value
+                elif fk == "allowed_labels":
+                    al_v = f.value
+                elif fk == "label" and type(f.value) is SyntaxScalar:
+                    lbl_v = cast(int, f.value.value)
+                elif fk == "line" and type(f.value) is SyntaxScalar:
+                    ln_v = cast(int, f.value.value)
+                elif fk == "col" and type(f.value) is SyntaxScalar:
+                    cl_v = cast(int, f.value.value)
+                else:
+                    ok = False
+                    break
+            if ok and tl_v is not None and ia_v is not None and lv_v is not None and al_v is not None:
+                tl_p = _project_ast_only_fast(tl_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                ia_p = _project_ast_only_fast(ia_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                lv_p = _project_ast_only_fast(lv_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                al_p = _project_ast_only_fast(al_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
                 if val.source_tokens:
                     sp = val.source_tokens[0].origin.source_span
                     if not ln_v:
@@ -1043,16 +1188,36 @@ def _project_ast_only_fast(
                     ln_v = 1
                 return Goto(
                     target_label=tl_p, is_assigned=ia_p, label_variable=lv_p,
-                    allowed_labels=al_p, label=val.label, line=ln_v, col=cl_v,
+                    allowed_labels=al_p, label=lbl_v, line=ln_v, col=cl_v,
                     source_file=source_file,
                 )
         elif sc is SourceSyntaxClass.STOP:
-            if len(fields) >= 2 and fields[0].key == "message" and fields[1].key == "code_expr" and (
-                    len(fields) == 2 or (len(fields) == 3 and fields[2].key == "message_expr")):
-                msg_p = _project_ast_only_fast(fields[0].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
-                ce_p = _project_ast_only_fast(fields[1].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
-                ln_v = val.line
-                cl_v = val.col
+            msg_v = None
+            ce_v = None
+            lbl_v = 0
+            ln_v = 0
+            cl_v = 0
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk == "message":
+                    msg_v = f.value
+                elif fk == "code_expr":
+                    ce_v = f.value
+                elif fk == "message_expr":
+                    pass
+                elif fk == "label" and type(f.value) is SyntaxScalar:
+                    lbl_v = cast(int, f.value.value)
+                elif fk == "line" and type(f.value) is SyntaxScalar:
+                    ln_v = cast(int, f.value.value)
+                elif fk == "col" and type(f.value) is SyntaxScalar:
+                    cl_v = cast(int, f.value.value)
+                else:
+                    ok = False
+                    break
+            if ok and msg_v is not None and ce_v is not None:
+                msg_p = _project_ast_only_fast(msg_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                ce_p = _project_ast_only_fast(ce_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
                 if val.source_tokens:
                     sp = val.source_tokens[0].origin.source_span
                     if not ln_v:
@@ -1063,7 +1228,7 @@ def _project_ast_only_fast(
                     ln_v = 1
                 return Stop(
                     message=msg_p, code_expr=ce_p,
-                    label=val.label, line=ln_v, col=cl_v, source_file=source_file,
+                    label=lbl_v, line=ln_v, col=cl_v, source_file=source_file,
                 )
         elif sc is SourceSyntaxClass.VARIABLEINFO:
             name_v = None
@@ -1094,11 +1259,30 @@ def _project_ast_only_fast(
                 cp = _project_ast_only_fast(clen_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path) if isinstance(clen_v, SyntaxBuildValue) else clen_v
                 return VariableInfo(name=np, dimension=dp, initial_value=ip, char_len=cp, fortran_type=None)
         elif sc is SourceSyntaxClass.RETURN:
-            if len(fields) == 2 and fields[0].key == "alternate_index" and fields[1].key == "alternate_var":
-                ai = _project_ast_only_fast(fields[0].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
-                av = _project_ast_only_fast(fields[1].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
-                ln_v = val.line
-                cl_v = val.col
+            ai_v = None
+            av_v = None
+            lbl_v = 0
+            ln_v = 0
+            cl_v = 0
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk == "alternate_index":
+                    ai_v = f.value
+                elif fk == "alternate_var":
+                    av_v = f.value
+                elif fk == "label" and type(f.value) is SyntaxScalar:
+                    lbl_v = cast(int, f.value.value)
+                elif fk == "line" and type(f.value) is SyntaxScalar:
+                    ln_v = cast(int, f.value.value)
+                elif fk == "col" and type(f.value) is SyntaxScalar:
+                    cl_v = cast(int, f.value.value)
+                else:
+                    ok = False
+                    break
+            if ok and ai_v is not None and av_v is not None:
+                ai = _project_ast_only_fast(ai_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                av = _project_ast_only_fast(av_v, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
                 if val.source_tokens:
                     sp = val.source_tokens[0].origin.source_span
                     if not ln_v:
@@ -1109,24 +1293,216 @@ def _project_ast_only_fast(
                     ln_v = 1
                 return Return(
                     alternate_index=ai, alternate_var=av,
-                    label=val.label, line=ln_v, col=cl_v, source_file=source_file,
+                    label=lbl_v, line=ln_v, col=cl_v, source_file=source_file,
                 )
-        elif sc is SourceSyntaxClass.PROGRAM:
-            if len(fields) == 3 and fields[0].key == "name" and fields[1].key == "body" and fields[2].key == "contains":
-                np = _project_ast_only_fast(fields[0].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
-                bp = _project_ast_only_fast(fields[1].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
-                cp = _project_ast_only_fast(fields[2].value, source_file, depth + 1, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory, slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
-                ln_v = val.line
-                cl_v = val.col
+        elif sc is SourceSyntaxClass.DECLARATION:
+            dkw: dict[str, Any] = {}
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk in ("kind_selector", "length_selector", "derived_name", "type_parameters"):
+                    ok = False
+                    break
+                if fk == "dimension" and slot_sink is not None and type(f.value) is SyntaxSequence and f.value.items:
+                    ok = False
+                    break
+                dkw[fk] = _project_ast_only_fast(
+                    f.value, source_file, depth + 1,
+                    allow_nested_choice=allow_nested_choice, choice_factory=choice_factory,
+                    slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+            if ok:
+                eff_src = val.projection_source_file or source_file
+                if eff_src:
+                    dkw["source_file"] = eff_src
+                decl_p = Declaration(**dkw)
                 if val.source_tokens:
                     sp = val.source_tokens[0].origin.source_span
-                    if not ln_v:
-                        ln_v = sp.start_line
-                    if not cl_v:
-                        cl_v = sp.start_column
-                if source_file and not ln_v:
-                    ln_v = 1
-                return Program(name=np, body=bp, contains=cp, label=val.label, line=ln_v, col=cl_v, source_file=source_file)
+                    if not decl_p.line:
+                        decl_p.line = sp.start_line
+                    if not decl_p.col:
+                        decl_p.col = sp.start_column
+                if eff_src and not decl_p.line:
+                    decl_p.line = 1
+                vt_d = str(dkw.get("var_type", ""))
+                if vt_d == "CHARACTER" and dkw.get("length", 0):
+                    for vi in decl_p.variables:
+                        if isinstance(vi, VariableInfo) and vi.char_len == 0:
+                            vi.char_len = dkw["length"]
+                if vt_d not in _NON_TYPE_DECLS and decl_p.fortran_type is None:
+                    from src.ast_nodes import FortranType
+                    kv_d = int(dkw.get("kind", 0) or 0)
+                    ln_d = int(dkw.get("length", 0) or 0)
+                    ldef_d = bool(dkw.get("length_deferred", False))
+                    decl_p.fortran_type = FortranType.from_decl(
+                        vt_d, kv_d, ln_d, decl_p.dimension, deferred=ldef_d)
+                    for vi in decl_p.variables:
+                        if isinstance(vi, VariableInfo) and vi.fortran_type is None:
+                            vi_ln = vi.char_len if isinstance(vi.char_len, int) and vi.char_len else ln_d
+                            vi.fortran_type = FortranType.from_decl(
+                                vt_d, kv_d, vi_ln, vi.dimension, deferred=ldef_d)
+                return decl_p
+        elif sc is SourceSyntaxClass.IOSTATEMENT:
+            ikw: dict[str, Any] = {}
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk in ("extra_specs", "owned_spec_exprs"):
+                    ok = False
+                    break
+                ikw[fk] = _project_ast_only_fast(
+                    f.value, source_file, depth + 1,
+                    allow_nested_choice=allow_nested_choice, choice_factory=choice_factory,
+                    slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+            if ok:
+                if source_file and "source_file" not in ikw:
+                    ikw["source_file"] = source_file
+                io_p = IoStatement(**ikw)
+                if val.source_tokens:
+                    sp = val.source_tokens[0].origin.source_span
+                    if not io_p.line:
+                        io_p.line = sp.start_line
+                    if not io_p.col:
+                        io_p.col = sp.start_column
+                if source_file and not io_p.line:
+                    io_p.line = 1
+                return io_p
+        elif sc is SourceSyntaxClass.SUBROUTINE:
+            if _FIELD_VALUES.get() is None:
+                skw: dict[str, Any] = {}
+                ok = True
+                for f in fields:
+                    fk = f.key
+                    if fk == "is_module_proc":
+                        continue
+                    if fk in ("kind_selector", "length_selector"):
+                        ok = False
+                        break
+                    skw[fk] = _project_ast_only_fast(
+                        f.value, source_file, depth + 1,
+                        allow_nested_choice=allow_nested_choice, choice_factory=choice_factory,
+                        slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                if ok and "params" in skw:
+                    res_p: list[Any] = []
+                    alt_r = 0
+                    for p in skw["params"]:
+                        if p == "*":
+                            alt_r += 1
+                            res_p.append({"type": "alt_return", "index": alt_r})
+                        elif isinstance(p, str):
+                            res_p.append({"type": "variable", "name": p.upper()})
+                        else:
+                            res_p.append(p)
+                    skw["params"] = res_p
+                    skw["alternate_returns"] = alt_r
+                    if source_file and "source_file" not in skw:
+                        skw["source_file"] = source_file
+                    sub_p = Subroutine(**skw)
+                    if val.source_tokens:
+                        sp = val.source_tokens[0].origin.source_span
+                        if not sub_p.line:
+                            sub_p.line = sp.start_line
+                        if not sub_p.col:
+                            sub_p.col = sp.start_column
+                    if source_file and not sub_p.line:
+                        sub_p.line = 1
+                    return sub_p
+        elif sc is SourceSyntaxClass.PROGRAM:
+            pkw: dict[str, Any] = {}
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk not in ("name", "body", "contains", "label", "line", "col", "source_file"):
+                    ok = False
+                    break
+                pkw[fk] = _project_ast_only_fast(
+                    f.value, source_file, depth + 1,
+                    allow_nested_choice=allow_nested_choice, choice_factory=choice_factory,
+                    slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+            if ok and "name" in pkw and "body" in pkw and "contains" in pkw:
+                if source_file and "source_file" not in pkw:
+                    pkw["source_file"] = source_file
+                prog_p = Program(**pkw)
+                if val.source_tokens:
+                    sp = val.source_tokens[0].origin.source_span
+                    if not prog_p.line:
+                        prog_p.line = sp.start_line
+                    if not prog_p.col:
+                        prog_p.col = sp.start_column
+                if source_file and not prog_p.line:
+                    prog_p.line = 1
+                return prog_p
+        elif sc is SourceSyntaxClass.MODULE:
+            mkw: dict[str, Any] = {}
+            for f in fields:
+                mkw[f.key] = _project_ast_only_fast(
+                    f.value, source_file, depth + 1,
+                    allow_nested_choice=allow_nested_choice, choice_factory=choice_factory,
+                    slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+            if source_file and "source_file" not in mkw:
+                mkw["source_file"] = source_file
+            mod_p = Module(**mkw)
+            if val.source_tokens:
+                sp = val.source_tokens[0].origin.source_span
+                if not mod_p.line:
+                    mod_p.line = sp.start_line
+                if not mod_p.col:
+                    mod_p.col = sp.start_column
+            if source_file and not mod_p.line:
+                mod_p.line = 1
+            return mod_p
+        elif sc is SourceSyntaxClass.USESTMT:
+            ukw: dict[str, Any] = {}
+            for f in fields:
+                ukw[f.key] = _project_ast_only_fast(
+                    f.value, source_file, depth + 1,
+                    allow_nested_choice=allow_nested_choice, choice_factory=choice_factory,
+                    slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+            if "rename_pairs" in ukw:
+                ukw["rename_pairs"] = [(p[0], p[1]) for p in ukw["rename_pairs"]]
+            if source_file and "source_file" not in ukw:
+                ukw["source_file"] = source_file
+            use_p = UseStmt(**ukw)
+            if val.source_tokens:
+                sp = val.source_tokens[0].origin.source_span
+                if not use_p.line:
+                    use_p.line = sp.start_line
+                if not use_p.col:
+                    use_p.col = sp.start_column
+            if source_file and not use_p.line:
+                use_p.line = 1
+            return use_p
+        elif sc is SourceSyntaxClass.ASTNODE:
+            akw: dict[str, Any] = {}
+            loop_name_v = None
+            for f in fields:
+                if f.key == "loop_name":
+                    loop_name_v = _project_ast_only_fast(
+                        f.value, source_file, depth + 1,
+                        allow_nested_choice=allow_nested_choice, choice_factory=choice_factory,
+                        slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                else:
+                    akw[f.key] = _project_ast_only_fast(
+                        f.value, source_file, depth + 1,
+                        allow_nested_choice=allow_nested_choice, choice_factory=choice_factory,
+                        slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+            if isinstance(akw.get("node_type"), str):
+                nt_name = akw["node_type"]
+                if nt_name != "PAUSE":
+                    akw["node_type"] = NodeType[nt_name]
+                    if source_file and "source_file" not in akw:
+                        akw["source_file"] = source_file
+                    ast_p = ASTNode(**akw)
+                    if val.source_tokens:
+                        sp = val.source_tokens[0].origin.source_span
+                        if not ast_p.line:
+                            ast_p.line = sp.start_line
+                        if not ast_p.col:
+                            ast_p.col = sp.start_column
+                    if source_file and not ast_p.line:
+                        ast_p.line = 1
+                    if isinstance(loop_name_v, str) and loop_name_v:
+                        ast_p.__dict__["loop_name"] = loop_name_v
+                    return ast_p
     return _project_value(
         val, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory,
         source_file=source_file, slot_sink=slot_sink, active_guard=active_guard,

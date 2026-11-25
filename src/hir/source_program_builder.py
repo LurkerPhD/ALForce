@@ -60,6 +60,8 @@ from src.parser.guarded import (
 
 
 _UNIT_CLASSES = frozenset({"Program", "Subroutine", "Function", "BlockData", "Module", "Submodule"})
+_NO_SOURCE_VALUE = NoSourceValue()
+_EMPTY_SOURCE_SEQ = SourceSequenceValue(())
 _TYPE_CLASSES = frozenset({"FortranType", "ScalarType", "CharacterType", "ArrayType", "DerivedType", "TypeDeclaration", "StructureDeclaration", "TypeMember", "TypeBoundProcedure"})
 _EXPR_CLASSES = frozenset({"BinaryOp", "UnaryOp", "Literal", "Identifier", "ArrayRef", "SubstringRef", "MemberAccess", "MemberArrayRef", "FunctionCall", "ArrayConstructor", "ImpliedDo"})
 _CONSTRUCT_CLASSES = frozenset({"IfBlock", "BlockConstruct", "AssociateConstruct", "DoLoop", "SelectCase", "SelectType", "WhereConstruct", "ForallConstruct"})
@@ -1213,7 +1215,8 @@ def build_source_program(
         arm_path: tuple[SourceArmPathEntry, ...],
     ) -> SourceSyntaxValue | None:
         nonlocal token_cursor
-        matches = tuple(native_slots_by_projected.get(id(value), ()))
+        raw_matches = native_slots_by_projected.get(id(value))
+        matches = tuple(raw_matches) if raw_matches else ()
         serialized_descendants: tuple[GuardedNativeExpressionSlot, ...] = ()
         if not matches and (type(value) is dict or isinstance(value, Mapping)) and "__type__" in value:
             # I/O expressions are serialized into tagged dictionaries on the
@@ -2033,24 +2036,28 @@ def build_source_program(
         structural_path: tuple[str | int, ...], inherited: OriginID,
         arm_path: tuple[SourceArmPathEntry, ...] = (),
     ) -> SourceSyntaxValue:
+        if value is None:
+            return _NO_SOURCE_VALUE
+        vt = type(value)
+        if (vt is str or vt is int or vt is bool or vt is float) and id(value) not in native_slots_by_projected:
+            return SourceScalarValue(value)
         native_value = native_expression_value(
             value, guard, structural_path, arm_path)
         if native_value is not None:
             return native_value
-        if isinstance(value, SourceFieldValueChoice):
-            return value
-        if isinstance(value, GuardedSyntaxChoice):
-            return item_to_root(value, guard, structural_path, inherited, arm_path)
-        if value is None:
-            from src.hir.source_model import NoSourceValue
-            return NoSourceValue()
+        if vt is SourceFieldValueChoice:
+            return cast(SourceFieldValueChoice, value)
+        if vt is GuardedSyntaxChoice:
+            return item_to_root(cast(GuardedSyntaxChoice, value), guard, structural_path, inherited, arm_path)
         if _is_syntax_node(value):
             return node_for(value, guard, structural_path, inherited, arm_path)
-        if isinstance(value, (list, tuple)):
-            return SourceSequenceValue(tuple(
-                syntax_value(item, guard, (*structural_path, index), inherited,
-                             arm_path)
-                for index, item in enumerate(value)))
+        if vt is list or vt is tuple:
+            if not value:
+                return _EMPTY_SOURCE_SEQ
+            return SourceSequenceValue(tuple([
+                syntax_value(item, guard, (*structural_path, index), inherited, arm_path)
+                for index, item in enumerate(cast(Any, value))
+            ]))
         if isinstance(value, (set, frozenset)):
             ordered_values = sorted(value, key=repr)
             return SourceSequenceValue(tuple(

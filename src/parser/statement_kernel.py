@@ -132,8 +132,8 @@ def _try_parse_body_stmt_fast_at(
     allow_logical_if: bool = True,
 ) -> tuple[SyntaxNode, int] | None:
     """Fast-path a non-branching simple body statement directly over `(inp, pos)`."""
-    obs = _peek_at(inp, pos)
-    if obs is None or isinstance(obs, CanonicalTokenChoice):
+    obs = _peek_raw_at(inp, pos)
+    if obs is None or type(obs) is CanonicalTokenChoice:
         return None
     first_tok = obs
     stmt_label = 0
@@ -856,6 +856,39 @@ def _try_consume_simple_io_list(
     allow_implied_do: bool,
 ) -> tuple[tuple[SyntaxBuildValue, ...], BranchCursor, bool]:
     items = list(io_list)
+    if cur.returns is None:
+        inp = cur.current.input
+        pos = cur.current.position
+        while True:
+            tok = _peek_raw_at(inp, pos)
+            if tok is None:
+                return tuple(items), cur.at_position(pos), True
+            if type(tok) is CanonicalTokenChoice:
+                return tuple(items), cur.at_position(pos), False
+            if tok.kind in (TokenKind.EOL, TokenKind.EOF) or (
+                    tok.kind is TokenKind.DELIMITER and tok.value == ";"):
+                return tuple(items), cur.at_position(pos), True
+            if allow_implied_do and tok.kind is TokenKind.DELIMITER and tok.value == "(":
+                return tuple(items), cur.at_position(pos), False
+            expr_res_p = _read_simple_expr_at(inp, pos)
+            if expr_res_p is None:
+                return tuple(items), cur.at_position(pos), False
+            expr_node_p, after_p = expr_res_p
+            sep_p = _peek_raw_at(inp, after_p)
+            if sep_p is None:
+                items.append(expr_node_p)
+                return tuple(items), cur.at_position(after_p), True
+            if type(sep_p) is CanonicalTokenChoice:
+                return tuple(items), cur.at_position(pos), False
+            if sep_p.kind in (TokenKind.EOL, TokenKind.EOF) or (
+                    sep_p.kind is TokenKind.DELIMITER and sep_p.value == ";"):
+                items.append(expr_node_p)
+                return tuple(items), cur.at_position(after_p), True
+            if sep_p.kind is TokenKind.DELIMITER and sep_p.value == ",":
+                items.append(expr_node_p)
+                pos = after_p + 1
+                continue
+            return tuple(items), cur.at_position(pos), False
     while True:
         tok = cur.peek()
         if tok is None:
@@ -4182,6 +4215,81 @@ class StatementKernel:
         stmt_label: int = 0,
     ) -> tuple[SyntaxNode, BranchCursor, ReadToken, str, SyntaxTokenValue, BranchCursor] | None:
         """Try parsing a simple positional CALL statement without entering CallStmtFrame."""
+        if cur.returns is None:
+            inp = cur.current.input
+            pos = cur.current.position
+            ntok_raw = _peek_raw_at(inp, pos + 1)
+            if (ntok_raw is None or type(ntok_raw) is CanonicalTokenChoice
+                    or ntok_raw.kind not in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)):
+                return None
+            cname = ntok_raw.value.lower() if ntok_raw.kind is TokenKind.KEYWORD else ntok_raw.value
+            after_name_p = pos + 2
+            nxt = _peek_raw_at(inp, after_name_p)
+            if nxt is None or (type(nxt) is not CanonicalTokenChoice and (
+                    nxt.kind in (TokenKind.EOL, TokenKind.EOF)
+                    or (nxt.kind is TokenKind.DELIMITER and nxt.value == ";"))):
+                ntok_rt = ntok_raw if type(ntok_raw) is ReadToken else _peek_at(inp, pos + 1)
+                assert isinstance(ntok_rt, ReadToken)
+                after_name_cur = cur.at_position(after_name_p)
+                return (
+                    cls._build_call_node(cname, SyntaxSequence(()), stmt_label=stmt_label),
+                    after_name_cur, ntok_rt, cname, SyntaxTokenValue.from_read_token(ntok_rt), after_name_cur,
+                )
+            if nxt is not None and type(nxt) is not CanonicalTokenChoice and nxt.kind is TokenKind.DELIMITER and nxt.value == "(":
+                arg_p = after_name_p + 1
+                first_arg = _peek_raw_at(inp, arg_p)
+                if (first_arg is not None and type(first_arg) is not CanonicalTokenChoice
+                        and first_arg.kind is TokenKind.DELIMITER and first_arg.value == ")"):
+                    after_close_p = arg_p + 1
+                    after_c_tok = _peek_raw_at(inp, after_close_p)
+                    if after_c_tok is None or (type(after_c_tok) is not CanonicalTokenChoice and (
+                            after_c_tok.kind in (TokenKind.EOL, TokenKind.EOF)
+                            or (after_c_tok.kind is TokenKind.DELIMITER and after_c_tok.value == ";"))):
+                        ntok_rt = ntok_raw if type(ntok_raw) is ReadToken else _peek_at(inp, pos + 1)
+                        assert isinstance(ntok_rt, ReadToken)
+                        return (
+                            cls._build_call_node(cname, SyntaxActualArgumentSequence(()), stmt_label=stmt_label),
+                            cur.at_position(after_close_p), ntok_rt, cname,
+                            SyntaxTokenValue.from_read_token(ntok_rt), cur.at_position(after_name_p),
+                        )
+                else:
+                    actuals: list[ActualArgumentProductionResult] = []
+                    while True:
+                        at = _peek_raw_at(inp, arg_p)
+                        if (at is None or type(at) is CanonicalTokenChoice
+                                or (at.kind is TokenKind.OPERATOR and at.value in ("*", "%"))
+                                or (at.kind is TokenKind.DELIMITER and at.value in ("(", "%", ")"))):
+                            break
+                        if at.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                            eq = _peek_raw_at(inp, arg_p + 1)
+                            if eq is not None and type(eq) is not CanonicalTokenChoice and eq.kind is TokenKind.OPERATOR and eq.value == "=":
+                                break
+                        expr_res = _read_simple_expr_at(inp, arg_p)
+                        if expr_res is None:
+                            break
+                        expr_node, arg_p = expr_res
+                        actuals.append(ActualArgumentProductionResult(expr_node, SyntaxAbsent(), False))
+                        sep = _peek_raw_at(inp, arg_p)
+                        if sep is not None and type(sep) is not CanonicalTokenChoice and sep.kind is TokenKind.DELIMITER:
+                            if sep.value == ",":
+                                arg_p += 1
+                                continue
+                            if sep.value == ")":
+                                after_close_p = arg_p + 1
+                                after_c_tok = _peek_raw_at(inp, after_close_p)
+                                if after_c_tok is None or (type(after_c_tok) is not CanonicalTokenChoice and (
+                                        after_c_tok.kind in (TokenKind.EOL, TokenKind.EOF)
+                                        or (after_c_tok.kind is TokenKind.DELIMITER and after_c_tok.value == ";"))):
+                                    ntok_rt = ntok_raw if type(ntok_raw) is ReadToken else _peek_at(inp, pos + 1)
+                                    assert isinstance(ntok_rt, ReadToken)
+                                    return (
+                                        cls._build_call_node(
+                                            cname, SyntaxActualArgumentSequence(tuple(actuals)), stmt_label=stmt_label),
+                                        cur.at_position(after_close_p), ntok_rt, cname,
+                                        SyntaxTokenValue.from_read_token(ntok_rt), cur.at_position(after_name_p),
+                                    )
+                        break
+            return None
         _, after_call = cur.advance()
         ntok = after_call.peek()
         if not (isinstance(ntok, ReadToken) and ntok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)):
@@ -4211,7 +4319,7 @@ class StatementKernel:
                         after_close, ntok, cname, name_tok, after_name,
                     )
             else:
-                actuals: list[ActualArgumentProductionResult] = []
+                actuals_cur: list[ActualArgumentProductionResult] = []
                 while True:
                     at = arg_cur.peek()
                     if (at is None or not isinstance(at, ReadToken)
@@ -4224,11 +4332,11 @@ class StatementKernel:
                         eq = after_id.peek()
                         if isinstance(eq, ReadToken) and eq.kind is TokenKind.OPERATOR and eq.value == "=":
                             break
-                    expr_res = _try_read_simple_expr(arg_cur)
-                    if expr_res is None:
+                    expr_res_cur = _try_read_simple_expr(arg_cur)
+                    if expr_res_cur is None:
                         break
-                    expr_node, arg_cur = expr_res
-                    actuals.append(ActualArgumentProductionResult(expr_node, SyntaxAbsent(), False))
+                    expr_node_cur, arg_cur = expr_res_cur
+                    actuals_cur.append(ActualArgumentProductionResult(expr_node_cur, SyntaxAbsent(), False))
                     sep = arg_cur.peek()
                     if isinstance(sep, ReadToken) and sep.kind is TokenKind.DELIMITER:
                         if sep.value == ",":
@@ -4242,7 +4350,7 @@ class StatementKernel:
                                     or (after_c_tok.kind is TokenKind.DELIMITER and after_c_tok.value == ";"))):
                                 return (
                                     cls._build_call_node(
-                                        cname, SyntaxActualArgumentSequence(tuple(actuals)), stmt_label=stmt_label),
+                                        cname, SyntaxActualArgumentSequence(tuple(actuals_cur)), stmt_label=stmt_label),
                                     after_close, ntok, cname, name_tok, after_name,
                                 )
                     break

@@ -1118,11 +1118,11 @@ class UnitKernel:
                 else:
                     if not _dispatch_unit_body_decl_check(inp, pos):
                         break
-                    decl_res = UnitKernel._try_parse_decl_stmt_fast(cur.at_position(pos), frame.identity)
+                    decl_res = UnitKernel._try_parse_decl_stmt_fast_at(inp, pos, frame.identity, base_cur=cur)
                     if decl_res is None:
                         break
-                    stmt_node, after_s = decl_res
-                    pos = _consume_trailing_eols_pos(inp, after_s.current.position)
+                    stmt_node, after_p = decl_res
+                    pos = _consume_trailing_eols_pos(inp, after_p)
                 batch.append(stmt_node)
                 while True:
                     t = _peek_raw_at(inp, pos)
@@ -1510,8 +1510,25 @@ class UnitKernel:
         """Try parsing a simple non-choice declaration or USE/IMPLICIT NONE without frame hops."""
         if cur.returns is not None:
             return None
-        obs = cur.peek()
-        if obs is None or not isinstance(obs, ReadToken) or obs.kind not in (TokenKind.KEYWORD, TokenKind.IDENTIFIER):
+        res = cls._try_parse_decl_stmt_fast_at(
+            cur.current.input, cur.current.position, ident, base_cur=cur, stmt_label=stmt_label)
+        if res is None:
+            return None
+        return res[0], cur.at_position(res[1])
+
+    @classmethod
+    def _try_parse_decl_stmt_fast_at(
+        cls,
+        inp: Any,
+        pos: int,
+        ident: Any,
+        *,
+        base_cur: BranchCursor,
+        stmt_label: int = 0,
+    ) -> tuple[SyntaxNode, int] | None:
+        """Try parsing a simple non-choice declaration or USE/IMPLICIT NONE at `(inp, pos)`."""
+        obs = _peek_raw_at(inp, pos)
+        if obs is None or type(obs) is CanonicalTokenChoice or obs.kind not in (TokenKind.KEYWORD, TokenKind.IDENTIFIER):
             return None
         first_tok = obs
         if ident.production is not ProductionID.PARSE_DECLARATION:
@@ -1526,18 +1543,18 @@ class UnitKernel:
             )
         w = obs.value.upper()
         if w == "USE":
-            _, after_use = cur.advance()
-            if (dc_cur := _match_double_colon(after_use)) is not None:
-                after_use = dc_cur
+            p = pos + 1
+            if (dc_p := _match_double_colon_pos(inp, p)) >= 0:
+                p = dc_p
             else:
-                t1 = after_use.peek()
-                if isinstance(t1, ReadToken) and t1.kind in (TokenKind.DELIMITER, TokenKind.OPERATOR) and t1.value in ("::", ":"):
-                    _, after_use = after_use.advance()
-            t1 = after_use.peek()
-            if isinstance(t1, ReadToken) and t1.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                _, after_mod = after_use.advance()
-                t2 = after_mod.peek()
-                if t2 is None or (isinstance(t2, ReadToken) and (
+                t1 = _peek_raw_at(inp, p)
+                if t1 is not None and type(t1) is not CanonicalTokenChoice and t1.kind in (TokenKind.DELIMITER, TokenKind.OPERATOR) and t1.value in ("::", ":"):
+                    p += 1
+            t1 = _peek_raw_at(inp, p)
+            if t1 is not None and type(t1) is not CanonicalTokenChoice and t1.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                mod_p = p + 1
+                t2 = _peek_raw_at(inp, mod_p)
+                if t2 is None or (type(t2) is not CanonicalTokenChoice and (
                         t2.kind in (TokenKind.EOL, TokenKind.EOF)
                         or (t2.kind is TokenKind.DELIMITER and t2.value == ";"))):
                     return _stamp_node_loc(_node_stmt(
@@ -1549,109 +1566,107 @@ class UnitKernel:
                             SyntaxField("module_nature", SyntaxScalar("")),
                         ),
                         label=stmt_label,
-                    ), first_tok.line, first_tok.col), after_mod
+                    ), first_tok.line, first_tok.col), mod_p
             return None
         if w == "IMPLICIT":
-            _, after_imp = cur.advance()
-            t1 = after_imp.peek()
-            if (isinstance(t1, ReadToken)
+            p = pos + 1
+            t1 = _peek_raw_at(inp, p)
+            if (t1 is not None and type(t1) is not CanonicalTokenChoice
                     and t1.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
                     and t1.value.upper() == "NONE"):
-                _, after_none = after_imp.advance()
-                t2 = after_none.peek()
-                if t2 is None or (isinstance(t2, ReadToken) and (
+                none_p = p + 1
+                t2 = _peek_raw_at(inp, none_p)
+                if t2 is None or (type(t2) is not CanonicalTokenChoice and (
                         t2.kind in (TokenKind.EOL, TokenKind.EOF)
                         or (t2.kind is TokenKind.DELIMITER and t2.value == ";"))):
                     return _stamp_node_loc(_implicit_node(DeclarationFrame(
                         ident, DeclarationPhase.IMPLICIT_STMT, stmt_label=stmt_label,
                         decl_kind="IMPLICIT", impl_stage="NONE",
-                    )), first_tok.line, first_tok.col), after_none
+                    )), first_tok.line, first_tok.col), none_p
             return None
         if w in ("PARAMETER", "DIMENSION", "EXTERNAL", "INTRINSIC"):
             vt_spec = "" if w == "DIMENSION" else w
-            _, after_kw = cur.advance()
-            t1 = after_kw.peek()
-            if w == "PARAMETER" and isinstance(t1, ReadToken) and t1.kind is TokenKind.DELIMITER and t1.value == "(":
-                _, after_kw = after_kw.advance()
-            elif (dc_cur := _match_double_colon(after_kw)) is not None:
-                after_kw = dc_cur
+            p = pos + 1
+            t1 = _peek_raw_at(inp, p)
+            if w == "PARAMETER" and t1 is not None and type(t1) is not CanonicalTokenChoice and t1.kind is TokenKind.DELIMITER and t1.value == "(":
+                p += 1
+            elif (dc_p := _match_double_colon_pos(inp, p)) >= 0:
+                p = dc_p
             spec_f = DeclarationFrame(
                 ident, DeclarationPhase.VAR_LIST, stmt_label=stmt_label,
                 decl_kind=w, var_type=vt_spec,
             )
-            fast_eff = cls._step_var_list_fast(spec_f, after_kw)
+            fast_eff = cls._step_var_list_fast(spec_f, base_cur.at_position(p))
             if isinstance(fast_eff, ReturnValueEffect):
                 res = cast(StatementProductionResult, fast_eff.value)
                 if res.kind is StatementResultKind.ONE_STATEMENT and fast_eff.cursor is not None:
-                    end_tok = fast_eff.cursor.peek()
-                    if end_tok is None or (isinstance(end_tok, ReadToken) and (
+                    end_p = fast_eff.cursor.current.position
+                    end_tok = _peek_raw_at(inp, end_p)
+                    if end_tok is None or (type(end_tok) is not CanonicalTokenChoice and (
                             end_tok.kind in (TokenKind.EOL, TokenKind.EOF)
                             or (end_tok.kind is TokenKind.DELIMITER and end_tok.value == ";"))):
-                        return _stamp_node_loc(cast(SyntaxNode, res.value), first_tok.line, first_tok.col), fast_eff.cursor
+                        return _stamp_node_loc(cast(SyntaxNode, res.value), first_tok.line, first_tok.col), end_p
             return None
         if w == "COMMON":
             common_f = DeclarationFrame(
                 ident, DeclarationPhase.SPEC_STMT, stmt_label=stmt_label,
                 decl_kind="COMMON", var_type="COMMON",
             )
-            fast_c = cls._try_fast_common(common_f, cur)
+            fast_c = cls._try_fast_common(common_f, base_cur.at_position(pos))
             if isinstance(fast_c, ReturnValueEffect):
                 res = cast(StatementProductionResult, fast_c.value)
                 if res.kind is StatementResultKind.ONE_STATEMENT and fast_c.cursor is not None:
-                    end_tok = fast_c.cursor.peek()
-                    if end_tok is None or (isinstance(end_tok, ReadToken) and (
+                    end_p = fast_c.cursor.current.position
+                    end_tok = _peek_raw_at(inp, end_p)
+                    if end_tok is None or (type(end_tok) is not CanonicalTokenChoice and (
                             end_tok.kind in (TokenKind.EOL, TokenKind.EOF)
                             or (end_tok.kind is TokenKind.DELIMITER and end_tok.value == ";"))):
-                        return _stamp_node_loc(cast(SyntaxNode, res.value), first_tok.line, first_tok.col), fast_c.cursor
+                        return _stamp_node_loc(cast(SyntaxNode, res.value), first_tok.line, first_tok.col), end_p
             return None
         if w in ("TYPE", "CLASS"):
-            _, after_kw = cur.advance()
-            t_op = after_kw.peek()
-            if isinstance(t_op, ReadToken) and t_op.kind is TokenKind.DELIMITER and t_op.value == "(":
-                _, after_op = after_kw.advance()
-                t_nm = after_op.peek()
-                if isinstance(t_nm, ReadToken) and t_nm.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                    _, after_nm = after_op.advance()
-                    t_cl = after_nm.peek()
-                    if isinstance(t_cl, ReadToken) and t_cl.kind is TokenKind.DELIMITER and t_cl.value == ")":
-                        _, after_cl = after_nm.advance()
+            t_op = _peek_raw_at(inp, pos + 1)
+            if t_op is not None and type(t_op) is not CanonicalTokenChoice and t_op.kind is TokenKind.DELIMITER and t_op.value == "(":
+                t_nm = _peek_raw_at(inp, pos + 2)
+                if t_nm is not None and type(t_nm) is not CanonicalTokenChoice and t_nm.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    t_cl = _peek_raw_at(inp, pos + 3)
+                    if t_cl is not None and type(t_cl) is not CanonicalTokenChoice and t_cl.kind is TokenKind.DELIMITER and t_cl.value == ")":
+                        after_cl_p = pos + 4
                         vt_drv = f"TYPE({t_nm.value})"
                         is_poly_drv = w == "CLASS"
                         vl_f_drv: DeclarationFrame | None = None
-                        vl_cur_drv = after_cl
-                        if (dc_cur := _match_double_colon(after_cl)) is not None:
-                            vl_cur_drv = dc_cur
+                        vl_p_drv = after_cl_p
+                        if (dc_p := _match_double_colon_pos(inp, after_cl_p)) >= 0:
+                            vl_p_drv = dc_p
                             vl_f_drv = DeclarationFrame(
                                 ident, DeclarationPhase.VAR_LIST, stmt_label=stmt_label,
                                 var_type=vt_drv, is_polymorphic=is_poly_drv, has_double_colon=True,
                             )
                         else:
-                            t_sep = after_cl.peek()
-                            if isinstance(t_sep, ReadToken) and t_sep.kind is TokenKind.DELIMITER and t_sep.value == ",":
-                                _, after_c = after_cl.advance()
-                                t_attr = after_c.peek()
-                                if (isinstance(t_attr, ReadToken)
+                            t_sep = _peek_raw_at(inp, after_cl_p)
+                            if t_sep is not None and type(t_sep) is not CanonicalTokenChoice and t_sep.kind is TokenKind.DELIMITER and t_sep.value == ",":
+                                t_attr = _peek_raw_at(inp, after_cl_p + 1)
+                                if (t_attr is not None and type(t_attr) is not CanonicalTokenChoice
                                         and t_attr.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
                                         and t_attr.value.upper() in ("POINTER", "ALLOCATABLE", "TARGET", "OPTIONAL", "SAVE")):
-                                    _, after_attr = after_c.advance()
-                                    if (dc_cur := _match_double_colon(after_attr)) is not None:
-                                        vl_cur_drv = dc_cur
+                                    if (dc_p := _match_double_colon_pos(inp, after_cl_p + 2)) >= 0:
+                                        vl_p_drv = dc_p
                                         vl_f_drv = DeclarationFrame(
                                             ident, DeclarationPhase.VAR_LIST, stmt_label=stmt_label,
                                             var_type=vt_drv, attributes=(t_attr.value.upper(),),
                                             is_polymorphic=is_poly_drv, has_double_colon=True,
                                         )
                         if vl_f_drv is not None:
-                            fast_eff = cls._step_var_list_fast(vl_f_drv, vl_cur_drv)
+                            fast_eff = cls._step_var_list_fast(vl_f_drv, base_cur.at_position(vl_p_drv))
                             if isinstance(fast_eff, ReturnValueEffect):
                                 res = cast(StatementProductionResult, fast_eff.value)
                                 if res.kind is StatementResultKind.ONE_STATEMENT and fast_eff.cursor is not None:
-                                    end_tok = fast_eff.cursor.peek()
-                                    if end_tok is None or (isinstance(end_tok, ReadToken) and (
+                                    end_p = fast_eff.cursor.current.position
+                                    end_tok = _peek_raw_at(inp, end_p)
+                                    if end_tok is None or (type(end_tok) is not CanonicalTokenChoice and (
                                             end_tok.kind in (TokenKind.EOL, TokenKind.EOF)
                                             or (end_tok.kind is TokenKind.DELIMITER and end_tok.value == ";"))):
                                         return _stamp_node_loc(
-                                            cast(SyntaxNode, res.value), first_tok.line, first_tok.col), fast_eff.cursor
+                                            cast(SyntaxNode, res.value), first_tok.line, first_tok.col), end_p
             return None
         if w in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL",
                  "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
@@ -1659,47 +1674,46 @@ class UnitKernel:
                 "DOUBLE PRECISION" if w in ("DOUBLE", "DOUBLEPRECISION")
                 else ("DOUBLE COMPLEX" if w == "DOUBLECOMPLEX" else w)
             )
-            _, after_vt = cur.advance()
+            after_vt_p = pos + 1
             if w == "DOUBLE":
-                dnxt = after_vt.peek()
-                if (isinstance(dnxt, ReadToken)
+                dnxt = _peek_raw_at(inp, after_vt_p)
+                if (dnxt is not None and type(dnxt) is not CanonicalTokenChoice
                         and dnxt.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
                         and dnxt.value.upper() in ("PRECISION", "COMPLEX")):
-                    _, after_vt = after_vt.advance()
+                    after_vt_p += 1
                     vt = "DOUBLE PRECISION" if dnxt.value.upper() == "PRECISION" else "DOUBLE COMPLEX"
                 else:
                     return None
-            nxt = after_vt.peek()
-            if isinstance(nxt, ReadToken):
+            nxt = _peek_raw_at(inp, after_vt_p)
+            if nxt is not None and type(nxt) is not CanonicalTokenChoice:
                 vl_f: DeclarationFrame | None = None
-                vl_cur = after_vt
-                if (dc_cur := _match_double_colon(after_vt)) is not None:
-                    vl_cur = dc_cur
+                vl_p = after_vt_p
+                if (dc_p := _match_double_colon_pos(inp, after_vt_p)) >= 0:
+                    vl_p = dc_p
                     vl_f = DeclarationFrame(
                         ident, DeclarationPhase.VAR_LIST, stmt_label=stmt_label,
                         var_type=vt, has_double_colon=True,
                     )
                 elif nxt.kind is TokenKind.OPERATOR and nxt.value == "*" and vt != "CHARACTER":
-                    _, after_star = after_vt.advance()
-                    ntok = after_star.peek()
-                    if isinstance(ntok, ReadToken) and ntok.kind is TokenKind.INTEGER_LIT:
+                    ntok = _peek_raw_at(inp, after_vt_p + 1)
+                    if ntok is not None and type(ntok) is not CanonicalTokenChoice and ntok.kind is TokenKind.INTEGER_LIT:
                         kv = int(ntok.value)
-                        _, after_n = after_star.advance()
-                        after_tok = after_n.peek()
-                        if (dc_cur := _match_double_colon(after_n)) is not None:
-                            vl_cur = dc_cur
+                        after_n_p = after_vt_p + 2
+                        after_tok = _peek_raw_at(inp, after_n_p)
+                        if (dc_p := _match_double_colon_pos(inp, after_n_p)) >= 0:
+                            vl_p = dc_p
                             vl_f = DeclarationFrame(
                                 ident, DeclarationPhase.VAR_LIST, stmt_label=stmt_label,
                                 var_type=vt, kind_val=kv, has_double_colon=True,
                             )
-                        elif isinstance(after_tok, ReadToken) and after_tok.kind is TokenKind.IDENTIFIER and after_tok.value.upper() != "DIMENSION":
-                            vl_cur = after_n
+                        elif after_tok is not None and type(after_tok) is not CanonicalTokenChoice and after_tok.kind is TokenKind.IDENTIFIER and after_tok.value.upper() != "DIMENSION":
+                            vl_p = after_n_p
                             vl_f = DeclarationFrame(
                                 ident, DeclarationPhase.VAR_LIST, stmt_label=stmt_label,
                                 var_type=vt, kind_val=kv,
                             )
                 elif nxt.kind is TokenKind.DELIMITER and nxt.value == ",":
-                    vl_cur = after_vt
+                    vl_p = after_vt_p
                     vl_f = DeclarationFrame(
                         ident, DeclarationPhase.ATTRS, stmt_label=stmt_label,
                         var_type=vt,
@@ -1712,11 +1726,11 @@ class UnitKernel:
                 if vl_f is not None and vl_f.phase is DeclarationPhase.ATTRS:
                     attrs_acc: list[str] = []
                     decl_dims_acc: tuple[SyntaxBuildValue, ...] = ()
-                    attr_cur = vl_cur
+                    attr_p = vl_p
                     attr_ok = True
                     while True:
-                        if (dc_cur := _match_double_colon(attr_cur)) is not None:
-                            vl_cur = dc_cur
+                        if (dc_p := _match_double_colon_pos(inp, attr_p)) >= 0:
+                            vl_p = dc_p
                             vl_f = vl_f.evolve(
                                 phase=DeclarationPhase.VAR_LIST,
                                 attributes=tuple(attrs_acc),
@@ -1724,13 +1738,12 @@ class UnitKernel:
                                 has_double_colon=True,
                             )
                             break
-                        ctok = attr_cur.peek()
-                        if not (isinstance(ctok, ReadToken) and ctok.kind is TokenKind.DELIMITER and ctok.value == ","):
+                        ctok = _peek_raw_at(inp, attr_p)
+                        if not (ctok is not None and type(ctok) is not CanonicalTokenChoice and ctok.kind is TokenKind.DELIMITER and ctok.value == ","):
                             attr_ok = False
                             break
-                        _, after_c = attr_cur.advance()
-                        kw_t = after_c.peek()
-                        if not (isinstance(kw_t, ReadToken) and kw_t.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)):
+                        kw_t = _peek_raw_at(inp, attr_p + 1)
+                        if not (kw_t is not None and type(kw_t) is not CanonicalTokenChoice and kw_t.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)):
                             attr_ok = False
                             break
                         kw_u = kw_t.value.upper()
@@ -1740,63 +1753,60 @@ class UnitKernel:
                                 "PUBLIC", "PRIVATE", "CONTIGUOUS", "VOLATILE",
                                 "ASYNCHRONOUS", "PROTECTED"):
                             attrs_acc.append(kw_u)
-                            _, attr_cur = after_c.advance()
+                            attr_p += 2
                         elif kw_u == "INTENT":
-                            _, after_int = after_c.advance()
-                            t_open = after_int.peek()
-                            if not (isinstance(t_open, ReadToken) and t_open.kind is TokenKind.DELIMITER and t_open.value == "("):
+                            t_open = _peek_raw_at(inp, attr_p + 2)
+                            if not (t_open is not None and type(t_open) is not CanonicalTokenChoice and t_open.kind is TokenKind.DELIMITER and t_open.value == "("):
                                 attr_ok = False
                                 break
-                            _, after_open = after_int.advance()
-                            t_spec = after_open.peek()
-                            if not (isinstance(t_spec, ReadToken) and t_spec.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)):
+                            t_spec = _peek_raw_at(inp, attr_p + 3)
+                            if not (t_spec is not None and type(t_spec) is not CanonicalTokenChoice and t_spec.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)):
                                 attr_ok = False
                                 break
                             spec = t_spec.value.upper()
                             if spec not in ("IN", "OUT", "INOUT"):
                                 attr_ok = False
                                 break
-                            _, after_spec = after_open.advance()
-                            t_close = after_spec.peek()
-                            if (spec == "IN" and isinstance(t_close, ReadToken)
+                            spec_end_p = attr_p + 4
+                            t_close = _peek_raw_at(inp, spec_end_p)
+                            if (spec == "IN" and t_close is not None and type(t_close) is not CanonicalTokenChoice
                                     and t_close.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
                                     and t_close.value.upper() == "OUT"):
                                 spec = "INOUT"
-                                _, after_spec = after_spec.advance()
-                                t_close = after_spec.peek()
-                            if not (isinstance(t_close, ReadToken) and t_close.kind is TokenKind.DELIMITER and t_close.value == ")"):
+                                spec_end_p += 1
+                                t_close = _peek_raw_at(inp, spec_end_p)
+                            if not (t_close is not None and type(t_close) is not CanonicalTokenChoice and t_close.kind is TokenKind.DELIMITER and t_close.value == ")"):
                                 attr_ok = False
                                 break
                             attrs_acc.append(f"INTENT({spec})")
-                            _, attr_cur = after_spec.advance()
+                            attr_p = spec_end_p + 1
                         elif kw_u == "DIMENSION" and not decl_dims_acc:
-                            _, after_dim = after_c.advance()
-                            t_open = after_dim.peek()
-                            if not (isinstance(t_open, ReadToken) and t_open.kind is TokenKind.DELIMITER and t_open.value == "("):
+                            t_open = _peek_raw_at(inp, attr_p + 2)
+                            if not (t_open is not None and type(t_open) is not CanonicalTokenChoice and t_open.kind is TokenKind.DELIMITER and t_open.value == "("):
                                 attr_ok = False
                                 break
-                            _, after_open = after_dim.advance()
-                            d_res = _try_read_simple_dims(after_open)
+                            d_res = _try_read_simple_dims_pos(inp, attr_p + 3)
                             if d_res is None:
                                 attr_ok = False
                                 break
-                            decl_dims_acc, attr_cur = d_res
+                            decl_dims_acc, attr_p = d_res
                         else:
                             attr_ok = False
                             break
                     if not attr_ok:
                         vl_f = None
                 if vl_f is not None:
-                    fast_eff = cls._step_var_list_fast(vl_f, vl_cur)
+                    fast_eff = cls._step_var_list_fast(vl_f, base_cur.at_position(vl_p))
                     if isinstance(fast_eff, ReturnValueEffect):
                         res = cast(StatementProductionResult, fast_eff.value)
                         if res.kind is StatementResultKind.ONE_STATEMENT and fast_eff.cursor is not None:
-                            end_tok = fast_eff.cursor.peek()
-                            if end_tok is None or (isinstance(end_tok, ReadToken) and (
+                            end_p = fast_eff.cursor.current.position
+                            end_tok = _peek_raw_at(inp, end_p)
+                            if end_tok is None or (type(end_tok) is not CanonicalTokenChoice and (
                                     end_tok.kind in (TokenKind.EOL, TokenKind.EOF)
                                     or (end_tok.kind is TokenKind.DELIMITER and end_tok.value == ";"))):
                                 return _stamp_node_loc(
-                                    cast(SyntaxNode, res.value), first_tok.line, first_tok.col), fast_eff.cursor
+                                    cast(SyntaxNode, res.value), first_tok.line, first_tok.col), end_p
         return None
 
     def _step_declaration(

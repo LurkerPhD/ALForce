@@ -3002,6 +3002,7 @@ class SemanticSolvePass(Pass):
                     or kind_syn.form is SourceLiteralKindForm.NONE
                 ) and lit_type in ("CHARACTER", "STRING"):
                     kind_syn = source_single_field(node, "character_kind_prefix")
+                nk_cases_for_lit: list[tuple[GuardID, int, tuple[OriginID, ...]]] = []
                 if isinstance(kind_syn, SourceLiteralKindSyntax) and kind_syn.form is not SourceLiteralKindForm.NONE:
                     if kind_syn.form is SourceLiteralKindForm.NUMERIC:
                         digits = (
@@ -3030,6 +3031,7 @@ class SemanticSolvePass(Pass):
                             )
                             dc.error("E_UNBOUND", msg)
                             return None
+                        nk_cases_for_lit = list(nk_cases)
                         kw = nk_cases[0][1]
                     if kw is not None and kw not in ALLOWED_KINDS[cat]:
                         _emit_unsup(
@@ -3077,6 +3079,7 @@ class SemanticSolvePass(Pass):
                     return texpr, 0
 
                 val, _lt = eval_literal_value(node)
+                clen_lit: int | None = len(val) if lit_type in ("CHARACTER", "STRING", "HOLLERITH") and isinstance(val, str) else None
                 if lit_type == "LOGICAL":
                     texpr = make_intrinsic_type(IntrinsicCategory.LOGICAL, kw)
                 elif lit_type in ("DOUBLE", "DOUBLE PRECISION"):
@@ -3084,11 +3087,27 @@ class SemanticSolvePass(Pass):
                 elif lit_type == "REAL":
                     texpr = make_intrinsic_type(IntrinsicCategory.REAL, kw)
                 elif lit_type in ("CHARACTER", "STRING", "HOLLERITH"):
-                    clen = len(val) if isinstance(val, str) else None
-                    texpr = make_intrinsic_type(IntrinsicCategory.CHARACTER, kw, clen)
+                    texpr = make_intrinsic_type(IntrinsicCategory.CHARACTER, kw, clen_lit)
                 else:
                     texpr = make_intrinsic_type(IntrinsicCategory.INTEGER, kw)
-                builder.set_solved_expr(SolvedExprFact(node_id, guard, texpr, val, rank=0))
+                lit_guarded_t = None
+                if len(nk_cases_for_lit) > 1:
+                    lit_guarded_t = make_guarded_value(
+                        arena,
+                        guard,
+                        tuple(
+                            GuardedCase(
+                                kg,
+                                make_intrinsic_type(texpr.category, kv, clen_lit),
+                                kp,
+                            )
+                            for kg, kv, kp in nk_cases_for_lit
+                        ),
+                        input_ids=(node_id,),
+                    )
+                builder.set_solved_expr(
+                    SolvedExprFact(node_id, guard, texpr, val, rank=0, guarded_type=lit_guarded_t)
+                )
                 return texpr, 0
             if tag == "ArrayConstructor":
                 ts = source_single_field(node, "type_spec")

@@ -2791,6 +2791,8 @@ class SemanticBuilder:
             self._expr_ranks[fact.node_id] = fact.rank
         if fact.const_value is not None:
             self._expr_constants[fact.node_id] = fact.const_value
+        else:
+            self._expr_constants.pop(fact.node_id, None)
 
     def solved_expr(self, node_id: NodeID) -> SolvedExprFact | None:
         self._require_open_read()

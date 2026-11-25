@@ -12,6 +12,7 @@ from src.hir.semantic_values import (
     CoverageEvidenceKind,
     DerivedTypeExpr,
     EntityKind,
+    FileID,
     GuardedCase,
     OperationID,
     OperationKind,
@@ -19,6 +20,7 @@ from src.hir.semantic_values import (
     PlanID,
     ScopeKind,
 )
+from src.hir.source_model import MacroEpochID
 from src.passes.infrastructure import (
     DiagnosticCollector,
     Pass,
@@ -208,6 +210,13 @@ class NameExportPlanPass(Pass):
             if eid.kind not in (EntityKind.PROCEDURE, EntityKind.DERIVED_TYPE) and not (is_component or is_stmt_func or is_external or is_stmt_dummy):
                 unit_decls.setdefault(eid.scope, []).append(eid)
 
+        file_epochs: dict[FileID, tuple[MacroEpochID, ...]] = {}
+        for sp in builder.source_programs():
+            sp_epochs = tuple(ep.epoch_id for ep in sp.macro_epochs)
+            for sf in sp.files:
+                file_epochs[sf.file_id] = sp_epochs
+        proc_by_plan_id = {p.plan_id: p for p in builder.procedure_plans()}
+
         for unit in builder.units():
             unit_guard = builder.node_guard(unit.unit_node_id)
             proc = procedures.get(unit.proc_entity_id)
@@ -251,6 +260,24 @@ class NameExportPlanPass(Pass):
             else:
                 prototypes = (proc.plan_id,) if proc is not None else ()
                 definitions = (proc.plan_id,) if proc is not None else (exp_plan_id,)
+            unit_epochs = file_epochs.get(unit.file_id, ())
+            if unit_epochs:
+                guard_keys: list[str] = [repr(unit_guard.expression_key)]
+                for ent_id in unit_decls.get(unit.unit_scope, ()):
+                    for bdecl in builder.bound_declarations(ent_id):
+                        for tc in bdecl.type.cases:
+                            guard_keys.append(repr(tc.guard.expression_key))
+                for pid in prototypes:
+                    pp = proc_by_plan_id.get(pid)
+                    if pp is not None:
+                        guard_keys.append(repr(pp.guard.expression_key))
+                joined_guards = "\n".join(guard_keys)
+                event_slice = tuple(
+                    ep for ep in unit_epochs
+                    if ep.predecessor is None or repr(ep.event_origin) in joined_guards
+                )
+            else:
+                event_slice = ()
             builder.add_export_plan(
                 exp_plan_id,
                 ExportPlan(
@@ -261,7 +288,7 @@ class NameExportPlanPass(Pass):
                     prototypes=prototypes,
                     definitions=definitions,
                     header_dependencies=tuple(sorted(header_deps, key=lambda file_id: repr(file_id.key))),
-                    source_event_slice=(),
+                    source_event_slice=event_slice,
                 ),
             )
             builder.associate_node_record(unit.unit_node_id, exp_plan_id)

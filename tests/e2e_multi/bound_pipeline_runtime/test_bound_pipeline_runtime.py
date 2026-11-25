@@ -2026,3 +2026,203 @@ end program main
     assert comp.returncode == 0, comp.stderr
     cpp_run = subprocess.run([str(cpp_exe)], capture_output=True, text=True, check=True)
     assert cpp_run.stdout.split() == ["0", "11", "1", "102", "2", "40"]
+
+
+def test_m10_shared_header_macro_slicing_and_idempotency(tmp_path: Path) -> None:
+    """Verify M10.1 ExportPlan macro slicing, prototype/definition guard parity, and idempotent header includes."""
+    import shutil
+    import subprocess
+
+    mod_src = tmp_path / "m10_defs.F90"
+    mod_src.write_text(
+        """\
+module m10_defs
+  implicit none
+#ifdef USE_DOUBLE
+  integer, parameter :: wp = 8
+#else
+  integer, parameter :: wp = 4
+#endif
+contains
+  function scale_val(x) result(r)
+    real(kind=wp), intent(in) :: x
+    real(kind=wp) :: r
+    r = x * 2.0_wp
+  end function scale_val
+end module m10_defs
+""",
+        encoding="utf-8",
+    )
+    main_src = tmp_path / "m10_main.F90"
+    main_src.write_text(
+        """\
+program m10_main
+  use m10_defs
+  implicit none
+  real(kind=wp) :: v
+  v = scale_val(3.5_wp)
+  print *, kind(v), int(v)
+end program m10_main
+""",
+        encoding="utf-8",
+    )
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+    from src.passes.infrastructure import PassContext
+    from src.passes.pipeline_def import create_full_pipeline
+
+    parsed_files = []
+    for fpath in (mod_src, main_src):
+        pre = _build_preproc_file_record(
+            {"id": fpath.stem, "path": str(fpath), "flags": {}},
+            [str(tmp_path)],
+            "gfortran",
+        )
+        parsed = _parse_file_worker(pre)
+        assert parsed["status"] == "ok", parsed.get("errors")
+        parsed_files.append(parsed)
+
+    ctx = PassContext.from_config(
+        {"int_width": 4, "real_width": 4, "name_suffix": "_", "fortran_compiler": "gfortran", "saveall": False}
+    )
+    res = create_full_pipeline().run(ctx, {"step": "parse", "files": parsed_files}, fail_fast=False)
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    bp = ctx.bound_program
+    assert bp is not None
+    assert any(exp.source_event_slice for _, exp in bp.exports)
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    for orig, emitted in ctx._emitted.items():
+        stem = Path(orig).stem
+        (out_dir / f"{stem}.cpp").write_text(emitted["cpp"], encoding="utf-8")
+        (out_dir / f"{stem}.h").write_text(emitted["h"], encoding="utf-8")
+
+    # Also verify idempotent double-inclusion of the generated module header from an unrelated TU.
+    probe_cpp = out_dir / "probe.cpp"
+    probe_cpp.write_text('#include "m10_defs.h"\n#include "m10_defs.h"\n', encoding="utf-8")
+    chk = subprocess.run(
+        ["g++", "-std=c++17", "-fsyntax-only", "-I", str(REPO_ROOT / "src"), "-I", str(out_dir), str(probe_cpp)],
+        capture_output=True,
+        text=True,
+    )
+    assert chk.returncode == 0, chk.stderr
+
+    for extra_flags in ([], ["-DUSE_DOUBLE"]):
+        cpp_exe = out_dir / ("cpp_d" if extra_flags else "cpp_s")
+        comp = subprocess.run(
+            [
+                "g++", "-std=c++17", *extra_flags,
+                "-I", str(REPO_ROOT / "src"), "-I", str(out_dir),
+                str(out_dir / "m10_defs.cpp"), str(out_dir / "m10_main.cpp"),
+                "-o", str(cpp_exe),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert comp.returncode == 0, comp.stderr
+        cpp_run = subprocess.run([str(cpp_exe)], capture_output=True, text=True, check=True)
+        if shutil.which("gfortran"):
+            gf_exe = out_dir / ("gf_d" if extra_flags else "gf_s")
+            subprocess.run(["gfortran", *extra_flags, str(mod_src), str(main_src), "-o", str(gf_exe)], check=True)
+            gf_run = subprocess.run([str(gf_exe)], capture_output=True, text=True, check=True)
+            assert cpp_run.stdout.split() == gf_run.stdout.split()
+
+
+
+def test_m10_cpp_numeric_conditions_and_short_circuit(tmp_path: Path) -> None:
+    """Verify M10.2 complete CPP numeric/bitwise/short-circuit conditions in single-conversion multi-config build."""
+    import shutil
+    import subprocess
+
+    src = tmp_path / "m10_cpp_cond.F90"
+    src.write_text(
+        """\
+program m10_cpp_cond
+  implicit none
+#if defined(MODE) && (MODE == 2 || (FLAGS & 3) == 1)
+  integer, parameter :: ans = 200
+#elif 0
+  integer, parameter :: ans = -999
+#else
+  integer, parameter :: ans = 100
+#endif
+  print *, ans
+end program m10_cpp_cond
+""",
+        encoding="utf-8",
+    )
+    ctx, res, _ = _run_bound_pipeline(src)
+    assert res.ok, res.diagnostics.errors()
+    cpp_path = tmp_path / "m10_cpp_cond.cpp"
+    h_path = tmp_path / "m10_cpp_cond.h"
+    cpp_path.write_text(ctx._emitted[str(src)]["cpp"], encoding="utf-8")
+    h_path.write_text(ctx._emitted[str(src)]["h"], encoding="utf-8")
+
+    for flags, expected in (([], "100"), (["-DMODE=2"], "200"), (["-DMODE=1", "-DFLAGS=5"], "200"), (["-DMODE=1", "-DFLAGS=2"], "100")):
+        cpp_exe = tmp_path / f"cpp_{len(flags)}_{expected}"
+        comp = subprocess.run(
+            ["g++", "-std=c++17", *flags, "-I", str(REPO_ROOT / "src"), "-I", str(tmp_path), str(cpp_path), "-o", str(cpp_exe)],
+            capture_output=True,
+            text=True,
+        )
+        assert comp.returncode == 0, comp.stderr
+        cpp_run = subprocess.run([str(cpp_exe)], capture_output=True, text=True, check=True)
+        assert cpp_run.stdout.split() == [expected]
+        if shutil.which("gfortran"):
+            gf_exe = tmp_path / f"gf_{len(flags)}_{expected}"
+            subprocess.run(["gfortran", *flags, str(src), "-o", str(gf_exe)], check=True)
+            gf_run = subprocess.run([str(gf_exe)], capture_output=True, text=True, check=True)
+            assert cpp_run.stdout.split() == gf_run.stdout.split()
+
+
+
+def test_m10_al_matrix_and_linear_ir_growth(tmp_path: Path) -> None:
+    """Verify M10.3 independent macro groups scale linearly (O(N), not 2^N) and run identically across configs."""
+    import shutil
+    import subprocess
+
+    def _build_n_groups(n: int) -> tuple[Path, object, str, str]:
+        lines = ["program m10_matrix", "  implicit none"]
+        for i in range(n):
+            lines.extend([
+                f"#ifdef OPT_{i}",
+                f"  integer :: v{i} = {10 * (i + 1)}",
+                "#else",
+                f"  integer :: v{i} = {i + 1}",
+                "#endif",
+            ])
+        lines.append("  print *, " + ", ".join(f"v{i}" for i in range(n)))
+        lines.append("end program m10_matrix")
+        p = tmp_path / f"m10_g{n}.F90"
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        ctx, res, _ = _run_bound_pipeline(p)
+        assert res.ok, res.diagnostics.errors()
+        em = ctx._emitted[str(p)]
+        return p, ctx.bound_program, em["cpp"], em["h"]
+
+    _, bp2, cpp2, _ = _build_n_groups(2)
+    p4, bp4, cpp4, h4 = _build_n_groups(4)
+    assert bp2 is not None and bp4 is not None
+    # Linear (additive) growth: 4 groups must be < 2.2x of 2 groups (exponential 2^N would be >= 4x).
+    assert len(bp4.nodes) < len(bp2.nodes) * 2.2
+    assert len(cpp4.splitlines()) < len(cpp2.splitlines()) * 2.2
+
+    cpp_path = tmp_path / "m10_g4.cpp"
+    h_path = tmp_path / "m10_g4.h"
+    cpp_path.write_text(cpp4, encoding="utf-8")
+    h_path.write_text(h4, encoding="utf-8")
+    for flags in ([], ["-DOPT_0", "-DOPT_2"], ["-DOPT_1", "-DOPT_3"], ["-DOPT_0", "-DOPT_1", "-DOPT_2", "-DOPT_3"]):
+        cpp_exe = tmp_path / f"cpp_m_{len(flags)}"
+        comp = subprocess.run(
+            ["g++", "-std=c++17", *flags, "-I", str(REPO_ROOT / "src"), "-I", str(tmp_path), str(cpp_path), "-o", str(cpp_exe)],
+            capture_output=True,
+            text=True,
+        )
+        assert comp.returncode == 0, comp.stderr
+        cpp_run = subprocess.run([str(cpp_exe)], capture_output=True, text=True, check=True)
+        if shutil.which("gfortran"):
+            gf_exe = tmp_path / f"gf_m_{len(flags)}"
+            subprocess.run(["gfortran", *flags, str(p4), "-o", str(gf_exe)], check=True)
+            gf_run = subprocess.run([str(gf_exe)], capture_output=True, text=True, check=True)
+            assert cpp_run.stdout.split() == gf_run.stdout.split()

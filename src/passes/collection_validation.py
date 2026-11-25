@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import SemanticBuilder, StageToken
+from src.hir.semantic_values import ConfigDomainStatus, InvalidSubdomainRecord
 from src.passes.infrastructure import (
     DiagnosticCollector,
     Pass,
@@ -39,6 +40,11 @@ class CollectionValidationPass(Pass):
         for err in builder.unsupported_constructs():
             dc.error("E_UNSUP", str(err))
 
+        missing_use_nodes = {
+            uc.node_id
+            for uc in builder.unsupported_constructs()
+            if uc.node_id is not None
+        }
         arena: GuardArena = builder.guard_arena()
         for ref in builder.ref_records():
             res = builder.resolve_name_in_scope(ref.scope_id, ref.name, ref.guard)
@@ -48,15 +54,68 @@ class CollectionValidationPass(Pass):
                     ref.reference_id, res.ambiguous_guard, msg, node_id=ref.node_id
                 )
                 dc.error("E_USE_AMBIGUOUS", msg)
-            if arena.satisfiable(res.unresolved_guard) is not Proof.NO:
-                msg = (
-                    f"unbound reference '{ref.name}': guard not covered "
-                    f"by visible declaration"
+            unresolved_sat = arena.satisfiable(res.unresolved_guard)
+            if unresolved_sat is not Proof.NO:
+                resolved_guard = arena.and_(ref.guard, arena.not_(res.unresolved_guard))
+                has_missing_use = any(
+                    ur.node_id in missing_use_nodes
+                    for ur in builder.use_records(ref.scope_id)
                 )
-                builder.record_unbound_reference(
-                    ref.reference_id, res.unresolved_guard, msg, node_id=ref.node_id
+                imp_none_g = builder.implicit_none_guard(ref.scope_id)
+                implicit_none_on_unresolved = (
+                    arena.satisfiable(
+                        arena.and_(res.unresolved_guard, arena.not_(imp_none_g))
+                    )
+                    is Proof.NO
                 )
-                dc.error("E_UNBOUND", msg)
+                if unresolved_sat is Proof.UNKNOWN:
+                    msg = (
+                        f"[{ConfigDomainStatus.PROOF_UNKNOWN.value}] "
+                        f"unbound reference '{ref.name}': guard not covered "
+                        f"by visible declaration"
+                    )
+                    builder.record_unbound_reference(
+                        ref.reference_id, res.unresolved_guard, msg, node_id=ref.node_id
+                    )
+                    dc.error("E_UNBOUND", msg)
+                elif has_missing_use:
+                    msg = (
+                        f"[{ConfigDomainStatus.INPUT_MISSING.value}] "
+                        f"unbound reference '{ref.name}': guard not covered "
+                        f"by visible declaration (missing USE provider)"
+                    )
+                    builder.record_unbound_reference(
+                        ref.reference_id, res.unresolved_guard, msg, node_id=ref.node_id
+                    )
+                    dc.error("E_UNBOUND", msg)
+                elif (
+                    arena.satisfiable(resolved_guard) is Proof.YES
+                    and implicit_none_on_unresolved
+                ):
+                    builder.add_invalid_subdomain(
+                        InvalidSubdomainRecord(
+                            guard=res.unresolved_guard,
+                            node_id=ref.node_id,
+                            scope_id=ref.scope_id,
+                            status=ConfigDomainStatus.SOURCE_INVALID,
+                            reason=f"undeclared identifier '{ref.name}' under IMPLICIT NONE",
+                            candidate_entities=tuple(c.entity_id for c in res.cases),
+                        )
+                    )
+                else:
+                    status = (
+                        ConfigDomainStatus.SOURCE_INVALID
+                        if implicit_none_on_unresolved
+                        else ConfigDomainStatus.ANALYSIS_INCOMPLETE
+                    )
+                    msg = (
+                        f"[{status.value}] unbound reference '{ref.name}': "
+                        f"guard not covered by visible declaration"
+                    )
+                    builder.record_unbound_reference(
+                        ref.reference_id, res.unresolved_guard, msg, node_id=ref.node_id
+                    )
+                    dc.error("E_UNBOUND", msg)
 
         ctx.collection_ready = StageToken("collection-validation", self.name, ())
         if dc.has_errors:

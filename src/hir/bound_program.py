@@ -27,10 +27,12 @@ from src.hir.semantic_plans import (
 from src.hir.semantic_values import (
     BoundReference,
     CompilationID,
+    ConfigDomainStatus,
     EntityID,
     FileID,
     GuardedValue,
     GuardID,
+    InvalidSubdomainRecord,
     NodeID,
     OriginID,
     PlanFamily,
@@ -209,6 +211,7 @@ class BoundProgram:
     expr_guarded_shapes: tuple[tuple[NodeID, GuardedValue[ShapeState]], ...] = ()
     expr_guarded_constants: tuple[tuple[NodeID, GuardedValue[SemanticConstValue]], ...] = ()
     external_file_ids: tuple[FileID, ...] = ()
+    invalid_subdomains: tuple[InvalidSubdomainRecord, ...] = ()
     _node_map: dict[NodeID, BoundNode] = field(init=False, repr=False, compare=False)
     _entity_map: dict[EntityID, BoundEntity] = field(init=False, repr=False, compare=False)
     _reference_map: dict[ReferenceID, BoundReference] = field(init=False, repr=False, compare=False)
@@ -430,6 +433,22 @@ class BoundProgram:
         return tuple(plan for _, plan in self.operations
                      if isinstance(plan, StatementFunctionPlan) and plan.owner == scope_id)
 
+    def invalid_subdomains_for_node(self, node_id: NodeID) -> tuple[InvalidSubdomainRecord, ...]:
+        return tuple(rec for rec in self.invalid_subdomains if rec.node_id == node_id)
+
+    def invalid_subdomains_for_scope(self, scope_id: ScopeID) -> tuple[InvalidSubdomainRecord, ...]:
+        return tuple(rec for rec in self.invalid_subdomains if rec.scope_id == scope_id)
+
+    def invalid_guard_for_node(self, node_id: NodeID, arena: GuardArena) -> GuardID:
+        guards = [
+            rec.guard
+            for rec in self.invalid_subdomains
+            if rec.node_id == node_id and rec.status is ConfigDomainStatus.SOURCE_INVALID
+        ]
+        if not guards:
+            return arena.false()
+        return arena.or_(*guards)
+
 
 def validate_and_seal(builder: Any) -> BoundProgram:
     """Deep-copy immutable semantic artifacts from *builder*, seal it, and return BoundProgram."""
@@ -468,6 +487,11 @@ def validate_and_seal(builder: Any) -> BoundProgram:
         copy.deepcopy(builder.expr_guarded_constants()) if hasattr(builder, "expr_guarded_constants") else ()
     )
     guard_domain = copy.deepcopy(builder.guard_domain)
+    invalid_subdomains = (
+        copy.deepcopy(builder.invalid_subdomains())
+        if hasattr(builder, "invalid_subdomains")
+        else ()
+    )
     builder.seal()
     return BoundProgram(
         compilation_id=compilation_id,
@@ -494,4 +518,5 @@ def validate_and_seal(builder: Any) -> BoundProgram:
             if hasattr(builder, "external_file_ids")
             else ()
         ),
+        invalid_subdomains=invalid_subdomains,
     )

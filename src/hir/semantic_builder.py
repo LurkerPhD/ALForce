@@ -38,6 +38,7 @@ from src.hir.semantic_plans import (
 from src.hir.semantic_values import (
     BoundReference,
     CompilationID,
+    ConfigDomainStatus,
     CoverageClaim,
     CoverageEvidence,
     CoverageEvidenceKind,
@@ -53,6 +54,7 @@ from src.hir.semantic_values import (
     IntegerLiteral,
     IntrinsicCategory,
     IntrinsicTypeExpr,
+    InvalidSubdomainRecord,
     DefaultCharacterLength,
     DefaultKind,
     DerivedTypeExpr,
@@ -1412,6 +1414,7 @@ class SemanticBuilder:
     _unsupported_constructs: list[UnsupportedConstructError] = field(default_factory=list)
     _conflicts: list[BoundConflictError] = field(default_factory=list)
     _unbound_references: list[UnboundReferenceError] = field(default_factory=list)
+    _invalid_subdomains: list[InvalidSubdomainRecord] = field(default_factory=list)
     _arena: GuardArena = field(init=False)
     _source_programs: list[SourceProgram] = field(default_factory=list)
     _guard_map: dict[tuple[str, int], GuardID] = field(default_factory=dict)
@@ -1886,6 +1889,25 @@ class SemanticBuilder:
     def unbound_references(self) -> tuple[UnboundReferenceError, ...]:
         self._require_open_read()
         return tuple(self._unbound_references)
+
+    def add_invalid_subdomain(self, record: InvalidSubdomainRecord) -> None:
+        self._require_open_read()
+        self._invalid_subdomains.append(record)
+
+    def invalid_subdomains(self) -> tuple[InvalidSubdomainRecord, ...]:
+        self._require_open_read()
+        return tuple(self._invalid_subdomains)
+
+    def invalid_guard_for_node(self, node_id: NodeID) -> GuardID:
+        self._require_open_read()
+        guards = [
+            rec.guard
+            for rec in self._invalid_subdomains
+            if rec.node_id == node_id and rec.status is ConfigDomainStatus.SOURCE_INVALID
+        ]
+        if not guards:
+            return self._arena.false()
+        return self._arena.or_(*guards)
 
     def stage_tokens(self) -> tuple[StageToken, ...]:
         self._require_open_read()

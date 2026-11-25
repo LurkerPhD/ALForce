@@ -180,7 +180,9 @@ def validate_bound_program(
     arena = GuardArena.from_snapshot(program.guard_domain)
     def validate_expr_facts(node_id: NodeID, value: GuardedValue[Any]) -> None:
         program.node(node_id)
-        if (not value.cases or arena.satisfiable(value.missing) is not Proof.NO
+        inv_g = program.invalid_guard_for_node(node_id, arena)
+        effective_missing = arena.and_(value.missing, arena.not_(inv_g))
+        if (not value.cases or arena.satisfiable(effective_missing) is not Proof.NO
                 or arena.satisfiable(value.conflict) is not Proof.NO
                 or arena.satisfiable(value.unknown) is not Proof.NO):
             raise BoundValidationError(f"incomplete or conflicting expression facts {node_id}")
@@ -215,8 +217,16 @@ def validate_bound_program(
             values = (plan.variant,)
         else:
             continue
+        from src.hir.semantic_values import OperationID as _PlanOpID
+
+        plan_inv_g = (
+            program.invalid_guard_for_node(_plan_id.owner.node_id, arena)
+            if isinstance(_plan_id.owner, _PlanOpID)
+            else arena.false()
+        )
         for value in values:
-            if (not value.cases or arena.satisfiable(value.missing) is not Proof.NO
+            effective_missing = arena.and_(value.missing, arena.not_(plan_inv_g))
+            if (not value.cases or arena.satisfiable(effective_missing) is not Proof.NO
                     or arena.satisfiable(value.conflict) is not Proof.NO):
                 raise BoundValidationError(f"incomplete or conflicting plan {plan.plan_id}")
     for _plan_id, export in program.exports:
@@ -243,9 +253,24 @@ def validate_bound_program(
         if not isinstance(bref.access_plan_id, NoPlan):
             program.operation(bref.access_plan_id)
         if arena.satisfiable(bref.targets.missing) is not Proof.NO:
-            raise BoundValidationError(
-                f"unbound reference {bref.reference_id}: missing target coverage"
+            from src.hir.semantic_values import OperationID as _ValOperationID
+
+            ref_nid = (
+                bref.access_plan_id.owner.node_id
+                if isinstance(bref.access_plan_id, PlanID)
+                and isinstance(bref.access_plan_id.owner, _ValOperationID)
+                else None
             )
+            inv_g = (
+                program.invalid_guard_for_node(ref_nid, arena)
+                if ref_nid is not None
+                else arena.false()
+            )
+            uncovered = arena.and_(bref.targets.missing, arena.not_(inv_g))
+            if arena.satisfiable(uncovered) is not Proof.NO:
+                raise BoundValidationError(
+                    f"unbound reference {bref.reference_id}: missing target coverage"
+                )
         for case in bref.targets.cases:
             program.entity(case.value)
 

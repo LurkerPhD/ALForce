@@ -75,6 +75,7 @@ from src.cpp_ir.nodes import (
     CppWriteStmt,
 )
 from src.hir.bound_program import BoundProgram
+from src.hir.semantic_values import ConfigDomainStatus, InvalidSubdomainRecord
 from src.lowering.bound_guards import (
     expr_rank_in_domain,
     expr_type_in_domain,
@@ -3505,8 +3506,79 @@ def lower_bound_stmt(
         raise ValueError(f"unsupported statement in bound lowering: {tag!r}")
 
     if stmt_label > 0:
-        return [CppLabel(label=stmt_label), *stmts]
+        stmts = [CppLabel(label=stmt_label), *stmts]
+    if program.invalid_subdomains and stmts:
+        inv_recs = _collect_invalid_subdomains_in_syntax(program, syntax)
+        if inv_recs:
+            inv_g = arena.or_(*(r.guard for r in inv_recs))
+            valid_g = arena.and_(bnode.source_guard, arena.not_(inv_g))
+            if arena.satisfiable(valid_g) is not Proof.NO and arena.satisfiable(inv_g) is not Proof.NO:
+                from src.cpp_ir.nodes import CppPreprocDirective
+                from src.lowering.bound_guards import guarded_statements
+
+                err_msg = inv_recs[0].reason.replace('"', '\\"')
+                stmts = guarded_statements(
+                    program,
+                    arena,
+                    bnode.source_guard,
+                    [
+                        (valid_g, stmts),
+                        (inv_g, [CppPreprocDirective(text=f'#error "{err_msg}"')]),
+                    ],
+                )
     return stmts
+
+
+def _collect_invalid_subdomains_in_syntax(
+    program: BoundProgram,
+    syntax: SourceNode,
+) -> tuple[InvalidSubdomainRecord, ...]:
+    """Return SOURCE_INVALID records on *syntax* or its non-body child expressions."""
+    from src.hir.source_model import (
+        SOURCE_CONSTRUCT_BODY_FIELDS,
+        SourceChoice,
+        SourceFieldValueChoice,
+        SourceMappingValue,
+        SourceNode,
+        SourceSequenceValue,
+    )
+
+    by_node: dict[NodeID, list[InvalidSubdomainRecord]] = {}
+    for rec in program.invalid_subdomains:
+        if rec.status is ConfigDomainStatus.SOURCE_INVALID:
+            by_node.setdefault(rec.node_id, []).append(rec)
+    if not by_node:
+        return ()
+    found: list[InvalidSubdomainRecord] = []
+    stack: list[object] = [syntax]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, SourceNode):
+            found.extend(by_node.get(cur.node_id, ()))
+            cur_st = cur.node_id.structural_path
+            cur_tag = str(cur_st[1]) if len(cur_st) > 1 else ""
+            skip_fields = set(SOURCE_CONSTRUCT_BODY_FIELDS.get(cur_tag, ()))
+            for fld in cur.fields:
+                if fld.name.value not in skip_fields:
+                    stack.extend(fld.items)
+        elif isinstance(cur, SourceChild):
+            try:
+                stack.append(program.node(cur.node_id).syntax.source)
+            except KeyError:
+                if cur.node_id in by_node:
+                    found.extend(by_node[cur.node_id])
+        elif isinstance(cur, SourceChoice):
+            for alt in cur.alternatives:
+                stack.extend(alt.items)
+        elif isinstance(cur, SourceFieldValueChoice):
+            for val_alt in cur.alternatives:
+                stack.append(val_alt.value)
+        elif isinstance(cur, SourceSequenceValue):
+            stack.extend(cur.items)
+        elif isinstance(cur, SourceMappingValue):
+            for entry in cur.entries:
+                stack.append(entry.value)
+    return tuple(found)
 
 
 def _lower_data_designator_expr(

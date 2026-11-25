@@ -403,12 +403,17 @@ def lower_bound_expr(
         bref = program.reference(ref_id)
         from src.hir.guards import GuardArena, Proof
         _arena_id = GuardArena.from_snapshot(program.guard_domain)
-        target_eid: EntityID = guarded_case_value(bref.targets, bound_node.source_guard, _arena_id)
+        effective_guard = bound_node.source_guard
+        if program.invalid_subdomains:
+            inv_g = program.invalid_guard_for_node(node_id, _arena_id)
+            if _arena_id.satisfiable(inv_g) is not Proof.NO:
+                effective_guard = _arena_id.and_(effective_guard, _arena_id.not_(inv_g))
+        target_eid: EntityID = guarded_case_value(bref.targets, effective_guard, _arena_id)
         from src.lowering.bound_array import cray_pointee_view_expr
         cray_expr = cray_pointee_view_expr(program, target_eid, int_width, real_width)
         if cray_expr is not None:
             return cray_expr
-        np = program.name_for(target_eid, bound_node.source_guard, _arena_id)
+        np = program.name_for(target_eid, effective_guard, _arena_id)
         if target_eid.kind is EntityKind.SYNTHETIC or any(
             role.value.parameter
             for decl in program.entity(target_eid).declarations

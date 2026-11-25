@@ -13,7 +13,6 @@ from src.hir.bound_program import BoundProgram
 from src.hir.guards import GuardArena, Proof, select_guarded_case
 from src.hir.semantic_plans import NoShape, ShapeSpec, ShapeState
 from src.hir.semantic_values import GuardedValue, GuardID, NodeID, OriginID, SemanticConstValue, TypeExpr
-from src.hir.source_model import ArmID
 
 _T = TypeVar("_T")
 
@@ -34,11 +33,25 @@ def _uniform(arena: GuardArena, domain: GuardID, cases: Sequence[tuple[GuardID, 
 
 def _split(program: BoundProgram, arena: GuardArena, domain: GuardID,
            cases: Sequence[tuple[GuardID, _T]], visited: frozenset[OriginID]
-           ) -> tuple[OriginID, list[tuple[ArmID, GuardID]]]:
+           ) -> tuple[OriginID, list[tuple[str, GuardID]]]:
     for origin, arms in program.conditional_groups:
         if origin in visited or arena.implies(domain, arena.or_(*(guard for _, guard in arms))) is not Proof.YES:
             continue
-        active_arms = [(arm, arena.and_(domain, guard)) for arm, guard in arms]
+        active_arms = [(program.arm_directive(arm), arena.and_(domain, guard)) for arm, guard in arms]
+        signatures = [tuple(index for index, (guard, _) in enumerate(cases)
+                            if arena.satisfiable(arena.and_(active, guard)) is not Proof.NO)
+                      for _, active in active_arms if arena.satisfiable(active) is not Proof.NO]
+        if len(set(signatures)) > 1:
+            return origin, active_arms
+    for origin, arms in program.conditional_groups:
+        if origin in visited:
+            continue
+        covered = arena.or_(*(guard for _, guard in arms))
+        remainder = arena.and_(domain, arena.not_(covered))
+        if arena.satisfiable(remainder) is Proof.NO:
+            continue
+        active_arms = [(program.arm_directive(arm), arena.and_(domain, guard)) for arm, guard in arms]
+        active_arms.append(("#else", remainder))
         signatures = [tuple(index for index, (guard, _) in enumerate(cases)
                             if arena.satisfiable(arena.and_(active, guard)) is not Proof.NO)
                       for _, active in active_arms if arena.satisfiable(active) is not Proof.NO]
@@ -54,9 +67,9 @@ def guarded_statements(program: BoundProgram, arena: GuardArena, domain: GuardID
     if uniform:
         return value or []
     origin, arms = _split(program, arena, domain, cases, visited)
-    result = [CppPreprocessorArm(program.arm_directive(arm),
+    result = [CppPreprocessorArm(directive,
               guarded_statements(program, arena, branch, cases, visited | {origin})
-              if arena.satisfiable(branch) is not Proof.NO else []) for arm, branch in arms]
+              if arena.satisfiable(branch) is not Proof.NO else []) for directive, branch in arms]
     return [CppPreprocessorChoice(arms=result, end_directive=program.end_directive(origin))]
 
 
@@ -69,9 +82,9 @@ def guarded_parameter(program: BoundProgram, arena: GuardArena, domain: GuardID,
     if not _active_cases(arena, domain, cases):
         return None
     origin, arms = _split(program, arena, domain, cases, visited)
-    result = [CppPreprocessorParamArm(program.arm_directive(arm),
+    result = [CppPreprocessorParamArm(directive,
               guarded_parameter(program, arena, branch, cases, visited | {origin})
-              if arena.satisfiable(branch) is not Proof.NO else None) for arm, branch in arms]
+              if arena.satisfiable(branch) is not Proof.NO else None) for directive, branch in arms]
     return CppParam(type=CppFundamentalType("void", 0), is_void_ptr=False,
                     guard_arms=result, guard_end_directive=program.end_directive(origin))
 
@@ -92,9 +105,9 @@ def guarded_function(program: BoundProgram, arena: GuardArena, domain: GuardID,
     return CppFunction(name=template.name, is_program=template.is_program,
         module_name=template.module_name, is_bind_c=template.is_bind_c,
         source_file=template.source_file, source_unit=template.source_unit,
-        guard_arms=[CppPreprocessorFunctionArm(program.arm_directive(arm),
+        guard_arms=[CppPreprocessorFunctionArm(directive,
             guarded_function(program, arena, branch, cases, visited | {origin})
-            if arena.satisfiable(branch) is not Proof.NO else None) for arm, branch in arms],
+            if arena.satisfiable(branch) is not Proof.NO else None) for directive, branch in arms],
         guard_end_directive=program.end_directive(origin))
 
 
@@ -107,9 +120,9 @@ def guarded_argument(program: BoundProgram, arena: GuardArena, domain: GuardID,
     if not _active_cases(arena, domain, cases):
         return None
     origin, arms = _split(program, arena, domain, cases, visited)
-    result = [CppPreprocessorArgArm(program.arm_directive(arm),
+    result = [CppPreprocessorArgArm(directive,
               guarded_argument(program, arena, branch, cases, visited | {origin})
-              if arena.satisfiable(branch) is not Proof.NO else None) for arm, branch in arms]
+              if arena.satisfiable(branch) is not Proof.NO else None) for directive, branch in arms]
     if all(arm.expr is None for arm in result):
         return None
     return CppPreprocessorArgChoice(arms=result, end_directive=program.end_directive(origin))

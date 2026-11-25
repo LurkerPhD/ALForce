@@ -541,3 +541,26 @@ class BoundReference:
     access_plan_id: PlanID | NoPlan
     value_type: GuardedValue[TypeExpr]
     object_type: GuardedValue[TypeExpr]
+
+
+class ConfigDomainStatus(Enum):
+    """Per-configuration semantic domain status (Spec §10)."""
+
+    RESOLVED = "resolved"
+    SOURCE_INVALID = "source_invalid"
+    ANALYSIS_INCOMPLETE = "analysis_incomplete"
+    INPUT_MISSING = "input_missing"
+    UNSUPPORTED = "unsupported"
+    PROOF_UNKNOWN = "proof_unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class InvalidSubdomainRecord:
+    """Proven-invalid configuration subdomain paired with a valid sibling domain."""
+
+    guard: GuardID
+    node_id: NodeID
+    scope_id: ScopeID
+    status: ConfigDomainStatus
+    reason: str
+    candidate_entities: tuple[EntityID, ...] = ()

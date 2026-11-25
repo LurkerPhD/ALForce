@@ -227,12 +227,14 @@ def _derived_ordered_components(
     for _g, anc_dt in builder.derived_type_ancestors(type_id, dt.guard):
         for mem in anc_dt.members:
             decls = builder.bound_declarations(mem.entity_id)
-            if decls and decls[0].type.cases:
-                out.append((mem.entity_id, mem.name.lower(), decls[0].type.cases[0].value))
+            for d in decls:
+                for tc in d.type.cases:
+                    out.append((mem.entity_id, mem.name.lower(), tc.value))
     for mem in dt.members:
         decls = builder.bound_declarations(mem.entity_id)
-        if decls and decls[0].type.cases:
-            out.append((mem.entity_id, mem.name.lower(), decls[0].type.cases[0].value))
+        for d in decls:
+            for tc in d.type.cases:
+                out.append((mem.entity_id, mem.name.lower(), tc.value))
     return out
 
 
@@ -258,7 +260,7 @@ def _resolve_member_entity(
                 bdecl = decls[0]
                 t_expr = next(
                     (tc.value for tc in bdecl.type.cases if arena.satisfiable(arena.and_(guard, tc.guard)) is not Proof.NO),
-                    bdecl.type.cases[0].value if bdecl.type.cases else None,
+                    None,
                 )
                 if t_expr is None:
                     return None
@@ -576,7 +578,9 @@ def solve_scope_data_statements(
             for dim in s_spec.dimensions:
                 if not dim.lower_value.cases or not dim.upper_value.cases:
                     return None
-                out_b.append((int(dim.lower_value.cases[0].value), int(dim.upper_value.cases[0].value), 1))
+                lo_v = int(next(iter(dim.lower_value.cases)).value)
+                hi_v = int(next(iter(dim.upper_value.cases)).value)
+                out_b.append((lo_v, hi_v, 1))
             return out_b
 
         def _expand_subscripts(
@@ -592,8 +596,14 @@ def solve_scope_data_statements(
                 if spec.is_range:
                     if not dim.lower_value.cases or not dim.upper_value.cases:
                         return None
-                    decl_lo = int(dim.lower_value.cases[0].value)
-                    decl_hi = int(dim.upper_value.cases[0].value)
+                    decl_lo = int(next(
+                        (c.value for c in dim.lower_value.cases if arena.satisfiable(arena.and_(cur_guard, c.guard)) is not Proof.NO),
+                        next(iter(dim.lower_value.cases)).value,
+                    ))
+                    decl_hi = int(next(
+                        (c.value for c in dim.upper_value.cases if arena.satisfiable(arena.and_(cur_guard, c.guard)) is not Proof.NO),
+                        next(iter(dim.upper_value.cases)).value,
+                    ))
                     lo_v = _eval_data_int(spec.lower_node, env, cur_guard) if spec.lower_node is not None else decl_lo
                     hi_v = _eval_data_int(spec.upper_node, env, cur_guard) if spec.upper_node is not None else decl_hi
                     st_v = _eval_data_int(spec.step_node, env, cur_guard) if spec.step_node is not None else 1
@@ -808,7 +818,7 @@ def solve_scope_data_statements(
                     kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
                     input_ids=(eid, rec.node_id),
                 )
-                per_entity_actions.setdefault(eid, []).append(gv_act.cases[0])
+                per_entity_actions.setdefault(eid, []).extend(gv_act.cases)
             else:
                 cases: list[GuardedCase[StorageAction]] = []
                 for dg in distinct_guards:

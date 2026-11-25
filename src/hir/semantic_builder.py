@@ -2433,6 +2433,14 @@ class SemanticBuilder:
                         break
                 if target_unit is None:
                     target_unit = self.resolve_procedure_unit(scope_id, sp_name)
+                if target_unit is None and irec.scope_id != scope_id:
+                    res_def = self.resolve_name_in_scope(irec.scope_id, sp_name, guard)
+                    for rc in res_def.cases:
+                        if rc.entity_id in units_by_eid:
+                            target_unit = units_by_eid[rc.entity_id]
+                            break
+                    if target_unit is None:
+                        target_unit = self.resolve_procedure_unit(irec.scope_id, sp_name)
                 iface_proc = entry_by_name.get(sp_name) or self.find_interface_proc(scope_id, sp_name)
                 if target_unit is not None or iface_proc is not None:
                     candidates.append((sp_name, target_unit, iface_proc))

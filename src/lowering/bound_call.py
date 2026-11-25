@@ -38,7 +38,7 @@ def lower_bound_stmt_func_decl(
     params: list[CppParam] = []
     names: dict[str, str] = {}
     for entity, type_value in zip(plan.dummy_entities, plan.dummy_types):
-        name = program.names_for(entity)[0].emitted_name
+        name = program.name_for(entity, plan.guard, arena).emitted_name
         names[name.lower()] = name
         parameter = guarded_parameter(program, arena, plan.guard, [
             (case.guard, CppParam(name=name, cpp_name=name,
@@ -58,7 +58,7 @@ def lower_bound_stmt_func_decl(
     body = guarded_statements(program, arena, plan.guard, returns)
     # Deducing the closure return type lets each source guard state its own
     # declared scalar return type without multiplying parameter alternatives.
-    return CppLambda(name=program.names_for(plan.entity)[0].emitted_name, params=params, body=body)
+    return CppLambda(name=program.name_for(plan.entity, plan.guard, arena).emitted_name, params=params, body=body)
 
 
 def _cpp_type(typ: object, int_width: int, real_width: int, *, program: BoundProgram | None = None) -> CppType:
@@ -131,49 +131,16 @@ def _slot_parts(
     if not isinstance(binding.actual, NodeID):
         raise ValueError("call actual must carry its source node identity")
     from src.abi.calling import param_void_ptr_name
-    from src.hir.semantic_plans import ProcedurePlan
-    from src.hir.semantic_values import EntityKind, ReferenceID
-    actual_bnode = program.node(binding.actual)
-    actual_st = actual_bnode.syntax.source.node_id.structural_path
-    actual_tag = str(actual_st[1]) if len(actual_st) > 1 else ""
-    if actual_tag == "Identifier" and isinstance(actual_bnode.records, tuple):
-        act_ref_id = next((r for r in actual_bnode.records if isinstance(r, ReferenceID)), None)
-        if act_ref_id is not None:
-            act_bref = program.reference(act_ref_id)
-            if act_bref.targets.cases:
-                act_eid = act_bref.targets.cases[0].value
-                act_ent = program.entity(act_eid)
-                is_dummy_proc_act = any(
-                    rc.value.dummy and rc.value.external
-                    for d in act_ent.declarations
-                    for rc in d.role.cases
-                )
-                is_ext_proc_act = (
-                    act_eid.kind is EntityKind.PROCEDURE
-                    or any(rc.value.external for d in act_ent.declarations for rc in d.role.cases)
-                )
-                if is_dummy_proc_act:
-                    d_emitted = program.names_for(act_eid)[0].emitted_name
-                    return before, CppVariableRef(name=param_void_ptr_name(CppParam(name=d_emitted, cpp_name=d_emitted))), None, None, after
-                if is_ext_proc_act:
-                    proc_plan_act = next(
-                        (op for _, op in program.operations if isinstance(op, ProcedurePlan) and op.procedure == act_eid),
-                        None,
-                    )
-                    if proc_plan_act is not None:
-                        p_sym = proc_plan_act.fixed_abi_name
-                    else:
-                        act_np = program.names_for(act_eid)[0]
-                        p_sym = emit_abi_func_name(act_np.emitted_name.rstrip("_"))
-                    same_file_defined = any(
-                        isinstance(op, ProcedurePlan)
-                        and op.owner.file_id == act_eid.scope.file_id
-                        and op.fixed_abi_name == p_sym
-                        for _, op in program.operations
-                    )
-                    if not same_file_defined:
-                        before.append(CppVarDecl(name=f"{p_sym}()", type=CppFundamentalType("void", 0)))
-                    return before, CppLiteral(value=f"reinterpret_cast<void*>(&{p_sym})"), None, None, after
+    from src.hir.semantic_plans import ProcedureActualInfo, ProcedureActualKind
+    if isinstance(arg.procedure_actual, ProcedureActualInfo):
+        pinfo = arg.procedure_actual
+        if pinfo.kind is ProcedureActualKind.DUMMY_PROCEDURE:
+            d_emitted = program.single_name_for(pinfo.entity).emitted_name
+            return before, CppVariableRef(name=param_void_ptr_name(CppParam(name=d_emitted, cpp_name=d_emitted))), None, None, after
+        p_sym = pinfo.fixed_abi_name
+        if pinfo.needs_forward_decl:
+            before.append(CppVarDecl(name=f"{p_sym}()", type=CppFundamentalType("void", 0)))
+        return before, CppLiteral(value=f"reinterpret_cast<void*>(&{p_sym})"), None, None, after
     expression = lower_bound_expr(program, binding.actual, int_width, real_width, local_vars,
                                   optional_bindings=optional)
     expr = expression
@@ -540,7 +507,8 @@ def _call_parts(
     if selected_variant is None:
         if len(plan.variant.cases) != 1:
             raise ValueError("guarded procedure target needs a selected call variant")
-        selected_variant = plan.variant.cases[0].value
+        from src.lowering.bound_guards import guarded_case_value
+        selected_variant = guarded_case_value(plan.variant, selected_guard if isinstance(selected_guard, GuardID) else plan.guard, arena)
     if not isinstance(selected_variant, CallVariant):
         raise ValueError("invalid selected call variant")
     variant = selected_variant
@@ -605,7 +573,7 @@ def _call_parts(
         if length is not None:
             lengths.append(length)
     if isinstance(variant.target, StatementFunctionTarget):
-        expr: CppExpression = CppFunctionCall(name=program.names_for(variant.target.entity)[0].emitted_name, args=args)
+        expr: CppExpression = CppFunctionCall(name=program.name_for(variant.target.entity, domain, arena).emitted_name, args=args)
     else:
         from src.hir.semantic_plans import (
             BoundProcedureTarget,
@@ -627,16 +595,19 @@ def _call_parts(
             call_src = program.node(plan.plan_id.owner.node_id).syntax.source
             bname = (source_scalar_str(call_src, "name") or source_scalar_str(call_src, "member")).strip().lower()
             obj_nid: NodeID | None = None
+            from src.lowering.bound_guards import guarded_case_value
             for grp in plan.argument_slots:
-                c0 = grp.cases[0].value
+                c0 = guarded_case_value(grp, domain, arena)
                 if isinstance(c0.actual_binding.actual, NodeID) and (
                     isinstance(c0.actual_type, UnlimitedPolymorphicTypeExpr)
                     or (isinstance(c0.actual_type, DerivedTypeExpr) and c0.actual_type.polymorphic)
                 ):
                     obj_nid = c0.actual_binding.actual
                     break
-            if obj_nid is None and isinstance(plan.argument_slots[0].cases[0].value.actual_binding.actual, NodeID):
-                obj_nid = plan.argument_slots[0].cases[0].value.actual_binding.actual
+            if obj_nid is None:
+                slot0 = guarded_case_value(plan.argument_slots[0], domain, arena)
+                if isinstance(slot0.actual_binding.actual, NodeID):
+                    obj_nid = slot0.actual_binding.actual
             assert obj_nid is not None
             obj_expr = lower_bound_expr(program, obj_nid, int_width, real_width, local_vars, optional_bindings=optional)
             fn_ptr = CppFunctionCall(
@@ -651,7 +622,7 @@ def _call_parts(
                 elif variant.result.kind is ResultKind.ARRAY_BUFFER:
                     p_types.append("void*")
             for grp in plan.argument_slots:
-                c0 = grp.cases[0].value
+                c0 = guarded_case_value(grp, domain, arena)
                 if c0.representation is PassingKind.BY_VALUE:
                     p_types.append(emit_type(_cpp_type(c0.dummy_type, int_width, real_width, program=program)))
                 else:
@@ -660,7 +631,7 @@ def _call_parts(
             p_types.extend(f2c_len_type_name() for _ in lengths)
             ret_str = "void"
             if isinstance(variant.result, ResultProtocol) and variant.result.kind is ResultKind.VALUE and variant.result.type.cases:
-                ret_str = emit_type(_cpp_type(variant.result.type.cases[0].value, int_width, real_width, program=program))
+                ret_str = emit_type(_cpp_type(guarded_case_value(variant.result.type, domain, arena), int_width, real_width, program=program))
             expr = CppFunctionCall(
                 name=f"reinterpret_cast<{ret_str}(*)({', '.join(p_types)})>({fn_ptr.render()})",
                 args=[*args, *flags, *lengths],
@@ -673,7 +644,7 @@ def _call_parts(
             target_linkage = proc_plan.linkage
             if proc_plan.linkage is LinkageKind.INTERNAL:
                 expr = CppFunctionCall(
-                    name=program.names_for(variant.target.entity)[0].emitted_name,
+                    name=program.name_for(variant.target.entity, domain, arena).emitted_name,
                     args=[*args, *flags, *lengths],
                 )
                 return before, expr, after
@@ -682,12 +653,29 @@ def _call_parts(
             target_linkage = variant.target.linkage
             abi_symbol = variant.target.fixed_abi_name
         if target_linkage is LinkageKind.INTERNAL and isinstance(variant.target, ExternalContract) and isinstance(variant.target.known_procedure, EntityID):
-            call_name = program.names_for(variant.target.known_procedure)[0].emitted_name
+            call_name = program.name_for(variant.target.known_procedure, domain, arena).emitted_name
             expr = CppFunctionCall(name=call_name, args=[*args, *flags, *lengths])
         elif target_linkage is LinkageKind.BIND_C:
             expr = CppFunctionCall(name=abi_symbol, args=args)
         else:
-            expr = CppF2CAbiCall(name="", symbol=abi_symbol, args=[*args, *flags, *lengths])
+            from src.hir.semantic_plans import FallbackSlotBudget, NoKnownProcedure
+            from src.hir.semantic_values import GuardedValue
+            from src.lowering.bound_guards import guarded_case_value
+
+            call_args = list(args)
+            call_lengths = list(lengths)
+            if (
+                isinstance(variant.target, ExternalContract)
+                and isinstance(variant.target.known_procedure, NoKnownProcedure)
+                and isinstance(variant.target.fallback_budget, GuardedValue)
+            ):
+                budget = guarded_case_value(variant.target.fallback_budget, domain, arena)
+                if isinstance(budget, FallbackSlotBudget):
+                    while len(call_args) < budget.max_visible_slots:
+                        call_args.append(CppLiteral(value="nullptr", lit_type="OTHER"))
+                    while len(call_lengths) < budget.max_hidden_char_len_slots:
+                        call_lengths.append(CppLiteral(value="0", lit_type="INTEGER"))
+            expr = CppF2CAbiCall(name="", symbol=abi_symbol, args=[*call_args, *flags, *call_lengths])
     return before, expr, after
 
 
@@ -724,11 +712,9 @@ def _lower_elemental_loop_call(
     lead_rank = 1
     lead_var = ""
     slot_vars: list[tuple[str, bool]] = []
+    from src.lowering.bound_guards import guarded_case_value
     for number, group in enumerate(plan.argument_slots):
-        active = next(
-            (c.value for c in group.cases if arena.satisfiable(arena.and_(domain, c.guard)) is not Proof.NO),
-            group.cases[0].value,
-        )
+        active = guarded_case_value(group, domain, arena)
         act = active.actual_binding.actual
         if isinstance(act, NodeID):
             val_expr = lower_bound_expr(program, act, int_width, real_width, local_vars, optional_bindings=optional)
@@ -767,10 +753,7 @@ def _lower_elemental_loop_call(
     call_args: list[CppExpression] = []
     for number, (vtext, is_arr) in enumerate(slot_vars):
         sname = f"_f2c_slot_{number}"
-        act_slot = next(
-            (c.value for c in plan.argument_slots[number].cases if arena.satisfiable(arena.and_(domain, c.guard)) is not Proof.NO),
-            plan.argument_slots[number].cases[0].value,
-        )
+        act_slot = guarded_case_value(plan.argument_slots[number], domain, arena)
         from src.hir.semantic_values import DerivedTypeExpr as _DTE_el, UnlimitedPolymorphicTypeExpr as _UPTE_el
         from src.cpp_ir.expressions import CppUnaryOp as _CUO_el
         is_poly_el_act = isinstance(act_slot.actual_type, _DTE_el) and act_slot.actual_type.polymorphic
@@ -839,7 +822,7 @@ def _lower_elemental_loop_call(
         assert isinstance(proc_plan, ProcedurePlan)
         if proc_plan.linkage is LinkageKind.INTERNAL:
             inv: CppExpression = CppFunctionCall(
-                name=program.names_for(variant.target.entity)[0].emitted_name, args=call_args
+                name=program.name_for(variant.target.entity, domain, arena).emitted_name, args=call_args
             )
         else:
             inv = CppF2CAbiCall(name="", symbol=proc_plan.fixed_abi_name, args=call_args)
@@ -992,16 +975,18 @@ def lower_bound_user_func_call(
                 _selected_variant=variant_case.value, _selected_guard=variant_case.guard)
             returns.append((variant_case.guard, [CppReturn(value_expr=branch)]))
         return CppIifeExpr(stmts=guarded_statements(program, arena, plan.guard, returns))
-    variant = _selected_variant or plan.variant.cases[0].value
+    from src.lowering.bound_guards import guarded_case_value, guarded_case_value_or_none
+    domain = _selected_guard if isinstance(_selected_guard, GuardID) else plan.guard
+    variant = _selected_variant or guarded_case_value(plan.variant, domain, arena)
     if not isinstance(variant, CallVariant):
         raise ValueError("invalid selected function call variant")
-    domain = _selected_guard if isinstance(_selected_guard, GuardID) else plan.guard
     if variant.is_elemental_call:
         from src.lowering.bound_array import type_expr_to_cpp
         res_p = variant.result
+        res_t_el = guarded_case_value_or_none(res_p.type, domain, arena) if isinstance(res_p, ResultProtocol) else None
         elem_cpp_t = (
-            type_expr_to_cpp(res_p.type.cases[0].value, int_width, real_width, program=program)
-            if isinstance(res_p, ResultProtocol) and res_p.type.cases
+            type_expr_to_cpp(res_t_el, int_width, real_width, program=program)
+            if res_t_el is not None
             else None
         )
         elem_stmts, res_ref = _lower_elemental_loop_call(
@@ -1290,8 +1275,8 @@ def lower_bound_user_func_call(
     from src.hir.semantic_plans import NoShape as _NS_res
     from src.lowering.bound_array import decl_cpp_type as _dct_res
     res_decls = program.entity(result.entity).declarations
-    res_role = res_decls[0].role.cases[0].value if res_decls and res_decls[0].role.cases else None
-    res_shape = res_decls[0].shape.cases[0].value if res_decls and res_decls[0].shape.cases else _NS_res()
+    res_role = guarded_case_value_or_none(res_decls[0].role, domain, arena) if res_decls else None
+    res_shape = (guarded_case_value_or_none(res_decls[0].shape, domain, arena) if res_decls else None) or _NS_res()
     res_is_dyn = bool(res_role and (res_role.allocatable or res_role.pointer or res_role.polymorphic))
     result_type = (
         _dct_res(selected_result_type, res_shape, res_role, int_width, real_width, program=program)
@@ -1336,10 +1321,11 @@ def _external_contract_fwd_function(
     from src.abi.names import default_int_type_name, default_real_type_name
     from src.cpp_ir.cpp_types import CppFundamentalType, CppNamedType
     from src.hir.semantic_plans import (AlternateReturnContinuation, CallPlan, CallVariant, ExternalContract,
-                                        LinkageKind, NoKnownProcedure, PassingKind, ResultKind, ResultProtocol)
+                                        FallbackSlotBudget, LinkageKind, NoKnownProcedure, PassingKind,
+                                        ResultKind, ResultProtocol)
     from src.hir.guards import Proof
-    from src.hir.semantic_values import GuardID, OperationID
-    from src.lowering.bound_guards import guarded_parameter
+    from src.hir.semantic_values import GuardedValue, GuardID, OperationID
+    from src.lowering.bound_guards import guarded_case_value, guarded_case_value_or_none, guarded_parameter
     from src.type_mapping import f2c_len_type_name
 
     assert (isinstance(plan, CallPlan) and isinstance(plan.plan_id.owner, OperationID)
@@ -1365,8 +1351,10 @@ def _external_contract_fwd_function(
             from src.hir.semantic_plans import NoShape as _NS_fc
             from src.lowering.bound_array import decl_cpp_type as _dct_fc
             r_decls_fc = program.entity(result.entity).declarations
-            r_role_fc = r_decls_fc[0].role.cases[0].value if r_decls_fc and r_decls_fc[0].role.cases else None
-            r_shape_fc = r_decls_fc[0].shape.cases[0].value if r_decls_fc and r_decls_fc[0].shape.cases else _NS_fc()
+            r_role_fc = guarded_case_value_or_none(r_decls_fc[0].role, domain, arena) if r_decls_fc else None
+            r_shape_fc = guarded_case_value_or_none(r_decls_fc[0].shape, domain, arena) if r_decls_fc else _NS_fc()
+            if r_shape_fc is None:
+                r_shape_fc = _NS_fc()
             r_is_dyn_fc = bool(r_role_fc and (r_role_fc.allocatable or r_role_fc.pointer or r_role_fc.polymorphic))
             from src.hir.semantic_values import TypeExpr as _TE_fc
             def _ret_cpp(tex: _TE_fc) -> CppType:
@@ -1416,5 +1404,16 @@ def _external_contract_fwd_function(
             flags.append(presence)
         if length is not None:
             lengths.append(length)
+    fb = variant.target.fallback_budget
+    if isinstance(fb, GuardedValue):
+        budget = guarded_case_value(fb, domain, arena)
+        if isinstance(budget, FallbackSlotBudget):
+            while len(params) < budget.max_visible_slots:
+                pad_name = f"_f2c_pad_{len(params)}"
+                params.append(CppParam(name=pad_name, cpp_name=pad_name,
+                                       type=CppFundamentalType("void", 0), is_void_ptr=True))
+            while len(lengths) < budget.max_hidden_char_len_slots:
+                lengths.append(CppParam(name=hidden_len_param_name(f"_f2c_pad_{len(lengths)}"),
+                                        type=CppNamedType(f2c_len_type_name()), is_void_ptr=False))
     return CppFunction(name=name, return_type=return_type, guarded_return_type=guarded_return_type,
                        params=[*params, *flags, *lengths])

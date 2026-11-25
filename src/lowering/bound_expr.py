@@ -32,6 +32,8 @@ from src.lowering.bound_guards import (
     expr_const_in_domain,
     expr_rank_in_domain,
     expr_type_in_domain,
+    guarded_case_value,
+    guarded_case_value_or_none,
     shape_state_rank,
 )
 from src.hir.semantic_builder import (
@@ -399,12 +401,14 @@ def lower_bound_expr(
         if ref_id is None:
             raise ValueError(f"identifier node missing ReferenceID: {node_id}")
         bref = program.reference(ref_id)
-        target_eid: EntityID = bref.targets.cases[0].value
+        from src.hir.guards import GuardArena, Proof
+        _arena_id = GuardArena.from_snapshot(program.guard_domain)
+        target_eid: EntityID = guarded_case_value(bref.targets, bound_node.source_guard, _arena_id)
         from src.lowering.bound_array import cray_pointee_view_expr
         cray_expr = cray_pointee_view_expr(program, target_eid, int_width, real_width)
         if cray_expr is not None:
             return cray_expr
-        np = program.names_for(target_eid)[0]
+        np = program.name_for(target_eid, bound_node.source_guard, _arena_id)
         if target_eid.kind is EntityKind.SYNTHETIC or any(
             role.value.parameter
             for decl in program.entity(target_eid).declarations
@@ -429,7 +433,7 @@ def lower_bound_expr(
                     return None
 
                 if len(cv.cases) == 1:
-                    lit = _const_lit(cv.cases[0].value)
+                    lit = _const_lit(guarded_case_value(cv))
                     if lit is not None:
                         return lit
                 else:
@@ -623,12 +627,13 @@ def lower_bound_expr(
                 if tgt_ref_id is not None:
                     tgt_bref = program.reference(tgt_ref_id)
                     if tgt_bref.targets.cases:
-                        tgt_eid = tgt_bref.targets.cases[0].value
+                        tgt_eid = guarded_case_value(tgt_bref.targets, bound_node.source_guard)
                         tgt_decls = program.entity(tgt_eid).declarations
-                        if tgt_decls and tgt_decls[0].role.cases:
-                            tgt_role = tgt_decls[0].role.cases[0].value
+                        if tgt_decls:
+                            tgt_role = guarded_case_value_or_none(tgt_decls[0].role, bound_node.source_guard)
                             if (
-                                (tgt_role.allocatable or tgt_role.pointer)
+                                tgt_role is not None
+                                and (tgt_role.allocatable or tgt_role.pointer)
                                 and source_scalar_str(tgt_bnode.syntax.source, "name").strip().lower()
                                 not in non_ptr_shadows
                             ):
@@ -655,7 +660,7 @@ def lower_bound_expr(
                             for p_gv in o_layout.parent_types:
                                 if not p_gv.cases:
                                     continue
-                                p_layout = program.type_layout(p_gv.cases[0].value)
+                                p_layout = program.type_layout(guarded_case_value(p_gv, bound_node.source_guard))
                                 o_comp = next(
                                     (
                                         mc.value
@@ -671,9 +676,9 @@ def lower_bound_expr(
                                     break
                         if o_comp is not None:
                             o_decls = program.entity(o_comp.entity).declarations
-                            if o_decls and o_decls[0].role.cases:
-                                o_role = o_decls[0].role.cases[0].value
-                                if o_role.allocatable or o_role.pointer or o_role.polymorphic:
+                            if o_decls:
+                                o_role = guarded_case_value_or_none(o_decls[0].role, bound_node.source_guard)
+                                if o_role is not None and (o_role.allocatable or o_role.pointer or o_role.polymorphic):
                                     via_pointer = True
         layout = program.type_layout(tgt_type.type_id)
         comp = next(
@@ -693,8 +698,8 @@ def lower_bound_expr(
             for p_gv in layout.parent_types:
                 if not p_gv.cases:
                     continue
-                p_tid = p_gv.cases[0].value
-                p_name = program.names_for(p_tid.defining_entity)[0].emitted_name
+                p_tid = guarded_case_value(p_gv, bound_node.source_guard)
+                p_name = program.single_name_for(p_tid.defining_entity).emitted_name
                 if p_name.lower() == member_name:
                     res_p = CppMemberAccess(target=cur_expr, member=p_name, via_pointer=cur_via)
                     if source_scalar_bool(syntax, "parenthesized", False):
@@ -720,7 +725,7 @@ def lower_bound_expr(
                     break
         if comp is None:
             raise ValueError(f"unknown component '{member_name}' on type {tgt_type.type_id}")
-        cpp_member = program.names_for(comp.entity)[0].emitted_name
+        cpp_member = program.single_name_for(comp.entity).emitted_name
         idx_exprs: list[CppExpression] = []
         slice_args: list[CppExpression] = []
         has_slice = False
@@ -792,6 +797,47 @@ def lower_bound_expr(
             return lower_bound_user_func_call(
                 program, GuardArena.from_snapshot(program.guard_domain), node_id, call_plan,
                 int_width, real_width, local_vars, optional_bindings)
+        intrinsic_plan = program.intrinsic_plan_for_node(node_id)
+        if (intrinsic_plan is not None and _actuals_override is None
+                and len(intrinsic_plan.variant.cases) > 1):
+            from src.cpp_ir.cpp_types import CppNamedType
+            from src.cpp_ir.expressions import CppIifeExpr
+            from src.cpp_ir.nodes import CppReturn, CppStatement
+            from src.hir.guards import GuardArena, Proof
+            from src.lowering.bound_guards import guarded_statements
+            arena = GuardArena.from_snapshot(program.guard_domain)
+            ic_branches: list[tuple[GuardID, list[CppStatement]]] = []
+            for vc in intrinsic_plan.variant.cases:
+                if arena.satisfiable(vc.guard) is Proof.NO:
+                    continue
+                iv = vc.value
+                selected_acts = [(act.keyword or None, act.node_id) for act in iv.actuals]
+                arg_t_map = {
+                    act.node_id: at
+                    for act, at in zip(iv.actuals, iv.arg_types)
+                    if isinstance(at, IntrinsicTypeExpr)
+                }
+                arg_r_map = {
+                    act.node_id: shape_state_rank(ash)
+                    for act, ash in zip(iv.actuals, iv.arg_shapes)
+                }
+                res_t_ov = iv.result_type if isinstance(iv.result_type, IntrinsicTypeExpr) else None
+                res_r_ov = shape_state_rank(iv.result_shape)
+                branch = lower_bound_expr(
+                    program, node_id, int_width, real_width, local_vars,
+                    is_lhs=is_lhs, in_io_list=in_io_list, optional_bindings=optional_bindings,
+                    _actuals_override=tuple(selected_acts),
+                    _result_type_override=res_t_ov,
+                    _result_rank_override=res_r_ov,
+                    _argument_type_overrides=arg_t_map,
+                    _argument_rank_overrides=arg_r_map,
+                )
+                ic_branches.append((vc.guard, [CppReturn(value_expr=branch)]))
+            if ic_branches:
+                return CppIifeExpr(
+                    stmts=guarded_statements(program, arena, bound_node.source_guard, ic_branches),
+                    return_type=CppNamedType("decltype(auto)") if is_lhs else None,
+                )
         result_type_facts = program.expr_guarded_type(node_id)
         result_shape_facts = program.expr_guarded_shape(node_id)
         result_rank_cases = (
@@ -922,11 +968,11 @@ def lower_bound_expr(
             def _build_struct_init(tid: TypeID) -> CppAggregateInit:
                 nonlocal pos_cursor
                 ly = program.type_layout(tid)
-                s_cpp_name = program.names_for(tid.defining_entity)[0].emitted_name
+                s_cpp_name = program.single_name_for(tid.defining_entity).emitted_name
                 elems: list[CppExpression] = []
                 if ly.parent_types and ly.parent_types[0].cases:
-                    p_tid = ly.parent_types[0].cases[0].value
-                    p_name = program.names_for(p_tid.defining_entity)[0].emitted_name.lower()
+                    p_tid = guarded_case_value(ly.parent_types[0], bound_node.source_guard)
+                    p_name = program.single_name_for(p_tid.defining_entity).emitted_name.lower()
                     if p_name in ctor_kw_map:
                         elems.append(ctor_kw_map[p_name])
                     elif (
@@ -939,7 +985,7 @@ def lower_bound_expr(
                     else:
                         elems.append(_build_struct_init(p_tid))
                 ordered_comps = sorted(
-                    (mgv.cases[0].value for mgv in ly.members if mgv.cases),
+                    (c for mgv in ly.members if (c := guarded_case_value_or_none(mgv, bound_node.source_guard)) is not None),
                     key=lambda c: c.source_order,
                 )
                 for comp in ordered_comps:
@@ -952,8 +998,8 @@ def lower_bound_expr(
                         pos_cursor += 1
                     if val_e is None:
                         cdecls = program.entity(comp.entity).declarations
-                        if cdecls and cdecls[0].initializer.cases:
-                            ival = cdecls[0].initializer.cases[0].value
+                        if cdecls:
+                            ival = guarded_case_value_or_none(cdecls[0].initializer, bound_node.source_guard)
                             if isinstance(ival, Initializer) and ival.source_nodes:
                                 val_e = lower_bound_expr(
                                     program, ival.source_nodes[0], int_width, real_width, local_vars, optional_bindings=optional_bindings
@@ -988,7 +1034,7 @@ def lower_bound_expr(
                       if isinstance(arg_node.records, tuple) else None)
             if ref_id is None:
                 raise ValueError("PRESENT argument has no bound reference")
-            eid = program.reference(ref_id).targets.cases[0].value
+            eid = guarded_case_value(program.reference(ref_id).targets, bound_node.source_guard)
             if eid in optional_bindings.optional_value_flags:
                 return CppVariableRef(name=optional_bindings.optional_value_flags[eid])
             if eid in optional_bindings.optional_ptr_names:

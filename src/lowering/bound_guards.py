@@ -12,7 +12,7 @@ from src.cpp_ir.nodes import (CppFunction, CppParam, CppPreprocessorArm, CppPrep
 from src.hir.bound_program import BoundProgram
 from src.hir.guards import GuardArena, Proof, select_guarded_case
 from src.hir.semantic_plans import NoShape, ShapeSpec, ShapeState
-from src.hir.semantic_values import GuardID, NodeID, OriginID, SemanticConstValue, TypeExpr
+from src.hir.semantic_values import GuardedValue, GuardID, NodeID, OriginID, SemanticConstValue, TypeExpr
 from src.hir.source_model import ArmID
 
 _T = TypeVar("_T")
@@ -186,3 +186,29 @@ def expr_const_in_domain(
     if len(vals) == 1:
         return next(iter(vals))
     return None
+
+
+def guarded_case_value(
+    gv: GuardedValue[_T],
+    guard: GuardID | None = None,
+    arena: GuardArena | None = None,
+) -> _T:
+    """Return the unique active case value of *gv* (under *guard* or uniform across cases)."""
+    if guard is not None and arena is not None:
+        return select_guarded_case(gv, guard, arena)
+    it = iter(gv.cases)
+    first = next(it).value
+    if all(case.value == first for case in it):
+        return first
+    raise ValueError(f"ambiguous multi-arm GuardedValue with {len(gv.cases)} cases")
+
+
+def guarded_case_value_or_none(
+    gv: GuardedValue[_T],
+    guard: GuardID | None = None,
+    arena: GuardArena | None = None,
+) -> _T | None:
+    """Return the unique active case value of *gv*, or None if *gv* has no cases."""
+    if not gv.cases:
+        return None
+    return guarded_case_value(gv, guard, arena)

@@ -364,14 +364,16 @@ def _elem_byte_size_from_decl(
 ) -> int | None:
     if not bdecl.type.cases:
         return None
-    texpr = bdecl.type.cases[0].value
+    texpr = next(iter(bdecl.type.cases)).value
     if isinstance(texpr, IntrinsicTypeExpr):
         sz_al = _intrinsic_size_and_align(texpr, int_w, real_w, allow_dynamic_char=False)
         return sz_al[0] if sz_al is not None else None
     if isinstance(texpr, DerivedTypeExpr):
         tl = layouts_by_tid.get(texpr.type_id)
-        if tl is not None and tl.size.cases and isinstance(tl.size.cases[0].value, StaticByteExtent):
-            return int(tl.size.cases[0].value.byte_count)
+        if tl is not None:
+            st_ext = next((c.value for c in tl.size.cases if isinstance(c.value, StaticByteExtent)), None)
+            if st_ext is not None:
+                return int(st_ext.byte_count)
     return None
 
 
@@ -383,9 +385,10 @@ def _resolve_equiv_item_offset(
 ) -> int | None:
     offset = 0
     if item.index_values:
-        if not bdecl.shape.cases or not isinstance(bdecl.shape.cases[0].value, ShapeSpec):
+        shape_sp = next((c.value for c in bdecl.shape.cases if isinstance(c.value, ShapeSpec)), None)
+        if shape_sp is None:
             return None
-        dims = bdecl.shape.cases[0].value.dimensions
+        dims = shape_sp.dimensions
         if len(item.index_values) != len(dims):
             return None
         flat = 0
@@ -397,8 +400,8 @@ def _resolve_equiv_item_offset(
             dim = dims[k]
             if not dim.lower_value.cases or not dim.upper_value.cases:
                 return None
-            lo = int(dim.lower_value.cases[0].value)
-            hi = int(dim.upper_value.cases[0].value)
+            lo = int(next(iter(dim.lower_value.cases)).value)
+            hi = int(next(iter(dim.upper_value.cases)).value)
             ext = max(1, hi - lo + 1)
             flat += (idx_val - lo) * stride
             stride *= ext
@@ -419,14 +422,15 @@ def _data_write_elem_offset(
     offset = 0
     for step in wr.target.steps:
         if isinstance(step, DataSubscriptStep):
-            if bdecl.shape.cases and isinstance(bdecl.shape.cases[0].value, ShapeSpec):
-                dims = bdecl.shape.cases[0].value.dimensions
+            shape_sp = next((c.value for c in bdecl.shape.cases if isinstance(c.value, ShapeSpec)), None)
+            if shape_sp is not None:
+                dims = shape_sp.dimensions
                 flat = 0
                 stride = 1
                 for k, idx_val in enumerate(step.indices):
                     if k < len(dims) and dims[k].lower_value.cases and dims[k].upper_value.cases:
-                        lo = int(dims[k].lower_value.cases[0].value)
-                        hi = int(dims[k].upper_value.cases[0].value)
+                        lo = int(next(iter(dims[k].lower_value.cases)).value)
+                        hi = int(next(iter(dims[k].upper_value.cases)).value)
                         ext = max(1, hi - lo + 1)
                         flat += (idx_val - lo) * stride
                         stride *= ext
@@ -950,12 +954,12 @@ class StorageLifecyclePlanPass(Pass):
                             continue
                         entity_to_common[meid] = bname
                         bdecl_m, sz_gv_m, al_gv_m = ent_layout_info[meid]
-                        if not isinstance(sz_gv_m.cases[0].value, StaticByteExtent):
+                        if not sz_gv_m.cases or not all(isinstance(c.value, StaticByteExtent) for c in sz_gv_m.cases):
                             dc.error("E_STORAGE_LAYOUT", f"COMMON /{bname}/ member '{mname}' must have static size")
                             cb_ok = False
                             continue
-                        m_size = int(sz_gv_m.cases[0].value.byte_count)
-                        m_align = int(al_gv_m.cases[0].value)
+                        m_size = max(int(c.value.byte_count) for c in sz_gv_m.cases if isinstance(c.value, StaticByteExtent))
+                        m_align = max((int(c.value) for c in al_gv_m.cases), default=1)
                         cursor = _align_up(cursor, m_align)
                         m_off = cursor
                         cursor += m_size
@@ -1024,12 +1028,12 @@ class StorageLifecyclePlanPass(Pass):
                         if eq_eid in handled_entities:
                             continue
                         bdecl_e, sz_gv_e, al_gv_e = ent_layout_info[eq_eid]
-                        if not isinstance(sz_gv_e.cases[0].value, StaticByteExtent):
+                        if not sz_gv_e.cases or not all(isinstance(c.value, StaticByteExtent) for c in sz_gv_e.cases):
                             dc.error("E_STORAGE_LAYOUT", f"EQUIVALENCE member {eq_eid} must have static size")
                             cb_ok = False
                             continue
-                        e_size = int(sz_gv_e.cases[0].value.byte_count)
-                        e_align = int(al_gv_e.cases[0].value)
+                        e_size = max(int(c.value.byte_count) for c in sz_gv_e.cases if isinstance(c.value, StaticByteExtent))
+                        e_align = max((int(c.value) for c in al_gv_e.cases), default=1)
                         max_align = max(max_align, e_align)
                         total_size = max(total_size, eq_off + e_size)
                         off_gv = make_guarded_value(
@@ -1119,11 +1123,11 @@ class StorageLifecyclePlanPass(Pass):
                 is_mod_eq = scope_id.kind in (ScopeKind.MODULE, ScopeKind.SUBMODULE)
                 for e_mem, e_off in norm_items:
                     bdecl_e, sz_gv_e, al_gv_e = ent_layout_info[e_mem]
-                    if not isinstance(sz_gv_e.cases[0].value, StaticByteExtent):
+                    if not sz_gv_e.cases or not all(isinstance(c.value, StaticByteExtent) for c in sz_gv_e.cases):
                         dc.error("E_STORAGE_LAYOUT", f"EQUIVALENCE member {e_mem} must have static size")
                         continue
-                    e_size = int(sz_gv_e.cases[0].value.byte_count)
-                    e_align = int(al_gv_e.cases[0].value)
+                    e_size = max(int(c.value.byte_count) for c in sz_gv_e.cases if isinstance(c.value, StaticByteExtent))
+                    e_align = max((int(c.value) for c in al_gv_e.cases), default=1)
                     total_size = max(total_size, e_off + e_size)
                     max_align = max(max_align, e_align)
                     if any(rc.value.save for rc in bdecl_e.role.cases) or builder.solved_data_actions(e_mem):
@@ -1206,9 +1210,11 @@ class StorageLifecyclePlanPass(Pass):
                     res_align = 1
                     for reid in res_eids:
                         bdecl_r, sz_gv_r, al_gv_r = ent_layout_info[reid]
-                        if isinstance(sz_gv_r.cases[0].value, StaticByteExtent):
-                            res_total = max(res_total, int(sz_gv_r.cases[0].value.byte_count))
-                        res_align = max(res_align, int(al_gv_r.cases[0].value))
+                        for sz_c in sz_gv_r.cases:
+                            if isinstance(sz_c.value, StaticByteExtent):
+                                res_total = max(res_total, int(sz_c.value.byte_count))
+                        for al_c in al_gv_r.cases:
+                            res_align = max(res_align, int(al_c.value))
                         off_gv = make_guarded_value(
                             arena,
                             bdecl_r.guard,

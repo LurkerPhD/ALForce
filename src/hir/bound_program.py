@@ -8,11 +8,13 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, TypeAlias
 
+from src.hir.guards import GuardArena
 from src.hir.semantic_plans import (
     AccessPlan,
     BoundDeclaration,
     CallPlan,
     ExportPlan,
+    IntrinsicCallPlan,
     IOPlan,
     LifecyclePlan,
     NamePlan,
@@ -177,7 +179,10 @@ def wrap_bound_syntax(source: SourceNode) -> BoundSyntax:
     return cls(source)
 
 
-PlanRecord: TypeAlias = AccessPlan | CallPlan | ExportPlan | IOPlan | LifecyclePlan | ProcedurePlan | StatementFunctionPlan
+PlanRecord: TypeAlias = (
+    AccessPlan | CallPlan | ExportPlan | IntrinsicCallPlan | IOPlan
+    | LifecyclePlan | ProcedurePlan | StatementFunctionPlan
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -305,6 +310,38 @@ class BoundProgram:
             raise MissingBoundRecord(entity_id)
         return found
 
+    def single_name_for(self, entity_id: EntityID) -> NamePlan:
+        plans = self.names_for(entity_id)
+        if len(plans) != 1:
+            raise ValueError(
+                f"expected single NamePlan for {entity_id}, found {len(plans)}"
+            )
+        return plans[0]
+
+    def name_for(
+        self,
+        entity_id: EntityID,
+        active_guard: GuardID,
+        arena: GuardArena,
+    ) -> NamePlan:
+        from src.hir.guards import Proof
+
+        plans = self.names_for(entity_id)
+        if len(plans) == 1:
+            return plans[0]
+        matched = [
+            plan for plan in plans
+            if arena.satisfiable(arena.and_(plan.guard, active_guard)) is not Proof.NO
+        ]
+        if len(matched) == 1:
+            return matched[0]
+        names = {plan.emitted_name for plan in matched}
+        if len(names) == 1 and matched:
+            return matched[0]
+        raise ValueError(
+            f"ambiguous or missing NamePlan for {entity_id} under {active_guard}: {len(matched)} matches"
+        )
+
     def export_plan(self, plan_id: PlanID) -> ExportPlan:
         found = self._export_map.get(plan_id)
         if found is None:
@@ -364,6 +401,17 @@ class BoundProgram:
             if isinstance(rec_id, PlanID) and rec_id.family is PlanFamily.CALL:
                 rec = self.operation(rec_id)
                 if isinstance(rec, CallPlan):
+                    return rec
+        return None
+
+    def intrinsic_plan_for_node(self, node_id: NodeID) -> IntrinsicCallPlan | None:
+        records = self.node(node_id).records
+        if not isinstance(records, tuple):
+            return None
+        for rec_id in records:
+            if isinstance(rec_id, PlanID) and rec_id.family is PlanFamily.INTRINSIC_CALL:
+                rec = self.operation(rec_id)
+                if isinstance(rec, IntrinsicCallPlan):
                     return rec
         return None
 

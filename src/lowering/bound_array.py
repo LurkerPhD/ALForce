@@ -15,7 +15,13 @@ from src.abi.names import (
     real_cast_type_name,
 )
 from src.abi.types import type_to_string
-from src.lowering.bound_guards import expr_const_in_domain, expr_rank_in_domain, expr_type_in_domain
+from src.lowering.bound_guards import (
+    expr_const_in_domain,
+    expr_rank_in_domain,
+    expr_type_in_domain,
+    guarded_case_value,
+    guarded_case_value_or_none,
+)
 from src.cpp_ir.cpp_types import (
     CppArrayType,
     CppFundamentalType,
@@ -193,8 +199,12 @@ def shape_to_cpp_array_type(elem_cpp: CppType, shape: ShapeSpec) -> CppArrayType
     extents: list[str] = []
     lower_bounds: list[str] = []
     for dim in shape.dimensions:
-        lb = dim.lower_value.cases[0].value if dim.lower_value.cases else 1
-        ub = dim.upper_value.cases[0].value if dim.upper_value.cases else 0
+        lb = guarded_case_value_or_none(dim.lower_value)
+        if lb is None:
+            lb = 1
+        ub = guarded_case_value_or_none(dim.upper_value)
+        if ub is None:
+            ub = 0
         ext = max(0, ub - lb + 1)
         extents.append(str(ext))
         lower_bounds.append(str(lb))
@@ -359,7 +369,7 @@ def _entity_shape_for_node(program: BoundProgram, node_id: NodeID) -> ShapeSpec 
     bref = program.reference(ref_id)
     if not bref.targets.cases:
         return None
-    eid: EntityID = bref.targets.cases[0].value
+    eid: EntityID = guarded_case_value(bref.targets, program.node(node_id).source_guard)
     decls = program.entity(eid).declarations
     if not decls:
         return None
@@ -415,9 +425,9 @@ def cray_pointee_view_expr(
         return None
     ptr_eid, mem_obj = info
     assert isinstance(mem_obj, StorageMember)
-    ptr_name = program.names_for(ptr_eid)[0].emitted_name
-    texpr = mem_obj.type.cases[0].value
-    shape = mem_obj.shape.cases[0].value if mem_obj.shape.cases else NoShape()
+    ptr_name = program.single_name_for(ptr_eid).emitted_name
+    texpr = guarded_case_value(mem_obj.type, mem_obj.guard)
+    shape = guarded_case_value_or_none(mem_obj.shape, mem_obj.guard) or NoShape()
     ptr_uptr = CppStaticCast(target_type="uintptr_t", inner=CppVariableRef(name=ptr_name))
 
     if isinstance(shape, ShapeSpec):
@@ -425,8 +435,10 @@ def cray_pointee_view_expr(
         extents: list[CppExpression] = []
         lbs: list[CppExpression] = []
         for dim in shape.dimensions:
-            lo = int(dim.lower_value.cases[0].value) if dim.lower_value.cases else 1
-            hi = int(dim.upper_value.cases[0].value) if dim.upper_value.cases else lo
+            lo_val = guarded_case_value_or_none(dim.lower_value)
+            lo = int(lo_val) if lo_val is not None else 1
+            hi_val = guarded_case_value_or_none(dim.upper_value)
+            hi = int(hi_val) if hi_val is not None else lo
             ext = max(1, hi - lo + 1)
             extents.append(CppLiteral(value=str(ext), lit_type="INTEGER"))
             lbs.append(CppLiteral(value=str(lo), lit_type="INTEGER"))
@@ -488,8 +500,8 @@ def lower_array_ref_or_call(
             )
             if ref_id is None:
                 raise ValueError(f"substring node missing ReferenceID: {node_id}")
-            eid = program.reference(ref_id).targets.cases[0].value
-            np = program.names_for(eid)[0]
+            eid = guarded_case_value(program.reference(ref_id).targets, bnode.source_guard)
+            np = program.single_name_for(eid)
             safe_name = np.emitted_name
             return CppSubstringRef(
                 name=safe_name if np.module_name else base_name,
@@ -511,8 +523,8 @@ def lower_array_ref_or_call(
                 else None
             )
             if tgt_ref_id is not None:
-                eid = program.reference(tgt_ref_id).targets.cases[0].value
-                np = program.names_for(eid)[0]
+                eid = guarded_case_value(program.reference(tgt_ref_id).targets, tgt_bnode.source_guard)
+                np = program.single_name_for(eid)
                 safe_name = np.emitted_name
                 arr_base = (
                     safe_name
@@ -593,8 +605,8 @@ def lower_array_ref_or_call(
         )
         if ref_id is None:
             raise ValueError(f"{tag} missing ReferenceID: {node_id}")
-        arr_eid = program.reference(ref_id).targets.cases[0].value
-        np = program.names_for(arr_eid)[0]
+        arr_eid = guarded_case_value(program.reference(ref_id).targets, program.node(node_id).source_guard)
+        np = program.single_name_for(arr_eid)
         safe_name = np.emitted_name
         mod_name = np.module_name
         raw_base = (
@@ -664,19 +676,20 @@ def lower_array_ref_or_call(
 
                 ptr_eid, mem_obj = info
                 assert isinstance(mem_obj, StorageMember)
-                shape_c = mem_obj.shape.cases[0].value if mem_obj.shape.cases else None
+                shape_c = guarded_case_value_or_none(mem_obj.shape, mem_obj.guard)
                 if (
                     isinstance(shape_c, ShapeSpec)
                     and len(indices) == 1
                     and len(shape_c.dimensions) == 1
                     and shape_c.form.cases
-                    and shape_c.form.cases[0].value is ShapeForm.ASSUMED_SIZE
+                    and guarded_case_value(shape_c.form) is ShapeForm.ASSUMED_SIZE
                 ):
-                    ptr_name = program.names_for(ptr_eid)[0].emitted_name
+                    ptr_name = program.single_name_for(ptr_eid).emitted_name
                     elem_cpp = emit_type(
-                        type_expr_to_cpp(mem_obj.type.cases[0].value, int_width, real_width, program=program)
+                        type_expr_to_cpp(guarded_case_value(mem_obj.type, mem_obj.guard), int_width, real_width, program=program)
                     )
-                    lo0 = int(shape_c.dimensions[0].lower_value.cases[0].value) if shape_c.dimensions[0].lower_value.cases else 1
+                    lo0_val = guarded_case_value_or_none(shape_c.dimensions[0].lower_value)
+                    lo0 = int(lo0_val) if lo0_val is not None else 1
                     idx_expr = (
                         indices[0]
                         if lo0 == 0
@@ -716,13 +729,9 @@ def lower_array_ref_or_call(
         if shape is not None and dim_idx < len(shape.dimensions):
             dplan = shape.dimensions[dim_idx]
             val = (
-                dplan.lower_value.cases[0].value
-                if is_lower and dplan.lower_value.cases
-                else (
-                    dplan.upper_value.cases[0].value
-                    if (not is_lower) and dplan.upper_value.cases
-                    else None
-                )
+                guarded_case_value_or_none(dplan.lower_value)
+                if is_lower
+                else guarded_case_value_or_none(dplan.upper_value)
             )
             if val is not None:
                 return CppLiteral(value=str(val), lit_type="INTEGER")
@@ -862,8 +871,8 @@ def lower_implied_do(
             and (source_scalar_str(body_node, "name") or source_scalar_str(body_node, "base_name")).strip().lower()
             == var_name.lower()
         ):
-            target_eid = program.reference(ref_id).targets.cases[0].value
-            var_np = program.names_for(target_eid)[0]
+            target_eid = guarded_case_value(program.reference(ref_id).targets, bnode.source_guard)
+            var_np = program.single_name_for(target_eid)
             var_safe = var_np.emitted_name
             s_c = cast_to_c_int_if_wide(program, start_id, start_e, int_width)
             e_c = cast_to_c_int_if_wide(program, end_id, end_e, int_width)

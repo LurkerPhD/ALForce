@@ -36,7 +36,7 @@ from src.hir.source_model import (
 from src.lowering.bound_array import decl_cpp_type, type_expr_to_cpp
 from src.lowering.bound_context import EmissionContext
 from src.lowering.bound_expr import lower_bound_expr, lower_scalar_const_value
-from src.lowering.bound_guards import expr_const_in_domain
+from src.lowering.bound_guards import expr_const_in_domain, guarded_case_value, guarded_case_value_or_none
 from src.lowering.bound_proc import lower_bound_internal_lambdas, lower_bound_procedure
 from src.lowering.bound_stmt import (
     BoundLoweringState,
@@ -126,10 +126,9 @@ def lower_bound_program(
     max_common_bytes: dict[str, int] = {}
     for splan in program.storage:
         if splan.storage_id.kind is StorageKind.COMMON:
-            sz = (
-                int(splan.byte_size.cases[0].value.byte_count)
-                if splan.byte_size.cases and isinstance(splan.byte_size.cases[0].value, StaticByteExtent)
-                else 1
+            sz = max(
+                (int(c.value.byte_count) for c in splan.byte_size.cases if isinstance(c.value, StaticByteExtent)),
+                default=1,
             )
             max_common_bytes[splan.common_block_name] = max(
                 max_common_bytes.get(splan.common_block_name, 0),
@@ -367,19 +366,18 @@ def lower_bound_program(
                 hoisted_map: dict[EntityID, str] = {}
                 hoisted_equiv_map: dict[object, str] = {}
                 if proc.entry_entities:
-                    proc_lname = program.names_for(proc.procedure)[0].emitted_name
+                    proc_lname = program.single_name_for(proc.procedure).emitted_name
                     for splan in program.storage:
                         if splan.owner != proc.owner or splan.lifetime is not StorageLifetime.SAVED:
                             continue
                         if splan.storage_id.kind is StorageKind.EQUIVALENCE:
                             eq_hname = f"_f2c_save_equiv_{proc_lname}_{len(hoisted_equiv_map)}"
                             hoisted_equiv_map[splan.storage_id] = eq_hname
-                            eq_sz = (
-                                int(splan.byte_size.cases[0].value.byte_count)
-                                if splan.byte_size.cases and isinstance(splan.byte_size.cases[0].value, StaticByteExtent)
-                                else 1
+                            eq_sz = max(
+                                (int(c.value.byte_count) for c in splan.byte_size.cases if isinstance(c.value, StaticByteExtent)),
+                                default=1,
                             )
-                            eq_al = int(splan.alignment.cases[0].value) if splan.alignment.cases else 1
+                            eq_al = max((int(c.value) for c in splan.alignment.cases), default=1)
                             global_vars.append(
                                 CppGlobalVar(
                                     name=eq_hname,
@@ -403,17 +401,18 @@ def lower_bound_program(
                         sbdecl = sent.declarations[0]
                         if not sbdecl.type.cases:
                             continue
-                        s_role = sbdecl.role.cases[0].value if sbdecl.role.cases else None
-                        s_shape = sbdecl.shape.cases[0].value if sbdecl.shape.cases else NoShape()
+                        s_role = guarded_case_value_or_none(sbdecl.role, sbdecl.guard)
+                        s_shape = guarded_case_value_or_none(sbdecl.shape, sbdecl.guard) or NoShape()
                         s_cpp_t = decl_cpp_type(
-                            sbdecl.type.cases[0].value, s_shape, s_role, int_width, real_width, program=program
+                            guarded_case_value(sbdecl.type, sbdecl.guard), s_shape, s_role, int_width, real_width, program=program
                         )
-                        s_emitted = program.names_for(seid)[0].emitted_name
+                        s_emitted = program.single_name_for(seid).emitted_name
                         h_name = f"_f2c_save_{proc_lname}_{s_emitted}"
                         hoisted_map[seid] = h_name
                         s_init = "{}"
-                        if sbdecl.initializer.cases and isinstance(sbdecl.initializer.cases[0].value, Initializer):
-                            inodes = sbdecl.initializer.cases[0].value.source_nodes
+                        s_init_val = guarded_case_value_or_none(sbdecl.initializer, sbdecl.guard)
+                        if isinstance(s_init_val, Initializer):
+                            inodes = s_init_val.source_nodes
                             if inodes and not (s_role and (s_role.pointer or s_role.allocatable)):
                                 s_init = lower_bound_expr(program, inodes[0], int_width, real_width).render()
                         global_vars.append(
@@ -628,13 +627,14 @@ def lower_bound_program(
                 return
             visited_tids.add(ly.type_id)
             for p_gv in ly.parent_types:
-                if p_gv.cases and p_gv.cases[0].value in layout_by_tid:
-                    _visit_layout(layout_by_tid[p_gv.cases[0].value])
+                for pc in p_gv.cases:
+                    if pc.value in layout_by_tid:
+                        _visit_layout(layout_by_tid[pc.value])
             for m_gv in ly.members:
-                if m_gv.cases:
-                    comp_t = m_gv.cases[0].value.type.cases[0].value if m_gv.cases[0].value.type.cases else None
-                    if isinstance(comp_t, DerivedTypeExpr) and comp_t.type_id in layout_by_tid:
-                        _visit_layout(layout_by_tid[comp_t.type_id])
+                for mc in m_gv.cases:
+                    for tc in mc.value.type.cases:
+                        if isinstance(tc.value, DerivedTypeExpr) and tc.value.type_id in layout_by_tid:
+                            _visit_layout(layout_by_tid[tc.value.type_id])
             ordered_layouts.append(ly)
 
         for ly in file_layouts:
@@ -643,29 +643,25 @@ def lower_bound_program(
         struct_defs: list[CppStructDef] = []
         for ly in ordered_layouts:
             def_eid = ly.type_id.defining_entity
-            s_name = program.names_for(def_eid)[0].emitted_name
+            s_name = program.single_name_for(def_eid).emitted_name
             mod_name_str = ""
             if def_eid.scope.kind is ScopeKind.MODULE:
                 owner_node = program.node(def_eid.scope.owner_node)
                 mod_name_str = source_scalar_str(owner_node.syntax.source, "name", "").lower()
             cpp_members: list[CppStructMember] = []
             for m_gv in ly.members:
-                if not m_gv.cases:
+                comp = guarded_case_value_or_none(m_gv, ly.guard)
+                if comp is None:
                     continue
-                comp = m_gv.cases[0].value
                 comp_name = source_scalar_str(
                     program.node(comp.entity.declaration_node).syntax.source, "name"
                 ).strip().lower()
-                comp_t = comp.type.cases[0].value if comp.type.cases else None
+                comp_t = guarded_case_value_or_none(comp.type, ly.guard)
                 if comp_t is None:
                     continue
                 comp_decls = program.entity(comp.entity).declarations
-                comp_role = (
-                    comp_decls[0].role.cases[0].value
-                    if comp_decls and comp_decls[0].role.cases
-                    else None
-                )
-                comp_shape = comp.shape.cases[0].value if comp.shape.cases else NoShape()
+                comp_role = guarded_case_value_or_none(comp_decls[0].role, ly.guard) if comp_decls else None
+                comp_shape = guarded_case_value_or_none(comp.shape, ly.guard) or NoShape()
                 m_cpp_type = decl_cpp_type(
                     comp_t, comp_shape, comp_role, int_width, real_width, program=program
                 )
@@ -681,7 +677,7 @@ def lower_bound_program(
                     and comp_decls
                     and comp_decls[0].initializer.cases
                 ):
-                    init_val = comp_decls[0].initializer.cases[0].value
+                    init_val = guarded_case_value_or_none(comp_decls[0].initializer, ly.guard)
                     if isinstance(init_val, Initializer) and init_val.source_nodes:
                         init_nid = init_val.source_nodes[0]
                         cval = expr_const_in_domain(program, init_nid)
@@ -701,21 +697,17 @@ def lower_bound_program(
                 )
             extends_name = ""
             if ly.parent_types and ly.parent_types[0].cases:
-                p_tid = ly.parent_types[0].cases[0].value
-                p_names = program.names_for(p_tid.defining_entity)
-                if p_names:
-                    extends_name = p_names[0].emitted_name
+                p_tid = guarded_case_value(ly.parent_types[0], ly.guard)
+                extends_name = program.single_name_for(p_tid.defining_entity).emitted_name
             from src.hir.semantic_builder import source_field, source_scalar_bool
             from src.hir.source_model import SourceChild, SourceChoice, SourceScalarValue, SourceSequenceValue
             dt_syntax = program.node(ly.type_id.declaration_node).syntax.source
             cpp_bindings: list[CppStructBinding] = []
             binding_eids_by_name: dict[str, str] = {}
             for bgv in ly.bindings:
-                if bgv.cases:
-                    beid = bgv.cases[0].value
-                    bnp = program.names_for(beid)
-                    if bnp:
-                        binding_eids_by_name[bnp[0].emitted_name.lower()] = bnp[0].module_name
+                for bc in bgv.cases:
+                    bnp = program.single_name_for(bc.value)
+                    binding_eids_by_name[bnp.emitted_name.lower()] = bnp.module_name
 
             def _collect_cpp_bindings(item: object) -> None:
                 if isinstance(item, SourceChild):
@@ -772,33 +764,31 @@ def lower_bound_program(
                         if isinstance(fs, SourceScalarValue) and fs.value:
                             finals_list.append(str(fs.value).strip().lower())
             for fgv in ly.finals:
-                if not fgv.cases:
-                    continue
-                feid = fgv.cases[0].value
-                fnp = program.names_for(feid)
-                if not fnp:
-                    continue
-                fname = fnp[0].emitted_name
-                fmod = fnp[0].module_name
-                f_rank = 0
-                f_elem = False
-                for _pid, op in program.operations:
-                    from src.hir.semantic_plans import ProcedurePlan
-                    if isinstance(op, ProcedurePlan) and op.procedure == feid:
-                        f_elem = op.is_elemental
-                        if op.formal_slots and op.formal_slots[0].cases:
-                            fd_eid = op.formal_slots[0].cases[0].value.dummy_entity
-                            fd_decls = program.entity(fd_eid).declarations
-                            if fd_decls and fd_decls[0].shape.cases and isinstance(fd_decls[0].shape.cases[0].value, ShapeSpec):
-                                f_rank = len(fd_decls[0].shape.cases[0].value.dimensions)
-                        break
-                if (f_rank == 0 or f_elem) and not scalar_final:
-                    scalar_final = fname
-                    scalar_final_mod = fmod
-                elif f_rank > 0:
-                    array_finals.append((fname, f_rank))
-                    if not array_finals_mod:
-                        array_finals_mod = fmod
+                for fc in fgv.cases:
+                    feid = fc.value
+                    fnp = program.single_name_for(feid)
+                    fname = fnp.emitted_name
+                    fmod = fnp.module_name
+                    f_rank = 0
+                    f_elem = False
+                    for _pid, op in program.operations:
+                        from src.hir.semantic_plans import ProcedurePlan
+                        if isinstance(op, ProcedurePlan) and op.procedure == feid:
+                            f_elem = op.is_elemental
+                            if op.formal_slots and op.formal_slots[0].cases:
+                                fd_eid = guarded_case_value(op.formal_slots[0], op.guard).dummy_entity
+                                fd_decls = program.entity(fd_eid).declarations
+                                fd_shape = guarded_case_value_or_none(fd_decls[0].shape, op.guard) if fd_decls else None
+                                if isinstance(fd_shape, ShapeSpec):
+                                    f_rank = len(fd_shape.dimensions)
+                            break
+                    if (f_rank == 0 or f_elem) and not scalar_final:
+                        scalar_final = fname
+                        scalar_final_mod = fmod
+                    elif f_rank > 0:
+                        array_finals.append((fname, f_rank))
+                        if not array_finals_mod:
+                            array_finals_mod = fmod
 
             struct_defs.append(
                 CppStructDef(

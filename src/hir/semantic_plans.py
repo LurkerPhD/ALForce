@@ -191,6 +191,12 @@ class NameKind(Enum):
     ALLOCATED = "allocated"
 
 
+class ProcedureActualKind(Enum):
+    DUMMY_PROCEDURE = "dummy_procedure"
+    EXTERNAL_PROCEDURE = "external_procedure"
+    INTERNAL_PROCEDURE = "internal_procedure"
+
+
 @dataclass(frozen=True, slots=True)
 class BoundDeclaration:
     entity: EntityID
@@ -272,10 +278,10 @@ class AccessPlan:
     plan_id: PlanID
     entity: GuardedValue[EntityID]
     guard: GuardID
-    kind: AccessKind
-    component_path: tuple[EntityID, ...]
+    kind: GuardedValue[AccessKind]
+    component_path: GuardedValue[tuple[EntityID, ...]]
     rank: GuardedValue[int]
-    dimensions: tuple[DimensionPlan, ...]
+    dimensions: GuardedValue[tuple[DimensionPlan, ...]]
     descriptor: GuardedValue[bool]
     writable: GuardedValue[bool]
     aliases: tuple[GuardedValue[StorageID], ...]
@@ -361,6 +367,19 @@ class ActualBinding:
 
 
 @dataclass(frozen=True, slots=True)
+class ProcedureActualInfo:
+    kind: ProcedureActualKind
+    entity: EntityID
+    fixed_abi_name: str
+    needs_forward_decl: bool
+
+
+@dataclass(frozen=True, slots=True)
+class NoProcedureActual:
+    """Explicitly marks an argument that is not a procedure actual."""
+
+
+@dataclass(frozen=True, slots=True)
 class ArgumentPlan:
     actual_binding: ActualBinding
     representation: PassingKind
@@ -385,6 +404,7 @@ class ArgumentPlan:
     hidden_char_len_needed: bool = False
     needs_char_pad_temp: bool = False
     actual_is_section: bool = False
+    procedure_actual: ProcedureActualInfo | NoProcedureActual = NoProcedureActual()
 
 
 @dataclass(frozen=True, slots=True)
@@ -416,10 +436,23 @@ class NoHiddenSource:
 
 
 @dataclass(frozen=True, slots=True)
+class FallbackSlotBudget:
+    max_visible_slots: int
+    max_hidden_char_len_slots: int
+    guard: GuardID
+
+
+@dataclass(frozen=True, slots=True)
+class NoFallbackBudget:
+    """Explicitly marks an external contract without a fallback slot budget."""
+
+
+@dataclass(frozen=True, slots=True)
 class ExternalContract:
     linkage: LinkageKind
     fixed_abi_name: str
     known_procedure: PlanID | EntityID | NoKnownProcedure
+    fallback_budget: GuardedValue[FallbackSlotBudget] | NoFallbackBudget = NoFallbackBudget()
 
 
 @dataclass(frozen=True, slots=True)
@@ -486,6 +519,31 @@ class CallPlan:
     guard: GuardID
     variant: GuardedValue[CallVariant]
     argument_slots: tuple[GuardedValue[ArgumentPlan], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class IntrinsicActual:
+    keyword: str
+    node_id: NodeID
+
+
+@dataclass(frozen=True, slots=True)
+class IntrinsicCallVariant:
+    intrinsic_name: str
+    runtime_target: str
+    actuals: tuple[IntrinsicActual, ...]
+    arg_types: tuple[TypeExpr | NoTypeExpr, ...]
+    arg_shapes: tuple[ShapeState, ...]
+    result_type: TypeExpr | NoTypeExpr
+    result_shape: ShapeState
+    const_value: SemanticConstValue | NoDataConstValue
+
+
+@dataclass(frozen=True, slots=True)
+class IntrinsicCallPlan:
+    plan_id: PlanID
+    guard: GuardID
+    variant: GuardedValue[IntrinsicCallVariant]
 
 
 @dataclass(frozen=True, slots=True)

@@ -8,8 +8,15 @@ from typing import Any
 
 from src.hir.bound_program import BoundProgram, MissingBoundRecord
 from src.hir.guards import GuardArena, Proof
-from src.hir.semantic_plans import (BoundProcedureTarget, CallPlan, ProcedurePlan,
-                                    StatementFunctionPlan, StatementFunctionTarget)
+from src.hir.semantic_plans import (
+    AccessPlan,
+    BoundProcedureTarget,
+    CallPlan,
+    IntrinsicCallPlan,
+    ProcedurePlan,
+    StatementFunctionPlan,
+    StatementFunctionTarget,
+)
 from src.hir.semantic_builder import BoundValidationError
 from src.hir.semantic_values import (
     CompilationID,
@@ -202,6 +209,10 @@ def validate_bound_program(
                 elif isinstance(target, StatementFunctionTarget):
                     if not isinstance(program.operation(target.plan_id), StatementFunctionPlan):
                         raise BoundValidationError(f"invalid statement function target {target.plan_id}")
+        elif isinstance(plan, AccessPlan):
+            values = (plan.entity, plan.kind, plan.component_path, plan.rank, plan.dimensions, plan.descriptor, plan.writable)
+        elif isinstance(plan, IntrinsicCallPlan):
+            values = (plan.variant,)
         else:
             continue
         for value in values:

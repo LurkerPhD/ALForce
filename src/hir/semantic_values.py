@@ -90,6 +90,7 @@ class PlanFamily(Enum):
     ACCESS = "access"
     PROCEDURE = "procedure"
     CALL = "call"
+    INTRINSIC_CALL = "intrinsic_call"
     TYPE_LAYOUT = "type_layout"
     STORAGE = "storage"
     LIFECYCLE = "lifecycle"

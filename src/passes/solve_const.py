@@ -1464,17 +1464,29 @@ class GuardConstEvaluator:
                             ):
                                 continue
                             lbs = tuple(
-                                dim.lower_value.cases[0].value if dim.lower_value.cases else 1
+                                next(
+                                    (
+                                        c.value for c in dim.lower_value.cases
+                                        if self.arena.satisfiable(self.arena.and_(ig, c.guard)) is not Proof.NO
+                                    ),
+                                    1,
+                                )
                                 for dim in case.value.dimensions
                             )
                             exts = tuple(
                                 max(
                                     0,
-                                    (dim.upper_value.cases[0].value if dim.upper_value.cases else 0)
-                                    - (dim.lower_value.cases[0].value if dim.lower_value.cases else 1)
+                                    next(
+                                        (
+                                            c.value for c in dim.upper_value.cases
+                                            if self.arena.satisfiable(self.arena.and_(ig, c.guard)) is not Proof.NO
+                                        ),
+                                        0,
+                                    )
+                                    - lb_v
                                     + 1,
                                 )
-                                for dim in case.value.dimensions
+                                for dim, lb_v in zip(case.value.dimensions, lbs)
                             )
                             eff_lbs = tuple(
                                 1 if ex == 0 else lb for ex, lb in zip(exts, lbs)

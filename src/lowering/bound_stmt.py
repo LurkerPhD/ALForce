@@ -75,7 +75,12 @@ from src.cpp_ir.nodes import (
     CppWriteStmt,
 )
 from src.hir.bound_program import BoundProgram
-from src.lowering.bound_guards import expr_rank_in_domain, expr_type_in_domain
+from src.lowering.bound_guards import (
+    expr_rank_in_domain,
+    expr_type_in_domain,
+    guarded_case_value,
+    guarded_case_value_or_none,
+)
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import (
     UnsupportedConstructError,
@@ -340,9 +345,9 @@ def _const_value_to_cpp(
             ly = next((tly for tly in program.layouts if tly.type_id == type_expr.type_id), None)
             if ly is not None:
                 for m_gv in ly.members:
-                    if m_gv.cases and m_gv.cases[0].value.type.cases:
-                        mc = m_gv.cases[0].value
-                        comp_types[mc.entity] = mc.type.cases[0].value
+                    mc = guarded_case_value_or_none(m_gv)
+                    if mc is not None and mc.type.cases:
+                        comp_types[mc.entity] = guarded_case_value(mc.type)
         for comp in val.components:
             ct = comp_types.get(comp.component, type_expr)
             elems.append(_const_value_to_cpp(comp.value, ct, int_width, real_width, program=program))
@@ -580,7 +585,7 @@ def _lower_declaration(
             for case in bdecl.role.cases
         ):
             continue
-        emitted_name = program.names_for(eid)[0].emitted_name
+        emitted_name = program.single_name_for(eid).emitted_name
         if eid in state.hoisted_save_entities:
             stmts.append(
                 CppVarDecl(
@@ -761,7 +766,7 @@ def lower_bound_implicit_decls(
             for ic in bdecl.initializer.cases
         ):
             pass
-        emitted_name = program.names_for(eid)[0].emitted_name
+        emitted_name = program.single_name_for(eid).emitted_name
         if state is not None and eid in state.hoisted_save_entities:
             stmts.append(
                 CppVarDecl(
@@ -962,9 +967,9 @@ def _lower_do_loop(
     ) if isinstance(bnode_records, tuple) else None
     assert ref_id is not None
     bref = program.reference(ref_id)
-    target_eid = bref.targets.cases[0].value
-    var_cpp = program.names_for(target_eid)[0].emitted_name
-    loop_type_expr = bref.value_type.cases[0].value
+    target_eid = guarded_case_value(bref.targets)
+    var_cpp = program.single_name_for(target_eid).emitted_name
+    loop_type_expr = guarded_case_value(bref.value_type)
     loop_cpp_type = _type_expr_to_cpp(loop_type_expr, int_width, real_width, program=program)
 
     start_fld = source_single_field(syntax, "start")
@@ -1727,8 +1732,8 @@ def _resolve_stat_ref(
     if isinstance(bnode.records, tuple):
         for rec in bnode.records:
             if isinstance(rec, ReferenceID) and rec.field_path == ("stat_var",):
-                eid = program.reference(rec).targets.cases[0].value
-                np = program.names_for(eid)[0]
+                eid = guarded_case_value(program.reference(rec).targets, bnode.source_guard)
+                np = program.single_name_for(eid)
                 return CppVariableRef(name=np.emitted_name, module_name=np.module_name)
     return CppVariableRef(name=stat_name.lower())
 
@@ -1762,26 +1767,26 @@ def _resolve_alloc_item_target(
                     for mgv in ly.members:
                         if not mgv.cases:
                             continue
-                        comp = mgv.cases[0].value
+                        comp = guarded_case_value(mgv, t_node.source_guard)
                         cname = source_scalar_str(
                             program.node(comp.entity.declaration_node).syntax.source, "name"
                         ).strip().lower()
                         if cname == mem_name:
                             cdecls = program.entity(comp.entity).declarations
                             if cdecls:
-                                c_t = cdecls[0].type.cases[0].value
-                                c_s = cdecls[0].shape.cases[0].value
-                                c_r = cdecls[0].role.cases[0].value
+                                c_t = guarded_case_value(cdecls[0].type, t_node.source_guard)
+                                c_s = guarded_case_value(cdecls[0].shape, t_node.source_guard)
+                                c_r = guarded_case_value(cdecls[0].role, t_node.source_guard)
                                 return tgt_expr, decl_cpp_type(c_t, c_s, c_r, int_width, real_width, program=program), c_r
         if isinstance(t_node.records, tuple):
             ref_id = next((r for r in t_node.records if isinstance(r, ReferenceID)), None)
             if ref_id is not None:
-                eid = program.reference(ref_id).targets.cases[0].value
+                eid = guarded_case_value(program.reference(ref_id).targets, t_node.source_guard)
                 decls = program.entity(eid).declarations
                 if decls:
-                    e_t = decls[0].type.cases[0].value
-                    e_s = decls[0].shape.cases[0].value
-                    e_r = decls[0].role.cases[0].value
+                    e_t = guarded_case_value(decls[0].type, t_node.source_guard)
+                    e_s = guarded_case_value(decls[0].shape, t_node.source_guard)
+                    e_r = guarded_case_value(decls[0].role, t_node.source_guard)
                     return tgt_expr, decl_cpp_type(e_t, e_s, e_r, int_width, real_width, program=program), e_r
         return tgt_expr, None, None
 
@@ -1789,12 +1794,12 @@ def _resolve_alloc_item_target(
     if isinstance(bnode.records, tuple):
         for rec in bnode.records:
             if isinstance(rec, ReferenceID) and rec.field_path == ("allocations", str(idx), "name"):
-                eid = program.reference(rec).targets.cases[0].value
-                np = program.names_for(eid)[0]
+                eid = guarded_case_value(program.reference(rec).targets, bnode.source_guard)
+                np = program.single_name_for(eid)
                 decls = program.entity(eid).declarations
-                e_t = decls[0].type.cases[0].value
-                e_s = decls[0].shape.cases[0].value
-                e_r = decls[0].role.cases[0].value
+                e_t = guarded_case_value(decls[0].type, bnode.source_guard)
+                e_s = guarded_case_value(decls[0].shape, bnode.source_guard)
+                e_r = guarded_case_value(decls[0].role, bnode.source_guard)
                 return (
                     CppVariableRef(name=np.emitted_name, module_name=np.module_name),
                     decl_cpp_type(e_t, e_s, e_r, int_width, real_width, program=program),
@@ -2114,8 +2119,8 @@ def _lower_pointer_assignment(
                 if all_elided and isinstance(val_node.records, tuple):
                     ref_id = next((r for r in val_node.records if isinstance(r, ReferenceID)), None)
                     if ref_id is not None:
-                        b_eid = program.reference(ref_id).targets.cases[0].value
-                        b_np = program.names_for(b_eid)[0]
+                        b_eid = guarded_case_value(program.reference(ref_id).targets, val_node.source_guard)
+                        b_np = program.single_name_for(b_eid)
                         b_ref = CppVariableRef(name=b_np.emitted_name, module_name=b_np.module_name)
                         return [CppExprStmt(expr_obj=CppFunctionCall(
                             name=runtime_name("PTR_ARRAY_BIND_WHOLE"), args=[lhs, b_ref], is_intrinsic=True
@@ -2126,11 +2131,11 @@ def _lower_pointer_assignment(
                     if isinstance(val_node.records, tuple):
                         ref_id = next((r for r in val_node.records if isinstance(r, ReferenceID)), None)
                         if ref_id is not None:
-                            b_eid = program.reference(ref_id).targets.cases[0].value
+                            b_eid = guarded_case_value(program.reference(ref_id).targets, val_node.source_guard)
                             b_decls = program.entity(b_eid).declarations
                             if b_decls:
-                                b_role = b_decls[0].role.cases[0].value
-                                b_shape = b_decls[0].shape.cases[0].value
+                                b_role = guarded_case_value(b_decls[0].role, val_node.source_guard)
+                                b_shape = guarded_case_value(b_decls[0].shape, val_node.source_guard)
                                 is_desc = b_role.allocatable or b_role.pointer or (
                                     isinstance(b_shape, ShapeSpec)
                                     and any(fc.value is ShapeForm.ASSUMED_SHAPE for fc in b_shape.form.cases)
@@ -2152,10 +2157,10 @@ def _lower_pointer_assignment(
     if val_tag == "Identifier" and isinstance(val_node.records, tuple):
         ref_id = next((r for r in val_node.records if isinstance(r, ReferenceID)), None)
         if ref_id is not None:
-            r_eid = program.reference(ref_id).targets.cases[0].value
+            r_eid = guarded_case_value(program.reference(ref_id).targets, val_node.source_guard)
             r_decls = program.entity(r_eid).declarations
             if r_decls and r_decls[0].role.cases:
-                r_role = r_decls[0].role.cases[0].value
+                r_role = guarded_case_value(r_decls[0].role, val_node.source_guard)
                 rhs_is_ptr_obj = r_role.pointer or r_role.allocatable
     if rhs_is_ptr_obj:
         return [CppExprStmt(expr_obj=CppMethodCall(target=lhs, method="bind_ptr", args=[rhs]))]
@@ -2202,13 +2207,14 @@ def _find_defined_assign_proc(program: BoundProgram, comp_tid: TypeID) -> Proced
     for _op_id, op in program.operations:
         if not isinstance(op, ProcedurePlan) or len(op.formal_slots) != 2:
             continue
-        if op.result.cases and not isinstance(op.result.cases[0].value, NoResult):
+        res_v = guarded_case_value_or_none(op.result, op.guard)
+        if res_v is not None and not isinstance(res_v, NoResult):
             continue
-        pname = program.names_for(op.procedure)[0].emitted_name.lower()
+        pname = program.single_name_for(op.procedure).emitted_name.lower()
         if pname not in cand_names:
             continue
-        f0 = op.formal_slots[0].cases[0].value.type.cases[0].value
-        f1 = op.formal_slots[1].cases[0].value.type.cases[0].value
+        f0 = guarded_case_value(guarded_case_value(op.formal_slots[0], op.guard).type, op.guard)
+        f1 = guarded_case_value(guarded_case_value(op.formal_slots[1], op.guard).type, op.guard)
         if (
             isinstance(f0, DerivedTypeExpr)
             and isinstance(f1, DerivedTypeExpr)
@@ -2223,18 +2229,18 @@ def _has_any_comp_defined_assign(program: BoundProgram, tid: TypeID) -> bool:
     """Return True if *tid* or any ancestor/component has a defined ASSIGNMENT(=)."""
     layout = program.type_layout(tid)
     for p_gv in layout.parent_types:
-        if p_gv.cases:
-            p_tid = p_gv.cases[0].value
+        p_tid = guarded_case_value_or_none(p_gv, layout.guard)
+        if p_tid is not None:
             if _find_defined_assign_proc(program, p_tid) is not None or _has_any_comp_defined_assign(program, p_tid):
                 return True
     for m_gv in layout.members:
-        if not m_gv.cases:
+        comp = guarded_case_value_or_none(m_gv, layout.guard)
+        if comp is None:
             continue
-        comp = m_gv.cases[0].value
-        if not comp.type.cases:
+        ct = guarded_case_value_or_none(comp.type, layout.guard)
+        if ct is None:
             continue
-        ct = comp.type.cases[0].value
-        c_shape = comp.shape.cases[0].value if comp.shape.cases else None
+        c_shape = guarded_case_value_or_none(comp.shape, layout.guard)
         if isinstance(ct, DerivedTypeExpr) and not isinstance(c_shape, ShapeSpec):
             if _find_defined_assign_proc(program, ct.type_id) is not None or _has_any_comp_defined_assign(program, ct.type_id):
                 return True
@@ -2267,10 +2273,10 @@ def _lower_componentwise_defined_assign(
     def _emit_struct_assign(cur_tid: TypeID, cur_lhs: CppExpression, cur_rhs: CppExpression) -> None:
         layout = program.type_layout(cur_tid)
         for p_gv in layout.parent_types:
-            if not p_gv.cases:
+            p_tid = guarded_case_value_or_none(p_gv, layout.guard)
+            if p_tid is None:
                 continue
-            p_tid = p_gv.cases[0].value
-            p_name = program.names_for(p_tid.defining_entity)[0].emitted_name
+            p_name = program.single_name_for(p_tid.defining_entity).emitted_name
             p_lhs = CppMemberAccess(target=cur_lhs, member=p_name)
             p_rhs = CppMemberAccess(target=cur_rhs, member=p_name)
             p_proc = _find_defined_assign_proc(program, p_tid)
@@ -2281,15 +2287,18 @@ def _lower_componentwise_defined_assign(
             else:
                 stmts.append(CppExprStmt(expr_obj=CppBinaryOp(left=p_lhs, op=" = ", right=p_rhs)))
 
-        for m_gv in sorted(layout.members, key=lambda g: g.cases[0].value.source_order if g.cases else 0):
-            if not m_gv.cases:
-                continue
-            comp = m_gv.cases[0].value
-            cname = program.names_for(comp.entity)[0].emitted_name
+        comps = [
+            comp
+            for m_gv in layout.members
+            if (comp := guarded_case_value_or_none(m_gv, layout.guard)) is not None
+        ]
+        comps.sort(key=lambda comp: comp.source_order)
+        for comp in comps:
+            cname = program.single_name_for(comp.entity).emitted_name
             c_lhs = CppMemberAccess(target=cur_lhs, member=cname)
             c_rhs = CppMemberAccess(target=cur_rhs, member=cname)
-            c_type = comp.type.cases[0].value if comp.type.cases else None
-            c_shape = comp.shape.cases[0].value if comp.shape.cases else None
+            c_type = guarded_case_value_or_none(comp.type, layout.guard)
+            c_shape = guarded_case_value_or_none(comp.shape, layout.guard)
             if isinstance(c_type, DerivedTypeExpr) and not isinstance(c_shape, ShapeSpec):
                 c_proc = _find_defined_assign_proc(program, c_type.type_id)
                 if c_proc is not None:
@@ -2303,7 +2312,7 @@ def _lower_componentwise_defined_assign(
     def _emit_proc_assign(proc: ProcedurePlan, a_lhs: CppExpression, a_rhs: CppExpression, comp_tid: TypeID) -> None:
         args_c: list[CppExpression] = []
         for idx, expr_a in enumerate((a_lhs, a_rhs)):
-            f_t = proc.formal_slots[idx].cases[0].value.type.cases[0].value
+            f_t = guarded_case_value(guarded_case_value(proc.formal_slots[idx], proc.guard).type, proc.guard)
             if isinstance(f_t, DerivedTypeExpr) and f_t.polymorphic:
                 comp_cpp = type_expr_to_cpp(DerivedTypeExpr(comp_tid, False, ()), int_width, real_width, program=program)
                 args_c.append(class_descriptor_arg(expr_a, int_width, real_width, tagged=True, actual_cpp_type=comp_cpp))
@@ -2311,7 +2320,7 @@ def _lower_componentwise_defined_assign(
                 args_c.append(CppF2CArg(inner=expr_a, int_width=int_width, real_width=real_width))
         if proc.linkage is LinkageKind.INTERNAL:
             call_e: CppExpression = CppFunctionCall(
-                name=program.names_for(proc.procedure)[0].emitted_name, args=args_c
+                name=program.single_name_for(proc.procedure).emitted_name, args=args_c
             )
         else:
             call_e = CppF2CAbiCall(name="", symbol=proc.fixed_abi_name, args=args_c)
@@ -2399,10 +2408,10 @@ def lower_bound_stmt(
                         else None
                     )
                     if recv_ref is not None and program.reference(recv_ref).targets.cases:
-                        r_eid = program.reference(recv_ref).targets.cases[0].value
+                        r_eid = guarded_case_value(program.reference(recv_ref).targets, recv_bnode.source_guard)
                         r_decls = program.entity(r_eid).declarations
                         if r_decls and r_decls[0].role.cases:
-                            r_role = r_decls[0].role.cases[0].value
+                            r_role = guarded_case_value(r_decls[0].role, recv_bnode.source_guard)
                             via_ptr = bool(r_role.allocatable or r_role.pointer)
                 fn_acc = CppMemberAccess(target=recv_expr, member=member_name, via_pointer=via_ptr).render()
                 sig_args = ", ".join(["void*"] * len(call_args_via))
@@ -2833,16 +2842,16 @@ def lower_bound_stmt(
                 if isinstance(tex, DerivedTypeExpr) and rk == 0:
                     ly = program.type_layout(tex.type_id)
                     out_e: list[CppExpression] = []
-                    for m_gv in sorted(
-                        ly.members,
-                        key=lambda g: g.cases[0].value.source_order if g.cases else 0,
-                    ):
-                        if not m_gv.cases:
-                            continue
-                        comp = m_gv.cases[0].value
-                        cname = program.names_for(comp.entity)[0].emitted_name
-                        c_t = comp.type.cases[0].value if comp.type.cases else None
-                        c_s = comp.shape.cases[0].value if comp.shape.cases else None
+                    io_comps = [
+                        comp
+                        for m_gv in ly.members
+                        if (comp := guarded_case_value_or_none(m_gv, bnode.source_guard)) is not None
+                    ]
+                    io_comps.sort(key=lambda comp: comp.source_order)
+                    for comp in io_comps:
+                        cname = program.single_name_for(comp.entity).emitted_name
+                        c_t = guarded_case_value_or_none(comp.type, bnode.source_guard)
+                        c_s = guarded_case_value_or_none(comp.shape, bnode.source_guard)
                         c_rk = len(c_s.dimensions) if isinstance(c_s, ShapeSpec) else 0
                         out_e.extend(
                             _expand_io_expr(CppMemberAccess(target=expr_c, member=cname), c_t, c_rk)
@@ -2854,16 +2863,16 @@ def lower_bound_stmt(
                 if isinstance(tex, DerivedTypeExpr) and rk == 0:
                     ly = program.type_layout(tex.type_id)
                     out_p: list[tuple[str, CppExpression]] = []
-                    for m_gv in sorted(
-                        ly.members,
-                        key=lambda g: g.cases[0].value.source_order if g.cases else 0,
-                    ):
-                        if not m_gv.cases:
-                            continue
-                        comp = m_gv.cases[0].value
-                        cname = program.names_for(comp.entity)[0].emitted_name
-                        c_t = comp.type.cases[0].value if comp.type.cases else None
-                        c_s = comp.shape.cases[0].value if comp.shape.cases else None
+                    nml_comps = [
+                        comp
+                        for m_gv in ly.members
+                        if (comp := guarded_case_value_or_none(m_gv, bnode.source_guard)) is not None
+                    ]
+                    nml_comps.sort(key=lambda comp: comp.source_order)
+                    for comp in nml_comps:
+                        cname = program.single_name_for(comp.entity).emitted_name
+                        c_t = guarded_case_value_or_none(comp.type, bnode.source_guard)
+                        c_s = guarded_case_value_or_none(comp.shape, bnode.source_guard)
                         c_rk = len(c_s.dimensions) if isinstance(c_s, ShapeSpec) else 0
                         out_p.extend(
                             _expand_nml_pairs(f"{name_prefix}%{cname}", CppMemberAccess(target=expr_c, member=cname), c_t, c_rk)
@@ -2874,13 +2883,13 @@ def lower_bound_stmt(
             nml_pairs: list[tuple[str, CppExpression]] = []
             if io_plan is not None and io_plan.namelist_entities:
                 for ent_gv in io_plan.namelist_entities:
-                    if not ent_gv.cases:
+                    neid = guarded_case_value_or_none(ent_gv, bnode.source_guard)
+                    if neid is None:
                         continue
-                    neid = ent_gv.cases[0].value
-                    nname = program.names_for(neid)[0].emitted_name
+                    nname = program.single_name_for(neid).emitted_name
                     n_decl = program.entity(neid).declarations[0] if program.entity(neid).declarations else None
-                    n_t = n_decl.type.cases[0].value if n_decl and n_decl.type.cases else None
-                    n_s = n_decl.shape.cases[0].value if n_decl and n_decl.shape.cases else None
+                    n_t = guarded_case_value_or_none(n_decl.type, bnode.source_guard) if n_decl else None
+                    n_s = guarded_case_value_or_none(n_decl.shape, bnode.source_guard) if n_decl else None
                     n_rk = len(n_s.dimensions) if isinstance(n_s, ShapeSpec) else 0
                     nml_pairs.extend(_expand_nml_pairs(nname, CppVariableRef(name=nname), n_t, n_rk))
 
@@ -3097,7 +3106,8 @@ def lower_bound_stmt(
         )
         sel_t = expr_type_in_domain(program, sel_fld.node_id)
         sel_rank = expr_rank_in_domain(program, sel_fld.node_id)
-        assoc_name = source_scalar_str(syntax, "name").strip().lower()
+        explicit_assoc_name = source_scalar_str(syntax, "name").strip().lower()
+        assoc_name = explicit_assoc_name
         if not assoc_name:
             sel_src = program.node(sel_fld.node_id).syntax.source
             if len(sel_src.node_id.structural_path) > 1 and sel_src.node_id.structural_path[1] == "Identifier":
@@ -3116,6 +3126,13 @@ def lower_bound_stmt(
             )
         ]
         sel_ref = CppVariableRef(name=sel_tmp)
+        default_state = active_state
+        if explicit_assoc_name:
+            from dataclasses import replace as _dc_replace_st
+            default_state = _dc_replace_st(
+                active_state,
+                local_vars={**active_state.local_vars, explicit_assoc_name: explicit_assoc_name},
+            )
         chain: list[CppStatement] = _lower_body_fields(
             program,
             arena,
@@ -3123,8 +3140,18 @@ def lower_bound_stmt(
             int_width,
             real_width,
             emitted_entities,
-            active_state,
+            default_state,
         )
+        if chain and explicit_assoc_name:
+            chain = [
+                CppVarDecl(
+                    name=explicit_assoc_name,
+                    type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0)),
+                    is_shadow=True,
+                    init_expr=sel_ref,
+                ),
+                *chain,
+            ]
         branches_raw: list[SourceMappingValue] = []
 
         def _collect_st_branches(val: object) -> None:
@@ -3155,9 +3182,15 @@ def lower_bound_stmt(
                 g_kind = str(kv.value).strip().lower() if isinstance(kv, _SSV_st) else ""
                 g_spec = str(sv.value).strip().lower() if isinstance(sv, _SSV_st) and sv.value else ""
             br_state = active_state
+            if explicit_assoc_name:
+                from dataclasses import replace as _dc_replace
+                br_state = _dc_replace(
+                    br_state,
+                    local_vars={**br_state.local_vars, explicit_assoc_name: explicit_assoc_name},
+                )
             if assoc_name and g_kind == "type_is" and sel_rank == 0:
                 from dataclasses import replace as _dc_replace
-                br_state = _dc_replace(active_state, non_ptr_shadows=active_state.non_ptr_shadows | {assoc_name})
+                br_state = _dc_replace(br_state, non_ptr_shadows=br_state.non_ptr_shadows | {assoc_name})
             br_body = (
                 _lower_body_fields(
                     program, arena, (b_val,), int_width, real_width, emitted_entities, br_state
@@ -3173,8 +3206,7 @@ def lower_bound_stmt(
                     br_cpp = type_expr_to_cpp(br_t, int_width, real_width, program=program)
                 else:
                     for ly in program.layouts:
-                        nps = program.names_for(ly.type_id.defining_entity)
-                        if nps and nps[0].emitted_name.lower() == g_spec:
+                        if program.single_name_for(ly.type_id.defining_entity).emitted_name.lower() == g_spec:
                             br_cpp = type_expr_to_cpp(
                                 DerivedTypeExpr(type_id=ly.type_id, polymorphic=False, parameters=()),
                                 int_width, real_width, program=program,
@@ -3408,7 +3440,8 @@ def lower_bound_stmt(
                         and r.field_path == ("alternate_var",)), None)
             if ref is None or not ref.targets.cases:
                 raise ValueError("alternate RETURN variable has no bound reference")
-            name = program.names_for(ref.targets.cases[0].value)[0].emitted_name
+            alt_eid = guarded_case_value(ref.targets, bnode.source_guard)
+            name = program.single_name_for(alt_eid).emitted_name
             stmts = (
                 [CppReturn(value_expr=CppStaticCast(
                     target_type=default_int_type_name(4), inner=CppVariableRef(name=name)))]
@@ -3485,15 +3518,15 @@ def _lower_data_designator_expr(
     if name_overrides and base_eid in name_overrides:
         expr: CppExpression = CppVariableRef(name=name_overrides[base_eid])
     else:
-        np = program.names_for(base_eid)[0]
+        np = program.single_name_for(base_eid)
         expr = CppVariableRef(name=np.emitted_name, module_name=np.module_name)
 
     cur_type: TypeExpr | None = None
     b_ent = program.entity(base_eid)
     if b_ent.declarations and b_ent.declarations[0].type.cases:
-        cur_type = b_ent.declarations[0].type.cases[0].value
-        b_roles = b_ent.declarations[0].role.cases
-        if b_roles and b_roles[0].value.polymorphic and not desig.steps:
+        cur_type = guarded_case_value(b_ent.declarations[0].type)
+        b_role = guarded_case_value_or_none(b_ent.declarations[0].role)
+        if b_role is not None and b_role.polymorphic and not desig.steps:
             pass
 
     for step in desig.steps:
@@ -3503,33 +3536,37 @@ def _lower_data_designator_expr(
                 args=[CppLiteral(value=str(idx), lit_type="INTEGER") for idx in step.indices],
             )
         elif isinstance(step, DataComponentStep):
-            comp_name = program.names_for(step.component)[0].emitted_name
+            comp_name = program.single_name_for(step.component).emitted_name
             if isinstance(cur_type, DerivedTypeExpr):
                 cur_tid = cur_type.type_id
                 found_direct = False
                 ly = next((tly for tly in program.layouts if tly.type_id == cur_tid), None)
                 if ly is not None:
                     for m_gv in ly.members:
-                        if m_gv.cases and m_gv.cases[0].value.entity == step.component:
+                        m_val = guarded_case_value_or_none(m_gv)
+                        if m_val is not None and m_val.entity == step.component:
                             found_direct = True
-                            if m_gv.cases[0].value.type.cases:
-                                cur_type = m_gv.cases[0].value.type.cases[0].value
+                            c_t = guarded_case_value_or_none(m_val.type)
+                            if c_t is not None:
+                                cur_type = c_t
                             break
                     if not found_direct:
                         for p_gv in ly.parent_types:
-                            if p_gv.cases:
-                                p_tid = p_gv.cases[0].value
-                                p_name = program.names_for(p_tid.defining_entity)[0].emitted_name
+                            p_tid = guarded_case_value_or_none(p_gv)
+                            if p_tid is not None:
+                                p_name = program.single_name_for(p_tid.defining_entity).emitted_name
                                 p_ly = next((tly for tly in program.layouts if tly.type_id == p_tid), None)
-                                if p_ly is not None and any(
-                                    pm.cases and pm.cases[0].value.entity == step.component
-                                    for pm in p_ly.members
-                                ):
-                                    expr = CppMemberAccess(target=expr, member=p_name)
+                                if p_ly is not None:
                                     for pm in p_ly.members:
-                                        if pm.cases and pm.cases[0].value.entity == step.component and pm.cases[0].value.type.cases:
-                                            cur_type = pm.cases[0].value.type.cases[0].value
+                                        pm_val = guarded_case_value_or_none(pm)
+                                        if pm_val is not None and pm_val.entity == step.component:
+                                            expr = CppMemberAccess(target=expr, member=p_name)
+                                            pm_t = guarded_case_value_or_none(pm_val.type)
+                                            if pm_t is not None:
+                                                cur_type = pm_t
                                             break
+                                    else:
+                                        continue
                                     break
             expr = CppMemberAccess(target=expr, member=comp_name)
         elif isinstance(step, DataSubstringStep):
@@ -3656,10 +3693,12 @@ def lower_storage_member_binding(
     from src.type_mapping import ARR_TEMPLATE, arr_type_name, common_ref_type_name
 
     assert isinstance(mem, StorageMember)
-    name = program.names_for(mem.entity)[0].emitted_name
-    offset = int(mem.byte_offset.cases[0].value) if mem.byte_offset.cases else 0
-    texpr = mem.type.cases[0].value
-    shape = mem.shape.cases[0].value if mem.shape.cases else NoShape()
+    name = program.single_name_for(mem.entity).emitted_name
+    offset_v = guarded_case_value_or_none(mem.byte_offset)
+    offset = int(offset_v) if offset_v is not None else 0
+    texpr = guarded_case_value(mem.type)
+    shape_v = guarded_case_value_or_none(mem.shape)
+    shape = shape_v if shape_v is not None else NoShape()
     ptr_expr = f"(({base_expr}) + {offset})" if offset else base_expr
 
     if isinstance(shape, ShapeSpec):
@@ -3667,8 +3706,10 @@ def lower_storage_member_binding(
         extents: list[int] = []
         lbs: list[int] = []
         for dim in shape.dimensions:
-            lo = int(dim.lower_value.cases[0].value) if dim.lower_value.cases else 1
-            hi = int(dim.upper_value.cases[0].value) if dim.upper_value.cases else 1
+            lo_v = guarded_case_value_or_none(dim.lower_value)
+            hi_v = guarded_case_value_or_none(dim.upper_value)
+            lo = int(lo_v) if lo_v is not None else 1
+            hi = int(hi_v) if hi_v is not None else 1
             extents.append(max(0, hi - lo + 1))
             lbs.append(lo)
         rank = len(extents)
@@ -3758,12 +3799,10 @@ def lower_scope_storage_bindings(
             if buf_name is None:
                 buf_name = f"_f2c_equiv_{eq_idx}"
                 eq_idx += 1
-                sz = (
-                    int(splan.byte_size.cases[0].value.byte_count)
-                    if splan.byte_size.cases and isinstance(splan.byte_size.cases[0].value, StaticByteExtent)
-                    else 1
-                )
-                align = int(splan.alignment.cases[0].value) if splan.alignment.cases else 1
+                byte_size_v = guarded_case_value_or_none(splan.byte_size)
+                sz = int(byte_size_v.byte_count) if isinstance(byte_size_v, StaticByteExtent) else 1
+                align_v = guarded_case_value_or_none(splan.alignment)
+                align = int(align_v) if align_v is not None else 1
                 stmts.append(
                     CppVarDecl(
                         name=buf_name,
@@ -3784,12 +3823,10 @@ def lower_scope_storage_bindings(
                 )
         elif skind is StorageKind.ENTRY_SHARED and len(splan.members) >= 2 and include_entry_shared_results:
             buf_name = "_f2c_entry_res"
-            sz = (
-                int(splan.byte_size.cases[0].value.byte_count)
-                if splan.byte_size.cases and isinstance(splan.byte_size.cases[0].value, StaticByteExtent)
-                else 8
-            )
-            align = int(splan.alignment.cases[0].value) if splan.alignment.cases else 1
+            byte_size_v = guarded_case_value_or_none(splan.byte_size)
+            sz = int(byte_size_v.byte_count) if isinstance(byte_size_v, StaticByteExtent) else 8
+            align_v = guarded_case_value_or_none(splan.alignment)
+            align = int(align_v) if align_v is not None else 1
             stmts.append(
                 CppVarDecl(
                     name=buf_name,

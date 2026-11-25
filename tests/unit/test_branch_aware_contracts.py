@@ -770,3 +770,21 @@ def test_source_program_core_is_ordered_syntax_with_no_semantic_node_payloads():
     duplicate_fields = fields + (fields[0],)
     with pytest.raises(ValueError, match="duplicate fields"):
         validate_source_node_schema(SourceNode(None, kind, None, GuardID(()), duplicate_fields))
+
+
+def test_bound_program_abolishes_unguarded_expression_tables():
+    from src.hir.bound_program import BoundProgram
+
+    field_names = {f.name for f in dataclasses.fields(BoundProgram)}
+    for legacy in ("expr_types", "expr_ranks", "expr_constants", "expr_guarded_ranks"):
+        assert legacy not in field_names, f"BoundProgram must not carry unguarded table {legacy}"
+    for legacy_method in ("expr_type", "expr_rank", "expr_constant", "expr_guarded_rank"):
+        assert not hasattr(BoundProgram, legacy_method), (
+            f"BoundProgram must not expose unguarded lookup {legacy_method}()"
+        )
+    hints = typing.get_type_hints(BoundProgram)
+    for guarded_field in ("expr_guarded_types", "expr_guarded_shapes", "expr_guarded_constants"):
+        assert guarded_field in field_names
+        entry_type = typing.get_args(hints[guarded_field])[0]
+        gv_type = typing.get_args(entry_type)[1]
+        assert typing.get_origin(gv_type).__name__ == "GuardedValue"

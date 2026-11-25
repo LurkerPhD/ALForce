@@ -102,7 +102,7 @@ class TestEndToEndFill:
         assert res.ok, [d.message for d in res.diagnostics.errors()]
         bp = ctx.bound_program
         assert bp is not None
-        expr_facts = [n for n in bp.nodes if bp.expr_type(n.node_id) is not None]
+        expr_facts = [n for n in bp.nodes if bp.expr_guarded_type(n.node_id) is not None]
         assert len(expr_facts) >= 10
 
     def test_hollerith_gate_fills_all(self):
@@ -110,7 +110,7 @@ class TestEndToEndFill:
         assert res.ok, [d.message for d in res.diagnostics.errors()]
         bp = ctx.bound_program
         assert bp is not None
-        expr_facts = [n for n in bp.nodes if bp.expr_type(n.node_id) is not None]
+        expr_facts = [n for n in bp.nodes if bp.expr_guarded_type(n.node_id) is not None]
         assert len(expr_facts) >= 5
 
     def test_external_function_call_implicit_type(self):

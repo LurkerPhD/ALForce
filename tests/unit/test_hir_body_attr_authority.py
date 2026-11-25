@@ -250,3 +250,54 @@ def test_hir_walkers_do_not_guard_on_a_field_no_hir_node_has():
         + "\n  ".join(suspects)
         + "\n\nIf the field belongs to another layer's node, add the module to "
           "_HIR_WALKING_MODULES' exclusions instead of leaving the guard.")
+
+
+_PATH_A_CONSTRUCT_PASSES = (
+    "passes/scope_collect.py",
+    "passes/declaration_collect.py",
+    "passes/association_closure.py",
+    "passes/implicit_entity.py",
+    "passes/reference_inventory.py",
+    "passes/semantic_solve.py",
+    "passes/operation_plan.py",
+    "passes/storage_lifecycle_plan.py",
+    "passes/name_export_plan.py",
+)
+
+_SOURCE_BODY_FIELD_NAMES = frozenset({
+    "then_body", "else_if_blocks", "else_body",
+    "cases", "default_body", "branches", "elsewhere_body", "unit_body",
+})
+
+
+def test_source_construct_body_fields_covers_all_construct_classes():
+    from src.hir.source_model import SOURCE_CONSTRUCT_BODY_FIELDS
+    from src.hir.source_program_builder import _CONSTRUCT_CLASSES
+
+    assert set(SOURCE_CONSTRUCT_BODY_FIELDS) == set(_CONSTRUCT_CLASSES)
+    for tag, fields in SOURCE_CONSTRUCT_BODY_FIELDS.items():
+        assert fields, f"SOURCE_CONSTRUCT_BODY_FIELDS[{tag!r}] must be non-empty"
+
+
+def test_path_a_passes_do_not_hand_write_construct_body_walkers():
+    offenders: list[str] = []
+    for rel in _PATH_A_CONSTRUCT_PASSES:
+        path = SRC / rel
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Tuple, ast.List)):
+                names = {
+                    el.value
+                    for el in node.elts
+                    if isinstance(el, ast.Constant) and isinstance(el.value, str)
+                }
+                hits = names & _SOURCE_BODY_FIELD_NAMES
+                if len(hits) >= 2:
+                    offenders.append(f"src/{rel}:{node.lineno} spells {sorted(hits)}")
+        for fn in ast.walk(tree):
+            if isinstance(fn, ast.FunctionDef) and fn.name.startswith("_iter_") and "nested" in fn.name:
+                offenders.append(f"src/{rel}:{fn.lineno} defines custom nested walker {fn.name}")
+    assert not offenders, (
+        "Path A passes must use SOURCE_CONSTRUCT_BODY_FIELDS / iter_source_nested_stmt_ids "
+        "from src.hir.source_model:\n  " + "\n  ".join(offenders)
+    )

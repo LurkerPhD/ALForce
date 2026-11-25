@@ -193,18 +193,19 @@ class AstOnlyTokenInput:
         object.__setattr__(self, "_read_tokens", [None] * len(self.tokens))
 
     def read_token_at(self, position: int) -> ReadToken | None:
-        if position >= len(self.tokens):
+        tokens = self.tokens
+        if position >= len(tokens):
             return None
-        token = self.tokens[position]
-        if position < len(self._read_tokens):
-            cached = self._read_tokens[position]
+        token = tokens[position]
+        rt = self._read_tokens
+        if position < len(rt):
+            cached = rt[position]
             if cached is not None and cached.token is token:
                 return cached
         else:
-            self._read_tokens.extend(
-                [None] * (len(self.tokens) - len(self._read_tokens)))
+            rt.extend([None] * (len(tokens) - len(rt)))
         cached = ReadToken._fast_ast(token, _ast_lexeme(token))
-        self._read_tokens[position] = cached
+        rt[position] = cached
         return cached
 
 

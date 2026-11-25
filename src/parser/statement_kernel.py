@@ -103,6 +103,8 @@ from src.parser.production_values import (
     SyntaxTokenValue,
 )
 
+_ORIG_EXPR_STEP = ExpressionKernel.step
+
 _EXPRESSION_FRAME_TYPES = frozenset({
     ExpressionFrame,
     ExpressionPhase,
@@ -247,7 +249,7 @@ def _node_stmt(
     tokens: tuple[SyntaxTokenValue, ...] = (),
 ) -> SyntaxNode:
     all_fields = (
-        SyntaxField("label", SyntaxScalar(label)),
+        SyntaxField._fast("label", SyntaxScalar(label)),
         *fields,
     )
     return _node(syntax_class, all_fields, *(cast(SyntaxBuildValue, f.value) for f in fields), tokens=tokens)
@@ -1381,6 +1383,24 @@ class StatementKernel:
                             rhs_tok = after_eq.peek()
                             is_ptr = True
                         lhs_val = _assign_lhs_node(lhs_raw)
+                        if not is_ptr and isinstance(rhs_tok, ReadToken) and ExpressionKernel.step is _ORIG_EXPR_STEP:
+                            rhs_res = _try_read_simple_expr(after_eq)
+                            if rhs_res is not None:
+                                fast_rhs, after_rhs = rhs_res
+                                end_tok = after_rhs.peek()
+                                if end_tok is None or (type(end_tok) is ReadToken and (
+                                        end_tok.kind in (TokenKind.EOL, TokenKind.EOF)
+                                        or (end_tok.kind is TokenKind.DELIMITER and end_tok.value == ";"))):
+                                    stmt_node = _node_stmt(
+                                        SourceSyntaxClass.ASSIGNMENT,
+                                        (
+                                            SyntaxField._fast("target", lhs_val),
+                                            SyntaxField._fast("value", fast_rhs),
+                                            SyntaxField._fast("is_assign_stmt", SyntaxScalar(False)),
+                                        ),
+                                        label=frame.stmt_label,
+                                    )
+                                    return self._finish_simple_stmt(frame, stmt_node, cursor=after_rhs)
                         wait_frame = frame.evolve(
                             phase=SimpleStatementPhase.WAIT_ASSIGN_RHS,
                             lhs=lhs_val,

@@ -102,6 +102,17 @@ class SyntaxField:
     def __hash__(self) -> int:
         return _iterative_syntax_hash(self)
 
+    @staticmethod
+    def _fast(key: str, value: "SyntaxBuildValue | SelectorProductionResult") -> "SyntaxField":
+        obj = object.__new__(SyntaxField)
+        _SF_SET_KEY(obj, key)
+        _SF_SET_VAL(obj, value)
+        return obj
+
+
+_SF_SET_KEY = getattr(SyntaxField, "key").__set__
+_SF_SET_VAL = getattr(SyntaxField, "value").__set__
+
 
 @dataclass(frozen=True, slots=True)
 class SyntaxNode(SyntaxValue):
@@ -136,6 +147,26 @@ class SyntaxNode(SyntaxValue):
 
     def __hash__(self) -> int:
         return _iterative_syntax_hash(self)
+
+    @staticmethod
+    def _fast(
+        syntax_class: SourceSyntaxClass,
+        fields: tuple[SyntaxField, ...],
+        source_tokens: tuple[SourceToken, ...] = (),
+        projection_source_file: str = "",
+    ) -> "SyntaxNode":
+        obj = object.__new__(SyntaxNode)
+        _SN_SET_CLASS(obj, syntax_class)
+        _SN_SET_FIELDS(obj, fields)
+        _SN_SET_TOKENS(obj, source_tokens)
+        _SN_SET_FILE(obj, projection_source_file)
+        return obj
+
+
+_SN_SET_CLASS = getattr(SyntaxNode, "syntax_class").__set__
+_SN_SET_FIELDS = getattr(SyntaxNode, "fields").__set__
+_SN_SET_TOKENS = getattr(SyntaxNode, "source_tokens").__set__
+_SN_SET_FILE = getattr(SyntaxNode, "projection_source_file").__set__
 
 
 @dataclass(frozen=True, slots=True)

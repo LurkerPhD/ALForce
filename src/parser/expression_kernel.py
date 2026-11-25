@@ -15,7 +15,8 @@ from src.hir.source_model import SourceChoice, SourceSyntaxClass, SourceToken
 from src.lexer.lexer import TokenKind, is_defined_operator
 from src.parser.errors import ParseError
 from src.parser.production_cursor import (
-    BranchCursor, CanonicalSourceInput, CanonicalTokenChoice, ReadToken,
+    AstOnlyTokenInput, BranchCursor, CanonicalSourceInput, CanonicalTokenChoice,
+    ProductionCursor, ReadToken,
 )
 from src.parser.production_machine import (
     CallProductionEffect,
@@ -3139,6 +3140,201 @@ def _finish_call_primary(
     return ReturnValueEffect(node, cursor=cursor)
 
 
+def _peek_at(inp: Any, pos: int) -> ReadToken | CanonicalTokenChoice | None:
+    if type(inp) is CanonicalSourceInput:
+        items = inp.items
+        return items[pos] if pos < len(items) else None
+    ast_inp = cast(AstOnlyTokenInput, inp)
+    tokens = ast_inp.tokens
+    if pos >= len(tokens):
+        return None
+    rt = ast_inp._read_tokens
+    if pos < len(rt):
+        cached = rt[pos]
+        if cached is not None and cached.token is tokens[pos]:
+            return cached
+    return ast_inp.read_token_at(pos)
+
+
+def _read_simple_expr_at(
+    inp: Any,
+    pos: int,
+    min_precedence: int = 0,
+    stop_at_logical: bool = False,
+    depth: int = 0,
+) -> tuple[SyntaxNode, int] | None:
+    if depth >= 12:
+        return None
+    atom = _read_simple_atom_at(inp, pos, depth=depth)
+    if atom is None:
+        return None
+    left, pos = atom
+    while True:
+        nxt = _peek_at(inp, pos)
+        if nxt is None:
+            return (left, pos)
+        if isinstance(nxt, CanonicalTokenChoice):
+            return None
+        if nxt.kind is TokenKind.DELIMITER and nxt.value in ("%", ".", "("):
+            return None
+        if nxt.kind is not TokenKind.OPERATOR:
+            return (left, pos)
+        op = nxt.value.upper()
+        prec = _precedence(op)
+        if (prec < min_precedence or prec == 0
+                or (stop_at_logical and op in _LOGICAL_OPERATORS)):
+            return (left, pos)
+        right_min = prec if op == "**" else prec + 1
+        rhs_res = _read_simple_expr_at(
+            inp, pos + 1, min_precedence=right_min,
+            stop_at_logical=stop_at_logical, depth=depth + 1,
+        )
+        if rhs_res is None:
+            return None
+        rhs, after_rhs_pos = rhs_res
+        if op in _COMPARISON_OPERATORS:
+            la = _peek_at(inp, after_rhs_pos)
+            if isinstance(la, ReadToken) and la.kind is TokenKind.OPERATOR and la.value.upper() in _COMPARISON_OPERATORS:
+                return None
+        op_tok = SyntaxTokenValue.from_read_token(nxt)
+        left = _node(
+            SourceSyntaxClass.BINARYOP,
+            (SyntaxField._fast("op", SyntaxScalar(op)),
+             SyntaxField._fast("left", left),
+             SyntaxField._fast("right", rhs)),
+            left, rhs, tokens=(op_tok,),
+        )
+        pos = after_rhs_pos
+
+
+def _read_simple_atom_at(
+    inp: Any,
+    pos: int,
+    depth: int = 0,
+) -> tuple[SyntaxNode, int] | None:
+    obs = _peek_at(inp, pos)
+    if obs is None or isinstance(obs, CanonicalTokenChoice):
+        return None
+    kind = obs.kind
+    if kind in _PLAIN_LITERAL_KINDS:
+        if kind is TokenKind.INTEGER_LIT and obs.value.endswith("_"):
+            return None
+        return (_literal(obs), pos + 1)
+    if kind is TokenKind.OPERATOR:
+        uval = obs.value.upper()
+        if uval.startswith((".TRUE.", ".FALSE.")):
+            return (_logical_literal(obs), pos + 1)
+        if uval in ("+", "-", ".NOT.") and depth < 10:
+            minimum = _precedence("**") if uval in ("+", "-") else _precedence(".NOT.")
+            op_res = _read_simple_expr_at(
+                inp, pos + 1, min_precedence=minimum,
+                stop_at_logical=False, depth=depth + 1,
+            )
+            if op_res is None:
+                return None
+            operand, next_pos = op_res
+            op_str = uval if is_defined_operator(uval) else obs.value
+            return (
+                _node(
+                    SourceSyntaxClass.UNARYOP,
+                    (SyntaxField._fast("op", SyntaxScalar(op_str)),
+                     SyntaxField._fast("operand", operand)),
+                    operand,
+                    leading_tokens=(SyntaxTokenValue.from_read_token(obs),),
+                ),
+                next_pos,
+            )
+        return None
+    if kind is TokenKind.DELIMITER and obs.value == "(" and depth < 10:
+        inner_res = _read_simple_expr_at(
+            inp, pos + 1, min_precedence=2, stop_at_logical=False, depth=depth + 1,
+        )
+        if inner_res is None:
+            return None
+        inner_node, close_pos = inner_res
+        close_tok = _peek_at(inp, close_pos)
+        if (type(close_tok) is not ReadToken or close_tok.kind is not TokenKind.DELIMITER
+                or close_tok.value != ")"):
+            return None
+        wrapped = _parenthesized(
+            inner_node,
+            SyntaxTokenValue.from_read_token(obs),
+            SyntaxTokenValue.from_read_token(close_tok),
+        )
+        if type(wrapped) is not SyntaxNode:
+            return None
+        return (wrapped, close_pos + 1)
+    if kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+        if kind is TokenKind.IDENTIFIER and obs.value.endswith("_"):
+            return None
+        next_pos = pos + 1
+        nxt = _peek_at(inp, next_pos)
+        if isinstance(nxt, CanonicalTokenChoice):
+            return None
+        if nxt is not None and nxt.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD, TokenKind.INTEGER_LIT):
+            return None
+        tok_val = SyntaxTokenValue.from_read_token(obs)
+        if nxt is not None and nxt.kind is TokenKind.DELIMITER and nxt.value == "(":
+            if depth >= 6:
+                return None
+            arg_pos = next_pos + 1
+            call_name = _combined_name((tok_val,))
+            call_open = SyntaxTokenValue.from_read_token(nxt)
+            tok = _peek_at(inp, arg_pos)
+            if tok is None or isinstance(tok, CanonicalTokenChoice):
+                return None
+            if tok.kind is TokenKind.DELIMITER and tok.value == ")":
+                return (
+                    _node(
+                        SourceSyntaxClass.FUNCTIONCALL,
+                        (SyntaxField._fast("name", call_name),
+                         SyntaxField._fast("args", SyntaxActualArgumentSequence(()))),
+                        leading_tokens=(call_name.token, call_open),
+                        tokens=(SyntaxTokenValue.from_read_token(tok),),
+                    ),
+                    arg_pos + 1,
+                )
+            actuals: list[ActualArgumentProductionResult] = []
+            while True:
+                arg_tok = _peek_at(inp, arg_pos)
+                if (arg_tok is None or isinstance(arg_tok, CanonicalTokenChoice)
+                        or (arg_tok.kind is TokenKind.DELIMITER and arg_tok.value == "(")):
+                    return None
+                arg_res = _read_simple_expr_at(inp, arg_pos, min_precedence=2, depth=depth + 1)
+                if arg_res is None:
+                    return None
+                arg_expr, arg_pos = arg_res
+                actuals.append(ActualArgumentProductionResult(arg_expr, SyntaxAbsent(), False))
+                sep = _peek_at(inp, arg_pos)
+                if sep is None or isinstance(sep, CanonicalTokenChoice):
+                    return None
+                if sep.kind is TokenKind.DELIMITER and sep.value == ",":
+                    arg_pos += 1
+                    continue
+                if sep.kind is TokenKind.DELIMITER and sep.value == ")":
+                    return (
+                        _node(
+                            SourceSyntaxClass.FUNCTIONCALL,
+                            (SyntaxField._fast("name", call_name),
+                             SyntaxField._fast("args", SyntaxActualArgumentSequence(tuple(actuals)))),
+                            *(a.expression for a in actuals),
+                            leading_tokens=(call_name.token, call_open),
+                            tokens=(SyntaxTokenValue.from_read_token(sep),),
+                        ),
+                        arg_pos + 1,
+                    )
+                return None
+        return (
+            _node(
+                SourceSyntaxClass.IDENTIFIER,
+                (SyntaxField._fast("name", _combined_name((tok_val,))),),
+                tokens=(tok_val,),
+            ),
+            next_pos,
+        )
+    return None
+
+
 def _try_read_simple_expr(
     cur: BranchCursor,
     *,
@@ -3146,57 +3342,17 @@ def _try_read_simple_expr(
     stop_at_logical: bool = False,
     depth: int = 0,
 ) -> tuple[SyntaxNode, BranchCursor] | None:
-    atom = _try_read_simple_atom(cur, depth=depth)
-    if atom is None:
+    if cur.returns is not None:
         return None
-    left, cur = atom
-    while True:
-        nxt = cur.peek()
-        if nxt is None:
-            return (left, cur)
-        if isinstance(nxt, CanonicalTokenChoice):
-            return None
-        if nxt.kind is TokenKind.DELIMITER and nxt.value in ("%", ".", "("):
-            return None
-        if nxt.kind is not TokenKind.OPERATOR:
-            return (left, cur)
-        op = nxt.value.upper()
-        prec = _precedence(op)
-        if (prec < min_precedence or prec == 0
-                or (stop_at_logical and op in _LOGICAL_OPERATORS)):
-            return (left, cur)
-        _, after_op = cur.advance()
-        rhs_atom = _try_read_simple_atom(after_op, depth=depth)
-        if rhs_atom is None:
-            return None
-        rhs, after_rhs = rhs_atom
-        la = after_rhs.peek()
-        can_fold = False
-        if la is None:
-            can_fold = True
-        elif not isinstance(la, CanonicalTokenChoice) and not (
-                la.kind is TokenKind.DELIMITER and la.value in ("%", ".", "(")):
-            if la.kind is not TokenKind.OPERATOR:
-                can_fold = True
-            else:
-                la_op = la.value.upper()
-                la_prec = _precedence(la_op)
-                if (la_prec <= prec
-                        and (op != "**" or la_prec < prec)
-                        and not (op in _COMPARISON_OPERATORS
-                                 and la_op in _COMPARISON_OPERATORS)):
-                    can_fold = True
-        if not can_fold:
-            return None
-        op_tok = SyntaxTokenValue.from_read_token(nxt)
-        left = _node(
-            SourceSyntaxClass.BINARYOP,
-            (SyntaxField("op", SyntaxScalar(op)),
-             SyntaxField("left", left),
-             SyntaxField("right", rhs)),
-            left, rhs, tokens=(op_tok,),
-        )
-        cur = after_rhs
+    inp = cur.current.input
+    res = _read_simple_expr_at(
+        inp, cur.current.position,
+        min_precedence=min_precedence, stop_at_logical=stop_at_logical, depth=depth,
+    )
+    if res is None:
+        return None
+    node, end_pos = res
+    return (node, BranchCursor._fast(ProductionCursor._fast(inp, end_pos), None))
 
 
 def _try_read_simple_atom(
@@ -3204,85 +3360,14 @@ def _try_read_simple_atom(
     *,
     depth: int = 0,
 ) -> tuple[SyntaxNode, BranchCursor] | None:
-    obs = cur.peek()
-    if obs is None or isinstance(obs, CanonicalTokenChoice):
+    if cur.returns is not None:
         return None
-    kind = obs.kind
-    if kind in _PLAIN_LITERAL_KINDS:
-        if kind is TokenKind.INTEGER_LIT and obs.value.endswith("_"):
-            return None
-        _, next_cur = cur.advance()
-        return (_literal(obs), next_cur)
-    if kind is TokenKind.OPERATOR and obs.value.upper().startswith((".TRUE.", ".FALSE.")):
-        _, next_cur = cur.advance()
-        return (_logical_literal(obs), next_cur)
-    if kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-        if kind is TokenKind.IDENTIFIER and obs.value.endswith("_"):
-            return None
-        _, next_cur = cur.advance()
-        nxt = next_cur.peek()
-        if isinstance(nxt, CanonicalTokenChoice):
-            return None
-        if nxt is not None and nxt.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD, TokenKind.INTEGER_LIT):
-            return None
-        tok_val = SyntaxTokenValue.from_read_token(obs)
-        if nxt is not None and nxt.kind is TokenKind.DELIMITER and nxt.value == "(":
-            if depth >= 4:
-                return None
-            _, arg_cur = next_cur.advance()
-            call_name = _combined_name((tok_val,))
-            call_open = SyntaxTokenValue.from_read_token(nxt)
-            tok = arg_cur.peek()
-            if tok is None or isinstance(tok, CanonicalTokenChoice):
-                return None
-            if tok.kind is TokenKind.DELIMITER and tok.value == ")":
-                _, after_close = arg_cur.advance()
-                return (
-                    _node(
-                        SourceSyntaxClass.FUNCTIONCALL,
-                        (SyntaxField("name", call_name),
-                         SyntaxField("args", SyntaxActualArgumentSequence(()))),
-                        leading_tokens=(call_name.token, call_open),
-                        tokens=(SyntaxTokenValue.from_read_token(tok),),
-                    ),
-                    after_close,
-                )
-            actuals: list[ActualArgumentProductionResult] = []
-            while True:
-                arg_res = _try_read_simple_expr(arg_cur, min_precedence=2, depth=depth + 1)
-                if arg_res is None:
-                    return None
-                arg_expr, arg_cur = arg_res
-                actuals.append(ActualArgumentProductionResult(arg_expr, SyntaxAbsent(), False))
-                sep = arg_cur.peek()
-                if sep is None or isinstance(sep, CanonicalTokenChoice):
-                    return None
-                if sep.kind is TokenKind.DELIMITER and sep.value == ",":
-                    _, arg_cur = arg_cur.advance()
-                    continue
-                if sep.kind is TokenKind.DELIMITER and sep.value == ")":
-                    _, after_close = arg_cur.advance()
-                    return (
-                        _node(
-                            SourceSyntaxClass.FUNCTIONCALL,
-                            (SyntaxField("name", call_name),
-                             SyntaxField("args", SyntaxActualArgumentSequence(tuple(actuals)))),
-                            *(a.expression for a in actuals),
-                            leading_tokens=(call_name.token, call_open),
-                            tokens=(SyntaxTokenValue.from_read_token(sep),),
-                        ),
-                        after_close,
-                    )
-                return None
-        return (
-            _node(
-                SourceSyntaxClass.IDENTIFIER,
-                (SyntaxField("name", _combined_name((tok_val,))),),
-                tokens=(tok_val,),
-            ),
-            next_cur,
-        )
-    return None
+    inp = cur.current.input
+    res = _read_simple_atom_at(inp, cur.current.position, depth=depth)
+    if res is None:
+        return None
+    node, end_pos = res
+    return (node, BranchCursor._fast(ProductionCursor._fast(inp, end_pos), None))
 
 
 def _call_expression(
@@ -3456,7 +3541,7 @@ def _node(
             if token_id not in seen_ids:
                 seen_ids.add(token_id)
                 source_tokens.append(part.token)
-    return SyntaxNode(syntax_class, fields, tuple(source_tokens))
+    return SyntaxNode._fast(syntax_class, fields, tuple(source_tokens))
 
 
 def _member_access(
@@ -3835,9 +3920,9 @@ def _logical_literal(token: ReadToken) -> SyntaxNode:
     kind_syntax = _kind_syntax(token, suffix)
     return _node(
         SourceSyntaxClass.LITERAL,
-        (SyntaxField("value", SyntaxScalar(text == ".TRUE.")),
-         SyntaxField("lit_type", SyntaxScalar("LOGICAL")),
-         SyntaxField("kind_syntax", kind_syntax)),
+        (SyntaxField._fast("value", SyntaxScalar(text == ".TRUE.")),
+         SyntaxField._fast("lit_type", SyntaxScalar("LOGICAL")),
+         SyntaxField._fast("kind_syntax", kind_syntax)),
         tokens=(SyntaxTokenValue.from_read_token(token),),
     )
 

@@ -1718,7 +1718,7 @@ class UnitKernel:
                 raise ValueError(f"expected ')' after INTENT specification, got {obs}")
             if frame.attr_stage == "BIND_PAREN":
                 if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
-                    return ContinueProductionEffect(frame.evolve(attr_stage="BIND_BODY", paren_depth=1)) if hasattr(frame, "paren_depth") else ReadTokenEffect(consume=True)
+                    return ReadTokenEffect(consume=True)
                 if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
                     return ContinueProductionEffect(frame.evolve(attr_stage=""))
                 if obs is not None and obs.kind not in (TokenKind.EOL, TokenKind.EOF):

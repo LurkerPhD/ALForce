@@ -806,14 +806,16 @@ def _build_source_models(
         except OSError:
             return None
 
+    is_fixed = fixed_format if fixed_format is not None else _is_fixed_format(filepath)
     bundle = build_source_event_bundle(
         raw_text, filepath, resolve_include, load_source,
         external_macro_candidates=candidates, guard_arena=arena,
         external_macro_candidate_universe_complete=complete,
+        fixed_form=is_fixed,
     )
     dag = token_dag_from_source_bundle(
         bundle, fixed_form=fixed_format, fc=fc, fpp=_detect_fpp(raw_text))
-    is_free = (not fixed_format) if fixed_format is not None else (not _is_fixed_format(filepath))
+    is_free = not is_fixed
     return bundle, dag, is_free
 
 

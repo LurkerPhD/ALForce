@@ -9,29 +9,22 @@ from datetime import datetime, timezone
 from src.pipeline_utils import read_json, write_json, setup_logging
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Step 7: Package output")
-    parser.add_argument("--work-dir", default=".f2c_work", help="Working directory")
-    parser.add_argument("--output-dir", default=".f2c_output", help="Output directory")
-    parser.add_argument("--force", action="store_true", help="Force re-run")
-    args = parser.parse_args()
+def run_package(
+    work_dir: str,
+    output_dir: str = ".f2c_output",
+    force: bool = False,
+) -> dict:
+    """Generate final f2c_report.json package summary."""
+    del force
+    setup_logging(work_dir, "step7_package")
 
-    setup_logging(args.work_dir, "step7_package")
+    generate_result = read_json(work_dir, "generate.json")
 
-    generate_result = read_json(args.work_dir, "generate.json")
-
-    # Build report (warnings/common_blocks now tracked in Pass pipeline).
-    # The report is diagnostics, not a build input: it is written to the WORK
-    # dir only (step-completion tracking).  The output dir keeps only build
-    # targets — no report JSON pollutes gen/.
     report = {
         "version": "0.1.0",
         "timestamp": datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
         "config": {},
         "summary": {
-            # step6_transpile writes {"files": [...], "shared": ...} to
-            # generate.json (audit §2.7 K1 — 'outputs' never existed, so
-            # total_files/converted were always 0).
             "total_files": len(generate_result.get("files", [])),
             "converted": len(generate_result.get("files", [])),
             "failed": 0,
@@ -41,9 +34,20 @@ def main() -> None:
         "common_blocks": [],
     }
 
-    write_json(args.work_dir, "f2c_report.json", report)
-    print(f"Packaging complete. Report: {args.work_dir}/f2c_report.json")
-    print(f"Output directory: {args.output_dir}/")
+    write_json(work_dir, "f2c_report.json", report)
+    print(f"Packaging complete. Report: {work_dir}/f2c_report.json")
+    print(f"Output directory: {output_dir}/")
+    return report
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Step 7: Package output")
+    parser.add_argument("--work-dir", default=".f2c_work", help="Working directory")
+    parser.add_argument("--output-dir", default=".f2c_output", help="Output directory")
+    parser.add_argument("--force", action="store_true", help="Force re-run")
+    args = parser.parse_args()
+
+    run_package(args.work_dir, output_dir=args.output_dir, force=args.force)
 
 
 if __name__ == "__main__":

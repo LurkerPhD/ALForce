@@ -3111,6 +3111,9 @@ def validate_source_program(
                 if ordinals != tuple(range(len(ordinals))):
                     raise ValueError("call actual source ordinals are not contiguous")
             for item in source_field.items:
+                item_type = type(item)
+                if item_type is SourceScalarValue or item_type is NoSourceValue:
+                    continue
                 _validate_syntax_value(item, node_map, arena, node.source_guard)
                 for token in _field_source_tokens(item):
                     if not origin_matches_epoch(token.origin, token.macro_epoch, token_epochs, coalesced_spans):

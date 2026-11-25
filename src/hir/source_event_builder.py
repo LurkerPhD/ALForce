@@ -256,23 +256,29 @@ def _line_tokens(
     line_text: str, file_id: FileID, expansion: ExpansionID,
     line_number: int, epoch: MacroEpochID, *, allow_comment_coalesce: bool,
     prev_continued: bool = False,
+    fixed_form: bool = False,
 ) -> tuple[SourceToken, ...]:
     if allow_comment_coalesce:
         body = line_text.rstrip("\r\n")
         stripped = body.lstrip()
         is_pure_bang = stripped.startswith("!") and _BANG_DIRECTIVE.match(stripped) is None
         is_col1_star = (
-            not prev_continued
+            (fixed_form or not prev_continued)
             and body.startswith("*")
             and not body.startswith("*$")
         )
         is_col1_c = (
-            not prev_continued
-            and len(body) >= 1
+            len(body) >= 1
             and body[0] in ("c", "C")
             and (
-                len(body) == 1
-                or (body[1] in " \t-*=!+#/" and _C_CODE_LINE.match(body) is None)
+                (fixed_form and body[:2] not in ("c$", "C$"))
+                or (
+                    not prev_continued
+                    and (
+                        len(body) == 1
+                        or (body[1] in " \t-*=!+#/" and _C_CODE_LINE.match(body) is None)
+                    )
+                )
             )
         )
         if is_pure_bang or is_col1_star or is_col1_c:
@@ -559,6 +565,7 @@ class _RecursiveEventScan:
         candidate_universe_complete: bool,
         candidate_sets: tuple[ExternalMacroCandidateSet, ...],
         arena: GuardArena,
+        fixed_form: bool | None = None,
     ) -> None:
         self.include_resolver = include_resolver
         self.source_loader = source_loader
@@ -566,6 +573,7 @@ class _RecursiveEventScan:
         self.candidate_universe_complete = candidate_universe_complete
         self.candidate_sets = candidate_sets
         self.arena = arena
+        self.fixed_form = fixed_form
         self.epoch: MacroEpochID | None = None
         self.environment_origin: OriginID | None = None
         self.macro_slots: dict[str, tuple[GuardedMacroBinding, ...]] = {}
@@ -633,8 +641,13 @@ class _RecursiveEventScan:
             ))
 
         prev_continued = False
+        in_fixed = self.fixed_form is True
         for line_number, line in enumerate(lines, 1):
             body = line.rstrip("\r\n")
+            if in_fixed:
+                sf_match = _SOURCE_FORM_DIRECTIVE.match(body)
+                if sf_match and sf_match.group(1).lower() == "free":
+                    in_fixed = False
             origin = _origin(file_id, expansion, line_number, 1,
                              max(1, len(body) + 1))
             record.origins.append(origin)
@@ -796,10 +809,12 @@ class _RecursiveEventScan:
                     line, file_id, expansion, line_number, self.epoch,
                     allow_comment_coalesce=(not self.macro_slots),
                     prev_continued=prev_continued,
+                    fixed_form=in_fixed,
                 )),
             ))
             stripped_body = body.strip()
-            if stripped_body and not stripped_body.startswith("!"):
+            if (stripped_body and not stripped_body.startswith("!")
+                    and not (in_fixed and body[:1] in ("c", "C", "*"))):
                 prev_continued = stripped_body.endswith("&")
 
         if len(self.frames) > conditional_entry_depth:
@@ -1031,6 +1046,7 @@ def build_source_event_bundle(
     guard_arena: GuardArena | None = None,
     external_macro_candidate_universe_complete: bool = False,
     external_macro_candidate_sets: tuple[ExternalMacroCandidateSet, ...] = (),
+    fixed_form: bool | None = None,
 ) -> SourceEventBundle:
     arena = guard_arena or GuardArena()
     root_file_id = _file_id(source_path)
@@ -1040,7 +1056,7 @@ def build_source_event_bundle(
     state = _RecursiveEventScan(
         include_resolver, source_loader, external_macro_candidates,
         external_macro_candidate_universe_complete,
-        candidate_sets, arena)
+        candidate_sets, arena, fixed_form=fixed_form)
     root_expansion = ExpansionID(None, ("root", *root_file_id.key), 0)
     state.scan(source_text, source_path, root_expansion, root=True)
     if state.frames:

@@ -175,8 +175,61 @@ class _CheckpointEncoder:
             if obj_id in active:
                 raise ValueError("source checkpoint contains a record cycle")
             active.add(obj_id)
-            c_orig = objects_get(id(value.origin))
-            orig_r = c_orig[1] if c_orig is not None else self.encode(value.origin)
+            orig = value.origin
+            orig_id = id(orig)
+            c_orig = objects_get(orig_id)
+            if c_orig is not None:
+                orig_r = c_orig[1]
+            elif type(orig) is identities.OriginID and orig_id not in active:
+                active.add(orig_id)
+                c_fid = objects_get(id(orig.file_id))
+                fid_r = c_fid[1] if c_fid is not None else self.encode(orig.file_id)
+                sspan = orig.source_span
+                sspan_id = id(sspan)
+                c_ss = objects_get(sspan_id)
+                if c_ss is not None:
+                    sspan_r = c_ss[1]
+                elif type(sspan) is identities.SourceSpan and sspan_id not in active:
+                    span_key = (
+                        identities.SourceSpan,
+                        sspan.start_line,
+                        sspan.start_column,
+                        sspan.end_line,
+                        sspan.end_column,
+                    )
+                    span_idx = canonical_get(span_key)
+                    if span_idx is None:
+                        span_idx = len(self.rows)
+                        canonical[span_key] = span_idx
+                        self.rows.append({
+                            "record": "SourceSpan",
+                            "start_line": sspan.start_line,
+                            "start_column": sspan.start_column,
+                            "end_line": sspan.end_line,
+                            "end_column": sspan.end_column,
+                        })
+                    sspan_r = {"record": "SourceRef", "kind": "SourceSpan", "index": span_idx}
+                    objects[sspan_id] = (sspan, sspan_r)
+                else:
+                    sspan_r = self.encode(sspan)
+                c_eid = objects_get(id(orig.expansion_id))
+                eid_r = c_eid[1] if c_eid is not None else self.encode(orig.expansion_id)
+                active.remove(orig_id)
+                orig_ckey = (identities.OriginID, fid_r["index"], sspan_r["index"], eid_r["index"])
+                orig_idx = canonical_get(orig_ckey)
+                if orig_idx is None:
+                    orig_idx = len(self.rows)
+                    canonical[orig_ckey] = orig_idx
+                    self.rows.append({
+                        "record": "OriginID",
+                        "file_id": fid_r,
+                        "source_span": sspan_r,
+                        "expansion_id": eid_r,
+                    })
+                orig_r = {"record": "SourceRef", "kind": "OriginID", "index": orig_idx}
+                objects[orig_id] = (orig, orig_r)
+            else:
+                orig_r = self.encode(orig)
             c_mep = objects_get(id(value.macro_epoch))
             mep_r = c_mep[1] if c_mep is not None else self.encode(value.macro_epoch)
             if value.contributing_origins:

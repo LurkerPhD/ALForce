@@ -105,6 +105,135 @@ from src.parser.production_values import (
 
 _ORIG_EXPR_STEP = ExpressionKernel.step
 
+
+def _stamp_node_loc(node: SyntaxNode, line: int, col: int) -> SyntaxNode:
+    if line == 0 or node.source_tokens:
+        return node
+    return SyntaxNode._fast(
+        node.syntax_class,
+        (*node.fields,
+         SyntaxField._fast("line", SyntaxScalar(line)),
+         SyntaxField._fast("col", SyntaxScalar(col))),
+        node.source_tokens, node.projection_source_file)
+
+
+def _try_parse_body_stmt_fast(cur: BranchCursor) -> tuple[SyntaxNode, BranchCursor] | None:
+    """Fast-path a non-branching simple body statement (assignment/leaf/directive)."""
+    if cur.returns is not None:
+        return None
+    obs = cur.peek()
+    if obs is None or isinstance(obs, CanonicalTokenChoice):
+        return None
+    first_tok = obs
+    stmt_label = 0
+    if obs.kind is TokenKind.LABEL:
+        stmt_label = int(obs.value)
+        _, cur = cur.advance()
+        obs = cur.peek()
+        if obs is None or isinstance(obs, CanonicalTokenChoice):
+            return None
+    kind = obs.kind
+    if kind is TokenKind.KEYWORD:
+        word = obs.value.upper()
+        if word in ("CONTINUE", "CYCLE", "EXIT", "RETURN", "GOTO"):
+            _, after_kw = cur.advance()
+            t1 = after_kw.peek()
+            if word == "CONTINUE" and (
+                    t1 is None or (type(t1) is ReadToken and (
+                        t1.kind in (TokenKind.EOL, TokenKind.EOF)
+                        or (t1.kind is TokenKind.DELIMITER and t1.value == ";")))):
+                node = _node_stmt(
+                    SourceSyntaxClass.ASTNODE,
+                    (SyntaxField._fast("node_type", SyntaxScalar("CONTINUE")),),
+                    label=stmt_label,
+                )
+                return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols(after_kw))
+            if word in ("CYCLE", "EXIT"):
+                loop_n = ""
+                end_c = after_kw
+                if type(t1) is ReadToken and t1.kind is TokenKind.IDENTIFIER:
+                    loop_n = t1.value
+                    _, end_c = after_kw.advance()
+                    t1 = end_c.peek()
+                if t1 is None or (type(t1) is ReadToken and (
+                        t1.kind in (TokenKind.EOL, TokenKind.EOF)
+                        or (t1.kind is TokenKind.DELIMITER and t1.value == ";"))):
+                    flds: tuple[SyntaxField, ...] = (
+                        (SyntaxField._fast("node_type", SyntaxScalar(word)),
+                         SyntaxField._fast("loop_name", SyntaxScalar(loop_n)))
+                        if loop_n else (SyntaxField._fast("node_type", SyntaxScalar(word)),)
+                    )
+                    node = _node_stmt(SourceSyntaxClass.ASTNODE, flds, label=stmt_label)
+                    return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols(end_c))
+            if word == "RETURN":
+                alt_i = 0
+                alt_v = ""
+                end_c = after_kw
+                if type(t1) is ReadToken and t1.kind is TokenKind.INTEGER_LIT:
+                    alt_i = int(t1.value)
+                    _, end_c = after_kw.advance()
+                    t1 = end_c.peek()
+                elif type(t1) is ReadToken and t1.kind is TokenKind.IDENTIFIER:
+                    alt_v = t1.value
+                    _, end_c = after_kw.advance()
+                    t1 = end_c.peek()
+                if t1 is None or (type(t1) is ReadToken and (
+                        t1.kind in (TokenKind.EOL, TokenKind.EOF)
+                        or (t1.kind is TokenKind.DELIMITER and t1.value == ";"))):
+                    node = _node_stmt(
+                        SourceSyntaxClass.RETURN,
+                        (
+                            SyntaxField._fast("alternate_index", SyntaxScalar(alt_i)),
+                            SyntaxField._fast("alternate_var", SyntaxScalar(alt_v)),
+                        ),
+                        label=stmt_label,
+                    )
+                    return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols(end_c))
+            if word == "GOTO" and type(t1) is ReadToken and t1.kind in (TokenKind.INTEGER_LIT, TokenKind.LABEL):
+                _, end_c = after_kw.advance()
+                t2 = end_c.peek()
+                if t2 is None or (type(t2) is ReadToken and (
+                        t2.kind in (TokenKind.EOL, TokenKind.EOF)
+                        or (t2.kind is TokenKind.DELIMITER and t2.value == ";"))):
+                    node = _node_stmt(
+                        SourceSyntaxClass.GOTO,
+                        (
+                            SyntaxField._fast("target_label", SyntaxScalar(int(t1.value))),
+                            SyntaxField._fast("is_assigned", SyntaxScalar(False)),
+                            SyntaxField._fast("label_variable", SyntaxScalar("")),
+                            SyntaxField._fast("allowed_labels", SyntaxSequence(())),
+                        ),
+                        label=stmt_label,
+                    )
+                    return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols(end_c))
+        return None
+    if kind is TokenKind.IDENTIFIER:
+        atom = _try_read_simple_atom(cur)
+        if atom is not None:
+            lhs_raw, after_lhs = atom
+            eq_tok = after_lhs.peek()
+            if type(eq_tok) is ReadToken and eq_tok.kind is TokenKind.OPERATOR and eq_tok.value == "=":
+                _, after_eq = after_lhs.advance()
+                rhs_res = _try_read_simple_expr(after_eq)
+                if rhs_res is not None:
+                    fast_rhs, after_rhs = rhs_res
+                    end_tok = after_rhs.peek()
+                    if end_tok is None or (type(end_tok) is ReadToken and (
+                            end_tok.kind in (TokenKind.EOL, TokenKind.EOF)
+                            or (end_tok.kind is TokenKind.DELIMITER and end_tok.value == ";"))):
+                        lhs_val = _assign_lhs_node(lhs_raw)
+                        node = _node_stmt(
+                            SourceSyntaxClass.ASSIGNMENT,
+                            (
+                                SyntaxField._fast("target", lhs_val),
+                                SyntaxField._fast("value", fast_rhs),
+                                SyntaxField._fast("is_assign_stmt", SyntaxScalar(False)),
+                            ),
+                            label=stmt_label,
+                        )
+                        return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols(after_rhs))
+    return None
+
 _EXPRESSION_FRAME_TYPES = frozenset({
     ExpressionFrame,
     ExpressionPhase,
@@ -229,17 +358,18 @@ def _call_choice_body_segment(
     continuation: ProductionFrame,
     *,
     is_contains_body: bool = False,
+    cursor: BranchCursor | None = None,
 ) -> CallProductionEffect:
     ident = machine.child_identity_at_cursor(
-        item, ProductionID.PARSE_STATEMENT_BODY, call_site)
+        item, ProductionID.PARSE_STATEMENT_BODY, call_site, cursor=cursor)
     child = StatementBodyFrame(
         ident,
         StatementBodyPhase.NEXT_STMT,
-        stop_at_return_depth=_cursor_return_depth(item.cursor),
+        stop_at_return_depth=_cursor_return_depth(cursor if cursor is not None else item.cursor),
         choice_path_depth=len(item.source_paths[0]),
         is_contains_body=is_contains_body,
     )
-    return CallProductionEffect(child, ident.return_port, continuation)
+    return CallProductionEffect(child, ident.return_port, continuation, cursor=cursor)
 
 
 def _node_stmt(
@@ -1861,6 +1991,41 @@ class StatementKernel:
                 return ReadTokenEffect(consume=True)
             if obs is None:
                 raise ValueError("unclosed IF construct at EOF")
+            cur = item.cursor
+            if (cur.returns is None and StatementKernel._step_simple_statement is _ORIG_STEP_SIMPLE_STMT
+                    and StatementKernel.step is _ORIG_STMT_STEP and ExpressionKernel.step is _ORIG_EXPR_STEP):
+                batch: list[SyntaxBuildValue] = []
+                while True:
+                    fast_stmt = _try_parse_body_stmt_fast(cur)
+                    if fast_stmt is None:
+                        break
+                    stmt_node, cur = fast_stmt
+                    batch.append(stmt_node)
+                    cur = _consume_trailing_eols(cur)
+                    nxt = cur.peek()
+                    if nxt is None or isinstance(nxt, CanonicalTokenChoice) or nxt.kind is TokenKind.EOF:
+                        break
+                if batch:
+                    if frame.in_else:
+                        frame = frame.evolve(else_body=(*frame.else_body, *batch))
+                    elif frame.in_elseif:
+                        frame = frame.evolve(current_elseif_body=(*frame.current_elseif_body, *batch))
+                    else:
+                        frame = frame.evolve(then_body=(*frame.then_body, *batch))
+                    if isinstance(nxt, CanonicalTokenChoice):
+                        return _call_choice_body_segment(
+                            machine, item, CallSiteID.IF_BODY_STMT,
+                            frame.evolve(phase=IfConstructPhase.AFTER_BODY_CHILD), cursor=cur,
+                        )
+                    if nxt is None or nxt.kind is TokenKind.EOF:
+                        raise ValueError("unclosed IF construct at EOF")
+                    assert isinstance(nxt, ReadToken)
+                    ident = machine.child_identity(
+                        item, ProductionID.PARSE_SIMPLE_STATEMENT, CallSiteID.IF_BODY_STMT, nxt, cursor=cur)
+                    child = SimpleStatementFrame(ident, SimpleStatementPhase.ENTER, consume_eol=True)
+                    return CallProductionEffect(
+                        child, ident.return_port,
+                        frame.evolve(phase=IfConstructPhase.AFTER_BODY_CHILD), cursor=cur)
             ident = machine.child_identity(
                 item, ProductionID.PARSE_SIMPLE_STATEMENT, CallSiteID.IF_BODY_STMT, obs)
             child = SimpleStatementFrame(ident, SimpleStatementPhase.ENTER, consume_eol=True)
@@ -2327,6 +2492,43 @@ class StatementKernel:
                 return ReadTokenEffect(consume=True)
             if obs is None:
                 raise ValueError("unclosed DO construct at EOF")
+            cur = item.cursor
+            if (cur.returns is None and StatementKernel._step_simple_statement is _ORIG_STEP_SIMPLE_STMT
+                    and StatementKernel.step is _ORIG_STMT_STEP and ExpressionKernel.step is _ORIG_EXPR_STEP):
+                batch: list[SyntaxBuildValue] = []
+                end_lbl = frame.end_label
+                while True:
+                    if end_lbl > 0:
+                        peek_t = cur.peek()
+                        if (type(peek_t) is ReadToken
+                                and peek_t.kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT)
+                                and int(peek_t.value) == end_lbl):
+                            break
+                    fast_stmt = _try_parse_body_stmt_fast(cur)
+                    if fast_stmt is None:
+                        break
+                    stmt_node, cur = fast_stmt
+                    batch.append(stmt_node)
+                    cur = _consume_trailing_eols(cur)
+                    nxt = cur.peek()
+                    if nxt is None or isinstance(nxt, CanonicalTokenChoice) or nxt.kind is TokenKind.EOF:
+                        break
+                if batch:
+                    frame = frame.evolve(body=(*frame.body, *batch))
+                    if isinstance(nxt, CanonicalTokenChoice):
+                        return _call_choice_body_segment(
+                            machine, item, CallSiteID.DO_BODY_STMT,
+                            frame.evolve(phase=DoConstructPhase.AFTER_BODY_CHILD), cursor=cur,
+                        )
+                    if nxt is None or nxt.kind is TokenKind.EOF:
+                        raise ValueError("unclosed DO construct at EOF")
+                    assert isinstance(nxt, ReadToken)
+                    ident = machine.child_identity(
+                        item, ProductionID.PARSE_SIMPLE_STATEMENT, CallSiteID.DO_BODY_STMT, nxt, cursor=cur)
+                    child = SimpleStatementFrame(ident, SimpleStatementPhase.ENTER, consume_eol=True)
+                    return CallProductionEffect(
+                        child, ident.return_port,
+                        frame.evolve(phase=DoConstructPhase.AFTER_BODY_CHILD), cursor=cur)
             ident = machine.child_identity(
                 item, ProductionID.PARSE_SIMPLE_STATEMENT, CallSiteID.DO_BODY_STMT, obs)
             child = SimpleStatementFrame(ident, SimpleStatementPhase.ENTER, consume_eol=True)
@@ -4552,6 +4754,10 @@ def _expr_base_name(val: SyntaxBuildValue) -> str:
                 if isinstance(f.value, SyntaxScalar) and isinstance(f.value.value, str):
                     return f.value.value
     return ""
+
+
+_ORIG_STMT_STEP = StatementKernel.step
+_ORIG_STEP_SIMPLE_STMT = StatementKernel._step_simple_statement
 
 
 __all__ = ["StatementKernel"]

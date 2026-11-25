@@ -49,10 +49,13 @@ _STEP_SCRIPTS = {
 # in-process always names BOTH its module and its entry function; the
 # annotation states that, so the lookup below cannot yield a half-filled pair.
 _IN_PROCESS_STEPS: Dict[str, Tuple[str, str]] = {
+    "discover":  ("src.steps.step1_discover", "run_discover"),
+    "survey":    ("src.steps.step_survey", "run_survey"),
     "preproc":   ("src.steps.step2_preproc", "run_preproc"),
     "parse":     ("src.steps.step3_parse", "run_parse"),
     "fallback":  ("src.steps.step_fallback", "run_fallback"),
     "transpile": ("src.steps.step6_transpile", "run_transpile"),
+    "package":   ("src.steps.step7_package", "run_package"),
 }
 
 # In-process pass-through results keyed by (work_dir, step_name).  Adjacent
@@ -100,7 +103,21 @@ def run_step(step_name: str, script: str, work_dir: str,
         if not quiet:
             print(f"[RUN ] {step_name} (in-process)")
         kwargs: Dict[str, Any] = {"work_dir": work_dir}
-        if step_name == "preproc":
+        if step_name == "discover":
+            kwargs["paths"] = paths
+            kwargs["config_path"] = config_path
+            kwargs["compile_commands"] = compile_commands
+            kwargs["compile_commands_tree_root"] = compile_commands_tree_root
+            kwargs["compile_commands_corpus_root"] = compile_commands_corpus_root
+            kwargs["force"] = force
+        elif step_name == "survey":
+            kwargs["paths"] = paths
+            kwargs["config_path"] = config_path
+            kwargs["force"] = force
+        elif step_name == "package":
+            kwargs["output_dir"] = output_dir
+            kwargs["force"] = force
+        elif step_name == "preproc":
             kwargs["include_dirs"] = include_dirs
             kwargs["fc"] = fc
             kwargs["force"] = force

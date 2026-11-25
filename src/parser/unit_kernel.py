@@ -66,7 +66,9 @@ from src.parser.production_values import (
     SyntaxScalar,
     SyntaxSequence,
 )
-from src.parser.statement_kernel import StatementKernel, _node_stmt, _stmt_result
+from src.parser.statement_kernel import (
+    StatementKernel, _node_stmt, _stmt_result, _try_parse_body_stmt_fast,
+)
 from src.parser.syntax_projection import (
     _apply_kind_selector,
     _apply_length_selector,
@@ -943,6 +945,38 @@ class UnitKernel:
             if frame.unit_kind == "PROGRAM":
                 return ContinueProductionEffect(frame.evolve(phase=UnitPhase.CLOSE), cursor=cur)
             raise ValueError(f"unclosed {frame.unit_kind} unit at EOF")
+        if (cur.returns is None and StatementKernel._step_simple_statement is _ORIG_STEP_SIMPLE_STMT
+                and StatementKernel.step is _ORIG_STMT_STEP and ExpressionKernel.step is _ORIG_EXPR_STEP):
+            batch: list[SyntaxBuildValue] = []
+            while True:
+                fast_stmt = _try_parse_body_stmt_fast(cur)
+                if fast_stmt is None:
+                    break
+                stmt_node, cur = fast_stmt
+                batch.append(stmt_node)
+                cur = _consume_eols(cur)
+                nxt = cur.peek()
+                if nxt is None or isinstance(nxt, CanonicalTokenChoice) or nxt.kind is TokenKind.EOF:
+                    break
+            if batch:
+                frame = frame.evolve(body=(*frame.body, *batch))
+                if nxt is None or (type(nxt) is ReadToken and nxt.kind is TokenKind.EOF):
+                    if frame.unit_kind == "PROGRAM":
+                        return ContinueProductionEffect(frame.evolve(phase=UnitPhase.CLOSE), cursor=cur)
+                    raise ValueError(f"unclosed {frame.unit_kind} unit at EOF")
+                if isinstance(nxt, CanonicalTokenChoice):
+                    ident = machine.child_identity_at_cursor(
+                        item, ProductionID.PARSE_STATEMENT_BODY, CallSiteID.UNIT_BODY_STMT, cursor=cur)
+                    child_body = StatementBodyFrame(
+                        ident,
+                        StatementBodyPhase.NEXT_STMT,
+                        stop_at_return_depth=_cursor_return_depth(cur),
+                        choice_path_depth=len(item.source_paths[0]),
+                    )
+                    return CallProductionEffect(
+                        child_body, ident.return_port,
+                        frame.evolve(phase=UnitPhase.AFTER_BODY_CHILD), cursor=cur)
+        assert isinstance(nxt, ReadToken)
         ident = machine.child_identity(
             item, ProductionID.PARSE_SIMPLE_STATEMENT, CallSiteID.UNIT_BODY_STMT, nxt, cursor=cur)
         stmt_child = SimpleStatementFrame(ident, SimpleStatementPhase.ENTER, consume_eol=True)
@@ -3859,6 +3893,7 @@ def _build_unit_node(frame: UnitFrame) -> SyntaxNode:
 
 _ORIG_UNIT_STEP = UnitKernel.step
 _ORIG_STMT_STEP = StatementKernel.step
+_ORIG_STEP_SIMPLE_STMT = StatementKernel._step_simple_statement
 _ORIG_EXPR_STEP = ExpressionKernel.step
 
 

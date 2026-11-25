@@ -3507,6 +3507,19 @@ def _node(
     tokens: tuple[SyntaxTokenValue, ...] = (),
     leading_tokens: tuple[SyntaxTokenValue, ...] = (),
 ) -> SyntaxNode:
+    if not leading_tokens and not tokens:
+        has_tokens = False
+        for child in children:
+            if type(child) is SyntaxNode:
+                if cast(SyntaxNode, child).source_tokens:
+                    has_tokens = True
+                    break
+            elif type(child) in (SyntaxSequence, SyntaxActualArgumentSequence):
+                if cast(SyntaxSequence, child).items:
+                    has_tokens = True
+                    break
+        if not has_tokens:
+            return SyntaxNode._fast(syntax_class, fields, ())
     source_tokens: list[SourceToken] = []
     seen_ids: set[int] = set()
     for token in leading_tokens:

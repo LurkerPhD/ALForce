@@ -50,6 +50,11 @@ class ReadToken:
     lexeme: str
     source_slices: tuple[SourceTokenSlice, ...] = ()
     source_id: SourceID | None = None
+    kind: TokenKind = field(init=False, repr=False, compare=False)
+    value: str = field(init=False, repr=False, compare=False)
+    line: int = field(init=False, repr=False, compare=False)
+    col: int = field(init=False, repr=False, compare=False)
+    source_file: str = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.lexeme) is not str:
@@ -57,51 +62,37 @@ class ReadToken:
         if type(self.source_slices) is not tuple or any(
                 type(part) is not SourceTokenSlice for part in self.source_slices):
             raise TypeError("ReadToken source mapping must be an immutable slice tuple")
+        tok = self.token
         if self.source_id is None:
-            if type(self.token) is not Token:
+            if type(tok) is not Token:
                 raise TypeError("AST-only ReadToken requires the original lexer Token")
             if self.source_slices:
                 raise ValueError("AST-only token cannot carry canonical source slices")
         else:
-            if type(self.token) is not CanonicalLexicalToken:
+            if type(tok) is not CanonicalLexicalToken:
                 raise TypeError("canonical ReadToken requires a frozen lexical token")
             if type(self.source_id) is not SourceID:
                 raise TypeError("canonical ReadToken requires a SourceID")
             is_synthetic_eof = (
-                type(self.token) is CanonicalLexicalToken
-                and self.token.kind is TokenKind.EOF
+                type(tok) is CanonicalLexicalToken
+                and tok.kind is TokenKind.EOF
                 and self.lexeme == ""
                 and not self.source_slices)
             is_guarded_field_marker = (
-                type(self.token) is CanonicalLexicalToken
-                and self.token.kind is TokenKind.GUARDED_FIELD_VALUE
-                and self.lexeme == self.token.value
+                type(tok) is CanonicalLexicalToken
+                and tok.kind is TokenKind.GUARDED_FIELD_VALUE
+                and self.lexeme == tok.value
                 and not self.source_slices)
             if not self.source_slices and not is_synthetic_eof and not is_guarded_field_marker:
                 raise ValueError("canonical token requires exact source slices")
             if (self.source_slices
                     and "".join(part.spelling for part in self.source_slices) != self.lexeme):
                 raise ValueError("canonical source slices do not spell the lexer lexeme")
-
-    @property
-    def kind(self) -> TokenKind:
-        return self.token.kind
-
-    @property
-    def value(self) -> str:
-        return self.token.value
-
-    @property
-    def line(self) -> int:
-        return self.token.line
-
-    @property
-    def col(self) -> int:
-        return self.token.col
-
-    @property
-    def source_file(self) -> str:
-        return self.token.source_file
+        _RT_SET_KIND(self, tok.kind)
+        _RT_SET_VALUE(self, tok.value)
+        _RT_SET_LINE(self, tok.line)
+        _RT_SET_COL(self, tok.col)
+        _RT_SET_SRCFILE(self, tok.source_file)
 
     @property
     def is_canonical(self) -> bool:
@@ -114,6 +105,11 @@ class ReadToken:
         _RT_SET_LEXEME(obj, lexeme)
         _RT_SET_SLICES(obj, ())
         _RT_SET_SOURCE_ID(obj, None)
+        _RT_SET_KIND(obj, token.kind)
+        _RT_SET_VALUE(obj, token.value)
+        _RT_SET_LINE(obj, token.line)
+        _RT_SET_COL(obj, token.col)
+        _RT_SET_SRCFILE(obj, token.source_file)
         return obj
 
 
@@ -121,6 +117,11 @@ _RT_SET_TOKEN = getattr(ReadToken, "token").__set__
 _RT_SET_LEXEME = getattr(ReadToken, "lexeme").__set__
 _RT_SET_SLICES = getattr(ReadToken, "source_slices").__set__
 _RT_SET_SOURCE_ID = getattr(ReadToken, "source_id").__set__
+_RT_SET_KIND = getattr(ReadToken, "kind").__set__
+_RT_SET_VALUE = getattr(ReadToken, "value").__set__
+_RT_SET_LINE = getattr(ReadToken, "line").__set__
+_RT_SET_COL = getattr(ReadToken, "col").__set__
+_RT_SET_SRCFILE = getattr(ReadToken, "source_file").__set__
 
 
 @dataclass(frozen=True, slots=True)

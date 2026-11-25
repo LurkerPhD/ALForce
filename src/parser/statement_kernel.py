@@ -1715,6 +1715,40 @@ class StatementKernel:
 
         if frame.phase is IfConstructPhase.ENTER:
             if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == "IF":
+                _, after_if = item.cursor.advance()
+                open_tok = after_if.peek()
+                if isinstance(open_tok, ReadToken) and open_tok.kind is TokenKind.DELIMITER and open_tok.value == "(":
+                    _, after_open = after_if.advance()
+                    cond_res = _try_read_simple_expr(after_open)
+                    if cond_res is not None:
+                        cond_e, after_cond = cond_res
+                        close_tok = after_cond.peek()
+                        if isinstance(close_tok, ReadToken) and close_tok.kind is TokenKind.DELIMITER and close_tok.value == ")":
+                            _, after_close = after_cond.advance()
+                            nxt = after_close.peek()
+                            if isinstance(nxt, ReadToken):
+                                if nxt.kind is TokenKind.KEYWORD and nxt.value.upper() == "THEN":
+                                    _, cur = after_close.advance()
+                                    eol_t = cur.peek()
+                                    if isinstance(eol_t, ReadToken) and eol_t.kind is TokenKind.EOL:
+                                        _, cur = cur.advance()
+                                    return ContinueProductionEffect(
+                                        frame.evolve(phase=IfConstructPhase.BODY_LOOP, condition=cond_e),
+                                        cursor=cur)
+                                if nxt.kind is TokenKind.INTEGER_LIT:
+                                    return ContinueProductionEffect(
+                                        frame.evolve(phase=IfConstructPhase.WAIT_ARITH_IF, condition=cond_e),
+                                        cursor=after_close)
+                                if nxt.kind not in (TokenKind.EOL, TokenKind.EOF):
+                                    ident = machine.child_identity(
+                                        item, ProductionID.PARSE_SIMPLE_STATEMENT,
+                                        CallSiteID.IF_BODY_STMT, nxt, cursor=after_close)
+                                    child = SimpleStatementFrame(
+                                        ident, SimpleStatementPhase.ENTER, consume_eol=True)
+                                    return CallProductionEffect(
+                                        child, ident.return_port,
+                                        frame.evolve(phase=IfConstructPhase.WAIT_SINGLE_STMT, condition=cond_e),
+                                        cursor=after_close)
                 return ReadTokenEffect(consume=True)
             if (obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "("
                     and item.last_token is not None
@@ -1997,6 +2031,93 @@ class StatementKernel:
 
         if frame.phase is DoConstructPhase.ENTER:
             if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == "DO":
+                _, cur = item.cursor.advance()
+                tok = cur.peek()
+                end_lbl = frame.end_label
+                if isinstance(tok, ReadToken) and tok.kind is TokenKind.INTEGER_LIT and end_lbl == 0:
+                    end_lbl = int(tok.value)
+                    _, cur = cur.advance()
+                    tok = cur.peek()
+                    if isinstance(tok, ReadToken) and tok.kind is TokenKind.DELIMITER and tok.value == ",":
+                        _, cur = cur.advance()
+                        tok = cur.peek()
+                if isinstance(tok, ReadToken):
+                    if tok.kind is TokenKind.EOL:
+                        _, cur = cur.advance()
+                        return ContinueProductionEffect(
+                            frame.evolve(phase=DoConstructPhase.BODY_LOOP, end_label=end_lbl),
+                            cursor=cur)
+                    if tok.kind is TokenKind.DELIMITER and tok.value == ";":
+                        return ContinueProductionEffect(
+                            frame.evolve(phase=DoConstructPhase.BODY_LOOP, end_label=end_lbl),
+                            cursor=cur)
+                    if tok.kind is TokenKind.KEYWORD and tok.value.upper() == "WHILE":
+                        _, after_w = cur.advance()
+                        op_t = after_w.peek()
+                        if isinstance(op_t, ReadToken) and op_t.kind is TokenKind.DELIMITER and op_t.value == "(":
+                            _, after_op = after_w.advance()
+                            cond_res = _try_read_simple_expr(after_op)
+                            if cond_res is not None:
+                                cond_e, after_c = cond_res
+                                cl_t = after_c.peek()
+                                if isinstance(cl_t, ReadToken) and cl_t.kind is TokenKind.DELIMITER and cl_t.value == ")":
+                                    _, after_cl = after_c.advance()
+                                    end_t = after_cl.peek()
+                                    if isinstance(end_t, ReadToken) and (
+                                            end_t.kind is TokenKind.EOL
+                                            or (end_t.kind is TokenKind.DELIMITER and end_t.value == ";")):
+                                        if end_t.kind is TokenKind.EOL:
+                                            _, after_cl = after_cl.advance()
+                                        return ContinueProductionEffect(
+                                            frame.evolve(
+                                                phase=DoConstructPhase.BODY_LOOP,
+                                                end_label=end_lbl,
+                                                is_do_while=True,
+                                                while_cond=cond_e),
+                                            cursor=after_cl)
+                    if (tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+                            and tok.value.upper() not in ("WHILE", "CONCURRENT")):
+                        vname = tok.value
+                        _, after_v = cur.advance()
+                        eq_t = after_v.peek()
+                        if isinstance(eq_t, ReadToken) and eq_t.kind is TokenKind.OPERATOR and eq_t.value == "=":
+                            _, after_eq = after_v.advance()
+                            s_res = _try_read_simple_expr(after_eq)
+                            if s_res is not None:
+                                s_e, after_s = s_res
+                                c1 = after_s.peek()
+                                if isinstance(c1, ReadToken) and c1.kind is TokenKind.DELIMITER and c1.value == ",":
+                                    _, after_c1 = after_s.advance()
+                                    e_res = _try_read_simple_expr(after_c1)
+                                    if e_res is not None:
+                                        e_e, after_e = e_res
+                                        sep = after_e.peek()
+                                        step_e: SyntaxBuildValue | None = None
+                                        after_ctrl = after_e
+                                        ok_ctrl = False
+                                        if isinstance(sep, ReadToken) and sep.kind is TokenKind.DELIMITER and sep.value == ",":
+                                            _, after_c2 = after_e.advance()
+                                            st_res = _try_read_simple_expr(after_c2)
+                                            if st_res is not None:
+                                                step_e, after_ctrl = st_res
+                                                sep = after_ctrl.peek()
+                                                ok_ctrl = True
+                                        else:
+                                            ok_ctrl = True
+                                        if ok_ctrl and isinstance(sep, ReadToken) and (
+                                                sep.kind is TokenKind.EOL
+                                                or (sep.kind is TokenKind.DELIMITER and sep.value == ";")):
+                                            if sep.kind is TokenKind.EOL:
+                                                _, after_ctrl = after_ctrl.advance()
+                                            return ContinueProductionEffect(
+                                                frame.evolve(
+                                                    phase=DoConstructPhase.BODY_LOOP,
+                                                    end_label=end_lbl,
+                                                    var_name=vname,
+                                                    start_expr=s_e,
+                                                    end_expr=e_e,
+                                                    step_expr=step_e),
+                                                cursor=after_ctrl)
                 return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind is TokenKind.INTEGER_LIT and frame.end_label == 0:
                 return ContinueProductionEffect(frame.evolve(
@@ -2126,7 +2247,8 @@ class StatementKernel:
 
         if frame.phase is DoConstructPhase.WAIT_START:
             if (obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
-                    and obs.value == frame.var_name and item.last_token != obs):
+                    and obs.value == frame.var_name and item.last_token != obs
+                    and not (item.last_token is not None and item.last_token.kind is TokenKind.OPERATOR and item.last_token.value == "=")):
                 return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "=":
                 return ReadTokenEffect(consume=True)

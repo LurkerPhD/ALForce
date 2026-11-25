@@ -655,10 +655,10 @@ def _project_value(
                     slot_sink("expr", fc_p, node_obj, active_guard, active_arm_path, None, None)
                 projected = fc_p
             elif kind == "assign":
-                node_obj, is_assign_s = metadata
+                node_obj, is_assign_s, lbl_v = metadata
                 asg_p = Assignment(
                     target=children[0], value=children[1], is_assign_stmt=is_assign_s,
-                    source_file=source_file,
+                    label=lbl_v, source_file=source_file,
                 )
                 if node_obj.source_tokens:
                     first_span = node_obj.source_tokens[0].origin.source_span
@@ -731,7 +731,10 @@ def _project_value(
                     else:
                         slot_sink("expr", projected, current, active_guard, active_arm_path, None, None)
             else:
-                node, fields, node_type, keys, complex_value = metadata
+                node, fields, node_type, keys, complex_value, slot_vals, pending_indices = metadata
+                for p_idx, p_val in zip(pending_indices, children):
+                    slot_vals[p_idx] = p_val
+                children = slot_vals
                 kwargs: dict[str, Any] = {}
                 kind_selector_value: Any = None
                 return_kind_selector_value: Any = None
@@ -1331,29 +1334,35 @@ def _project_value(
                                  ("arrayref", 1, (current, f0.value.value, f1.value)), in_expr))
                     work.append((f1.value, True, False, None, True))
                     continue
-            if sc is SourceSyntaxClass.FUNCTIONCALL and len(current.fields) == 4:
-                f0, f1, f2, f3 = current.fields
+            if sc is SourceSyntaxClass.FUNCTIONCALL and len(current.fields) in (2, 4):
+                f0, f1 = current.fields[0], current.fields[1]
                 if (f0.key == "name" and f1.key == "args"
-                        and f2.key == "keyword_args" and f3.key == "paren_args"
                         and type(f0.value) is SyntaxScalar
-                        and type(f1.value) is SyntaxActualArgumentSequence):
+                        and type(f1.value) is SyntaxActualArgumentSequence
+                        and (len(current.fields) == 2 or (
+                            current.fields[2].key == "keyword_args"
+                            and current.fields[3].key == "paren_args"))):
                     work.append((current, allow_choice, True,
                                  ("funccall", 1, (current, f0.value.value)), in_expr))
                     work.append((f1.value, False, False, None, True))
                     continue
-            if sc is SourceSyntaxClass.ASSIGNMENT and len(current.fields) == 3:
-                f0, f1, f2 = current.fields
+            if sc is SourceSyntaxClass.ASSIGNMENT and len(current.fields) in (3, 4):
+                f0, f1, f2 = current.fields[0], current.fields[1], current.fields[2]
                 if (f0.key == "target" and f1.key == "value" and f2.key == "is_assign_stmt"
                         and type(f1.value) is not SyntaxChoice
-                        and type(f2.value) is SyntaxScalar):
+                        and type(f2.value) is SyntaxScalar
+                        and (len(current.fields) == 3 or (
+                            current.fields[3].key == "label"
+                            and isinstance(current.fields[3].value, SyntaxScalar)))):
                     tgt = f0.value
                     if (type(tgt) is SyntaxNode
                             and tgt.syntax_class in (SourceSyntaxClass.ARRAYREF, SourceSyntaxClass.MEMBERARRAYREF)):
                         lhs_member_array_ids.add(id(tgt))
                     tgt_in_expr = in_expr or (
                         type(tgt) is SyntaxNode and tgt.syntax_class is SourceSyntaxClass.IDENTIFIER)
+                    lbl_val = cast(SyntaxScalar, current.fields[3].value).value if len(current.fields) == 4 else 0
                     work.append((current, allow_choice, True,
-                                 ("assign", 2, (current, f2.value.value)), in_expr))
+                                 ("assign", 2, (current, f2.value.value, lbl_val)), in_expr))
                     work.append((f1.value, allow_choice, False, None, in_expr))
                     work.append((tgt, allow_choice, False, None, tgt_in_expr))
                     continue
@@ -1422,15 +1431,47 @@ def _project_value(
                     and isinstance(literal_type, SyntaxScalar)
                     and literal_type.value in ("COMPLEX", "DOUBLE_COMPLEX")
                     and isinstance(literal_value, SyntaxSequence))
+                node_slot_vals: list[Any] = [None] * len(keys)
+                pending_items: list[tuple[int, str, Any]] = []
+                is_call_or_ref = sc in (
+                    SourceSyntaxClass.FUNCTIONCALL, SourceSyntaxClass.CALL, SourceSyntaxClass.ARRAYREF)
+                for idx, key in enumerate(keys):
+                    child = fields[key]
+                    if not (key in ("kind_selector", "return_kind_selector", "length_selector", "return_length_selector")
+                            or (is_call_or_ref and key in ("args", "indices"))
+                            or (key == "value" and complex_value)):
+                        ct = type(child)
+                        if ct is SyntaxAbsent:
+                            continue
+                        if isinstance(child, SyntaxScalar):
+                            node_slot_vals[idx] = child.value
+                            continue
+                        if isinstance(child, SyntaxTokenValue):
+                            node_slot_vals[idx] = child.value
+                            continue
+                        if isinstance(child, SyntaxNameSyntax):
+                            node_slot_vals[idx] = (
+                                child.token.value.lower()
+                                if child.token.kind is TokenKind.KEYWORD
+                                else child.token.value
+                            )
+                            continue
+                        if isinstance(child, SyntaxSequence) and not child.items:
+                            node_slot_vals[idx] = []
+                            continue
+                        if isinstance(child, SyntaxMapping) and not child.entries:
+                            node_slot_vals[idx] = {}
+                            continue
+                    pending_items.append((idx, key, child))
                 work.append((current, allow_choice, True,
-                             ("node", len(keys),
-                              (current, fields, node_type, keys, complex_value)), in_expr))
+                             ("node", len(pending_items),
+                              (current, fields, node_type, keys, complex_value,
+                               node_slot_vals, [idx for idx, _, _ in pending_items])), in_expr))
                 child_in_expr = in_expr or (
                     sc in _EXPRESSION_SYNTAX_CLASSES
                     or sc is SourceSyntaxClass.DATASTMT
                 )
-                for key in reversed(keys):
-                    child = fields[key]
+                for _idx, key, child in reversed(pending_items):
                     is_call_actuals = (
                         sc in (SourceSyntaxClass.FUNCTIONCALL, SourceSyntaxClass.CALL)
                         and key == "args"

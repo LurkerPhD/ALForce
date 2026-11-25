@@ -29,8 +29,10 @@ from src.hir.semantic_values import (
     BoundReference,
     CompilationID,
     ConfigDomainStatus,
+    CoverageEvidence,
     EntityID,
     FileID,
+    GuardedCase,
     GuardedValue,
     GuardID,
     InvalidSubdomainRecord,
@@ -41,6 +43,7 @@ from src.hir.semantic_values import (
     ReferenceID,
     ScopeID,
     SemanticConstValue,
+    SourceSpan,
     StorageID,
     TypeID,
     TypeExpr,
@@ -48,8 +51,11 @@ from src.hir.semantic_values import (
 from src.hir.source_model import (
     ArmID,
     GuardDomainSnapshot,
+    SourceChild,
+    SourceField,
     SourceNode,
     SourceNodeKind,
+    SourceScalarValue,
     validate_source_node_schema,
 )
 
@@ -468,6 +474,91 @@ def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
         vtype = type(cur)
         if vtype in atoms:
             continue
+        obj_id = id(cur)
+        if obj_id in verified_ids:
+            continue
+        if vtype is GuardedValue:
+            verified_add(obj_id)
+            if type(cur.domain) is not GuardID:
+                stack_append(cur.domain)
+            if cur.cases:
+                stack_append(cur.cases)
+            if type(cur.missing) is not GuardID:
+                stack_append(cur.missing)
+            if type(cur.conflict) is not GuardID:
+                stack_append(cur.conflict)
+            if type(cur.unknown) is not GuardID:
+                stack_append(cur.unknown)
+            if cur.evidence:
+                stack_append(cur.evidence)
+            continue
+        if vtype is GuardedCase:
+            verified_add(obj_id)
+            if type(cur.guard) is not GuardID:
+                stack_append(cur.guard)
+            val = cur.value
+            if type(val) not in atoms:
+                stack_append(val)
+            continue
+        if vtype is CoverageEvidence:
+            verified_add(obj_id)
+            if type(cur.domain) is not GuardID:
+                stack_append(cur.domain)
+            if type(cur.covered_domain) is not GuardID:
+                stack_append(cur.covered_domain)
+            if cur.input_ids:
+                stack_append(cur.input_ids)
+            continue
+        if vtype is SourceScalarValue:
+            verified_add(obj_id)
+            val = cur.value
+            if type(val) not in atoms:
+                stack_append(val)
+            continue
+        if vtype is SourceField:
+            verified_add(obj_id)
+            stack_append(cur.field_key)
+            if cur.items:
+                stack_append(cur.items)
+            continue
+        if vtype is SourceChild:
+            verified_add(obj_id)
+            stack_append(cur.node_id)
+            continue
+        if vtype is SourceSpan:
+            verified_add(obj_id)
+            if (type(cur.start_line) is not int or type(cur.start_column) is not int
+                    or type(cur.end_line) is not int or type(cur.end_column) is not int):
+                stack_append(cur.start_line)
+                stack_append(cur.start_column)
+                stack_append(cur.end_line)
+                stack_append(cur.end_column)
+            continue
+        if vtype is OriginID:
+            verified_add(obj_id)
+            stack_append(cur.file_id)
+            stack_append(cur.source_span)
+            stack_append(cur.expansion_id)
+            continue
+        if vtype is NodeID:
+            verified_add(obj_id)
+            stack_append(cur.origin)
+            stack_append(cur.structural_path)
+            continue
+        if vtype is GuardID:
+            verified_add(obj_id)
+            stack_append(cur.expression_key)
+            continue
+        if vtype is tuple or vtype is frozenset:
+            if not cur:
+                continue
+            verified_add(obj_id)
+            for item in cur:
+                itype = type(item)
+                if itype in atoms or ((itype is tuple or itype is frozenset) and not item):
+                    continue
+                stack_append(item)
+            continue
         getters = dc_getters.get(vtype)
         if getters is None and vtype not in dc_getters:
             if isinstance(cur, Enum):
@@ -485,9 +576,6 @@ def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
                     getters = tuple(operator.attrgetter(n) for n in fnames)
             dc_getters[vtype] = getters
         if getters is not None:
-            obj_id = id(cur)
-            if obj_id in verified_ids:
-                continue
             verified_add(obj_id)
             for getter in getters:
                 fval = getter(cur)
@@ -500,33 +588,13 @@ def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
                     if len(fval) <= 16:
                         for item in fval:
                             itype = type(item)
-                            if itype in atoms:
+                            if itype in atoms or ((itype is tuple or itype is frozenset) and not item):
                                 continue
-                            if (itype is tuple or itype is frozenset) and not item:
-                                continue
-                            if id(item) not in verified_ids:
-                                stack_append(item)
+                            stack_append(item)
                         continue
                 elif ftype is frozenset and not fval:
                     continue
-                if id(fval) not in verified_ids:
-                    stack_append(fval)
-            continue
-        if vtype is tuple or vtype is frozenset:
-            if not cur:
-                continue
-            obj_id = id(cur)
-            if obj_id in verified_ids:
-                continue
-            verified_add(obj_id)
-            for item in cur:
-                itype = type(item)
-                if itype in atoms:
-                    continue
-                if (itype is tuple or itype is frozenset) and not item:
-                    continue
-                if id(item) not in verified_ids:
-                    stack_append(item)
+                stack_append(fval)
             continue
         raise TypeError(
             f"BoundProgram field contains mutable or non-frozen value: {vtype.__name__}"

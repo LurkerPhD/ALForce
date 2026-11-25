@@ -655,18 +655,81 @@ def _project_value(
                     slot_sink("expr", fc_p, node_obj, active_guard, active_arm_path, None, None)
                 projected = fc_p
             elif kind == "assign":
-                node_obj, is_assign_s, lbl_v = metadata
+                node_obj, is_assign_s, lbl_v, line_v, col_v = metadata
                 asg_p = Assignment(
                     target=children[0], value=children[1], is_assign_stmt=is_assign_s,
-                    label=lbl_v, source_file=source_file,
+                    label=lbl_v, line=line_v, col=col_v, source_file=source_file,
                 )
                 if node_obj.source_tokens:
                     first_span = node_obj.source_tokens[0].origin.source_span
-                    asg_p.line = first_span.start_line
-                    asg_p.col = first_span.start_column
+                    if not asg_p.line:
+                        asg_p.line = first_span.start_line
+                    if not asg_p.col:
+                        asg_p.col = first_span.start_column
                 if source_file and not asg_p.line:
                     asg_p.line = 1
                 projected = asg_p
+            elif kind == "call":
+                node_obj, cname, lbl_v, line_v, col_v = metadata
+                cargs, keywords, parens, by_val = children[0]
+                call_p = Call(
+                    name=cname, args=cargs, keyword_args=keywords,
+                    paren_args=parens, by_val_args=by_val,
+                    label=lbl_v, line=line_v, col=col_v, source_file=source_file,
+                )
+                if node_obj.source_tokens:
+                    first_span = node_obj.source_tokens[0].origin.source_span
+                    if not call_p.line:
+                        call_p.line = first_span.start_line
+                    if not call_p.col:
+                        call_p.col = first_span.start_column
+                if source_file and not call_p.line:
+                    call_p.line = 1
+                projected = call_p
+            elif kind == "doloop":
+                node_obj, vname, has_start, has_end, has_step, dlbl, dslbl, cname, line_v, col_v = metadata
+                ci = 0
+                dstart = children[ci] if has_start else None
+                if has_start:
+                    ci += 1
+                dend = children[ci] if has_end else None
+                if has_end:
+                    ci += 1
+                dstep = children[ci] if has_step else None
+                if has_step:
+                    ci += 1
+                dbody = children[ci]
+                do_p = DoLoop(
+                    var_name=vname, start=dstart, end=dend, step=dstep, body=dbody,
+                    label=dlbl, stmt_label=dslbl, construct_name=cname,
+                    line=line_v, col=col_v, source_file=source_file,
+                )
+                if node_obj.source_tokens:
+                    first_span = node_obj.source_tokens[0].origin.source_span
+                    if not do_p.line:
+                        do_p.line = first_span.start_line
+                    if not do_p.col:
+                        do_p.col = first_span.start_column
+                if source_file and not do_p.line:
+                    do_p.line = 1
+                projected = do_p
+            elif kind == "ifblock":
+                node_obj, has_else, ielbl, lbl_v, line_v, col_v = metadata
+                if_p = IfBlock(
+                    condition=children[0], then_body=children[1],
+                    else_if_blocks=[], else_body=children[2] if has_else else [],
+                    endif_label=ielbl, label=lbl_v, line=line_v, col=col_v,
+                    source_file=source_file,
+                )
+                if node_obj.source_tokens:
+                    first_span = node_obj.source_tokens[0].origin.source_span
+                    if not if_p.line:
+                        if_p.line = first_span.start_line
+                    if not if_p.col:
+                        if_p.col = first_span.start_column
+                if source_file and not if_p.line:
+                    if_p.line = 1
+                projected = if_p
             elif kind == "varinfo":
                 node_obj, name_s, char_len_v, dim_seq = metadata
                 vi_p = VariableInfo(
@@ -1346,25 +1409,350 @@ def _project_value(
                                  ("funccall", 1, (current, f0.value.value)), in_expr))
                     work.append((f1.value, False, False, None, True))
                     continue
-            if sc is SourceSyntaxClass.ASSIGNMENT and len(current.fields) in (3, 4):
+            if sc is SourceSyntaxClass.ASSIGNMENT and 3 <= len(current.fields) <= 6:
                 f0, f1, f2 = current.fields[0], current.fields[1], current.fields[2]
                 if (f0.key == "target" and f1.key == "value" and f2.key == "is_assign_stmt"
                         and type(f1.value) is not SyntaxChoice
-                        and type(f2.value) is SyntaxScalar
-                        and (len(current.fields) == 3 or (
-                            current.fields[3].key == "label"
-                            and isinstance(current.fields[3].value, SyntaxScalar)))):
-                    tgt = f0.value
-                    if (type(tgt) is SyntaxNode
-                            and tgt.syntax_class in (SourceSyntaxClass.ARRAYREF, SourceSyntaxClass.MEMBERARRAYREF)):
-                        lhs_member_array_ids.add(id(tgt))
-                    tgt_in_expr = in_expr or (
-                        type(tgt) is SyntaxNode and tgt.syntax_class is SourceSyntaxClass.IDENTIFIER)
-                    lbl_val = cast(SyntaxScalar, current.fields[3].value).value if len(current.fields) == 4 else 0
+                        and type(f2.value) is SyntaxScalar):
+                    lbl_val = 0
+                    line_v = 0
+                    col_v = 0
+                    extra_ok = True
+                    for ef in current.fields[3:]:
+                        if type(ef.value) is not SyntaxScalar:
+                            extra_ok = False
+                            break
+                        if ef.key == "label":
+                            lbl_val = cast(int, ef.value.value)
+                        elif ef.key == "line":
+                            line_v = cast(int, ef.value.value)
+                        elif ef.key == "col":
+                            col_v = cast(int, ef.value.value)
+                        else:
+                            extra_ok = False
+                            break
+                    if extra_ok:
+                        tgt = f0.value
+                        if (type(tgt) is SyntaxNode
+                                and tgt.syntax_class in (SourceSyntaxClass.ARRAYREF, SourceSyntaxClass.MEMBERARRAYREF)):
+                            lhs_member_array_ids.add(id(tgt))
+                        tgt_in_expr = in_expr or (
+                            type(tgt) is SyntaxNode and tgt.syntax_class is SourceSyntaxClass.IDENTIFIER)
+                        work.append((current, allow_choice, True,
+                                     ("assign", 2, (current, f2.value.value, lbl_val, line_v, col_v)), in_expr))
+                        work.append((f1.value, allow_choice, False, None, in_expr))
+                        work.append((tgt, allow_choice, False, None, tgt_in_expr))
+                        continue
+            if sc is SourceSyntaxClass.RETURN and 2 <= len(current.fields) <= 5:
+                alt_i = 0
+                alt_v = ""
+                lbl_v = 0
+                line_v = 0
+                col_v = 0
+                ret_ok = True
+                for f in current.fields:
+                    if type(f.value) is not SyntaxScalar:
+                        ret_ok = False
+                        break
+                    fk = f.key
+                    if fk == "alternate_index":
+                        alt_i = cast(int, f.value.value)
+                    elif fk == "alternate_var":
+                        alt_v = cast(str, f.value.value)
+                    elif fk == "label":
+                        lbl_v = cast(int, f.value.value)
+                    elif fk == "line":
+                        line_v = cast(int, f.value.value)
+                    elif fk == "col":
+                        col_v = cast(int, f.value.value)
+                    else:
+                        ret_ok = False
+                        break
+                if ret_ok:
+                    if current.source_tokens:
+                        first_span = current.source_tokens[0].origin.source_span
+                        if not line_v:
+                            line_v = first_span.start_line
+                        if not col_v:
+                            col_v = first_span.start_column
+                    if source_file and not line_v:
+                        line_v = 1
+                    results.append(Return(
+                        alternate_index=alt_i, alternate_var=alt_v,
+                        label=lbl_v, line=line_v, col=col_v, source_file=source_file,
+                    ))
+                    continue
+            if sc is SourceSyntaxClass.GOTO and 4 <= len(current.fields) <= 7:
+                tl = 0
+                lbl_v = 0
+                line_v = 0
+                col_v = 0
+                goto_ok = True
+                for f in current.fields:
+                    fk = f.key
+                    fval = f.value
+                    if fk == "target_label" and type(fval) is SyntaxScalar:
+                        tl = cast(int, fval.value)
+                    elif fk == "is_assigned" and type(fval) is SyntaxScalar and fval.value is False:
+                        pass
+                    elif fk == "label_variable" and type(fval) is SyntaxScalar and fval.value == "":
+                        pass
+                    elif fk == "allowed_labels" and type(fval) is SyntaxSequence and not fval.items:
+                        pass
+                    elif fk == "label" and type(fval) is SyntaxScalar:
+                        lbl_v = cast(int, fval.value)
+                    elif fk == "line" and type(fval) is SyntaxScalar:
+                        line_v = cast(int, fval.value)
+                    elif fk == "col" and type(fval) is SyntaxScalar:
+                        col_v = cast(int, fval.value)
+                    else:
+                        goto_ok = False
+                        break
+                if goto_ok:
+                    if current.source_tokens:
+                        first_span = current.source_tokens[0].origin.source_span
+                        if not line_v:
+                            line_v = first_span.start_line
+                        if not col_v:
+                            col_v = first_span.start_column
+                    if source_file and not line_v:
+                        line_v = 1
+                    results.append(Goto(
+                        target_label=tl, label=lbl_v, line=line_v, col=col_v,
+                        source_file=source_file,
+                    ))
+                    continue
+            if sc is SourceSyntaxClass.ASTNODE and 1 <= len(current.fields) <= 5:
+                nt_name = ""
+                loop_n = ""
+                lbl_v = 0
+                line_v = 0
+                col_v = 0
+                ast_ok = True
+                for f in current.fields:
+                    fk = f.key
+                    fval = f.value
+                    if type(fval) is not SyntaxScalar:
+                        ast_ok = False
+                        break
+                    if fk == "node_type" and isinstance(fval.value, str) and fval.value in ("CONTINUE", "CYCLE", "EXIT"):
+                        nt_name = fval.value
+                    elif fk == "loop_name" and isinstance(fval.value, str):
+                        loop_n = fval.value
+                    elif fk == "label":
+                        lbl_v = cast(int, fval.value)
+                    elif fk == "line":
+                        line_v = cast(int, fval.value)
+                    elif fk == "col":
+                        col_v = cast(int, fval.value)
+                    else:
+                        ast_ok = False
+                        break
+                if ast_ok and nt_name:
+                    if current.source_tokens:
+                        first_span = current.source_tokens[0].origin.source_span
+                        if not line_v:
+                            line_v = first_span.start_line
+                        if not col_v:
+                            col_v = first_span.start_column
+                    if source_file and not line_v:
+                        line_v = 1
+                    ast_p = ASTNode(
+                        node_type=NodeType[nt_name], label=lbl_v,
+                        line=line_v, col=col_v, source_file=source_file,
+                    )
+                    if loop_n:
+                        ast_p.__dict__["loop_name"] = loop_n
+                    results.append(ast_p)
+                    continue
+            if sc is SourceSyntaxClass.USESTMT and 4 <= len(current.fields) <= 7:
+                mname = ""
+                only_f = False
+                mnat = ""
+                lbl_v = 0
+                line_v = 0
+                col_v = 0
+                use_ok = True
+                for f in current.fields:
+                    fk = f.key
+                    fval = f.value
+                    if fk == "module_name" and type(fval) is SyntaxScalar:
+                        mname = cast(str, fval.value)
+                    elif fk == "only_flag" and type(fval) is SyntaxScalar:
+                        only_f = cast(bool, fval.value)
+                    elif fk == "rename_pairs" and type(fval) is SyntaxSequence and not fval.items:
+                        pass
+                    elif fk == "module_nature" and type(fval) is SyntaxScalar:
+                        mnat = cast(str, fval.value)
+                    elif fk == "label" and type(fval) is SyntaxScalar:
+                        lbl_v = cast(int, fval.value)
+                    elif fk == "line" and type(fval) is SyntaxScalar:
+                        line_v = cast(int, fval.value)
+                    elif fk == "col" and type(fval) is SyntaxScalar:
+                        col_v = cast(int, fval.value)
+                    else:
+                        use_ok = False
+                        break
+                if use_ok:
+                    if current.source_tokens:
+                        first_span = current.source_tokens[0].origin.source_span
+                        if not line_v:
+                            line_v = first_span.start_line
+                        if not col_v:
+                            col_v = first_span.start_column
+                    if source_file and not line_v:
+                        line_v = 1
+                    results.append(UseStmt(
+                        module_name=mname, only_flag=only_f, module_nature=mnat,
+                        label=lbl_v, line=line_v, col=col_v, source_file=source_file,
+                    ))
+                    continue
+            if sc is SourceSyntaxClass.CALL and 8 <= len(current.fields) <= 11:
+                cname = ""
+                c_args: Any = None
+                lbl_v = 0
+                line_v = 0
+                col_v = 0
+                call_ok = True
+                for f in current.fields:
+                    fk = f.key
+                    fval = f.value
+                    if fk == "name" and type(fval) is SyntaxScalar:
+                        cname = cast(str, fval.value)
+                    elif fk == "args" and (type(fval) is SyntaxActualArgumentSequence or (type(fval) is SyntaxSequence and not fval.items)):
+                        c_args = fval
+                    elif fk in ("alternate_return_labels", "keyword_args", "paren_args", "by_val_args") and type(fval) is SyntaxSequence and not fval.items:
+                        pass
+                    elif fk == "is_intrinsic" and type(fval) is SyntaxScalar and fval.value is False:
+                        pass
+                    elif fk == "called_via" and type(fval) is SyntaxAbsent:
+                        pass
+                    elif fk == "label" and type(fval) is SyntaxScalar:
+                        lbl_v = cast(int, fval.value)
+                    elif fk == "line" and type(fval) is SyntaxScalar:
+                        line_v = cast(int, fval.value)
+                    elif fk == "col" and type(fval) is SyntaxScalar:
+                        col_v = cast(int, fval.value)
+                    else:
+                        call_ok = False
+                        break
+                if call_ok and c_args is not None:
+                    if type(c_args) is SyntaxSequence:
+                        if current.source_tokens:
+                            first_span = current.source_tokens[0].origin.source_span
+                            if not line_v:
+                                line_v = first_span.start_line
+                            if not col_v:
+                                col_v = first_span.start_column
+                        if source_file and not line_v:
+                            line_v = 1
+                        results.append(Call(
+                            name=cname, label=lbl_v, line=line_v, col=col_v,
+                            source_file=source_file,
+                        ))
+                        continue
                     work.append((current, allow_choice, True,
-                                 ("assign", 2, (current, f2.value.value, lbl_val)), in_expr))
-                    work.append((f1.value, allow_choice, False, None, in_expr))
-                    work.append((tgt, allow_choice, False, None, tgt_in_expr))
+                                 ("call", 1, (current, cname, lbl_v, line_v, col_v)), in_expr))
+                    work.append((c_args, allow_choice, False, None, in_expr))
+                    continue
+            if sc is SourceSyntaxClass.DOLOOP and 10 <= len(current.fields) <= 12:
+                vname = ""
+                d_start: Any = None
+                d_end: Any = None
+                d_step: Any = None
+                d_body: Any = None
+                dlbl = 0
+                dslbl = 0
+                cname = ""
+                line_v = 0
+                col_v = 0
+                do_ok = True
+                for f in current.fields:
+                    fk = f.key
+                    fval = f.value
+                    if fk == "var_name" and type(fval) is SyntaxScalar:
+                        vname = cast(str, fval.value)
+                    elif fk == "start":
+                        d_start = fval
+                    elif fk == "end":
+                        d_end = fval
+                    elif fk == "step":
+                        d_step = fval
+                    elif fk == "body" and type(fval) is SyntaxSequence:
+                        d_body = fval
+                    elif fk == "label" and type(fval) is SyntaxScalar:
+                        dlbl = cast(int, fval.value)
+                    elif fk == "stmt_label" and type(fval) is SyntaxScalar:
+                        dslbl = cast(int, fval.value)
+                    elif fk == "is_do_while" and type(fval) is SyntaxScalar and fval.value is False:
+                        pass
+                    elif fk == "while_condition" and type(fval) is SyntaxAbsent:
+                        pass
+                    elif fk == "construct_name" and type(fval) is SyntaxScalar:
+                        cname = cast(str, fval.value)
+                    elif fk == "line" and type(fval) is SyntaxScalar:
+                        line_v = cast(int, fval.value)
+                    elif fk == "col" and type(fval) is SyntaxScalar:
+                        col_v = cast(int, fval.value)
+                    else:
+                        do_ok = False
+                        break
+                if do_ok and d_body is not None and d_start is not None and d_end is not None and d_step is not None:
+                    has_start = type(d_start) is not SyntaxAbsent
+                    has_end = type(d_end) is not SyntaxAbsent
+                    has_step = type(d_step) is not SyntaxAbsent
+                    cnt = 1 + int(has_start) + int(has_end) + int(has_step)
+                    work.append((current, allow_choice, True,
+                                 ("doloop", cnt, (current, vname, has_start, has_end, has_step,
+                                                  dlbl, dslbl, cname, line_v, col_v)), in_expr))
+                    work.append((d_body, allow_choice, False, None, in_expr))
+                    if has_step:
+                        work.append((d_step, allow_choice, False, None, in_expr))
+                    if has_end:
+                        work.append((d_end, allow_choice, False, None, in_expr))
+                    if has_start:
+                        work.append((d_start, allow_choice, False, None, in_expr))
+                    continue
+            if sc is SourceSyntaxClass.IFBLOCK and 5 <= len(current.fields) <= 8:
+                if_cond: Any = None
+                if_then: Any = None
+                if_else: Any = None
+                ielbl = 0
+                lbl_v = 0
+                line_v = 0
+                col_v = 0
+                if_ok = True
+                for f in current.fields:
+                    fk = f.key
+                    fval = f.value
+                    if fk == "condition" and type(fval) is not SyntaxAbsent:
+                        if_cond = fval
+                    elif fk == "then_body" and type(fval) is SyntaxSequence:
+                        if_then = fval
+                    elif fk == "else_if_blocks" and type(fval) is SyntaxSequence and not fval.items:
+                        pass
+                    elif fk == "else_body" and type(fval) is SyntaxSequence:
+                        if_else = fval
+                    elif fk == "endif_label" and type(fval) is SyntaxScalar:
+                        ielbl = cast(int, fval.value)
+                    elif fk == "label" and type(fval) is SyntaxScalar:
+                        lbl_v = cast(int, fval.value)
+                    elif fk == "line" and type(fval) is SyntaxScalar:
+                        line_v = cast(int, fval.value)
+                    elif fk == "col" and type(fval) is SyntaxScalar:
+                        col_v = cast(int, fval.value)
+                    else:
+                        if_ok = False
+                        break
+                if if_ok and if_cond is not None and if_then is not None and if_else is not None:
+                    has_else = bool(if_else.items)
+                    cnt = 2 + int(has_else)
+                    work.append((current, allow_choice, True,
+                                 ("ifblock", cnt, (current, has_else, ielbl, lbl_v, line_v, col_v)), in_expr))
+                    if has_else:
+                        work.append((if_else, allow_choice, False, None, in_expr))
+                    work.append((if_then, allow_choice, False, None, in_expr))
+                    work.append((if_cond, allow_choice, False, None, in_expr))
                     continue
             if sc is SourceSyntaxClass.VARIABLEINFO and len(current.fields) == 5:
                 f0, f1, f2, f3, f4 = current.fields

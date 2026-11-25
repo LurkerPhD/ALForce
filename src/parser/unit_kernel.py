@@ -67,7 +67,8 @@ from src.parser.production_values import (
     SyntaxSequence,
 )
 from src.parser.statement_kernel import (
-    StatementKernel, _node_stmt, _stmt_result, _try_parse_body_stmt_fast,
+    StatementKernel, _consume_trailing_eols, _node_stmt, _stamp_node_loc, _stmt_result,
+    _try_parse_body_stmt_fast,
 )
 from src.parser.syntax_projection import (
     _apply_kind_selector,
@@ -949,7 +950,12 @@ class UnitKernel:
                 and StatementKernel.step is _ORIG_STMT_STEP and ExpressionKernel.step is _ORIG_EXPR_STEP):
             batch: list[SyntaxBuildValue] = []
             while True:
-                fast_stmt = _try_parse_body_stmt_fast(cur)
+                fast_stmt = _try_parse_body_stmt_fast(cur, ident=frame.identity)
+                if fast_stmt is None:
+                    fast_stmt = UnitKernel._try_parse_decl_stmt_fast(cur, frame.identity)
+                    if fast_stmt is not None:
+                        snode, after_s = fast_stmt
+                        fast_stmt = (snode, _consume_trailing_eols(after_s))
                 if fast_stmt is None:
                     break
                 stmt_node, cur = fast_stmt
@@ -1271,6 +1277,155 @@ class UnitKernel:
                         groups.append(SyntaxSequence(tuple(grp_items)))
                         break
                 return None
+
+    @classmethod
+    def _try_parse_decl_stmt_fast(
+        cls,
+        cur: BranchCursor,
+        ident: Any,
+        stmt_label: int = 0,
+    ) -> tuple[SyntaxNode, BranchCursor] | None:
+        """Try parsing a simple non-choice declaration or USE/IMPLICIT NONE without frame hops."""
+        if cur.returns is not None:
+            return None
+        obs = cur.peek()
+        if obs is None or not isinstance(obs, ReadToken) or obs.kind not in (TokenKind.KEYWORD, TokenKind.IDENTIFIER):
+            return None
+        first_tok = obs
+        if ident.production is not ProductionID.PARSE_DECLARATION:
+            ident = type(ident)(
+                ProductionID.PARSE_DECLARATION,
+                ident.activation,
+                ident.lexical_scope,
+                ident.parent,
+                CallSiteID.STMT_BODY_CHILD,
+                ident.source_occurrence,
+                ReturnPortID.STATEMENT_RESULT,
+            )
+        w = obs.value.upper()
+        if w == "USE":
+            _, after_use = cur.advance()
+            t1 = after_use.peek()
+            if isinstance(t1, ReadToken) and t1.kind in (TokenKind.DELIMITER, TokenKind.OPERATOR) and t1.value in ("::", ":"):
+                _, after_use = after_use.advance()
+                t1 = after_use.peek()
+            if isinstance(t1, ReadToken) and t1.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                _, after_mod = after_use.advance()
+                t2 = after_mod.peek()
+                if t2 is None or (isinstance(t2, ReadToken) and (
+                        t2.kind in (TokenKind.EOL, TokenKind.EOF)
+                        or (t2.kind is TokenKind.DELIMITER and t2.value == ";"))):
+                    return _stamp_node_loc(_node_stmt(
+                        SourceSyntaxClass.USESTMT,
+                        (
+                            SyntaxField("module_name", SyntaxScalar(t1.value.upper())),
+                            SyntaxField("only_flag", SyntaxScalar(False)),
+                            SyntaxField("rename_pairs", SyntaxSequence(())),
+                            SyntaxField("module_nature", SyntaxScalar("")),
+                        ),
+                        label=stmt_label,
+                    ), first_tok.line, first_tok.col), after_mod
+            return None
+        if w == "IMPLICIT":
+            _, after_imp = cur.advance()
+            t1 = after_imp.peek()
+            if (isinstance(t1, ReadToken)
+                    and t1.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+                    and t1.value.upper() == "NONE"):
+                _, after_none = after_imp.advance()
+                t2 = after_none.peek()
+                if t2 is None or (isinstance(t2, ReadToken) and (
+                        t2.kind in (TokenKind.EOL, TokenKind.EOF)
+                        or (t2.kind is TokenKind.DELIMITER and t2.value == ";"))):
+                    return _stamp_node_loc(_implicit_node(DeclarationFrame(
+                        ident, DeclarationPhase.IMPLICIT_STMT, stmt_label=stmt_label,
+                        decl_kind="IMPLICIT", impl_stage="NONE",
+                    )), first_tok.line, first_tok.col), after_none
+            return None
+        if w in ("PARAMETER", "DIMENSION", "EXTERNAL", "INTRINSIC"):
+            vt_spec = "" if w == "DIMENSION" else w
+            _, after_kw = cur.advance()
+            t1 = after_kw.peek()
+            if w == "PARAMETER" and isinstance(t1, ReadToken) and t1.kind is TokenKind.DELIMITER and t1.value == "(":
+                _, after_kw = after_kw.advance()
+            elif isinstance(t1, ReadToken) and t1.kind is TokenKind.DELIMITER and t1.value == "::":
+                _, after_kw = after_kw.advance()
+            spec_f = DeclarationFrame(
+                ident, DeclarationPhase.VAR_LIST, stmt_label=stmt_label,
+                decl_kind=w, var_type=vt_spec,
+            )
+            fast_eff = cls._step_var_list_fast(spec_f, after_kw)
+            if isinstance(fast_eff, ReturnValueEffect):
+                res = cast(StatementProductionResult, fast_eff.value)
+                if res.kind is StatementResultKind.ONE_STATEMENT and fast_eff.cursor is not None:
+                    end_tok = fast_eff.cursor.peek()
+                    if end_tok is None or (isinstance(end_tok, ReadToken) and (
+                            end_tok.kind in (TokenKind.EOL, TokenKind.EOF)
+                            or (end_tok.kind is TokenKind.DELIMITER and end_tok.value == ";"))):
+                        return _stamp_node_loc(cast(SyntaxNode, res.value), first_tok.line, first_tok.col), fast_eff.cursor
+            return None
+        if w in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL",
+                 "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
+            vt = (
+                "DOUBLE PRECISION" if w in ("DOUBLE", "DOUBLEPRECISION")
+                else ("DOUBLE COMPLEX" if w == "DOUBLECOMPLEX" else w)
+            )
+            _, after_vt = cur.advance()
+            if w == "DOUBLE":
+                dnxt = after_vt.peek()
+                if (isinstance(dnxt, ReadToken)
+                        and dnxt.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+                        and dnxt.value.upper() in ("PRECISION", "COMPLEX")):
+                    _, after_vt = after_vt.advance()
+                    vt = "DOUBLE PRECISION" if dnxt.value.upper() == "PRECISION" else "DOUBLE COMPLEX"
+                else:
+                    return None
+            nxt = after_vt.peek()
+            if isinstance(nxt, ReadToken):
+                vl_f: DeclarationFrame | None = None
+                vl_cur = after_vt
+                if nxt.kind is TokenKind.DELIMITER and nxt.value == "::":
+                    _, vl_cur = after_vt.advance()
+                    vl_f = DeclarationFrame(
+                        ident, DeclarationPhase.VAR_LIST, stmt_label=stmt_label,
+                        var_type=vt, has_double_colon=True,
+                    )
+                elif nxt.kind is TokenKind.OPERATOR and nxt.value == "*" and vt != "CHARACTER":
+                    _, after_star = after_vt.advance()
+                    ntok = after_star.peek()
+                    if isinstance(ntok, ReadToken) and ntok.kind is TokenKind.INTEGER_LIT:
+                        kv = int(ntok.value)
+                        _, after_n = after_star.advance()
+                        after_tok = after_n.peek()
+                        if isinstance(after_tok, ReadToken) and after_tok.kind is TokenKind.DELIMITER and after_tok.value == "::":
+                            _, vl_cur = after_n.advance()
+                            vl_f = DeclarationFrame(
+                                ident, DeclarationPhase.VAR_LIST, stmt_label=stmt_label,
+                                var_type=vt, kind_val=kv, has_double_colon=True,
+                            )
+                        elif isinstance(after_tok, ReadToken) and after_tok.kind is TokenKind.IDENTIFIER and after_tok.value.upper() != "DIMENSION":
+                            vl_cur = after_n
+                            vl_f = DeclarationFrame(
+                                ident, DeclarationPhase.VAR_LIST, stmt_label=stmt_label,
+                                var_type=vt, kind_val=kv,
+                            )
+                elif nxt.kind is TokenKind.IDENTIFIER and nxt.value.upper() != "DIMENSION":
+                    vl_f = DeclarationFrame(
+                        ident, DeclarationPhase.VAR_LIST, stmt_label=stmt_label,
+                        var_type=vt,
+                    )
+                if vl_f is not None:
+                    fast_eff = cls._step_var_list_fast(vl_f, vl_cur)
+                    if isinstance(fast_eff, ReturnValueEffect):
+                        res = cast(StatementProductionResult, fast_eff.value)
+                        if res.kind is StatementResultKind.ONE_STATEMENT and fast_eff.cursor is not None:
+                            end_tok = fast_eff.cursor.peek()
+                            if end_tok is None or (isinstance(end_tok, ReadToken) and (
+                                    end_tok.kind in (TokenKind.EOL, TokenKind.EOF)
+                                    or (end_tok.kind is TokenKind.DELIMITER and end_tok.value == ";"))):
+                                return _stamp_node_loc(
+                                    cast(SyntaxNode, res.value), first_tok.line, first_tok.col), fast_eff.cursor
+        return None
 
     def _step_declaration(
         self,

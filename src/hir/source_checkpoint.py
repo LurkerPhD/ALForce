@@ -346,45 +346,150 @@ class _CheckpointEncoder:
                 item if type(item) in primitives else self.encode(item) for item in ek
             ]}
         if vtype is source.SourceTextEvent:
-            return {"record": "SourceTextEvent", "tokens": [self.encode(t) for t in value.tokens]}
+            return {
+                "record": "SourceTextEvent",
+                "tokens": [
+                    c[1] if (c := objects_get(id(t))) is not None else self.encode(t)
+                    for t in value.tokens
+                ],
+            }
         if vtype is source.SourceEvent:
+            c_orig = objects_get(id(value.origin))
+            orig_r = c_orig[1] if c_orig is not None else self.encode(value.origin)
+            g = value.guard
+            if type(g) is identities.GuardID and g.expression_key == ("true",):
+                guard_r: Any = {"record": "GuardID", "expression_key": ["true"]}
+            else:
+                guard_r = self.encode(g)
+            c_mep = objects_get(id(value.macro_epoch))
+            mep_r = c_mep[1] if c_mep is not None else self.encode(value.macro_epoch)
+            pl = value.payload
+            if type(pl) is source.SourceTextEvent:
+                pl_r: Any = {
+                    "record": "SourceTextEvent",
+                    "tokens": [
+                        c[1] if (c := objects_get(id(t))) is not None else self.encode(t)
+                        for t in pl.tokens
+                    ],
+                }
+            else:
+                pl_r = self.encode(pl)
             return {
                 "record": "SourceEvent",
-                "origin": self.encode(value.origin),
-                "guard": self.encode(value.guard),
-                "macro_epoch": self.encode(value.macro_epoch),
-                "payload": self.encode(value.payload),
+                "origin": orig_r,
+                "guard": guard_r,
+                "macro_epoch": mep_r,
+                "payload": pl_r,
             }
         if vtype is source.SourceScalarValue:
             return {"record": "SourceScalarValue", "value": value.value}
         if vtype is source.NoSourceValue:
             return {"record": "NoSourceValue"}
         if vtype is source.SourceChild:
-            return {"record": "SourceChild", "node_id": self.encode(value.node_id)}
+            nid = value.node_id
+            if type(nid) is identities.NodeID:
+                c_nid_orig = objects_get(id(nid.origin))
+                nid_r: Any = {
+                    "record": "NodeID",
+                    "origin": c_nid_orig[1] if c_nid_orig is not None else self.encode(nid.origin),
+                    "structural_path": list(nid.structural_path),
+                }
+            else:
+                nid_r = self.encode(nid)
+            return {"record": "SourceChild", "node_id": nid_r}
         if vtype is identities.NodeID:
+            c_orig = objects_get(id(value.origin))
             return {
                 "record": "NodeID",
-                "origin": self.encode(value.origin),
+                "origin": c_orig[1] if c_orig is not None else self.encode(value.origin),
                 "structural_path": list(value.structural_path),
             }
         if vtype is source.SourceField:
+            items_r: list[Any] = []
+            for it in value.items:
+                if isinstance(it, source.SourceScalarValue):
+                    items_r.append({"record": "SourceScalarValue", "value": it.value})
+                elif isinstance(it, source.NoSourceValue):
+                    items_r.append({"record": "NoSourceValue"})
+                elif isinstance(it, source.SourceChild):
+                    nid = it.node_id
+                    if isinstance(nid, identities.NodeID):
+                        c_nid_orig = objects_get(id(nid.origin))
+                        nid_r = {
+                            "record": "NodeID",
+                            "origin": c_nid_orig[1] if c_nid_orig is not None else self.encode(nid.origin),
+                            "structural_path": list(nid.structural_path),
+                        }
+                    else:
+                        nid_r = self.encode(nid)
+                    items_r.append({"record": "SourceChild", "node_id": nid_r})
+                else:
+                    items_r.append(self.encode(it))
             return {
                 "record": "SourceField",
                 "field_key": list(value.field_key),
                 "name": {"record": "SourceFieldName", "value": value.name.value},
-                "items": [self.encode(it) for it in value.items],
+                "items": items_r,
             }
         if vtype is source.SourceNode:
             if obj_id in active:
                 raise ValueError("source checkpoint contains a record cycle")
             active.add(obj_id)
+            nid = value.node_id
+            if isinstance(nid, identities.NodeID):
+                c_nid_orig = objects_get(id(nid.origin))
+                nid_r = {
+                    "record": "NodeID",
+                    "origin": c_nid_orig[1] if c_nid_orig is not None else self.encode(nid.origin),
+                    "structural_path": list(nid.structural_path),
+                }
+            else:
+                nid_r = self.encode(nid)
+            c_orig = objects_get(id(value.origin))
+            orig_r = c_orig[1] if c_orig is not None else self.encode(value.origin)
+            g = value.source_guard
+            if isinstance(g, identities.GuardID) and g.expression_key == ("true",):
+                guard_r = {"record": "GuardID", "expression_key": ["true"]}
+            else:
+                guard_r = self.encode(g)
+            fields_r: list[Any] = []
+            for f in value.fields:
+                if isinstance(f, source.SourceField):
+                    f_items_r: list[Any] = []
+                    for it in f.items:
+                        if isinstance(it, source.SourceScalarValue):
+                            f_items_r.append({"record": "SourceScalarValue", "value": it.value})
+                        elif isinstance(it, source.NoSourceValue):
+                            f_items_r.append({"record": "NoSourceValue"})
+                        elif isinstance(it, source.SourceChild):
+                            cnid = it.node_id
+                            if isinstance(cnid, identities.NodeID):
+                                c_cnid_orig = objects_get(id(cnid.origin))
+                                cnid_r = {
+                                    "record": "NodeID",
+                                    "origin": c_cnid_orig[1] if c_cnid_orig is not None else self.encode(cnid.origin),
+                                    "structural_path": list(cnid.structural_path),
+                                }
+                            else:
+                                cnid_r = self.encode(cnid)
+                            f_items_r.append({"record": "SourceChild", "node_id": cnid_r})
+                        else:
+                            f_items_r.append(self.encode(it))
+                    fields_r.append({
+                        "record": "SourceField",
+                        "field_key": list(f.field_key),
+                        "name": {"record": "SourceFieldName", "value": f.name.value},
+                        "items": f_items_r,
+                    })
+                else:
+                    fields_r.append(self.encode(f))
             rec_sn = {
                 "record": "SourceNode",
-                "node_id": self.encode(value.node_id),
+                "node_id": nid_r,
                 "kind": {"record": "SourceNodeKind", "value": value.kind.value},
-                "origin": self.encode(value.origin),
-                "source_guard": self.encode(value.source_guard),
-                "fields": [self.encode(f) for f in value.fields],
+                "origin": orig_r,
+                "source_guard": guard_r,
+                "fields": fields_r,
                 "syntax_class": {"record": "SourceSyntaxClass", "value": value.syntax_class.value},
             }
             active.remove(obj_id)
@@ -392,9 +497,10 @@ class _CheckpointEncoder:
         if vtype is source.SourceSequenceValue:
             return {"record": "SourceSequenceValue", "items": [self.encode(it) for it in value.items]}
         if vtype is source.SourceTokenSlice:
+            c_tok = objects_get(id(value.token))
             return {
                 "record": "SourceTokenSlice",
-                "token": self.encode(value.token),
+                "token": c_tok[1] if c_tok is not None else self.encode(value.token),
                 "start": value.start,
                 "end": value.end,
             }

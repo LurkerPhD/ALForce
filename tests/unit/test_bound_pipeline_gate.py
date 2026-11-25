@@ -271,8 +271,28 @@ def test_out_of_scope_array_declaration_reports_family_tagged_unsupported(tmp_pa
 
 def test_reference_not_covered_by_conditional_declaration_guard_is_rejected(tmp_path: Path) -> None:
     from src.hir.semantic_builder import UnboundReferenceError
+    from src.hir.semantic_values import ConfigDomainStatus
 
     assert issubclass(UnboundReferenceError, Exception)
+
+    sparse_src = tmp_path / "sparse_ref.F90"
+    sparse_src.write_text(
+        "program uncovered\n"
+        "  implicit none\n"
+        "#ifdef HAVE_X\n"
+        "  integer(4) :: x\n"
+        "#endif\n"
+        "  x = 1\n"
+        "end program uncovered\n",
+        encoding="utf-8",
+    )
+    ctx_s, result_s, _ = _run_bound_pipeline(sparse_src, fail_fast=False)
+    assert result_s.ok
+    assert ctx_s.bound_program is not None
+    assert any(
+        rec.status is ConfigDomainStatus.SOURCE_INVALID
+        for rec in ctx_s.bound_program.invalid_subdomains
+    )
 
     src = tmp_path / "uncovered_ref.F90"
     src.write_text(
@@ -281,7 +301,7 @@ def test_reference_not_covered_by_conditional_declaration_guard_is_rejected(tmp_
         "#ifdef HAVE_X\n"
         "  integer(4) :: x\n"
         "#endif\n"
-        "  x = 1\n"
+        "  y = 1\n"
         "end program uncovered\n",
         encoding="utf-8",
     )

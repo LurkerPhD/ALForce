@@ -450,26 +450,28 @@ class BoundProgram:
         return arena.or_(*guards)
 
 
-_IMMUTABLE_PRIMITIVES = (str, int, float, bool, bytes, complex)
+_IMMUTABLE_PRIMITIVES = frozenset((type(None), str, int, float, bool, bytes, complex))
 _FROZEN_DC_FIELDS: dict[type, tuple[str, ...] | None] = {}
 
 
 def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
     """Verify *value* is recursively immutable without aliasing mutable state."""
-    if value is None or type(value) in _IMMUTABLE_PRIMITIVES or isinstance(value, Enum):
+    vtype = type(value)
+    if vtype in _IMMUTABLE_PRIMITIVES or isinstance(value, Enum):
         return value
     obj_id = id(value)
     if obj_id in verified_ids:
         return value
-    vtype = type(value)
     if vtype is tuple:
         for item in value:
-            _verify_sealed_immutable(item, verified_ids)
+            if type(item) not in _IMMUTABLE_PRIMITIVES:
+                _verify_sealed_immutable(item, verified_ids)
         verified_ids.add(obj_id)
         return value
     if vtype is frozenset:
         for item in value:
-            _verify_sealed_immutable(item, verified_ids)
+            if type(item) not in _IMMUTABLE_PRIMITIVES:
+                _verify_sealed_immutable(item, verified_ids)
         verified_ids.add(obj_id)
         return value
     field_names = _FROZEN_DC_FIELDS.get(vtype)
@@ -480,7 +482,9 @@ def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
         _FROZEN_DC_FIELDS[vtype] = field_names
     if field_names is not None:
         for fname in field_names:
-            _verify_sealed_immutable(getattr(value, fname), verified_ids)
+            fval = getattr(value, fname)
+            if type(fval) not in _IMMUTABLE_PRIMITIVES:
+                _verify_sealed_immutable(fval, verified_ids)
         verified_ids.add(obj_id)
         return value
     raise TypeError(

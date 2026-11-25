@@ -534,19 +534,20 @@ class FortranASTToHIRPass(Pass):
             if not fpath or fpath in parsed_files:
                 continue
             parsed_files.add(fpath)
+            from src.parser.parser import ParseError
+            from src.steps.step3_parse import parse_file_to_source_program
+
             try:
-                preproc = _build_preproc_file_record(
-                    {"id": Path(fpath).stem, "path": fpath, "flags": {}},
+                ext_prog = parse_file_to_source_program(
+                    fpath,
                     [os.path.dirname(fpath)],
                     ctx.fortran_compiler,
                 )
-                parsed = _parse_file_worker(preproc)
-            except (OSError, ValueError, RuntimeError) as exc:
+            except (OSError, ValueError, RuntimeError, ParseError) as exc:
                 self._dc.note("N004", f"Skipped external module {fpath}: {exc}")
                 continue
-            if parsed.get("status") != "ok" or "source_program" not in parsed:
+            if ext_prog is None:
                 continue
-            ext_prog = source_program_from_data(parsed["source_program"])
             ext_programs.append(ext_prog)
             for sf in ext_prog.files:
                 ext_fids.add(sf.file_id)

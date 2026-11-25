@@ -600,6 +600,7 @@ class OperationPlanPass(Pass):
                 builder.add_procedure_plan(ent_proc_id, ent_plan)
                 builder.associate_node_record(ent.node_id, ent_proc_id)
 
+        stmt_func_plans_by_key: dict[tuple[ScopeID, str], StatementFunctionPlan] = {}
         for sf in builder.stmt_funcs():
             result_decls = builder.bound_declarations(sf.entity_id)
             dummy_decls = [builder.bound_declarations(entity) for entity in sf.dummy_entities]
@@ -614,6 +615,7 @@ class OperationPlanPass(Pass):
                 result_decls[0].type)
             builder.add_operation(sf_id, sf_plan)
             builder.associate_node_record(sf.stmt_node_id, sf_id)
+            stmt_func_plans_by_key[(sf.scope_id, builder.entity_name(sf.entity_id).lower())] = sf_plan
 
         call_plans: dict[PlanID, CallPlan] = {}
         pending_call_plans: list[tuple[PlanID, CallPlan, NodeID]] = []
@@ -750,13 +752,17 @@ class OperationPlanPass(Pass):
         for _u in builder.units():
             _collect_assoc_names(SourceChild(node_id=_u.unit_node_id))
 
+        invalid_subdomains_by_node: dict[NodeID, list[GuardID]] = {}
+        for _inv_rec in builder.invalid_subdomains():
+            if _inv_rec.status is ConfigDomainStatus.SOURCE_INVALID:
+                invalid_subdomains_by_node.setdefault(_inv_rec.node_id, []).append(_inv_rec.guard)
+        entry_proc_by_name: dict[str, EntityID] = {}
+        for _cand_u in builder.units():
+            for _cand_e in _cand_u.entries:
+                entry_proc_by_name.setdefault(_cand_e.name, _cand_e.proc_entity_id)
+
         for call in builder.calls():
-            inv_call_guards = [
-                rec.guard
-                for rec in builder.invalid_subdomains()
-                if rec.node_id == call.node_id
-                and rec.status is ConfigDomainStatus.SOURCE_INVALID
-            ]
+            inv_call_guards = invalid_subdomains_by_node.get(call.node_id, ())
             if inv_call_guards:
                 inv_union = arena.or_(*inv_call_guards)
                 if arena.implies(call.guard, inv_union) is Proof.YES:
@@ -770,10 +776,7 @@ class OperationPlanPass(Pass):
             call_id = PlanID(OperationID(call.node_id, OperationKind.CALL, 0), PlanFamily.CALL)
             source = builder.source_node(call.node_id)
             actuals = source_actuals(call.node_id)
-            sf_target = next((plan for _, plan in builder.operations()
-                              if isinstance(plan, StatementFunctionPlan)
-                              and plan.owner == call.scope_id
-                              and builder.entity_name(plan.entity).lower() == call.callee_name), None)
+            sf_target = stmt_func_plans_by_key.get((call.scope_id, call.callee_name))
             procedure: ProcedurePlan | None = None
             proc_candidates: list[tuple[GuardID, ProcedurePlan]] = []
             iface_proc: CollectedInterfaceProcedure | None = None
@@ -798,7 +801,6 @@ class OperationPlanPass(Pass):
                         procedure = builder.procedure_plan_for_scope(target_unit.unit_scope)
                 else:
                     res = builder.resolve_name_in_scope(call.scope_id, call.callee_name, call.guard)
-                    proc_plans_by_eid = {p.procedure: p for p in builder.procedure_plans()}
                     for rc in res.cases:
                         if rc.entity_id in proc_plans_by_eid:
                             cand_p = proc_plans_by_eid[rc.entity_id]
@@ -812,13 +814,9 @@ class OperationPlanPass(Pass):
                         if target_unit is not None:
                             procedure = builder.procedure_plan_for_scope(target_unit.unit_scope)
                     if procedure is None:
-                        for cand_u in builder.units():
-                            for cand_e in cand_u.entries:
-                                if cand_e.name == call.callee_name.lower():
-                                    procedure = proc_plans_by_eid.get(cand_e.proc_entity_id)
-                                    break
-                            if procedure is not None:
-                                break
+                        entry_eid = entry_proc_by_name.get(call.callee_name.lower())
+                        if entry_eid is not None:
+                            procedure = proc_plans_by_eid.get(entry_eid)
                     if procedure is None:
                         iface_proc = builder.find_interface_proc(call.scope_id, call.callee_name)
                         if iface_proc is None:
@@ -1703,6 +1701,13 @@ class OperationPlanPass(Pass):
                 builder.associate_node_record(nid, ic_plan_id)
                 op_index[ic_plan_id] = ic_plan
 
+        user_call_nodes_by_scope: dict[ScopeID, set[NodeID]] = {}
+        for _c in builder.calls():
+            if not _c.is_subroutine_call:
+                _rp = builder.resolve_contained_or_external_procedure(_c.scope_id, _c.callee_name)
+                if _rp is not None and _rp.proc_entity_id is not None:
+                    user_call_nodes_by_scope.setdefault(_c.scope_id, set()).add(_c.node_id)
+
         for unit in builder.units():
             if builder.is_external_file(unit.unit_node_id.origin.file_id):
                 continue
@@ -1815,16 +1820,7 @@ class OperationPlanPass(Pass):
                                     )
                                     break
 
-                user_call_nodes = {
-                    c.node_id
-                    for c in builder.calls()
-                    if not c.is_subroutine_call
-                    and c.scope_id == unit.unit_scope
-                    and (
-                        (rp := builder.resolve_contained_or_external_procedure(c.scope_id, c.callee_name)) is not None
-                        and rp.proc_entity_id is not None
-                    )
-                }
+                user_call_nodes = user_call_nodes_by_scope.get(unit.unit_scope, set())
 
                 def _has_user_proc_call(root_nid: NodeID) -> bool:
                     stack = [root_nid]

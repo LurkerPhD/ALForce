@@ -11,6 +11,7 @@ from src.hir.semantic_builder import (
     CellKey,
     CollectedDeclArm,
     CollectedDerivedTypeRecord,
+    CollectedEntryRecord,
     CollectedInterfaceProcedure,
     CollectedTypeBindingRecord,
     CollectedUnitRecord,
@@ -379,6 +380,14 @@ class SemanticSolvePass(Pass):
 
         decls_by_key = builder.scope_decls_by_key()
         units_by_scope = {unit.unit_scope: unit for unit in builder.units()}
+        calls_by_node_scope = {(call.node_id, call.scope_id): call for call in builder.calls()}
+        proc_units_by_eid = {
+            u.proc_entity_id: u for u in builder.units() if u.proc_entity_id is not None
+        }
+        entry_by_name: dict[str, tuple[CollectedUnitRecord, CollectedEntryRecord]] = {}
+        for _cand_u in builder.units():
+            for _cand_e in _cand_u.entries:
+                entry_by_name.setdefault(_cand_e.name, (_cand_u, _cand_e))
         for unit in builder.units():
             names = list(unit.dummy_names)
             if unit.unit_kind == "Function" and unit.result_name:
@@ -2075,8 +2084,7 @@ class SemanticSolvePass(Pass):
                     )
                 )
                 return dt_expr, 0  # type: ignore[return-value]
-            collected_call = next((call for call in builder.calls()
-                                   if call.node_id == node_id and call.scope_id == scope_id), None)
+            collected_call = calls_by_node_scope.get((node_id, scope_id))
             if collected_call is not None:
                 res_im = builder.resolve_name_in_scope(scope_id, low_fn, guard)
                 if any(
@@ -2168,9 +2176,6 @@ class SemanticSolvePass(Pass):
                     if gen_match is not None:
                         _sp_name, target, iface_proc = gen_match
                     else:
-                        proc_units_by_eid = {
-                            u.proc_entity_id: u for u in builder.units() if u.proc_entity_id is not None
-                        }
                         res_fn = builder.resolve_name_in_scope(scope_id, low_fn, guard)
                         for rc in res_fn.cases:
                             if rc.entity_id in proc_units_by_eid:
@@ -2180,14 +2185,9 @@ class SemanticSolvePass(Pass):
                             target = builder.resolve_procedure_unit(scope_id, low_fn)
                         matched_entry = None
                         if target is None:
-                            for cand_u in builder.units():
-                                for cand_e in cand_u.entries:
-                                    if cand_e.name == low_fn:
-                                        target = cand_u
-                                        matched_entry = cand_e
-                                        break
-                                if target is not None:
-                                    break
+                            entry_hit = entry_by_name.get(low_fn)
+                            if entry_hit is not None:
+                                target, matched_entry = entry_hit
                         if target is None:
                             iface_proc = builder.find_interface_proc(scope_id, low_fn)
                             if iface_proc is None:
@@ -3879,8 +3879,7 @@ class SemanticSolvePass(Pass):
                                        "alternate RETURN selector must be scalar INTEGER",
                                        node_id=child_id)
             elif tag == "Call":
-                call = next((record for record in builder.calls()
-                             if record.node_id == child_id and record.scope_id == scope_id), None)
+                call = calls_by_node_scope.get((child_id, scope_id))
                 if call is not None:
                     target_unit = builder.resolve_procedure_unit(scope_id, call.callee_name)
                     if target_unit is not None and target_unit.unit_kind == "Function":
@@ -4411,25 +4410,28 @@ class SemanticSolvePass(Pass):
                             node_id=child_id,
                         )
 
+        entities_by_scope: dict[ScopeID, list[BoundEntity]] = {}
+        for _ent in builder.entities():
+            if _ent.declarations:
+                entities_by_scope.setdefault(_ent.entity_id.scope, []).append(_ent)
         for unit in builder.units():
-            for decl_ent in builder.entities():
-                if decl_ent.entity_id.scope == unit.unit_scope and decl_ent.declarations:
-                    d0 = decl_ent.declarations[0]
-                    for tc in d0.type.cases:
-                        if (
-                            isinstance(tc.value, IntrinsicTypeExpr)
-                            and tc.value.category is IntrinsicCategory.CHARACTER
-                            and isinstance(tc.value.character_length, SpecificationCharacterLength)
-                        ):
-                            solve_expr_fact(tc.value.character_length.expression_node, unit.unit_scope)
+            for decl_ent in entities_by_scope.get(unit.unit_scope, ()):
+                d0 = decl_ent.declarations[0]
+                for tc in d0.type.cases:
                     if (
-                        any(isinstance(tc.value, DerivedTypeExpr) for tc in d0.type.cases)
-                        and any(rc.value.parameter for rc in d0.role.cases)
+                        isinstance(tc.value, IntrinsicTypeExpr)
+                        and tc.value.category is IntrinsicCategory.CHARACTER
+                        and isinstance(tc.value.character_length, SpecificationCharacterLength)
                     ):
-                        for ic in d0.initializer.cases:
-                            if isinstance(ic.value, Initializer):
-                                for init_n in ic.value.source_nodes:
-                                    solve_expr_fact(init_n, unit.unit_scope)
+                        solve_expr_fact(tc.value.character_length.expression_node, unit.unit_scope)
+                if (
+                    any(isinstance(tc.value, DerivedTypeExpr) for tc in d0.type.cases)
+                    and any(rc.value.parameter for rc in d0.role.cases)
+                ):
+                    for ic in d0.initializer.cases:
+                        if isinstance(ic.value, Initializer):
+                            for init_n in ic.value.source_nodes:
+                                solve_expr_fact(init_n, unit.unit_scope)
 
         for sf in builder.stmt_funcs():
             result_types = entity_type_gvs.get(sf.entity_id)

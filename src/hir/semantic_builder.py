@@ -230,6 +230,9 @@ _EXTERNAL_MACRO_ATOM_PREFIXES = frozenset({
 })
 
 
+_REMAP_DC_FIELDS: dict[type, tuple[str, ...]] = {}
+
+
 def _remap_guard_tree(
     guard: GuardID,
     program_index: int,
@@ -1472,6 +1475,8 @@ class SemanticBuilder:
 
     def external_file_ids(self) -> tuple[FileID, ...]:
         return tuple(sorted(self._external_file_ids, key=lambda f: repr(f.key)))
+
+    _identity_guard_programs: dict[int, bool] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self._arena = GuardArena.from_snapshot(self.guard_domain)
@@ -2946,6 +2951,14 @@ class SemanticBuilder:
         *,
         owner_guard: GuardID | None = None,
     ) -> Any:
+        if owner_guard is None:
+            is_id = self._identity_guard_programs.get(prog_idx)
+            if is_id is None:
+                gd = self._source_programs[prog_idx].guard_domain
+                is_id = not gd.atoms and not gd.unknowns
+                self._identity_guard_programs[prog_idx] = is_id
+            if is_id:
+                return value
         if value is None or isinstance(value, (str, int, float, bool, Enum)):
             return value
         if type(value) is GuardID:
@@ -2959,7 +2972,12 @@ class SemanticBuilder:
             )
         if is_dataclass(value) and not isinstance(value, type):
             changes = {}
-            for fld_name in (f.name for f in value.__dataclass_fields__.values()):
+            cls = type(value)
+            fld_names = _REMAP_DC_FIELDS.get(cls)
+            if fld_names is None:
+                fld_names = tuple(cls.__dataclass_fields__.keys())
+                _REMAP_DC_FIELDS[cls] = fld_names
+            for fld_name in fld_names:
                 old_val = getattr(value, fld_name)
                 new_val = self._remap_source_value(
                     old_val, prog_idx, owner_guard=owner_guard

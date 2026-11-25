@@ -183,6 +183,39 @@ def _parse_file_worker(finfo: dict) -> dict:
     return result
 
 
+def parse_file_to_source_program(
+    source_path: str,
+    include_dirs: list[str],
+    compiler: str,
+) -> Any | None:
+    """Preprocess and parse *source_path* directly into a validated SourceProgram."""
+    from pathlib import Path
+    from src.steps.step2_preproc import _build_preproc_file_record
+
+    finfo = _build_preproc_file_record(
+        {"id": Path(source_path).stem, "path": source_path, "flags": {}},
+        include_dirs,
+        compiler,
+    )
+    dag_data = finfo.get("source_token_dag")
+    bundle_data = finfo.get("source_event_bundle")
+    if not isinstance(dag_data, dict) or not isinstance(bundle_data, dict):
+        return None
+    dag = source_token_dag_from_data(dag_data)
+    bundle = source_event_bundle_from_data(bundle_data)
+    if dag.diagnostics:
+        return None
+    fmt = finfo.get("format", "")
+    if fmt == "fixed":
+        is_free = False
+    elif fmt == "free":
+        is_free = True
+    else:
+        is_free = source_path.endswith((".f90", ".F90", ".f95", ".F95", ".f03", ".F03", ".f08", ".F08"))
+    syntax_program = parse_token_dag(dag, source_path=source_path, free_format=is_free)
+    return build_source_program(syntax_program, bundle, dag)
+
+
 def _source_syntax_references(
     data: dict[str, Any],
     native_slot_sources: list[tuple[Any, Any]] | None = None,
@@ -425,24 +458,45 @@ def _source_syntax_references(
         }
         native_list_owner_refs.append((slot.slot.owner, reference))
 
+    owned_by_id: dict[int, list[tuple[Any, str, tuple[str | int, ...], dict[str, Any]]]] = {}
+    for _entry_o in native_owned_node_refs:
+        owned_by_id.setdefault(id(_entry_o[0]), []).append(_entry_o)
+    list_by_id: dict[int, list[tuple[Any, dict[str, Any]]]] = {}
+    for _entry_l in native_list_owner_refs:
+        list_by_id.setdefault(id(_entry_l[0]), []).append(_entry_l)
+    field_cand_by_id: dict[int, list[tuple[Any, dict[str, Any], str | None]]] = {}
+    for _entry_fc in native_field_ref_candidates:
+        field_cand_by_id.setdefault(id(_entry_fc[0]), []).append(_entry_fc)
+    iface_by_id: dict[int, list[tuple[Any, dict[str, Any]]]] = {}
+    for _entry_if in native_interface_site_refs:
+        iface_by_id.setdefault(id(_entry_if[0]), []).append(_entry_if)
+    native_by_id: dict[int, list[tuple[Any, dict[str, Any]]]] = {}
+    for _entry_n in native_references:
+        native_by_id.setdefault(id(_entry_n[0]), []).append(_entry_n)
+    sel_owner_by_id: dict[int, list[tuple[Any, str | None, dict[str, Any]]]] = {}
+    for _entry_so in native_selector_owner_refs:
+        sel_owner_by_id.setdefault(id(_entry_so[0]), []).append(_entry_so)
+
     def collect_visible_slot_paths(value: Any, path: tuple[str | int, ...]) -> None:
-        for owner, field_name, field_path, reference in native_owned_node_refs:
+        vid = id(value)
+        for owner, field_name, field_path, reference in owned_by_id.get(vid, ()):
             if value is owner:
                 target_path = (*path, field_name, *field_path)
                 if target_path in native_node_refs:
                     raise ValueError("native owned field has duplicate shell references")
                 native_node_refs[target_path] = freeze(reference["node_id"])
-        for owner, reference in native_list_owner_refs:
+        for owner, reference in list_by_id.get(vid, ()):
             if value is owner:
                 target_path = (*path, "indices")
                 if target_path in native_field_refs:
                     raise ValueError("native list field has duplicate shell owners")
                 native_field_refs[target_path] = (
                     freeze(reference["node_id"]), freeze(reference["field_key"]))
-        for owner, reference, selector_field_name in native_field_ref_candidates:
+        cand_bucket = field_cand_by_id.get(vid, ())
+        for owner, reference, selector_field_name in cand_bucket:
             if value is owner:
                 if selector_field_name is None:
-                    dynamic_refs = [entry for entry in native_field_ref_candidates
+                    dynamic_refs = [entry for entry in cand_bucket
                                     if entry[0] is owner and entry[2] is None]
                     index = next(i for i, entry in enumerate(dynamic_refs)
                                  if entry[1] is reference)
@@ -454,10 +508,11 @@ def _source_syntax_references(
                 native_field_refs[target_path] = (
                     freeze(reference["node_id"]),
                     freeze(reference["field_key"]))
-        for entry_index, (owner, reference) in enumerate(native_interface_site_refs):
+        iface_bucket = iface_by_id.get(vid, ())
+        for entry_index, (owner, reference) in enumerate(iface_bucket):
             if value is owner:
                 owner_index = sum(1 for previous_owner, _ in
-                                  native_interface_site_refs[:entry_index]
+                                  iface_bucket[:entry_index]
                                   if previous_owner is owner)
                 target_path = (*path, "native_type_selector_refs", owner_index)
                 if target_path in native_interface_ref_paths:
@@ -466,7 +521,7 @@ def _source_syntax_references(
                     freeze(reference["node_id"]),
                     freeze(reference["field_key"]),
                     freeze(reference["site_anchor"]))
-        matches = [reference for projected, reference in native_references
+        matches = [reference for projected, reference in native_by_id.get(vid, ())
                    if projected is value]
         if matches:
             if len(matches) != 1:
@@ -498,9 +553,10 @@ def _source_syntax_references(
         collect_visible_slot_paths(root, (index,))
 
     def encode(value: Any) -> Any:
+        vid = id(value)
         owned_refs = [(field_name, field_path, reference)
                       for owner, field_name, field_path, reference
-                      in native_owned_node_refs if owner is value]
+                      in owned_by_id.get(vid, ()) if owner is value]
         for field_name, field_path, reference in owned_refs:
             if is_dataclass(value) and field_name in value.__dataclass_fields__:
                 target = getattr(value, field_name)
@@ -543,7 +599,7 @@ def _source_syntax_references(
                 target[last] = reference
             else:
                 raise ValueError("native expression field path is outside its shell owner")
-        list_refs = [reference for owner, reference in native_list_owner_refs
+        list_refs = [reference for owner, reference in list_by_id.get(vid, ())
                      if owner is value]
         if list_refs:
             if len(list_refs) != 1:
@@ -556,7 +612,7 @@ def _source_syntax_references(
             else:
                 raise ValueError("native list owner has no registered shell field")
             return value
-        interface_refs = [reference for owner, reference in native_interface_site_refs
+        interface_refs = [reference for owner, reference in iface_by_id.get(vid, ())
                           if owner is value]
         if interface_refs:
             if len(interface_refs) != len({freeze(ref["site_anchor"])
@@ -564,7 +620,7 @@ def _source_syntax_references(
                 raise ValueError("interface selector owner repeats a site anchor")
             setattr(value, "native_type_selector_refs", interface_refs)
             return value
-        selector_owners = [entry for entry in native_selector_owner_refs
+        selector_owners = [entry for entry in sel_owner_by_id.get(vid, ())
                            if entry[0] is value]
         if selector_owners:
             direct_refs = [(field_name, reference)
@@ -609,7 +665,7 @@ def _source_syntax_references(
             if len(candidates) != 1:
                 raise ValueError("guarded syntax choice has no unique SourceProgram choice record")
             return candidates[0]
-        matches = [reference for projected, reference in native_references
+        matches = [reference for projected, reference in native_by_id.get(vid, ())
                    if projected is value]
         if matches:
             if len(matches) != 1:

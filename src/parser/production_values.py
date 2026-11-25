@@ -87,19 +87,17 @@ class SyntaxField:
     def __post_init__(self) -> None:
         if type(self.key) is not str or not self.key:
             raise ValueError("syntax field key must be a non-empty string")
+        vt = type(self.value)
+        if vt in _SYNTAX_BUILD_VALUE_TYPES:
+            return
         if isinstance(self.value, SelectorProductionResult):
-            if type(self.value) is not SelectorProductionResult:
+            if vt is not SelectorProductionResult:
                 raise TypeError("selector result must use the registered type")
-            expected = {
-                "kind_selector": SelectorResultKind.TYPE_KIND,
-                "length_selector": SelectorResultKind.CHARACTER_LENGTH,
-                "return_kind_selector": SelectorResultKind.TYPE_KIND,
-                "return_length_selector": SelectorResultKind.CHARACTER_LENGTH,
-            }.get(self.key)
+            expected = _SELECTOR_FIELD_KINDS.get(self.key)
             if self.value.selector is not expected:
                 raise ValueError("selector result does not match its syntax field")
-        else:
-            _require_syntax_value(self.value)
+            return
+        _require_syntax_value(self.value)
 
     def __hash__(self) -> int:
         return _iterative_syntax_hash(self)
@@ -411,6 +409,14 @@ class SelectorResultKind(Enum):
     STAR_LENGTH = "star_length"
 
 
+_SELECTOR_FIELD_KINDS: dict[str, SelectorResultKind] = {
+    "kind_selector": SelectorResultKind.TYPE_KIND,
+    "length_selector": SelectorResultKind.CHARACTER_LENGTH,
+    "return_kind_selector": SelectorResultKind.TYPE_KIND,
+    "return_length_selector": SelectorResultKind.CHARACTER_LENGTH,
+}
+
+
 @dataclass(frozen=True, slots=True)
 class SelectorProductionResult(SyntaxValue):
     """Source syntax returned by a kind or character-length selector."""
@@ -717,13 +723,17 @@ class NativeSyntaxProgram:
             _require_syntax_value(item)
 
 
+_SYNTAX_BUILD_VALUE_TYPES = frozenset((
+    SyntaxAbsent, SyntaxScalar, SyntaxSequence, SyntaxMapping, SyntaxNode, SyntaxChoice,
+    SyntaxTokenValue, SyntaxNameSyntax, NoKindSuffix, NumericKindSuffix,
+    NamedKindSuffix, NumericCharacterKindPrefix, NamedCharacterKindPrefix,
+    SyntaxActualArgumentSequence, SyntaxTypeParameterKeyword, SyntaxTypeParameter,
+    SyntaxMissingTypeParameterValue, SyntaxBoundary,
+))
+
+
 def _require_syntax_value(value: SyntaxBuildValue) -> None:
-    if type(value) not in (
-            SyntaxAbsent, SyntaxScalar, SyntaxSequence, SyntaxMapping, SyntaxNode, SyntaxChoice,
-            SyntaxTokenValue, SyntaxNameSyntax, NoKindSuffix, NumericKindSuffix,
-            NamedKindSuffix, NumericCharacterKindPrefix, NamedCharacterKindPrefix,
-            SyntaxActualArgumentSequence, SyntaxTypeParameterKeyword, SyntaxTypeParameter,
-            SyntaxMissingTypeParameterValue, SyntaxBoundary):
+    if type(value) not in _SYNTAX_BUILD_VALUE_TYPES:
         raise TypeError("unregistered syntax build value")
 
 

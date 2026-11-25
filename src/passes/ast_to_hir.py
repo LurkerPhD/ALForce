@@ -561,11 +561,17 @@ class FortranASTToHIRPass(Pass):
         return ext_programs, ext_paths, ext_fids
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        self._dc = DiagnosticCollector()
+        self._ctx = ctx
+        try:
+            return self._run_with_ctx(ctx, input_data)
+        finally:
+            self._ctx = None  # type: ignore[assignment]
+
+    def _run_with_ctx(self, ctx: PassContext, input_data: dict) -> PassResult:
         from src.abi.target import AbiTarget
         from src.hir.source_program_builder import source_program_from_data
 
-        self._dc = DiagnosticCollector()
-        self._ctx = ctx
         self._assoc_scopes = []
         all_units: List[HirUnit] = []
         decoded_programs: List[Any] = []

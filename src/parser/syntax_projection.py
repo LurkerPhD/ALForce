@@ -607,8 +607,80 @@ def _project_value(
             children = results[-count:] if count else []
             if count:
                 del results[-count:]
-            if kind == "sequence":
-                projected: Any = children
+            projected: Any
+            if kind == "binop":
+                node_obj, op_s = metadata
+                bin_p = BinaryOp(op=op_s, left=children[0], right=children[1])
+                if node_obj.source_tokens:
+                    first_span = node_obj.source_tokens[0].origin.source_span
+                    bin_p.line = first_span.start_line
+                    bin_p.col = first_span.start_column
+                if slot_sink is not None and not in_expr:
+                    slot_sink("expr", bin_p, node_obj, active_guard, active_arm_path, None, None)
+                projected = bin_p
+            elif kind == "unaryop":
+                node_obj, op_s = metadata
+                un_p = UnaryOp(op=op_s, operand=children[0])
+                if node_obj.source_tokens:
+                    first_span = node_obj.source_tokens[0].origin.source_span
+                    un_p.line = first_span.start_line
+                    un_p.col = first_span.start_column
+                if slot_sink is not None and not in_expr:
+                    slot_sink("expr", un_p, node_obj, active_guard, active_arm_path, None, None)
+                projected = un_p
+            elif kind == "arrayref":
+                node_obj, name_s, idx_seq = metadata
+                args, _kw, _pa, _bv = children[0]
+                ar_p = ArrayRef(name=name_s, indices=args)
+                if node_obj.source_tokens:
+                    first_span = node_obj.source_tokens[0].origin.source_span
+                    ar_p.line = first_span.start_line
+                    ar_p.col = first_span.start_column
+                if slot_sink is not None and not in_expr and id(node_obj) not in lhs_member_array_ids:
+                    slot_sink(
+                        "expr_list", ar_p.indices, idx_seq,
+                        active_guard, active_arm_path, ar_p, "indices",
+                    )
+                projected = ar_p
+            elif kind == "funccall":
+                node_obj, name_s = metadata
+                args, kw, parens, _bv = children[0]
+                fc_p = FunctionCall(
+                    name=name_s, args=args, keyword_args=kw, paren_args=parens)
+                if node_obj.source_tokens:
+                    first_span = node_obj.source_tokens[0].origin.source_span
+                    fc_p.line = first_span.start_line
+                    fc_p.col = first_span.start_column
+                if slot_sink is not None and not in_expr:
+                    slot_sink("expr", fc_p, node_obj, active_guard, active_arm_path, None, None)
+                projected = fc_p
+            elif kind == "assign":
+                node_obj, is_assign_s = metadata
+                asg_p = Assignment(
+                    target=children[0], value=children[1], is_assign_stmt=is_assign_s,
+                    source_file=source_file,
+                )
+                if node_obj.source_tokens:
+                    first_span = node_obj.source_tokens[0].origin.source_span
+                    asg_p.line = first_span.start_line
+                    asg_p.col = first_span.start_column
+                if source_file and not asg_p.line:
+                    asg_p.line = 1
+                projected = asg_p
+            elif kind == "varinfo":
+                node_obj, name_s, char_len_v, dim_seq = metadata
+                vi_p = VariableInfo(
+                    name=name_s, dimension=children[0], initial_value=children[1],
+                    char_len=char_len_v, fortran_type=None,
+                )
+                if slot_sink is not None and not in_expr and type(dim_seq) is SyntaxSequence and vi_p.dimension:
+                    _project_dim_slots(
+                        dim_seq, vi_p.dimension, vi_p, "dimension", (),
+                        slot_sink, active_guard, active_arm_path, source_file,
+                    )
+                projected = vi_p
+            elif kind == "sequence":
+                projected = children
             elif kind == "mapping":
                 projected = dict(zip(metadata, children))
             elif kind == "selector":
@@ -1232,6 +1304,81 @@ def _project_value(
                         if slot_sink is not None and not in_expr:
                             slot_sink("expr", projected_lit, current, active_guard, active_arm_path, None, None)
                     results.append(projected_lit)
+                    continue
+            if sc is SourceSyntaxClass.BINARYOP and len(current.fields) == 3:
+                f0, f1, f2 = current.fields
+                if (f0.key == "op" and f1.key == "left" and f2.key == "right"
+                        and type(f0.value) is SyntaxScalar):
+                    work.append((current, allow_choice, True,
+                                 ("binop", 2, (current, f0.value.value)), in_expr))
+                    work.append((f2.value, allow_choice, False, None, True))
+                    work.append((f1.value, allow_choice, False, None, True))
+                    continue
+            if sc is SourceSyntaxClass.UNARYOP and len(current.fields) == 2:
+                f0, f1 = current.fields
+                if (f0.key == "op" and f1.key == "operand"
+                        and type(f0.value) is SyntaxScalar):
+                    work.append((current, allow_choice, True,
+                                 ("unaryop", 1, (current, f0.value.value)), in_expr))
+                    work.append((f1.value, allow_choice, False, None, True))
+                    continue
+            if sc is SourceSyntaxClass.ARRAYREF and len(current.fields) == 2:
+                f0, f1 = current.fields
+                if (f0.key == "name" and f1.key == "indices"
+                        and type(f0.value) is SyntaxScalar
+                        and type(f1.value) is SyntaxActualArgumentSequence):
+                    work.append((current, allow_choice, True,
+                                 ("arrayref", 1, (current, f0.value.value, f1.value)), in_expr))
+                    work.append((f1.value, True, False, None, True))
+                    continue
+            if sc is SourceSyntaxClass.FUNCTIONCALL and len(current.fields) == 4:
+                f0, f1, f2, f3 = current.fields
+                if (f0.key == "name" and f1.key == "args"
+                        and f2.key == "keyword_args" and f3.key == "paren_args"
+                        and type(f0.value) is SyntaxScalar
+                        and type(f1.value) is SyntaxActualArgumentSequence):
+                    work.append((current, allow_choice, True,
+                                 ("funccall", 1, (current, f0.value.value)), in_expr))
+                    work.append((f1.value, False, False, None, True))
+                    continue
+            if sc is SourceSyntaxClass.ASSIGNMENT and len(current.fields) == 3:
+                f0, f1, f2 = current.fields
+                if (f0.key == "target" and f1.key == "value" and f2.key == "is_assign_stmt"
+                        and type(f1.value) is not SyntaxChoice
+                        and type(f2.value) is SyntaxScalar):
+                    tgt = f0.value
+                    if (type(tgt) is SyntaxNode
+                            and tgt.syntax_class in (SourceSyntaxClass.ARRAYREF, SourceSyntaxClass.MEMBERARRAYREF)):
+                        lhs_member_array_ids.add(id(tgt))
+                    tgt_in_expr = in_expr or (
+                        type(tgt) is SyntaxNode and tgt.syntax_class is SourceSyntaxClass.IDENTIFIER)
+                    work.append((current, allow_choice, True,
+                                 ("assign", 2, (current, f2.value.value)), in_expr))
+                    work.append((f1.value, allow_choice, False, None, in_expr))
+                    work.append((tgt, allow_choice, False, None, tgt_in_expr))
+                    continue
+            if sc is SourceSyntaxClass.VARIABLEINFO and len(current.fields) == 5:
+                f0, f1, f2, f3, f4 = current.fields
+                if (f0.key == "name" and f1.key == "dimension"
+                        and f2.key == "initial_value" and f3.key == "char_len"
+                        and f4.key == "fortran_type"
+                        and type(f0.value) is SyntaxScalar
+                        and type(f3.value) is SyntaxScalar
+                        and type(f4.value) is SyntaxAbsent):
+                    if (type(f1.value) is SyntaxSequence and not f1.value.items
+                            and type(f2.value) is SyntaxAbsent
+                            and isinstance(f0.value.value, str)
+                            and isinstance(f3.value.value, int)):
+                        vi_fast = VariableInfo(
+                            name=f0.value.value, dimension=[], initial_value=None,
+                            char_len=f3.value.value, fortran_type=None,
+                        )
+                        results.append(vi_fast)
+                        continue
+                    work.append((current, allow_choice, True,
+                                 ("varinfo", 2, (current, f0.value.value, f3.value.value, f1.value)), in_expr))
+                    work.append((f2.value, allow_choice, False, None, in_expr))
+                    work.append((f1.value, allow_choice, False, None, True))
                     continue
             if sc is SourceSyntaxClass.MEMBERARRAYREF:
                 fields = {field.key: field.value for field in current.fields}

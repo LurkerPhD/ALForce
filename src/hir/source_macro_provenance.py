@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
+import weakref
 from collections.abc import Iterator, Mapping
 
 from src.hir.guards import GuardArena, Proof
@@ -59,16 +59,11 @@ def canonical_normalized_dag(
     return expected
 
 
-_ATTESTED_DAGS: OrderedDict[int, SourceTokenDAG] = OrderedDict()
-_ATTESTED_DAGS_MAX = 64
+_ATTESTED_DAGS: weakref.WeakValueDictionary[int, SourceTokenDAG] = weakref.WeakValueDictionary()
 
 
 def _register_attested_dag(dag: SourceTokenDAG) -> None:
-    key = id(dag)
-    _ATTESTED_DAGS[key] = dag
-    _ATTESTED_DAGS.move_to_end(key)
-    while len(_ATTESTED_DAGS) > _ATTESTED_DAGS_MAX:
-        _ATTESTED_DAGS.popitem(last=False)
+    _ATTESTED_DAGS[id(dag)] = dag
 
 
 def validate_token_dag_sequence(dag: SourceTokenDAG) -> None:

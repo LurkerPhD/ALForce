@@ -9,7 +9,12 @@ from typing import Any, cast
 from src.hir.semantic_values import GuardID
 from src.hir.source_model import SourceSyntaxClass
 from src.lexer.lexer import TokenKind
-from src.parser.expression_kernel import ExpressionKernel, _call_expression, _node
+from src.parser.expression_kernel import (
+    ExpressionKernel,
+    _call_expression,
+    _node,
+    _try_read_simple_expr,
+)
 from src.parser.production_cursor import BranchCursor, CanonicalTokenChoice, ReadToken
 from src.parser.production_machine import (
     CallProductionEffect,
@@ -131,6 +136,115 @@ _ATTRIBUTE_STATEMENTS = frozenset({
 _UNIT_END_WORDS = frozenset({
     "END", "ENDPROGRAM", "ENDSUBROUTINE", "ENDFUNCTION", "ENDMODULE", "ENDSUBMODULE", "ENDBLOCKDATA", "ENDPROCEDURE",
 })
+
+
+def _try_read_simple_dims(
+    cur: BranchCursor,
+) -> tuple[tuple[SyntaxBuildValue, ...], BranchCursor] | None:
+    """Parse `(d1, d2, ...)` after `(` when all bounds are simple non-choice expressions."""
+    dims: list[SyntaxBuildValue] = []
+    while True:
+        tok = cur.peek()
+        if tok is None or isinstance(tok, CanonicalTokenChoice):
+            return None
+        if tok.kind is TokenKind.OPERATOR and tok.value == "*":
+            _, after_star = cur.advance()
+            sep = after_star.peek()
+            if isinstance(sep, ReadToken) and sep.kind is TokenKind.DELIMITER and sep.value in (",", ")"):
+                dims.append(SyntaxScalar("*"))
+                if sep.value == ")":
+                    _, after_close = after_star.advance()
+                    return tuple(dims), after_close
+                _, cur = after_star.advance()
+                continue
+            return None
+        if tok.kind is TokenKind.DELIMITER and tok.value == ":":
+            _, after_col = cur.advance()
+            hi_tok = after_col.peek()
+            if hi_tok is None or isinstance(hi_tok, CanonicalTokenChoice):
+                return None
+            if hi_tok.kind is TokenKind.DELIMITER and hi_tok.value in (",", ")"):
+                dims.append(SyntaxScalar(":"))
+                if hi_tok.value == ")":
+                    _, after_close = after_col.advance()
+                    return tuple(dims), after_close
+                _, cur = after_col.advance()
+                continue
+            if hi_tok.kind is TokenKind.OPERATOR and hi_tok.value == "*":
+                _, after_star = after_col.advance()
+                sep = after_star.peek()
+                if isinstance(sep, ReadToken) and sep.kind is TokenKind.DELIMITER and sep.value in (",", ")"):
+                    dims.append(SyntaxSequence((SyntaxScalar(1), SyntaxScalar("*"))))
+                    if sep.value == ")":
+                        _, after_close = after_star.advance()
+                        return tuple(dims), after_close
+                    _, cur = after_star.advance()
+                    continue
+                return None
+            hi_res = _try_read_simple_expr(after_col)
+            if hi_res is None:
+                return None
+            hi_expr, after_hi = hi_res
+            sep = after_hi.peek()
+            if isinstance(sep, ReadToken) and sep.kind is TokenKind.DELIMITER and sep.value in (",", ")"):
+                dims.append(SyntaxSequence((SyntaxScalar(1), hi_expr)))
+                if sep.value == ")":
+                    _, after_close = after_hi.advance()
+                    return tuple(dims), after_close
+                _, cur = after_hi.advance()
+                continue
+            return None
+        lo_res = _try_read_simple_expr(cur)
+        if lo_res is None:
+            return None
+        lo_expr, after_lo = lo_res
+        sep = after_lo.peek()
+        if sep is None or isinstance(sep, CanonicalTokenChoice):
+            return None
+        if sep.kind is TokenKind.DELIMITER and sep.value == ":":
+            _, after_col = after_lo.advance()
+            hi_tok = after_col.peek()
+            if hi_tok is None or isinstance(hi_tok, CanonicalTokenChoice):
+                return None
+            if hi_tok.kind is TokenKind.DELIMITER and hi_tok.value in (",", ")"):
+                dims.append(SyntaxSequence((lo_expr, SyntaxScalar(":"))))
+                if hi_tok.value == ")":
+                    _, after_close = after_col.advance()
+                    return tuple(dims), after_close
+                _, cur = after_col.advance()
+                continue
+            if hi_tok.kind is TokenKind.OPERATOR and hi_tok.value == "*":
+                _, after_star = after_col.advance()
+                sep2 = after_star.peek()
+                if isinstance(sep2, ReadToken) and sep2.kind is TokenKind.DELIMITER and sep2.value in (",", ")"):
+                    dims.append(SyntaxSequence((lo_expr, SyntaxScalar("*"))))
+                    if sep2.value == ")":
+                        _, after_close = after_star.advance()
+                        return tuple(dims), after_close
+                    _, cur = after_star.advance()
+                    continue
+                return None
+            hi_res = _try_read_simple_expr(after_col)
+            if hi_res is None:
+                return None
+            hi_expr, after_hi = hi_res
+            sep2 = after_hi.peek()
+            if isinstance(sep2, ReadToken) and sep2.kind is TokenKind.DELIMITER and sep2.value in (",", ")"):
+                dims.append(SyntaxSequence((lo_expr, hi_expr)))
+                if sep2.value == ")":
+                    _, after_close = after_hi.advance()
+                    return tuple(dims), after_close
+                _, cur = after_hi.advance()
+                continue
+            return None
+        if sep.kind is TokenKind.DELIMITER and sep.value in (",", ")"):
+            dims.append(lo_expr)
+            if sep.value == ")":
+                _, after_close = after_lo.advance()
+                return tuple(dims), after_close
+            _, cur = after_lo.advance()
+            continue
+        return None
 
 
 def _consume_eols(cur: BranchCursor) -> BranchCursor:
@@ -867,22 +981,86 @@ class UnitKernel:
             if obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER):
                 w = obs.value.upper()
                 if w == "USE":
+                    _, after_use = item.cursor.advance()
+                    t1 = after_use.peek()
+                    if isinstance(t1, ReadToken) and t1.kind in (TokenKind.DELIMITER, TokenKind.OPERATOR) and t1.value in ("::", ":"):
+                        _, after_use = after_use.advance()
+                        t1 = after_use.peek()
+                    if isinstance(t1, ReadToken) and t1.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                        _, after_mod = after_use.advance()
+                        t2 = after_mod.peek()
+                        if t2 is None or (isinstance(t2, ReadToken) and (
+                                t2.kind in (TokenKind.EOL, TokenKind.EOF)
+                                or (t2.kind is TokenKind.DELIMITER and t2.value == ";"))):
+                            return _stmt_result(_node_stmt(
+                                SourceSyntaxClass.USESTMT,
+                                (
+                                    SyntaxField("module_name", SyntaxScalar(t1.value.upper())),
+                                    SyntaxField("only_flag", SyntaxScalar(False)),
+                                    SyntaxField("rename_pairs", SyntaxSequence(())),
+                                    SyntaxField("module_nature", SyntaxScalar("")),
+                                ),
+                                label=frame.stmt_label,
+                            ), cursor=after_mod)
                     return ContinueProductionEffect(frame.evolve(phase=DeclarationPhase.USE_STMT))
                 if w in ("PUBLIC", "PRIVATE"):
+                    _, after_acc = item.cursor.advance()
+                    t1 = after_acc.peek()
+                    if t1 is None or (isinstance(t1, ReadToken) and (
+                            t1.kind in (TokenKind.EOL, TokenKind.EOF)
+                            or (t1.kind is TokenKind.DELIMITER and t1.value == ";"))):
+                        return _stmt_result(_node_stmt(
+                            SourceSyntaxClass.ACCESSIBILITYSTMT,
+                            (
+                                SyntaxField("access", SyntaxScalar(w)),
+                                SyntaxField("names", SyntaxSequence(())),
+                            ),
+                            label=frame.stmt_label,
+                        ), cursor=after_acc)
                     return ContinueProductionEffect(frame.evolve(
                         phase=DeclarationPhase.ACCESS_STMT, decl_kind=w))
                 if w == "IMPORT":
                     return ContinueProductionEffect(frame.evolve(phase=DeclarationPhase.IMPORT_STMT))
                 if w == "IMPLICIT":
+                    _, after_imp = item.cursor.advance()
+                    t1 = after_imp.peek()
+                    if (isinstance(t1, ReadToken)
+                            and t1.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+                            and t1.value.upper() == "NONE"):
+                        _, after_none = after_imp.advance()
+                        t2 = after_none.peek()
+                        if t2 is None or (isinstance(t2, ReadToken) and (
+                                t2.kind in (TokenKind.EOL, TokenKind.EOF)
+                                or (t2.kind is TokenKind.DELIMITER and t2.value == ";"))):
+                            return _stmt_result(_implicit_node(frame.evolve(
+                                decl_kind="IMPLICIT", impl_stage="NONE")), cursor=after_none)
                     return ContinueProductionEffect(frame.evolve(
                         phase=DeclarationPhase.IMPLICIT_STMT, decl_kind="IMPLICIT"))
                 if w in _ATTRIBUTE_STATEMENTS:
+                    if w != "INTENT":
+                        _, after_kw = item.cursor.advance()
+                        t1 = after_kw.peek()
+                        if isinstance(t1, ReadToken) and t1.kind is TokenKind.DELIMITER and t1.value == "::":
+                            _, after_kw = after_kw.advance()
+                        return ContinueProductionEffect(frame.evolve(
+                            phase=DeclarationPhase.VAR_LIST, decl_kind=w, var_type="",
+                            attributes=(w,)), cursor=after_kw)
                     return ContinueProductionEffect(frame.evolve(
                         phase=DeclarationPhase.SPEC_STMT, decl_kind=w, var_type="",
                         attributes=(() if w == "INTENT" else (w,))))
                 if w in ("PARAMETER", "DIMENSION", "COMMON", "EQUIVALENCE", "SAVE",
                          "EXTERNAL", "INTRINSIC", "NAMELIST", "DATA"):
                     vt_spec = "" if w == "DIMENSION" else w
+                    if w in ("PARAMETER", "DIMENSION", "EXTERNAL", "INTRINSIC"):
+                        _, after_kw = item.cursor.advance()
+                        t1 = after_kw.peek()
+                        if w == "PARAMETER" and isinstance(t1, ReadToken) and t1.kind is TokenKind.DELIMITER and t1.value == "(":
+                            _, after_kw = after_kw.advance()
+                        elif isinstance(t1, ReadToken) and t1.kind is TokenKind.DELIMITER and t1.value == "::":
+                            _, after_kw = after_kw.advance()
+                        return ContinueProductionEffect(frame.evolve(
+                            phase=DeclarationPhase.VAR_LIST, decl_kind=w, var_type=vt_spec),
+                            cursor=after_kw)
                     return ContinueProductionEffect(frame.evolve(
                         phase=DeclarationPhase.SPEC_STMT, decl_kind=w, var_type=vt_spec))
                 if w.startswith("DIMENSION") and len(w) > 9:
@@ -1358,22 +1536,55 @@ class UnitKernel:
                         vname = tok.value.lower() if lowered else tok.value
                         _, after_name = cur.advance()
                         nxt = after_name.peek()
-                        if nxt is None or (not isinstance(nxt, CanonicalTokenChoice) and (
-                                nxt.kind in (TokenKind.EOL, TokenKind.EOF)
-                                or (nxt.kind is TokenKind.DELIMITER and nxt.value in (",", ";")))):
+                        item_cur = after_name
+                        item_nxt = nxt
+                        item_dims_val = decl_dims_seq
+                        item_init_val: SyntaxBuildValue = SyntaxAbsent()
+                        if not isinstance(item_nxt, CanonicalTokenChoice) and item_nxt is not None and item_nxt.kind is TokenKind.DELIMITER and item_nxt.value == "(":
+                            _, after_dim_open = item_cur.advance()
+                            dims_res = _try_read_simple_dims(after_dim_open)
+                            if dims_res is not None:
+                                parsed_dims, after_dim_close = dims_res
+                                item_dims_val = SyntaxSequence(tuple(
+                                    d if type(d) is SyntaxSequence else SyntaxSequence((d,))
+                                    for d in parsed_dims
+                                ))
+                                item_cur = after_dim_close
+                                item_nxt = item_cur.peek()
+                        if (isinstance(item_nxt, ReadToken)
+                                and item_nxt.kind is TokenKind.OPERATOR and item_nxt.value == "="):
+                            _, after_eq = item_cur.advance()
+                            after_eq_tok = after_eq.peek()
+                            if not (isinstance(after_eq_tok, ReadToken)
+                                    and after_eq_tok.kind is TokenKind.OPERATOR and after_eq_tok.value == ">"):
+                                init_res = _try_read_simple_expr(after_eq)
+                                if init_res is not None:
+                                    init_expr, after_init = init_res
+                                    after_init_tok = after_init.peek()
+                                    if after_init_tok is None or (isinstance(after_init_tok, ReadToken) and (
+                                            after_init_tok.kind in (TokenKind.EOL, TokenKind.EOF)
+                                            or (after_init_tok.kind is TokenKind.DELIMITER and after_init_tok.value in (",", ";", ")")))):
+                                        item_init_val = init_expr
+                                        item_cur = after_init
+                                        item_nxt = after_init_tok
+                        if item_nxt is None or (not isinstance(item_nxt, CanonicalTokenChoice) and (
+                                item_nxt.kind in (TokenKind.EOL, TokenKind.EOF)
+                                or (item_nxt.kind is TokenKind.DELIMITER and item_nxt.value in (",", ";", ")")))):
                             vnode = _node(SourceSyntaxClass.VARIABLEINFO, (
                                 SyntaxField("name", SyntaxScalar(vname)),
-                                SyntaxField("dimension", decl_dims_seq),
-                                SyntaxField("initial_value", SyntaxAbsent()),
+                                SyntaxField("dimension", item_dims_val),
+                                SyntaxField("initial_value", item_init_val),
                                 SyntaxField("char_len", char_len_scalar),
                                 SyntaxField("fortran_type", SyntaxAbsent()),
                             ))
                             new_vars.append(vnode)
-                            if nxt is not None and nxt.kind is TokenKind.DELIMITER and nxt.value == ",":
-                                _, cur = after_name.advance()
+                            if isinstance(item_nxt, ReadToken) and item_nxt.kind is TokenKind.DELIMITER and item_nxt.value == ",":
+                                _, cur = item_cur.advance()
                                 continue
-                            return _decl_result(frame.evolve(variables=(*frame.variables, *new_vars)), cursor=after_name)
-                        if not isinstance(nxt, CanonicalTokenChoice) and nxt.kind is TokenKind.DELIMITER and nxt.value == "(":
+                            if isinstance(item_nxt, ReadToken) and item_nxt.kind is TokenKind.DELIMITER and item_nxt.value == ")":
+                                _, item_cur = item_cur.advance()
+                            return _decl_result(frame.evolve(variables=(*frame.variables, *new_vars)), cursor=item_cur)
+                        if isinstance(nxt, ReadToken) and nxt.kind is TokenKind.DELIMITER and nxt.value == "(":
                             _, after_open = after_name.advance()
                             dim_tok = after_open.peek()
                             dim_frame = frame.evolve(
@@ -1392,7 +1603,7 @@ class UnitKernel:
                             if isinstance(dim_tok, ReadToken) and not (dim_tok.kind is TokenKind.DELIMITER and dim_tok.value == "("):
                                 return ContinueProductionEffect(dim_frame, cursor=after_open)
                             return ContinueProductionEffect(dim_frame, cursor=after_name)
-                        if not isinstance(nxt, CanonicalTokenChoice) and nxt.kind is TokenKind.OPERATOR and nxt.value in ("=", "=>"):
+                        if isinstance(nxt, ReadToken) and nxt.kind is TokenKind.OPERATOR and nxt.value in ("=", "=>"):
                             _, after_eq = after_name.advance()
                             val_tok = after_eq.peek()
                             if nxt.value == "=" and isinstance(val_tok, ReadToken) and val_tok.kind is TokenKind.OPERATOR and val_tok.value == ">":

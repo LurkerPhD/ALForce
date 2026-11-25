@@ -1197,7 +1197,7 @@ class SourceNormalizationConfig:
     fpp: bool
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class SourceTokenDAG:
     source_id: SourceID
     items: tuple[SourceItem, ...]

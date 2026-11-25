@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Iterator, Mapping
 
 from src.hir.guards import GuardArena, Proof
@@ -58,14 +59,29 @@ def canonical_normalized_dag(
     return expected
 
 
+_ATTESTED_DAGS: OrderedDict[int, SourceTokenDAG] = OrderedDict()
+_ATTESTED_DAGS_MAX = 64
+
+
+def _register_attested_dag(dag: SourceTokenDAG) -> None:
+    key = id(dag)
+    _ATTESTED_DAGS[key] = dag
+    _ATTESTED_DAGS.move_to_end(key)
+    while len(_ATTESTED_DAGS) > _ATTESTED_DAGS_MAX:
+        _ATTESTED_DAGS.popitem(last=False)
+
+
 def validate_token_dag_sequence(dag: SourceTokenDAG) -> None:
     """Attest normalized spellings, order, guards and complete source lineage."""
+    if type(dag) is SourceTokenDAG and _ATTESTED_DAGS.get(id(dag)) is dag:
+        return
     expected = canonical_normalized_dag(dag.source_bundle, dag.normalization)
     if (dag.items != expected.items or dag.diagnostics != expected.diagnostics
             or dag.macro_invocations != expected.macro_invocations
             or dag.epoch_ids != expected.epoch_ids
             or dag.guard_domain != expected.guard_domain):
         raise ValueError("source DAG sequence differs from its independent normalized source")
+    _register_attested_dag(dag)
 
 
 def macro_invocation_key(arm: MacroExpansionArmID) -> _InvocationKey:

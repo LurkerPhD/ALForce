@@ -234,6 +234,9 @@ def _unit_body_phase_for_root(
     return SourceUnitBodyPhase.GUARDED
 
 
+_HEADER_KEYWORDS: frozenset[str] = frozenset({"subroutine", "function", "entry", "procedure"})
+
+
 @dataclass(frozen=True, slots=True)
 class _DagProjectionIndex:
     original_tokens: tuple[SourceToken, ...]
@@ -241,6 +244,7 @@ class _DagProjectionIndex:
     original_order: dict[int, int]
     duplicate_ids: frozenset[int]
     choice_index: dict[tuple[str | int, ...], list[SourceChoice]]
+    header_locations: dict[OriginID, list[tuple[tuple[object, ...], int, SourceToken]]]
 
 
 def _build_dag_projection_index(items: tuple[object, ...]) -> _DagProjectionIndex:
@@ -253,12 +257,26 @@ def _build_dag_projection_index(items: tuple[object, ...]) -> _DagProjectionInde
             duplicate_ids.add(tok_id)
         else:
             original_order[tok_id] = index
+    header_locations: dict[OriginID, list[tuple[tuple[object, ...], int, SourceToken]]] = {}
+
+    def collect_headers(sequence: tuple[object, ...]) -> None:
+        for idx, item in enumerate(sequence):
+            if isinstance(item, SourceToken):
+                if item.spelling.casefold() in _HEADER_KEYWORDS:
+                    header_locations.setdefault(item.origin, []).append(
+                        (sequence, idx, item))
+            elif isinstance(item, SourceChoice):
+                for alternative in item.alternatives:
+                    collect_headers(alternative.items)
+
+    collect_headers(items)
     return _DagProjectionIndex(
         original_tokens=original_tokens,
         original_ids=frozenset(original_order),
         original_order=original_order,
         duplicate_ids=frozenset(duplicate_ids),
         choice_index=_choice_index(items),
+        header_locations=header_locations,
     )
 
 
@@ -2031,14 +2049,14 @@ def build_source_program(
             if syntax_class is SourceSyntaxClass.SUBROUTINE
             else {"function", "entry", "procedure"})
         header_tokens = {
-            id(token): token for token in _tokens(dag.items)
-            if token.origin == inherited
-            and token.spelling.casefold() in header_keywords
+            id(tok): tok for _seq, _idx, tok in dag_index.header_locations.get(inherited, ())
+            if tok.spelling.casefold() in header_keywords
         }
         if len(header_tokens) != 1:
             raise ValueError("procedure header has no exact SourceToken identity")
         keyword = next(iter(header_tokens.values())).spelling.casefold()
-        header_groups = _dummy_header_groups(dag.items, inherited, keyword)
+        header_groups = _dummy_header_groups(
+            dag.items, inherited, keyword, header_locations=dag_index.header_locations)
         if keyword == "procedure" and not header_groups and raw_params:
             proc_name = getattr(unit, "name", "")
             if isinstance(proc_name, str) and proc_name:
@@ -2046,7 +2064,7 @@ def build_source_program(
                     "subroutine"
                     if syntax_class is SourceSyntaxClass.SUBROUTINE
                     else "function")
-                stream = tuple(_tokens(dag.items))
+                stream = source_tokens
                 folded_name = proc_name.casefold()
                 for index, candidate in enumerate(stream):
                     if candidate.spelling.casefold() != target_kw:
@@ -2077,7 +2095,8 @@ def build_source_program(
                             and prefix_words[0] != "end"
                             and "module" in prefix_words):
                         header_groups = _dummy_header_groups(
-                            dag.items, candidate.origin, target_kw)
+                            dag.items, candidate.origin, target_kw,
+                            header_locations=dag_index.header_locations)
                         if len(header_groups) == len(raw_params):
                             break
         if len(header_groups) != len(raw_params):
@@ -2602,6 +2621,8 @@ def _syntax_fields(value: object, syntax_class: SourceSyntaxClass) -> tuple[tupl
 
 def _dummy_header_groups(
     items: tuple[object, ...], header_origin: OriginID, keyword: str,
+    *,
+    header_locations: Mapping[OriginID, list[tuple[tuple[object, ...], int, SourceToken]]] | None = None,
 ) -> tuple[tuple[SourceToken, ...] | SourceChoice, ...]:
     """Return source-ordered ordinary slots and guarded field slots.
 
@@ -2622,7 +2643,14 @@ def _dummy_header_groups(
                         return found
         return None
 
-    found = find_header(items)
+    found: tuple[tuple[object, ...], int] | None = None
+    if header_locations is not None:
+        for seq, idx, tok in header_locations.get(header_origin, ()):
+            if tok.spelling.casefold() == keyword:
+                found = (seq, idx)
+                break
+    else:
+        found = find_header(items)
     if found is None:
         raise ValueError("procedure header has no exact SourceToken identity")
     sequence, header_index = found
@@ -2984,11 +3012,8 @@ def validate_source_program(
         raise ValueError("source syntax macro invocations differ from independent source provenance")
     canonical_order = tuple(_tokens(canonical_dag.items))
     canonical_tokens = frozenset(canonical_order)
-    token_positions: dict[SourceToken, list[int]] = {}
-    origin_positions: dict[OriginID, list[int]] = {}
-    for position, token in enumerate(canonical_order):
-        token_positions.setdefault(token, []).append(position)
-        origin_positions.setdefault(token.origin, []).append(position)
+    token_positions: dict[SourceToken, list[int]] | None = None
+    origin_positions: dict[OriginID, list[int]] | None = None
     conditional_arms: dict[OriginID, list[tuple[ArmID, GuardID]]] = {}
     for source_file in program.files:
         for event in source_file.events:
@@ -3006,6 +3031,12 @@ def validate_source_program(
             parameters = next((field for field in node.fields
                                if field.field_key == ("type_parameters",)), None)
             if derived is not None and parameters is not None:
+                if token_positions is None or origin_positions is None:
+                    token_positions = {}
+                    origin_positions = {}
+                    for position, token in enumerate(canonical_order):
+                        token_positions.setdefault(token, []).append(position)
+                        origin_positions.setdefault(token.origin, []).append(position)
                 name, sequence = derived.items[0], parameters.items[0]
                 assert isinstance(name, SourceNameSyntax)
                 assert isinstance(sequence, SourceSequenceValue)

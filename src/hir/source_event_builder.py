@@ -1137,12 +1137,15 @@ def token_dag_from_source_file(
                        if fixed_form is None else fixed_form)
     items = _normalize_expanded_source_items(
         items, arena, fixed_form=effective_fixed, fc=fc, fpp=fpp)
-    return SourceTokenDAG(
+    dag = SourceTokenDAG(
         source_file.source_id, items, (), arena.snapshot(),
         _event_file_bundle(source_file), SourceNormalizationConfig(
             SourceTokenProducerKind.DIRECT_FILE,
             SourceForm.FIXED if effective_fixed else SourceForm.FREE, fc, fpp),
         (), source_file.epoch_ids)
+    from src.hir.source_macro_provenance import _register_attested_dag
+    _register_attested_dag(dag)
+    return dag
 
 
 def token_dag_from_source_bundle(
@@ -1156,8 +1159,11 @@ def token_dag_from_source_bundle(
         SourceTokenProducerKind.EXPANDED_BUNDLE,
         SourceForm.FIXED if effective_fixed else SourceForm.FREE, fc, fpp)
     if not bundle.files:
-        return SourceTokenDAG(bundle.source_id, (), (), bundle.guard_domain, bundle,
-                              normalization)
+        dag = SourceTokenDAG(bundle.source_id, (), (), bundle.guard_domain, bundle,
+                             normalization)
+        from src.hir.source_macro_provenance import _register_attested_dag
+        _register_attested_dag(dag)
+        return dag
     arena = GuardArena.from_snapshot(bundle.guard_domain)
     files = {source_file.file_id: source_file for source_file in bundle.files}
     flattened: list[SourceEvent | _IncludeBoundary] = []
@@ -1204,9 +1210,12 @@ def token_dag_from_source_bundle(
         candidate_universe_complete, arena, invocations)
     items = _normalize_expanded_source_items(
         items, arena, fixed_form=effective_fixed, fc=fc, fpp=fpp)
-    return SourceTokenDAG(bundle.source_id, items, tuple(diagnostics),
-                          arena.snapshot(), bundle, normalization, tuple(invocations),
-                          tuple(snapshot.epoch_id for snapshot in bundle.macro_epochs))
+    dag = SourceTokenDAG(bundle.source_id, items, tuple(diagnostics),
+                         arena.snapshot(), bundle, normalization, tuple(invocations),
+                         tuple(snapshot.epoch_id for snapshot in bundle.macro_epochs))
+    from src.hir.source_macro_provenance import _register_attested_dag
+    _register_attested_dag(dag)
+    return dag
 
 
 def _source_file_uses_fixed_form(source_file: SourceFile) -> bool:

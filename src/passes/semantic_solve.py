@@ -487,7 +487,7 @@ class SemanticSolvePass(Pass):
                         dim.form_hint in ("assumed_size", "assumed_shape", "deferred")
                         for dim in check_arm.dim_specs):
                     dc.error("E_CONFLICT", f"VALUE conflicts with assumed shape for '{_name}'")
-                if check_arm.char_len_is_assumed and not (check_arm.is_parameter or is_dummy or is_result):
+                if check_arm.char_len_is_assumed and not (any(a.is_parameter for a in check_arms) or is_dummy or is_result):
                     cell_al = builder.mark_unsupported(
                         CellKey(check_arm.decl_node_id, "R3", "assumed_char_len"),
                         "R3",
@@ -796,6 +796,7 @@ class SemanticSolvePass(Pass):
                     hints = {dim.form_hint for dim in arm.dim_specs}
                     shape_form = (ShapeForm.EXPLICIT_SHAPE if arm.is_parameter else
                                   ShapeForm.ASSUMED_SIZE if "assumed_size" in hints else
+                                  ShapeForm.ASSUMED_RANK if "assumed_rank" in hints else
                                   ShapeForm.DEFERRED_SHAPE if ("deferred" in hints and (arm.is_allocatable or arm.is_pointer)) else
                                   ShapeForm.ASSUMED_SHAPE if hints & {"assumed_shape", "deferred"} else
                                   ShapeForm.EXPLICIT_SHAPE)
@@ -986,6 +987,21 @@ class SemanticSolvePass(Pass):
             builder.solve_cell(key, gv, domain="values")
 
         builder.solve_sccs(evaluate_param_scc)
+
+        for im_spec in builder.intrinsic_module_entities():
+            if (
+                im_spec.const_value is not None
+                and not im_spec.is_width_only
+                and builder.param_value(im_spec.entity_id) is None
+            ):
+                im_gv = make_guarded_value(
+                    arena,
+                    arena.true(),
+                    (GuardedCase(arena.true(), im_spec.const_value, ()),),
+                    kind=CoverageEvidenceKind.SCOPE_RESOLUTION,
+                    input_ids=(im_spec.entity_id,),
+                )
+                builder.set_param_value(im_spec.entity_id, im_gv)
 
         for eqrec in builder.equivalence_groups():
             eq_nodes: list[NodeID] = []
@@ -2339,21 +2355,26 @@ class SemanticSolvePass(Pass):
                         _sp_name, target, iface_proc = gen_match
                         matched_entry = entry_by_name[_sp_name][1] if _sp_name in entry_by_name else None
                     else:
-                        walk_s: ScopeID | None = scope_id
-                        while walk_s is not None:
-                            for cand_c in builder.units():
-                                if cand_c.proc_entity_id is not None and cand_c.parent_scope == walk_s and cand_c.name == low_fn:
-                                    target = cand_c
-                                    break
-                            if target is not None:
+                        for cand_c in builder.units():
+                            if cand_c.proc_entity_id is not None and cand_c.parent_scope == scope_id and cand_c.name == low_fn:
+                                target = cand_c
                                 break
-                            walk_s = builder.parent_scope_of(walk_s)
                         if target is None:
                             res_fn = builder.resolve_name_in_scope(scope_id, low_fn, guard)
                             for rc in res_fn.cases:
                                 if rc.entity_id in proc_units_by_eid:
                                     target = proc_units_by_eid[rc.entity_id]
                                     break
+                        if target is None:
+                            walk_s: ScopeID | None = builder.parent_scope_of(scope_id)
+                            while walk_s is not None:
+                                for cand_c in builder.units():
+                                    if cand_c.proc_entity_id is not None and cand_c.parent_scope == walk_s and cand_c.name == low_fn:
+                                        target = cand_c
+                                        break
+                                if target is not None:
+                                    break
+                                walk_s = builder.parent_scope_of(walk_s)
                         if target is None:
                             cand_iface = builder.find_interface_proc(scope_id, low_fn)
                             cand_ext = builder.resolve_procedure_unit(scope_id, low_fn)
@@ -2643,11 +2664,21 @@ class SemanticSolvePass(Pass):
                 return first_type, first_rank
             ref_id_sub = builder.ref_id_for_node(node_id)
             is_intr_mod_proc = False
+            canon_intr_name: str | None = None
             if ref_id_sub is not None and ref_id_sub in resolved_refs:
                 for tc_sub in resolved_refs[ref_id_sub].targets.cases:
                     im_spec = builder.intrinsic_module_entity(tc_sub.value)
                     if im_spec is not None and im_spec.kind_category == "intrinsic_proc":
                         is_intr_mod_proc = True
+                        break
+                    sub_e_arms = arms_by_entity.get(tc_sub.value, ())
+                    if (
+                        sub_e_arms
+                        and any(a.is_intrinsic for a in sub_e_arms)
+                        and not any(a.is_external or a.dim_specs for a in sub_e_arms)
+                    ):
+                        is_intr_mod_proc = True
+                        canon_intr_name = builder.entity_name(tc_sub.value).strip().upper()
                         break
             if not is_intr_mod_proc:
                 cand_arms = decls_by_key.get((scope_id, low_fn), ())
@@ -2672,7 +2703,7 @@ class SemanticSolvePass(Pass):
                 sub_items = tuple((False, aid, None, None, None) for _kw, aid in actuals)
                 return _solve_array_subscript(node, node_id, scope_id, guard, sub_items, local_types)
 
-            fn_name = raw_fn.upper()
+            fn_name = canon_intr_name or raw_fn.upper()
             if fn_name in ("ALLOCATED", "ASSOCIATED", "SAME_TYPE_AS", "EXTENDS_TYPE_OF"):
                 for _kw, aid in actuals:
                     solve_expr_fact(aid, scope_id, local_types)
@@ -2692,12 +2723,26 @@ class SemanticSolvePass(Pass):
                 arg_node = builder.source_node(actuals[0][1]) if len(actuals) == 1 else None
                 arg_path = tuple(str(part) for part in arg_node.node_id.structural_path) if arg_node is not None else ()
                 name = source_scalar_str(arg_node, "name").lower() if arg_node is not None else ""
-                arg_arms = decls_by_key.get((scope_id, name), ())
-                optional_guards = [arm.guard for arm in arg_arms if arm.is_optional]
-                covered = arena.or_(*optional_guards) if optional_guards else arena.false()
-                unit = units_by_scope.get(scope_id)
-                if (len(arg_path) < 2 or arg_path[1] != "Identifier" or unit is None
-                        or name not in unit.dummy_names or arena.implies(guard, covered) is not Proof.YES):
+                covered = arena.false()
+                if len(arg_path) >= 2 and arg_path[1] == "Identifier" and name:
+                    res_pr = builder.resolve_name_in_scope(scope_id, name, guard)
+                    opt_g_list: list[GuardID] = []
+                    for rc in res_pr.cases:
+                        owner_u = units_by_scope.get(rc.entity_id.scope)
+                        if owner_u is None:
+                            continue
+                        owner_dummies = {d.lower() for d in owner_u.dummy_names}
+                        for ent_u in owner_u.entries:
+                            owner_dummies.update(d.lower() for d in ent_u.dummy_names)
+                        ent_low = builder.entity_name(rc.entity_id).lower()
+                        if ent_low not in owner_dummies:
+                            continue
+                        for arm in arms_by_entity.get(rc.entity_id, ()):
+                            if arm.is_optional:
+                                opt_g_list.append(arena.and_(rc.guard, arm.guard))
+                    if opt_g_list:
+                        covered = arena.or_(*opt_g_list)
+                if len(arg_path) < 2 or arg_path[1] != "Identifier" or arena.implies(guard, covered) is not Proof.YES:
                     _emit_conf(CellKey(node_id, "R4", "present_argument"), "E_CONFLICT",
                                "PRESENT requires an OPTIONAL dummy argument", node_id=node_id)
                     return None

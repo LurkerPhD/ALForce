@@ -42,10 +42,16 @@ def _collect_local_entity_map(
     for (scope_id, var_name), arms in builder.scope_decls_by_key().items():
         typed_arms = [
             arm for arm in arms
-            if (not arm.is_attr_only or arm.is_procedure or arm.is_external)
+            if (not arm.is_attr_only or arm.is_procedure or arm.is_external or arm.is_intrinsic)
             and arm.var_type not in ("PARAMETER", "DIMENSION")
         ]
         if not typed_arms:
+            param_only_arms = [arm for arm in arms if arm.is_parameter]
+            if param_only_arms:
+                g_p = arena.or_(*(arm.guard for arm in param_only_arms))
+                local.setdefault(scope_id, {}).setdefault(var_name, []).append(
+                    (param_only_arms[0].entity_id, g_p)
+                )
             continue
         g = arena.or_(*(arm.guard for arm in typed_arms))
         local.setdefault(scope_id, {}).setdefault(var_name, []).append((typed_arms[0].entity_id, g))

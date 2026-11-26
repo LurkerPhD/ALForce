@@ -626,10 +626,13 @@ def _collect_interface_block(
 
 def _iter_block_body_node_ids(builder: SemanticBuilder, block_node: SourceNode) -> list[NodeID]:
     out: list[NodeID] = []
+    seen_ids: set[NodeID] = set()
 
     def walk(item: object) -> None:
         if isinstance(item, SourceChild):
-            out.append(item.node_id)
+            if item.node_id not in seen_ids:
+                seen_ids.add(item.node_id)
+                out.append(item.node_id)
         elif isinstance(item, SourceChoice):
             for alt in item.alternatives:
                 for sub in alt.items:
@@ -641,10 +644,10 @@ def _iter_block_body_node_ids(builder: SemanticBuilder, block_node: SourceNode) 
             for seq_item in item.items:
                 walk(seq_item)
 
-    from src.hir.source_model import SOURCE_CONSTRUCT_BODY_FIELDS
-    for b_fld in SOURCE_CONSTRUCT_BODY_FIELDS["BlockConstruct"]:
-        for item in source_field(block_node, b_fld):
-            walk(item)
+    unit_body_items = source_field(block_node, "unit_body")
+    body_items = unit_body_items if unit_body_items else source_field(block_node, "body")
+    for item in body_items:
+        walk(item)
     return out
 
 
@@ -1017,14 +1020,7 @@ class DeclarationCollectPass(Pass):
                                     elif sub_entry.key == "inquiry" and isinstance(sub_entry.value, SourceScalarValue):
                                         len_inq = bool(sub_entry.value.value)
                             if r_type == "CHARACTER" and k_or_l == -1 and not len_name:
-                                err = builder.mark_unsupported(
-                                    CellKey(child_id, "R3", "implicit_char_len"),
-                                    "R3",
-                                    "assumed-length IMPLICIT CHARACTER(*) is not supported in PROGRAM",
-                                    child_id,
-                                ).error
-                                dc.error("E_UNSUP", str(err))
-                                continue
+                                pass
                             builder.add_implicit_rule(
                                 CollectedImplicitRule(
                                     scope_id=target_scope,
@@ -1834,10 +1830,57 @@ class DeclarationCollectPass(Pass):
                     continue
                 name, subscripts = parts
                 assert name is not None
-                key = (unit.unit_scope, name.lower())
+                low_sf_target = name.lower()
+                key = (unit.unit_scope, low_sf_target)
                 arms = builder.scope_decls_by_key().get(key, ())
-                if any(arm.dim_specs and arena.satisfiable(arena.and_(eligible_guard, arm.guard)) is not Proof.NO
-                       for arm in arms):
+                is_declared_array = any(
+                    arm.dim_specs and arena.satisfiable(arena.and_(eligible_guard, arm.guard)) is not Proof.NO
+                    for arm in arms
+                )
+                if not is_declared_array and not arms:
+                    decls_map_sf = builder.scope_decls_by_key()
+                    use_by_scope_sf: dict[ScopeID, list[CollectedUseRecord]] = {}
+                    for ur_sf in builder.all_use_records():
+                        use_by_scope_sf.setdefault(ur_sf.scope_id, []).append(ur_sf)
+                    mod_scope_by_name_sf = {
+                        u_sf.name: u_sf.unit_scope
+                        for u_sf in builder.units()
+                        if u_sf.unit_kind == "Module"
+                    }
+                    walk_sf: ScopeID | None = unit.unit_scope
+                    while walk_sf is not None and not is_declared_array:
+                        if walk_sf != unit.unit_scope:
+                            w_arms = decls_map_sf.get((walk_sf, low_sf_target), ())
+                            if any(
+                                a.dim_specs and arena.satisfiable(arena.and_(eligible_guard, a.guard)) is not Proof.NO
+                                for a in w_arms
+                            ):
+                                is_declared_array = True
+                                break
+                            if w_arms:
+                                break
+                        for ur_sf in use_by_scope_sf.get(walk_sf, ()):
+                            if arena.satisfiable(arena.and_(eligible_guard, ur_sf.guard)) is Proof.NO:
+                                continue
+                            orig_sf_name: str | None = None
+                            if ur_sf.only_flag:
+                                for loc_n, orig_n in ur_sf.rename_pairs:
+                                    if loc_n == low_sf_target:
+                                        orig_sf_name = orig_n
+                                        break
+                            else:
+                                renamed = [orig_n for loc_n, orig_n in ur_sf.rename_pairs if loc_n == low_sf_target]
+                                orig_sf_name = renamed[0] if renamed else low_sf_target
+                            if orig_sf_name is None:
+                                continue
+                            m_scope_sf = mod_scope_by_name_sf.get(ur_sf.module_name)
+                            if m_scope_sf is not None:
+                                m_arms_sf = decls_map_sf.get((m_scope_sf, orig_sf_name), ())
+                                if any(a.dim_specs for a in m_arms_sf):
+                                    is_declared_array = True
+                                    break
+                        walk_sf = builder.parent_scope_of(walk_sf)
+                if is_declared_array:
                     executable_guard = arena.or_(executable_guard, stmt_guard)
                     continue
                 dummy_ids: list[NodeID] = []

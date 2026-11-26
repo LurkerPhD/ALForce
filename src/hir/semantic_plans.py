@@ -410,6 +410,8 @@ class ArgumentPlan:
     hidden_char_len_needed: bool = False
     needs_char_pad_temp: bool = False
     actual_is_section: bool = False
+    dummy_is_assumed_rank: bool = False
+    actual_is_assumed_size: bool = False
     procedure_actual: ProcedureActualInfo | NoProcedureActual = NoProcedureActual()
 
 

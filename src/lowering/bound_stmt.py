@@ -935,7 +935,7 @@ def _lower_declaration(
                                     lo_s = "1"
                                 if dim.lower_value.cases and dim.upper_value.cases:
                                     hi_v = int(guarded_case_value(dim.upper_value))
-                                    ext_s = str(max(0, hi_v - int(lo_s) + 1))
+                                    ext_s = str(min(2147483647, max(0, hi_v - int(lo_s) + 1)))
                                 else:
                                     if dim.upper_value.cases:
                                         hi_s = str(int(guarded_case_value(dim.upper_value)))
@@ -950,7 +950,10 @@ def _lower_declaration(
                                         ).render()
                                     else:
                                         hi_s = "0"
-                                    ext_s = f"std::max<int>(0, static_cast<int>(({hi_s}) - ({lo_s}) + 1))"
+                                    ext_s = (
+                                        f"static_cast<int>(std::max<long long>(0LL, std::min<long long>(2147483647LL, "
+                                        f"static_cast<long long>({hi_s}) - static_cast<long long>({lo_s}) + 1LL)))"
+                                    )
                                 dyn_exts.append(ext_s)
                                 dyn_lbs.append(lo_s)
                             cpp_t = replace(

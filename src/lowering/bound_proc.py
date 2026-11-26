@@ -87,12 +87,44 @@ def _array_dimensions(
         if missing_upper:
             extent = CppLiteral(value='1')
         elif isinstance(lower, CppLiteral) and lower.value == '1':
-            extent = upper
+            if isinstance(upper, CppLiteral):
+                extent = CppLiteral(value=str(min(2147483647, max(0, int(upper.value)))))
+            else:
+                extent = CppFunctionCall(
+                    name='std::max<long long>',
+                    args=[
+                        CppLiteral(value='0LL'),
+                        CppFunctionCall(
+                            name='std::min<long long>',
+                            args=[
+                                CppLiteral(value='2147483647LL'),
+                                CppStaticCast(target_type='long long', inner=upper),
+                            ],
+                        ),
+                    ],
+                )
         elif isinstance(upper, CppLiteral) and isinstance(lower, CppLiteral):
-            extent = CppLiteral(value=str(max(0, int(upper.value) - int(lower.value) + 1)))
+            extent = CppLiteral(value=str(min(2147483647, max(0, int(upper.value) - int(lower.value) + 1))))
         else:
-            extent = CppBinaryOp(left=CppBinaryOp(left=upper, op=' - ', right=lower),
-                                 op=' + ', right=CppLiteral(value='1'))
+            raw_extent = CppBinaryOp(
+                left=CppBinaryOp(
+                    left=CppStaticCast(target_type='long long', inner=upper),
+                    op=' - ',
+                    right=CppStaticCast(target_type='long long', inner=lower),
+                ),
+                op=' + ',
+                right=CppLiteral(value='1LL'),
+            )
+            extent = CppFunctionCall(
+                name='std::max<long long>',
+                args=[
+                    CppLiteral(value='0LL'),
+                    CppFunctionCall(
+                        name='std::min<long long>',
+                        args=[CppLiteral(value='2147483647LL'), raw_extent],
+                    ),
+                ],
+            )
         extents.append(CppStaticCast(target_type='int', inner=extent))
         lower_bounds.append(CppStaticCast(target_type='int', inner=lower))
     return extents, lower_bounds
@@ -113,7 +145,8 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                           entry_name: str = '',
                           hoisted_save_entities: Mapping[EntityID, str] | None = None,
                           hoisted_equiv_buffers: Mapping[object, str] | None = None,
-                          skip_body: bool = False) -> CppFunction:
+                          skip_body: bool = False,
+                          parent_optional: OptionalBindings | None = None) -> CppFunction:
     """Lower one external procedure (or ENTRY point) from its sealed semantic plans."""
     unit = program.node(unit_node_id).syntax.source
     unit_name = entry_name or source_scalar_str(unit, 'name').lower()
@@ -126,7 +159,14 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
     spec: list[CppStatement] = []
     execution: list[CppStatement] = []
     emitted: set[EntityID] = set()
-    optional = OptionalBindings()
+    optional = (
+        OptionalBindings(
+            dict(parent_optional.optional_value_flags),
+            dict(parent_optional.optional_ptr_names),
+        )
+        if parent_optional is not None
+        else OptionalBindings()
+    )
     from src.lowering.bound_guards import guarded_function, guarded_parameter, guarded_statements
     if _selected_result is None:
         grouped: dict[object, GuardID] = {}
@@ -423,7 +463,10 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                     elif isinstance(shape, ShapeSpec):
                         rank = len(shape.dimensions)
                         elem = emit_type(cpp_type)
-                        desc = any(c.value is ShapeForm.ASSUMED_SHAPE for c in shape.form.cases)
+                        desc = any(
+                            c.value in (ShapeForm.ASSUMED_SHAPE, ShapeForm.ASSUMED_RANK)
+                            for c in shape.form.cases
+                        )
                         extents, lbs = _array_dimensions(program, shape, int_width, real_width)
                         if isinstance(cpp_type, CppStringType):
                             view = fstrs_view_type_name()
@@ -801,7 +844,11 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             (sf.guard, [lower_bound_stmt_func_decl(program, arena, sf, int_width, real_width, optional)]),
             (arena.and_(domain, arena.not_(sf.guard)), []),
         ]))
-    stmt_funcs.extend(lower_bound_internal_lambdas(program, arena, unit_node_id, int_width, real_width, source_path))
+    stmt_funcs.extend(
+        lower_bound_internal_lambdas(
+            program, arena, unit_node_id, int_width, real_width, source_path, parent_optional=optional
+        )
+    )
     if return_name is not None:
         execution.append(CppReturn(value=return_name, value_expr=CppVariableRef(name=return_name)))
     elif active_plan.alternate_return_count:
@@ -830,6 +877,8 @@ def lower_bound_internal_lambdas(
     int_width: int,
     real_width: int,
     source_path: str,
+    *,
+    parent_optional: OptionalBindings | None = None,
 ) -> list[CppStatement]:
     """Lower internal CONTAINS procedures as capturing C++ lambdas."""
     from src.cpp_ir.nodes import CppLambda
@@ -973,7 +1022,9 @@ def lower_bound_internal_lambdas(
     fwd_decls: list[CppStatement] = []
     defs: list[CppStatement] = []
     for cid, proc in ordered_entries:
-        fn = lower_bound_procedure(program, arena, cid, proc, int_width, real_width, source_path)
+        fn = lower_bound_procedure(
+            program, arena, cid, proc, int_width, real_width, source_path, parent_optional=parent_optional
+        )
         lname = program.single_name_for(proc.procedure).emitted_name
         use_std_fn = bool(proc.is_recursive_internal or cid in need_fwd)
         if use_std_fn:

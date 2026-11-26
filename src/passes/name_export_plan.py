@@ -230,6 +230,23 @@ class NameExportPlanPass(Pass):
                 if isinstance(target, BoundProcedureTarget) and target.entity.scope.file_id != c_scope.file_id:
                     call_header_deps_by_scope.setdefault(c_scope, set()).add(target.entity.scope.file_id)
 
+        ref_header_deps_by_scope: dict[ScopeID, set[FileID]] = {}
+        for ref_id, bref in builder.references():
+            r_scope: ScopeID | None = ref_id.owner
+            while r_scope is not None and r_scope not in units_by_scope:
+                r_scope = builder.parent_scope_of(r_scope)
+            if r_scope is None:
+                continue
+            for tc in bref.targets.cases:
+                if tc.value.kind is EntityKind.SYNTHETIC:
+                    continue
+                tgt_fid = tc.value.scope.file_id
+                if tgt_fid != r_scope.file_id:
+                    walk_dep: ScopeID | None = r_scope
+                    while walk_dep is not None:
+                        ref_header_deps_by_scope.setdefault(walk_dep, set()).add(tgt_fid)
+                        walk_dep = builder.parent_scope_of(walk_dep)
+
         for unit in builder.units():
             unit_guard = builder.node_guard(unit.unit_node_id)
             proc = procedures.get(unit.proc_entity_id)
@@ -238,16 +255,21 @@ class NameExportPlanPass(Pass):
                 PlanFamily.EXPORT,
             )
             header_deps = set(call_header_deps_by_scope.get(unit.unit_scope, ()))
-            header_deps.discard(unit.file_id)
-            for dep_scope in builder.module_dependencies(unit.unit_scope):
+            header_deps.update(ref_header_deps_by_scope.get(unit.unit_scope, ()))
+            dep_queue = list(builder.module_dependencies(unit.unit_scope))
+            for blk in builder.blocks_in_scope(unit.unit_scope):
+                dep_queue.extend(builder.module_dependencies(blk.block_scope))
+            seen_mod_deps: set[ScopeID] = set()
+            while dep_queue:
+                dep_scope = dep_queue.pop(0)
+                if dep_scope in seen_mod_deps:
+                    continue
+                seen_mod_deps.add(dep_scope)
                 dep_unit = units_by_scope.get(dep_scope)
                 if dep_unit is not None and dep_unit.file_id != unit.file_id:
                     header_deps.add(dep_unit.file_id)
-            for blk in builder.blocks_in_scope(unit.unit_scope):
-                for dep_scope in builder.module_dependencies(blk.block_scope):
-                    dep_unit = units_by_scope.get(dep_scope)
-                    if dep_unit is not None and dep_unit.file_id != unit.file_id:
-                        header_deps.add(dep_unit.file_id)
+                dep_queue.extend(builder.module_dependencies(dep_scope))
+            header_deps.discard(unit.file_id)
             for ent_id in unit_decls.get(unit.unit_scope, ()):
                 for bdecl in builder.bound_declarations(ent_id):
                     for tc in bdecl.type.cases:

@@ -244,7 +244,7 @@ class OperationPlanPass(Pass):
                             and (c.guard == true_guard or arena.satisfiable(c.guard) is not Proof.NO)
                         ]
                         d_flag = any(
-                            any(form.value is ShapeForm.ASSUMED_SHAPE for form in shape.form.cases)
+                            any(form.value in (ShapeForm.ASSUMED_SHAPE, ShapeForm.ASSUMED_RANK) for form in shape.form.cases)
                             for shape in s_specs
                         )
                         p_flag = any(
@@ -266,7 +266,7 @@ class OperationPlanPass(Pass):
                         and arena.satisfiable(arena.and_(tguard, c.guard)) is not Proof.NO
                     ]
                     is_desc = any(
-                        any(form.value is ShapeForm.ASSUMED_SHAPE for form in shape.form.cases)
+                        any(form.value in (ShapeForm.ASSUMED_SHAPE, ShapeForm.ASSUMED_RANK) for form in shape.form.cases)
                         for shape in shape_specs
                     )
                     writable_flag = ref.is_write and not any(
@@ -452,7 +452,7 @@ class OperationPlanPass(Pass):
                             or (
                                 isinstance(shape_case.value, ShapeSpec)
                                 and any(
-                                    form.value in (ShapeForm.ASSUMED_SHAPE, ShapeForm.DEFERRED_SHAPE)
+                                    form.value in (ShapeForm.ASSUMED_SHAPE, ShapeForm.DEFERRED_SHAPE, ShapeForm.ASSUMED_RANK)
                                     for form in shape_case.value.form.cases
                                 )
                             )
@@ -590,7 +590,7 @@ class OperationPlanPass(Pass):
                                 continue
                             rl = rc.value
                             desc = (isinstance(sc.value, ShapeSpec) and any(
-                                fm.value is ShapeForm.ASSUMED_SHAPE for fm in sc.value.form.cases))
+                                fm.value in (ShapeForm.ASSUMED_SHAPE, ShapeForm.ASSUMED_RANK) for fm in sc.value.form.cases))
                             ps = (PassingKind.BY_VALUE if rl.value else
                                   PassingKind.DESCRIPTOR if desc else PassingKind.BY_REFERENCE)
                             eslot = FormalSlot(eeid, pos, ps, rl.intent, rl.optional,
@@ -877,19 +877,14 @@ class OperationPlanPass(Pass):
                     elif target_unit is not None:
                         procedure = builder.procedure_plan_for_scope(target_unit.unit_scope)
                 else:
-                    walk_op: ScopeID | None = call.scope_id
-                    while walk_op is not None:
-                        for cand_u_op in builder.units():
-                            if (
-                                cand_u_op.proc_entity_id is not None
-                                and cand_u_op.parent_scope == walk_op
-                                and cand_u_op.name == call.callee_name.lower()
-                            ):
-                                procedure = builder.procedure_plan_for_scope(cand_u_op.unit_scope)
-                                break
-                        if procedure is not None:
+                    for cand_u_op in builder.units():
+                        if (
+                            cand_u_op.proc_entity_id is not None
+                            and cand_u_op.parent_scope == call.scope_id
+                            and cand_u_op.name == call.callee_name.lower()
+                        ):
+                            procedure = builder.procedure_plan_for_scope(cand_u_op.unit_scope)
                             break
-                        walk_op = builder.parent_scope_of(walk_op)
                     if procedure is None:
                         res = builder.resolve_name_in_scope(call.scope_id, call.callee_name, call.guard)
                         for rc in res.cases:
@@ -900,6 +895,20 @@ class OperationPlanPass(Pass):
                                     proc_candidates.append((ig, cand_p))
                         if proc_candidates:
                             procedure = proc_candidates[0][1]
+                    if procedure is None:
+                        walk_op: ScopeID | None = builder.parent_scope_of(call.scope_id)
+                        while walk_op is not None:
+                            for cand_u_op in builder.units():
+                                if (
+                                    cand_u_op.proc_entity_id is not None
+                                    and cand_u_op.parent_scope == walk_op
+                                    and cand_u_op.name == call.callee_name.lower()
+                                ):
+                                    procedure = builder.procedure_plan_for_scope(cand_u_op.unit_scope)
+                                    break
+                            if procedure is not None:
+                                break
+                            walk_op = builder.parent_scope_of(walk_op)
                     if procedure is None:
                         cand_iface = builder.find_interface_proc(call.scope_id, call.callee_name)
                         cand_ext = builder.resolve_procedure_unit(call.scope_id, call.callee_name)
@@ -1174,6 +1183,16 @@ class OperationPlanPass(Pass):
                                                     dc.error("E_CONFLICT", f"non-definable argument for '{formal_names[position]}'")
                                                 assumed_shape_actual = (isinstance(actual_shape, ShapeSpec) and any(
                                                     f.value is ShapeForm.ASSUMED_SHAPE for f in actual_shape.form.cases))
+                                                actual_is_assumed_size_val = (
+                                                    actual_tag == "Identifier"
+                                                    and not parenthesized
+                                                    and isinstance(actual_shape, ShapeSpec)
+                                                    and any(f.value is ShapeForm.ASSUMED_SIZE for f in actual_shape.form.cases)
+                                                )
+                                                dummy_is_assumed_rank_val = (
+                                                    isinstance(dummy_shape, ShapeSpec)
+                                                    and any(f.value is ShapeForm.ASSUMED_RANK for f in dummy_shape.form.cases)
+                                                )
                                                 formal_alloc_or_ptr = bool(
                                                     formal_decls
                                                     and any(
@@ -1254,6 +1273,8 @@ class OperationPlanPass(Pass):
                                                     ),
                                                     needs_char_pad_temp=needs_pad,
                                                     actual_is_section=is_section,
+                                                    dummy_is_assumed_rank=dummy_is_assumed_rank_val,
+                                                    actual_is_assumed_size=actual_is_assumed_size_val,
                                                     procedure_actual=proc_actual), (source.origin,)))
                 # Equal descriptions can arise from intersecting a formal's
                 # type, role and shape guards.  Merge them within this slot;

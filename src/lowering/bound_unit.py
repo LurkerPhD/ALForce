@@ -320,6 +320,25 @@ def lower_bound_program(
                                             is_extern=False,
                                         )
                                     )
+                                elif isinstance(ms, CppVarDecl) and ms.is_constexpr and not is_ext_file:
+                                    from src.abi.mangle import safe_ident as _safe_ident_gv
+                                    safe_gv_name = _safe_ident_gv(ms.name)
+                                    if ms.init_expr is not None and not any(
+                                        (gv.is_constexpr or gv.is_constexpr_def) and gv.name == safe_gv_name
+                                        for gv in (*global_vars, *mod_gvs)
+                                    ):
+                                        mod_gvs.append(
+                                            CppGlobalVar(
+                                                name=safe_gv_name,
+                                                type=ms.type,
+                                                is_extern=False,
+                                                is_static=False,
+                                                is_constexpr=False,
+                                                is_constexpr_def=True,
+                                                module_name="",
+                                                init=ms.init_expr.render(),
+                                            )
+                                        )
                                 elif isinstance(ms, CppVarDecl) and not ms.is_constexpr:
                                     if is_ext_file:
                                         mod_gvs.append(

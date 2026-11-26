@@ -389,8 +389,21 @@ def _slot_parts(
         elem_type = (fstring_type_name(0) if arg.actual_is_char_array
                      else emit_type(_cpp_type(arg.actual_type, int_width, real_width, program=program)))
         desc_type = fortran_descriptor_type_name(elem_type, rank)
-        extents = CppInitializerList(elements=[CppStaticCast(target_type="ptrdiff_t", inner=CppFunctionCall(
-            name=elem_extent_of_fn_name(), args=[array_expr, CppLiteral(value=str(i))])) for i in range(rank)])
+        is_assumed_size_to_rank = arg.actual_is_assumed_size and not arg.actual_is_section
+        extents = CppInitializerList(elements=[
+            (
+                CppLiteral(value="-1")
+                if is_assumed_size_to_rank and i == rank - 1
+                else CppStaticCast(
+                    target_type="ptrdiff_t",
+                    inner=CppFunctionCall(
+                        name=elem_extent_of_fn_name(),
+                        args=[array_expr, CppLiteral(value=str(i))],
+                    ),
+                )
+            )
+            for i in range(rank)
+        ])
         lower_bounds = CppInitializerList(elements=[CppLiteral(value="1") for _ in range(rank)])
         strides = CppInitializerList(elements=[CppStaticCast(target_type="ptrdiff_t", inner=CppFunctionCall(
             name=elem_stride_of_fn_name(i), args=[array_expr, CppLiteral(value=str(i))])) for i in range(rank)])
@@ -533,6 +546,7 @@ def _call_parts(
     *,
     selected_variant: object | None = None,
     selected_guard: object | None = None,
+    slot_lengths_out: dict[int, CppExpression] | None = None,
 ) -> tuple[list[CppStatement], CppExpression, list[CppStatement]]:
     from src.cpp_ir.cpp_types import CppFundamentalType
     from src.cpp_ir.expressions import CppF2CAbiCall, CppFunctionCall, CppLiteral, CppVariableRef
@@ -580,7 +594,12 @@ def _call_parts(
             if present is not None:
                 flags.append(present)
             if length is not None:
-                lengths.append(length)
+                len_name = f"_f2c_length_{number}"
+                before.append(CppVarDecl(name=len_name, type=CppFundamentalType("auto", 0), init_expr=length))
+                len_ref = CppVariableRef(name=len_name)
+                lengths.append(len_ref)
+                if slot_lengths_out is not None:
+                    slot_lengths_out[number] = len_ref
             continue
         from src.lowering.bound_guards import guarded_argument, guarded_statements
 
@@ -610,6 +629,8 @@ def _call_parts(
             flags.append(flag)
         if length is not None:
             lengths.append(length)
+            if slot_lengths_out is not None:
+                slot_lengths_out[number] = length
     if isinstance(variant.target, StatementFunctionTarget):
         expr: CppExpression = CppFunctionCall(name=program.name_for(variant.target.entity, domain, arena).emitted_name, args=args)
     else:
@@ -1364,8 +1385,10 @@ def lower_bound_user_func_call(
             int_width, real_width, local_vars, optional, is_function=True, elem_cpp_type=elem_cpp_t,
         )
         return CppIifeExpr(stmts=[*elem_stmts, CppReturn(value_expr=res_ref)])
+    slot_lengths: dict[int, CppExpression] = {}
     before, invocation, after = _call_parts(program, arena, plan, int_width, real_width, local_vars, optional,
-                                             selected_variant=variant, selected_guard=domain)
+                                             selected_variant=variant, selected_guard=domain,
+                                             slot_lengths_out=slot_lengths)
     result = variant.result
     if isinstance(result, NoResult):
         from src.abi.names import default_int_type_name
@@ -1542,7 +1565,7 @@ def lower_bound_user_func_call(
                                     ]
                                     if loc_shapes and loc_types:
                                         from src.cpp_ir.cpp_types import CppStringType
-                                        from src.lowering.bound_proc import _array_arg, _array_dimensions
+                                        from src.lowering.bound_proc import ARR_TEMPLATE, _array_arg, _array_dimensions
 
                                         spec_locals_seen.add(tc_s.value)
                                         loc_shape = loc_shapes[0]
@@ -1555,7 +1578,7 @@ def lower_bound_user_func_call(
                                                         else loc_bnd.source
                                                     )
                                                     _collect_spec_refs(loc_src_id)
-                                        extents_loc, _ = _array_dimensions(
+                                        extents_loc, lbs_loc = _array_dimensions(
                                             program, loc_shape, int_width, real_width, local_vars=spec_aliases
                                         )
                                         loc_elem_cpp = _cpp_type(loc_types[0], int_width, real_width, program=program)
@@ -1566,14 +1589,21 @@ def lower_bound_user_func_call(
                                         )
                                         loc_arr_t = arr_type_name(loc_elem_s, len(loc_shape.dimensions))
                                         loc_alias = f"_f2c_spec_loc_{rname_loc}"
+                                        loc_addr = CppStaticCast(
+                                            target_type=f"{loc_elem_s}*",
+                                            inner=CppLiteral(value="nullptr"),
+                                        )
+                                        loc_init = CppTemplateInstantiation(
+                                            template_name=ARR_TEMPLATE,
+                                            template_args=[loc_elem_s, str(len(loc_shape.dimensions))],
+                                            ctor_args=[loc_addr, _array_arg(extents_loc), _array_arg(lbs_loc)],
+                                        )
                                         before.append(
                                             CppVarDecl(
                                                 name=loc_alias,
                                                 type=CppNamedType(name=loc_arr_t),
-                                                init_expr=CppFunctionCall(
-                                                    name=loc_arr_t,
-                                                    args=[_array_arg(extents_loc)],
-                                                ),
+                                                init_expr=loc_init,
+                                                init_direct=True,
                                             )
                                         )
                                         spec_aliases[rname_loc] = loc_alias
@@ -1636,11 +1666,7 @@ def lower_bound_user_func_call(
                                         and isinstance(ft_s.value.character_length, AssumedCharacterLength)
                                     ):
                                         vtype_s = CppNamedType(name=fstring_view_type_name())
-                                        len_arg_s: CppExpression = (
-                                            invocation.args[-1]
-                                            if isinstance(invocation, (CppF2CAbiCall, CppFunctionCall)) and invocation.args
-                                            else CppLiteral(value="0")
-                                        )
+                                        len_arg_s: CppExpression = slot_lengths.get(idx_s, CppLiteral(value="0"))
                                         in_s: CppExpression = CppFunctionCall(
                                             name=fstring_view_type_name(),
                                             args=[
@@ -1920,9 +1946,38 @@ def lower_bound_user_func_call(
                 lo = dimension_value(dimension.lower_expression, dimension.lower_value, 1)
                 hi = dimension_value(dimension.upper_expression, dimension.upper_value, 0)
                 lower_bounds.append(CppStaticCast(target_type="int", inner=lo))
-                extent = CppStaticCast(target_type="int", inner=CppBinaryOp(
-                    left=CppBinaryOp(left=hi, op=" - ", right=lo), op=" + ", right=CppLiteral(value="1")))
-                extents.append(CppFunctionCall(name="std::max<int>", args=[CppLiteral(value="0"), extent]))
+                if isinstance(lo, CppLiteral) and isinstance(hi, CppLiteral):
+                    extents.append(
+                        CppLiteral(
+                            value=str(min(2147483647, max(0, int(hi.value) - int(lo.value) + 1))),
+                            lit_type="INTEGER",
+                        )
+                    )
+                else:
+                    extent_raw = CppBinaryOp(
+                        left=CppBinaryOp(
+                            left=CppStaticCast(target_type="long long", inner=hi),
+                            op=" - ",
+                            right=CppStaticCast(target_type="long long", inner=lo),
+                        ),
+                        op=" + ",
+                        right=CppLiteral(value="1LL"),
+                    )
+                    extents.append(
+                        CppStaticCast(
+                            target_type="int",
+                            inner=CppFunctionCall(
+                                name="std::max<long long>",
+                                args=[
+                                    CppLiteral(value="0LL"),
+                                    CppFunctionCall(
+                                        name="std::min<long long>",
+                                        args=[CppLiteral(value="2147483647LL"), extent_raw],
+                                    ),
+                                ],
+                            ),
+                        )
+                    )
             extent_array = CppTemplateInstantiation(template_name="std::array", template_args=["int", str(rank)],
                                                     ctor_args=extents, is_aggregate=True)
             lower_array = CppTemplateInstantiation(template_name="std::array", template_args=["int", str(rank)],

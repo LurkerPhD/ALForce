@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import Any
 
 from src.hir.semantic_builder import (
     CollectedDeclArm,
@@ -167,9 +168,13 @@ def _collect_refs_recursive(
         def _visit_block_item(item: object) -> None:
             if isinstance(item, SourceChild):
                 cnode = builder.source_node(item.node_id)
+                if cnode.kind is SourceNodeKind.DECLARATION:
+                    _collect_decl_refs(
+                        builder, target_scope, cnode, dc, seen, decls_by_key
+                    )
+                    return
                 if cnode.kind in (
                     SourceNodeKind.USE_STATEMENT,
-                    SourceNodeKind.DECLARATION,
                     SourceNodeKind.INTERFACE_BLOCK,
                 ):
                     return
@@ -190,7 +195,8 @@ def _collect_refs_recursive(
                 for seq_item in item.items:
                     _visit_block_item(seq_item)
 
-        for fld_item in source_field(node, "unit_body"):
+        ub_blk = source_field(node, "unit_body")
+        for fld_item in ub_blk if ub_blk else source_field(node, "body"):
             _visit_block_item(fld_item)
         return
 
@@ -648,6 +654,67 @@ def _collect_selector_refs(
                 )
 
 
+def _collect_decl_refs(
+    builder: SemanticBuilder,
+    scope_id: ScopeID,
+    decl_node: SourceNode,
+    dc: DiagnosticCollector,
+    seen: set[NodeID] | None,
+    decls_by_key: Mapping[tuple[ScopeID, str], tuple[Any, ...]] | None,
+) -> None:
+    """Collect references in selectors, bounds, and initializers of a Declaration."""
+    eff_seen = seen if seen is not None else set()
+    eff_decls = decls_by_key if decls_by_key is not None else {}
+    _collect_selector_refs(
+        builder,
+        scope_id,
+        source_single_field(decl_node, "kind_selector"),
+        dc,
+        eff_seen,
+        eff_decls,
+    )
+    _collect_selector_refs(
+        builder,
+        scope_id,
+        source_single_field(decl_node, "length_selector"),
+        dc,
+        eff_seen,
+        eff_decls,
+    )
+    for var_item in source_field(decl_node, "variables"):
+        if isinstance(var_item, SourceChild):
+            vnode = builder.source_node(var_item.node_id)
+            _collect_selector_refs(
+                builder,
+                scope_id,
+                source_single_field(vnode, "length_selector"),
+                dc,
+                eff_seen,
+                eff_decls,
+            )
+            for dspec in source_decl_dimensions(vnode, decl_node):
+                for cid in (dspec.lower_node, dspec.upper_node):
+                    if cid is not None:
+                        _collect_refs_recursive(
+                            builder,
+                            scope_id,
+                            cid,
+                            dc,
+                            eff_seen,
+                            decls_by_key=eff_decls,
+                        )
+            init_v = source_single_field(vnode, "initial_value")
+            if isinstance(init_v, SourceChild):
+                _collect_refs_recursive(
+                    builder,
+                    scope_id,
+                    init_v.node_id,
+                    dc,
+                    eff_seen,
+                    decls_by_key=eff_decls,
+                )
+
+
 class ReferenceInventoryPass(Pass):
     """Build the closed ReferenceID inventory across declarations and statements."""
 
@@ -726,54 +793,14 @@ class ReferenceInventoryPass(Pass):
                     SourceUnitBodyPhase.SPECIFICATION,
                     SourceUnitBodyPhase.GUARDED,
                 ):
-                    _collect_selector_refs(
+                    _collect_decl_refs(
                         builder,
                         unit.unit_scope,
-                        source_single_field(child, "kind_selector"),
+                        child,
                         dc,
                         seen_nodes,
                         decls_by_key,
                     )
-                    _collect_selector_refs(
-                        builder,
-                        unit.unit_scope,
-                        source_single_field(child, "length_selector"),
-                        dc,
-                        seen_nodes,
-                        decls_by_key,
-                    )
-                    for var_item in source_field(child, "variables"):
-                        if isinstance(var_item, SourceChild):
-                            vnode = builder.source_node(var_item.node_id)
-                            _collect_selector_refs(
-                                builder,
-                                unit.unit_scope,
-                                source_single_field(vnode, "length_selector"),
-                                dc,
-                                seen_nodes,
-                                decls_by_key,
-                            )
-                            for dspec in source_decl_dimensions(vnode, child):
-                                for cid in (dspec.lower_node, dspec.upper_node):
-                                    if cid is not None:
-                                        _collect_refs_recursive(
-                                            builder,
-                                            unit.unit_scope,
-                                            cid,
-                                            dc,
-                                            seen_nodes,
-                                            decls_by_key=decls_by_key,
-                                        )
-                            init_v = source_single_field(vnode, "initial_value")
-                            if isinstance(init_v, SourceChild):
-                                _collect_refs_recursive(
-                                    builder,
-                                    unit.unit_scope,
-                                    init_v.node_id,
-                                    dc,
-                                    seen_nodes,
-                                    decls_by_key=decls_by_key,
-                                )
                     continue
                 if phase in (SourceUnitBodyPhase.EXECUTION, SourceUnitBodyPhase.GUARDED):
                     _collect_refs_recursive(

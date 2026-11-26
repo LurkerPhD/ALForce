@@ -1170,6 +1170,12 @@ class ImplicitEntityPass(Pass):
                         ):
                             is_array = True
                             break
+                        if any(
+                            arm.entity_id == target_eid and arm.is_intrinsic and not arm.is_external
+                            for arm in target_arms
+                        ):
+                            explicit_intrinsic = True
+                            break
                 is_data_dummy = name in all_dummy_names and not explicit_external
                 has_visible_user_proc = (
                     tag == "Call"
@@ -1267,6 +1273,9 @@ class ImplicitEntityPass(Pass):
                     builder.replace_decl_arms(unit.unit_scope, name, list(updated_intr))
                     existing[name] = updated_intr
             local_only_names: set[str] = set()
+            for nm_pd, e_arms_pd in existing.items():
+                if any(a.var_type in ("PARAMETER", "DIMENSION") for a in e_arms_pd):
+                    local_only_names.add(nm_pd)
             for raw_d in unit.dummy_names:
                 designators.append((unit.unit_node_id, raw_d))
                 local_only_names.add(raw_d.lower())
@@ -1404,10 +1413,11 @@ class ImplicitEntityPass(Pass):
                         if (not is_char and rule.kind_or_len > 0)
                         else (1 if rule.var_type == "BYTE" else 0)
                     )
+                    is_assumed_char = is_char and rule.kind_or_len == -1
                     r_clen = (
                         rule.kind_or_len
                         if (is_char and rule.kind_or_len > 0)
-                        else (1 if (is_char and not rule.length_name) else 0)
+                        else (0 if is_assumed_char else (1 if (is_char and not rule.length_name) else 0))
                     )
                     builder.add_decl_arm(
                         CollectedDeclArm(
@@ -1427,6 +1437,7 @@ class ImplicitEntityPass(Pass):
                             char_len_value=r_clen,
                             char_len_name=rule.length_name,
                             char_len_inquiry=rule.length_inquiry,
+                            char_len_is_assumed=is_assumed_char,
                             is_external=key_name in function_call_names,
                         )
                     )
@@ -1491,13 +1502,15 @@ class ImplicitEntityPass(Pass):
                         if arena.satisfiable(active) is Proof.NO:
                             continue
                         is_char = rule.var_type == "CHARACTER"
+                        is_assumed_sf_c = is_char and rule.kind_or_len == -1
                         builder.add_decl_arm(CollectedDeclArm(
                             dummy_entity, dummy_entity.scope, dummy_name, active, rule.var_type,
                             rule.kind_or_len if not is_char and rule.kind_or_len > 0 else 0,
                             "", None, "", False, None, dummy_id, sf.origin,
                             char_len_value=(rule.kind_or_len if is_char and rule.kind_or_len > 0
-                                            else 1 if is_char and not rule.length_name else 0),
-                            char_len_name=rule.length_name, char_len_inquiry=rule.length_inquiry))
+                                            else 0 if is_assumed_sf_c else 1 if is_char and not rule.length_name else 0),
+                            char_len_name=rule.length_name, char_len_inquiry=rule.length_inquiry,
+                            char_len_is_assumed=is_assumed_sf_c))
                         covered_dummy = arena.or_(covered_dummy, active)
                     remaining = arena.and_(sf.guard, arena.not_(covered_dummy), arena.not_(none_guard))
                     if arena.satisfiable(remaining) is not Proof.NO:

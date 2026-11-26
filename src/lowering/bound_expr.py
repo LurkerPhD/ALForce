@@ -623,9 +623,25 @@ def lower_bound_expr(
         assert isinstance(lc, SourceChild) and isinstance(rc, SourceChild)
         left = lower_bound_expr(program, lc.node_id, int_width, real_width, local_vars, optional_bindings=optional_bindings)
         right = lower_bound_expr(program, rc.node_id, int_width, real_width, local_vars, optional_bindings=optional_bindings)
+        res_b: CppExpression
         if op == "//":
-            folded = constant_fold_string_concat(left, right, "//")
-            res_b = folded if folded is not None else CppBinaryOp(left=left, op=" + ", right=right)
+            if expr_rank_in_domain(program, node_id) > 0:
+                from src.abi.names import concat_arrays_fn_name
+                from src.lowering.bound_array import _materialize_section_if_needed
+                l_cat = _materialize_section_if_needed(
+                    program, lc.node_id, left, expr_rank_in_domain(program, lc.node_id)
+                )
+                r_cat = _materialize_section_if_needed(
+                    program, rc.node_id, right, expr_rank_in_domain(program, rc.node_id)
+                )
+                res_b = CppFunctionCall(
+                    name=concat_arrays_fn_name(),
+                    args=[l_cat, r_cat],
+                    is_intrinsic=True,
+                )
+            else:
+                folded = constant_fold_string_concat(left, right, "//")
+                res_b = folded if folded is not None else CppBinaryOp(left=left, op=" + ", right=right)
         elif op == "**":
             res_b = CppFunctionCall(
                 name=runtime_name("pow"),
@@ -1073,6 +1089,16 @@ def lower_bound_expr(
                             branches.append((active, [CppReturn(value_expr=branch)]))
             return CppIifeExpr(stmts=guarded_statements(program, _act_arena, bound_node.source_guard, branches),
                                return_type=CppNamedType("decltype(auto)") if is_lhs else None)
+        def _is_intrinsic_proc_entity(eid_chk: EntityID) -> bool:
+            if not program.has_entity(eid_chk):
+                return False
+            ent_chk = program.entity(eid_chk)
+            return bool(ent_chk.declarations) and any(
+                rc.value.intrinsic and not rc.value.external
+                for decl_c in ent_chk.declarations
+                for rc in decl_c.role.cases
+            )
+
         has_entity_ref = (
             isinstance(bound_node.records, tuple)
             and any(
@@ -1080,8 +1106,10 @@ def lower_bound_expr(
                 and not (
                     tag == "FunctionCall"
                     and (tcases := program.reference(rec).targets.cases)
-                    and tcases[0].value.kind is EntityKind.SYNTHETIC
-                    and not program.entity(tcases[0].value).declarations
+                    and (
+                        (tcases[0].value.kind is EntityKind.SYNTHETIC and not program.entity(tcases[0].value).declarations)
+                        or _is_intrinsic_proc_entity(tcases[0].value)
+                    )
                 )
                 for rec in bound_node.records
             )
@@ -1182,6 +1210,19 @@ def lower_bound_expr(
         fn_name = (
             source_scalar_str(syntax, "name") or source_scalar_str(syntax, "base_name")
         ).strip().upper()
+        if isinstance(bound_node.records, tuple):
+            for rec in bound_node.records:
+                if not isinstance(rec, ReferenceID):
+                    continue
+                bref_fn = program.reference(rec)
+                for tc_fn in bref_fn.targets.cases:
+                    if _is_intrinsic_proc_entity(tc_fn.value):
+                        orig_intr = source_scalar_str(
+                            program.node(tc_fn.value.declaration_node).syntax.source, "name"
+                        ).strip()
+                        if orig_intr:
+                            fn_name = orig_intr.upper()
+                        break
         actuals = list(_actuals_override) if _actuals_override is not None else _extract_call_actuals(syntax)
         if fn_name in ("ALLOCATED", "ASSOCIATED", "SAME_TYPE_AS", "EXTENDS_TYPE_OF"):
             dyn_args = [
@@ -1220,6 +1261,7 @@ def lower_bound_expr(
             result_rank_override=_result_rank_override,
             argument_type_overrides=_argument_type_overrides,
             argument_rank_overrides=_argument_rank_overrides,
+            optional_bindings=optional_bindings,
         )
         if arr_or_el is not None:
             if source_scalar_bool(syntax, "parenthesized", False):

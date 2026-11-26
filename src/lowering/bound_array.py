@@ -215,7 +215,7 @@ def shape_to_cpp_array_type(elem_cpp: CppType, shape: ShapeSpec) -> CppArrayType
         ub = guarded_case_value_or_none(dim.upper_value)
         if ub is None:
             ub = 0
-        ext = max(0, ub - lb + 1)
+        ext = min(2147483647, max(0, ub - lb + 1))
         extents.append(str(ext))
         lower_bounds.append(str(lb))
     return CppArrayType(
@@ -1203,6 +1203,7 @@ def lower_array_or_elemental_call(
     result_rank_override: int | None = None,
     argument_type_overrides: Mapping[NodeID, IntrinsicTypeExpr] | None = None,
     argument_rank_overrides: Mapping[NodeID, int] | None = None,
+    optional_bindings: object | None = None,
 ) -> CppExpression | None:
     """Lower array-transform/reduction/inquiry calls and array-argument elemental calls."""
     if fn_name in ("LEN", "PRESENT"):
@@ -1216,6 +1217,35 @@ def lower_array_or_elemental_call(
 
     def argument_rank(argument: NodeID) -> int:
         return (argument_rank_overrides or {}).get(argument, expr_rank_in_domain(program, argument))
+
+    def _opt_presence_expr(arg_nid: NodeID) -> CppExpression | None:
+        if optional_bindings is None:
+            return None
+        from src.lowering.bound_context import OptionalBindings
+
+        assert isinstance(optional_bindings, OptionalBindings)
+        ab_node = program.node(arg_nid)
+        ab_syn = ab_node.syntax.source
+        ab_st = ab_syn.node_id.structural_path
+        if len(ab_st) < 2 or str(ab_st[1]) != "Identifier" or source_scalar_bool(ab_syn, "parenthesized", False):
+            return None
+        ab_ref_id = (
+            next((r for r in ab_node.records if isinstance(r, ReferenceID)), None)
+            if isinstance(ab_node.records, tuple)
+            else None
+        )
+        if ab_ref_id is None:
+            return None
+        ab_eid = guarded_case_value(program.reference(ab_ref_id).targets, ab_node.source_guard)
+        if ab_eid in optional_bindings.optional_value_flags:
+            return CppVariableRef(name=optional_bindings.optional_value_flags[ab_eid])
+        if ab_eid in optional_bindings.optional_ptr_names:
+            return CppFunctionCall(
+                name=runtime_name("PRESENT"),
+                args=[CppVariableRef(name=optional_bindings.optional_ptr_names[ab_eid])],
+                is_intrinsic=True,
+            )
+        return None
 
     if fn_name == "TRANSFER":
         bound_tr = _bind_dummy_order(actuals, ("source", "mold", "size"))
@@ -1254,46 +1284,94 @@ def lower_array_or_elemental_call(
     if fn_name == "EOSHIFT":
         order_eo, defaults_eo = KEYWORD_DUMMY_ORDER["EOSHIFT"]
         bound_eo = _bind_dummy_order(actuals, order_eo)
-        last_idx = max((i for i, p in enumerate(order_eo) if p in bound_eo), default=-1)
         tag_pair = TAGGED_INTRINSIC_ARGS["EOSHIFT"]
-        eo_args: list[CppExpression] = []
-        for idx in range(last_idx + 1):
-            pname = order_eo[idx]
-            if pname in bound_eo:
-                arg_e = lower_expr(program, bound_eo[pname], int_width, real_width, local_vars)
-                if pname == tag_pair[0]:
-                    arg_e = CppFunctionCall(name=tag_pair[1], args=[arg_e], is_intrinsic=True)
-                eo_args.append(arg_e)
-            elif idx in defaults_eo and defaults_eo[idx] is not None:
-                eo_args.append(CppLiteral(value=str(defaults_eo[idx])))
-        return CppFunctionCall(name=runtime_name("EOSHIFT"), args=eo_args, is_intrinsic=True)
+
+        def _build_eoshift_call(b_eo: Mapping[str, NodeID]) -> CppExpression:
+            last_idx = max((i for i, p in enumerate(order_eo) if p in b_eo), default=-1)
+            eo_args: list[CppExpression] = []
+            for idx in range(last_idx + 1):
+                pname = order_eo[idx]
+                if pname in b_eo:
+                    nid_eo = b_eo[pname]
+                    arg_e = lower_expr(program, nid_eo, int_width, real_width, local_vars)
+                    rk_eo = argument_rank(nid_eo)
+                    if rk_eo > 0:
+                        arg_e = _materialize_section_if_needed(program, nid_eo, arg_e, rk_eo)
+                    if pname == "dim":
+                        arg_e = cast_to_c_int_if_wide(program, nid_eo, arg_e, int_width)
+                    if pname == tag_pair[0]:
+                        arg_e = CppFunctionCall(name=tag_pair[1], args=[arg_e], is_intrinsic=True)
+                    eo_args.append(arg_e)
+                elif idx in defaults_eo and defaults_eo[idx] is not None:
+                    eo_args.append(CppLiteral(value=str(defaults_eo[idx])))
+            return CppFunctionCall(name=runtime_name("EOSHIFT"), args=eo_args, is_intrinsic=True)
+
+        def _recurse_eo(b_eo: Mapping[str, NodeID], rem_opts: tuple[str, ...]) -> CppExpression:
+            from src.cpp_ir.expressions import CppConditional
+
+            for i_o, opt_k in enumerate(rem_opts):
+                if opt_k in b_eo:
+                    pres_o = _opt_presence_expr(b_eo[opt_k])
+                    if pres_o is not None:
+                        sub_rem = rem_opts[i_o + 1 :]
+                        without_o = {k: v for k, v in b_eo.items() if k != opt_k}
+                        return CppConditional(
+                            condition=pres_o,
+                            when_true=_recurse_eo(b_eo, sub_rem),
+                            when_false=_recurse_eo(without_o, sub_rem),
+                        )
+            return _build_eoshift_call(b_eo)
+
+        if any(k in bound_eo and _opt_presence_expr(bound_eo[k]) is not None for k in ("boundary", "dim")):
+            return _recurse_eo(bound_eo, ("boundary", "dim"))
+        return _build_eoshift_call(bound_eo)
 
     if fn_name in KEYWORD_DUMMY_ORDER and fn_name in ARRAY_OP_INTRINSICS:
         order_kd, defaults_kd = KEYWORD_DUMMY_ORDER[fn_name]
         arg_t_map = {aid: argument_type(aid) for _kw, aid in actuals}
         bound_kd = _bind_dummy_order_with_mask(program, fn_name, actuals, order_kd, arg_t_map)
-        last_idx = max((i for i, p in enumerate(order_kd) if p in bound_kd), default=-1)
-        kd_args: list[CppExpression] = []
-        for idx in range(last_idx + 1):
-            pname = order_kd[idx]
-            if pname == "kind":
-                continue
-            if pname in bound_kd:
-                nid_kd = bound_kd[pname]
-                arg_e = lower_expr(program, nid_kd, int_width, real_width, local_vars)
-                if pname == "dim":
-                    arg_e = cast_to_c_int_if_wide(program, nid_kd, arg_e, int_width)
-                elif pname in ("array", "mask") and fn_name not in OPERAND_AS_WRITTEN_INTRINSICS:
-                    arg_e = _materialize_section_if_needed(program, nid_kd, arg_e, argument_rank(nid_kd))
-                kd_args.append(arg_e)
-            elif idx in defaults_kd and defaults_kd[idx] is not None:
-                kd_args.append(CppLiteral(value=str(defaults_kd[idx])))
         iw = res_kw if res_kw is not None else int_width
-        return CppFunctionCall(
-            name=runtime_name(fn_name, iw, real_width),
-            args=kd_args,
-            is_intrinsic=True,
-        )
+
+        def _build_kd_call(b_kd: Mapping[str, NodeID]) -> CppExpression:
+            last_idx = max((i for i, p in enumerate(order_kd) if p in b_kd), default=-1)
+            kd_args: list[CppExpression] = []
+            for idx in range(last_idx + 1):
+                pname = order_kd[idx]
+                if pname == "kind":
+                    continue
+                if pname in b_kd:
+                    nid_kd = b_kd[pname]
+                    arg_e = lower_expr(program, nid_kd, int_width, real_width, local_vars)
+                    if pname == "dim":
+                        arg_e = cast_to_c_int_if_wide(program, nid_kd, arg_e, int_width)
+                    elif pname in ("array", "mask") and fn_name not in OPERAND_AS_WRITTEN_INTRINSICS:
+                        arg_e = _materialize_section_if_needed(program, nid_kd, arg_e, argument_rank(nid_kd))
+                    kd_args.append(arg_e)
+                elif idx in defaults_kd and defaults_kd[idx] is not None:
+                    kd_args.append(CppLiteral(value=str(defaults_kd[idx])))
+            return CppFunctionCall(
+                name=runtime_name(fn_name, iw, real_width),
+                args=kd_args,
+                is_intrinsic=True,
+            )
+
+        def _recurse_kd(b_kd: Mapping[str, NodeID], rem_opts: tuple[str, ...]) -> CppExpression:
+            from src.cpp_ir.expressions import CppConditional
+
+            for i_o, opt_k in enumerate(rem_opts):
+                if opt_k in b_kd and not (fn_name in ("ANY", "ALL", "COUNT", "PARITY") and opt_k == "mask"):
+                    pres_o = _opt_presence_expr(b_kd[opt_k])
+                    if pres_o is not None:
+                        sub_rem = rem_opts[i_o + 1 :]
+                        without_o = {k: v for k, v in b_kd.items() if k != opt_k}
+                        return CppConditional(
+                            condition=pres_o,
+                            when_true=_recurse_kd(b_kd, sub_rem),
+                            when_false=_recurse_kd(without_o, sub_rem),
+                        )
+            return _build_kd_call(b_kd)
+
+        return _recurse_kd(bound_kd, ("mask", "dim", "back", "vector", "boundary"))
 
     if fn_name in ("SIZE", "SHAPE", "LBOUND", "UBOUND"):
         pnames = (

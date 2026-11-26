@@ -647,10 +647,10 @@ def _collect_block_scopes(
             )
             builder.add_block(rec)
             builder.associate_node_record(nid, blk_scope)
-            from src.hir.source_model import SOURCE_CONSTRUCT_BODY_FIELDS
-            for b_fld in SOURCE_CONSTRUCT_BODY_FIELDS["BlockConstruct"]:
-                for b_item in source_field(node, b_fld):
-                    _collect_block_scopes(builder, file_id, blk_scope, b_item)
+            ub_items = source_field(node, "unit_body")
+            b_items = ub_items if ub_items else source_field(node, "body")
+            for b_item in b_items:
+                _collect_block_scopes(builder, file_id, blk_scope, b_item)
             return
         for fld in node.fields:
             for sub in fld.items:

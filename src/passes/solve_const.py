@@ -822,7 +822,8 @@ class GuardConstEvaluator:
             cat = intrinsic_category(arm.var_type)
             kcases = self.resolve_arm_kind_cases(arm, scope_id, active_guard)
             if cat is IntrinsicCategory.CHARACTER:
-                if (arm.char_len_is_assumed or arm.char_len_deferred) and not arm.is_parameter:
+                is_param_any = any(a.is_parameter for a in arms)
+                if (arm.char_len_is_assumed or arm.char_len_deferred) and not is_param_any:
                     clen_obj = DeferredCharacterLength() if arm.char_len_deferred else AssumedCharacterLength()
                     for kg, kw, kp in kcases:
                         k_sel = (
@@ -1688,6 +1689,22 @@ class GuardConstEvaluator:
         if tag == "Identifier":
             raw = (source_scalar_str(node, "name") or source_scalar_str(node, "base_name")).strip().lower()
             arms = self.decls_by_key.get((scope_id, raw), ())
+            if not arms:
+                res_im_s = self.builder.resolve_name_in_scope(scope_id, raw, active_guard)
+                out_ims: list[tuple[GuardID, tuple[int, ...], tuple[int, ...], tuple[OriginID, ...]]] = []
+                for rc_s in res_im_s.cases:
+                    im_sp = self.builder.intrinsic_module_entity(rc_s.entity_id)
+                    if im_sp is not None and isinstance(im_sp.const_value, ConstArrayValue):
+                        g_im_s = self.arena.and_(active_guard, rc_s.guard)
+                        if self.arena.satisfiable(g_im_s) is not Proof.NO:
+                            out_ims.append((
+                                g_im_s,
+                                im_sp.const_value.shape,
+                                (1,) * len(im_sp.const_value.shape) if is_paren_shape else im_sp.const_value.lower_bounds,
+                                (node.origin,),
+                            ))
+                if out_ims:
+                    return out_ims
             if arms:
                 eid = arms[0].entity_id
                 shp = self.entity_shapes.get(eid)
@@ -2051,6 +2068,51 @@ class GuardConstEvaluator:
                     return (idxs[-1] if back_flag else idxs[0]) if idxs else 0
                 idxs = [i + 1 for i, ch in enumerate(sv) if ch not in pv]
                 return (idxs[-1] if back_flag else idxs[0]) if idxs else 0
+        if fn_name in ("MIN", "MAX", "MIN0", "MAX0", "AMIN1", "AMAX1", "DMIN1", "DMAX1") and len(vals) >= 2:
+            if all(isinstance(v, str) for v in vals) and fn_name in ("MIN", "MAX"):
+                svals = [str(v) for v in vals]
+                width_mm = max(len(s) for s in svals)
+                best = (
+                    min(svals, key=lambda s: s.ljust(width_mm))
+                    if fn_name == "MIN"
+                    else max(svals, key=lambda s: s.ljust(width_mm))
+                )
+                return best.ljust(width_mm)
+            if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals):
+                nvals = [v for v in vals if isinstance(v, (int, float))]
+                has_flt = any(isinstance(v, float) for v in nvals)
+                picked = min(nvals) if "MIN" in fn_name else max(nvals)
+                return float(picked) if has_flt else picked
+            return None
+        if fn_name in ("ISHFT", "ISHFTC") and len(vals) in (2, 3):
+            ivals = [v for v in vals if isinstance(v, int) and not isinstance(v, bool)]
+            if len(ivals) != len(vals):
+                return None
+            iv0 = ivals[0]
+            sh0 = ivals[1]
+            tcases_s = self.infer_expr_type_under_guard(actuals[0][1], scope_id, active_guard) if actuals else []
+            bits = effective_width(tcases_s[0][1], self.int_w, self.real_w) * 8 if tcases_s else self.int_w * 8
+            mask = (1 << bits) - 1
+            sign_bit = 1 << (bits - 1)
+            ua = iv0 & mask
+            if fn_name == "ISHFT":
+                if abs(sh0) >= bits:
+                    res_u = 0
+                elif sh0 >= 0:
+                    res_u = (ua << sh0) & mask
+                else:
+                    res_u = ua >> (-sh0)
+            else:
+                sz = ivals[2] if len(ivals) == 3 else bits
+                if sz <= 0 or sz > bits:
+                    return None
+                sub_mask = (1 << sz) - 1
+                low_bits = ua & sub_mask
+                high_bits = ua & ~sub_mask & mask
+                s_rot = sh0 % sz
+                rot_bits = ((low_bits << s_rot) | (low_bits >> (sz - s_rot))) & sub_mask if s_rot else low_bits
+                res_u = (high_bits | rot_bits) & mask
+            return res_u - (1 << bits) if (res_u & sign_bit) else res_u
         _ = (node, actuals, scope_id, active_guard)
         return None
 
@@ -2065,6 +2127,19 @@ class GuardConstEvaluator:
         fn_name = (
             source_scalar_str(node, "name") or source_scalar_str(node, "base_name")
         ).strip().upper()
+        if fn_name:
+            res_sc = self.builder.resolve_name_in_scope(scope_id, fn_name.lower(), active_guard)
+            for rc_sc in res_sc.cases:
+                eid_sc = rc_sc.entity_id
+                ename_sc = self.builder.entity_name(eid_sc).strip().lower()
+                earms_sc = self.decls_by_key.get((eid_sc.scope, ename_sc), ())
+                if (
+                    earms_sc
+                    and any(a.is_intrinsic for a in earms_sc)
+                    and not any(a.is_external or a.dim_specs for a in earms_sc)
+                ):
+                    fn_name = ename_sc.upper()
+                    break
         actuals = extract_call_actuals(node)
         if fn_name in ("SIZE", "SHAPE", "LBOUND", "UBOUND", "RANK"):
             if fn_name == "RANK":
@@ -2772,7 +2847,7 @@ class GuardConstEvaluator:
                     )
                     out_cmp_b.append((cg, ok_b, (*cp, node.origin)))
             return out_cmp_b
-        if fn_name in ELEMENTAL_INTRINSICS:
+        if fn_name in ELEMENTAL_INTRINSICS or fn_name in ("MIN", "MAX", "MIN0", "MAX0", "AMIN1", "AMAX1", "DMIN1", "DMAX1", "ISHFT", "ISHFTC"):
             el_lift = self._eval_elemental_call(fn_name, node, actuals, scope_id, active_guard, local_env)
             if el_lift:
                 return el_lift
@@ -3031,25 +3106,34 @@ class GuardConstEvaluator:
         active_guard: GuardID,
         local_env: Mapping[str, ScalarConstValue] | None,
     ) -> list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]]:
-        dep_eid = self.param_entities_by_key.get((scope_id, base_name.lower()))
-        if dep_eid is None:
+        resolved_eids = self._resolve_param_eids(scope_id, base_name.lower(), active_guard)
+        if not resolved_eids:
             return []
-        pv = self.builder.param_value(dep_eid)
-        if pv is None:
+        arr_cases: list[tuple[GuardID, ConstArrayValue, tuple[OriginID, ...]]] = []
+        for dep_g, dep_eid in resolved_eids:
+            pv = self.builder.param_value(dep_eid)
+            if pv is not None:
+                for case in pv.cases:
+                    ig = self.arena.and_(active_guard, dep_g, case.guard)
+                    if self.arena.satisfiable(ig) is not Proof.NO and isinstance(case.value, ConstArrayValue):
+                        arr_cases.append((ig, case.value, case.provenance))
+                continue
+            spec = self.builder.intrinsic_module_entity(dep_eid)
+            if spec is not None and isinstance(spec.const_value, ConstArrayValue):
+                ig = self.arena.and_(active_guard, dep_g)
+                if self.arena.satisfiable(ig) is not Proof.NO:
+                    arr_cases.append((ig, spec.const_value, ()))
+        if not arr_cases:
             return []
         out_as: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
-        for case in pv.cases:
-            ig = self.arena.and_(active_guard, case.guard)
-            if self.arena.satisfiable(ig) is Proof.NO or not isinstance(case.value, ConstArrayValue):
-                continue
-            arr = case.value
+        for ig, arr, arr_prov in arr_cases:
             combo_specs: list[
                 tuple[
                     GuardID,
                     tuple[int | ConstArrayValue | tuple[int | None, int | None, int | None], ...],
                     tuple[OriginID, ...],
                 ]
-            ] = [(ig, (), (*case.provenance, node_origin))]
+            ] = [(ig, (), (*arr_prov, node_origin))]
             for is_rng, expr_id, lo_id, hi_id, step_id in raw_specs:
                 if not is_rng:
                     if expr_id is None:
@@ -3315,7 +3399,9 @@ class GuardConstEvaluator:
                             out.append((inter, case.value, (*case.provenance, node.origin)))
                     continue
                 spec = self.builder.intrinsic_module_entity(dep_eid)
-                if spec is not None and not spec.is_width_only and isinstance(spec.const_value, (int, float, bool, str)):
+                if spec is not None and not spec.is_width_only and isinstance(
+                    spec.const_value, (int, float, bool, str, ConstArrayValue)
+                ):
                     out.append((c_guard, spec.const_value, (node.origin,)))
             return out
         if tag == "UnaryOp":
@@ -3351,7 +3437,12 @@ class GuardConstEvaluator:
         if tag == "FunctionCall":
             raw_fn = (source_scalar_str(node, "name") or source_scalar_str(node, "base_name")).strip()
             low_fn = raw_fn.lower()
-            if (scope_id, low_fn) in self.param_entities_by_key:
+            is_const_arr_fn = (scope_id, low_fn) in self.param_entities_by_key or any(
+                isinstance(self.builder.intrinsic_module_entity(de), object)
+                and getattr(self.builder.intrinsic_module_entity(de), "kind_category", None) == "kind_array"
+                for _, de in self._resolve_param_eids(scope_id, low_fn, active_guard)
+            )
+            if is_const_arr_fn:
                 actuals_f = extract_call_actuals(node)
                 raw_specs_f = tuple((False, aid, None, None, None) for _kw, aid in actuals_f)
                 return self._eval_array_element_or_section_const(

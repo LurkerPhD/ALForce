@@ -1101,35 +1101,6 @@ class _CheckpointEncoder:
         raise TypeError(f"unsupported source checkpoint value {vtype.__name__}")
 
 
-def encode_bundle_and_dag_to_data(bundle: Any, dag: Any) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Encode a SourceEventBundle and its owning SourceTokenDAG sharing one encoder."""
-    if type(bundle) is not source.SourceEventBundle or type(dag) is not source.SourceTokenDAG:
-        raise TypeError("encode_bundle_and_dag_to_data requires SourceEventBundle and SourceTokenDAG")
-    if dag.source_bundle is not bundle or bundle.source_id != dag.source_id:
-        return source_checkpoint_to_data(bundle), source_checkpoint_to_data(dag)
-    epochs = _epoch_ids(bundle)
-    if _epoch_ids(dag) != epochs:
-        return source_checkpoint_to_data(bundle), source_checkpoint_to_data(dag)
-    owner = list(bundle.source_id.key)
-    enc = _CheckpointEncoder(epochs)
-    encoded_epochs = [enc.encode(epoch) for epoch in epochs]
-    bundle_result = enc.encode(bundle)
-    bundle_result["checkpoint"] = {
-        "version": 1,
-        "source": list(owner),
-        "epochs": list(encoded_epochs),
-        "records": list(enc.rows),
-    }
-    dag_result = enc.encode(dag)
-    dag_result["checkpoint"] = {
-        "version": 1,
-        "source": owner,
-        "epochs": encoded_epochs,
-        "records": enc.rows,
-    }
-    return bundle_result, dag_result
-
-
 def source_checkpoint_to_data(root: Any) -> dict[str, Any]:
     """Encode each full shared structure once; IDs are not replaced by hashes."""
     if type(root) not in _ROOTS:

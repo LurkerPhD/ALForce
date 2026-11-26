@@ -413,9 +413,6 @@ class FortranASTToHIRPass(Pass):
         import tempfile
         from collections import deque
         from pathlib import Path
-        from src.hir.source_program_builder import source_program_from_data
-        from src.steps.step2_preproc import _build_preproc_file_record
-        from src.steps.step3_parse import _parse_file_worker
 
         _INTRINSIC_MODS = frozenset({
             "iso_c_binding",
@@ -587,9 +584,21 @@ class FortranASTToHIRPass(Pass):
                 continue
             source_path = finfo.get("source_path", "")
             fid_str = finfo.get("id", "")
-            live_prog = ctx._live_source_programs.get(fid_str) if fid_str else None
+            live_prog = ctx._live_source_programs.pop(fid_str, None) if fid_str else None
             if live_prog is not None:
                 program = live_prog
+                ctx._prevalidated_source_programs.add(id(program))
+                decoded_programs.append(program)
+                for sf in program.files:
+                    source_file_paths[sf.file_id] = source_path or (
+                        str(sf.file_id.key[0]) if sf.file_id.key else ""
+                    )
+                continue
+            shard_rel = finfo.get("shard_path")
+            if shard_rel and ctx.work_dir:
+                from src.pipeline_utils import read_json_gz
+                shard_data = read_json_gz(ctx.work_dir, shard_rel)
+                program = source_program_from_data(shard_data["source_program"])
                 ctx._prevalidated_source_programs.add(id(program))
                 decoded_programs.append(program)
                 for sf in program.files:

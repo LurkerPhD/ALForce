@@ -96,7 +96,8 @@ def run_step(step_name: str, script: str, work_dir: str,
              bisect_limit: Optional[int] = None,
              debug_pipeline: bool = False,
              source_map: bool = False,
-             dump_ir: bool = False) -> Optional[dict]:
+             dump_ir: bool = False,
+             persist_checkpoints: bool = True) -> Optional[dict]:
     """Run a single pipeline step -- in-process when possible, subprocess otherwise."""
     step_fn = _import_step_function(step_name)
     if step_fn is not None:
@@ -123,11 +124,13 @@ def run_step(step_name: str, script: str, work_dir: str,
             kwargs["force"] = force
             live_preproc: Dict[str, Any] = {}
             kwargs["live_models_out"] = live_preproc
+            kwargs["persist_checkpoints"] = persist_checkpoints
         elif step_name == "parse":
             kwargs["preproc_result"] = _IN_PROCESS_RESULTS.pop((work_dir, "preproc"), None)
             kwargs["live_preproc_models"] = _IN_PROCESS_MODELS.pop((work_dir, "preproc"), None)
             live_parse: Dict[str, Any] = {}
             kwargs["live_source_programs_out"] = live_parse
+            kwargs["persist_checkpoints"] = persist_checkpoints
         elif step_name == "fallback":
             kwargs["output_dir"] = output_dir
             kwargs["tree_roots"] = tree_roots
@@ -366,6 +369,10 @@ Examples:
                         help="Transpile: emit #line source-mapping directives in generated C++")
     parser.add_argument("--quiet", "-q", action="store_true",
                         help="Suppress all stdout output")
+    parser.add_argument("--save-checkpoints", action="store_true",
+                        help="Persist compressed preproc/parse source checkpoints so a "
+                             "later --from-step run can resume (implied by --to-step before "
+                             "transpile, --debug-pipeline and --dump-ir)")
     return parser
 
 
@@ -445,6 +452,18 @@ def _resolve_input_paths(args: argparse.Namespace
 def _run_pipeline_steps(args: argparse.Namespace, paths: List[str],
                         start_idx: int, end_idx: int) -> None:
     """Run the pipeline steps from *start_idx* through *end_idx*."""
+    # Heavy source checkpoints are only useful to a later resume or a debugger;
+    # a continuous run hands the live models over in memory instead.
+    persist_checkpoints = bool(
+        args.save_checkpoints or args.debug_pipeline or args.dump_ir
+        or end_idx < STEP_INDEX["transpile"] or bool(args.step)
+        or start_idx > STEP_INDEX["preproc"])
+    parse_fn = _import_step_function("parse")
+    if parse_fn is None or "persist_checkpoints" not in getattr(
+            getattr(parse_fn, "__code__", None), "co_varnames", ()):
+        # A substituted parse step (test harness wrappers) knows nothing about
+        # transient checkpoints: keep the full on-disk contract for it.
+        persist_checkpoints = True
     # Run steps
     for i in range(start_idx, end_idx + 1):
         step_name, script = STEPS[i]
@@ -477,7 +496,8 @@ def _run_pipeline_steps(args: argparse.Namespace, paths: List[str],
                 bisect_limit=args.bisect_limit,
                 debug_pipeline=args.debug_pipeline,
                 source_map=args.source_map,
-                dump_ir=args.dump_ir)
+                dump_ir=args.dump_ir,
+                persist_checkpoints=persist_checkpoints)
 
     if not args.quiet:
         print()

@@ -12,7 +12,9 @@ import argparse
 from pathlib import Path
 from collections.abc import Iterable
 from typing import Any, Dict, List, Optional, Set, Tuple
-from src.pipeline_utils import read_json, write_json, setup_logging, StepError
+from src.pipeline_utils import (
+    read_json, write_json, setup_logging, StepError, ensure_checkpoint_ready,
+)
 from src.diagnostics import (DiagnosticCollector, E_CODEGEN_TYPE,
                              E_PARSE_UNSUPPORTED)
 from src.passes.infrastructure import PassContext
@@ -289,6 +291,8 @@ def run_transpile(work_dir: str, output_dir: str,
 
     if parse_result is None:
         parse_result = read_json(work_dir, "parse.json")
+        ensure_checkpoint_ready("parse", work_dir, parse_result)
+    transient_shards = parse_result.get("checkpoints_saved") is False
     src_dir_map = _init_run(work_dir, output_dir, inplace)
 
     # Collect the parsed files' source paths (used by the pipeline and by
@@ -383,6 +387,9 @@ def run_transpile(work_dir: str, output_dir: str,
     result = {"files": result_files, "shared": shared,
               "diagnostics": dc.to_json()}
     write_json(work_dir, "generate.json", result)
+    if transient_shards:
+        # Parse shards of a non-persisting run were only a spill for this pass.
+        shutil.rmtree(Path(work_dir) / "parse_shards", ignore_errors=True)
     n_ok = len(result_files)
     n_err = len(errors)
     print(f"Generated {n_ok} file(s), {n_err} error(s), {len(outputs)} output(s)")

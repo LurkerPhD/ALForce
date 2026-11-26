@@ -9,11 +9,16 @@ from __future__ import annotations
 import sys
 import os
 import re
+import shutil
 import subprocess
 
 import argparse
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
-from src.pipeline_utils import read_json, write_json, setup_logging
+from src.pipeline_utils import (
+    LIVE_MODEL_LIMIT, read_json, write_json, write_json_gz, shard_filename,
+    setup_logging,
+)
 from src.compile_commands import FileCompileFlags
 from src.hir.source_normalization import (
     FixedFormNormalizerState, FreeFormNormalizerState,
@@ -26,7 +31,6 @@ from src.hir import branch_scope
 from src.hir.guards import GuardArena
 from src.hir.semantic_values import GuardID
 from src.hir.source_model import SourceToken
-from src.hir.source_checkpoint import encode_bundle_and_dag_to_data
 from src.hir.source_event_builder import (
     build_source_event_bundle,
     external_macro_candidates_from_operation_sets,
@@ -667,25 +671,55 @@ def run_preproc(
     fc: str = "gfortran",
     force: bool = False,
     live_models_out: Optional[Dict[str, Tuple[Any, Any]]] = None,
+    persist_checkpoints: bool = True,
 ) -> Dict[str, Any]:
-    """Preprocess all discovered files and write preproc.json."""
+    """Preprocess all discovered files and write preproc.json.
+
+    Heavy per-file source token DAG payloads go to ``preproc_shards/`` (one
+    compressed shard per file) when *persist_checkpoints* is set or when the
+    project is too large to keep every live model in memory; ``preproc.json``
+    itself stays a lightweight manifest.
+    """
     setup_logging(work_dir, "step2_preproc")
 
     manifest = read_json(work_dir, "manifest.json")
+    manifest_files = manifest["files"]
     preproc: Dict[str, Any] = {
         "step": "preproc",
+        "checkpoints_saved": bool(persist_checkpoints),
         "files": [],
     }
     resolved_inc = list(include_dirs or [])
+    shard_dir = Path(work_dir) / "preproc_shards"
+    shutil.rmtree(shard_dir, ignore_errors=True)
+    keep_live = live_models_out is not None
+    spill = persist_checkpoints or (
+        keep_live and len(manifest_files) > LIVE_MODEL_LIMIT)
 
-    for finfo in manifest["files"]:
+    for idx, finfo in enumerate(manifest_files):
         filepath = finfo["path"]
         if not os.path.exists(filepath):
             print(f"WARNING: File not found: {filepath}", file=sys.stderr)
             continue
 
-        preproc["files"].append(_build_preproc_file_record(
-            finfo, resolved_inc, fc, live_models_out=live_models_out))
+        bundle_obj, dag_obj, is_free = _resolve_and_build_models(
+            finfo, resolved_inc, fc)
+        entry: Dict[str, Any] = {
+            "id": finfo["id"],
+            "source_path": str(filepath),
+            "flags": finfo.get("flags", {}),
+            "format": "free" if is_free else "fixed",
+        }
+        if spill:
+            shard_rel = f"preproc_shards/{shard_filename(idx, str(finfo['id']))}"
+            write_json_gz(
+                work_dir, shard_rel,
+                {"source_token_dag": source_token_dag_to_data(dag_obj)})
+            entry["shard_path"] = shard_rel
+        if keep_live and (persist_checkpoints or not spill):
+            assert live_models_out is not None
+            live_models_out[str(finfo["id"])] = (bundle_obj, dag_obj)
+        preproc["files"].append(entry)
 
     write_json(work_dir, "preproc.json", preproc)
     print(f"Preprocessed {len(preproc['files'])} file(s)")
@@ -704,11 +738,10 @@ def main() -> None:
     run_preproc(args.work_dir, include_dirs=list(args.include_dir), fc=args.fc, force=args.force)
 
 
-def _build_preproc_file_record(
+def _resolve_and_build_models(
     finfo: Dict[str, Any], include_dirs: List[str], default_fc: str,
-    *, live_models_out: Optional[Dict[str, Tuple[Any, Any]]] = None,
-) -> Dict[str, Any]:
-    """Construct the default step-2 record only from raw source inputs."""
+) -> Tuple[Any, Any, bool]:
+    """Resolve per-file flags/includes and build the live bundle, DAG and format flag."""
     filepath = str(finfo["path"])
     flags = FileCompileFlags.from_dict(finfo.get("flags", {}))
     resolved_include_dirs = list(include_dirs)
@@ -716,20 +749,28 @@ def _build_preproc_file_record(
         if directory not in resolved_include_dirs:
             resolved_include_dirs.append(directory)
     fc = flags.compiler if finfo.get("flags") else default_fc
-    bundle_obj, dag_obj, is_free = _build_source_models(
+    return _build_source_models(
         filepath, resolved_include_dirs, fc=fc,
         fixed_format=flags.fixed_format,
         candidate_records=finfo.get("external_macro_candidate_sets", []))
+
+
+def _build_preproc_file_record(
+    finfo: Dict[str, Any], include_dirs: List[str], default_fc: str,
+    *, live_models_out: Optional[Dict[str, Tuple[Any, Any]]] = None,
+) -> Dict[str, Any]:
+    """Construct the default step-2 record only from raw source inputs."""
+    filepath = str(finfo["path"])
+    bundle_obj, dag_obj, is_free = _resolve_and_build_models(
+        finfo, include_dirs, default_fc)
     if live_models_out is not None:
         live_models_out[str(finfo["id"])] = (bundle_obj, dag_obj)
-    event_bundle, dag = encode_bundle_and_dag_to_data(bundle_obj, dag_obj)
     return {
         "id": finfo["id"],
         "source_path": filepath,
         "flags": finfo.get("flags", {}),
         "format": "free" if is_free else "fixed",
-        "source_event_bundle": event_bundle,
-        "source_token_dag": dag,
+        "source_token_dag": source_token_dag_to_data(dag_obj),
     }
 
 

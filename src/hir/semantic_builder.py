@@ -2785,6 +2785,44 @@ class SemanticBuilder:
         self._require_open_read()
         arena = self._arena
         low = name.lower()
+        if ref_guard == _TRUE_GUARD and not arena._constraints:
+            local_map = self._scope_local_entities.get(scope_id)
+            local_entries = local_map.get(low) if local_map is not None else None
+            if local_entries:
+                if len(local_entries) == 1 and local_entries[0][1] == _TRUE_GUARD:
+                    return ResolvedNameResult(
+                        cases=(ResolvedBindingCase(guard=_TRUE_GUARD, entity_id=local_entries[0][0], edge=None),),
+                        ambiguous_guard=_FALSE_GUARD,
+                        unresolved_guard=_FALSE_GUARD,
+                    )
+            else:
+                amb_map = self._scope_use_ambiguous.get(scope_id)
+                amb = amb_map.get(low) if amb_map is not None else None
+                if amb is None or amb == _FALSE_GUARD:
+                    use_map = self._scope_use_visible.get(scope_id)
+                    use_entries = use_map.get(low) if use_map is not None else None
+                    if use_entries and len(use_entries) == 1 and use_entries[0][1] == _TRUE_GUARD:
+                        eid, _, path = use_entries[0]
+                        return ResolvedNameResult(
+                            cases=(
+                                ResolvedBindingCase(
+                                    guard=_TRUE_GUARD,
+                                    entity_id=eid,
+                                    edge=AssociationEdge(
+                                        kind=AssociationStepKind.USE_ASSOCIATION,
+                                        source_scope=scope_id,
+                                        target_entity=eid,
+                                        local_name=low,
+                                        original_name=low,
+                                        guard=_TRUE_GUARD,
+                                        site_node=eid.declaration_node,
+                                        path=path,
+                                    ),
+                                ),
+                            ),
+                            ambiguous_guard=_FALSE_GUARD,
+                            unresolved_guard=_FALSE_GUARD,
+                        )
         cases: list[ResolvedBindingCase] = []
         ambig_guards: list[GuardID] = []
         unresolved = self._walk_resolve_name(scope_id, ref_guard, False, low, cases, ambig_guards)

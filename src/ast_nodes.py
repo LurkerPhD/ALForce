@@ -35,6 +35,7 @@ import re
 # add it to a list.
 _PRIMITIVE_TYPES: frozenset[type[Any]] = frozenset((str, int, float, bool, type(None)))
 _DATACLASS_FIELD_NAMES_CACHE: dict[type[Any], tuple[tuple[str, ...], frozenset[str], tuple[tuple[str, Any], ...]]] = {}
+_IS_DATACLASS_CACHE: dict[type[Any], bool] = {}
 
 
 def ast_node_to_dict(node: Any, record_encoder: Callable[[Any], Any] | None = None) -> Any:
@@ -48,7 +49,11 @@ def ast_node_to_dict(node: Any, record_encoder: Callable[[Any], Any] | None = No
             return [v if type(v) in prims else ast_node_to_dict(v, None) for v in node]
         if vt is dict:
             return {k: ast_node_to_dict(v, None) for k, v in node.items()}
-        if hasattr(vt, "__dataclass_fields__"):
+        is_dc = _IS_DATACLASS_CACHE.get(vt)
+        if is_dc is None:
+            is_dc = hasattr(vt, "__dataclass_fields__")
+            _IS_DATACLASS_CACHE[vt] = is_dc
+        if is_dc:
             return _dataclass_node_to_dict(node, None)
         if hasattr(node, "__dict__"):
             return _plain_node_to_dict(node, None)
@@ -95,6 +100,8 @@ def _dataclass_node_to_dict(node: Any, record_encoder: Callable[[Any], Any] | No
     dynamic_fields = getattr(node, "__dict__", None)
     prims = _PRIMITIVE_TYPES
     if record_encoder is None and dynamic_fields is not None and len(dynamic_fields) >= len(field_names):
+        is_dc_cache = _IS_DATACLASS_CACHE
+        is_dc_get = is_dc_cache.get
         result: dict[str, Any] = {"__type__": dynamic_fields.get("__type__", cls.__name__)}
         for field_name, value in dynamic_fields.items():
             if field_name == "__type__":
@@ -110,18 +117,27 @@ def _dataclass_node_to_dict(node: Any, record_encoder: Callable[[Any], Any] | No
                 if not value:
                     result[field_name] = []
                 else:
-                    result[field_name] = [
-                        v if type(v) in prims else (
-                            _dataclass_node_to_dict(v, None)
-                            if hasattr(type(v), "__dataclass_fields__")
-                            else ast_node_to_dict(v, None)
-                        )
-                        for v in value
-                    ]
-            elif hasattr(vt, "__dataclass_fields__"):
-                result[field_name] = _dataclass_node_to_dict(value, None)
+                    out_l: list[Any] = []
+                    for v in value:
+                        ivt = type(v)
+                        if ivt in prims:
+                            out_l.append(v)
+                        else:
+                            iv_dc = is_dc_get(ivt)
+                            if iv_dc is None:
+                                iv_dc = hasattr(ivt, "__dataclass_fields__")
+                                is_dc_cache[ivt] = iv_dc
+                            out_l.append(_dataclass_node_to_dict(v, None) if iv_dc else ast_node_to_dict(v, None))
+                    result[field_name] = out_l
             else:
-                result[field_name] = _node_field_to_dict(value, None)
+                is_dc = is_dc_get(vt)
+                if is_dc is None:
+                    is_dc = hasattr(vt, "__dataclass_fields__")
+                    is_dc_cache[vt] = is_dc
+                if is_dc:
+                    result[field_name] = _dataclass_node_to_dict(value, None)
+                else:
+                    result[field_name] = _node_field_to_dict(value, None)
         return result
     result = {"__type__": dynamic_fields.get("__type__", cls.__name__) if dynamic_fields else cls.__name__}
     if record_encoder is None:

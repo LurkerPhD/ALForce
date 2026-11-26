@@ -40,7 +40,6 @@ _SHARED = frozenset((
     "GuardedMacroSlot GuardedMacroBinding SourceMacroDefinitionValue ExternalMacroDefinitionValue "
     "ExternalMacroUndefinedValue UndefinedMacroValue UnknownMacroValue GuardDomainSnapshot"
 ).split())
-_HINTS = {kind: get_type_hints(kind) for kind in _RECORDS.values()}
 _ROOTS = (source.SourceFile, source.SourceEventBundle, source.SourceTokenDAG, source.SourceProgram)
 
 _RECORD_TYPES: frozenset[type] = frozenset(
@@ -115,14 +114,7 @@ def _compile_spec(expected: Any) -> tuple[str, Any]:
 _RECORD_FIELD_SPECS: dict[type, tuple[str, bool, frozenset[str], tuple[tuple[str, tuple[str, Any]], ...]]] = {}
 _RECORD_ENCODE_INFO: dict[type, tuple[str, bool, bool, tuple[tuple[str, Any], ...]]] = {}
 for _cls in _RECORD_TYPES:
-    _hints = _HINTS[_cls]
     _fnames = _RECORD_FIELDS_MAP[_cls]
-    _RECORD_FIELD_SPECS[_cls] = (
-        _cls.__name__,
-        _cls in _SHARED_TYPE_SET,
-        _RECORD_FIELD_SET_MAP[_cls],
-        tuple((_fn, _compile_spec(_hints[_fn])) for _fn in _fnames),
-    )
     _getters = (
         tuple((_fn, getattr(_cls, _fn).__get__) for _fn in _fnames)
         if hasattr(_cls, "__slots__") and all(hasattr(_cls, _fn) for _fn in _fnames)
@@ -134,6 +126,23 @@ for _cls in _RECORD_TYPES:
         issubclass(_cls, _EPOCH_OVERRIDE_TYPES),
         _getters,
     )
+
+
+def _get_record_field_spec(
+    record_type: type,
+) -> tuple[str, bool, frozenset[str], tuple[tuple[str, tuple[str, Any]], ...]]:
+    spec = _RECORD_FIELD_SPECS.get(record_type)
+    if spec is None:
+        hints = get_type_hints(record_type)
+        fnames = _RECORD_FIELDS_MAP[record_type]
+        spec = (
+            record_type.__name__,
+            record_type in _SHARED_TYPE_SET,
+            _RECORD_FIELD_SET_MAP[record_type],
+            tuple((fn, _compile_spec(hints[fn])) for fn in fnames),
+        )
+        _RECORD_FIELD_SPECS[record_type] = spec
+    return spec
 _ROOT_SPECS = {cls: ("record_cls", cls) for cls in _ROOTS}
 _EPOCH_ID_SPEC = ("record_cls", source.MacroEpochID)
 
@@ -1219,7 +1228,7 @@ class _CheckpointDecoder:
             return identities.GuardID(_guard_part(value["expression_key"]))
         if tag == "record_cls":
             record_type = payload
-            record_name, is_shared, rec_wanted, field_specs = _RECORD_FIELD_SPECS[record_type]
+            record_name, is_shared, rec_wanted, field_specs = _get_record_field_spec(record_type)
             if is_shared and not defining:
                 raise ValueError("shared source record must use its canonical reference")
             if not isinstance(value, dict) or value.get("record") != record_name:

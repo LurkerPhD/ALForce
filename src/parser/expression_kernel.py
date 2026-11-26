@@ -4114,13 +4114,30 @@ def _node(
     if not leading_tokens and not tokens:
         has_tokens = False
         for child in children:
-            if type(child) is SyntaxNode:
+            ct = type(child)
+            if ct is SyntaxNode:
                 if cast(SyntaxNode, child).source_tokens:
                     has_tokens = True
                     break
-            elif type(child) in (SyntaxSequence, SyntaxActualArgumentSequence):
-                if cast(SyntaxSequence, child).items:
+            elif ct is SyntaxSequence:
+                for sub in cast(SyntaxSequence, child).items:
+                    st = type(sub)
+                    if st is SyntaxScalar or st is SyntaxAbsent:
+                        continue
+                    if st is SyntaxNode and not cast(SyntaxNode, sub).source_tokens:
+                        continue
                     has_tokens = True
+                    break
+                if has_tokens:
+                    break
+            elif ct is SyntaxActualArgumentSequence:
+                for act in cast(SyntaxActualArgumentSequence, child).items:
+                    if (type(act.keyword) is not SyntaxAbsent
+                            or type(act.expression) is not SyntaxNode
+                            or cast(SyntaxNode, act.expression).source_tokens):
+                        has_tokens = True
+                        break
+                if has_tokens:
                     break
         if not has_tokens:
             return SyntaxNode._fast(syntax_class, fields, ())

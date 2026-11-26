@@ -781,6 +781,18 @@ class ReferenceInventoryPass(Pass):
                         seen_nodes,
                         decls_by_key=decls_by_key,
                     )
+            for cp in builder.cray_pointers_for_scope(unit.unit_scope):
+                for dspec in cp.dim_specs:
+                    for cid in (dspec.lower_node, dspec.upper_node):
+                        if cid is not None:
+                            _collect_refs_recursive(
+                                builder,
+                                unit.unit_scope,
+                                cid,
+                                dc,
+                                seen_nodes,
+                                decls_by_key=decls_by_key,
+                            )
 
         ctx.reference_inventory = tuple(rec.reference_id for rec in builder.ref_records())
         if dc.has_errors:

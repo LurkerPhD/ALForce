@@ -678,7 +678,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
     implicit = lower_bound_implicit_decls(program, unit_node_id, int_width, real_width, emitted, state=state)
     proc_data_stmts = (
         []
-        if hoisted_save_entities
+        if hoisted_save_entities or hoisted_equiv_buffers
         else lower_scope_data_initializations(
             program,
             arena,
@@ -686,6 +686,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             int_width,
             real_width,
             init_id_suffix=unit_name or "proc",
+            exclude_common=True,
         )
     )
     from src.lowering.bound_call import lower_bound_stmt_func_decl

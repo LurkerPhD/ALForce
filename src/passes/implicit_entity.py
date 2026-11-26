@@ -260,6 +260,7 @@ _SUPPORTED_INTRINSIC_SUBROUTINES = frozenset({
     "GET_COMMAND_ARGUMENT",
     "EXIT",
     "MOVE_ALLOC",
+    "FREE",
 })
 
 
@@ -1031,10 +1032,23 @@ class ImplicitEntityPass(Pass):
                             is_array = True
                             break
                 is_data_dummy = name in all_dummy_names and not explicit_external
+                has_visible_user_proc = (
+                    tag == "Call"
+                    and (
+                        builder.resolve_procedure_unit(unit.unit_scope, name) is not None
+                        or bool(builder.resolve_name_in_scope(unit.unit_scope, name.lower(), builder.node_guard(nid)).cases)
+                    )
+                )
                 is_builtin_sub = (
                     tag == "Call"
                     and not explicit_external
-                    and (name.upper() in _SUPPORTED_INTRINSIC_SUBROUTINES or explicit_intrinsic)
+                    and (
+                        explicit_intrinsic
+                        or (
+                            name.upper() in _SUPPORTED_INTRINSIC_SUBROUTINES
+                            and not has_visible_user_proc
+                        )
+                    )
                 )
                 is_derived_type_ctor = (
                     tag == "FunctionCall"
@@ -1055,7 +1069,8 @@ class ImplicitEntityPass(Pass):
                         or explicit_external
                         or name in stmt_func_names
                         or (
-                            not is_array
+                            tag != "Call"
+                            and not is_array
                             and not is_data_dummy
                             and not explicit_intrinsic
                             and name.upper() not in _SUPPORTED_INTRINSIC_FUNCTIONS
@@ -1085,6 +1100,11 @@ class ImplicitEntityPass(Pass):
                     designators.append((ent.node_id, raw_d))
                 if unit.unit_kind == "Function" and ent.result_name:
                     designators.append((ent.node_id, ent.result_name))
+            unit_cray_ptrs = builder.cray_pointers_for_scope(unit.unit_scope)
+            cray_ptr_names = {cp.pointer_name for cp in unit_cray_ptrs}
+            for cp in unit_cray_ptrs:
+                designators.append((cp.node_id, cp.pointer_name))
+                designators.append((cp.node_id, cp.pointee_name))
             covered_explicit: dict[str, GuardID] = {
                 name: arena.or_(
                     *(
@@ -1111,6 +1131,12 @@ class ImplicitEntityPass(Pass):
                 parent_walk = builder.parent_scope_of(parent_walk)
             implicit_seen: dict[str, tuple[EntityID, str]] = {}
             next_pos_by_decl: dict[NodeID, int] = {}
+            for arms_list in existing.values():
+                for arm_item in arms_list:
+                    dn = arm_item.entity_id.declaration_node
+                    pos_after = arm_item.entity_id.item_position + 1
+                    if pos_after > next_pos_by_decl.get(dn, 0):
+                        next_pos_by_decl[dn] = pos_after
 
             for desig_id, raw_name in designators:
                 key_name = raw_name.lower()
@@ -1123,6 +1149,45 @@ class ImplicitEntityPass(Pass):
                 uncovered = resolved_assoc.unresolved_guard
                 if arena.satisfiable(uncovered) is Proof.NO:
                     continue
+
+                if key_name in cray_ptr_names:
+                    if key_name in existing:
+                        entity_id = existing[key_name][0].entity_id
+                    elif key_name in implicit_seen:
+                        entity_id = implicit_seen[key_name][0]
+                    else:
+                        decl_pos = next_pos_by_decl.get(desig_id, 0)
+                        next_pos_by_decl[desig_id] = decl_pos + 1
+                        entity_id = EntityID(
+                            kind=EntityKind.DATA, scope=unit.unit_scope,
+                            declaration_node=desig_id, item_position=decl_pos)
+                        implicit_seen[key_name] = (entity_id, raw_name)
+                        builder.set_entity_name(entity_id, raw_name)
+                    desig_origin = builder.source_node(desig_id).origin
+                    cp_guard = uncovered
+                    builder.add_decl_arm(
+                        CollectedDeclArm(
+                            entity_id=entity_id,
+                            scope_id=unit.unit_scope,
+                            var_name=key_name,
+                            guard=cp_guard,
+                            var_type="INTEGER",
+                            kind_value=8,
+                            kind_name="",
+                            kind_selector_node=None,
+                            kind_selector_token="",
+                            is_parameter=False,
+                            initializer_node=None,
+                            decl_node_id=desig_id,
+                            origin=desig_origin,
+                        )
+                    )
+                    builder.register_local_entity(unit.unit_scope, key_name, entity_id, cp_guard)
+                    covered_explicit[key_name] = arena.or_(
+                        covered_explicit.get(key_name, arena.false()), cp_guard
+                    )
+                    continue
+
                 implicit_allowed = arena.and_(uncovered, arena.not_(none_guard))
                 if arena.satisfiable(implicit_allowed) is Proof.NO:
                     continue
@@ -1145,30 +1210,6 @@ class ImplicitEntityPass(Pass):
                 desig_origin = builder.source_node(desig_id).origin
                 first_char = key_name[:1]
                 matching_rules = [r for r in custom_rules if r.letter == first_char]
-                cray_ptr_names = {
-                    cp.pointer_name for cp in builder.cray_pointers_for_scope(unit.unit_scope)
-                }
-                if key_name in cray_ptr_names:
-                    cp_guard = builder.node_guard(desig_id)
-                    builder.add_decl_arm(
-                        CollectedDeclArm(
-                            entity_id=entity_id,
-                            scope_id=unit.unit_scope,
-                            var_name=key_name,
-                            guard=cp_guard,
-                            var_type="INTEGER",
-                            kind_value=8,
-                            kind_name="",
-                            kind_selector_node=None,
-                            kind_selector_token="",
-                            is_parameter=False,
-                            initializer_node=None,
-                            decl_node_id=desig_id,
-                            origin=desig_origin,
-                        )
-                    )
-                    builder.register_local_entity(unit.unit_scope, key_name, entity_id, cp_guard)
-                    continue
                 covered_custom = arena.false()
                 for rule in matching_rules:
                     rule_guard = arena.and_(implicit_allowed, rule.guard)
@@ -1176,7 +1217,12 @@ class ImplicitEntityPass(Pass):
                         continue
                     covered_custom = arena.or_(covered_custom, rule_guard)
                     is_char = rule.var_type == "CHARACTER"
-                    r_kind = rule.kind_or_len if (not is_char and rule.kind_or_len > 0) else 0
+                    r_vtype = "INTEGER" if rule.var_type == "BYTE" else rule.var_type
+                    r_kind = (
+                        rule.kind_or_len
+                        if (not is_char and rule.kind_or_len > 0)
+                        else (1 if rule.var_type == "BYTE" else 0)
+                    )
                     r_clen = (
                         rule.kind_or_len
                         if (is_char and rule.kind_or_len > 0)
@@ -1188,7 +1234,7 @@ class ImplicitEntityPass(Pass):
                             scope_id=unit.unit_scope,
                             var_name=key_name,
                             guard=rule_guard,
-                            var_type=rule.var_type,
+                            var_type=r_vtype,
                             kind_value=r_kind,
                             kind_name="",
                             kind_selector_node=None,

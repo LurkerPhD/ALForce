@@ -92,20 +92,20 @@ def _is_descriptor_backed(role: Role, texpr: TypeExpr) -> bool:
 def _descriptor_size_and_align(role: Role, texpr: TypeExpr, shape: ShapeState) -> tuple[int, int]:
     rank = len(shape.dimensions) if isinstance(shape, ShapeSpec) else 0
     if rank > 0:
-        return (24 + 24 * rank, 8)
+        return (max(136, 24 + 24 * rank), 8)
     if (
         isinstance(texpr, IntrinsicTypeExpr)
         and texpr.category is IntrinsicCategory.CHARACTER
         and isinstance(texpr.character_length, DeferredCharacterLength)
     ):
-        return (24, 8)
+        return (32, 8)
     if (
         role.polymorphic
         or isinstance(texpr, UnlimitedPolymorphicTypeExpr)
         or (isinstance(texpr, DerivedTypeExpr) and texpr.polymorphic)
     ):
         return (24, 8)
-    return (8, 8)
+    return (16, 8)
 
 
 def _intrinsic_size_and_align(
@@ -351,8 +351,11 @@ def _resolve_int_operand(
     if isinstance(val, int) and not isinstance(val, bool):
         return val
     fact = builder.solved_expr(val)
-    if fact is not None and isinstance(fact.const_value, IntegerLiteral):
-        return int(fact.const_value.value)
+    if fact is not None:
+        if isinstance(fact.const_value, IntegerLiteral):
+            return int(fact.const_value.value)
+        if isinstance(fact.const_value, int) and not isinstance(fact.const_value, bool):
+            return fact.const_value
     return None
 
 
@@ -389,22 +392,29 @@ def _resolve_equiv_item_offset(
         if shape_sp is None:
             return None
         dims = shape_sp.dimensions
-        if len(item.index_values) != len(dims):
-            return None
-        flat = 0
-        stride = 1
-        for k, raw_idx in enumerate(item.index_values):
-            idx_val = _resolve_int_operand(builder, raw_idx)
+        if len(item.index_values) == 1 and len(dims) > 1:
+            idx_val = _resolve_int_operand(builder, item.index_values[0])
             if idx_val is None:
                 return None
-            dim = dims[k]
-            if not dim.lower_value.cases or not dim.upper_value.cases:
-                return None
-            lo = int(next(iter(dim.lower_value.cases)).value)
-            hi = int(next(iter(dim.upper_value.cases)).value)
-            ext = max(1, hi - lo + 1)
-            flat += (idx_val - lo) * stride
-            stride *= ext
+            lo0 = int(next(iter(dims[0].lower_value.cases)).value) if dims[0].lower_value.cases else 1
+            flat = idx_val - lo0
+        elif len(item.index_values) != len(dims):
+            return None
+        else:
+            flat = 0
+            stride = 1
+            for k, raw_idx in enumerate(item.index_values):
+                idx_val = _resolve_int_operand(builder, raw_idx)
+                if idx_val is None:
+                    return None
+                dim = dims[k]
+                if not dim.lower_value.cases or not dim.upper_value.cases:
+                    return None
+                lo = int(next(iter(dim.lower_value.cases)).value)
+                hi = int(next(iter(dim.upper_value.cases)).value)
+                ext = max(1, hi - lo + 1)
+                flat += (idx_val - lo) * stride
+                stride *= ext
         offset += flat * elem_size
     if item.substr_start is not None:
         s_val = _resolve_int_operand(builder, item.substr_start)
@@ -968,11 +978,11 @@ class StorageLifecyclePlanPass(Pass):
                             continue
                         entity_to_common.setdefault(meid, []).append((bname, rec.guard))
                         bdecl_m, sz_gv_m, al_gv_m = ent_layout_info[meid]
-                        if not sz_gv_m.cases or not all(isinstance(c.value, StaticByteExtent) for c in sz_gv_m.cases):
+                        if not sz_gv_m.cases or not all(isinstance(c.value, (StaticByteExtent, DescriptorByteExtent)) for c in sz_gv_m.cases):
                             dc.error("E_STORAGE_LAYOUT", f"COMMON /{bname}/ member '{mname}' must have static size")
                             cb_ok = False
                             continue
-                        m_size = max(int(c.value.byte_count) for c in sz_gv_m.cases if isinstance(c.value, StaticByteExtent))
+                        m_size = max(int(c.value.byte_count) for c in sz_gv_m.cases if isinstance(c.value, (StaticByteExtent, DescriptorByteExtent)))
                         m_align = max((int(c.value) for c in al_gv_m.cases), default=1)
                         cursor = _align_up(cursor, m_align)
                         m_off = cursor
@@ -1058,11 +1068,11 @@ class StorageLifecyclePlanPass(Pass):
                         if eq_eid in handled_entities:
                             continue
                         bdecl_e, sz_gv_e, al_gv_e = ent_layout_info[eq_eid]
-                        if not sz_gv_e.cases or not all(isinstance(c.value, StaticByteExtent) for c in sz_gv_e.cases):
+                        if not sz_gv_e.cases or not all(isinstance(c.value, (StaticByteExtent, DescriptorByteExtent)) for c in sz_gv_e.cases):
                             dc.error("E_STORAGE_LAYOUT", f"EQUIVALENCE member {eq_eid} must have static size")
                             cb_ok = False
                             continue
-                        e_size = max(int(c.value.byte_count) for c in sz_gv_e.cases if isinstance(c.value, StaticByteExtent))
+                        e_size = max(int(c.value.byte_count) for c in sz_gv_e.cases if isinstance(c.value, (StaticByteExtent, DescriptorByteExtent)))
                         e_align = max((int(c.value) for c in al_gv_e.cases), default=1)
                         max_align = max(max_align, e_align)
                         total_size = max(total_size, eq_off + e_size)
@@ -1153,10 +1163,10 @@ class StorageLifecyclePlanPass(Pass):
                 is_mod_eq = scope_id.kind in (ScopeKind.MODULE, ScopeKind.SUBMODULE)
                 for e_mem, e_off in norm_items:
                     bdecl_e, sz_gv_e, al_gv_e = ent_layout_info[e_mem]
-                    if not sz_gv_e.cases or not all(isinstance(c.value, StaticByteExtent) for c in sz_gv_e.cases):
+                    if not sz_gv_e.cases or not all(isinstance(c.value, (StaticByteExtent, DescriptorByteExtent)) for c in sz_gv_e.cases):
                         dc.error("E_STORAGE_LAYOUT", f"EQUIVALENCE member {e_mem} must have static size")
                         continue
-                    e_size = max(int(c.value.byte_count) for c in sz_gv_e.cases if isinstance(c.value, StaticByteExtent))
+                    e_size = max(int(c.value.byte_count) for c in sz_gv_e.cases if isinstance(c.value, (StaticByteExtent, DescriptorByteExtent)))
                     e_align = max((int(c.value) for c in al_gv_e.cases), default=1)
                     total_size = max(total_size, e_off + e_size)
                     max_align = max(max_align, e_align)

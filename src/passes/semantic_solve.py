@@ -406,8 +406,18 @@ class SemanticSolvePass(Pass):
                             dc.error("E_CONFLICT", f"duplicate result type declaration for '{unit.result_name}'")
         for (_scope_id, _name), check_arms in decls_by_key.items():
             unit = units_by_scope.get(_scope_id)
-            is_dummy = unit is not None and _name in unit.dummy_names
-            is_result = unit is not None and unit.unit_kind == "Function" and _name == unit.result_name
+            is_dummy = unit is not None and (
+                _name in unit.dummy_names
+                or any(_name in e.dummy_names for e in unit.entries)
+            )
+            is_result = (
+                unit is not None
+                and unit.unit_kind == "Function"
+                and (
+                    _name == unit.result_name
+                    or any(_name == e.result_name for e in unit.entries)
+                )
+            )
             for check_arm in check_arms:
                 if not is_dummy and (check_arm.intent or check_arm.is_optional or check_arm.is_value):
                     dc.error("E_CONFLICT", f"dummy-only attributes on non-dummy '{_name}'")
@@ -632,7 +642,13 @@ class SemanticSolvePass(Pass):
                         for dim in arm.dim_specs)
                         and not arm.is_parameter
                         and not is_cray_ptee
-                        and (unit is None or arm.var_name not in unit.dummy_names)):
+                        and (
+                            unit is None
+                            or (
+                                arm.var_name not in unit.dummy_names
+                                and not any(arm.var_name in e.dummy_names for e in unit.entries)
+                            )
+                        )):
                     _emit_unsup(CellKey(arm.decl_node_id, "R3", "shape_form"), "R3",
                                 f"assumed shape requires a dummy argument: '{var_name}'",
                                 arm.decl_node_id)
@@ -895,6 +911,27 @@ class SemanticSolvePass(Pass):
             builder.solve_cell(key, gv, domain="values")
 
         builder.solve_sccs(evaluate_param_scc)
+
+        for eqrec in builder.equivalence_groups():
+            eq_nodes: list[NodeID] = []
+            for eq_it in eqrec.items:
+                for iv in eq_it.index_values:
+                    if isinstance(iv, NodeID):
+                        eq_nodes.append(iv)
+                if isinstance(eq_it.substr_start, NodeID):
+                    eq_nodes.append(eq_it.substr_start)
+                if isinstance(eq_it.substr_end, NodeID):
+                    eq_nodes.append(eq_it.substr_end)
+            for nid in eq_nodes:
+                if builder.solved_expr(nid) is not None or not builder.has_source_node(nid):
+                    continue
+                eval_cases = evaluator.eval_const_under_guard(nid, eqrec.scope_id, eqrec.guard)
+                for eg, eval_val, _eprov in eval_cases:
+                    if isinstance(eval_val, int) and not isinstance(eval_val, bool):
+                        builder.set_solved_expr(
+                            SolvedExprFact(nid, eg, make_intrinsic_type(IntrinsicCategory.INTEGER, None), eval_val, rank=0)
+                        )
+                        break
 
         entity_type_gvs: dict[EntityID, GuardedValue[TypeExpr]] = {}
         stmt_func_entities = {sf.entity_id for sf in builder.stmt_funcs()}

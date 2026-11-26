@@ -58,6 +58,7 @@ from src.hir.semantic_values import (
 )
 from src.hir.source_model import SourceActual, SourceChild, SourceNode, SourceSequenceValue
 from src.passes.infrastructure import DiagnosticCollector
+from src.type_mapping import hollerith_chars
 from src.passes.solve_const import GuardConstEvaluator
 
 
@@ -718,13 +719,18 @@ def solve_scope_data_statements(
                 lit_t = source_scalar_str(vn, "lit_type").strip().upper() if vtag == "Literal" else ""
                 if lit_t == "HOLLERITH":
                     raw_h = source_scalar_str(vn, "literal")
-                    builder.set_solved_expr(SolvedExprFact(vid, vg_case, leaf_t, raw_h, rank=0))
+                    if isinstance(leaf_t, IntrinsicTypeExpr) and leaf_t.category is IntrinsicCategory.CHARACTER:
+                        dec_h = hollerith_chars(raw_h)
+                        h_val = dec_h if dec_h is not None else raw_h
+                    else:
+                        h_val = raw_h
+                    builder.set_solved_expr(SolvedExprFact(vid, vg_case, leaf_t, h_val, rank=0))
                     dw = DataWrite(
                         ordinal=write_ord,
                         target=desig,
                         target_type=leaf_t,
                         kind=DataWriteKind.VALUE,
-                        const_value=raw_h,
+                        const_value=h_val,
                     )
                     writes_by_entity.setdefault(desig.base_entity, []).append((vg_case, dw))
                     write_ord += 1

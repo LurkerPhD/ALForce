@@ -65,7 +65,7 @@ from src.hir.semantic_builder import (
     source_single_field,
     source_substring_parts,
 )
-from src.hir.semantic_plans import ShapeSpec, ShapeState
+from src.hir.semantic_plans import BoundExpression, ShapeSpec, ShapeState
 from src.hir.semantic_values import (
     ConstArrayValue,
     DeferredCharacterLength,
@@ -431,17 +431,61 @@ def cray_pointee_view_expr(
     ptr_uptr = CppStaticCast(target_type="uintptr_t", inner=CppVariableRef(name=ptr_name))
 
     if isinstance(shape, ShapeSpec):
+        from src.lowering.bound_expr import lower_bound_expr
+
         elem_cpp = emit_type(type_expr_to_cpp(texpr, int_width, real_width, program=program))
         extents: list[CppExpression] = []
         lbs: list[CppExpression] = []
         for dim in shape.dimensions:
             lo_val = guarded_case_value_or_none(dim.lower_value)
-            lo = int(lo_val) if lo_val is not None else 1
             hi_val = guarded_case_value_or_none(dim.upper_value)
-            hi = int(hi_val) if hi_val is not None else lo
-            ext = max(1, hi - lo + 1)
-            extents.append(CppLiteral(value=str(ext), lit_type="INTEGER"))
-            lbs.append(CppLiteral(value=str(lo), lit_type="INTEGER"))
+            if lo_val is not None:
+                lo = int(lo_val)
+                lo_expr: CppExpression = CppLiteral(value=str(lo), lit_type="INTEGER")
+            elif isinstance(dim.lower_expression, BoundExpression):
+                src_lo = dim.lower_expression.source
+                lo_expr = lower_bound_expr(
+                    program,
+                    src_lo if isinstance(src_lo, NodeID) else src_lo.node_id,
+                    int_width,
+                    real_width,
+                )
+            else:
+                lo = 1
+                lo_expr = CppLiteral(value="1", lit_type="INTEGER")
+
+            if lo_val is not None and hi_val is not None:
+                ext = max(1, int(hi_val) - int(lo_val) + 1)
+                extents.append(CppLiteral(value=str(ext), lit_type="INTEGER"))
+                lbs.append(CppLiteral(value=str(int(lo_val)), lit_type="INTEGER"))
+            else:
+                if hi_val is not None:
+                    hi_expr: CppExpression | None = CppLiteral(value=str(int(hi_val)), lit_type="INTEGER")
+                elif isinstance(dim.upper_expression, BoundExpression):
+                    src_hi = dim.upper_expression.source
+                    hi_expr = lower_bound_expr(
+                        program,
+                        src_hi if isinstance(src_hi, NodeID) else src_hi.node_id,
+                        int_width,
+                        real_width,
+                    )
+                else:
+                    hi_expr = None
+                if hi_expr is None:
+                    extents.append(CppLiteral(value="1", lit_type="INTEGER"))
+                else:
+                    diff = CppBinaryOp(
+                        left=CppParenExpr(inner=hi_expr),
+                        op=" - ",
+                        right=CppParenExpr(inner=lo_expr),
+                    )
+                    extents.append(
+                        CppStaticCast(
+                            target_type="ptrdiff_t",
+                            inner=CppBinaryOp(left=diff, op=" + ", right=CppLiteral(value="1", lit_type="INTEGER")),
+                        )
+                    )
+                lbs.append(CppStaticCast(target_type="ptrdiff_t", inner=lo_expr))
         return CppTemplateInstantiation(
             template_name=ARR_TEMPLATE,
             template_args=[elem_cpp, str(len(extents))],
@@ -828,7 +872,7 @@ def lower_array_ref_or_call(
                 hi_c = s_item.hi or "0"
                 slice_args.append(CppLiteral(value=f"{range_type_name()}{{{lo_c}, {hi_c}}}"))
         return CppMethodCall(target=base_ref, method="slice", args=slice_args)
-    return CppSliceRef(name=raw_base, safe_name=safe_name, slices=slices)
+    return CppSliceRef(name=raw_base, module_name=mod_name, safe_name=safe_name, slices=slices)
 
 
 def lower_implied_do(

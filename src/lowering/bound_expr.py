@@ -61,6 +61,8 @@ from src.hir.semantic_values import (
     ReferenceID,
     ScalarConstValue,
     SemanticConstValue,
+    StorageID,
+    StorageKind,
     TypeExpr,
     TypeID,
 )
@@ -237,6 +239,7 @@ def lower_scalar_const_value(
     val: ScalarConstValue,
     type_expr: TypeExpr | None,
     real_width: int,
+    int_width: int = 4,
 ) -> CppExpression:
     """Lower a folded scalar constant into a CppExpression."""
     kw = _explicit_kind_width(type_expr)
@@ -249,11 +252,11 @@ def lower_scalar_const_value(
     if isinstance(val, str):
         if isinstance(type_expr, IntrinsicTypeExpr) and type_expr.category is not IntrinsicCategory.CHARACTER:
             if type_expr.category is IntrinsicCategory.INTEGER:
-                tcpp = default_int_type_name(kw or 4)
+                tcpp = default_int_type_name(kw or int_width)
             elif type_expr.category is IntrinsicCategory.REAL:
                 tcpp = default_real_type_name(kw or real_width)
             else:
-                tcpp = default_logical_type_name(kw or 4)
+                tcpp = default_logical_type_name(kw or int_width)
             return lower_hollerith_expr(val, tcpp)
         quoted = "'" + val.replace("'", "''") + "'"
         return _lower_literal_node(quoted, "CHARACTER", kw, real_width)
@@ -284,10 +287,10 @@ def _lower_const_value(
             type_expr,
             int_width,
             real_width,
-            lower_scalar_const_value,
+            lambda sv, ste, srw: lower_scalar_const_value(sv, ste, srw, int_width=int_width),
             for_var_decl=for_var_decl,
         )
-    return lower_scalar_const_value(val, type_expr, real_width)
+    return lower_scalar_const_value(val, type_expr, real_width, int_width=int_width)
 
 
 def _extract_call_actuals(syntax: SourceNode) -> list[tuple[str | None, NodeID]]:
@@ -662,6 +665,8 @@ def lower_bound_expr(
                         tgt_decls = program.entity(tgt_eid).declarations
                         if tgt_decls:
                             tgt_role = guarded_case_value_or_none(tgt_decls[0].role, bound_node.source_guard)
+                            tgt_shape = guarded_case_value_or_none(tgt_decls[0].shape, bound_node.source_guard)
+                            tgt_storage = guarded_case_value_or_none(tgt_decls[0].storage, bound_node.source_guard)
                             if (
                                 tgt_role is not None
                                 and (tgt_role.allocatable or tgt_role.pointer)
@@ -669,6 +674,25 @@ def lower_bound_expr(
                                 not in non_ptr_shadows
                             ):
                                 via_pointer = True
+                            elif (
+                                tgt_role is not None
+                                and not tgt_role.allocatable
+                                and not tgt_role.pointer
+                                and not isinstance(tgt_shape, ShapeSpec)
+                                and isinstance(tgt_storage, StorageID)
+                                and tgt_storage.kind in (
+                                    StorageKind.COMMON,
+                                    StorageKind.EQUIVALENCE,
+                                    StorageKind.ENTRY_SHARED,
+                                )
+                            ):
+                                is_cref = tgt_storage.kind in (StorageKind.COMMON, StorageKind.EQUIVALENCE)
+                                if tgt_storage.kind is StorageKind.ENTRY_SHARED:
+                                    eq_sp = next((sp for sp in program.storage if sp.storage_id == tgt_storage), None)
+                                    is_cref = eq_sp is not None and len(eq_sp.members) >= 2
+                                if is_cref:
+                                    tgt_expr = CppMemberAccess(target=tgt_expr, member="_ptr")
+                                    via_pointer = True
             elif tgt_tag == "MemberAccess":
                 outer_tgt = source_single_field(tgt_bnode.syntax.source, "target")
                 outer_mname = source_scalar_str(tgt_bnode.syntax.source, "member").strip().lower()

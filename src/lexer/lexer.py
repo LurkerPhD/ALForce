@@ -410,6 +410,14 @@ SOFT_KEYWORDS = {
 }
 
 
+_FIXED_NONMERGE_WORDS = frozenset({
+    "IMPORT", "VALUE", "PROTECTED", "CONTIGUOUS", "ASYNCHRONOUS",
+    "ENUM", "ENUMERATOR", "BIND", "CODIMENSION", "PASS", "NOPASS",
+    "DEFERRED", "NON_OVERRIDABLE", "GENERIC", "FINAL", "EXTENDS", "IS",
+    "CONCURRENT", "ONLY", "ABSTRACT",
+})
+
+
 class FortranLexer:
     """Lexer for Fortran 77/90 source code."""
 
@@ -1082,6 +1090,20 @@ class FortranLexer:
                 elif (merged_so_far + next_word).upper() in FORTRAN_KEYWORDS:
                     # Keyword split across blanks: "GOT O" ≡ GOTO
                     j = j2
+                elif not self.free_format:
+                    up_word = next_word.upper()
+                    if (
+                        merged_so_far not in FORTRAN_KEYWORDS
+                        and merged_so_far not in SOFT_KEYWORDS
+                        and merged_so_far not in _FIXED_NONMERGE_WORDS
+                        and up_word not in SOFT_KEYWORDS
+                        and up_word not in _FIXED_NONMERGE_WORDS
+                    ):
+                        # Fixed-form blanks inside user identifiers:
+                        # "L15 L8" ≡ L15L8, "ALPHA S" ≡ ALPHAS, "T SUB 0" ≡ TSUB0.
+                        j = j2
+                    else:
+                        break
                 else:
                     break
             else:

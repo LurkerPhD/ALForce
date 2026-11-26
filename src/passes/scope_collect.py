@@ -32,6 +32,7 @@ from src.hir.source_model import (
     SourceProgram,
     SourceSequenceValue,
     SourceToken,
+    SourceTypeSelectorKind,
     SourceTypeSelectorSyntax,
     SourceUnitBodyPhase,
     SourceUnitBodySyntax,
@@ -42,6 +43,29 @@ from src.passes.infrastructure import (
     PassContext,
     PassResult,
 )
+
+
+def normalize_complex_star_kind(
+    var_type: str,
+    kind_val: int,
+    ks_tok: str,
+    ks_fld: object,
+) -> tuple[int, str]:
+    """Convert total-byte COMPLEX*8/16/32 star specifier to Fortran component kind 4/8/16."""
+    if var_type != "COMPLEX":
+        return kind_val, ks_tok
+    is_star = (
+        not isinstance(ks_fld, SourceTypeSelectorSyntax)
+        or ks_fld.selector is SourceTypeSelectorKind.STAR_LENGTH
+        or any(sl.token.spelling.strip() == "*" for sl in ks_fld.source_slices)
+    )
+    if not is_star:
+        return kind_val, ks_tok
+    if kind_val in (8, 16, 32):
+        kind_val //= 2
+    if ks_tok.isdigit() and int(ks_tok) in (8, 16, 32):
+        ks_tok = str(int(ks_tok) // 2)
+    return kind_val, ks_tok
 
 
 def _walk_body_children(item: object, out: list[tuple[SourceUnitBodyPhase, NodeID]]) -> None:
@@ -365,6 +389,7 @@ def _collect_unit_node(
                         pr_kind = int(tok_s)
                     elif tok_s:
                         pr_kind_name = tok_s.lower()
+            pr_kind, _ = normalize_complex_star_kind(pr_type, pr_kind, "", rks)
             rls = source_single_field(node, "return_length_selector")
             if isinstance(rls, SourceTypeSelectorSyntax):
                 ls_expr = rls.expression

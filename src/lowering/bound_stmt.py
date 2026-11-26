@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import re
 
 from src.abi.names import default_int_type_name, raw_byte_buffer_type_name
@@ -93,6 +93,7 @@ from src.hir.semantic_builder import (
     source_single_field,
 )
 from src.hir.semantic_plans import (
+    BoundExpression,
     DataComponentStep,
     DataSubscriptStep,
     DataSubstringStep,
@@ -151,7 +152,7 @@ from src.lowering.bound_array import (
     shape_to_cpp_array_type,
     type_expr_to_cpp,
 )
-from src.lowering.bound_expr import lower_bound_expr, lower_scalar_const_value
+from src.lowering.bound_expr import lower_bound_expr, lower_hollerith_expr, lower_scalar_const_value
 from src.lowering.bound_context import OptionalBindings
 
 
@@ -385,7 +386,7 @@ def _const_value_to_cpp(
             type_expr,
             int_width,
             real_width,
-            lower_scalar_const_value,
+            lambda sv, ste, srw: lower_scalar_const_value(sv, ste, srw, int_width=int_width),
             for_var_decl=True,
         )
     if isinstance(val, StructureConstructor):
@@ -402,7 +403,7 @@ def _const_value_to_cpp(
             ct = comp_types.get(comp.component, type_expr)
             elems.append(_const_value_to_cpp(comp.value, ct, int_width, real_width, program=program))
         return CppInitializerList(elements=elems)
-    return lower_scalar_const_value(val, type_expr, real_width)
+    return lower_scalar_const_value(val, type_expr, real_width, int_width=int_width)
 
 
 def _matching_conditional_group(
@@ -623,9 +624,6 @@ def _lower_declaration(
         eid = next((rec for rec in var_bnode.records if isinstance(rec, EntityID)), None)
         if eid is None:
             continue
-        if eid in emitted_entities and eid not in state.emitted_guards:
-            continue
-        emitted_entities.add(eid)
         entity = program.entity(eid)
         if not entity.declarations:
             continue
@@ -636,6 +634,52 @@ def _lower_declaration(
         ):
             continue
         emitted_name = program.single_name_for(eid).emitted_name
+        if eid in emitted_entities and eid not in state.emitted_guards:
+            is_param_e = any(case.value.parameter for case in bdecl.role.cases)
+            if not is_param_e and not state.is_module_scope and bdecl.initializer.cases:
+                st_b = guarded_case_value_or_none(bdecl.storage, var_bnode.source_guard)
+                from src.hir.semantic_values import StorageID, StorageKind as _SK
+                if isinstance(st_b, StorageID) and st_b.kind is _SK.EQUIVALENCE:
+                    for ic in bdecl.initializer.cases:
+                        if (
+                            isinstance(ic.value, Initializer)
+                            and ic.value.source_nodes
+                            and arena.satisfiable(arena.and_(var_bnode.source_guard, ic.guard)) is not Proof.NO
+                        ):
+                            init_rhs = lower_bound_expr(
+                                program, ic.value.source_nodes[0], int_width, real_width,
+                                optional_bindings=state.optional_bindings,
+                            )
+                            assign_s = CppExprStmt(
+                                expr_obj=CppBinaryOp(
+                                    left=CppVariableRef(name=emitted_name),
+                                    op=" = ",
+                                    right=init_rhs,
+                                )
+                            )
+                            if _is_entity_saved_at_guard(program, arena, eid, var_bnode.source_guard):
+                                eq_flag = f"_f2c_eq_init_{emitted_name}"
+                                eq_iife = CppIifeExpr(
+                                    stmts=[assign_s, CppReturn(value_expr=CppLiteral(value="true"))],
+                                    return_type=CppFundamentalType("bool", 1),
+                                )
+                                stmts.append(
+                                    CppVarDecl(
+                                        name=eq_flag,
+                                        type=CppFundamentalType("bool", 1),
+                                        is_static=True,
+                                        is_const=True,
+                                        init_expr=eq_iife,
+                                    )
+                                )
+                                stmts.append(
+                                    CppExprStmt(expr_obj=CppStaticCast(target_type="void", inner=CppVariableRef(name=eq_flag)))
+                                )
+                            else:
+                                stmts.append(assign_s)
+                            break
+            continue
+        emitted_entities.add(eid)
         if eid in state.hoisted_save_entities:
             stmts.append(
                 CppVarDecl(
@@ -671,23 +715,38 @@ def _lower_declaration(
         const_gv = program.constant_value(eid) if is_param else None
         cached_init: list[tuple[CppExpression | None, bool]] = []
 
-        def _get_init_expr() -> tuple[CppExpression | None, bool]:
-            if cached_init:
-                return cached_init[0]
-            resolved_init: CppExpression | None = None
-            is_scalar_fill = False
+        def _get_init_node() -> NodeID | None:
             for ic in bdecl.initializer.cases:
                 if (
                     isinstance(ic.value, Initializer)
                     and ic.value.source_nodes
                     and arena.satisfiable(arena.and_(emit_guard, ic.guard)) is not Proof.NO
                 ):
-                    init_nid = ic.value.source_nodes[0]
-                    resolved_init = lower_bound_expr(
-                        program, init_nid, int_width, real_width, optional_bindings=state.optional_bindings
-                    )
-                    is_scalar_fill = expr_rank_in_domain(program, init_nid) == 0
-                    break
+                    return ic.value.source_nodes[0]
+            return None
+
+        def _get_init_expr(target_t: TypeExpr | None = None) -> tuple[CppExpression | None, bool]:
+            init_nid = _get_init_node()
+            if init_nid is None:
+                return None, False
+            if (
+                isinstance(target_t, IntrinsicTypeExpr)
+                and target_t.category is not IntrinsicCategory.CHARACTER
+            ):
+                init_syn = program.node(init_nid).syntax.source
+                init_st = init_syn.node_id.structural_path
+                init_tag = str(init_st[1]) if len(init_st) > 1 else ""
+                if init_tag == "Literal" and source_scalar_str(init_syn, "lit_type").strip().upper() == "HOLLERITH":
+                    from src.cpp_ir.emitter import emit_type
+                    tcpp = emit_type(type_expr_to_cpp(target_t, int_width, real_width, program=program))
+                    raw_h = source_scalar_str(init_syn, "literal")
+                    return lower_hollerith_expr(raw_h, tcpp), False
+            if cached_init:
+                return cached_init[0]
+            resolved_init = lower_bound_expr(
+                program, init_nid, int_width, real_width, optional_bindings=state.optional_bindings
+            )
+            is_scalar_fill = expr_rank_in_domain(program, init_nid) == 0
             cached_init.append((resolved_init, is_scalar_fill))
             return resolved_init, is_scalar_fill
 
@@ -726,7 +785,6 @@ def _lower_declaration(
                         ie, isf = _get_init_expr()
                         decl_entries.append((ts_guard, cpp_t, ie, isinstance(cpp_t, CppArrayType) and isf, False))
         else:
-            init_expr, is_scalar_fill = _get_init_expr()
             decl_role = next(
                 (
                     rc.value
@@ -736,6 +794,7 @@ def _lower_declaration(
                 None,
             )
             for tc in active_cases:
+                init_expr, is_scalar_fill = _get_init_expr(tc.value)
                 for sc in active_shapes:
                     ts_guard = arena.and_(emit_guard, tc.guard, sc.guard)
                     if arena.satisfiable(ts_guard) is Proof.NO:
@@ -748,6 +807,7 @@ def _lower_declaration(
                         and _is_entity_saved_at_guard(program, arena, eid, ts_guard)
                     )
                     use_init: CppExpression | None
+                    local_scalar_fill = is_scalar_fill
                     if (
                         isinstance(tc.value, IntrinsicTypeExpr)
                         and tc.value.category is IntrinsicCategory.CHARACTER
@@ -770,13 +830,81 @@ def _lower_declaration(
                         cpp_t = decl_cpp_type(
                             tc.value, sc.value, decl_role, int_width, real_width, program=program
                         )
+                        if (
+                            isinstance(sc.value, ShapeSpec)
+                            and isinstance(cpp_t, CppArrayType)
+                            and not (is_decl_alloc or is_decl_ptr)
+                            and any(
+                                not dim.lower_value.cases or not dim.upper_value.cases
+                                for dim in sc.value.dimensions
+                            )
+                        ):
+                            dyn_exts: list[str] = []
+                            dyn_lbs: list[str] = []
+                            for dim in sc.value.dimensions:
+                                if dim.lower_value.cases:
+                                    lo_v = int(guarded_case_value(dim.lower_value))
+                                    lo_s = str(lo_v)
+                                elif isinstance(dim.lower_expression, BoundExpression):
+                                    lo_src = dim.lower_expression.source
+                                    lo_s = lower_bound_expr(
+                                        program,
+                                        lo_src if isinstance(lo_src, NodeID) else lo_src.node_id,
+                                        int_width,
+                                        real_width,
+                                        optional_bindings=state.optional_bindings,
+                                    ).render()
+                                else:
+                                    lo_s = "1"
+                                if dim.lower_value.cases and dim.upper_value.cases:
+                                    hi_v = int(guarded_case_value(dim.upper_value))
+                                    ext_s = str(max(0, hi_v - int(lo_s) + 1))
+                                else:
+                                    if dim.upper_value.cases:
+                                        hi_s = str(int(guarded_case_value(dim.upper_value)))
+                                    elif isinstance(dim.upper_expression, BoundExpression):
+                                        hi_src = dim.upper_expression.source
+                                        hi_s = lower_bound_expr(
+                                            program,
+                                            hi_src if isinstance(hi_src, NodeID) else hi_src.node_id,
+                                            int_width,
+                                            real_width,
+                                            optional_bindings=state.optional_bindings,
+                                        ).render()
+                                    else:
+                                        hi_s = "0"
+                                    ext_s = f"std::max<int>(0, static_cast<int>(({hi_s}) - ({lo_s}) + 1))"
+                                dyn_exts.append(ext_s)
+                                dyn_lbs.append(lo_s)
+                            cpp_t = replace(
+                                cpp_t,
+                                extents=dyn_exts,
+                                lower_bounds=dyn_lbs,
+                            )
                         use_init = init_expr
+                        local_scalar_fill = is_scalar_fill
                         if is_decl_alloc and isinstance(cpp_t, CppArrayType):
                             use_init = CppInitializerList(elements=[])
                         elif is_decl_ptr or is_decl_alloc:
                             use_init = None
+                        elif (
+                            is_st_entry
+                            and use_init is None
+                            and isinstance(cpp_t, CppArrayType)
+                            and isinstance(tc.value, IntrinsicTypeExpr)
+                            and tc.value.category in (
+                                IntrinsicCategory.INTEGER,
+                                IntrinsicCategory.REAL,
+                                IntrinsicCategory.COMPLEX,
+                                IntrinsicCategory.LOGICAL,
+                            )
+                        ):
+                            use_init = CppLiteral(
+                                value="false" if tc.value.category is IntrinsicCategory.LOGICAL else "0"
+                            )
+                            local_scalar_fill = True
                     decl_entries.append(
-                        (ts_guard, cpp_t, use_init, isinstance(cpp_t, CppArrayType) and is_scalar_fill, is_st_entry)
+                        (ts_guard, cpp_t, use_init, isinstance(cpp_t, CppArrayType) and local_scalar_fill, is_st_entry)
                     )
 
         var_decls = _emit_guarded_var_decls(
@@ -3795,14 +3923,22 @@ def lower_scope_data_initializations(
     name_overrides: Mapping[EntityID, str] | None = None,
     wrap_static_once: bool = True,
     init_id_suffix: str = "0",
+    only_common: bool = False,
+    exclude_common: bool = False,
 ) -> list[CppStatement]:
     """Lower all StoragePlan DATA_INITIALIZE actions in *scope_id*."""
     from src.cpp_ir.expressions import CppAddrOf
+    from src.hir.semantic_values import StorageKind
     from src.lowering.bound_guards import guarded_statements
 
     collected: list[tuple[int, int, GuardID, DataWrite]] = []
     for splan in program.storage:
         if splan.owner != scope_id or not splan.initialization:
+            continue
+        is_common = splan.storage_id.kind is StorageKind.COMMON
+        if only_common and not is_common:
+            continue
+        if exclude_common and is_common:
             continue
         for act_gv in splan.initialization:
             for act_case in act_gv.cases:
@@ -3893,7 +4029,7 @@ def lower_storage_member_binding(
     """Lower one StorageMember to a non-owning common_ref<T> or arr<T, R> view."""
     from src.cpp_ir.emitter import emit_type
     from src.hir.semantic_plans import NoShape, ShapeSpec, StorageMember
-    from src.lowering.bound_array import type_expr_to_cpp
+    from src.lowering.bound_array import decl_cpp_type, type_expr_to_cpp
     from src.type_mapping import ARR_TEMPLATE, arr_type_name, common_ref_type_name
 
     assert isinstance(mem, StorageMember)
@@ -3904,6 +4040,27 @@ def lower_storage_member_binding(
     shape_v = guarded_case_value_or_none(mem.shape, guard, arena)
     shape = shape_v if shape_v is not None else NoShape()
     ptr_expr = f"(({base_expr}) + {offset})" if offset else base_expr
+
+    b_ent = program.entity(mem.entity)
+    b_role = (
+        guarded_case_value_or_none(b_ent.declarations[0].role, guard, arena)
+        if b_ent.declarations
+        else None
+    )
+    if b_role is not None and b_role.pointer and iife_capture != "":
+        ptr_cpp_t = decl_cpp_type(texpr, shape, b_role, int_width, real_width, program=program)
+        ptr_t_str = emit_type(ptr_cpp_t)
+        return CppVarDecl(
+            name=name,
+            type=CppReferenceType(pointee_type=ptr_cpp_t),
+            init_expr=CppUnaryOp(
+                op="*",
+                operand=CppReinterpretCast(
+                    target_type=f"{ptr_t_str}*",
+                    inner=CppLiteral(value=ptr_expr, lit_type="OTHER"),
+                ),
+            ),
+        )
 
     if isinstance(shape, ShapeSpec):
         elem_cpp = emit_type(type_expr_to_cpp(texpr, int_width, real_width, program=program))
@@ -3977,6 +4134,8 @@ def lower_scope_storage_bindings(
     include_entry_shared_results: bool = True,
     iife_capture: str = "&",
     state: BoundLoweringState | None = None,
+    only_common: bool = False,
+    equiv_prefix: str = "_f2c_equiv_",
 ) -> list[CppStatement]:
     """Emit local COMMON, EQUIVALENCE, and multi-member ENTRY_SHARED bindings in *scope_id*."""
     from src.hir.semantic_plans import StaticByteExtent, StorageLifetime
@@ -3988,6 +4147,8 @@ def lower_scope_storage_bindings(
         if splan.owner != scope_id:
             continue
         skind = splan.storage_id.kind
+        if only_common and skind is not StorageKind.COMMON:
+            continue
         if skind is StorageKind.COMMON:
             sym = common_abi_symbol(splan.common_block_name)
             for mem in splan.members:
@@ -4038,7 +4199,7 @@ def lower_scope_storage_bindings(
         elif skind is StorageKind.EQUIVALENCE:
             buf_name = (hoisted_equiv_buffers or {}).get(splan.storage_id)
             if buf_name is None:
-                buf_name = f"_f2c_equiv_{eq_idx}"
+                buf_name = f"{equiv_prefix}{eq_idx}"
                 eq_idx += 1
                 byte_size_v = guarded_case_value_or_none(splan.byte_size)
                 sz = int(byte_size_v.byte_count) if isinstance(byte_size_v, StaticByteExtent) else 1

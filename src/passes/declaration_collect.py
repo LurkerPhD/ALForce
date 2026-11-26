@@ -62,7 +62,7 @@ from src.passes.infrastructure import (
     PassContext,
     PassResult,
 )
-from src.passes.scope_collect import iter_unit_body_nodes
+from src.passes.scope_collect import iter_unit_body_nodes, normalize_complex_star_kind
 
 _SUPPORTED_DECL_TYPES = frozenset({
     "INTEGER",
@@ -72,6 +72,7 @@ _SUPPORTED_DECL_TYPES = frozenset({
     "CHARACTER",
     "COMPLEX",
     "DOUBLE COMPLEX",
+    "BYTE",
     "INTRINSIC",
     "PROCEDURE",
 })
@@ -171,6 +172,7 @@ def _collect_derived_type(
                     m_ks_node = ks_fld.expression.node_id
                 elif isinstance(ks_fld.expression, SourceToken):
                     m_ks_tok = ks_fld.expression.spelling.strip()
+            m_kind, m_ks_tok = normalize_complex_star_kind(m_vtype, m_kind, m_ks_tok, ks_fld)
             m_clen = source_scalar_int(mnode, "char_len", 0)
             m_clen_name = source_scalar_str(mnode, "length_name").strip().lower()
             m_clen_inq = source_scalar_str(mnode, "length_inquiry").strip().lower()
@@ -809,10 +811,16 @@ class DeclarationCollectPass(Pass):
                         dims_v = entries.get("dims")
                         if isinstance(dims_v, SourceSequenceValue):
                             for d_item in dims_v.items:
-                                if not isinstance(d_item, SourceSequenceValue) or not d_item.items:
+                                if isinstance(d_item, SourceSequenceValue):
+                                    bounds = d_item.items
+                                elif isinstance(d_item, (SourceScalarValue, SourceChild)):
+                                    bounds = (d_item,)
+                                else:
                                     continue
-                                if len(d_item.items) == 1:
-                                    b0 = d_item.items[0]
+                                if not bounds:
+                                    continue
+                                if len(bounds) == 1:
+                                    b0 = bounds[0]
                                     if isinstance(b0, SourceScalarValue) and b0.value == "*":
                                         dim_specs_list.append(
                                             SourceDimSpec(lower_scalar=1, upper_scalar="*", form_hint="assumed_size")
@@ -825,8 +833,8 @@ class DeclarationCollectPass(Pass):
                                         dim_specs_list.append(
                                             SourceDimSpec(lower_scalar=1, upper_node=b0.node_id, form_hint="explicit")
                                         )
-                                elif len(d_item.items) >= 2:
-                                    blo, bhi = d_item.items[0], d_item.items[-1]
+                                elif len(bounds) >= 2:
+                                    blo, bhi = bounds[0], bounds[-1]
                                     lo_n = blo.node_id if isinstance(blo, SourceChild) else None
                                     lo_s = blo.value if isinstance(blo, SourceScalarValue) and isinstance(blo.value, (int, str)) else None
                                     hi_n = bhi.node_id if isinstance(bhi, SourceChild) else None
@@ -1428,6 +1436,10 @@ class DeclarationCollectPass(Pass):
                     return
 
                 kind_value = source_scalar_int(child, "kind", 0)
+                if var_type == "BYTE":
+                    var_type = "INTEGER"
+                    if kind_value == 0:
+                        kind_value = 1
                 kind_name = source_scalar_str(child, "kind_name").strip().lower()
                 kind_selector_node: NodeID | None = None
                 kind_selector_token = ""
@@ -1437,6 +1449,9 @@ class DeclarationCollectPass(Pass):
                         kind_selector_node = ks_field.expression.node_id
                     elif isinstance(ks_field.expression, SourceToken):
                         kind_selector_token = ks_field.expression.spelling.strip()
+                kind_value, kind_selector_token = normalize_complex_star_kind(
+                    var_type, kind_value, kind_selector_token, ks_field
+                )
 
                 decl_len_val = 0
                 decl_len_name = ""

@@ -1145,6 +1145,9 @@ public:
         return *this;
     }
 
+    template<size_t M>
+    fstring_view& operator=(const common_ref<fstring<M>>& rhs);
+
     // Assign from fstring_dyn (a local automatic-length CHARACTER variable
     // ``CHARACTER(LEN=LEN(dummy))`` writing into an assumed-length
     // CHARACTER array element, e.g. ``CARRAY(NSIZE) = CDUM``).  Defined

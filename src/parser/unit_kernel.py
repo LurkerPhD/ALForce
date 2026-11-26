@@ -1214,6 +1214,15 @@ class UnitKernel:
                     return ContinueProductionEffect(frame.evolve(
                         phase=UnitPhase.CONTAINS_LOOP, in_contains=True))
                 if b.kind in (BoundaryKind.UNIT_END, BoundaryKind.CONSTRUCT_END):
+                    if b.label and b.label > 0:
+                        cont_node = _node_stmt(
+                            SourceSyntaxClass.ASTNODE,
+                            (SyntaxField("node_type", SyntaxScalar("CONTINUE")),),
+                            label=b.label,
+                        )
+                        if b.keyword_tokens:
+                            cont_node = _stamp_node_loc(cont_node, b.keyword_tokens[0].line, b.keyword_tokens[0].col)
+                        frame = frame.evolve(body=(*frame.body, cont_node))
                     return ContinueProductionEffect(frame.evolve(phase=UnitPhase.CLOSE))
                 raise ValueError(f"unexpected boundary {b.kind.value} inside {frame.unit_kind}")
             return self._dispatch_unit_body(machine, item, frame, item.cursor)
@@ -2920,6 +2929,9 @@ class UnitKernel:
                         and item.last_token.value == "/" and frame.current_init is not None):
                     return ContinueProductionEffect(frame.evolve(
                         phase=DeclarationPhase.VAR_LIST, in_data_vals=False))
+                if item.last_return is not None and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY:
+                    return ContinueProductionEffect(frame.evolve(
+                        current_init=cast(SyntaxBuildValue, item.last_return.value)))
                 if obs is None or obs.kind in (TokenKind.EOL, TokenKind.EOF) or (
                         obs.kind is TokenKind.DELIMITER and obs.value == ";"):
                     return ContinueProductionEffect(frame.evolve(
@@ -2928,9 +2940,6 @@ class UnitKernel:
                     return ReadTokenEffect(consume=True)
                 if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ",":
                     return ReadTokenEffect(consume=True)
-                if item.last_return is not None and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY:
-                    return ContinueProductionEffect(frame.evolve(
-                        current_init=cast(SyntaxBuildValue, item.last_return.value)))
                 if obs is None or obs.kind is TokenKind.EOF:
                     raise ValueError("unexpected EOF in inline DATA initializer")
                 return _call_expression(

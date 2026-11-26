@@ -8,9 +8,10 @@ from src.abi.calling import param_void_ptr_name
 from src.abi.names import raw_byte_buffer_type_name
 from src.cpp_ir.emitter import emit_fwd_decl
 from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType, CppNamedType, CppTemplateType
-from src.cpp_ir.expressions import CppIifeExpr, CppLiteral
+from src.cpp_ir.expressions import CppBinaryOp, CppIifeExpr, CppLiteral, CppVariableRef
 from src.cpp_ir.nodes import (
     CppCommonBlock,
+    CppExprStmt,
     CppExternBlock,
     CppFunction,
     CppGlobalVar,
@@ -251,7 +252,7 @@ def lower_bound_program(
                             )
                             global_vars.append(
                                 CppGlobalVar(
-                                    name=f"_f2c_bd_init_{len(global_vars)}",
+                                    name=f"_f2c_blockdata_init_{len(global_vars)}",
                                     type=CppFundamentalType("bool", 1),
                                     is_extern=False,
                                     is_static=True,
@@ -271,6 +272,7 @@ def lower_bound_program(
                     None,
                 )
                 if mod_scope_early is not None and not is_ext_file:
+                    mod_eq_prefix = f"_f2c_mod_{mod_name}_equiv_"
                     for ms in lower_scope_storage_bindings(
                         program,
                         arena,
@@ -280,16 +282,21 @@ def lower_bound_program(
                         emitted_entities,
                         include_entry_shared_results=False,
                         iife_capture="",
+                        equiv_prefix=mod_eq_prefix,
                     ):
                         if isinstance(ms, CppVarDecl):
+                            is_equiv_buf = (
+                                isinstance(ms.type, CppTemplateType)
+                                and ms.type.kind == "raw_byte_buffer"
+                            )
                             gv_init_m = ms.init_expr.render() if ms.init_expr is not None else "{}"
                             mod_gvs.append(
                                 CppGlobalVar(
                                     name=ms.name,
                                     type=ms.type,
-                                    is_extern=(unit_tag != "Submodule"),
-                                    is_static=(unit_tag == "Submodule"),
-                                    module_name="" if unit_tag == "Submodule" else mod_name,
+                                    is_extern=False if is_equiv_buf else (unit_tag != "Submodule"),
+                                    is_static=True if is_equiv_buf else (unit_tag == "Submodule"),
+                                    module_name="" if (is_equiv_buf or unit_tag == "Submodule") else mod_name,
                                     alignas=ms.alignas,
                                     init=gv_init_m,
                                 )
@@ -355,6 +362,31 @@ def lower_bound_program(
                         (sp.owner for sp in program.storage if sp.owner.owner_node == root_id),
                         None,
                     )
+                    mod_decl_init_stmts: list[CppStatement] = []
+                    if mod_scope is not None:
+                        for sp in program.storage:
+                            if sp.owner != mod_scope or sp.storage_id.kind is not StorageKind.EQUIVALENCE:
+                                continue
+                            for mem in sp.members:
+                                m_ent = program.entity(mem.entity)
+                                if not m_ent.declarations:
+                                    continue
+                                mb = m_ent.declarations[0]
+                                if any(c.value.parameter for c in mb.role.cases):
+                                    continue
+                                init_v = guarded_case_value_or_none(mb.initializer, mb.guard)
+                                if isinstance(init_v, Initializer) and init_v.source_nodes:
+                                    m_rhs = lower_bound_expr(program, init_v.source_nodes[0], int_width, real_width)
+                                    m_np = program.single_name_for(mem.entity)
+                                    mod_decl_init_stmts.append(
+                                        CppExprStmt(
+                                            expr_obj=CppBinaryOp(
+                                                left=CppVariableRef(name=m_np.emitted_name, module_name=mod_name),
+                                                op=" = ",
+                                                right=m_rhs,
+                                            )
+                                        )
+                                    )
                     mod_data_stmts = (
                         lower_scope_data_initializations(
                             program, arena, mod_scope, int_width, real_width, wrap_static_once=False
@@ -362,9 +394,9 @@ def lower_bound_program(
                         if mod_scope is not None
                         else []
                     )
-                    if mod_data_stmts:
+                    if mod_decl_init_stmts or mod_data_stmts:
                         mod_init_iife = CppIifeExpr(
-                            stmts=[*mod_data_stmts, CppReturn(value_expr=CppLiteral(value="true"))],
+                            stmts=[*mod_decl_init_stmts, *mod_data_stmts, CppReturn(value_expr=CppLiteral(value="true"))],
                             return_type=CppFundamentalType("bool", 1),
                             capture="",
                         )
@@ -494,6 +526,42 @@ def lower_bound_program(
                                     init=entry_init_iife.render(),
                                 )
                             )
+                if not (hoisted_map or hoisted_equiv_map):
+                    common_bindings = lower_scope_storage_bindings(
+                        program,
+                        arena,
+                        proc.owner,
+                        int_width,
+                        real_width,
+                        set(),
+                        only_common=True,
+                        include_entry_shared_results=False,
+                        iife_capture="&",
+                    )
+                    common_data_stmts = lower_scope_data_initializations(
+                        program,
+                        arena,
+                        proc.owner,
+                        int_width,
+                        real_width,
+                        only_common=True,
+                        wrap_static_once=False,
+                    )
+                    if common_data_stmts:
+                        common_init_iife = CppIifeExpr(
+                            stmts=[*common_bindings, *common_data_stmts, CppReturn(value_expr=CppLiteral(value="true"))],
+                            return_type=CppFundamentalType("bool", 1),
+                            capture="",
+                        )
+                        global_vars.append(
+                            CppGlobalVar(
+                                name=f"_f2c_tu_data_init_{len(global_vars)}",
+                                type=CppFundamentalType("bool", 1),
+                                is_extern=False,
+                                is_static=True,
+                                init=common_init_iife.render(),
+                            )
+                        )
                 functions.append(
                     lower_bound_procedure(
                         program,
@@ -551,6 +619,42 @@ def lower_bound_program(
                 None,
             )
             if prog_scope is not None:
+                if not is_ext_file:
+                    prog_common_bindings = lower_scope_storage_bindings(
+                        program,
+                        arena,
+                        prog_scope,
+                        int_width,
+                        real_width,
+                        set(),
+                        only_common=True,
+                        include_entry_shared_results=False,
+                        iife_capture="&",
+                    )
+                    prog_common_data = lower_scope_data_initializations(
+                        program,
+                        arena,
+                        prog_scope,
+                        int_width,
+                        real_width,
+                        only_common=True,
+                        wrap_static_once=False,
+                    )
+                    if prog_common_data:
+                        prog_init_iife = CppIifeExpr(
+                            stmts=[*prog_common_bindings, *prog_common_data, CppReturn(value_expr=CppLiteral(value="true"))],
+                            return_type=CppFundamentalType("bool", 1),
+                            capture="",
+                        )
+                        global_vars.append(
+                            CppGlobalVar(
+                                name=f"_f2c_tu_data_init_{len(global_vars)}",
+                                type=CppFundamentalType("bool", 1),
+                                is_extern=False,
+                                is_static=True,
+                                init=prog_init_iife.render(),
+                            )
+                        )
                 spec_stmts.extend(
                     lower_scope_storage_bindings(
                         program,
@@ -618,6 +722,7 @@ def lower_bound_program(
                     int_width,
                     real_width,
                     init_id_suffix=unit_name or "main",
+                    exclude_common=True,
                 )
                 if prog_scope is not None
                 else []
@@ -717,7 +822,7 @@ def lower_bound_program(
                         init_nid = init_val.source_nodes[0]
                         cval = expr_const_in_domain(program, init_nid)
                         if isinstance(cval, ScalarConstValue):
-                            init_expr = lower_scalar_const_value(cval, comp_t, real_width)
+                            init_expr = lower_scalar_const_value(cval, comp_t, real_width, int_width=int_width)
                         else:
                             init_expr = lower_bound_expr(
                                 program, init_nid, int_width, real_width

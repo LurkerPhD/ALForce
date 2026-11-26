@@ -2412,6 +2412,12 @@ inline fstring<N>& fstring<N>::operator=(const common_ref<fstring<M>>& other) {
     return *this = static_cast<const fstring<M>&>(other);
 }
 
+template<size_t M>
+inline fstring_view& fstring_view::operator=(const common_ref<fstring<M>>& other) {
+    assign(other._ptr->data(), other._ptr->capacity());
+    return *this;
+}
+
 // ── Hollerith constant: interpret N bytes as a bit pattern stored in f2c_r4 ──
 inline f2c_r4 hollerith_to_real(const char* bytes, size_t count) {
     f2c_r4 result = f2c_r4{0};

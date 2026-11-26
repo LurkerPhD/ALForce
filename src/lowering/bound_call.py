@@ -479,6 +479,23 @@ def _slot_parts(
         ):
             unwrapped = CppUnaryOp(op="*", operand=CppMethodCall(target=expr, method="ptr", args=[]))
             out_arg = CppF2CArg(inner=unwrapped, int_width=int_width, real_width=real_width)
+        elif (
+            arg.actual_is_descriptor
+            and not arg.actual_is_noncontiguous
+            and not binding.parenthesized
+            and arg.actual_is_definable
+            and arg.representation is PassingKind.BY_REFERENCE
+            and arg.actual_rank > 0
+            and not is_poly_dummy
+        ):
+            raw_ptr = CppFunctionCall(
+                name=char_array_elems_fn_name() if arg.actual_is_char_array else elem_ptr_of_fn_name(),
+                args=[expr],
+            )
+            out_arg = CppFunctionCall(
+                name="const_cast<void*>",
+                args=[CppStaticCast(target_type="const void*", inner=raw_ptr)],
+            )
         else:
             out_arg = CppF2CArg(inner=expr, int_width=int_width, real_width=real_width)
     return before, out_arg, flag, length, after

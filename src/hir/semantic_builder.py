@@ -82,6 +82,7 @@ from src.hir.source_model import (
     ConditionalArmKind,
     GuardDomainSnapshot,
     GuardedExpressionActual,
+    NoActualKeyword,
     NoSourceValue,
     SourceChoice,
     SourceActual,
@@ -101,6 +102,7 @@ from src.hir.source_model import (
     SourceProgram,
     SourceScalarValue,
     SourceSequenceValue,
+    SourceSyntaxClass,
     SourceSyntaxValue,
     SourceTextEvent,
     SourceUnitBodySyntax,
@@ -1032,6 +1034,8 @@ class CollectedInterfaceProcedure:
     bind_c_params: tuple[tuple[str, str, bool], ...]
     bind_c_result: str
     guard: GuardID
+    is_bind_c: bool = False
+    result_dims: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1316,10 +1320,101 @@ class CollectedNamelistRecord:
     origin: OriginID
 
 
-def interface_type_str_to_expr(raw_type: str, char_len: int = 0) -> IntrinsicTypeExpr | None:
-    """Parse an InterfaceBlock type string (e.g. 'INTEGER', 'REAL(8)', 'CHARACTER') into IntrinsicTypeExpr."""
+def unwrap_percent_val_node(
+    builder: SemanticBuilder,
+    node_id: NodeID,
+    guard: GuardID,
+) -> NodeID | None:
+    """Return inner actual expression NodeID if *node_id* is a `%VAL(expr)` call parsed as `val(expr)`."""
+    if not builder.has_source_node(node_id):
+        return None
+    sn = builder.source_node(node_id)
+    if sn.syntax_class is not SourceSyntaxClass.FUNCTIONCALL:
+        return None
+    fn_name = (source_scalar_str(sn, "name") or source_scalar_str(sn, "base_name")).strip().lower()
+    if fn_name != "val":
+        return None
+    act_nodes: list[NodeID] = []
+    for item in source_field(sn, "actuals"):
+        if isinstance(item, SourceActual):
+            if not isinstance(item.keyword, NoActualKeyword):
+                return None
+            act_nodes.extend(source_actual_nodes(item))
+        elif isinstance(item, SourceSequenceValue):
+            for sub in item.items:
+                if isinstance(sub, SourceActual):
+                    if not isinstance(sub.keyword, NoActualKeyword):
+                        return None
+                    act_nodes.extend(source_actual_nodes(sub))
+    if len(act_nodes) != 1:
+        return None
+    span = sn.origin.source_span
+    arena = builder.guard_arena()
+    for prog_idx, sp in enumerate(builder.source_programs()):
+        for sf in sp.files:
+            if sf.file_id != sn.origin.file_id:
+                continue
+            for ev in sf.events:
+                if not isinstance(ev.payload, SourceTextEvent):
+                    continue
+                ev_g = builder.remap_guard(ev.guard, prog_idx)
+                if arena.satisfiable(arena.and_(guard, ev_g)) is Proof.NO:
+                    continue
+                prev_spelling = ""
+                for tok in ev.payload.tokens:
+                    sp_str = tok.spelling.strip()
+                    if not sp_str:
+                        continue
+                    tsp = tok.origin.source_span
+                    if (
+                        tsp.start_line == span.start_line
+                        and tsp.start_column == span.start_column
+                        and sp_str.lower() == "val"
+                    ):
+                        if prev_spelling == "%":
+                            return act_nodes[0]
+                    if tsp.start_line == span.start_line:
+                        prev_spelling = sp_str
+    return None
+
+
+def interface_type_str_to_expr(
+    raw_type: str,
+    char_len: int = 0,
+    *,
+    builder: SemanticBuilder | None = None,
+    scope_id: ScopeID | None = None,
+    guard: GuardID | None = None,
+) -> TypeExpr | None:
+    """Parse an InterfaceBlock type string (e.g. 'INTEGER', 'REAL(8)', 'TYPE(C_PTR)') into TypeExpr."""
     t = raw_type.strip().upper()
     if not t:
+        return None
+    if (t.startswith("TYPE(") or t.startswith("CLASS(")) and t.endswith(")"):
+        is_poly = t.startswith("CLASS(")
+        inner_dt = t[6:-1].strip() if is_poly else t[5:-1].strip()
+        if builder is not None and scope_id is not None:
+            eff_guard = guard if guard is not None else builder.guard_arena().true()
+            if inner_dt in ("C_PTR", "C_FUNPTR"):
+                res_ct = builder.resolve_name_in_scope(scope_id, inner_dt.lower(), eff_guard)
+                for rc in res_ct.cases:
+                    im_ct = builder.intrinsic_module_entity(rc.entity_id)
+                    if im_ct is not None and im_ct.kind_category == "intrinsic_type":
+                        return DerivedTypeExpr(
+                            type_id=TypeID(
+                                defining_entity=rc.entity_id,
+                                declaration_node=rc.entity_id.declaration_node,
+                            ),
+                            polymorphic=False,
+                            parameters=(),
+                        )
+            dt_rec = builder.resolve_derived_type_in_scope(scope_id, inner_dt, eff_guard)
+            if dt_rec is not None:
+                return DerivedTypeExpr(
+                    type_id=dt_rec.type_id,
+                    polymorphic=is_poly,
+                    parameters=(),
+                )
         return None
     kind_val: int | None = None
     base = t
@@ -1327,8 +1422,42 @@ def interface_type_str_to_expr(raw_type: str, char_len: int = 0) -> IntrinsicTyp
         base_part, inner = t.split("(", 1)
         base = base_part.strip()
         inner = inner[:-1].strip()
+        if inner.startswith("KIND="):
+            inner = inner[5:].strip()
+        elif inner.startswith("LEN=") and base == "CHARACTER":
+            len_part = inner[4:].strip()
+            if len_part == "*":
+                char_len = -1
+            elif len_part.isdigit():
+                char_len = int(len_part)
+            inner = ""
         if inner.isdigit():
             kind_val = int(inner)
+        elif inner:
+            from src.intrinsics import intrinsic_module_kind
+
+            mod_k = intrinsic_module_kind(inner)
+            if mod_k is not None:
+                kind_val = mod_k
+            elif builder is not None and scope_id is not None:
+                eff_guard = guard if guard is not None else builder.guard_arena().true()
+                res_k = builder.resolve_name_in_scope(scope_id, inner.lower(), eff_guard)
+                for rc in res_k.cases:
+                    pv = builder.param_value(rc.entity_id)
+                    if pv is not None:
+                        for pc in pv.cases:
+                            if (
+                                builder.guard_arena().satisfiable(
+                                    builder.guard_arena().and_(eff_guard, pc.guard)
+                                )
+                                is not Proof.NO
+                                and isinstance(pc.value, int)
+                                and not isinstance(pc.value, bool)
+                            ):
+                                kind_val = pc.value
+                                break
+                    if kind_val is not None:
+                        break
     cat_map = {
         "INTEGER": IntrinsicCategory.INTEGER,
         "REAL": IntrinsicCategory.REAL,
@@ -1345,12 +1474,12 @@ def interface_type_str_to_expr(raw_type: str, char_len: int = 0) -> IntrinsicTyp
         return None
     if base in ("DOUBLE PRECISION", "DOUBLE_PRECISION", "DOUBLE COMPLEX", "DOUBLE_COMPLEX") and kind_val is None:
         kind_val = 8
-    kind_spec = ExplicitKind(IntegerLiteral(kind_val)) if kind_val is not None else DefaultKind()
+    kind_spec = ExplicitKind(IntegerLiteral(kind_val, DefaultKind())) if kind_val is not None else DefaultKind()
     if cat is IntrinsicCategory.CHARACTER:
         if char_len == -1:
             clen: Any = AssumedCharacterLength()
         elif char_len > 0:
-            clen = ExplicitCharacterLength(IntegerLiteral(char_len))
+            clen = ExplicitCharacterLength(IntegerLiteral(char_len, DefaultKind()))
         else:
             clen = DefaultCharacterLength()
         return IntrinsicTypeExpr(cat, kind_spec, clen)
@@ -1446,6 +1575,8 @@ class SemanticBuilder:
 
     compilation_id: CompilationID
     guard_domain: GuardDomainSnapshot
+    int_width: int = 4
+    real_width: int = 4
     _domain_states: dict[str, DomainState] = field(
         default_factory=lambda: {name: DomainState.OPEN for name in SEMANTIC_DOMAINS}
     )
@@ -2306,6 +2437,8 @@ class SemanticBuilder:
     def register_intrinsic_module_entity(self, spec: Any) -> None:
         self._require_open_write("entities")
         self._intrinsic_module_entities[spec.entity_id] = spec
+        if getattr(spec, "entity_name", None):
+            self._entity_names.setdefault(spec.entity_id, spec.entity_name)
 
     def intrinsic_module_entity(self, entity_id: EntityID) -> Any:
         self._require_open_read()
@@ -2486,11 +2619,20 @@ class SemanticBuilder:
             walk = self.parent_scope_of(walk)
         return tuple(out)
 
+    def generic_uses_in_scope(
+        self, scope_id: ScopeID
+    ) -> dict[str, tuple[tuple[CollectedInterfaceRecord, GuardID], ...]]:
+        self._require_open_read()
+        return {
+            k: tuple(v)
+            for k, v in self._generic_use_map.get(scope_id, {}).items()
+        }
+
     def resolve_generic_specific(
         self,
         scope_id: ScopeID,
         generic_name: str,
-        actual_facts: Sequence[tuple[str | None, IntrinsicTypeExpr | None, int]],
+        actual_facts: Sequence[tuple[str | None, TypeExpr | None, int]],
         is_subroutine: bool,
         guard: GuardID,
         entity_type_gvs: Mapping[EntityID, Any] | None = None,
@@ -2502,35 +2644,72 @@ class SemanticBuilder:
             return None
         decls_by_key = self.scope_decls_by_key()
         units_by_eid = {u.proc_entity_id: u for u in self._units if u.proc_entity_id is not None}
-        candidates: list[tuple[str, CollectedUnitRecord | None, CollectedInterfaceProcedure | None]] = []
+        mod_procs_by_mod_and_name: dict[tuple[str, str], CollectedUnitRecord] = {}
+        for u in self._units:
+            if u.proc_entity_id is not None and u.is_module_procedure and u.enclosing_module_name:
+                mod_procs_by_mod_and_name.setdefault((u.enclosing_module_name, u.name), u)
+        entries_by_eid: dict[EntityID, tuple[CollectedUnitRecord, CollectedEntryRecord]] = {
+            e.proc_entity_id: (u, e) for u in self._units for e in u.entries
+        }
+        entries_by_name: dict[str, tuple[CollectedUnitRecord, CollectedEntryRecord]] = {}
+        for u in self._units:
+            for e in u.entries:
+                entries_by_name.setdefault(e.name, (u, e))
+        units_by_scope = {u.unit_scope: u for u in self._units}
+        candidates: list[
+            tuple[str, CollectedUnitRecord | None, CollectedInterfaceProcedure | None, CollectedEntryRecord | None]
+        ] = []
         seen_names: set[str] = set()
         for irec, ig in generics:
             if self._arena.satisfiable(self._arena.and_(guard, ig)) is Proof.NO:
                 continue
             entry_by_name = {e.proc_name: e for e in irec.entries}
+            irec_unit = units_by_scope.get(irec.scope_id)
+            irec_mod_name = (
+                irec_unit.name
+                if irec_unit is not None and irec_unit.unit_kind == "Module"
+                else irec_unit.ancestor_module_name
+                if irec_unit is not None and irec_unit.unit_kind == "Submodule"
+                else ""
+            )
             for sp_name in (*irec.module_procedures, *irec.procedures):
                 if sp_name in seen_names:
                     continue
                 seen_names.add(sp_name)
                 target_unit: CollectedUnitRecord | None = None
+                target_entry: CollectedEntryRecord | None = None
                 res = self.resolve_name_in_scope(scope_id, sp_name, guard)
                 for rc in res.cases:
                     if rc.entity_id in units_by_eid:
                         target_unit = units_by_eid[rc.entity_id]
                         break
+                    if rc.entity_id in entries_by_eid:
+                        target_unit, target_entry = entries_by_eid[rc.entity_id]
+                        break
+                if target_unit is None and irec_mod_name:
+                    target_unit = mod_procs_by_mod_and_name.get((irec_mod_name, sp_name.lower()))
                 if target_unit is None:
                     target_unit = self.resolve_procedure_unit(scope_id, sp_name)
+                if target_unit is None and sp_name in entries_by_name:
+                    target_unit, target_entry = entries_by_name[sp_name]
                 if target_unit is None and irec.scope_id != scope_id:
                     res_def = self.resolve_name_in_scope(irec.scope_id, sp_name, guard)
                     for rc in res_def.cases:
                         if rc.entity_id in units_by_eid:
                             target_unit = units_by_eid[rc.entity_id]
                             break
+                        if rc.entity_id in entries_by_eid:
+                            target_unit, target_entry = entries_by_eid[rc.entity_id]
+                            break
                     if target_unit is None:
                         target_unit = self.resolve_procedure_unit(irec.scope_id, sp_name)
-                iface_proc = entry_by_name.get(sp_name) or self.find_interface_proc(scope_id, sp_name)
+                iface_proc = (
+                    entry_by_name.get(sp_name)
+                    or self.find_interface_proc(scope_id, sp_name)
+                    or (self.find_interface_proc(irec.scope_id, sp_name) if irec.scope_id != scope_id else None)
+                )
                 if target_unit is not None or iface_proc is not None:
-                    candidates.append((sp_name, target_unit, iface_proc))
+                    candidates.append((sp_name, target_unit, iface_proc, target_entry))
 
         def _types_match(act_t: TypeExpr | None, dum_t: TypeExpr | None) -> bool:
             if act_t is None or dum_t is None:
@@ -2550,33 +2729,57 @@ class SemanticBuilder:
                 return False
             if act_t.category is not dum_t.category:
                 return False
-            ak = act_t.kind.expression.value if isinstance(act_t.kind, ExplicitKind) and isinstance(act_t.kind.expression, IntegerLiteral) else 4
-            dk = dum_t.kind.expression.value if isinstance(dum_t.kind, ExplicitKind) and isinstance(dum_t.kind.expression, IntegerLiteral) else 4
-            return ak == dk
+            def _eff_kw(tp: IntrinsicTypeExpr) -> int:
+                if isinstance(tp.kind, ExplicitKind) and isinstance(tp.kind.expression, IntegerLiteral):
+                    return tp.kind.expression.value
+                if tp.category in (IntrinsicCategory.INTEGER, IntrinsicCategory.LOGICAL):
+                    return self.int_width
+                if tp.category in (IntrinsicCategory.REAL, IntrinsicCategory.COMPLEX):
+                    return self.real_width
+                return 1
 
-        for sp_name, u_rec, i_proc in candidates:
+            return _eff_kw(act_t) == _eff_kw(dum_t)
+
+        for sp_name, u_rec, i_proc, e_rec in candidates:
             if u_rec is not None:
                 if is_subroutine and u_rec.unit_kind == "Function":
                     continue
                 if not is_subroutine and u_rec.unit_kind != "Function":
                     continue
-                dnames = list(u_rec.dummy_names)
+                dnames = list(e_rec.dummy_names if e_rec is not None else u_rec.dummy_names)
                 d_opt: dict[str, bool] = {}
-                d_type: dict[str, IntrinsicTypeExpr | None] = {}
+                d_type: dict[str, TypeExpr | None] = {}
                 d_rank: dict[str, int] = {}
                 for dn in dnames:
                     arms = decls_by_key.get((u_rec.unit_scope, dn), ())
-                    d_opt[dn] = any(a.is_optional for a in arms)
-                    dt: IntrinsicTypeExpr | None = None
-                    if arms and entity_type_gvs and arms[0].entity_id in entity_type_gvs:
+                    bds = self._bound_declarations.get(arms[0].entity_id, ()) if arms else ()
+                    d_opt[dn] = (
+                        any(rc.value.optional for rc in bds[0].role.cases)
+                        if bds
+                        else any(a.is_optional for a in arms)
+                    )
+                    dt: TypeExpr | None = None
+                    if bds and bds[0].type.cases:
+                        dt = bds[0].type.cases[0].value
+                    elif arms and entity_type_gvs and arms[0].entity_id in entity_type_gvs:
                         gv = entity_type_gvs[arms[0].entity_id]
                         if gv.cases:
                             dt = gv.cases[0].value  # type: ignore[assignment]
                     elif arms:
-                        dt = interface_type_str_to_expr(arms[0].var_type, arms[0].char_len_value)
+                        raw_vt = arms[0].var_type
+                        if arms[0].kind_value > 0 and "(" not in raw_vt:
+                            raw_vt = f"{raw_vt}({arms[0].kind_value})"
+                        elif arms[0].kind_name and "(" not in raw_vt:
+                            raw_vt = f"{raw_vt}({arms[0].kind_name})"
+                        dt = interface_type_str_to_expr(
+                            raw_vt, arms[0].char_len_value,
+                            builder=self, scope_id=u_rec.unit_scope, guard=guard,
+                        )
                     d_type[dn] = dt
                     dr = 0
-                    if arms and entity_shapes and arms[0].entity_id in entity_shapes:
+                    if bds and bds[0].shape.cases and hasattr(bds[0].shape.cases[0].value, "dimensions"):
+                        dr = len(bds[0].shape.cases[0].value.dimensions)
+                    elif arms and entity_shapes and arms[0].entity_id in entity_shapes:
                         sgv = entity_shapes[arms[0].entity_id]
                         if sgv.cases and hasattr(sgv.cases[0].value, "dimensions"):
                             dr = len(sgv.cases[0].value.dimensions)
@@ -2592,7 +2795,13 @@ class SemanticBuilder:
                 dnames = list(i_proc.param_names)
                 d_opt = {dn: "OPTIONAL" in i_proc.param_attrs.get(dn, ()) for dn in dnames}
                 d_type = {
-                    dn: interface_type_str_to_expr(i_proc.param_types.get(dn, ""), i_proc.param_lengths.get(dn, 0))
+                    dn: interface_type_str_to_expr(
+                        i_proc.param_types.get(dn, ""),
+                        i_proc.param_lengths.get(dn, 0),
+                        builder=self,
+                        scope_id=i_proc.scope_id,
+                        guard=guard,
+                    )
                     for dn in dnames
                 }
                 d_rank = {dn: i_proc.param_ranks.get(dn, 0) for dn in dnames}
@@ -2602,7 +2811,7 @@ class SemanticBuilder:
 
             if len(actual_facts) > len(dnames):
                 continue
-            matched: dict[str, tuple[IntrinsicTypeExpr | None, int]] = {}
+            matched: dict[str, tuple[TypeExpr | None, int]] = {}
             pos = 0
             ok = True
             for kw, act_t, act_r in actual_facts:

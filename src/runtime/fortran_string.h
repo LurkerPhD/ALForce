@@ -2454,6 +2454,7 @@ template <size_t N>
 inline size_t char_array_elem_len(const fstring<N>&) { return N; }
 
 inline size_t char_array_elem_len(const fstring_dyn& s) { return s.len(); }
+inline size_t char_array_elem_len(const std::string& s) { return s.size(); }
 
 // A CHARACTER array whose elements have a DEFERRED length crosses as its own
 // descriptor; the element length is the size the ALLOCATE recorded in it.
@@ -2481,6 +2482,7 @@ inline size_t char_array_elem_len(const fortran_array<fstring_dyn, Rank>& d) {
 template <size_t N>
 inline size_t char_array_elem_len_of_type(const fstring<N>*) { return N; }
 inline size_t char_array_elem_len_of_type(const fstring_dyn*) { return 0; }
+inline size_t char_array_elem_len_of_type(const std::string*) { return 0; }
 
 template<typename T, int Rank>
 inline size_t char_array_elem_len(const arrs_section<T, Rank>& a) {
@@ -5849,6 +5851,8 @@ inline void elem_substr_write(Sec&& sec, int lo, int hi, const Val& vals) {
             rhs.assign(vals.data(), static_cast<std::size_t>(vals.len()));
         } else if constexpr (_f2c_has_data_size<Val>::value) {
             rhs.assign(vals.data(), static_cast<std::size_t>(vals.size()));
+        } else if constexpr (std::is_same_v<std::decay_t<Val>, char>) {
+            rhs.assign(1, vals);
         } else {
             rhs = vals ? vals : "";
         }

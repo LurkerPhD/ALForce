@@ -93,6 +93,7 @@ from src.hir.source_model import (
     SourceChild,
     SourceNode,
     SourceSequenceValue,
+    SourceSyntaxClass,
 )
 from src.intrinsics import (
     ARRAY_INQUIRY_ARRAY_INTRINSICS,
@@ -729,7 +730,11 @@ def lower_array_ref_or_call(
     cray_view = cray_pointee_view_expr(program, arr_eid, int_width, real_width) if arr_eid is not None else None
     if not has_vector and not has_range:
         indices = [
-            _lower_bound_int(program, expr_id, int_width, real_width, lower_expr, local_vars)
+            (
+                _lower_bound_int(program, expr_id, int_width, real_width, lower_expr, local_vars)
+                if cray_view is not None
+                else lower_expr(program, expr_id, int_width, real_width, local_vars)
+            )
             for _ir, expr_id, _lo, _hi, _st in specs
             if expr_id is not None
         ]
@@ -959,7 +964,26 @@ def lower_implied_do(
 
     param_name = f"_ido_{var_name.lower()}_{len(local_vars or {})}"
     outer_ido = [v for v in (local_vars or {}).values() if v.startswith("_ido_")]
-    capture_spec = ", ".join(["&", *dict.fromkeys(outer_ido)])
+    is_nonlocal_ido = False
+    sp_ido = node_id.structural_path
+    if "contains" not in sp_ido:
+        root_idx_ido = next((seg for seg in sp_ido if isinstance(seg, int)), None)
+        for rn in program.root_nodes():
+            if rn.node_id.origin.file_id != node_id.origin.file_id:
+                continue
+            rn_idx = next((seg for seg in rn.node_id.structural_path if isinstance(seg, int)), None)
+            if root_idx_ido is not None and rn_idx == root_idx_ido:
+                is_nonlocal_ido = rn.syntax.source.syntax_class in (
+                    SourceSyntaxClass.MODULE,
+                    SourceSyntaxClass.SUBMODULE,
+                    SourceSyntaxClass.BLOCKDATA,
+                )
+                break
+    capture_spec = (
+        ", ".join(dict.fromkeys(outer_ido))
+        if is_nonlocal_ido
+        else ", ".join(["&", *dict.fromkeys(outer_ido)])
+    )
     next_locals = dict(local_vars) if local_vars else {}
     next_locals[var_name.lower()] = param_name
     body_exprs: list[CppExpression] = []

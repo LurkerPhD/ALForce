@@ -24,6 +24,7 @@ from src.hir.semantic_builder import (
     source_scalar_str,
     source_single_field,
     source_substring_parts,
+    unwrap_percent_val_node,
 )
 from src.hir.semantic_values import (
     ConfigDomainStatus,
@@ -741,6 +742,10 @@ class OperationPlanPass(Pass):
             if not is_ext_proc:
                 return NoProcedureActual()
             pplan_act = proc_plans_by_eid.get(act_eid)
+            if pplan_act is not None and pplan_act.linkage is LinkageKind.INTERNAL:
+                return ProcedureActualInfo(
+                    ProcedureActualKind.INTERNAL_PROCEDURE, act_eid, "", False,
+                )
             if pplan_act is not None:
                 p_sym = pplan_act.fixed_abi_name
             else:
@@ -852,7 +857,7 @@ class OperationPlanPass(Pass):
             iface_proc: CollectedInterfaceProcedure | None = None
             resolved_callee = call.callee_name
             if sf_target is None:
-                actual_facts_op: list[tuple[str | None, IntrinsicTypeExpr | None, int]] = []
+                actual_facts_op: list[tuple[str | None, TypeExpr | None, int]] = []
                 for act_item in actuals:
                     kw_s = act_item.keyword.spelling.lower() if isinstance(act_item.keyword, ActualKeywordToken) else None
                     anodes = source_actual_nodes(act_item)
@@ -867,27 +872,54 @@ class OperationPlanPass(Pass):
                 )
                 if gen_match is not None:
                     resolved_callee, target_unit, iface_proc = gen_match
-                    if target_unit is not None:
+                    if resolved_callee in entry_proc_by_name:
+                        procedure = proc_plans_by_eid.get(entry_proc_by_name[resolved_callee])
+                    elif target_unit is not None:
                         procedure = builder.procedure_plan_for_scope(target_unit.unit_scope)
                 else:
-                    res = builder.resolve_name_in_scope(call.scope_id, call.callee_name, call.guard)
-                    for rc in res.cases:
-                        if rc.entity_id in proc_plans_by_eid:
-                            cand_p = proc_plans_by_eid[rc.entity_id]
-                            ig = arena.and_(call.guard, rc.guard, cand_p.guard)
-                            if arena.satisfiable(ig) is not Proof.NO:
-                                proc_candidates.append((ig, cand_p))
-                    if proc_candidates:
-                        procedure = proc_candidates[0][1]
+                    walk_op: ScopeID | None = call.scope_id
+                    while walk_op is not None:
+                        for cand_u_op in builder.units():
+                            if (
+                                cand_u_op.proc_entity_id is not None
+                                and cand_u_op.parent_scope == walk_op
+                                and cand_u_op.name == call.callee_name.lower()
+                            ):
+                                procedure = builder.procedure_plan_for_scope(cand_u_op.unit_scope)
+                                break
+                        if procedure is not None:
+                            break
+                        walk_op = builder.parent_scope_of(walk_op)
                     if procedure is None:
-                        target_unit = builder.resolve_procedure_unit(call.scope_id, call.callee_name)
-                        if target_unit is not None:
-                            procedure = builder.procedure_plan_for_scope(target_unit.unit_scope)
+                        res = builder.resolve_name_in_scope(call.scope_id, call.callee_name, call.guard)
+                        for rc in res.cases:
+                            if rc.entity_id in proc_plans_by_eid:
+                                cand_p = proc_plans_by_eid[rc.entity_id]
+                                ig = arena.and_(call.guard, rc.guard, cand_p.guard)
+                                if arena.satisfiable(ig) is not Proof.NO:
+                                    proc_candidates.append((ig, cand_p))
+                        if proc_candidates:
+                            procedure = proc_candidates[0][1]
                     if procedure is None:
+                        cand_iface = builder.find_interface_proc(call.scope_id, call.callee_name)
+                        cand_ext = builder.resolve_procedure_unit(call.scope_id, call.callee_name)
+                        if cand_iface is not None and cand_ext is not None:
+                            iface_lbl = (cand_iface.bind_c_name or cand_iface.proc_name).lower() if cand_iface.is_bind_c else ""
+                            ext_lbl = (cand_ext.bind_c_name or cand_ext.name).lower() if cand_ext.is_bind_c else ""
+                            if (
+                                (cand_iface.is_bind_c != cand_ext.is_bind_c)
+                                or (cand_iface.is_bind_c and iface_lbl != ext_lbl)
+                                or (len(cand_iface.param_names) != len(cand_ext.dummy_names))
+                            ):
+                                iface_proc = cand_iface
+                                cand_ext = None
+                        if cand_ext is not None:
+                            procedure = builder.procedure_plan_for_scope(cand_ext.unit_scope)
+                    if procedure is None and iface_proc is None:
                         entry_eid = entry_proc_by_name.get(call.callee_name.lower())
                         if entry_eid is not None:
                             procedure = proc_plans_by_eid.get(entry_eid)
-                    if procedure is None:
+                    if procedure is None and iface_proc is None:
                         iface_proc = builder.find_interface_proc(call.scope_id, call.callee_name)
                         if iface_proc is None:
                             for ca in decls_by_key.get((call.scope_id, call.callee_name), ()):
@@ -987,7 +1019,22 @@ class OperationPlanPass(Pass):
             bindings: list[ActualBinding] = []
             for position, actual_opt in enumerate(ordered):
                 formal_cases = (formal_groups[position].cases if procedure else ())
-                if actual_opt is None and not formal_cases:
+                iface_dname = (
+                    iface_proc.param_names[position]
+                    if iface_proc is not None and position < len(iface_proc.param_names)
+                    else ""
+                )
+                iface_attrs = iface_proc.param_attrs.get(iface_dname, ()) if iface_dname and iface_proc is not None else ()
+                iface_is_opt = "OPTIONAL" in iface_attrs
+                iface_is_val = (
+                    iface_proc is not None
+                    and iface_dname != ""
+                    and (
+                        "VALUE" in iface_attrs
+                        or any(p[0] == iface_dname and p[2] for p in iface_proc.bind_c_params)
+                    )
+                )
+                if actual_opt is None and not formal_cases and not iface_is_opt:
                     dc.error("E_CONFLICT", f"missing argument for '{call.callee_name}'")
                     continue
                 argument_cases: list[GuardedCase[ArgumentPlan]] = []
@@ -1011,6 +1058,10 @@ class OperationPlanPass(Pass):
                         if actual_node is None and formal is not None and not formal.optional:
                             dc.error("E_CONFLICT", f"missing required argument '{formal_names[position]}'")
                             continue
+                        inner_pct_val = unwrap_percent_val_node(builder, actual_node, active) if actual_node else None
+                        unwrapped_pct_val = inner_pct_val is not None
+                        if inner_pct_val is not None:
+                            actual_node = inner_pct_val
                         fact = builder.solved_expr(actual_node) if actual_node else None
                         actual_type: TypeExpr | NoTypeExpr = (
                             fact.type_expr if fact is not None and fact.type_expr is not None else NoTypeExpr()
@@ -1023,11 +1074,25 @@ class OperationPlanPass(Pass):
                             if bound_ref and bound_ref.targets.cases
                             else [(active, None)]
                         )
-                        form = formal.representation if formal else (PassingKind.BY_VALUE if sf_target
-                                or (actual_opt and isinstance(actual_opt.value, PercentValueActual)) else PassingKind.BY_REFERENCE)
+                        form = (
+                            PassingKind.BY_VALUE
+                            if unwrapped_pct_val or (actual_opt and isinstance(actual_opt.value, PercentValueActual))
+                            else formal.representation
+                            if formal
+                            else (PassingKind.BY_VALUE if sf_target or iface_is_val else PassingKind.BY_REFERENCE)
+                        )
                         dummy_intent = formal.intent if formal else IntentMode.UNSPECIFIED
                         actual_syntax = builder.source_node(actual_node) if actual_node else None
                         actual_tag = str(actual_syntax.node_id.structural_path[1]) if actual_syntax and len(actual_syntax.node_id.structural_path) > 1 else ""
+                        is_bare_null_optional = bool(
+                            formal is not None
+                            and formal.optional
+                            and actual_syntax is not None
+                            and actual_tag == "FunctionCall"
+                            and (source_scalar_str(actual_syntax, "name") or source_scalar_str(actual_syntax, "base_name")).strip().lower() == "null"
+                            and actual_node is not None
+                            and not source_actuals(actual_node)
+                        )
                         is_substring = actual_tag == "SubstringRef"
                         dummy_type_cases: list[tuple[GuardID, TypeExpr | NoTypeExpr]]
                         formal_decls = builder.bound_declarations(formal.dummy_entity) if formal else ()
@@ -1050,6 +1115,15 @@ class OperationPlanPass(Pass):
                             elif sf_target is not None:
                                 dummy_type_cases = [(case.guard, case.value)
                                                     for case in sf_target.dummy_types[position].cases]
+                            elif iface_proc is not None and iface_dname and iface_proc.param_types.get(iface_dname):
+                                iface_dt = interface_type_str_to_expr(
+                                    iface_proc.param_types[iface_dname],
+                                    iface_proc.param_lengths.get(iface_dname, 0),
+                                    builder=builder,
+                                    scope_id=iface_proc.scope_id,
+                                    guard=ent_active,
+                                )
+                                dummy_type_cases = [(ent_active, iface_dt)] if iface_dt is not None else actual_type_cases
                             else:
                                 dummy_type_cases = actual_type_cases
                             role_cases: list[tuple[GuardID, Any]] = (
@@ -1081,12 +1155,15 @@ class OperationPlanPass(Pass):
                                                     else NoOptionalSource()
                                                 )
                                                 binding = ActualBinding(
-                                                    actual_node if actual_node else AbsentActual(),
+                                                    AbsentActual() if is_bare_null_optional else (actual_node if actual_node else AbsentActual()),
                                                     formal.dummy_entity if formal else
                                                     sf_target.dummy_entities[position] if sf_target else NoDummyEntity(),
                                                     position,
                                                     parenthesized,
-                                                    bool(actual_opt and isinstance(actual_opt.value, PercentValueActual)),
+                                                    bool(
+                                                        unwrapped_pct_val
+                                                        or (actual_opt and isinstance(actual_opt.value, PercentValueActual))
+                                                    ),
                                                     optional_source, bool(role and role.value))
                                                 if not bindings or bindings[-1].dummy_position != position:
                                                     bindings.append(binding)
@@ -1135,7 +1212,7 @@ class OperationPlanPass(Pass):
                                                 copy_out = bool(needs_pack and definable and dummy_intent is not IntentMode.IN)
                                                 steps = ((AdaptationKind.COPY_IN, AdaptationKind.COPY_OUT) if copy_out else
                                                          (AdaptationKind.COPY_IN,) if needs_pack or binding.parenthesized else ())
-                                                presence = (PresenceRule.ABSENT_ACTUAL if actual_node is None else
+                                                presence = (PresenceRule.ABSENT_ACTUAL if (actual_node is None or is_bare_null_optional) else
                                                             PresenceRule.OPTIONAL_FORWARD if isinstance(optional_source, EntityID) else
                                                             PresenceRule.OPTIONAL_PRESENCE if formal and formal.optional else
                                                             PresenceRule.REQUIRED)
@@ -1169,7 +1246,12 @@ class OperationPlanPass(Pass):
                                                     actual_is_char_array=char_actual and case_rank > 0,
                                                     actual_is_substring=is_substring,
                                                     hidden_presence_needed=bool(formal and formal.optional and formal.value_mode),
-                                                    hidden_char_len_needed=char_dummy if formal else char_actual,
+                                                    hidden_char_len_needed=(
+                                                        False
+                                                        if (procedure is not None and procedure.linkage is LinkageKind.BIND_C)
+                                                        or (iface_proc is not None and (iface_proc.is_bind_c or iface_proc.bind_c_name or iface_proc.bind_c_params))
+                                                        else (char_dummy if formal else char_actual)
+                                                    ),
                                                     needs_char_pad_temp=needs_pad,
                                                     actual_is_section=is_section,
                                                     procedure_actual=proc_actual), (source.origin,)))
@@ -1210,31 +1292,51 @@ class OperationPlanPass(Pass):
                         result = replace(result, type=caller_decls[0].type)
                 dependencies = (procedure.plan_id,)
             else:
-                resolved_callee_entities = builder.resolve_name_in_scope(
-                    call.scope_id, call.callee_name, call.guard
-                )
                 dummy_target_eid: EntityID | None = None
-                for _rc in resolved_callee_entities.cases:
-                    _bds = builder.bound_declarations(_rc.entity_id)
-                    if _bds and any(
-                        rc.value.dummy and (rc.value.external or rc.value.entity_kind is EntityKind.PROCEDURE)
-                        for rc in _bds[0].role.cases
-                    ):
-                        dummy_target_eid = _rc.entity_id
+                for cand_name in dict.fromkeys((resolved_callee, call.callee_name)):
+                    resolved_callee_entities = builder.resolve_name_in_scope(
+                        call.scope_id, cand_name, call.guard
+                    )
+                    for _rc in resolved_callee_entities.cases:
+                        _bds = builder.bound_declarations(_rc.entity_id)
+                        if _bds and any(
+                            rc.value.dummy and (rc.value.external or rc.value.entity_kind is EntityKind.PROCEDURE)
+                            for _bd in _bds
+                            for rc in _bd.role.cases
+                        ):
+                            dummy_target_eid = _rc.entity_id
+                            break
+                    if dummy_target_eid is not None:
                         break
-                if dummy_target_eid is None:
-                    caller_arms_t = decls_by_key.get((call.scope_id, call.callee_name), ())
-                    caller_decls_t = builder.bound_declarations(caller_arms_t[0].entity_id) if caller_arms_t else ()
-                    if caller_decls_t and any(
-                        rc.value.dummy and (rc.value.external or rc.value.entity_kind is EntityKind.PROCEDURE)
-                        for cd in caller_decls_t
-                        for rc in cd.role.cases
-                    ):
-                        dummy_target_eid = caller_arms_t[0].entity_id
+                    cur_sc: ScopeID | None = call.scope_id
+                    while cur_sc is not None and dummy_target_eid is None:
+                        caller_arms_t = decls_by_key.get((cur_sc, cand_name), ())
+                        caller_decls_t = builder.bound_declarations(caller_arms_t[0].entity_id) if caller_arms_t else ()
+                        if caller_decls_t and any(
+                            rc.value.dummy and (rc.value.external or rc.value.entity_kind is EntityKind.PROCEDURE)
+                            for cd in caller_decls_t
+                            for rc in cd.role.cases
+                        ):
+                            dummy_target_eid = caller_arms_t[0].entity_id
+                            break
+                        cur_sc = builder.parent_scope_of(cur_sc)
+                    if dummy_target_eid is not None:
+                        break
+                iface_pnames = iface_proc.param_names if iface_proc else ()
+                iface_rdims = iface_proc.result_dims if iface_proc else ()
                 if dummy_target_eid is not None:
-                    target = ExternalContract(LinkageKind.INTERNAL, resolved_callee, dummy_target_eid)
+                    target = ExternalContract(
+                        LinkageKind.INTERNAL,
+                        resolved_callee,
+                        dummy_target_eid,
+                        iface_param_names=iface_pnames,
+                        iface_result_dims=iface_rdims,
+                    )
                 else:
-                    is_iface_bind_c = bool(iface_proc is not None and (iface_proc.bind_c_name or iface_proc.bind_c_params))
+                    is_iface_bind_c = bool(
+                        iface_proc is not None
+                        and (iface_proc.is_bind_c or iface_proc.bind_c_name or iface_proc.bind_c_params)
+                    )
                     contract_linkage = LinkageKind.BIND_C if is_iface_bind_c else LinkageKind.FORTRAN_ABI
                     contract_abi_name = (
                         iface_proc.bind_c_name
@@ -1242,18 +1344,37 @@ class OperationPlanPass(Pass):
                         else resolved_callee if is_iface_bind_c
                         else (ctx.abi_target or DEFAULT_TARGET).mangle(resolved_callee)
                     )
-                    target = ExternalContract(contract_linkage, contract_abi_name, NoKnownProcedure())
+                    target = ExternalContract(
+                        contract_linkage,
+                        contract_abi_name,
+                        NoKnownProcedure(),
+                        iface_param_names=iface_pnames,
+                        iface_result_dims=iface_rdims,
+                    )
                 result = NoResult()
                 if not call.is_subroutine_call:
+                    has_iface_array_res = bool(iface_proc is not None and iface_proc.result_dims)
                     caller_arms = decls_by_key.get((call.scope_id, call.callee_name), ())
                     if caller_arms and builder.bound_declarations(caller_arms[0].entity_id):
                         decl = builder.bound_declarations(caller_arms[0].entity_id)[0]
-                        result_kind = (ResultKind.CHARACTER_BUFFER if any(
-                            isinstance(c.value, IntrinsicTypeExpr) and c.value.category is IntrinsicCategory.CHARACTER
-                            for c in decl.type.cases) else ResultKind.VALUE)
+                        result_kind = (
+                            ResultKind.ARRAY_BUFFER
+                            if has_iface_array_res
+                            else ResultKind.CHARACTER_BUFFER
+                            if any(
+                                isinstance(c.value, IntrinsicTypeExpr) and c.value.category is IntrinsicCategory.CHARACTER
+                                for c in decl.type.cases
+                            )
+                            else ResultKind.VALUE
+                        )
                         result = ResultProtocol(result_kind, decl.entity, decl.type, ())
                     elif iface_proc is not None and iface_proc.return_type:
-                        iface_ret_t = interface_type_str_to_expr(iface_proc.return_type)
+                        iface_ret_t = interface_type_str_to_expr(
+                            iface_proc.return_type,
+                            builder=builder,
+                            scope_id=iface_proc.scope_id,
+                            guard=call.guard,
+                        )
                         if iface_ret_t is not None:
                             ret_eid = caller_arms[0].entity_id if caller_arms else EntityID(
                                 EntityKind.PROCEDURE, call.scope_id, call.node_id, 0
@@ -1266,8 +1387,11 @@ class OperationPlanPass(Pass):
                                 input_ids=(call_id,),
                             )
                             result_kind = (
-                                ResultKind.CHARACTER_BUFFER
-                                if iface_ret_t.category is IntrinsicCategory.CHARACTER
+                                ResultKind.ARRAY_BUFFER
+                                if has_iface_array_res
+                                else ResultKind.CHARACTER_BUFFER
+                                if isinstance(iface_ret_t, IntrinsicTypeExpr)
+                                and iface_ret_t.category is IntrinsicCategory.CHARACTER
                                 else ResultKind.VALUE
                             )
                             result = ResultProtocol(result_kind, ret_eid, ret_gv, ())
@@ -1300,9 +1424,14 @@ class OperationPlanPass(Pass):
                     guard = arena.and_(call.guard, type_case.guard)
                     if arena.satisfiable(guard) is Proof.NO:
                         continue
-                    result_kind = (ResultKind.CHARACTER_BUFFER
-                                   if isinstance(type_case.value, IntrinsicTypeExpr)
-                                   and type_case.value.category is IntrinsicCategory.CHARACTER else ResultKind.VALUE)
+                    result_kind = (
+                        ResultKind.ARRAY_BUFFER
+                        if result.kind is ResultKind.ARRAY_BUFFER
+                        else ResultKind.CHARACTER_BUFFER
+                        if isinstance(type_case.value, IntrinsicTypeExpr)
+                        and type_case.value.category is IntrinsicCategory.CHARACTER
+                        else ResultKind.VALUE
+                    )
                     selected = replace(result, kind=result_kind)
                     for index, (previous_guard, previous_result) in enumerate(result_alternatives):
                         if previous_result == selected:

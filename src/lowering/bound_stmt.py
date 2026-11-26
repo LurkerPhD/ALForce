@@ -2959,10 +2959,16 @@ def lower_bound_stmt(
                             expr_obj=CppSubstringWrite(
                                 name=lhs.name,
                                 safe_name=lhs.safe_name,
+                                module_name=lhs.module_name,
                                 lo=lo_w,
                                 hi=hi_w,
                                 value=rhs,
                                 indices=list(lhs.indices),
+                                fortran_style_indices=lhs.fortran_style_indices,
+                                flat_0based_indices=lhs.flat_0based_indices,
+                                elem_form=lhs.elem_form,
+                                raw_array_elem=lhs.raw_array_elem,
+                                raw_array_lb=lhs.raw_array_lb,
                             )
                         )
                     ]

@@ -34,6 +34,7 @@ from src.hir.semantic_builder import (
     source_scalar_str,
     source_single_field,
     source_substring_parts,
+    unwrap_percent_val_node,
 )
 from src.hir.semantic_plans import (
     BoundDeclaration,
@@ -304,24 +305,71 @@ class SemanticSolvePass(Pass):
                     if a.procedure_interface:
                         vt = "INTEGER"
                         kw = ctx.int_width
+                        kn = ""
                         ip = builder.find_interface_proc(scope_id, a.procedure_interface)
                         if ip is not None and ip.return_type:
                             raw_rt = ip.return_type.strip().upper()
-                            if "*" in raw_rt:
+                            if raw_rt == "DOUBLE PRECISION":
+                                vt, kw = "REAL", 8
+                            elif raw_rt == "DOUBLE COMPLEX":
+                                vt, kw = "COMPLEX", 8
+                            elif "*" in raw_rt:
                                 p_base, p_k = raw_rt.split("*", 1)
                                 vt = p_base.strip()
                                 kw = int(p_k.strip()) if p_k.strip().isdigit() else 0
-                            elif "(" in raw_rt:
-                                vt = raw_rt.split("(", 1)[0].strip()
-                                kw = 0
+                            elif "(" in raw_rt and raw_rt.endswith(")"):
+                                vt, inner_rt = raw_rt.split("(", 1)
+                                vt = vt.strip()
+                                inner_rt = inner_rt[:-1].strip()
+                                if inner_rt.startswith("KIND="):
+                                    inner_rt = inner_rt[5:].strip()
+                                if inner_rt.isdigit():
+                                    kw = int(inner_rt)
+                                elif inner_rt and vt != "CHARACTER":
+                                    kn = inner_rt.lower()
+                                    kw = 0
+                                else:
+                                    kw = 0
                             else:
                                 vt = raw_rt
+                                kw = 0
+                        elif ip is not None:
+                            raw_sub_rt = ip.param_types.get(a.var_name.lower(), "")
+                            if raw_sub_rt:
+                                raw_rt_u = raw_sub_rt.strip().upper()
+                                if raw_rt_u == "DOUBLE PRECISION":
+                                    vt, kw = "REAL", 8
+                                elif raw_rt_u == "DOUBLE COMPLEX":
+                                    vt, kw = "COMPLEX", 8
+                                elif "(" in raw_rt_u and raw_rt_u.endswith(")"):
+                                    vt, inner_rt = raw_rt_u.split("(", 1)
+                                    vt = vt.strip()
+                                    inner_rt = inner_rt[:-1].strip()
+                                    if inner_rt.startswith("KIND="):
+                                        inner_rt = inner_rt[5:].strip()
+                                    if inner_rt.isdigit():
+                                        kw = int(inner_rt)
+                                    elif inner_rt and vt != "CHARACTER":
+                                        kn = inner_rt.lower()
+                                        kw = 0
+                                    else:
+                                        kw = 0
+                                else:
+                                    vt = raw_rt_u
+                                    kw = 0
+                            else:
+                                first_ch = name[:1].lower()
+                                vt = "INTEGER" if first_ch in "ijklmn" else "REAL"
                                 kw = 0
                         else:
                             tu = builder.resolve_procedure_unit(scope_id, a.procedure_interface)
                             if tu is not None and tu.prefix_return_type:
                                 vt = tu.prefix_return_type.strip().upper()
                                 kw = 0
+                        promoted_original.append(
+                            replace(a, var_type=vt, kind_value=kw, kind_name=kn, is_attr_only=False, is_external=True)
+                        )
+                        continue
                     elif a.is_external and not a.is_procedure:
                         first_ch = name[:1].lower()
                         imp_rule = next(
@@ -335,7 +383,11 @@ class SemanticSolvePass(Pass):
                         )
                         if imp_rule is not None:
                             vt = imp_rule.var_type.strip().upper()
-                            kw = imp_rule.kind_value
+                            kw = (
+                                imp_rule.kind_or_len
+                                if (vt != "CHARACTER" and imp_rule.kind_or_len > 0)
+                                else 0
+                            )
                         else:
                             vt = "INTEGER" if first_ch in "ijklmn" else "REAL"
                             kw = 0
@@ -360,6 +412,8 @@ class SemanticSolvePass(Pass):
                 if arena.implies(attr.guard, covered) is not Proof.YES:
                     if not attr.is_external and not attr.is_intrinsic and not attr.is_procedure:
                         dc.error("E_UNBOUND", f"attributes of '{name}' have no type covering their guard")
+                    elif attr.is_intrinsic or attr.is_external or attr.is_procedure:
+                        typed.append(attr)
                     continue
                 refined: list[CollectedDeclArm] = []
                 for arm in typed:
@@ -1015,7 +1069,13 @@ class SemanticSolvePass(Pass):
                 fn_n = (source_scalar_str(sn, "name") or source_scalar_str(sn, "base_name")).strip().upper()
                 if not fn_n:
                     return False
-                is_known = fn_n in FORTRAN_INTRINSIC_TO_C or bool(builder.resolve_name_in_scope(scope_id, fn_n.lower(), guard).cases)
+                is_known = (
+                    fn_n in FORTRAN_INTRINSIC_TO_C
+                    or bool(builder.resolve_name_in_scope(scope_id, fn_n.lower(), guard).cases)
+                    or builder.resolve_procedure_unit(scope_id, fn_n.lower()) is not None
+                    or builder.find_interface_proc(scope_id, fn_n.lower()) is not None
+                    or bool(builder.visible_generics_in_scope(scope_id, fn_n.lower()))
+                )
                 if not is_known:
                     return False
                 for _kw, aid in extract_call_actuals(sn):
@@ -2089,7 +2149,9 @@ class SemanticSolvePass(Pass):
                     ef = solve_expr_fact(expr_id, scope_id, local_types)
                     if ef is None:
                         return None
-                    if ef[0].category is not IntrinsicCategory.INTEGER or ef[1] > 1:
+                    if (ef[0].category is not IntrinsicCategory.INTEGER or ef[1] > 1) and not (
+                        ef[0].category is IntrinsicCategory.REAL and ef[1] == 0
+                    ):
                         _emit_conf(
                             CellKey(expr_id, "R3", "subscript_type"),
                             "E_TYPE",
@@ -2137,6 +2199,23 @@ class SemanticSolvePass(Pass):
                 source_scalar_str(node, "name") or source_scalar_str(node, "base_name")
             ).strip()
             low_fn = raw_fn.lower()
+            inner_pct_val = unwrap_percent_val_node(builder, node_id, guard)
+            if inner_pct_val is not None:
+                val_res = solve_expr_fact(inner_pct_val, scope_id, local_types)
+                if val_res is None:
+                    return None
+                val_fact = builder.solved_expr(inner_pct_val)
+                if val_fact is not None:
+                    builder.set_solved_expr(
+                        SolvedExprFact(
+                            node_id, guard, val_fact.type_expr, val_fact.const_value,
+                            rank=val_fact.rank, guarded_type=val_fact.guarded_type,
+                            guarded_rank=val_fact.guarded_rank, guarded_constant=val_fact.guarded_constant,
+                        )
+                    )
+                else:
+                    builder.set_solved_expr(SolvedExprFact(node_id, guard, val_res[0], None, rank=val_res[1]))
+                return val_res
             actuals = list(actuals_override) if actuals_override is not None else extract_call_actuals(node)
             dt_ctor = builder.resolve_derived_type_in_scope(scope_id, low_fn, guard)
             if dt_ctor is not None and not any(
@@ -2258,20 +2337,39 @@ class SemanticSolvePass(Pass):
                     )
                     if gen_match is not None:
                         _sp_name, target, iface_proc = gen_match
+                        matched_entry = entry_by_name[_sp_name][1] if _sp_name in entry_by_name else None
                     else:
-                        res_fn = builder.resolve_name_in_scope(scope_id, low_fn, guard)
-                        for rc in res_fn.cases:
-                            if rc.entity_id in proc_units_by_eid:
-                                target = proc_units_by_eid[rc.entity_id]
+                        walk_s: ScopeID | None = scope_id
+                        while walk_s is not None:
+                            for cand_c in builder.units():
+                                if cand_c.proc_entity_id is not None and cand_c.parent_scope == walk_s and cand_c.name == low_fn:
+                                    target = cand_c
+                                    break
+                            if target is not None:
                                 break
+                            walk_s = builder.parent_scope_of(walk_s)
                         if target is None:
-                            target = builder.resolve_procedure_unit(scope_id, low_fn)
+                            res_fn = builder.resolve_name_in_scope(scope_id, low_fn, guard)
+                            for rc in res_fn.cases:
+                                if rc.entity_id in proc_units_by_eid:
+                                    target = proc_units_by_eid[rc.entity_id]
+                                    break
+                        if target is None:
+                            cand_iface = builder.find_interface_proc(scope_id, low_fn)
+                            cand_ext = builder.resolve_procedure_unit(scope_id, low_fn)
+                            if cand_iface is not None and cand_ext is not None:
+                                iface_lbl = (cand_iface.bind_c_name or cand_iface.proc_name).lower() if cand_iface.is_bind_c else ""
+                                ext_lbl = (cand_ext.bind_c_name or cand_ext.name).lower() if cand_ext.is_bind_c else ""
+                                if (cand_iface.is_bind_c != cand_ext.is_bind_c) or (cand_iface.is_bind_c and iface_lbl != ext_lbl) or (len(cand_iface.param_names) != len(cand_ext.dummy_names)):
+                                    iface_proc = cand_iface
+                                    cand_ext = None
+                            target = cand_ext
                         matched_entry = None
-                        if target is None:
+                        if target is None and iface_proc is None:
                             entry_hit = entry_by_name.get(low_fn)
                             if entry_hit is not None:
                                 target, matched_entry = entry_hit
-                        if target is None:
+                        if target is None and iface_proc is None:
                             iface_proc = builder.find_interface_proc(scope_id, low_fn)
                             if iface_proc is None:
                                 for ca in decls_by_key.get((scope_id, low_fn), ()):
@@ -2281,6 +2379,44 @@ class SemanticSolvePass(Pass):
                                             target = builder.resolve_procedure_unit(scope_id, ca.procedure_interface)
                                         break
                 if target is not None and target.unit_kind != "Function":
+                    if target.file_id != scope_id.file_id and not target.is_module_procedure:
+                        caller_arms_sub = decls_by_key.get((scope_id, low_fn), ())
+                        caller_t_gv = (
+                            entity_type_gvs.get(caller_arms_sub[0].entity_id)
+                            if caller_arms_sub
+                            else None
+                        )
+                        sub_fn_t = (
+                            next(
+                                (
+                                    c.value
+                                    for c in caller_t_gv.cases
+                                    if arena.satisfiable(arena.and_(guard, c.guard)) is not Proof.NO
+                                ),
+                                None,
+                            )
+                            if caller_t_gv is not None
+                            else None
+                        )
+                        if sub_fn_t is None:
+                            first_c = low_fn[:1]
+                            sub_fn_t = make_intrinsic_type(
+                                IntrinsicCategory.INTEGER if first_c in "ijklmn" else IntrinsicCategory.REAL,
+                                None,
+                            )
+                        guarded_sub_t = make_guarded_value(
+                            arena, guard, (GuardedCase(guard, sub_fn_t, (node.origin,)),), input_ids=(node_id,)
+                        )
+                        guarded_sub_r = make_guarded_value(
+                            arena, guard, (GuardedCase(guard, 0, (node.origin,)),), input_ids=(node_id,)
+                        )
+                        builder.set_solved_expr(
+                            SolvedExprFact(
+                                node_id, guard, sub_fn_t, None, rank=0,
+                                guarded_type=guarded_sub_t, guarded_rank=guarded_sub_r,
+                            )
+                        )
+                        return sub_fn_t, 0  # type: ignore[return-value]
                     _emit_conf(CellKey(node_id, "R4", "call_kind"), "E_CONFLICT",
                                f"SUBROUTINE '{raw_fn}' cannot be used as a function", node_id=node_id)
                     return None
@@ -2295,19 +2431,25 @@ class SemanticSolvePass(Pass):
                     if target is not None else decls_by_key.get((scope_id, low_fn), ())
                 )
                 if target is None and iface_proc is not None and iface_proc.return_type:
-                    iface_res_t = interface_type_str_to_expr(iface_proc.return_type)
+                    iface_res_t = interface_type_str_to_expr(
+                        iface_proc.return_type,
+                        builder=builder,
+                        scope_id=iface_proc.scope_id,
+                        guard=guard,
+                    )
                     if iface_res_t is not None:
+                        iface_rk = len(iface_proc.result_dims) if iface_proc.result_dims else 0
                         guarded_iface_t = make_guarded_value(
                             arena, guard, (GuardedCase(guard, iface_res_t, (node.origin,)),), input_ids=(node_id,)
                         )
                         guarded_iface_r = make_guarded_value(
-                            arena, guard, (GuardedCase(guard, 0, (node.origin,)),), input_ids=(node_id,)
+                            arena, guard, (GuardedCase(guard, iface_rk, (node.origin,)),), input_ids=(node_id,)
                         )
                         builder.set_solved_expr(
-                            SolvedExprFact(node_id, guard, iface_res_t, None, rank=0,
+                            SolvedExprFact(node_id, guard, iface_res_t, None, rank=iface_rk,
                                            guarded_type=guarded_iface_t, guarded_rank=guarded_iface_r)
                         )
-                        return iface_res_t, 0
+                        return iface_res_t, iface_rk  # type: ignore[return-value]
                 if target is None and iface_proc is None:
                     dt_ctor = builder.resolve_derived_type_in_scope(scope_id, low_fn, guard)
                     if dt_ctor is not None:
@@ -2386,11 +2528,19 @@ class SemanticSolvePass(Pass):
                                 if arena.satisfiable(arena.and_(guard, caller_case.guard, result_case.guard)) is Proof.NO:
                                     continue
                                 left, right = caller_case.value, result_case.value
-                                if (isinstance(left, IntrinsicTypeExpr) and isinstance(right, IntrinsicTypeExpr)
-                                        and (left.category is not right.category or left.kind != right.kind)):
-                                    _emit_conf(CellKey(node_id, "R4", "call_result_type"), "E_CONFLICT",
-                                               f"caller declaration of '{raw_fn}' conflicts with its result type",
-                                               node_id=node_id)
+                                if isinstance(left, IntrinsicTypeExpr) and isinstance(right, IntrinsicTypeExpr):
+                                    def _eff_k(tp: IntrinsicTypeExpr) -> int:
+                                        if isinstance(tp.kind, ExplicitKind) and isinstance(tp.kind.expression, IntegerLiteral):
+                                            return tp.kind.expression.value
+                                        if tp.category is IntrinsicCategory.INTEGER:
+                                            return ctx.int_width
+                                        if tp.category in (IntrinsicCategory.REAL, IntrinsicCategory.COMPLEX):
+                                            return ctx.real_width
+                                        return ctx.int_width if tp.category is IntrinsicCategory.LOGICAL else 1
+                                    if left.category is not right.category or _eff_k(left) != _eff_k(right):
+                                        _emit_conf(CellKey(node_id, "R4", "call_result_type"), "E_CONFLICT",
+                                                   f"caller declaration of '{raw_fn}' conflicts with its result type",
+                                                   node_id=node_id)
                 explicit_cases: list[GuardedCase[TypeExpr]] = []
                 if target is not None and any(isinstance(case.value, IntrinsicTypeExpr)
                         and case.value.category is IntrinsicCategory.CHARACTER
@@ -2508,7 +2658,7 @@ class SemanticSolvePass(Pass):
                 ):
                     is_intr_mod_proc = True
             if not is_intr_mod_proc and (local_types is None or low_fn not in local_types) and (
-                (scope_id, low_fn) in decls_by_key
+                bool(decls_by_key.get((scope_id, low_fn)))
                 or (ref_id_sub is not None and ref_id_sub in resolved_refs)
             ):
                 if any(kw is not None for kw, _aid in actuals):
@@ -2938,6 +3088,7 @@ class SemanticSolvePass(Pass):
             if fn_name in (
                 "SIZE",
                 "RANK",
+                "KIND",
                 "DOT_PRODUCT",
                 "LEN",
                 "PRESENT",
@@ -3039,6 +3190,14 @@ class SemanticSolvePass(Pass):
                 res_rank = sh_ext
             elif fn_name == "MERGE":
                 res_rank = max((ar for _k, _id, _t, ar in arg_facts), default=0)
+            elif fn_name in KIND_SELECTOR_VALUE_ARITY:
+                arity_k = KIND_SELECTOR_VALUE_ARITY[fn_name]
+                val_facts = [
+                    ar
+                    for idx_k, (kw_k, _id, _t, ar) in enumerate(arg_facts)
+                    if idx_k < arity_k and kw_k != "kind"
+                ]
+                res_rank = max(val_facts, default=0)
             elif fn_name in ELEMENTAL_INTRINSICS or any(ar > 0 for _k, _id, _t, ar in arg_facts):
                 res_rank = max((ar for kw, _id, _t, ar in arg_facts if kw != "kind"), default=0)
 
@@ -3119,7 +3278,9 @@ class SemanticSolvePass(Pass):
                     r_r = _entity_rank_under_guard(rarms[0].entity_id, guard)
                     return r_t, r_r
             if ip is not None and ip.return_type:
-                return interface_type_str_to_expr(ip.return_type), 0
+                return interface_type_str_to_expr(
+                    ip.return_type, builder=builder, scope_id=ip.scope_id, guard=guard
+                ), 0
             return None, 0
 
         def _passed_dummy_index(
@@ -4600,6 +4761,17 @@ class SemanticSolvePass(Pass):
                         and isinstance(tc.value.character_length, SpecificationCharacterLength)
                     ):
                         solve_expr_fact(tc.value.character_length.expression_node, unit.unit_scope)
+                for sc in d0.shape.cases:
+                    if isinstance(sc.value, ShapeSpec):
+                        for dim in sc.value.dimensions:
+                            for dim_b in (dim.lower_expression, dim.upper_expression):
+                                if isinstance(dim_b, BoundExpression):
+                                    b_nid = (
+                                        dim_b.source.node_id
+                                        if hasattr(dim_b.source, "node_id")
+                                        else dim_b.source
+                                    )
+                                    solve_expr_fact(b_nid, unit.unit_scope)
                 if (
                     any(isinstance(tc.value, DerivedTypeExpr) for tc in d0.type.cases)
                     and any(rc.value.parameter for rc in d0.role.cases)

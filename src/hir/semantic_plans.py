@@ -459,6 +459,8 @@ class ExternalContract:
     fixed_abi_name: str
     known_procedure: PlanID | EntityID | NoKnownProcedure
     fallback_budget: GuardedValue[FallbackSlotBudget] | NoFallbackBudget = NoFallbackBudget()
+    iface_param_names: tuple[str, ...] = ()
+    iface_result_dims: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

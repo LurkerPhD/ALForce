@@ -895,6 +895,12 @@ class GuardConstEvaluator:
                                     if self.arena.satisfiable(g_hit) is not Proof.NO:
                                         out_ext.append((g_hit, tc.value, (node.origin,)))
                     else:
+                        im_spec = self.builder.intrinsic_module_entity(case.entity_id)
+                        if im_spec is not None and isinstance(im_spec.fortran_type, IntrinsicTypeExpr):
+                            g_im = self.arena.and_(active_guard, case.guard)
+                            if self.arena.satisfiable(g_im) is not Proof.NO:
+                                out_ext.append((g_im, im_spec.fortran_type, (node.origin,)))
+                            continue
                         ext_scope = case.entity_id.scope
                         ext_name = self.builder.entity_name(case.entity_id).lower()
                         ext_key = (ext_scope, ext_name)

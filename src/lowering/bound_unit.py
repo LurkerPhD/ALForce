@@ -302,6 +302,7 @@ def lower_bound_program(
                                     init=gv_init_m,
                                 )
                             )
+                mod_decl_init_stmts: list[CppStatement] = []
                 if isinstance(mod_body, SourceUnitBodySyntax):
                     for body_item in mod_body.source_order:
                         if body_item.phase is SourceUnitBodyPhase.SPECIFICATION:
@@ -341,12 +342,41 @@ def lower_bound_program(
                                                 and not ms.init_is_scalar_fill
                                                 and "{" in rendered_init
                                                 and not rendered_init.startswith("{")
+                                                and rendered_init.endswith("}")
+                                                and "[" not in rendered_init[:rendered_init.index("{")]
                                             ):
                                                 gv_init = rendered_init[rendered_init.index("{"):]
                                             else:
                                                 gv_init = rendered_init
                                         else:
                                             gv_init = "{}"
+                                    from src.type_mapping import module_array_is_farrs
+
+                                    if (
+                                        isinstance(ms.type, CppArrayType)
+                                        and ms.type.extents
+                                        and not ms.init_is_scalar_fill
+                                        and module_array_is_farrs(ms.type)
+                                        and gv_init
+                                        and not gv_init.lstrip().startswith("{")
+                                    ):
+                                        mod_decl_init_stmts.append(
+                                            CppExprStmt(
+                                                expr_obj=CppBinaryOp(
+                                                    left=CppVariableRef(
+                                                        name=ms.name,
+                                                        module_name="" if unit_tag == "Submodule" else mod_name,
+                                                    ),
+                                                    op=" = ",
+                                                    right=(
+                                                        ms.init_expr
+                                                        if ms.init_expr is not None
+                                                        else CppLiteral(value=gv_init)
+                                                    ),
+                                                )
+                                            )
+                                        )
+                                        gv_init = "{}"
                                     mod_gvs.append(
                                         CppGlobalVar(
                                             name=ms.name,
@@ -363,7 +393,6 @@ def lower_bound_program(
                         (sp.owner for sp in program.storage if sp.owner.owner_node == root_id),
                         None,
                     )
-                    mod_decl_init_stmts: list[CppStatement] = []
                     if mod_scope is not None:
                         for sp in program.storage:
                             if sp.owner != mod_scope or sp.storage_id.kind is not StorageKind.EQUIVALENCE:

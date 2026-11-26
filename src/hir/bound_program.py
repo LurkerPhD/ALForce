@@ -323,6 +323,9 @@ class BoundProgram:
     def root_nodes(self) -> tuple[BoundNode, ...]:
         return tuple(self.node(node_id) for node_id in self.root_node_ids)
 
+    def has_entity(self, entity_id: EntityID) -> bool:
+        return entity_id in self._entity_map
+
     def entity(self, entity_id: EntityID) -> BoundEntity:
         found = self._entity_map.get(entity_id)
         if found is None:

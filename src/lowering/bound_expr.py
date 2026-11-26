@@ -603,6 +603,8 @@ def lower_bound_expr(
         op_child = source_single_field(syntax, "operand")
         assert isinstance(op_child, SourceChild)
         inner = lower_bound_expr(program, op_child.node_id, int_width, real_width, local_vars, optional_bindings=optional_bindings)
+        if op == "+" and expr_rank_in_domain(program, op_child.node_id) > 0:
+            return CppParenExpr(inner=inner) if source_scalar_bool(syntax, "parenthesized", False) else inner
         res: CppExpression = CppUnaryOp(op=cpp_op, operand=inner)
         if source_scalar_bool(syntax, "parenthesized", False):
             return CppParenExpr(inner=res)

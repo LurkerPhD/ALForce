@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from src.hir.associations import (
     CollectedAccessibilityRecord,
@@ -62,7 +63,11 @@ from src.passes.infrastructure import (
     PassContext,
     PassResult,
 )
-from src.passes.scope_collect import iter_unit_body_nodes, normalize_complex_star_kind
+from src.passes.scope_collect import (
+    extract_interface_procs_from_source,
+    iter_unit_body_nodes,
+    normalize_complex_star_kind,
+)
 
 _SUPPORTED_DECL_TYPES = frozenset({
     "INTEGER",
@@ -498,6 +503,7 @@ def _collect_interface_block(
     bind_c_params_map = _mapping_entries(source_single_field(node, "bind_c_params"))
     bind_c_res_map = _mapping_entries(source_single_field(node, "bind_c_result"))
     proc_params_map = _mapping_entries(source_single_field(node, "proc_params"))
+    tok_procs = extract_interface_procs_from_source(builder, node, guard)
 
     seen_procs: list[str] = []
     for p in (*procs, *mod_procs):
@@ -506,7 +512,13 @@ def _collect_interface_block(
 
     entries: list[CollectedInterfaceProcedure] = []
     for pname in seen_procs:
+        tp = tok_procs.get(pname, {})
         ptypes = {k: _scalar(v).upper() for k, v in _mapping_entries(param_types_map.get(pname)).items()}
+        tp_types = tp.get("param_types")
+        if isinstance(tp_types, dict):
+            for k, v in tp_types.items():
+                if v:
+                    ptypes[k] = v
         pranks: dict[str, int] = {}
         for k, v in _mapping_entries(param_ranks_map.get(pname)).items():
             if isinstance(v, SourceScalarValue) and isinstance(v.value, int):
@@ -515,10 +527,20 @@ def _collect_interface_block(
         for k, v in _mapping_entries(param_lens_map.get(pname)).items():
             if isinstance(v, SourceScalarValue) and isinstance(v.value, int):
                 plens[k] = v.value
+        tp_lens = tp.get("param_lengths")
+        if isinstance(tp_lens, dict):
+            for k, v in tp_lens.items():
+                if isinstance(v, int) and v != 0 and k not in plens:
+                    plens[k] = v
         pdims: dict[str, tuple[str, ...]] = {}
         for k, v in _mapping_entries(param_dims_map.get(pname)).items():
             if isinstance(v, SourceSequenceValue):
                 pdims[k] = tuple(_scalar(sub) for sub in v.items)
+        tp_dims = tp.get("param_dims")
+        if isinstance(tp_dims, dict):
+            for k, v in tp_dims.items():
+                if v and k not in pdims:
+                    pdims[k] = tuple(str(x) for x in v)
         pattrs: dict[str, tuple[str, ...]] = {}
         pnames: list[str] = []
         raw_pp = proc_params_map.get(pname)
@@ -532,6 +554,18 @@ def _collect_interface_block(
                     attr_seq = pair.items[1]
                     if isinstance(attr_seq, SourceSequenceValue):
                         pattrs[dn] = tuple(_scalar(a).upper() for a in attr_seq.items if _scalar(a))
+        raw_tp_pnames = tp.get("param_names")
+        if not pnames and isinstance(raw_tp_pnames, tuple):
+            pnames = [str(dn) for dn in raw_tp_pnames]
+        tp_attrs = tp.get("param_attrs")
+        if isinstance(tp_attrs, dict):
+            for dn_k, extra_a in tp_attrs.items():
+                cur_a = list(pattrs.get(dn_k, ()))
+                for a in extra_a:
+                    if a not in cur_a:
+                        cur_a.append(a)
+                if cur_a:
+                    pattrs[dn_k] = tuple(cur_a)
         bc_params: list[tuple[str, str, bool]] = []
         raw_bcp = bind_c_params_map.get(pname)
         if isinstance(raw_bcp, SourceSequenceValue):
@@ -541,15 +575,24 @@ def _collect_interface_block(
                     ct = _scalar(tup.items[1])
                     iv = bool(isinstance(tup.items[2], SourceScalarValue) and tup.items[2].value)
                     bc_params.append((dn, ct, iv))
+        raw_ret = _scalar(ret_types.get(pname)).upper()
+        if tp.get("return_type") and (not raw_ret or "(" not in raw_ret):
+            raw_ret = str(tp["return_type"]).upper()
+        raw_bcn = _scalar(bind_c_names.get(pname))
+        is_bc = bool(raw_bcn) or bool(tp.get("is_bind_c"))
+        if not raw_bcn and is_bc and tp.get("bind_c_name") is not None:
+            raw_bcn = str(tp["bind_c_name"])
+        raw_rdims = tp.get("result_dims")
+        rdims_t = tuple(str(x) for x in raw_rdims) if isinstance(raw_rdims, tuple) else ()
         entries.append(
             CollectedInterfaceProcedure(
                 scope_id=target_scope,
                 node_id=node.node_id,
                 proc_name=pname,
-                is_module_procedure=pname in mod_proc_set,
-                bind_c_name=_scalar(bind_c_names.get(pname)),
-                return_type=_scalar(ret_types.get(pname)).upper(),
-                result_name=_scalar(res_names.get(pname)).strip().lower(),
+                is_module_procedure=pname in mod_proc_set or bool(tp.get("is_module_procedure")),
+                bind_c_name=raw_bcn,
+                return_type=raw_ret,
+                result_name=_scalar(res_names.get(pname)).strip().lower() or str(tp.get("result_name") or ""),
                 param_names=tuple(pnames),
                 param_types=ptypes,
                 param_ranks=pranks,
@@ -559,6 +602,8 @@ def _collect_interface_block(
                 bind_c_params=tuple(bc_params),
                 bind_c_result=_scalar(bind_c_res_map.get(pname)),
                 guard=guard,
+                is_bind_c=is_bc,
+                result_dims=rdims_t,
             )
         )
 
@@ -1705,6 +1750,59 @@ class DeclarationCollectPass(Pass):
                     _collect_node_decl(b_nid, blk.block_scope)
                 pending_blocks.extend(builder.blocks_in_scope(blk.block_scope))
 
+            contained_names = {
+                u.name for u in builder.units() if u.parent_scope == unit.unit_scope
+            }
+            all_dummy_set = {d.lower() for d in unit.dummy_names}
+            for ent_u in unit.entries:
+                all_dummy_set.update(d.lower() for d in ent_u.dummy_names)
+            for iface_rec in builder.interfaces_in_scope(unit.unit_scope):
+                for ent_idx, ent in enumerate(iface_rec.entries):
+                    pname = ent.proc_name.strip().lower()
+                    if not pname or pname == unit.name or ent.is_module_procedure or pname in contained_names:
+                        continue
+                    is_dum_proc = pname in all_dummy_set
+                    if not is_dum_proc and unit.unit_scope.kind is ScopeKind.MODULE:
+                        continue
+                    key = (unit.unit_scope, pname)
+                    existing_arms = builder.scope_decls_by_key().get(key, ())
+                    if any(a.is_procedure or a.is_external for a in existing_arms):
+                        continue
+                    if not is_dum_proc and existing_arms:
+                        continue
+                    if key in entity_counter:
+                        entity_id, _ = entity_counter[key]
+                    else:
+                        entity_id = EntityID(
+                            kind=EntityKind.PROCEDURE,
+                            scope=unit.unit_scope,
+                            declaration_node=ent.node_id,
+                            item_position=ent_idx,
+                        )
+                        entity_counter[key] = (entity_id, pname)
+                        builder.set_entity_name(entity_id, pname)
+                    builder.add_decl_arm(
+                        CollectedDeclArm(
+                            entity_id=entity_id,
+                            scope_id=unit.unit_scope,
+                            var_name=pname,
+                            guard=ent.guard,
+                            var_type="",
+                            kind_value=0,
+                            kind_name="",
+                            kind_selector_node=None,
+                            kind_selector_token="",
+                            is_parameter=False,
+                            initializer_node=None,
+                            decl_node_id=ent.node_id,
+                            origin=iface_rec.origin,
+                            is_attr_only=True,
+                            is_external=True,
+                            is_procedure=True,
+                            procedure_interface=pname,
+                        )
+                    )
+
             # Statement functions occur in the specification portion, before
             # the first executable statement, and have their own dummy scope.
             if builder.is_external_file(unit.unit_node_id.origin.file_id):
@@ -1784,6 +1882,87 @@ class DeclarationCollectPass(Pass):
                     entity, unit.unit_scope, name.lower(), eligible_guard,
                     stmt_id, value.node_id, tuple(dummy_names), tuple(dummy_ids),
                     dummy_entities, stmt.origin))
+
+        # Inherit missing dummy/interface declarations for separate MODULE PROCEDUREs in SUBMODULEs.
+        modules_by_name_dc: dict[str, list[Any]] = {}
+        units_by_scope_dc = {u.unit_scope: u for u in builder.units()}
+        for u_dc in builder.units():
+            if u_dc.unit_kind == "Module":
+                modules_by_name_dc.setdefault(u_dc.name, []).append(u_dc)
+        for unit in builder.units():
+            if not (
+                unit.is_module_procedure
+                and unit.parent_scope is not None
+                and unit.parent_scope.kind is ScopeKind.SUBMODULE
+            ):
+                continue
+            parent_u = units_by_scope_dc.get(unit.parent_scope)
+            anc_name = (
+                parent_u.ancestor_module_name
+                if parent_u is not None and parent_u.ancestor_module_name
+                else unit.enclosing_module_name
+            )
+            matched_iproc = None
+            for anc_u in modules_by_name_dc.get(anc_name, ()):
+                for irec in builder.interfaces_in_scope(anc_u.unit_scope):
+                    for ip in irec.entries:
+                        if ip.proc_name == unit.name and ip.is_module_procedure:
+                            matched_iproc = ip
+                            break
+                    if matched_iproc is not None:
+                        break
+                if matched_iproc is not None:
+                    break
+            if matched_iproc is None:
+                continue
+            for d_idx, dname in enumerate(unit.dummy_names):
+                d_key = (unit.unit_scope, dname)
+                existing_d = builder.scope_decls_by_key().get(d_key, ())
+                d_attrs = matched_iproc.param_attrs.get(dname, ())
+                is_proc_d = "EXTERNAL" in d_attrs
+                if existing_d and not (is_proc_d and not any(a.is_procedure or a.is_external for a in existing_d)):
+                    continue
+                if d_key in entity_counter:
+                    eid_d, _ = entity_counter[d_key]
+                else:
+                    eid_d = EntityID(
+                        kind=EntityKind.PROCEDURE if is_proc_d else EntityKind.DATA,
+                        scope=unit.unit_scope,
+                        declaration_node=unit.dummy_node_ids[d_idx] if d_idx < len(unit.dummy_node_ids) else unit.unit_node_id,
+                        item_position=d_idx,
+                    )
+                    entity_counter[d_key] = (eid_d, dname)
+                    builder.set_entity_name(eid_d, dname)
+                raw_vt = matched_iproc.param_types.get(dname, "")
+                intent_d = ""
+                for a in d_attrs:
+                    if a.startswith("INTENT(") and a.endswith(")"):
+                        intent_d = a[7:-1].strip().upper()
+                builder.add_decl_arm(
+                    CollectedDeclArm(
+                        entity_id=eid_d,
+                        scope_id=unit.unit_scope,
+                        var_name=dname,
+                        guard=builder.node_guard(unit.unit_node_id),
+                        var_type=raw_vt if not is_proc_d else "",
+                        kind_value=0,
+                        kind_name="",
+                        kind_selector_node=None,
+                        kind_selector_token="",
+                        is_parameter=False,
+                        initializer_node=None,
+                        decl_node_id=unit.dummy_node_ids[d_idx] if d_idx < len(unit.dummy_node_ids) else unit.unit_node_id,
+                        origin=builder.source_node(unit.unit_node_id).origin,
+                        is_attr_only=is_proc_d or not bool(raw_vt),
+                        intent=intent_d,
+                        is_optional="OPTIONAL" in d_attrs,
+                        is_value="VALUE" in d_attrs,
+                        is_external=is_proc_d,
+                        is_procedure=is_proc_d,
+                        procedure_interface=matched_iproc.proc_name if is_proc_d else "",
+                        char_len_value=matched_iproc.param_lengths.get(dname, 0),
+                    )
+                )
 
         ctx.declarations_collected = StageToken("declaration-collect", self.name, ())
         if dc.has_errors:

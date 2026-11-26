@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from src.abi.calling import (ARRAY_RESULT_PARAM_NAME, hidden_len_param_name,
                              hidden_present_param_name, param_void_ptr_name,
                              result_var_name)
-from src.abi.names import as_char_array_fn_name, default_int_type_name
+from src.abi.names import as_char_array_fn_name, default_int_type_name, proc_scope_type_name
 from src.cpp_ir.cpp_types import CppFundamentalType, CppNamedType, CppReferenceType, CppStringType, CppType
 from src.cpp_ir.emitter import emit_type
 from src.cpp_ir.expressions import (CppBinaryOp, CppConditional, CppExpression, CppFunctionCall,
@@ -52,8 +52,14 @@ def _char_length(typ: object, name: str) -> CppExpression:
     return CppLiteral(value='1')
 
 
-def _array_dimensions(program: BoundProgram, shape: ShapeSpec, int_width: int,
-                      real_width: int) -> tuple[list[CppExpression], list[CppExpression]]:
+def _array_dimensions(
+    program: BoundProgram,
+    shape: ShapeSpec,
+    int_width: int,
+    real_width: int,
+    *,
+    local_vars: Mapping[str, str] | None = None,
+) -> tuple[list[CppExpression], list[CppExpression]]:
     extents: list[CppExpression] = []
     lower_bounds: list[CppExpression] = []
     for dim in shape.dimensions:
@@ -65,7 +71,7 @@ def _array_dimensions(program: BoundProgram, shape: ShapeSpec, int_width: int,
         elif isinstance(dim.lower_expression, BoundExpression):
             source = dim.lower_expression.source
             lower = lower_bound_expr(program, source if isinstance(source, NodeID) else source.node_id,
-                                     int_width, real_width)
+                                     int_width, real_width, local_vars=local_vars)
         else:
             lower = CppLiteral(value='1')
         missing_upper = not dim.upper_value.cases and not isinstance(dim.upper_expression, BoundExpression)
@@ -75,7 +81,7 @@ def _array_dimensions(program: BoundProgram, shape: ShapeSpec, int_width: int,
         elif isinstance(dim.upper_expression, BoundExpression):
             source = dim.upper_expression.source
             upper = lower_bound_expr(program, source if isinstance(source, NodeID) else source.node_id,
-                                     int_width, real_width)
+                                     int_width, real_width, local_vars=local_vars)
         else:
             upper = CppLiteral(value='1')
         if missing_upper:
@@ -228,24 +234,97 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                    type=CppFundamentalType('void', 0), is_void_ptr=True))
             decl = program.entity(result_case.entity).declarations[0]
             ptr = param_void_ptr_name(params[-1])
-            result_entries = []
+            result_entries_stmts: list[tuple[GuardID, list[CppStatement]]] = []
             for type_case in decl.type.cases:
                 for shape_case in decl.shape.cases:
                     guard = arena.and_(domain, type_case.guard, shape_case.guard)
                     if arena.satisfiable(guard) is Proof.NO or not isinstance(shape_case.value, ShapeSpec):
                         continue
-                    elem = emit_type(type_expr_to_cpp(type_case.value, int_width, real_width, program=program))
-                    extents, lbs = _array_dimensions(program, shape_case.value, int_width, real_width)
+                    from src.hir.semantic_values import IntrinsicCategory as _IC_ab, IntrinsicTypeExpr as _ITE_ab, SpecificationCharacterLength as _SCL_ab
+                    is_dyn_char_ab = (
+                        isinstance(type_case.value, _ITE_ab)
+                        and type_case.value.category is _IC_ab.CHARACTER
+                        and isinstance(type_case.value.character_length, _SCL_ab)
+                    )
+                    if is_dyn_char_ab:
+                        from src.type_mapping import fstring_dyn_type_name as _fdtn_ab
+                        elem = _fdtn_ab()
+                    else:
+                        elem = emit_type(type_expr_to_cpp(type_case.value, int_width, real_width, program=program))
+                    arm_stmts: list[CppStatement] = []
+                    dim_local_vars: dict[str, str] | None = None
+                    clen_var = "_f2c_res_char_len"
+                    if is_dyn_char_ab:
+                        from src.abi.names import char_length_fn_name as _clfn_ab
+                        from src.cpp_ir.nodes import CppFor as _CppFor_ab
+                        from src.lowering.bound_expr import lower_bound_expr as _lbe_ab
+                        assert isinstance(type_case.value, _ITE_ab) and isinstance(type_case.value.character_length, _SCL_ab)
+                        clen_expr = _lbe_ab(
+                            program, type_case.value.character_length.expression_node,
+                            int_width, real_width, None, optional_bindings=optional,
+                        )
+                        cview_var = "_f2c_res_char_view"
+                        arm_stmts.append(
+                            CppVarDecl(
+                                name=clen_var,
+                                type=CppNamedType(name=f2c_len_type_name()),
+                                init_expr=CppFunctionCall(name=_clfn_ab(), args=[clen_expr]),
+                            )
+                        )
+                        arm_stmts.append(
+                            CppVarDecl(
+                                name=cview_var,
+                                type=CppNamedType(name=fstring_view_type_name()),
+                                init_expr=CppFunctionCall(
+                                    name=fstring_view_type_name(),
+                                    args=[
+                                        CppStaticCast(target_type="char*", inner=CppLiteral(value="nullptr")),
+                                        CppVariableRef(name=clen_var),
+                                    ],
+                                ),
+                            )
+                        )
+                        dim_local_vars = {result_name.lower(): cview_var}
+                    extents, lbs = _array_dimensions(
+                        program, shape_case.value, int_width, real_width, local_vars=dim_local_vars
+                    )
                     data = CppFunctionCall(name=array_result_data_name(elem, len(extents)),
                                            args=[CppVariableRef(name=ptr)])
                     init_expr = CppTemplateInstantiation(template_name=ARR_TEMPLATE,
                         template_args=[elem, str(len(extents))],
                         ctor_args=[data, _array_arg(extents), _array_arg(lbs)])
-                    result_entries.append((guard, CppNamedType(name=arr_type_name(elem, len(extents))),
-                                           init_expr, False))
-            result_bindings.extend(guarded_statements(program, arena, domain, [
-                (guard, [CppVarDecl(name=result_name, type=typ, init_expr=init)])
-                for guard, typ, init, _ in result_entries]))
+                    arm_stmts.append(
+                        CppVarDecl(name=result_name, type=CppNamedType(name=arr_type_name(elem, len(extents))),
+                                   init_expr=init_expr)
+                    )
+                    if is_dyn_char_ab:
+                        idx_v = "_f2c_res_ci"
+                        arm_stmts.append(
+                            _CppFor_ab(
+                                init=f"size_t {idx_v} = 0",
+                                cond_obj=CppBinaryOp(
+                                    left=CppVariableRef(name=idx_v),
+                                    op=" < ",
+                                    right=CppMethodCall(target=CppVariableRef(name=result_name), method="capacity", args=[]),
+                                ),
+                                incr=f"++{idx_v}",
+                                body=[
+                                    CppExprStmt(
+                                        expr_obj=CppMethodCall(
+                                            target=CppMethodCall(
+                                                target=CppVariableRef(name=result_name),
+                                                method="flat_elem",
+                                                args=[CppVariableRef(name=idx_v)],
+                                            ),
+                                            method="resize",
+                                            args=[CppVariableRef(name=clen_var)],
+                                        )
+                                    )
+                                ],
+                            )
+                        )
+                    result_entries_stmts.append((guard, arm_stmts))
+            result_bindings.extend(guarded_statements(program, arena, domain, result_entries_stmts))
         else:
             raise ValueError('unsupported procedure result protocol')
     elif not isinstance(result_case, NoResult):
@@ -406,14 +485,38 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                             entries.append((guard, CppNamedType(name=array_type), init, False))
                     else:
                         if any(rc.value.external for rc in declaration.role.cases):
-                            ret_t_str = emit_type(cpp_type)
-                            init = CppLiteral(
-                                value=(
-                                    f"[{ptr}](auto... _args) -> {ret_t_str} {{\n"
-                                    f"        return reinterpret_cast<{ret_t_str}(*)(decltype(_args)...)>({ptr})(_args...);\n"
-                                    f"    }}"
+                            from src.hir.semantic_plans import BoundProcedureTarget, CallPlan, ExternalContract
+
+                            is_void_dummy_proc = isinstance(cpp_type, CppStringType) or any(
+                                isinstance(op_d, CallPlan)
+                                and any(
+                                    (
+                                        (isinstance(vc_d.value.target, ExternalContract) and vc_d.value.target.known_procedure == slot.dummy_entity)
+                                        or (isinstance(vc_d.value.target, BoundProcedureTarget) and vc_d.value.target.entity == slot.dummy_entity)
+                                    )
+                                    and isinstance(vc_d.value.result, ResultProtocol)
+                                    and vc_d.value.result.kind in (ResultKind.ARRAY_BUFFER, ResultKind.CHARACTER_BUFFER)
+                                    for vc_d in op_d.variant.cases
                                 )
+                                for _, op_d in program.operations
                             )
+                            if is_void_dummy_proc:
+                                init = CppLiteral(
+                                    value=(
+                                        f"[{ptr}](auto... _args) -> void {{\n"
+                                        f"        reinterpret_cast<void(*)(decltype(_args)...)>({ptr})(_args...);\n"
+                                        f"    }}"
+                                    )
+                                )
+                            else:
+                                ret_t_str = emit_type(cpp_type)
+                                init = CppLiteral(
+                                    value=(
+                                        f"[{ptr}](auto... _args) -> {ret_t_str} {{\n"
+                                        f"        return reinterpret_cast<{ret_t_str}(*)(decltype(_args)...)>({ptr})(_args...);\n"
+                                        f"    }}"
+                                    )
+                                )
                             entries.append((guard, CppFundamentalType('auto', 0), init, False))
                         else:
                             deref = CppPtrDeref(ptr_name=ptr, target_type=emit_type(cpp_type))
@@ -754,8 +857,17 @@ def lower_bound_internal_lambdas(
     if not contained_ids:
         return []
 
-    fwd_decls: list[CppStatement] = []
-    defs: list[CppStatement] = []
+    from src.hir.semantic_plans import (
+        BoundProcedureTarget,
+        CallPlan,
+        ProcedureActualInfo,
+        ProcedureActualKind,
+        ProcedurePlan,
+    )
+    from src.hir.semantic_values import PlanID
+    from src.hir.source_model import SourceChild, SourceChoice
+
+    contained_entries: list[tuple[NodeID, ProcedurePlan]] = []
     for cid in contained_ids:
         csyn = program.node(cid).syntax.source
         if csyn.syntax_class is SourceSyntaxClass.SUBROUTINE and source_scalar_bool(csyn, 'is_entry', False):
@@ -763,9 +875,108 @@ def lower_bound_internal_lambdas(
         proc = program.procedure_plan_for_node(cid)
         if proc is None:
             continue
+        contained_entries.append((cid, proc))
+
+    plan_to_cid: dict[PlanID, NodeID] = {proc.plan_id: cid for cid, proc in contained_entries}
+    eid_to_cid: dict[EntityID, NodeID] = {proc.procedure: cid for cid, proc in contained_entries}
+    edges: dict[NodeID, set[NodeID]] = {cid: set() for cid, _ in contained_entries}
+
+    def _collect_sibling_calls(owner_cid: NodeID, src_nid: NodeID, visited_nodes: set[NodeID]) -> None:
+        if src_nid in visited_nodes:
+            return
+        visited_nodes.add(src_nid)
+        bnode = program.node(src_nid)
+        if isinstance(bnode.records, tuple):
+            for rec in bnode.records:
+                if isinstance(rec, PlanID):
+                    try:
+                        op = program.operation(rec)
+                    except Exception:
+                        op = None
+                    if isinstance(op, CallPlan):
+                        for vcase in op.variant.cases:
+                            tgt = vcase.value.target
+                            if isinstance(tgt, BoundProcedureTarget) and tgt.procedure_plan in plan_to_cid:
+                                edges[owner_cid].add(plan_to_cid[tgt.procedure_plan])
+                        for grp in op.argument_slots:
+                            for acase in grp.cases:
+                                pinfo = acase.value.procedure_actual
+                                if (
+                                    isinstance(pinfo, ProcedureActualInfo)
+                                    and pinfo.kind is ProcedureActualKind.INTERNAL_PROCEDURE
+                                    and pinfo.entity in eid_to_cid
+                                ):
+                                    edges[owner_cid].add(eid_to_cid[pinfo.entity])
+        for fld in bnode.syntax.source.fields:
+            for item in fld.items:
+                stack_i: list[object] = [item]
+                while stack_i:
+                    it = stack_i.pop()
+                    if isinstance(it, SourceChild):
+                        _collect_sibling_calls(owner_cid, it.node_id, visited_nodes)
+                    elif isinstance(it, SourceChoice):
+                        for alt in it.alternatives:
+                            stack_i.extend(alt.items)
+                    elif hasattr(it, 'value') and not isinstance(it, (str, int, float, bool, type(None))):
+                        stack_i.append(getattr(it, 'value'))
+                    elif hasattr(it, 'choice'):
+                        stack_i.append(getattr(it, 'choice'))
+                    elif hasattr(it, 'entries'):
+                        stack_i.extend(entry.value for entry in getattr(it, 'entries') if hasattr(entry, 'value'))
+                    elif hasattr(it, 'items'):
+                        stack_i.extend(getattr(it, 'items'))
+                    elif hasattr(it, 'source_order'):
+                        stack_i.extend(bi.child for bi in getattr(it, 'source_order'))
+                    elif hasattr(it, 'expression_node'):
+                        en = getattr(it, 'expression_node')
+                        if isinstance(en, NodeID):
+                            _collect_sibling_calls(owner_cid, en, visited_nodes)
+
+    for cid, _proc in contained_entries:
+        _collect_sibling_calls(cid, cid, set())
+
+    ordered_entries: list[tuple[NodeID, ProcedurePlan]] = []
+    proc_map = {cid: proc for cid, proc in contained_entries}
+    visit_state: dict[NodeID, int] = {}  # 1 = visiting, 2 = done
+    cycle_nodes: set[NodeID] = set()
+
+    def _dfs_sort(cid: NodeID) -> None:
+        st = visit_state.get(cid, 0)
+        if st == 2:
+            return
+        if st == 1:
+            cycle_nodes.add(cid)
+            return
+        visit_state[cid] = 1
+        for dep in edges.get(cid, ()):
+            if dep == cid:
+                cycle_nodes.add(cid)
+                continue
+            _dfs_sort(dep)
+            if visit_state.get(dep) == 1:
+                cycle_nodes.add(dep)
+                cycle_nodes.add(cid)
+        visit_state[cid] = 2
+        ordered_entries.append((cid, proc_map[cid]))
+
+    for cid, _ in contained_entries:
+        _dfs_sort(cid)
+
+    emitted_so_far: set[NodeID] = set()
+    need_fwd: set[NodeID] = set(cycle_nodes)
+    for cid, _ in ordered_entries:
+        emitted_so_far.add(cid)
+        for dep in edges.get(cid, ()):
+            if dep not in emitted_so_far:
+                need_fwd.add(dep)
+
+    fwd_decls: list[CppStatement] = []
+    defs: list[CppStatement] = []
+    for cid, proc in ordered_entries:
         fn = lower_bound_procedure(program, arena, cid, proc, int_width, real_width, source_path)
         lname = program.single_name_for(proc.procedure).emitted_name
-        if proc.is_recursive_internal:
+        use_std_fn = bool(proc.is_recursive_internal or cid in need_fwd)
+        if use_std_fn:
             fwd_lam = CppLambda(
                 name=lname,
                 params=fn.params,
@@ -790,10 +1001,10 @@ def lower_bound_internal_lambdas(
         lam = CppLambda(
             name=lname,
             params=fn.params,
-            body=fn.body,
+            body=[*fn.early_decls, *fn.body],
             return_type=fn.return_type,
             capture="&",
-            is_recursive=proc.is_recursive_internal,
+            is_recursive=use_std_fn,
             declare_only=False,
         )
         if proc.guard != arena.true():
@@ -808,4 +1019,24 @@ def lower_bound_internal_lambdas(
             )
         else:
             defs.append(lam)
-    return [*fwd_decls, *defs]
+    needs_proc_scope = any(
+        isinstance(op_p, CallPlan)
+        and any(
+            isinstance(acase.value.procedure_actual, ProcedureActualInfo)
+            and acase.value.procedure_actual.kind is ProcedureActualKind.INTERNAL_PROCEDURE
+            and acase.value.procedure_actual.entity in eid_to_cid
+            for grp in op_p.argument_slots
+            for acase in grp.cases
+        )
+        for _, op_p in program.operations
+    )
+    prefix_scope: list[CppStatement] = []
+    if needs_proc_scope:
+        host_u_name = (source_scalar_str(host_syntax, 'name') or 'main').strip().lower()
+        prefix_scope.append(
+            CppVarDecl(
+                name=f'_f2c_proc_scope_{host_u_name}',
+                type=CppFundamentalType(proc_scope_type_name(), 0),
+            )
+        )
+    return [*prefix_scope, *fwd_decls, *defs]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from typing import Any
 
 from src.hir.associations import (
     CollectedUseRecord,
@@ -277,6 +278,7 @@ class AssociationClosurePass(Pass):
         # Phase 2: Local entities, USE closure, and ModuleExportTable
         local_entities = _collect_local_entity_map(builder, arena)
         module_exports: dict[ScopeID, dict[str, tuple[tuple[EntityID, GuardID, tuple[EntityID, ...]], ...]]] = {}
+        module_generic_exports: dict[ScopeID, dict[str, tuple[tuple[Any, GuardID], ...]]] = {}
         use_visible: dict[ScopeID, dict[str, tuple[tuple[EntityID, GuardID, tuple[EntityID, ...]], ...]]] = {}
         use_ambiguous: dict[ScopeID, dict[str, GuardID]] = {}
 
@@ -323,11 +325,15 @@ class AssociationClosurePass(Pass):
                     if arena.satisfiable(g_prov) is Proof.NO:
                         continue
                     exports = module_exports.get(prov.unit_scope, {})
-                    prov_generics = {
-                        irec.generic_name: irec
-                        for irec in builder.interfaces_in_scope(prov.unit_scope)
-                        if irec.generic_name
-                    }
+                    prov_generics: dict[str, tuple[tuple[Any, GuardID], ...]]
+                    if prov.unit_scope in module_generic_exports:
+                        prov_generics = module_generic_exports[prov.unit_scope]
+                    else:
+                        pg_fallback: dict[str, list[tuple[Any, GuardID]]] = {}
+                        for irec in builder.interfaces_in_scope(prov.unit_scope):
+                            gk = irec.generic_name or "*"
+                            pg_fallback.setdefault(gk, []).append((irec, irec.guard))
+                        prov_generics = {k: tuple(v) for k, v in pg_fallback.items()}
                     if use_rec.only_flag:
                         for loc_name, orig_name in use_rec.rename_pairs:
                             cands = exports.get(orig_name, ())
@@ -341,11 +347,12 @@ class AssociationClosurePass(Pass):
                                         arena.or_(prev[0], g_eff) if prev else g_eff,
                                         path,
                                     )
-                            if orig_name in prov_generics:
-                                matched = True
-                                builder.register_generic_use(
-                                    scope_id, loc_name, prov_generics[orig_name], g_prov
-                                )
+                            if orig_name != "*" and orig_name in prov_generics:
+                                for irec, g_exp in prov_generics[orig_name]:
+                                    g_eff = arena.and_(g_prov, g_exp)
+                                    if arena.satisfiable(g_eff) is not Proof.NO:
+                                        matched = True
+                                        builder.register_generic_use(scope_id, loc_name, irec, g_eff)
                             if not matched:
                                 cerr = builder.mark_conflict(
                                     CellKey(use_rec.node_id, "R3", f"use_priv_{orig_name}"),
@@ -359,22 +366,33 @@ class AssociationClosurePass(Pass):
                             rename_map.setdefault(orig_name, []).append(loc_name)
                         for orig_name, loc_list in rename_map.items():
                             cands = exports.get(orig_name, ())
-                            if not any(
+                            has_exp = any(
                                 arena.satisfiable(arena.and_(g_prov, g_exp)) is not Proof.NO
                                 for _, g_exp, _ in cands
-                            ) and orig_name not in prov_generics:
+                            )
+                            has_gen = orig_name != "*" and any(
+                                arena.satisfiable(arena.and_(g_prov, g_exp)) is not Proof.NO
+                                for _ir, g_exp in prov_generics.get(orig_name, ())
+                            )
+                            if not has_exp and not has_gen:
                                 cerr = builder.mark_conflict(
                                     CellKey(use_rec.node_id, "R3", f"use_priv_{orig_name}"),
                                     f"'{orig_name}' is PRIVATE or missing in MODULE '{prov.name}'",
                                     node_id=use_rec.node_id,
                                 ).error
                                 dc.error("E_CONFLICT", str(cerr))
-                        for gname_orig, irec in prov_generics.items():
+                        for gname_orig, g_items in prov_generics.items():
+                            if gname_orig == "*":
+                                for irec, g_exp in g_items:
+                                    g_eff = arena.and_(g_prov, g_exp)
+                                    if arena.satisfiable(g_eff) is not Proof.NO:
+                                        builder.register_generic_use(scope_id, "*", irec, g_eff)
+                                continue
                             for loc_name in rename_map.get(gname_orig, [gname_orig]):
-                                builder.register_generic_use(scope_id, loc_name, irec, g_prov)
-                        for irec in builder.interfaces_in_scope(prov.unit_scope):
-                            if not irec.generic_name:
-                                builder.register_generic_use(scope_id, "*", irec, g_prov)
+                                for irec, g_exp in g_items:
+                                    g_eff = arena.and_(g_prov, g_exp)
+                                    if arena.satisfiable(g_eff) is not Proof.NO:
+                                        builder.register_generic_use(scope_id, loc_name, irec, g_eff)
                         for orig_name, cands in exports.items():
                             targets = rename_map.get(orig_name, [orig_name])
                             for loc_name in targets:
@@ -461,6 +479,34 @@ class AssociationClosurePass(Pass):
                 if ent_list:
                     exports[nm] = tuple(ent_list)
             module_exports[mod_scope] = exports
+            gen_cands: dict[str, list[tuple[Any, GuardID]]] = {}
+            for irec in builder.interfaces_in_scope(mod_scope):
+                gk = irec.generic_name or "*"
+                gen_cands.setdefault(gk, []).append((irec, irec.guard))
+            for gk, g_list in builder.generic_uses_in_scope(mod_scope).items():
+                for irec, g_u in g_list:
+                    gen_cands.setdefault(gk, []).append((irec, g_u))
+            gen_exports: dict[str, tuple[tuple[Any, GuardID], ...]] = {}
+            for gk, raw_g_items in gen_cands.items():
+                if gk == "*":
+                    g_pub = arena.and_(mod_guard, arena.not_(g_def_priv))
+                else:
+                    g_ep = arena.or_(*exp_pub[gk]) if gk in exp_pub else arena.false()
+                    g_ex = arena.or_(*exp_priv[gk]) if gk in exp_priv else arena.false()
+                    g_pub = arena.and_(
+                        mod_guard,
+                        arena.or_(g_ep, arena.and_(arena.not_(g_def_priv), arena.not_(g_ex))),
+                    )
+                if arena.satisfiable(g_pub) is Proof.NO:
+                    continue
+                kept_g: list[tuple[Any, GuardID]] = []
+                for irec, ig in raw_g_items:
+                    ge = arena.and_(ig, g_pub)
+                    if arena.satisfiable(ge) is not Proof.NO:
+                        kept_g.append((irec, ge))
+                if kept_g:
+                    gen_exports[gk] = tuple(kept_g)
+            module_generic_exports[mod_scope] = gen_exports
 
         # Close USE for all non-module scopes (units + blocks)
         mod_set = {s for s in topo_mods if units_by_scope[s].unit_kind == "Module"}

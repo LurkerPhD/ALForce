@@ -21,6 +21,7 @@ from src.hir.semantic_builder import (
     source_scalar_str,
     source_single_field,
     source_substring_parts,
+    unwrap_percent_val_node,
 )
 from src.hir.semantic_values import EntityID, EntityKind, GuardID, NodeID
 from src.hir.source_model import (
@@ -33,6 +34,7 @@ from src.hir.source_model import (
     SourceNodeKind,
     SourceScalarValue,
     SourceSequenceValue,
+    SourceTypeSelectorSiteSyntax,
     SourceTypeSelectorSyntax,
     SourceUnitBodyPhase,
 )
@@ -1075,8 +1077,18 @@ class ImplicitEntityPass(Pass):
             # intentionally do not enter its shared ``seen_nodes`` set.
             call_nodes: set[NodeID] = set()
             walked: set[NodeID] = set()
-            pending: list[object] = [SourceChild(child_id)
-                                     for _, child_id in iter_unit_body_nodes(builder, unit_node)]
+            pending: list[object] = [
+                *(
+                    SourceChild(hdr_nid)
+                    for hdr_nid in (
+                        (unit.prefix_return_kind_node, unit.prefix_return_len_node)
+                        if unit.unit_kind == "Function"
+                        else ()
+                    )
+                    if hdr_nid is not None
+                ),
+                *(SourceChild(child_id) for _, child_id in iter_unit_body_nodes(builder, unit_node)),
+            ]
             while pending:
                 item = pending.pop()
                 if isinstance(item, SourceChild):
@@ -1086,10 +1098,22 @@ class ImplicitEntityPass(Pass):
                     walked.add(nid)
                     n = builder.source_node(nid)
                     path = n.node_id.structural_path
+                    if len(path) > 1 and path[1] == "InterfaceBlock":
+                        continue
+                    if len(path) > 1 and path[1] == "FunctionCall":
+                        inner_val_nid = unwrap_percent_val_node(builder, nid, builder.node_guard(nid))
+                        if inner_val_nid is not None:
+                            pending.append(SourceChild(inner_val_nid))
+                            continue
                     if len(path) > 1 and path[1] in ("Call", "FunctionCall"):
                         call_nodes.add(nid)
                     for field in n.fields:
                         pending.extend(field.items)
+                elif isinstance(item, SourceTypeSelectorSyntax):
+                    pending.append(item.expression)
+                    pending.append(item.syntax)
+                elif isinstance(item, SourceTypeSelectorSiteSyntax):
+                    pending.append(item.selector)
                 elif isinstance(item, SourceActual):
                     pending.append(item.value)
                 elif hasattr(item, "choice") and isinstance(getattr(item, "choice"), SourceChoice):
@@ -1133,6 +1157,13 @@ class ImplicitEntityPass(Pass):
                         target_arms = builder.decl_arms_for_scope(target_eid.scope).get(
                             orig_name, ()
                         )
+                        if not target_arms:
+                            target_arms = tuple(
+                                arm
+                                for arms_v in builder.decl_arms_for_scope(target_eid.scope).values()
+                                for arm in arms_v
+                                if arm.entity_id == target_eid
+                            )
                         if any(
                             arm.entity_id == target_eid and arm.dim_specs
                             for arm in target_arms
@@ -1235,15 +1266,20 @@ class ImplicitEntityPass(Pass):
                     updated_intr = tuple(replace(a, is_intrinsic=True) for a in arms)
                     builder.replace_decl_arms(unit.unit_scope, name, list(updated_intr))
                     existing[name] = updated_intr
+            local_only_names: set[str] = set()
             for raw_d in unit.dummy_names:
                 designators.append((unit.unit_node_id, raw_d))
+                local_only_names.add(raw_d.lower())
             if unit.unit_kind == "Function" and unit.result_name:
                 designators.append((unit.unit_node_id, unit.result_name))
+                local_only_names.add(unit.result_name.lower())
             for ent in unit.entries:
                 for raw_d in ent.dummy_names:
                     designators.append((ent.node_id, raw_d))
+                    local_only_names.add(raw_d.lower())
                 if unit.unit_kind == "Function" and ent.result_name:
                     designators.append((ent.node_id, ent.result_name))
+                    local_only_names.add(ent.result_name.lower())
             unit_cray_ptrs = builder.cray_pointers_for_scope(unit.unit_scope)
             cray_ptr_names = {cp.pointer_name for cp in unit_cray_ptrs}
             for cp in unit_cray_ptrs:
@@ -1289,10 +1325,11 @@ class ImplicitEntityPass(Pass):
                 uncovered = arena.and_(ref_guard, arena.not_(explicit_guard))
                 if arena.satisfiable(uncovered) is Proof.NO:
                     continue
-                resolved_assoc = builder.resolve_name_in_scope(unit.unit_scope, key_name, uncovered)
-                uncovered = resolved_assoc.unresolved_guard
-                if arena.satisfiable(uncovered) is Proof.NO:
-                    continue
+                if key_name not in local_only_names:
+                    resolved_assoc = builder.resolve_name_in_scope(unit.unit_scope, key_name, uncovered)
+                    uncovered = resolved_assoc.unresolved_guard
+                    if arena.satisfiable(uncovered) is Proof.NO:
+                        continue
 
                 if key_name in cray_ptr_names:
                     if key_name in existing:

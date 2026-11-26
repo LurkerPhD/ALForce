@@ -22,7 +22,7 @@ from src.hir.semantic_builder import (
     source_scalar_str,
     source_single_field,
 )
-from src.hir.semantic_values import CompilationID, EntityID, EntityKind, FileID, NodeID, ScopeID, ScopeKind
+from src.hir.semantic_values import CompilationID, EntityID, EntityKind, FileID, GuardID, NodeID, ScopeID, ScopeKind
 from src.hir.source_model import (
     NoSourceValue,
     SourceChild,
@@ -31,6 +31,7 @@ from src.hir.source_model import (
     SourceNodeKind,
     SourceProgram,
     SourceSequenceValue,
+    SourceTextEvent,
     SourceToken,
     SourceTypeSelectorKind,
     SourceTypeSelectorSyntax,
@@ -43,6 +44,489 @@ from src.passes.infrastructure import (
     PassContext,
     PassResult,
 )
+
+
+def _collect_logical_statements_for_origin(
+    builder: SemanticBuilder,
+    file_id: FileID,
+    guard: GuardID,
+    start_line: int,
+    end_line: int | None = None,
+) -> list[list[str]]:
+    """Collect logical Fortran token statements (splitting on EOL/; while joining & continuations)."""
+    arena = builder.guard_arena()
+    lines_map: dict[int, list[str]] = {}
+    for prog_idx, sp_prog in enumerate(builder.source_programs()):
+        for sf in sp_prog.files:
+            if sf.file_id != file_id:
+                continue
+            for ev in sf.events:
+                if not isinstance(ev.payload, SourceTextEvent):
+                    continue
+                ev_guard = builder.remap_guard(ev.guard, prog_idx)
+                if arena.satisfiable(arena.and_(guard, ev_guard)) is Proof.NO:
+                    continue
+                for tok in ev.payload.tokens:
+                    s = tok.spelling.strip()
+                    if not s:
+                        continue
+                    ln = tok.origin.source_span.start_line
+                    if ln < start_line or (end_line is not None and ln > end_line):
+                        continue
+                    lines_map.setdefault(ln, []).append(s)
+    stmts: list[list[str]] = []
+    cur_stmt: list[str] = []
+    continuing = False
+    for ln in sorted(lines_map):
+        toks = lines_map[ln]
+        if toks and toks[0].startswith("#"):
+            continue
+        if continuing and toks and toks[0] == "&":
+            toks = toks[1:]
+        has_cont = bool(toks and toks[-1] == "&")
+        if has_cont:
+            toks = toks[:-1]
+        depth = 0
+        for s in toks:
+            if s == "(":
+                depth += 1
+                cur_stmt.append(s)
+            elif s == ")":
+                depth = max(0, depth - 1)
+                cur_stmt.append(s)
+            elif s == ";" and depth == 0:
+                if cur_stmt:
+                    stmts.append(cur_stmt)
+                    cur_stmt = []
+            else:
+                cur_stmt.append(s)
+        continuing = has_cont
+        if not continuing and cur_stmt:
+            stmts.append(cur_stmt)
+            cur_stmt = []
+    if cur_stmt:
+        stmts.append(cur_stmt)
+    return stmts
+
+
+def _parse_bind_c_suffix(
+    tokens: list[str],
+    proc_name: str,
+) -> tuple[bool, str, str]:
+    """Scan tokens after dummy list ')' for RESULT(r) and BIND(C[, NAME=...]).
+
+    Returns (is_bind_c, bind_c_name, result_name).
+    """
+    is_bind_c = False
+    bind_c_name = ""
+    result_name = ""
+    n = len(tokens)
+    # Locate the first top-level parameter list if present, or scan full header after name
+    i = 0
+    depth = 0
+    while i < n:
+        u = tokens[i].upper()
+        if tokens[i] == "(":
+            depth += 1
+        elif tokens[i] == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0 and u == "RESULT" and i + 2 < n and tokens[i + 1] == "(":
+            result_name = tokens[i + 2].strip().lower()
+        elif depth == 0 and u == "BIND" and i + 2 < n and tokens[i + 1] == "(":
+            # Parse inside BIND(...)
+            j = i + 2
+            bdepth = 1
+            btoks: list[str] = []
+            while j < n and bdepth > 0:
+                if tokens[j] == "(":
+                    bdepth += 1
+                elif tokens[j] == ")":
+                    bdepth -= 1
+                    if bdepth == 0:
+                        break
+                btoks.append(tokens[j])
+                j += 1
+            if btoks and btoks[0].upper() == "C":
+                is_bind_c = True
+                bind_c_name = proc_name.lower()
+                for k in range(len(btoks) - 2):
+                    if btoks[k].upper() == "NAME" and btoks[k + 1] == "=":
+                        raw = btoks[k + 2]
+                        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+                            raw = raw[1:-1].replace(raw[0] * 2, raw[0])
+                        bind_c_name = raw
+                        break
+            i = j
+        i += 1
+    return is_bind_c, bind_c_name, result_name
+
+
+def extract_unit_bind_c_from_source(
+    builder: SemanticBuilder,
+    node: SourceNode,
+    guard: GuardID,
+    raw_unit_name: str,
+) -> tuple[bool, str]:
+    """Recover BIND(C[, NAME=...]) on a unit header from guarded SourceTextEvent tokens."""
+    s_line = node.origin.source_span.start_line
+    stmts = _collect_logical_statements_for_origin(
+        builder, node.origin.file_id, guard, s_line, s_line + 12
+    )
+    if not stmts:
+        return False, ""
+    is_bc, bc_name, _res = _parse_bind_c_suffix(stmts[0], raw_unit_name)
+    return is_bc, bc_name
+
+
+def _normalize_iface_type_tokens(type_toks: list[str]) -> tuple[str, int]:
+    """Normalize Fortran type-spec tokens into ('TYPE_STR', char_len)."""
+    if not type_toks:
+        return "", 0
+    up = [t.upper() for t in type_toks]
+    base = up[0]
+    if base == "DOUBLE" and len(up) > 1 and up[1] in ("PRECISION", "COMPLEX"):
+        return f"DOUBLE {up[1]}", 0
+    if base in ("TYPE", "CLASS") and len(type_toks) >= 4 and type_toks[1] == "(":
+        inner = "".join(type_toks[2:-1]).strip().upper()
+        return f"{base}({inner})", 0
+    if base in ("INTEGER", "REAL", "LOGICAL", "COMPLEX", "CHARACTER", "BYTE"):
+        char_len = 0
+        kind_part = ""
+        if len(type_toks) >= 2 and type_toks[1] == "*":
+            star_toks = type_toks[2:]
+            if star_toks and star_toks[0] == "(" and star_toks[-1] == ")":
+                star_toks = star_toks[1:-1]
+            star_s = "".join(star_toks).strip()
+            if base == "CHARACTER":
+                if star_s == "*":
+                    char_len = -1
+                elif star_s.isdigit():
+                    char_len = int(star_s)
+            elif star_s.isdigit():
+                kind_part = star_s
+        elif len(type_toks) >= 4 and type_toks[1] == "(" and type_toks[-1] == ")":
+            inner_toks = type_toks[2:-1]
+            # Split by top-level comma for CHARACTER(LEN=..., KIND=...)
+            parts: list[list[str]] = [[]]
+            d = 0
+            for t in inner_toks:
+                if t == "(":
+                    d += 1
+                elif t == ")":
+                    d = max(0, d - 1)
+                if t == "," and d == 0:
+                    parts.append([])
+                else:
+                    parts[-1].append(t)
+            for idx_p, part in enumerate(parts):
+                p_up = "".join(part).strip().upper()
+                if p_up.startswith("KIND="):
+                    kind_part = p_up[5:].strip()
+                elif p_up.startswith("LEN="):
+                    lv = p_up[4:].strip()
+                    if lv == "*":
+                        char_len = -1
+                    elif lv.isdigit():
+                        char_len = int(lv)
+                elif base == "CHARACTER" and idx_p == 0:
+                    if p_up == "*":
+                        char_len = -1
+                    elif p_up.isdigit():
+                        char_len = int(p_up)
+                    else:
+                        kind_part = p_up
+                else:
+                    kind_part = p_up
+        return (f"{base}({kind_part})" if kind_part else base), char_len
+    return "", 0
+
+
+def extract_interface_procs_from_source(
+    builder: SemanticBuilder,
+    node: SourceNode,
+    guard: GuardID,
+) -> dict[str, dict[str, object]]:
+    """Recover per-procedure BIND(C), return_type, param_types/lengths/attrs/dims for an InterfaceBlock."""
+    s_line = node.origin.source_span.start_line
+    stmts = _collect_logical_statements_for_origin(builder, node.origin.file_id, guard, s_line)
+    if not stmts:
+        return {}
+    out: dict[str, dict[str, object]] = {}
+    depth = 0
+    cur_proc: str | None = None
+    cur_is_func = False
+    cur_is_mod_proc = False
+    cur_res_name = ""
+    cur_ret_type = ""
+    cur_ret_len = 0
+    cur_param_names: list[str] = []
+    cur_param_types: dict[str, str] = {}
+    cur_param_lengths: dict[str, int] = {}
+    cur_param_attrs: dict[str, list[str]] = {}
+    cur_param_dims: dict[str, tuple[str, ...]] = {}
+    cur_is_bind_c = False
+    cur_bind_c_name = ""
+
+    nested_proc: str | None = None
+    nested_is_func = False
+    nested_res_name = ""
+    nested_ret_type = ""
+    nested_param_types: dict[str, str] = {}
+
+    def _split_top_commas(toks: list[str]) -> list[list[str]]:
+        parts: list[list[str]] = [[]]
+        d = 0
+        for tok in toks:
+            if tok == "(":
+                d += 1
+            elif tok == ")":
+                d = max(0, d - 1)
+            if tok == "," and d == 0:
+                parts.append([])
+            else:
+                parts[-1].append(tok)
+        return parts
+
+    def _parse_decl_stmt(st_toks: list[str]) -> tuple[str, int, list[str], list[list[str]]]:
+        u0_d = st_toks[0].upper()
+        pd_d = 0
+        cc_idx_d = -1
+        for idx_d, tok_d in enumerate(st_toks):
+            if tok_d == "(":
+                pd_d += 1
+            elif tok_d == ")":
+                pd_d = max(0, pd_d - 1)
+            elif pd_d == 0 and tok_d == "::":
+                cc_idx_d = idx_d
+                break
+        if cc_idx_d != -1:
+            lhs_d = st_toks[:cc_idx_d]
+            rhs_d = st_toks[cc_idx_d + 1 :]
+        else:
+            pos_d = 0
+            if u0_d == "DOUBLE" and len(st_toks) > 1 and st_toks[1].upper() in ("PRECISION", "COMPLEX"):
+                pos_d = 2
+            elif u0_d in ("INTEGER", "REAL", "LOGICAL", "COMPLEX", "CHARACTER", "BYTE", "TYPE", "CLASS"):
+                pos_d = 1
+                if pos_d < len(st_toks) and st_toks[pos_d] == "(":
+                    pd2 = 1
+                    pos_d += 1
+                    while pos_d < len(st_toks) and pd2 > 0:
+                        if st_toks[pos_d] == "(":
+                            pd2 += 1
+                        elif st_toks[pos_d] == ")":
+                            pd2 -= 1
+                        pos_d += 1
+                elif pos_d < len(st_toks) and st_toks[pos_d] == "*":
+                    pos_d += 1
+                    if pos_d < len(st_toks) and st_toks[pos_d] == "(":
+                        pd2 = 1
+                        pos_d += 1
+                        while pos_d < len(st_toks) and pd2 > 0:
+                            if st_toks[pos_d] == "(":
+                                pd2 += 1
+                            elif st_toks[pos_d] == ")":
+                                pd2 -= 1
+                            pos_d += 1
+                    elif pos_d < len(st_toks):
+                        pos_d += 1
+            lhs_d = st_toks[:pos_d]
+            rhs_d = st_toks[pos_d:]
+        if not rhs_d:
+            return "", 0, [], []
+        lhs_parts = _split_top_commas(lhs_d)
+        type_str_d, clen_d = _normalize_iface_type_tokens(lhs_parts[0])
+        attrs_d: list[str] = []
+        attr_start_d = 1 if type_str_d else 0
+        for p_d in lhs_parts[attr_start_d:]:
+            au_d = "".join(p_d).strip().upper()
+            if au_d in ("VALUE", "OPTIONAL", "POINTER", "ALLOCATABLE", "TARGET", "CONTIGUOUS", "SAVE"):
+                attrs_d.append(au_d)
+            elif au_d.startswith("INTENT(") and au_d.endswith(")"):
+                attrs_d.append(au_d)
+        return type_str_d, clen_d, attrs_d, _split_top_commas(rhs_d)
+
+    def _flush_nested_proc() -> None:
+        nonlocal nested_proc
+        if nested_proc is not None and cur_proc is not None:
+            cur_param_attrs.setdefault(nested_proc, [])
+            if "EXTERNAL" not in cur_param_attrs[nested_proc]:
+                cur_param_attrs[nested_proc].append("EXTERNAL")
+            if nested_is_func:
+                eff_nres = nested_res_name or nested_proc
+                nret = nested_ret_type
+                if eff_nres in nested_param_types and (not nret or "(" not in nret):
+                    nret = nested_param_types[eff_nres]
+                if nret:
+                    cur_param_types[nested_proc] = nret
+            nested_proc = None
+
+    def _flush_proc() -> None:
+        nonlocal cur_proc
+        _flush_nested_proc()
+        if cur_proc is not None:
+            eff_res = cur_res_name or cur_proc
+            ret_t = cur_ret_type
+            ret_l = cur_ret_len
+            if cur_is_func and eff_res in cur_param_types:
+                if not ret_t or "(" not in ret_t:
+                    ret_t = cur_param_types[eff_res]
+                    ret_l = cur_param_lengths.get(eff_res, ret_l)
+            res_dims = cur_param_dims.get(eff_res, ()) if cur_is_func else ()
+            out[cur_proc] = {
+                "is_bind_c": cur_is_bind_c,
+                "bind_c_name": cur_bind_c_name,
+                "is_module_procedure": cur_is_mod_proc,
+                "result_name": cur_res_name,
+                "return_type": ret_t,
+                "return_length": ret_l,
+                "param_names": tuple(cur_param_names),
+                "param_types": cur_param_types,
+                "param_lengths": cur_param_lengths,
+                "param_attrs": {k: tuple(v) for k, v in cur_param_attrs.items()},
+                "param_dims": cur_param_dims,
+                "result_dims": res_dims,
+            }
+            cur_proc = None
+
+    _QUALIFIERS = frozenset({"PURE", "IMPURE", "ELEMENTAL", "RECURSIVE", "NON_RECURSIVE", "MODULE"})
+    for st in stmts:
+        if not st:
+            continue
+        u0 = st[0].upper()
+        u01 = (u0 + (st[1].upper() if len(st) > 1 else ""))
+        if u0 in ("INTERFACE", "ABSTRACT"):
+            depth += 1
+            continue
+        if u0 == "ENDINTERFACE" or u01 == "ENDINTERFACE" or (depth == 1 and cur_proc is None and u0 == "END"):
+            _flush_proc()
+            depth -= 1
+            if depth <= 0:
+                break
+            continue
+        if depth == 2:
+            if nested_proc is None:
+                pd = 0
+                kind_idx = -1
+                is_fn = False
+                for idx, tok in enumerate(st):
+                    if tok == "(":
+                        pd += 1
+                    elif tok == ")":
+                        pd = max(0, pd - 1)
+                    elif pd == 0 and tok.upper() in ("FUNCTION", "SUBROUTINE"):
+                        kind_idx = idx
+                        is_fn = tok.upper() == "FUNCTION"
+                        break
+                if kind_idx == -1 or kind_idx + 1 >= len(st):
+                    continue
+                nested_proc = st[kind_idx + 1].strip().lower()
+                nested_is_func = is_fn
+                prefix_toks = [t for t in st[:kind_idx] if t.upper() not in _QUALIFIERS]
+                nested_ret_type, _ = _normalize_iface_type_tokens(prefix_toks) if is_fn else ("", 0)
+                _nbc, _nbcn, nested_res_name = _parse_bind_c_suffix(st[kind_idx + 2 :], nested_proc)
+                nested_param_types = {}
+                continue
+            if u0 in ("END", "ENDFUNCTION", "ENDSUBROUTINE"):
+                _flush_nested_proc()
+                continue
+            if u0 in ("USE", "IMPORT", "IMPLICIT"):
+                continue
+            ntype_str, _nclen, _nattrs, nrhs_items = _parse_decl_stmt(st)
+            if ntype_str:
+                for nitem in nrhs_items:
+                    if not nitem:
+                        continue
+                    nvname = nitem[0].strip().lower()
+                    if nvname and (nvname[0].isalpha() or nvname[0] == "_"):
+                        nested_param_types[nvname] = ntype_str
+            continue
+        if depth != 1:
+            continue
+        if cur_proc is None:
+            # Find FUNCTION or SUBROUTINE keyword at top level
+            pd = 0
+            kind_idx = -1
+            is_fn = False
+            for idx, tok in enumerate(st):
+                if tok == "(":
+                    pd += 1
+                elif tok == ")":
+                    pd = max(0, pd - 1)
+                elif pd == 0 and tok.upper() in ("FUNCTION", "SUBROUTINE"):
+                    kind_idx = idx
+                    is_fn = tok.upper() == "FUNCTION"
+                    break
+            if kind_idx == -1 or kind_idx + 1 >= len(st):
+                continue
+            pname = st[kind_idx + 1].strip().lower()
+            cur_is_mod_proc = any(t.upper() == "MODULE" for t in st[:kind_idx])
+            prefix_toks = [t for t in st[:kind_idx] if t.upper() not in _QUALIFIERS]
+            ret_t, ret_l = _normalize_iface_type_tokens(prefix_toks) if is_fn else ("", 0)
+            after_name = st[kind_idx + 2 :]
+            hdr_pnames: list[str] = []
+            if after_name and after_name[0] == "(":
+                p_close = -1
+                pd_h = 0
+                for h_i, h_t in enumerate(after_name):
+                    if h_t == "(":
+                        pd_h += 1
+                    elif h_t == ")":
+                        pd_h -= 1
+                        if pd_h == 0:
+                            p_close = h_i
+                            break
+                if p_close > 1:
+                    for part_h in _split_top_commas(after_name[1:p_close]):
+                        if part_h:
+                            pn_h = part_h[0].strip().lower()
+                            if pn_h and (pn_h[0].isalpha() or pn_h[0] == "_"):
+                                hdr_pnames.append(pn_h)
+            is_bc, bc_name, res_name = _parse_bind_c_suffix(after_name, pname)
+            cur_proc = pname
+            cur_is_func = is_fn
+            cur_res_name = res_name
+            cur_ret_type = ret_t
+            cur_ret_len = ret_l
+            cur_param_names = hdr_pnames
+            cur_param_types = {}
+            cur_param_lengths = {}
+            cur_param_attrs = {}
+            cur_param_dims = {}
+            cur_is_bind_c = is_bc
+            cur_bind_c_name = bc_name
+            continue
+        # Inside cur_proc
+        if u0 in ("END", "ENDFUNCTION", "ENDSUBROUTINE"):
+            _flush_proc()
+            continue
+        if u0 in ("USE", "IMPORT", "IMPLICIT", "INTERFACE"):
+            if u0 == "INTERFACE":
+                depth += 1
+            continue
+        type_str, clen, attrs, rhs_items = _parse_decl_stmt(st)
+        for item in rhs_items:
+            if not item:
+                continue
+            vname = item[0].strip().lower()
+            if not vname or not (vname[0].isalpha() or vname[0] == "_"):
+                continue
+            if len(item) >= 4 and item[1] == "(" and item[-1] == ")":
+                dim_parts = _split_top_commas(item[2:-1])
+                dims_t = tuple("".join(dp).strip() for dp in dim_parts if dp)
+                if dims_t:
+                    cur_param_dims[vname] = dims_t
+            if type_str:
+                cur_param_types[vname] = type_str
+            if clen != 0:
+                cur_param_lengths[vname] = clen
+            if attrs:
+                existing = cur_param_attrs.setdefault(vname, [])
+                for a in attrs:
+                    if a not in existing:
+                        existing.append(a)
+    _flush_proc()
+    return out
 
 
 def normalize_complex_star_kind(
@@ -272,6 +756,13 @@ def _collect_unit_node(
         builder.set_entity_name(proc_eid, raw_unit_name)
         is_bind_c = source_scalar_bool(node, "is_bind_c", False)
         bind_c_name = source_scalar_str(node, "bind_c_name").strip()
+        if not is_bind_c:
+            tok_bc, tok_bc_name = extract_unit_bind_c_from_source(
+                builder, node, builder.node_guard(node.node_id), raw_unit_name
+            )
+            if tok_bc:
+                is_bind_c = True
+                bind_c_name = tok_bc_name
         is_elemental = source_scalar_bool(node, "is_elemental", False)
         entry_nodes: list[tuple[SourceNode, int]] = []
         for entry_item in source_field(node, "entries"):
@@ -375,6 +866,15 @@ def _collect_unit_node(
                 return None
             from src.hir.semantic_builder import normalize_derived_type_spelling
             pr_type = normalize_derived_type_spelling(source_scalar_str(node, "return_type").strip().upper())
+            if pr_type == "DOUBLE PRECISION":
+                hdr_stmts = _collect_logical_statements_for_origin(
+                    builder, file_id, builder.node_guard(node.node_id), node.origin.source_span.start_line
+                )
+                if hdr_stmts:
+                    hdr_u = [t.upper() for t in hdr_stmts[0]]
+                    fn_pos = hdr_u.index("FUNCTION") if "FUNCTION" in hdr_u else len(hdr_u)
+                    if "DOUBLE" in hdr_u[:fn_pos] and "COMPLEX" in hdr_u[:fn_pos]:
+                        pr_type = "DOUBLE COMPLEX"
             if re.fullmatch(r"CHARACTER\s*\*\s*\(\s*\*\s*\)", pr_type):
                 pr_type = "CHARACTER"
                 pr_len_assumed = True
@@ -510,7 +1010,12 @@ class ScopeCollectPass(Pass):
         ctx.guard_domain = guard_domain
 
         compilation_id = _compute_compilation_id(programs, ctx)
-        builder = SemanticBuilder(compilation_id=compilation_id, guard_domain=guard_domain)
+        builder = SemanticBuilder(
+            compilation_id=compilation_id,
+            guard_domain=guard_domain,
+            int_width=int(ctx.int_width),
+            real_width=int(ctx.real_width),
+        )
         builder.set_external_file_ids(getattr(ctx, "external_module_file_ids", frozenset()))
         builder.register_source_programs(
             programs,

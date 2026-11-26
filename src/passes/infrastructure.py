@@ -32,6 +32,7 @@ Usage::
 from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple, Type, TYPE_CHECKING
 
 from src.diagnostics import DiagnosticCollector
@@ -211,6 +212,8 @@ class PassContext:
     source_program: Any = None
     source_programs: List[Any] = field(default_factory=list)
     source_file_paths: Dict[Any, str] = field(default_factory=dict)
+    source_file_flag_ids: Dict[Any, str] = field(default_factory=dict)
+    source_flag_ids_by_path: Dict[str, str] = field(default_factory=dict)
     external_module_file_ids: frozenset[Any] = frozenset()
     source_validated: Any = None
     guard_domain: Any = None
@@ -504,7 +507,7 @@ class PassContext:
         )
 
 
-def flags_for_file(ctx: PassContext, file_id: str) -> FileCompileFlags:
+def flags_for_file(ctx: PassContext, file_id: str, source_path: str = "") -> FileCompileFlags:
     """Return effective conversion flags for one parse-result file.
 
     Resolves the per-file ``ctx.file_flags`` entry (populated from
@@ -517,7 +520,9 @@ def flags_for_file(ctx: PassContext, file_id: str) -> FileCompileFlags:
     *configuration* resolution (compiler identity, integer/real widths,
     SAVE semantics) sits outside that contract.
     """
-    f = ctx.file_flags.get(file_id)
+    f = ctx.file_flags.get(file_id) if file_id else None
+    if f is None and source_path:
+        f = ctx.file_flags.get(source_path) or ctx.file_flags.get(Path(source_path).stem)
     if f is None:
         return FileCompileFlags(
             compiler=ctx.fortran_compiler,

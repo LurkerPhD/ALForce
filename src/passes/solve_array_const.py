@@ -513,12 +513,12 @@ def _fold_group(
                 acc_i ^= v
         return acc_i
     if op_tag == "NORM2":
-        sq = 0.0
+        mags: list[float] = []
         for v in vals:
             if isinstance(v, bool) or not isinstance(v, (int, float, complex)):
                 return None
-            sq += abs(v) ** 2
-        return math.sqrt(sq)
+            mags.append(float(abs(v)))
+        return math.hypot(*mags) if mags else 0.0
     if op_tag == "SUM":
         acc = _identity_for_reduction("SUM", sample)
         if acc is None:

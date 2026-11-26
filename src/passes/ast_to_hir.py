@@ -77,6 +77,8 @@ class FortranASTToHIRPass(Pass):
         "source_program",
         "source_programs",
         "source_file_paths",
+        "source_file_flag_ids",
+        "source_flag_ids_by_path",
         "abi_target",
         "mixed_build",
         "external_module_file_ids",
@@ -573,6 +575,8 @@ class FortranASTToHIRPass(Pass):
         all_units: List[HirUnit] = []
         decoded_programs: List[Any] = []
         source_file_paths: Dict[Any, str] = {}
+        file_flag_ids: Dict[Any, str] = {}
+        flag_ids_by_path: Dict[str, str] = {}
 
         files = input_data.get("files", [])
         for finfo in files:
@@ -584,6 +588,8 @@ class FortranASTToHIRPass(Pass):
                 continue
             source_path = finfo.get("source_path", "")
             fid_str = finfo.get("id", "")
+            if source_path and fid_str:
+                flag_ids_by_path[source_path] = fid_str
             live_prog = ctx._live_source_programs.pop(fid_str, None) if fid_str else None
             if live_prog is not None:
                 program = live_prog
@@ -593,6 +599,8 @@ class FortranASTToHIRPass(Pass):
                     source_file_paths[sf.file_id] = source_path or (
                         str(sf.file_id.key[0]) if sf.file_id.key else ""
                     )
+                    if fid_str:
+                        file_flag_ids.setdefault(sf.file_id, fid_str)
                 continue
             if "source_program" in finfo:
                 program = source_program_from_data(finfo["source_program"])
@@ -602,6 +610,8 @@ class FortranASTToHIRPass(Pass):
                     source_file_paths[sf.file_id] = source_path or (
                         str(sf.file_id.key[0]) if sf.file_id.key else ""
                     )
+                    if fid_str:
+                        file_flag_ids.setdefault(sf.file_id, fid_str)
                 continue
             if finfo.get("source_model_required"):
                 self._dc.error(
@@ -678,6 +688,8 @@ class FortranASTToHIRPass(Pass):
         ctx.source_programs = decoded_programs
         ctx.source_program = decoded_programs[0] if decoded_programs else None
         ctx.source_file_paths = source_file_paths
+        ctx.source_file_flag_ids = file_flag_ids
+        ctx.source_flag_ids_by_path = flag_ids_by_path
         ctx.abi_target = AbiTarget(name_suffix=ctx.name_suffix)
         ctx.mixed_build = False
         ctx.hir_units = all_units

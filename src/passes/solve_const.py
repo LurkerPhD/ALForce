@@ -541,6 +541,10 @@ class GuardConstEvaluator:
         default_factory=set, init=False, repr=False
     )
 
+    def _scope_widths(self, scope_id: ScopeID) -> tuple[int, int]:
+        opts = self.builder.file_compile_options(scope_id.file_id)
+        return opts.int_width, opts.real_width
+
     def _resolve_param_eids(
         self, scope_id: ScopeID, low: str, active_guard: GuardID
     ) -> list[tuple[GuardID, EntityID]]:
@@ -609,6 +613,7 @@ class GuardConstEvaluator:
                 it.node_id for it in source_field(node, "value") if isinstance(it, SourceChild)
             ]
             if len(comp_nodes) == 2:
+                eff_iw, eff_rw = self._scope_widths(scope_id)
                 t0 = self.infer_expr_type_under_guard(comp_nodes[0], scope_id, active_guard)
                 t1 = self.infer_expr_type_under_guard(comp_nodes[1], scope_id, active_guard)
                 out_c: list[tuple[GuardID, int | None, tuple[OriginID, ...]]] = []
@@ -618,14 +623,14 @@ class GuardConstEvaluator:
                         if self.arena.satisfiable(inter) is Proof.NO:
                             continue
                         w0 = (
-                            effective_width(ty0, self.int_w, self.real_w)
+                            effective_width(ty0, eff_iw, eff_rw)
                             if ty0.category is IntrinsicCategory.REAL
-                            else self.real_w
+                            else eff_rw
                         )
                         w1 = (
-                            effective_width(ty1, self.int_w, self.real_w)
+                            effective_width(ty1, eff_iw, eff_rw)
                             if ty1.category is IntrinsicCategory.REAL
-                            else self.real_w
+                            else eff_rw
                         )
                         is_def = (
                             (ty0.category is IntrinsicCategory.INTEGER or isinstance(ty0.kind, DefaultKind))
@@ -978,7 +983,8 @@ class GuardConstEvaluator:
                                 (ll + rl) if (ll is not None and rl is not None) else None,
                             )
                     elif op in ("+", "-", "*", "/", "**"):
-                        res_t = promote_numeric(lt, rt, self.int_w, self.real_w)
+                        eff_iw, eff_rw = self._scope_widths(scope_id)
+                        res_t = promote_numeric(lt, rt, eff_iw, eff_rw)
                     else:
                         res_t = make_intrinsic_type(IntrinsicCategory.LOGICAL, None)
                     if res_t is not None:
@@ -1114,6 +1120,7 @@ class GuardConstEvaluator:
         *,
         local_types: Mapping[str, IntrinsicTypeExpr] | None = None,
     ) -> list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]]:
+        eff_iw, eff_rw = self._scope_widths(scope_id)
         if fn_name in (
             "PRESENT",
             "ISNAN",
@@ -1162,6 +1169,7 @@ class GuardConstEvaluator:
             "DLGAMA",
             "DMOD",
             "ZABS",
+            "DIMAG",
         ):
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.REAL, 8), (origin,))]
         if fn_name in ("CDCOS", "CDEXP", "CDLOG", "CDSIN", "CDSQRT", "ZCOS", "ZEXP", "ZLOG", "ZSIN", "ZSQRT"):
@@ -1187,6 +1195,7 @@ class GuardConstEvaluator:
             "MAX1",
             "MIN1",
             "IRAND",
+            "TIME",
         ):
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, None), (origin,))]
         if fn_name in ("MASKL", "MASKR", "POPCNT", "POPPAR", "LEADZ", "TRAILZ"):
@@ -1235,7 +1244,7 @@ class GuardConstEvaluator:
                             IntrinsicCategory.REAL,
                             None
                             if isinstance(at.kind, DefaultKind)
-                            else effective_width(at, self.int_w, self.real_w),
+                            else effective_width(at, eff_iw, eff_rw),
                         )
                         if at.category is IntrinsicCategory.COMPLEX
                         else at,
@@ -1258,11 +1267,11 @@ class GuardConstEvaluator:
                             w_l = (
                                 None
                                 if isinstance(ty0.kind, DefaultKind) and isinstance(ty1.kind, DefaultKind)
-                                else max(effective_width(ty0, self.int_w, self.real_w), effective_width(ty1, self.int_w, self.real_w))
+                                else max(effective_width(ty0, eff_iw, eff_rw), effective_width(ty1, eff_iw, eff_rw))
                             )
                             out_bit.append((ig, make_intrinsic_type(IntrinsicCategory.LOGICAL, w_l), (*p0, *p1, origin)))
                             continue
-                        pt = promote_numeric(ty0, ty1, self.int_w, self.real_w)
+                        pt = promote_numeric(ty0, ty1, eff_iw, eff_rw)
                         out_bit.append((
                             ig,
                             pt if pt is not None else make_intrinsic_type(IntrinsicCategory.INTEGER, None),
@@ -1318,7 +1327,7 @@ class GuardConstEvaluator:
                         if ty0.category is IntrinsicCategory.LOGICAL and ty1.category is IntrinsicCategory.LOGICAL:
                             out_dm.append((ig, make_intrinsic_type(IntrinsicCategory.LOGICAL, None), (*p0, *p1, origin)))
                         else:
-                            pt = promote_numeric(ty0, ty1, self.int_w, self.real_w)
+                            pt = promote_numeric(ty0, ty1, eff_iw, eff_rw)
                             if pt is not None:
                                 out_dm.append((ig, pt, (*p0, *p1, origin)))
                 return out_dm
@@ -1470,6 +1479,7 @@ class GuardConstEvaluator:
                                 ))
                     if out_rep:
                         return out_rep
+                return [(active_guard, make_intrinsic_type(IntrinsicCategory.CHARACTER, None), (origin,))]
             if "string" in bound:
                 return self.infer_expr_type_under_guard(
                     bound["string"], scope_id, active_guard, local_types=local_types
@@ -1493,7 +1503,7 @@ class GuardConstEvaluator:
                 out_rl: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
                 for ag, at, ap in acases:
                     if at.category is IntrinsicCategory.COMPLEX:
-                        kw = effective_width(at, self.int_w, self.real_w)
+                        kw = effective_width(at, eff_iw, eff_rw)
                         is_def = isinstance(at.kind, DefaultKind)
                         out_rl.append((
                             ag,
@@ -1521,11 +1531,11 @@ class GuardConstEvaluator:
                         ig = self.arena.and_(g0, g1)
                         if self.arena.satisfiable(ig) is Proof.NO:
                             continue
-                        pt = promote_numeric(ty0, ty1, self.int_w, self.real_w)
+                        pt = promote_numeric(ty0, ty1, eff_iw, eff_rw)
                         kw_c = (
                             None
                             if pt is None or isinstance(pt.kind, DefaultKind)
-                            else effective_width(pt, self.int_w, self.real_w)
+                            else effective_width(pt, eff_iw, eff_rw)
                         )
                         out_cx_t.append((ig, make_intrinsic_type(IntrinsicCategory.COMPLEX, kw_c), (*p0, *p1, origin)))
                 if out_cx_t:
@@ -1553,7 +1563,7 @@ class GuardConstEvaluator:
                             else (
                                 None
                                 if isinstance(at.kind, DefaultKind)
-                                else effective_width(at, self.int_w, self.real_w)
+                                else effective_width(at, eff_iw, eff_rw)
                             ),
                         ),
                         (*ap, origin),
@@ -1588,7 +1598,7 @@ class GuardConstEvaluator:
                                 IntrinsicCategory.REAL,
                                 None
                                 if isinstance(at.kind, DefaultKind)
-                                else effective_width(at, self.int_w, self.real_w),
+                                else effective_width(at, eff_iw, eff_rw),
                             )
                             if at.category is IntrinsicCategory.COMPLEX
                             else at
@@ -1636,7 +1646,7 @@ class GuardConstEvaluator:
                         ):
                             merged.append((ig, cur_t, (*cur_p, *nxt_p, origin)))
                         else:
-                            pt = promote_numeric(cur_t, nxt_t, self.int_w, self.real_w)
+                            pt = promote_numeric(cur_t, nxt_t, eff_iw, eff_rw)
                             if pt is not None:
                                 merged.append((ig, pt, (*cur_p, *nxt_p, origin)))
                 cur = merged
@@ -1717,6 +1727,12 @@ class GuardConstEvaluator:
                         if isinstance(case.value, NoShape):
                             out_es.append((ig, (), (), (*case.provenance, node.origin)))
                         elif isinstance(case.value, ShapeSpec):
+                            if any(
+                                fc.value is ShapeForm.ASSUMED_RANK
+                                for fc in case.value.form.cases
+                                if self.arena.satisfiable(self.arena.and_(ig, fc.guard)) is not Proof.NO
+                            ):
+                                continue
                             if not require_const_bounds:
                                 rnk = len(case.value.dimensions)
                                 out_es.append((ig, (0,) * rnk, (1,) * rnk, (*case.provenance, node.origin)))
@@ -1773,7 +1789,7 @@ class GuardConstEvaluator:
                             out_decl_s.append((ig, (), (), (d_arm.origin, node.origin)))
                             continue
                         if any(
-                            ds.form_hint in ("assumed_shape", "deferred", "assumed_size")
+                            ds.form_hint in ("assumed_shape", "deferred", "assumed_size", "assumed_rank")
                             and not d_arm.is_parameter
                             for ds in d_arm.dim_specs
                         ):
@@ -1889,6 +1905,7 @@ class GuardConstEvaluator:
         scope_id: ScopeID,
         active_guard: GuardID,
     ) -> ScalarConstValue | None:
+        eff_iw, eff_rw = self._scope_widths(scope_id)
         if fn_name in ("ABS", "IABS", "DABS", "CABS", "CDABS") and len(vals) == 1:
             v0 = vals[0]
             return abs(v0) if not isinstance(v0, bool) and isinstance(v0, (int, float, complex)) else None
@@ -1973,9 +1990,9 @@ class GuardConstEvaluator:
                     )
                 )
                 bits = (
-                    effective_width(tcases_m[0][1], self.int_w, self.real_w) * 8
+                    effective_width(tcases_m[0][1], eff_iw, eff_rw) * 8
                     if tcases_m
-                    else self.int_w * 8
+                    else eff_iw * 8
                 )
                 mask = (1 << bits) - 1
                 sign_bit = 1 << (bits - 1)
@@ -2091,7 +2108,7 @@ class GuardConstEvaluator:
             iv0 = ivals[0]
             sh0 = ivals[1]
             tcases_s = self.infer_expr_type_under_guard(actuals[0][1], scope_id, active_guard) if actuals else []
-            bits = effective_width(tcases_s[0][1], self.int_w, self.real_w) * 8 if tcases_s else self.int_w * 8
+            bits = effective_width(tcases_s[0][1], eff_iw, eff_rw) * 8 if tcases_s else eff_iw * 8
             mask = (1 << bits) - 1
             sign_bit = 1 << (bits - 1)
             ua = iv0 & mask
@@ -2124,6 +2141,7 @@ class GuardConstEvaluator:
         *,
         local_env: Mapping[str, ScalarConstValue] | None = None,
     ) -> list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]]:
+        eff_iw, eff_rw = self._scope_widths(scope_id)
         fn_name = (
             source_scalar_str(node, "name") or source_scalar_str(node, "base_name")
         ).strip().upper()
@@ -2293,7 +2311,7 @@ class GuardConstEvaluator:
                 el_t = el_t_cases[0][1] if el_t_cases else None
                 folded_r = eval_reduction_const(
                     fn_name, av, dim_red_val, mv,
-                    elem_type=el_t, int_w=self.int_w, real_w=self.real_w,
+                    elem_type=el_t, int_w=eff_iw, real_w=eff_rw,
                 )
                 if folded_r is not None:
                     out_red.append((cg, folded_r, (*cp, node.origin)))
@@ -2363,7 +2381,7 @@ class GuardConstEvaluator:
                                 if in_mold_tc:
                                     mt_i = in_mold_tc[0][1]
                                     from src.passes.solve_array_const import _elem_byte_size
-                                    m_sz = _elem_byte_size(mt_i, self.int_w, self.real_w)
+                                    m_sz = _elem_byte_size(mt_i, eff_iw, eff_rw)
                                     if m_sz is not None:
                                         is_scalar_mold = not in_mold_sc or len(in_mold_sc[0][1]) == 0
                                         if is_scalar_mold:
@@ -2382,7 +2400,7 @@ class GuardConstEvaluator:
                 out_rb: list[tuple[GuardID, bytes, tuple[OriginID, ...]]] = []
                 for ig, iv, ip in self.eval_const_under_guard(src_nid, scope_id, cg_in, local_env=local_env):
                     s_tc = self.infer_expr_type_under_guard(src_nid, scope_id, ig)
-                    packed = eval_transfer_bytes_for_const(iv, s_tc[0][1] if s_tc else None, self.int_w, self.real_w)
+                    packed = eval_transfer_bytes_for_const(iv, s_tc[0][1] if s_tc else None, eff_iw, eff_rw)
                     if packed is not None:
                         out_rb.append((ig, packed, ip))
                 return out_rb
@@ -2412,8 +2430,8 @@ class GuardConstEvaluator:
                         mold_tc[0][1],
                         mold_rk,
                         sz_v,
-                        int_w=self.int_w,
-                        real_w=self.real_w,
+                        int_w=eff_iw,
+                        real_w=eff_rw,
                         raw_source_bytes=rbytes,
                     )
                     if tr_res is not None:
@@ -2480,7 +2498,7 @@ class GuardConstEvaluator:
                 return []
             tcases = self.infer_expr_type_under_guard(actuals[0][1], scope_id, active_guard)
             return [
-                (tg, effective_width(tt, self.int_w, self.real_w), (*tp, node.origin))
+                (tg, effective_width(tt, eff_iw, eff_rw), (*tp, node.origin))
                 for tg, tt, tp in tcases
             ]
         if fn_name == "BIT_SIZE":
@@ -2488,7 +2506,7 @@ class GuardConstEvaluator:
                 return []
             tcases = self.infer_expr_type_under_guard(actuals[0][1], scope_id, active_guard)
             return [
-                (tg, effective_width(tt, self.int_w, self.real_w) * 8, (*tp, node.origin))
+                (tg, effective_width(tt, eff_iw, eff_rw) * 8, (*tp, node.origin))
                 for tg, tt, tp in tcases
                 if tt.category is IntrinsicCategory.INTEGER
             ]
@@ -2508,7 +2526,7 @@ class GuardConstEvaluator:
             tcases = self.infer_expr_type_under_guard(actuals[0][1], scope_id, active_guard)
             out_m: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
             for tg, tt, tp in tcases:
-                w = effective_width(tt, self.int_w, self.real_w)
+                w = effective_width(tt, eff_iw, eff_rw)
                 mkey = (
                     default_int_type_name(w)
                     if tt.category is IntrinsicCategory.INTEGER
@@ -2657,7 +2675,7 @@ class GuardConstEvaluator:
                 return []
             a_is_boz = _is_boz_arg(bound["a"])
             t_res_c = self.infer_call_type_cases(fn_name, actuals, scope_id, active_guard, node.origin)
-            target_w = effective_width(t_res_c[0][1], self.int_w, self.real_w) if t_res_c else (8 if fn_name in ("DBLE", "INT8") else 4)
+            target_w = effective_width(t_res_c[0][1], eff_iw, eff_rw) if t_res_c else (8 if fn_name in ("DBLE", "INT8") else 4)
             out_cv: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
             for cg, (av,), cp in self._cross_eval((bound["a"],), scope_id, active_guard, local_env=local_env):
                 if isinstance(av, bool) or not isinstance(av, (int, float, complex)):
@@ -2687,7 +2705,7 @@ class GuardConstEvaluator:
                 return []
             cx_nodes: tuple[NodeID, ...] = (bound["x"], bound["y"]) if "y" in bound else (bound["x"],)
             t_res_cx = self.infer_call_type_cases(fn_name, actuals, scope_id, active_guard, node.origin)
-            bw_cx = 8 if (fn_name == "DCMPLX" or (t_res_cx and effective_width(t_res_cx[0][1], self.int_w, self.real_w) >= 8)) else 4
+            bw_cx = 8 if (fn_name == "DCMPLX" or (t_res_cx and effective_width(t_res_cx[0][1], eff_iw, eff_rw) >= 8)) else 4
             def _boz_flt(nid: NodeID, val: CONST_VALUE) -> float | None:
                 if _is_boz_arg(nid) and isinstance(val, int) and not isinstance(val, bool):
                     b_raw = (val & ((1 << (bw_cx * 8)) - 1)).to_bytes(bw_cx, "little", signed=False)
@@ -2761,7 +2779,7 @@ class GuardConstEvaluator:
             def _f32(x: float) -> float:
                 return struct.unpack("f", struct.pack("f", x))[0]
             t_b2 = self.infer_call_type_cases(fn_name, actuals, scope_id, active_guard, node.origin)
-            rw_b2 = effective_width(t_b2[0][1], self.int_w, self.real_w) if t_b2 else self.real_w
+            rw_b2 = effective_width(t_b2[0][1], eff_iw, eff_rw) if t_b2 else eff_rw
             for cg, (lv, rv), cp in self._cross_eval((actuals[0][1], actuals[1][1]), scope_id, active_guard, local_env=local_env):
                 if isinstance(lv, bool) or isinstance(rv, bool):
                     continue
@@ -2830,7 +2848,7 @@ class GuardConstEvaluator:
         if fn_name in ("BGE", "BGT", "BLE", "BLT"):
             if len(actuals) != 2:
                 return []
-            bits_b = self.int_w * 8
+            bits_b = eff_iw * 8
             mask_b = (1 << bits_b) - 1
             out_cmp_b: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
             for cg, (lv, rv), cp in self._cross_eval((actuals[0][1], actuals[1][1]), scope_id, active_guard, local_env=local_env):
@@ -2907,7 +2925,7 @@ class GuardConstEvaluator:
                         bit_combos.append((
                             ig,
                             vals,
-                            effective_width(tt, self.int_w, self.real_w) * 8,
+                            effective_width(tt, eff_iw, eff_rw) * 8,
                             (*cp, *tp),
                         ))
             out_bit: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []

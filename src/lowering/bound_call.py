@@ -151,12 +151,47 @@ def _slot_parts(
         if pinfo.kind is ProcedureActualKind.DUMMY_PROCEDURE:
             d_emitted = program.single_name_for(pinfo.entity).emitted_name
             return before, CppVariableRef(name=param_void_ptr_name(CppParam(name=d_emitted, cpp_name=d_emitted))), None, None, after
+        if pinfo.kind is ProcedureActualKind.INTRINSIC_PROCEDURE:
+            from src.abi.call_lowering import intrinsic_procedure_address
+            intr_addr = intrinsic_procedure_address(
+                pinfo.fixed_abi_name, int_width, real_width, len_by_value=True
+            )
+            if intr_addr is not None:
+                return before, intr_addr, None, None, after
         p_sym = pinfo.fixed_abi_name
         if pinfo.needs_forward_decl:
             before.append(CppVarDecl(name=f"{p_sym}()", type=CppFundamentalType("void", 0)))
         return before, CppLiteral(value=f"reinterpret_cast<void*>(&{p_sym})"), None, None, after
-    expression = lower_bound_expr(program, binding.actual, int_width, real_width, local_vars,
-                                  optional_bindings=optional)
+    from src.abi.names import default_int_type_name
+    from src.hir.semantic_builder import source_scalar_str, source_single_field
+    from src.hir.source_model import SourceScalarValue
+
+    act_syntax_src = program.node(binding.actual).syntax.source
+    is_hollerith_nonchar = (
+        len(act_syntax_src.node_id.structural_path) > 1
+        and str(act_syntax_src.node_id.structural_path[1]) == "Literal"
+        and source_scalar_str(act_syntax_src, "lit_type").strip().upper() == "HOLLERITH"
+        and not (
+            isinstance(eff_dummy_t, IntrinsicTypeExpr)
+            and eff_dummy_t.category is IntrinsicCategory.CHARACTER
+        )
+    )
+    if is_hollerith_nonchar:
+        from src.lowering.bound_expr import lower_hollerith_expr
+
+        raw_hv = source_single_field(act_syntax_src, "value")
+        h_target_t = (
+            emit_type(dummy_type)
+            if dummy_type != CppFundamentalType("void", 0)
+            else default_int_type_name(int_width)
+        )
+        expression = lower_hollerith_expr(
+            raw_hv.value if isinstance(raw_hv, SourceScalarValue) else "",
+            h_target_t,
+        )
+    else:
+        expression = lower_bound_expr(program, binding.actual, int_width, real_width, local_vars,
+                                      optional_bindings=optional)
     expr = expression
     flag: CppExpression | None = CppLiteral(value="true") if arg.hidden_presence_needed else None
     length: CppExpression | None = _length(expr, arg) if arg.hidden_char_len_needed else None
@@ -264,7 +299,18 @@ def _slot_parts(
         return before, CppStaticCast(target_type=emit_type(dummy_type), inner=expr), flag, length, after
 
     repacked_char_array = False
-    if arg.actual_is_substring and not binding.parenthesized and not arg.needs_char_pad_temp:
+    formal_is_alloc_or_ptr = (
+        isinstance(binding.dummy_entity, EntityID)
+        and any(
+            rc.value.allocatable or rc.value.pointer
+            for fd in program.entity(binding.dummy_entity).declarations
+            for rc in fd.role.cases
+        )
+    )
+    actual_body_is_descriptor = arg.actual_is_descriptor and (
+        not arg.actual_is_char_array or formal_is_alloc_or_ptr
+    )
+    if arg.actual_is_substring and arg.actual_rank == 0 and not binding.parenthesized and not arg.needs_char_pad_temp:
         if not isinstance(expr, CppSubstringRef):
             raise ValueError("substring argument has no substring expression")
         from src.abi.names import default_int_type_name, default_real_type_name
@@ -298,10 +344,60 @@ def _slot_parts(
                                  init_expr=CppFunctionCall(name=fstring_dyn_type_name(), args=[
                                      CppFunctionCall(name=char_value_fn_name(), args=[expr])])))
         expr = CppVariableRef(name=name)
-    elif ((arg.actual_is_noncontiguous or (binding.parenthesized and arg.actual_rank > 0))
-          and (arg.representation is PassingKind.BY_REFERENCE or binding.parenthesized)):
+    elif ((arg.actual_is_noncontiguous or (binding.parenthesized and arg.actual_rank > 0)
+           or (arg.actual_is_substring and arg.actual_rank > 0))
+          and (arg.representation is PassingKind.BY_REFERENCE or binding.parenthesized
+               or (arg.actual_is_substring and arg.actual_rank > 0))):
         section = slot + "_section"
         temp = slot + "_copy"
+        sub_copyout_args: tuple[str, str, str] | None = None
+        if (arg.actual_is_char_array and arg.actual_is_substring and arg.actual_rank > 0
+                and not binding.parenthesized and AdaptationKind.COPY_OUT in arg.suffix_copyback):
+            from src.hir.semantic_builder import source_substring_parts
+            from src.intrinsics import runtime_name
+            sub_parts = source_substring_parts(program.node(binding.actual).syntax.source)
+            if sub_parts is not None and sub_parts[1] is not None:
+                _bn, base_tid, lo_nid, hi_nid = sub_parts
+                sub_base_name = slot + "_sub_base"
+                sub_lo_name = slot + "_sub_lo"
+                sub_hi_name = slot + "_sub_hi"
+                before.append(CppVarDecl(
+                    name=sub_base_name,
+                    type=CppNamedType(name="decltype(auto)"),
+                    init_expr=lower_bound_expr(
+                        program, base_tid, int_width, real_width, local_vars,
+                        is_lhs=True, optional_bindings=optional,
+                    ),
+                ))
+                before.append(CppVarDecl(
+                    name=sub_lo_name,
+                    type=CppFundamentalType("int", 0),
+                    init_expr=(
+                        CppStaticCast(
+                            target_type="int",
+                            inner=lower_bound_expr(
+                                program, lo_nid, int_width, real_width, local_vars,
+                                optional_bindings=optional,
+                            ),
+                        )
+                        if lo_nid is not None else CppLiteral(value="1")
+                    ),
+                ))
+                before.append(CppVarDecl(
+                    name=sub_hi_name,
+                    type=CppFundamentalType("int", 0),
+                    init_expr=(
+                        CppStaticCast(
+                            target_type="int",
+                            inner=lower_bound_expr(
+                                program, hi_nid, int_width, real_width, local_vars,
+                                optional_bindings=optional,
+                            ),
+                        )
+                        if hi_nid is not None else CppLiteral(value="-1")
+                    ),
+                ))
+                sub_copyout_args = (sub_base_name, sub_lo_name, sub_hi_name)
         before.append(CppVarDecl(name=section, type=CppFundamentalType("auto", 0), init_expr=expr))
         section_ref = CppVariableRef(name=section)
         if arg.actual_is_char_array:
@@ -311,6 +407,7 @@ def _slot_parts(
             before.append(CppVarDecl(name=temp, type=CppFundamentalType("auto", 0),
                                      init_expr=CppFunctionCall(name=char_array_pack_type_name(),
                                                                args=[section_ref, extents, _length(section_ref, arg)])))
+            repacked_char_array = True
         else:
             rank = arg.actual_rank or arg.dummy_rank
             if rank <= 0:
@@ -325,27 +422,52 @@ def _slot_parts(
                                                                args=[section_ref, extents_array])))
         expr = CppVariableRef(name=temp)
         if AdaptationKind.COPY_OUT in arg.suffix_copyback:
-            copy_expr: CppExpression = (CppMethodCall(target=expr, method="copy_to", args=[section_ref])
-                                        if arg.actual_is_char_array else
-                                        CppMethodCall(target=section_ref, method="assign_conforming", args=[expr])
-                                        if arg.actual_is_descriptor and not arg.actual_is_section else
-                                        CppBinaryOp(left=section_ref, op=" = ", right=expr))
+            if sub_copyout_args is not None:
+                from src.intrinsics import runtime_name
+                sb_name, slo_name, shi_name = sub_copyout_args
+                copy_expr: CppExpression = CppFunctionCall(
+                    name=runtime_name("ELEM_SUBSTR_WRITE", int_width, real_width),
+                    args=[
+                        CppVariableRef(name=sb_name),
+                        CppVariableRef(name=slo_name),
+                        CppVariableRef(name=shi_name),
+                        expr,
+                    ],
+                    is_intrinsic=True,
+                )
+            else:
+                copy_expr = (CppMethodCall(target=expr, method="copy_to", args=[section_ref])
+                             if arg.actual_is_char_array else
+                             CppMethodCall(target=section_ref, method="assign_conforming", args=[expr])
+                             if arg.actual_is_descriptor and not arg.actual_is_section else
+                             CppBinaryOp(left=section_ref, op=" = ", right=expr))
             after.append(CppExprStmt(expr_obj=copy_expr))
     elif binding.parenthesized:
         name = slot + "_value"
         before.append(CppVarDecl(name=name, type=CppFundamentalType("auto", 0),
                                  init_expr=CppFunctionCall(name=value_of_fn_name(), args=[expr])))
         expr = CppVariableRef(name=name)
-    elif not arg.actual_is_definable:
+    elif not arg.actual_is_definable and not (
+        actual_body_is_descriptor
+        and arg.representation is PassingKind.DESCRIPTOR
+        and not arg.actual_is_section
+    ):
         name = slot + "_value"
         is_char_scalar = (arg.actual_rank == 0 and isinstance(arg.actual_type, IntrinsicTypeExpr)
-                          and arg.actual_type.category is IntrinsicCategory.CHARACTER)
+                          and arg.actual_type.category is IntrinsicCategory.CHARACTER
+                          and not is_hollerith_nonchar)
         if is_char_scalar:
             before.append(CppVarDecl(name=name, type=CppNamedType(name=fstring_dyn_type_name()),
                                      init_expr=CppFunctionCall(name=fstring_dyn_type_name(), args=[
                                          CppFunctionCall(name=char_value_fn_name(), args=[expr])])))
         else:
-            val_cpp = _cpp_type(arg.actual_type, int_width, real_width, program=program)
+            val_cpp = (
+                CppFundamentalType(default_int_type_name(int_width), int_width)
+                if is_hollerith_nonchar and dummy_type == CppFundamentalType("void", 0)
+                else dummy_type
+                if is_hollerith_nonchar
+                else _cpp_type(arg.actual_type, int_width, real_width, program=program)
+            )
             if val_cpp == CppFundamentalType("void", 0):
                 val_cpp = dummy_type
             value_type = (
@@ -373,62 +495,75 @@ def _slot_parts(
         isinstance(arg.dummy_type, _DTE_c) and arg.dummy_type.polymorphic
     )
     if (arg.representation is PassingKind.DESCRIPTOR
-            and arg.dummy_rank > 0
+            and (arg.dummy_rank > 0 or arg.dummy_is_assumed_rank)
             and not is_poly_dummy
-            and (not arg.actual_is_descriptor or arg.actual_is_section or binding.parenthesized or repacked_char_array)):
+            and (not actual_body_is_descriptor or arg.actual_is_section or binding.parenthesized or repacked_char_array)):
         value_name = slot + "_array"
         desc_name = slot + "_descriptor"
         array_type: CppType = (CppReferenceType(pointee_type=CppFundamentalType("auto", 0))
-                               if arg.actual_is_definable and not arg.actual_is_noncontiguous and not arg.actual_is_section
+                               if ((arg.actual_is_definable and not arg.actual_is_noncontiguous and not arg.actual_is_section)
+                                   or repacked_char_array)
                                else CppFundamentalType("auto", 0))
         before.append(CppVarDecl(name=value_name, type=array_type, init_expr=expr))
         array_expr = CppVariableRef(name=value_name)
-        rank = arg.actual_rank or arg.dummy_rank
-        if rank <= 0:
-            raise ValueError("assumed-shape actual has no sealed rank")
         elem_type = (fstring_type_name(0) if arg.actual_is_char_array
                      else emit_type(_cpp_type(arg.actual_type, int_width, real_width, program=program)))
-        desc_type = fortran_descriptor_type_name(elem_type, rank)
-        is_assumed_size_to_rank = arg.actual_is_assumed_size and not arg.actual_is_section
-        extents = CppInitializerList(elements=[
-            (
-                CppLiteral(value="-1")
-                if is_assumed_size_to_rank and i == rank - 1
-                else CppStaticCast(
-                    target_type="ptrdiff_t",
-                    inner=CppFunctionCall(
-                        name=elem_extent_of_fn_name(),
-                        args=[array_expr, CppLiteral(value=str(i))],
-                    ),
+        if arg.actual_rank == 0 and arg.dummy_is_assumed_rank:
+            desc_type = fortran_descriptor_type_name(elem_type, 0)
+            before.append(CppVarDecl(
+                name=desc_name,
+                type=CppFundamentalType("auto", 0),
+                init_expr=CppFunctionCall(
+                    name=desc_type + "::from_scalar",
+                    args=[CppUnaryOp(op="&", operand=array_expr)],
+                ),
+            ))
+            expr = CppVariableRef(name=desc_name)
+        else:
+            rank = arg.actual_rank or arg.dummy_rank
+            if rank <= 0:
+                raise ValueError("assumed-shape actual has no sealed rank")
+            desc_type = fortran_descriptor_type_name(elem_type, rank)
+            is_assumed_size_to_rank = arg.actual_is_assumed_size and not arg.actual_is_section
+            extents = CppInitializerList(elements=[
+                (
+                    CppLiteral(value="-1")
+                    if is_assumed_size_to_rank and i == rank - 1
+                    else CppStaticCast(
+                        target_type="ptrdiff_t",
+                        inner=CppFunctionCall(
+                            name=elem_extent_of_fn_name(),
+                            args=[array_expr, CppLiteral(value=str(i))],
+                        ),
+                    )
+                )
+                for i in range(rank)
+            ])
+            lower_bounds = CppInitializerList(elements=[CppLiteral(value="1") for _ in range(rank)])
+            strides = CppInitializerList(elements=[CppStaticCast(target_type="ptrdiff_t", inner=CppFunctionCall(
+                name=elem_stride_of_fn_name(i), args=[array_expr, CppLiteral(value=str(i))])) for i in range(rank)])
+            ptr = CppFunctionCall(name=char_array_elems_fn_name() if arg.actual_is_char_array else elem_ptr_of_fn_name(),
+                                  args=[array_expr])
+            from src.hir.semantic_values import DerivedTypeExpr as _DTE_arr, UnlimitedPolymorphicTypeExpr as _UPTE_arr
+            is_poly_actual_arr = (
+                isinstance(arg.actual_type, _DTE_arr)
+                and arg.actual_type.polymorphic
+                and not (
+                    isinstance(arg.dummy_type, _UPTE_arr)
+                    or (isinstance(arg.dummy_type, _DTE_arr) and arg.dummy_type.polymorphic)
                 )
             )
-            for i in range(rank)
-        ])
-        lower_bounds = CppInitializerList(elements=[CppLiteral(value="1") for _ in range(rank)])
-        strides = CppInitializerList(elements=[CppStaticCast(target_type="ptrdiff_t", inner=CppFunctionCall(
-            name=elem_stride_of_fn_name(i), args=[array_expr, CppLiteral(value=str(i))])) for i in range(rank)])
-        ptr = CppFunctionCall(name=char_array_elems_fn_name() if arg.actual_is_char_array else elem_ptr_of_fn_name(),
-                              args=[array_expr])
-        from src.hir.semantic_values import DerivedTypeExpr as _DTE_arr, UnlimitedPolymorphicTypeExpr as _UPTE_arr
-        is_poly_actual_arr = (
-            isinstance(arg.actual_type, _DTE_arr)
-            and arg.actual_type.polymorphic
-            and not (
-                isinstance(arg.dummy_type, _UPTE_arr)
-                or (isinstance(arg.dummy_type, _DTE_arr) and arg.dummy_type.polymorphic)
-            )
-        )
-        if is_poly_actual_arr:
-            desc_args = [ptr, extents, lower_bounds, CppMethodCall(target=array_expr, method="elem_bytes", args=[])]
-            factory = "::from_span"
-        else:
-            desc_args = [ptr, extents, lower_bounds, strides]
-            if arg.actual_is_char_array and length is not None:
-                desc_args.append(length)
-            factory = "::from_strides"
-        before.append(CppVarDecl(name=desc_name, type=CppFundamentalType("auto", 0),
-                                 init_expr=CppFunctionCall(name=desc_type + factory, args=desc_args)))
-        expr = CppVariableRef(name=desc_name)
+            if is_poly_actual_arr:
+                desc_args = [ptr, extents, lower_bounds, CppMethodCall(target=array_expr, method="elem_bytes", args=[])]
+                factory = "::from_span"
+            else:
+                desc_args = [ptr, extents, lower_bounds, strides]
+                if arg.actual_is_char_array and length is not None:
+                    desc_args.append(length)
+                factory = "::from_strides"
+            before.append(CppVarDecl(name=desc_name, type=CppFundamentalType("auto", 0),
+                                     init_expr=CppFunctionCall(name=desc_type + factory, args=desc_args)))
+            expr = CppVariableRef(name=desc_name)
 
     if arg.needs_char_pad_temp:
         dummy_len = getattr(arg.dummy_type, "character_length", None)
@@ -719,11 +854,26 @@ def _call_parts(
             expr = CppFunctionCall(name=abi_symbol, args=args)
         else:
             from src.hir.semantic_plans import FallbackSlotBudget, NoKnownProcedure
-            from src.hir.semantic_values import GuardedValue
+            from src.hir.semantic_values import GuardedValue, IntrinsicCategory, IntrinsicTypeExpr
             from src.lowering.bound_guards import guarded_case_value
 
             call_args = list(args)
             call_lengths = list(lengths)
+            if isinstance(variant.target, BoundProcedureTarget) and target_linkage is LinkageKind.FORTRAN_ABI:
+                target_proc = program.operation(variant.target.procedure_plan)
+                if isinstance(target_proc, ProcedurePlan) and len(call_args) > len(target_proc.formal_slots):
+                    call_args = call_args[:len(target_proc.formal_slots)]
+                    formal_len_count = 0
+                    for fslot in target_proc.formal_slots:
+                        first_formal = next(iter(fslot.cases)).value
+                        is_val_opt = any(fc.value.optional and fc.value.value_mode for fc in fslot.cases)
+                        if not is_val_opt and any(
+                            isinstance(dc.value, IntrinsicTypeExpr) and dc.value.category is IntrinsicCategory.CHARACTER
+                            for de in (program.entity(first_formal.dummy_entity).declarations or ())
+                            for dc in de.type.cases
+                        ):
+                            formal_len_count += 1
+                    call_lengths = call_lengths[:formal_len_count]
             if (
                 isinstance(variant.target, ExternalContract)
                 and isinstance(variant.target.known_procedure, NoKnownProcedure)

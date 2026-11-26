@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 
 from src.abi.names import (
+    char_value_fn_name,
     complex_ctor_name,
     default_int_type_name,
     default_logical_type_name,
@@ -15,8 +16,10 @@ from src.abi.names import (
 from src.cpp_ir.expressions import (
     CppAggregateInit,
     CppBinaryOp,
+    CppConditional,
     CppExpression,
     CppFunctionCall,
+    CppInitializerList,
     CppLiteral,
     CppMemberAccess,
     CppMethodCall,
@@ -83,6 +86,7 @@ from src.intrinsics import (
     BOZ_FIXED_RESULT_WIDTH,
     KIND_SELECTOR_VALUE_ARITY,
     OPERAND_KIND_INTRINSICS,
+    ORDERED_ARGUMENT_INTRINSICS,
     TYPE_ONLY_INQUIRY_INTRINSICS,
     complex_ctor_for_kind,
     conversion_cast_width,
@@ -641,7 +645,25 @@ def lower_bound_expr(
                 )
             else:
                 folded = constant_fold_string_concat(left, right, "//")
-                res_b = folded if folded is not None else CppBinaryOp(left=left, op=" + ", right=right)
+                if folded is not None:
+                    res_b = folded
+                else:
+                    def _is_single_char_expr(nid_c: NodeID, e_c: CppExpression) -> bool:
+                        if isinstance(e_c, CppStaticCast) and e_c.target_type == "char":
+                            return True
+                        csyn = program.node(nid_c).syntax.source
+                        csp = csyn.node_id.structural_path
+                        if len(csp) > 1 and str(csp[1]) == "FunctionCall":
+                            cname_c = (source_scalar_str(csyn, "name") or source_scalar_str(csyn, "base_name")).strip().upper()
+                            if cname_c in ("CHAR", "ACHAR"):
+                                return True
+                        return False
+
+                    if _is_single_char_expr(lc.node_id, left):
+                        left = CppFunctionCall(name=char_value_fn_name(), args=[left], is_intrinsic=True)
+                    if _is_single_char_expr(rc.node_id, right):
+                        right = CppFunctionCall(name=char_value_fn_name(), args=[right], is_intrinsic=True)
+                    res_b = CppBinaryOp(left=left, op=" + ", right=right)
         elif op == "**":
             res_b = CppFunctionCall(
                 name=runtime_name("pow"),
@@ -677,7 +699,6 @@ def lower_bound_expr(
                     IntrinsicCategory.INTEGER, IntrinsicCategory.REAL, IntrinsicCategory.LOGICAL
                 ):
                     from src.cpp_ir.emitter import emit_type
-                    from src.lowering.bound_array import type_expr_to_cpp
                     raw_hv = source_single_field(rsyn, "value")
                     tcpp = emit_type(type_expr_to_cpp(lt_b, int_width, real_width, program=program))
                     right = lower_hollerith_expr(raw_hv.value if isinstance(raw_hv, SourceScalarValue) else "", tcpp)
@@ -685,7 +706,6 @@ def lower_bound_expr(
                     IntrinsicCategory.INTEGER, IntrinsicCategory.REAL, IntrinsicCategory.LOGICAL
                 ):
                     from src.cpp_ir.emitter import emit_type
-                    from src.lowering.bound_array import type_expr_to_cpp
                     raw_hv = source_single_field(lsyn, "value")
                     tcpp = emit_type(type_expr_to_cpp(rt_b, int_width, real_width, program=program))
                     left = lower_hollerith_expr(raw_hv.value if isinstance(raw_hv, SourceScalarValue) else "", tcpp)
@@ -1275,6 +1295,31 @@ def lower_bound_expr(
                 for k in ("string", sec_key, "back")
                 if k in bound_isv
             ]
+        elif fn_name == "SELECTED_REAL_KIND" and any(act_kw is not None for act_kw, _nid in actuals):
+            bound_srk = _bind_call_args(actuals, ("p", "r", "radix"))
+            srk_order = ("p", "r", "radix")
+            srk_defaults = {"p": "0", "r": "0", "radix": "2"}
+            max_srk = max((i for i, k in enumerate(srk_order) if k in bound_srk), default=-1)
+            value_nodes = []
+            arg_types = []
+            res_type = _result_type_override or expr_type_in_domain(program, node_id)
+            res_kw = _explicit_kind_width(res_type)
+            srk_args: list[CppExpression] = []
+            for k in srk_order[: max_srk + 1]:
+                if k in bound_srk:
+                    srk_args.append(
+                        lower_bound_expr(program, bound_srk[k], int_width, real_width, local_vars, optional_bindings=optional_bindings)
+                    )
+                else:
+                    srk_args.append(CppLiteral(value=srk_defaults[k], lit_type="INTEGER"))
+            res_fn_srk = CppFunctionCall(
+                name=runtime_name(fn_name, int_width, real_width),
+                args=srk_args,
+                is_intrinsic=True,
+            )
+            if source_scalar_bool(syntax, "parenthesized", False):
+                return CppParenExpr(inner=res_fn_srk)
+            return res_fn_srk
         else:
             kind_idx: int | None = None
             for idx, (act_kw, _nid) in enumerate(actuals):
@@ -1413,6 +1458,18 @@ def lower_bound_expr(
                 args=lowered_args,
                 is_intrinsic=True,
             )
+        elif fn_name == "RANK":
+            iw = res_kw if res_kw is not None else int_width
+            rank_call: CppExpression = CppFunctionCall(
+                name=runtime_name(fn_name, iw, real_width),
+                args=lowered_args,
+                is_intrinsic=True,
+            )
+            res_fn = (
+                CppStaticCast(target_type=default_int_type_name(iw), inner=rank_call)
+                if iw != 4
+                else rank_call
+            )
         elif fn_name in OPERAND_KIND_INTRINSICS:
             if (
                 fn_name in ("AND", "OR", "XOR")
@@ -1487,12 +1544,89 @@ def lower_bound_expr(
                             if _emitted and "::" not in _emitted:
                                 synth_cname = _emitted
                                 break
-            cname = (
-                runtime_name("ATAN2", int_width, real_width)
-                if fn_name == "ATAN" and len(lowered_args) == 2
-                else (synth_cname or td_name or runtime_name(fn_name, int_width, real_width))
-            )
-            res_fn = CppFunctionCall(name=cname, args=lowered_args, is_intrinsic=True)
+            ordered_entry = ORDERED_ARGUMENT_INTRINSICS.get(fn_name)
+            opt_elems: list[CppExpression] | None = None
+            if fn_name in ("MIN", "MAX") and optional_bindings is not None:
+                has_opt_dummy = False
+                opt_term_specs: list[tuple[NodeID, CppExpression, EntityID | None]] = []
+                for nid_m, arg_m in zip(value_nodes, lowered_args):
+                    m_eid: EntityID | None = None
+                    bn_m = program.node(nid_m)
+                    sp_m = bn_m.syntax.source.node_id.structural_path
+                    if len(sp_m) > 1 and str(sp_m[1]) == "Identifier" and isinstance(bn_m.records, tuple):
+                        ref_m = next((r for r in bn_m.records if isinstance(r, ReferenceID)), None)
+                        if ref_m is not None:
+                            cand_eid = guarded_case_value_or_none(program.reference(ref_m).targets, bound_node.source_guard)
+                            if cand_eid is not None and (
+                                cand_eid in optional_bindings.optional_ptr_names
+                                or cand_eid in optional_bindings.optional_value_flags
+                            ):
+                                m_eid = cand_eid
+                                has_opt_dummy = True
+                    opt_term_specs.append((nid_m, arg_m, m_eid))
+                if has_opt_dummy:
+                    is_char_mm = best_key == "char" or (
+                        isinstance(res_type, IntrinsicTypeExpr) and res_type.category is IntrinsicCategory.CHARACTER
+                    )
+                    if is_char_mm:
+                        pair_elem_type = "std::string"
+                        def_opt_expr: CppExpression = CppFunctionCall(name="std::string", args=[], is_intrinsic=True)
+                    else:
+                        from src.cpp_ir.cpp_types import CppFundamentalType
+                        from src.cpp_ir.emitter import emit_type
+                        mm_cpp_t = (
+                            type_expr_to_cpp(res_type, int_width, real_width, program=program)
+                            if res_type is not None
+                            else CppFundamentalType(name=default_int_type_name(int_width), size=int_width)
+                        )
+                        pair_elem_type = emit_type(mm_cpp_t)
+                        def_opt_expr = CppAggregateInit(type_name=pair_elem_type, elements=[])
+                    opt_elems = []
+                    for _nid_m, arg_m, m_eid in opt_term_specs:
+                        val_m: CppExpression = (
+                            CppFunctionCall(name=char_value_fn_name(), args=[arg_m], is_intrinsic=True)
+                            if is_char_mm
+                            else CppStaticCast(target_type=pair_elem_type, inner=arg_m)
+                        )
+                        if m_eid is None:
+                            pres_m: CppExpression = CppLiteral(value="true", lit_type="LOGICAL")
+                            guarded_val_m = val_m
+                        elif m_eid in optional_bindings.optional_value_flags:
+                            pres_m = CppVariableRef(name=optional_bindings.optional_value_flags[m_eid])
+                            guarded_val_m = CppConditional(condition=pres_m, when_true=val_m, when_false=def_opt_expr)
+                        else:
+                            pres_m = CppFunctionCall(
+                                name=runtime_name("PRESENT"),
+                                args=[CppVariableRef(name=optional_bindings.optional_ptr_names[m_eid])],
+                                is_intrinsic=True,
+                            )
+                            guarded_val_m = CppConditional(condition=pres_m, when_true=val_m, when_false=def_opt_expr)
+                        opt_elems.append(
+                            CppAggregateInit(
+                                type_name=f"std::pair<bool, {pair_elem_type}>",
+                                elements=[pres_m, guarded_val_m],
+                            )
+                        )
+
+            if opt_elems is not None:
+                res_fn = CppFunctionCall(
+                    name=runtime_name(f"{fn_name}_OPTIONAL", int_width, real_width),
+                    args=[CppInitializerList(elements=opt_elems)],
+                    is_intrinsic=True,
+                )
+            elif ordered_entry is not None:
+                res_fn = CppFunctionCall(
+                    name=ordered_entry[0],
+                    args=[CppAggregateInit(type_name=ordered_entry[1], elements=lowered_args)],
+                    is_intrinsic=True,
+                )
+            else:
+                cname = (
+                    runtime_name("ATAN2", int_width, real_width)
+                    if fn_name == "ATAN" and len(lowered_args) == 2
+                    else (synth_cname or td_name or runtime_name(fn_name, int_width, real_width))
+                )
+                res_fn = CppFunctionCall(name=cname, args=lowered_args, is_intrinsic=True)
         if source_scalar_bool(syntax, "parenthesized", False):
             return CppParenExpr(inner=res_fn)
         return res_fn

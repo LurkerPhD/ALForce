@@ -303,8 +303,9 @@ class SemanticSolvePass(Pass):
             for a in original:
                 if a.is_procedure or (a.is_external and not has_non_attr):
                     if a.procedure_interface:
+                        fopts_a = builder.file_compile_options(scope_id.file_id)
                         vt = "INTEGER"
-                        kw = ctx.int_width
+                        kw = fopts_a.int_width
                         kn = ""
                         ip = builder.find_interface_proc(scope_id, a.procedure_interface)
                         if ip is not None and ip.return_type:
@@ -317,6 +318,8 @@ class SemanticSolvePass(Pass):
                                 p_base, p_k = raw_rt.split("*", 1)
                                 vt = p_base.strip()
                                 kw = int(p_k.strip()) if p_k.strip().isdigit() else 0
+                                if vt == "COMPLEX" and kw in (8, 16, 32):
+                                    kw //= 2
                             elif "(" in raw_rt and raw_rt.endswith(")"):
                                 vt, inner_rt = raw_rt.split("(", 1)
                                 vt = vt.strip()
@@ -392,8 +395,9 @@ class SemanticSolvePass(Pass):
                             vt = "INTEGER" if first_ch in "ijklmn" else "REAL"
                             kw = 0
                     else:
+                        fopts_ext = builder.file_compile_options(scope_id.file_id)
                         vt = "INTEGER"
-                        kw = ctx.int_width
+                        kw = fopts_ext.int_width
                     promoted_original.append(
                         replace(a, var_type=vt, kind_value=kw, is_attr_only=False, is_external=True)
                     )
@@ -733,7 +737,7 @@ class SemanticSolvePass(Pass):
 
                 for d_idx, dspec in enumerate(arm.dim_specs):
                     lower_scalar = dspec.lower_scalar
-                    if dspec.form_hint in ("assumed_shape", "deferred", "assumed_size") and dspec.lower_node is None and lower_scalar is None:
+                    if dspec.form_hint in ("assumed_shape", "deferred", "assumed_size", "assumed_rank") and dspec.lower_node is None and lower_scalar is None:
                         lower_scalar = 1
                     lbs = _eval_dim_bound_cases(dspec.lower_node, lower_scalar, arm, arm.guard)
                     ubs: list[tuple[GuardID, int | None, tuple[OriginID, ...]]]
@@ -748,7 +752,7 @@ class SemanticSolvePass(Pass):
                             (lg, (lv + ext_d - 1) if lv is not None else None, lp)
                             for lg, lv, lp in lbs
                         ]
-                    elif dspec.form_hint in ("assumed_shape", "deferred", "assumed_size"):
+                    elif dspec.form_hint in ("assumed_shape", "deferred", "assumed_size", "assumed_rank"):
                         ubs = [(arm.guard, None, (arm.origin,))]
                     else:
                         ubs = _eval_dim_bound_cases(dspec.upper_node, dspec.upper_scalar, arm, arm.guard)
@@ -949,7 +953,11 @@ class SemanticSolvePass(Pass):
                                 and builder.has_source_node(arm.initializer_node)
                                 and source_scalar_str(builder.source_node(arm.initializer_node), "lit_type").strip().upper() == "HOLLERITH"
                             ):
-                                bw = effective_width(tt, int_w, real_w)
+                                bw = effective_width(
+                                    tt,
+                                    builder.file_compile_options(arm.scope_id.file_id).int_width,
+                                    builder.file_compile_options(arm.scope_id.file_id).real_width,
+                                )
                                 coerced = int.from_bytes(
                                     fval.encode("latin-1", errors="replace").ljust(bw, b" ")[:bw],
                                     "little",
@@ -1450,12 +1458,7 @@ class SemanticSolvePass(Pass):
         fno_auto_scopes: set[ScopeID] = set()
         for unit in builder.units():
             if unit.unit_kind in ("Subroutine", "Function") and not unit.is_recursive:
-                fpath = str(unit.unit_scope.file_id.key[0]) if unit.unit_scope.file_id.key else ""
-                if (
-                    bool(ctx.fno_automatic)
-                    or (fpath and flags_for_file(ctx, fpath).fno_automatic)
-                    or (fpath and flags_for_file(ctx, Path(fpath).stem).fno_automatic)
-                ):
+                if builder.file_compile_options(unit.unit_scope.file_id).fno_automatic:
                     fno_auto_scopes.add(unit.unit_scope)
 
         for (scope_id, var_name), arms in decls_by_key.items():
@@ -2550,14 +2553,15 @@ class SemanticSolvePass(Pass):
                                     continue
                                 left, right = caller_case.value, result_case.value
                                 if isinstance(left, IntrinsicTypeExpr) and isinstance(right, IntrinsicTypeExpr):
+                                    call_fopts = builder.file_compile_options(scope_id.file_id)
                                     def _eff_k(tp: IntrinsicTypeExpr) -> int:
                                         if isinstance(tp.kind, ExplicitKind) and isinstance(tp.kind.expression, IntegerLiteral):
                                             return tp.kind.expression.value
                                         if tp.category is IntrinsicCategory.INTEGER:
-                                            return ctx.int_width
+                                            return call_fopts.int_width
                                         if tp.category in (IntrinsicCategory.REAL, IntrinsicCategory.COMPLEX):
-                                            return ctx.real_width
-                                        return ctx.int_width if tp.category is IntrinsicCategory.LOGICAL else 1
+                                            return call_fopts.real_width
+                                        return call_fopts.int_width if tp.category is IntrinsicCategory.LOGICAL else 1
                                     if left.category is not right.category or _eff_k(left) != _eff_k(right):
                                         _emit_conf(CellKey(node_id, "R4", "call_result_type"), "E_CONFLICT",
                                                    f"caller declaration of '{raw_fn}' conflicts with its result type",
@@ -3152,6 +3156,7 @@ class SemanticSolvePass(Pass):
                 "IARGC",
                 "MCLOCK",
                 "MCLOCK8",
+                "TIME",
                 "RAND",
                 "RAN",
                 "IRAND",
@@ -3163,7 +3168,12 @@ class SemanticSolvePass(Pass):
                 res_rank = 0
             elif fn_name == "TRANSFER":
                 bound_tr, _ = bind_intrinsic_args(actuals, ("source", "mold", "size"))
-                res_rank = 1 if "size" in bound_tr else (arg_map_r[bound_tr["mold"]] if "mold" in bound_tr else 0)
+                res_rank = (
+                    1
+                    if "size" in bound_tr
+                    or ("mold" in bound_tr and arg_map_r.get(bound_tr["mold"], 0) > 0)
+                    else 0
+                )
             elif fn_name in ("BESSEL_JN", "BESSEL_YN") and len(actuals) >= 3:
                 res_rank = 1
             elif fn_name in ("IEEE_IS_NAN", "IEEE_IS_FINITE", "IEEE_IS_NORMAL", "IEEE_VALUE", "IEEE_COPY_SIGN"):
@@ -3248,7 +3258,32 @@ class SemanticSolvePass(Pass):
 
             const_val: CONST_VALUE | None = None
             if fn_name == "RANK" and actuals:
-                const_val = arg_map_r[actuals[0][1]]
+                rk_nid = actuals[0][1]
+                rk_node = builder.source_node(rk_nid)
+                rk_tag = str(rk_node.node_id.structural_path[1]) if len(rk_node.node_id.structural_path) > 1 else ""
+                rk_name = source_scalar_str(rk_node, "name").strip().lower() if rk_tag == "Identifier" else ""
+                is_assumed_rank_arg = False
+                if rk_tag == "Identifier" and not (local_types is not None and rk_name in local_types):
+                    rk_ref_id = builder.ref_id_for_node(rk_nid)
+                    rk_bref = resolved_refs.get(rk_ref_id) if rk_ref_id is not None else None
+                    if rk_bref is not None:
+                        for tc in rk_bref.targets.cases:
+                            if arena.satisfiable(arena.and_(guard, tc.guard)) is not Proof.NO:
+                                for bd in builder.bound_declarations(tc.value):
+                                    for sc in bd.shape.cases:
+                                        if (
+                                            isinstance(sc.value, ShapeSpec)
+                                            and arena.satisfiable(arena.and_(guard, tc.guard, sc.guard)) is not Proof.NO
+                                            and any(
+                                                fc.value is ShapeForm.ASSUMED_RANK
+                                                and arena.satisfiable(arena.and_(guard, tc.guard, sc.guard, fc.guard)) is not Proof.NO
+                                                for fc in sc.value.form.cases
+                                            )
+                                        ):
+                                            is_assumed_rank_arg = True
+                                            break
+                if not is_assumed_rank_arg:
+                    const_val = arg_map_r[rk_nid]
             elif (res_rank == 0 and fn_name != "PRESENT"
                   and fn_name not in _NON_FOLDED_ARRAY_INTRINSICS
                   and not (fn_name == "LEN" and any(
@@ -3534,6 +3569,11 @@ class SemanticSolvePass(Pass):
                     cf1 = solve_expr_fact(comp_nodes[1], scope_id, local_types)
                     if cf0 is None or cf1 is None:
                         return None
+                    ccases = evaluator.eval_const_under_guard(node_id, scope_id, guard)
+                    cval = unique_const_if_covered(arena, guard, ccases)
+                    if "io_list" in node_id.structural_path and cval is None:
+                        builder.set_solved_expr(SolvedExprFact(node_id, guard, cf0[0], None, rank=0))
+                        return cf0[0], 0
                     ct0, ct1 = cf0[0], cf1[0]
                     if ct0.category not in (IntrinsicCategory.INTEGER, IntrinsicCategory.REAL) or ct1.category not in (IntrinsicCategory.INTEGER, IntrinsicCategory.REAL):
                         _emit_conf(
@@ -3547,16 +3587,15 @@ class SemanticSolvePass(Pass):
                         if lit_type == "DOUBLE_COMPLEX":
                             kw = KIND_DOUBLE
                         else:
-                            w0 = effective_width(ct0, int_w, real_w) if ct0.category is IntrinsicCategory.REAL else real_w
-                            w1 = effective_width(ct1, int_w, real_w) if ct1.category is IntrinsicCategory.REAL else real_w
+                            expr_fopts = builder.file_compile_options(scope_id.file_id)
+                            w0 = effective_width(ct0, expr_fopts.int_width, expr_fopts.real_width) if ct0.category is IntrinsicCategory.REAL else expr_fopts.real_width
+                            w1 = effective_width(ct1, expr_fopts.int_width, expr_fopts.real_width) if ct1.category is IntrinsicCategory.REAL else expr_fopts.real_width
                             both_def = (
                                 (ct0.category is IntrinsicCategory.INTEGER or isinstance(ct0.kind, DefaultKind))
                                 and (ct1.category is IntrinsicCategory.INTEGER or isinstance(ct1.kind, DefaultKind))
                             )
                             kw = None if both_def else max(w0, w1)
                     texpr = make_intrinsic_type(IntrinsicCategory.COMPLEX, kw)
-                    ccases = evaluator.eval_const_under_guard(node_id, scope_id, guard)
-                    cval = unique_const_if_covered(arena, guard, ccases)
                     builder.set_solved_expr(SolvedExprFact(node_id, guard, texpr, cval, rank=0))
                     return texpr, 0
 
@@ -3615,7 +3654,8 @@ class SemanticSolvePass(Pass):
                             and is_numeric(cur_t.category)
                             and is_numeric(nt.category)
                         ):
-                            pt = promote_numeric(cur_t, nt, int_w, real_w)
+                            ac_fopts = builder.file_compile_options(scope_id.file_id)
+                            pt = promote_numeric(cur_t, nt, ac_fopts.int_width, ac_fopts.real_width)
                             if pt is not None:
                                 cur_t = pt
                     res_ac_t = cur_t
@@ -3645,10 +3685,20 @@ class SemanticSolvePass(Pass):
                 nxt_locals: dict[str, tuple[IntrinsicTypeExpr, int]] | None
                 if ref_id is None:
                     nxt_locals = dict(local_types) if local_types else {}
-                    nxt_locals[var_name.lower()] = (
-                        make_intrinsic_type(IntrinsicCategory.INTEGER, None),
-                        0,
-                    )
+                    ido_var_type = make_intrinsic_type(IntrinsicCategory.INTEGER, None)
+                    for rcase in builder.resolve_name_in_scope(scope_id, var_name.lower(), guard).cases:
+                        tv_gv = entity_type_gvs.get(rcase.entity_id)
+                        if tv_gv is None:
+                            continue
+                        for tc in tv_gv.cases:
+                            if (
+                                isinstance(tc.value, IntrinsicTypeExpr)
+                                and tc.value.category is IntrinsicCategory.INTEGER
+                                and arena.satisfiable(arena.and_(guard, rcase.guard, tc.guard)) is not Proof.NO
+                            ):
+                                ido_var_type = tc.value
+                                break
+                    nxt_locals[var_name.lower()] = (ido_var_type, 0)
                 else:
                     nxt_locals = local_types
                 body_fs: list[tuple[IntrinsicTypeExpr, int]] = []
@@ -3665,7 +3715,8 @@ class SemanticSolvePass(Pass):
                         and is_numeric(res_ido_t.category)
                         and is_numeric(bt_item.category)
                     ):
-                        pt_ido = promote_numeric(res_ido_t, bt_item, int_w, real_w)
+                        ido_fopts = builder.file_compile_options(scope_id.file_id)
+                        pt_ido = promote_numeric(res_ido_t, bt_item, ido_fopts.int_width, ido_fopts.real_width)
                         if pt_ido is not None:
                             res_ido_t = pt_ido
                 res_ido_r = 1 if (len(body_fs) > 1 or body_fs[0][1] == 0) else body_fs[0][1]
@@ -3835,7 +3886,10 @@ class SemanticSolvePass(Pass):
                                     selected = make_intrinsic_type(IntrinsicCategory.CHARACTER, None,
                                         left_len + right_len if left_len is not None and right_len is not None else None)
                                 elif op in ("+", "-", "*", "/", "**"):
-                                    selected = promote_numeric(left_type, right_type, int_w, real_w)
+                                    bin_fopts = builder.file_compile_options(scope_id.file_id)
+                                    selected = promote_numeric(
+                                        left_type, right_type, bin_fopts.int_width, bin_fopts.real_width
+                                    )
                                 elif op in ("==", "/=", ".EQ.", ".NE.") and (
                                         (left_type.category is IntrinsicCategory.CHARACTER and right_type.category is IntrinsicCategory.CHARACTER)
                                         or (is_numeric(left_type.category) and is_numeric(right_type.category))
@@ -3916,7 +3970,8 @@ class SemanticSolvePass(Pass):
                                 (ll + rl) if (ll is not None and rl is not None) else None,
                             )
                     elif op in ("+", "-", "*", "/", "**"):
-                        res_t = promote_numeric(lt, rt, int_w, real_w)
+                        bin_fopts2 = builder.file_compile_options(scope_id.file_id)
+                        res_t = promote_numeric(lt, rt, bin_fopts2.int_width, bin_fopts2.real_width)
                     elif op in ("==", "/=", ".EQ.", ".NE."):
                         if (
                             (
@@ -4266,7 +4321,14 @@ class SemanticSolvePass(Pass):
                 call = calls_by_node_scope.get((child_id, scope_id))
                 if call is not None:
                     target_unit = builder.resolve_procedure_unit(scope_id, call.callee_name)
-                    if target_unit is not None and target_unit.unit_kind == "Function":
+                    allow_call_to_external_fn = (
+                        target_unit is not None
+                        and target_unit.unit_kind == "Function"
+                        and not target_unit.is_internal_procedure
+                        and not target_unit.is_module_procedure
+                        and str(getattr(ctx, "fortran_compiler", "gfortran") or "gfortran").strip().lower() in ("ifort", "ifx")
+                    )
+                    if target_unit is not None and target_unit.unit_kind == "Function" and not allow_call_to_external_fn:
                         _emit_conf(CellKey(child_id, "R4", "call_kind"), "E_CONFLICT",
                                    f"FUNCTION '{call.callee_name}' cannot be invoked by CALL",
                                    node_id=child_id)
@@ -4435,10 +4497,16 @@ class SemanticSolvePass(Pass):
                                         ):
                                             continue
                                         if (
-                                            (left_type.category is IntrinsicCategory.LOGICAL)
-                                            != (right_type.category is IntrinsicCategory.LOGICAL)
-                                            or (left_type.category is IntrinsicCategory.CHARACTER)
+                                            (left_type.category is IntrinsicCategory.CHARACTER)
                                             != (right_type.category is IntrinsicCategory.CHARACTER)
+                                            or (
+                                                (left_type.category is IntrinsicCategory.LOGICAL)
+                                                != (right_type.category is IntrinsicCategory.LOGICAL)
+                                                and not (
+                                                    {left_type.category, right_type.category}
+                                                    == {IntrinsicCategory.LOGICAL, IntrinsicCategory.INTEGER}
+                                                )
+                                            )
                                         ):
                                             _emit_conf(CellKey(child_id, "R2", "assign_guard_type"), "E_TYPE",
                                                        "incompatible assignment types", guard=active, node_id=child_id)
@@ -4478,6 +4546,8 @@ class SemanticSolvePass(Pass):
                                 ok_log = (
                                     (lt.category is IntrinsicCategory.LOGICAL)
                                     == (rt.category is IntrinsicCategory.LOGICAL)
+                                    or {lt.category, rt.category}
+                                    == {IntrinsicCategory.LOGICAL, IntrinsicCategory.INTEGER}
                                 )
                                 ok_chr = (
                                     (lt.category is IntrinsicCategory.CHARACTER)

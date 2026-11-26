@@ -195,6 +195,7 @@ class ProcedureActualKind(Enum):
     DUMMY_PROCEDURE = "dummy_procedure"
     EXTERNAL_PROCEDURE = "external_procedure"
     INTERNAL_PROCEDURE = "internal_procedure"
+    INTRINSIC_PROCEDURE = "intrinsic_procedure"
 
 
 @dataclass(frozen=True, slots=True)

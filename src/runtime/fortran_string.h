@@ -1692,6 +1692,7 @@ public:
         fstring_view flat_elem(int i) const {
             return fstring_view(_start + static_cast<ptrdiff_t>(i) * _step, _elem);
         }
+        arr<fstring_dyn, 1> to_arr() const;
 
         // Every element gets the same CHARACTER, space-padded to the element
         // length — Fortran's scalar broadcast over a CHARACTER array.
@@ -1747,6 +1748,40 @@ public:
         const int count = section_count(lo, hi, step);
         char* start = count ? data() + (lo - lbound(0)) * stride_bytes(0) : data();
         return section(start, size(), count, stride_bytes(0) * step);
+    }
+    section operator()(all_bound) const { return (*this)({sec_elided, sec_elided}); }
+    section operator()(upto_bound t) const { return (*this)({sec_elided, t.hi}); }
+    section operator()(from_bound t) const { return (*this)({t.lo, sec_elided}); }
+    fstrs_view operator()(std::initializer_list<int> il0,
+                          std::initializer_list<int> il1) const {
+        auto parse_dim = [&](std::initializer_list<int> il, int d,
+                             int& out_lo, int& out_cnt, int& out_step) {
+            int lo = 1, hi = 0, step = 1;
+            auto it = il.begin();
+            if (it != il.end()) lo = *it++;
+            if (it != il.end()) hi = *it++;
+            else hi = lo;
+            if (it != il.end()) step = *it;
+            if (step == 0) step = 1;
+            const int lower = static_cast<int>(lbound(d));
+            const int upper = lower + static_cast<int>(extent(d)) - 1;
+            if (lo == sec_elided) lo = step < 0 ? upper : lower;
+            if (hi == sec_elided) hi = step < 0 ? lower : upper;
+            out_lo = lo;
+            out_step = step;
+            out_cnt = section_count(lo, hi, step);
+        };
+        int lo0 = 1, c0 = 0, s0 = 1;
+        int lo1 = 1, c1 = 0, s1 = 1;
+        parse_dim(il0, 0, lo0, c0, s0);
+        parse_dim(il1, 1, lo1, c1, s1);
+        char* start = (c0 > 0 && c1 > 0)
+            ? data() + (lo0 - lbound(0)) * stride_bytes(0) + (lo1 - lbound(1)) * stride_bytes(1)
+            : data();
+        fstrs_view res(start, size(), {static_cast<ptrdiff_t>(c0), static_cast<ptrdiff_t>(c1)});
+        ptrdiff_t strides[2] = {stride_bytes(0) * s0, stride_bytes(1) * s1};
+        res.set_byte_strides(strides, 2);
+        return res;
     }
 
     // ── Whole-array surface ──
@@ -2453,6 +2488,7 @@ inline size_t char_array_elem_len(const fstrs_view::section& s) { return s.elem_
 template <size_t N>
 inline size_t char_array_elem_len(const fstring<N>&) { return N; }
 
+inline size_t char_array_elem_len(const fstring_view& s) { return s.len(); }
 inline size_t char_array_elem_len(const fstring_dyn& s) { return s.len(); }
 inline size_t char_array_elem_len(const std::string& s) { return s.size(); }
 
@@ -2523,6 +2559,10 @@ public:
     }
     char* data() { return _bytes.data(); }
     const char* data() const { return _bytes.data(); }
+    int size() const { return static_cast<int>(_count); }
+    fstring_view flat_elem(int i) const {
+        return fstring_view(const_cast<char*>(_bytes.data() + static_cast<size_t>(i) * _elem), _elem);
+    }
     size_t elem_len() const { return _elem; }
     int extent(int dim) const {
         return dim >= 0 && static_cast<size_t>(dim) < _extents.size() ? static_cast<int>(_extents[dim]) : 0;
@@ -2685,6 +2725,17 @@ inline fstring_view& fstring_view::operator=(const fstring_dyn& rhs) {
 inline arr<fstring_dyn, 1> fstrs_view::to_arr() const {
     const int n = static_cast<int>(count());
     const size_t elem = size();
+    arr<fstring_dyn, 1> r(std::array<int, 1>{n});
+    r.resize_each(elem);
+    fstring_dyn* dst = r.data();
+    for (int i = 0; i < n; ++i)
+        dst[i] = flat_elem(i);
+    return r;
+}
+
+inline arr<fstring_dyn, 1> fstrs_view::section::to_arr() const {
+    const int n = size();
+    const size_t elem = elem_len();
     arr<fstring_dyn, 1> r(std::array<int, 1>{n});
     r.resize_each(elem);
     fstring_dyn* dst = r.data();
@@ -5384,7 +5435,8 @@ template<typename X>
 struct _is_strish<X, std::void_t<decltype(std::string(std::declval<const X&>()))>>
     : std::true_type {};
 template<typename X>
-inline constexpr bool _is_strish_v = _is_strish<std::decay_t<X>>::value;
+inline constexpr bool _is_strish_v =
+    _is_strish<std::decay_t<X>>::value || is_fstring_like_v<std::decay_t<X>>;
 
 // A fixed-length CHARACTER buffer: it knows its own element pointer and its
 // declared length (fstring<N>, fstring_view, fortran_char, ...).

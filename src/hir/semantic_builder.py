@@ -61,6 +61,7 @@ from src.hir.semantic_values import (
     IntrinsicCategory,
     IntrinsicTypeExpr,
     InvalidSubdomainRecord,
+    FileCompileOptions,
     DefaultCharacterLength,
     DefaultKind,
     DerivedTypeExpr,
@@ -91,6 +92,7 @@ from src.hir.source_model import (
     SourceConditionalEndEvent,
     SourceDummyArgument,
     SourceFieldValueChoice,
+    SourceForm,
     SourceMacroDefineEvent,
     SourceMacroEnvironmentEvent,
     SourceMacroUndefEvent,
@@ -598,6 +600,38 @@ def source_substring_parts(
                     )
         return None
     return None
+
+
+def flatten_io_group_node_ids(
+    items: Sequence[object],
+    get_source_node: Callable[[NodeID], SourceNode | None],
+    is_const_node: Callable[[NodeID], bool],
+) -> list[NodeID]:
+    """Flatten parenthesized I/O item groups parsed as non-constant COMPLEX literals."""
+    result: list[NodeID] = []
+
+    def _visit(nid: NodeID) -> None:
+        sn = get_source_node(nid)
+        if sn is not None:
+            st = sn.node_id.structural_path
+            tag = str(st[1]) if len(st) > 1 else ""
+            if tag == "Literal" and source_scalar_str(sn, "lit_type").strip().upper() in (
+                "COMPLEX",
+                "DOUBLE_COMPLEX",
+            ):
+                comp_nodes = [
+                    it.node_id for it in source_field(sn, "value") if isinstance(it, SourceChild)
+                ]
+                if len(comp_nodes) == 2 and not is_const_node(nid):
+                    _visit(comp_nodes[0])
+                    _visit(comp_nodes[1])
+                    return
+        result.append(nid)
+
+    for item in items:
+        if isinstance(item, SourceChild):
+            _visit(item.node_id)
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -1614,6 +1648,7 @@ class SemanticBuilder:
     _guard_map: dict[tuple[str, int], GuardID] = field(default_factory=dict)
     _source_nodes: dict[NodeID, tuple[int, SourceNode, GuardID]] = field(default_factory=dict)
     _file_paths: dict[FileID, str] = field(default_factory=dict)
+    _file_source_forms: dict[FileID, SourceForm] = field(default_factory=dict)
     _arm_directives: dict[ArmID, str] = field(default_factory=dict)
     _end_directives: dict[OriginID, str] = field(default_factory=dict)
     _conditional_groups: dict[OriginID, list[tuple[ArmID, GuardID]]] = field(default_factory=dict)
@@ -1657,6 +1692,7 @@ class SemanticBuilder:
     _derived_types_by_id: dict[TypeID, CollectedDerivedTypeRecord] = field(default_factory=dict)
     _derived_types_by_entity: dict[EntityID, CollectedDerivedTypeRecord] = field(default_factory=dict)
     _external_file_ids: set[FileID] = field(default_factory=set)
+    _file_compile_options: dict[FileID, FileCompileOptions] = field(default_factory=dict)
 
     def set_external_file_ids(self, file_ids: frozenset[FileID] | set[FileID]) -> None:
         self._external_file_ids = set(file_ids)
@@ -1666,6 +1702,30 @@ class SemanticBuilder:
 
     def external_file_ids(self) -> tuple[FileID, ...]:
         return tuple(sorted(self._external_file_ids, key=lambda f: repr(f.key)))
+
+    def set_file_compile_options(
+        self, options: Mapping[FileID, FileCompileOptions]
+    ) -> None:
+        self._require_open_write()
+        self._file_compile_options = dict(options)
+
+    def file_compile_options(self, file_id: FileID) -> FileCompileOptions:
+        self._require_open_read()
+        found = self._file_compile_options.get(file_id)
+        if found is not None:
+            return found
+        return FileCompileOptions(
+            int_width=int(self.int_width),
+            real_width=int(self.real_width),
+        )
+
+    def source_form_for_file(self, file_id: FileID) -> SourceForm:
+        self._require_open_read()
+        return self._file_source_forms.get(file_id, SourceForm.FREE)
+
+    def all_file_compile_options(self) -> tuple[tuple[FileID, FileCompileOptions], ...]:
+        self._require_open_read()
+        return tuple(sorted(self._file_compile_options.items(), key=lambda it: repr(it[0].key)))
 
     _identity_guard_programs: dict[int, bool] = field(default_factory=dict)
 
@@ -2166,6 +2226,7 @@ class SemanticBuilder:
         for prog_idx, program in enumerate(programs):
             line_guards: dict[tuple[FileID, int], GuardID] = {}
             for sf in program.files:
+                self._file_source_forms[sf.file_id] = program.normalization.form
                 if sf.file_id not in self._file_paths:
                     self._file_paths[sf.file_id] = (
                         str(sf.file_id.key[0]) if sf.file_id.key else ""

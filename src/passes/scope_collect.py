@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Sequence
+from pathlib import Path
 
 from src.hir.associations import CollectedBlockRecord
 from src.hir.guards import Proof
@@ -22,7 +23,17 @@ from src.hir.semantic_builder import (
     source_scalar_str,
     source_single_field,
 )
-from src.hir.semantic_values import CompilationID, EntityID, EntityKind, FileID, GuardID, NodeID, ScopeID, ScopeKind
+from src.hir.semantic_values import (
+    CompilationID,
+    EntityID,
+    EntityKind,
+    FileCompileOptions,
+    FileID,
+    GuardID,
+    NodeID,
+    ScopeID,
+    ScopeKind,
+)
 from src.hir.source_model import (
     NoSourceValue,
     SourceChild,
@@ -43,6 +54,7 @@ from src.passes.infrastructure import (
     Pass,
     PassContext,
     PassResult,
+    flags_for_file,
 )
 
 
@@ -889,7 +901,7 @@ def _collect_unit_node(
                         pr_kind = int(tok_s)
                     elif tok_s:
                         pr_kind_name = tok_s.lower()
-            pr_kind, _ = normalize_complex_star_kind(pr_type, pr_kind, "", rks)
+                pr_kind, _ = normalize_complex_star_kind(pr_type, pr_kind, "", rks)
             rls = source_single_field(node, "return_length_selector")
             if isinstance(rls, SourceTypeSelectorSyntax):
                 ls_expr = rls.expression
@@ -1022,6 +1034,18 @@ class ScopeCollectPass(Pass):
             guard_map,
             file_paths=ctx.source_file_paths,
         )
+        file_flag_ids = getattr(ctx, "source_file_flag_ids", None) or {}
+        fopts: dict[FileID, FileCompileOptions] = {}
+        for fid, sp in builder.file_paths():
+            fid_key = file_flag_ids.get(fid, "")
+            ff = flags_for_file(ctx, fid_key, sp)
+            fopts[fid] = FileCompileOptions(
+                int_width=int(ff.int_width),
+                real_width=int(ff.real_width),
+                fno_automatic=bool(ff.fno_automatic),
+                finit_local_zero=bool(ff.finit_local_zero),
+            )
+        builder.set_file_compile_options(fopts)
         ctx.semantic_builder = builder
         arena = builder.guard_arena()
         seen_modules: dict[str, list[CollectedUnitRecord]] = {}

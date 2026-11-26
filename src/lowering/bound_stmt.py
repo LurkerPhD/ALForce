@@ -79,6 +79,7 @@ from src.cpp_ir.nodes import (
 from src.hir.bound_program import BoundProgram
 from src.hir.semantic_values import ConfigDomainStatus, InvalidSubdomainRecord
 from src.lowering.bound_guards import (
+    expr_const_in_domain,
     expr_rank_in_domain,
     expr_type_in_domain,
     guarded_case_value,
@@ -181,6 +182,7 @@ class BoundLoweringState:
     where_tmp_counter: int = 0
     forall_tmp_counter: int = 0
     assign_labels: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    finit_local_zero: bool = False
 
 
 def collect_unit_assign_labels(
@@ -828,6 +830,7 @@ def _lower_declaration(
             return resolved_init, is_scalar_fill
 
         decl_entries: list[tuple[GuardID, CppType, CppExpression | None, bool, bool]] = []
+        dyn_char_resize_expr: CppExpression | None = None
         if is_param and const_gv is not None:
             active_consts = [
                 cc for cc in const_gv.cases
@@ -904,9 +907,29 @@ def _lower_declaration(
                         )
                         use_init = init_expr if init_expr is not None else CppFunctionCall(name=dyn_t, args=[len_e])
                     else:
-                        cpp_t = decl_cpp_type(
-                            tc.value, sc.value, decl_role, int_width, real_width, program=program
-                        )
+                        if (
+                            isinstance(tc.value, IntrinsicTypeExpr)
+                            and tc.value.category is IntrinsicCategory.CHARACTER
+                            and isinstance(tc.value.character_length, SpecificationCharacterLength)
+                            and isinstance(sc.value, ShapeSpec)
+                            and not (is_decl_alloc or is_decl_ptr)
+                        ):
+                            from src.type_mapping import fstring_dyn_type_name
+                            cpp_t = shape_to_cpp_array_type(
+                                CppNamedType(name=fstring_dyn_type_name()),
+                                sc.value,
+                            )
+                            dyn_char_resize_expr = lower_bound_expr(
+                                program,
+                                tc.value.character_length.expression_node,
+                                int_width,
+                                real_width,
+                                optional_bindings=state.optional_bindings,
+                            )
+                        else:
+                            cpp_t = decl_cpp_type(
+                                tc.value, sc.value, decl_role, int_width, real_width, program=program
+                            )
                         if (
                             isinstance(sc.value, ShapeSpec)
                             and isinstance(cpp_t, CppArrayType)
@@ -968,7 +991,7 @@ def _lower_declaration(
                         elif is_decl_ptr or is_decl_alloc:
                             use_init = None
                         elif (
-                            is_st_entry
+                            (is_st_entry or (state.finit_local_zero and not (decl_role and decl_role.dummy) and not state.is_module_scope))
                             and use_init is None
                             and isinstance(cpp_t, CppArrayType)
                             and isinstance(tc.value, IntrinsicTypeExpr)
@@ -983,6 +1006,23 @@ def _lower_declaration(
                                 value="false" if tc.value.category is IntrinsicCategory.LOGICAL else "0"
                             )
                             local_scalar_fill = True
+                        elif (
+                            state.finit_local_zero
+                            and not state.is_module_scope
+                            and not (decl_role and decl_role.dummy)
+                            and use_init is None
+                            and not isinstance(cpp_t, CppArrayType)
+                            and isinstance(tc.value, IntrinsicTypeExpr)
+                            and tc.value.category in (
+                                IntrinsicCategory.INTEGER,
+                                IntrinsicCategory.REAL,
+                                IntrinsicCategory.COMPLEX,
+                                IntrinsicCategory.LOGICAL,
+                            )
+                        ):
+                            use_init = CppLiteral(
+                                value="false" if tc.value.category is IntrinsicCategory.LOGICAL else "0"
+                            )
                     decl_entries.append(
                         (ts_guard, cpp_t, use_init, isinstance(cpp_t, CppArrayType) and local_scalar_fill, is_st_entry)
                     )
@@ -990,6 +1030,17 @@ def _lower_declaration(
         var_decls = _emit_guarded_var_decls(
             program, arena, decl_node_id, emitted_name, decl_entries, is_param
         )
+        if dyn_char_resize_expr is not None:
+            var_decls = [
+                *var_decls,
+                CppExprStmt(
+                    expr_obj=CppMethodCall(
+                        target=CppVariableRef(name=emitted_name),
+                        method="resize_each",
+                        args=[dyn_char_resize_expr],
+                    )
+                ),
+            ]
         if (
             arena.satisfiable(already_emitted) is not Proof.NO
             and arena.satisfiable(arena.and_(var_guard, arena.not_(emit_guard))) is not Proof.NO
@@ -1052,6 +1103,16 @@ def lower_bound_implicit_decls(
             )
             continue
         entries: list[tuple[GuardID, CppType, CppExpression | None, bool, bool]] = []
+        is_dummy_or_ext_i = any(
+            rc.value.dummy or rc.value.external or rc.value.intrinsic
+            for rc in bdecl.role.cases
+        )
+        init_z = bool(
+            state is not None
+            and state.finit_local_zero
+            and not state.is_module_scope
+            and not is_dummy_or_ext_i
+        )
         for c in bdecl.type.cases:
             elem_cpp = _type_expr_to_cpp(c.value, int_width, real_width, program=program)
             for sc in bdecl.shape.cases:
@@ -1066,7 +1127,21 @@ def lower_bound_implicit_decls(
                 is_st_entry = not (state is not None and state.is_module_scope) and _is_entity_saved_at_guard(
                     program, arena, eid, inter
                 )
-                entries.append((inter, cpp_t, None, False, is_st_entry))
+                z_expr: CppExpression | None = None
+                if (
+                    init_z
+                    and isinstance(c.value, IntrinsicTypeExpr)
+                    and c.value.category in (
+                        IntrinsicCategory.INTEGER,
+                        IntrinsicCategory.REAL,
+                        IntrinsicCategory.COMPLEX,
+                        IntrinsicCategory.LOGICAL,
+                    )
+                ):
+                    z_expr = CppLiteral(
+                        value="false" if c.value.category is IntrinsicCategory.LOGICAL else "0"
+                    )
+                entries.append((inter, cpp_t, z_expr, isinstance(cpp_t, CppArrayType) and z_expr is not None, is_st_entry))
         if not entries:
             continue
         stmts.extend(
@@ -1109,9 +1184,18 @@ def _literal_int_value(rendered: str | None) -> int | None:
     if rendered is None:
         return None
     s = str(rendered).strip()
-    while len(s) >= 2 and s.startswith("(") and s.endswith(")"):
-        s = s[1:-1].strip()
+    changed = True
+    while changed:
+        changed = False
+        while len(s) >= 2 and s.startswith("(") and s.endswith(")"):
+            s = s[1:-1].strip()
+            changed = True
+        m_cast = re.match(r"^(?:f2c_i[1248]|static_cast<[^>]+>)\((.+)\)$", s)
+        if m_cast:
+            s = m_cast.group(1).strip()
+            changed = True
     compact = re.sub(r"\s+", "", s)
+    compact = re.sub(r"(?:ULL|ull|LL|ll|UL|ul|LU|lu|[ULul])$", "", compact)
     return int(compact) if re.match(r"^[+-]?\d+$", compact) else None
 
 
@@ -1119,6 +1203,8 @@ def _do_end_can_reach_model(end_s: str | None, step_s: str | None, int_width: in
     cls = _step_sign_class(step_s)
     if cls == "runtime":
         return False
+    if end_s and ("numeric_limits" in end_s or "::max()" in end_s or "::min()" in end_s):
+        return True
     mag = _literal_int_value(step_s)
     if mag is None:
         mag = 1
@@ -1277,6 +1363,7 @@ def _lower_do_loop(
         if isinstance(loop_cpp_type, CppFundamentalType) and loop_cpp_type.size
         else int_width
     )
+    eff_int_w = max(int_width, loop_var_size)
     if (
         step_cls == "runtime"
         or is_real_var
@@ -1288,46 +1375,76 @@ def _lower_do_loop(
         trip_n = f"_do_trip_{uniq}"
         it_n = f"_do_it_{uniq}"
         step_val_s = step_s if step_s is not None else "1"
-        int_t = default_int_type_name(int_width)
-        count_t = CppFundamentalType(name=int_t, size=int_width)
-        trip_src = f"(({end_s}) - ({start_s}) + {step_n}) / {step_n}"
         if is_real_var:
-            trip_src = f"static_cast<{int_t}>(({trip_src}))"
-        pre: list[CppStatement] = [
-            CppVarDecl(name=it_n, type=count_t),
-            CppVarDecl(name=step_n, type=loop_cpp_type),
-            CppExprStmt(
-                expr_obj=CppBinaryOp(
-                    left=CppVariableRef(name=step_n),
-                    op=" = ",
-                    right=CppLiteral(value=f"({step_val_s})"),
-                )
-            ),
-            CppVarDecl(name=trip_n, type=count_t),
-            CppExprStmt(
-                expr_obj=CppBinaryOp(
-                    left=CppVariableRef(name=trip_n),
-                    op=" = ",
-                    right=CppLiteral(value=trip_src),
-                )
-            ),
-            CppIf(
-                cond_obj=CppBinaryOp(
-                    left=CppVariableRef(name=trip_n),
-                    op=" < ",
-                    right=CppLiteral(value="0"),
-                ),
-                then_body=[
-                    CppExprStmt(
-                        expr_obj=CppBinaryOp(
-                            left=CppVariableRef(name=trip_n),
-                            op=" = ",
-                            right=CppLiteral(value="0"),
-                        )
+            int_t = default_int_type_name(eff_int_w)
+            count_t = CppFundamentalType(name=int_t, size=eff_int_w)
+            trip_src = f"static_cast<{int_t}>((({end_s}) - ({start_s}) + {step_n}) / {step_n})"
+            pre: list[CppStatement] = [
+                CppVarDecl(name=it_n, type=count_t),
+                CppVarDecl(name=step_n, type=loop_cpp_type),
+                CppExprStmt(
+                    expr_obj=CppBinaryOp(
+                        left=CppVariableRef(name=step_n),
+                        op=" = ",
+                        right=CppLiteral(value=f"({step_val_s})"),
                     )
-                ],
-            ),
-        ]
+                ),
+                CppVarDecl(name=trip_n, type=count_t),
+                CppExprStmt(
+                    expr_obj=CppBinaryOp(
+                        left=CppVariableRef(name=trip_n),
+                        op=" = ",
+                        right=CppLiteral(value=trip_src),
+                    )
+                ),
+                CppIf(
+                    cond_obj=CppBinaryOp(
+                        left=CppVariableRef(name=trip_n),
+                        op=" < ",
+                        right=CppLiteral(value="0"),
+                    ),
+                    then_body=[
+                        CppExprStmt(
+                            expr_obj=CppBinaryOp(
+                                left=CppVariableRef(name=trip_n),
+                                op=" = ",
+                                right=CppLiteral(value="0"),
+                            )
+                        )
+                    ],
+                ),
+            ]
+            incr_s = f"++{it_n}, {var_cpp} += {step_n}"
+        else:
+            from src.cpp_ir.emitter import emit_type
+            count_t = CppFundamentalType(name="std::uint64_t", size=8)
+            var_c_t = emit_type(loop_cpp_type) if isinstance(loop_cpp_type, CppFundamentalType) else default_int_type_name(eff_int_w)
+            trip_src = (
+                f"({step_n} > 0 ? (static_cast<{var_c_t}>({end_s}) >= static_cast<{var_c_t}>({start_s}) ? "
+                f"(static_cast<std::uint64_t>(static_cast<{var_c_t}>({end_s})) - static_cast<std::uint64_t>(static_cast<{var_c_t}>({start_s}))) / static_cast<std::uint64_t>({step_n}) + 1ULL : 0ULL) : "
+                f"({step_n} < 0 ? (static_cast<{var_c_t}>({start_s}) >= static_cast<{var_c_t}>({end_s}) ? "
+                f"(static_cast<std::uint64_t>(static_cast<{var_c_t}>({start_s})) - static_cast<std::uint64_t>(static_cast<{var_c_t}>({end_s}))) / (0ULL - static_cast<std::uint64_t>({step_n})) + 1ULL : 0ULL) : 0ULL))"
+            )
+            pre = [
+                CppVarDecl(name=it_n, type=count_t),
+                CppVarDecl(name=step_n, type=loop_cpp_type),
+                CppExprStmt(
+                    expr_obj=CppBinaryOp(
+                        left=CppVariableRef(name=step_n),
+                        op=" = ",
+                        right=CppLiteral(value=f"({step_val_s})"),
+                    )
+                ),
+                CppVarDecl(name=trip_n, type=count_t),
+                CppExprStmt(
+                    expr_obj=CppBinaryOp(
+                        left=CppVariableRef(name=trip_n),
+                        op=" = ",
+                        right=CppLiteral(value=trip_src),
+                    )
+                ),
+            ]
+            incr_s = f"++{it_n}, {var_cpp} = static_cast<{var_c_t}>(static_cast<std::uint64_t>({var_cpp}) + static_cast<std::uint64_t>({step_n}))"
         loop = CppFor(
             init=f"{var_cpp} = {start_s}, {it_n} = 0",
             cond_obj=CppBinaryOp(
@@ -1335,7 +1452,7 @@ def _lower_do_loop(
                 op=" < ",
                 right=CppVariableRef(name=trip_n),
             ),
-            incr=f"++{it_n}, {var_cpp} += {step_n}",
+            incr=incr_s,
             body=body,
         )
         return _wrap_construct_name_for([*pre, loop], cname)
@@ -2738,7 +2855,7 @@ def lower_bound_stmt(
         from src.lowering.bound_call import lower_bound_call_stmt
         call_plan = program.call_plan_for_node(node_id)
         if call_plan is None:
-            from src.intrinsics import BUILTIN_ARG_STRATEGY, FORTRAN_INTRINSIC_TO_C
+            from src.intrinsics import BUILTIN_ARG_STRATEGY, BUILTIN_RUNTIME_NAME, FORTRAN_INTRINSIC_TO_C
             from src.lowering.bound_expr import _extract_call_actuals
             called_via_fld = source_single_field(syntax, "called_via")
             if isinstance(called_via_fld, SourceChild):
@@ -2795,7 +2912,7 @@ def lower_bound_stmt(
                 fn_name = source_scalar_str(syntax, "name").strip().upper()
             if not fn_name:
                 pass
-            elif fn_name in FORTRAN_INTRINSIC_TO_C or fn_name.lower() in BUILTIN_ARG_STRATEGY:
+            elif fn_name in FORTRAN_INTRINSIC_TO_C or fn_name.lower() in BUILTIN_ARG_STRATEGY or fn_name.lower() in BUILTIN_RUNTIME_NAME:
                 actual_pairs = _extract_call_actuals(syntax)
                 actual_nodes = [nid for _kw, nid in actual_pairs]
                 call_args: list[CppExpression] = [
@@ -2817,10 +2934,20 @@ def lower_bound_stmt(
                         )
                         for nid, a in zip(actual_nodes, call_args)
                     ]
+                elif strat == "deref_array":
+                    call_args = [
+                        (
+                            CppMethodCall(target=a, method="data")
+                            if expr_rank_in_domain(program, nid) > 0
+                            else a
+                        )
+                        for nid, a in zip(actual_nodes, call_args)
+                    ]
+                callee_c = BUILTIN_RUNTIME_NAME.get(fn_name.lower()) or runtime_name(fn_name, int_width, real_width)
                 stmts = [
                     CppExprStmt(
                         expr_obj=CppFunctionCall(
-                            name=runtime_name(fn_name, int_width, real_width),
+                            name=callee_c,
                             args=call_args,
                             is_intrinsic=True,
                         )
@@ -3317,44 +3444,49 @@ def lower_bound_stmt(
                 ):
                     return CppAsLogical(inner=exp_e)
                 return exp_e
+            from src.hir.semantic_builder import flatten_io_group_node_ids
             hoist_stmts: list[CppStatement] = []
             hoist_set = set(io_plan.hoisted_item_indices) if io_plan is not None else set()
             item_exprs: list[CppExpression] = []
-            for idx, item in enumerate(source_field(syntax, "io_list")):
-                if isinstance(item, SourceChild):
-                    item_e = lower_bound_expr(
+            flat_io_nodes = flatten_io_group_node_ids(
+                source_field(syntax, "io_list"),
+                lambda nid: program.node(nid).syntax.source,
+                lambda nid: expr_const_in_domain(program, nid) is not None,
+            )
+            for idx, item_nid in enumerate(flat_io_nodes):
+                item_e = lower_bound_expr(
+                    program,
+                    item_nid,
+                    int_width,
+                    real_width,
+                    local_vars=active_state.local_vars or None,
+                    in_io_list=True,
+                    is_read_io=is_read_io,
+                    logical_io_tag=logical_io_tag,
+                    optional_bindings=active_state.optional_bindings,
+                )
+                if idx in hoist_set:
+                    tmp_name = f"_f2c_io_tmp_{len(hoist_stmts)}"
+                    hoist_stmts.append(
+                        CppVarDecl(
+                            name=tmp_name,
+                            type=CppNamedType(name="auto"),
+                            init_expr=item_e,
+                        )
+                    )
+                    item_e = CppVariableRef(name=tmp_name)
+                it_st = program.node(item_nid).syntax.source.node_id.structural_path
+                it_tag = str(it_st[1]) if len(it_st) > 1 else ""
+                item_exprs.extend(
+                    _expand_io_expr_iter(
                         program,
-                        item.node_id,
-                        int_width,
-                        real_width,
-                        local_vars=active_state.local_vars or None,
-                        in_io_list=True,
-                        is_read_io=is_read_io,
-                        logical_io_tag=logical_io_tag,
-                        optional_bindings=active_state.optional_bindings,
+                        bnode.source_guard,
+                        item_e,
+                        expr_type_in_domain(program, item_nid),
+                        expr_rank_in_domain(program, item_nid),
+                        logical_wrapper=(_wrap_io_logical if (logical_io_tag and it_tag != "ImpliedDo") else None),
                     )
-                    if idx in hoist_set:
-                        tmp_name = f"_f2c_io_tmp_{len(hoist_stmts)}"
-                        hoist_stmts.append(
-                            CppVarDecl(
-                                name=tmp_name,
-                                type=CppNamedType(name="auto"),
-                                init_expr=item_e,
-                            )
-                        )
-                        item_e = CppVariableRef(name=tmp_name)
-                    it_st = program.node(item.node_id).syntax.source.node_id.structural_path
-                    it_tag = str(it_st[1]) if len(it_st) > 1 else ""
-                    item_exprs.extend(
-                        _expand_io_expr_iter(
-                            program,
-                            bnode.source_guard,
-                            item_e,
-                            expr_type_in_domain(program, item.node_id),
-                            expr_rank_in_domain(program, item.node_id),
-                            logical_wrapper=(_wrap_io_logical if (logical_io_tag and it_tag != "ImpliedDo") else None),
-                        )
-                    )
+                )
 
             rec_str = _io_spec_var_name("rec") or None
             pos_str = _io_spec_var_name("pos") or None

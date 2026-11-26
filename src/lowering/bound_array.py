@@ -100,12 +100,14 @@ from src.intrinsics import (
     ARRAY_REDUCTION_INTRINSICS,
     ARRAY_TRANSFORM_DUMMY_NAMES,
     ARRAY_TRANSFORM_INTRINSICS,
+    CAST_KIND_INTRINSICS,
     ELEMENTAL_ARRAY_DIRECT,
     ELEMENTAL_INTRINSICS,
     KEYWORD_DUMMY_ORDER,
     KIND_SELECTOR_VALUE_ARITY,
     OPERAND_AS_WRITTEN_INTRINSICS,
     OPERAND_KIND_INTRINSICS,
+    ORDERED_ARGUMENT_INTRINSICS,
     TAGGED_INTRINSIC_ARGS,
     TYPE_ONLY_INQUIRY_INTRINSICS,
     conversion_cast_width,
@@ -1011,6 +1013,42 @@ def lower_implied_do(
         body=body_expr,
         return_type="decltype(auto)" if is_read_io else "",
     )
+    var_kw: int | None = None
+    scan_ids: list[NodeID] = list(body_ids)
+    while scan_ids:
+        cur_id = scan_ids.pop(0)
+        cur_syn = program.node(cur_id).syntax.source
+        cur_st = cur_syn.node_id.structural_path
+        cur_tag = str(cur_st[1]) if len(cur_st) > 1 else ""
+        if cur_tag == "Identifier" and (source_scalar_str(cur_syn, "name") or source_scalar_str(cur_syn, "base_name")).strip().lower() == var_name.lower():
+            vt = expr_type_in_domain(program, cur_id)
+            if isinstance(vt, IntrinsicTypeExpr) and vt.category is IntrinsicCategory.INTEGER:
+                var_kw = explicit_kind_width(vt) or int_width
+                break
+        for fld in cur_syn.fields:
+            for item in fld.items:
+                stack_i: list[object] = [item]
+                while stack_i:
+                    it = stack_i.pop()
+                    if isinstance(it, SourceChild):
+                        scan_ids.append(it.node_id)
+                    elif hasattr(it, "items"):
+                        stack_i.extend(getattr(it, "items"))
+                    elif hasattr(it, "alternatives"):
+                        for alt in getattr(it, "alternatives"):
+                            stack_i.extend(getattr(alt, "items", ()))
+    bound_kws = [
+        explicit_kind_width(expr_type_in_domain(program, bid)) or int_width
+        for bid in (start_id, end_id, step_id)
+        if bid is not None
+    ]
+    ido_kw = max([var_kw or int_width, *bound_kws])
+    if ido_kw != int_width or len(set(bound_kws)) > 1 or var_kw is not None:
+        ido_t = default_int_type_name(ido_kw)
+        start_e = CppStaticCast(target_type=ido_t, inner=start_e)
+        end_e = CppStaticCast(target_type=ido_t, inner=end_e)
+        if step_e is not None:
+            step_e = CppStaticCast(target_type=ido_t, inner=step_e)
     ido_args: list[CppExpression] = [start_e, end_e]
     if step_e is not None:
         ido_args.append(step_e)
@@ -1453,6 +1491,13 @@ def lower_array_or_elemental_call(
                 elif k in ("vector_a", "vector_b", "matrix", "array", "mask", "vector", "field", "source", "tsource", "fsource"):
                     arg_e = _materialize_section_if_needed(program, nid_tr, arg_e, argument_rank(nid_tr))
                 tr_args.append(arg_e)
+        if fn_name in ORDERED_ARGUMENT_INTRINSICS:
+            ord_fn, ord_agg = ORDERED_ARGUMENT_INTRINSICS[fn_name]
+            return CppFunctionCall(
+                name=ord_fn,
+                args=[CppAggregateInit(type_name=ord_agg, elements=tr_args)],
+                is_intrinsic=True,
+            )
         return CppFunctionCall(
             name=runtime_name(fn_name, int_width, real_width),
             args=tr_args,
@@ -1471,6 +1516,8 @@ def lower_array_or_elemental_call(
         arity_el = KIND_SELECTOR_VALUE_ARITY[fn_name]
         if len(actuals) > arity_el:
             kind_idx_el = arity_el
+    elif kind_idx_el is None and fn_name in CAST_KIND_INTRINSICS and len(actuals) >= 2:
+        kind_idx_el = 1
     value_nodes = [aid for idx_a, (kw, aid) in enumerate(actuals) if kw != "kind" and idx_a != kind_idx_el]
     if not any(argument_rank(aid) > 0 for aid in value_nodes):
         return None
@@ -1579,7 +1626,7 @@ def _resolve_scalar_intrinsic_callee(
     res_kw = explicit_kind_width(res_type)
     if fn_name in ("INT", "IFIX", "IDINT"):
         if res_kw is not None:
-            return f"static_cast<{int_cast_type_name(res_kw)}>"
+            return int_cast_type_name(res_kw)
         return runtime_name(fn_name, int_width, real_width)
     if fn_name in ("REAL", "FLOAT"):
         w = res_kw or conversion_cast_width(fn_name, default_real_type_name(real_width), real_width)
@@ -1588,7 +1635,7 @@ def _resolve_scalar_intrinsic_callee(
             and isinstance(arg_types[0], IntrinsicTypeExpr)
             and arg_types[0].category is IntrinsicCategory.COMPLEX
         ):
-            return f"static_cast<{real_cast_type_name(w)}>"
+            return real_cast_type_name(w)
         return runtime_name(fn_name, int_width, real_width)
     if fn_name in ("LEN", "LEN_TRIM", "ICHAR", "IACHAR", "FLOOR", "CEILING", "NINT", "INDEX", "SCAN", "VERIFY"):
         iw = res_kw if res_kw is not None else int_width

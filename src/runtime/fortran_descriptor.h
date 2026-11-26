@@ -660,6 +660,27 @@ public:
         return d;
     }
 
+    static fortran_array from_scalar(T* elem) {
+        fortran_array d{};
+#ifdef F2C_ABI_IFORT
+        d.base_addr = elem;
+        d.elem_len = sizeof(T);
+        d._reserved0 = 0;
+        d._flags = 0x40000085;
+        d._rank = 0;
+        d._type = 0;
+#else
+        d.data = elem;
+        d.dtype.elem_len = sizeof(T);
+        d.dtype.version = 1;
+        d.dtype.rank = 0;
+        d.dtype.type = static_cast<signed char>(_dtype_type_code());
+        d.dtype.attribute = 0;
+        d.span = static_cast<ptrdiff_t>(sizeof(T));
+#endif
+        return d;
+    }
+
     // The same factory for an association whose elements are NOT adjacent —
     // a pointer bound to a stepped section (``p => a(1:10:3)``), which
     // F2018 9.7.1 R927 allows and which Fortran associates with an

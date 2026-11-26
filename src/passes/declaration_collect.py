@@ -41,7 +41,7 @@ from src.hir.semantic_builder import (
     source_scalar_str,
     source_single_field,
 )
-from src.hir.semantic_values import EntityID, EntityKind, NodeID, ScopeID, ScopeKind, TypeID
+from src.hir.semantic_values import EntityID, EntityKind, FileID, NodeID, ScopeID, ScopeKind, TypeID
 from src.hir.source_model import (
     NoSourceValue,
     SourceChild,
@@ -372,6 +372,8 @@ def _validate_decl_dims(
         if is_dummy:
             if spec.form_hint in ("explicit", "assumed_shape", "deferred"):
                 continue
+            if spec.form_hint == "assumed_rank" and len(dim_specs) == 1:
+                continue
             if spec.form_hint == "assumed_size" and idx == len(dim_specs) - 1:
                 continue
         elif is_cray_pointee and spec.form_hint == "assumed_size" and idx == len(dim_specs) - 1:
@@ -389,6 +391,62 @@ def _validate_decl_dims(
         dc.error("E_UNSUP", str(err))
         return False
     return True
+
+
+def _resolve_decl_dimensions(
+    builder: SemanticBuilder,
+    var_node: SourceNode,
+    decl_node: SourceNode | None,
+) -> tuple[SourceDimSpec, ...]:
+    """Decode array dimensions and recover assumed-rank `a(..)` from SourceTextEvents."""
+    dim_specs = source_decl_dimensions(var_node, decl_node)
+    if (
+        len(dim_specs) == 2
+        and all(
+            d.form_hint == "deferred" and d.lower_node is None and d.upper_node is None
+            for d in dim_specs
+        )
+    ):
+        fid = var_node.origin.file_id
+        lo_line = min(
+            var_node.origin.source_span.start_line,
+            decl_node.origin.source_span.start_line if decl_node is not None else var_node.origin.source_span.start_line,
+        )
+        hi_line = max(
+            var_node.origin.source_span.end_line,
+            decl_node.origin.source_span.end_line if decl_node is not None else var_node.origin.source_span.end_line,
+        )
+        raw_name = source_scalar_str(var_node, "name").strip().lower()
+        for sp in builder.source_programs():
+            for sf in sp.files:
+                if sf.file_id != fid:
+                    continue
+                for ev in sf.events:
+                    if not isinstance(ev.payload, SourceTextEvent):
+                        continue
+                    sp_ev = ev.origin.source_span
+                    if sp_ev.end_line < lo_line or sp_ev.start_line > hi_line:
+                        continue
+                    toks = [
+                        tok.spelling.strip()
+                        for tok in ev.payload.tokens
+                        if tok.spelling.strip()
+                    ]
+                    if raw_name:
+                        for i, tk in enumerate(toks):
+                            if tk.lower() == raw_name and i + 1 < len(toks) and toks[i + 1] == "(":
+                                j = i + 2
+                                while j < len(toks) and toks[j] != ")":
+                                    if toks[j] == ".." or (
+                                        toks[j] == "." and j + 1 < len(toks) and toks[j + 1] == "."
+                                    ):
+                                        return (SourceDimSpec(form_hint="assumed_rank"),)
+                                    j += 1
+                    for k, tk in enumerate(toks):
+                        if tk == ".." or (tk == "." and k + 1 < len(toks) and toks[k + 1] == "."):
+                            if not raw_name:
+                                return (SourceDimSpec(form_hint="assumed_rank"),)
+    return dim_specs
 
 
 def _split_attrs_top_level(raw: str) -> list[str]:
@@ -1059,7 +1117,7 @@ class DeclarationCollectPass(Pass):
                         var_name = raw_name.lower()
                         if not var_name:
                             continue
-                        dim_specs = source_decl_dimensions(var_node, child)
+                        dim_specs = _resolve_decl_dimensions(builder, var_node, child)
                         if not _validate_decl_dims(
                             builder,
                             dim_specs,
@@ -1257,7 +1315,7 @@ class DeclarationCollectPass(Pass):
                         var_name = raw_name.lower()
                         if not var_name:
                             continue
-                        dim_specs = source_decl_dimensions(var_node, child)
+                        dim_specs = _resolve_decl_dimensions(builder, var_node, child)
                         if not dim_specs:
                             err = builder.mark_unsupported(
                                 CellKey(var_item.node_id, "R3", "shape"),
@@ -1389,7 +1447,7 @@ class DeclarationCollectPass(Pass):
                             continue
                         cb_names.append(var_name)
                         cb_nodes.append(var_item.node_id)
-                        dim_specs = source_decl_dimensions(var_node, child)
+                        dim_specs = _resolve_decl_dimensions(builder, var_node, child)
                         if dim_specs:
                             if not _validate_decl_dims(
                                 builder,
@@ -1529,8 +1587,95 @@ class DeclarationCollectPass(Pass):
                         elif isinstance(ls_expr, SourceToken) and ls_expr.spelling.strip().isdigit():
                             decl_len_val = int(ls_expr.spelling.strip())
 
-                var_items = source_field(child, "variables")
-                for pos, var_item in enumerate(var_items):
+                var_items = list(source_field(child, "variables"))
+                if (
+                    len(var_items) > 1
+                    and var_type not in (
+                        "", "IMPLICIT", "PARAMETER", "DIMENSION", "COMMON",
+                        "EQUIVALENCE", "NAMELIST", "SAVE", "DATA",
+                        "EXTERNAL", "INTRINSIC", "PUBLIC", "PRIVATE",
+                    )
+                    and all(isinstance(vi, SourceChild) and builder.has_source_node(vi.node_id) for vi in var_items)
+                ):
+                    def _is_bare_decl(vn: SourceNode) -> bool:
+                        if source_decl_dimensions(vn, child):
+                            return False
+                        if source_scalar_bool(vn, "length_specified", False):
+                            return False
+                        init_v = source_single_field(vn, "initial_value")
+                        if init_v is not None and not isinstance(init_v, NoSourceValue):
+                            return False
+                        ls_v = source_single_field(vn, "length_selector")
+                        if ls_v is not None and not isinstance(ls_v, NoSourceValue):
+                            return False
+                        return True
+
+                    merged_items: list[tuple[SourceChild, str]] = []
+                    _line_tokens_cache: dict[tuple[FileID, int], list[tuple[int, int, str]]] = {}
+
+                    def _line_tokens(fid: FileID, line_no: int) -> list[tuple[int, int, str]]:
+                        ckey = (fid, line_no)
+                        cached = _line_tokens_cache.get(ckey)
+                        if cached is not None:
+                            return cached
+                        toks_out: list[tuple[int, int, str]] = []
+                        for sp_prog in builder.source_programs():
+                            for sf in sp_prog.files:
+                                if sf.file_id != fid:
+                                    continue
+                                for ev in sf.events:
+                                    tev = ev if isinstance(ev, SourceTextEvent) else getattr(ev, "payload", None)
+                                    if not isinstance(tev, SourceTextEvent):
+                                        continue
+                                    for tok in tev.tokens:
+                                        sp = tok.origin.source_span
+                                        if sp.start_line == line_no:
+                                            toks_out.append((sp.start_column, sp.end_column, tok.spelling.strip()))
+                        _line_tokens_cache[ckey] = toks_out
+                        return toks_out
+
+                    for vi in var_items:
+                        assert isinstance(vi, SourceChild)
+                        vn = builder.source_node(vi.node_id)
+                        rname = source_scalar_str(vn, "name").strip()
+                        if (
+                            merged_items
+                            and rname
+                            and _is_bare_decl(vn)
+                        ):
+                            prev_vi, prev_name = merged_items[-1]
+                            prev_vn = builder.source_node(prev_vi.node_id)
+                            ps = prev_vn.origin.source_span
+                            cs = vn.origin.source_span
+                            if (
+                                prev_name
+                                and _is_bare_decl(prev_vn)
+                                and prev_vn.origin.file_id == vn.origin.file_id
+                                and ps.start_line == ps.end_line == cs.start_line == cs.end_line
+                                and ps.end_column <= cs.start_column
+                            ):
+                                ltoks = _line_tokens(vn.origin.file_id, cs.start_line)
+                                sep_toks = [
+                                    sp_t
+                                    for tc0, tc1, sp_t in ltoks
+                                    if tc1 >= ps.end_column and tc0 <= cs.start_column and sp_t in (",", "(", ")", "=", "*", "/", "::")
+                                ]
+                                if ltoks and not sep_toks:
+                                    merged_items[-1] = (prev_vi, prev_name + rname)
+                                    continue
+                        merged_items.append((vi, rname))
+                else:
+                    merged_items = [
+                        (
+                            vi,
+                            source_scalar_str(builder.source_node(vi.node_id), "name").strip()
+                            if isinstance(vi, SourceChild) and builder.has_source_node(vi.node_id)
+                            else "",
+                        )
+                        for vi in var_items
+                    ]
+
+                for pos, (var_item, merged_raw_name) in enumerate(merged_items):
                     if not isinstance(var_item, SourceChild):
                         err = builder.mark_unsupported(
                             CellKey(child_id, "R2", f"var_{pos}"),
@@ -1541,7 +1686,7 @@ class DeclarationCollectPass(Pass):
                         dc.error("E_UNSUP", str(err))
                         continue
                     var_node = builder.source_node(var_item.node_id)
-                    raw_name = source_scalar_str(var_node, "name").strip()
+                    raw_name = merged_raw_name or source_scalar_str(var_node, "name").strip()
                     var_name = raw_name.lower()
                     if not var_name:
                         continue
@@ -1559,7 +1704,7 @@ class DeclarationCollectPass(Pass):
                         ).error
                         dc.error("E_CONFLICT", str(cerr))
                         continue
-                    dim_specs = source_decl_dimensions(var_node, child)
+                    dim_specs = _resolve_decl_dimensions(builder, var_node, child)
                     if not _validate_decl_dims(
                         builder,
                         dim_specs,

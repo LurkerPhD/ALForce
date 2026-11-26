@@ -58,6 +58,7 @@ from src.hir.semantic_values import (
     IntentMode,
     IntrinsicCategory,
     InvalidSubdomainRecord,
+    FileCompileOptions,
     NodeID,
     OperationID,
     OperationKind,
@@ -257,6 +258,7 @@ class BoundProgram:
     expr_guarded_shapes: tuple[tuple[NodeID, GuardedValue[ShapeState]], ...] = ()
     expr_guarded_constants: tuple[tuple[NodeID, GuardedValue[SemanticConstValue]], ...] = ()
     external_file_ids: tuple[FileID, ...] = ()
+    file_compile_options: tuple[tuple[FileID, FileCompileOptions], ...] = ()
     invalid_subdomains: tuple[InvalidSubdomainRecord, ...] = ()
     _node_map: dict[NodeID, BoundNode] = field(init=False, repr=False, compare=False)
     _entity_map: dict[EntityID, BoundEntity] = field(init=False, repr=False, compare=False)
@@ -267,6 +269,7 @@ class BoundProgram:
     _names_by_entity: dict[EntityID, tuple[NamePlan, ...]] = field(init=False, repr=False, compare=False)
     _export_map: dict[PlanID, ExportPlan] = field(init=False, repr=False, compare=False)
     _file_path_map: dict[FileID, str] = field(init=False, repr=False, compare=False)
+    _file_compile_options_map: dict[FileID, FileCompileOptions] = field(init=False, repr=False, compare=False)
     _arm_directive_map: dict[ArmID, str] = field(init=False, repr=False, compare=False)
     _end_directive_map: dict[OriginID, str] = field(init=False, repr=False, compare=False)
     _constant_value_map: dict[EntityID, GuardedValue[SemanticConstValue]] = field(
@@ -307,6 +310,7 @@ class BoundProgram:
         object.__setattr__(self, "_names_by_entity", names_map)
         object.__setattr__(self, "_export_map", export_map)
         object.__setattr__(self, "_file_path_map", file_path_map)
+        object.__setattr__(self, "_file_compile_options_map", dict(self.file_compile_options))
         object.__setattr__(self, "_arm_directive_map", arm_dir_map)
         object.__setattr__(self, "_end_directive_map", end_dir_map)
         object.__setattr__(self, "_constant_value_map", dict(self.constant_values))
@@ -405,6 +409,12 @@ class BoundProgram:
         if found is None:
             raise MissingBoundRecord(file_id)
         return found
+
+    def compile_options(self, file_id: FileID) -> FileCompileOptions:
+        return self._file_compile_options_map.get(file_id, FileCompileOptions())
+
+    def compile_options_or_none(self, file_id: FileID) -> FileCompileOptions | None:
+        return self._file_compile_options_map.get(file_id)
 
     def arm_directive(self, arm_id: ArmID) -> str:
         found = self._arm_directive_map.get(arm_id)
@@ -867,6 +877,11 @@ def validate_and_seal(builder: Any) -> BoundProgram:
         if hasattr(builder, "external_file_ids")
         else ()
     )
+    file_compile_options = (
+        _verify_sealed_immutable(builder.all_file_compile_options(), verified_ids)
+        if hasattr(builder, "all_file_compile_options")
+        else ()
+    )
     builder.seal()
     return BoundProgram(
         compilation_id=compilation_id,
@@ -889,5 +904,6 @@ def validate_and_seal(builder: Any) -> BoundProgram:
         expr_guarded_shapes=expr_guarded_shapes,
         expr_guarded_constants=expr_guarded_constants,
         external_file_ids=external_file_ids,
+        file_compile_options=file_compile_options,
         invalid_subdomains=invalid_subdomains,
     )

@@ -322,6 +322,7 @@ _SUPPORTED_INTRINSIC_FUNCTIONS = frozenset({
     "LNBLNK",
     "MCLOCK",
     "MCLOCK8",
+    "TIME",
     "RAND",
     "RAN",
     "IRAND",
@@ -356,6 +357,8 @@ _SUPPORTED_INTRINSIC_SUBROUTINES = frozenset({
     "RANDOM_INIT",
     "SYSTEM_CLOCK",
     "DATE_AND_TIME",
+    "LTIME",
+    "GMTIME",
     "MVBITS",
     "ITIME",
     "IDATE",
@@ -927,11 +930,17 @@ def _collect_selector_designators(
                 )
 
 
-def _default_implicit_type(name: str, ctx: PassContext) -> tuple[str, int]:
+def _default_implicit_type(
+    name: str,
+    ctx: PassContext,
+    *,
+    int_w: int | None = None,
+    real_w: int | None = None,
+) -> tuple[str, int]:
     first = name[:1].lower()
     if "i" <= first <= "n":
-        return "INTEGER", int(ctx.int_width)
-    return "REAL", int(ctx.real_width)
+        return "INTEGER", int(int_w if int_w is not None else ctx.int_width)
+    return "REAL", int(real_w if real_w is not None else ctx.real_width)
 
 
 class ImplicitEntityPass(Pass):
@@ -1072,6 +1081,7 @@ class ImplicitEntityPass(Pass):
                     designators.append((srec.node_id, vn))
             stmt_func_names = {sf.name for sf in builder.stmt_funcs() if sf.scope_id == unit.unit_scope}
             function_call_names: set[str] = set()
+            external_call_names: set[str] = set()
             # Discover calls independently of the designator walk: statement
             # functions supply a local dummy-name environment and therefore
             # intentionally do not enter its shared ``seen_nodes`` set.
@@ -1176,7 +1186,7 @@ class ImplicitEntityPass(Pass):
                         ):
                             explicit_intrinsic = True
                             break
-                is_data_dummy = name in all_dummy_names and not explicit_external
+                is_dummy_arg = name in all_dummy_names and not is_array
                 has_visible_user_proc = (
                     tag == "Call"
                     and (
@@ -1187,6 +1197,7 @@ class ImplicitEntityPass(Pass):
                 is_builtin_sub = (
                     tag == "Call"
                     and not explicit_external
+                    and not is_dummy_arg
                     and (
                         explicit_intrinsic
                         or (
@@ -1216,22 +1227,24 @@ class ImplicitEntityPass(Pass):
                         or (
                             tag != "Call"
                             and not is_array
-                            and not is_data_dummy
                             and not explicit_intrinsic
-                            and name.upper() not in _SUPPORTED_INTRINSIC_FUNCTIONS
+                            and (is_dummy_arg or name.upper() not in _SUPPORTED_INTRINSIC_FUNCTIONS)
                         )
                     )
                 )
                 if name and is_user:
                     builder.add_call(CollectedCallRecord(nid, unit.unit_scope, builder.node_guard(nid),
                                                          name, tag == "Call", source.origin))
+                    if is_dummy_arg and not explicit_intrinsic:
+                        external_call_names.add(name)
                     if tag == "FunctionCall" and name not in stmt_func_names:
                         function_call_names.add(name)
+                        external_call_names.add(name)
                         # EXTERNAL may override an intrinsic with no explicit
                         # result type; implicit typing still applies to calls.
                         if explicit_external:
                             designators.append((nid, name))
-            for name in function_call_names:
+            for name in external_call_names:
                 if name in existing:
                     updated = tuple(replace(arm, is_external=True) for arm in existing[name])
                     builder.replace_decl_arms(unit.unit_scope, name, list(updated))
@@ -1400,6 +1413,8 @@ class ImplicitEntityPass(Pass):
                 desig_origin = builder.source_node(desig_id).origin
                 first_char = key_name[:1]
                 matching_rules = [r for r in custom_rules if r.letter == first_char]
+                unit_fopts = builder.file_compile_options(unit.unit_scope.file_id)
+                ext_flag = key_name in external_call_names
                 covered_custom = arena.false()
                 for rule in matching_rules:
                     rule_guard = arena.and_(implicit_allowed, rule.guard)
@@ -1438,13 +1453,15 @@ class ImplicitEntityPass(Pass):
                             char_len_name=rule.length_name,
                             char_len_inquiry=rule.length_inquiry,
                             char_len_is_assumed=is_assumed_char,
-                            is_external=key_name in function_call_names,
+                            is_external=ext_flag,
                         )
                     )
 
                 remaining = arena.and_(implicit_allowed, arena.not_(covered_custom))
                 if arena.satisfiable(remaining) is not Proof.NO:
-                    var_type, kind_w = _default_implicit_type(raw_name, ctx)
+                    var_type, kind_w = _default_implicit_type(
+                        raw_name, ctx, int_w=unit_fopts.int_width, real_w=unit_fopts.real_width
+                    )
                     builder.add_decl_arm(
                         CollectedDeclArm(
                             entity_id=entity_id,
@@ -1460,7 +1477,7 @@ class ImplicitEntityPass(Pass):
                             initializer_node=None,
                             decl_node_id=desig_id,
                             origin=desig_origin,
-                            is_external=key_name in function_call_names,
+                            is_external=ext_flag,
                         )
                     )
                 prev = covered_explicit.get(key_name, arena.false())
@@ -1514,7 +1531,10 @@ class ImplicitEntityPass(Pass):
                         covered_dummy = arena.or_(covered_dummy, active)
                     remaining = arena.and_(sf.guard, arena.not_(covered_dummy), arena.not_(none_guard))
                     if arena.satisfiable(remaining) is not Proof.NO:
-                        var_type, width = _default_implicit_type(dummy_name, ctx)
+                        sf_fopts = builder.file_compile_options(unit.unit_scope.file_id)
+                        var_type, width = _default_implicit_type(
+                            dummy_name, ctx, int_w=sf_fopts.int_width, real_w=sf_fopts.real_width
+                        )
                         builder.add_decl_arm(CollectedDeclArm(
                             dummy_entity, dummy_entity.scope, dummy_name, remaining, var_type,
                             width, "", None, "", False, None, dummy_id, sf.origin))

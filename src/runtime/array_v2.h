@@ -2623,38 +2623,94 @@ struct arr {
         return result;
     }
     // ── slice ∘ scalar / scalar ∘ slice (broadcast) ──
-    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    friend arr<T, 1> operator+(const slice_proxy& a, S s) {
-        arr<T, 1> result(a._count);
-        for (int i = 0; i < a._count; i++) result._data[i] = a._at(i) + static_cast<T>(s);
+    template<typename S, std::enable_if_t<
+        std::is_arithmetic_v<std::decay_t<S>>
+        || std::is_same_v<std::decay_t<S>, f2c_c8>
+        || std::is_same_v<std::decay_t<S>, f2c_c16>, int> = 0>
+    friend auto operator+(const slice_proxy& a, S s)
+        -> arr<std::decay_t<decltype(std::declval<T>() + s)>, 1> {
+        using R = std::decay_t<decltype(std::declval<T>() + s)>;
+        arr<R, 1> result(a._count);
+        for (int i = 0; i < a._count; i++) result.data()[i] = a._at(i) + s;
         return result;
     }
-    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    friend arr<T, 1> operator-(const slice_proxy& a, S s) {
-        arr<T, 1> result(a._count);
-        for (int i = 0; i < a._count; i++) result._data[i] = a._at(i) - static_cast<T>(s);
+    template<typename S, std::enable_if_t<
+        std::is_arithmetic_v<std::decay_t<S>>
+        || std::is_same_v<std::decay_t<S>, f2c_c8>
+        || std::is_same_v<std::decay_t<S>, f2c_c16>, int> = 0>
+    friend auto operator-(const slice_proxy& a, S s)
+        -> arr<std::decay_t<decltype(std::declval<T>() - s)>, 1> {
+        using R = std::decay_t<decltype(std::declval<T>() - s)>;
+        arr<R, 1> result(a._count);
+        for (int i = 0; i < a._count; i++) result.data()[i] = a._at(i) - s;
         return result;
     }
-    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    friend arr<T, 1> operator*(const slice_proxy& a, S s) {
-        arr<T, 1> result(a._count);
-        for (int i = 0; i < a._count; i++) result._data[i] = a._at(i) * static_cast<T>(s);
+    template<typename S, std::enable_if_t<
+        std::is_arithmetic_v<std::decay_t<S>>
+        || std::is_same_v<std::decay_t<S>, f2c_c8>
+        || std::is_same_v<std::decay_t<S>, f2c_c16>, int> = 0>
+    friend auto operator*(const slice_proxy& a, S s)
+        -> arr<std::decay_t<decltype(std::declval<T>() * s)>, 1> {
+        using R = std::decay_t<decltype(std::declval<T>() * s)>;
+        arr<R, 1> result(a._count);
+        for (int i = 0; i < a._count; i++) result.data()[i] = a._at(i) * s;
         return result;
     }
-    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    friend arr<T, 1> operator/(const slice_proxy& a, S s) {
-        arr<T, 1> result(a._count);
-        for (int i = 0; i < a._count; i++) result._data[i] = a._at(i) / static_cast<T>(s);
+    template<typename S, std::enable_if_t<
+        std::is_arithmetic_v<std::decay_t<S>>
+        || std::is_same_v<std::decay_t<S>, f2c_c8>
+        || std::is_same_v<std::decay_t<S>, f2c_c16>, int> = 0>
+    friend auto operator/(const slice_proxy& a, S s)
+        -> arr<std::decay_t<decltype(std::declval<T>() / s)>, 1> {
+        using R = std::decay_t<decltype(std::declval<T>() / s)>;
+        arr<R, 1> result(a._count);
+        for (int i = 0; i < a._count; i++) result.data()[i] = a._at(i) / s;
         return result;
     }
-    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    friend arr<T, 1> operator+(S s, const slice_proxy& a) { return a + static_cast<T>(s); }
-    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    friend arr<T, 1> operator-(S s, const slice_proxy& a) { return a - static_cast<T>(s); }
-    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    friend arr<T, 1> operator*(S s, const slice_proxy& a) { return a * static_cast<T>(s); }
-    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    friend arr<T, 1> operator/(S s, const slice_proxy& a) { return a / static_cast<T>(s); }
+    template<typename S, std::enable_if_t<
+        std::is_arithmetic_v<std::decay_t<S>>
+        || std::is_same_v<std::decay_t<S>, f2c_c8>
+        || std::is_same_v<std::decay_t<S>, f2c_c16>, int> = 0>
+    friend auto operator+(S s, const slice_proxy& a)
+        -> arr<std::decay_t<decltype(s + std::declval<T>())>, 1> {
+        using R = std::decay_t<decltype(s + std::declval<T>())>;
+        arr<R, 1> result(a._count);
+        for (int i = 0; i < a._count; i++) result.data()[i] = s + a._at(i);
+        return result;
+    }
+    template<typename S, std::enable_if_t<
+        std::is_arithmetic_v<std::decay_t<S>>
+        || std::is_same_v<std::decay_t<S>, f2c_c8>
+        || std::is_same_v<std::decay_t<S>, f2c_c16>, int> = 0>
+    friend auto operator-(S s, const slice_proxy& a)
+        -> arr<std::decay_t<decltype(s - std::declval<T>())>, 1> {
+        using R = std::decay_t<decltype(s - std::declval<T>())>;
+        arr<R, 1> result(a._count);
+        for (int i = 0; i < a._count; i++) result.data()[i] = s - a._at(i);
+        return result;
+    }
+    template<typename S, std::enable_if_t<
+        std::is_arithmetic_v<std::decay_t<S>>
+        || std::is_same_v<std::decay_t<S>, f2c_c8>
+        || std::is_same_v<std::decay_t<S>, f2c_c16>, int> = 0>
+    friend auto operator*(S s, const slice_proxy& a)
+        -> arr<std::decay_t<decltype(s * std::declval<T>())>, 1> {
+        using R = std::decay_t<decltype(s * std::declval<T>())>;
+        arr<R, 1> result(a._count);
+        for (int i = 0; i < a._count; i++) result.data()[i] = s * a._at(i);
+        return result;
+    }
+    template<typename S, std::enable_if_t<
+        std::is_arithmetic_v<std::decay_t<S>>
+        || std::is_same_v<std::decay_t<S>, f2c_c8>
+        || std::is_same_v<std::decay_t<S>, f2c_c16>, int> = 0>
+    friend auto operator/(S s, const slice_proxy& a)
+        -> arr<std::decay_t<decltype(s / std::declval<T>())>, 1> {
+        using R = std::decay_t<decltype(s / std::declval<T>())>;
+        arr<R, 1> result(a._count);
+        for (int i = 0; i < a._count; i++) result.data()[i] = s / a._at(i);
+        return result;
+    }
 
     // ── slice range resolution ──
     // A 0 bound is the full-range marker (start==0 → lbound, end==0 →

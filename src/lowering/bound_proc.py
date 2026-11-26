@@ -19,7 +19,7 @@ from src.hir.bound_program import BoundProgram
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import (source_field, source_scalar_bool, source_scalar_int,
                                       source_scalar_str, source_single_field)
-from src.hir.semantic_plans import (BoundExpression, LinkageKind, NoResult, NoShape, PassingKind,
+from src.hir.semantic_plans import (AlternateReturnContinuation, BoundExpression, LinkageKind, NoResult, NoShape, PassingKind,
                                     ProcedurePlan, ResultKind, ResultProtocol, ShapeForm,
                                     ShapeSpec)
 from src.hir.semantic_values import (AssumedCharacterLength, EntityID, ExplicitCharacterLength,
@@ -146,7 +146,8 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                           hoisted_save_entities: Mapping[EntityID, str] | None = None,
                           hoisted_equiv_buffers: Mapping[object, str] | None = None,
                           skip_body: bool = False,
-                          parent_optional: OptionalBindings | None = None) -> CppFunction:
+                          parent_optional: OptionalBindings | None = None,
+                          finit_local_zero: bool = False) -> CppFunction:
     """Lower one external procedure (or ENTRY point) from its sealed semantic plans."""
     unit = program.node(unit_node_id).syntax.source
     unit_name = entry_name or source_scalar_str(unit, 'name').lower()
@@ -176,7 +177,8 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
         if len(grouped) > 1:
             choices = [(guard, lower_bound_procedure(program, arena, unit_node_id, proc_plan,
                         int_width, real_width, source_path, _selected_result=result, _selected_guard=guard,
-                        entry_plan=entry_plan, entry_index=entry_index, entry_name=entry_name))
+                        entry_plan=entry_plan, entry_index=entry_index, entry_name=entry_name,
+                        finit_local_zero=finit_local_zero))
                        for result, guard in grouped.items()]
             function = guarded_function(program, arena, active_plan.guard, choices)
             if function is None:
@@ -463,10 +465,15 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                     elif isinstance(shape, ShapeSpec):
                         rank = len(shape.dimensions)
                         elem = emit_type(cpp_type)
-                        desc = any(
-                            c.value in (ShapeForm.ASSUMED_SHAPE, ShapeForm.ASSUMED_RANK)
+                        is_assumed_rank = any(
+                            c.value is ShapeForm.ASSUMED_RANK
                             for c in shape.form.cases
                         )
+                        desc = is_assumed_rank or any(
+                            c.value is ShapeForm.ASSUMED_SHAPE
+                            for c in shape.form.cases
+                        )
+                        desc_rank = 0 if is_assumed_rank else rank
                         extents, lbs = _array_dimensions(program, shape, int_width, real_width)
                         if isinstance(cpp_type, CppStringType):
                             view = fstrs_view_type_name()
@@ -475,7 +482,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                 length = CppConditional(condition=CppVariableRef(name=ptr),
                                                         when_true=length, when_false=CppLiteral(value='0'))
                             if desc:
-                                desc_type = fortran_descriptor_type_name(fstring_type_name(0), rank)
+                                desc_type = fortran_descriptor_type_name(fstring_type_name(0), desc_rank)
                                 desc_ref: CppExpression = CppPtrDeref(ptr_name=ptr, target_type=desc_type)
                                 if slot.optional:
                                     absent = f'_f2c_absent_{name}'
@@ -497,10 +504,12 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                     CppInitializerList(elements=char_lbs)])
                             entries.append((guard, CppNamedType(name=view), init, False))
                         elif desc:
-                            desc_type = fortran_descriptor_type_name(elem, rank)
+                            desc_type = fortran_descriptor_type_name(elem, desc_rank)
                             deref = CppPtrDeref(ptr_name=ptr, target_type=desc_type)
-                            has_lower = any(not dim.lower_value.cases or guarded_case_value(dim.lower_value, guard, arena) != 1
-                                            for dim in shape.dimensions)
+                            has_lower = (not is_assumed_rank) and any(
+                                not dim.lower_value.cases or guarded_case_value(dim.lower_value, guard, arena) != 1
+                                for dim in shape.dimensions
+                            )
                             init = deref
                             if slot.optional:
                                 absent = f'_f2c_absent_{name}'
@@ -530,19 +539,30 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                         if any(rc.value.external for rc in declaration.role.cases):
                             from src.hir.semantic_plans import BoundProcedureTarget, CallPlan, ExternalContract
 
-                            is_void_dummy_proc = isinstance(cpp_type, CppStringType) or any(
-                                isinstance(op_d, CallPlan)
-                                and any(
-                                    (
-                                        (isinstance(vc_d.value.target, ExternalContract) and vc_d.value.target.known_procedure == slot.dummy_entity)
-                                        or (isinstance(vc_d.value.target, BoundProcedureTarget) and vc_d.value.target.entity == slot.dummy_entity)
+                            has_alt_ret_dummy = False
+                            is_sub_dummy = False
+                            is_buf_dummy = False
+                            for _, op_d in program.operations:
+                                if not isinstance(op_d, CallPlan):
+                                    continue
+                                for vc_d in op_d.variant.cases:
+                                    tgt_d = vc_d.value.target
+                                    is_tgt_d = (
+                                        (isinstance(tgt_d, ExternalContract) and tgt_d.known_procedure == slot.dummy_entity)
+                                        or (isinstance(tgt_d, BoundProcedureTarget) and tgt_d.entity == slot.dummy_entity)
                                     )
-                                    and isinstance(vc_d.value.result, ResultProtocol)
-                                    and vc_d.value.result.kind in (ResultKind.ARRAY_BUFFER, ResultKind.CHARACTER_BUFFER)
-                                    for vc_d in op_d.variant.cases
-                                )
-                                for _, op_d in program.operations
-                            )
+                                    if not is_tgt_d:
+                                        continue
+                                    if isinstance(vc_d.value.continuation, AlternateReturnContinuation):
+                                        has_alt_ret_dummy = True
+                                    elif isinstance(vc_d.value.result, NoResult):
+                                        is_sub_dummy = True
+                                    elif (
+                                        isinstance(vc_d.value.result, ResultProtocol)
+                                        and vc_d.value.result.kind in (ResultKind.ARRAY_BUFFER, ResultKind.CHARACTER_BUFFER)
+                                    ):
+                                        is_buf_dummy = True
+                            is_void_dummy_proc = isinstance(cpp_type, CppStringType) or is_buf_dummy or (is_sub_dummy and not has_alt_ret_dummy)
                             if is_void_dummy_proc:
                                 init = CppLiteral(
                                     value=(
@@ -552,7 +572,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                     )
                                 )
                             else:
-                                ret_t_str = emit_type(cpp_type)
+                                ret_t_str = default_int_type_name(4) if has_alt_ret_dummy else emit_type(cpp_type)
                                 init = CppLiteral(
                                     value=(
                                         f"[{ptr}](auto... _args) -> {ret_t_str} {{\n"
@@ -755,7 +775,8 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                return_var_name=return_name, optional_bindings=optional,
                                has_alternate_returns=bool(active_plan.alternate_return_count),
                                hoisted_save_entities=hoisted_save_entities or {},
-                               assign_labels=collect_unit_assign_labels(program, unit))
+                               assign_labels=collect_unit_assign_labels(program, unit),
+                               finit_local_zero=finit_local_zero)
     entry_start_map: dict[int, list[int]] = {}
     has_explicit_entries = False
     for e_idx, e_item in enumerate(source_field(unit, 'entries')):
@@ -846,7 +867,8 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
         ]))
     stmt_funcs.extend(
         lower_bound_internal_lambdas(
-            program, arena, unit_node_id, int_width, real_width, source_path, parent_optional=optional
+            program, arena, unit_node_id, int_width, real_width, source_path,
+            parent_optional=optional, finit_local_zero=finit_local_zero,
         )
     )
     if return_name is not None:
@@ -879,6 +901,7 @@ def lower_bound_internal_lambdas(
     source_path: str,
     *,
     parent_optional: OptionalBindings | None = None,
+    finit_local_zero: bool = False,
 ) -> list[CppStatement]:
     """Lower internal CONTAINS procedures as capturing C++ lambdas."""
     from src.cpp_ir.nodes import CppLambda
@@ -1021,11 +1044,19 @@ def lower_bound_internal_lambdas(
 
     fwd_decls: list[CppStatement] = []
     defs: list[CppStatement] = []
+    grouped_fwd: dict[str, list[tuple[GuardID, CppStatement]]] = {}
+    grouped_defs: dict[str, list[tuple[GuardID, CppStatement]]] = {}
+    lam_order: list[str] = []
     for cid, proc in ordered_entries:
         fn = lower_bound_procedure(
-            program, arena, cid, proc, int_width, real_width, source_path, parent_optional=parent_optional
+            program, arena, cid, proc, int_width, real_width, source_path,
+            parent_optional=parent_optional, finit_local_zero=finit_local_zero,
         )
         lname = program.single_name_for(proc.procedure).emitted_name
+        if lname not in grouped_defs:
+            lam_order.append(lname)
+            grouped_defs[lname] = []
+            grouped_fwd[lname] = []
         use_std_fn = bool(proc.is_recursive_internal or cid in need_fwd)
         if use_std_fn:
             fwd_lam = CppLambda(
@@ -1037,18 +1068,7 @@ def lower_bound_internal_lambdas(
                 is_recursive=True,
                 declare_only=True,
             )
-            if proc.guard != arena.true():
-                from src.lowering.bound_guards import guarded_statements
-                fwd_decls.extend(
-                    guarded_statements(
-                        program,
-                        arena,
-                        arena.true(),
-                        [(proc.guard, [fwd_lam]), (arena.not_(proc.guard), [])],
-                    )
-                )
-            else:
-                fwd_decls.append(fwd_lam)
+            grouped_fwd[lname].append((proc.guard, fwd_lam))
         lam = CppLambda(
             name=lname,
             params=fn.params,
@@ -1058,18 +1078,21 @@ def lower_bound_internal_lambdas(
             is_recursive=use_std_fn,
             declare_only=False,
         )
-        if proc.guard != arena.true():
+        grouped_defs[lname].append((proc.guard, lam))
+    for lname in lam_order:
+        for grp, dest in ((grouped_fwd[lname], fwd_decls), (grouped_defs[lname], defs)):
+            if not grp:
+                continue
+            if len(grp) == 1 and grp[0][0] == arena.true():
+                dest.append(grp[0][1])
+                continue
             from src.lowering.bound_guards import guarded_statements
-            defs.extend(
-                guarded_statements(
-                    program,
-                    arena,
-                    arena.true(),
-                    [(proc.guard, [lam]), (arena.not_(proc.guard), [])],
-                )
-            )
-        else:
-            defs.append(lam)
+            arms = [(g, [st]) for g, st in grp]
+            cov = arena.or_(*(g for g, _ in grp))
+            rem = arena.and_(arena.true(), arena.not_(cov))
+            if arena.satisfiable(rem) is not Proof.NO:
+                arms.append((rem, []))
+            dest.extend(guarded_statements(program, arena, arena.true(), arms))
     needs_proc_scope = any(
         isinstance(op_p, CallPlan)
         and any(

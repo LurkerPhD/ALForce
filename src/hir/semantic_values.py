@@ -745,3 +745,13 @@ class InvalidSubdomainRecord:
     status: ConfigDomainStatus
     reason: str
     candidate_entities: tuple[EntityID, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class FileCompileOptions:
+    """Per-file compiler options propagated onto SemanticBuilder and BoundProgram."""
+
+    int_width: int = 4
+    real_width: int = 4
+    fno_automatic: bool = False
+    finit_local_zero: bool = False

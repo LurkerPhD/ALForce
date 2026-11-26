@@ -501,8 +501,6 @@ class StorageLifecyclePlanPass(Pass):
             return PassResult.failure(dc, partial_output=input_data)
 
         arena: GuardArena = builder.guard_arena()
-        int_w = int(ctx.int_width)
-        real_w = int(ctx.real_width)
 
         layouts_by_tid: dict[TypeID, TypeLayout] = {}
         for dt in _topo_sort_derived_types(builder, builder.derived_types(), dc):
@@ -584,6 +582,7 @@ class StorageLifecyclePlanPass(Pass):
                     act_g = arena.and_(cg, mem.guard)
                     if arena.satisfiable(act_g) is Proof.NO:
                         continue
+                    dt_opts = builder.file_compile_options(dt.scope_id.file_id)
                     resolved = _resolve_decl_size_align_cases(
                         arena,
                         act_g,
@@ -591,8 +590,8 @@ class StorageLifecyclePlanPass(Pass):
                         m_decl.type,
                         m_decl.shape,
                         layouts_by_tid,
-                        int_w,
-                        real_w,
+                        dt_opts.int_width,
+                        dt_opts.real_width,
                         role_allows_dynamic=lambda _r: False,
                     )
                     if resolved is None:
@@ -800,6 +799,7 @@ class StorageLifecyclePlanPass(Pass):
                     and _sk in (ScopeKind.PROCEDURE, ScopeKind.BLOCK)
                 )
 
+            ent_opts = builder.file_compile_options(eid.scope.file_id)
             resolved_ent = _resolve_decl_size_align_cases(
                 arena,
                 bdecl.guard,
@@ -807,8 +807,8 @@ class StorageLifecyclePlanPass(Pass):
                 bdecl.type,
                 bdecl.shape,
                 layouts_by_tid,
-                int_w,
-                real_w,
+                ent_opts.int_width,
+                ent_opts.real_width,
                 role_allows_dynamic=_role_allows_dynamic,
             )
             if resolved_ent is None:
@@ -894,7 +894,8 @@ class StorageLifecyclePlanPass(Pass):
                         ok_eq = False
                         break
                     bdecl_i, _sz_i, _al_i = ent_layout_info[eid_opt]
-                    esz_i = _elem_byte_size_from_decl(bdecl_i, layouts_by_tid, int_w, real_w)
+                    eq_opts = builder.file_compile_options(eid_opt.scope.file_id)
+                    esz_i = _elem_byte_size_from_decl(bdecl_i, layouts_by_tid, eq_opts.int_width, eq_opts.real_width)
                     if esz_i is None:
                         dc.error(
                             "E_STORAGE_LAYOUT",
@@ -997,7 +998,8 @@ class StorageLifecyclePlanPass(Pass):
                         else:
                             cb_member_guards[meid] = arena.or_(cb_member_guards[meid], m_guard)
                         cb_member_offset_cases[meid].append(GuardedCase(m_guard, m_off, ()))
-                        esz_m = _elem_byte_size_from_decl(bdecl_m, layouts_by_tid, int_w, real_w) or m_size
+                        cb_m_opts = builder.file_compile_options(meid.scope.file_id)
+                        esz_m = _elem_byte_size_from_decl(bdecl_m, layouts_by_tid, cb_m_opts.int_width, cb_m_opts.real_width) or m_size
                         cb_inits.extend(
                             _adjusted_entity_data_actions(builder, arena, meid, bdecl_m, m_off, esz_m)
                         )
@@ -1095,7 +1097,8 @@ class StorageLifecyclePlanPass(Pass):
                                 alias_anchor=meid,
                             )
                         )
-                        esz_e = _elem_byte_size_from_decl(bdecl_e, layouts_by_tid, int_w, real_w) or e_size
+                        cb_e_opts = builder.file_compile_options(eq_eid.scope.file_id)
+                        esz_e = _elem_byte_size_from_decl(bdecl_e, layouts_by_tid, cb_e_opts.int_width, cb_e_opts.real_width) or e_size
                         cb_inits.extend(
                             _adjusted_entity_data_actions(builder, arena, eq_eid, bdecl_e, eq_off, esz_e)
                         )
@@ -1191,7 +1194,8 @@ class StorageLifecyclePlanPass(Pass):
                             alias_anchor=NoAliasAnchor() if e_mem == anchor_eid else anchor_eid,
                         )
                     )
-                    esz_e = _elem_byte_size_from_decl(bdecl_e, layouts_by_tid, int_w, real_w) or e_size
+                    eq_e_opts = builder.file_compile_options(e_mem.scope.file_id)
+                    esz_e = _elem_byte_size_from_decl(bdecl_e, layouts_by_tid, eq_e_opts.int_width, eq_e_opts.real_width) or e_size
                     eq_inits.extend(
                         _adjusted_entity_data_actions(builder, arena, e_mem, bdecl_e, e_off, esz_e)
                     )

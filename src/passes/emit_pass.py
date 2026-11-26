@@ -35,10 +35,10 @@ class EmitPass(Pass):
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         cpp_units = ctx._cpp_units
         emitted = {}
-        file_id_by_source = {
-            hu.source_file: hu.file_id
-            for hu in getattr(ctx, 'hir_units', [])
-        }
+        file_id_by_source = dict(getattr(ctx, "source_flag_ids_by_path", None) or {})
+        for hu in getattr(ctx, 'hir_units', []):
+            if hu.source_file and hu.source_file not in file_id_by_source:
+                file_id_by_source[hu.source_file] = hu.file_id
 
         # Whether the conversion session (all units of this pipeline run,
         # i.e. the whole executable in the alforce test/build flow) converted

@@ -2574,7 +2574,11 @@ inline std::size_t mold_elem_bytes(const M& mold) {
         (void)mold;
         return std::extent_v<M> - 1;
     } else if constexpr (is_fstring_like<std::decay_t<E>>::value) {
-        return char_array_elem_len(mold);
+        if constexpr (std::is_same_v<std::decay_t<M>, fortran_char>) {
+            return mold.size();
+        } else {
+            return char_array_elem_len(mold);
+        }
     } else {
         (void)mold;
         return sizeof(E);
@@ -2674,7 +2678,15 @@ inline std::string transfer_bits(const char (&v)[N]) {
 // ``count() * LEN`` characters — its ``capacity()`` is the element LENGTH.
 inline std::string transfer_bits(const fstrs_view& v) {
     if (!v.data()) return std::string();
-    return std::string(v.data(), v.count() * v.size());
+    std::string out;
+    const int n = static_cast<int>(v.count());
+    const std::size_t el = v.size();
+    out.reserve(static_cast<std::size_t>(n) * el);
+    for (int i = 0; i < n; ++i) {
+        auto e = v.flat_elem(i);
+        if (e.data()) out.append(e.data(), e.size());
+    }
+    return out;
 }
 
 // An UNLIMITED-POLYMORPHIC value: the bytes of its DYNAMIC value, which only
@@ -2789,6 +2801,17 @@ template<typename T, std::size_t N, typename S, std::enable_if_t<
 inline arr<fstring<N>, 1> transfer(const T& src, const fstring<N>& mold,
                                    S size) {
     return tr_detail::make_array_result<fstring<N>>(
+        transfer_bits(src), mold, static_cast<long long>(size));
+}
+
+template<typename T, typename M, typename S, std::enable_if_t<
+    (std::is_same_v<std::decay_t<M>, fstring_view>
+     || std::is_same_v<std::decay_t<M>, fstring_dyn>
+     || std::is_same_v<std::decay_t<M>, fortran_char>
+     || std::is_same_v<std::decay_t<M>, std::string>)
+    && std::is_integral_v<S>, int> = 0>
+inline arr<fstring_dyn, 1> transfer(const T& src, const M& mold, S size) {
+    return tr_detail::make_array_result<fstring_dyn>(
         transfer_bits(src), mold, static_cast<long long>(size));
 }
 

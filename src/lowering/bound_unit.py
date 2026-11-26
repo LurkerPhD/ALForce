@@ -116,11 +116,23 @@ def lower_bound_program(
     """Lower all root PROGRAM units in a sealed BoundProgram into CppTranslationUnits."""
     program = emit_ctx.bound_program
     arena = GuardArena.from_snapshot(program.guard_domain)
-    by_file: dict[FileID, list[NodeID]] = {}
-    for root_node in program.root_nodes():
-        by_file.setdefault(root_node.node_id.origin.file_id, []).append(root_node.node_id)
-
     external_file_set = frozenset(program.external_file_ids)
+    default_int_width = int_width
+    default_real_width = real_width
+    by_path: dict[str, tuple[FileID, set[FileID], list[NodeID]]] = {}
+    ext_by_file: dict[FileID, list[NodeID]] = {}
+    for root_node in program.root_nodes():
+        fid = root_node.node_id.origin.file_id
+        if fid in external_file_set:
+            ext_by_file.setdefault(fid, []).append(root_node.node_id)
+        else:
+            spath = program.source_path(fid)
+            if spath not in by_path:
+                by_path[spath] = (fid, {fid}, [root_node.node_id])
+            else:
+                _pfid, fset, rids = by_path[spath]
+                fset.add(fid)
+                rids.append(root_node.node_id)
     ext_structs: dict[FileID, list[CppStructDef]] = {}
     ext_globals: dict[FileID, list[CppGlobalVar]] = {}
     ext_fwd_decls: dict[FileID, list[str]] = {}
@@ -140,13 +152,22 @@ def lower_bound_program(
 
     units: list[CppTranslationUnit] = []
     # Process external module files first so converted units can inline their externs/structs/fwd_decls.
-    ordered_files = [
-        (fid, rids) for fid, rids in by_file.items() if fid in external_file_set
+    ordered_files: list[tuple[FileID, set[FileID], list[NodeID]]] = [
+        (fid, {fid}, rids) for fid, rids in ext_by_file.items()
     ] + [
-        (fid, rids) for fid, rids in by_file.items() if fid not in external_file_set
+        (fid, fset, rids) for fid, fset, rids in by_path.values()
     ]
-    for file_id, root_ids in ordered_files:
+    for file_id, tu_file_ids, root_ids in ordered_files:
         is_ext_file = file_id in external_file_set
+        fopts = program.compile_options_or_none(file_id)
+        if fopts is not None:
+            int_width = fopts.int_width
+            real_width = fopts.real_width
+            finit_local_zero = fopts.finit_local_zero
+        else:
+            int_width = default_int_width
+            real_width = default_real_width
+            finit_local_zero = False
         source_path = program.source_path(file_id)
         functions: list[CppFunction] = []
         global_vars: list[CppGlobalVar] = []
@@ -156,7 +177,7 @@ def lower_bound_program(
             omp_guards = [
                 bn.source_guard
                 for bn in program.nodes
-                if bn.node_id.origin.file_id == file_id
+                if bn.node_id.origin.file_id in tu_file_ids
                 and bn.syntax.source.syntax_class is SourceSyntaxClass.USESTMT
                 and source_scalar_str(bn.syntax.source, "module_name", "").strip().lower() == "omp_lib"
             ]
@@ -191,7 +212,7 @@ def lower_bound_program(
                     proc_abi_syms.add(p_plan.fixed_abi_name)
             tu_commons: dict[str, str] = {}
             for splan in program.storage:
-                if splan.storage_id.kind is StorageKind.COMMON and splan.owner.file_id == file_id:
+                if splan.storage_id.kind is StorageKind.COMMON and splan.owner.file_id in tu_file_ids:
                     sym = common_abi_symbol(splan.common_block_name)
                     if sym not in proc_abi_syms:
                         tu_commons.setdefault(sym, splan.common_block_name)
@@ -622,6 +643,7 @@ def lower_bound_program(
                         source_path,
                         hoisted_save_entities=hoisted_map,
                         hoisted_equiv_buffers=hoisted_equiv_map,
+                        finit_local_zero=finit_local_zero,
                     )
                 )
                 if proc.entry_entities:
@@ -655,6 +677,7 @@ def lower_bound_program(
                                 entry_plan=ep, entry_index=e_idx, entry_name=ename,
                                 hoisted_save_entities=hoisted_map,
                                 hoisted_equiv_buffers=hoisted_equiv_map,
+                                finit_local_zero=finit_local_zero,
                             )
                         )
                 continue
@@ -666,6 +689,7 @@ def lower_bound_program(
                 unit_name=unit_name,
                 is_function=False,
                 assign_labels=collect_unit_assign_labels(program, unit_syntax),
+                finit_local_zero=finit_local_zero,
             )
             prog_scope = next(
                 (sp.owner for sp in program.storage if sp.owner.owner_node == root_id),
@@ -792,7 +816,8 @@ def lower_bound_program(
                         (arena.and_(export.guard, arena.not_(sf.guard)), []),
                     ]))
             internal_lambdas = lower_bound_internal_lambdas(
-                program, arena, root_id, int_width, real_width, source_path
+                program, arena, root_id, int_width, real_width, source_path,
+                finit_local_zero=finit_local_zero,
             )
             assign_decls: list[CppStatement] = [
                 CppVarDecl(
@@ -817,7 +842,7 @@ def lower_bound_program(
         file_layouts = [
             ly for ly in program.layouts
             if ly.type_id.defining_entity.kind is EntityKind.DERIVED_TYPE
-            and ly.type_id.defining_entity.scope.file_id == file_id
+            and ly.type_id.defining_entity.scope.file_id in tu_file_ids
         ]
         layout_by_tid = {ly.type_id: ly for ly in file_layouts}
         ordered_layouts: list[TypeLayout] = []

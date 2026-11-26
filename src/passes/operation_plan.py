@@ -6,7 +6,7 @@ from dataclasses import replace
 from typing import Any
 
 from src.abi.target import AbiTarget, DEFAULT_TARGET
-from src.intrinsics import FORTRAN_INTRINSIC_TO_C
+from src.intrinsics import FORTRAN_INTRINSIC_TO_C, INTRINSIC_PROCEDURE_SIGNATURES
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import (
     CellKey,
@@ -14,6 +14,7 @@ from src.hir.semantic_builder import (
     SemanticBuilder,
     StageToken,
     WritePlanRecord,
+    flatten_io_group_node_ids,
     interface_type_str_to_expr,
     make_guarded_value,
     source_actual_nodes,
@@ -123,6 +124,7 @@ from src.hir.source_model import (
     SourceChild,
     SourceChoice,
     SourceFieldValueChoice,
+    SourceForm,
     SourceLiteralKindSyntax,
     SourceMappingValue,
     SourceNameSyntax,
@@ -720,6 +722,18 @@ class OperationPlanPass(Pass):
             if act_eid is None:
                 return NoProcedureActual()
             act_decls = builder.bound_declarations(act_eid)
+            is_intr_proc = any(
+                rc.value.intrinsic and not rc.value.external
+                for d in act_decls
+                for rc in d.role.cases
+                if arena.satisfiable(arena.and_(guard, rc.guard)) is not Proof.NO
+            )
+            if is_intr_proc:
+                intr_upper = builder.entity_name(act_eid).upper()
+                if intr_upper in INTRINSIC_PROCEDURE_SIGNATURES:
+                    return ProcedureActualInfo(
+                        ProcedureActualKind.INTRINSIC_PROCEDURE, act_eid, intr_upper, False,
+                    )
             is_dummy_proc = any(
                 rc.value.dummy and rc.value.external
                 for d in act_decls
@@ -832,7 +846,12 @@ class OperationPlanPass(Pass):
             if _inv_rec.status is ConfigDomainStatus.SOURCE_INVALID:
                 invalid_subdomains_by_node.setdefault(_inv_rec.node_id, []).append(_inv_rec.guard)
         entry_proc_by_name: dict[str, EntityID] = {}
+        explicit_proc_entities: set[EntityID] = set()
         for _cand_u in builder.units():
+            if _cand_u.proc_entity_id is not None and (
+                _cand_u.is_module_procedure or _cand_u.is_internal_procedure
+            ):
+                explicit_proc_entities.add(_cand_u.proc_entity_id)
             for _cand_e in _cand_u.entries:
                 entry_proc_by_name.setdefault(_cand_e.name, _cand_e.proc_entity_id)
 
@@ -883,8 +902,13 @@ class OperationPlanPass(Pass):
                             and cand_u_op.parent_scope == call.scope_id
                             and cand_u_op.name == call.callee_name.lower()
                         ):
-                            procedure = builder.procedure_plan_for_scope(cand_u_op.unit_scope)
-                            break
+                            cand_p = builder.procedure_plan_for_scope(cand_u_op.unit_scope)
+                            if cand_p is not None:
+                                ig = arena.and_(call.guard, cand_p.guard)
+                                if arena.satisfiable(ig) is not Proof.NO:
+                                    proc_candidates.append((ig, cand_p))
+                    if proc_candidates:
+                        procedure = proc_candidates[0][1]
                     if procedure is None:
                         res = builder.resolve_name_in_scope(call.scope_id, call.callee_name, call.guard)
                         for rc in res.cases:
@@ -904,9 +928,13 @@ class OperationPlanPass(Pass):
                                     and cand_u_op.parent_scope == walk_op
                                     and cand_u_op.name == call.callee_name.lower()
                                 ):
-                                    procedure = builder.procedure_plan_for_scope(cand_u_op.unit_scope)
-                                    break
-                            if procedure is not None:
+                                    cand_p = builder.procedure_plan_for_scope(cand_u_op.unit_scope)
+                                    if cand_p is not None:
+                                        ig = arena.and_(call.guard, cand_p.guard)
+                                        if arena.satisfiable(ig) is not Proof.NO:
+                                            proc_candidates.append((ig, cand_p))
+                            if proc_candidates:
+                                procedure = proc_candidates[0][1]
                                 break
                             walk_op = builder.parent_scope_of(walk_op)
                     if procedure is None:
@@ -951,6 +979,10 @@ class OperationPlanPass(Pass):
                 "itime",
                 "idate",
                 "get_environment_variable",
+                "date_and_time",
+                "ltime",
+                "gmtime",
+                "second",
             })
             is_intr_sub = call.callee_name.lower() in _INTRINSIC_SUBROUTINES
             if not is_intr_sub and sf_target is None and procedure is None and iface_proc is None:
@@ -1004,6 +1036,13 @@ class OperationPlanPass(Pass):
             ordered: list[SourceActual | None] = [None] * len(formal_names)
             next_pos = 0
             saw_keyword = False
+            allow_abi_mismatch = bool(
+                procedure is not None
+                and procedure.linkage is LinkageKind.FORTRAN_ABI
+                and iface_proc is None
+                and procedure.procedure not in explicit_proc_entities
+                and builder.source_form_for_file(call.scope_id.file_id) is SourceForm.FIXED
+            )
             for actual in actuals:
                 if isinstance(actual.keyword, ActualKeywordToken):
                     saw_keyword = True
@@ -1018,8 +1057,12 @@ class OperationPlanPass(Pass):
                     position = next_pos
                     next_pos += 1
                 if position >= len(ordered):
-                    dc.error("E_CONFLICT", f"too many actual arguments for '{call.callee_name}'")
-                elif ordered[position] is not None:
+                    if allow_abi_mismatch and not saw_keyword:
+                        ordered.extend([None] * (position + 1 - len(ordered)))
+                    else:
+                        dc.error("E_CONFLICT", f"too many actual arguments for '{call.callee_name}'")
+                        continue
+                if ordered[position] is not None:
                     dc.error("E_CONFLICT", f"duplicate actual argument for '{call.callee_name}'")
                 else:
                     ordered[position] = actual
@@ -1027,7 +1070,7 @@ class OperationPlanPass(Pass):
             slot_values: list[GuardedValue[ArgumentPlan]] = []
             bindings: list[ActualBinding] = []
             for position, actual_opt in enumerate(ordered):
-                formal_cases = (formal_groups[position].cases if procedure else ())
+                formal_cases = (formal_groups[position].cases if (procedure and position < len(formal_groups)) else ())
                 iface_dname = (
                     iface_proc.param_names[position]
                     if iface_proc is not None and position < len(iface_proc.param_names)
@@ -1057,14 +1100,14 @@ class OperationPlanPass(Pass):
                     ]
                     if len(proc_candidates) > 1
                     else [(case.guard, case.value) for case in formal_cases]
-                    if procedure else [(call.guard, None)])
+                    if (procedure and formal_cases) else [(call.guard, None)])
                 for formal_guard, formal in alternatives:
                     for actual_node in nodes:
                         active = arena.and_(call.guard, formal_guard,
                                             builder.node_guard(actual_node) if actual_node else call.guard)
                         if arena.satisfiable(active) is Proof.NO:
                             continue
-                        if actual_node is None and formal is not None and not formal.optional:
+                        if actual_node is None and formal is not None and not formal.optional and not (allow_abi_mismatch and not saw_keyword):
                             dc.error("E_CONFLICT", f"missing required argument '{formal_names[position]}'")
                             continue
                         inner_pct_val = unwrap_percent_val_node(builder, actual_node, active) if actual_node else None
@@ -1176,13 +1219,33 @@ class OperationPlanPass(Pass):
                                                     optional_source, bool(role and role.value))
                                                 if not bindings or bindings[-1].dummy_position != position:
                                                     bindings.append(binding)
-                                                definable = bool(bound_ref and not binding.parenthesized and not (
-                                                    role and (role.parameter or role.intent is IntentMode.IN)))
+                                                substr_base_ref = bound_ref
+                                                if is_substring and substr_base_ref is None and actual_syntax is not None:
+                                                    sub_parts_act = source_substring_parts(actual_syntax)
+                                                    if sub_parts_act is not None and sub_parts_act[1] is not None:
+                                                        base_nid: NodeID | None = sub_parts_act[1]
+                                                        while base_nid is not None:
+                                                            b_ref_id = builder.ref_id_for_node(base_nid)
+                                                            if b_ref_id is not None and b_ref_id in references:
+                                                                substr_base_ref = references[b_ref_id]
+                                                                break
+                                                            if builder.has_source_node(base_nid):
+                                                                next_f = source_single_field(builder.source_node(base_nid), "target")
+                                                                base_nid = next_f.node_id if isinstance(next_f, SourceChild) else None
+                                                            else:
+                                                                break
+                                                definable = bool(
+                                                    (substr_base_ref or bound_ref)
+                                                    and not binding.parenthesized
+                                                    and not (role and (role.parameter or role.intent is IntentMode.IN))
+                                                )
                                                 if (formal and dummy_intent in (IntentMode.OUT, IntentMode.INOUT)
                                                         and actual_node and not definable):
                                                     dc.error("E_CONFLICT", f"non-definable argument for '{formal_names[position]}'")
                                                 assumed_shape_actual = (isinstance(actual_shape, ShapeSpec) and any(
                                                     f.value is ShapeForm.ASSUMED_SHAPE for f in actual_shape.form.cases))
+                                                assumed_rank_actual = (isinstance(actual_shape, ShapeSpec) and any(
+                                                    f.value is ShapeForm.ASSUMED_RANK for f in actual_shape.form.cases))
                                                 actual_is_assumed_size_val = (
                                                     actual_tag == "Identifier"
                                                     and not parenthesized
@@ -1209,6 +1272,7 @@ class OperationPlanPass(Pass):
                                                 )
                                                 descriptor = (
                                                     assumed_shape_actual
+                                                    or assumed_rank_actual
                                                     or (bool(role and role.allocatable) and actual_tag == "Identifier")
                                                     or formal_alloc_or_ptr
                                                 ) and not (actual_is_poly and not dummy_is_poly and not formal_alloc_or_ptr)
@@ -1220,13 +1284,18 @@ class OperationPlanPass(Pass):
                                                 )
                                                 is_section = (
                                                     not is_elem_slot
-                                                    and actual_tag in ("ArrayRef", "FunctionCall")
-                                                    and bound_ref is not None and case_rank > 0
+                                                    and (
+                                                        (actual_tag in ("ArrayRef", "FunctionCall") and bound_ref is not None)
+                                                        or is_substring
+                                                    )
+                                                    and case_rank > 0
                                                 )
                                                 needs_pack = (
                                                     not is_elem_slot
-                                                    and (is_section or assumed_shape_actual)
-                                                    and form is PassingKind.BY_REFERENCE
+                                                    and (
+                                                        ((is_section or assumed_shape_actual) and form is PassingKind.BY_REFERENCE)
+                                                        or (is_substring and case_rank > 0)
+                                                    )
                                                 )
                                                 copy_out = bool(needs_pack and definable and dummy_intent is not IntentMode.IN)
                                                 steps = ((AdaptationKind.COPY_IN, AdaptationKind.COPY_OUT) if copy_out else
@@ -1235,10 +1304,18 @@ class OperationPlanPass(Pass):
                                                             PresenceRule.OPTIONAL_FORWARD if isinstance(optional_source, EntityID) else
                                                             PresenceRule.OPTIONAL_PRESENCE if formal and formal.optional else
                                                             PresenceRule.REQUIRED)
-                                                char_actual = (isinstance(guarded_actual_type, IntrinsicTypeExpr)
-                                                               and guarded_actual_type.category is IntrinsicCategory.CHARACTER)
+                                                is_hollerith_actual = (
+                                                    actual_syntax is not None
+                                                    and actual_tag == "Literal"
+                                                    and source_scalar_str(actual_syntax, "lit_type").strip().upper() == "HOLLERITH"
+                                                )
                                                 char_dummy = (isinstance(guarded_dummy_type, IntrinsicTypeExpr)
                                                               and guarded_dummy_type.category is IntrinsicCategory.CHARACTER)
+                                                char_actual = (
+                                                    isinstance(guarded_actual_type, IntrinsicTypeExpr)
+                                                    and guarded_actual_type.category is IntrinsicCategory.CHARACTER
+                                                    and not (is_hollerith_actual and formal and not char_dummy)
+                                                )
                                                 conversion = (ConversionKind.NUMERIC if sf_target is not None
                                                               and guarded_actual_type != guarded_dummy_type else ConversionKind.NONE)
                                                 actual_len = (guarded_actual_type.character_length
@@ -1269,7 +1346,7 @@ class OperationPlanPass(Pass):
                                                         False
                                                         if (procedure is not None and procedure.linkage is LinkageKind.BIND_C)
                                                         or (iface_proc is not None and (iface_proc.is_bind_c or iface_proc.bind_c_name or iface_proc.bind_c_params))
-                                                        else (char_dummy if formal else char_actual)
+                                                        else (char_dummy if formal else (char_actual and not is_hollerith_actual))
                                                     ),
                                                     needs_char_pad_temp=needs_pad,
                                                     actual_is_section=is_section,
@@ -2043,44 +2120,49 @@ class OperationPlanPass(Pass):
                                     break
 
                 user_call_nodes = user_call_nodes_by_scope.get(unit.unit_scope, set())
+                has_internal_file = (
+                    isinstance(source_single_field(stmt, "internal_file"), SourceChild)
+                    or bool(source_scalar_str(stmt, "internal_file"))
+                )
+                flat_io_children = flatten_io_group_node_ids(
+                    source_field(stmt, "io_list"),
+                    lambda nid: builder.source_node(nid) if builder.has_source_node(nid) else None,
+                    lambda nid: (
+                        (se := builder.solved_expr(nid)) is not None and se.const_value is not None
+                    ),
+                )
 
-                def _has_user_proc_call(root_nid: NodeID) -> bool:
-                    stack = [root_nid]
-                    while stack:
-                        cur = stack.pop()
-                        if not builder.has_source_node(cur):
-                            continue
-                        cn = builder.source_node(cur)
-                        ctag = str(cn.node_id.structural_path[1]) if len(cn.node_id.structural_path) > 1 else ""
-                        if ctag == "FunctionCall" and cur in user_call_nodes:
-                            return True
-                        for fld in cn.fields:
-                            for sub in fld.items:
-                                if isinstance(sub, SourceChild):
-                                    stack.append(sub.node_id)
-                                elif isinstance(sub, SourceActual) and hasattr(sub.value, "expression_node"):
-                                    stack.append(sub.value.expression_node)
-                    return False
+                def _is_direct_user_func_call(nid_c: NodeID) -> bool:
+                    if not builder.has_source_node(nid_c):
+                        return False
+                    cn = builder.source_node(nid_c)
+                    ctag = str(cn.node_id.structural_path[1]) if len(cn.node_id.structural_path) > 1 else ""
+                    return ctag == "FunctionCall" and nid_c in user_call_nodes
 
                 item_nodes: list[NodeID] = []
                 io_items: list[GuardedCase[IOItem]] = []
                 item_op_plans: list[PlanID] = []
-                hoisted_indices: list[int] = []
                 is_input_io = io_type == "READ"
-                for idx, item in enumerate(source_field(stmt, "io_list")):
-                    if not isinstance(item, SourceChild):
-                        continue
-                    item_nodes.append(item.node_id)
-                    if not is_input_io and _has_user_proc_call(item.node_id):
-                        hoisted_indices.append(idx)
+                hoisted_indices: list[int] = (
+                    [0]
+                    if (
+                        not is_input_io
+                        and not has_internal_file
+                        and len(flat_io_children) == 1
+                        and _is_direct_user_func_call(flat_io_children[0])
+                    )
+                    else []
+                )
+                for idx, item_nid in enumerate(flat_io_children):
+                    item_nodes.append(item_nid)
                     item_op = PlanID(
-                        OperationID(item.node_id, OperationKind.IO, idx),
+                        OperationID(item_nid, OperationKind.IO, idx),
                         PlanFamily.ACCESS,
                     )
-                    ref_id = builder.ref_id_for_node(item.node_id)
+                    ref_id = builder.ref_id_for_node(item_nid)
                     if ref_id is not None:
                         item_op_id = PlanID(
-                            OperationID(item.node_id, OperationKind.EXPRESSION, 0),
+                            OperationID(item_nid, OperationKind.EXPRESSION, 0),
                             PlanFamily.ACCESS,
                         )
                         item_op_plans.append(item_op_id)

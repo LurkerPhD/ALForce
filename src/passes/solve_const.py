@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import product
 import math
+import struct
 
 from src.abi.names import default_int_type_name, default_real_type_name
 from src.hir.guards import GuardArena, Proof
@@ -14,7 +15,7 @@ from src.hir.semantic_builder import (
     SemanticBuilder,
     source_array_subscripts,
     source_field,
-    source_implied_do_parts,
+    source_implied_do_all_parts,
     source_scalar_bool,
     source_scalar_int,
     source_scalar_str,
@@ -62,6 +63,7 @@ from src.hir.source_model import (
 )
 from src.intrinsics import (
     ARRAY_TRANSFORM_DUMMY_NAMES,
+    ELEMENTAL_INTRINSICS,
     KEYWORD_DUMMY_ORDER,
     intrinsic_module_kind,
 )
@@ -82,12 +84,16 @@ from src.passes.solve_array_const import (
     eval_cshift_const,
     eval_dot_product_const,
     eval_eoshift_const,
+    eval_findloc_const,
     eval_matmul_const,
     eval_merge_const,
+    eval_minmaxloc_const,
     eval_pack_const,
     eval_reduction_const,
     eval_reshape_const,
     eval_spread_const,
+    eval_transfer_bytes_for_const,
+    eval_transfer_const,
     eval_transpose_const,
     eval_unpack_const,
 )
@@ -141,18 +147,19 @@ def collect_node_ref_names(
         return
 
     if tag == "ImpliedDo":
-        ido = source_implied_do_parts(node)
-        if ido is not None:
-            var_name, body_id, start_id, end_id, step_id = ido
+        ido_all = source_implied_do_all_parts(node)
+        if ido_all is not None:
+            var_name, body_ids, start_id, end_id, step_id = ido_all
             for cid in (start_id, end_id, step_id):
                 if cid is not None:
                     collect_node_ref_names(
                         builder, cid, out, seen, local_vars=local_vars, in_array_ctor=False
                     )
             next_locals = (local_vars | {var_name.lower()}) if in_array_ctor else local_vars
-            collect_node_ref_names(
-                builder, body_id, out, seen, local_vars=next_locals, in_array_ctor=in_array_ctor
-            )
+            for body_id in body_ids:
+                collect_node_ref_names(
+                    builder, body_id, out, seen, local_vars=next_locals, in_array_ctor=in_array_ctor
+                )
             return
 
     if node.kind is SourceNodeKind.DESIGNATOR:
@@ -667,8 +674,20 @@ class GuardConstEvaluator:
             out_al: list[tuple[GuardID, int, tuple[OriginID, ...]]] = []
             for pc in pv.cases:
                 ig = self.arena.and_(inter, pc.guard)
-                if self.arena.satisfiable(ig) is not Proof.NO and isinstance(pc.value, str):
+                if self.arena.satisfiable(ig) is Proof.NO:
+                    continue
+                if isinstance(pc.value, str):
                     out_al.append((ig, len(pc.value), (*pc.provenance, arm.origin)))
+                elif isinstance(pc.value, ConstArrayValue):
+                    if pc.value.elements and isinstance(pc.value.elements[0], str):
+                        out_al.append((ig, len(pc.value.elements[0]), (*pc.provenance, arm.origin)))
+                    elif arm.initializer_node is not None:
+                        inits = self.infer_expr_type_under_guard(arm.initializer_node, scope_id, ig)
+                        clen_i = next(
+                            (char_len_value(it) for _g, it, _p in inits if it.category is IntrinsicCategory.CHARACTER),
+                            None,
+                        )
+                        out_al.append((ig, max(0, clen_i) if clen_i is not None else 0, (*pc.provenance, arm.origin)))
             return out_al
         if arm.char_len_expr_node is not None:
             lvals = self.eval_const_under_guard(arm.char_len_expr_node, scope_id, inter)
@@ -906,13 +925,13 @@ class GuardConstEvaluator:
                         return t_elem
             return []
         if tag == "ImpliedDo":
-            ido = source_implied_do_parts(node)
-            if ido is not None:
-                var_name, body_id, _s, _e, _st = ido
+            ido_all = source_implied_do_all_parts(node)
+            if ido_all is not None:
+                var_name, body_ids, _s, _e, _st = ido_all
                 merged_locals = dict(local_types) if local_types else {}
                 merged_locals[var_name.lower()] = make_intrinsic_type(IntrinsicCategory.INTEGER, None)
                 return self.infer_expr_type_under_guard(
-                    body_id, scope_id, active_guard, local_types=merged_locals
+                    body_ids[0], scope_id, active_guard, local_types=merged_locals
                 )
             return []
         if tag == "UnaryOp":
@@ -1098,42 +1117,170 @@ class GuardConstEvaluator:
             "IEEE_SUPPORT_NAN",
             "IEEE_IS_NORMAL",
             "IEEE_SUPPORT_DATATYPE",
+            "BGE",
+            "BGT",
+            "BLE",
+            "BLT",
+            "LGE",
+            "LGT",
+            "LLE",
+            "LLT",
+            "IS_CONTIGUOUS",
+            "IS_IOSTAT_END",
+            "IS_IOSTAT_EOR",
+            "PARITY",
         ):
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.LOGICAL, None), (origin,))]
-        if fn_name == "ETIME" or fn_name == "SECOND":
+        if fn_name in ("ETIME", "SECOND", "RAND", "AMOD", "AMAX0", "AMIN0", "ALGAMA"):
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.REAL, 4), (origin,))]
-        if fn_name == "DSECND":
+        if fn_name in (
+            "DSECND",
+            "DFLOAT",
+            "DREAL",
+            "DDIM",
+            "DSIGN",
+            "DINT",
+            "DNINT",
+            "DACOS",
+            "DASIN",
+            "DATAN",
+            "DATAN2",
+            "DCOSH",
+            "DSINH",
+            "DTANH",
+            "DACOSH",
+            "DASINH",
+            "DATANH",
+            "DGAMMA",
+            "DLGAMA",
+            "DMOD",
+            "ZABS",
+        ):
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.REAL, 8), (origin,))]
-        if fn_name in ("C_SIZEOF", "SIZEOF", "C_LOC", "C_FUNLOC", "LOC"):
+        if fn_name in ("CDCOS", "CDEXP", "CDLOG", "CDSIN", "CDSQRT", "ZCOS", "ZEXP", "ZLOG", "ZSIN", "ZSQRT"):
+            return [(active_guard, make_intrinsic_type(IntrinsicCategory.COMPLEX, 8), (origin,))]
+        if fn_name == "INT1":
+            return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, 1), (origin,))]
+        if fn_name == "INT2":
+            return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, 2), (origin,))]
+        if fn_name == "INT4":
+            return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, 4), (origin,))]
+        if fn_name in ("C_SIZEOF", "SIZEOF", "C_LOC", "C_FUNLOC", "LOC", "INT8", "MCLOCK8"):
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, 8), (origin,))]
-        if fn_name == "STORAGE_SIZE":
+        if fn_name in (
+            "STORAGE_SIZE",
+            "COMMAND_ARGUMENT_COUNT",
+            "IARGC",
+            "MCLOCK",
+            "IDIM",
+            "ISIGN",
+            "IDNINT",
+            "LNBLNK",
+            "EXPONENT",
+            "MAX1",
+            "MIN1",
+            "IRAND",
+        ):
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, None), (origin,))]
-        if fn_name in ("HYPOT", "ERFC_SCALED", "BESSEL_J0", "BESSEL_J1", "BESSEL_Y0", "BESSEL_Y1"):
+        if fn_name in ("MASKL", "MASKR", "POPCNT", "POPPAR", "LEADZ", "TRAILZ"):
+            bound_mk, _ = bind_intrinsic_args(actuals, ("i", "kind"))
+            if "kind" in bound_mk:
+                kvals = self.eval_const_under_guard(bound_mk["kind"], scope_id, active_guard)
+                return [
+                    (kg, make_intrinsic_type(IntrinsicCategory.INTEGER, kv), (*kp, origin))
+                    for kg, kv, kp in kvals
+                    if isinstance(kv, int) and not isinstance(kv, bool)
+                ]
+            return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, None), (origin,))]
+        if fn_name in (
+            "HYPOT",
+            "ERFC_SCALED",
+            "BESSEL_J0",
+            "BESSEL_J1",
+            "BESSEL_Y0",
+            "BESSEL_Y1",
+            "BESJ0",
+            "BESJ1",
+            "BESY0",
+            "BESY1",
+        ):
             if actuals:
                 return self.infer_expr_type_under_guard(
                     actuals[0][1], scope_id, active_guard, local_types=local_types
                 )
             return []
-        if fn_name in ("BESSEL_JN", "BESSEL_YN"):
-            x_idx = 1 if len(actuals) >= 2 else 0
+        if fn_name in ("BESSEL_JN", "BESSEL_YN", "BESJN", "BESYN"):
+            x_idx = 2 if len(actuals) >= 3 and fn_name in ("BESSEL_JN", "BESSEL_YN") else (1 if len(actuals) >= 2 else 0)
             if actuals:
                 return self.infer_expr_type_under_guard(
                     actuals[x_idx][1], scope_id, active_guard, local_types=local_types
                 )
             return []
+        if fn_name == "NORM2":
+            if actuals:
+                acases = self.infer_expr_type_under_guard(
+                    actuals[0][1], scope_id, active_guard, local_types=local_types
+                )
+                return [
+                    (
+                        ag,
+                        make_intrinsic_type(
+                            IntrinsicCategory.REAL,
+                            None
+                            if isinstance(at.kind, DefaultKind)
+                            else effective_width(at, self.int_w, self.real_w),
+                        )
+                        if at.category is IntrinsicCategory.COMPLEX
+                        else at,
+                        (*ap, origin),
+                    )
+                    for ag, at, ap in acases
+                ]
+            return [(active_guard, make_intrinsic_type(IntrinsicCategory.REAL, None), (origin,))]
+        if fn_name in ("AND", "OR", "XOR", "IAND", "IOR", "IEOR"):
+            if len(actuals) >= 2:
+                t0s = self.infer_expr_type_under_guard(actuals[0][1], scope_id, active_guard, local_types=local_types)
+                t1s = self.infer_expr_type_under_guard(actuals[1][1], scope_id, active_guard, local_types=local_types)
+                out_bit: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
+                for g0, ty0, p0 in t0s:
+                    for g1, ty1, p1 in t1s:
+                        ig = self.arena.and_(g0, g1)
+                        if self.arena.satisfiable(ig) is Proof.NO:
+                            continue
+                        if fn_name in ("AND", "OR", "XOR") and ty0.category is IntrinsicCategory.LOGICAL and ty1.category is IntrinsicCategory.LOGICAL:
+                            w_l = (
+                                None
+                                if isinstance(ty0.kind, DefaultKind) and isinstance(ty1.kind, DefaultKind)
+                                else max(effective_width(ty0, self.int_w, self.real_w), effective_width(ty1, self.int_w, self.real_w))
+                            )
+                            out_bit.append((ig, make_intrinsic_type(IntrinsicCategory.LOGICAL, w_l), (*p0, *p1, origin)))
+                            continue
+                        pt = promote_numeric(ty0, ty1, self.int_w, self.real_w)
+                        out_bit.append((
+                            ig,
+                            pt if pt is not None else make_intrinsic_type(IntrinsicCategory.INTEGER, None),
+                            (*p0, *p1, origin),
+                        ))
+                if out_bit:
+                    return out_bit
+            return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, None), (origin,))]
         if fn_name == "TRANSFER":
             if len(actuals) >= 2:
                 return self.infer_expr_type_under_guard(
                     actuals[1][1], scope_id, active_guard, local_types=local_types
                 )
             return []
-        if fn_name in ("SIZE", "SHAPE", "LBOUND", "UBOUND", "COUNT", "MAXLOC", "MINLOC", "RANK"):
-            if fn_name in ("SIZE", "LBOUND", "UBOUND", "COUNT", "SHAPE"):
+        if fn_name in ("SIZE", "SHAPE", "LBOUND", "UBOUND", "COUNT", "MAXLOC", "MINLOC", "FINDLOC", "RANK"):
+            if fn_name in ("SIZE", "LBOUND", "UBOUND", "COUNT", "SHAPE", "MAXLOC", "MINLOC", "FINDLOC"):
                 pnames = (
                     ("array", "dim", "kind")
                     if fn_name in ("SIZE", "LBOUND", "UBOUND")
                     else ("mask", "dim", "kind")
                     if fn_name == "COUNT"
+                    else ("array", "value", "dim", "mask", "kind", "back")
+                    if fn_name == "FINDLOC"
+                    else ("array", "dim", "mask", "kind", "back")
+                    if fn_name in ("MAXLOC", "MINLOC")
                     else ("source", "kind")
                 )
                 bound_i, _ = bind_intrinsic_args(actuals, pnames)
@@ -1174,6 +1321,9 @@ class GuardConstEvaluator:
             "PRODUCT",
             "MINVAL",
             "MAXVAL",
+            "IALL",
+            "IANY",
+            "IPARITY",
             "RESHAPE",
             "TRANSPOSE",
             "PACK",
@@ -1199,7 +1349,29 @@ class GuardConstEvaluator:
                     src_node, scope_id, active_guard, local_types=local_types
                 )
             return []
-        if fn_name in ("SQRT", "DSQRT", "CSQRT", "EXP", "DEXP", "CEXP", "LOG", "ALOG", "DLOG", "CLOG", "LOG10", "ALOG10", "DLOG10", "SIN", "DSIN", "CSIN", "COS", "DCOS", "CCOS", "TAN", "DTAN", "ASIN", "ACOS", "ATAN", "ATAN2", "SINH", "COSH", "TANH"):
+        if fn_name in ("AINT", "ANINT"):
+            bound_an, _ = bind_intrinsic_args(actuals, ("a", "kind"))
+            if "kind" in bound_an:
+                kvals = self.eval_const_under_guard(bound_an["kind"], scope_id, active_guard)
+                if kvals:
+                    return [
+                        (kg, make_intrinsic_type(IntrinsicCategory.REAL, kv), (*kp, origin))
+                        for kg, kv, kp in kvals
+                        if isinstance(kv, int) and not isinstance(kv, bool)
+                    ]
+            if actuals:
+                return self.infer_expr_type_under_guard(
+                    actuals[0][1], scope_id, active_guard, local_types=local_types
+                )
+            return [(active_guard, make_intrinsic_type(IntrinsicCategory.REAL, None), (origin,))]
+        if fn_name in (
+            "SQRT", "DSQRT", "CSQRT", "EXP", "DEXP", "CEXP", "LOG", "ALOG", "DLOG", "CLOG",
+            "LOG10", "ALOG10", "DLOG10", "SIN", "DSIN", "CSIN", "COS", "DCOS", "CCOS",
+            "TAN", "DTAN", "ASIN", "ACOS", "ATAN", "ATAN2", "SINH", "COSH", "TANH",
+            "ASINH", "ACOSH", "ATANH", "SIND", "COSD", "TAND", "ATAND", "ATAN2D",
+            "ERF", "ERFC", "GAMMA", "LGAMMA", "LOG_GAMMA",
+            "FRACTION", "NEAREST", "RRSPACING", "SCALE", "SET_EXPONENT", "SPACING",
+        ):
             if actuals:
                 acases = self.infer_expr_type_under_guard(
                     actuals[0][1], scope_id, active_guard, local_types=local_types
@@ -1253,7 +1425,22 @@ class GuardConstEvaluator:
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, None), (origin,))]
         if fn_name in ("CHAR", "ACHAR", "NEW_LINE"):
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.CHARACTER, None, 1), (origin,))]
-        if fn_name in ("TRIM", "ADJUSTL", "ADJUSTR", "REPEAT"):
+        if fn_name == "TRIM":
+            bound_tm, _ = bind_intrinsic_args(actuals, ("string",))
+            if "string" in bound_tm:
+                sc = self.eval_const_under_guard(bound_tm["string"], scope_id, active_guard)
+                out_tm: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
+                for sg, sv, sp in sc:
+                    if isinstance(sv, str):
+                        out_tm.append((
+                            sg,
+                            make_intrinsic_type(IntrinsicCategory.CHARACTER, None, len(sv.rstrip(" "))),
+                            (*sp, origin),
+                        ))
+                if out_tm:
+                    return out_tm
+            return [(active_guard, make_intrinsic_type(IntrinsicCategory.CHARACTER, None, None), (origin,))]
+        if fn_name in ("ADJUSTL", "ADJUSTR", "REPEAT"):
             bound, _ = bind_intrinsic_args(actuals, ("string", "ncopies"))
             if fn_name == "REPEAT" and "string" in bound and "ncopies" in bound:
                 sc = self.eval_const_under_guard(bound["string"], scope_id, active_guard)
@@ -1277,7 +1464,9 @@ class GuardConstEvaluator:
                     if out_rep:
                         return out_rep
             if "string" in bound:
-                return self.infer_expr_type_under_guard(bound["string"], scope_id, active_guard)
+                return self.infer_expr_type_under_guard(
+                    bound["string"], scope_id, active_guard, local_types=local_types
+                )
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.CHARACTER, None), (origin,))]
         if fn_name in ("DBLE", "DPROD"):
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.REAL, KIND_DOUBLE), (origin,))]
@@ -1309,9 +1498,32 @@ class GuardConstEvaluator:
                 if out_rl:
                     return out_rl
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.REAL, None), (origin,))]
-        if fn_name == "DCMPLX":
-            return [(active_guard, make_intrinsic_type(IntrinsicCategory.COMPLEX, KIND_DOUBLE), (origin,))]
-        if fn_name == "CMPLX":
+        if fn_name in ("CMPLX", "DCMPLX", "COMPLEX"):
+            if fn_name == "DCMPLX":
+                return [(active_guard, make_intrinsic_type(IntrinsicCategory.COMPLEX, KIND_DOUBLE), (origin,))]
+            if fn_name == "COMPLEX" and actuals:
+                t0s = self.infer_expr_type_under_guard(actuals[0][1], scope_id, active_guard, local_types=local_types)
+                t1s = (
+                    self.infer_expr_type_under_guard(actuals[1][1], scope_id, active_guard, local_types=local_types)
+                    if len(actuals) >= 2
+                    else t0s
+                )
+                out_cx_t: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
+                for g0, ty0, p0 in t0s:
+                    for g1, ty1, p1 in t1s:
+                        ig = self.arena.and_(g0, g1)
+                        if self.arena.satisfiable(ig) is Proof.NO:
+                            continue
+                        pt = promote_numeric(ty0, ty1, self.int_w, self.real_w)
+                        kw_c = (
+                            None
+                            if pt is None or isinstance(pt.kind, DefaultKind)
+                            else effective_width(pt, self.int_w, self.real_w)
+                        )
+                        out_cx_t.append((ig, make_intrinsic_type(IntrinsicCategory.COMPLEX, kw_c), (*p0, *p1, origin)))
+                if out_cx_t:
+                    return out_cx_t
+                return [(active_guard, make_intrinsic_type(IntrinsicCategory.COMPLEX, None), (origin,))]
             bound, _ = bind_intrinsic_args(actuals, ("x", "y", "kind"))
             if "kind" in bound:
                 kvals = self.eval_const_under_guard(bound["kind"], scope_id, active_guard)
@@ -1321,7 +1533,7 @@ class GuardConstEvaluator:
                     if isinstance(kv, int) and not isinstance(kv, bool)
                 ]
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.COMPLEX, None), (origin,))]
-        if fn_name in ("AIMAG", "DIMAG"):
+        if fn_name in ("AIMAG", "DIMAG", "IMAG"):
             if actuals:
                 acases = self.infer_expr_type_under_guard(actuals[0][1], scope_id, active_guard)
                 return [
@@ -1346,7 +1558,9 @@ class GuardConstEvaluator:
             if fn_name == "DCONJG":
                 return [(active_guard, make_intrinsic_type(IntrinsicCategory.COMPLEX, KIND_DOUBLE), (origin,))]
             if actuals:
-                return self.infer_expr_type_under_guard(actuals[0][1], scope_id, active_guard)
+                return self.infer_expr_type_under_guard(
+                    actuals[0][1], scope_id, active_guard, local_types=local_types
+                )
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.COMPLEX, None), (origin,))]
         if fn_name in ("ABS", "IABS", "DABS", "CABS", "CDABS"):
             if fn_name == "IABS":
@@ -1356,7 +1570,9 @@ class GuardConstEvaluator:
             if fn_name == "CABS":
                 return [(active_guard, make_intrinsic_type(IntrinsicCategory.REAL, 4), (origin,))]
             if actuals:
-                acases = self.infer_expr_type_under_guard(actuals[0][1], scope_id, active_guard)
+                acases = self.infer_expr_type_under_guard(
+                    actuals[0][1], scope_id, active_guard, local_types=local_types
+                )
                 return [
                     (
                         ag,
@@ -1381,9 +1597,13 @@ class GuardConstEvaluator:
             arg_nodes = [a[1] for a in (actuals[:2] if fn_name == "MERGE" else actuals)]
             if not arg_nodes:
                 return []
-            cur = self.infer_expr_type_under_guard(arg_nodes[0], scope_id, active_guard)
+            cur = self.infer_expr_type_under_guard(
+                arg_nodes[0], scope_id, active_guard, local_types=local_types
+            )
             for nxt in arg_nodes[1:]:
-                next_types = self.infer_expr_type_under_guard(nxt, scope_id, active_guard)
+                next_types = self.infer_expr_type_under_guard(
+                    nxt, scope_id, active_guard, local_types=local_types
+                )
                 merged: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
                 for cur_g, cur_t, cur_p in cur:
                     for nxt_g, nxt_t, nxt_p in next_types:
@@ -1458,6 +1678,7 @@ class GuardConstEvaluator:
         node = self.builder.source_node(node_id)
         st = node.node_id.structural_path
         tag = str(st[1]) if len(st) > 1 else ""
+        is_paren_shape = source_scalar_bool(node, "parenthesized", False)
         if tag == "Identifier":
             raw = (source_scalar_str(node, "name") or source_scalar_str(node, "base_name")).strip().lower()
             arms = self.decls_by_key.get((scope_id, raw), ())
@@ -1511,12 +1732,60 @@ class GuardConstEvaluator:
                                 )
                                 for dim, lb_v in zip(case.value.dimensions, lbs)
                             )
-                            eff_lbs = tuple(
-                                1 if ex == 0 else lb for ex, lb in zip(exts, lbs)
+                            eff_lbs = (
+                                (1,) * len(exts)
+                                if is_paren_shape
+                                else tuple(1 if ex == 0 else lb for ex, lb in zip(exts, lbs))
                             )
                             out_es.append((ig, exts, eff_lbs, (*case.provenance, node.origin)))
                     if out_es:
                         return out_es
+                else:
+                    out_decl_s: list[tuple[GuardID, tuple[int, ...], tuple[int, ...], tuple[OriginID, ...]]] = []
+                    for d_arm in arms:
+                        ig = self.arena.and_(active_guard, d_arm.guard)
+                        if self.arena.satisfiable(ig) is Proof.NO:
+                            continue
+                        if not d_arm.dim_specs:
+                            out_decl_s.append((ig, (), (), (d_arm.origin, node.origin)))
+                            continue
+                        if any(
+                            ds.form_hint in ("assumed_shape", "deferred", "assumed_size")
+                            and not d_arm.is_parameter
+                            for ds in d_arm.dim_specs
+                        ):
+                            continue
+                        exts_l: list[int] = []
+                        lbs_l: list[int] = []
+                        ok_dims = True
+                        for ds in d_arm.dim_specs:
+                            lb_v = 1
+                            if ds.lower_node is not None:
+                                lc = self.eval_const_under_guard(ds.lower_node, scope_id, ig)
+                                if not lc or not isinstance(lc[0][1], int) or isinstance(lc[0][1], bool):
+                                    ok_dims = False
+                                    break
+                                lb_v = lc[0][1]
+                            elif isinstance(ds.lower_scalar, int) and not isinstance(ds.lower_scalar, bool):
+                                lb_v = ds.lower_scalar
+                            if ds.upper_node is not None:
+                                uc = self.eval_const_under_guard(ds.upper_node, scope_id, ig)
+                                if not uc or not isinstance(uc[0][1], int) or isinstance(uc[0][1], bool):
+                                    ok_dims = False
+                                    break
+                                ub_v = uc[0][1]
+                            elif isinstance(ds.upper_scalar, int) and not isinstance(ds.upper_scalar, bool):
+                                ub_v = ds.upper_scalar
+                            else:
+                                ok_dims = False
+                                break
+                            ex_v = max(0, ub_v - lb_v + 1)
+                            exts_l.append(ex_v)
+                            lbs_l.append(1 if (ex_v == 0 or is_paren_shape) else lb_v)
+                        if ok_dims:
+                            out_decl_s.append((ig, tuple(exts_l), tuple(lbs_l), (d_arm.origin, node.origin)))
+                    if out_decl_s:
+                        return out_decl_s
         folded = self.eval_const_under_guard(node_id, scope_id, active_guard)
         out_f: list[tuple[GuardID, tuple[int, ...], tuple[int, ...], tuple[OriginID, ...]]] = []
         for fg, fv, fp in folded:
@@ -1536,7 +1805,18 @@ class GuardConstEvaluator:
         local_env: Mapping[str, ScalarConstValue] | None,
     ) -> list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]]:
         """Lift a scalar intrinsic call element-wise when any operand is a ConstArrayValue."""
-        arg_nodes = tuple(nid for _kw, nid in actuals)
+        if fn_name in ("INDEX", "SCAN", "VERIFY"):
+            sec_key = "substring" if fn_name == "INDEX" else "set"
+            bound_isv, _ = bind_intrinsic_args(actuals, ("string", sec_key, "back", "kind"))
+            if "string" not in bound_isv or sec_key not in bound_isv:
+                return []
+            arg_nodes: tuple[NodeID, ...] = (
+                (bound_isv["string"], bound_isv[sec_key], bound_isv["back"])
+                if "back" in bound_isv
+                else (bound_isv["string"], bound_isv[sec_key])
+            )
+        else:
+            arg_nodes = tuple(nid for _kw, nid in actuals)
         if not arg_nodes:
             return []
         combos = self._cross_eval(arg_nodes, scope_id, active_guard, local_env=local_env)
@@ -1615,14 +1895,86 @@ class GuardConstEvaluator:
             if not isinstance(v0, bool) and isinstance(v0, (int, float)) and float(v0) > 0.0:
                 return math.log10(float(v0))
             return None
-        if fn_name in ("SIN", "DSIN", "COS", "DCOS", "TAN", "DTAN") and len(vals) == 1:
+        if fn_name in ("SIN", "DSIN", "COS", "DCOS", "TAN", "DTAN", "ASIN", "DASIN", "ACOS", "DACOS", "ATAN", "DATAN", "SINH", "DSINH", "COSH", "DCOSH", "TANH", "DTANH") and len(vals) == 1:
             v0 = vals[0]
             if not isinstance(v0, bool) and isinstance(v0, (int, float)):
+                fx = float(v0)
                 if fn_name in ("SIN", "DSIN"):
-                    return math.sin(float(v0))
+                    return math.sin(fx)
                 if fn_name in ("COS", "DCOS"):
-                    return math.cos(float(v0))
-                return math.tan(float(v0))
+                    return math.cos(fx)
+                if fn_name in ("TAN", "DTAN"):
+                    return math.tan(fx)
+                if fn_name in ("ASIN", "DASIN") and -1.0 <= fx <= 1.0:
+                    return math.asin(fx)
+                if fn_name in ("ACOS", "DACOS") and -1.0 <= fx <= 1.0:
+                    return math.acos(fx)
+                if fn_name in ("ATAN", "DATAN"):
+                    return math.atan(fx)
+                if fn_name in ("SINH", "DSINH"):
+                    return math.sinh(fx)
+                if fn_name in ("COSH", "DCOSH"):
+                    return math.cosh(fx)
+                if fn_name in ("TANH", "DTANH"):
+                    return math.tanh(fx)
+            return None
+        if fn_name in ("ATAN2", "DATAN2") or (fn_name == "ATAN" and len(vals) == 2):
+            if len(vals) == 2:
+                v0, v1 = vals[0], vals[1]
+                if not isinstance(v0, bool) and not isinstance(v1, bool) and isinstance(v0, (int, float)) and isinstance(v1, (int, float)):
+                    return math.atan2(float(v0), float(v1))
+            return None
+        if fn_name in ("SIND", "COSD", "TAND", "ATAND") and len(vals) == 1:
+            v0 = vals[0]
+            if not isinstance(v0, bool) and isinstance(v0, (int, float)):
+                fx = float(v0)
+                if fn_name == "ATAND":
+                    return math.degrees(math.atan(fx))
+                rad = math.radians(fx)
+                if fn_name == "SIND":
+                    return math.sin(rad)
+                if fn_name == "COSD":
+                    return math.cos(rad)
+                return math.tan(rad)
+            return None
+        if fn_name in ("MASKL", "MASKR", "POPCNT", "POPPAR", "LEADZ", "TRAILZ") and vals:
+            v0 = vals[0]
+            if isinstance(v0, int) and not isinstance(v0, bool):
+                tcases_m = (
+                    self.infer_call_type_cases(fn_name, actuals, scope_id, active_guard, node.origin)
+                    if fn_name in ("MASKL", "MASKR")
+                    else (
+                        self.infer_expr_type_under_guard(actuals[0][1], scope_id, active_guard)
+                        if actuals
+                        else []
+                    )
+                )
+                bits = (
+                    effective_width(tcases_m[0][1], self.int_w, self.real_w) * 8
+                    if tcases_m
+                    else self.int_w * 8
+                )
+                mask = (1 << bits) - 1
+                sign_bit = 1 << (bits - 1)
+                def _to_s(u: int) -> int:
+                    u &= mask
+                    return u - (1 << bits) if (u & sign_bit) else u
+                if fn_name == "MASKL":
+                    if 0 <= v0 <= bits:
+                        return _to_s(0 if v0 == 0 else ((mask << (bits - v0)) & mask))
+                elif fn_name == "MASKR":
+                    if 0 <= v0 <= bits:
+                        return _to_s((1 << v0) - 1)
+                elif fn_name == "POPCNT":
+                    return (v0 & mask).bit_count()
+                elif fn_name == "POPPAR":
+                    return (v0 & mask).bit_count() & 1
+                elif fn_name == "LEADZ":
+                    u = v0 & mask
+                    return bits if u == 0 else (bits - u.bit_length())
+                elif fn_name == "TRAILZ":
+                    u = v0 & mask
+                    return bits if u == 0 else (u & -u).bit_length() - 1
             return None
         if fn_name in ("ADJUSTL", "ADJUSTR") and len(vals) == 1:
             v0 = vals[0]
@@ -1638,6 +1990,11 @@ class GuardConstEvaluator:
             if isinstance(v0, str):
                 trimmed = v0.rstrip(" ")
                 return len(trimmed) if fn_name == "LEN_TRIM" else trimmed
+            return None
+        if fn_name == "REPEAT" and len(vals) == 2:
+            sv, nv = vals[0], vals[1]
+            if isinstance(sv, str) and isinstance(nv, int) and not isinstance(nv, bool) and nv >= 0:
+                return sv * nv
             return None
         if fn_name in ("CHAR", "ACHAR") and vals:
             v0 = vals[0]
@@ -1670,6 +2027,24 @@ class GuardConstEvaluator:
                 return lv - t * rv
             if isinstance(lv, (int, float)) and isinstance(rv, (int, float)):
                 return math.fmod(float(lv), float(rv))
+        if fn_name in ("INDEX", "SCAN", "VERIFY") and len(vals) in (2, 3):
+            sv, pv = vals[0], vals[1]
+            if isinstance(sv, str) and isinstance(pv, str):
+                back_flag = False
+                if len(vals) == 3:
+                    if not isinstance(vals[2], bool):
+                        return None
+                    back_flag = vals[2]
+                if fn_name == "INDEX":
+                    if pv == "":
+                        return len(sv) + 1 if back_flag else 1
+                    pos0 = sv.rfind(pv) if back_flag else sv.find(pv)
+                    return pos0 + 1 if pos0 >= 0 else 0
+                if fn_name == "SCAN":
+                    idxs = [i + 1 for i, ch in enumerate(sv) if ch in pv]
+                    return (idxs[-1] if back_flag else idxs[0]) if idxs else 0
+                idxs = [i + 1 for i, ch in enumerate(sv) if ch not in pv]
+                return (idxs[-1] if back_flag else idxs[0]) if idxs else 0
         _ = (node, actuals, scope_id, active_guard)
         return None
 
@@ -1786,13 +2161,33 @@ class GuardConstEvaluator:
                 for cg, (mv,), cp in self._cross_eval((bound_tr["matrix"],), scope_id, active_guard, local_env=local_env)
                 if isinstance(mv, ConstArrayValue) and (res_tr := eval_transpose_const(mv)) is not None
             ]
-        if fn_name in ("SUM", "PRODUCT", "MINVAL", "MAXVAL", "ANY", "ALL", "COUNT"):
-            kw_map = KEYWORD_DUMMY_ORDER[fn_name][0]
-            bound_red, _ = bind_intrinsic_args(actuals, kw_map)
-            arr_k = "mask" if fn_name in ("ANY", "ALL", "COUNT") else "array"
+        if fn_name in (
+            "SUM", "PRODUCT", "MINVAL", "MAXVAL", "ANY", "ALL", "COUNT",
+            "IALL", "IANY", "IPARITY", "PARITY", "NORM2",
+        ):
+            rd_names = (
+                ("mask", "dim")
+                if fn_name == "PARITY"
+                else ("array", "dim")
+                if fn_name == "NORM2"
+                else KEYWORD_DUMMY_ORDER[fn_name][0]
+            )
+            bound_red, _ = bind_intrinsic_args(actuals, rd_names)
+            arr_k = "mask" if fn_name in ("ANY", "ALL", "COUNT", "PARITY") else "array"
             if arr_k not in bound_red:
                 return []
-            # Keep distinct order: array_node, optional dim, optional mask (when arr_k != 'mask')
+            if (
+                fn_name in ("SUM", "PRODUCT", "MINVAL", "MAXVAL", "IALL", "IANY", "IPARITY")
+                and "dim" in bound_red
+                and "mask" not in bound_red
+                and not any(kw == "dim" for kw, _ in actuals)
+                and len(actuals) > 1
+                and actuals[1][0] is None
+            ):
+                d_types = self.infer_expr_type_under_guard(bound_red["dim"], scope_id, active_guard)
+                if d_types and d_types[0][1].category is IntrinsicCategory.LOGICAL:
+                    bound_red["mask"] = bound_red["dim"]
+                    del bound_red["dim"]
             eval_keys: list[str] = [arr_k]
             if "dim" in bound_red:
                 eval_keys.append("dim")
@@ -1813,10 +2208,136 @@ class GuardConstEvaluator:
                         continue
                     dim_red_val = dv_raw
                 mv = red_map.get("mask") if arr_k != "mask" else None
-                folded_r = eval_reduction_const(fn_name, av, dim_red_val, mv)
+                el_t_cases = self.infer_expr_type_under_guard(bound_red[arr_k], scope_id, cg)
+                el_t = el_t_cases[0][1] if el_t_cases else None
+                folded_r = eval_reduction_const(
+                    fn_name, av, dim_red_val, mv,
+                    elem_type=el_t, int_w=self.int_w, real_w=self.real_w,
+                )
                 if folded_r is not None:
                     out_red.append((cg, folded_r, (*cp, node.origin)))
             return out_red
+        if fn_name in ("MINLOC", "MAXLOC", "FINDLOC"):
+            rd_loc = KEYWORD_DUMMY_ORDER[fn_name][0]
+            bound_loc, _ = bind_intrinsic_args(actuals, rd_loc)
+            if "array" not in bound_loc or (fn_name == "FINDLOC" and "value" not in bound_loc):
+                return []
+            dim_pos = 2 if fn_name == "FINDLOC" else 1
+            if (
+                "dim" in bound_loc
+                and "mask" not in bound_loc
+                and not any(kw == "dim" for kw, _ in actuals)
+                and len(actuals) > dim_pos
+                and actuals[dim_pos][0] is None
+            ):
+                d_types = self.infer_expr_type_under_guard(bound_loc["dim"], scope_id, active_guard)
+                if d_types and d_types[0][1].category is IntrinsicCategory.LOGICAL:
+                    bound_loc["mask"] = bound_loc["dim"]
+                    del bound_loc["dim"]
+            loc_keys = [k for k in ("array", "value", "dim", "mask", "back") if k in bound_loc]
+            out_loc: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
+            for cg, vals, cp in self._cross_eval(
+                tuple(bound_loc[k] for k in loc_keys), scope_id, active_guard, local_env=local_env
+            ):
+                lmap: dict[str, CONST_VALUE] = dict(zip(loc_keys, vals))
+                av = lmap["array"]
+                if not isinstance(av, ConstArrayValue):
+                    continue
+                dv_raw = lmap.get("dim")
+                dim_lv: int | None = None
+                if dv_raw is not None:
+                    if not isinstance(dv_raw, int) or isinstance(dv_raw, bool):
+                        continue
+                    dim_lv = dv_raw
+                bk_raw = lmap.get("back")
+                back_flag = bool(bk_raw) if isinstance(bk_raw, bool) else False
+                if bk_raw is not None and not isinstance(bk_raw, bool):
+                    continue
+                if fn_name == "FINDLOC":
+                    tgt_v = lmap["value"]
+                    if isinstance(tgt_v, ConstArrayValue):
+                        continue
+                    res_loc = eval_findloc_const(av, tgt_v, dim_lv, lmap.get("mask"), back=back_flag)
+                else:
+                    res_loc = eval_minmaxloc_const(fn_name, av, dim_lv, lmap.get("mask"), back=back_flag)
+                if res_loc is not None:
+                    out_loc.append((cg, res_loc, (*cp, node.origin)))
+            return out_loc
+        if fn_name == "TRANSFER":
+            bound_trf, _ = bind_intrinsic_args(actuals, ("source", "mold", "size"))
+            if "source" not in bound_trf or "mold" not in bound_trf:
+                return []
+            def _eval_tr_raw_bytes(src_nid: NodeID, cg_in: GuardID) -> list[tuple[GuardID, bytes, tuple[OriginID, ...]]]:
+                if self.builder.has_source_node(src_nid):
+                    sn_s = self.builder.source_node(src_nid)
+                    st_s = sn_s.node_id.structural_path
+                    if len(st_s) > 1 and str(st_s[1]) == "FunctionCall":
+                        fn_s = (source_scalar_str(sn_s, "name") or source_scalar_str(sn_s, "base_name")).strip().upper()
+                        if fn_s == "TRANSFER":
+                            in_acts = extract_call_actuals(sn_s)
+                            in_trf, _ = bind_intrinsic_args(in_acts, ("source", "mold", "size"))
+                            if "source" in in_trf and "mold" in in_trf and "size" not in in_trf:
+                                in_mold_tc = self.infer_expr_type_under_guard(in_trf["mold"], scope_id, cg_in)
+                                in_mold_sc = self._eval_entity_shape_cases(in_trf["mold"], scope_id, cg_in)
+                                if in_mold_tc:
+                                    mt_i = in_mold_tc[0][1]
+                                    from src.passes.solve_array_const import _elem_byte_size
+                                    m_sz = _elem_byte_size(mt_i, self.int_w, self.real_w)
+                                    if m_sz is not None:
+                                        is_scalar_mold = not in_mold_sc or len(in_mold_sc[0][1]) == 0
+                                        if is_scalar_mold:
+                                            return [
+                                                (ig, rb[:m_sz].ljust(m_sz, b"\x00"), (*ip, sn_s.origin))
+                                                for ig, rb, ip in _eval_tr_raw_bytes(in_trf["source"], cg_in)
+                                            ]
+                                        return [
+                                            (
+                                                ig,
+                                                rb.ljust(max(1, (len(rb) + m_sz - 1) // m_sz) * m_sz, b"\x00"),
+                                                (*ip, sn_s.origin),
+                                            )
+                                            for ig, rb, ip in _eval_tr_raw_bytes(in_trf["source"], cg_in)
+                                        ]
+                out_rb: list[tuple[GuardID, bytes, tuple[OriginID, ...]]] = []
+                for ig, iv, ip in self.eval_const_under_guard(src_nid, scope_id, cg_in, local_env=local_env):
+                    s_tc = self.infer_expr_type_under_guard(src_nid, scope_id, ig)
+                    packed = eval_transfer_bytes_for_const(iv, s_tc[0][1] if s_tc else None, self.int_w, self.real_w)
+                    if packed is not None:
+                        out_rb.append((ig, packed, ip))
+                return out_rb
+
+            size_cases: list[tuple[GuardID, int | None, tuple[OriginID, ...]]] = (
+                [
+                    (sg, sv, sp)
+                    for sg, sv, sp in self.eval_const_under_guard(bound_trf["size"], scope_id, active_guard, local_env=local_env)
+                    if isinstance(sv, int) and not isinstance(sv, bool)
+                ]
+                if "size" in bound_trf
+                else [(active_guard, None, ())]
+            )
+            out_trf: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
+            for rg, rbytes, rprov in _eval_tr_raw_bytes(bound_trf["source"], active_guard):
+                for sg, sz_v, sprov in size_cases:
+                    cg = self.arena.and_(rg, sg)
+                    if self.arena.satisfiable(cg) is Proof.NO:
+                        continue
+                    mold_tc = self.infer_expr_type_under_guard(bound_trf["mold"], scope_id, cg)
+                    if not mold_tc:
+                        continue
+                    mold_sc = self._eval_entity_shape_cases(bound_trf["mold"], scope_id, cg)
+                    mold_rk = len(mold_sc[0][1]) if mold_sc else 0
+                    tr_res = eval_transfer_const(
+                        None,
+                        mold_tc[0][1],
+                        mold_rk,
+                        sz_v,
+                        int_w=self.int_w,
+                        real_w=self.real_w,
+                        raw_source_bytes=rbytes,
+                    )
+                    if tr_res is not None:
+                        out_trf.append((cg, tr_res, (*rprov, *sprov, node.origin)))
+            return out_trf
         if fn_name in ("DOT_PRODUCT", "MATMUL"):
             dnames = ("vector_a", "vector_b") if fn_name == "DOT_PRODUCT" else ("matrix_a", "matrix_b")
             bound_dm, _ = bind_intrinsic_args(actuals, dnames)
@@ -1991,7 +2512,7 @@ class GuardConstEvaluator:
             if "string" not in bound:
                 return []
             out_tr: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
-            for cg, (sv,), cp in self._cross_eval((bound["string"],), scope_id, active_guard):
+            for cg, (sv,), cp in self._cross_eval((bound["string"],), scope_id, active_guard, local_env=local_env):
                 if isinstance(sv, str):
                     trimmed = sv.rstrip(" ")
                     out_tr.append((
@@ -1999,6 +2520,10 @@ class GuardConstEvaluator:
                         len(trimmed) if fn_name == "LEN_TRIM" else trimmed,
                         (*cp, node.origin),
                     ))
+                elif isinstance(sv, ConstArrayValue) and fn_name in ("LEN_TRIM", "TRIM"):
+                    el_lt = self._eval_elemental_call(fn_name, node, actuals, scope_id, cg, local_env)
+                    if el_lt:
+                        return el_lt
             return out_tr
         if fn_name == "REPEAT":
             bound, _ = bind_intrinsic_args(actuals, ("string", "ncopies"))
@@ -2006,7 +2531,7 @@ class GuardConstEvaluator:
                 return []
             out_rp: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
             for cg, (sv, nv), cp in self._cross_eval(
-                (bound["string"], bound["ncopies"]), scope_id, active_guard
+                (bound["string"], bound["ncopies"]), scope_id, active_guard, local_env=local_env
             ):
                 if isinstance(sv, str) and isinstance(nv, int) and not isinstance(nv, bool) and nv >= 0:
                     out_rp.append((cg, sv * nv, (*cp, node.origin)))
@@ -2016,7 +2541,7 @@ class GuardConstEvaluator:
             if "i" not in bound:
                 return []
             out_ch: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
-            for cg, (iv,), cp in self._cross_eval((bound["i"],), scope_id, active_guard):
+            for cg, (iv,), cp in self._cross_eval((bound["i"],), scope_id, active_guard, local_env=local_env):
                 if isinstance(iv, int) and not isinstance(iv, bool) and 0 <= iv <= 255:
                     out_ch.append((cg, chr(iv), (*cp, node.origin)))
             return out_ch
@@ -2025,45 +2550,86 @@ class GuardConstEvaluator:
             if "c" not in bound:
                 return []
             out_ic: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
-            for cg, (cv,), cp in self._cross_eval((bound["c"],), scope_id, active_guard):
+            for cg, (cv,), cp in self._cross_eval((bound["c"],), scope_id, active_guard, local_env=local_env):
                 if isinstance(cv, str) and cv:
                     out_ic.append((cg, ord(cv[0]), (*cp, node.origin)))
             return out_ic
         if fn_name == "NEW_LINE":
             return [(active_guard, "\n", (node.origin,))]
-        if fn_name in ("INT", "IFIX", "IDINT", "REAL", "DBLE", "SNGL", "FLOAT"):
+        def _is_boz_arg(nid: NodeID) -> bool:
+            if not self.builder.has_source_node(nid):
+                return False
+            sn = self.builder.source_node(nid)
+            sp = sn.node_id.structural_path
+            if len(sp) <= 1 or str(sp[1]) != "Literal":
+                return False
+            rf = source_single_field(sn, "raw")
+            return (
+                isinstance(rf, SourceScalarValue)
+                and isinstance(rf.value, str)
+                and rf.value.strip().lower().startswith(("0x", "0b", "0o"))
+            )
+
+        if fn_name in ("INT", "IFIX", "IDINT", "INT1", "INT2", "INT4", "INT8", "REAL", "DBLE", "SNGL", "FLOAT"):
             bound, _ = bind_intrinsic_args(actuals, ("a", "kind"))
             if "a" not in bound:
                 return []
+            a_is_boz = _is_boz_arg(bound["a"])
+            t_res_c = self.infer_call_type_cases(fn_name, actuals, scope_id, active_guard, node.origin)
+            target_w = effective_width(t_res_c[0][1], self.int_w, self.real_w) if t_res_c else (8 if fn_name in ("DBLE", "INT8") else 4)
             out_cv: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
-            for cg, (av,), cp in self._cross_eval((bound["a"],), scope_id, active_guard):
+            for cg, (av,), cp in self._cross_eval((bound["a"],), scope_id, active_guard, local_env=local_env):
                 if isinstance(av, bool) or not isinstance(av, (int, float, complex)):
                     continue
+                if a_is_boz and isinstance(av, int):
+                    if fn_name in ("INT", "IFIX", "IDINT", "INT1", "INT2", "INT4", "INT8"):
+                        bmask = (1 << (target_w * 8)) - 1
+                        uv = av & bmask
+                        sbit = 1 << (target_w * 8 - 1)
+                        res_v: CONST_VALUE = uv - (1 << (target_w * 8)) if (uv & sbit) else uv
+                    else:
+                        sz_f = 8 if target_w >= 8 else 4
+                        b_raw = (av & ((1 << (sz_f * 8)) - 1)).to_bytes(sz_f, "little", signed=False)
+                        res_v = struct.unpack("<d" if sz_f == 8 else "<f", b_raw)[0]
+                    out_cv.append((cg, res_v, (*cp, node.origin)))
+                    continue
                 scalar_real = av.real if isinstance(av, complex) else av
-                res_v: CONST_VALUE = (
-                    int(scalar_real) if fn_name in ("INT", "IFIX", "IDINT") else float(scalar_real)
-                )
+                if fn_name in ("INT", "IFIX", "IDINT", "INT1", "INT2", "INT4", "INT8"):
+                    res_v = int(scalar_real)
+                else:
+                    res_v = float(scalar_real)
                 out_cv.append((cg, res_v, (*cp, node.origin)))
             return out_cv
-        if fn_name in ("CMPLX", "DCMPLX"):
+        if fn_name in ("CMPLX", "DCMPLX", "COMPLEX"):
             bound, _ = bind_intrinsic_args(actuals, ("x", "y", "kind"))
             if "x" not in bound:
                 return []
-            nodes = (bound["x"], bound["y"]) if "y" in bound else (bound["x"],)
+            cx_nodes: tuple[NodeID, ...] = (bound["x"], bound["y"]) if "y" in bound else (bound["x"],)
+            t_res_cx = self.infer_call_type_cases(fn_name, actuals, scope_id, active_guard, node.origin)
+            bw_cx = 8 if (fn_name == "DCMPLX" or (t_res_cx and effective_width(t_res_cx[0][1], self.int_w, self.real_w) >= 8)) else 4
+            def _boz_flt(nid: NodeID, val: CONST_VALUE) -> float | None:
+                if _is_boz_arg(nid) and isinstance(val, int) and not isinstance(val, bool):
+                    b_raw = (val & ((1 << (bw_cx * 8)) - 1)).to_bytes(bw_cx, "little", signed=False)
+                    return float(struct.unpack("<d" if bw_cx == 8 else "<f", b_raw)[0])
+                if not isinstance(val, bool) and isinstance(val, (int, float)):
+                    return float(val)
+                return None
             out_cx: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
-            for cg, vals, cp in self._cross_eval(nodes, scope_id, active_guard):
+            for cg, vals, cp in self._cross_eval(cx_nodes, scope_id, active_guard, local_env=local_env):
                 xv = vals[0]
-                if isinstance(xv, bool) or not isinstance(xv, (int, float, complex)):
-                    continue
-                if len(vals) == 2:
-                    yv = vals[1]
-                    if isinstance(yv, bool) or not isinstance(yv, (int, float)):
+                if "y" in bound and len(vals) >= 2:
+                    rx = _boz_flt(bound["x"], xv)
+                    ry = _boz_flt(bound["y"], vals[1])
+                    if rx is None or ry is None:
                         continue
-                    if isinstance(xv, complex):
-                        continue
-                    out_cx.append((cg, complex(float(xv), float(yv)), (*cp, node.origin)))
+                    out_cx.append((cg, complex(rx, ry), (*cp, node.origin)))
                 else:
-                    out_cx.append((cg, complex(xv), (*cp, node.origin)))
+                    if isinstance(xv, complex):
+                        out_cx.append((cg, xv, (*cp, node.origin)))
+                    else:
+                        rx = _boz_flt(bound["x"], xv)
+                        if rx is not None:
+                            out_cx.append((cg, complex(rx, 0.0), (*cp, node.origin)))
             return out_cx
         if fn_name in ("AIMAG", "DIMAG", "CONJG", "DCONJG"):
             if len(actuals) != 1:
@@ -2111,7 +2677,11 @@ class GuardConstEvaluator:
             if len(actuals) != 2:
                 return []
             out_b2: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
-            for cg, (lv, rv), cp in self._cross_eval((actuals[0][1], actuals[1][1]), scope_id, active_guard):
+            def _f32(x: float) -> float:
+                return struct.unpack("f", struct.pack("f", x))[0]
+            t_b2 = self.infer_call_type_cases(fn_name, actuals, scope_id, active_guard, node.origin)
+            rw_b2 = effective_width(t_b2[0][1], self.int_w, self.real_w) if t_b2 else self.real_w
+            for cg, (lv, rv), cp in self._cross_eval((actuals[0][1], actuals[1][1]), scope_id, active_guard, local_env=local_env):
                 if isinstance(lv, bool) or isinstance(rv, bool):
                     continue
                 if not (isinstance(lv, (int, float)) and isinstance(rv, (int, float))):
@@ -2124,18 +2694,48 @@ class GuardConstEvaluator:
                         t = -q if (lv < 0) != (rv < 0) else q
                         out_b2.append((cg, lv - t * rv, (*cp, node.origin)))
                     else:
-                        out_b2.append((cg, math.fmod(float(lv), float(rv)), (*cp, node.origin)))
+                        fx, fy = (
+                            (_f32(float(lv)), _f32(float(rv)))
+                            if rw_b2 <= 4
+                            else (float(lv), float(rv))
+                        )
+                        rm = math.fmod(fx, fy)
+                        if rm == 0.0:
+                            rm = math.copysign(0.0, fx)
+                        out_b2.append((cg, _f32(rm) if rw_b2 <= 4 else rm, (*cp, node.origin)))
                 elif fn_name == "MODULO":
                     if rv == 0:
                         continue
                     if isinstance(lv, int) and isinstance(rv, int):
                         out_b2.append((cg, lv % rv, (*cp, node.origin)))
                     else:
-                        fx, fy = float(lv), float(rv)
-                        out_b2.append((cg, fx - math.floor(fx / fy) * fy, (*cp, node.origin)))
+                        fx, fy = (
+                            (_f32(float(lv)), _f32(float(rv)))
+                            if rw_b2 <= 4
+                            else (float(lv), float(rv))
+                        )
+                        rm = math.fmod(fx, fy)
+                        if rm == 0.0:
+                            rm = math.copysign(0.0, fy)
+                        elif (rm < 0.0) != (fy < 0.0):
+                            rm = rm + fy
+                            if rw_b2 <= 4:
+                                rm = _f32(rm)
+                            if rm == 0.0 or rm == fy:
+                                rm = math.copysign(0.0, fy)
+                        out_b2.append((cg, _f32(rm) if rw_b2 <= 4 else rm, (*cp, node.origin)))
                 elif fn_name == "SIGN":
-                    mag = abs(lv)
-                    out_b2.append((cg, -mag if rv < 0 else mag, (*cp, node.origin)))
+                    neg_r = (
+                        (math.copysign(1.0, rv) < 0.0)
+                        if isinstance(rv, float)
+                        else (rv < 0)
+                    )
+                    if isinstance(lv, float) or isinstance(rv, float):
+                        sgn_f = math.copysign(abs(float(lv)), -1.0 if neg_r else 1.0)
+                        out_b2.append((cg, _f32(sgn_f) if rw_b2 <= 4 else sgn_f, (*cp, node.origin)))
+                    else:
+                        mag_i = abs(lv)
+                        out_b2.append((cg, -mag_i if neg_r else mag_i, (*cp, node.origin)))
                 elif fn_name == "DIM":
                     diff = lv - rv
                     out_b2.append((
@@ -2146,6 +2746,52 @@ class GuardConstEvaluator:
                 else:
                     out_b2.append((cg, float(lv) * float(rv), (*cp, node.origin)))
             return out_b2
+        if fn_name in ("BGE", "BGT", "BLE", "BLT"):
+            if len(actuals) != 2:
+                return []
+            bits_b = self.int_w * 8
+            mask_b = (1 << bits_b) - 1
+            out_cmp_b: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
+            for cg, (lv, rv), cp in self._cross_eval((actuals[0][1], actuals[1][1]), scope_id, active_guard, local_env=local_env):
+                if isinstance(lv, int) and not isinstance(lv, bool) and isinstance(rv, int) and not isinstance(rv, bool):
+                    ul, ur = lv & mask_b, rv & mask_b
+                    ok_b = (
+                        ul >= ur
+                        if fn_name == "BGE"
+                        else ul > ur
+                        if fn_name == "BGT"
+                        else ul <= ur
+                        if fn_name == "BLE"
+                        else ul < ur
+                    )
+                    out_cmp_b.append((cg, ok_b, (*cp, node.origin)))
+            return out_cmp_b
+        if fn_name in ELEMENTAL_INTRINSICS:
+            el_lift = self._eval_elemental_call(fn_name, node, actuals, scope_id, active_guard, local_env)
+            if el_lift:
+                return el_lift
+        if fn_name in (
+            "ATAN2", "DATAN2", "ASIN", "DASIN", "ACOS", "DACOS", "ATAN", "DATAN",
+            "SINH", "DSINH", "COSH", "DCOSH", "TANH", "DTANH", "SIND", "COSD", "TAND", "ATAND",
+            "MASKL", "MASKR", "POPCNT", "POPPAR", "LEADZ", "TRAILZ",
+        ):
+            v_nodes = tuple(nid for kw, nid in actuals if kw != "kind")
+            if fn_name in ("MASKL", "MASKR", "POPCNT", "POPPAR", "LEADZ", "TRAILZ"):
+                v_nodes = (actuals[0][1],) if actuals else ()
+            out_sfn: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
+            for cg, vals, cp in self._cross_eval(v_nodes, scope_id, active_guard, local_env=local_env):
+                if not any(isinstance(v, ConstArrayValue) for v in vals):
+                    res_s = self._eval_scalar_intrinsic_vals(
+                        fn_name,
+                        tuple(v for v in vals if not isinstance(v, ConstArrayValue)),
+                        node,
+                        actuals,
+                        scope_id,
+                        cg,
+                    )
+                    if res_s is not None:
+                        out_sfn.append((cg, res_s, (*cp, node.origin)))
+            return out_sfn
         if fn_name in ("MIN", "MAX", "MIN0", "MAX0", "AMIN1", "AMAX1", "DMIN1", "DMAX1"):
             if len(actuals) < 2:
                 return []
@@ -2240,9 +2886,6 @@ class GuardConstEvaluator:
                             out_mth.append((cg, r_mth, (*cp, node.origin)))
                 return out_mth
             return []
-        el_lift = self._eval_elemental_call(fn_name, node, actuals, scope_id, active_guard, local_env)
-        if el_lift:
-            return el_lift
         if fn_name in ("ADJUSTL", "ADJUSTR"):
             bound, _ = bind_intrinsic_args(actuals, ("string",))
             if "string" not in bound:
@@ -2260,6 +2903,9 @@ class GuardConstEvaluator:
                     out_adj.append((cg, res_adj, (*cp, node.origin)))
             return out_adj
         if fn_name in ("INDEX", "SCAN", "VERIFY"):
+            el_isv = self._eval_elemental_call(fn_name, node, actuals, scope_id, active_guard, local_env)
+            if el_isv:
+                return el_isv
             sec_key = "substring" if fn_name == "INDEX" else "set"
             bound, _ = bind_intrinsic_args(actuals, ("string", sec_key, "back", "kind"))
             if "string" not in bound or sec_key not in bound:
@@ -2310,10 +2956,10 @@ class GuardConstEvaluator:
         ist = item_node.node_id.structural_path
         itag = str(ist[1]) if len(ist) > 1 else ""
         if itag == "ImpliedDo":
-            ido = source_implied_do_parts(item_node)
-            if ido is None:
+            ido_all = source_implied_do_all_parts(item_node)
+            if ido_all is None:
                 return []
-            var_name, body_id, start_id, end_id, step_id = ido
+            var_name, body_ids, start_id, end_id, step_id = ido_all
             b_nodes: tuple[NodeID, ...] = (
                 (start_id, end_id, step_id) if step_id is not None else (start_id, end_id)
             )
@@ -2342,15 +2988,18 @@ class GuardConstEvaluator:
                         loop_combos = []
                         break
                     step_env = {**base_env, low_v: cur_idx}
-                    nxt_loop: list[tuple[GuardID, tuple[ScalarConstValue, ...], tuple[OriginID, ...]]] = []
-                    for lg, l_elems, lp in loop_combos:
-                        for bg, b_elems, bp in self._expand_ctor_item(body_id, scope_id, lg, step_env):
-                            if len(l_elems) + len(b_elems) > MAX_CONST_ARRAY_ELEMENTS:
-                                continue
-                            ig = self.arena.and_(lg, bg)
-                            if self.arena.satisfiable(ig) is not Proof.NO:
-                                nxt_loop.append((ig, (*l_elems, *b_elems), (*lp, *bp)))
-                    loop_combos = nxt_loop
+                    for body_id in body_ids:
+                        nxt_loop: list[tuple[GuardID, tuple[ScalarConstValue, ...], tuple[OriginID, ...]]] = []
+                        for lg, l_elems, lp in loop_combos:
+                            for bg, b_elems, bp in self._expand_ctor_item(body_id, scope_id, lg, step_env):
+                                if len(l_elems) + len(b_elems) > MAX_CONST_ARRAY_ELEMENTS:
+                                    continue
+                                ig = self.arena.and_(lg, bg)
+                                if self.arena.satisfiable(ig) is not Proof.NO:
+                                    nxt_loop.append((ig, (*l_elems, *b_elems), (*lp, *bp)))
+                        loop_combos = nxt_loop
+                        if not loop_combos:
+                            break
                     if not loop_combos:
                         break
                     cur_idx += stv
@@ -2591,7 +3240,11 @@ class GuardConstEvaluator:
                 str_cases = self.eval_const_under_guard(base_target_id, scope_id, active_guard, local_env=local_env)
             out_sub_c: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
             for sg, sv, sprov in str_cases:
-                if not isinstance(sv, str):
+                if isinstance(sv, str):
+                    elem_len_s = len(sv)
+                elif isinstance(sv, ConstArrayValue) and all(isinstance(el, str) for el in sv.elements):
+                    elem_len_s = len(sv.elements[0]) if (sv.elements and isinstance(sv.elements[0], str)) else 0
+                else:
                     continue
                 lcases = (
                     self.eval_const_under_guard(lo_id, scope_id, sg, local_env=local_env)
@@ -2601,7 +3254,7 @@ class GuardConstEvaluator:
                 hcases = (
                     self.eval_const_under_guard(hi_id, scope_id, sg, local_env=local_env)
                     if hi_id is not None
-                    else [(sg, len(sv), sprov)]
+                    else [(sg, elem_len_s, sprov)]
                 )
                 for lg, lv, lp in lcases:
                     if not isinstance(lv, int) or isinstance(lv, bool):
@@ -2612,13 +3265,34 @@ class GuardConstEvaluator:
                         ig = self.arena.and_(lg, hg)
                         if self.arena.satisfiable(ig) is Proof.NO:
                             continue
-                        if lv > hv:
-                            sub_val = ""
-                        elif 1 <= lv and hv <= len(sv):
-                            sub_val = sv[lv - 1 : hv]
+                        if isinstance(sv, str):
+                            if lv > hv:
+                                sub_val: CONST_VALUE = ""
+                            elif 1 <= lv and hv <= len(sv):
+                                sub_val = sv[lv - 1 : hv]
+                            else:
+                                continue
+                            out_sub_c.append((ig, sub_val, (*sprov, *lp, *hp, node.origin)))
                         else:
-                            continue
-                        out_sub_c.append((ig, sub_val, (*sprov, *lp, *hp, node.origin)))
+                            if lv > hv:
+                                sub_elems = tuple("" for _ in sv.elements)
+                            elif 1 <= lv and all(isinstance(el, str) and hv <= len(el) for el in sv.elements):
+                                sub_elems = tuple(
+                                    el[lv - 1 : hv]
+                                    for el in sv.elements
+                                    if isinstance(el, str)
+                                )
+                            else:
+                                continue
+                            out_sub_c.append((
+                                ig,
+                                ConstArrayValue(
+                                    shape=sv.shape,
+                                    elements=sub_elems,
+                                    lower_bounds=sv.lower_bounds,
+                                ),
+                                (*sprov, *lp, *hp, node.origin),
+                            ))
             return out_sub_c
         if tag == "Identifier":
             raw = source_scalar_str(node, "name") or source_scalar_str(node, "base_name")

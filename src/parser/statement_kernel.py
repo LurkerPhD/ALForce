@@ -2296,18 +2296,20 @@ class StatementKernel:
             ))
 
         if kind == "GOTO":
-            if (obs is not None and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
-                    and obs.value.upper() in ("GOTO", "GO", "TO")
-                    and not (just_consumed and consumed is not None
-                             and consumed.value.upper() in ("GOTO", "GO", "TO")
-                             and obs.value.upper() == consumed.value.upper())):
-                return ReadTokenEffect(consume=True)
+            if not frame.is_pointer_assign:
+                if (just_consumed and consumed is not None
+                        and consumed.value.upper() in ("GOTO", "TO")):
+                    return ContinueProductionEffect(frame.evolve(is_pointer_assign=True))
+                if (obs is not None and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+                        and obs.value.upper() in ("GOTO", "GO", "TO")):
+                    return ReadTokenEffect(consume=True)
+                return ContinueProductionEffect(frame.evolve(is_pointer_assign=True))
             if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
                 return ContinueProductionEffect(frame.evolve(
-                    phase=SimpleStatementPhase.WAIT_GOTO_EXPR))
-            if obs is not None and obs.kind is TokenKind.IDENTIFIER and not frame.leaf_name:
+                    phase=SimpleStatementPhase.WAIT_GOTO_EXPR, is_pointer_assign=False))
+            if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and not frame.leaf_name:
                 return ContinueProductionEffect(frame.evolve(
-                    phase=SimpleStatementPhase.WAIT_GOTO_EXPR, leaf_name=obs.value))
+                    phase=SimpleStatementPhase.WAIT_GOTO_EXPR, leaf_name=obs.value, is_pointer_assign=False))
             if just_consumed and consumed is not None and consumed.kind in (
                     TokenKind.INTEGER_LIT, TokenKind.LABEL) and frame.leaf_int == 0:
                 return ContinueProductionEffect(frame.evolve(leaf_int=int(consumed.value)))

@@ -15,7 +15,7 @@ from src.hir.semantic_builder import (
     source_array_subscripts,
     source_decl_dimensions,
     source_field,
-    source_implied_do_parts,
+    source_implied_do_all_parts,
     source_scalar_bool,
     source_scalar_int,
     source_scalar_str,
@@ -219,13 +219,118 @@ _SUPPORTED_INTRINSIC_FUNCTIONS = frozenset({
     "DSECND",
     "ISNAN",
     "HYPOT",
+    "ERF",
+    "ERFC",
     "ERFC_SCALED",
+    "GAMMA",
+    "LGAMMA",
+    "LOG_GAMMA",
+    "DGAMMA",
+    "DLGAMA",
+    "ALGAMA",
     "BESSEL_J0",
     "BESSEL_J1",
     "BESSEL_JN",
     "BESSEL_Y0",
     "BESSEL_Y1",
     "BESSEL_YN",
+    "BESJ0",
+    "BESJ1",
+    "BESJN",
+    "BESY0",
+    "BESY1",
+    "BESYN",
+    "AND",
+    "OR",
+    "XOR",
+    "BGE",
+    "BGT",
+    "BLE",
+    "BLT",
+    "LGE",
+    "LGT",
+    "LLE",
+    "LLT",
+    "IALL",
+    "IANY",
+    "IPARITY",
+    "PARITY",
+    "NORM2",
+    "FINDLOC",
+    "EXPONENT",
+    "FRACTION",
+    "NEAREST",
+    "RRSPACING",
+    "SCALE",
+    "SET_EXPONENT",
+    "SPACING",
+    "MASKL",
+    "MASKR",
+    "SIND",
+    "COSD",
+    "TAND",
+    "ATAND",
+    "ASINH",
+    "ACOSH",
+    "ATANH",
+    "DACOS",
+    "DACOSH",
+    "DASIN",
+    "DASINH",
+    "DATAN",
+    "DATAN2",
+    "DATANH",
+    "DCOSH",
+    "DSINH",
+    "DTANH",
+    "DFLOAT",
+    "DREAL",
+    "DDIM",
+    "DINT",
+    "DMOD",
+    "DSIGN",
+    "AINT",
+    "AMOD",
+    "AMAX0",
+    "AMIN0",
+    "MAX1",
+    "MIN1",
+    "IDIM",
+    "IDNINT",
+    "ISIGN",
+    "IMAG",
+    "COMPLEX",
+    "INT1",
+    "INT2",
+    "INT4",
+    "INT8",
+    "CDCOS",
+    "CDEXP",
+    "CDLOG",
+    "CDSIN",
+    "CDSQRT",
+    "ZABS",
+    "ZCOS",
+    "ZEXP",
+    "ZLOG",
+    "ZSIN",
+    "ZSQRT",
+    "COMMAND_ARGUMENT_COUNT",
+    "IARGC",
+    "LNBLNK",
+    "MCLOCK",
+    "MCLOCK8",
+    "RAND",
+    "RAN",
+    "IRAND",
+    "IS_CONTIGUOUS",
+    "IS_IOSTAT_END",
+    "IS_IOSTAT_EOR",
+    "IEEE_IS_FINITE",
+    "IEEE_IS_NAN",
+    "IEEE_SUPPORT_INF",
+    "IEEE_SUPPORT_NAN",
+    "IEEE_VALUE",
     "C_LOC",
     "C_FUNLOC",
     "C_ASSOCIATED",
@@ -439,8 +544,8 @@ def _collect_designators_in_node(
         return
 
     if tag == "ImpliedDo":
-        ido = source_implied_do_parts(node)
-        if ido is None:
+        ido_all = source_implied_do_all_parts(node)
+        if ido_all is None:
             err = builder.mark_unsupported(
                 CellKey(node_id, "R3", "implied_do"),
                 "R3",
@@ -449,7 +554,7 @@ def _collect_designators_in_node(
             ).error
             dc.error("E_UNSUP", str(err))
             return
-        var_name, body_id, start_id, end_id, step_id = ido
+        var_name, body_ids, start_id, end_id, step_id = ido_all
         for cid in (start_id, end_id, step_id):
             if cid is not None:
                 _collect_designators_in_node(
@@ -457,19 +562,22 @@ def _collect_designators_in_node(
                     known_names=known_names, local_vars=local_vars, in_array_ctor=False,
                 )
         if in_array_ctor:
-            _collect_designators_in_node(
-                builder, body_id, dc, out, seen,
-                known_names=known_names,
-                local_vars=local_vars | {var_name.lower()},
-                in_array_ctor=True,
-            )
+            next_lv = local_vars | {var_name.lower()}
+            for body_id in body_ids:
+                _collect_designators_in_node(
+                    builder, body_id, dc, out, seen,
+                    known_names=known_names,
+                    local_vars=next_lv,
+                    in_array_ctor=True,
+                )
         else:
             if var_name.lower() not in local_vars:
                 out.append((node_id, var_name))
-            _collect_designators_in_node(
-                builder, body_id, dc, out, seen,
-                known_names=known_names, local_vars=local_vars, in_array_ctor=False,
-            )
+            for body_id in body_ids:
+                _collect_designators_in_node(
+                    builder, body_id, dc, out, seen,
+                    known_names=known_names, local_vars=local_vars, in_array_ctor=False,
+                )
         return
 
     if tag in ("MemberAccess", "MemberArrayRef"):
@@ -1091,6 +1199,42 @@ class ImplicitEntityPass(Pass):
                     updated = tuple(replace(arm, is_external=True) for arm in existing[name])
                     builder.replace_decl_arms(unit.unit_scope, name, list(updated))
                     existing[name] = updated
+            scalar_desig_names = {raw_n.strip().lower() for _did, raw_n in designators}
+            all_dummy_l = {d.lower() for d in unit.dummy_names}
+            for ent_u in unit.entries:
+                all_dummy_l.update(d.lower() for d in ent_u.dummy_names)
+            fn_called_names = {
+                (
+                    source_scalar_str(builder.source_node(nid), "name")
+                    or source_scalar_str(builder.source_node(nid), "base_name")
+                ).strip().lower()
+                for nid in call_nodes
+                if len(builder.source_node(nid).node_id.structural_path) > 1
+                and builder.source_node(nid).node_id.structural_path[1] == "FunctionCall"
+            }
+            for name, arms in list(existing.items()):
+                if (
+                    name.upper() in _SUPPORTED_INTRINSIC_FUNCTIONS
+                    and name in fn_called_names
+                    and name not in all_dummy_l
+                    and name not in stmt_func_names
+                    and name not in scalar_desig_names
+                    and arms
+                    and not any(
+                        a.dim_specs
+                        or a.is_external
+                        or a.is_procedure
+                        or a.is_parameter
+                        or a.is_allocatable
+                        or a.is_pointer
+                        or a.initializer_node is not None
+                        or a.is_save
+                        for a in arms
+                    )
+                ):
+                    updated_intr = tuple(replace(a, is_intrinsic=True) for a in arms)
+                    builder.replace_decl_arms(unit.unit_scope, name, list(updated_intr))
+                    existing[name] = updated_intr
             for raw_d in unit.dummy_names:
                 designators.append((unit.unit_node_id, raw_d))
             if unit.unit_kind == "Function" and unit.result_name:

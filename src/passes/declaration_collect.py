@@ -93,6 +93,9 @@ _SUPPORTED_ATTRS = frozenset({
     "TARGET",
     "CONTIGUOUS",
     "SAVE",
+    "VOLATILE",
+    "ASYNCHRONOUS",
+    "PROTECTED",
 })
 
 

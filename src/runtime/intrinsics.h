@@ -2279,6 +2279,7 @@ inline f2c_i4 _selected_char_kind_name(const char* s, std::size_t len) {
     while (!n.empty() && n.back() == ' ') n.pop_back();
     for (char& c : n) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     if (n == "ascii" || n == "default") return 1;
+    if (n == "iso_10646") return 4;
     return -1;
 }
 template<typename R = f2c_i4, typename S, typename = std::enable_if_t<

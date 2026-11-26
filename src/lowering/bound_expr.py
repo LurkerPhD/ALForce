@@ -22,6 +22,7 @@ from src.cpp_ir.expressions import (
     CppMethodCall,
     CppParenExpr,
     CppSliceRange,
+    CppStaticCast,
     CppStringLiteral,
     CppUnaryOp,
     CppVariableRef,
@@ -78,7 +79,11 @@ from src.hir.source_model import (
     SourceSequenceValue,
 )
 from src.intrinsics import (
+    BOZ_CONVERSION_VALUE_ARITY,
+    BOZ_FIXED_RESULT_WIDTH,
+    KIND_SELECTOR_VALUE_ARITY,
     OPERAND_KIND_INTRINSICS,
+    TYPE_ONLY_INQUIRY_INTRINSICS,
     complex_ctor_for_kind,
     conversion_cast_width,
     runtime_name,
@@ -92,6 +97,7 @@ from src.lowering.bound_array import (
     lower_array_or_elemental_call,
     lower_array_ref_or_call,
     lower_implied_do,
+    type_expr_to_cpp,
 )
 from src.type_mapping import literal_to_cpp
 
@@ -171,6 +177,36 @@ def _integer_operand_width(
     return best if best is not None else int_width
 
 
+_STR_REL_SUFFIX: dict[str, str] = {
+    "==": "eq",
+    ".EQ.": "eq",
+    "/=": "ne",
+    ".NE.": "ne",
+    "<": "lt",
+    ".LT.": "lt",
+    "<=": "le",
+    ".LE.": "le",
+    ">": "gt",
+    ".GT.": "gt",
+    ">=": "ge",
+    ".GE.": "ge",
+}
+
+
+def _is_unpadded_cpp_str_expr(expr: CppExpression | None) -> bool:
+    if expr is None:
+        return False
+    if isinstance(expr, CppStringLiteral):
+        return True
+    if isinstance(expr, CppParenExpr):
+        return _is_unpadded_cpp_str_expr(expr.inner)
+    if isinstance(expr, CppBinaryOp) and expr.op == " + ":
+        return True
+    if isinstance(expr, CppFunctionCall):
+        return expr.name.endswith(("::trim", "::repeat", "::char_", "::achar", "char_", "achar"))
+    return False
+
+
 def lower_hollerith_expr(
     raw_val: object,
     target_cpp_type: str | None = None,
@@ -229,6 +265,12 @@ def _lower_literal_node(
     if kw is not None:
         return CppLiteral(
             value=f"{default_int_type_name(kw)}({raw_value})",
+            lit_type="INTEGER",
+            explicit_type=True,
+        )
+    if isinstance(raw_value, int) and not isinstance(raw_value, bool) and (raw_value > 0x7FFFFFFF or raw_value < -0x80000000):
+        return CppLiteral(
+            value=f"{default_int_type_name(8)}({raw_value}LL)" if raw_value <= 0x7FFFFFFFFFFFFFFF else f"static_cast<{default_int_type_name(8)}>({raw_value}ULL)",
             lit_type="INTEGER",
             explicit_type=True,
         )
@@ -341,6 +383,8 @@ def lower_bound_expr(
     *,
     is_lhs: bool = False,
     in_io_list: bool = False,
+    is_read_io: bool = False,
+    logical_io_tag: str = "",
     optional_bindings: OptionalBindings | None = None,
     non_ptr_shadows: frozenset[str] = frozenset(),
     _actuals_override: tuple[tuple[str | None, NodeID], ...] | None = None,
@@ -394,9 +438,21 @@ def lower_bound_expr(
             syntax,
             int_width,
             real_width,
-            lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv, optional_bindings=optional_bindings),
+            lambda p, nid, iw, rw, lv: lower_bound_expr(
+                p,
+                nid,
+                iw,
+                rw,
+                lv,
+                in_io_list=in_io_list,
+                is_read_io=is_read_io,
+                logical_io_tag=logical_io_tag,
+                optional_bindings=optional_bindings,
+            ),
             local_vars,
             in_io_list=in_io_list,
+            is_read_io=is_read_io,
+            logical_io_tag=logical_io_tag,
         )
 
     if tag == "Identifier":
@@ -575,12 +631,67 @@ def lower_bound_expr(
                 is_intrinsic=True,
             )
         elif op in (".EQV.", ".NEQV."):
-            bool_op = " == " if op == ".EQV." else " != "
-            lhs_b = CppFunctionCall(name="bool", args=[left], is_intrinsic=True)
-            rhs_b = CppFunctionCall(name="bool", args=[right], is_intrinsic=True)
-            res_b = CppBinaryOp(left=lhs_b, op=bool_op, right=rhs_b)
+            if expr_rank_in_domain(program, node_id) > 0:
+                eqv_op = " == " if op == ".EQV." else " != "
+                res_b = CppBinaryOp(left=left, op=eqv_op, right=right)
+            else:
+                bool_op = " == " if op == ".EQV." else " != "
+                lhs_b = CppFunctionCall(name="bool", args=[left], is_intrinsic=True)
+                rhs_b = CppFunctionCall(name="bool", args=[right], is_intrinsic=True)
+                res_b = CppBinaryOp(left=lhs_b, op=bool_op, right=rhs_b)
         else:
-            res_b = CppBinaryOp(left=left, op=_BINARY_OP_MAP[op], right=right)
+            if op in ("==", "/=", ".EQ.", ".NE."):
+                lt_b = expr_type_in_domain(program, lc.node_id)
+                rt_b = expr_type_in_domain(program, rc.node_id)
+                lsyn = program.node(lc.node_id).syntax.source
+                rsyn = program.node(rc.node_id).syntax.source
+                l_is_h = (
+                    len(lsyn.node_id.structural_path) > 1
+                    and str(lsyn.node_id.structural_path[1]) == "Literal"
+                    and source_scalar_str(lsyn, "lit_type").strip().upper() == "HOLLERITH"
+                )
+                r_is_h = (
+                    len(rsyn.node_id.structural_path) > 1
+                    and str(rsyn.node_id.structural_path[1]) == "Literal"
+                    and source_scalar_str(rsyn, "lit_type").strip().upper() == "HOLLERITH"
+                )
+                if r_is_h and isinstance(lt_b, IntrinsicTypeExpr) and lt_b.category in (
+                    IntrinsicCategory.INTEGER, IntrinsicCategory.REAL, IntrinsicCategory.LOGICAL
+                ):
+                    from src.cpp_ir.emitter import emit_type
+                    from src.lowering.bound_array import type_expr_to_cpp
+                    raw_hv = source_single_field(rsyn, "value")
+                    tcpp = emit_type(type_expr_to_cpp(lt_b, int_width, real_width, program=program))
+                    right = lower_hollerith_expr(raw_hv.value if isinstance(raw_hv, SourceScalarValue) else "", tcpp)
+                elif l_is_h and isinstance(rt_b, IntrinsicTypeExpr) and rt_b.category in (
+                    IntrinsicCategory.INTEGER, IntrinsicCategory.REAL, IntrinsicCategory.LOGICAL
+                ):
+                    from src.cpp_ir.emitter import emit_type
+                    from src.lowering.bound_array import type_expr_to_cpp
+                    raw_hv = source_single_field(lsyn, "value")
+                    tcpp = emit_type(type_expr_to_cpp(rt_b, int_width, real_width, program=program))
+                    left = lower_hollerith_expr(raw_hv.value if isinstance(raw_hv, SourceScalarValue) else "", tcpp)
+            else:
+                lt_b = expr_type_in_domain(program, lc.node_id)
+                rt_b = expr_type_in_domain(program, rc.node_id)
+            rel_suf = _STR_REL_SUFFIX.get(op)
+            if (
+                rel_suf is not None
+                and expr_rank_in_domain(program, node_id) == 0
+                and isinstance(lt_b, IntrinsicTypeExpr)
+                and lt_b.category is IntrinsicCategory.CHARACTER
+                and isinstance(rt_b, IntrinsicTypeExpr)
+                and rt_b.category is IntrinsicCategory.CHARACTER
+                and _is_unpadded_cpp_str_expr(left)
+                and _is_unpadded_cpp_str_expr(right)
+            ):
+                res_b = CppFunctionCall(
+                    name=runtime_name(f"STR_REL_{rel_suf.upper()}"),
+                    args=[left, right],
+                    is_intrinsic=True,
+                )
+            else:
+                res_b = CppBinaryOp(left=left, op=_BINARY_OP_MAP[op], right=right)
         if source_scalar_bool(syntax, "parenthesized", False):
             return CppParenExpr(inner=res_b)
         return res_b
@@ -1127,27 +1238,60 @@ def lower_bound_expr(
                     kind_idx = idx
                     break
             if kind_idx is None:
-                if fn_name == "CMPLX" and len(actuals) == 3:
-                    kind_idx = 2
-                elif fn_name in (
-                    "INT",
-                    "REAL",
-                    "LEN",
-                    "LEN_TRIM",
-                    "ICHAR",
-                    "IACHAR",
-                    "CHAR",
-                    "ACHAR",
-                    "FLOOR",
-                    "CEILING",
-                    "NINT",
-                ) and len(actuals) == 2:
+                if fn_name in KIND_SELECTOR_VALUE_ARITY and len(actuals) > KIND_SELECTOR_VALUE_ARITY[fn_name]:
+                    kind_idx = KIND_SELECTOR_VALUE_ARITY[fn_name]
+                elif fn_name in ("INT", "REAL") and len(actuals) == 2:
                     kind_idx = 1
 
             value_nodes = [nid for idx, (_kw, nid) in enumerate(actuals) if idx != kind_idx]
-        lowered_args = [
-            lower_bound_expr(program, nid, int_width, real_width, local_vars, optional_bindings=optional_bindings) for nid in value_nodes
-        ]
+        arg_types = [(_argument_type_overrides or {}).get(nid, expr_type_in_domain(program, nid)) for nid in value_nodes]
+        res_type = _result_type_override or expr_type_in_domain(program, node_id)
+        res_kw = _explicit_kind_width(res_type)
+
+        def _is_boz_lit_node(nid: NodeID) -> bool:
+            sn = program.node(nid).syntax.source
+            sp = sn.node_id.structural_path
+            if len(sp) <= 1 or str(sp[1]) != "Literal":
+                return False
+            rf = source_single_field(sn, "raw")
+            return (
+                isinstance(rf, SourceScalarValue)
+                and isinstance(rf.value, str)
+                and rf.value.strip().lower().startswith(("0x", "0b", "0o"))
+            )
+
+        lowered_args: list[CppExpression]
+        if fn_name in TYPE_ONLY_INQUIRY_INTRINSICS and value_nodes and expr_rank_in_domain(program, value_nodes[0]) > 0:
+            elem_t_iq = arg_types[0]
+            if elem_t_iq is not None:
+                from src.cpp_ir.emitter import emit_type
+                elem_cpp_s = emit_type(type_expr_to_cpp(elem_t_iq, int_width, real_width, program=program))
+                lowered_args = [CppAggregateInit(type_name=elem_cpp_s, elements=[])]
+            else:
+                lowered_args = [
+                    lower_bound_expr(program, nid, int_width, real_width, local_vars, optional_bindings=optional_bindings)
+                    for nid in value_nodes
+                ]
+        else:
+            lowered_args = [
+                lower_bound_expr(program, nid, int_width, real_width, local_vars, optional_bindings=optional_bindings)
+                for nid in value_nodes
+            ]
+        if fn_name in BOZ_CONVERSION_VALUE_ARITY:
+            boz_w = BOZ_FIXED_RESULT_WIDTH.get(fn_name) or res_kw or real_width
+            if boz_w in (4, 8):
+                boz_target = default_real_type_name(boz_w)
+                boz_int = default_int_type_name(boz_w)
+                for bi, nid_b in enumerate(value_nodes):
+                    if bi < BOZ_CONVERSION_VALUE_ARITY[fn_name] and _is_boz_lit_node(nid_b):
+                        lowered_args[bi] = CppFunctionCall(
+                            name=runtime_name("TRANSFER", int_width, real_width),
+                            args=[
+                                CppStaticCast(target_type=boz_int, inner=lowered_args[bi]),
+                                CppLiteral(value=f"{boz_target}{{}}"),
+                            ],
+                            is_intrinsic=True,
+                        )
         from src.intrinsics import BUILTIN_ARG_STRATEGY
         arg_strategy = BUILTIN_ARG_STRATEGY.get(fn_name.lower(), "")
         if arg_strategy == "addr_for_scalar":
@@ -1159,9 +1303,6 @@ def lower_bound_expr(
                 )
                 for nid, arg_expr in zip(value_nodes, lowered_args)
             ]
-        arg_types = [(_argument_type_overrides or {}).get(nid, expr_type_in_domain(program, nid)) for nid in value_nodes]
-        res_type = _result_type_override or expr_type_in_domain(program, node_id)
-        res_kw = _explicit_kind_width(res_type)
 
         if fn_name in ("CMPLX", "DCMPLX"):
             w = 8 if fn_name == "DCMPLX" else (res_kw if res_kw is not None else real_width)
@@ -1229,12 +1370,29 @@ def lower_bound_expr(
                 is_intrinsic=True,
             )
         elif fn_name in OPERAND_KIND_INTRINSICS:
-            iw = _integer_operand_width(arg_types, int_width)
-            res_fn = CppFunctionCall(
-                name=runtime_name(fn_name, iw, real_width),
-                args=lowered_args,
-                is_intrinsic=True,
-            )
+            if (
+                fn_name in ("AND", "OR", "XOR")
+                and isinstance(res_type, IntrinsicTypeExpr)
+                and res_type.category is IntrinsicCategory.LOGICAL
+                and len(lowered_args) == 2
+            ):
+                log_op = " && " if fn_name == "AND" else (" || " if fn_name == "OR" else " != ")
+                lhs_b = CppFunctionCall(name="bool", args=[lowered_args[0]], is_intrinsic=True)
+                rhs_b = CppFunctionCall(name="bool", args=[lowered_args[1]], is_intrinsic=True)
+                res_fn = CppBinaryOp(left=lhs_b, op=log_op, right=rhs_b)
+                if res_kw is not None and res_kw != 4:
+                    res_fn = CppFunctionCall(
+                        name=default_logical_type_name(res_kw),
+                        args=[res_fn],
+                        is_intrinsic=True,
+                    )
+            else:
+                iw = _integer_operand_width(arg_types, int_width)
+                res_fn = CppFunctionCall(
+                    name=runtime_name(fn_name, iw, real_width),
+                    args=lowered_args,
+                    is_intrinsic=True,
+                )
         else:
             rank_order = {"int": 1, "real": 2, "complex": 3, "char": 0}
             best_key: str | None = None
@@ -1285,7 +1443,11 @@ def lower_bound_expr(
                             if _emitted and "::" not in _emitted:
                                 synth_cname = _emitted
                                 break
-            cname = synth_cname or td_name or runtime_name(fn_name, int_width, real_width)
+            cname = (
+                runtime_name("ATAN2", int_width, real_width)
+                if fn_name == "ATAN" and len(lowered_args) == 2
+                else (synth_cname or td_name or runtime_name(fn_name, int_width, real_width))
+            )
             res_fn = CppFunctionCall(name=cname, args=lowered_args, is_intrinsic=True)
         if source_scalar_bool(syntax, "parenthesized", False):
             return CppParenExpr(inner=res_fn)

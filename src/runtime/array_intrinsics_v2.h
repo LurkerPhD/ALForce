@@ -1748,6 +1748,17 @@ inline arr<R, 1> lbound(const arrs_section<T, N>& a) {
     return r;
 }
 
+template<typename R = f2c_i4, typename A>
+inline arr<R, 1> lbound_expr(const A& a) {
+    auto sh = shape<R>(a);
+    for (int k = 0; k < sh.capacity(); ++k) sh.data()[k] = static_cast<R>(1);
+    return sh;
+}
+template<typename R = f2c_i4, typename A>
+inline R lbound_expr(const A&, int) {
+    return static_cast<R>(1);
+}
+
 template<typename R = f2c_i4, typename T, int N>
 inline arr<R, 1> ubound(const arrs_section<T, N>& a) {
     const int n = a.section_rank();
@@ -5112,6 +5123,43 @@ inline auto reshape(const A& source, const arr<S, 1>& shape,
     int o[R]; int k = 0;
     for (auto x : arg3) if (k < R) o[k++] = x;
     return _reshape_rv<R>(source, dims, T{}, o);
+}
+// Runtime shape vector with array/scalar PAD (e.g. ``arr<int, 1>{0}``).
+template<int R, typename A, typename S, typename P, typename = array_operand<A>,
+         std::enable_if_t<std::is_integral_v<S>, int> = 0,
+         std::enable_if_t<!std::is_same_v<std::decay_t<P>,
+                                          std::initializer_list<int>>, int> = 0>
+inline auto reshape(const A& source, const arr<S, 1>& shape, const P& pad) {
+    int dims[R];
+    for (int k = 0; k < R; ++k)
+        dims[k] = (k < shape.capacity())
+                  ? static_cast<int>(shape.data()[k]) : 1;
+    return _reshape_rv<R>(source, dims, pad, nullptr);
+}
+// Runtime shape vector with empty/brace PAD and runtime ORDER array
+// (emitted when ORDER is specified and PAD is omitted: ``pad={}``).
+template<int R, typename A, typename S, typename O,
+         typename = array_operand<A>,
+         std::enable_if_t<!std::is_same_v<std::decay_t<S>,
+                                          std::initializer_list<int>>, int> = 0,
+         typename = array_operand<S>,
+         typename = array_operand<O>>
+inline auto reshape(const A& source, const S& shape,
+                    std::initializer_list<int> pad, const O& order) {
+    using T = std::decay_t<decltype(array_operand_at(source, 0))>;
+    int dims[R]; int k = 0;
+    for (int i = 0; i < (int)array_operand_count(shape) && k < R; ++i)
+        dims[k++] = static_cast<int>(array_operand_at(shape, i));
+    while (k < R) dims[k++] = 1;
+    int o[R]; int j = 0;
+    for (int i = 0; i < (int)array_operand_count(order) && j < R; ++i)
+        o[j++] = static_cast<int>(array_operand_at(order, i));
+    if (pad.size() == 0)
+        return _reshape_rv<R>(source, dims, T{}, o);
+    arr<T, 1> pad_arr(static_cast<int>(pad.size()));
+    for (int i = 0; i < static_cast<int>(pad.size()); ++i)
+        pad_arr.data()[i] = _reshape_pad_value<T>(pad.begin()[i]);
+    return _reshape_rv<R>(source, dims, pad_arr, o);
 }
 
 // The historical 2-D dispatch: a computed shape with no result rank spelled.

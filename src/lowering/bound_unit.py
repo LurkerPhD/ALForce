@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from src.abi.calling import param_void_ptr_name
-from src.abi.names import raw_byte_buffer_type_name
+from src.abi.names import default_int_type_name, raw_byte_buffer_type_name
 from src.cpp_ir.emitter import emit_fwd_decl
 from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType, CppNamedType, CppTemplateType
 from src.cpp_ir.expressions import CppBinaryOp, CppIifeExpr, CppLiteral, CppVariableRef
@@ -42,6 +42,7 @@ from src.lowering.bound_guards import expr_const_in_domain, guarded_case_value, 
 from src.lowering.bound_proc import lower_bound_internal_lambdas, lower_bound_procedure
 from src.lowering.bound_stmt import (
     BoundLoweringState,
+    collect_unit_assign_labels,
     common_abi_symbol,
     lower_bound_body_item,
     lower_bound_implicit_decls,
@@ -613,7 +614,11 @@ def lower_bound_program(
             unit_name = source_scalar_str(unit_syntax, "name", "main").lower()
             spec_stmts: list[CppStatement] = []
             exec_stmts: list[CppStatement] = []
-            state = BoundLoweringState(unit_name=unit_name, is_function=False)
+            state = BoundLoweringState(
+                unit_name=unit_name,
+                is_function=False,
+                assign_labels=collect_unit_assign_labels(program, unit_syntax),
+            )
             prog_scope = next(
                 (sp.owner for sp in program.storage if sp.owner.owner_node == root_id),
                 None,
@@ -741,12 +746,20 @@ def lower_bound_program(
             internal_lambdas = lower_bound_internal_lambdas(
                 program, arena, root_id, int_width, real_width, source_path
             )
+            assign_decls: list[CppStatement] = [
+                CppVarDecl(
+                    name=f"_f2c_assign_{vname}",
+                    type=CppFundamentalType(default_int_type_name(int_width), int_width),
+                    init_expr=CppLiteral(value="0", lit_type="INTEGER"),
+                )
+                for vname in sorted(state.assign_labels)
+            ]
             functions.append(
                 CppFunction(
                     name=unit_name,
                     return_type=CppFundamentalType(name="void", size=0),
                     params=[],
-                    body=[*spec_stmts, *implicit_stmts, *prog_data_stmts, *stmt_funcs, *internal_lambdas, *exec_stmts],
+                    body=[*assign_decls, *spec_stmts, *implicit_stmts, *prog_data_stmts, *stmt_funcs, *internal_lambdas, *exec_stmts],
                     early_decls=[],
                     is_program=True,
                     source_file=source_path,

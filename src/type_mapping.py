@@ -557,8 +557,10 @@ def character_literal_cpp(payload: str) -> str:
             out.append("\\\\")
         elif ch == '"':
             out.append('\\"')
-        elif code < 0x20 or code == 0x7F:
+        elif code < 0x20 or code == 0x7F or (0x80 <= code <= 0xFF):
             out.append("\\%03o" % code)
+        elif 0xDC80 <= code <= 0xDCFF:
+            out.append("\\%03o" % (code & 0xFF))
         else:
             out.append(ch)
     return '"' + "".join(out) + '"'

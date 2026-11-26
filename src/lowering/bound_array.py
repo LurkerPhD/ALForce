@@ -34,9 +34,11 @@ from src.cpp_ir.cpp_types import (
     KIND_POLY,
     KIND_PTR_ARRAY,
     KIND_SCALAR_PTR,
+    is_aliased_logical_cpp_type,
 )
 from src.cpp_ir.expressions import (
     CppAggregateInit,
+    CppAsLogical,
     CppBinaryOp,
     CppExpression,
     CppFortranArrayRef,
@@ -60,7 +62,8 @@ from src.hir.bound_program import BoundProgram
 from src.hir.semantic_builder import (
     source_array_subscripts,
     source_field,
-    source_implied_do_parts,
+    source_implied_do_all_parts,
+    source_scalar_bool,
     source_scalar_str,
     source_single_field,
     source_substring_parts,
@@ -99,8 +102,11 @@ from src.intrinsics import (
     ELEMENTAL_ARRAY_DIRECT,
     ELEMENTAL_INTRINSICS,
     KEYWORD_DUMMY_ORDER,
+    KIND_SELECTOR_VALUE_ARITY,
+    OPERAND_AS_WRITTEN_INTRINSICS,
     OPERAND_KIND_INTRINSICS,
     TAGGED_INTRINSIC_ARGS,
+    TYPE_ONLY_INQUIRY_INTRINSICS,
     conversion_cast_width,
     runtime_name,
     type_directed_runtime_name,
@@ -108,6 +114,7 @@ from src.intrinsics import (
 from src.type_mapping import (
     ARR_TEMPLATE,
     arr_type_name,
+    fstring_dyn_type_name,
     fstring_type_name,
     ptr_array_element_char_len_deferred,
     ptr_array_element_type,
@@ -132,7 +139,9 @@ ARRAY_OP_INTRINSICS: frozenset[str] = frozenset({
     "RANK",
     "MAXLOC",
     "MINLOC",
+    "FINDLOC",
     "DOT_PRODUCT",
+    "TRANSFER",
     *ARRAY_REDUCTION_INTRINSICS,
     *ARRAY_TRANSFORM_INTRINSICS.keys(),
     *ARRAY_INQUIRY_ARRAY_INTRINSICS.keys(),
@@ -602,6 +611,19 @@ def lower_array_ref_or_call(
         if const_sub is not None and not isinstance(const_sub, ConstArrayValue):
             return lower_const_scalar(const_sub, expr_type_in_domain(program, node_id), real_width)
         parent = lower_expr(program, base_target_id, int_width, real_width, local_vars)
+        base_rank = expr_rank_in_domain(program, base_target_id)
+        if base_rank > 0:
+            if hi_e is None:
+                return CppFunctionCall(
+                    name=runtime_name("ELEM_SUBSTR_FROM_RANKED" if base_rank > 1 else "ELEM_SUBSTR_FROM", int_width, real_width),
+                    args=[parent, lo_e],
+                    is_intrinsic=True,
+                )
+            return CppFunctionCall(
+                name=runtime_name("ELEM_SUBSTR_RANKED" if base_rank > 1 else "ELEM_SUBSTR", int_width, real_width),
+                args=[parent, lo_e, hi_e],
+                is_intrinsic=True,
+            )
         if (
             isinstance(parent, CppStringLiteral)
             and len(parent.value) >= 2
@@ -885,12 +907,14 @@ def lower_implied_do(
     local_vars: Mapping[str, str] | None = None,
     *,
     in_io_list: bool = False,
+    is_read_io: bool = False,
+    logical_io_tag: str = "",
 ) -> CppExpression:
     """Lower ImpliedDo into f2c::ido_ref or f2c::ido with captured lambda variable."""
-    ido = source_implied_do_parts(syntax)
-    if ido is None:
+    ido_all = source_implied_do_all_parts(syntax)
+    if ido_all is None:
         raise ValueError(f"invalid ImpliedDo syntax: {node_id}")
-    var_name, body_id, start_id, end_id, step_id = ido
+    var_name, body_ids, start_id, end_id, step_id = ido_all
     start_e = lower_expr(program, start_id, int_width, real_width, local_vars)
     end_e = lower_expr(program, end_id, int_width, real_width, local_vars)
     step_e = (
@@ -899,7 +923,8 @@ def lower_implied_do(
         else None
     )
 
-    if in_io_list:
+    if in_io_list and len(body_ids) == 1:
+        body_id = body_ids[0]
         body_node = program.node(body_id).syntax.source
         body_st = body_node.node_id.structural_path
         body_tag = str(body_st[1]) if len(body_st) > 1 else ""
@@ -933,10 +958,35 @@ def lower_implied_do(
             return CppFunctionCall(name=runtime_name("IDO_REF"), args=ref_args, is_intrinsic=True)
 
     param_name = f"_ido_{var_name.lower()}_{len(local_vars or {})}"
+    outer_ido = [v for v in (local_vars or {}).values() if v.startswith("_ido_")]
+    capture_spec = ", ".join(["&", *dict.fromkeys(outer_ido)])
     next_locals = dict(local_vars) if local_vars else {}
     next_locals[var_name.lower()] = param_name
-    body_expr = lower_expr(program, body_id, int_width, real_width, next_locals)
-    lam = CppLambdaExpr(capture="&", params=[f"auto {param_name}"], body=body_expr)
+    body_exprs: list[CppExpression] = []
+    for bid in body_ids:
+        b_expr = lower_expr(program, bid, int_width, real_width, next_locals)
+        if logical_io_tag:
+            b_st = program.node(bid).syntax.source.node_id.structural_path
+            b_tag = str(b_st[1]) if len(b_st) > 1 else ""
+            if b_tag != "ImpliedDo":
+                bt = expr_type_in_domain(program, bid)
+                if isinstance(bt, IntrinsicTypeExpr) and bt.category is IntrinsicCategory.LOGICAL and (
+                    logical_io_tag == "all"
+                    or is_aliased_logical_cpp_type(type_expr_to_cpp(bt, int_width, real_width, program=program))
+                ):
+                    b_expr = CppAsLogical(inner=b_expr)
+        body_exprs.append(b_expr)
+    if len(body_exprs) == 1:
+        body_expr: CppExpression = body_exprs[0]
+    else:
+        tuple_fn = "std::forward_as_tuple" if is_read_io else "std::make_tuple"
+        body_expr = CppFunctionCall(name=tuple_fn, args=body_exprs, is_intrinsic=True)
+    lam = CppLambdaExpr(
+        capture=capture_spec,
+        params=[f"auto {param_name}"],
+        body=body_expr,
+        return_type="decltype(auto)" if is_read_io else "",
+    )
     ido_args: list[CppExpression] = [start_e, end_e]
     if step_e is not None:
         ido_args.append(step_e)
@@ -967,12 +1017,22 @@ def lower_array_constructor(
     )
     elem_cpp_s = type_to_string(elem_cpp_t)
     has_type_spec = isinstance(source_single_field(syntax, "type_spec"), SourceChild)
+    if (
+        not has_type_spec
+        and isinstance(elem_t, IntrinsicTypeExpr)
+        and elem_t.category is IntrinsicCategory.CHARACTER
+        and not isinstance(elem_t.character_length, ExplicitCharacterLength)
+    ):
+        elem_cpp_s = fstring_dyn_type_name()
 
-    has_dynamic_piece = any(
-        str(program.node(vn).syntax.source.node_id.structural_path[1]) == "ImpliedDo"
-        or expr_rank_in_domain(program, vn) > 0
-        for vn in val_nodes
-        if len(program.node(vn).syntax.source.node_id.structural_path) > 1
+    has_dynamic_piece = (
+        elem_cpp_s == fstring_dyn_type_name()
+        or any(
+            str(program.node(vn).syntax.source.node_id.structural_path[1]) == "ImpliedDo"
+            or expr_rank_in_domain(program, vn) > 0
+            for vn in val_nodes
+            if len(program.node(vn).syntax.source.node_id.structural_path) > 1
+        )
     )
 
     if has_dynamic_piece:
@@ -1062,9 +1122,45 @@ def _bind_dummy_order(
     return bound
 
 
-def _materialize_section_if_needed(program: BoundProgram, nid: NodeID, expr: CppExpression) -> CppExpression:
-    if isinstance(expr, CppSliceRef):
-        return CppMethodCall(target=expr, method="to_arr")
+def _bind_dummy_order_with_mask(
+    program: BoundProgram,
+    fn_name: str,
+    actuals: list[tuple[str | None, NodeID]],
+    param_names: tuple[str, ...],
+    arg_types: Mapping[NodeID, TypeExpr | None] | None = None,
+) -> dict[str, NodeID]:
+    bound = _bind_dummy_order(actuals, param_names)
+    mask_intrinsics = {"SUM", "PRODUCT", "MINVAL", "MAXVAL", "MINLOC", "MAXLOC", "IALL", "IANY", "IPARITY", "FINDLOC"}
+    dim_pos = 2 if fn_name == "FINDLOC" else 1
+    if (
+        fn_name in mask_intrinsics
+        and "dim" in bound
+        and "mask" not in bound
+        and not any(kw == "dim" for kw, _ in actuals)
+        and dim_pos < len(actuals)
+        and actuals[dim_pos][0] is None
+    ):
+        dim_nid = bound["dim"]
+        dim_t = (arg_types or {}).get(dim_nid, expr_type_in_domain(program, dim_nid))
+        if isinstance(dim_t, IntrinsicTypeExpr) and dim_t.category is IntrinsicCategory.LOGICAL:
+            bound["mask"] = dim_nid
+            del bound["dim"]
+    return bound
+
+
+def _materialize_section_if_needed(
+    program: BoundProgram,
+    nid: NodeID,
+    expr: CppExpression,
+    rank: int | None = None,
+) -> CppExpression:
+    if isinstance(expr, CppSliceRef) or (
+        isinstance(expr, CppMethodCall) and expr.method in ("slice", "slice_stride")
+    ):
+        rk = rank if rank is not None else expr_rank_in_domain(program, nid)
+        if rk > 1:
+            return CppMethodCall(target=expr, method=f"to_arr_ranked<{rk}>", args=[])
+        return CppMethodCall(target=expr, method="to_arr", args=[])
     return expr
 
 
@@ -1097,13 +1193,34 @@ def lower_array_or_elemental_call(
     def argument_rank(argument: NodeID) -> int:
         return (argument_rank_overrides or {}).get(argument, expr_rank_in_domain(program, argument))
 
+    if fn_name == "TRANSFER":
+        bound_tr = _bind_dummy_order(actuals, ("source", "mold", "size"))
+        tr_args: list[CppExpression] = []
+        for k in ("source", "mold", "size"):
+            if k in bound_tr:
+                nid_t = bound_tr[k]
+                arg_e = lower_expr(program, nid_t, int_width, real_width, local_vars)
+                if k in ("source", "mold"):
+                    arg_e = _materialize_section_if_needed(program, nid_t, arg_e, argument_rank(nid_t))
+                tr_args.append(arg_e)
+        return CppFunctionCall(
+            name=runtime_name("TRANSFER", int_width, real_width),
+            args=tr_args,
+            is_intrinsic=True,
+        )
+
     if fn_name == "RESHAPE":
         bound_rs = _bind_dummy_order(actuals, ("source", "shape", "pad", "order"))
         rank_r = max(1, res_rank)
         rs_args: list[CppExpression] = []
         for k in ("source", "shape", "pad", "order"):
             if k in bound_rs:
-                rs_args.append(lower_expr(program, bound_rs[k], int_width, real_width, local_vars))
+                nid_r = bound_rs[k]
+                arg_e = lower_expr(program, nid_r, int_width, real_width, local_vars)
+                arg_e = _materialize_section_if_needed(program, nid_r, arg_e, argument_rank(nid_r))
+                rs_args.append(arg_e)
+            elif k == "pad" and "order" in bound_rs:
+                rs_args.append(CppInitializerList(elements=[]))
         return CppTemplateInstantiation(
             template_name=runtime_name("RESHAPE"),
             template_args=[str(rank_r)],
@@ -1129,7 +1246,8 @@ def lower_array_or_elemental_call(
 
     if fn_name in KEYWORD_DUMMY_ORDER and fn_name in ARRAY_OP_INTRINSICS:
         order_kd, defaults_kd = KEYWORD_DUMMY_ORDER[fn_name]
-        bound_kd = _bind_dummy_order(actuals, order_kd)
+        arg_t_map = {aid: argument_type(aid) for _kw, aid in actuals}
+        bound_kd = _bind_dummy_order_with_mask(program, fn_name, actuals, order_kd, arg_t_map)
         last_idx = max((i for i, p in enumerate(order_kd) if p in bound_kd), default=-1)
         kd_args: list[CppExpression] = []
         for idx in range(last_idx + 1):
@@ -1137,9 +1255,12 @@ def lower_array_or_elemental_call(
             if pname == "kind":
                 continue
             if pname in bound_kd:
-                arg_e = lower_expr(program, bound_kd[pname], int_width, real_width, local_vars)
+                nid_kd = bound_kd[pname]
+                arg_e = lower_expr(program, nid_kd, int_width, real_width, local_vars)
                 if pname == "dim":
-                    arg_e = cast_to_c_int_if_wide(program, bound_kd[pname], arg_e, int_width)
+                    arg_e = cast_to_c_int_if_wide(program, nid_kd, arg_e, int_width)
+                elif pname in ("array", "mask") and fn_name not in OPERAND_AS_WRITTEN_INTRINSICS:
+                    arg_e = _materialize_section_if_needed(program, nid_kd, arg_e, argument_rank(nid_kd))
                 kd_args.append(arg_e)
             elif idx in defaults_kd and defaults_kd[idx] is not None:
                 kd_args.append(CppLiteral(value=str(defaults_kd[idx])))
@@ -1164,6 +1285,22 @@ def lower_array_or_elemental_call(
                 arg_e = cast_to_c_int_if_wide(program, bound_iq[pname], arg_e, int_width)
             iq_args.append(arg_e)
         iw = res_kw if res_kw is not None else int_width
+        if fn_name in ("LBOUND", "UBOUND") and "array" in bound_iq:
+            arr_syn_iq = program.node(bound_iq["array"]).syntax.source
+            arr_sp_iq = arr_syn_iq.node_id.structural_path
+            arr_tag_iq = str(arr_sp_iq[1]) if len(arr_sp_iq) > 1 else ""
+            if source_scalar_bool(arr_syn_iq, "parenthesized", False) or arr_tag_iq == "ParenExpr":
+                if fn_name == "LBOUND":
+                    return CppFunctionCall(
+                        name=runtime_name("LBOUND_EXPR", iw, real_width),
+                        args=iq_args,
+                        is_intrinsic=True,
+                    )
+                return CppFunctionCall(
+                    name=runtime_name("SIZE" if "dim" in bound_iq else "SHAPE", iw, real_width),
+                    args=iq_args,
+                    is_intrinsic=True,
+                )
         return CppFunctionCall(
             name=runtime_name(fn_name, iw, real_width),
             args=iq_args,
@@ -1173,7 +1310,12 @@ def lower_array_or_elemental_call(
     if fn_name == "MATMUL":
         bound_mm = _bind_dummy_order(actuals, ("matrix_a", "matrix_b"))
         mm_args = [
-            lower_expr(program, bound_mm[k], int_width, real_width, local_vars)
+            _materialize_section_if_needed(
+                program,
+                bound_mm[k],
+                lower_expr(program, bound_mm[k], int_width, real_width, local_vars),
+                argument_rank(bound_mm[k]),
+            )
             for k in ("matrix_a", "matrix_b")
             if k in bound_mm
         ]
@@ -1184,23 +1326,30 @@ def lower_array_or_elemental_call(
             mm_name = runtime_name("MATMUL", int_width, real_width)
         return CppFunctionCall(name=mm_name, args=mm_args, is_intrinsic=True)
 
-    if fn_name in ("DOT_PRODUCT", "TRANSPOSE", "PACK", "UNPACK", "SPREAD", "MERGE"):
-        dummy_order = (
+    if fn_name in ("DOT_PRODUCT", "TRANSPOSE", "PACK", "UNPACK", "SPREAD", "MERGE", "PARITY", "NORM2"):
+        dummy_order: tuple[str, ...] = (
             ("vector_a", "vector_b")
             if fn_name == "DOT_PRODUCT"
             else ("tsource", "fsource", "mask")
             if fn_name == "MERGE"
             else ("source", "dim", "ncopies")
             if fn_name == "SPREAD"
+            else ("mask", "dim")
+            if fn_name == "PARITY"
+            else ("array", "dim")
+            if fn_name == "NORM2"
             else tuple(d.lower() for d in ARRAY_TRANSFORM_DUMMY_NAMES[fn_name])
         )
         bound_tr = _bind_dummy_order(actuals, dummy_order)
-        tr_args: list[CppExpression] = []
+        tr_args = []
         for k in dummy_order:
             if k in bound_tr:
-                arg_e = lower_expr(program, bound_tr[k], int_width, real_width, local_vars)
+                nid_tr = bound_tr[k]
+                arg_e = lower_expr(program, nid_tr, int_width, real_width, local_vars)
                 if k in ("dim", "ncopies"):
-                    arg_e = cast_to_c_int_if_wide(program, bound_tr[k], arg_e, int_width)
+                    arg_e = cast_to_c_int_if_wide(program, nid_tr, arg_e, int_width)
+                elif k in ("vector_a", "vector_b", "matrix", "array", "mask", "vector", "field", "source", "tsource", "fsource"):
+                    arg_e = _materialize_section_if_needed(program, nid_tr, arg_e, argument_rank(nid_tr))
                 tr_args.append(arg_e)
         return CppFunctionCall(
             name=runtime_name(fn_name, int_width, real_width),
@@ -1208,7 +1357,19 @@ def lower_array_or_elemental_call(
             is_intrinsic=True,
         )
 
-    value_nodes = [aid for kw, aid in actuals if kw != "kind"]
+    if fn_name in TYPE_ONLY_INQUIRY_INTRINSICS or fn_name == "NEW_LINE":
+        return None
+
+    kind_idx_el: int | None = None
+    for idx_k, (act_kw, _nid) in enumerate(actuals):
+        if act_kw == "kind":
+            kind_idx_el = idx_k
+            break
+    if kind_idx_el is None and fn_name in KIND_SELECTOR_VALUE_ARITY:
+        arity_el = KIND_SELECTOR_VALUE_ARITY[fn_name]
+        if len(actuals) > arity_el:
+            kind_idx_el = arity_el
+    value_nodes = [aid for idx_a, (kw, aid) in enumerate(actuals) if kw != "kind" and idx_a != kind_idx_el]
     if not any(argument_rank(aid) > 0 for aid in value_nodes):
         return None
 
@@ -1311,6 +1472,8 @@ def _resolve_scalar_intrinsic_callee(
     int_width: int,
     real_width: int,
 ) -> str:
+    if fn_name == "ATAN" and len(arg_types) == 2:
+        fn_name = "ATAN2"
     res_kw = explicit_kind_width(res_type)
     if fn_name in ("INT", "IFIX", "IDINT"):
         if res_kw is not None:

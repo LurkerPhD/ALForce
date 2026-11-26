@@ -672,6 +672,26 @@ struct arr {
         _p = _data.data();
     }
 
+    template<typename V,
+             typename AV = std::decay_t<
+                 decltype(std::declval<const V&>().template to_arr_ranked<N>())>,
+             typename AV1 = std::decay_t<
+                 decltype(std::declval<const V&>().to_arr())>,
+             std::enable_if_t<(N > 1)
+                              && !_is_arr_type<std::decay_t<V>>::value
+                              && _is_arr_type<AV>::value
+                              && AV::_f2c_rank == N
+                              && AV1::_f2c_rank != N, int> = 0>
+    arr(const V& other) : _view_ptr(nullptr), _owns(true) {
+        AV av = other.template to_arr_ranked<N>();
+        _dims = av._dims;
+        _lb = av._lb;
+        const int n = av.capacity();
+        _data.resize(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i) _data.data()[i] = static_cast<T>(av.data()[i]);
+        _p = _data.data();
+    }
+
     arr& operator=(const arr& other) {
         if ((const void*)this == (const void*)&other) return *this;
         // A NAME's bounds are part of its declaration: intrinsic assignment
@@ -1511,6 +1531,63 @@ struct arr {
         int _o[N], _s[N], _c[N], _e[N];
         _sec_scan<N>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3), _as_range(x4), _as_range(x5));
         return arrs_section<T, N>(_p, _o, _s, _c, _e); }
+
+    // ── const section overloads (PARAMETER / INTENT(IN) arrays) ──
+    template<typename A1, std::enable_if_t<_is_open_tag<std::decay_t<A1>>::value, int> = 0>
+    auto operator()(A1 x1) const { return const_cast<arr*>(this)->operator()(x1); }
+    template<typename... A,
+             std::enable_if_t<(sizeof...(A) == N)
+                 && (_is_sec_slot<std::decay_t<A>>::value && ...)
+                 && (_is_open_tag<std::decay_t<A>>::value || ...), int> = 0>
+    auto operator()(A... a) const { return const_cast<arr*>(this)->operator()(a...); }
+    auto operator()(F2C_SEC_B x1) const { return const_cast<arr*>(this)->operator()(x1); }
+    auto operator()(F2C_SEC_B x1, F2C_SEC_B x2) const { return const_cast<arr*>(this)->operator()(x1, x2); }
+    template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
+    auto operator()(F2C_SEC_B x1, A2 x2) const { return const_cast<arr*>(this)->operator()(x1, x2); }
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_SEC_B x2) const { return const_cast<arr*>(this)->operator()(x1, x2); }
+    auto operator()(F2C_SEC_B x1, F2C_SEC_B x2, F2C_SEC_B x3) const { return const_cast<arr*>(this)->operator()(x1, x2, x3); }
+    template<typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(F2C_SEC_B x1, F2C_SEC_B x2, A3 x3) const { return const_cast<arr*>(this)->operator()(x1, x2, x3); }
+    template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
+    auto operator()(F2C_SEC_B x1, A2 x2, F2C_SEC_B x3) const { return const_cast<arr*>(this)->operator()(x1, x2, x3); }
+    template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0, typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(F2C_SEC_B x1, A2 x2, A3 x3) const { return const_cast<arr*>(this)->operator()(x1, x2, x3); }
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_SEC_B x2, F2C_SEC_B x3) const { return const_cast<arr*>(this)->operator()(x1, x2, x3); }
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0, typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_SEC_B x2, A3 x3) const { return const_cast<arr*>(this)->operator()(x1, x2, x3); }
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0, typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
+    auto operator()(A1 x1, A2 x2, F2C_SEC_B x3) const { return const_cast<arr*>(this)->operator()(x1, x2, x3); }
+    auto operator()(F2C_SEC_B x1, F2C_SEC_B x2, F2C_SEC_B x3, F2C_SEC_B x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A4, std::enable_if_t<_is_sec_slot<std::decay_t<A4>>::value, int> = 0>
+    auto operator()(F2C_SEC_B x1, F2C_SEC_B x2, F2C_SEC_B x3, A4 x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(F2C_SEC_B x1, F2C_SEC_B x2, A3 x3, F2C_SEC_B x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0, typename A4, std::enable_if_t<_is_sec_slot<std::decay_t<A4>>::value, int> = 0>
+    auto operator()(F2C_SEC_B x1, F2C_SEC_B x2, A3 x3, A4 x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
+    auto operator()(F2C_SEC_B x1, A2 x2, F2C_SEC_B x3, F2C_SEC_B x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0, typename A4, std::enable_if_t<_is_sec_slot<std::decay_t<A4>>::value, int> = 0>
+    auto operator()(F2C_SEC_B x1, A2 x2, F2C_SEC_B x3, A4 x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0, typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(F2C_SEC_B x1, A2 x2, A3 x3, F2C_SEC_B x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0, typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0, typename A4, std::enable_if_t<_is_sec_slot<std::decay_t<A4>>::value, int> = 0>
+    auto operator()(F2C_SEC_B x1, A2 x2, A3 x3, A4 x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_SEC_B x2, F2C_SEC_B x3, F2C_SEC_B x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0, typename A4, std::enable_if_t<_is_sec_slot<std::decay_t<A4>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_SEC_B x2, F2C_SEC_B x3, A4 x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0, typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_SEC_B x2, A3 x3, F2C_SEC_B x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0, typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0, typename A4, std::enable_if_t<_is_sec_slot<std::decay_t<A4>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_SEC_B x2, A3 x3, A4 x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0, typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
+    auto operator()(A1 x1, A2 x2, F2C_SEC_B x3, F2C_SEC_B x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0, typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0, typename A4, std::enable_if_t<_is_sec_slot<std::decay_t<A4>>::value, int> = 0>
+    auto operator()(A1 x1, A2 x2, F2C_SEC_B x3, A4 x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0, typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0, typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(A1 x1, A2 x2, A3 x3, F2C_SEC_B x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
     template<typename... A,
              std::enable_if_t<(sizeof...(A) >= 4) && (sizeof...(A) <= N)
                  && ((std::is_same_v<std::decay_t<A>, F2C_SEC_R> ||
@@ -2307,6 +2384,7 @@ struct arr {
 
     // ── Slice proxy for range assignment ──
     struct slice_proxy {
+        static constexpr bool _f2c_is_array_section = true;
         // The element type, stated as every array-shaped operand in this
         // runtime states it.  A section is an ARRAY VALUE (F2018 9.5.3.2),
         // so a consumer that must name its element — the implied-DO's
@@ -3901,6 +3979,54 @@ F2C_ARR_EW_MIXED_BINOP(_arr_ew_sub, -)
 F2C_ARR_EW_MIXED_BINOP(_arr_ew_mul, *)
 F2C_ARR_EW_MIXED_BINOP(_arr_ew_div, /)
 #undef F2C_ARR_EW_MIXED_BINOP
+
+template<typename T, typename U, int N, int M,
+         std::enable_if_t<(!_is_array_elem_v<T> || !_is_array_elem_v<U>)
+                          && std::is_convertible_v<
+                                 decltype(std::declval<const T&>() + std::declval<const U&>()),
+                                 std::string>,
+                          int> = 0>
+inline arr<std::string, N> _arr_ew_add(const arr<T, N>& a, const arr<U, M>& b) {
+    arr<std::string, N> r(a.dims());
+    const int n = a.capacity();
+    const T* __restrict ap = a.data();
+    const U* __restrict bp = b.data();
+    std::string* __restrict rp = r.data();
+    for (int i = 0; i < n; ++i) rp[i] = std::string(ap[i] + bp[i]);
+    return r;
+}
+
+template<typename T, int N, typename S,
+         std::enable_if_t<!_is_array_elem_v<T>
+                          && !_has_to_arr<std::decay_t<S>>::value
+                          && std::is_convertible_v<
+                                 decltype(std::declval<const T&>() + std::declval<const S&>()),
+                                 std::string>,
+                          int> = 0>
+inline arr<std::string, N> operator+(const arr<T, N>& a, const S& s) {
+    arr<std::string, N> r(a.dims());
+    const int n = a.capacity();
+    const T* __restrict ap = a.data();
+    std::string* __restrict rp = r.data();
+    for (int i = 0; i < n; ++i) rp[i] = std::string(ap[i] + s);
+    return r;
+}
+
+template<typename S, typename T, int N,
+         std::enable_if_t<!_is_array_elem_v<T>
+                          && !_has_to_arr<std::decay_t<S>>::value
+                          && std::is_convertible_v<
+                                 decltype(std::declval<const S&>() + std::declval<const T&>()),
+                                 std::string>,
+                          int> = 0>
+inline arr<std::string, N> operator+(const S& s, const arr<T, N>& a) {
+    arr<std::string, N> r(a.dims());
+    const int n = a.capacity();
+    const T* __restrict ap = a.data();
+    std::string* __restrict rp = r.data();
+    for (int i = 0; i < n; ++i) rp[i] = std::string(s + ap[i]);
+    return r;
+}
 
 template<typename T, int N, std::enable_if_t<_is_array_elem_v<T>, int> = 0>
 inline arr<T,N> _arr_ew_neg(const arr<T,N>& a) {

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from itertools import product
 import math
+import struct
 
 from src.hir.semantic_values import (
     ConstArrayValue,
@@ -102,6 +103,14 @@ def coerce_const_for_decl(
         if conv is None:
             return None
         elems.append(conv)
+    if (
+        target_type.category is IntrinsicCategory.CHARACTER
+        and not isinstance(target_type.character_length, ExplicitCharacterLength)
+        and elems
+        and all(isinstance(e, str) for e in elems)
+    ):
+        max_len = max(len(str(e)) for e in elems)
+        elems = [str(e).ljust(max_len)[:max_len] for e in elems]
     return ConstArrayValue(shape=shape, elements=tuple(elems), lower_bounds=lbs)
 
 
@@ -384,22 +393,132 @@ def _identity_for_reduction(
         return False
     if op_tag == "ALL":
         return True
+    if op_tag == "PARITY":
+        return False
     if op_tag == "COUNT":
         return 0
+    if op_tag == "IALL":
+        return -1
+    if op_tag in ("IANY", "IPARITY"):
+        return 0
+    if op_tag == "NORM2":
+        return 0.0
+    return None
+
+
+def _empty_minmax_identity(
+    op_tag: str,
+    elem_type: IntrinsicTypeExpr | None,
+    sample: ScalarConstValue | None,
+    int_w: int,
+    real_w: int,
+) -> ScalarConstValue | None:
+    if elem_type is not None:
+        cat = elem_type.category
+        kw = (
+            elem_type.kind.expression.value
+            if isinstance(elem_type.kind, ExplicitKind) and isinstance(elem_type.kind.expression, IntegerLiteral)
+            else (int_w if cat is IntrinsicCategory.INTEGER else real_w)
+        )
+        if cat is IntrinsicCategory.INTEGER:
+            hi = (1 << (kw * 8 - 1)) - 1
+            return hi if op_tag == "MINVAL" else (-hi - 1)
+        if cat is IntrinsicCategory.REAL:
+            hi_f = 3.4028234663852886e38 if kw <= 4 else 1.7976931348623157e308
+            return hi_f if op_tag == "MINVAL" else -hi_f
+        if cat is IntrinsicCategory.CHARACTER:
+            clen = (
+                elem_type.character_length.expression.value
+                if isinstance(elem_type.character_length, ExplicitCharacterLength)
+                and isinstance(elem_type.character_length.expression, IntegerLiteral)
+                else 1
+            )
+            return (chr(255) if op_tag == "MINVAL" else chr(0)) * max(0, clen)
+    if isinstance(sample, int) and not isinstance(sample, bool):
+        hi = (1 << (int_w * 8 - 1)) - 1
+        return hi if op_tag == "MINVAL" else (-hi - 1)
+    if isinstance(sample, float):
+        hi_f = 3.4028234663852886e38 if real_w <= 4 else 1.7976931348623157e308
+        return hi_f if op_tag == "MINVAL" else -hi_f
+    if isinstance(sample, str):
+        return (chr(255) if op_tag == "MINVAL" else chr(0)) * len(sample)
+    return None
+
+
+def _empty_reduction_value(
+    op_tag: str,
+    elem_type: IntrinsicTypeExpr | None,
+    sample: ScalarConstValue | None,
+    int_w: int,
+    real_w: int,
+) -> ScalarConstValue | None:
+    if op_tag in ("MINVAL", "MAXVAL"):
+        return _empty_minmax_identity(op_tag, elem_type, sample, int_w, real_w)
+    if op_tag in ("ANY", "PARITY"):
+        return False
+    if op_tag == "ALL":
+        return True
+    if op_tag in ("COUNT", "IANY", "IPARITY"):
+        return 0
+    if op_tag == "IALL":
+        return -1
+    if op_tag == "NORM2":
+        return 0.0
+    if op_tag in ("SUM", "PRODUCT"):
+        if sample is not None:
+            return _identity_for_reduction(op_tag, sample)
+        if elem_type is not None:
+            if elem_type.category is IntrinsicCategory.INTEGER:
+                return 0 if op_tag == "SUM" else 1
+            if elem_type.category is IntrinsicCategory.REAL:
+                return 0.0 if op_tag == "SUM" else 1.0
+            if elem_type.category is IntrinsicCategory.COMPLEX:
+                return 0j if op_tag == "SUM" else (1 + 0j)
     return None
 
 
 def _fold_group(
     op_tag: str,
     vals: list[ScalarConstValue],
-    sample: ScalarConstValue,
+    sample: ScalarConstValue | None,
+    elem_type: IntrinsicTypeExpr | None = None,
+    int_w: int = 4,
+    real_w: int = 4,
 ) -> ScalarConstValue | None:
+    if not vals:
+        return _empty_reduction_value(op_tag, elem_type, sample, int_w, real_w)
+    if sample is None:
+        sample = vals[0]
     if op_tag == "COUNT":
         return sum(1 for v in vals if v is True)
     if op_tag == "ANY":
         return any(bool(v) for v in vals)
     if op_tag == "ALL":
         return all(bool(v) for v in vals)
+    if op_tag == "PARITY":
+        res_p = False
+        for v in vals:
+            res_p = res_p != bool(v)
+        return res_p
+    if op_tag in ("IALL", "IANY", "IPARITY"):
+        acc_i = -1 if op_tag == "IALL" else 0
+        for v in vals:
+            if isinstance(v, bool) or not isinstance(v, int):
+                return None
+            if op_tag == "IALL":
+                acc_i &= v
+            elif op_tag == "IANY":
+                acc_i |= v
+            else:
+                acc_i ^= v
+        return acc_i
+    if op_tag == "NORM2":
+        sq = 0.0
+        for v in vals:
+            if isinstance(v, bool) or not isinstance(v, (int, float, complex)):
+                return None
+            sq += abs(v) ** 2
+        return math.sqrt(sq)
     if op_tag == "SUM":
         acc = _identity_for_reduction("SUM", sample)
         if acc is None:
@@ -419,12 +538,6 @@ def _fold_group(
             acc_p = acc_p * v  # type: ignore[operator]
         return acc_p
     if op_tag in ("MINVAL", "MAXVAL"):
-        if not vals:
-            if isinstance(sample, int) and not isinstance(sample, bool):
-                return 2147483647 if op_tag == "MINVAL" else -2147483648
-            if isinstance(sample, float):
-                return math.inf if op_tag == "MINVAL" else -math.inf
-            return None
         if all(isinstance(v, str) for v in vals):
             svals = [str(v) for v in vals]
             return min(svals) if op_tag == "MINVAL" else max(svals)
@@ -440,20 +553,27 @@ def eval_reduction_const(
     arr: ConstArrayValue,
     dim: int | None,
     mask: SemanticConstValue | None,
+    *,
+    elem_type: IntrinsicTypeExpr | None = None,
+    int_w: int = 4,
+    real_w: int = 4,
 ) -> SemanticConstValue | None:
-    """Fold SUM/PRODUCT/MINVAL/MAXVAL/ANY/ALL/COUNT with optional DIM and MASK."""
+    """Fold SUM/PRODUCT/MINVAL/MAXVAL/ANY/ALL/COUNT/IALL/IANY/IPARITY/PARITY/NORM2."""
     rank = len(arr.shape)
-    if not arr.elements:
-        if dim is not None and not (1 <= dim <= rank):
-            return None
-        if dim is None or rank <= 1:
-            if op_tag == "COUNT":
-                return 0
-            if op_tag == "ANY":
-                return False
-            if op_tag == "ALL":
-                return True
+    if dim is not None and not (1 <= dim <= rank):
         return None
+    if not arr.elements:
+        if dim is None or rank <= 1:
+            return _empty_reduction_value(op_tag, elem_type, None, int_w, real_w)
+        axis = dim - 1
+        out_dims = arr.shape[:axis] + arr.shape[axis + 1 :]
+        total_out = _prod(out_dims)
+        if total_out == 0:
+            return ConstArrayValue(shape=out_dims, elements=(), lower_bounds=(1,) * len(out_dims))
+        fill_v = _empty_reduction_value(op_tag, elem_type, None, int_w, real_w)
+        if fill_v is None:
+            return None
+        return ConstArrayValue(shape=out_dims, elements=(fill_v,) * total_out, lower_bounds=(1,) * len(out_dims))
     sample = arr.elements[0]
     mask_flags: list[bool]
     if mask is None:
@@ -469,12 +589,10 @@ def eval_reduction_const(
 
     if dim is None:
         selected = [e for e, ok in zip(arr.elements, mask_flags) if ok]
-        return _fold_group(op_tag, selected, sample)
-    if not (1 <= dim <= rank):
-        return None
+        return _fold_group(op_tag, selected, sample, elem_type=elem_type, int_w=int_w, real_w=real_w)
     if rank == 1:
         selected = [e for e, ok in zip(arr.elements, mask_flags) if ok]
-        return _fold_group(op_tag, selected, sample)
+        return _fold_group(op_tag, selected, sample, elem_type=elem_type, int_w=int_w, real_w=real_w)
 
     strides = _col_major_strides(arr.shape)
     axis = dim - 1
@@ -488,7 +606,7 @@ def eval_reduction_const(
             flat = sum(c * st for c, st in zip(full, strides))
             if mask_flags[flat]:
                 selected_slice.append(arr.elements[flat])
-        folded = _fold_group(op_tag, selected_slice, sample)
+        folded = _fold_group(op_tag, selected_slice, sample, elem_type=elem_type, int_w=int_w, real_w=real_w)
         if folded is None:
             return None
         out_elems.append(folded)
@@ -666,8 +784,10 @@ def eval_cshift_const(
 ) -> ConstArrayValue | None:
     """Fold CSHIFT(ARRAY, SHIFT[, DIM])."""
     rank = len(arr.shape)
-    if not (1 <= dim <= rank) or not arr.elements:
+    if not (1 <= dim <= rank):
         return None
+    if not arr.elements:
+        return arr
     axis = dim - 1
     extent = arr.shape[axis]
     if extent <= 0:
@@ -713,8 +833,10 @@ def eval_eoshift_const(
 ) -> ConstArrayValue | None:
     """Fold EOSHIFT(ARRAY, SHIFT[, BOUNDARY, DIM])."""
     rank = len(arr.shape)
-    if not (1 <= dim <= rank) or not arr.elements:
+    if not (1 <= dim <= rank):
         return None
+    if not arr.elements:
+        return arr
     axis = dim - 1
     extent = arr.shape[axis]
     strides = _col_major_strides(arr.shape)
@@ -781,3 +903,380 @@ def eval_spread_const(
         flat = sum(c * st for c, st in zip(sc, src_strides))
         out.append(src.elements[flat])
     return ConstArrayValue(shape=out_shape, elements=tuple(out), lower_bounds=(1,) * len(out_shape))
+
+
+def _resolve_loc_mask(arr: ConstArrayValue, mask: SemanticConstValue | None) -> list[bool] | None:
+    if mask is None:
+        return [True] * len(arr.elements)
+    if isinstance(mask, bool):
+        return [mask] * len(arr.elements)
+    if isinstance(mask, ConstArrayValue) and mask.shape == arr.shape and all(isinstance(e, bool) for e in mask.elements):
+        return [bool(e) for e in mask.elements]
+    return None
+
+
+def _loc_is_better(op_tag: str, cand: ScalarConstValue, best: ScalarConstValue, back: bool) -> bool | None:
+    if isinstance(cand, str) and isinstance(best, str):
+        w = max(len(cand), len(best))
+        c_p, b_p = cand.ljust(w), best.ljust(w)
+        return (c_p <= b_p if back else c_p < b_p) if op_tag == "MINLOC" else (c_p >= b_p if back else c_p > b_p)
+    if (
+        not isinstance(cand, bool)
+        and not isinstance(best, bool)
+        and isinstance(cand, (int, float))
+        and isinstance(best, (int, float))
+    ):
+        if isinstance(cand, float) and math.isnan(cand):
+            return False
+        if isinstance(best, float) and math.isnan(best):
+            return True
+        return (cand <= best if back else cand < best) if op_tag == "MINLOC" else (cand >= best if back else cand > best)
+    return None
+
+
+def eval_minmaxloc_const(
+    op_tag: str,
+    arr: ConstArrayValue,
+    dim: int | None,
+    mask: SemanticConstValue | None,
+    back: bool = False,
+) -> SemanticConstValue | None:
+    """Fold MINLOC / MAXLOC with optional DIM, MASK, and BACK."""
+    rank = len(arr.shape)
+    if rank == 0 or (dim is not None and not (1 <= dim <= rank)):
+        return None
+    mask_flags = _resolve_loc_mask(arr, mask)
+    if mask_flags is None:
+        return None
+    if not arr.elements:
+        if dim is None:
+            return ConstArrayValue(shape=(rank,), elements=(0,) * rank, lower_bounds=(1,))
+        if rank == 1:
+            return 0
+        axis = dim - 1
+        out_dims = arr.shape[:axis] + arr.shape[axis + 1 :]
+        return ConstArrayValue(shape=out_dims, elements=(0,) * _prod(out_dims), lower_bounds=(1,) * len(out_dims))
+
+    strides = _col_major_strides(arr.shape)
+    if dim is None:
+        best_val: ScalarConstValue | None = None
+        best_coord: tuple[int, ...] = (0,) * rank
+        for rev_coord in product(*[range(d) for d in reversed(arr.shape)]):
+            coord = tuple(reversed(rev_coord))
+            flat = sum(c * st for c, st in zip(coord, strides))
+            if not mask_flags[flat]:
+                continue
+            cand = arr.elements[flat]
+            if best_val is None:
+                best_val = cand
+                best_coord = tuple(c + 1 for c in coord)
+            else:
+                better = _loc_is_better(op_tag, cand, best_val, back)
+                if better is None:
+                    return None
+                if better:
+                    best_val = cand
+                    best_coord = tuple(c + 1 for c in coord)
+        return ConstArrayValue(shape=(rank,), elements=best_coord, lower_bounds=(1,))
+
+    axis = dim - 1
+    if rank == 1:
+        best_v1: ScalarConstValue | None = None
+        best_i1 = 0
+        for k in range(arr.shape[0]):
+            if not mask_flags[k]:
+                continue
+            cand = arr.elements[k]
+            if best_v1 is None:
+                best_v1 = cand
+                best_i1 = k + 1
+            else:
+                better = _loc_is_better(op_tag, cand, best_v1, back)
+                if better is None:
+                    return None
+                if better:
+                    best_v1 = cand
+                    best_i1 = k + 1
+        return best_i1
+
+    out_dims = arr.shape[:axis] + arr.shape[axis + 1 :]
+    out_elems: list[ScalarConstValue] = []
+    for rev_out in product(*[range(d) for d in reversed(out_dims)]):
+        ocoord = list(reversed(rev_out))
+        best_vs: ScalarConstValue | None = None
+        best_ks = 0
+        for k in range(arr.shape[axis]):
+            full = [*ocoord[:axis], k, *ocoord[axis:]]
+            flat = sum(c * st for c, st in zip(full, strides))
+            if not mask_flags[flat]:
+                continue
+            cand = arr.elements[flat]
+            if best_vs is None:
+                best_vs = cand
+                best_ks = k + 1
+            else:
+                better = _loc_is_better(op_tag, cand, best_vs, back)
+                if better is None:
+                    return None
+                if better:
+                    best_vs = cand
+                    best_ks = k + 1
+        out_elems.append(best_ks)
+    return ConstArrayValue(shape=out_dims, elements=tuple(out_elems), lower_bounds=(1,) * len(out_dims))
+
+
+def _findloc_eq(a: ScalarConstValue, b: ScalarConstValue) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and (a is b)
+    if isinstance(a, str) and isinstance(b, str):
+        w = max(len(a), len(b))
+        return a.ljust(w) == b.ljust(w)
+    if isinstance(a, (int, float, complex)) and isinstance(b, (int, float, complex)):
+        return a == b
+    return False
+
+
+def eval_findloc_const(
+    arr: ConstArrayValue,
+    target: ScalarConstValue,
+    dim: int | None,
+    mask: SemanticConstValue | None,
+    back: bool = False,
+) -> SemanticConstValue | None:
+    """Fold FINDLOC(ARRAY, VALUE[, DIM, MASK, BACK])."""
+    rank = len(arr.shape)
+    if rank == 0 or (dim is not None and not (1 <= dim <= rank)):
+        return None
+    mask_flags = _resolve_loc_mask(arr, mask)
+    if mask_flags is None:
+        return None
+    if not arr.elements:
+        if dim is None:
+            return ConstArrayValue(shape=(rank,), elements=(0,) * rank, lower_bounds=(1,))
+        if rank == 1:
+            return 0
+        axis = dim - 1
+        out_dims = arr.shape[:axis] + arr.shape[axis + 1 :]
+        return ConstArrayValue(shape=out_dims, elements=(0,) * _prod(out_dims), lower_bounds=(1,) * len(out_dims))
+
+    strides = _col_major_strides(arr.shape)
+    if dim is None:
+        hit_coord: tuple[int, ...] = (0,) * rank
+        found = False
+        coords = list(product(*[range(d) for d in reversed(arr.shape)]))
+        for rev_coord in (reversed(coords) if back else coords):
+            coord = tuple(reversed(rev_coord))
+            flat = sum(c * st for c, st in zip(coord, strides))
+            if mask_flags[flat] and _findloc_eq(arr.elements[flat], target):
+                hit_coord = tuple(c + 1 for c in coord)
+                found = True
+                break
+        return ConstArrayValue(
+            shape=(rank,),
+            elements=hit_coord if found else (0,) * rank,
+            lower_bounds=(1,),
+        )
+
+    axis = dim - 1
+    k_range = range(arr.shape[axis] - 1, -1, -1) if back else range(arr.shape[axis])
+    if rank == 1:
+        for k in k_range:
+            if mask_flags[k] and _findloc_eq(arr.elements[k], target):
+                return k + 1
+        return 0
+
+    out_dims = arr.shape[:axis] + arr.shape[axis + 1 :]
+    out_elems: list[ScalarConstValue] = []
+    for rev_out in product(*[range(d) for d in reversed(out_dims)]):
+        ocoord = list(reversed(rev_out))
+        hit_k = 0
+        for k in k_range:
+            full = [*ocoord[:axis], k, *ocoord[axis:]]
+            flat = sum(c * st for c, st in zip(full, strides))
+            if mask_flags[flat] and _findloc_eq(arr.elements[flat], target):
+                hit_k = k + 1
+                break
+        out_elems.append(hit_k)
+    return ConstArrayValue(shape=out_dims, elements=tuple(out_elems), lower_bounds=(1,) * len(out_dims))
+
+
+def _pack_scalar_bytes(
+    val: ScalarConstValue,
+    texpr: IntrinsicTypeExpr | None,
+    int_w: int,
+    real_w: int,
+) -> bytes | None:
+    if isinstance(val, bool):
+        kw = (
+            texpr.kind.expression.value
+            if texpr is not None and isinstance(texpr.kind, ExplicitKind) and isinstance(texpr.kind.expression, IntegerLiteral)
+            else int_w
+        )
+        iv = 1 if val else 0
+        return iv.to_bytes(kw, "little", signed=False)
+    if isinstance(val, int):
+        kw = (
+            texpr.kind.expression.value
+            if texpr is not None and isinstance(texpr.kind, ExplicitKind) and isinstance(texpr.kind.expression, IntegerLiteral)
+            else int_w
+        )
+        if texpr is not None and texpr.category is IntrinsicCategory.REAL:
+            return struct.pack("<f" if kw <= 4 else "<d", float(val))
+        mask_bits = (1 << (kw * 8)) - 1
+        return (val & mask_bits).to_bytes(kw, "little", signed=False)
+    if isinstance(val, float):
+        kw = (
+            texpr.kind.expression.value
+            if texpr is not None and isinstance(texpr.kind, ExplicitKind) and isinstance(texpr.kind.expression, IntegerLiteral)
+            else real_w
+        )
+        return struct.pack("<f" if kw <= 4 else "<d", val)
+    if isinstance(val, complex):
+        kw = (
+            texpr.kind.expression.value
+            if texpr is not None and isinstance(texpr.kind, ExplicitKind) and isinstance(texpr.kind.expression, IntegerLiteral)
+            else real_w
+        )
+        return struct.pack("<ff" if kw <= 4 else "<dd", val.real, val.imag)
+    if isinstance(val, str):
+        raw_b = val.encode("latin-1", errors="replace")
+        if (
+            texpr is not None
+            and texpr.category is IntrinsicCategory.CHARACTER
+            and isinstance(texpr.character_length, ExplicitCharacterLength)
+            and isinstance(texpr.character_length.expression, IntegerLiteral)
+        ):
+            clen = max(0, texpr.character_length.expression.value)
+            return raw_b.ljust(clen, b" ")[:clen]
+        return raw_b
+    return None
+
+
+def _elem_byte_size(texpr: IntrinsicTypeExpr, int_w: int, real_w: int) -> int | None:
+    cat = texpr.category
+    kw = (
+        texpr.kind.expression.value
+        if isinstance(texpr.kind, ExplicitKind) and isinstance(texpr.kind.expression, IntegerLiteral)
+        else (int_w if cat in (IntrinsicCategory.INTEGER, IntrinsicCategory.LOGICAL) else (1 if cat is IntrinsicCategory.CHARACTER else real_w))
+    )
+    if cat in (IntrinsicCategory.INTEGER, IntrinsicCategory.LOGICAL, IntrinsicCategory.REAL):
+        return kw
+    if cat is IntrinsicCategory.COMPLEX:
+        return kw * 2
+    if cat is IntrinsicCategory.CHARACTER:
+        if isinstance(texpr.character_length, ExplicitCharacterLength) and isinstance(texpr.character_length.expression, IntegerLiteral):
+            return max(0, texpr.character_length.expression.value) * kw
+        return None
+    return None
+
+
+def _unpack_scalar_bytes(
+    buf: bytes,
+    texpr: IntrinsicTypeExpr,
+    int_w: int,
+    real_w: int,
+) -> ScalarConstValue | None:
+    cat = texpr.category
+    kw = (
+        texpr.kind.expression.value
+        if isinstance(texpr.kind, ExplicitKind) and isinstance(texpr.kind.expression, IntegerLiteral)
+        else (int_w if cat in (IntrinsicCategory.INTEGER, IntrinsicCategory.LOGICAL) else (1 if cat is IntrinsicCategory.CHARACTER else real_w))
+    )
+    if cat is IntrinsicCategory.INTEGER:
+        if len(buf) < kw:
+            buf = buf.ljust(kw, b"\x00")
+        return int.from_bytes(buf[:kw], "little", signed=True)
+    if cat is IntrinsicCategory.LOGICAL:
+        if len(buf) < kw:
+            buf = buf.ljust(kw, b"\x00")
+        return int.from_bytes(buf[:kw], "little", signed=False) != 0
+    if cat is IntrinsicCategory.REAL:
+        sz = 4 if kw <= 4 else 8
+        if len(buf) < sz:
+            buf = buf.ljust(sz, b"\x00")
+        return struct.unpack("<f" if sz == 4 else "<d", buf[:sz])[0]
+    if cat is IntrinsicCategory.COMPLEX:
+        sz = 8 if kw <= 4 else 16
+        if len(buf) < sz:
+            buf = buf.ljust(sz, b"\x00")
+        re_v, im_v = struct.unpack("<ff" if sz == 8 else "<dd", buf[:sz])
+        return complex(re_v, im_v)
+    if cat is IntrinsicCategory.CHARACTER:
+        clen = (
+            texpr.character_length.expression.value
+            if isinstance(texpr.character_length, ExplicitCharacterLength) and isinstance(texpr.character_length.expression, IntegerLiteral)
+            else len(buf)
+        )
+        b_slice = buf[:clen].ljust(clen, b"\x00")
+        return b_slice.decode("latin-1")
+    return None
+
+
+def eval_transfer_bytes_for_const(
+    src: SemanticConstValue,
+    src_type: IntrinsicTypeExpr | None,
+    int_w: int = 4,
+    real_w: int = 4,
+) -> bytes | None:
+    """Pack *src* into little-endian Fortran storage bytes."""
+    if isinstance(src, ConstArrayValue):
+        parts: list[bytes] = []
+        for el in src.elements:
+            b = _pack_scalar_bytes(el, src_type, int_w, real_w)
+            if b is None:
+                return None
+            parts.append(b)
+        return b"".join(parts)
+    return _pack_scalar_bytes(src, src_type, int_w, real_w)
+
+
+def eval_transfer_const(
+    src: SemanticConstValue | None,
+    mold_type: IntrinsicTypeExpr,
+    mold_rank: int,
+    size_val: int | None,
+    *,
+    src_type: IntrinsicTypeExpr | None = None,
+    int_w: int = 4,
+    real_w: int = 4,
+    raw_source_bytes: bytes | None = None,
+) -> SemanticConstValue | None:
+    """Fold TRANSFER(SOURCE, MOLD[, SIZE]) at byte level."""
+    if raw_source_bytes is not None:
+        raw_bits = raw_source_bytes
+    elif src is not None:
+        packed = eval_transfer_bytes_for_const(src, src_type, int_w, real_w)
+        if packed is None:
+            return None
+        raw_bits = packed
+    else:
+        return None
+
+    eb_sz = _elem_byte_size(mold_type, int_w, real_w)
+    if eb_sz is None:
+        return None
+    if size_val is None and mold_rank == 0:
+        return _unpack_scalar_bytes(raw_bits, mold_type, int_w, real_w)
+    if eb_sz == 0:
+        count = max(0, size_val) if size_val is not None else 0
+        if count > MAX_CONST_ARRAY_ELEMENTS:
+            return None
+        empty_s = _unpack_scalar_bytes(b"", mold_type, int_w, real_w)
+        if empty_s is None:
+            return None
+        return ConstArrayValue(shape=(count,), elements=(empty_s,) * count, lower_bounds=(1,))
+    count = (
+        max(0, size_val)
+        if size_val is not None
+        else ((len(raw_bits) + eb_sz - 1) // eb_sz if raw_bits else 0)
+    )
+    if count > MAX_CONST_ARRAY_ELEMENTS:
+        return None
+    out_els: list[ScalarConstValue] = []
+    for idx in range(count):
+        chunk = raw_bits[idx * eb_sz : (idx + 1) * eb_sz]
+        unpacked = _unpack_scalar_bytes(chunk, mold_type, int_w, real_w)
+        if unpacked is None:
+            return None
+        out_els.append(unpacked)
+    return ConstArrayValue(shape=(count,), elements=tuple(out_els), lower_bounds=(1,))

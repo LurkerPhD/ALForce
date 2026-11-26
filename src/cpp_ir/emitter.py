@@ -36,7 +36,7 @@ from src.cpp_ir.nodes import (
 )
 from src.cpp_ir.expressions import (CppLiteral, CppVariableRef, CppExpression,
                                     CppArrayRef, CppFortranArrayRef, CppTemplateInstantiation)
-from src.abi.names import default_int_type_name
+from src.abi.names import ARRAY_AGGREGATE_PREFIXES, default_int_type_name
 from src.abi.mangle import compiler_header_macros, safe_ident
 from src.abi.target import DEFAULT_TARGET
 from src.abi.calling import param_void_ptr_name, expand_void_params
@@ -214,6 +214,8 @@ def _is_scalar_aggregate_init(text: str) -> bool:
     or templated (``f2c::fstring<2>``) — never a call or an operator.
     """
     import re as _re
+    if text.startswith(ARRAY_AGGREGATE_PREFIXES):
+        return False
     m = _re.match(r'[A-Za-z_][A-Za-z0-9_:<>, *]*\{', text)
     if m is None or not text.endswith("}"):
         return False

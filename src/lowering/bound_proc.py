@@ -31,6 +31,7 @@ from src.lowering.bound_context import OptionalBindings
 from src.lowering.bound_expr import lower_bound_expr
 from src.lowering.bound_stmt import (
     BoundLoweringState,
+    collect_unit_assign_labels,
     lower_bound_body_item,
     lower_bound_implicit_decls,
     lower_scope_data_initializations,
@@ -607,7 +608,8 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
     state = BoundLoweringState(unit_name=unit_name, is_function=return_name is not None,
                                return_var_name=return_name, optional_bindings=optional,
                                has_alternate_returns=bool(active_plan.alternate_return_count),
-                               hoisted_save_entities=hoisted_save_entities or {})
+                               hoisted_save_entities=hoisted_save_entities or {},
+                               assign_labels=collect_unit_assign_labels(program, unit))
     entry_start_map: dict[int, list[int]] = {}
     has_explicit_entries = False
     for e_idx, e_item in enumerate(source_field(unit, 'entries')):
@@ -701,10 +703,18 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
         execution.append(CppReturn(value=return_name, value_expr=CppVariableRef(name=return_name)))
     elif active_plan.alternate_return_count:
         execution.append(CppReturn(value_expr=CppLiteral(value='0', lit_type='INTEGER')))
+    assign_decls: list[CppStatement] = [
+        CppVarDecl(
+            name=f"_f2c_assign_{vname}",
+            type=CppFundamentalType(default_int_type_name(int_width), int_width),
+            init_expr=CppLiteral(value="0", lit_type="INTEGER"),
+        )
+        for vname in sorted(state.assign_labels)
+    ]
     return CppFunction(name=active_plan.fixed_abi_name if is_bind_c else unit_name,
                        module_name=active_plan.module_name,
                        return_type=return_type, guarded_return_type=guarded_return_type, params=params,
-                       body=[*scalar_bindings, *array_bindings, *result_bindings,
+                       body=[*assign_decls, *scalar_bindings, *array_bindings, *result_bindings,
                              *spec, *implicit, *proc_data_stmts, *stmt_funcs, *execution], early_decls=early,
                        is_program=False, is_bind_c=is_bind_c,
                        source_file=source_path, source_unit=unit_name)

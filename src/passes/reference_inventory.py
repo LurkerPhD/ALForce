@@ -12,7 +12,7 @@ from src.hir.semantic_builder import (
     source_array_subscripts,
     source_decl_dimensions,
     source_field,
-    source_implied_do_parts,
+    source_implied_do_all_parts,
     source_scalar_str,
     source_single_field,
     source_substring_parts,
@@ -341,9 +341,9 @@ def _collect_refs_recursive(
         next_in_ac = True
         next_local = local_vars
     elif tag == "ImpliedDo":
-        ido = source_implied_do_parts(node)
-        if ido is not None:
-            var_name, body_id, start_id, end_id, step_id = ido
+        ido_all = source_implied_do_all_parts(node)
+        if ido_all is not None:
+            var_name, body_ids, start_id, end_id, step_id = ido_all
             for cid in (start_id, end_id, step_id):
                 if cid is not None:
                     _collect_refs_recursive(
@@ -353,14 +353,16 @@ def _collect_refs_recursive(
                         stmt_func_dummies=stmt_func_dummies,
                     )
             if in_array_ctor:
-                _collect_refs_recursive(
-                    builder, scope_id, body_id, dc, seen,
-                    decls_by_key=decls_by_key,
-                    local_vars=local_vars | {var_name.lower()},
-                    in_array_ctor=True,
-                    is_write_ctx=False,
-                    stmt_func_dummies=stmt_func_dummies,
-                )
+                next_lv_r = local_vars | {var_name.lower()}
+                for body_id in body_ids:
+                    _collect_refs_recursive(
+                        builder, scope_id, body_id, dc, seen,
+                        decls_by_key=decls_by_key,
+                        local_vars=next_lv_r,
+                        in_array_ctor=True,
+                        is_write_ctx=False,
+                        stmt_func_dummies=stmt_func_dummies,
+                    )
             else:
                 if var_name.lower() not in local_vars:
                     ref_id = ReferenceID(owner=scope_id, node_id=node_id, field_path=("var",))
@@ -375,12 +377,13 @@ def _collect_refs_recursive(
                     )
                     builder.add_ref_record(rec)
                     builder.associate_node_record(node_id, ref_id)
-                _collect_refs_recursive(
-                    builder, scope_id, body_id, dc, seen,
-                    decls_by_key=decls_by_key, local_vars=local_vars,
-                    in_array_ctor=False, is_write_ctx=False,
-                    stmt_func_dummies=stmt_func_dummies,
-                )
+                for body_id in body_ids:
+                    _collect_refs_recursive(
+                        builder, scope_id, body_id, dc, seen,
+                        decls_by_key=decls_by_key, local_vars=local_vars,
+                        in_array_ctor=False, is_write_ctx=is_write_ctx,
+                        stmt_func_dummies=stmt_func_dummies,
+                    )
         return
     elif tag == "FunctionCall":
         next_in_ac = False

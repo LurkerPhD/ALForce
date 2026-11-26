@@ -3935,6 +3935,33 @@ template<typename S> inline const char* _sptr(const substr_proxy<S>& s) {
     return s.data();
 }
 
+// Space-padded CHARACTER relational comparisons for unpadded C++ string expressions
+// (``"a" + f2c::trim(b)``, string literals, ``char_``, ``repeat``).
+template <typename A, typename B>
+inline bool str_rel_eq(const A& a, const B& b) {
+    return _str_eq(_sptr(a), _slen(a), _sptr(b), _slen(b));
+}
+template <typename A, typename B>
+inline bool str_rel_ne(const A& a, const B& b) {
+    return _str_ne(_sptr(a), _slen(a), _sptr(b), _slen(b));
+}
+template <typename A, typename B>
+inline bool str_rel_lt(const A& a, const B& b) {
+    return _str_lt(_sptr(a), _slen(a), _sptr(b), _slen(b));
+}
+template <typename A, typename B>
+inline bool str_rel_le(const A& a, const B& b) {
+    return _str_le(_sptr(a), _slen(a), _sptr(b), _slen(b));
+}
+template <typename A, typename B>
+inline bool str_rel_gt(const A& a, const B& b) {
+    return _str_gt(_sptr(a), _slen(a), _sptr(b), _slen(b));
+}
+template <typename A, typename B>
+inline bool str_rel_ge(const A& a, const B& b) {
+    return _str_ge(_sptr(a), _slen(a), _sptr(b), _slen(b));
+}
+
 // ── ALLOCATE(s, SOURCE=/MOLD=) on a CHARACTER descriptor ──────────────
 // The member the free ``f2c::resize_like`` forwards to (array_v2.h), for the
 // one allocate-object whose SHAPE IS ITS LENGTH.  A deferred-length CHARACTER
@@ -4284,6 +4311,14 @@ inline R ichar(const fstring_view& s) {
     return static_cast<R>(static_cast<unsigned char>(s.data()[0]));
 }
 
+// Overload: fstring_dyn (deferred-length / elem_substr result)
+template<typename R = f2c_i4>
+inline R ichar(const fstring_dyn& s) {
+    return s.len() > 0
+        ? static_cast<R>(static_cast<unsigned char>(s.data()[0]))
+        : static_cast<R>(0);
+}
+
 inline fstring<1> fchar(f2c_i4 i) {
     fstring<1> result;
     result(1) = static_cast<char>(i);
@@ -4577,6 +4612,10 @@ inline R len(const scalar_ptr<T>& p) {
 template<typename R = f2c_i4, int ND>
 inline R len(const arr<fstring_dyn, ND>& a) {
     return a.size() > 0 ? static_cast<R>(a.flat_elem(0).capacity()) : R(0);
+}
+template<typename R = f2c_i4, int ND>
+inline R len(const arr<std::string, ND>& a) {
+    return a.size() > 0 ? static_cast<R>(a.flat_elem(0).size()) : R(0);
 }
 // The same rule for ANY other container of Fortran strings — a POINTER or
 // ALLOCATABLE array of CHARACTER is a ``ptr_array``/descriptor, not an
@@ -5762,18 +5801,64 @@ struct elem_substr_view {
 // space-padding/truncating to the element's own width, the runtime's one
 // rule (``write_substr``).  ``hi < 0`` is the elided upper bound, resolved
 // per element exactly as in the read form.
+template <typename T, typename = void>
+struct _f2c_has_flat_elem : std::false_type {};
+template <typename T>
+struct _f2c_has_flat_elem<T, std::void_t<decltype(std::declval<const T&>().flat_elem(0))>>
+    : std::true_type {};
+
+template <typename T, typename = void>
+struct _f2c_has_data_len : std::false_type {};
+template <typename T>
+struct _f2c_has_data_len<
+    T, std::void_t<decltype(std::declval<const T&>().data()),
+                   decltype(std::declval<const T&>().len())>>
+    : std::true_type {};
+
+template <typename T, typename = void>
+struct _f2c_has_data_size : std::false_type {};
+template <typename T>
+struct _f2c_has_data_size<
+    T, std::void_t<decltype(std::declval<const T&>().data()),
+                   decltype(std::declval<const T&>().size())>>
+    : std::true_type {};
+
 template <typename Sec, typename Val>
 inline void elem_substr_write(Sec&& sec, int lo, int hi, const Val& vals) {
     const int n = static_cast<int>(sec.size());
-    for (int i = 0; i < n; ++i) {
-        auto& elem = sec.flat_elem(i);
-        const int end = hi < 0 ? static_cast<int>(elem.len()) : hi;
-        const int vi = i < static_cast<int>(vals.size()) ? i : -1;
-        if (vi < 0) break;
-        const auto& v = vals.flat_elem(vi);
-        elem.write_substr(static_cast<std::size_t>(lo),
-                          static_cast<std::size_t>(end),
-                          v.data(), static_cast<std::size_t>(v.len()));
+    if constexpr (_f2c_has_flat_elem<Val>::value) {
+        // Snapshot before writing so aliased RHS sections (e.g. c(:)(1:2) = c(:)(2:3))
+        // see pre-assignment values per Fortran whole-statement semantics.
+        const int nv = std::min(n, static_cast<int>(vals.size()));
+        std::vector<std::string> snap;
+        snap.reserve(nv > 0 ? static_cast<std::size_t>(nv) : 0);
+        for (int i = 0; i < nv; ++i) {
+            const auto& v = vals.flat_elem(i);
+            snap.emplace_back(v.data(), static_cast<std::size_t>(v.len()));
+        }
+        for (int i = 0; i < nv; ++i) {
+            auto& elem = sec.flat_elem(i);
+            const int end = hi < 0 ? static_cast<int>(elem.len()) : hi;
+            elem.write_substr(static_cast<std::size_t>(lo),
+                              static_cast<std::size_t>(end),
+                              snap[i].data(), snap[i].size());
+        }
+    } else {
+        std::string rhs;
+        if constexpr (_f2c_has_data_len<Val>::value) {
+            rhs.assign(vals.data(), static_cast<std::size_t>(vals.len()));
+        } else if constexpr (_f2c_has_data_size<Val>::value) {
+            rhs.assign(vals.data(), static_cast<std::size_t>(vals.size()));
+        } else {
+            rhs = vals ? vals : "";
+        }
+        for (int i = 0; i < n; ++i) {
+            auto& elem = sec.flat_elem(i);
+            const int end = hi < 0 ? static_cast<int>(elem.len()) : hi;
+            elem.write_substr(static_cast<std::size_t>(lo),
+                              static_cast<std::size_t>(end),
+                              rhs.data(), rhs.size());
+        }
     }
 }
 

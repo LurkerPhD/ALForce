@@ -28,7 +28,7 @@ from src.hir.semantic_builder import (
     source_has_guarded_actuals,
     source_array_subscripts,
     source_field,
-    source_implied_do_parts,
+    source_implied_do_all_parts,
     source_scalar_bool,
     source_scalar_int,
     source_scalar_str,
@@ -108,7 +108,13 @@ from src.hir.source_model import (
     SourceTypeSelectorSyntax,
     SourceUnitBodyPhase,
 )
-from src.intrinsics import ARRAY_TRANSFORM_DUMMY_NAMES, ELEMENTAL_INTRINSICS, KEYWORD_DUMMY_ORDER
+from src.intrinsics import (
+    ARRAY_TRANSFORM_DUMMY_NAMES,
+    ELEMENTAL_INTRINSICS,
+    KEYWORD_DUMMY_ORDER,
+    KIND_SELECTOR_VALUE_ARITY,
+    TYPE_ONLY_INQUIRY_INTRINSICS,
+)
 from src.kind_defaults import KIND_DOUBLE
 from src.lexer.lexer import operator_name as operator_interface_name
 from src.passes.infrastructure import (
@@ -879,6 +885,21 @@ class SemanticSolvePass(Pass):
                             if arena.satisfiable(ig) is Proof.NO:
                                 continue
                             coerced = coerce_const_for_decl(fval, tt, shape_tuple, lbs_tuple)
+                            if (
+                                coerced is None
+                                and shape_tuple is None
+                                and isinstance(fval, str)
+                                and tt.category is IntrinsicCategory.INTEGER
+                                and arm.initializer_node is not None
+                                and builder.has_source_node(arm.initializer_node)
+                                and source_scalar_str(builder.source_node(arm.initializer_node), "lit_type").strip().upper() == "HOLLERITH"
+                            ):
+                                bw = effective_width(tt, int_w, real_w)
+                                coerced = int.from_bytes(
+                                    fval.encode("latin-1", errors="replace").ljust(bw, b" ")[:bw],
+                                    "little",
+                                    signed=True,
+                                )
                             if coerced is None:
                                 _emit_conf(
                                     key,
@@ -1469,7 +1490,7 @@ class SemanticSolvePass(Pass):
                         polymorphic=normalize_derived_type_spelling(arm.var_type).upper().startswith("CLASS("),
                         save=is_saved_flag,
                         external=arm.is_external,
-                        intrinsic=False,
+                        intrinsic=arm.is_intrinsic,
                         contiguous=arm.is_contiguous,
                         volatile=False,
                         asynchronous=False,
@@ -1835,12 +1856,22 @@ class SemanticSolvePass(Pass):
                     total = 0
                     for v in vals:
                         vt_r = solve_expr_fact(v.node_id, scope_id, local_types)
-                        if vt_r is not None and vt_r[1] == 0:
+                        if vt_r is None:
+                            return None
+                        if vt_r[1] == 0:
                             total += 1
+                        elif vt_r[1] == 1:
+                            sub_ext = _shape_arg_extent(v.node_id, scope_id, guard, local_types)
+                            if sub_ext is None:
+                                return None
+                            total += sub_ext
+                        else:
+                            return None
                     return total
             if s_tag == "Identifier":
                 ref_id = builder.ref_id_for_node(shape_nid)
                 bref = resolved_refs.get(ref_id) if ref_id is not None else None
+                seid: EntityID | None = None
                 if bref is not None and bref.targets.cases:
                     seid = next(
                         (
@@ -1849,20 +1880,30 @@ class SemanticSolvePass(Pass):
                         ),
                         None,
                     )
-                    ssgv = evaluator.entity_shapes.get(seid) if seid is not None else None
-                    if ssgv is not None:
-                        for sc in ssgv.cases:
-                            if isinstance(sc.value, ShapeSpec) and len(sc.value.dimensions) == 1:
-                                dim0 = sc.value.dimensions[0]
-                                lb0 = next(
-                                    (c.value for c in dim0.lower_value.cases if arena.satisfiable(arena.and_(guard, c.guard)) is not Proof.NO),
-                                    1,
-                                )
-                                ub0 = next(
-                                    (c.value for c in dim0.upper_value.cases if arena.satisfiable(arena.and_(guard, c.guard)) is not Proof.NO),
-                                    0,
-                                )
-                                return max(0, ub0 - lb0 + 1)
+                if seid is None:
+                    raw_sn = (source_scalar_str(s_node, "name") or source_scalar_str(s_node, "base_name")).strip().lower()
+                    res_sn = builder.resolve_name_in_scope(scope_id, raw_sn, guard)
+                    seid = next(
+                        (
+                            rc.entity_id for rc in res_sn.cases
+                            if arena.satisfiable(arena.and_(guard, rc.guard)) is not Proof.NO
+                        ),
+                        None,
+                    )
+                ssgv = evaluator.entity_shapes.get(seid) if seid is not None else None
+                if ssgv is not None:
+                    for sc in ssgv.cases:
+                        if isinstance(sc.value, ShapeSpec) and len(sc.value.dimensions) == 1:
+                            dim0 = sc.value.dimensions[0]
+                            lb0 = next(
+                                (c.value for c in dim0.lower_value.cases if arena.satisfiable(arena.and_(guard, c.guard)) is not Proof.NO),
+                                1,
+                            )
+                            ub0 = next(
+                                (c.value for c in dim0.upper_value.cases if arena.satisfiable(arena.and_(guard, c.guard)) is not Proof.NO),
+                                0,
+                            )
+                            return max(0, ub0 - lb0 + 1)
             if s_tag == "FunctionCall":
                 fn_s = (source_scalar_str(s_node, "name") or source_scalar_str(s_node, "base_name")).strip().upper()
                 if fn_s == "SHAPE":
@@ -1969,7 +2010,13 @@ class SemanticSolvePass(Pass):
             if eid is None:
                 return None
             im_spec_sub = builder.intrinsic_module_entity(eid)
-            if im_spec_sub is not None and im_spec_sub.kind_category == "intrinsic_proc":
+            sub_arms = arms_by_entity.get(eid, ())
+            is_intr_entity = bool(
+                sub_arms
+                and any(a.is_intrinsic for a in sub_arms)
+                and not any(a.is_external or a.dim_specs for a in sub_arms)
+            )
+            if (im_spec_sub is not None and im_spec_sub.kind_category == "intrinsic_proc") or is_intr_entity:
                 return _solve_call_expr(
                     node,
                     node_id,
@@ -2452,6 +2499,14 @@ class SemanticSolvePass(Pass):
                     if im_spec is not None and im_spec.kind_category == "intrinsic_proc":
                         is_intr_mod_proc = True
                         break
+            if not is_intr_mod_proc:
+                cand_arms = decls_by_key.get((scope_id, low_fn), ())
+                if (
+                    cand_arms
+                    and any(a.is_intrinsic for a in cand_arms)
+                    and not any(a.is_external or a.dim_specs for a in cand_arms)
+                ):
+                    is_intr_mod_proc = True
             if not is_intr_mod_proc and (local_types is None or low_fn not in local_types) and (
                 (scope_id, low_fn) in decls_by_key
                 or (ref_id_sub is not None and ref_id_sub in resolved_refs)
@@ -2746,6 +2801,23 @@ class SemanticSolvePass(Pass):
                     )
                     return None
 
+            def _bind_call_with_mask(fn_n: str, acts: list[tuple[str | None, NodeID]], pnames: tuple[str, ...]) -> dict[str, NodeID]:
+                b_res, _ = bind_intrinsic_args(acts, pnames)
+                mask_fns = {"SUM", "PRODUCT", "MINVAL", "MAXVAL", "MINLOC", "MAXLOC", "IALL", "IANY", "IPARITY", "FINDLOC"}
+                dim_pos = 2 if fn_n == "FINDLOC" else 1
+                if (
+                    fn_n in mask_fns
+                    and "dim" in b_res
+                    and "mask" not in b_res
+                    and not any(kw == "dim" for kw, _ in acts)
+                    and dim_pos < len(acts)
+                    and acts[dim_pos][0] is None
+                    and arg_map_t[b_res["dim"]].category is IntrinsicCategory.LOGICAL
+                ):
+                    b_res["mask"] = b_res["dim"]
+                    del b_res["dim"]
+                return b_res
+
             kind_param_node: NodeID | None = None
             if fn_name in ("INDEX", "SCAN", "VERIFY"):
                 sec_key2 = "substring" if fn_name == "INDEX" else "set"
@@ -2761,25 +2833,20 @@ class SemanticSolvePass(Pass):
                 )
                 bound_aq, _ = bind_intrinsic_args(actuals, pnames)
                 kind_param_node = bound_aq.get("kind")
+            elif fn_name in ("MAXLOC", "MINLOC", "FINDLOC", "SUM", "PRODUCT", "MINVAL", "MAXVAL"):
+                pnames_m = KEYWORD_DUMMY_ORDER[fn_name][0]
+                bound_m = _bind_call_with_mask(fn_name, actuals, pnames_m)
+                kind_param_node = bound_m.get("kind")
+            elif fn_name in KIND_SELECTOR_VALUE_ARITY:
+                arity_k = KIND_SELECTOR_VALUE_ARITY[fn_name]
+                kw_k = next((aid for kw, aid in actuals if kw == "kind"), None)
+                if kw_k is not None:
+                    kind_param_node = kw_k
+                elif len(actuals) > arity_k:
+                    kind_param_node = actuals[arity_k][1]
             else:
-                bound_k, _ = bind_intrinsic_args(
-                    actuals,
-                    ("x", "y", "kind") if fn_name == "CMPLX" else ("a", "kind"),
-                )
-                if "kind" in bound_k and fn_name in (
-                    "INT",
-                    "REAL",
-                    "CMPLX",
-                    "LEN",
-                    "LEN_TRIM",
-                    "ICHAR",
-                    "IACHAR",
-                    "CHAR",
-                    "ACHAR",
-                    "FLOOR",
-                    "CEILING",
-                    "NINT",
-                ):
+                bound_k, _ = bind_intrinsic_args(actuals, ("a", "kind"))
+                if "kind" in bound_k and fn_name in ("INT", "REAL"):
                     kind_param_node = bound_k["kind"]
 
             local_elem_types = (
@@ -2884,8 +2951,25 @@ class SemanticSolvePass(Pass):
                 "C_FUNLOC",
                 "LOC",
                 "MALLOC",
+                "NEW_LINE",
+                "COMMAND_ARGUMENT_COUNT",
+                "IARGC",
+                "MCLOCK",
+                "MCLOCK8",
+                "RAND",
+                "RAN",
+                "IRAND",
+                "IS_CONTIGUOUS",
+                "IS_IOSTAT_END",
+                "IS_IOSTAT_EOR",
+                *TYPE_ONLY_INQUIRY_INTRINSICS,
             ):
                 res_rank = 0
+            elif fn_name == "TRANSFER":
+                bound_tr, _ = bind_intrinsic_args(actuals, ("source", "mold", "size"))
+                res_rank = 1 if "size" in bound_tr else (arg_map_r[bound_tr["mold"]] if "mold" in bound_tr else 0)
+            elif fn_name in ("BESSEL_JN", "BESSEL_YN") and len(actuals) >= 3:
+                res_rank = 1
             elif fn_name in ("IEEE_IS_NAN", "IEEE_IS_FINITE", "IEEE_IS_NORMAL", "IEEE_VALUE", "IEEE_COPY_SIGN"):
                 res_rank = max((ar for _kw, _aid, _at, ar in arg_facts), default=0)
             elif fn_name in ("IEEE_SUPPORT_INF", "IEEE_SUPPORT_NAN", "IEEE_SUPPORT_DATATYPE", "C_ASSOCIATED"):
@@ -2897,14 +2981,24 @@ class SemanticSolvePass(Pass):
             elif fn_name in ("LBOUND", "UBOUND"):
                 biq, _ = bind_intrinsic_args(actuals, ("array", "dim", "kind"))
                 res_rank = 0 if "dim" in biq else 1
-            elif fn_name in ("SUM", "PRODUCT", "MINVAL", "MAXVAL", "ANY", "ALL", "COUNT", "MAXLOC", "MINLOC"):
-                b_rd, _ = bind_intrinsic_args(actuals, KEYWORD_DUMMY_ORDER[fn_name][0])
-                ak = "mask" if fn_name in ("ANY", "ALL", "COUNT") else "array"
+            elif fn_name in (
+                "SUM", "PRODUCT", "MINVAL", "MAXVAL", "ANY", "ALL", "COUNT",
+                "MAXLOC", "MINLOC", "IALL", "IANY", "IPARITY", "PARITY", "NORM2", "FINDLOC",
+            ):
+                rd_names = (
+                    ("mask", "dim")
+                    if fn_name == "PARITY"
+                    else ("array", "dim")
+                    if fn_name == "NORM2"
+                    else KEYWORD_DUMMY_ORDER[fn_name][0]
+                )
+                b_rd = _bind_call_with_mask(fn_name, actuals, rd_names)
+                ak = "mask" if fn_name in ("ANY", "ALL", "COUNT", "PARITY") else "array"
                 src_r = arg_map_r[b_rd[ak]] if ak in b_rd else 0
                 if "dim" in b_rd:
                     res_rank = max(0, src_r - 1)
                 else:
-                    res_rank = 1 if fn_name in ("MAXLOC", "MINLOC") else 0
+                    res_rank = 1 if fn_name in ("MAXLOC", "MINLOC", "FINDLOC") else 0
             elif fn_name == "MATMUL":
                 r0, r1 = arg_map_r[actuals[0][1]], arg_map_r[actuals[1][1]]
                 res_rank = 2 if (r0 == 2 and r1 == 2) else 1
@@ -3324,10 +3418,10 @@ class SemanticSolvePass(Pass):
                 builder.set_solved_expr(SolvedExprFact(node_id, guard, res_ac_t, None, rank=1))
                 return res_ac_t, 1
             if tag == "ImpliedDo":
-                ido = source_implied_do_parts(node)
-                if ido is None:
+                ido_all = source_implied_do_all_parts(node)
+                if ido_all is None:
                     return None
-                var_name, body_id, start_id, end_id, step_id = ido
+                var_name, body_ids, start_id, end_id, step_id = ido_all
                 for b_id in (start_id, end_id, step_id):
                     if b_id is not None:
                         bf = solve_expr_fact(b_id, scope_id, local_types)
@@ -3351,12 +3445,26 @@ class SemanticSolvePass(Pass):
                     )
                 else:
                     nxt_locals = local_types
-                body_f = solve_expr_fact(body_id, scope_id, nxt_locals)
-                if body_f is None:
-                    return None
-                res_ido_r = 1 if body_f[1] == 0 else body_f[1]
-                builder.set_solved_expr(SolvedExprFact(node_id, guard, body_f[0], None, rank=res_ido_r))
-                return body_f[0], res_ido_r
+                body_fs: list[tuple[IntrinsicTypeExpr, int]] = []
+                for body_id in body_ids:
+                    bf_item = solve_expr_fact(body_id, scope_id, nxt_locals)
+                    if bf_item is None:
+                        return None
+                    body_fs.append(bf_item)
+                res_ido_t = body_fs[0][0]
+                for bt_item, _br_item in body_fs[1:]:
+                    if (
+                        isinstance(res_ido_t, IntrinsicTypeExpr)
+                        and isinstance(bt_item, IntrinsicTypeExpr)
+                        and is_numeric(res_ido_t.category)
+                        and is_numeric(bt_item.category)
+                    ):
+                        pt_ido = promote_numeric(res_ido_t, bt_item, int_w, real_w)
+                        if pt_ido is not None:
+                            res_ido_t = pt_ido
+                res_ido_r = 1 if (len(body_fs) > 1 or body_fs[0][1] == 0) else body_fs[0][1]
+                builder.set_solved_expr(SolvedExprFact(node_id, guard, res_ido_t, None, rank=res_ido_r))
+                return res_ido_t, res_ido_r
             if tag == "UnaryOp":
                 op = source_scalar_str(node, "op").strip().upper()
                 op_child = source_single_field(node, "operand")
@@ -3472,6 +3580,17 @@ class SemanticSolvePass(Pass):
                             )
                             builder.set_solved_expr(SolvedExprFact(node_id, guard, res_ot, None, rank=res_or))
                             return res_ot, res_or  # type: ignore[return-value]
+                def _is_hollerith_lit(nid: NodeID) -> bool:
+                    if not builder.has_source_node(nid):
+                        return False
+                    sn = builder.source_node(nid)
+                    sp = sn.node_id.structural_path
+                    return (
+                        len(sp) > 1
+                        and str(sp[1]) == "Literal"
+                        and source_scalar_str(sn, "lit_type").strip().upper() == "HOLLERITH"
+                    )
+
                 left_fact = builder.solved_expr(lc.node_id)
                 right_fact = builder.solved_expr(rc.node_id)
                 guarded_operands = any(fact is not None and (fact.guarded_type is not None
@@ -3512,8 +3631,10 @@ class SemanticSolvePass(Pass):
                                 elif op in ("+", "-", "*", "/", "**"):
                                     selected = promote_numeric(left_type, right_type, int_w, real_w)
                                 elif op in ("==", "/=", ".EQ.", ".NE.") and (
-                                        left_type.category is IntrinsicCategory.CHARACTER and right_type.category is IntrinsicCategory.CHARACTER
-                                        or is_numeric(left_type.category) and is_numeric(right_type.category)):
+                                        (left_type.category is IntrinsicCategory.CHARACTER and right_type.category is IntrinsicCategory.CHARACTER)
+                                        or (is_numeric(left_type.category) and is_numeric(right_type.category))
+                                        or (_is_hollerith_lit(lc.node_id) and right_type.category in (IntrinsicCategory.INTEGER, IntrinsicCategory.REAL, IntrinsicCategory.LOGICAL))
+                                        or (_is_hollerith_lit(rc.node_id) and left_type.category in (IntrinsicCategory.INTEGER, IntrinsicCategory.REAL, IntrinsicCategory.LOGICAL))):
                                     selected = make_intrinsic_type(IntrinsicCategory.LOGICAL, None)
                                 elif op in ("<", "<=", ">", ">=", ".LT.", ".LE.", ".GT.", ".GE.") and (
                                         left_type.category is IntrinsicCategory.CHARACTER and right_type.category is IntrinsicCategory.CHARACTER
@@ -3568,6 +3689,16 @@ class SemanticSolvePass(Pass):
                     return None
                 res_r = max(lr, rr)
                 res_t: IntrinsicTypeExpr | None = None
+                def _is_hollerith_lit(nid: NodeID) -> bool:
+                    if not builder.has_source_node(nid):
+                        return False
+                    sn = builder.source_node(nid)
+                    sp = sn.node_id.structural_path
+                    return (
+                        len(sp) > 1
+                        and str(sp[1]) == "Literal"
+                        and source_scalar_str(sn, "lit_type").strip().upper() == "HOLLERITH"
+                    )
                 if isinstance(lt, IntrinsicTypeExpr) and isinstance(rt, IntrinsicTypeExpr):
                     if op == "//":
                         if lt.category is IntrinsicCategory.CHARACTER and rt.category is IntrinsicCategory.CHARACTER:
@@ -3582,9 +3713,20 @@ class SemanticSolvePass(Pass):
                         res_t = promote_numeric(lt, rt, int_w, real_w)
                     elif op in ("==", "/=", ".EQ.", ".NE."):
                         if (
-                            lt.category is IntrinsicCategory.CHARACTER
-                            and rt.category is IntrinsicCategory.CHARACTER
-                        ) or (is_numeric(lt.category) and is_numeric(rt.category)):
+                            (
+                                lt.category is IntrinsicCategory.CHARACTER
+                                and rt.category is IntrinsicCategory.CHARACTER
+                            )
+                            or (is_numeric(lt.category) and is_numeric(rt.category))
+                            or (
+                                _is_hollerith_lit(lc.node_id)
+                                and rt.category in (IntrinsicCategory.INTEGER, IntrinsicCategory.REAL, IntrinsicCategory.LOGICAL)
+                            )
+                            or (
+                                _is_hollerith_lit(rc.node_id)
+                                and lt.category in (IntrinsicCategory.INTEGER, IntrinsicCategory.REAL, IntrinsicCategory.LOGICAL)
+                            )
+                        ):
                             res_t = make_intrinsic_type(IntrinsicCategory.LOGICAL, None)
                     elif op in ("<", "<=", ">", ">=", ".LT.", ".LE.", ".GT.", ".GE."):
                         if (

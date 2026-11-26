@@ -3584,6 +3584,28 @@ class MachineStackTable:
         *,
         intern: bool = True,
     ) -> MachineStackRef:
+        if not intern:
+            if reference.scope is not self.scope and reference.scope != self.scope:
+                raise ValueError("runtime stack reference belongs to another source")
+            records = self._records
+            slot = reference.slot
+            try:
+                record = records[slot]
+            except IndexError as error:
+                raise ValueError("runtime stack reference is not registered") from error
+            if record.reference is not reference and record.reference != reference:
+                raise ValueError("runtime stack reference does not match its record")
+            if (type(frame) is not type(record.frame)
+                    or (frame.identity is not record.frame.identity
+                        and frame.identity != record.frame.identity)):
+                raise ValueError("runtime frame update must retain its production activation")
+            new_ref = MachineStackRef._fast(self.scope, len(records))
+            new_record = MachineStackRecord._fast(
+                new_ref, frame, record.parent, record.return_port, record.identity_ref)
+            records.append(new_record)
+            self._jumps.append(self._jumps[slot])
+            self._depths.append(self._depths[slot])
+            return new_ref
         record = self.record(reference)
         if (type(frame) is not type(record.frame)
                 or (frame.identity is not record.frame.identity
@@ -4803,18 +4825,20 @@ class ProductionMachine:
             while True:
                 effect = step(item)
                 eff_t = type(effect)
-                if isinstance(effect, ContinueProductionEffect):
+                if eff_t is ContinueProductionEffect:
+                    c_eff = cast(ContinueProductionEffect, effect)
                     if item.stack is not None:
-                        eff_cur = effect.cursor
+                        eff_cur = c_eff.cursor
                         if (eff_cur is not None
                                 and eff_cur.current.input is not item.cursor.current.input
                                 and not _same_cursor_source(eff_cur.current.input, item.cursor.current.input)):
                             raise ValueError("effect cursor belongs to a different source scope")
                         updated_stack = stack_table.update(
-                            item.stack, effect.continuation, intern=self._has_branched)
+                            item.stack, c_eff.continuation, intern=self._has_branched)
                         item = item._with_stack(updated_stack, eff_cur)
                         continue
-                elif isinstance(effect, ReadTokenEffect):
+                elif eff_t is ReadTokenEffect:
+                    rt_eff = cast(ReadTokenEffect, effect)
                     if item.cursor.returns is None:
                         cur = item.cursor.current
                         inp = cur.input
@@ -4835,21 +4859,22 @@ class ProductionMachine:
                                 else:
                                     obs = ast_inp.read_token_at(pos)
                         if type(obs) is ReadToken:
-                            if effect.consume:
+                            if rt_eff.consume:
                                 next_cur = BranchCursor._fast(
                                     ProductionCursor._fast(inp, pos + 1), None)
                                 item = item._with_token(next_cur, obs, ())
                             else:
                                 item = item._with_token(item.cursor, obs, item.lookahead_results)
                             continue
-                elif isinstance(effect, ReturnValueEffect):
+                elif eff_t is ReturnValueEffect:
+                    rv_eff = cast(ReturnValueEffect, effect)
                     if item.stack is not None:
-                        eff_cur = effect.cursor
+                        eff_cur = rv_eff.cursor
                         if (eff_cur is not None
                                 and eff_cur.current.input is not item.cursor.current.input
                                 and not _same_cursor_source(eff_cur.current.input, item.cursor.current.input)):
                             raise ValueError("effect cursor belongs to a different source scope")
-                        ret_value = effect.value
+                        ret_value = rv_eff.value
                         if (self._has_branched and item.source_paths
                                 and item.source_paths[0]
                                 and item.source_paths[0][-1].sole_live_choice
@@ -4869,17 +4894,18 @@ class ProductionMachine:
                             completed.append(item)
                             break
                         continue
-                elif isinstance(effect, CallProductionEffect):
+                elif eff_t is CallProductionEffect:
+                    cp_eff = cast(CallProductionEffect, effect)
                     if item.stack is not None:
-                        eff_cur = effect.cursor
+                        eff_cur = cp_eff.cursor
                         if (eff_cur is not None
                                 and eff_cur.current.input is not item.cursor.current.input
                                 and not _same_cursor_source(eff_cur.current.input, item.cursor.current.input)):
                             raise ValueError("effect cursor belongs to a different source scope")
                         updated_caller = stack_table.update(
-                            item.stack, effect.caller_continuation, intern=self._has_branched)
+                            item.stack, cp_eff.caller_continuation, intern=self._has_branched)
                         child = stack_table.push(
-                            updated_caller, effect.child, intern=self._has_branched)
+                            updated_caller, cp_eff.child, intern=self._has_branched)
                         item = item._with_stack(child, eff_cur)
                         continue
                 elif eff_t not in _PRODUCTION_EFFECT_TYPES:

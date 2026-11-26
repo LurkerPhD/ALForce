@@ -96,6 +96,7 @@ _DECL_FAST_STARTERS = frozenset({
     "USE", "IMPLICIT", "PARAMETER", "DIMENSION", "EXTERNAL", "INTRINSIC",
     "COMMON", "TYPE", "CLASS", "INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION",
     "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX",
+    "PUBLIC", "PRIVATE",
 })
 
 
@@ -1671,6 +1672,96 @@ class UnitKernel:
                         ),
                         label=stmt_label,
                     ), first_tok.line, first_tok.col), mod_p
+                if t2 is not None and type(t2) is not CanonicalTokenChoice and t2.kind is TokenKind.DELIMITER and t2.value == ",":
+                    t3 = _peek_raw_at(inp, mod_p + 1)
+                    t4 = _peek_raw_at(inp, mod_p + 2)
+                    if (t3 is not None and type(t3) is not CanonicalTokenChoice
+                            and t3.kind is TokenKind.KEYWORD and t3.value.upper() == "ONLY"
+                            and t4 is not None and type(t4) is not CanonicalTokenChoice
+                            and t4.kind is TokenKind.DELIMITER and t4.value == ":"):
+                        u_pos = mod_p + 3
+                        u_pairs: list[SyntaxBuildValue] = []
+                        u_ok = True
+                        while True:
+                            ut = _peek_raw_at(inp, u_pos)
+                            if (ut is None or type(ut) is CanonicalTokenChoice
+                                    or ut.kind not in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+                                    or (ut.kind is TokenKind.KEYWORD and ut.value.upper() in ("OPERATOR", "ASSIGNMENT"))):
+                                u_ok = False
+                                break
+                            u_nxt = _peek_raw_at(inp, u_pos + 1)
+                            if u_nxt is not None and type(u_nxt) is not CanonicalTokenChoice and u_nxt.kind is TokenKind.OPERATOR and u_nxt.value in ("=", "=>", ">"):
+                                u_ok = False
+                                break
+                            u_pairs.append(SyntaxSequence((SyntaxScalar(ut.value), SyntaxScalar(ut.value))))
+                            u_pos += 1
+                            if u_nxt is None or (type(u_nxt) is not CanonicalTokenChoice and (
+                                    u_nxt.kind in (TokenKind.EOL, TokenKind.EOF)
+                                    or (u_nxt.kind is TokenKind.DELIMITER and u_nxt.value == ";"))):
+                                break
+                            if u_nxt is not None and type(u_nxt) is not CanonicalTokenChoice and u_nxt.kind is TokenKind.DELIMITER and u_nxt.value == ",":
+                                u_pos += 1
+                                continue
+                            u_ok = False
+                            break
+                        if u_ok and u_pairs:
+                            return _stamp_node_loc(_node_stmt(
+                                SourceSyntaxClass.USESTMT,
+                                (
+                                    SyntaxField("module_name", SyntaxScalar(t1.value.upper())),
+                                    SyntaxField("only_flag", SyntaxScalar(True)),
+                                    SyntaxField("rename_pairs", SyntaxSequence(tuple(u_pairs))),
+                                    SyntaxField("module_nature", SyntaxScalar("")),
+                                ),
+                                label=stmt_label,
+                            ), first_tok.line, first_tok.col), u_pos
+            return None
+        if w in ("PUBLIC", "PRIVATE"):
+            p = pos + 1
+            t1 = _peek_raw_at(inp, p)
+            if t1 is None or (type(t1) is not CanonicalTokenChoice and (
+                    t1.kind in (TokenKind.EOL, TokenKind.EOF)
+                    or (t1.kind is TokenKind.DELIMITER and t1.value == ";"))):
+                return _stamp_node_loc(_node_stmt(
+                    SourceSyntaxClass.ACCESSIBILITYSTMT,
+                    (
+                        SyntaxField("access", SyntaxScalar(w)),
+                        SyntaxField("names", SyntaxSequence(())),
+                    ),
+                    label=stmt_label,
+                ), first_tok.line, first_tok.col), p
+            if (dc_p := _match_double_colon_pos(inp, p)) >= 0:
+                p = dc_p
+            acc_names: list[SyntaxBuildValue] = []
+            acc_ok = True
+            while True:
+                at = _peek_raw_at(inp, p)
+                if (at is None or type(at) is CanonicalTokenChoice
+                        or at.kind not in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+                        or at.value.upper() in ("OPERATOR", "ASSIGNMENT")):
+                    acc_ok = False
+                    break
+                acc_names.append(SyntaxScalar(at.value))
+                p += 1
+                sep = _peek_raw_at(inp, p)
+                if sep is None or (type(sep) is not CanonicalTokenChoice and (
+                        sep.kind in (TokenKind.EOL, TokenKind.EOF)
+                        or (sep.kind is TokenKind.DELIMITER and sep.value == ";"))):
+                    break
+                if sep is not None and type(sep) is not CanonicalTokenChoice and sep.kind is TokenKind.DELIMITER and sep.value == ",":
+                    p += 1
+                    continue
+                acc_ok = False
+                break
+            if acc_ok and acc_names:
+                return _stamp_node_loc(_node_stmt(
+                    SourceSyntaxClass.ACCESSIBILITYSTMT,
+                    (
+                        SyntaxField("access", SyntaxScalar(w)),
+                        SyntaxField("names", SyntaxSequence(tuple(acc_names))),
+                    ),
+                    label=stmt_label,
+                ), first_tok.line, first_tok.col), p
             return None
         if w == "IMPLICIT":
             p = pos + 1
@@ -2152,6 +2243,15 @@ class UnitKernel:
                     else {"kind_selector": sel}
                 )
                 if frame.decl_kind != "IMPLICIT" and isinstance(obs, ReadToken):
+                    if item.cursor.returns is None and (dc_p := _match_double_colon_pos(
+                            item.cursor.current.input, item.cursor.current.position)) >= 0:
+                        after_dc = item.cursor.at_position(dc_p)
+                        vl_f = frame.evolve(
+                            phase=DeclarationPhase.VAR_LIST, has_double_colon=True, **sel_kw)
+                        fast_eff = self._step_var_list_fast(vl_f, after_dc)
+                        if fast_eff is not None:
+                            return fast_eff
+                        return ContinueProductionEffect(vl_f, cursor=after_dc)
                     if obs.kind is TokenKind.DELIMITER and obs.value == "::":
                         _, after_dc = item.cursor.advance()
                         vl_f = frame.evolve(

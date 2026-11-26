@@ -412,25 +412,64 @@ def _try_parse_body_stmt_fast_at(
         if atom is not None:
             lhs_raw, after_lhs = atom
             eq_tok = _peek_raw_at(inp, after_lhs)
-            if eq_tok is not None and type(eq_tok) is not CanonicalTokenChoice and eq_tok.kind is TokenKind.OPERATOR and eq_tok.value == "=":
-                rhs_res = _read_simple_expr_at(inp, after_lhs + 1)
-                if rhs_res is not None:
-                    fast_rhs, after_rhs = rhs_res
-                    end_tok = _peek_raw_at(inp, after_rhs)
-                    if end_tok is None or (type(end_tok) is not CanonicalTokenChoice and (
-                            end_tok.kind in (TokenKind.EOL, TokenKind.EOF)
-                            or (end_tok.kind is TokenKind.DELIMITER and end_tok.value == ";"))):
-                        lhs_val = _assign_lhs_node(lhs_raw)
-                        node = _node_stmt(
-                            SourceSyntaxClass.ASSIGNMENT,
-                            (
-                                SyntaxField._fast("target", lhs_val),
-                                SyntaxField._fast("value", fast_rhs),
-                                SyntaxField._fast("is_assign_stmt", SyntaxScalar(False)),
-                            ),
-                            label=stmt_label,
-                        )
-                        return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols_pos(inp, after_rhs))
+            if eq_tok is not None and type(eq_tok) is not CanonicalTokenChoice and eq_tok.kind is TokenKind.OPERATOR:
+                if eq_tok.value == "=":
+                    gt_tok = _peek_raw_at(inp, after_lhs + 1)
+                    if gt_tok is not None and type(gt_tok) is not CanonicalTokenChoice and gt_tok.kind is TokenKind.OPERATOR and gt_tok.value == ">":
+                        rhs_res = _read_simple_expr_at(inp, after_lhs + 2)
+                        if rhs_res is not None:
+                            fast_rhs, after_rhs = rhs_res
+                            end_tok = _peek_raw_at(inp, after_rhs)
+                            if end_tok is None or (type(end_tok) is not CanonicalTokenChoice and (
+                                    end_tok.kind in (TokenKind.EOL, TokenKind.EOF)
+                                    or (end_tok.kind is TokenKind.DELIMITER and end_tok.value == ";"))):
+                                lhs_val = _assign_lhs_node(lhs_raw)
+                                node = _node_stmt(
+                                    SourceSyntaxClass.POINTERASSIGNMENT,
+                                    (
+                                        SyntaxField._fast("target", lhs_val),
+                                        SyntaxField._fast("value", fast_rhs),
+                                    ),
+                                    label=stmt_label,
+                                )
+                                return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols_pos(inp, after_rhs))
+                        return None
+                    rhs_res = _read_simple_expr_at(inp, after_lhs + 1)
+                    if rhs_res is not None:
+                        fast_rhs, after_rhs = rhs_res
+                        end_tok = _peek_raw_at(inp, after_rhs)
+                        if end_tok is None or (type(end_tok) is not CanonicalTokenChoice and (
+                                end_tok.kind in (TokenKind.EOL, TokenKind.EOF)
+                                or (end_tok.kind is TokenKind.DELIMITER and end_tok.value == ";"))):
+                            lhs_val = _assign_lhs_node(lhs_raw)
+                            node = _node_stmt(
+                                SourceSyntaxClass.ASSIGNMENT,
+                                (
+                                    SyntaxField._fast("target", lhs_val),
+                                    SyntaxField._fast("value", fast_rhs),
+                                    SyntaxField._fast("is_assign_stmt", SyntaxScalar(False)),
+                                ),
+                                label=stmt_label,
+                            )
+                            return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols_pos(inp, after_rhs))
+                elif eq_tok.value == "=>":
+                    rhs_res = _read_simple_expr_at(inp, after_lhs + 1)
+                    if rhs_res is not None:
+                        fast_rhs, after_rhs = rhs_res
+                        end_tok = _peek_raw_at(inp, after_rhs)
+                        if end_tok is None or (type(end_tok) is not CanonicalTokenChoice and (
+                                end_tok.kind in (TokenKind.EOL, TokenKind.EOF)
+                                or (end_tok.kind is TokenKind.DELIMITER and end_tok.value == ";"))):
+                            lhs_val = _assign_lhs_node(lhs_raw)
+                            node = _node_stmt(
+                                SourceSyntaxClass.POINTERASSIGNMENT,
+                                (
+                                    SyntaxField._fast("target", lhs_val),
+                                    SyntaxField._fast("value", fast_rhs),
+                                ),
+                                label=stmt_label,
+                            )
+                            return (_stamp_node_loc(node, first_tok.line, first_tok.col), _consume_trailing_eols_pos(inp, after_rhs))
     return None
 
 

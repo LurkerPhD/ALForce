@@ -576,19 +576,33 @@ def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
             if type(cur.unknown) not in atoms:
                 stack_append(cur.unknown)
             evs = cur.evidence
-            if type(evs) is tuple and len(evs) == 1:
-                ev0 = evs[0]
-                if type(ev0) is CoverageEvidence:
-                    if (type(ev0.domain) not in atoms or type(ev0.covered_domain) not in atoms
-                            or type(ev0.result) not in atoms or type(ev0.claim) not in atoms
-                            or type(ev0.kind) not in atoms):
-                        stack_append(ev0)
-                    elif ev0.input_ids and (type(ev0.input_ids) is not tuple or any(type(x) not in atoms for x in ev0.input_ids)):
-                        stack_append(ev0.input_ids)
-                else:
-                    stack_append(ev0)
-            elif evs:
-                stack_append(evs)
+            if evs:
+                evs_id = id(evs)
+                if evs_id not in verified_ids:
+                    if type(evs) is tuple and len(evs) == 1:
+                        ev0 = evs[0]
+                        if type(ev0) is CoverageEvidence:
+                            if (type(ev0.domain) not in atoms or type(ev0.covered_domain) not in atoms
+                                    or type(ev0.result) not in atoms or type(ev0.claim) not in atoms
+                                    or type(ev0.kind) not in atoms):
+                                stack_append(ev0)
+                            else:
+                                iids = ev0.input_ids
+                                n_iids = len(iids)
+                                if n_iids == 0:
+                                    verified_add(evs_id)
+                                elif n_iids == 1 and type(iids[0]) in atoms:
+                                    verified_add(evs_id)
+                                elif n_iids == 2 and type(iids[0]) in atoms and type(iids[1]) in atoms:
+                                    verified_add(evs_id)
+                                elif type(iids) is tuple and not any(type(x) not in atoms for x in iids):
+                                    verified_add(evs_id)
+                                else:
+                                    stack_append(iids)
+                        else:
+                            stack_append(ev0)
+                    else:
+                        stack_append(evs)
             continue
         if vtype is GuardedCase:
             verified_add(obj_id)
@@ -622,7 +636,7 @@ def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
         if vtype is SourceField:
             verified_add(obj_id)
             fk = cur.field_key
-            if not (type(fk) is tuple and all(type(x) in atoms for x in fk)):
+            if not (type(fk) is tuple and ((len(fk) == 1 and type(fk[0]) is str) or all(type(x) in atoms for x in fk))):
                 stack_append(fk)
             if type(cur.name) not in atoms:
                 stack_append(cur.name)
@@ -667,7 +681,7 @@ def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
                 for fld in flds:
                     if type(fld) is SourceField:
                         fk = fld.field_key
-                        if not (type(fk) is tuple and all(type(x) in atoms for x in fk)):
+                        if not (type(fk) is tuple and ((len(fk) == 1 and type(fk[0]) is str) or all(type(x) in atoms for x in fk))):
                             stack_append(fk)
                         if type(fld.name) not in atoms:
                             stack_append(fld.name)

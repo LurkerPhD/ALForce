@@ -27,7 +27,10 @@ from src.hir.semantic_builder import (
 )
 from src.hir.semantic_values import (
     ConfigDomainStatus,
+    CoverageClaim,
+    CoverageEvidence,
     CoverageEvidenceKind,
+    CoverageState,
     DeferredCharacterLength,
     DerivedTypeExpr,
     IntrinsicCategory,
@@ -164,6 +167,7 @@ class OperationPlanPass(Pass):
 
         arena: GuardArena = builder.guard_arena()
         true_guard = arena.true()
+        false_guard = arena.false()
         decls_by_key = builder.scope_decls_by_key()
         op_index: dict[PlanID, AccessPlan | CallPlan | IntrinsicCallPlan | IOPlan] = {}
         write_index: dict[PlanID, WritePlanRecord] = {}
@@ -344,36 +348,60 @@ class OperationPlanPass(Pass):
 
             if not kind_cases:
                 continue
-            plan = AccessPlan(
-                plan_id=plan_id,
-                entity=eid_gv,
-                guard=ref.guard,
-                kind=make_guarded_value(
-                    arena, ref.guard, tuple(kind_cases),
-                    kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(plan_id,),
-                ),
-                component_path=make_guarded_value(
-                    arena, ref.guard, tuple(comp_path_cases),
-                    kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(plan_id,),
-                ),
-                rank=make_guarded_value(
-                    arena, ref.guard, tuple(rank_cases),
-                    kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(plan_id,),
-                ),
-                dimensions=make_guarded_value(
-                    arena, ref.guard, tuple(dims_cases),
-                    kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(plan_id,),
-                ),
-                descriptor=make_guarded_value(
-                    arena, ref.guard, tuple(desc_cases),
-                    kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(plan_id,),
-                ),
-                writable=make_guarded_value(
-                    arena, ref.guard, tuple(writ_cases),
-                    kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(plan_id,),
-                ),
-                aliases=(),
-            )
+            if len(kind_cases) == 1 and kind_cases[0].guard == ref.guard:
+                plan_ev = (
+                    CoverageEvidence(
+                        kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                        claim=CoverageClaim.DOMAIN_COVERED_BY_CASES,
+                        domain=ref.guard,
+                        covered_domain=ref.guard,
+                        input_ids=(plan_id,),
+                        result=CoverageState.RESOLVED,
+                    ),
+                )
+                plan = AccessPlan(
+                    plan_id=plan_id,
+                    entity=eid_gv,
+                    guard=ref.guard,
+                    kind=GuardedValue(ref.guard, (kind_cases[0],), false_guard, false_guard, false_guard, plan_ev),
+                    component_path=GuardedValue(ref.guard, (comp_path_cases[0],), false_guard, false_guard, false_guard, plan_ev),
+                    rank=GuardedValue(ref.guard, (rank_cases[0],), false_guard, false_guard, false_guard, plan_ev),
+                    dimensions=GuardedValue(ref.guard, (dims_cases[0],), false_guard, false_guard, false_guard, plan_ev),
+                    descriptor=GuardedValue(ref.guard, (desc_cases[0],), false_guard, false_guard, false_guard, plan_ev),
+                    writable=GuardedValue(ref.guard, (writ_cases[0],), false_guard, false_guard, false_guard, plan_ev),
+                    aliases=(),
+                )
+            else:
+                plan = AccessPlan(
+                    plan_id=plan_id,
+                    entity=eid_gv,
+                    guard=ref.guard,
+                    kind=make_guarded_value(
+                        arena, ref.guard, tuple(kind_cases),
+                        kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(plan_id,),
+                    ),
+                    component_path=make_guarded_value(
+                        arena, ref.guard, tuple(comp_path_cases),
+                        kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(plan_id,),
+                    ),
+                    rank=make_guarded_value(
+                        arena, ref.guard, tuple(rank_cases),
+                        kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(plan_id,),
+                    ),
+                    dimensions=make_guarded_value(
+                        arena, ref.guard, tuple(dims_cases),
+                        kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(plan_id,),
+                    ),
+                    descriptor=make_guarded_value(
+                        arena, ref.guard, tuple(desc_cases),
+                        kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(plan_id,),
+                    ),
+                    writable=make_guarded_value(
+                        arena, ref.guard, tuple(writ_cases),
+                        kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(plan_id,),
+                    ),
+                    aliases=(),
+                )
             builder.add_operation(plan_id, plan)
             op_index[plan_id] = plan
 

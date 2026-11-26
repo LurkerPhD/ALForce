@@ -17,6 +17,7 @@ from src.pipeline_utils import (
     check_step_done, get_completed_steps, get_next_step,
     load_config, scan_project, load_manifest,
     is_manifest, PipelineError, StepError, ConfigError,
+    clear_live_handoffs,
 )
 
 
@@ -96,8 +97,7 @@ def run_step(step_name: str, script: str, work_dir: str,
              bisect_limit: Optional[int] = None,
              debug_pipeline: bool = False,
              source_map: bool = False,
-             dump_ir: bool = False,
-             persist_checkpoints: bool = True) -> Optional[dict]:
+             dump_ir: bool = False) -> Optional[dict]:
     """Run a single pipeline step -- in-process when possible, subprocess otherwise."""
     step_fn = _import_step_function(step_name)
     if step_fn is not None:
@@ -124,13 +124,19 @@ def run_step(step_name: str, script: str, work_dir: str,
             kwargs["force"] = force
             live_preproc: Dict[str, Any] = {}
             kwargs["live_models_out"] = live_preproc
-            kwargs["persist_checkpoints"] = persist_checkpoints
         elif step_name == "parse":
-            kwargs["preproc_result"] = _IN_PROCESS_RESULTS.pop((work_dir, "preproc"), None)
-            kwargs["live_preproc_models"] = _IN_PROCESS_MODELS.pop((work_dir, "preproc"), None)
-            live_parse: Dict[str, Any] = {}
-            kwargs["live_source_programs_out"] = live_parse
-            kwargs["persist_checkpoints"] = persist_checkpoints
+            pre_res = _IN_PROCESS_RESULTS.pop((work_dir, "preproc"), None)
+            pre_models = _IN_PROCESS_MODELS.pop((work_dir, "preproc"), None)
+            # External harnesses (e.g. build_impact_index) wrap run_parse with
+            # a 3-argument lambda and rely on stash/pop via pipeline_utils.
+            if "live_preproc_models" in getattr(
+                    getattr(step_fn, "__code__", None), "co_varnames", ()):
+                kwargs["preproc_result"] = pre_res
+                kwargs["live_preproc_models"] = pre_models
+                live_parse: Dict[str, Any] = {}
+                kwargs["live_source_programs_out"] = live_parse
+            else:
+                kwargs["force"] = force
         elif step_name == "fallback":
             kwargs["output_dir"] = output_dir
             kwargs["tree_roots"] = tree_roots
@@ -156,7 +162,7 @@ def run_step(step_name: str, script: str, work_dir: str,
         result = step_fn(**kwargs)
         if step_name == "preproc":
             _IN_PROCESS_MODELS[(work_dir, "preproc")] = kwargs["live_models_out"]
-        elif step_name == "parse":
+        elif step_name == "parse" and "live_source_programs_out" in kwargs:
             _IN_PROCESS_MODELS[(work_dir, "parse")] = kwargs["live_source_programs_out"]
         if step_name in ("preproc", "parse"):
             _IN_PROCESS_RESULTS[(work_dir, step_name)] = result
@@ -369,10 +375,6 @@ Examples:
                         help="Transpile: emit #line source-mapping directives in generated C++")
     parser.add_argument("--quiet", "-q", action="store_true",
                         help="Suppress all stdout output")
-    parser.add_argument("--save-checkpoints", action="store_true",
-                        help="Persist compressed preproc/parse source checkpoints so a "
-                             "later --from-step run can resume (implied by --to-step before "
-                             "transpile, --debug-pipeline and --dump-ir)")
     return parser
 
 
@@ -452,52 +454,45 @@ def _resolve_input_paths(args: argparse.Namespace
 def _run_pipeline_steps(args: argparse.Namespace, paths: List[str],
                         start_idx: int, end_idx: int) -> None:
     """Run the pipeline steps from *start_idx* through *end_idx*."""
-    # Heavy source checkpoints are only useful to a later resume or a debugger;
-    # a continuous run hands the live models over in memory instead.
-    persist_checkpoints = bool(
-        args.save_checkpoints or args.debug_pipeline or args.dump_ir
-        or end_idx < STEP_INDEX["transpile"] or bool(args.step)
-        or start_idx > STEP_INDEX["preproc"])
-    parse_fn = _import_step_function("parse")
-    if parse_fn is None or "persist_checkpoints" not in getattr(
-            getattr(parse_fn, "__code__", None), "co_varnames", ()):
-        # A substituted parse step (test harness wrappers) knows nothing about
-        # transient checkpoints: keep the full on-disk contract for it.
-        persist_checkpoints = True
-    # Run steps
-    for i in range(start_idx, end_idx + 1):
-        step_name, script = STEPS[i]
+    try:
+        for i in range(start_idx, end_idx + 1):
+            step_name, script = STEPS[i]
 
-        # Check if step is already done (skip for incremental)
-        if check_step_done(step_name, args.work_dir) and not args.force and not args.step:
-            if not args.quiet:
-                print(f"[SKIP] {step_name} \u2014 already done (use --force to re-run)")
-            continue
+            # Check if step is already done (skip for incremental)
+            if check_step_done(step_name, args.work_dir) and not args.force and not args.step:
+                if not args.quiet:
+                    print(f"[SKIP] {step_name} \u2014 already done (use --force to re-run)")
+                continue
 
-        run_step(step_name, script, args.work_dir,
-                paths=paths if step_name == "discover" else None,
-                config_path=args.config,
-                output_dir=args.output_dir,
-                force=args.force,
-                int8=args.int8,
-                real8=args.real8,
-                fno_automatic=args.fno_automatic,
-                finit_local_zero=args.finit_local_zero,
-                fc=args.fc,
-                include_dirs=args.include_dir,
-                compile_commands=args.compile_commands,
-                tree_roots=args.tree_root,
-                compile_commands_tree_root=args.compile_commands_tree_root,
-                compile_commands_corpus_root=args.compile_commands_corpus_root,
-                quiet=args.quiet,
-                inplace=args.inplace,
-                stop_after=args.stop_after,
-                pass_filter=args.pass_filter,
-                bisect_limit=args.bisect_limit,
-                debug_pipeline=args.debug_pipeline,
-                source_map=args.source_map,
-                dump_ir=args.dump_ir,
-                persist_checkpoints=persist_checkpoints)
+            run_step(step_name, script, args.work_dir,
+                    paths=paths if step_name == "discover" else None,
+                    config_path=args.config,
+                    output_dir=args.output_dir,
+                    force=args.force,
+                    int8=args.int8,
+                    real8=args.real8,
+                    fno_automatic=args.fno_automatic,
+                    finit_local_zero=args.finit_local_zero,
+                    fc=args.fc,
+                    include_dirs=args.include_dir,
+                    compile_commands=args.compile_commands,
+                    tree_roots=args.tree_root,
+                    compile_commands_tree_root=args.compile_commands_tree_root,
+                    compile_commands_corpus_root=args.compile_commands_corpus_root,
+                    quiet=args.quiet,
+                    inplace=args.inplace,
+                    stop_after=args.stop_after,
+                    pass_filter=args.pass_filter,
+                    bisect_limit=args.bisect_limit,
+                    debug_pipeline=args.debug_pipeline,
+                    source_map=args.source_map,
+                    dump_ir=args.dump_ir)
+    finally:
+        clear_live_handoffs(args.work_dir)
+        _IN_PROCESS_RESULTS.pop((args.work_dir, "preproc"), None)
+        _IN_PROCESS_RESULTS.pop((args.work_dir, "parse"), None)
+        _IN_PROCESS_MODELS.pop((args.work_dir, "preproc"), None)
+        _IN_PROCESS_MODELS.pop((args.work_dir, "parse"), None)
 
     if not args.quiet:
         print()

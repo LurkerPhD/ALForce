@@ -594,18 +594,6 @@ class FortranASTToHIRPass(Pass):
                         str(sf.file_id.key[0]) if sf.file_id.key else ""
                     )
                 continue
-            shard_rel = finfo.get("shard_path")
-            if shard_rel and ctx.work_dir:
-                from src.pipeline_utils import read_json_gz
-                shard_data = read_json_gz(ctx.work_dir, shard_rel)
-                program = source_program_from_data(shard_data["source_program"])
-                ctx._prevalidated_source_programs.add(id(program))
-                decoded_programs.append(program)
-                for sf in program.files:
-                    source_file_paths[sf.file_id] = source_path or (
-                        str(sf.file_id.key[0]) if sf.file_id.key else ""
-                    )
-                continue
             if "source_program" in finfo:
                 program = source_program_from_data(finfo["source_program"])
                 ctx._prevalidated_source_programs.add(id(program))

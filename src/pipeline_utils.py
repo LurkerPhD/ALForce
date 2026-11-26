@@ -10,7 +10,6 @@ Provides:
 - PipelineError exception hierarchy for consistent error reporting
 """
 
-import gzip
 import json
 import hashlib
 import logging
@@ -18,17 +17,18 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional, Tuple
 
 
 # ── File I/O constants ─────────────────────────────────────────────
 
 _FILE_READ_BUFFER_SIZE = 8192  # bytes per chunk when hashing files
 
-# A continuous run that does not persist checkpoints keeps live frozen source
-# models in memory only up to this many files; larger projects spill compressed
-# temporary shards instead so peak memory stays proportional to one file.
-LIVE_MODEL_LIMIT = 8
+# In-process live model handoff keyed by normalized work_dir so step2 -> step3
+# -> step6 never serialize/deserialize heavy source checkpoints on disk, even
+# when external test/index harnesses wrap step3_parse.run_parse.
+_LIVE_PREPROC_HANDOFF: Dict[str, Tuple[Dict[str, Any], Dict[str, Any]]] = {}
+_LIVE_PARSE_HANDOFF: Dict[str, Tuple[Dict[str, Any], Dict[str, Any]]] = {}
 
 
 # ── Pipeline Error Hierarchy ───────────────────────────────────────
@@ -74,9 +74,7 @@ def read_json(work_dir: str, filename: str) -> dict:
 def write_json(work_dir: str, filename: str, data: dict) -> None:
     """Write an intermediate JSON file to the work directory.
 
-    Compact (no indentation): the checkpoint files can be large (parse.json
-    for a whole project is hundreds of MB); pretty-printing roughly doubles
-    both size and write time.  Consumers parse the content, not the layout.
+    Compact (no indentation): consumers parse the content, not the layout.
     """
     path = Path(work_dir) / filename
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -95,33 +93,43 @@ def write_json(work_dir: str, filename: str, data: dict) -> None:
         f.write(text)
 
 
-def shard_filename(index: int, file_id: str) -> str:
-    """Build a deterministic, path-safe compressed shard filename."""
-    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(file_id)).strip("._") or "file"
-    return f"{index:05d}_{safe[:80]}.json.gz"
+def stash_live_preproc(
+    work_dir: str,
+    preproc_data: Dict[str, Any],
+    models: Dict[str, Tuple[Any, Any]],
+) -> None:
+    """Store in-memory preproc models for the immediately following parse step."""
+    _LIVE_PREPROC_HANDOFF[os.path.abspath(work_dir)] = (preproc_data, models)
 
 
-def write_json_gz(work_dir: str, rel_path: str, data: dict) -> None:
-    """Write a deterministic gzip-compressed JSON shard (level 1, mtime=0)."""
-    path = Path(work_dir) / rel_path
-    path.parent.mkdir(parents=True, exist_ok=True)
-    raw = json.dumps(
-        data, ensure_ascii=True, separators=(",", ":"), check_circular=False
-    ).encode("utf-8")
-    with open(path, "wb") as f:
-        f.write(gzip.compress(raw, compresslevel=1, mtime=0))
+def pop_live_preproc(
+    work_dir: str,
+) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """Consume and return stashed in-memory preproc models for *work_dir*."""
+    return _LIVE_PREPROC_HANDOFF.pop(os.path.abspath(work_dir), None)
 
 
-def read_json_gz(work_dir: str, rel_path: str) -> dict:
-    """Read a gzip-compressed (or plain UTF-8) JSON shard from the work directory."""
-    path = Path(work_dir) / rel_path
-    if not path.exists():
-        raise PipelineError(f"Missing intermediate shard: {path}", step="read_json_gz")
-    with open(path, "rb") as f:
-        blob = f.read()
-    if blob[:2] == b"\x1f\x8b":
-        blob = gzip.decompress(blob)
-    return json.loads(blob.decode("utf-8"))
+def stash_live_parse(
+    work_dir: str,
+    parse_data: Dict[str, Any],
+    programs: Dict[str, Any],
+) -> None:
+    """Store in-memory SourceProgram objects for the immediately following transpile step."""
+    _LIVE_PARSE_HANDOFF[os.path.abspath(work_dir)] = (parse_data, programs)
+
+
+def pop_live_parse(
+    work_dir: str,
+) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """Consume and return stashed in-memory SourceProgram objects for *work_dir*."""
+    return _LIVE_PARSE_HANDOFF.pop(os.path.abspath(work_dir), None)
+
+
+def clear_live_handoffs(work_dir: str) -> None:
+    """Release any unconsumed in-memory handoff state for *work_dir*."""
+    key = os.path.abspath(work_dir)
+    _LIVE_PREPROC_HANDOFF.pop(key, None)
+    _LIVE_PARSE_HANDOFF.pop(key, None)
 
 
 # ── File Hashing ───────────────────────────────────────────────────
@@ -169,40 +177,6 @@ def check_step_done(step_name: str, work_dir: str) -> bool:
     if output_file is None:
         return False
     return (Path(work_dir) / output_file).exists()
-
-
-def ensure_checkpoint_ready(step_name: str, work_dir: str, data: Optional[dict] = None) -> None:
-    """Fail clearly when *step_name* did not persist resumable source checkpoints.
-
-    A continuous in-process run keeps heavy source models in memory and writes only
-    lightweight step outputs flagged ``checkpoints_saved: false``; resuming from such
-    an output has no source payload to read back.
-    """
-    output_file = STEP_OUTPUT_FILES.get(step_name)
-    if output_file is None:
-        return
-    if data is None:
-        data = read_json(work_dir, output_file)
-    if data.get("checkpoints_saved") is not False:
-        return
-    needs_payload = any(
-        fi.get("status", "ok") == "ok" and not _has_source_payload(work_dir, fi)
-        for fi in data.get("files", [])
-    )
-    if needs_payload:
-        raise PipelineError(
-            f"{output_file} in {work_dir} was written without heavy source checkpoints; "
-            f"re-run with --save-checkpoints or start from an earlier step",
-            step=step_name,
-        )
-
-
-def _has_source_payload(work_dir: str, file_info: dict) -> bool:
-    """True when a step-output file entry still carries (or can read) its heavy payload."""
-    shard_rel = file_info.get("shard_path")
-    if shard_rel:
-        return (Path(work_dir) / shard_rel).exists()
-    return "source_program" in file_info or "source_token_dag" in file_info
 
 
 def get_completed_steps(work_dir: str) -> list:

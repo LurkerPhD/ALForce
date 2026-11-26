@@ -5,15 +5,13 @@ Step 3: PARSE — Fortran lexical analysis and parsing.
 PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 """
 import os
-import shutil
 
 import argparse
 from dataclasses import dataclass, fields, is_dataclass
-from pathlib import Path
 from typing import Any, Dict
 from src.pipeline_utils import (
-    LIVE_MODEL_LIMIT, read_json, write_json, read_json_gz, write_json_gz,
-    shard_filename, ensure_checkpoint_ready, setup_logging,
+    PipelineError, read_json, write_json, setup_logging,
+    pop_live_preproc, stash_live_parse,
 )
 from src.lexer.lexer import FortranLexer
 from src.parser.parser import FortranParser, ParseError
@@ -86,39 +84,40 @@ def _parse_file_worker(finfo: dict) -> dict:
     return _parse_file_worker_live(finfo)
 
 
+_POOL_PREPROC_MODELS: dict[str, tuple[Any, Any]] = {}
+
+
 def _parse_file_worker_live(
     finfo: dict,
     live_bundle_dag: tuple[Any, Any] | None = None,
     live_source_programs_out: dict[str, Any] | None = None,
     *,
-    work_dir: str | None = None,
-    persist_checkpoints: bool = True,
-    shard_index: int | None = None,
+    include_checkpoint: bool = True,
 ) -> dict:
     source_path = finfo["source_path"]
     dag_data = finfo.get("source_token_dag")
     bundle_data = finfo.get("source_event_bundle")
     if live_bundle_dag is not None:
         bundle, dag = live_bundle_dag
-    else:
-        shard_rel = finfo.get("shard_path")
-        if shard_rel and work_dir is not None:
-            shard_payload = read_json_gz(work_dir, shard_rel)
-            dag_data = shard_payload.get("source_token_dag")
-            bundle_data = shard_payload.get("source_event_bundle")
-        if not isinstance(dag_data, dict):
-            return {
-                "id": finfo["id"],
-                "source_path": source_path,
-                "status": "error",
-                "errors": ["preprocess result is missing the authoritative SourceTokenDAG"],
-            }
-
+    elif isinstance(dag_data, dict):
         dag = source_token_dag_from_data(dag_data)
         # The DAG checkpoint owns the identical SourceEventBundle provenance owner.
         bundle = (source_event_bundle_from_data(bundle_data)
                   if isinstance(bundle_data, dict) else dag.source_bundle)
-    inline_dag = dag_data if persist_checkpoints and "shard_path" not in finfo else None
+    elif not include_checkpoint:
+        raise PipelineError(
+            "In-memory preproc models are not available; on-disk source "
+            "checkpoints are disabled — run from preproc or earlier",
+            step="parse",
+        )
+    else:
+        return {
+            "id": finfo["id"],
+            "source_path": source_path,
+            "status": "error",
+            "errors": ["preprocess result is missing the authoritative SourceTokenDAG"],
+        }
+    inline_dag = dag_data if include_checkpoint else None
     if dag.diagnostics:
         diagnostics = [
             f"{diagnostic.code}: {diagnostic.message}"
@@ -166,14 +165,9 @@ def _parse_file_worker_live(
         isinstance(item, GuardedSyntaxChoice) for item in syntax_program.items)
     has_inner_choices = (
         not has_guarded_choices and _source_program_has_choices(source_program))
-    need_shell_refs = persist_checkpoints or has_inner_choices
-    need_encoded_program = need_shell_refs or shard_index is not None
+    need_shell_refs = include_checkpoint or has_inner_choices
     result: dict[str, Any]
-    if not need_encoded_program:
-        # Continuous in-process run within LIVE_MODEL_LIMIT: the live
-        # SourceProgram is handed straight to the semantic passes, so neither
-        # the heavy checkpoint encoding nor the compatibility-shell reference
-        # records have a consumer.
+    if not need_shell_refs:
         from src.ast_nodes import ast_node_to_dict
         units = (
             [] if has_guarded_choices
@@ -194,6 +188,10 @@ def _parse_file_worker_live(
             live_source_programs_out[str(finfo["id"])] = source_program
         return result
     source_program_data = source_program_to_data(source_program)
+    source_references = _source_syntax_references(
+        source_program_data, native_slot_sources, syntax_program.items,
+        native_type_selector_sources, native_expression_list_sources,
+        source_program.guard_domain, source_program=source_program)
     if has_guarded_choices:
         result = {
             "units": [],
@@ -202,23 +200,7 @@ def _parse_file_worker_live(
             "warnings": [],
             "status": "ok",
         }
-    elif not need_shell_refs:
-        # Multi-file continuous run spilling temporary parse_shards/: encode the
-        # SourceProgram for step6_transpile, but keep parse.json's units plain
-        # since the shards are removed once transpile finishes.
-        from src.ast_nodes import ast_node_to_dict
-        result = {
-            "units": [ast_node_to_dict(item) for item in syntax_program.items],
-            "errors": [],
-            "diagnostics": [],
-            "warnings": [],
-            "status": "ok",
-        }
     else:
-        source_references = _source_syntax_references(
-            source_program_data, native_slot_sources, syntax_program.items,
-            native_type_selector_sources, native_expression_list_sources,
-            source_program.guard_domain, source_program=source_program)
         from src.ast_nodes import ast_node_to_dict
         units = [ast_node_to_dict(item, source_references)
                  for item in syntax_program.items]
@@ -237,16 +219,11 @@ def _parse_file_worker_live(
     result["source_path"] = source_path
     result["flags"] = finfo.get("flags", {})
     result["has_guarded_choices"] = has_guarded_choices
-    if need_shell_refs:
-        result["guarded_syntax"] = {
-            "record": "SourceProgramSyntaxView", "source_program": "source_program",
-            "source": list(source_program.source_id.key),
-        }
-    if shard_index is not None and work_dir is not None:
-        out_shard_rel = f"parse_shards/{shard_filename(shard_index, str(finfo['id']))}"
-        write_json_gz(work_dir, out_shard_rel, {"source_program": source_program_data})
-        result["shard_path"] = out_shard_rel
-    else:
+    result["guarded_syntax"] = {
+        "record": "SourceProgramSyntaxView", "source_program": "source_program",
+        "source": list(source_program.source_id.key),
+    }
+    if include_checkpoint:
         result["source_program"] = source_program_data
         if bundle_data is not None:
             result["source_event_bundle"] = bundle_data
@@ -257,12 +234,23 @@ def _parse_file_worker_live(
     return result
 
 
-def _parse_file_pool_worker(task: tuple[str, int, dict, bool]) -> dict:
-    """Pool entry: parse one preprocessed file and write its compressed parse shard."""
-    work_dir, idx, finfo, persist_checkpoints = task
-    return _parse_file_worker_live(
-        finfo, work_dir=work_dir, persist_checkpoints=persist_checkpoints,
-        shard_index=idx)
+def _parse_file_pool_worker(finfo: dict) -> tuple[dict, Any]:
+    """Pool entry: parse one preprocessed file and return (lightweight result, SourceProgram)."""
+    fid = str(finfo.get("id", ""))
+    live_bd = _POOL_PREPROC_MODELS.get(fid)
+    if live_bd is None and "source_token_dag" not in finfo:
+        from src.steps.step2_preproc import _resolve_and_build_models
+        b_obj, d_obj, _ = _resolve_and_build_models(
+            {"id": finfo["id"], "path": finfo["source_path"], "flags": finfo.get("flags", {})},
+            [], "gfortran",
+        )
+        live_bd = (b_obj, d_obj)
+    progs_out: dict[str, Any] = {}
+    res = _parse_file_worker_live(
+        finfo, live_bundle_dag=live_bd, live_source_programs_out=progs_out,
+        include_checkpoint=False,
+    )
+    return res, progs_out.get(fid)
 
 
 def parse_file_to_source_program(
@@ -1254,73 +1242,85 @@ def run_parse(
     preproc_result: dict | None = None,
     live_preproc_models: dict[str, tuple[Any, Any]] | None = None,
     live_source_programs_out: dict[str, Any] | None = None,
-    persist_checkpoints: bool = True,
 ) -> dict:
-    """Parse all preprocessed files and return parse_result dict.
+    """Parse all preprocessed files and hand off live SourcePrograms in memory.
 
     Files are independent, so they are parsed in parallel across worker
     processes (``Pool``).  Results are collected in input order so parse.json
     is byte-identical to a serial run.  Falls back to serial when only one
     worker is available or the pool cannot start.
 
-    parse.json is a lightweight manifest; each file's heavy SourceProgram
-    payload is written to ``parse_shards/`` when it must outlive this call
-    (``persist_checkpoints``) or cannot stay live in memory.
+    ``parse.json`` holds only lightweight metadata/units; heavy
+    ``SourceProgram`` objects are passed to ``step6_transpile`` in memory.
     """
     setup_logging(work_dir, "step3_parse")
 
-    if preproc_result is not None:
-        preproc = preproc_result
-    else:
+    live_models = live_preproc_models
+    preproc = preproc_result
+    if preproc is None and live_models is None:
+        handoff = pop_live_preproc(work_dir)
+        if handoff is not None:
+            preproc, live_models = handoff
+    if preproc is None:
         preproc = read_json(work_dir, "preproc.json")
-        ensure_checkpoint_ready("preproc", work_dir, preproc)
     files = preproc["files"]
-    shutil.rmtree(Path(work_dir) / "parse_shards", ignore_errors=True)
+    if live_models is None and any(
+            not isinstance(f.get("source_token_dag"), dict) for f in files):
+        raise PipelineError(
+            "In-memory preproc models are not available; on-disk source "
+            "checkpoints are disabled — run from preproc or earlier",
+            step="parse",
+        )
 
     if jobs <= 0:
         jobs = min(os.cpu_count() or 1, len(files))
 
-    keep_live_programs = (
-        not persist_checkpoints and live_source_programs_out is not None
-        and len(files) <= LIVE_MODEL_LIMIT)
-    use_serial = (
-        jobs <= 1 or len(files) <= 1
-        or (not persist_checkpoints and bool(live_preproc_models)))
-    if use_serial:
+    programs: dict[str, Any] = (
+        live_source_programs_out if live_source_programs_out is not None else {})
+
+    if jobs <= 1 or len(files) <= 1:
         results = [
             _parse_file_worker_live(
                 f,
                 live_bundle_dag=(
-                    live_preproc_models.pop(f.get("id", ""), None)
-                    if live_preproc_models else None),
-                live_source_programs_out=live_source_programs_out,
-                work_dir=work_dir,
-                persist_checkpoints=persist_checkpoints,
-                shard_index=None if keep_live_programs else idx,
+                    live_models.pop(str(f.get("id", "")), None)
+                    if live_models else None),
+                live_source_programs_out=programs,
+                include_checkpoint=False,
             )
-            for idx, f in enumerate(files)
+            for f in files
         ]
     else:
         # multiprocessing.Pool.imap is used instead of ProcessPoolExecutor.map:
         # the latter serializes each task/result through separate queues with
         # heavy overhead (~10s for this workload), while Pool.imap with a
-        # chunksize transfers batched results in ~1.5s.  Workers write their own
-        # compressed parse shard and return only the lightweight result record.
+        # chunksize transfers batched results in ~1.5s.
         from multiprocessing import Pool
-        tasks = [(work_dir, idx, f, persist_checkpoints) for idx, f in enumerate(files)]
+        if live_models:
+            _POOL_PREPROC_MODELS.clear()
+            _POOL_PREPROC_MODELS.update(live_models)
         chunksize = max(1, min(32, len(files) // (jobs * 4)))
         try:
             with Pool(processes=jobs) as pool:
-                results = list(pool.imap(_parse_file_pool_worker, tasks, chunksize=chunksize))
+                pairs = list(pool.imap(_parse_file_pool_worker, files, chunksize=chunksize))
         except (OSError, EOFError, BrokenPipeError):
             # Pool unavailable (e.g. restricted fork / low memory) → serial.
-            results = [_parse_file_pool_worker(t) for t in tasks]
+            pairs = [_parse_file_pool_worker(f) for f in files]
+        finally:
+            _POOL_PREPROC_MODELS.clear()
+        if live_models is not None:
+            live_models.clear()
+        results = []
+        for f, (res, prog) in zip(files, pairs):
+            results.append(res)
+            if prog is not None:
+                programs[str(f.get("id", ""))] = prog
 
     parse_result = {
         "step": "parse",
-        "checkpoints_saved": bool(persist_checkpoints),
         "files": results,
     }
+    stash_live_parse(work_dir, parse_result, programs)
 
     for result in results:
         status = "OK" if result["status"] == "ok" else "FAIL"
@@ -1332,12 +1332,7 @@ def run_parse(
         if r.get("status") == "ok" else r
         for r in results
     ]
-    write_json(work_dir, "parse.json", {
-        "step": "parse", "checkpoints_saved": bool(persist_checkpoints),
-        "files": disk_files})
-    if not persist_checkpoints:
-        # Temporary spill from a continuous run: the parse step has consumed it.
-        shutil.rmtree(Path(work_dir) / "preproc_shards", ignore_errors=True)
+    write_json(work_dir, "parse.json", {"step": "parse", "files": disk_files})
 
     ok_count = sum(1 for f in results if f["status"] == "ok")
     print(f"Parsed {ok_count}/{len(results)} file(s) successfully")

@@ -9,15 +9,12 @@ from __future__ import annotations
 import sys
 import os
 import re
-import shutil
 import subprocess
 
 import argparse
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from src.pipeline_utils import (
-    LIVE_MODEL_LIMIT, read_json, write_json, write_json_gz, shard_filename,
-    setup_logging,
+    read_json, write_json, setup_logging, stash_live_preproc,
 )
 from src.compile_commands import FileCompileFlags
 from src.hir.source_normalization import (
@@ -671,14 +668,11 @@ def run_preproc(
     fc: str = "gfortran",
     force: bool = False,
     live_models_out: Optional[Dict[str, Tuple[Any, Any]]] = None,
-    persist_checkpoints: bool = True,
 ) -> Dict[str, Any]:
-    """Preprocess all discovered files and write preproc.json.
+    """Preprocess all discovered files and hand off live models in memory.
 
-    Heavy per-file source token DAG payloads go to ``preproc_shards/`` (one
-    compressed shard per file) when *persist_checkpoints* is set or when the
-    project is too large to keep every live model in memory; ``preproc.json``
-    itself stays a lightweight manifest.
+    Heavy source checkpoints are no longer persisted to disk; ``preproc.json``
+    records only lightweight file metadata.
     """
     setup_logging(work_dir, "step2_preproc")
 
@@ -686,17 +680,12 @@ def run_preproc(
     manifest_files = manifest["files"]
     preproc: Dict[str, Any] = {
         "step": "preproc",
-        "checkpoints_saved": bool(persist_checkpoints),
         "files": [],
     }
     resolved_inc = list(include_dirs or [])
-    shard_dir = Path(work_dir) / "preproc_shards"
-    shutil.rmtree(shard_dir, ignore_errors=True)
-    keep_live = live_models_out is not None
-    spill = persist_checkpoints or (
-        keep_live and len(manifest_files) > LIVE_MODEL_LIMIT)
+    models: Dict[str, Tuple[Any, Any]] = {}
 
-    for idx, finfo in enumerate(manifest_files):
+    for finfo in manifest_files:
         filepath = finfo["path"]
         if not os.path.exists(filepath):
             print(f"WARNING: File not found: {filepath}", file=sys.stderr)
@@ -704,24 +693,19 @@ def run_preproc(
 
         bundle_obj, dag_obj, is_free = _resolve_and_build_models(
             finfo, resolved_inc, fc)
-        entry: Dict[str, Any] = {
+        fid = str(finfo["id"])
+        models[fid] = (bundle_obj, dag_obj)
+        if live_models_out is not None:
+            live_models_out[fid] = (bundle_obj, dag_obj)
+        preproc["files"].append({
             "id": finfo["id"],
             "source_path": str(filepath),
             "flags": finfo.get("flags", {}),
             "format": "free" if is_free else "fixed",
-        }
-        if spill:
-            shard_rel = f"preproc_shards/{shard_filename(idx, str(finfo['id']))}"
-            write_json_gz(
-                work_dir, shard_rel,
-                {"source_token_dag": source_token_dag_to_data(dag_obj)})
-            entry["shard_path"] = shard_rel
-        if keep_live and (persist_checkpoints or not spill):
-            assert live_models_out is not None
-            live_models_out[str(finfo["id"])] = (bundle_obj, dag_obj)
-        preproc["files"].append(entry)
+        })
 
     write_json(work_dir, "preproc.json", preproc)
+    stash_live_preproc(work_dir, preproc, models)
     print(f"Preprocessed {len(preproc['files'])} file(s)")
     return preproc
 

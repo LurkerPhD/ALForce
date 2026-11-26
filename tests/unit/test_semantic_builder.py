@@ -33,7 +33,6 @@ from src.hir.semantic_values import (
     GuardedCase,
 )
 from src.hir.source_event_builder import (
-    source_event_bundle_from_data,
     source_token_dag_from_data,
 )
 from src.hir.source_model import SourceChoice, SourceFieldName, SourceUnitBodySyntax
@@ -51,7 +50,7 @@ def _build_program(tmp_path: Path, filename: str, source: str):
         "gfortran",
     )
     dag = source_token_dag_from_data(preproc["source_token_dag"])
-    bundle = source_event_bundle_from_data(preproc["source_event_bundle"])
+    bundle = dag.source_bundle
     syntax = parse_token_dag(dag, source_path=str(path), free_format=True)
     return build_source_program(syntax, bundle, dag)
 

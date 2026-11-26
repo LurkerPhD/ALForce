@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TypeAlias
+from typing import TypeAlias, cast
 
 from src.hir.source_model import (
     GuardDomainSnapshot,
@@ -50,17 +50,15 @@ class SyntaxScalar(SyntaxValue):
 @dataclass(frozen=True, slots=True)
 class SyntaxSequence(SyntaxValue):
     items: tuple[SyntaxBuildValue, ...]
-    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.items) is not tuple:
             raise TypeError("syntax sequence requires an immutable tuple")
         for item in self.items:
             _require_syntax_value(item)
-        object.__setattr__(self, "_hash", hash((SyntaxSequence, self.items)))
 
     def __hash__(self) -> int:
-        return self._hash
+        return _iterative_syntax_hash(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,33 +75,43 @@ class SyntaxMapping(SyntaxValue):
                 raise TypeError("syntax mapping entries are (str, value) pairs")
             _require_syntax_value(entry[1])
 
+    def __hash__(self) -> int:
+        return _iterative_syntax_hash(self)
+
 
 @dataclass(frozen=True, slots=True)
 class SyntaxField:
     key: str
     value: SyntaxBuildValue | SelectorProductionResult
-    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.key) is not str or not self.key:
             raise ValueError("syntax field key must be a non-empty string")
+        vt = type(self.value)
+        if vt in _SYNTAX_BUILD_VALUE_TYPES:
+            return
         if isinstance(self.value, SelectorProductionResult):
-            if type(self.value) is not SelectorProductionResult:
+            if vt is not SelectorProductionResult:
                 raise TypeError("selector result must use the registered type")
-            expected = {
-                "kind_selector": SelectorResultKind.TYPE_KIND,
-                "length_selector": SelectorResultKind.CHARACTER_LENGTH,
-                "return_kind_selector": SelectorResultKind.TYPE_KIND,
-                "return_length_selector": SelectorResultKind.CHARACTER_LENGTH,
-            }.get(self.key)
+            expected = _SELECTOR_FIELD_KINDS.get(self.key)
             if self.value.selector is not expected:
                 raise ValueError("selector result does not match its syntax field")
-        else:
-            _require_syntax_value(self.value)
-        object.__setattr__(self, "_hash", hash((SyntaxField, self.key, self.value)))
+            return
+        _require_syntax_value(self.value)
 
     def __hash__(self) -> int:
-        return self._hash
+        return _iterative_syntax_hash(self)
+
+    @staticmethod
+    def _fast(key: str, value: "SyntaxBuildValue | SelectorProductionResult") -> "SyntaxField":
+        obj = object.__new__(SyntaxField)
+        _SF_SET_KEY(obj, key)
+        _SF_SET_VAL(obj, value)
+        return obj
+
+
+_SF_SET_KEY = getattr(SyntaxField, "key").__set__
+_SF_SET_VAL = getattr(SyntaxField, "value").__set__
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,38 +120,53 @@ class SyntaxNode(SyntaxValue):
     fields: tuple[SyntaxField, ...]
     source_tokens: tuple[SourceToken, ...] = ()
     projection_source_file: str = ""
-    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.projection_source_file) is not str:
             raise TypeError("syntax projection source file must be text")
         if type(self.syntax_class) is not SourceSyntaxClass:
             raise TypeError("syntax node class must be a registered source syntax tag")
-        if type(self.fields) is not tuple or type(self.source_tokens) is not tuple:
-            raise TypeError("syntax node fields and tokens require immutable tuples")
-        if any(type(field) is not SyntaxField for field in self.fields):
-            raise TypeError("syntax node contains an unregistered field record")
-        if len({field.key for field in self.fields}) != len(self.fields):
-            raise ValueError("syntax node repeats a field")
-        if any(type(token) is not SourceToken for token in self.source_tokens):
-            raise TypeError("syntax node contains an unregistered source token")
+        flds = self.fields
         tokens = self.source_tokens
-        object.__setattr__(
-            self,
-            "_hash",
-            hash((
-                SyntaxNode,
-                self.syntax_class,
-                self.fields,
-                len(tokens),
-                tokens[0] if tokens else None,
-                tokens[-1] if tokens else None,
-                self.projection_source_file,
-            )),
-        )
+        if type(flds) is not tuple or type(tokens) is not tuple:
+            raise TypeError("syntax node fields and tokens require immutable tuples")
+        n_flds = len(flds)
+        for field_item in flds:
+            if type(field_item) is not SyntaxField:
+                raise TypeError("syntax node contains an unregistered field record")
+        if n_flds == 2:
+            if flds[0].key == flds[1].key:
+                raise ValueError("syntax node repeats a field")
+        elif n_flds > 2:
+            if len({field_item.key for field_item in flds}) != n_flds:
+                raise ValueError("syntax node repeats a field")
+        if tokens:
+            for token in tokens:
+                if type(token) is not SourceToken:
+                    raise TypeError("syntax node contains an unregistered source token")
 
     def __hash__(self) -> int:
-        return self._hash
+        return _iterative_syntax_hash(self)
+
+    @staticmethod
+    def _fast(
+        syntax_class: SourceSyntaxClass,
+        fields: tuple[SyntaxField, ...],
+        source_tokens: tuple[SourceToken, ...] = (),
+        projection_source_file: str = "",
+    ) -> "SyntaxNode":
+        obj = object.__new__(SyntaxNode)
+        _SN_SET_CLASS(obj, syntax_class)
+        _SN_SET_FIELDS(obj, fields)
+        _SN_SET_TOKENS(obj, source_tokens)
+        _SN_SET_FILE(obj, projection_source_file)
+        return obj
+
+
+_SN_SET_CLASS = getattr(SyntaxNode, "syntax_class").__set__
+_SN_SET_FIELDS = getattr(SyntaxNode, "fields").__set__
+_SN_SET_TOKENS = getattr(SyntaxNode, "source_tokens").__set__
+_SN_SET_FILE = getattr(SyntaxNode, "projection_source_file").__set__
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,7 +175,6 @@ class SyntaxArm:
     guard: GuardID
     value: SyntaxBuildValue
     diagnostic: SourceDiagnostic = NoSourceDiagnostic()
-    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.arm_id) not in (SourceAlternativeID.__args__):
@@ -162,14 +184,9 @@ class SyntaxArm:
         _require_syntax_value(self.value)
         if type(self.diagnostic) not in (NoSourceDiagnostic, SourceSyntaxDiagnostic):
             raise TypeError("syntax arm diagnostic must be a registered SourceDiagnostic")
-        object.__setattr__(
-            self,
-            "_hash",
-            hash((SyntaxArm, self.arm_id, self.guard, self.value, self.diagnostic)),
-        )
 
     def __hash__(self) -> int:
-        return self._hash
+        return _iterative_syntax_hash(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,27 +194,25 @@ class SyntaxChoice(SyntaxValue):
     continuation_key: tuple[str | int, ...]
     source_guard: GuardID
     alternatives: tuple[SyntaxArm, ...]
-    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        if type(self.continuation_key) is not tuple or any(
-                type(part) not in (str, int) for part in self.continuation_key):
+        if type(self.continuation_key) is not tuple:
             raise TypeError("syntax choice continuation key must be an immutable scalar tuple")
+        for part in self.continuation_key:
+            if type(part) not in (str, int):
+                raise TypeError("syntax choice continuation key must be an immutable scalar tuple")
         if type(self.source_guard) is not GuardID:
             raise TypeError("syntax choice requires a source GuardID")
-        if type(self.alternatives) is not tuple or any(
-                type(arm) is not SyntaxArm for arm in self.alternatives):
+        if type(self.alternatives) is not tuple:
             raise TypeError("syntax choice requires immutable registered arms")
+        for arm in self.alternatives:
+            if type(arm) is not SyntaxArm:
+                raise TypeError("syntax choice requires immutable registered arms")
         if not self.alternatives:
             raise ValueError("syntax choice must retain at least one source arm")
-        object.__setattr__(
-            self,
-            "_hash",
-            hash((SyntaxChoice, self.continuation_key, self.source_guard, self.alternatives)),
-        )
 
     def __hash__(self) -> int:
-        return self._hash
+        return _iterative_syntax_hash(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,18 +227,19 @@ class SyntaxTokenValue(SyntaxValue):
     source_file: str
     source_id: SourceID | None
     source_slices: tuple[SourceTokenSlice, ...]
-    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.kind) is not TokenKind:
             raise TypeError("syntax token kind must be registered")
-        if any(type(item) is not str for item in (self.value, self.lexeme, self.source_file)):
+        if type(self.value) is not str or type(self.lexeme) is not str or type(self.source_file) is not str:
             raise TypeError("syntax token text and path must be strings")
         if type(self.line) is not int or type(self.col) is not int:
             raise TypeError("syntax token location must use integer coordinates")
-        if type(self.source_slices) is not tuple or any(
-                type(item) is not SourceTokenSlice for item in self.source_slices):
+        if type(self.source_slices) is not tuple:
             raise TypeError("syntax token source slices must be an immutable tuple")
+        for item in self.source_slices:
+            if type(item) is not SourceTokenSlice:
+                raise TypeError("syntax token source slices must be an immutable tuple")
         if self.source_id is None:
             if self.source_slices:
                 raise ValueError("AST-only syntax token cannot carry source slices")
@@ -233,24 +249,19 @@ class SyntaxTokenValue(SyntaxValue):
             if (not self.source_slices
                     or "".join(part.spelling for part in self.source_slices) != self.lexeme):
                 raise ValueError("canonical syntax token slices differ from its lexeme")
-        object.__setattr__(
-            self,
-            "_hash",
-            hash((
-                SyntaxTokenValue,
-                self.kind,
-                self.value,
-                self.lexeme,
-                self.line,
-                self.col,
-                self.source_file,
-                self.source_id,
-                self.source_slices,
-            )),
-        )
 
     def __hash__(self) -> int:
-        return self._hash
+        return hash((
+            SyntaxTokenValue,
+            self.kind,
+            self.value,
+            self.lexeme,
+            self.line,
+            self.col,
+            self.source_file,
+            self.source_id,
+            self.source_slices,
+        ))
 
     @classmethod
     def from_read_token(cls, token: ReadToken) -> "SyntaxTokenValue":
@@ -301,17 +312,15 @@ class SyntaxTokenValue(SyntaxValue):
 @dataclass(frozen=True, slots=True)
 class SyntaxNameSyntax(SyntaxValue):
     token: SyntaxTokenValue
-    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.token) is not SyntaxTokenValue:
             raise TypeError("source name requires a frozen lexical token")
         if self.token.kind not in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             raise ValueError("source name token is not an identifier spelling")
-        object.__setattr__(self, "_hash", hash((SyntaxNameSyntax, self.token)))
 
     def __hash__(self) -> int:
-        return self._hash
+        return hash((SyntaxNameSyntax, self.token))
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,63 +331,53 @@ class NoKindSuffix(SyntaxValue):
 @dataclass(frozen=True, slots=True)
 class NumericKindSuffix(SyntaxValue):
     token: SyntaxTokenValue
-    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.token) is not SyntaxTokenValue:
             raise TypeError("numeric kind suffix requires its source token")
         if self.token.kind not in (TokenKind.INTEGER_LIT, TokenKind.IDENTIFIER):
             raise ValueError("numeric kind suffix token has an invalid lexical category")
-        object.__setattr__(self, "_hash", hash((NumericKindSuffix, self.token)))
 
     def __hash__(self) -> int:
-        return self._hash
+        return hash((NumericKindSuffix, self.token))
 
 
 @dataclass(frozen=True, slots=True)
 class NamedKindSuffix(SyntaxValue):
     name: SyntaxNameSyntax
-    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.name) is not SyntaxNameSyntax:
             raise TypeError("named kind suffix requires source name syntax")
-        object.__setattr__(self, "_hash", hash((NamedKindSuffix, self.name)))
 
     def __hash__(self) -> int:
-        return self._hash
+        return hash((NamedKindSuffix, self.name))
 
 
 @dataclass(frozen=True, slots=True)
 class NumericCharacterKindPrefix(SyntaxValue):
     token: SyntaxTokenValue
-    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.token) is not SyntaxTokenValue:
             raise TypeError("numeric character kind prefix requires its source token")
         if self.token.kind is not TokenKind.INTEGER_LIT:
             raise ValueError("numeric character kind prefix must be an integer token")
-        object.__setattr__(
-            self, "_hash", hash((NumericCharacterKindPrefix, self.token)))
 
     def __hash__(self) -> int:
-        return self._hash
+        return hash((NumericCharacterKindPrefix, self.token))
 
 
 @dataclass(frozen=True, slots=True)
 class NamedCharacterKindPrefix(SyntaxValue):
     name: SyntaxNameSyntax
-    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.name) is not SyntaxNameSyntax:
             raise TypeError("named character kind prefix requires source name syntax")
-        object.__setattr__(
-            self, "_hash", hash((NamedCharacterKindPrefix, self.name)))
 
     def __hash__(self) -> int:
-        return self._hash
+        return hash((NamedCharacterKindPrefix, self.name))
 
 
 @dataclass(frozen=True, slots=True)
@@ -386,15 +385,12 @@ class ExpressionProductionResult(SyntaxValue):
     """Typed return value for expression productions, including explicit absence."""
 
     expression: "SyntaxBuildValue"
-    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         _require_syntax_value(self.expression)
-        object.__setattr__(
-            self, "_hash", hash((ExpressionProductionResult, self.expression)))
 
     def __hash__(self) -> int:
-        return self._hash
+        return _iterative_syntax_hash(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -405,7 +401,6 @@ class ActualArgumentProductionResult(SyntaxValue):
     keyword: SyntaxNameSyntax | SyntaxAbsent
     parenthesized: bool
     by_val: SyntaxTokenValue | SyntaxAbsent = SyntaxAbsent()
-    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         _require_syntax_value(self.expression)
@@ -415,20 +410,9 @@ class ActualArgumentProductionResult(SyntaxValue):
             raise TypeError("actual parenthesized marker must be a concrete boolean")
         if type(self.by_val) not in (SyntaxTokenValue, SyntaxAbsent):
             raise TypeError("actual by_val marker must be source token or explicit absence")
-        object.__setattr__(
-            self,
-            "_hash",
-            hash((
-                ActualArgumentProductionResult,
-                self.expression,
-                self.keyword,
-                self.parenthesized,
-                self.by_val,
-            )),
-        )
 
     def __hash__(self) -> int:
-        return self._hash
+        return _iterative_syntax_hash(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -436,17 +420,16 @@ class SyntaxActualArgumentSequence(SyntaxValue):
     """Ordered actual-argument ports nested under a call syntax node."""
 
     items: tuple[ActualArgumentProductionResult, ...]
-    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        if type(self.items) is not tuple or any(
-                type(item) is not ActualArgumentProductionResult for item in self.items):
+        if type(self.items) is not tuple:
             raise TypeError("call actuals require an immutable typed argument tuple")
-        object.__setattr__(
-            self, "_hash", hash((SyntaxActualArgumentSequence, self.items)))
+        for item in self.items:
+            if type(item) is not ActualArgumentProductionResult:
+                raise TypeError("call actuals require an immutable typed argument tuple")
 
     def __hash__(self) -> int:
-        return self._hash
+        return _iterative_syntax_hash(self)
 
 
 class SelectorResultKind(Enum):
@@ -457,6 +440,14 @@ class SelectorResultKind(Enum):
     STAR_LENGTH = "star_length"
 
 
+_SELECTOR_FIELD_KINDS: dict[str, SelectorResultKind] = {
+    "kind_selector": SelectorResultKind.TYPE_KIND,
+    "length_selector": SelectorResultKind.CHARACTER_LENGTH,
+    "return_kind_selector": SelectorResultKind.TYPE_KIND,
+    "return_length_selector": SelectorResultKind.CHARACTER_LENGTH,
+}
+
+
 @dataclass(frozen=True, slots=True)
 class SelectorProductionResult(SyntaxValue):
     """Source syntax returned by a kind or character-length selector."""
@@ -464,21 +455,15 @@ class SelectorProductionResult(SyntaxValue):
     selector: SelectorResultKind
     syntax: "SyntaxBuildValue"
     expression: "SyntaxBuildValue"
-    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.selector) is not SelectorResultKind:
             raise TypeError("selector result requires a registered selector kind")
         _require_syntax_value(self.syntax)
         _require_syntax_value(self.expression)
-        object.__setattr__(
-            self,
-            "_hash",
-            hash((SelectorProductionResult, self.selector, self.syntax, self.expression)),
-        )
 
     def __hash__(self) -> int:
-        return self._hash
+        return _iterative_syntax_hash(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -486,16 +471,13 @@ class SyntaxMissingTypeParameterValue(SyntaxValue):
     """A missing value diagnosed at the following punctuation without consuming it."""
 
     following: SyntaxTokenValue
-    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.following) is not SyntaxTokenValue or self.following.value not in (")", ","):
             raise ValueError("missing type parameter must identify its following delimiter")
-        object.__setattr__(
-            self, "_hash", hash((SyntaxMissingTypeParameterValue, self.following)))
 
     def __hash__(self) -> int:
-        return self._hash
+        return hash((SyntaxMissingTypeParameterValue, self.following))
 
 
 @dataclass(frozen=True, slots=True)
@@ -504,18 +486,15 @@ class SyntaxTypeParameterKeyword(SyntaxValue):
 
     name: SyntaxNameSyntax
     equals: SyntaxTokenValue
-    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.name) is not SyntaxNameSyntax:
             raise TypeError("type parameter keyword requires source name syntax")
         if type(self.equals) is not SyntaxTokenValue or self.equals.value != "=":
             raise ValueError("type parameter keyword requires its equals token")
-        object.__setattr__(
-            self, "_hash", hash((SyntaxTypeParameterKeyword, self.name, self.equals)))
 
     def __hash__(self) -> int:
-        return self._hash
+        return hash((SyntaxTypeParameterKeyword, self.name, self.equals))
 
 
 @dataclass(frozen=True, slots=True)
@@ -524,18 +503,15 @@ class SyntaxTypeParameter(SyntaxValue):
 
     keyword_clause: SyntaxTypeParameterKeyword | SyntaxAbsent | SyntaxChoice
     value: "SyntaxBuildValue"
-    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.keyword_clause) not in (
                 SyntaxTypeParameterKeyword, SyntaxAbsent, SyntaxChoice):
             raise TypeError("type parameter keyword clause requires typed syntax")
         _require_syntax_value(self.value)
-        object.__setattr__(
-            self, "_hash", hash((SyntaxTypeParameter, self.keyword_clause, self.value)))
 
     def __hash__(self) -> int:
-        return self._hash
+        return _iterative_syntax_hash(self)
 
 
 class BoundaryKind(Enum):
@@ -561,27 +537,23 @@ class SyntaxBoundary(SyntaxValue):
     keyword_tokens: tuple[SyntaxTokenValue, ...] = ()
     construct_name: SyntaxNameSyntax | SyntaxAbsent = field(default_factory=SyntaxAbsent)
     label: int | None = None
-    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.kind) is not BoundaryKind:
             raise TypeError("boundary marker requires a registered BoundaryKind")
-        if type(self.keyword_tokens) is not tuple or any(
-                type(tok) is not SyntaxTokenValue for tok in self.keyword_tokens):
+        if type(self.keyword_tokens) is not tuple:
             raise TypeError("boundary keyword_tokens must retain typed source tokens")
+        for tok in self.keyword_tokens:
+            if type(tok) is not SyntaxTokenValue:
+                raise TypeError("boundary keyword_tokens must retain typed source tokens")
         if type(self.construct_name) not in (SyntaxNameSyntax, SyntaxAbsent):
             raise TypeError("boundary construct_name requires a typed name or absence")
         if self.label is not None and type(self.label) is not int:
             raise TypeError("boundary label must be an integer or None")
-        object.__setattr__(
-            self,
-            "_hash",
-            hash((SyntaxBoundary, self.kind, self.keyword_tokens,
-                  self.construct_name, self.label)),
-        )
 
     def __hash__(self) -> int:
-        return self._hash
+        return hash((SyntaxBoundary, self.kind, self.keyword_tokens,
+                     self.construct_name, self.label))
 
 
 class StatementResultKind(Enum):
@@ -598,7 +570,6 @@ class StatementProductionResult:
     kind: StatementResultKind
     value: "SyntaxBuildValue"
     diagnostic: SourceDiagnostic = NoSourceDiagnostic()
-    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.kind) is not StatementResultKind:
@@ -610,14 +581,134 @@ class StatementProductionResult:
             raise TypeError("NO_STATEMENT result must carry SyntaxAbsent")
         if self.kind is StatementResultKind.BOUNDARY and type(self.value) is not SyntaxBoundary:
             raise TypeError("BOUNDARY result must carry SyntaxBoundary")
-        object.__setattr__(
-            self,
-            "_hash",
-            hash((StatementProductionResult, self.kind, self.value, self.diagnostic)),
-        )
 
     def __hash__(self) -> int:
-        return self._hash
+        return _iterative_syntax_hash(self)
+
+
+def _iterative_syntax_hash(root: object) -> int:
+    """Compute a non-recursive structural hash over nested syntax values."""
+    work: list[tuple[object, bool]] = [(root, False)]
+    hashes: list[int] = []
+    while work:
+        cur, expanded = work.pop()
+        ctype = type(cur)
+        if not expanded:
+            if ctype is SyntaxNode:
+                work.append((cur, True))
+                work.append((cur.fields, False))  # type: ignore[attr-defined]
+                continue
+            if ctype is tuple:
+                items = cast(tuple[object, ...], cur)
+                if not items:
+                    hashes.append(hash(()))
+                    continue
+                work.append((len(items), True))
+                for item in reversed(items):
+                    work.append((item, False))
+                continue
+            if ctype is SyntaxField:
+                work.append((cur, True))
+                work.append((cur.value, False))  # type: ignore[attr-defined]
+                continue
+            if ctype is SyntaxSequence:
+                work.append((cur, True))
+                work.append((cur.items, False))  # type: ignore[attr-defined]
+                continue
+            if ctype is SyntaxMapping:
+                work.append((cur, True))
+                work.append((cur.entries, False))  # type: ignore[attr-defined]
+                continue
+            if ctype is SyntaxArm:
+                work.append((cur, True))
+                work.append((cur.value, False))  # type: ignore[attr-defined]
+                continue
+            if ctype is SyntaxChoice:
+                work.append((cur, True))
+                work.append((cur.alternatives, False))  # type: ignore[attr-defined]
+                continue
+            if ctype is ExpressionProductionResult:
+                work.append((cur, True))
+                work.append((cur.expression, False))  # type: ignore[attr-defined]
+                continue
+            if ctype is ActualArgumentProductionResult:
+                work.append((cur, True))
+                work.append((cur.expression, False))  # type: ignore[attr-defined]
+                continue
+            if ctype is SyntaxActualArgumentSequence:
+                work.append((cur, True))
+                work.append((cur.items, False))  # type: ignore[attr-defined]
+                continue
+            if ctype is SelectorProductionResult:
+                work.append((cur, True))
+                work.append((cur.expression, False))  # type: ignore[attr-defined]
+                work.append((cur.syntax, False))  # type: ignore[attr-defined]
+                continue
+            if ctype is SyntaxTypeParameter:
+                work.append((cur, True))
+                work.append((cur.value, False))  # type: ignore[attr-defined]
+                work.append((cur.keyword_clause, False))  # type: ignore[attr-defined]
+                continue
+            if ctype is StatementProductionResult:
+                work.append((cur, True))
+                work.append((cur.value, False))  # type: ignore[attr-defined]
+                continue
+            hashes.append(hash(cur))
+            continue
+        if ctype is int:
+            n = cur  # type: ignore[assignment]
+            h_tuple = hash(tuple(hashes[-n:]))  # type: ignore[operator]
+            del hashes[-n:]  # type: ignore[operator]
+            hashes.append(h_tuple)
+        elif ctype is SyntaxNode:
+            h_fields = hashes.pop()
+            tokens = cur.source_tokens  # type: ignore[attr-defined]
+            hashes.append(hash((
+                SyntaxNode,
+                cur.syntax_class,  # type: ignore[attr-defined]
+                h_fields,
+                len(tokens),
+                tokens[0] if tokens else None,
+                tokens[-1] if tokens else None,
+                cur.projection_source_file,  # type: ignore[attr-defined]
+            )))
+        elif ctype is SyntaxField:
+            hashes.append(hash((SyntaxField, cur.key, hashes.pop())))  # type: ignore[attr-defined]
+        elif ctype is SyntaxSequence:
+            hashes.append(hash((SyntaxSequence, hashes.pop())))
+        elif ctype is SyntaxMapping:
+            hashes.append(hash((SyntaxMapping, hashes.pop())))
+        elif ctype is SyntaxArm:
+            h_val = hashes.pop()
+            hashes.append(hash((SyntaxArm, cur.arm_id, cur.guard, h_val, cur.diagnostic)))  # type: ignore[attr-defined]
+        elif ctype is SyntaxChoice:
+            h_alts = hashes.pop()
+            hashes.append(hash((SyntaxChoice, cur.continuation_key, cur.source_guard, h_alts)))  # type: ignore[attr-defined]
+        elif ctype is ExpressionProductionResult:
+            hashes.append(hash((ExpressionProductionResult, hashes.pop())))
+        elif ctype is ActualArgumentProductionResult:
+            h_expr = hashes.pop()
+            hashes.append(hash((
+                ActualArgumentProductionResult,
+                h_expr,
+                cur.keyword,  # type: ignore[attr-defined]
+                cur.parenthesized,  # type: ignore[attr-defined]
+                cur.by_val,  # type: ignore[attr-defined]
+            )))
+        elif ctype is SyntaxActualArgumentSequence:
+            hashes.append(hash((SyntaxActualArgumentSequence, hashes.pop())))
+        elif ctype is SelectorProductionResult:
+            h_expr = hashes.pop()
+            h_syntax = hashes.pop()
+            hashes.append(hash((SelectorProductionResult, cur.selector, h_syntax, h_expr)))  # type: ignore[attr-defined]
+        elif ctype is SyntaxTypeParameter:
+            h_val = hashes.pop()
+            h_kw = hashes.pop()
+            hashes.append(hash((SyntaxTypeParameter, h_kw, h_val)))
+        elif ctype is StatementProductionResult:
+            h_val = hashes.pop()
+            hashes.append(hash((StatementProductionResult, cur.kind, h_val, cur.diagnostic)))  # type: ignore[attr-defined]
+    return hashes[0]
 
 
 SyntaxBuildValue: TypeAlias = (
@@ -663,13 +754,17 @@ class NativeSyntaxProgram:
             _require_syntax_value(item)
 
 
+_SYNTAX_BUILD_VALUE_TYPES = frozenset((
+    SyntaxAbsent, SyntaxScalar, SyntaxSequence, SyntaxMapping, SyntaxNode, SyntaxChoice,
+    SyntaxTokenValue, SyntaxNameSyntax, NoKindSuffix, NumericKindSuffix,
+    NamedKindSuffix, NumericCharacterKindPrefix, NamedCharacterKindPrefix,
+    SyntaxActualArgumentSequence, SyntaxTypeParameterKeyword, SyntaxTypeParameter,
+    SyntaxMissingTypeParameterValue, SyntaxBoundary,
+))
+
+
 def _require_syntax_value(value: SyntaxBuildValue) -> None:
-    if type(value) not in (
-            SyntaxAbsent, SyntaxScalar, SyntaxSequence, SyntaxMapping, SyntaxNode, SyntaxChoice,
-            SyntaxTokenValue, SyntaxNameSyntax, NoKindSuffix, NumericKindSuffix,
-            NamedKindSuffix, NumericCharacterKindPrefix, NamedCharacterKindPrefix,
-            SyntaxActualArgumentSequence, SyntaxTypeParameterKeyword, SyntaxTypeParameter,
-            SyntaxMissingTypeParameterValue, SyntaxBoundary):
+    if type(value) not in _SYNTAX_BUILD_VALUE_TYPES:
         raise TypeError("unregistered syntax build value")
 
 

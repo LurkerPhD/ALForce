@@ -8,7 +8,7 @@ hash keys and can be walked without Python recursion.
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, field, fields as dataclass_fields
+from dataclasses import dataclass, fields as dataclass_fields
 from enum import Enum
 from typing import Any, Callable, TypeAlias, cast
 
@@ -38,6 +38,7 @@ from src.parser.production_cursor import (
     ProductionCursor,
     ReadToken,
     SourceArmPathEntry,
+    _same_cursor_source,
 )
 from src.parser.production_values import (
     ActualArgumentProductionResult,
@@ -451,6 +452,9 @@ class LookaheadObservation:
             raise TypeError("registered grammar lookaheads return concrete booleans")
 
 
+_MISSING = object()
+
+
 class _EvolvableFrame:
     """Zero-reflection slotted clone helper for immutable ProductionFrame subclasses."""
 
@@ -543,6 +547,102 @@ class ExpressionFrame(_EvolvableFrame):
             raise ValueError("right precedence must be non-negative")
         if type(self.right_stops_at_comparison) is not bool:
             raise TypeError("comparison stop flag must be concrete")
+
+    def evolve(  # type: ignore[override]
+        self,
+        *,
+        identity: Any = _MISSING,
+        phase: Any = _MISSING,
+        stop_at_logical: Any = _MISSING,
+        min_precedence: Any = _MISSING,
+        allow_implied_do: Any = _MISSING,
+        left: Any = _MISSING,
+        operator: Any = _MISSING,
+        right_min_precedence: Any = _MISSING,
+        right_stops_at_comparison: Any = _MISSING,
+        suffix: Any = _MISSING,
+        member_name: Any = _MISSING,
+        member_open: Any = _MISSING,
+        member_close: Any = _MISSING,
+        member_punctuation: Any = _MISSING,
+        member_pending_keyword: Any = _MISSING,
+        member_arguments: Any = _MISSING,
+        member_parenthesized: Any = _MISSING,
+        member_equal_pending: Any = _MISSING,
+        member_indices: Any = _MISSING,
+        member_range_lower: Any = _MISSING,
+        member_range_upper: Any = _MISSING,
+        member_range_colon: Any = _MISSING,
+        member_range_step_colon: Any = _MISSING,
+        substring_phase: Any = _MISSING,
+        substring_open: Any = _MISSING,
+        substring_colon: Any = _MISSING,
+        substring_close: Any = _MISSING,
+        substring_start: Any = _MISSING,
+        substring_end: Any = _MISSING,
+    ) -> "ExpressionFrame":
+        nf = object.__new__(ExpressionFrame)
+        _EF_identity(nf, self.identity if identity is _MISSING else identity)
+        _EF_phase(nf, self.phase if phase is _MISSING else phase)
+        _EF_stop_at_logical(nf, self.stop_at_logical if stop_at_logical is _MISSING else stop_at_logical)
+        _EF_min_precedence(nf, self.min_precedence if min_precedence is _MISSING else min_precedence)
+        _EF_allow_implied_do(nf, self.allow_implied_do if allow_implied_do is _MISSING else allow_implied_do)
+        _EF_left(nf, self.left if left is _MISSING else left)
+        _EF_operator(nf, self.operator if operator is _MISSING else operator)
+        _EF_right_min_precedence(nf, self.right_min_precedence if right_min_precedence is _MISSING else right_min_precedence)
+        _EF_right_stops_at_comparison(nf, self.right_stops_at_comparison if right_stops_at_comparison is _MISSING else right_stops_at_comparison)
+        _EF_suffix(nf, self.suffix if suffix is _MISSING else suffix)
+        _EF_member_name(nf, self.member_name if member_name is _MISSING else member_name)
+        _EF_member_open(nf, self.member_open if member_open is _MISSING else member_open)
+        _EF_member_close(nf, self.member_close if member_close is _MISSING else member_close)
+        _EF_member_punctuation(nf, self.member_punctuation if member_punctuation is _MISSING else member_punctuation)
+        _EF_member_pending_keyword(nf, self.member_pending_keyword if member_pending_keyword is _MISSING else member_pending_keyword)
+        _EF_member_arguments(nf, self.member_arguments if member_arguments is _MISSING else member_arguments)
+        _EF_member_parenthesized(nf, self.member_parenthesized if member_parenthesized is _MISSING else member_parenthesized)
+        _EF_member_equal_pending(nf, self.member_equal_pending if member_equal_pending is _MISSING else member_equal_pending)
+        _EF_member_indices(nf, self.member_indices if member_indices is _MISSING else member_indices)
+        _EF_member_range_lower(nf, self.member_range_lower if member_range_lower is _MISSING else member_range_lower)
+        _EF_member_range_upper(nf, self.member_range_upper if member_range_upper is _MISSING else member_range_upper)
+        _EF_member_range_colon(nf, self.member_range_colon if member_range_colon is _MISSING else member_range_colon)
+        _EF_member_range_step_colon(nf, self.member_range_step_colon if member_range_step_colon is _MISSING else member_range_step_colon)
+        _EF_substring_phase(nf, self.substring_phase if substring_phase is _MISSING else substring_phase)
+        _EF_substring_open(nf, self.substring_open if substring_open is _MISSING else substring_open)
+        _EF_substring_colon(nf, self.substring_colon if substring_colon is _MISSING else substring_colon)
+        _EF_substring_close(nf, self.substring_close if substring_close is _MISSING else substring_close)
+        _EF_substring_start(nf, self.substring_start if substring_start is _MISSING else substring_start)
+        _EF_substring_end(nf, self.substring_end if substring_end is _MISSING else substring_end)
+        return nf
+
+
+_EF_identity = getattr(ExpressionFrame, "identity").__set__
+_EF_phase = getattr(ExpressionFrame, "phase").__set__
+_EF_stop_at_logical = getattr(ExpressionFrame, "stop_at_logical").__set__
+_EF_min_precedence = getattr(ExpressionFrame, "min_precedence").__set__
+_EF_allow_implied_do = getattr(ExpressionFrame, "allow_implied_do").__set__
+_EF_left = getattr(ExpressionFrame, "left").__set__
+_EF_operator = getattr(ExpressionFrame, "operator").__set__
+_EF_right_min_precedence = getattr(ExpressionFrame, "right_min_precedence").__set__
+_EF_right_stops_at_comparison = getattr(ExpressionFrame, "right_stops_at_comparison").__set__
+_EF_suffix = getattr(ExpressionFrame, "suffix").__set__
+_EF_member_name = getattr(ExpressionFrame, "member_name").__set__
+_EF_member_open = getattr(ExpressionFrame, "member_open").__set__
+_EF_member_close = getattr(ExpressionFrame, "member_close").__set__
+_EF_member_punctuation = getattr(ExpressionFrame, "member_punctuation").__set__
+_EF_member_pending_keyword = getattr(ExpressionFrame, "member_pending_keyword").__set__
+_EF_member_arguments = getattr(ExpressionFrame, "member_arguments").__set__
+_EF_member_parenthesized = getattr(ExpressionFrame, "member_parenthesized").__set__
+_EF_member_equal_pending = getattr(ExpressionFrame, "member_equal_pending").__set__
+_EF_member_indices = getattr(ExpressionFrame, "member_indices").__set__
+_EF_member_range_lower = getattr(ExpressionFrame, "member_range_lower").__set__
+_EF_member_range_upper = getattr(ExpressionFrame, "member_range_upper").__set__
+_EF_member_range_colon = getattr(ExpressionFrame, "member_range_colon").__set__
+_EF_member_range_step_colon = getattr(ExpressionFrame, "member_range_step_colon").__set__
+_EF_substring_phase = getattr(ExpressionFrame, "substring_phase").__set__
+_EF_substring_open = getattr(ExpressionFrame, "substring_open").__set__
+_EF_substring_colon = getattr(ExpressionFrame, "substring_colon").__set__
+_EF_substring_close = getattr(ExpressionFrame, "substring_close").__set__
+_EF_substring_start = getattr(ExpressionFrame, "substring_start").__set__
+_EF_substring_end = getattr(ExpressionFrame, "substring_end").__set__
 
 
 @dataclass(frozen=True, slots=True)
@@ -677,6 +777,147 @@ class PrimaryFrame(_EvolvableFrame):
         if type(self.implied_do_tokens) is not tuple or any(
                 type(token) is not SyntaxTokenValue for token in self.implied_do_tokens):
             raise TypeError("implied-do delimiters must retain typed source tokens")
+
+    def evolve(  # type: ignore[override]
+        self,
+        *,
+        identity: Any = _MISSING,
+        phase: Any = _MISSING,
+        stop_at_logical: Any = _MISSING,
+        min_precedence: Any = _MISSING,
+        introducer: Any = _MISSING,
+        expression: Any = _MISSING,
+        implied_do_var: Any = _MISSING,
+        implied_do_body: Any = _MISSING,
+        implied_do_start: Any = _MISSING,
+        implied_do_end: Any = _MISSING,
+        implied_do_step: Any = _MISSING,
+        implied_do_step_started: Any = _MISSING,
+        implied_do_equals_pending: Any = _MISSING,
+        implied_do_separator_consumed: Any = _MISSING,
+        implied_do_tokens: Any = _MISSING,
+        imaginary: Any = _MISSING,
+        separator: Any = _MISSING,
+        closing: Any = _MISSING,
+        call_name: Any = _MISSING,
+        call_open: Any = _MISSING,
+        call_keyword: Any = _MISSING,
+        actuals: Any = _MISSING,
+        call_parenthesized: Any = _MISSING,
+        call_parenthesized_checked: Any = _MISSING,
+        array_ref: Any = _MISSING,
+        array_dimensions: Any = _MISSING,
+        array_punctuation: Any = _MISSING,
+        range_start: Any = _MISSING,
+        range_end: Any = _MISSING,
+        range_step: Any = _MISSING,
+        range_colon: Any = _MISSING,
+        range_step_colon: Any = _MISSING,
+        array_constructor: Any = _MISSING,
+        array_close_spelling: Any = _MISSING,
+        array_open: Any = _MISSING,
+        array_close: Any = _MISSING,
+        array_values: Any = _MISSING,
+        array_type_checked: Any = _MISSING,
+        array_type_tokens: Any = _MISSING,
+        array_type_spec: Any = _MISSING,
+        name_parts: Any = _MISSING,
+        name_consumed: Any = _MISSING,
+        literal_prefix_checked: Any = _MISSING,
+        allow_implied_do: Any = _MISSING,
+    ) -> "PrimaryFrame":
+        nf = object.__new__(PrimaryFrame)
+        _PF_identity(nf, self.identity if identity is _MISSING else identity)
+        _PF_phase(nf, self.phase if phase is _MISSING else phase)
+        _PF_stop_at_logical(nf, self.stop_at_logical if stop_at_logical is _MISSING else stop_at_logical)
+        _PF_min_precedence(nf, self.min_precedence if min_precedence is _MISSING else min_precedence)
+        _PF_introducer(nf, self.introducer if introducer is _MISSING else introducer)
+        _PF_expression(nf, self.expression if expression is _MISSING else expression)
+        _PF_implied_do_var(nf, self.implied_do_var if implied_do_var is _MISSING else implied_do_var)
+        _PF_implied_do_body(nf, self.implied_do_body if implied_do_body is _MISSING else implied_do_body)
+        _PF_implied_do_start(nf, self.implied_do_start if implied_do_start is _MISSING else implied_do_start)
+        _PF_implied_do_end(nf, self.implied_do_end if implied_do_end is _MISSING else implied_do_end)
+        _PF_implied_do_step(nf, self.implied_do_step if implied_do_step is _MISSING else implied_do_step)
+        _PF_implied_do_step_started(nf, self.implied_do_step_started if implied_do_step_started is _MISSING else implied_do_step_started)
+        _PF_implied_do_equals_pending(nf, self.implied_do_equals_pending if implied_do_equals_pending is _MISSING else implied_do_equals_pending)
+        _PF_implied_do_separator_consumed(nf, self.implied_do_separator_consumed if implied_do_separator_consumed is _MISSING else implied_do_separator_consumed)
+        _PF_implied_do_tokens(nf, self.implied_do_tokens if implied_do_tokens is _MISSING else implied_do_tokens)
+        _PF_imaginary(nf, self.imaginary if imaginary is _MISSING else imaginary)
+        _PF_separator(nf, self.separator if separator is _MISSING else separator)
+        _PF_closing(nf, self.closing if closing is _MISSING else closing)
+        _PF_call_name(nf, self.call_name if call_name is _MISSING else call_name)
+        _PF_call_open(nf, self.call_open if call_open is _MISSING else call_open)
+        _PF_call_keyword(nf, self.call_keyword if call_keyword is _MISSING else call_keyword)
+        _PF_actuals(nf, self.actuals if actuals is _MISSING else actuals)
+        _PF_call_parenthesized(nf, self.call_parenthesized if call_parenthesized is _MISSING else call_parenthesized)
+        _PF_call_parenthesized_checked(nf, self.call_parenthesized_checked if call_parenthesized_checked is _MISSING else call_parenthesized_checked)
+        _PF_array_ref(nf, self.array_ref if array_ref is _MISSING else array_ref)
+        _PF_array_dimensions(nf, self.array_dimensions if array_dimensions is _MISSING else array_dimensions)
+        _PF_array_punctuation(nf, self.array_punctuation if array_punctuation is _MISSING else array_punctuation)
+        _PF_range_start(nf, self.range_start if range_start is _MISSING else range_start)
+        _PF_range_end(nf, self.range_end if range_end is _MISSING else range_end)
+        _PF_range_step(nf, self.range_step if range_step is _MISSING else range_step)
+        _PF_range_colon(nf, self.range_colon if range_colon is _MISSING else range_colon)
+        _PF_range_step_colon(nf, self.range_step_colon if range_step_colon is _MISSING else range_step_colon)
+        _PF_array_constructor(nf, self.array_constructor if array_constructor is _MISSING else array_constructor)
+        _PF_array_close_spelling(nf, self.array_close_spelling if array_close_spelling is _MISSING else array_close_spelling)
+        _PF_array_open(nf, self.array_open if array_open is _MISSING else array_open)
+        _PF_array_close(nf, self.array_close if array_close is _MISSING else array_close)
+        _PF_array_values(nf, self.array_values if array_values is _MISSING else array_values)
+        _PF_array_type_checked(nf, self.array_type_checked if array_type_checked is _MISSING else array_type_checked)
+        _PF_array_type_tokens(nf, self.array_type_tokens if array_type_tokens is _MISSING else array_type_tokens)
+        _PF_array_type_spec(nf, self.array_type_spec if array_type_spec is _MISSING else array_type_spec)
+        _PF_name_parts(nf, self.name_parts if name_parts is _MISSING else name_parts)
+        _PF_name_consumed(nf, self.name_consumed if name_consumed is _MISSING else name_consumed)
+        _PF_literal_prefix_checked(nf, self.literal_prefix_checked if literal_prefix_checked is _MISSING else literal_prefix_checked)
+        _PF_allow_implied_do(nf, self.allow_implied_do if allow_implied_do is _MISSING else allow_implied_do)
+        return nf
+
+
+_PF_identity = getattr(PrimaryFrame, "identity").__set__
+_PF_phase = getattr(PrimaryFrame, "phase").__set__
+_PF_stop_at_logical = getattr(PrimaryFrame, "stop_at_logical").__set__
+_PF_min_precedence = getattr(PrimaryFrame, "min_precedence").__set__
+_PF_introducer = getattr(PrimaryFrame, "introducer").__set__
+_PF_expression = getattr(PrimaryFrame, "expression").__set__
+_PF_implied_do_var = getattr(PrimaryFrame, "implied_do_var").__set__
+_PF_implied_do_body = getattr(PrimaryFrame, "implied_do_body").__set__
+_PF_implied_do_start = getattr(PrimaryFrame, "implied_do_start").__set__
+_PF_implied_do_end = getattr(PrimaryFrame, "implied_do_end").__set__
+_PF_implied_do_step = getattr(PrimaryFrame, "implied_do_step").__set__
+_PF_implied_do_step_started = getattr(PrimaryFrame, "implied_do_step_started").__set__
+_PF_implied_do_equals_pending = getattr(PrimaryFrame, "implied_do_equals_pending").__set__
+_PF_implied_do_separator_consumed = getattr(PrimaryFrame, "implied_do_separator_consumed").__set__
+_PF_implied_do_tokens = getattr(PrimaryFrame, "implied_do_tokens").__set__
+_PF_imaginary = getattr(PrimaryFrame, "imaginary").__set__
+_PF_separator = getattr(PrimaryFrame, "separator").__set__
+_PF_closing = getattr(PrimaryFrame, "closing").__set__
+_PF_call_name = getattr(PrimaryFrame, "call_name").__set__
+_PF_call_open = getattr(PrimaryFrame, "call_open").__set__
+_PF_call_keyword = getattr(PrimaryFrame, "call_keyword").__set__
+_PF_actuals = getattr(PrimaryFrame, "actuals").__set__
+_PF_call_parenthesized = getattr(PrimaryFrame, "call_parenthesized").__set__
+_PF_call_parenthesized_checked = getattr(PrimaryFrame, "call_parenthesized_checked").__set__
+_PF_array_ref = getattr(PrimaryFrame, "array_ref").__set__
+_PF_array_dimensions = getattr(PrimaryFrame, "array_dimensions").__set__
+_PF_array_punctuation = getattr(PrimaryFrame, "array_punctuation").__set__
+_PF_range_start = getattr(PrimaryFrame, "range_start").__set__
+_PF_range_end = getattr(PrimaryFrame, "range_end").__set__
+_PF_range_step = getattr(PrimaryFrame, "range_step").__set__
+_PF_range_colon = getattr(PrimaryFrame, "range_colon").__set__
+_PF_range_step_colon = getattr(PrimaryFrame, "range_step_colon").__set__
+_PF_array_constructor = getattr(PrimaryFrame, "array_constructor").__set__
+_PF_array_close_spelling = getattr(PrimaryFrame, "array_close_spelling").__set__
+_PF_array_open = getattr(PrimaryFrame, "array_open").__set__
+_PF_array_close = getattr(PrimaryFrame, "array_close").__set__
+_PF_array_values = getattr(PrimaryFrame, "array_values").__set__
+_PF_array_type_checked = getattr(PrimaryFrame, "array_type_checked").__set__
+_PF_array_type_tokens = getattr(PrimaryFrame, "array_type_tokens").__set__
+_PF_array_type_spec = getattr(PrimaryFrame, "array_type_spec").__set__
+_PF_name_parts = getattr(PrimaryFrame, "name_parts").__set__
+_PF_name_consumed = getattr(PrimaryFrame, "name_consumed").__set__
+_PF_literal_prefix_checked = getattr(PrimaryFrame, "literal_prefix_checked").__set__
+_PF_allow_implied_do = getattr(PrimaryFrame, "allow_implied_do").__set__
 
 
 @dataclass(frozen=True, slots=True)
@@ -971,6 +1212,72 @@ class SimpleStatementFrame(_EvolvableFrame):
             raise TypeError("simple-statement extra_labels must be integer tuple")
         if self.errmsg_expr is not None and type(self.errmsg_expr) not in _SYNTAX_VALUE_TYPES:
             raise TypeError("simple-statement errmsg_expr must retain typed syntax")
+
+    def evolve(  # type: ignore[override]
+        self,
+        *,
+        identity: Any = _MISSING,
+        phase: Any = _MISSING,
+        stmt_label: Any = _MISSING,
+        is_error_stop: Any = _MISSING,
+        is_pointer_assign: Any = _MISSING,
+        lhs: Any = _MISSING,
+        leaf_kind: Any = _MISSING,
+        leaf_name: Any = _MISSING,
+        leaf_int: Any = _MISSING,
+        consume_eol: Any = _MISSING,
+        allow_case_boundary: Any = _MISSING,
+        allow_type_guard_boundary: Any = _MISSING,
+        pending_result: Any = _MISSING,
+        list_items: Any = _MISSING,
+        extra_labels: Any = _MISSING,
+        stat_var: Any = _MISSING,
+        errmsg_expr: Any = _MISSING,
+        start_line: Any = _MISSING,
+        start_col: Any = _MISSING,
+    ) -> "SimpleStatementFrame":
+        nf = object.__new__(SimpleStatementFrame)
+        _SSF_identity(nf, self.identity if identity is _MISSING else identity)
+        _SSF_phase(nf, self.phase if phase is _MISSING else phase)
+        _SSF_stmt_label(nf, self.stmt_label if stmt_label is _MISSING else stmt_label)
+        _SSF_is_error_stop(nf, self.is_error_stop if is_error_stop is _MISSING else is_error_stop)
+        _SSF_is_pointer_assign(nf, self.is_pointer_assign if is_pointer_assign is _MISSING else is_pointer_assign)
+        _SSF_lhs(nf, self.lhs if lhs is _MISSING else lhs)
+        _SSF_leaf_kind(nf, self.leaf_kind if leaf_kind is _MISSING else leaf_kind)
+        _SSF_leaf_name(nf, self.leaf_name if leaf_name is _MISSING else leaf_name)
+        _SSF_leaf_int(nf, self.leaf_int if leaf_int is _MISSING else leaf_int)
+        _SSF_consume_eol(nf, self.consume_eol if consume_eol is _MISSING else consume_eol)
+        _SSF_allow_case_boundary(nf, self.allow_case_boundary if allow_case_boundary is _MISSING else allow_case_boundary)
+        _SSF_allow_type_guard_boundary(nf, self.allow_type_guard_boundary if allow_type_guard_boundary is _MISSING else allow_type_guard_boundary)
+        _SSF_pending_result(nf, self.pending_result if pending_result is _MISSING else pending_result)
+        _SSF_list_items(nf, self.list_items if list_items is _MISSING else list_items)
+        _SSF_extra_labels(nf, self.extra_labels if extra_labels is _MISSING else extra_labels)
+        _SSF_stat_var(nf, self.stat_var if stat_var is _MISSING else stat_var)
+        _SSF_errmsg_expr(nf, self.errmsg_expr if errmsg_expr is _MISSING else errmsg_expr)
+        _SSF_start_line(nf, self.start_line if start_line is _MISSING else start_line)
+        _SSF_start_col(nf, self.start_col if start_col is _MISSING else start_col)
+        return nf
+
+
+_SSF_identity = getattr(SimpleStatementFrame, "identity").__set__
+_SSF_phase = getattr(SimpleStatementFrame, "phase").__set__
+_SSF_stmt_label = getattr(SimpleStatementFrame, "stmt_label").__set__
+_SSF_is_error_stop = getattr(SimpleStatementFrame, "is_error_stop").__set__
+_SSF_is_pointer_assign = getattr(SimpleStatementFrame, "is_pointer_assign").__set__
+_SSF_lhs = getattr(SimpleStatementFrame, "lhs").__set__
+_SSF_leaf_kind = getattr(SimpleStatementFrame, "leaf_kind").__set__
+_SSF_leaf_name = getattr(SimpleStatementFrame, "leaf_name").__set__
+_SSF_leaf_int = getattr(SimpleStatementFrame, "leaf_int").__set__
+_SSF_consume_eol = getattr(SimpleStatementFrame, "consume_eol").__set__
+_SSF_allow_case_boundary = getattr(SimpleStatementFrame, "allow_case_boundary").__set__
+_SSF_allow_type_guard_boundary = getattr(SimpleStatementFrame, "allow_type_guard_boundary").__set__
+_SSF_pending_result = getattr(SimpleStatementFrame, "pending_result").__set__
+_SSF_list_items = getattr(SimpleStatementFrame, "list_items").__set__
+_SSF_extra_labels = getattr(SimpleStatementFrame, "extra_labels").__set__
+_SSF_stat_var = getattr(SimpleStatementFrame, "stat_var").__set__
+_SSF_errmsg_expr = getattr(SimpleStatementFrame, "errmsg_expr").__set__
+_SSF_start_line = getattr(SimpleStatementFrame, "start_line").__set__
+_SSF_start_col = getattr(SimpleStatementFrame, "start_col").__set__
 
 
 class IfConstructPhase(Enum):
@@ -1383,6 +1690,112 @@ class DeclarationFrame(_EvolvableFrame):
         return self.evolve(
             impl_rules=tuple(rules), impl_pending="", impl_end="", impl_dash=False)
 
+    def evolve(  # type: ignore[override]
+        self,
+        *,
+        identity: Any = _MISSING,
+        phase: Any = _MISSING,
+        stmt_label: Any = _MISSING,
+        decl_kind: Any = _MISSING,
+        var_type: Any = _MISSING,
+        kind_selector: Any = _MISSING,
+        length_selector: Any = _MISSING,
+        attributes: Any = _MISSING,
+        variables: Any = _MISSING,
+        current_var_name: Any = _MISSING,
+        current_dims: Any = _MISSING,
+        current_init: Any = _MISSING,
+        has_double_colon: Any = _MISSING,
+        is_polymorphic: Any = _MISSING,
+        kind_val: Any = _MISSING,
+        length_val: Any = _MISSING,
+        length_specified: Any = _MISSING,
+        length_deferred: Any = _MISSING,
+        common_name: Any = _MISSING,
+        dim_low: Any = _MISSING,
+        in_dim_range: Any = _MISSING,
+        decl_dims: Any = _MISSING,
+        data_values: Any = _MISSING,
+        in_data_vals: Any = _MISSING,
+        dim_for_attr: Any = _MISSING,
+        in_var_star_len: Any = _MISSING,
+        module_name: Any = _MISSING,
+        module_nature: Any = _MISSING,
+        only_flag: Any = _MISSING,
+        rename_pairs: Any = _MISSING,
+        pending_local_name: Any = _MISSING,
+        access_names: Any = _MISSING,
+        import_mode: Any = _MISSING,
+        attr_stage: Any = _MISSING,
+        current_length_selector: Any = _MISSING,
+        data_target_groups: Any = _MISSING,
+        data_value_groups: Any = _MISSING,
+        data_repeat_count: Any = _MISSING,
+        extra_decls: Any = _MISSING,
+        equiv_indices: Any = _MISSING,
+        equiv_substr_start: Any = _MISSING,
+        equiv_substr_end: Any = _MISSING,
+        impl_stage: Any = _MISSING,
+        impl_value: Any = _MISSING,
+        impl_rules: Any = _MISSING,
+        impl_pending: Any = _MISSING,
+        impl_end: Any = _MISSING,
+        impl_dash: Any = _MISSING,
+        impl_closed: Any = _MISSING,
+    ) -> "DeclarationFrame":
+        nf = object.__new__(DeclarationFrame)
+        _DF_identity(nf, self.identity if identity is _MISSING else identity)
+        _DF_phase(nf, self.phase if phase is _MISSING else phase)
+        _DF_stmt_label(nf, self.stmt_label if stmt_label is _MISSING else stmt_label)
+        _DF_decl_kind(nf, self.decl_kind if decl_kind is _MISSING else decl_kind)
+        _DF_var_type(nf, self.var_type if var_type is _MISSING else var_type)
+        _DF_kind_selector(nf, self.kind_selector if kind_selector is _MISSING else kind_selector)
+        _DF_length_selector(nf, self.length_selector if length_selector is _MISSING else length_selector)
+        _DF_attributes(nf, self.attributes if attributes is _MISSING else attributes)
+        _DF_variables(nf, self.variables if variables is _MISSING else variables)
+        _DF_current_var_name(nf, self.current_var_name if current_var_name is _MISSING else current_var_name)
+        _DF_current_dims(nf, self.current_dims if current_dims is _MISSING else current_dims)
+        _DF_current_init(nf, self.current_init if current_init is _MISSING else current_init)
+        _DF_has_double_colon(nf, self.has_double_colon if has_double_colon is _MISSING else has_double_colon)
+        _DF_is_polymorphic(nf, self.is_polymorphic if is_polymorphic is _MISSING else is_polymorphic)
+        _DF_kind_val(nf, self.kind_val if kind_val is _MISSING else kind_val)
+        _DF_length_val(nf, self.length_val if length_val is _MISSING else length_val)
+        _DF_length_specified(nf, self.length_specified if length_specified is _MISSING else length_specified)
+        _DF_length_deferred(nf, self.length_deferred if length_deferred is _MISSING else length_deferred)
+        _DF_common_name(nf, self.common_name if common_name is _MISSING else common_name)
+        _DF_dim_low(nf, self.dim_low if dim_low is _MISSING else dim_low)
+        _DF_in_dim_range(nf, self.in_dim_range if in_dim_range is _MISSING else in_dim_range)
+        _DF_decl_dims(nf, self.decl_dims if decl_dims is _MISSING else decl_dims)
+        _DF_data_values(nf, self.data_values if data_values is _MISSING else data_values)
+        _DF_in_data_vals(nf, self.in_data_vals if in_data_vals is _MISSING else in_data_vals)
+        _DF_dim_for_attr(nf, self.dim_for_attr if dim_for_attr is _MISSING else dim_for_attr)
+        _DF_in_var_star_len(nf, self.in_var_star_len if in_var_star_len is _MISSING else in_var_star_len)
+        _DF_module_name(nf, self.module_name if module_name is _MISSING else module_name)
+        _DF_module_nature(nf, self.module_nature if module_nature is _MISSING else module_nature)
+        _DF_only_flag(nf, self.only_flag if only_flag is _MISSING else only_flag)
+        _DF_rename_pairs(nf, self.rename_pairs if rename_pairs is _MISSING else rename_pairs)
+        _DF_pending_local_name(nf, self.pending_local_name if pending_local_name is _MISSING else pending_local_name)
+        _DF_access_names(nf, self.access_names if access_names is _MISSING else access_names)
+        _DF_import_mode(nf, self.import_mode if import_mode is _MISSING else import_mode)
+        _DF_attr_stage(nf, self.attr_stage if attr_stage is _MISSING else attr_stage)
+        _DF_current_length_selector(nf, self.current_length_selector if current_length_selector is _MISSING else current_length_selector)
+        _DF_data_target_groups(nf, self.data_target_groups if data_target_groups is _MISSING else data_target_groups)
+        _DF_data_value_groups(nf, self.data_value_groups if data_value_groups is _MISSING else data_value_groups)
+        _DF_data_repeat_count(nf, self.data_repeat_count if data_repeat_count is _MISSING else data_repeat_count)
+        _DF_extra_decls(nf, self.extra_decls if extra_decls is _MISSING else extra_decls)
+        _DF_equiv_indices(nf, self.equiv_indices if equiv_indices is _MISSING else equiv_indices)
+        _DF_equiv_substr_start(nf, self.equiv_substr_start if equiv_substr_start is _MISSING else equiv_substr_start)
+        _DF_equiv_substr_end(nf, self.equiv_substr_end if equiv_substr_end is _MISSING else equiv_substr_end)
+        _DF_impl_stage(nf, self.impl_stage if impl_stage is _MISSING else impl_stage)
+        _DF_impl_value(nf, self.impl_value if impl_value is _MISSING else impl_value)
+        _DF_impl_rules(nf, self.impl_rules if impl_rules is _MISSING else impl_rules)
+        _DF_impl_pending(nf, self.impl_pending if impl_pending is _MISSING else impl_pending)
+        _DF_impl_end(nf, self.impl_end if impl_end is _MISSING else impl_end)
+        _DF_impl_dash(nf, self.impl_dash if impl_dash is _MISSING else impl_dash)
+        _DF_impl_closed(nf, self.impl_closed if impl_closed is _MISSING else impl_closed)
+        return nf
+
+
     def __post_init__(self) -> None:
         if self.identity.production is not ProductionID.PARSE_DECLARATION:
             raise ValueError("DeclarationFrame has a non-declaration identity")
@@ -1401,6 +1814,57 @@ class DeclarationFrame(_EvolvableFrame):
                 raise TypeError("declaration flags must be concrete booleans")
         if type(self.kind_val) is not int or type(self.length_val) is not int:
             raise TypeError("declaration kind/length ints must be concrete")
+
+
+_DF_identity = getattr(DeclarationFrame, "identity").__set__
+_DF_phase = getattr(DeclarationFrame, "phase").__set__
+_DF_stmt_label = getattr(DeclarationFrame, "stmt_label").__set__
+_DF_decl_kind = getattr(DeclarationFrame, "decl_kind").__set__
+_DF_var_type = getattr(DeclarationFrame, "var_type").__set__
+_DF_kind_selector = getattr(DeclarationFrame, "kind_selector").__set__
+_DF_length_selector = getattr(DeclarationFrame, "length_selector").__set__
+_DF_attributes = getattr(DeclarationFrame, "attributes").__set__
+_DF_variables = getattr(DeclarationFrame, "variables").__set__
+_DF_current_var_name = getattr(DeclarationFrame, "current_var_name").__set__
+_DF_current_dims = getattr(DeclarationFrame, "current_dims").__set__
+_DF_current_init = getattr(DeclarationFrame, "current_init").__set__
+_DF_has_double_colon = getattr(DeclarationFrame, "has_double_colon").__set__
+_DF_is_polymorphic = getattr(DeclarationFrame, "is_polymorphic").__set__
+_DF_kind_val = getattr(DeclarationFrame, "kind_val").__set__
+_DF_length_val = getattr(DeclarationFrame, "length_val").__set__
+_DF_length_specified = getattr(DeclarationFrame, "length_specified").__set__
+_DF_length_deferred = getattr(DeclarationFrame, "length_deferred").__set__
+_DF_common_name = getattr(DeclarationFrame, "common_name").__set__
+_DF_dim_low = getattr(DeclarationFrame, "dim_low").__set__
+_DF_in_dim_range = getattr(DeclarationFrame, "in_dim_range").__set__
+_DF_decl_dims = getattr(DeclarationFrame, "decl_dims").__set__
+_DF_data_values = getattr(DeclarationFrame, "data_values").__set__
+_DF_in_data_vals = getattr(DeclarationFrame, "in_data_vals").__set__
+_DF_dim_for_attr = getattr(DeclarationFrame, "dim_for_attr").__set__
+_DF_in_var_star_len = getattr(DeclarationFrame, "in_var_star_len").__set__
+_DF_module_name = getattr(DeclarationFrame, "module_name").__set__
+_DF_module_nature = getattr(DeclarationFrame, "module_nature").__set__
+_DF_only_flag = getattr(DeclarationFrame, "only_flag").__set__
+_DF_rename_pairs = getattr(DeclarationFrame, "rename_pairs").__set__
+_DF_pending_local_name = getattr(DeclarationFrame, "pending_local_name").__set__
+_DF_access_names = getattr(DeclarationFrame, "access_names").__set__
+_DF_import_mode = getattr(DeclarationFrame, "import_mode").__set__
+_DF_attr_stage = getattr(DeclarationFrame, "attr_stage").__set__
+_DF_current_length_selector = getattr(DeclarationFrame, "current_length_selector").__set__
+_DF_data_target_groups = getattr(DeclarationFrame, "data_target_groups").__set__
+_DF_data_value_groups = getattr(DeclarationFrame, "data_value_groups").__set__
+_DF_data_repeat_count = getattr(DeclarationFrame, "data_repeat_count").__set__
+_DF_extra_decls = getattr(DeclarationFrame, "extra_decls").__set__
+_DF_equiv_indices = getattr(DeclarationFrame, "equiv_indices").__set__
+_DF_equiv_substr_start = getattr(DeclarationFrame, "equiv_substr_start").__set__
+_DF_equiv_substr_end = getattr(DeclarationFrame, "equiv_substr_end").__set__
+_DF_impl_stage = getattr(DeclarationFrame, "impl_stage").__set__
+_DF_impl_value = getattr(DeclarationFrame, "impl_value").__set__
+_DF_impl_rules = getattr(DeclarationFrame, "impl_rules").__set__
+_DF_impl_pending = getattr(DeclarationFrame, "impl_pending").__set__
+_DF_impl_end = getattr(DeclarationFrame, "impl_end").__set__
+_DF_impl_dash = getattr(DeclarationFrame, "impl_dash").__set__
+_DF_impl_closed = getattr(DeclarationFrame, "impl_closed").__set__
 
 
 class UnitPhase(Enum):
@@ -1464,6 +1928,102 @@ class UnitFrame(_EvolvableFrame):
         if (type(self.alternate_returns) is not int or type(self.return_kind) is not int
                 or type(self.stmt_label) is not int or type(self.header_line) is not int):
             raise TypeError("unit integer metadata must be concrete")
+
+    def evolve(  # type: ignore[override]
+        self,
+        *,
+        identity: Any = _MISSING,
+        phase: Any = _MISSING,
+        unit_kind: Any = _MISSING,
+        name: Any = _MISSING,
+        ancestor_module: Any = _MISSING,
+        parent_submodule: Any = _MISSING,
+        is_entry: Any = _MISSING,
+        params: Any = _MISSING,
+        alternate_returns: Any = _MISSING,
+        return_type: Any = _MISSING,
+        return_kind: Any = _MISSING,
+        result_name: Any = _MISSING,
+        is_elemental: Any = _MISSING,
+        is_pure: Any = _MISSING,
+        is_bind_c: Any = _MISSING,
+        bind_c_name: Any = _MISSING,
+        body: Any = _MISSING,
+        contains: Any = _MISSING,
+        in_contains: Any = _MISSING,
+        stmt_label: Any = _MISSING,
+        header_line: Any = _MISSING,
+        header_col: Any = _MISSING,
+        return_kind_selector: Any = _MISSING,
+        return_length_selector: Any = _MISSING,
+        name_token: Any = _MISSING,
+        prefix_stage: Any = _MISSING,
+        is_module_proc: Any = _MISSING,
+        is_recursive: Any = _MISSING,
+        param_sep: Any = _MISSING,
+    ) -> "UnitFrame":
+        nf = object.__new__(UnitFrame)
+        _UF_identity(nf, self.identity if identity is _MISSING else identity)
+        _UF_phase(nf, self.phase if phase is _MISSING else phase)
+        _UF_unit_kind(nf, self.unit_kind if unit_kind is _MISSING else unit_kind)
+        _UF_name(nf, self.name if name is _MISSING else name)
+        _UF_ancestor_module(nf, self.ancestor_module if ancestor_module is _MISSING else ancestor_module)
+        _UF_parent_submodule(nf, self.parent_submodule if parent_submodule is _MISSING else parent_submodule)
+        _UF_is_entry(nf, self.is_entry if is_entry is _MISSING else is_entry)
+        _UF_params(nf, self.params if params is _MISSING else params)
+        _UF_alternate_returns(nf, self.alternate_returns if alternate_returns is _MISSING else alternate_returns)
+        _UF_return_type(nf, self.return_type if return_type is _MISSING else return_type)
+        _UF_return_kind(nf, self.return_kind if return_kind is _MISSING else return_kind)
+        _UF_result_name(nf, self.result_name if result_name is _MISSING else result_name)
+        _UF_is_elemental(nf, self.is_elemental if is_elemental is _MISSING else is_elemental)
+        _UF_is_pure(nf, self.is_pure if is_pure is _MISSING else is_pure)
+        _UF_is_bind_c(nf, self.is_bind_c if is_bind_c is _MISSING else is_bind_c)
+        _UF_bind_c_name(nf, self.bind_c_name if bind_c_name is _MISSING else bind_c_name)
+        _UF_body(nf, self.body if body is _MISSING else body)
+        _UF_contains(nf, self.contains if contains is _MISSING else contains)
+        _UF_in_contains(nf, self.in_contains if in_contains is _MISSING else in_contains)
+        _UF_stmt_label(nf, self.stmt_label if stmt_label is _MISSING else stmt_label)
+        _UF_header_line(nf, self.header_line if header_line is _MISSING else header_line)
+        _UF_header_col(nf, self.header_col if header_col is _MISSING else header_col)
+        _UF_return_kind_selector(nf, self.return_kind_selector if return_kind_selector is _MISSING else return_kind_selector)
+        _UF_return_length_selector(nf, self.return_length_selector if return_length_selector is _MISSING else return_length_selector)
+        _UF_name_token(nf, self.name_token if name_token is _MISSING else name_token)
+        _UF_prefix_stage(nf, self.prefix_stage if prefix_stage is _MISSING else prefix_stage)
+        _UF_is_module_proc(nf, self.is_module_proc if is_module_proc is _MISSING else is_module_proc)
+        _UF_is_recursive(nf, self.is_recursive if is_recursive is _MISSING else is_recursive)
+        _UF_param_sep(nf, self.param_sep if param_sep is _MISSING else param_sep)
+        return nf
+
+
+_UF_identity = getattr(UnitFrame, "identity").__set__
+_UF_phase = getattr(UnitFrame, "phase").__set__
+_UF_unit_kind = getattr(UnitFrame, "unit_kind").__set__
+_UF_name = getattr(UnitFrame, "name").__set__
+_UF_ancestor_module = getattr(UnitFrame, "ancestor_module").__set__
+_UF_parent_submodule = getattr(UnitFrame, "parent_submodule").__set__
+_UF_is_entry = getattr(UnitFrame, "is_entry").__set__
+_UF_params = getattr(UnitFrame, "params").__set__
+_UF_alternate_returns = getattr(UnitFrame, "alternate_returns").__set__
+_UF_return_type = getattr(UnitFrame, "return_type").__set__
+_UF_return_kind = getattr(UnitFrame, "return_kind").__set__
+_UF_result_name = getattr(UnitFrame, "result_name").__set__
+_UF_is_elemental = getattr(UnitFrame, "is_elemental").__set__
+_UF_is_pure = getattr(UnitFrame, "is_pure").__set__
+_UF_is_bind_c = getattr(UnitFrame, "is_bind_c").__set__
+_UF_bind_c_name = getattr(UnitFrame, "bind_c_name").__set__
+_UF_body = getattr(UnitFrame, "body").__set__
+_UF_contains = getattr(UnitFrame, "contains").__set__
+_UF_in_contains = getattr(UnitFrame, "in_contains").__set__
+_UF_stmt_label = getattr(UnitFrame, "stmt_label").__set__
+_UF_header_line = getattr(UnitFrame, "header_line").__set__
+_UF_header_col = getattr(UnitFrame, "header_col").__set__
+_UF_return_kind_selector = getattr(UnitFrame, "return_kind_selector").__set__
+_UF_return_length_selector = getattr(UnitFrame, "return_length_selector").__set__
+_UF_name_token = getattr(UnitFrame, "name_token").__set__
+_UF_prefix_stage = getattr(UnitFrame, "prefix_stage").__set__
+_UF_is_module_proc = getattr(UnitFrame, "is_module_proc").__set__
+_UF_is_recursive = getattr(UnitFrame, "is_recursive").__set__
+_UF_param_sep = getattr(UnitFrame, "param_sep").__set__
 
 
 class ProgramFilePhase(Enum):
@@ -1535,6 +2095,94 @@ class IoStmtFrame(_EvolvableFrame):
             raise TypeError("io-stmt phase must be registered")
         if type(self.stmt_label) is not int or self.stmt_label < 0:
             raise ValueError("io-stmt label must be non-negative")
+
+    def evolve(  # type: ignore[override]
+        self,
+        *,
+        identity: Any = _MISSING,
+        phase: Any = _MISSING,
+        stmt_label: Any = _MISSING,
+        io_type: Any = _MISSING,
+        unit: Any = _MISSING,
+        internal_file: Any = _MISSING,
+        fmt: Any = _MISSING,
+        fmt_label: Any = _MISSING,
+        fmt_expr: Any = _MISSING,
+        io_list: Any = _MISSING,
+        iostat_var: Any = _MISSING,
+        end_label: Any = _MISSING,
+        err_label: Any = _MISSING,
+        nml_group: Any = _MISSING,
+        file_expr: Any = _MISSING,
+        status_expr: Any = _MISSING,
+        form_expr: Any = _MISSING,
+        access_expr: Any = _MISSING,
+        recl_expr: Any = _MISSING,
+        advance_expr: Any = _MISSING,
+        pending_spec_key: Any = _MISSING,
+        format_text: Any = _MISSING,
+        extra_specs: Any = _MISSING,
+        owned_spec_exprs: Any = _MISSING,
+        paren_depth: Any = _MISSING,
+        pos_ordinal: Any = _MISSING,
+        **_extra: Any,
+    ) -> "IoStmtFrame":
+        nf = object.__new__(IoStmtFrame)
+        _IF_identity(nf, self.identity if identity is _MISSING else identity)
+        _IF_phase(nf, self.phase if phase is _MISSING else phase)
+        _IF_stmt_label(nf, self.stmt_label if stmt_label is _MISSING else stmt_label)
+        _IF_io_type(nf, self.io_type if io_type is _MISSING else io_type)
+        _IF_unit(nf, self.unit if unit is _MISSING else unit)
+        _IF_internal_file(nf, self.internal_file if internal_file is _MISSING else internal_file)
+        _IF_fmt(nf, self.fmt if fmt is _MISSING else fmt)
+        _IF_fmt_label(nf, self.fmt_label if fmt_label is _MISSING else fmt_label)
+        _IF_fmt_expr(nf, self.fmt_expr if fmt_expr is _MISSING else fmt_expr)
+        _IF_io_list(nf, self.io_list if io_list is _MISSING else io_list)
+        _IF_iostat_var(nf, self.iostat_var if iostat_var is _MISSING else iostat_var)
+        _IF_end_label(nf, self.end_label if end_label is _MISSING else end_label)
+        _IF_err_label(nf, self.err_label if err_label is _MISSING else err_label)
+        _IF_nml_group(nf, self.nml_group if nml_group is _MISSING else nml_group)
+        _IF_file_expr(nf, self.file_expr if file_expr is _MISSING else file_expr)
+        _IF_status_expr(nf, self.status_expr if status_expr is _MISSING else status_expr)
+        _IF_form_expr(nf, self.form_expr if form_expr is _MISSING else form_expr)
+        _IF_access_expr(nf, self.access_expr if access_expr is _MISSING else access_expr)
+        _IF_recl_expr(nf, self.recl_expr if recl_expr is _MISSING else recl_expr)
+        _IF_advance_expr(nf, self.advance_expr if advance_expr is _MISSING else advance_expr)
+        _IF_pending_spec_key(nf, self.pending_spec_key if pending_spec_key is _MISSING else pending_spec_key)
+        _IF_format_text(nf, self.format_text if format_text is _MISSING else format_text)
+        _IF_extra_specs(nf, self.extra_specs if extra_specs is _MISSING else extra_specs)
+        _IF_owned_spec_exprs(nf, self.owned_spec_exprs if owned_spec_exprs is _MISSING else owned_spec_exprs)
+        _IF_paren_depth(nf, self.paren_depth if paren_depth is _MISSING else paren_depth)
+        _IF_pos_ordinal(nf, self.pos_ordinal if pos_ordinal is _MISSING else pos_ordinal)
+        return nf
+
+
+_IF_identity = getattr(IoStmtFrame, "identity").__set__
+_IF_phase = getattr(IoStmtFrame, "phase").__set__
+_IF_stmt_label = getattr(IoStmtFrame, "stmt_label").__set__
+_IF_io_type = getattr(IoStmtFrame, "io_type").__set__
+_IF_unit = getattr(IoStmtFrame, "unit").__set__
+_IF_internal_file = getattr(IoStmtFrame, "internal_file").__set__
+_IF_fmt = getattr(IoStmtFrame, "fmt").__set__
+_IF_fmt_label = getattr(IoStmtFrame, "fmt_label").__set__
+_IF_fmt_expr = getattr(IoStmtFrame, "fmt_expr").__set__
+_IF_io_list = getattr(IoStmtFrame, "io_list").__set__
+_IF_iostat_var = getattr(IoStmtFrame, "iostat_var").__set__
+_IF_end_label = getattr(IoStmtFrame, "end_label").__set__
+_IF_err_label = getattr(IoStmtFrame, "err_label").__set__
+_IF_nml_group = getattr(IoStmtFrame, "nml_group").__set__
+_IF_file_expr = getattr(IoStmtFrame, "file_expr").__set__
+_IF_status_expr = getattr(IoStmtFrame, "status_expr").__set__
+_IF_form_expr = getattr(IoStmtFrame, "form_expr").__set__
+_IF_access_expr = getattr(IoStmtFrame, "access_expr").__set__
+_IF_recl_expr = getattr(IoStmtFrame, "recl_expr").__set__
+_IF_advance_expr = getattr(IoStmtFrame, "advance_expr").__set__
+_IF_pending_spec_key = getattr(IoStmtFrame, "pending_spec_key").__set__
+_IF_format_text = getattr(IoStmtFrame, "format_text").__set__
+_IF_extra_specs = getattr(IoStmtFrame, "extra_specs").__set__
+_IF_owned_spec_exprs = getattr(IoStmtFrame, "owned_spec_exprs").__set__
+_IF_paren_depth = getattr(IoStmtFrame, "paren_depth").__set__
+_IF_pos_ordinal = getattr(IoStmtFrame, "pos_ordinal").__set__
 
 
 class AllocateStmtPhase(Enum):
@@ -1954,6 +2602,7 @@ class CallProductionEffect:
     child: ProductionFrame
     return_port: ReturnPortID
     caller_continuation: ProductionFrame
+    cursor: BranchCursor | None = None
 
     def __post_init__(self) -> None:
         if type(self.child) not in _PRODUCTION_FRAME_TYPES:
@@ -1964,24 +2613,32 @@ class CallProductionEffect:
             raise TypeError("production call requires a typed caller continuation")
         if self.child.identity.return_port is not self.return_port:
             raise ValueError("production call return port disagrees with child frame identity")
+        if self.cursor is not None and type(self.cursor) is not BranchCursor:
+            raise TypeError("effect cursor must be a BranchCursor")
 
 
 @dataclass(frozen=True, slots=True)
 class ContinueProductionEffect:
     continuation: ProductionFrame
+    cursor: BranchCursor | None = None
 
     def __post_init__(self) -> None:
         if type(self.continuation) not in _PRODUCTION_FRAME_TYPES:
             raise TypeError("production continuation requires a registered typed frame")
+        if self.cursor is not None and type(self.cursor) is not BranchCursor:
+            raise TypeError("effect cursor must be a BranchCursor")
 
 
 @dataclass(frozen=True, slots=True)
 class ReturnValueEffect:
     value: ProductionPortValue
+    cursor: BranchCursor | None = None
 
     def __post_init__(self) -> None:
         if type(self.value) not in _PRODUCTION_PORT_VALUE_TYPES:
             raise TypeError("production return requires a registered typed port value")
+        if self.cursor is not None and type(self.cursor) is not BranchCursor:
+            raise TypeError("effect cursor must be a BranchCursor")
 
 
 @dataclass(frozen=True, slots=True)
@@ -2104,15 +2761,37 @@ _PRODUCTION_FRAME_TYPES: frozenset[type[Any]] = frozenset({
 })
 
 
+_FRAME_SLOT_ACCESSORS: dict[
+    type[Any], tuple[tuple[tuple[Any, Any], ...], dict[str, Any]]
+] = {}
+
+
+def _frame_slot_accessors(
+    cls: type[Any],
+) -> tuple[tuple[tuple[Any, Any], ...], dict[str, Any]]:
+    acc = _FRAME_SLOT_ACCESSORS.get(cls)
+    if acc is None:
+        pairs = tuple(
+            (getattr(cls, name).__get__, getattr(cls, name).__set__)
+            for name in cls.__slots__
+        )
+        setters = {name: getattr(cls, name).__set__ for name in cls.__slots__}
+        acc = (pairs, setters)
+        _FRAME_SLOT_ACCESSORS[cls] = acc
+    return acc
+
+
 def _evolve_slotted_frame(frame: Any, changes: dict[str, Any]) -> Any:
     """Clone a frozen slotted frame with *changes* without dataclasses.replace."""
     cls = type(frame)
     new_frame = object.__new__(cls)
-    for slot_name in cls.__slots__:
-        if slot_name in changes:
-            object.__setattr__(new_frame, slot_name, changes[slot_name])
-        else:
-            object.__setattr__(new_frame, slot_name, getattr(frame, slot_name))
+    pairs, setters = _frame_slot_accessors(cls)
+    for getter, setter in pairs:
+        setter(new_frame, getter(frame))
+    for k, v in changes.items():
+        setter = setters.get(k)
+        if setter is not None:
+            setter(new_frame, v)
     return new_frame
 
 
@@ -2399,7 +3078,6 @@ class ActivationAnchor:
 
     source_id: SourceID | None
     structural_key: tuple[str | int, ...]
-    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.source_id is not None and type(self.source_id) is not SourceID:
@@ -2407,11 +3085,18 @@ class ActivationAnchor:
         if type(self.structural_key) is not tuple or any(
                 type(item) not in (str, int) for item in self.structural_key):
             raise TypeError("activation key must be a flat immutable scalar tuple")
-        object.__setattr__(
-            self, "_hash", hash((ActivationAnchor, self.source_id, self.structural_key)))
 
     def __hash__(self) -> int:
-        return self._hash
+        return hash((ActivationAnchor, self.source_id, self.structural_key))
+
+    @staticmethod
+    def _fast(
+        source_id: SourceID | None, structural_key: tuple[str | int, ...],
+    ) -> "ActivationAnchor":
+        obj = object.__new__(ActivationAnchor)
+        object.__setattr__(obj, "source_id", source_id)
+        object.__setattr__(obj, "structural_key", structural_key)
+        return obj
 
 
 @dataclass(frozen=True, slots=True)
@@ -2539,6 +3224,17 @@ class FrameRef:
         if type(self.slot) is not int or self.slot < 0:
             raise ValueError("frame slot must be non-negative")
 
+    @staticmethod
+    def _fast(scope: MachineScopeRef, slot: int) -> "FrameRef":
+        obj = object.__new__(FrameRef)
+        _FR_SET_SCOPE(obj, scope)
+        _FR_SET_SLOT(obj, slot)
+        return obj
+
+
+_FR_SET_SCOPE = getattr(FrameRef, "scope").__set__
+_FR_SET_SLOT = getattr(FrameRef, "slot").__set__
+
 
 @dataclass(frozen=True, slots=True)
 class FrameIdentity:
@@ -2549,7 +3245,6 @@ class FrameIdentity:
     call_site: CallSiteID
     source_occurrence: tuple[str | int, ...]
     return_port: ReturnPortID = ReturnPortID.ROOT_RESULT
-    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.production) is not ProductionID:
@@ -2571,29 +3266,64 @@ class FrameIdentity:
             raise TypeError("source occurrence identity must be a flat scalar tuple")
         if self.parent is not None and type(self.parent) is not FrameRef:
             raise TypeError("frame parent must be a FrameRef")
-        object.__setattr__(
-            self,
-            "_hash",
-            hash((
-                FrameIdentity,
-                self.production,
-                self.activation,
-                self.lexical_scope,
-                self.parent,
-                self.call_site,
-                self.source_occurrence,
-                self.return_port,
-            )),
-        )
 
     def __hash__(self) -> int:
-        return self._hash
+        return hash((
+            FrameIdentity,
+            self.production,
+            self.activation,
+            self.lexical_scope,
+            self.parent,
+            self.call_site,
+            self.source_occurrence,
+            self.return_port,
+        ))
+
+    @staticmethod
+    def _fast(
+        production: ProductionID,
+        activation: ActivationAnchor,
+        lexical_scope: ParserScopeRef,
+        parent: FrameRef | None,
+        call_site: CallSiteID,
+        source_occurrence: tuple[str | int, ...],
+        return_port: ReturnPortID = ReturnPortID.ROOT_RESULT,
+    ) -> "FrameIdentity":
+        obj = object.__new__(FrameIdentity)
+        _FI_SET_PROD(obj, production)
+        _FI_SET_ACT(obj, activation)
+        _FI_SET_LEX(obj, lexical_scope)
+        _FI_SET_PARENT(obj, parent)
+        _FI_SET_SITE(obj, call_site)
+        _FI_SET_OCC(obj, source_occurrence)
+        _FI_SET_PORT(obj, return_port)
+        return obj
+
+
+_FI_SET_PROD = getattr(FrameIdentity, "production").__set__
+_FI_SET_ACT = getattr(FrameIdentity, "activation").__set__
+_FI_SET_LEX = getattr(FrameIdentity, "lexical_scope").__set__
+_FI_SET_PARENT = getattr(FrameIdentity, "parent").__set__
+_FI_SET_SITE = getattr(FrameIdentity, "call_site").__set__
+_FI_SET_OCC = getattr(FrameIdentity, "source_occurrence").__set__
+_FI_SET_PORT = getattr(FrameIdentity, "return_port").__set__
 
 
 @dataclass(frozen=True, slots=True)
 class FrameRecord:
     reference: FrameRef
     identity: FrameIdentity
+
+    @staticmethod
+    def _fast(reference: FrameRef, identity: FrameIdentity) -> "FrameRecord":
+        obj = object.__new__(FrameRecord)
+        _FREC_SET_REF(obj, reference)
+        _FREC_SET_ID(obj, identity)
+        return obj
+
+
+_FREC_SET_REF = getattr(FrameRecord, "reference").__set__
+_FREC_SET_ID = getattr(FrameRecord, "identity").__set__
 
 
 class FrameTable:
@@ -2605,11 +3335,15 @@ class FrameTable:
         self._by_identity: dict[FrameIdentity, FrameRef] = {}
 
     def intern(self, identity: FrameIdentity, *, intern: bool = True) -> FrameRef:
-        if identity.activation.source_id != self.scope.source_id:
+        if (identity.activation.source_id is not self.scope.source_id
+                and identity.activation.source_id != self.scope.source_id):
             raise ValueError("frame activation belongs to a different source scope")
-        if identity.lexical_scope.source_scope != self.scope:
+        if (identity.lexical_scope.source_scope is not self.scope
+                and identity.lexical_scope.source_scope != self.scope):
             raise ValueError("frame lexical scope belongs to a different source")
-        if identity.parent is not None and identity.parent.scope != self.scope:
+        if (identity.parent is not None
+                and identity.parent.scope is not self.scope
+                and identity.parent.scope != self.scope):
             raise ValueError("frame parent belongs to a different source scope")
         if intern:
             existing = self._by_identity.get(identity)
@@ -2618,8 +3352,8 @@ class FrameTable:
                 if record.identity != identity:
                     raise ValueError("frame identity key collision")
                 return existing
-        reference = FrameRef(self.scope, len(self._records))
-        record = FrameRecord(reference, identity)
+        reference = FrameRef._fast(self.scope, len(self._records))
+        record = FrameRecord._fast(reference, identity)
         self._records.append(record)
         if intern:
             self._by_identity[identity] = reference
@@ -2659,6 +3393,17 @@ class MachineStackRef:
         if type(self.slot) is not int or self.slot < 0:
             raise ValueError("runtime stack slot must be non-negative")
 
+    @staticmethod
+    def _fast(scope: MachineScopeRef, slot: int) -> "MachineStackRef":
+        obj = object.__new__(MachineStackRef)
+        _MSR_SET_SCOPE(obj, scope)
+        _MSR_SET_SLOT(obj, slot)
+        return obj
+
+
+_MSR_SET_SCOPE = getattr(MachineStackRef, "scope").__set__
+_MSR_SET_SLOT = getattr(MachineStackRef, "slot").__set__
+
 
 @dataclass(frozen=True, slots=True)
 class MachineStackRecord:
@@ -2667,6 +3412,41 @@ class MachineStackRecord:
     parent: MachineStackRef | None
     return_port: ReturnPortID
     identity_ref: FrameRef
+
+    @staticmethod
+    def _fast(
+        reference: MachineStackRef,
+        frame: ProductionFrame,
+        parent: MachineStackRef | None,
+        return_port: ReturnPortID,
+        identity_ref: FrameRef,
+    ) -> "MachineStackRecord":
+        obj = object.__new__(MachineStackRecord)
+        _MSREC_SET_REF(obj, reference)
+        _MSREC_SET_FRAME(obj, frame)
+        _MSREC_SET_PARENT(obj, parent)
+        _MSREC_SET_PORT(obj, return_port)
+        _MSREC_SET_IDREF(obj, identity_ref)
+        return obj
+
+
+_MSREC_SET_REF = getattr(MachineStackRecord, "reference").__set__
+_MSREC_SET_FRAME = getattr(MachineStackRecord, "frame").__set__
+_MSREC_SET_PARENT = getattr(MachineStackRecord, "parent").__set__
+_MSREC_SET_PORT = getattr(MachineStackRecord, "return_port").__set__
+_MSREC_SET_IDREF = getattr(MachineStackRecord, "identity_ref").__set__
+
+
+_RETURN_PORT_ALLOWED_TYPES: dict[ReturnPortID, frozenset[type[Any]]] = {
+    port: (
+        _PRODUCTION_PORT_VALUE_TYPES if port is ReturnPortID.ROOT_RESULT
+        else _SELECTOR_PORT_VALUE_TYPES if port is ReturnPortID.SELECTOR_VALUE
+        else _LIST_ITEM_PORT_VALUE_TYPES if port is ReturnPortID.LIST_ITEM
+        else _STATEMENT_PORT_VALUE_TYPES if port is ReturnPortID.STATEMENT_RESULT
+        else _SYNTAX_VALUE_TYPES
+    )
+    for port in ReturnPortID
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -2683,31 +3463,29 @@ class ProductionResume:
         if (self.caller is None) != (self.return_port is ReturnPortID.ROOT_RESULT):
             raise ValueError("root completion and root return port must agree")
         val_t = type(self.value)
-        if val_t not in _PRODUCTION_PORT_VALUE_TYPES:
-            raise TypeError("production resume requires a registered typed port value")
-        if (self.return_port is ReturnPortID.SELECTOR_VALUE
-                and val_t not in _SELECTOR_PORT_VALUE_TYPES):
+        if val_t not in _RETURN_PORT_ALLOWED_TYPES[self.return_port]:
+            if val_t not in _PRODUCTION_PORT_VALUE_TYPES:
+                raise TypeError("production resume requires a registered typed port value")
             raise TypeError(
                 f"{self.return_port.value} return port rejects "
                 f"{val_t.__name__}")
-        if (self.return_port is ReturnPortID.LIST_ITEM
-                and val_t not in _LIST_ITEM_PORT_VALUE_TYPES):
-            raise TypeError(
-                f"{self.return_port.value} return port rejects "
-                f"{val_t.__name__}")
-        if (self.return_port is ReturnPortID.STATEMENT_RESULT
-                and val_t not in _STATEMENT_PORT_VALUE_TYPES):
-            raise TypeError(
-                f"{self.return_port.value} return port rejects "
-                f"{val_t.__name__}")
-        if (self.return_port not in (ReturnPortID.ROOT_RESULT,
-                                     ReturnPortID.SELECTOR_VALUE,
-                                     ReturnPortID.LIST_ITEM,
-                                     ReturnPortID.STATEMENT_RESULT)
-                and val_t not in _SYNTAX_VALUE_TYPES):
-            raise TypeError(
-                f"{self.return_port.value} return port rejects "
-                f"{val_t.__name__}")
+
+    @staticmethod
+    def _fast(
+        caller: MachineStackRef | None,
+        return_port: ReturnPortID,
+        value: ProductionPortValue,
+    ) -> "ProductionResume":
+        obj = object.__new__(ProductionResume)
+        _PR_SET_CALLER(obj, caller)
+        _PR_SET_PORT(obj, return_port)
+        _PR_SET_VALUE(obj, value)
+        return obj
+
+
+_PR_SET_CALLER = getattr(ProductionResume, "caller").__set__
+_PR_SET_PORT = getattr(ProductionResume, "return_port").__set__
+_PR_SET_VALUE = getattr(ProductionResume, "value").__set__
 
 
 def _iterative_state_hash(value: object) -> int:
@@ -2789,8 +3567,8 @@ class MachineStackTable:
             for existing_frame, existing in self._by_state.get(key, ()):
                 if _iterative_state_equal(frame, existing_frame):
                     return existing
-        reference = MachineStackRef(self.scope, len(self._records))
-        record = MachineStackRecord(
+        reference = MachineStackRef._fast(self.scope, len(self._records))
+        record = MachineStackRecord._fast(
             reference, frame, parent, frame.identity.return_port, identity_ref)
         self._records.append(record)
         self._jumps.append(())
@@ -2806,8 +3584,32 @@ class MachineStackTable:
         *,
         intern: bool = True,
     ) -> MachineStackRef:
+        if not intern:
+            if reference.scope is not self.scope and reference.scope != self.scope:
+                raise ValueError("runtime stack reference belongs to another source")
+            records = self._records
+            slot = reference.slot
+            try:
+                record = records[slot]
+            except IndexError as error:
+                raise ValueError("runtime stack reference is not registered") from error
+            if record.reference is not reference and record.reference != reference:
+                raise ValueError("runtime stack reference does not match its record")
+            if (type(frame) is not type(record.frame)
+                    or (frame.identity is not record.frame.identity
+                        and frame.identity != record.frame.identity)):
+                raise ValueError("runtime frame update must retain its production activation")
+            new_ref = MachineStackRef._fast(self.scope, len(records))
+            new_record = MachineStackRecord._fast(
+                new_ref, frame, record.parent, record.return_port, record.identity_ref)
+            records.append(new_record)
+            self._jumps.append(self._jumps[slot])
+            self._depths.append(self._depths[slot])
+            return new_ref
         record = self.record(reference)
-        if type(frame) is not type(record.frame) or frame.identity != record.frame.identity:
+        if (type(frame) is not type(record.frame)
+                or (frame.identity is not record.frame.identity
+                    and frame.identity != record.frame.identity)):
             raise ValueError("runtime frame update must retain its production activation")
         parent = record.parent
         return_port = record.return_port
@@ -2817,8 +3619,8 @@ class MachineStackTable:
             for existing_frame, existing in self._by_state.get(key, ()):
                 if _iterative_state_equal(frame, existing_frame):
                     return existing
-        new_ref = MachineStackRef(self.scope, len(self._records))
-        new_record = MachineStackRecord(
+        new_ref = MachineStackRef._fast(self.scope, len(self._records))
+        new_record = MachineStackRecord._fast(
             new_ref, frame, parent, return_port, record.identity_ref)
         self._records.append(new_record)
         self._jumps.append(self._jumps[reference.slot])
@@ -2844,7 +3646,15 @@ class MachineStackTable:
         value: ProductionPortValue,
     ) -> ProductionResume:
         record = self.record(reference)
-        return ProductionResume(record.parent, record.return_port, value)
+        return_port = record.return_port
+        val_t = type(value)
+        if val_t not in _RETURN_PORT_ALLOWED_TYPES[return_port]:
+            if val_t not in _PRODUCTION_PORT_VALUE_TYPES:
+                raise TypeError("production resume requires a registered typed port value")
+            raise TypeError(
+                f"{return_port.value} return port rejects "
+                f"{val_t.__name__}")
+        return ProductionResume._fast(record.parent, return_port, value)
 
     def parent_chain(self, reference: MachineStackRef) -> tuple[MachineStackRef, ...]:
         result: list[MachineStackRef] = []
@@ -2987,20 +3797,22 @@ class MachineWorkItem:
         object.__setattr__(obj, "result", self.result if result is ... else result)
         return obj
 
-    def _with_stack(self, stack: MachineStackRef) -> MachineWorkItem:
+    def _with_stack(
+        self, stack: MachineStackRef, cursor: BranchCursor | None = None,
+    ) -> MachineWorkItem:
         obj = object.__new__(MachineWorkItem)
-        object.__setattr__(obj, "cursor", self.cursor)
-        object.__setattr__(obj, "stack", stack)
-        object.__setattr__(obj, "active_guard", self.active_guard)
-        object.__setattr__(obj, "source_paths", self.source_paths)
-        object.__setattr__(obj, "last_token", None)
-        object.__setattr__(obj, "last_return", None)
-        object.__setattr__(obj, "control_answer", None)
-        object.__setattr__(obj, "lookahead_results", self.lookahead_results)
-        object.__setattr__(obj, "syntax_writes", self.syntax_writes)
-        object.__setattr__(obj, "diagnostics", self.diagnostics)
-        object.__setattr__(obj, "completed", self.completed)
-        object.__setattr__(obj, "result", self.result)
+        _MWI_SET_CURSOR(obj, self.cursor if cursor is None else cursor)
+        _MWI_SET_STACK(obj, stack)
+        _MWI_SET_GUARD(obj, self.active_guard)
+        _MWI_SET_PATHS(obj, self.source_paths)
+        _MWI_SET_LAST_TOKEN(obj, None)
+        _MWI_SET_LAST_RETURN(obj, None)
+        _MWI_SET_CONTROL_ANSWER(obj, None)
+        _MWI_SET_LOOKAHEAD(obj, () if cursor is not None else self.lookahead_results)
+        _MWI_SET_WRITES(obj, self.syntax_writes)
+        _MWI_SET_DIAGS(obj, self.diagnostics)
+        _MWI_SET_COMPLETED(obj, self.completed)
+        _MWI_SET_RESULT(obj, self.result)
         return obj
 
     def _with_token(
@@ -3010,40 +3822,56 @@ class MachineWorkItem:
         lookahead_results: tuple[LookaheadObservation, ...],
     ) -> MachineWorkItem:
         obj = object.__new__(MachineWorkItem)
-        object.__setattr__(obj, "cursor", cursor)
-        object.__setattr__(obj, "stack", self.stack)
-        object.__setattr__(obj, "active_guard", self.active_guard)
-        object.__setattr__(obj, "source_paths", self.source_paths)
-        object.__setattr__(obj, "last_token", token)
-        object.__setattr__(obj, "last_return", None)
-        object.__setattr__(obj, "control_answer", None)
-        object.__setattr__(obj, "lookahead_results", lookahead_results)
-        object.__setattr__(obj, "syntax_writes", self.syntax_writes)
-        object.__setattr__(obj, "diagnostics", self.diagnostics)
-        object.__setattr__(obj, "completed", self.completed)
-        object.__setattr__(obj, "result", self.result)
+        _MWI_SET_CURSOR(obj, cursor)
+        _MWI_SET_STACK(obj, self.stack)
+        _MWI_SET_GUARD(obj, self.active_guard)
+        _MWI_SET_PATHS(obj, self.source_paths)
+        _MWI_SET_LAST_TOKEN(obj, token)
+        _MWI_SET_LAST_RETURN(obj, None)
+        _MWI_SET_CONTROL_ANSWER(obj, None)
+        _MWI_SET_LOOKAHEAD(obj, lookahead_results)
+        _MWI_SET_WRITES(obj, self.syntax_writes)
+        _MWI_SET_DIAGS(obj, self.diagnostics)
+        _MWI_SET_COMPLETED(obj, self.completed)
+        _MWI_SET_RESULT(obj, self.result)
         return obj
 
-    def _with_return(self, resume: ProductionResume) -> MachineWorkItem:
+    def _with_return(
+        self, resume: ProductionResume, cursor: BranchCursor | None = None,
+    ) -> MachineWorkItem:
         obj = object.__new__(MachineWorkItem)
-        object.__setattr__(obj, "cursor", self.cursor)
-        object.__setattr__(obj, "active_guard", self.active_guard)
-        object.__setattr__(obj, "source_paths", self.source_paths)
-        object.__setattr__(obj, "last_token", None)
-        object.__setattr__(obj, "last_return", resume)
-        object.__setattr__(obj, "control_answer", None)
-        object.__setattr__(obj, "lookahead_results", self.lookahead_results)
-        object.__setattr__(obj, "syntax_writes", self.syntax_writes)
-        object.__setattr__(obj, "diagnostics", self.diagnostics)
+        _MWI_SET_CURSOR(obj, self.cursor if cursor is None else cursor)
+        _MWI_SET_GUARD(obj, self.active_guard)
+        _MWI_SET_PATHS(obj, self.source_paths)
+        _MWI_SET_LAST_TOKEN(obj, None)
+        _MWI_SET_LAST_RETURN(obj, resume)
+        _MWI_SET_CONTROL_ANSWER(obj, None)
+        _MWI_SET_LOOKAHEAD(obj, () if cursor is not None else self.lookahead_results)
+        _MWI_SET_WRITES(obj, self.syntax_writes)
+        _MWI_SET_DIAGS(obj, self.diagnostics)
         if resume.caller is None:
-            object.__setattr__(obj, "stack", None)
-            object.__setattr__(obj, "completed", True)
-            object.__setattr__(obj, "result", resume.value)
+            _MWI_SET_STACK(obj, None)
+            _MWI_SET_COMPLETED(obj, True)
+            _MWI_SET_RESULT(obj, resume.value)
         else:
-            object.__setattr__(obj, "stack", resume.caller)
-            object.__setattr__(obj, "completed", self.completed)
-            object.__setattr__(obj, "result", self.result)
+            _MWI_SET_STACK(obj, resume.caller)
+            _MWI_SET_COMPLETED(obj, self.completed)
+            _MWI_SET_RESULT(obj, self.result)
         return obj
+
+
+_MWI_SET_CURSOR = getattr(MachineWorkItem, "cursor").__set__
+_MWI_SET_STACK = getattr(MachineWorkItem, "stack").__set__
+_MWI_SET_GUARD = getattr(MachineWorkItem, "active_guard").__set__
+_MWI_SET_PATHS = getattr(MachineWorkItem, "source_paths").__set__
+_MWI_SET_LAST_TOKEN = getattr(MachineWorkItem, "last_token").__set__
+_MWI_SET_LAST_RETURN = getattr(MachineWorkItem, "last_return").__set__
+_MWI_SET_CONTROL_ANSWER = getattr(MachineWorkItem, "control_answer").__set__
+_MWI_SET_LOOKAHEAD = getattr(MachineWorkItem, "lookahead_results").__set__
+_MWI_SET_WRITES = getattr(MachineWorkItem, "syntax_writes").__set__
+_MWI_SET_DIAGS = getattr(MachineWorkItem, "diagnostics").__set__
+_MWI_SET_COMPLETED = getattr(MachineWorkItem, "completed").__set__
+_MWI_SET_RESULT = getattr(MachineWorkItem, "result").__set__
 
 
 @dataclass(frozen=True, slots=True)
@@ -3842,6 +4670,8 @@ class ProductionMachine:
         call_site: CallSiteID,
         token: ReadToken,
         occurrence: tuple[str | int, ...] = (),
+        *,
+        cursor: BranchCursor | None = None,
     ) -> FrameIdentity:
         """Build a flat source identity for one child at its starting token."""
         if item.stack is None:
@@ -3852,16 +4682,23 @@ class ProductionMachine:
             raise TypeError("child identity requires a registered non-root call site")
         if type(token) is not ReadToken:
             raise TypeError("child identity requires the token anchoring its activation")
-        cursor_token = item.cursor.peek()
+        target_cursor = item.cursor
+        if cursor is not None:
+            if (cursor.current.input is not item.cursor.current.input
+                    and not _same_cursor_source(cursor.current.input, item.cursor.current.input)):
+                raise ValueError("child cursor belongs to a different source scope")
+            target_cursor = cursor
+        cursor_token = target_cursor.peek()
         if cursor_token is not token and (type(cursor_token) is not ReadToken or cursor_token != token):
             raise ValueError("child token is not the current token on its branch cursor")
         if type(occurrence) is not tuple or (occurrence and any(
                 type(part) not in (str, int) for part in occurrence)):
             raise TypeError("child occurrence must be a flat immutable scalar tuple")
-        if token.source_id != self.stack_table.scope.source_id:
+        if (token.source_id is not self.stack_table.scope.source_id
+                and token.source_id != self.stack_table.scope.source_id):
             raise ValueError("child token belongs to a different machine source")
         if token.source_id is None:
-            cursor_input = item.cursor.current.input
+            cursor_input = target_cursor.current.input
             if type(cursor_input) is not AstOnlyTokenInput:
                 raise ValueError("AST-only child token is outside its input capability")
             if token.source_file != cursor_input.source_path:
@@ -3873,13 +4710,13 @@ class ProductionMachine:
         caller = caller_rec.frame
         caller_ref = caller_rec.identity_ref
         token_key = _token_activation_key(token)
-        activation = ActivationAnchor(
+        activation = ActivationAnchor._fast(
             token.source_id,
             ("production-token", production.value, *token_key),
         )
         source_occurrence = (
             "child-call", call_site.value, production.value, *token_key, *occurrence)
-        return FrameIdentity(
+        return FrameIdentity._fast(
             production,
             activation,
             caller.identity.lexical_scope,
@@ -3890,15 +4727,26 @@ class ProductionMachine:
         )
 
     def child_identity_at_cursor(
-        self, item: MachineWorkItem, production: ProductionID, call_site: CallSiteID,
+        self,
+        item: MachineWorkItem,
+        production: ProductionID,
+        call_site: CallSiteID,
+        *,
+        cursor: BranchCursor | None = None,
     ) -> FrameIdentity:
         """Anchor a child before its first token, including a source choice."""
         if item.stack is None or call_site is CallSiteID.ROOT:
             raise ValueError("child activation requires an active parent and call site")
+        target_cursor = item.cursor
+        if cursor is not None:
+            if (cursor.current.input is not item.cursor.current.input
+                    and not _same_cursor_source(cursor.current.input, item.cursor.current.input)):
+                raise ValueError("child cursor belongs to a different source scope")
+            target_cursor = cursor
         caller_rec = self.stack_table.record(item.stack)
         caller = caller_rec.frame
-        anchor = activation_for_cursor(item.cursor.current)
-        return FrameIdentity(
+        anchor = activation_for_cursor(target_cursor.current)
+        return FrameIdentity._fast(
             production, anchor, caller.identity.lexical_scope,
             caller_rec.identity_ref, call_site,
             ("child-cursor", call_site.value, production.value, *anchor.structural_key),
@@ -3977,37 +4825,56 @@ class ProductionMachine:
             while True:
                 effect = step(item)
                 eff_t = type(effect)
-                if isinstance(effect, ReadTokenEffect):
-                    if not effect.consume and item.cursor.returns is None:
-                        obs = item.cursor.current.peek()
-                        if isinstance(obs, ReadToken):
-                            item = item._with_token(item.cursor, obs, item.lookahead_results)
-                            continue
-                    elif effect.consume and item.cursor.returns is None:
-                        cur = item.cursor.current
-                        obs = cur.peek()
-                        if isinstance(obs, ReadToken):
-                            next_cur = BranchCursor._fast(
-                                ProductionCursor._fast(cur.input, cur.position + 1), None)
-                            item = item._with_token(next_cur, obs, ())
-                            continue
-                elif isinstance(effect, ContinueProductionEffect):
+                if eff_t is ContinueProductionEffect:
+                    c_eff = cast(ContinueProductionEffect, effect)
                     if item.stack is not None:
+                        eff_cur = c_eff.cursor
+                        if (eff_cur is not None
+                                and eff_cur.current.input is not item.cursor.current.input
+                                and not _same_cursor_source(eff_cur.current.input, item.cursor.current.input)):
+                            raise ValueError("effect cursor belongs to a different source scope")
                         updated_stack = stack_table.update(
-                            item.stack, effect.continuation, intern=self._has_branched)
-                        item = item._with_stack(updated_stack)
+                            item.stack, c_eff.continuation, intern=self._has_branched)
+                        item = item._with_stack(updated_stack, eff_cur)
                         continue
-                elif isinstance(effect, CallProductionEffect):
+                elif eff_t is ReadTokenEffect:
+                    rt_eff = cast(ReadTokenEffect, effect)
+                    if item.cursor.returns is None:
+                        cur = item.cursor.current
+                        inp = cur.input
+                        pos = cur.position
+                        if type(inp) is CanonicalSourceInput:
+                            items = inp.items
+                            obs = items[pos] if pos < len(items) else None
+                        else:
+                            ast_inp = cast(AstOnlyTokenInput, inp)
+                            tokens = ast_inp.tokens
+                            if pos >= len(tokens):
+                                obs = None
+                            else:
+                                rt = ast_inp._read_tokens
+                                cached = rt[pos] if pos < len(rt) else None
+                                if cached is not None and cached.token is tokens[pos]:
+                                    obs = cached
+                                else:
+                                    obs = ast_inp.read_token_at(pos)
+                        if type(obs) is ReadToken:
+                            if rt_eff.consume:
+                                next_cur = BranchCursor._fast(
+                                    ProductionCursor._fast(inp, pos + 1), None)
+                                item = item._with_token(next_cur, obs, ())
+                            else:
+                                item = item._with_token(item.cursor, obs, item.lookahead_results)
+                            continue
+                elif eff_t is ReturnValueEffect:
+                    rv_eff = cast(ReturnValueEffect, effect)
                     if item.stack is not None:
-                        updated_caller = stack_table.update(
-                            item.stack, effect.caller_continuation, intern=self._has_branched)
-                        child = stack_table.push(
-                            updated_caller, effect.child, intern=self._has_branched)
-                        item = item._with_stack(child)
-                        continue
-                elif isinstance(effect, ReturnValueEffect):
-                    if item.stack is not None:
-                        ret_value = effect.value
+                        eff_cur = rv_eff.cursor
+                        if (eff_cur is not None
+                                and eff_cur.current.input is not item.cursor.current.input
+                                and not _same_cursor_source(eff_cur.current.input, item.cursor.current.input)):
+                            raise ValueError("effect cursor belongs to a different source scope")
+                        ret_value = rv_eff.value
                         if (self._has_branched and item.source_paths
                                 and item.source_paths[0]
                                 and item.source_paths[0][-1].sole_live_choice
@@ -4016,7 +4883,7 @@ class ProductionMachine:
                                 item, ret_value)
                         assert item.stack is not None
                         ret_resume = stack_table.return_value(item.stack, ret_value)
-                        item = item._with_return(ret_resume)
+                        item = item._with_return(ret_resume, eff_cur)
                         if (item.source_paths != ((),)
                                 and item.last_return is not None
                                 and item.last_return.caller is not None
@@ -4026,6 +4893,20 @@ class ProductionMachine:
                         if item.completed:
                             completed.append(item)
                             break
+                        continue
+                elif eff_t is CallProductionEffect:
+                    cp_eff = cast(CallProductionEffect, effect)
+                    if item.stack is not None:
+                        eff_cur = cp_eff.cursor
+                        if (eff_cur is not None
+                                and eff_cur.current.input is not item.cursor.current.input
+                                and not _same_cursor_source(eff_cur.current.input, item.cursor.current.input)):
+                            raise ValueError("effect cursor belongs to a different source scope")
+                        updated_caller = stack_table.update(
+                            item.stack, cp_eff.caller_continuation, intern=self._has_branched)
+                        child = stack_table.push(
+                            updated_caller, cp_eff.child, intern=self._has_branched)
+                        item = item._with_stack(child, eff_cur)
                         continue
                 elif eff_t not in _PRODUCTION_EFFECT_TYPES:
                     raise TypeError("production kernel returned an unregistered effect")
@@ -4162,34 +5043,51 @@ class ProductionMachine:
         if isinstance(effect, CallProductionEffect):
             if item.stack is None:
                 raise ValueError("a root-complete work item cannot call a production")
+            eff_cur = effect.cursor
+            if (eff_cur is not None
+                    and eff_cur.current.input is not item.cursor.current.input
+                    and not _same_cursor_source(eff_cur.current.input, item.cursor.current.input)):
+                raise ValueError("effect cursor belongs to a different source scope")
             caller = self.stack_table.record(item.stack)
-            if caller.frame.identity != effect.caller_continuation.identity:
+            if (caller.frame.identity is not effect.caller_continuation.identity
+                    and caller.frame.identity != effect.caller_continuation.identity):
                 raise ValueError("call effect continuation belongs to a different caller")
             updated_caller = self.stack_table.update(
                 item.stack, effect.caller_continuation, intern=self._has_branched)
             child = self.stack_table.push(
                 updated_caller, effect.child, intern=self._has_branched)
-            return _fast_batch_one(item._with_stack(child))
+            return _fast_batch_one(item._with_stack(child, eff_cur))
         if isinstance(effect, ContinueProductionEffect):
             if item.stack is None:
                 raise ValueError("a root-complete work item cannot continue a production")
+            eff_cur = effect.cursor
+            if (eff_cur is not None
+                    and eff_cur.current.input is not item.cursor.current.input
+                    and not _same_cursor_source(eff_cur.current.input, item.cursor.current.input)):
+                raise ValueError("effect cursor belongs to a different source scope")
             current = self.stack_table.record(item.stack).frame
-            if (current.identity != effect.continuation.identity
+            if ((current.identity is not effect.continuation.identity
+                 and current.identity != effect.continuation.identity)
                     or type(current) is not type(effect.continuation)):
                 raise ValueError("production continuation belongs to a different activation")
             updated_stack = self.stack_table.update(
                 item.stack, effect.continuation, intern=self._has_branched)
-            return _fast_batch_one(item._with_stack(updated_stack))
+            return _fast_batch_one(item._with_stack(updated_stack, eff_cur))
         if isinstance(effect, ReturnValueEffect):
             if item.stack is None:
                 raise ValueError("a root-complete work item cannot return again")
+            eff_cur = effect.cursor
+            if (eff_cur is not None
+                    and eff_cur.current.input is not item.cursor.current.input
+                    and not _same_cursor_source(eff_cur.current.input, item.cursor.current.input)):
+                raise ValueError("effect cursor belongs to a different source scope")
             value = effect.value
             if (item.source_paths and item.source_paths[0]
                     and item.source_paths[0][-1].sole_live_choice is not None):
                 item, value = self._close_sole_live_choice(item, value)
             assert item.stack is not None
             resume = self.stack_table.return_value(item.stack, value)
-            return _fast_batch_one(item._with_return(resume))
+            return _fast_batch_one(item._with_return(resume, eff_cur))
         if isinstance(effect, NeedControlEffect):
             resolution = self.control_resolver.resolve(
                 effect.demand, item.active_guard,

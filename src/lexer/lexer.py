@@ -12,7 +12,12 @@ Tokens produced:
 
 from enum import Enum, auto
 from dataclasses import dataclass
+import re
 from typing import List, Optional, Tuple
+
+
+_IDENT_RE = re.compile(r"[A-Za-z0-9_]+")
+_INT_FAST_RE = re.compile(r"[0-9]+")
 
 
 class TokenKind(Enum):
@@ -465,10 +470,20 @@ class FortranLexer:
         considered at statement start, so ``x = endtype`` never matches.
         """
         toks = self.tokens
+        if not any(
+                tok.kind is TokenKind.IDENTIFIER
+                and len(tok.value) >= 5
+                and tok.value[0] in "eE"
+                and tok.value.upper() in _END_COMPOUND_WORDS
+                for tok in toks):
+            return
         out: List[Token] = []
         for idx, tok in enumerate(toks):
-            head = _END_COMPOUND_WORDS.get(tok.value.upper()) \
-                if tok.kind == TokenKind.IDENTIFIER else None
+            head = (_END_COMPOUND_WORDS.get(tok.value.upper())
+                    if (tok.kind is TokenKind.IDENTIFIER
+                        and len(tok.value) >= 5
+                        and tok.value[0] in "eE")
+                    else None)
             if head is None or not _at_statement_start(toks, idx):
                 out.append(tok)
                 continue
@@ -602,6 +617,8 @@ class FortranLexer:
 
     def _strip_fixed_inline_comment(self, line: str) -> str:
         """Strip an inline ``!`` comment outside strings/Hollerith constants."""
+        if "!" not in line:
+            return line
         comment_pos = -1
         in_string = False
         sq = ""
@@ -686,7 +703,7 @@ class FortranLexer:
             # (F2018 6.2) — reading it as one silently deletes a parallelism
             # requirement the source stated.  Recognised before the comment
             # branch below, which matched every `!` line.
-            omp_line = omp_directive(raw_line)
+            omp_line = omp_directive(raw_line) if stripped[0] in "!cC*" else None
             if omp_line is not None:
                 omp_buffer, omp_continues, omp_start_line = self._join_omp_line(
                     omp_buffer, omp_continues, omp_start_line, *omp_line)
@@ -845,6 +862,8 @@ class FortranLexer:
         *in_string* / *string_char* carry the state of a character literal
         opened on an earlier physical line (see `_string_state_at_end`).
         """
+        if "!" not in line:
+            return line.rstrip()
         result = []
         i = 0
         while i < len(line):
@@ -949,13 +968,21 @@ class FortranLexer:
 
     def _lex_identifier(self, text: str, i: int, line: int, col: int) -> int:
         """Lex an identifier/keyword token; returns next index."""
-        j = i
-        while j < len(text) and (text[j].isalnum() or text[j] == "_"):
-            j += 1
-        if text[i:j].upper() in FORTRAN_KEYWORDS:
+        m = _IDENT_RE.match(text, i)
+        j = m.end() if m is not None else i
+        raw_word = text[i:j]
+        raw_up = raw_word.upper()
+        if raw_up in FORTRAN_KEYWORDS:
             self.tokens.append(Token(
-                TokenKind.KEYWORD, text[i:j].upper(), line, col,
+                TokenKind.KEYWORD, raw_up, line, col,
                 self.source_file))
+            return j
+        if j >= len(text) or (text[j] != " " and text[j] != "\t"):
+            if len(raw_up) > 2 and raw_up[0] == "D" and raw_up[1] == "O" and raw_up[2].isdigit():
+                split_i = self._emit_keyword_split(raw_up, raw_word, line, col, i, j)
+                if split_i >= 0:
+                    return split_i
+            self.tokens.append(Token(TokenKind.IDENTIFIER, raw_word, line, col, self.source_file))
             return j
 
         # Extend across internal spaces when the next segment is a keyword
@@ -1009,6 +1036,12 @@ class FortranLexer:
         keyword IN).
         """
         _initial_j = j
+        n = len(text)
+        k = j
+        while k < n and (text[k] == ' ' or text[k] == '\t'):
+            k += 1
+        if k >= n or not (text[k].isalnum() or text[k] == "_"):
+            return j, _initial_j
         run_end, full_upper = self._full_run_keyword(text, i, j)
         if full_upper:
             return run_end, _initial_j
@@ -1316,45 +1349,83 @@ class FortranLexer:
         if not text:
             return
         i = 0
+        n = len(text)
         line = self.line
         base_col = start_col
-        while i < len(text):
+        tokens_append = self.tokens.append
+        sf = self.source_file
+        tok_cls = Token
+        tk_delim = TokenKind.DELIMITER
+        while i < n:
             c = text[i]
-            col = base_col + i
+            if c == " " or c == "\t":
+                i += 1
+                while i < n and (text[i] == " " or text[i] == "\t"):
+                    i += 1
+                continue
             if c.isspace():
+                i += 1
+                continue
+            col = base_col + i
+            if c in "),;:":
+                tokens_append(tok_cls(tk_delim, c, line, col, sf))
+                i += 1
+                continue
+            if c == "(" and (i + 1 >= n or text[i + 1] != "/"):
+                tokens_append(tok_cls(tk_delim, "(", line, col, sf))
                 i += 1
                 continue
             # String literals
             if c in "'\"":
                 i = self._lex_string_literal(text, i, line, col)
                 continue
-            # Hollerith constants: <count>H<chars>
+            # Hollerith constants: <count>H<chars> and plain integers
             if c.isdigit():
+                m_int = _INT_FAST_RE.match(text, i)
+                j_int = m_int.end() if m_int is not None else i + 1
+                if j_int >= n or text[j_int] not in ".eEdDhH_ \t":
+                    tokens_append(tok_cls(TokenKind.INTEGER_LIT, text[i:j_int], line, col, sf))
+                    i = j_int
+                    continue
                 _hol_i = self._lex_hollerith(text, i, line, col)
                 if _hol_i is not None:
                     i = _hol_i
                     continue
-            radix = self._lex_radix_literal(text, i, line, col, ("Z", "X"), TokenKind.HEX_LIT)
-            if radix is None:
-                radix = self._lex_radix_literal(text, i, line, col, ("O",), TokenKind.OCTAL_LIT)
-            if radix is None:
-                radix = self._lex_radix_literal(text, i, line, col, ("B",), TokenKind.BINARY_LIT)
-            if radix is not None:
-                i = radix
-                continue
+            if c in "zZxXoObB" and i + 1 < n and text[i + 1] in "'\"":
+                radix = self._lex_radix_literal(text, i, line, col, ("Z", "X"), TokenKind.HEX_LIT)
+                if radix is None:
+                    radix = self._lex_radix_literal(text, i, line, col, ("O",), TokenKind.OCTAL_LIT)
+                if radix is None:
+                    radix = self._lex_radix_literal(text, i, line, col, ("B",), TokenKind.BINARY_LIT)
+                if radix is not None:
+                    i = radix
+                    continue
             # Numbers (integer, real, double)
-            if c.isdigit() or (c == "." and i + 1 < len(text) and text[i + 1].isdigit()):
+            if c.isdigit() or (c == "." and i + 1 < n and text[i + 1].isdigit()):
                 tok, end_pos = self._lex_number(text, i, line, col)
-                self.tokens.append(tok)
+                tokens_append(tok)
                 i = end_pos
                 continue
             # Identifiers and keywords
             if c.isalpha() or c == "_":
                 i = self._lex_identifier(text, i, line, col)
                 continue
-            dotted = self._lex_dotted_operator(text, i, line, col)
-            if dotted is not None:
-                i = dotted
+            if c == ".":
+                dotted = self._lex_dotted_operator(text, i, line, col)
+                if dotted is not None:
+                    i = dotted
+                    continue
+            if c == "+" or c == "-":
+                tokens_append(tok_cls(TokenKind.OPERATOR, c, line, col, sf))
+                i += 1
+                continue
+            if c in "=<>" and (i + 1 >= n or text[i + 1] != "="):
+                tokens_append(tok_cls(TokenKind.OPERATOR, c, line, col, sf))
+                i += 1
+                continue
+            if c == "*" and (i + 1 >= n or text[i + 1] != "*"):
+                tokens_append(tok_cls(TokenKind.OPERATOR, "*", line, col, sf))
+                i += 1
                 continue
             op = self._lex_operator(text, i, line, col)
             if op is not None:

@@ -1005,3 +1005,47 @@ def test_source_program_builder_scales_linearly_and_preserves_comment_spans(tmp_
     )
     assert "source" not in first_ref
     assert source_token_dag_from_data(encoded_c_dag) == c_dag
+
+
+def test_branch_aware_pipeline_has_no_hot_loop_quadratic_or_snapshot_antipatterns() -> None:
+    """Guard permanent O(N) & single-arena invariants across lowering, passes, and step3_parse."""
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[2]
+    # 1. bound_expr.py: at most 1 GuardArena.from_snapshot call (inside _get_arena helper).
+    bound_expr_src = (repo_root / "src" / "lowering" / "bound_expr.py").read_text(encoding="utf-8")
+    assert bound_expr_src.count("GuardArena.from_snapshot") <= 1
+
+    # 2. operation_plan.py / name_export_plan.py: no builder.operations() inside builder.calls() or builder.units() loops.
+    for rel_path in ("src/passes/operation_plan.py", "src/passes/name_export_plan.py"):
+        tree = ast.parse((repo_root / rel_path).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.For):
+                iter_src = ast.unparse(node.iter)
+                if "builder.calls()" in iter_src or "builder.units()" in iter_src:
+                    for inner in ast.walk(node):
+                        if isinstance(inner, ast.Call):
+                            call_src = ast.unparse(inner.func)
+                            assert call_src not in {"builder.operations", "builder.invalid_subdomains"}, (
+                                f"{rel_path}: forbidden {call_src}() inside {iter_src} loop"
+                            )
+
+    # 3. step3_parse.py: collect_visible_slot_paths must not linearly scan native_* lists.
+    step3_tree = ast.parse((repo_root / "src" / "steps" / "step3_parse.py").read_text(encoding="utf-8"))
+    collect_fn = next(
+        n for n in ast.walk(step3_tree)
+        if isinstance(n, ast.FunctionDef) and n.name == "collect_visible_slot_paths"
+    )
+    for node in ast.walk(collect_fn):
+        if isinstance(node, ast.For):
+            iter_src = ast.unparse(node.iter)
+            for forbidden in (
+                "native_owned_node_refs",
+                "native_list_owner_refs",
+                "native_field_ref_candidates",
+                "native_interface_site_refs",
+                "native_references",
+            ):
+                assert forbidden not in iter_src, (
+                    f"step3_parse.py: collect_visible_slot_paths must use id-indexed lookup, not {forbidden}"
+                )

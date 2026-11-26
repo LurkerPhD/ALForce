@@ -27,7 +27,10 @@ from src.hir.semantic_builder import (
 )
 from src.hir.semantic_values import (
     ConfigDomainStatus,
+    CoverageClaim,
+    CoverageEvidence,
     CoverageEvidenceKind,
+    CoverageState,
     DeferredCharacterLength,
     DerivedTypeExpr,
     IntrinsicCategory,
@@ -113,16 +116,22 @@ from src.hir.semantic_plans import (
 )
 from src.hir.source_model import (
     ActualKeywordToken,
+    NoSourceValue,
     PercentValueActual,
     SourceActual,
     SourceChild,
     SourceChoice,
     SourceFieldValueChoice,
+    SourceLiteralKindSyntax,
+    SourceMappingValue,
+    SourceNameSyntax,
     SourceNode,
     SourceNodeKind,
     SourceScalarValue,
     SourceSequenceValue,
+    SourceTokenSlice,
     SourceUnitBodyPhase,
+    SourceUnitBodySyntax,
     iter_source_nested_stmt_ids,
 )
 from src.passes.infrastructure import (
@@ -157,6 +166,8 @@ class OperationPlanPass(Pass):
             return PassResult.failure(dc, partial_output=input_data)
 
         arena: GuardArena = builder.guard_arena()
+        true_guard = arena.true()
+        false_guard = arena.false()
         decls_by_key = builder.scope_decls_by_key()
         op_index: dict[PlanID, AccessPlan | CallPlan | IntrinsicCallPlan | IOPlan] = {}
         write_index: dict[PlanID, WritePlanRecord] = {}
@@ -164,16 +175,25 @@ class OperationPlanPass(Pass):
         expr_type_map = dict(builder.expr_guarded_types())
         expr_shape_map = dict(builder.expr_guarded_shapes())
         expr_const_map = dict(builder.expr_guarded_constants())
+        b_decls_cache: dict[EntityID, tuple[Any, ...]] = {}
+        true_entity_info_cache: dict[EntityID, tuple[list[ShapeSpec], bool, bool]] = {}
+
+        def _get_b_decls(eid: EntityID) -> tuple[Any, ...]:
+            cached = b_decls_cache.get(eid)
+            if cached is None:
+                cached = builder.bound_declarations(eid)
+                b_decls_cache[eid] = cached
+            return cached
 
         def _expr_rank_for(nid: NodeID, g: GuardID) -> int:
             sgv = expr_shape_map.get(nid)
             if sgv is None:
                 return 0
             for sc in sgv.cases:
-                if arena.satisfiable(arena.and_(g, sc.guard)) is not Proof.NO:
+                if (g == true_guard and sc.guard == true_guard) or arena.satisfiable(arena.and_(g, sc.guard)) is not Proof.NO:
                     if isinstance(sc.value, ShapeSpec):
                         for rc in sc.value.rank.cases:
-                            if arena.satisfiable(arena.and_(g, rc.guard)) is not Proof.NO:
+                            if (g == true_guard and rc.guard == true_guard) or arena.satisfiable(arena.and_(g, rc.guard)) is not Proof.NO:
                                 return rc.value
                     return 0
             return 0
@@ -203,29 +223,57 @@ class OperationPlanPass(Pass):
             writ_cases: list[GuardedCase[bool]] = []
 
             for tcase in bref.targets.cases:
-                tguard = arena.and_(ref.guard, tcase.guard)
-                if arena.satisfiable(tguard) is Proof.NO:
-                    continue
+                if ref.guard == true_guard and tcase.guard == true_guard:
+                    tguard = true_guard
+                else:
+                    tguard = arena.and_(ref.guard, tcase.guard)
+                    if arena.satisfiable(tguard) is Proof.NO:
+                        continue
                 eid = tcase.value
-                b_decls = builder.bound_declarations(eid)
+                b_decls = _get_b_decls(eid)
                 ref_rank = _expr_rank_for(ref.node_id, tguard)
-                shape_specs = [
-                    c.value
-                    for decl in b_decls
-                    for c in decl.shape.cases
-                    if isinstance(c.value, ShapeSpec)
-                    and arena.satisfiable(arena.and_(tguard, c.guard)) is not Proof.NO
-                ]
-                is_desc = any(
-                    any(form.value is ShapeForm.ASSUMED_SHAPE for form in shape.form.cases)
-                    for shape in shape_specs
-                )
-                writable_flag = ref.is_write and not any(
-                    role.value.parameter
-                    for decl in b_decls
-                    for role in decl.role.cases
-                    if arena.satisfiable(arena.and_(tguard, role.guard)) is not Proof.NO
-                )
+                if tguard == true_guard:
+                    einfo = true_entity_info_cache.get(eid)
+                    if einfo is None:
+                        s_specs = [
+                            c.value
+                            for decl in b_decls
+                            for c in decl.shape.cases
+                            if isinstance(c.value, ShapeSpec)
+                            and (c.guard == true_guard or arena.satisfiable(c.guard) is not Proof.NO)
+                        ]
+                        d_flag = any(
+                            any(form.value is ShapeForm.ASSUMED_SHAPE for form in shape.form.cases)
+                            for shape in s_specs
+                        )
+                        p_flag = any(
+                            role.value.parameter
+                            for decl in b_decls
+                            for role in decl.role.cases
+                            if role.guard == true_guard or arena.satisfiable(role.guard) is not Proof.NO
+                        )
+                        einfo = (s_specs, d_flag, p_flag)
+                        true_entity_info_cache[eid] = einfo
+                    shape_specs, is_desc, is_param = einfo
+                    writable_flag = ref.is_write and not is_param
+                else:
+                    shape_specs = [
+                        c.value
+                        for decl in b_decls
+                        for c in decl.shape.cases
+                        if isinstance(c.value, ShapeSpec)
+                        and arena.satisfiable(arena.and_(tguard, c.guard)) is not Proof.NO
+                    ]
+                    is_desc = any(
+                        any(form.value is ShapeForm.ASSUMED_SHAPE for form in shape.form.cases)
+                        for shape in shape_specs
+                    )
+                    writable_flag = ref.is_write and not any(
+                        role.value.parameter
+                        for decl in b_decls
+                        for role in decl.role.cases
+                        if arena.satisfiable(arena.and_(tguard, role.guard)) is not Proof.NO
+                    )
                 dims: tuple[DimensionPlan, ...] = ()
                 comp_path: tuple[EntityID, ...] = ()
                 if ref_tag in ("MemberAccess", "MemberArrayRef"):
@@ -300,36 +348,60 @@ class OperationPlanPass(Pass):
 
             if not kind_cases:
                 continue
-            plan = AccessPlan(
-                plan_id=plan_id,
-                entity=eid_gv,
-                guard=ref.guard,
-                kind=make_guarded_value(
-                    arena, ref.guard, tuple(kind_cases),
-                    kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(plan_id,),
-                ),
-                component_path=make_guarded_value(
-                    arena, ref.guard, tuple(comp_path_cases),
-                    kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(plan_id,),
-                ),
-                rank=make_guarded_value(
-                    arena, ref.guard, tuple(rank_cases),
-                    kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(plan_id,),
-                ),
-                dimensions=make_guarded_value(
-                    arena, ref.guard, tuple(dims_cases),
-                    kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(plan_id,),
-                ),
-                descriptor=make_guarded_value(
-                    arena, ref.guard, tuple(desc_cases),
-                    kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(plan_id,),
-                ),
-                writable=make_guarded_value(
-                    arena, ref.guard, tuple(writ_cases),
-                    kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(plan_id,),
-                ),
-                aliases=(),
-            )
+            if len(kind_cases) == 1 and kind_cases[0].guard == ref.guard:
+                plan_ev = (
+                    CoverageEvidence(
+                        kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                        claim=CoverageClaim.DOMAIN_COVERED_BY_CASES,
+                        domain=ref.guard,
+                        covered_domain=ref.guard,
+                        input_ids=(plan_id,),
+                        result=CoverageState.RESOLVED,
+                    ),
+                )
+                plan = AccessPlan(
+                    plan_id=plan_id,
+                    entity=eid_gv,
+                    guard=ref.guard,
+                    kind=GuardedValue(ref.guard, (kind_cases[0],), false_guard, false_guard, false_guard, plan_ev),
+                    component_path=GuardedValue(ref.guard, (comp_path_cases[0],), false_guard, false_guard, false_guard, plan_ev),
+                    rank=GuardedValue(ref.guard, (rank_cases[0],), false_guard, false_guard, false_guard, plan_ev),
+                    dimensions=GuardedValue(ref.guard, (dims_cases[0],), false_guard, false_guard, false_guard, plan_ev),
+                    descriptor=GuardedValue(ref.guard, (desc_cases[0],), false_guard, false_guard, false_guard, plan_ev),
+                    writable=GuardedValue(ref.guard, (writ_cases[0],), false_guard, false_guard, false_guard, plan_ev),
+                    aliases=(),
+                )
+            else:
+                plan = AccessPlan(
+                    plan_id=plan_id,
+                    entity=eid_gv,
+                    guard=ref.guard,
+                    kind=make_guarded_value(
+                        arena, ref.guard, tuple(kind_cases),
+                        kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(plan_id,),
+                    ),
+                    component_path=make_guarded_value(
+                        arena, ref.guard, tuple(comp_path_cases),
+                        kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(plan_id,),
+                    ),
+                    rank=make_guarded_value(
+                        arena, ref.guard, tuple(rank_cases),
+                        kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(plan_id,),
+                    ),
+                    dimensions=make_guarded_value(
+                        arena, ref.guard, tuple(dims_cases),
+                        kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(plan_id,),
+                    ),
+                    descriptor=make_guarded_value(
+                        arena, ref.guard, tuple(desc_cases),
+                        kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(plan_id,),
+                    ),
+                    writable=make_guarded_value(
+                        arena, ref.guard, tuple(writ_cases),
+                        kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(plan_id,),
+                    ),
+                    aliases=(),
+                )
             builder.add_operation(plan_id, plan)
             op_index[plan_id] = plan
 
@@ -600,6 +672,7 @@ class OperationPlanPass(Pass):
                 builder.add_procedure_plan(ent_proc_id, ent_plan)
                 builder.associate_node_record(ent.node_id, ent_proc_id)
 
+        stmt_func_plans_by_key: dict[tuple[ScopeID, str], StatementFunctionPlan] = {}
         for sf in builder.stmt_funcs():
             result_decls = builder.bound_declarations(sf.entity_id)
             dummy_decls = [builder.bound_declarations(entity) for entity in sf.dummy_entities]
@@ -614,6 +687,7 @@ class OperationPlanPass(Pass):
                 result_decls[0].type)
             builder.add_operation(sf_id, sf_plan)
             builder.associate_node_record(sf.stmt_node_id, sf_id)
+            stmt_func_plans_by_key[(sf.scope_id, builder.entity_name(sf.entity_id).lower())] = sf_plan
 
         call_plans: dict[PlanID, CallPlan] = {}
         pending_call_plans: list[tuple[PlanID, CallPlan, NodeID]] = []
@@ -678,39 +752,38 @@ class OperationPlanPass(Pass):
             return ProcedureActualInfo(
                 ProcedureActualKind.EXTERNAL_PROCEDURE, act_eid, p_sym, not same_file_defined,
             )
-        references = dict(builder.references())
 
         def source_actuals(node_id: NodeID) -> list[SourceActual]:
             result: list[SourceActual] = []
-            def collect(item: object) -> None:
+            stack: list[object] = list(reversed(source_field(builder.source_node(node_id), "actuals")))
+            while stack:
+                item = stack.pop()
                 if isinstance(item, SourceActual):
                     result.append(item)
                 elif isinstance(item, SourceSequenceValue):
-                    for child in item.items:
-                        collect(child)
-            for item in source_field(builder.source_node(node_id), "actuals"):
-                collect(item)
+                    stack.extend(reversed(item.items))
             return result
 
         def alternate_labels(node_id: NodeID) -> tuple[int, ...]:
             labels: list[int] = []
-            def collect(item: object) -> None:
+            stack: list[object] = list(reversed(source_field(builder.source_node(node_id), "alternate_return_labels")))
+            while stack:
+                item = stack.pop()
                 if isinstance(item, SourceScalarValue) and isinstance(item.value, int):
                     labels.append(item.value)
                 elif isinstance(item, SourceSequenceValue):
-                    for child in item.items:
-                        collect(child)
-            for item in source_field(builder.source_node(node_id), "alternate_return_labels"):
-                collect(item)
+                    stack.extend(reversed(item.items))
             return tuple(labels)
 
         construct_assoc_names_by_origin: dict[object, set[str]] = {}
         _seen_assoc_walk: set[NodeID] = set()
-
-        def _collect_assoc_names(val: object) -> None:
+        _assoc_stack: list[object] = [SourceChild(node_id=_u.unit_node_id) for _u in builder.units()]
+        _skip_leaf_types = (SourceScalarValue, NoSourceValue, SourceNameSyntax, SourceLiteralKindSyntax, SourceTokenSlice)
+        while _assoc_stack:
+            val = _assoc_stack.pop()
             if isinstance(val, SourceChild):
                 if val.node_id in _seen_assoc_walk or not builder.has_source_node(val.node_id):
-                    return
+                    continue
                 _seen_assoc_walk.add(val.node_id)
                 _sn = builder.source_node(val.node_id)
                 _sp = _sn.node_id.structural_path
@@ -727,36 +800,39 @@ class OperationPlanPass(Pass):
                                 construct_assoc_names_by_origin.setdefault(_sn.node_id.origin.file_id, set()).add(_an)
                 for _fld in _sn.fields:
                     for _it in _fld.items:
-                        _collect_assoc_names(_it)
-            elif hasattr(val, "source_order"):
-                for _bi in getattr(val, "source_order"):
-                    if hasattr(_bi, "child"):
-                        _collect_assoc_names(getattr(_bi, "child"))
+                        if type(_it) not in _skip_leaf_types:
+                            _assoc_stack.append(_it)
             elif isinstance(val, SourceSequenceValue):
                 for _it in val.items:
-                    _collect_assoc_names(_it)
+                    if type(_it) not in _skip_leaf_types:
+                        _assoc_stack.append(_it)
+            elif isinstance(val, SourceUnitBodySyntax):
+                for _bi in val.source_order:
+                    _assoc_stack.append(_bi.child)
             elif isinstance(val, SourceChoice):
                 for _alt in val.alternatives:
                     for _it in _alt.items:
-                        _collect_assoc_names(_it)
+                        if type(_it) not in _skip_leaf_types:
+                            _assoc_stack.append(_it)
             elif isinstance(val, SourceFieldValueChoice):
                 for _valt in val.alternatives:
-                    _collect_assoc_names(_valt.value)
-            elif hasattr(val, "entries") and isinstance(getattr(val, "entries"), tuple):
-                for _ent in getattr(val, "entries"):
-                    if hasattr(_ent, "value"):
-                        _collect_assoc_names(getattr(_ent, "value"))
+                    _assoc_stack.append(_valt.value)
+            elif isinstance(val, SourceMappingValue):
+                for _ent in val.entries:
+                    if type(_ent.value) not in _skip_leaf_types:
+                        _assoc_stack.append(_ent.value)
 
-        for _u in builder.units():
-            _collect_assoc_names(SourceChild(node_id=_u.unit_node_id))
+        invalid_subdomains_by_node: dict[NodeID, list[GuardID]] = {}
+        for _inv_rec in builder.invalid_subdomains():
+            if _inv_rec.status is ConfigDomainStatus.SOURCE_INVALID:
+                invalid_subdomains_by_node.setdefault(_inv_rec.node_id, []).append(_inv_rec.guard)
+        entry_proc_by_name: dict[str, EntityID] = {}
+        for _cand_u in builder.units():
+            for _cand_e in _cand_u.entries:
+                entry_proc_by_name.setdefault(_cand_e.name, _cand_e.proc_entity_id)
 
         for call in builder.calls():
-            inv_call_guards = [
-                rec.guard
-                for rec in builder.invalid_subdomains()
-                if rec.node_id == call.node_id
-                and rec.status is ConfigDomainStatus.SOURCE_INVALID
-            ]
+            inv_call_guards = invalid_subdomains_by_node.get(call.node_id, ())
             if inv_call_guards:
                 inv_union = arena.or_(*inv_call_guards)
                 if arena.implies(call.guard, inv_union) is Proof.YES:
@@ -770,10 +846,7 @@ class OperationPlanPass(Pass):
             call_id = PlanID(OperationID(call.node_id, OperationKind.CALL, 0), PlanFamily.CALL)
             source = builder.source_node(call.node_id)
             actuals = source_actuals(call.node_id)
-            sf_target = next((plan for _, plan in builder.operations()
-                              if isinstance(plan, StatementFunctionPlan)
-                              and plan.owner == call.scope_id
-                              and builder.entity_name(plan.entity).lower() == call.callee_name), None)
+            sf_target = stmt_func_plans_by_key.get((call.scope_id, call.callee_name))
             procedure: ProcedurePlan | None = None
             proc_candidates: list[tuple[GuardID, ProcedurePlan]] = []
             iface_proc: CollectedInterfaceProcedure | None = None
@@ -798,7 +871,6 @@ class OperationPlanPass(Pass):
                         procedure = builder.procedure_plan_for_scope(target_unit.unit_scope)
                 else:
                     res = builder.resolve_name_in_scope(call.scope_id, call.callee_name, call.guard)
-                    proc_plans_by_eid = {p.procedure: p for p in builder.procedure_plans()}
                     for rc in res.cases:
                         if rc.entity_id in proc_plans_by_eid:
                             cand_p = proc_plans_by_eid[rc.entity_id]
@@ -812,13 +884,9 @@ class OperationPlanPass(Pass):
                         if target_unit is not None:
                             procedure = builder.procedure_plan_for_scope(target_unit.unit_scope)
                     if procedure is None:
-                        for cand_u in builder.units():
-                            for cand_e in cand_u.entries:
-                                if cand_e.name == call.callee_name.lower():
-                                    procedure = proc_plans_by_eid.get(cand_e.proc_entity_id)
-                                    break
-                            if procedure is not None:
-                                break
+                        entry_eid = entry_proc_by_name.get(call.callee_name.lower())
+                        if entry_eid is not None:
+                            procedure = proc_plans_by_eid.get(entry_eid)
                     if procedure is None:
                         iface_proc = builder.find_interface_proc(call.scope_id, call.callee_name)
                         if iface_proc is None:
@@ -1564,38 +1632,40 @@ class OperationPlanPass(Pass):
         unit_scope_by_node = {u.unit_node_id: u.unit_scope for u in builder.units()}
         node_to_unit_scope: dict[NodeID, ScopeID] = {}
 
-        def _index_unit_nodes(val: object, cur_scope: ScopeID) -> None:
+        _idx_stack: list[tuple[object, ScopeID]] = [
+            (SourceChild(node_id=_u.unit_node_id), _u.unit_scope)
+            for _u in builder.units()
+            if _u.unit_node_id not in node_to_unit_scope
+        ]
+        while _idx_stack:
+            val, cur_scope = _idx_stack.pop()
             if isinstance(val, SourceChild):
                 if not builder.has_source_node(val.node_id):
-                    return
+                    continue
                 next_scope = unit_scope_by_node.get(val.node_id, cur_scope)
                 node_to_unit_scope[val.node_id] = next_scope
                 _sn = builder.source_node(val.node_id)
                 for _fld in _sn.fields:
                     for _it in _fld.items:
-                        _index_unit_nodes(_it, next_scope)
+                        _idx_stack.append((_it, next_scope))
             elif hasattr(val, "source_order"):
                 for _bi in getattr(val, "source_order"):
                     if hasattr(_bi, "child"):
-                        _index_unit_nodes(getattr(_bi, "child"), cur_scope)
+                        _idx_stack.append((getattr(_bi, "child"), cur_scope))
             elif isinstance(val, SourceSequenceValue):
                 for _it in val.items:
-                    _index_unit_nodes(_it, cur_scope)
+                    _idx_stack.append((_it, cur_scope))
             elif isinstance(val, SourceChoice):
                 for _alt in val.alternatives:
                     for _it in _alt.items:
-                        _index_unit_nodes(_it, cur_scope)
+                        _idx_stack.append((_it, cur_scope))
             elif isinstance(val, SourceFieldValueChoice):
                 for _valt in val.alternatives:
-                    _index_unit_nodes(_valt.value, cur_scope)
+                    _idx_stack.append((_valt.value, cur_scope))
             elif hasattr(val, "entries") and isinstance(getattr(val, "entries"), tuple):
                 for _ent in getattr(val, "entries"):
                     if hasattr(_ent, "value"):
-                        _index_unit_nodes(getattr(_ent, "value"), cur_scope)
-
-        for _u in builder.units():
-            if _u.unit_node_id not in node_to_unit_scope:
-                _index_unit_nodes(SourceChild(node_id=_u.unit_node_id), _u.unit_scope)
+                        _idx_stack.append((getattr(_ent, "value"), cur_scope))
 
         for nid, tgv in expr_type_map.items():
             if nid in call_plan_nodes or not builder.has_source_node(nid):
@@ -1702,6 +1772,13 @@ class OperationPlanPass(Pass):
                 builder.add_operation(ic_plan_id, ic_plan)
                 builder.associate_node_record(nid, ic_plan_id)
                 op_index[ic_plan_id] = ic_plan
+
+        user_call_nodes_by_scope: dict[ScopeID, set[NodeID]] = {}
+        for _c in builder.calls():
+            if not _c.is_subroutine_call:
+                _rp = builder.resolve_contained_or_external_procedure(_c.scope_id, _c.callee_name)
+                if _rp is not None and _rp.proc_entity_id is not None:
+                    user_call_nodes_by_scope.setdefault(_c.scope_id, set()).add(_c.node_id)
 
         for unit in builder.units():
             if builder.is_external_file(unit.unit_node_id.origin.file_id):
@@ -1815,16 +1892,7 @@ class OperationPlanPass(Pass):
                                     )
                                     break
 
-                user_call_nodes = {
-                    c.node_id
-                    for c in builder.calls()
-                    if not c.is_subroutine_call
-                    and c.scope_id == unit.unit_scope
-                    and (
-                        (rp := builder.resolve_contained_or_external_procedure(c.scope_id, c.callee_name)) is not None
-                        and rp.proc_entity_id is not None
-                    )
-                }
+                user_call_nodes = user_call_nodes_by_scope.get(unit.unit_scope, set())
 
                 def _has_user_proc_call(root_nid: NodeID) -> bool:
                     stack = [root_nid]

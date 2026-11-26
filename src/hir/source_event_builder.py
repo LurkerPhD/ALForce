@@ -256,23 +256,29 @@ def _line_tokens(
     line_text: str, file_id: FileID, expansion: ExpansionID,
     line_number: int, epoch: MacroEpochID, *, allow_comment_coalesce: bool,
     prev_continued: bool = False,
+    fixed_form: bool = False,
 ) -> tuple[SourceToken, ...]:
     if allow_comment_coalesce:
         body = line_text.rstrip("\r\n")
         stripped = body.lstrip()
         is_pure_bang = stripped.startswith("!") and _BANG_DIRECTIVE.match(stripped) is None
         is_col1_star = (
-            not prev_continued
+            (fixed_form or not prev_continued)
             and body.startswith("*")
             and not body.startswith("*$")
         )
         is_col1_c = (
-            not prev_continued
-            and len(body) >= 1
+            len(body) >= 1
             and body[0] in ("c", "C")
             and (
-                len(body) == 1
-                or (body[1] in " \t-*=!+#/" and _C_CODE_LINE.match(body) is None)
+                (fixed_form and body[:2] not in ("c$", "C$"))
+                or (
+                    not prev_continued
+                    and (
+                        len(body) == 1
+                        or (body[1] in " \t-*=!+#/" and _C_CODE_LINE.match(body) is None)
+                    )
+                )
             )
         )
         if is_pure_bang or is_col1_star or is_col1_c:
@@ -559,6 +565,7 @@ class _RecursiveEventScan:
         candidate_universe_complete: bool,
         candidate_sets: tuple[ExternalMacroCandidateSet, ...],
         arena: GuardArena,
+        fixed_form: bool | None = None,
     ) -> None:
         self.include_resolver = include_resolver
         self.source_loader = source_loader
@@ -566,6 +573,7 @@ class _RecursiveEventScan:
         self.candidate_universe_complete = candidate_universe_complete
         self.candidate_sets = candidate_sets
         self.arena = arena
+        self.fixed_form = fixed_form
         self.epoch: MacroEpochID | None = None
         self.environment_origin: OriginID | None = None
         self.macro_slots: dict[str, tuple[GuardedMacroBinding, ...]] = {}
@@ -633,8 +641,13 @@ class _RecursiveEventScan:
             ))
 
         prev_continued = False
+        in_fixed = self.fixed_form is True
         for line_number, line in enumerate(lines, 1):
             body = line.rstrip("\r\n")
+            if in_fixed:
+                sf_match = _SOURCE_FORM_DIRECTIVE.match(body)
+                if sf_match and sf_match.group(1).lower() == "free":
+                    in_fixed = False
             origin = _origin(file_id, expansion, line_number, 1,
                              max(1, len(body) + 1))
             record.origins.append(origin)
@@ -796,10 +809,12 @@ class _RecursiveEventScan:
                     line, file_id, expansion, line_number, self.epoch,
                     allow_comment_coalesce=(not self.macro_slots),
                     prev_continued=prev_continued,
+                    fixed_form=in_fixed,
                 )),
             ))
             stripped_body = body.strip()
-            if stripped_body and not stripped_body.startswith("!"):
+            if (stripped_body and not stripped_body.startswith("!")
+                    and not (in_fixed and body[:1] in ("c", "C", "*"))):
                 prev_continued = stripped_body.endswith("&")
 
         if len(self.frames) > conditional_entry_depth:
@@ -1031,6 +1046,7 @@ def build_source_event_bundle(
     guard_arena: GuardArena | None = None,
     external_macro_candidate_universe_complete: bool = False,
     external_macro_candidate_sets: tuple[ExternalMacroCandidateSet, ...] = (),
+    fixed_form: bool | None = None,
 ) -> SourceEventBundle:
     arena = guard_arena or GuardArena()
     root_file_id = _file_id(source_path)
@@ -1040,7 +1056,7 @@ def build_source_event_bundle(
     state = _RecursiveEventScan(
         include_resolver, source_loader, external_macro_candidates,
         external_macro_candidate_universe_complete,
-        candidate_sets, arena)
+        candidate_sets, arena, fixed_form=fixed_form)
     root_expansion = ExpansionID(None, ("root", *root_file_id.key), 0)
     state.scan(source_text, source_path, root_expansion, root=True)
     if state.frames:
@@ -1137,12 +1153,49 @@ def token_dag_from_source_file(
                        if fixed_form is None else fixed_form)
     items = _normalize_expanded_source_items(
         items, arena, fixed_form=effective_fixed, fc=fc, fpp=fpp)
-    return SourceTokenDAG(
+    dag = SourceTokenDAG(
         source_file.source_id, items, (), arena.snapshot(),
         _event_file_bundle(source_file), SourceNormalizationConfig(
             SourceTokenProducerKind.DIRECT_FILE,
             SourceForm.FIXED if effective_fixed else SourceForm.FREE, fc, fpp),
         (), source_file.epoch_ids)
+    from src.hir.source_macro_provenance import _register_attested_dag
+    _register_attested_dag(dag)
+    return dag
+
+
+def _flatten_bundle_events(
+    file_id: FileID,
+    expansion: ExpansionID | None,
+    files: dict[FileID, SourceFile],
+    flattened: list[SourceEvent | _IncludeBoundary],
+) -> None:
+    source_file = files.get(file_id)
+    if source_file is None:
+        return
+    events = source_file.events
+    skipped_origins: set[OriginID] = set()
+    for event in events:
+        if expansion is not None and event.origin.expansion_id != expansion:
+            continue
+        if event.origin in skipped_origins:
+            skipped_origins.discard(event.origin)
+            continue
+        if isinstance(event.payload, SourceIncludeEvent):
+            skipped_origins.add(event.origin)
+            boundary = _IncludeBoundary(
+                True, event.origin, event.payload.included_file,
+                event.payload.expansion_id, event.payload.kind,
+                event.guard)
+            if event.payload.included_file in files:
+                flattened.append(boundary)
+            _flatten_bundle_events(
+                event.payload.included_file, event.payload.expansion_id,
+                files, flattened)
+            if event.payload.included_file in files:
+                flattened.append(replace(boundary, entering=False))
+            continue
+        flattened.append(event)
 
 
 def token_dag_from_source_bundle(
@@ -1156,39 +1209,15 @@ def token_dag_from_source_bundle(
         SourceTokenProducerKind.EXPANDED_BUNDLE,
         SourceForm.FIXED if effective_fixed else SourceForm.FREE, fc, fpp)
     if not bundle.files:
-        return SourceTokenDAG(bundle.source_id, (), (), bundle.guard_domain, bundle,
-                              normalization)
+        dag = SourceTokenDAG(bundle.source_id, (), (), bundle.guard_domain, bundle,
+                             normalization)
+        from src.hir.source_macro_provenance import _register_attested_dag
+        _register_attested_dag(dag)
+        return dag
     arena = GuardArena.from_snapshot(bundle.guard_domain)
     files = {source_file.file_id: source_file for source_file in bundle.files}
     flattened: list[SourceEvent | _IncludeBoundary] = []
-
-    def visit(file_id: FileID, expansion: ExpansionID | None = None) -> None:
-        source_file = files.get(file_id)
-        if source_file is None:
-            return
-        events = source_file.events
-        skipped_origins: set[OriginID] = set()
-        for event in events:
-            if expansion is not None and event.origin.expansion_id != expansion:
-                continue
-            if event.origin in skipped_origins:
-                skipped_origins.discard(event.origin)
-                continue
-            if isinstance(event.payload, SourceIncludeEvent):
-                skipped_origins.add(event.origin)
-                boundary = _IncludeBoundary(
-                    True, event.origin, event.payload.included_file,
-                        event.payload.expansion_id, event.payload.kind,
-                        event.guard)
-                if event.payload.included_file in files:
-                    flattened.append(boundary)
-                visit(event.payload.included_file, event.payload.expansion_id)
-                if event.payload.included_file in files:
-                    flattened.append(replace(boundary, entering=False))
-                continue
-            flattened.append(event)
-
-    visit(bundle.files[0].file_id)
+    _flatten_bundle_events(bundle.files[0].file_id, None, files, flattened)
     snapshots = SourceMacroEnvironmentIndex(bundle.macro_epochs)
     environment = next((event.payload for event in bundle.files[0].events
                         if isinstance(event.payload, SourceMacroEnvironmentEvent)), None)
@@ -1204,9 +1233,12 @@ def token_dag_from_source_bundle(
         candidate_universe_complete, arena, invocations)
     items = _normalize_expanded_source_items(
         items, arena, fixed_form=effective_fixed, fc=fc, fpp=fpp)
-    return SourceTokenDAG(bundle.source_id, items, tuple(diagnostics),
-                          arena.snapshot(), bundle, normalization, tuple(invocations),
-                          tuple(snapshot.epoch_id for snapshot in bundle.macro_epochs))
+    dag = SourceTokenDAG(bundle.source_id, items, tuple(diagnostics),
+                         arena.snapshot(), bundle, normalization, tuple(invocations),
+                         tuple(snapshot.epoch_id for snapshot in bundle.macro_epochs))
+    from src.hir.source_macro_provenance import _register_attested_dag
+    _register_attested_dag(dag)
+    return dag
 
 
 def _source_file_uses_fixed_form(source_file: SourceFile) -> bool:
@@ -1292,11 +1324,18 @@ def _normalize_expanded_source_items(
         mapped = line.character_sources
         fallback = next((source for source in mapped if source is not None), None)
         result: list[SourceItem] = []
+        last_run_tok: SourceToken | None = None
+        last_run_start = 0
+        last_run_scanned_end = 0
         for spelling, start, end in _lexemes(line.text):
             contributors: list[SourceToken] = []
+            last_src: SourceToken | None = None
             for source in mapped[start - 1:end - 1]:
                 source = source or fallback
-                if source is not None and all(
+                if source is None or source is last_src:
+                    continue
+                last_src = source
+                if all(
                     source.origin != previous.origin
                     or source.macro_epoch != previous.macro_epoch
                     for previous in contributors
@@ -1309,10 +1348,18 @@ def _normalize_expanded_source_items(
                 orig = src_tok.origin
                 cspan = orig.source_span
                 if cspan.start_line == cspan.end_line and len(src_tok.spelling) > len(spelling):
-                    run_start = start - 1
-                    while run_start > 0 and mapped[run_start - 1] is src_tok:
-                        run_start -= 1
-                    rel_start = (start - 1) - run_start
+                    s0 = start - 1
+                    if (src_tok is last_run_tok and last_run_start <= s0
+                            and all(mapped[k] is src_tok for k in range(last_run_scanned_end, s0))):
+                        run_start = last_run_start
+                    else:
+                        run_start = s0
+                        while run_start > 0 and mapped[run_start - 1] is src_tok:
+                            run_start -= 1
+                    last_run_tok = src_tok
+                    last_run_start = run_start
+                    last_run_scanned_end = end - 1
+                    rel_start = s0 - run_start
                     if src_tok.spelling[rel_start:rel_start + len(spelling)] == spelling:
                         sub_origin = OriginID(
                             orig.file_id,
@@ -2151,6 +2198,125 @@ def macro_binding_replacement(
     return _MacroBindingReplacement(replacement, consumed, diagnostic)
 
 
+def _expand_macro_tokens_rec(
+    items: tuple[SourceToken, ...],
+    stack: tuple[str, ...],
+    active_guard: GuardID,
+    depth: int,
+    scan_context: SourceMacroInvocationRoot | MacroExpansionArmID,
+    offset: int,
+    snapshot: SourceMacroEnvironmentIndex,
+    diagnostics: list[SourceMacroCandidateDiagnostic] | None,
+    candidate_names: set[str],
+    candidate_universe_complete: bool,
+    arena: GuardArena,
+    invocations: list[SourceMacroInvocation] | None,
+    context: SourceMacroInvocationRoot | MacroExpansionArmID,
+) -> tuple[SourceItem, ...]:
+    if depth > 128:
+        if diagnostics is not None and items:
+            diagnostics.append(SourceMacroCandidateDiagnostic(
+                items[0].origin, active_guard, stack[-1] if stack else "",
+                "SOURCE_MACRO_EXPANSION_DEPTH",
+                "macro rescan exceeded the bounded expansion depth"))
+        return items
+    for index, token in enumerate(items):
+        sp = token.spelling
+        if not sp or not (sp[0].isalpha() or sp[0] == "_") or _IDENT_RE.fullmatch(sp) is None:
+            continue
+        bindings = snapshot.lookup(token.macro_epoch, token.spelling)
+        if not bindings:
+            if (not candidate_universe_complete
+                    and _is_declaration_prefix_macro(items, index)
+                    and diagnostics is not None):
+                diagnostic = SourceMacroCandidateDiagnostic(
+                    token.origin, active_guard, token.spelling,
+                    "SOURCE_MACRO_CANDIDATE_INPUT_MISSING",
+                    "an identifier occupies a declaration-prefix macro position, but the external macro candidate universe is absent or incomplete",
+                )
+                if diagnostic not in diagnostics:
+                    diagnostics.append(diagnostic)
+            continue
+        if token.spelling in stack:
+            if diagnostics is not None:
+                diagnostics.append(SourceMacroCandidateDiagnostic(
+                    token.origin, active_guard, token.spelling,
+                    "SOURCE_MACRO_RECURSIVE_EXPANSION",
+                    "recursive macro token is disabled by the expansion stack and remains unexpanded"))
+            continue
+        alternatives: list[tuple[SourceAlternative, int]] = []
+        for ordinal, binding in enumerate(bindings):
+            branch_guard = arena.and_(active_guard, binding.guard)
+            if arena.satisfiable(branch_guard) is Proof.NO:
+                continue
+            value = binding.value
+            projected = macro_binding_replacement(items, index, value, ordinal)
+            if projected is None:
+                continue
+            if not alternatives and invocations is not None:
+                invocation = SourceMacroInvocation(
+                    token.origin, token.spelling, scan_context, offset + index)
+                invocations.append(invocation)
+            replacement, consumed = projected.tokens, projected.consumed
+            if projected.diagnostic[0] and diagnostics is not None:
+                diagnostics.append(SourceMacroCandidateDiagnostic(
+                    token.origin, branch_guard, token.spelling,
+                    *projected.diagnostic))
+            if (isinstance(value, UnknownMacroValue)
+                    and token.spelling in candidate_names
+                    and not candidate_universe_complete
+                    and diagnostics is not None):
+                diagnostic = SourceMacroCandidateDiagnostic(
+                    token.origin, branch_guard, token.spelling,
+                    "SOURCE_MACRO_CANDIDATES_INCOMPLETE",
+                    "compile metadata lists candidate definitions but does not declare a complete macro universe")
+                if diagnostic not in diagnostics:
+                    diagnostics.append(diagnostic)
+            if isinstance(value, (
+                    UndefinedMacroValue, ExternalMacroUndefinedValue,
+                    UnknownMacroValue)):
+                nested_replacement: tuple[SourceItem, ...] = replacement
+            else:
+                nested_replacement = _expand_macro_tokens_rec(
+                    replacement, (*stack, token.spelling), branch_guard,
+                    depth + 1, MacroExpansionArmID(
+                        token.origin, token.macro_epoch, token.spelling, ordinal),
+                    0, snapshot, diagnostics, candidate_names,
+                    candidate_universe_complete, arena, invocations, context)
+            alternatives.append((SourceAlternative(
+                MacroExpansionArmID(
+                    token.origin, token.macro_epoch, token.spelling, ordinal),
+                branch_guard, nested_replacement), consumed))
+        if not alternatives:
+            continue
+        continuation_position = max(consumed for _alternative, consumed in alternatives)
+        completed_alternatives = tuple(
+            SourceAlternative(
+                alternative.arm_id,
+                alternative.guard,
+                (*alternative.items,
+                 *items[consumed:continuation_position]),
+            )
+            for alternative, consumed in alternatives
+        )
+        suffix = _expand_macro_tokens_rec(
+            tuple(items[continuation_position:]), stack,
+            active_guard, depth + 1, scan_context,
+            offset + continuation_position,
+            snapshot, diagnostics, candidate_names,
+            candidate_universe_complete, arena, invocations, context)
+        if (len(completed_alternatives) == 1
+                and completed_alternatives[0].guard == active_guard):
+            return (*items[:index], *completed_alternatives[0].items, *suffix)
+        choice = SourceChoice(
+            completed_alternatives,
+            macro_expansion_choice_key(token.origin, token.spelling),
+            arena.or_(*(alternative.guard
+                        for alternative in completed_alternatives)))
+        return (*items[:index], choice, *suffix)
+    return items
+
+
 def _expand_macro_tokens(
     tokens: tuple[SourceToken, ...], guard: GuardID,
     snapshot: SourceMacroEnvironmentIndex | None,
@@ -2166,116 +2332,13 @@ def _expand_macro_tokens(
         return tokens
     if arena is None:
         raise ValueError("macro expansion requires the token-DAG GuardArena")
-    candidate_names = candidate_names or set()
-
-
-    def expand(items: tuple[SourceToken, ...], stack: tuple[str, ...],
-               active_guard: GuardID, depth: int,
-               scan_context: SourceMacroInvocationRoot | MacroExpansionArmID,
-               offset: int = 0) -> tuple[SourceItem, ...]:
-        if depth > 128:
-            if diagnostics is not None and items:
-                diagnostics.append(SourceMacroCandidateDiagnostic(
-                    items[0].origin, active_guard, stack[-1] if stack else "",
-                    "SOURCE_MACRO_EXPANSION_DEPTH",
-                    "macro rescan exceeded the bounded expansion depth"))
-            return items
-        for index, token in enumerate(items):
-            sp = token.spelling
-            if not sp or not (sp[0].isalpha() or sp[0] == "_") or _IDENT_RE.fullmatch(sp) is None:
-                continue
-            bindings = snapshot.lookup(token.macro_epoch, token.spelling)
-            if not bindings:
-                if (not candidate_universe_complete
-                        and _is_declaration_prefix_macro(items, index)
-                        and diagnostics is not None):
-                    diagnostic = SourceMacroCandidateDiagnostic(
-                        token.origin, active_guard, token.spelling,
-                        "SOURCE_MACRO_CANDIDATE_INPUT_MISSING",
-                        "an identifier occupies a declaration-prefix macro position, but the external macro candidate universe is absent or incomplete",
-                    )
-                    if diagnostic not in diagnostics:
-                        diagnostics.append(diagnostic)
-                continue
-            if token.spelling in stack:
-                if diagnostics is not None:
-                    diagnostics.append(SourceMacroCandidateDiagnostic(
-                        token.origin, active_guard, token.spelling,
-                        "SOURCE_MACRO_RECURSIVE_EXPANSION",
-                        "recursive macro token is disabled by the expansion stack and remains unexpanded"))
-                continue
-            alternatives: list[tuple[SourceAlternative, int]] = []
-            for ordinal, binding in enumerate(bindings):
-                branch_guard = arena.and_(active_guard, binding.guard)
-                if arena.satisfiable(branch_guard) is Proof.NO:
-                    continue
-                value = binding.value
-                projected = macro_binding_replacement(items, index, value, ordinal)
-                if projected is None:
-                    continue
-                if not alternatives and invocations is not None:
-                    if context is None:
-                        raise ValueError("macro invocation has no source context")
-                    invocation = SourceMacroInvocation(
-                        token.origin, token.spelling, scan_context, offset + index)
-                    invocations.append(invocation)
-                replacement, consumed = projected.tokens, projected.consumed
-                if projected.diagnostic[0] and diagnostics is not None:
-                    diagnostics.append(SourceMacroCandidateDiagnostic(
-                        token.origin, branch_guard, token.spelling,
-                        *projected.diagnostic))
-                if (isinstance(value, UnknownMacroValue)
-                        and token.spelling in candidate_names
-                        and not candidate_universe_complete
-                        and diagnostics is not None):
-                    diagnostic = SourceMacroCandidateDiagnostic(
-                        token.origin, branch_guard, token.spelling,
-                        "SOURCE_MACRO_CANDIDATES_INCOMPLETE",
-                        "compile metadata lists candidate definitions but does not declare a complete macro universe")
-                    if diagnostic not in diagnostics:
-                        diagnostics.append(diagnostic)
-                if isinstance(value, (
-                        UndefinedMacroValue, ExternalMacroUndefinedValue,
-                        UnknownMacroValue)):
-                    nested_replacement: tuple[SourceItem, ...] = replacement
-                else:
-                    nested_replacement = expand(
-                        replacement, (*stack, token.spelling), branch_guard,
-                        depth + 1, MacroExpansionArmID(
-                            token.origin, token.macro_epoch, token.spelling, ordinal))
-                alternatives.append((SourceAlternative(
-                    MacroExpansionArmID(
-                        token.origin, token.macro_epoch, token.spelling, ordinal),
-                    branch_guard, nested_replacement), consumed))
-            if not alternatives:
-                continue
-            continuation_position = max(consumed for _alternative, consumed in alternatives)
-            completed_alternatives = tuple(
-                SourceAlternative(
-                    alternative.arm_id,
-                    alternative.guard,
-                    (*alternative.items,
-                     *items[consumed:continuation_position]),
-                )
-                for alternative, consumed in alternatives
-            )
-            suffix = expand(tuple(items[continuation_position:]), stack,
-                            active_guard, depth + 1, scan_context,
-                            offset + continuation_position)
-            if (len(completed_alternatives) == 1
-                    and completed_alternatives[0].guard == active_guard):
-                return (*items[:index], *completed_alternatives[0].items, *suffix)
-            choice = SourceChoice(
-                completed_alternatives,
-                macro_expansion_choice_key(token.origin, token.spelling),
-                arena.or_(*(alternative.guard
-                            for alternative in completed_alternatives)))
-            return (*items[:index], choice, *suffix)
-        return items
-
     if context is None:
         raise ValueError("macro rescan has no source event context")
-    return expand(tokens, (), guard, 0, context)
+    return _expand_macro_tokens_rec(
+        tokens, (), guard, 0, context, 0,
+        snapshot, diagnostics, candidate_names or set(),
+        candidate_universe_complete, arena, invocations, context,
+    )
 
 
 _NON_MACRO_DECLARATION_PREFIXES = frozenset({

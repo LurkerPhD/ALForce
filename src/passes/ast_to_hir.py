@@ -413,9 +413,6 @@ class FortranASTToHIRPass(Pass):
         import tempfile
         from collections import deque
         from pathlib import Path
-        from src.hir.source_program_builder import source_program_from_data
-        from src.steps.step2_preproc import _build_preproc_file_record
-        from src.steps.step3_parse import _parse_file_worker
 
         _INTRINSIC_MODS = frozenset({
             "iso_c_binding",
@@ -534,19 +531,20 @@ class FortranASTToHIRPass(Pass):
             if not fpath or fpath in parsed_files:
                 continue
             parsed_files.add(fpath)
+            from src.parser.parser import ParseError
+            from src.steps.step3_parse import parse_file_to_source_program
+
             try:
-                preproc = _build_preproc_file_record(
-                    {"id": Path(fpath).stem, "path": fpath, "flags": {}},
+                ext_prog = parse_file_to_source_program(
+                    fpath,
                     [os.path.dirname(fpath)],
                     ctx.fortran_compiler,
                 )
-                parsed = _parse_file_worker(preproc)
-            except (OSError, ValueError, RuntimeError) as exc:
+            except (OSError, ValueError, RuntimeError, ParseError) as exc:
                 self._dc.note("N004", f"Skipped external module {fpath}: {exc}")
                 continue
-            if parsed.get("status") != "ok" or "source_program" not in parsed:
+            if ext_prog is None:
                 continue
-            ext_prog = source_program_from_data(parsed["source_program"])
             ext_programs.append(ext_prog)
             for sf in ext_prog.files:
                 ext_fids.add(sf.file_id)
@@ -560,11 +558,17 @@ class FortranASTToHIRPass(Pass):
         return ext_programs, ext_paths, ext_fids
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        self._dc = DiagnosticCollector()
+        self._ctx = ctx
+        try:
+            return self._run_with_ctx(ctx, input_data)
+        finally:
+            self._ctx = None  # type: ignore[assignment]
+
+    def _run_with_ctx(self, ctx: PassContext, input_data: dict) -> PassResult:
         from src.abi.target import AbiTarget
         from src.hir.source_program_builder import source_program_from_data
 
-        self._dc = DiagnosticCollector()
-        self._ctx = ctx
         self._assoc_scopes = []
         all_units: List[HirUnit] = []
         decoded_programs: List[Any] = []
@@ -579,8 +583,20 @@ class FortranASTToHIRPass(Pass):
             if finfo.get("status") != "ok":
                 continue
             source_path = finfo.get("source_path", "")
+            fid_str = finfo.get("id", "")
+            live_prog = ctx._live_source_programs.pop(fid_str, None) if fid_str else None
+            if live_prog is not None:
+                program = live_prog
+                ctx._prevalidated_source_programs.add(id(program))
+                decoded_programs.append(program)
+                for sf in program.files:
+                    source_file_paths[sf.file_id] = source_path or (
+                        str(sf.file_id.key[0]) if sf.file_id.key else ""
+                    )
+                continue
             if "source_program" in finfo:
                 program = source_program_from_data(finfo["source_program"])
+                ctx._prevalidated_source_programs.add(id(program))
                 decoded_programs.append(program)
                 for sf in program.files:
                     source_file_paths[sf.file_id] = source_path or (
@@ -649,6 +665,8 @@ class FortranASTToHIRPass(Pass):
                 decoded_programs, source_file_paths, ctx
             )
             if ext_progs:
+                for ep in ext_progs:
+                    ctx._prevalidated_source_programs.add(id(ep))
                 decoded_programs = [*ext_progs, *decoded_programs]
                 source_file_paths.update(ext_paths)
                 ctx.external_module_file_ids = frozenset(ext_fids)

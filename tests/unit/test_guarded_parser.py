@@ -1976,7 +1976,6 @@ def test_step2_dag_is_the_step3_parser_input_and_keeps_guarded_syntax(tmp_path):
         # influence the parsed syntax.
         "preprocessed_text": "program wrong\nend program wrong\n",
         "source_token_dag": dag_data,
-        "source_event_bundle": preproc_file["source_event_bundle"],
     })
 
     assert "wrong" not in str(parsed)

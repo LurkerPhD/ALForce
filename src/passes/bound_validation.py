@@ -109,8 +109,13 @@ _FORBIDDEN_LEGACY_MODULE_PREFIXES = (
 )
 
 
+_VERIFIED_POST_SEAL_SOURCES: set[str] = set()
+
+
 def assert_no_legacy_post_seal_access(target: str) -> None:
     """Verify post-seal consumer code does not reference legacy AST/symbol-table state."""
+    if target in _VERIFIED_POST_SEAL_SOURCES:
+        return
     try:
         tree = ast.parse(target)
     except SyntaxError as exc:
@@ -140,6 +145,7 @@ def assert_no_legacy_post_seal_access(target: str) -> None:
                 raise BoundValidationError(
                     f"forbidden legacy post-seal context access: ctx.{node.attr}"
                 )
+    _VERIFIED_POST_SEAL_SOURCES.add(target)
 
 
 def validate_bound_program(
@@ -401,6 +407,9 @@ def iter_post_seal_consumer_paths(src_root: Path) -> list[Path]:
     return paths
 
 
+_VERIFIED_POST_SEAL_FILES: set[tuple[str, int, int]] = set()
+
+
 class BoundValidationPass(Pass):
     """Validate sealed BoundProgram invariants before post-seal BoundLoweringPass."""
 
@@ -425,7 +434,11 @@ class BoundValidationPass(Pass):
             repo_src = Path(__file__).resolve().parents[1]
             for rel in iter_post_seal_consumer_paths(repo_src):
                 if rel.is_file():
-                    assert_no_legacy_post_seal_access(rel.read_text(encoding="utf-8"))
+                    st = rel.stat()
+                    cache_key = (str(rel), st.st_mtime_ns, st.st_size)
+                    if cache_key not in _VERIFIED_POST_SEAL_FILES:
+                        assert_no_legacy_post_seal_access(rel.read_text(encoding="utf-8"))
+                        _VERIFIED_POST_SEAL_FILES.add(cache_key)
         except (MissingBoundRecord, BoundValidationError) as exc:
             ctx.bound_validated = False
             dc.error("E_BOUND", str(exc))

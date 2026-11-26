@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Iterable, cast
 
 from src.hir.source_macro_provenance import validate_token_dag_sequence
 from src.hir.source_model import (
@@ -30,7 +31,9 @@ from src.parser.production_cursor import (
 @dataclass(frozen=True, slots=True)
 class _MappedRun:
     text: str
-    character_sources: tuple[tuple[SourceToken, int], ...]
+    tokens: tuple[SourceToken, ...]
+    token_starts: tuple[int, ...]
+    token_ends: tuple[int, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,13 +146,22 @@ def _eof_token(dag: SourceTokenDAG, source_path: str) -> ReadToken:
 
 def _mapped_run(tokens: tuple[SourceToken, ...]) -> _MappedRun:
     chunks: list[str] = []
-    sources: list[tuple[SourceToken, int]] = []
+    tok_list: list[SourceToken] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    pos = 0
     for token in tokens:
         if type(token) is not SourceToken:
             raise TypeError("lexer run contains an unregistered source token")
-        chunks.append(token.spelling)
-        sources.extend((token, offset) for offset in range(len(token.spelling)))
-    return _MappedRun("".join(chunks), tuple(sources))
+        sp = token.spelling
+        n = len(sp)
+        chunks.append(sp)
+        if n:
+            tok_list.append(token)
+            starts.append(pos)
+            pos += n
+            ends.append(pos)
+    return _MappedRun("".join(chunks), tuple(tok_list), tuple(starts), tuple(ends))
 
 
 def _lex_run(
@@ -164,48 +176,77 @@ def _lex_run(
     if normalization.form is SourceForm.FIXED and logical_fragment:
         first = next((index for index, char in enumerate(mapped.text)
                       if char not in " \t"), None)
-        if (first is not None and first < 6 and mapped.text[first] not in "\r\n"
-                and mapped.character_sources[first][0].origin.source_span.start_column > 6):
-            # A DAG choice may split an already-normalized fixed-form logical
-            # line. Supply only the missing card prefix to the existing lexer;
-            # it is excluded from every returned source slice.
-            padding = "      "
+        if (first is not None and first < 6 and mapped.text[first] not in "\r\n"):
+            tok_i = bisect_right(mapped.token_ends, first)
+            if (tok_i < len(mapped.tokens)
+                    and mapped.tokens[tok_i].origin.source_span.start_column > 6):
+                # A DAG choice may split an already-normalized fixed-form logical
+                # line. Supply only the missing card prefix to the existing lexer;
+                # it is excluded from every returned source slice.
+                padding = "      "
+    pad_len = len(padding)
     lexer_text = padding + mapped.text
+    is_fixed = normalization.form is SourceForm.FIXED
     lexer = FortranLexer(
         lexer_text, source_path,
-        free_format=normalization.form is SourceForm.FREE)
+        free_format=not is_fixed)
     lexical_tokens = lexer.tokenize()
     line_starts = _line_starts(lexer_text)
+    fixed_indents: dict[int, int] = {}
     result: list[ReadToken] = []
     previous_end = -1
+    tok_idx = 0
+    last_fid: object = None
+    last_source_file = ""
     for token in lexical_tokens:
         if token.kind is TokenKind.EOF:
             continue
-        offsets = _token_character_offsets(
+        span_or_offsets = _token_span_or_offsets(
             token, lexer_text, line_starts,
-            fixed_form=normalization.form is SourceForm.FIXED)
-        if not offsets:
+            fixed_form=is_fixed, fixed_indents=fixed_indents)
+        if span_or_offsets is None:
             # The lexer emits an EOL for a final unterminated line as a parser
             # convenience. No source-backed token is created for that marker.
             if token.kind is TokenKind.EOL:
                 continue
             raise ValueError("lexer token has no exact source span in its normalized DAG run")
-        start, end = offsets[0], offsets[-1] + 1
-        if start < previous_end:
-            raise ValueError("lexer token spans overlap or have ambiguous source order")
-        previous_end = end
-        if any(offset < len(padding) for offset in offsets):
-            raise ValueError("lexer token overlaps the synthetic fixed-form prefix")
-        slices = _source_slices(mapped, (offset - len(padding) for offset in offsets))
+        if len(span_or_offsets) == 2 and type(span_or_offsets[0]) is bool:
+            start, end = cast(tuple[bool, tuple[int, int]], span_or_offsets)[1]
+            if start < previous_end:
+                raise ValueError("lexer token spans overlap or have ambiguous source order")
+            previous_end = end
+            if start < pad_len:
+                raise ValueError("lexer token overlaps the synthetic fixed-form prefix")
+            slices, tok_idx = _source_slices_range(
+                mapped, start - pad_len, end - pad_len, tok_idx)
+        else:
+            offsets = cast(tuple[int, ...], span_or_offsets)
+            if not offsets:
+                if token.kind is TokenKind.EOL:
+                    continue
+                raise ValueError("lexer token has no exact source span in its normalized DAG run")
+            start, end = offsets[0], offsets[-1] + 1
+            if start < previous_end:
+                raise ValueError("lexer token spans overlap or have ambiguous source order")
+            previous_end = end
+            if any(offset < pad_len for offset in offsets):
+                raise ValueError("lexer token overlaps the synthetic fixed-form prefix")
+            slices = _source_slices(mapped, (offset - pad_len for offset in offsets))
         if not slices:
             raise ValueError("lexer token has no mapped original source slices")
-        lexeme = "".join(part.spelling for part in slices)
+        lexeme = slices[0].spelling if len(slices) == 1 else "".join(part.spelling for part in slices)
         first_source = slices[0].token
         span = first_source.origin.source_span
-        source_file_key = first_source.origin.file_id.key[0]
-        if not isinstance(source_file_key, str):
-            raise TypeError("source token FileID does not provide a textual source path")
-        source_file: str = source_file_key
+        fid = first_source.origin.file_id
+        if fid is last_fid:
+            source_file = last_source_file
+        else:
+            source_file_key = fid.key[0]
+            if not isinstance(source_file_key, str):
+                raise TypeError("source token FileID does not provide a textual source path")
+            source_file = source_file_key
+            last_fid = fid
+            last_source_file = source_file
         if type(token.value) is not str:
             raise TypeError("existing lexer produced a non-string canonical token value")
         frozen = CanonicalLexicalToken(
@@ -216,8 +257,13 @@ def _lex_run(
 
 
 def _line_starts(text: str) -> tuple[int, ...]:
-    return (0, *(index + 1 for index, character in enumerate(text)
-                 if character == "\n"))
+    starts = [0]
+    pos = text.find("\n")
+    while pos >= 0:
+        pos += 1
+        starts.append(pos)
+        pos = text.find("\n", pos)
+    return tuple(starts)
 
 
 def _line_column_offset(
@@ -229,6 +275,81 @@ def _line_column_offset(
     if offset > len(text):
         raise ValueError("lexer token starts beyond its normalized input run")
     return offset
+
+
+def _token_span_or_offsets(
+    token: Token,
+    text: str,
+    line_starts: tuple[int, ...],
+    *,
+    fixed_form: bool = False,
+    fixed_indents: dict[int, int] | None = None,
+) -> tuple[bool, tuple[int, int]] | tuple[int, ...] | None:
+    """Return `(True, (start, end))` for contiguous tokens, else `_token_character_offsets`."""
+    kind = token.kind
+    if kind is TokenKind.EOL:
+        line_start = _line_column_offset(token.line, 1, text, line_starts)
+        newline = text.find("\n", line_start)
+        return (True, (newline, newline + 1)) if newline >= 0 else None
+    column = token.col
+    if (fixed_form and kind not in (
+            TokenKind.LABEL, TokenKind.OMP_DIRECTIVE, TokenKind.CPP_DIRECTIVE)):
+        if fixed_indents is not None and token.line in fixed_indents:
+            indent = fixed_indents[token.line]
+        else:
+            line_start = _line_column_offset(token.line, 1, text, line_starts)
+            line_end = text.find("\n", line_start)
+            if line_end < 0:
+                line_end = len(text)
+            source_field_start = min(line_start + 6, line_end)
+            source_field = text[source_field_start:line_end]
+            indent = len(source_field) - len(source_field.lstrip())
+            if fixed_indents is not None:
+                fixed_indents[token.line] = indent
+        column += indent
+    start = _line_column_offset(token.line, column, text, line_starts)
+    if kind is TokenKind.OMP_DIRECTIVE:
+        line_end = text.find("\n", start)
+        if line_end < 0:
+            line_end = len(text)
+        return (True, (start, line_end))
+    if kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT, TokenKind.REAL_LIT, TokenKind.DOUBLE_LIT):
+        val = token.value
+        end = start + len(val)
+        if end <= len(text):
+            seg = text[start:end]
+            if seg == val or seg.casefold() == val.casefold():
+                return (True, (start, end))
+        return _token_character_offsets(token, text, line_starts, fixed_form=fixed_form)
+    if fixed_form and kind is TokenKind.HOLLERITH:
+        return _token_character_offsets(token, text, line_starts, fixed_form=fixed_form)
+    width = len(token.value)
+    if width == 0:
+        return ()
+    end = start + width
+    if end > len(text):
+        raise ValueError("lexer token extends beyond its normalized source run")
+    raw = text[start:end]
+    if kind is TokenKind.HEX_LIT and (
+            len(raw) == width and token.value[:2].casefold() == "z'"
+            and token.value.endswith("'")
+            and raw[:1] == "'" and raw[-2:].casefold() == "'z"
+            and raw[1:-2] == token.value[2:-1]):
+        return (True, (start, end))
+    if fixed_form and kind is not TokenKind.STRING_LIT:
+        if raw == token.value or raw.casefold() == token.value.casefold():
+            return (True, (start, end))
+        return _token_character_offsets(token, text, line_starts, fixed_form=fixed_form)
+    if kind in (TokenKind.OCTAL_LIT, TokenKind.BINARY_LIT) and len(token.value) == len(raw):
+        radix_marker = token.value[0]
+        if ((radix_marker in "Oo" and raw[-1:].casefold() == "o"
+             and token.value[1:].casefold() == raw[:-1].casefold())
+                or (radix_marker in "Bb" and raw[-1:].casefold() == "b"
+                    and token.value[1:].casefold() == raw[:-1].casefold())):
+            return (True, (start, end))
+    if raw == token.value or raw.casefold() == token.value.casefold():
+        return (True, (start, end))
+    return _token_character_offsets(token, text, line_starts, fixed_form=fixed_form)
 
 
 def _token_character_offsets(
@@ -341,20 +462,72 @@ def _token_character_offsets(
     return tuple(range(start, end))
 
 
+def _source_slices_range(
+    mapped: _MappedRun,
+    start: int,
+    end: int,
+    tok_idx: int,
+) -> tuple[tuple[SourceTokenSlice, ...], int]:
+    tokens = mapped.tokens
+    token_starts = mapped.token_starts
+    token_ends = mapped.token_ends
+    n_toks = len(tokens)
+    if start < 0 or end > len(mapped.text) or start > end:
+        raise ValueError("lexer source offset is not covered by a DAG token")
+    if start == end:
+        return (), tok_idx
+    if tok_idx >= n_toks or token_starts[tok_idx] > start:
+        tok_idx = bisect_right(token_ends, start)
+    else:
+        while tok_idx < n_toks and token_ends[tok_idx] <= start:
+            tok_idx += 1
+    result: list[SourceTokenSlice] = []
+    pos = start
+    while pos < end:
+        if tok_idx >= n_toks:
+            raise ValueError("lexer source offset is not covered by a DAG token")
+        t_start = token_starts[tok_idx]
+        t_end = token_ends[tok_idx]
+        if pos < t_start:
+            raise ValueError("lexer source offset is not covered by a DAG token")
+        seg_end = end if end < t_end else t_end
+        result.append(SourceTokenSlice(tokens[tok_idx], pos - t_start, seg_end - t_start))
+        pos = seg_end
+        if pos == t_end:
+            tok_idx += 1
+    return tuple(result), tok_idx
+
+
 def _source_slices(
     mapped: _MappedRun, offsets: Iterable[int],
 ) -> tuple[SourceTokenSlice, ...]:
     result: list[SourceTokenSlice] = []
+    tokens = mapped.tokens
+    token_starts = mapped.token_starts
+    token_ends = mapped.token_ends
+    text_len = len(mapped.text)
+    n_toks = len(tokens)
+    cur_tok: SourceToken | None = None
+    cur_start = 0
+    cur_end = 0
     for offset in offsets:
-        if offset < 0 or offset >= len(mapped.character_sources):
+        if offset < 0 or offset >= text_len:
             raise ValueError("lexer source offset is not covered by a DAG token")
-        token, local_offset = mapped.character_sources[offset]
-        if (result and result[-1].token is token
-                and result[-1].end == local_offset):
-            previous = result[-1]
-            result[-1] = SourceTokenSlice(token, previous.start, local_offset + 1)
+        idx = bisect_right(token_ends, offset)
+        if idx >= n_toks:
+            raise ValueError("lexer source offset is not covered by a DAG token")
+        token = tokens[idx]
+        local_offset = offset - token_starts[idx]
+        if cur_tok is token and cur_end == local_offset:
+            cur_end = local_offset + 1
         else:
-            result.append(SourceTokenSlice(token, local_offset, local_offset + 1))
+            if cur_tok is not None:
+                result.append(SourceTokenSlice(cur_tok, cur_start, cur_end))
+            cur_tok = token
+            cur_start = local_offset
+            cur_end = local_offset + 1
+    if cur_tok is not None:
+        result.append(SourceTokenSlice(cur_tok, cur_start, cur_end))
     return tuple(result)
 
 

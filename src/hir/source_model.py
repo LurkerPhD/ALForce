@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from enum import Enum
 import hashlib
 from types import MappingProxyType
+from typing import Any
 
 from src.hir.semantic_values import (
     ExpansionID,
@@ -15,19 +16,40 @@ from src.hir.semantic_values import (
     NodeID,
     OriginID,
     SourceID,
+    _CachedHash,
 )
 
 
 @dataclass(frozen=True, slots=True)
-class MacroEpochAnchor:
+class MacroEpochAnchor(_CachedHash):
     root_origin: OriginID
     ordinal: int
+    __hash__ = _CachedHash.__hash__
+
+    def __post_init__(self) -> None:
+        try:
+            object.__setattr__(self, "_h", hash((self.root_origin, self.ordinal)))
+        except TypeError:
+            object.__setattr__(self, "_h", None)
+
+    def __reduce__(self) -> tuple[type[MacroEpochAnchor], tuple[Any, ...]]:
+        return (type(self), (self.root_origin, self.ordinal))
 
 
 @dataclass(frozen=True, slots=True)
-class MacroEpochID:
+class MacroEpochID(_CachedHash):
     event_origin: OriginID
     predecessor: MacroEpochAnchor | None
+    __hash__ = _CachedHash.__hash__
+
+    def __post_init__(self) -> None:
+        try:
+            object.__setattr__(self, "_h", hash((self.event_origin, self.predecessor)))
+        except TypeError:
+            object.__setattr__(self, "_h", None)
+
+    def __reduce__(self) -> tuple[type[MacroEpochID], tuple[Any, ...]]:
+        return (type(self), (self.event_origin, self.predecessor))
 
     @property
     def anchor(self) -> MacroEpochAnchor:
@@ -462,6 +484,12 @@ class SourceFieldName(Enum):
 class NoActualKeyword:
     """An actual argument written without a keyword."""
 
+    def __new__(cls) -> "NoActualKeyword":
+        return _NO_ACTUAL_KEYWORD if cls is NoActualKeyword else object.__new__(cls)
+
+
+_NO_ACTUAL_KEYWORD = object.__new__(NoActualKeyword)
+
 
 @dataclass(frozen=True, slots=True)
 class ActualKeywordToken:
@@ -533,11 +561,28 @@ class SourceUnitBodySyntax:
 
 
 @dataclass(frozen=True, slots=True)
-class SourceToken:
+class SourceToken(_CachedHash):
     spelling: str
     origin: OriginID
     macro_epoch: MacroEpochID
     contributing_origins: tuple[OriginID, ...] = ()
+    __hash__ = _CachedHash.__hash__
+
+    def __post_init__(self) -> None:
+        try:
+            object.__setattr__(
+                self,
+                "_h",
+                hash((self.spelling, self.origin, self.macro_epoch, self.contributing_origins)),
+            )
+        except TypeError:
+            object.__setattr__(self, "_h", None)
+
+    def __reduce__(self) -> tuple[type[SourceToken], tuple[Any, ...]]:
+        return (
+            type(self),
+            (self.spelling, self.origin, self.macro_epoch, self.contributing_origins),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -722,6 +767,12 @@ class SourceChild:
 class NoSourceDiagnostic:
     """The source alternative parsed without a diagnostic."""
 
+    def __new__(cls) -> "NoSourceDiagnostic":
+        return _NO_SOURCE_DIAGNOSTIC if cls is NoSourceDiagnostic else object.__new__(cls)
+
+
+_NO_SOURCE_DIAGNOSTIC = object.__new__(NoSourceDiagnostic)
+
 
 @dataclass(frozen=True, slots=True)
 class SourceSyntaxDiagnostic:
@@ -845,6 +896,12 @@ class SourceFieldValueChoice:
 @dataclass(frozen=True, slots=True)
 class NoSourceValue:
     """Explicitly absent optional syntax payload."""
+
+    def __new__(cls) -> "NoSourceValue":
+        return _NO_SOURCE_VALUE if cls is NoSourceValue else object.__new__(cls)
+
+
+_NO_SOURCE_VALUE = object.__new__(NoSourceValue)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1158,7 +1215,7 @@ class SourceNormalizationConfig:
     fpp: bool
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class SourceTokenDAG:
     source_id: SourceID
     items: tuple[SourceItem, ...]
@@ -1283,6 +1340,9 @@ def _validate_type_parameter_sequence(sequence: SourceSequenceValue) -> None:
         raise ValueError("type parameter list is incomplete")
 
 
+_EXPECTED_SYNTAX_FIELDS: dict[SourceSyntaxClass, tuple[str, ...]] = {}
+
+
 def validate_source_node_schema(node: SourceNode) -> None:
     """Reject missing, extra, or reordered syntax fields for a node class."""
     if node.syntax_class is SourceSyntaxClass.GENERIC:
@@ -1311,15 +1371,59 @@ def validate_source_node_schema(node: SourceNode) -> None:
                 f"actual={actual_generic}"
             )
         return
-    expected = (*SOURCE_PROGRAM_NODE_FIELD_REGISTRY[node.syntax_class],
-                *SOURCE_AST_DYNAMIC_FIELD_REGISTRY.get(node.syntax_class, ()))
+    syntax_class = node.syntax_class
+    expected_cached = _EXPECTED_SYNTAX_FIELDS.get(syntax_class)
+    if expected_cached is None:
+        expected_cached = (*SOURCE_PROGRAM_NODE_FIELD_REGISTRY[syntax_class],
+                           *SOURCE_AST_DYNAMIC_FIELD_REGISTRY.get(syntax_class, ()))
+        if len(expected_cached) != len(set(expected_cached)):
+            raise ValueError(
+                f"source node schema contains duplicate fields for {syntax_class.value}: "
+                f"expected={expected_cached}, actual=()"
+            )
+        _EXPECTED_SYNTAX_FIELDS[syntax_class] = expected_cached
+    expected = expected_cached
+    node_fields = node.fields
+    n_fields = len(node_fields)
     actual = tuple(
-            field.field_key[0] if len(field.field_key) == 1 else None
-        for field in node.fields
+        field.field_key[0] if len(field.field_key) == 1 else None
+        for field in node_fields
     )
-    if len(expected) != len(set(expected)) or len(actual) != len(set(actual)):
+    if (syntax_class not in _NATIVE_SOURCE_NODE_FIELDS
+            and not (node.kind is SourceNodeKind.TYPE_SPECIFICATION
+                     and syntax_class is SourceSyntaxClass.DECLARATION)
+            and actual == expected):
+        return
+    if syntax_class in _NATIVE_SOURCE_NODE_FIELDS:
+        if syntax_class is SourceSyntaxClass.LITERAL:
+            if actual in (
+                ("value", "lit_type", "raw", "kind_syntax"),
+                ("value", "lit_type", "kind_syntax"),
+                ("value", "lit_type", "character_kind_prefix"),
+            ):
+                lit_kind_name = actual[-1]
+                kind_field = node_fields[-1].items
+                if (len(kind_field) != 1
+                        or not isinstance(kind_field[0], SourceLiteralKindSyntax)):
+                    raise ValueError("native literal is missing its typed source kind record")
+                expected_site = (SourceLiteralKindSite.CHARACTER_PREFIX
+                                 if lit_kind_name == "character_kind_prefix"
+                                 else SourceLiteralKindSite.NONE
+                                 if kind_field[0].site is SourceLiteralKindSite.NONE
+                                 else SourceLiteralKindSite.SUFFIX)
+                if kind_field[0].site is not expected_site:
+                    raise ValueError("native literal kind record is attached to the wrong field")
+                return
+        elif actual == _NATIVE_SOURCE_NODE_FIELDS[syntax_class]:
+            if syntax_class not in (SourceSyntaxClass.MEMBERARRAYREF,
+                                    SourceSyntaxClass.MEMBERACCESS,
+                                    SourceSyntaxClass.IDENTIFIER,
+                                    SourceSyntaxClass.BINARYOP,
+                                    SourceSyntaxClass.UNARYOP):
+                return
+    if n_fields > 1 and len(set(actual)) != n_fields:
         raise ValueError(
-            f"source node schema contains duplicate fields for {node.syntax_class.value}: "
+            f"source node schema contains duplicate fields for {syntax_class.value}: "
             f"expected={expected}, actual={actual}"
         )
     if (node.kind is SourceNodeKind.TYPE_SPECIFICATION
@@ -1590,8 +1694,8 @@ def validate_source_node_schema(node: SourceNode) -> None:
                             "from its owner")
                 return
     if node.syntax_class is SourceSyntaxClass.INTERFACEBLOCK:
-        selector_fields = (*expected, "proc_return_kind_selectors")
-        if actual == selector_fields:
+        iface_selector_fields = (*expected_cached, "proc_return_kind_selectors")
+        if actual == iface_selector_fields:
             field = node.fields[-1]
             if (field.field_key != ("proc_return_kind_selectors",)
                     or field.name is not SourceFieldName.PROC_RETURN_KIND_SELECTORS

@@ -33,14 +33,36 @@ import re
 # ``__dict__``, and a plain node serializes its ``__dict__``.  One writer,
 # and a field added to a node reaches the dict without anyone remembering to
 # add it to a list.
+_PRIMITIVE_TYPES: frozenset[type[Any]] = frozenset((str, int, float, bool, type(None)))
+_DATACLASS_FIELD_NAMES_CACHE: dict[type[Any], tuple[tuple[str, ...], frozenset[str], tuple[tuple[str, Any], ...]]] = {}
+_IS_DATACLASS_CACHE: dict[type[Any], bool] = {}
+
+
 def ast_node_to_dict(node: Any, record_encoder: Callable[[Any], Any] | None = None) -> Any:
     """Serialize an AST node (or a list of them) to a JSON-compatible dict."""
-    if record_encoder is not None:
-        encoded = record_encoder(node)
-        if encoded is not node:
-            return encoded
-    if node is None:
-        return None
+    if record_encoder is None:
+        vt = type(node)
+        if vt in _PRIMITIVE_TYPES:
+            return node
+        if vt is list or vt is tuple:
+            prims = _PRIMITIVE_TYPES
+            return [v if type(v) in prims else ast_node_to_dict(v, None) for v in node]
+        if vt is dict:
+            return {k: ast_node_to_dict(v, None) for k, v in node.items()}
+        is_dc = _IS_DATACLASS_CACHE.get(vt)
+        if is_dc is None:
+            is_dc = hasattr(vt, "__dataclass_fields__")
+            _IS_DATACLASS_CACHE[vt] = is_dc
+        if is_dc:
+            return _dataclass_node_to_dict(node, None)
+        if hasattr(node, "__dict__"):
+            return _plain_node_to_dict(node, None)
+        return node
+    encoded = record_encoder(node)
+    if encoded is not node:
+        return encoded
+    if type(node) in _PRIMITIVE_TYPES:
+        return node
     if isinstance(node, (list, tuple)):
         return [ast_node_to_dict(n, record_encoder) for n in node]
     if isinstance(node, dict):
@@ -53,6 +75,8 @@ def ast_node_to_dict(node: Any, record_encoder: Callable[[Any], Any] | None = No
 
 
 def _node_field_to_dict(value: Any, record_encoder: Callable[[Any], Any] | None = None) -> Any:
+    if record_encoder is None and type(value) in _PRIMITIVE_TYPES:
+        return value
     if isinstance(value, (list, tuple)):
         return [ast_node_to_dict(v, record_encoder) for v in value]
     if isinstance(value, (set, frozenset)):
@@ -65,24 +89,88 @@ def _node_field_to_dict(value: Any, record_encoder: Callable[[Any], Any] | None 
 
 
 def _dataclass_node_to_dict(node: Any, record_encoder: Callable[[Any], Any] | None = None) -> dict:
-    dynamic_fields = getattr(node, "__dict__", {})
-    result = {"__type__": dynamic_fields.get("__type__", type(node).__name__)}
-    for field_name in node.__dataclass_fields__:
-        value = getattr(node, field_name)
-        if field_name == "node_type":
-            if value is not None:
-                result["node_type"] = (value.value
-                                       if hasattr(value, 'value') else value)
-            continue
-        result[field_name] = _node_field_to_dict(value, record_encoder)
+    cls = type(node)
+    cached = _DATACLASS_FIELD_NAMES_CACHE.get(cls)
+    if cached is None:
+        fnames = tuple(cls.__dataclass_fields__)
+        fgetters = tuple((fn, getattr(cls, fn).__get__ if hasattr(cls, "__slots__") and hasattr(cls, fn) else __import__("operator").attrgetter(fn)) for fn in fnames)
+        cached = (fnames, frozenset(fnames), fgetters)
+        _DATACLASS_FIELD_NAMES_CACHE[cls] = cached
+    field_names, field_set, field_getters = cached
+    dynamic_fields = getattr(node, "__dict__", None)
+    prims = _PRIMITIVE_TYPES
+    if record_encoder is None and dynamic_fields is not None and len(dynamic_fields) >= len(field_names):
+        is_dc_cache = _IS_DATACLASS_CACHE
+        is_dc_get = is_dc_cache.get
+        result: dict[str, Any] = {"__type__": dynamic_fields.get("__type__", cls.__name__)}
+        for field_name, value in dynamic_fields.items():
+            if field_name == "__type__":
+                continue
+            if field_name == "node_type":
+                if value is not None:
+                    result["node_type"] = value.value if type(value) is NodeType else (value.value if hasattr(value, "value") else value)
+                continue
+            vt = type(value)
+            if vt in prims:
+                result[field_name] = value
+            elif vt is list or vt is tuple:
+                if not value:
+                    result[field_name] = []
+                else:
+                    out_l: list[Any] = []
+                    for v in value:
+                        ivt = type(v)
+                        if ivt in prims:
+                            out_l.append(v)
+                        else:
+                            iv_dc = is_dc_get(ivt)
+                            if iv_dc is None:
+                                iv_dc = hasattr(ivt, "__dataclass_fields__")
+                                is_dc_cache[ivt] = iv_dc
+                            out_l.append(_dataclass_node_to_dict(v, None) if iv_dc else ast_node_to_dict(v, None))
+                    result[field_name] = out_l
+            else:
+                is_dc = is_dc_get(vt)
+                if is_dc is None:
+                    is_dc = hasattr(vt, "__dataclass_fields__")
+                    is_dc_cache[vt] = is_dc
+                if is_dc:
+                    result[field_name] = _dataclass_node_to_dict(value, None)
+                else:
+                    result[field_name] = _node_field_to_dict(value, None)
+        return result
+    result = {"__type__": dynamic_fields.get("__type__", cls.__name__) if dynamic_fields else cls.__name__}
+    if record_encoder is None:
+        for field_name, getter in field_getters:
+            value = getter(node)
+            if field_name == "node_type":
+                if value is not None:
+                    result["node_type"] = value.value if hasattr(value, "value") else value
+                continue
+            vt = type(value)
+            if vt in prims:
+                result[field_name] = value
+            elif vt is list or vt is tuple:
+                result[field_name] = [ast_node_to_dict(v, None) for v in value] if value else []
+            else:
+                result[field_name] = _node_field_to_dict(value, None)
+    else:
+        for field_name, getter in field_getters:
+            value = getter(node)
+            if field_name == "node_type":
+                if value is not None:
+                    result["node_type"] = value.value if hasattr(value, "value") else value
+                continue
+            result[field_name] = _node_field_to_dict(value, record_encoder)
     # Dynamic attributes set at runtime (e.g. loop_name on EXIT/CYCLE nodes)
     # live in __dict__ but are not declared dataclass fields.
-    for key, value in dynamic_fields.items():
-        if key in node.__dataclass_fields__ or key in result:
-            continue
-        if key == "node_type":
-            continue
-        result[key] = _node_field_to_dict(value, record_encoder)
+    if dynamic_fields and not (dynamic_fields.keys() <= field_set):
+        for key, value in dynamic_fields.items():
+            if key in field_set or key in result:
+                continue
+            if key == "node_type":
+                continue
+            result[key] = _node_field_to_dict(value, record_encoder)
     return result
 
 

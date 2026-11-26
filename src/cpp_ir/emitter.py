@@ -1844,32 +1844,43 @@ def _emit_label(stmt: CppLabel, lines: List[str], indent: int) -> None:
         lines.append("    " * (indent - 1) + f"label_{stmt.label}:;")
 
 
+def _guard_param_is_partial(param: CppParam) -> bool:
+    return any(arm.param is None or (arm.param.guard_arms and _guard_param_is_partial(arm.param))
+               for arm in param.guard_arms)
+
+
+def _render_guarded_param_choice(
+    param: CppParam,
+    base_used: Set[str],
+    render: Callable[[CppParam, Set[str]], str],
+    *,
+    comma: bool,
+) -> tuple[str, Set[str]]:
+    lines: list[str] = []
+    branch_names: set[str] = set()
+    for arm in param.guard_arms:
+        lines.append(arm.directive)
+        if arm.param is None:
+            continue
+        branch_used = set(base_used)
+        if arm.param.guard_arms:
+            nested, branch_used = _render_guarded_param_choice(
+                arm.param, branch_used, render, comma=comma)
+            lines.append(nested.strip("\n"))
+        else:
+            lines.append((", " if comma else "") + render(arm.param, branch_used))
+        branch_names.update(branch_used)
+    lines.append(param.guard_end_directive)
+    return "\n" + "\n".join(lines) + "\n", branch_names
+
+
 def _render_guarded_params(params: List[CppParam], render: Callable[[CppParam, Set[str]], str]) -> str:
     """Render independent guarded parameters without multiplying their arms."""
     result = ""
     used: Set[str] = set()
     has_previous = False
-
-    def partial(param: CppParam) -> bool:
-        return any(arm.param is None or (arm.param.guard_arms and partial(arm.param))
-                   for arm in param.guard_arms)
-
-    def choice(param: CppParam, base_used: Set[str], *, comma: bool) -> tuple[str, Set[str]]:
-        lines: list[str] = []
-        branch_names: set[str] = set()
-        for arm in param.guard_arms:
-            lines.append(arm.directive)
-            if arm.param is None:
-                continue
-            branch_used = set(base_used)
-            if arm.param.guard_arms:
-                nested, branch_used = choice(arm.param, branch_used, comma=comma)
-                lines.append(nested.strip("\n"))
-            else:
-                lines.append((", " if comma else "") + render(arm.param, branch_used))
-            branch_names.update(branch_used)
-        lines.append(param.guard_end_directive)
-        return "\n" + "\n".join(lines) + "\n", branch_names
+    partial = _guard_param_is_partial
+    choice = lambda param, base_used, *, comma: _render_guarded_param_choice(param, base_used, render, comma=comma)  # noqa: E731
 
     for param in params:
         if not param.guard_arms:

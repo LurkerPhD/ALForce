@@ -18,6 +18,7 @@ from src.hir.semantic_values import (
     OperationKind,
     PlanFamily,
     PlanID,
+    ScopeID,
     ScopeKind,
 )
 from src.hir.source_model import MacroEpochID
@@ -216,6 +217,18 @@ class NameExportPlanPass(Pass):
             for sf in sp.files:
                 file_epochs[sf.file_id] = sp_epochs
         proc_by_plan_id = {p.plan_id: p for p in builder.procedure_plans()}
+        call_scope_by_node = {call.node_id: call.scope_id for call in builder.calls()}
+        call_header_deps_by_scope: dict[ScopeID, set[FileID]] = {}
+        for _, call_plan in builder.operations():
+            if not isinstance(call_plan, CallPlan) or not isinstance(call_plan.plan_id.owner, OperationID):
+                continue
+            c_scope = call_scope_by_node.get(call_plan.plan_id.owner.node_id)
+            if c_scope is None:
+                continue
+            for case in call_plan.variant.cases:
+                target = case.value.target
+                if isinstance(target, BoundProcedureTarget) and target.entity.scope.file_id != c_scope.file_id:
+                    call_header_deps_by_scope.setdefault(c_scope, set()).add(target.entity.scope.file_id)
 
         for unit in builder.units():
             unit_guard = builder.node_guard(unit.unit_node_id)
@@ -224,16 +237,8 @@ class NameExportPlanPass(Pass):
                 OperationID(unit.unit_node_id, OperationKind.LIFECYCLE, 0),
                 PlanFamily.EXPORT,
             )
-            call_nodes = {call.node_id for call in builder.calls() if call.scope_id == unit.unit_scope}
-            header_deps = {
-                target.entity.scope.file_id
-                for _, call_plan in builder.operations() if isinstance(call_plan, CallPlan)
-                and isinstance(call_plan.plan_id.owner, OperationID)
-                and call_plan.plan_id.owner.node_id in call_nodes
-                for case in call_plan.variant.cases
-                for target in (case.value.target,)
-                if isinstance(target, BoundProcedureTarget) and target.entity.scope.file_id != unit.file_id
-            }
+            header_deps = set(call_header_deps_by_scope.get(unit.unit_scope, ()))
+            header_deps.discard(unit.file_id)
             for dep_scope in builder.module_dependencies(unit.unit_scope):
                 dep_unit = units_by_scope.get(dep_scope)
                 if dep_unit is not None and dep_unit.file_id != unit.file_id:

@@ -3576,7 +3576,7 @@ def test_unit_body_branch_slots_keep_arm_guard_and_exact_literal_source(tmp_path
         _parse_file_worker, validate_source_syntax_references,
     )
     from src.hir.source_event_builder import (
-        source_event_bundle_from_data, source_token_dag_from_data,
+        source_token_dag_from_data,
     )
 
     source_path = tmp_path / "branch-slots.F90"
@@ -3600,7 +3600,7 @@ def test_unit_body_branch_slots_keep_arm_guard_and_exact_literal_source(tmp_path
                for slot in syntax.native_expression_slots)
 
     program = build_source_program(
-        syntax, source_event_bundle_from_data(preproc["source_event_bundle"]), dag)
+        syntax, dag.source_bundle, dag)
     literal_nodes = [node for node in program.nodes
                      if node.syntax_class is SourceSyntaxClass.LITERAL]
     kinds = [field.items[0] for node in literal_nodes for field in node.fields
@@ -3637,7 +3637,7 @@ def test_open_construct_branch_expression_slots_are_native_and_guarded(
     tmp_path, construct,
 ):
     from src.hir.source_event_builder import (
-        source_event_bundle_from_data, source_token_dag_from_data,
+        source_token_dag_from_data,
     )
     from src.hir.source_model import SourceChoice
     from src.steps.step2_preproc import _build_preproc_file_record
@@ -3655,7 +3655,7 @@ def test_open_construct_branch_expression_slots_are_native_and_guarded(
         {"id": f"{construct}-branch-expression", "path": str(source_path), "flags": {}},
         [], "gfortran")
     dag = source_token_dag_from_data(preproc["source_token_dag"])
-    bundle = source_event_bundle_from_data(preproc["source_event_bundle"])
+    bundle = dag.source_bundle
     syntax = parse_token_dag(dag, source_path=str(source_path), free_format=True)
     branch_slots = [slot for slot in syntax.native_expression_slots
                     if slot.outer_arm_path]
@@ -4273,7 +4273,6 @@ def test_read_pos_component_expression_has_exact_io_source_owner(tmp_path):
 
 def test_sequential_choices_after_param_divergent_choice_preserve_arm_paths(tmp_path):
     from src.hir.source_event_builder import (
-        source_event_bundle_from_data,
         source_token_dag_from_data,
     )
     from src.hir.source_model import SourceFieldName, SourceUnitBodySyntax
@@ -4314,7 +4313,7 @@ def test_sequential_choices_after_param_divergent_choice_preserve_arm_paths(tmp_
         [], "gfortran",
     )
     dag = source_token_dag_from_data(preproc["source_token_dag"])
-    bundle = source_event_bundle_from_data(preproc["source_event_bundle"])
+    bundle = dag.source_bundle
     syntax = parse_token_dag(dag, source_path=str(source_path), free_format=True)
     program = build_source_program(syntax, bundle, dag)
 

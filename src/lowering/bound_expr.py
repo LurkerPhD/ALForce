@@ -292,8 +292,9 @@ def _lower_const_value(
 
 def _extract_call_actuals(syntax: SourceNode) -> list[tuple[str | None, NodeID]]:
     actuals: list[tuple[str | None, NodeID]] = []
-
-    def collect(item: object) -> None:
+    stack: list[object] = list(reversed(source_field(syntax, "actuals")))
+    while stack:
+        item = stack.pop()
         if isinstance(item, SourceActual):
             kw = (
                 item.keyword.spelling.strip().lower()
@@ -304,13 +305,9 @@ def _extract_call_actuals(syntax: SourceNode) -> list[tuple[str | None, NodeID]]
             if hasattr(val, "expression_node") and isinstance(getattr(val, "expression_node"), NodeID):
                 actuals.append((kw, getattr(val, "expression_node")))
         elif isinstance(item, SourceSequenceValue):
-            for sub in item.items:
-                collect(sub)
+            stack.extend(reversed(item.items))
         elif isinstance(item, SourceChild):
             actuals.append((None, item.node_id))
-
-    for fld_item in source_field(syntax, "actuals"):
-        collect(fld_item)
     return actuals
 
 
@@ -348,8 +345,15 @@ def lower_bound_expr(
     _result_rank_override: int | None = None,
     _argument_type_overrides: Mapping[NodeID, IntrinsicTypeExpr] | None = None,
     _argument_rank_overrides: Mapping[NodeID, int] | None = None,
+    arena: GuardArena | None = None,
 ) -> CppExpression:
     """Lower a sealed BoundNode expression/designator into a CppExpression."""
+    def _get_arena() -> GuardArena:
+        nonlocal arena
+        if arena is None:
+            arena = GuardArena.from_snapshot(program.guard_domain)
+        return arena
+
     bound_node = program.node(node_id)
     syntax = bound_node.syntax.source
     st = syntax.node_id.structural_path
@@ -404,7 +408,7 @@ def lower_bound_expr(
         if ref_id is None:
             raise ValueError(f"identifier node missing ReferenceID: {node_id}")
         bref = program.reference(ref_id)
-        _arena_id = GuardArena.from_snapshot(program.guard_domain)
+        _arena_id = _get_arena()
         effective_guard = bound_node.source_guard
         if program.invalid_subdomains:
             inv_g = program.invalid_guard_for_node(node_id, _arena_id)
@@ -533,7 +537,7 @@ def lower_bound_expr(
         if call_plan is not None:
             from src.lowering.bound_call import lower_bound_user_func_call
             return lower_bound_user_func_call(
-                program, GuardArena.from_snapshot(program.guard_domain), node_id, call_plan,
+                program, _get_arena(), node_id, call_plan,
                 int_width, real_width, local_vars, optional_bindings)
         op = source_scalar_str(syntax, "op").strip().upper()
         cpp_op = _UNARY_OP_MAP[op]
@@ -550,7 +554,7 @@ def lower_bound_expr(
         if call_plan is not None:
             from src.lowering.bound_call import lower_bound_user_func_call
             return lower_bound_user_func_call(
-                program, GuardArena.from_snapshot(program.guard_domain), node_id, call_plan,
+                program, _get_arena(), node_id, call_plan,
                 int_width, real_width, local_vars, optional_bindings)
         op = source_scalar_str(syntax, "op").strip().upper()
         lc = source_single_field(syntax, "left")
@@ -583,7 +587,7 @@ def lower_bound_expr(
         if call_plan is not None:
             from src.lowering.bound_call import lower_bound_user_func_call
             return lower_bound_user_func_call(
-                program, GuardArena.from_snapshot(program.guard_domain), node_id, call_plan,
+                program, _get_arena(), node_id, call_plan,
                 int_width, real_width, local_vars, optional_bindings)
         tgt_f = source_single_field(syntax, "target")
         assert isinstance(tgt_f, SourceChild)
@@ -821,7 +825,7 @@ def lower_bound_expr(
         if call_plan is not None:
             from src.lowering.bound_call import lower_bound_user_func_call
             return lower_bound_user_func_call(
-                program, GuardArena.from_snapshot(program.guard_domain), node_id, call_plan,
+                program, _get_arena(), node_id, call_plan,
                 int_width, real_width, local_vars, optional_bindings)
         intrinsic_plan = program.intrinsic_plan_for_node(node_id)
         if (intrinsic_plan is not None and _actuals_override is None
@@ -830,10 +834,10 @@ def lower_bound_expr(
             from src.cpp_ir.expressions import CppIifeExpr
             from src.cpp_ir.nodes import CppReturn, CppStatement
             from src.lowering.bound_guards import guarded_statements
-            arena = GuardArena.from_snapshot(program.guard_domain)
+            _ic_arena = _get_arena()
             ic_branches: list[tuple[GuardID, list[CppStatement]]] = []
             for vc in intrinsic_plan.variant.cases:
-                if arena.satisfiable(vc.guard) is Proof.NO:
+                if _ic_arena.satisfiable(vc.guard) is Proof.NO:
                     continue
                 iv = vc.value
                 selected_acts = [(act.keyword or None, act.node_id) for act in iv.actuals]
@@ -860,7 +864,7 @@ def lower_bound_expr(
                 ic_branches.append((vc.guard, [CppReturn(value_expr=branch)]))
             if ic_branches:
                 return CppIifeExpr(
-                    stmts=guarded_statements(program, arena, bound_node.source_guard, ic_branches),
+                    stmts=guarded_statements(program, _ic_arena, bound_node.source_guard, ic_branches),
                     return_type=CppNamedType("decltype(auto)") if is_lhs else None,
                 )
         result_type_facts = program.expr_guarded_type(node_id)
@@ -876,11 +880,11 @@ def lower_bound_expr(
             from src.cpp_ir.expressions import CppIifeExpr
             from src.cpp_ir.nodes import CppReturn, CppStatement
             from src.lowering.bound_guards import guarded_statements
-            arena = GuardArena.from_snapshot(program.guard_domain)
+            _act_arena = _get_arena()
             type_facts = result_type_facts
             branches: list[tuple[GuardID, list[CppStatement]]] = []
             for actual_guard, selected in source_actual_variants(
-                    syntax, arena, bound_node.source_guard, lambda node: program.node(node).source_guard):
+                    syntax, _act_arena, bound_node.source_guard, lambda node: program.node(node).source_guard):
                 argument_states: list[tuple[GuardID, dict[NodeID, IntrinsicTypeExpr], dict[NodeID, int]]] = [
                     (actual_guard, {}, {})]
                 for _keyword, argument_node in selected:
@@ -900,8 +904,8 @@ def lower_bound_expr(
                     for state_guard, state_types, state_ranks in argument_states:
                         for arg_type_guard, arg_type in typed:
                             for arg_rank_guard, arg_rank in ranked:
-                                active = arena.and_(state_guard, arg_type_guard, arg_rank_guard)
-                                if arena.satisfiable(active) is Proof.NO:
+                                active = _act_arena.and_(state_guard, arg_type_guard, arg_rank_guard)
+                                if _act_arena.satisfiable(active) is Proof.NO:
                                     continue
                                 if arg_type is not None and not isinstance(arg_type, IntrinsicTypeExpr):
                                     raise ValueError("conditional intrinsic has unsupported argument type")
@@ -919,8 +923,8 @@ def lower_bound_expr(
                 for state_guard, arg_types_map, arg_ranks_map in argument_states:
                     for type_guard, selected_type in types:
                         for rank_guard, selected_rank in ranks:
-                            active = arena.and_(state_guard, type_guard, rank_guard)
-                            if arena.satisfiable(active) is Proof.NO:
+                            active = _act_arena.and_(state_guard, type_guard, rank_guard)
+                            if _act_arena.satisfiable(active) is Proof.NO:
                                 continue
                             if selected_type is not None and not isinstance(selected_type, IntrinsicTypeExpr):
                                 raise ValueError("conditional intrinsic has unsupported result type")
@@ -928,9 +932,9 @@ def lower_bound_expr(
                                 is_lhs=is_lhs, in_io_list=in_io_list, optional_bindings=optional_bindings,
                                 _actuals_override=selected, _result_type_override=selected_type,
                                 _result_rank_override=selected_rank, _argument_type_overrides=arg_types_map,
-                                _argument_rank_overrides=arg_ranks_map)
+                                _argument_rank_overrides=arg_ranks_map, arena=_act_arena)
                             branches.append((active, [CppReturn(value_expr=branch)]))
-            return CppIifeExpr(stmts=guarded_statements(program, arena, bound_node.source_guard, branches),
+            return CppIifeExpr(stmts=guarded_statements(program, _act_arena, bound_node.source_guard, branches),
                                return_type=CppNamedType("decltype(auto)") if is_lhs else None)
         has_entity_ref = (
             isinstance(bound_node.records, tuple)
@@ -1229,7 +1233,7 @@ def lower_bound_expr(
             td_name = type_directed_runtime_name(fn_name, best_key) if best_key is not None else None
             synth_cname: str | None = None
             if isinstance(bound_node.records, tuple):
-                _expr_arena = GuardArena.from_snapshot(program.guard_domain)
+                _expr_arena = _get_arena()
                 for _rec in bound_node.records:
                     if isinstance(_rec, PlanID) and _rec.family is PlanFamily.INTRINSIC_CALL:
                         _ic_plan = program.operation(_rec)

@@ -259,6 +259,12 @@ class ShapeSpec:
 class NoShape:
     """Explicitly records an entity with no array shape."""
 
+    def __new__(cls) -> "NoShape":
+        return _NO_SHAPE if cls is NoShape else object.__new__(cls)
+
+
+_NO_SHAPE = object.__new__(NoShape)
+
 
 ShapeState = ShapeSpec | NoShape
 

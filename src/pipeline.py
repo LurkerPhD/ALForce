@@ -17,6 +17,7 @@ from src.pipeline_utils import (
     check_step_done, get_completed_steps, get_next_step,
     load_config, scan_project, load_manifest,
     is_manifest, PipelineError, StepError, ConfigError,
+    clear_live_handoffs,
 )
 
 
@@ -49,10 +50,13 @@ _STEP_SCRIPTS = {
 # in-process always names BOTH its module and its entry function; the
 # annotation states that, so the lookup below cannot yield a half-filled pair.
 _IN_PROCESS_STEPS: Dict[str, Tuple[str, str]] = {
+    "discover":  ("src.steps.step1_discover", "run_discover"),
+    "survey":    ("src.steps.step_survey", "run_survey"),
     "preproc":   ("src.steps.step2_preproc", "run_preproc"),
     "parse":     ("src.steps.step3_parse", "run_parse"),
     "fallback":  ("src.steps.step_fallback", "run_fallback"),
     "transpile": ("src.steps.step6_transpile", "run_transpile"),
+    "package":   ("src.steps.step7_package", "run_package"),
 }
 
 # In-process pass-through results keyed by (work_dir, step_name).  Adjacent
@@ -70,6 +74,9 @@ def _import_step_function(step_name: str) -> Optional[Callable]:
     import importlib
     module = importlib.import_module(module_path)
     return getattr(module, func_name)
+
+
+_IN_PROCESS_MODELS: Dict[Tuple[str, str], Any] = {}
 
 
 def run_step(step_name: str, script: str, work_dir: str,
@@ -97,12 +104,39 @@ def run_step(step_name: str, script: str, work_dir: str,
         if not quiet:
             print(f"[RUN ] {step_name} (in-process)")
         kwargs: Dict[str, Any] = {"work_dir": work_dir}
-        if step_name == "preproc":
+        if step_name == "discover":
+            kwargs["paths"] = paths
+            kwargs["config_path"] = config_path
+            kwargs["compile_commands"] = compile_commands
+            kwargs["compile_commands_tree_root"] = compile_commands_tree_root
+            kwargs["compile_commands_corpus_root"] = compile_commands_corpus_root
+            kwargs["force"] = force
+        elif step_name == "survey":
+            kwargs["paths"] = paths
+            kwargs["config_path"] = config_path
+            kwargs["force"] = force
+        elif step_name == "package":
+            kwargs["output_dir"] = output_dir
+            kwargs["force"] = force
+        elif step_name == "preproc":
             kwargs["include_dirs"] = include_dirs
             kwargs["fc"] = fc
             kwargs["force"] = force
+            live_preproc: Dict[str, Any] = {}
+            kwargs["live_models_out"] = live_preproc
         elif step_name == "parse":
-            kwargs["preproc_result"] = _IN_PROCESS_RESULTS.pop((work_dir, "preproc"), None)
+            pre_res = _IN_PROCESS_RESULTS.pop((work_dir, "preproc"), None)
+            pre_models = _IN_PROCESS_MODELS.pop((work_dir, "preproc"), None)
+            # External harnesses (e.g. build_impact_index) wrap run_parse with
+            # a 3-argument lambda and rely on stash/pop via pipeline_utils.
+            if "live_preproc_models" in getattr(
+                    getattr(step_fn, "__code__", None), "co_varnames", ()):
+                kwargs["preproc_result"] = pre_res
+                kwargs["live_preproc_models"] = pre_models
+                live_parse: Dict[str, Any] = {}
+                kwargs["live_source_programs_out"] = live_parse
+            else:
+                kwargs["force"] = force
         elif step_name == "fallback":
             kwargs["output_dir"] = output_dir
             kwargs["tree_roots"] = tree_roots
@@ -124,7 +158,12 @@ def run_step(step_name: str, script: str, work_dir: str,
             kwargs["tree_roots"] = tree_roots
             # Skip re-reading parse.json when run_parse produced it in-process.
             kwargs["parse_result"] = _IN_PROCESS_RESULTS.pop((work_dir, "parse"), None)
+            kwargs["live_source_programs"] = _IN_PROCESS_MODELS.pop((work_dir, "parse"), None)
         result = step_fn(**kwargs)
+        if step_name == "preproc":
+            _IN_PROCESS_MODELS[(work_dir, "preproc")] = kwargs["live_models_out"]
+        elif step_name == "parse" and "live_source_programs_out" in kwargs:
+            _IN_PROCESS_MODELS[(work_dir, "parse")] = kwargs["live_source_programs_out"]
         if step_name in ("preproc", "parse"):
             _IN_PROCESS_RESULTS[(work_dir, step_name)] = result
         if not quiet:
@@ -415,39 +454,45 @@ def _resolve_input_paths(args: argparse.Namespace
 def _run_pipeline_steps(args: argparse.Namespace, paths: List[str],
                         start_idx: int, end_idx: int) -> None:
     """Run the pipeline steps from *start_idx* through *end_idx*."""
-    # Run steps
-    for i in range(start_idx, end_idx + 1):
-        step_name, script = STEPS[i]
+    try:
+        for i in range(start_idx, end_idx + 1):
+            step_name, script = STEPS[i]
 
-        # Check if step is already done (skip for incremental)
-        if check_step_done(step_name, args.work_dir) and not args.force and not args.step:
-            if not args.quiet:
-                print(f"[SKIP] {step_name} \u2014 already done (use --force to re-run)")
-            continue
+            # Check if step is already done (skip for incremental)
+            if check_step_done(step_name, args.work_dir) and not args.force and not args.step:
+                if not args.quiet:
+                    print(f"[SKIP] {step_name} \u2014 already done (use --force to re-run)")
+                continue
 
-        run_step(step_name, script, args.work_dir,
-                paths=paths if step_name == "discover" else None,
-                config_path=args.config,
-                output_dir=args.output_dir,
-                force=args.force,
-                int8=args.int8,
-                real8=args.real8,
-                fno_automatic=args.fno_automatic,
-                finit_local_zero=args.finit_local_zero,
-                fc=args.fc,
-                include_dirs=args.include_dir,
-                compile_commands=args.compile_commands,
-                tree_roots=args.tree_root,
-                compile_commands_tree_root=args.compile_commands_tree_root,
-                compile_commands_corpus_root=args.compile_commands_corpus_root,
-                quiet=args.quiet,
-                inplace=args.inplace,
-                stop_after=args.stop_after,
-                pass_filter=args.pass_filter,
-                bisect_limit=args.bisect_limit,
-                debug_pipeline=args.debug_pipeline,
-                source_map=args.source_map,
-                dump_ir=args.dump_ir)
+            run_step(step_name, script, args.work_dir,
+                    paths=paths if step_name == "discover" else None,
+                    config_path=args.config,
+                    output_dir=args.output_dir,
+                    force=args.force,
+                    int8=args.int8,
+                    real8=args.real8,
+                    fno_automatic=args.fno_automatic,
+                    finit_local_zero=args.finit_local_zero,
+                    fc=args.fc,
+                    include_dirs=args.include_dir,
+                    compile_commands=args.compile_commands,
+                    tree_roots=args.tree_root,
+                    compile_commands_tree_root=args.compile_commands_tree_root,
+                    compile_commands_corpus_root=args.compile_commands_corpus_root,
+                    quiet=args.quiet,
+                    inplace=args.inplace,
+                    stop_after=args.stop_after,
+                    pass_filter=args.pass_filter,
+                    bisect_limit=args.bisect_limit,
+                    debug_pipeline=args.debug_pipeline,
+                    source_map=args.source_map,
+                    dump_ir=args.dump_ir)
+    finally:
+        clear_live_handoffs(args.work_dir)
+        _IN_PROCESS_RESULTS.pop((args.work_dir, "preproc"), None)
+        _IN_PROCESS_RESULTS.pop((args.work_dir, "parse"), None)
+        _IN_PROCESS_MODELS.pop((args.work_dir, "preproc"), None)
+        _IN_PROCESS_MODELS.pop((args.work_dir, "parse"), None)
 
     if not args.quiet:
         print()

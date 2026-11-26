@@ -13,7 +13,9 @@ import subprocess
 
 import argparse
 from typing import Any, Dict, List, Optional, Set, Tuple
-from src.pipeline_utils import read_json, write_json, setup_logging
+from src.pipeline_utils import (
+    read_json, write_json, setup_logging, stash_live_preproc,
+)
 from src.compile_commands import FileCompileFlags
 from src.hir.source_normalization import (
     FixedFormNormalizerState, FreeFormNormalizerState,
@@ -665,27 +667,45 @@ def run_preproc(
     include_dirs: Optional[List[str]] = None,
     fc: str = "gfortran",
     force: bool = False,
+    live_models_out: Optional[Dict[str, Tuple[Any, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Preprocess all discovered files and write preproc.json."""
+    """Preprocess all discovered files and hand off live models in memory.
+
+    Heavy source checkpoints are no longer persisted to disk; ``preproc.json``
+    records only lightweight file metadata.
+    """
     setup_logging(work_dir, "step2_preproc")
 
     manifest = read_json(work_dir, "manifest.json")
+    manifest_files = manifest["files"]
     preproc: Dict[str, Any] = {
         "step": "preproc",
         "files": [],
     }
     resolved_inc = list(include_dirs or [])
+    models: Dict[str, Tuple[Any, Any]] = {}
 
-    for finfo in manifest["files"]:
+    for finfo in manifest_files:
         filepath = finfo["path"]
         if not os.path.exists(filepath):
             print(f"WARNING: File not found: {filepath}", file=sys.stderr)
             continue
 
-        preproc["files"].append(_build_preproc_file_record(
-            finfo, resolved_inc, fc))
+        bundle_obj, dag_obj, is_free = _resolve_and_build_models(
+            finfo, resolved_inc, fc)
+        fid = str(finfo["id"])
+        models[fid] = (bundle_obj, dag_obj)
+        if live_models_out is not None:
+            live_models_out[fid] = (bundle_obj, dag_obj)
+        preproc["files"].append({
+            "id": finfo["id"],
+            "source_path": str(filepath),
+            "flags": finfo.get("flags", {}),
+            "format": "free" if is_free else "fixed",
+        })
 
     write_json(work_dir, "preproc.json", preproc)
+    stash_live_preproc(work_dir, preproc, models)
     print(f"Preprocessed {len(preproc['files'])} file(s)")
     return preproc
 
@@ -702,10 +722,10 @@ def main() -> None:
     run_preproc(args.work_dir, include_dirs=list(args.include_dir), fc=args.fc, force=args.force)
 
 
-def _build_preproc_file_record(
+def _resolve_and_build_models(
     finfo: Dict[str, Any], include_dirs: List[str], default_fc: str,
-) -> Dict[str, Any]:
-    """Construct the default step-2 record only from raw source inputs."""
+) -> Tuple[Any, Any, bool]:
+    """Resolve per-file flags/includes and build the live bundle, DAG and format flag."""
     filepath = str(finfo["path"])
     flags = FileCompileFlags.from_dict(finfo.get("flags", {}))
     resolved_include_dirs = list(include_dirs)
@@ -713,19 +733,28 @@ def _build_preproc_file_record(
         if directory not in resolved_include_dirs:
             resolved_include_dirs.append(directory)
     fc = flags.compiler if finfo.get("flags") else default_fc
-    event_bundle, dag = _build_source_models_data(
+    return _build_source_models(
         filepath, resolved_include_dirs, fc=fc,
         fixed_format=flags.fixed_format,
         candidate_records=finfo.get("external_macro_candidate_sets", []))
-    fixed = (flags.fixed_format if flags.fixed_format is not None
-             else _is_fixed_format(filepath))
+
+
+def _build_preproc_file_record(
+    finfo: Dict[str, Any], include_dirs: List[str], default_fc: str,
+    *, live_models_out: Optional[Dict[str, Tuple[Any, Any]]] = None,
+) -> Dict[str, Any]:
+    """Construct the default step-2 record only from raw source inputs."""
+    filepath = str(finfo["path"])
+    bundle_obj, dag_obj, is_free = _resolve_and_build_models(
+        finfo, include_dirs, default_fc)
+    if live_models_out is not None:
+        live_models_out[str(finfo["id"])] = (bundle_obj, dag_obj)
     return {
         "id": finfo["id"],
         "source_path": filepath,
         "flags": finfo.get("flags", {}),
-        "format": "fixed" if fixed else "free",
-        "source_event_bundle": event_bundle,
-        "source_token_dag": dag,
+        "format": "free" if is_free else "fixed",
+        "source_token_dag": source_token_dag_to_data(dag_obj),
     }
 
 
@@ -744,15 +773,15 @@ def _build_source_token_dag_data(
     return dag
 
 
-def _build_source_models_data(
+def _build_source_models(
     filepath: str,
     include_dirs: List[str],
     *,
     fc: str,
     fixed_format: Optional[bool],
     candidate_records: object,
-) -> Tuple[Dict[str, object], Dict[str, object]]:
-    """Build the guarded source token DAG from raw source and manifest inputs."""
+) -> Tuple[Any, Any, bool]:
+    """Build the live SourceEventBundle, SourceTokenDAG, and is_free flag from raw source."""
     with open(filepath, "r", encoding="utf-8", errors="surrogateescape") as stream:
         raw_text = stream.read()
     records = candidate_records if isinstance(candidate_records, list) else []
@@ -802,13 +831,31 @@ def _build_source_models_data(
         except OSError:
             return None
 
+    is_fixed = fixed_format if fixed_format is not None else _is_fixed_format(filepath)
     bundle = build_source_event_bundle(
         raw_text, filepath, resolve_include, load_source,
         external_macro_candidates=candidates, guard_arena=arena,
         external_macro_candidate_universe_complete=complete,
+        fixed_form=is_fixed,
     )
     dag = token_dag_from_source_bundle(
         bundle, fixed_form=fixed_format, fc=fc, fpp=_detect_fpp(raw_text))
+    is_free = not is_fixed
+    return bundle, dag, is_free
+
+
+def _build_source_models_data(
+    filepath: str,
+    include_dirs: List[str],
+    *,
+    fc: str,
+    fixed_format: Optional[bool],
+    candidate_records: object,
+) -> Tuple[Dict[str, object], Dict[str, object]]:
+    """Build the guarded source token DAG from raw source and manifest inputs."""
+    bundle, dag, _is_free = _build_source_models(
+        filepath, include_dirs, fc=fc, fixed_format=fixed_format,
+        candidate_records=candidate_records)
     return source_event_bundle_to_data(bundle), source_token_dag_to_data(dag)
 
 

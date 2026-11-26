@@ -5,22 +5,37 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, is_dataclass
 from enum import Enum
+import operator
 from types import MappingProxyType
 from typing import Any, TypeAlias
 
 from src.hir.guards import GuardArena
 from src.hir.semantic_plans import (
+    AccessKind,
     AccessPlan,
     BoundDeclaration,
     CallPlan,
     ExportPlan,
+    HiddenSlotKind,
     IntrinsicCallPlan,
     IOPlan,
     LifecyclePlan,
+    LinkageKind,
+    NameKind,
     NamePlan,
+    NoAliasAnchor,
+    NoHiddenSource,
+    NoResult,
+    NoShape,
+    PassingKind,
+    PresenceRule,
+    ProcedureActualKind,
     ProcedurePlan,
+    ResultKind,
+    ShapeForm,
     ShapeState,
     StatementFunctionPlan,
+    StorageLifetime,
     StoragePlan,
     TypeLayout,
 )
@@ -28,18 +43,31 @@ from src.hir.semantic_values import (
     BoundReference,
     CompilationID,
     ConfigDomainStatus,
+    CoverageClaim,
+    CoverageEvidence,
+    CoverageEvidenceKind,
+    CoverageState,
+    DefaultKind,
     EntityID,
+    EntityKind,
+    ExpansionID,
     FileID,
+    GuardedCase,
     GuardedValue,
     GuardID,
+    IntentMode,
+    IntrinsicCategory,
     InvalidSubdomainRecord,
     NodeID,
+    OperationID,
+    OperationKind,
     OriginID,
     PlanFamily,
     PlanID,
     ReferenceID,
     ScopeID,
     SemanticConstValue,
+    SourceSpan,
     StorageID,
     TypeID,
     TypeExpr,
@@ -47,8 +75,20 @@ from src.hir.semantic_values import (
 from src.hir.source_model import (
     ArmID,
     GuardDomainSnapshot,
+    MacroEpochID,
+    NoActualKeyword,
+    NoSourceDiagnostic,
+    NoSourceValue,
+    SourceChild,
+    SourceField,
+    SourceFieldName,
+    SourceNameSyntax,
     SourceNode,
     SourceNodeKind,
+    SourceScalarValue,
+    SourceSyntaxClass,
+    SourceToken,
+    SourceTokenSlice,
     validate_source_node_schema,
 )
 
@@ -145,6 +185,12 @@ BoundRecordID: TypeAlias = EntityID | ReferenceID | PlanID | TypeID | StorageID
 @dataclass(frozen=True, slots=True)
 class NoBoundAssociations:
     """Explicitly classifies syntax that has no semantic record association."""
+
+    def __new__(cls) -> "NoBoundAssociations":
+        return _NO_BOUND_ASSOCIATIONS if cls is NoBoundAssociations else object.__new__(cls)
+
+
+_NO_BOUND_ASSOCIATIONS = object.__new__(NoBoundAssociations)
 
 
 BoundAssociations: TypeAlias = tuple[BoundRecordID, ...] | NoBoundAssociations
@@ -450,42 +496,308 @@ class BoundProgram:
         return arena.or_(*guards)
 
 
-_IMMUTABLE_PRIMITIVES = (str, int, float, bool, bytes, complex)
-_FROZEN_DC_FIELDS: dict[type, tuple[str, ...] | None] = {}
+_BOUND_SYNTAX_TYPES: frozenset[type[BoundSyntax]] = frozenset(BOUND_SYNTAX_KINDS)
+_IMMUTABLE_ATOMS: set[type] = {
+    type(None), str, int, float, bool, bytes, complex,
+    NoBoundAssociations, NoShape, DefaultKind, NoActualKeyword,
+    NoSourceDiagnostic, NoSourceValue,
+    NoAliasAnchor, NoHiddenSource, NoResult,
+    SourceSpan, FileID, ExpansionID, MacroEpochID, OriginID, NodeID,
+    EntityID, ScopeID, CompilationID, PlanID, OperationID, ReferenceID,
+    GuardID, StorageID, TypeID,
+    SourceToken, SourceTokenSlice, SourceNameSyntax, SourceChild,
+    ConfigDomainStatus, PlanFamily, SourceFieldName, SourceNodeKind, SourceSyntaxClass,
+    EntityKind, IntentMode, CoverageClaim, CoverageEvidenceKind, CoverageState,
+    IntrinsicCategory, OperationKind, AccessKind, HiddenSlotKind, LinkageKind,
+    NameKind, PassingKind, PresenceRule, ProcedureActualKind, ResultKind,
+    ShapeForm, StorageLifetime,
+}
+_FROZEN_DC_GETTERS: dict[type, tuple[Any, ...] | None] = {}
 
 
 def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
     """Verify *value* is recursively immutable without aliasing mutable state."""
-    if value is None or type(value) in _IMMUTABLE_PRIMITIVES or isinstance(value, Enum):
-        return value
-    obj_id = id(value)
-    if obj_id in verified_ids:
-        return value
-    vtype = type(value)
-    if vtype is tuple:
-        for item in value:
-            _verify_sealed_immutable(item, verified_ids)
-        verified_ids.add(obj_id)
-        return value
-    if vtype is frozenset:
-        for item in value:
-            _verify_sealed_immutable(item, verified_ids)
-        verified_ids.add(obj_id)
-        return value
-    field_names = _FROZEN_DC_FIELDS.get(vtype)
-    if field_names is None and vtype not in _FROZEN_DC_FIELDS:
-        params = getattr(vtype, "__dataclass_params__", None)
-        if is_dataclass(vtype) and params is not None and params.frozen:
-            field_names = tuple(f.name for f in fields(vtype))
-        _FROZEN_DC_FIELDS[vtype] = field_names
-    if field_names is not None:
-        for fname in field_names:
-            _verify_sealed_immutable(getattr(value, fname), verified_ids)
-        verified_ids.add(obj_id)
-        return value
-    raise TypeError(
-        f"BoundProgram field contains mutable or non-frozen value: {vtype.__name__}"
-    )
+    atoms = _IMMUTABLE_ATOMS
+    bound_syntax_types = _BOUND_SYNTAX_TYPES
+    dc_getters = _FROZEN_DC_GETTERS
+    verified_add = verified_ids.add
+    stack: list[Any] = [value]
+    stack_append = stack.append
+    stack_pop = stack.pop
+    while stack:
+        cur = stack_pop()
+        vtype = type(cur)
+        if vtype in atoms:
+            continue
+        if vtype is tuple:
+            if not cur:
+                continue
+            if len(cur) <= 16:
+                for item in cur:
+                    itype = type(item)
+                    if itype in atoms or ((itype is tuple or itype is frozenset) and not item):
+                        continue
+                    stack_append(item)
+                continue
+            obj_id = id(cur)
+            if obj_id in verified_ids:
+                continue
+            verified_add(obj_id)
+            for item in cur:
+                itype = type(item)
+                if itype in atoms or ((itype is tuple or itype is frozenset) and not item):
+                    continue
+                stack_append(item)
+            continue
+        obj_id = id(cur)
+        if obj_id in verified_ids:
+            continue
+        if vtype is GuardedValue:
+            verified_add(obj_id)
+            if type(cur.domain) not in atoms:
+                stack_append(cur.domain)
+            cases = cur.cases
+            if type(cases) is tuple and len(cases) == 1:
+                c0 = cases[0]
+                if type(c0) is GuardedCase:
+                    if type(c0.guard) not in atoms:
+                        stack_append(c0.guard)
+                    cval = c0.value
+                    if type(cval) not in atoms:
+                        stack_append(cval)
+                else:
+                    stack_append(c0)
+            elif cases:
+                stack_append(cases)
+            if type(cur.missing) not in atoms:
+                stack_append(cur.missing)
+            if type(cur.conflict) not in atoms:
+                stack_append(cur.conflict)
+            if type(cur.unknown) not in atoms:
+                stack_append(cur.unknown)
+            evs = cur.evidence
+            if evs:
+                evs_id = id(evs)
+                if evs_id not in verified_ids:
+                    if type(evs) is tuple and len(evs) == 1:
+                        ev0 = evs[0]
+                        if type(ev0) is CoverageEvidence:
+                            if (type(ev0.domain) not in atoms or type(ev0.covered_domain) not in atoms
+                                    or type(ev0.result) not in atoms or type(ev0.claim) not in atoms
+                                    or type(ev0.kind) not in atoms):
+                                stack_append(ev0)
+                            else:
+                                iids = ev0.input_ids
+                                n_iids = len(iids)
+                                if n_iids == 0:
+                                    verified_add(evs_id)
+                                elif n_iids == 1 and type(iids[0]) in atoms:
+                                    verified_add(evs_id)
+                                elif n_iids == 2 and type(iids[0]) in atoms and type(iids[1]) in atoms:
+                                    verified_add(evs_id)
+                                elif type(iids) is tuple and not any(type(x) not in atoms for x in iids):
+                                    verified_add(evs_id)
+                                else:
+                                    stack_append(iids)
+                        else:
+                            stack_append(ev0)
+                    else:
+                        stack_append(evs)
+            continue
+        if vtype is GuardedCase:
+            verified_add(obj_id)
+            if type(cur.guard) not in atoms:
+                stack_append(cur.guard)
+            val = cur.value
+            if type(val) not in atoms:
+                stack_append(val)
+            continue
+        if vtype is CoverageEvidence:
+            verified_add(obj_id)
+            if type(cur.domain) not in atoms:
+                stack_append(cur.domain)
+            if type(cur.covered_domain) not in atoms:
+                stack_append(cur.covered_domain)
+            if type(cur.result) not in atoms:
+                stack_append(cur.result)
+            if type(cur.claim) not in atoms:
+                stack_append(cur.claim)
+            if type(cur.kind) not in atoms:
+                stack_append(cur.kind)
+            if cur.input_ids:
+                stack_append(cur.input_ids)
+            continue
+        if vtype is SourceScalarValue:
+            verified_add(obj_id)
+            val = cur.value
+            if type(val) not in atoms:
+                stack_append(val)
+            continue
+        if vtype is SourceField:
+            verified_add(obj_id)
+            fk = cur.field_key
+            if not (type(fk) is tuple and ((len(fk) == 1 and type(fk[0]) is str) or all(type(x) in atoms for x in fk))):
+                stack_append(fk)
+            if type(cur.name) not in atoms:
+                stack_append(cur.name)
+            if cur.items:
+                stack_append(cur.items)
+            continue
+        if vtype is BoundNode:
+            verified_add(obj_id)
+            if type(cur.node_id) not in atoms:
+                stack_append(cur.node_id)
+            syn = cur.syntax
+            if type(syn) in bound_syntax_types:
+                syn_id = id(syn)
+                if syn_id not in verified_ids:
+                    verified_add(syn_id)
+                    stack_append(syn.source)
+            else:
+                stack_append(syn)
+            if type(cur.source_guard) not in atoms:
+                stack_append(cur.source_guard)
+            if cur.records is not _NO_BOUND_ASSOCIATIONS:
+                stack_append(cur.records)
+            continue
+        if vtype in bound_syntax_types:
+            verified_add(obj_id)
+            stack_append(cur.source)
+            continue
+        if vtype is SourceNode:
+            verified_add(obj_id)
+            if type(cur.node_id) not in atoms:
+                stack_append(cur.node_id)
+            if type(cur.origin) not in atoms:
+                stack_append(cur.origin)
+            if type(cur.source_guard) not in atoms:
+                stack_append(cur.source_guard)
+            if type(cur.kind) not in atoms:
+                stack_append(cur.kind)
+            if type(cur.syntax_class) not in atoms:
+                stack_append(cur.syntax_class)
+            flds = cur.fields
+            if type(flds) is tuple:
+                for fld in flds:
+                    if type(fld) is SourceField:
+                        fk = fld.field_key
+                        if not (type(fk) is tuple and ((len(fk) == 1 and type(fk[0]) is str) or all(type(x) in atoms for x in fk))):
+                            stack_append(fk)
+                        if type(fld.name) not in atoms:
+                            stack_append(fld.name)
+                        fitems = fld.items
+                        if type(fitems) is tuple:
+                            for fit in fitems:
+                                ft = type(fit)
+                                if ft in atoms:
+                                    continue
+                                if isinstance(fit, SourceScalarValue):
+                                    if type(fit.value) not in atoms:
+                                        stack_append(fit.value)
+                                    continue
+                                stack_append(fit)
+                        else:
+                            stack_append(fitems)
+                    else:
+                        stack_append(fld)
+            elif flds:
+                stack_append(flds)
+            continue
+        if vtype is AccessPlan:
+            verified_add(obj_id)
+            if type(cur.plan_id) not in atoms:
+                stack_append(cur.plan_id)
+            if type(cur.entity) not in atoms:
+                stack_append(cur.entity)
+            if type(cur.guard) not in atoms:
+                stack_append(cur.guard)
+            if type(cur.kind) not in atoms:
+                stack_append(cur.kind)
+            if cur.component_path:
+                stack_append(cur.component_path)
+            if type(cur.rank) not in atoms:
+                stack_append(cur.rank)
+            if cur.dimensions:
+                stack_append(cur.dimensions)
+            if type(cur.descriptor) not in atoms:
+                stack_append(cur.descriptor)
+            if type(cur.writable) not in atoms:
+                stack_append(cur.writable)
+            if cur.aliases:
+                stack_append(cur.aliases)
+            continue
+        if vtype is BoundReference:
+            verified_add(obj_id)
+            if type(cur.reference_id) not in atoms:
+                stack_append(cur.reference_id)
+            if type(cur.source_domain) not in atoms:
+                stack_append(cur.source_domain)
+            if cur.targets:
+                stack_append(cur.targets)
+            if cur.association_path:
+                stack_append(cur.association_path)
+            if type(cur.access_plan_id) not in atoms:
+                stack_append(cur.access_plan_id)
+            if type(cur.value_type) not in atoms:
+                stack_append(cur.value_type)
+            if type(cur.object_type) not in atoms:
+                stack_append(cur.object_type)
+            continue
+        if vtype is BoundDesignatorSyntax:
+            verified_add(obj_id)
+            stack_append(cur.source)
+            continue
+        if vtype is frozenset:
+            if not cur:
+                continue
+            verified_add(obj_id)
+            for item in cur:
+                itype = type(item)
+                if itype in atoms or ((itype is tuple or itype is frozenset) and not item):
+                    continue
+                stack_append(item)
+            continue
+        getters = dc_getters.get(vtype)
+        if getters is None and vtype not in dc_getters:
+            if isinstance(cur, Enum):
+                atoms.add(vtype)
+                continue
+            params = getattr(vtype, "__dataclass_params__", None)
+            if is_dataclass(vtype) and params is not None and params.frozen:
+                fnames = tuple(f.name for f in fields(vtype))
+                if not fnames:
+                    atoms.add(vtype)
+                    continue
+                if hasattr(vtype, "__slots__") and all(hasattr(vtype, n) for n in fnames):
+                    getters = tuple(getattr(vtype, n).__get__ for n in fnames)
+                else:
+                    getters = tuple(operator.attrgetter(n) for n in fnames)
+            dc_getters[vtype] = getters
+        if getters is not None:
+            verified_add(obj_id)
+            for getter in getters:
+                fval = getter(cur)
+                ftype = type(fval)
+                if ftype in atoms:
+                    continue
+                if ftype is tuple:
+                    if not fval:
+                        continue
+                    if len(fval) <= 16:
+                        for item in fval:
+                            itype = type(item)
+                            if itype in atoms or ((itype is tuple or itype is frozenset) and not item):
+                                continue
+                            stack_append(item)
+                        continue
+                elif ftype is frozenset and not fval:
+                    continue
+                stack_append(fval)
+            continue
+        raise TypeError(
+            f"BoundProgram field contains mutable or non-frozen value: {vtype.__name__}"
+        )
+    return value
 
 
 def validate_and_seal(builder: Any) -> BoundProgram:

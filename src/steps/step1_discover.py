@@ -17,6 +17,37 @@ from src.pipeline_utils import (
 from src.compile_commands import FileCompileFlags, compile_command_maps
 
 
+def run_discover(
+    work_dir: str,
+    paths: list | None = None,
+    config_path: str | None = None,
+    compile_commands: str | None = None,
+    compile_commands_tree_root: str | None = None,
+    compile_commands_corpus_root: str | None = None,
+    force: bool = False,
+) -> dict:
+    """Discover Fortran files and write manifest.json."""
+    setup_logging(work_dir, "step1_discover")
+    ns = argparse.Namespace(
+        work_dir=work_dir,
+        paths=list(paths or []),
+        config=config_path,
+        compile_commands=compile_commands,
+        compile_commands_tree_root=compile_commands_tree_root,
+        compile_commands_corpus_root=compile_commands_corpus_root,
+        force=force,
+    )
+    config = _load_config(ns)
+    resolved_paths = _resolve_input_paths(ns, config)
+    if not resolved_paths:
+        raise ConfigError("No input paths specified")
+    files = collect_fortran_files(resolved_paths)
+    manifest = _build_manifest(resolved_paths, ns, files)
+    write_json(work_dir, "manifest.json", manifest)
+    print(f"Discovered {len(files)} Fortran file(s)")
+    return manifest
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Step 1: Discover Fortran files")
     parser.add_argument("--work-dir", default=".f2c_work", help="Working directory")
@@ -34,20 +65,15 @@ def main() -> None:
     parser.add_argument("--force", action="store_true", help="Force re-run")
     args = parser.parse_args()
 
-    setup_logging(args.work_dir, "step1_discover")
-
-    config = _load_config(args)
-    paths = _resolve_input_paths(args, config)
-
-    if not paths:
-        raise ConfigError("No input paths specified")
-
-    # Discover files
-    files = collect_fortran_files(paths)
-    manifest = _build_manifest(paths, args, files)
-
-    write_json(args.work_dir, "manifest.json", manifest)
-    print(f"Discovered {len(files)} Fortran file(s)")
+    run_discover(
+        args.work_dir,
+        paths=args.paths,
+        config_path=args.config,
+        compile_commands=args.compile_commands,
+        compile_commands_tree_root=args.compile_commands_tree_root,
+        compile_commands_corpus_root=args.compile_commands_corpus_root,
+        force=args.force,
+    )
 
 
 def _load_config(args: argparse.Namespace) -> dict:

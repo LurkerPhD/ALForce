@@ -322,6 +322,72 @@ def _try_read_simple_dims_pos(
         return None
 
 
+def _try_read_simple_decl_attrs_pos(
+    inp: Any,
+    pos: int,
+    existing_dims: tuple[SyntaxBuildValue, ...] = (),
+) -> tuple[tuple[str, ...], tuple[SyntaxBuildValue, ...], int] | None:
+    """Parse `, attr1, attr2 ::` up to after `::`, returning `(attrs, dims, after_dc_pos)`."""
+    attrs_acc: list[str] = []
+    decl_dims_acc = existing_dims
+    attr_p = pos
+    while True:
+        if (dc_p := _match_double_colon_pos(inp, attr_p)) >= 0:
+            return tuple(attrs_acc), decl_dims_acc, dc_p
+        ctok = _peek_raw_at(inp, attr_p)
+        if not (ctok is not None and type(ctok) is not CanonicalTokenChoice
+                and ctok.kind is TokenKind.DELIMITER and ctok.value == ","):
+            return None
+        kw_t = _peek_raw_at(inp, attr_p + 1)
+        if not (kw_t is not None and type(kw_t) is not CanonicalTokenChoice
+                and kw_t.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)):
+            return None
+        kw_u = kw_t.value.upper()
+        if kw_u in (
+                "PARAMETER", "SAVE", "ALLOCATABLE", "POINTER", "TARGET",
+                "OPTIONAL", "VALUE", "EXTERNAL", "INTRINSIC",
+                "PUBLIC", "PRIVATE", "CONTIGUOUS", "VOLATILE",
+                "ASYNCHRONOUS", "PROTECTED"):
+            attrs_acc.append(kw_u)
+            attr_p += 2
+        elif kw_u == "INTENT":
+            t_open = _peek_raw_at(inp, attr_p + 2)
+            if not (t_open is not None and type(t_open) is not CanonicalTokenChoice
+                    and t_open.kind is TokenKind.DELIMITER and t_open.value == "("):
+                return None
+            t_spec = _peek_raw_at(inp, attr_p + 3)
+            if not (t_spec is not None and type(t_spec) is not CanonicalTokenChoice
+                    and t_spec.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)):
+                return None
+            spec = t_spec.value.upper()
+            if spec not in ("IN", "OUT", "INOUT"):
+                return None
+            spec_end_p = attr_p + 4
+            t_close = _peek_raw_at(inp, spec_end_p)
+            if (spec == "IN" and t_close is not None and type(t_close) is not CanonicalTokenChoice
+                    and t_close.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+                    and t_close.value.upper() == "OUT"):
+                spec = "INOUT"
+                spec_end_p += 1
+                t_close = _peek_raw_at(inp, spec_end_p)
+            if not (t_close is not None and type(t_close) is not CanonicalTokenChoice
+                    and t_close.kind is TokenKind.DELIMITER and t_close.value == ")"):
+                return None
+            attrs_acc.append(f"INTENT({spec})")
+            attr_p = spec_end_p + 1
+        elif kw_u == "DIMENSION" and not decl_dims_acc:
+            t_open = _peek_raw_at(inp, attr_p + 2)
+            if not (t_open is not None and type(t_open) is not CanonicalTokenChoice
+                    and t_open.kind is TokenKind.DELIMITER and t_open.value == "("):
+                return None
+            d_res = _try_read_simple_dims_pos(inp, attr_p + 3)
+            if d_res is None:
+                return None
+            decl_dims_acc, attr_p = d_res
+        else:
+            return None
+
+
 def _try_read_simple_dims(
     cur: BranchCursor,
 ) -> tuple[tuple[SyntaxBuildValue, ...], BranchCursor] | None:
@@ -855,12 +921,14 @@ class UnitKernel:
                     return ContinueProductionEffect(frame.evolve(
                         phase=UnitPhase.SUBMODULE_PARENT, unit_kind="SUBMODULE", header_line=obs.line, header_col=obs.col))
                 if word in _UNIT_KINDS:
-                    if (not frame.prefix_stage and not frame.unit_kind and not frame.return_type
-                            and not frame.is_pure and not frame.is_elemental and not frame.is_recursive
-                            and not frame.is_module_proc and item.cursor.returns is None):
+                    if not frame.prefix_stage and not frame.unit_kind and item.cursor.returns is None:
                         inp = item.cursor.current.input
                         pos = item.cursor.current.position
-                        if word in ("PROGRAM", "MODULE", "SUBROUTINE"):
+                        no_prefix = (
+                            not frame.return_type and not frame.is_pure and not frame.is_elemental
+                            and not frame.is_recursive and not frame.is_module_proc
+                        )
+                        if word in ("PROGRAM", "MODULE") and no_prefix:
                             ntok = _peek_raw_at(inp, pos + 1)
                             if (ntok is not None and type(ntok) is not CanonicalTokenChoice
                                     and ntok.kind is TokenKind.IDENTIFIER
@@ -880,7 +948,25 @@ class UnitKernel:
                                         ),
                                         cursor=item.cursor.at_position(pos + 3),
                                     )
-                                if (word == "SUBROUTINE" and t_after_n is not None and type(t_after_n) is not CanonicalTokenChoice
+                        elif word in ("SUBROUTINE", "FUNCTION"):
+                            ntok = _peek_raw_at(inp, pos + 1)
+                            if (ntok is not None and type(ntok) is not CanonicalTokenChoice
+                                    and ntok.kind is TokenKind.IDENTIFIER):
+                                t_after_n = _peek_raw_at(inp, pos + 2)
+                                if t_after_n is not None and type(t_after_n) is not CanonicalTokenChoice and t_after_n.kind is TokenKind.EOL:
+                                    rt_n = cast(ReadToken, ntok if type(ntok) is ReadToken else _peek_at(inp, pos + 1))
+                                    return ContinueProductionEffect(
+                                        frame.evolve(
+                                            phase=UnitPhase.BODY_LOOP,
+                                            unit_kind=word,
+                                            name=ntok.value,
+                                            name_token=SyntaxNameSyntax(SyntaxTokenValue.from_read_token(rt_n)),
+                                            header_line=obs.line,
+                                            header_col=obs.col,
+                                        ),
+                                        cursor=item.cursor.at_position(pos + 3),
+                                    )
+                                if (t_after_n is not None and type(t_after_n) is not CanonicalTokenChoice
                                         and t_after_n.kind is TokenKind.DELIMITER and t_after_n.value == "("):
                                     p_pos = pos + 3
                                     p_list: list[str] = []
@@ -916,7 +1002,7 @@ class UnitKernel:
                                             return ContinueProductionEffect(
                                                 frame.evolve(
                                                     phase=UnitPhase.BODY_LOOP,
-                                                    unit_kind="SUBROUTINE",
+                                                    unit_kind=word,
                                                     name=ntok.value,
                                                     name_token=SyntaxNameSyntax(SyntaxTokenValue.from_read_token(rt_n)),
                                                     params=tuple(p_list),
@@ -1919,76 +2005,16 @@ class UnitKernel:
                         var_type=vt,
                     )
                 if vl_f is not None and vl_f.phase is DeclarationPhase.ATTRS:
-                    attrs_acc: list[str] = []
-                    decl_dims_acc: tuple[SyntaxBuildValue, ...] = ()
-                    attr_p = vl_p
-                    attr_ok = True
-                    while True:
-                        if (dc_p := _match_double_colon_pos(inp, attr_p)) >= 0:
-                            vl_p = dc_p
-                            vl_f = vl_f.evolve(
-                                phase=DeclarationPhase.VAR_LIST,
-                                attributes=tuple(attrs_acc),
-                                decl_dims=decl_dims_acc,
-                                has_double_colon=True,
-                            )
-                            break
-                        ctok = _peek_raw_at(inp, attr_p)
-                        if not (ctok is not None and type(ctok) is not CanonicalTokenChoice and ctok.kind is TokenKind.DELIMITER and ctok.value == ","):
-                            attr_ok = False
-                            break
-                        kw_t = _peek_raw_at(inp, attr_p + 1)
-                        if not (kw_t is not None and type(kw_t) is not CanonicalTokenChoice and kw_t.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)):
-                            attr_ok = False
-                            break
-                        kw_u = kw_t.value.upper()
-                        if kw_u in (
-                                "PARAMETER", "SAVE", "ALLOCATABLE", "POINTER", "TARGET",
-                                "OPTIONAL", "VALUE", "EXTERNAL", "INTRINSIC",
-                                "PUBLIC", "PRIVATE", "CONTIGUOUS", "VOLATILE",
-                                "ASYNCHRONOUS", "PROTECTED"):
-                            attrs_acc.append(kw_u)
-                            attr_p += 2
-                        elif kw_u == "INTENT":
-                            t_open = _peek_raw_at(inp, attr_p + 2)
-                            if not (t_open is not None and type(t_open) is not CanonicalTokenChoice and t_open.kind is TokenKind.DELIMITER and t_open.value == "("):
-                                attr_ok = False
-                                break
-                            t_spec = _peek_raw_at(inp, attr_p + 3)
-                            if not (t_spec is not None and type(t_spec) is not CanonicalTokenChoice and t_spec.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)):
-                                attr_ok = False
-                                break
-                            spec = t_spec.value.upper()
-                            if spec not in ("IN", "OUT", "INOUT"):
-                                attr_ok = False
-                                break
-                            spec_end_p = attr_p + 4
-                            t_close = _peek_raw_at(inp, spec_end_p)
-                            if (spec == "IN" and t_close is not None and type(t_close) is not CanonicalTokenChoice
-                                    and t_close.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
-                                    and t_close.value.upper() == "OUT"):
-                                spec = "INOUT"
-                                spec_end_p += 1
-                                t_close = _peek_raw_at(inp, spec_end_p)
-                            if not (t_close is not None and type(t_close) is not CanonicalTokenChoice and t_close.kind is TokenKind.DELIMITER and t_close.value == ")"):
-                                attr_ok = False
-                                break
-                            attrs_acc.append(f"INTENT({spec})")
-                            attr_p = spec_end_p + 1
-                        elif kw_u == "DIMENSION" and not decl_dims_acc:
-                            t_open = _peek_raw_at(inp, attr_p + 2)
-                            if not (t_open is not None and type(t_open) is not CanonicalTokenChoice and t_open.kind is TokenKind.DELIMITER and t_open.value == "("):
-                                attr_ok = False
-                                break
-                            d_res = _try_read_simple_dims_pos(inp, attr_p + 3)
-                            if d_res is None:
-                                attr_ok = False
-                                break
-                            decl_dims_acc, attr_p = d_res
-                        else:
-                            attr_ok = False
-                            break
-                    if not attr_ok:
+                    attrs_res = _try_read_simple_decl_attrs_pos(inp, vl_p)
+                    if attrs_res is not None:
+                        attrs_acc, decl_dims_acc, vl_p = attrs_res
+                        vl_f = vl_f.evolve(
+                            phase=DeclarationPhase.VAR_LIST,
+                            attributes=attrs_acc,
+                            decl_dims=decl_dims_acc,
+                            has_double_colon=True,
+                        )
+                    else:
                         vl_f = None
                 if vl_f is not None:
                     fast_eff = cls._step_var_list_fast(vl_f, base_cur.at_position(vl_p))
@@ -2260,6 +2286,23 @@ class UnitKernel:
                         if fast_eff is not None:
                             return fast_eff
                         return ContinueProductionEffect(vl_f, cursor=after_dc)
+                    if obs.kind is TokenKind.DELIMITER and obs.value == "," and item.cursor.returns is None:
+                        attrs_res = _try_read_simple_decl_attrs_pos(
+                            item.cursor.current.input, item.cursor.current.position, frame.decl_dims)
+                        if attrs_res is not None:
+                            attrs_acc, decl_dims_acc, dc_p = attrs_res
+                            after_dc = item.cursor.at_position(dc_p)
+                            vl_f = frame.evolve(
+                                phase=DeclarationPhase.VAR_LIST,
+                                attributes=(*frame.attributes, *attrs_acc),
+                                decl_dims=decl_dims_acc,
+                                has_double_colon=True,
+                                **sel_kw,
+                            )
+                            fast_eff = self._step_var_list_fast(vl_f, after_dc)
+                            if fast_eff is not None:
+                                return fast_eff
+                            return ContinueProductionEffect(vl_f, cursor=after_dc)
                     if obs.kind is TokenKind.IDENTIFIER and obs.value.upper() != "DIMENSION":
                         vl_f = frame.evolve(
                             phase=DeclarationPhase.VAR_LIST, **sel_kw)
@@ -2533,6 +2576,22 @@ class UnitKernel:
                         phase=DeclarationPhase.VAR_LIST, has_double_colon=True, attr_stage=""),
                         cursor=after_dc)
                 if obs.kind is TokenKind.DELIMITER and obs.value == ",":
+                    if item.cursor.returns is None:
+                        attrs_res = _try_read_simple_decl_attrs_pos(
+                            item.cursor.current.input, item.cursor.current.position, frame.decl_dims)
+                        if attrs_res is not None:
+                            attrs_acc, decl_dims_acc, dc_p = attrs_res
+                            after_dc = item.cursor.at_position(dc_p)
+                            vl_f = frame.evolve(
+                                phase=DeclarationPhase.VAR_LIST,
+                                attributes=(*frame.attributes, *attrs_acc),
+                                decl_dims=decl_dims_acc,
+                                has_double_colon=True,
+                            )
+                            fast_eff = self._step_var_list_fast(vl_f, after_dc)
+                            if fast_eff is not None:
+                                return fast_eff
+                            return ContinueProductionEffect(vl_f, cursor=after_dc)
                     _, after_c = item.cursor.advance()
                     nxt = after_c.peek()
                     if isinstance(nxt, ReadToken) and nxt.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER):

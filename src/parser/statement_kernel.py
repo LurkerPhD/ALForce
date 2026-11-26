@@ -1031,6 +1031,194 @@ def _try_consume_fast_io_specs(
     char_exprs: dict[str, SyntaxBuildValue] = {}
     changed = False
 
+    if cur.returns is None:
+        inp = cur.current.input
+        pos = cur.current.position
+        while True:
+            tok = _peek_raw_at(inp, pos)
+            if tok is None or type(tok) is CanonicalTokenChoice:
+                break
+            if tok.kind is TokenKind.DELIMITER and tok.value == ")":
+                updated = frame.evolve(
+                    phase=IoStmtPhase.IO_LIST,
+                    pos_ordinal=pos_ord,
+                    unit=unit,
+                    internal_file=internal_file,
+                    fmt=fmt,
+                    fmt_label=fmt_label,
+                    fmt_expr=fmt_expr,
+                    end_label=end_label,
+                    err_label=err_label,
+                    nml_group=nml_group,
+                    iostat_var=iostat_var,
+                    extra_specs=tuple(extra_specs),
+                    owned_spec_exprs=tuple(owned_spec_exprs),
+                    **char_exprs,
+                )
+                return updated, cur.at_position(pos + 1), True
+            if tok.kind is TokenKind.DELIMITER and tok.value == ",":
+                pos += 1
+                changed = True
+                continue
+            if tok.kind is TokenKind.OPERATOR and tok.value == "*":
+                if pos_ord == 0 and unit is None:
+                    unit = SyntaxScalar("*")
+                    pos_ord = 1
+                    changed = True
+                    pos += 1
+                    continue
+                if pos_ord == 1 and not fmt:
+                    fmt = "*"
+                    pos_ord = 2
+                    changed = True
+                    pos += 1
+                    continue
+                break
+            if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                eq = _peek_raw_at(inp, pos + 1)
+                if eq is not None and type(eq) is not CanonicalTokenChoice and eq.kind is TokenKind.OPERATOR and eq.value == "=":
+                    sk = tok.value.upper()
+                    val_tok = _peek_raw_at(inp, pos + 2)
+                    if val_tok is not None and type(val_tok) is not CanonicalTokenChoice and val_tok.kind is TokenKind.OPERATOR and val_tok.value == "*":
+                        sep = _peek_raw_at(inp, pos + 3)
+                        if sep is not None and type(sep) is not CanonicalTokenChoice and sep.kind is TokenKind.DELIMITER and sep.value in (",", ")"):
+                            if sk == "UNIT":
+                                unit = SyntaxScalar("*")
+                            elif sk == "FMT":
+                                fmt = "*"
+                            else:
+                                break
+                            pos += 3
+                            changed = True
+                            continue
+                        break
+                    expr_res_p = _read_simple_expr_at(inp, pos + 2)
+                    if expr_res_p is None:
+                        break
+                    ev, after_ev_pos = expr_res_p
+                    sep = _peek_raw_at(inp, after_ev_pos)
+                    if not (sep is not None and type(sep) is not CanonicalTokenChoice and sep.kind is TokenKind.DELIMITER and sep.value in (",", ")")):
+                        break
+                    if sk == "UNIT":
+                        unit = ev
+                    elif sk == "FMT":
+                        fmt_expr = ev
+                    elif sk == "END":
+                        end_label = _io_int_value(ev)
+                    elif sk == "ERR":
+                        err_label = _io_int_value(ev)
+                    elif sk == "EOR":
+                        extra_specs.append(("eor_label", SyntaxScalar(_io_int_value(ev))))
+                    elif sk == "NML":
+                        nml_group = _expr_base_name(ev)
+                    elif sk.lower() in CHAR_EXPR_IO_SPECS and io_type != "INQUIRE":
+                        char_exprs[f"{sk.lower()}_expr"] = ev
+                    elif sk in _FAST_IO_VALUE_SPECS:
+                        field_key = _io_spec_field_key(io_type, sk)
+                        if type(ev) is SyntaxNode and ev.syntax_class in (
+                                SourceSyntaxClass.ARRAYREF, SourceSyntaxClass.FUNCTIONCALL,
+                                SourceSyntaxClass.MEMBERACCESS, SourceSyntaxClass.MEMBERARRAYREF,
+                                SourceSyntaxClass.SUBSTRINGREF):
+                            owned_spec_exprs.append((field_key, ev))
+                        elif field_key == "iostat_var":
+                            iostat_var = _expr_base_name(ev)
+                        else:
+                            extra_specs.append((field_key, _io_scalar_or_expr(ev)))
+                    else:
+                        break
+                    pos = after_ev_pos
+                    changed = True
+                    continue
+            if pos_ord == 0 and unit is None:
+                expr_res_p = _read_simple_expr_at(inp, pos)
+                if expr_res_p is None:
+                    break
+                ev, after_ev_pos = expr_res_p
+                sep = _peek_raw_at(inp, after_ev_pos)
+                if not (sep is not None and type(sep) is not CanonicalTokenChoice and sep.kind is TokenKind.DELIMITER and sep.value in (",", ")")):
+                    break
+                is_int_lit = (
+                    ev.syntax_class is SourceSyntaxClass.LITERAL
+                    and any(f.key == "lit_type" and isinstance(f.value, SyntaxScalar)
+                            and str(f.value.value).upper() == "INTEGER"
+                            for f in ev.fields)
+                )
+                if is_int_lit:
+                    lv = next(f.value for f in ev.fields if f.key == "value")
+                    try:
+                        unit = SyntaxScalar(int(cast(SyntaxScalar, lv).value))
+                    except (TypeError, ValueError):
+                        if io_type in ("READ", "WRITE"):
+                            unit = ev
+                            internal_file = ev
+                        else:
+                            unit = ev
+                elif io_type in ("READ", "WRITE"):
+                    if ev.syntax_class is SourceSyntaxClass.IDENTIFIER:
+                        unit = SyntaxScalar(_expr_base_name(ev))
+                    elif ev.syntax_class in (
+                            SourceSyntaxClass.LITERAL,
+                            SourceSyntaxClass.ARRAYREF, SourceSyntaxClass.FUNCTIONCALL,
+                            SourceSyntaxClass.SUBSTRINGREF):
+                        unit = ev
+                    else:
+                        unit = None
+                    internal_file = ev
+                elif ev.syntax_class is SourceSyntaxClass.IDENTIFIER:
+                    unit = SyntaxScalar(_expr_base_name(ev))
+                else:
+                    unit = ev
+                pos_ord = 1
+                pos = after_ev_pos
+                changed = True
+                continue
+            if pos_ord == 1 and fmt_expr is None and not fmt and fmt_label == 0:
+                expr_res_p = _read_simple_expr_at(inp, pos)
+                if expr_res_p is None:
+                    break
+                ev, after_ev_pos = expr_res_p
+                sep = _peek_raw_at(inp, after_ev_pos)
+                if not (sep is not None and type(sep) is not CanonicalTokenChoice and sep.kind is TokenKind.DELIMITER and sep.value in (",", ")")):
+                    break
+                if ev.syntax_class is SourceSyntaxClass.LITERAL:
+                    fmap = {f.key: f.value for f in ev.fields}
+                    lt = fmap.get("lit_type")
+                    lit_val = fmap.get("value")
+                    if isinstance(lt, SyntaxScalar) and str(lt.value).upper() in ("CHARACTER", "STRING") and isinstance(lit_val, SyntaxScalar):
+                        fmt = str(lit_val.value)
+                    elif isinstance(lt, SyntaxScalar) and str(lt.value).upper() == "INTEGER" and isinstance(lit_val, SyntaxScalar):
+                        try:
+                            fmt_label = int(lit_val.value)
+                        except (TypeError, ValueError):
+                            fmt_expr = ev
+                    else:
+                        fmt_expr = ev
+                else:
+                    fmt_expr = ev
+                pos_ord = 2
+                pos = after_ev_pos
+                changed = True
+                continue
+            break
+        if not changed:
+            return frame, cur.at_position(pos), False
+        updated = frame.evolve(
+            pos_ordinal=pos_ord,
+            unit=unit,
+            internal_file=internal_file,
+            fmt=fmt,
+            fmt_label=fmt_label,
+            fmt_expr=fmt_expr,
+            end_label=end_label,
+            err_label=err_label,
+            nml_group=nml_group,
+            iostat_var=iostat_var,
+            extra_specs=tuple(extra_specs),
+            owned_spec_exprs=tuple(owned_spec_exprs),
+            **char_exprs,
+        )
+        return updated, cur.at_position(pos), False
+
     while True:
         tok = cur.peek()
         if tok is None or isinstance(tok, CanonicalTokenChoice):
@@ -4904,6 +5092,48 @@ class StatementKernel:
                 ident.source_occurrence,
                 ReturnPortID.STATEMENT_RESULT,
             )
+        if cur.returns is None:
+            inp = cur.current.input
+            pos = cur.current.position
+            if io_t == "PRINT":
+                pf_tok = _peek_raw_at(inp, pos + 1)
+                if pf_tok is None or type(pf_tok) is CanonicalTokenChoice:
+                    return None
+                if pf_tok.kind is TokenKind.OPERATOR and pf_tok.value == "*":
+                    updated_p = IoStmtFrame(ident, IoStmtPhase.IO_LIST, stmt_label=stmt_label, io_type=io_t, fmt="*")
+                elif pf_tok.kind is TokenKind.STRING_LIT:
+                    updated_p = IoStmtFrame(
+                        ident, IoStmtPhase.IO_LIST, stmt_label=stmt_label, io_type=io_t, fmt=pf_tok.value)
+                elif pf_tok.kind is TokenKind.INTEGER_LIT:
+                    updated_p = IoStmtFrame(
+                        ident, IoStmtPhase.IO_LIST, stmt_label=stmt_label, io_type=io_t, fmt_label=int(pf_tok.value))
+                else:
+                    return None
+                after_pf_tok = _peek_raw_at(inp, pos + 2)
+                if after_pf_tok is None or (type(after_pf_tok) is not CanonicalTokenChoice and (
+                        after_pf_tok.kind in (TokenKind.EOL, TokenKind.EOF)
+                        or (after_pf_tok.kind is TokenKind.DELIMITER and after_pf_tok.value == ";"))):
+                    return cls._build_io_node(updated_p), cur.at_position(pos + 2)
+                if after_pf_tok is not None and type(after_pf_tok) is not CanonicalTokenChoice and after_pf_tok.kind is TokenKind.DELIMITER and after_pf_tok.value == ",":
+                    io_items, after_list, done = _try_consume_simple_io_list(
+                        cur.at_position(pos + 3), (), allow_implied_do=True)
+                    if done:
+                        return cls._build_io_node(updated_p.evolve(io_list=io_items)), after_list
+                return None
+            if io_t in ("WRITE", "READ"):
+                nxt = _peek_raw_at(inp, pos + 1)
+                if nxt is not None and type(nxt) is not CanonicalTokenChoice and nxt.kind is TokenKind.DELIMITER and nxt.value == "(":
+                    after_open_tok = _peek_raw_at(inp, pos + 2)
+                    if (after_open_tok is not None and type(after_open_tok) is not CanonicalTokenChoice
+                            and not (after_open_tok.kind is TokenKind.DELIMITER and after_open_tok.value == "(")):
+                        spec_f = IoStmtFrame(ident, IoStmtPhase.SPEC_LIST, stmt_label=stmt_label, io_type=io_t)
+                        spec_f, after_specs, closed = _try_consume_fast_io_specs(spec_f, cur.at_position(pos + 2))
+                        if closed:
+                            io_items, after_list, done = _try_consume_simple_io_list(
+                                after_specs, (), allow_implied_do=(io_t not in _NON_IMPLIED_DO_IO_TYPES))
+                            if done:
+                                return cls._build_io_node(spec_f.evolve(io_list=io_items)), after_list
+            return None
         _, after_kw = cur.advance()
         if io_t == "PRINT":
             pf_tok = after_kw.peek()

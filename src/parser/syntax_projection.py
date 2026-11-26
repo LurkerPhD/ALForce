@@ -662,6 +662,1057 @@ def _project_leaf_ast(val: Any) -> Any:
     return _LEAF_SENTINEL
 
 
+def _proj_actuals_ast_only(
+    actuals: SyntaxActualArgumentSequence,
+    source_file: str,
+    cur_depth: int,
+    ctx: tuple[Any, ...],
+) -> tuple[list[Any], list[Any], list[int], list[int]]:
+    aitems = actuals.items
+    if not aitems:
+        return [], [], [], []
+    args: list[Any] = []
+    keywords: list[Any] = []
+    parens: list[int] = []
+    by_val: list[int] = []
+    next_d = cur_depth + 1
+    for idx, ait in enumerate(aitems):
+        args.append(_proj_ast_only(ait.expression, source_file, next_d, ctx))
+        if isinstance(ait.keyword, SyntaxNameSyntax):
+            keywords.append([ait.keyword.token.value, idx])
+        if ait.parenthesized:
+            parens.append(idx)
+        if isinstance(ait.by_val, SyntaxTokenValue):
+            by_val.append(idx)
+    return args, keywords, parens, by_val
+
+
+def _proj_ast_only(
+    val: Any,
+    source_file: str,
+    depth: int,
+    ctx: tuple[Any, ...],
+) -> Any:
+    if depth > 180:
+        allow_nested_choice, choice_factory, slot_sink, active_guard, active_arm_path = ctx
+        return _project_value(
+            val, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory,
+            source_file=source_file, slot_sink=slot_sink, active_guard=active_guard,
+            active_arm_path=active_arm_path, record_expr_slots=False,
+            _skip_ast_fast=True, _ast_depth=depth)
+    vt = type(val)
+    if vt is SyntaxScalar:
+        return val.value
+    if vt is SyntaxAbsent:
+        return None
+    if vt is SyntaxTokenValue:
+        return val.value
+    if vt is SyntaxNameSyntax:
+        tok = val.token
+        return tok.value.lower() if tok.kind is TokenKind.KEYWORD else tok.value
+    if vt is SyntaxMapping:
+        return {
+            k: _proj_ast_only(v, source_file, depth + 1, ctx)
+            for k, v in val.entries
+        }
+    if vt is SyntaxSequence:
+        items = val.items
+        if not items:
+            return []
+        return [
+            _proj_ast_only(it, source_file, depth + 1, ctx)
+            for it in items
+        ]
+    if vt is SyntaxNode:
+        sc = val.syntax_class
+        fields = val.fields
+        if sc is SourceSyntaxClass.IDENTIFIER:
+            if len(fields) == 1 and fields[0].key == "name":
+                fv = fields[0].value
+                if type(fv) is SyntaxNameSyntax:
+                    tok = fv.token
+                    res = Identifier(name=tok.value.lower() if tok.kind is TokenKind.KEYWORD else tok.value)
+                elif type(fv) is SyntaxScalar and isinstance(fv.value, str):
+                    res = Identifier(name=fv.value)
+                else:
+                    allow_nested_choice, choice_factory, slot_sink, active_guard, active_arm_path = ctx
+                    return _project_value(
+                        val, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory,
+                        source_file=source_file, slot_sink=slot_sink, active_guard=active_guard,
+                        active_arm_path=active_arm_path, record_expr_slots=False, _skip_ast_fast=True)
+                if val.source_tokens:
+                    sp = val.source_tokens[0].origin.source_span
+                    res.line = sp.start_line
+                    res.col = sp.start_column
+                return res
+        elif sc is SourceSyntaxClass.LITERAL:
+            lv: Any = None
+            lt: Any = None
+            lr: Any = None
+            lk: Any = None
+            ckp: Any = None
+            k_v: Any = None
+            kn_v: Any = None
+            lparen_v: Any = None
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk == "value":
+                    lv = f.value
+                elif fk == "lit_type":
+                    lt = f.value
+                elif fk == "raw":
+                    lr = f.value
+                elif fk == "kind_syntax":
+                    lk = f.value
+                elif fk == "character_kind_prefix":
+                    ckp = f.value
+                elif fk == "kind":
+                    k_v = f.value
+                elif fk == "kind_name":
+                    kn_v = f.value
+                elif fk == "parenthesized":
+                    lparen_v = f.value
+                else:
+                    ok = False
+                    break
+            if (ok and type(lt) is SyntaxScalar and isinstance(lt.value, str)
+                    and lt.value not in ("COMPLEX", "DOUBLE_COMPLEX")
+                    and type(lv) is SyntaxScalar
+                    and (lparen_v is None or (type(lparen_v) is SyntaxScalar and type(lparen_v.value) is bool))
+                    and (k_v is None or type(k_v) is SyntaxScalar)
+                    and (kn_v is None or type(kn_v) is SyntaxScalar)
+                    and (lr is None or type(lr) is SyntaxAbsent or type(lr) is SyntaxScalar)):
+                lit_val = lv.value
+                lit_k = cast(int, k_v.value) if type(k_v) is SyntaxScalar else 0
+                lit_kn = cast(str, kn_v.value) if type(kn_v) is SyntaxScalar else ""
+                ks_ok = True
+                if not ((lk is None or type(lk) is NoKindSuffix) and (ckp is None or type(ckp) is NoKindSuffix)):
+                    if (lk is not None and type(lk) is not NoKindSuffix) and (ckp is not None and type(ckp) is not NoKindSuffix):
+                        ks_ok = False
+                    else:
+                        ks_obj = ckp if (ckp is not None and type(ckp) is not NoKindSuffix) else lk
+                        if isinstance(ks_obj, (NumericKindSuffix, NumericCharacterKindPrefix)) and ks_obj.token.value.isdecimal():
+                            lit_k = int(ks_obj.token.value)
+                            lit_kn = ""
+                            if isinstance(ks_obj, NumericKindSuffix) and lt.value in ("REAL", "DOUBLE") and isinstance(lit_val, str):
+                                lit_val = lit_val + "_" + ks_obj.token.value
+                        elif isinstance(ks_obj, (NamedKindSuffix, NamedCharacterKindPrefix)):
+                            lit_k = 0
+                            lit_kn = ks_obj.name.token.value.lower()
+                        else:
+                            ks_ok = False
+                if ks_ok:
+                    res_lit = Literal(
+                        value=lit_val,
+                        lit_type=lt.value,
+                        raw=cast(str, lr.value if type(lr) is SyntaxScalar else None),
+                        kind=lit_k,
+                        kind_name=lit_kn,
+                    )
+                    if val.source_tokens:
+                        sp = val.source_tokens[0].origin.source_span
+                        res_lit.line = sp.start_line
+                        res_lit.col = sp.start_column
+                    if lparen_v is not None:
+                        res_lit.__dict__["parenthesized"] = lparen_v.value
+                    return res_lit
+        elif sc is SourceSyntaxClass.BINARYOP:
+            op_v: Any = None
+            left_v: Any = None
+            right_v: Any = None
+            paren_v: Any = None
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk == "op":
+                    op_v = f.value
+                elif fk == "left":
+                    left_v = f.value
+                elif fk == "right":
+                    right_v = f.value
+                elif fk == "parenthesized":
+                    paren_v = f.value
+                else:
+                    ok = False
+                    break
+            if (ok and type(op_v) is SyntaxScalar and left_v is not None and right_v is not None
+                    and (paren_v is None or (type(paren_v) is SyntaxScalar and type(paren_v.value) is bool))):
+                lp = _proj_ast_only(left_v, source_file, depth + 1, ctx)
+                rp = _proj_ast_only(right_v, source_file, depth + 1, ctx)
+                bin_p = BinaryOp(op=cast(str, op_v.value), left=lp, right=rp)
+                if val.source_tokens:
+                    sp = val.source_tokens[0].origin.source_span
+                    bin_p.line = sp.start_line
+                    bin_p.col = sp.start_column
+                if paren_v is not None:
+                    bin_p.__dict__["parenthesized"] = paren_v.value
+                return bin_p
+        elif sc is SourceSyntaxClass.UNARYOP:
+            op_v = None
+            operand_v: Any = None
+            paren_v = None
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk == "op":
+                    op_v = f.value
+                elif fk == "operand":
+                    operand_v = f.value
+                elif fk == "parenthesized":
+                    paren_v = f.value
+                else:
+                    ok = False
+                    break
+            if (ok and type(op_v) is SyntaxScalar and operand_v is not None
+                    and (paren_v is None or (type(paren_v) is SyntaxScalar and type(paren_v.value) is bool))):
+                op_p = _proj_ast_only(operand_v, source_file, depth + 1, ctx)
+                un_p = UnaryOp(op=cast(str, op_v.value), operand=op_p)
+                if val.source_tokens:
+                    sp = val.source_tokens[0].origin.source_span
+                    un_p.line = sp.start_line
+                    un_p.col = sp.start_column
+                if paren_v is not None:
+                    un_p.__dict__["parenthesized"] = paren_v.value
+                return un_p
+        elif sc is SourceSyntaxClass.MEMBERACCESS:
+            tgt_v: Any = None
+            mem_v: Any = None
+            paren_v = None
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk == "target":
+                    tgt_v = f.value
+                elif fk == "member":
+                    mem_v = f.value
+                elif fk == "parenthesized":
+                    paren_v = f.value
+                else:
+                    ok = False
+                    break
+            if (ok and tgt_v is not None and mem_v is not None
+                    and (paren_v is None or (type(paren_v) is SyntaxScalar and type(paren_v.value) is bool))):
+                tp = _proj_ast_only(tgt_v, source_file, depth + 1, ctx)
+                mp = _proj_ast_only(mem_v, source_file, depth + 1, ctx)
+                ma_p = MemberAccess(target=tp, member=mp)
+                if val.source_tokens:
+                    sp = val.source_tokens[0].origin.source_span
+                    ma_p.line = sp.start_line
+                    ma_p.col = sp.start_column
+                if paren_v is not None:
+                    ma_p.__dict__["parenthesized"] = paren_v.value
+                return ma_p
+        elif sc is SourceSyntaxClass.ARRAYREF:
+            name_v: Any = None
+            idx_v: Any = None
+            paren_v = None
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk == "name":
+                    name_v = f.value
+                elif fk == "indices":
+                    idx_v = f.value
+                elif fk == "parenthesized":
+                    paren_v = f.value
+                else:
+                    ok = False
+                    break
+            if (ok and name_v is not None and idx_v is not None
+                    and (paren_v is None or (type(paren_v) is SyntaxScalar and type(paren_v.value) is bool))):
+                np = _proj_ast_only(name_v, source_file, depth + 1, ctx)
+                if type(idx_v) is SyntaxActualArgumentSequence:
+                    idx_p = _proj_actuals_ast_only(idx_v, source_file, depth, ctx)[0]
+                else:
+                    idx_p = _proj_ast_only(idx_v, source_file, depth + 1, ctx)
+                ar_p = ArrayRef(name=np, indices=idx_p)
+                if val.source_tokens:
+                    sp = val.source_tokens[0].origin.source_span
+                    ar_p.line = sp.start_line
+                    ar_p.col = sp.start_column
+                if paren_v is not None:
+                    ar_p.__dict__["parenthesized"] = paren_v.value
+                return ar_p
+        elif sc is SourceSyntaxClass.FUNCTIONCALL:
+            if (len(fields) == 2 and fields[0].key == "name" and fields[1].key == "args"
+                    and type(fields[1].value) is SyntaxActualArgumentSequence):
+                np = _proj_ast_only(fields[0].value, source_file, depth + 1, ctx)
+                act = _proj_actuals_ast_only(fields[1].value, source_file, depth, ctx)
+                fc_p = FunctionCall(name=np, args=act[0], keyword_args=act[1], paren_args=act[2])
+                if val.source_tokens:
+                    sp = val.source_tokens[0].origin.source_span
+                    fc_p.line = sp.start_line
+                    fc_p.col = sp.start_column
+                return fc_p
+        elif sc is SourceSyntaxClass.ASSIGNMENT:
+            tgt_v = None
+            val_v: Any = None
+            is_asg = False
+            lbl_v = 0
+            ln_v = 0
+            cl_v = 0
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk == "target":
+                    tgt_v = f.value
+                elif fk == "value":
+                    val_v = f.value
+                elif fk == "is_assign_stmt" and type(f.value) is SyntaxScalar:
+                    is_asg = bool(f.value.value)
+                elif fk == "label" and type(f.value) is SyntaxScalar:
+                    lbl_v = cast(int, f.value.value)
+                elif fk == "line" and type(f.value) is SyntaxScalar:
+                    ln_v = cast(int, f.value.value)
+                elif fk == "col" and type(f.value) is SyntaxScalar:
+                    cl_v = cast(int, f.value.value)
+                else:
+                    ok = False
+                    break
+            if ok and tgt_v is not None and val_v is not None:
+                tp = _proj_ast_only(tgt_v, source_file, depth + 1, ctx)
+                vp = _proj_ast_only(val_v, source_file, depth + 1, ctx)
+                if val.source_tokens:
+                    sp = val.source_tokens[0].origin.source_span
+                    if not ln_v:
+                        ln_v = sp.start_line
+                    if not cl_v:
+                        cl_v = sp.start_column
+                if source_file and not ln_v:
+                    ln_v = 1
+                return Assignment(
+                    target=tp, value=vp, is_assign_stmt=is_asg,
+                    label=lbl_v, line=ln_v, col=cl_v, source_file=source_file,
+                )
+        elif sc is SourceSyntaxClass.CALL:
+            cname_v = None
+            cargs_v: Any = None
+            arl_v: Any = None
+            is_intr_v: Any = None
+            cv_v: Any = None
+            lbl_v = 0
+            ln_v = 0
+            cl_v = 0
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk == "name":
+                    cname_v = f.value
+                elif fk == "args":
+                    cargs_v = f.value
+                elif fk == "alternate_return_labels":
+                    arl_v = f.value
+                elif fk == "is_intrinsic":
+                    is_intr_v = f.value
+                elif fk == "called_via":
+                    cv_v = f.value
+                elif fk in ("keyword_args", "paren_args", "by_val_args"):
+                    pass
+                elif fk == "label" and type(f.value) is SyntaxScalar:
+                    lbl_v = cast(int, f.value.value)
+                elif fk == "line" and type(f.value) is SyntaxScalar:
+                    ln_v = cast(int, f.value.value)
+                elif fk == "col" and type(f.value) is SyntaxScalar:
+                    cl_v = cast(int, f.value.value)
+                else:
+                    ok = False
+                    break
+            if ok and cname_v is not None and type(cargs_v) is SyntaxActualArgumentSequence:
+                np = _proj_ast_only(cname_v, source_file, depth + 1, ctx)
+                act = _proj_actuals_ast_only(cargs_v, source_file, depth, ctx)
+                ckw: dict[str, Any] = {
+                    "name": np, "args": act[0], "keyword_args": act[1],
+                    "paren_args": act[2], "by_val_args": act[3],
+                    "label": lbl_v, "source_file": source_file,
+                }
+                if arl_v is not None:
+                    ckw["alternate_return_labels"] = _proj_ast_only(arl_v, source_file, depth + 1, ctx)
+                if is_intr_v is not None:
+                    ckw["is_intrinsic"] = _proj_ast_only(is_intr_v, source_file, depth + 1, ctx)
+                if cv_v is not None:
+                    ckw["called_via"] = _proj_ast_only(cv_v, source_file, depth + 1, ctx)
+                if val.source_tokens:
+                    sp = val.source_tokens[0].origin.source_span
+                    if not ln_v:
+                        ln_v = sp.start_line
+                    if not cl_v:
+                        cl_v = sp.start_column
+                if source_file and not ln_v:
+                    ln_v = 1
+                ckw["line"] = ln_v
+                ckw["col"] = cl_v
+                return Call(**ckw)
+        elif sc is SourceSyntaxClass.IFBLOCK:
+            cond_v = None
+            then_v = None
+            eib_v = None
+            else_v = None
+            elbl_v = None
+            lbl_v = 0
+            ln_v = 0
+            cl_v = 0
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk == "condition":
+                    cond_v = f.value
+                elif fk == "then_body":
+                    then_v = f.value
+                elif fk == "else_if_blocks":
+                    eib_v = f.value
+                elif fk == "else_body":
+                    else_v = f.value
+                elif fk == "endif_label":
+                    elbl_v = f.value
+                elif fk == "label" and type(f.value) is SyntaxScalar:
+                    lbl_v = cast(int, f.value.value)
+                elif fk == "line" and type(f.value) is SyntaxScalar:
+                    ln_v = cast(int, f.value.value)
+                elif fk == "col" and type(f.value) is SyntaxScalar:
+                    cl_v = cast(int, f.value.value)
+                else:
+                    ok = False
+                    break
+            if ok and cond_v is not None and then_v is not None and eib_v is not None and else_v is not None and elbl_v is not None:
+                cond_p = _proj_ast_only(cond_v, source_file, depth + 1, ctx)
+                then_p = _proj_ast_only(then_v, source_file, depth + 1, ctx)
+                eib_raw = _proj_ast_only(eib_v, source_file, depth + 1, ctx)
+                else_p = _proj_ast_only(else_v, source_file, depth + 1, ctx)
+                elbl_p = _proj_ast_only(elbl_v, source_file, depth + 1, ctx)
+                eib_p = [IfBlock(condition=b[0], then_body=list(b[1])) for b in eib_raw]
+                if val.source_tokens:
+                    sp = val.source_tokens[0].origin.source_span
+                    if not ln_v:
+                        ln_v = sp.start_line
+                    if not cl_v:
+                        cl_v = sp.start_column
+                if source_file and not ln_v:
+                    ln_v = 1
+                return IfBlock(
+                    condition=cond_p, then_body=then_p, else_if_blocks=eib_p,
+                    else_body=else_p, endif_label=elbl_p,
+                    label=lbl_v, line=ln_v, col=cl_v, source_file=source_file,
+                )
+        elif sc is SourceSyntaxClass.DOLOOP:
+            vn_v = None
+            st_v = None
+            en_v = None
+            sp_v = None
+            bd_v = None
+            sl_v = None
+            dw_v = None
+            wc_v = None
+            cn_v = None
+            lbl_v = 0
+            ln_v = 0
+            cl_v = 0
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk == "var_name":
+                    vn_v = f.value
+                elif fk == "start":
+                    st_v = f.value
+                elif fk == "end":
+                    en_v = f.value
+                elif fk == "step":
+                    sp_v = f.value
+                elif fk == "body":
+                    bd_v = f.value
+                elif fk == "stmt_label":
+                    sl_v = f.value
+                elif fk == "is_do_while":
+                    dw_v = f.value
+                elif fk == "while_condition":
+                    wc_v = f.value
+                elif fk == "construct_name":
+                    cn_v = f.value
+                elif fk == "label" and type(f.value) is SyntaxScalar:
+                    lbl_v = cast(int, f.value.value)
+                elif fk == "line" and type(f.value) is SyntaxScalar:
+                    ln_v = cast(int, f.value.value)
+                elif fk == "col" and type(f.value) is SyntaxScalar:
+                    cl_v = cast(int, f.value.value)
+                else:
+                    ok = False
+                    break
+            if ok and vn_v is not None and st_v is not None and en_v is not None and sp_v is not None and bd_v is not None and sl_v is not None and dw_v is not None and wc_v is not None and cn_v is not None:
+                vn_p = _proj_ast_only(vn_v, source_file, depth + 1, ctx)
+                st_p = _proj_ast_only(st_v, source_file, depth + 1, ctx)
+                en_p = _proj_ast_only(en_v, source_file, depth + 1, ctx)
+                sp_p = _proj_ast_only(sp_v, source_file, depth + 1, ctx)
+                bd_p = _proj_ast_only(bd_v, source_file, depth + 1, ctx)
+                sl_p = _proj_ast_only(sl_v, source_file, depth + 1, ctx)
+                dw_p = _proj_ast_only(dw_v, source_file, depth + 1, ctx)
+                wc_p = _proj_ast_only(wc_v, source_file, depth + 1, ctx)
+                cn_p = _proj_ast_only(cn_v, source_file, depth + 1, ctx)
+                if val.source_tokens:
+                    sp = val.source_tokens[0].origin.source_span
+                    if not ln_v:
+                        ln_v = sp.start_line
+                    if not cl_v:
+                        cl_v = sp.start_column
+                if source_file and not ln_v:
+                    ln_v = 1
+                return DoLoop(
+                    var_name=vn_p, start=st_p, end=en_p, step=sp_p, body=bd_p,
+                    stmt_label=sl_p, is_do_while=dw_p, while_condition=wc_p,
+                    construct_name=cn_p, label=lbl_v, line=ln_v, col=cl_v,
+                    source_file=source_file,
+                )
+        elif sc is SourceSyntaxClass.GOTO:
+            tl_v = None
+            ia_v = None
+            lv_v = None
+            al_v = None
+            lbl_v = 0
+            ln_v = 0
+            cl_v = 0
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk == "target_label":
+                    tl_v = f.value
+                elif fk == "is_assigned":
+                    ia_v = f.value
+                elif fk == "label_variable":
+                    lv_v = f.value
+                elif fk == "allowed_labels":
+                    al_v = f.value
+                elif fk == "label" and type(f.value) is SyntaxScalar:
+                    lbl_v = cast(int, f.value.value)
+                elif fk == "line" and type(f.value) is SyntaxScalar:
+                    ln_v = cast(int, f.value.value)
+                elif fk == "col" and type(f.value) is SyntaxScalar:
+                    cl_v = cast(int, f.value.value)
+                else:
+                    ok = False
+                    break
+            if ok and tl_v is not None and ia_v is not None and lv_v is not None and al_v is not None:
+                tl_p = _proj_ast_only(tl_v, source_file, depth + 1, ctx)
+                ia_p = _proj_ast_only(ia_v, source_file, depth + 1, ctx)
+                lv_p = _proj_ast_only(lv_v, source_file, depth + 1, ctx)
+                al_p = _proj_ast_only(al_v, source_file, depth + 1, ctx)
+                if val.source_tokens:
+                    sp = val.source_tokens[0].origin.source_span
+                    if not ln_v:
+                        ln_v = sp.start_line
+                    if not cl_v:
+                        cl_v = sp.start_column
+                if source_file and not ln_v:
+                    ln_v = 1
+                return Goto(
+                    target_label=tl_p, is_assigned=ia_p, label_variable=lv_p,
+                    allowed_labels=al_p, label=lbl_v, line=ln_v, col=cl_v,
+                    source_file=source_file,
+                )
+        elif sc is SourceSyntaxClass.STOP:
+            msg_v = None
+            ce_v = None
+            lbl_v = 0
+            ln_v = 0
+            cl_v = 0
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk == "message":
+                    msg_v = f.value
+                elif fk == "code_expr":
+                    ce_v = f.value
+                elif fk == "message_expr":
+                    pass
+                elif fk == "label" and type(f.value) is SyntaxScalar:
+                    lbl_v = cast(int, f.value.value)
+                elif fk == "line" and type(f.value) is SyntaxScalar:
+                    ln_v = cast(int, f.value.value)
+                elif fk == "col" and type(f.value) is SyntaxScalar:
+                    cl_v = cast(int, f.value.value)
+                else:
+                    ok = False
+                    break
+            if ok and msg_v is not None and ce_v is not None:
+                msg_p = _proj_ast_only(msg_v, source_file, depth + 1, ctx)
+                ce_p = _proj_ast_only(ce_v, source_file, depth + 1, ctx)
+                if val.source_tokens:
+                    sp = val.source_tokens[0].origin.source_span
+                    if not ln_v:
+                        ln_v = sp.start_line
+                    if not cl_v:
+                        cl_v = sp.start_column
+                if source_file and not ln_v:
+                    ln_v = 1
+                return Stop(
+                    message=msg_p, code_expr=ce_p,
+                    label=lbl_v, line=ln_v, col=cl_v, source_file=source_file,
+                )
+        elif sc is SourceSyntaxClass.VARIABLEINFO:
+            name_v = None
+            dim_v: Any = None
+            init_v: Any = None
+            clen_v: Any = 0
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk == "name":
+                    name_v = f.value
+                elif fk == "dimension":
+                    dim_v = f.value
+                elif fk == "initial_value":
+                    init_v = f.value
+                elif fk == "char_len":
+                    clen_v = f.value
+                elif fk == "fortran_type":
+                    pass
+                else:
+                    ok = False
+                    break
+            if (ok and name_v is not None and dim_v is not None and init_v is not None
+                    and (ctx[2] is None or (type(dim_v) is SyntaxSequence and not dim_v.items))):
+                np = _proj_ast_only(name_v, source_file, depth + 1, ctx)
+                dp = _proj_ast_only(dim_v, source_file, depth + 1, ctx)
+                ip = _proj_ast_only(init_v, source_file, depth + 1, ctx)
+                cp = _proj_ast_only(clen_v, source_file, depth + 1, ctx) if isinstance(clen_v, SyntaxBuildValue) else clen_v
+                return VariableInfo(name=np, dimension=dp, initial_value=ip, char_len=cp, fortran_type=None)
+        elif sc is SourceSyntaxClass.RETURN:
+            ai_v = None
+            av_v = None
+            lbl_v = 0
+            ln_v = 0
+            cl_v = 0
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk == "alternate_index":
+                    ai_v = f.value
+                elif fk == "alternate_var":
+                    av_v = f.value
+                elif fk == "label" and type(f.value) is SyntaxScalar:
+                    lbl_v = cast(int, f.value.value)
+                elif fk == "line" and type(f.value) is SyntaxScalar:
+                    ln_v = cast(int, f.value.value)
+                elif fk == "col" and type(f.value) is SyntaxScalar:
+                    cl_v = cast(int, f.value.value)
+                else:
+                    ok = False
+                    break
+            if ok and ai_v is not None and av_v is not None:
+                ai = _proj_ast_only(ai_v, source_file, depth + 1, ctx)
+                av = _proj_ast_only(av_v, source_file, depth + 1, ctx)
+                if val.source_tokens:
+                    sp = val.source_tokens[0].origin.source_span
+                    if not ln_v:
+                        ln_v = sp.start_line
+                    if not cl_v:
+                        cl_v = sp.start_column
+                if source_file and not ln_v:
+                    ln_v = 1
+                return Return(
+                    alternate_index=ai, alternate_var=av,
+                    label=lbl_v, line=ln_v, col=cl_v, source_file=source_file,
+                )
+        elif sc is SourceSyntaxClass.DECLARATION:
+            dkw: dict[str, Any] = {}
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk in ("kind_selector", "length_selector", "derived_name", "type_parameters"):
+                    ok = False
+                    break
+                if fk == "dimension" and ctx[2] is not None and type(f.value) is SyntaxSequence and f.value.items:
+                    ok = False
+                    break
+                dkw[fk] = _proj_ast_only(f.value, source_file, depth + 1, ctx)
+            if ok:
+                eff_src = val.projection_source_file or source_file
+                if eff_src:
+                    dkw["source_file"] = eff_src
+                decl_p = Declaration(**dkw)
+                if val.source_tokens:
+                    sp = val.source_tokens[0].origin.source_span
+                    if not decl_p.line:
+                        decl_p.line = sp.start_line
+                    if not decl_p.col:
+                        decl_p.col = sp.start_column
+                if eff_src and not decl_p.line:
+                    decl_p.line = 1
+                vt_d = str(dkw.get("var_type", ""))
+                if vt_d == "CHARACTER" and dkw.get("length", 0):
+                    for vi in decl_p.variables:
+                        if isinstance(vi, VariableInfo) and vi.char_len == 0:
+                            vi.char_len = dkw["length"]
+                if vt_d not in _NON_TYPE_DECLS and decl_p.fortran_type is None:
+                    from src.ast_nodes import FortranType
+                    kv_d = int(dkw.get("kind", 0) or 0)
+                    ln_d = int(dkw.get("length", 0) or 0)
+                    ldef_d = bool(dkw.get("length_deferred", False))
+                    decl_p.fortran_type = FortranType.from_decl(
+                        vt_d, kv_d, ln_d, decl_p.dimension, deferred=ldef_d)
+                    for vi in decl_p.variables:
+                        if isinstance(vi, VariableInfo) and vi.fortran_type is None:
+                            vi_ln = vi.char_len if isinstance(vi.char_len, int) and vi.char_len else ln_d
+                            vi.fortran_type = FortranType.from_decl(
+                                vt_d, kv_d, vi_ln, vi.dimension, deferred=ldef_d)
+                return decl_p
+        elif sc is SourceSyntaxClass.IOSTATEMENT:
+            ikw: dict[str, Any] = {}
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk == "extra_specs":
+                    if type(f.value) is SyntaxMapping and not f.value.entries:
+                        continue
+                    ok = False
+                    break
+                if fk == "owned_spec_exprs":
+                    if type(f.value) is SyntaxSequence and not f.value.items:
+                        continue
+                    ok = False
+                    break
+                ikw[fk] = _proj_ast_only(f.value, source_file, depth + 1, ctx)
+            if ok:
+                if source_file and "source_file" not in ikw:
+                    ikw["source_file"] = source_file
+                io_p = IoStatement(**ikw)
+                if val.source_tokens:
+                    sp = val.source_tokens[0].origin.source_span
+                    if not io_p.line:
+                        io_p.line = sp.start_line
+                    if not io_p.col:
+                        io_p.col = sp.start_column
+                if source_file and not io_p.line:
+                    io_p.line = 1
+                return io_p
+        elif sc is SourceSyntaxClass.SUBROUTINE:
+            if _FIELD_VALUES.get() is None:
+                skw: dict[str, Any] = {}
+                ok = True
+                for f in fields:
+                    fk = f.key
+                    if fk == "is_module_proc":
+                        continue
+                    if fk in ("kind_selector", "length_selector"):
+                        ok = False
+                        break
+                    skw[fk] = _proj_ast_only(f.value, source_file, depth + 1, ctx)
+                if ok and "params" in skw:
+                    res_p: list[Any] = []
+                    alt_r = 0
+                    for p in skw["params"]:
+                        if p == "*":
+                            alt_r += 1
+                            res_p.append({"type": "alt_return", "index": alt_r})
+                        elif isinstance(p, str):
+                            res_p.append({"type": "variable", "name": p.upper()})
+                        else:
+                            res_p.append(p)
+                    skw["params"] = res_p
+                    skw["alternate_returns"] = alt_r
+                    if source_file and "source_file" not in skw:
+                        skw["source_file"] = source_file
+                    sub_p = Subroutine(**skw)
+                    if val.source_tokens:
+                        sp = val.source_tokens[0].origin.source_span
+                        if not sub_p.line:
+                            sub_p.line = sp.start_line
+                        if not sub_p.col:
+                            sub_p.col = sp.start_column
+                    if source_file and not sub_p.line:
+                        sub_p.line = 1
+                    return sub_p
+        elif sc is SourceSyntaxClass.PROGRAM:
+            pkw: dict[str, Any] = {}
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk not in ("name", "body", "contains", "label", "line", "col", "source_file"):
+                    ok = False
+                    break
+                pkw[fk] = _proj_ast_only(f.value, source_file, depth + 1, ctx)
+            if ok and "name" in pkw and "body" in pkw and "contains" in pkw:
+                if source_file and "source_file" not in pkw:
+                    pkw["source_file"] = source_file
+                prog_p = Program(**pkw)
+                if val.source_tokens:
+                    sp = val.source_tokens[0].origin.source_span
+                    if not prog_p.line:
+                        prog_p.line = sp.start_line
+                    if not prog_p.col:
+                        prog_p.col = sp.start_column
+                if source_file and not prog_p.line:
+                    prog_p.line = 1
+                return prog_p
+        elif sc is SourceSyntaxClass.MODULE:
+            mkw: dict[str, Any] = {}
+            for f in fields:
+                mkw[f.key] = _proj_ast_only(f.value, source_file, depth + 1, ctx)
+            if source_file and "source_file" not in mkw:
+                mkw["source_file"] = source_file
+            mod_p = Module(**mkw)
+            if val.source_tokens:
+                sp = val.source_tokens[0].origin.source_span
+                if not mod_p.line:
+                    mod_p.line = sp.start_line
+                if not mod_p.col:
+                    mod_p.col = sp.start_column
+            if source_file and not mod_p.line:
+                mod_p.line = 1
+            return mod_p
+        elif sc is SourceSyntaxClass.USESTMT:
+            ukw: dict[str, Any] = {}
+            for f in fields:
+                ukw[f.key] = _proj_ast_only(f.value, source_file, depth + 1, ctx)
+            if "rename_pairs" in ukw:
+                ukw["rename_pairs"] = [(p[0], p[1]) for p in ukw["rename_pairs"]]
+            if source_file and "source_file" not in ukw:
+                ukw["source_file"] = source_file
+            use_p = UseStmt(**ukw)
+            if val.source_tokens:
+                sp = val.source_tokens[0].origin.source_span
+                if not use_p.line:
+                    use_p.line = sp.start_line
+                if not use_p.col:
+                    use_p.col = sp.start_column
+            if source_file and not use_p.line:
+                use_p.line = 1
+            return use_p
+        elif sc is SourceSyntaxClass.ASTNODE:
+            akw: dict[str, Any] = {}
+            loop_name_v = None
+            for f in fields:
+                if f.key == "loop_name":
+                    loop_name_v = _proj_ast_only(f.value, source_file, depth + 1, ctx)
+                else:
+                    akw[f.key] = _proj_ast_only(f.value, source_file, depth + 1, ctx)
+            if isinstance(akw.get("node_type"), str):
+                nt_name = akw["node_type"]
+                if nt_name != "PAUSE":
+                    akw["node_type"] = NodeType[nt_name]
+                    if source_file and "source_file" not in akw:
+                        akw["source_file"] = source_file
+                    ast_p = ASTNode(**akw)
+                    if val.source_tokens:
+                        sp = val.source_tokens[0].origin.source_span
+                        if not ast_p.line:
+                            ast_p.line = sp.start_line
+                        if not ast_p.col:
+                            ast_p.col = sp.start_column
+                    if source_file and not ast_p.line:
+                        ast_p.line = 1
+                    if isinstance(loop_name_v, str) and loop_name_v:
+                        ast_p.__dict__["loop_name"] = loop_name_v
+                    return ast_p
+        elif sc is SourceSyntaxClass.ARRAYCONSTRUCTOR:
+            if len(fields) == 2 and fields[0].key == "values" and fields[1].key == "type_spec" and type(fields[1].value) is SyntaxAbsent:
+                vals_p = _proj_ast_only(fields[0].value, source_file, depth + 1, ctx)
+                ac_p = ArrayConstructor(values=vals_p, type_spec=None)
+                if val.source_tokens:
+                    sp = val.source_tokens[0].origin.source_span
+                    ac_p.line = sp.start_line
+                    ac_p.col = sp.start_column
+                return ac_p
+        elif sc is SourceSyntaxClass.ALLOCATE:
+            alkw: dict[str, Any] = {}
+            alloc_type_s = ""
+            alloc_clen: Any = None
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk == "length_selector":
+                    ok = False
+                    break
+                if fk == "alloc_char_len":
+                    alloc_clen = _proj_ast_only(f.value, source_file, depth + 1, ctx)
+                    continue
+                if fk == "alloc_type":
+                    alloc_type_s = cast(str, f.value.value) if type(f.value) is SyntaxScalar else ""
+                    continue
+                alkw[fk] = _proj_ast_only(f.value, source_file, depth + 1, ctx)
+            if ok and "allocations" in alkw:
+                alkw["allocations"] = [
+                    {"name": a[0], "shape": a[1], "target": a[2],
+                     "char_len": alloc_clen, "alloc_type": alloc_type_s}
+                    for a in alkw["allocations"]
+                ]
+                if source_file and "source_file" not in alkw:
+                    alkw["source_file"] = source_file
+                al_p = Allocate(**alkw)
+                if val.source_tokens:
+                    sp = val.source_tokens[0].origin.source_span
+                    if not al_p.line:
+                        al_p.line = sp.start_line
+                    if not al_p.col:
+                        al_p.col = sp.start_column
+                if source_file and not al_p.line:
+                    al_p.line = 1
+                return al_p
+        elif sc is SourceSyntaxClass.DEALLOCATE:
+            dakw: dict[str, Any] = {}
+            for f in fields:
+                dakw[f.key] = _proj_ast_only(f.value, source_file, depth + 1, ctx)
+            if "allocations" in dakw:
+                dakw["allocations"] = [
+                    {"name": a[0], "shape": a[1], "target": a[2]}
+                    for a in dakw["allocations"]
+                ]
+            if source_file and "source_file" not in dakw:
+                dakw["source_file"] = source_file
+            da_p = Deallocate(**dakw)
+            if val.source_tokens:
+                sp = val.source_tokens[0].origin.source_span
+                if not da_p.line:
+                    da_p.line = sp.start_line
+                if not da_p.col:
+                    da_p.col = sp.start_column
+            if source_file and not da_p.line:
+                da_p.line = 1
+            return da_p
+        elif sc is SourceSyntaxClass.FUNCTION:
+            if _FIELD_VALUES.get() is None:
+                fkw: dict[str, Any] = {}
+                ok = True
+                for f in fields:
+                    fk = f.key
+                    if fk in ("is_module_proc", "name_token"):
+                        continue
+                    if fk in ("return_kind_selector", "return_length_selector", "kind_selector", "length_selector"):
+                        ok = False
+                        break
+                    fkw[fk] = _proj_ast_only(f.value, source_file, depth + 1, ctx)
+                if ok and "params" in fkw:
+                    fkw["params"] = [
+                        {"type": "variable", "name": p.upper()} if isinstance(p, str) else p
+                        for p in fkw["params"]
+                    ]
+                    if source_file and "source_file" not in fkw:
+                        fkw["source_file"] = source_file
+                    fn_p = Function(**fkw)
+                    if val.source_tokens:
+                        sp = val.source_tokens[0].origin.source_span
+                        if not fn_p.line:
+                            fn_p.line = sp.start_line
+                        if not fn_p.col:
+                            fn_p.col = sp.start_column
+                    if source_file and not fn_p.line:
+                        fn_p.line = 1
+                    return fn_p
+        elif sc is SourceSyntaxClass.TYPEMEMBER:
+            tmkw: dict[str, Any] = {}
+            ok = True
+            for f in fields:
+                fk = f.key
+                if fk in ("kind_selector", "length_selector"):
+                    ok = False
+                    break
+                if fk == "dimension" and ctx[2] is not None and type(f.value) is SyntaxSequence and f.value.items:
+                    ok = False
+                    break
+                tmkw[fk] = _proj_ast_only(f.value, source_file, depth + 1, ctx)
+            if ok:
+                return TypeMember(**tmkw)
+        elif sc is SourceSyntaxClass.TYPEDECLARATION:
+            tdkw: dict[str, Any] = {}
+            for f in fields:
+                tdkw[f.key] = _proj_ast_only(f.value, source_file, depth + 1, ctx)
+            if source_file and "source_file" not in tdkw:
+                tdkw["source_file"] = source_file
+            td_p = TypeDeclaration(**tdkw)
+            if val.source_tokens:
+                sp = val.source_tokens[0].origin.source_span
+                if not td_p.line:
+                    td_p.line = sp.start_line
+                if not td_p.col:
+                    td_p.col = sp.start_column
+            if source_file and not td_p.line:
+                td_p.line = 1
+            return td_p
+        elif sc is SourceSyntaxClass.SUBSTRINGREF:
+            sskw: dict[str, Any] = {}
+            ss_paren_v: Any = None
+            for f in fields:
+                if f.key == "parenthesized":
+                    ss_paren_v = f.value
+                    continue
+                sskw[f.key] = _proj_ast_only(f.value, source_file, depth + 1, ctx)
+            ss_p = SubstringRef(**sskw)
+            if val.source_tokens:
+                sp = val.source_tokens[0].origin.source_span
+                ss_p.line = sp.start_line
+                ss_p.col = sp.start_column
+            if type(ss_paren_v) is SyntaxScalar and type(ss_paren_v.value) is bool:
+                ss_p.__dict__["parenthesized"] = ss_paren_v.value
+            return ss_p
+        elif sc is SourceSyntaxClass.IMPLIEDDO:
+            idkw: dict[str, Any] = {}
+            for f in fields:
+                idkw[f.key] = _proj_ast_only(f.value, source_file, depth + 1, ctx)
+            id_p = ImpliedDo(**idkw)
+            if val.source_tokens:
+                sp = val.source_tokens[0].origin.source_span
+                id_p.line = sp.start_line
+                id_p.col = sp.start_column
+            return id_p
+        elif sc is SourceSyntaxClass.POINTERASSIGNMENT:
+            pakw: dict[str, Any] = {}
+            for f in fields:
+                pakw[f.key] = _proj_ast_only(f.value, source_file, depth + 1, ctx)
+            if source_file and "source_file" not in pakw:
+                pakw["source_file"] = source_file
+            pa_p = PointerAssignment(**pakw)
+            if val.source_tokens:
+                sp = val.source_tokens[0].origin.source_span
+                if not pa_p.line:
+                    pa_p.line = sp.start_line
+                if not pa_p.col:
+                    pa_p.col = sp.start_column
+            if source_file and not pa_p.line:
+                pa_p.line = 1
+            return pa_p
+        elif sc is SourceSyntaxClass.ACCESSIBILITYSTMT:
+            ackw: dict[str, Any] = {}
+            for f in fields:
+                ackw[f.key] = _proj_ast_only(f.value, source_file, depth + 1, ctx)
+            if source_file and "source_file" not in ackw:
+                ackw["source_file"] = source_file
+            acs_p = AccessibilityStmt(**ackw)
+            if val.source_tokens:
+                sp = val.source_tokens[0].origin.source_span
+                if not acs_p.line:
+                    acs_p.line = sp.start_line
+                if not acs_p.col:
+                    acs_p.col = sp.start_column
+            if source_file and not acs_p.line:
+                acs_p.line = 1
+            return acs_p
+        elif sc is SourceSyntaxClass.DATASTMT:
+            dtkw: dict[str, Any] = {}
+            for f in fields:
+                dtkw[f.key] = _proj_ast_only(f.value, source_file, depth + 1, ctx)
+            if source_file and "source_file" not in dtkw:
+                dtkw["source_file"] = source_file
+            dt_p = DataStmt(**dtkw)
+            if val.source_tokens:
+                sp = val.source_tokens[0].origin.source_span
+                if not dt_p.line:
+                    dt_p.line = sp.start_line
+                if not dt_p.col:
+                    dt_p.col = sp.start_column
+            if source_file and not dt_p.line:
+                dt_p.line = 1
+            return dt_p
+        elif sc is SourceSyntaxClass.EQUIVALENCE:
+            eqkw: dict[str, Any] = {}
+            for f in fields:
+                eqkw[f.key] = _proj_ast_only(f.value, source_file, depth + 1, ctx)
+            return {"__type__": "Equivalence", **eqkw}
+    allow_nested_choice, choice_factory, slot_sink, active_guard, active_arm_path = ctx
+    return _project_value(
+        val, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory,
+        source_file=source_file, slot_sink=slot_sink, active_guard=active_guard,
+        active_arm_path=active_arm_path, record_expr_slots=False,
+        _skip_ast_fast=True, _ast_depth=depth + 1)
+
+
 def _project_ast_only_fast(
     val: Any,
     source_file: str,
@@ -674,1046 +1725,12 @@ def _project_ast_only_fast(
     active_arm_path: tuple[Any, ...] = (),
 ) -> Any:
     """Direct recursive AST-only projector; delegates unhandled sub-nodes to _project_value."""
-    def _proj_actuals(
-        actuals: SyntaxActualArgumentSequence,
-        cur_depth: int,
-    ) -> tuple[list[Any], list[Any], list[int], list[int]]:
-        aitems = actuals.items
-        if not aitems:
-            return [], [], [], []
-        args: list[Any] = []
-        keywords: list[Any] = []
-        parens: list[int] = []
-        by_val: list[int] = []
-        next_d = cur_depth + 1
-        for idx, ait in enumerate(aitems):
-            args.append(_proj(ait.expression, next_d))
-            if isinstance(ait.keyword, SyntaxNameSyntax):
-                keywords.append([ait.keyword.token.value, idx])
-            if ait.parenthesized:
-                parens.append(idx)
-            if isinstance(ait.by_val, SyntaxTokenValue):
-                by_val.append(idx)
-        return args, keywords, parens, by_val
-
-    def _proj(val: Any, depth: int) -> Any:
-        if depth > 180:
-            return _project_value(
-                val, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory,
-                source_file=source_file, slot_sink=slot_sink, active_guard=active_guard,
-                active_arm_path=active_arm_path, record_expr_slots=False,
-                _skip_ast_fast=True, _ast_depth=depth)
-        vt = type(val)
-        if vt is SyntaxScalar:
-            return val.value
-        if vt is SyntaxAbsent:
-            return None
-        if vt is SyntaxTokenValue:
-            return val.value
-        if vt is SyntaxNameSyntax:
-            tok = val.token
-            return tok.value.lower() if tok.kind is TokenKind.KEYWORD else tok.value
-        if vt is SyntaxMapping:
-            return {
-                k: _proj(v, depth + 1)
-                for k, v in val.entries
-            }
-        if vt is SyntaxSequence:
-            items = val.items
-            if not items:
-                return []
-            return [
-                _proj(it, depth + 1)
-                for it in items
-            ]
-        if vt is SyntaxNode:
-            sc = val.syntax_class
-            fields = val.fields
-            if sc is SourceSyntaxClass.IDENTIFIER:
-                if len(fields) == 1 and fields[0].key == "name":
-                    fv = fields[0].value
-                    if type(fv) is SyntaxNameSyntax:
-                        tok = fv.token
-                        res = Identifier(name=tok.value.lower() if tok.kind is TokenKind.KEYWORD else tok.value)
-                    elif type(fv) is SyntaxScalar and isinstance(fv.value, str):
-                        res = Identifier(name=fv.value)
-                    else:
-                        return _project_value(
-                            val, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory,
-                            source_file=source_file, slot_sink=slot_sink, active_guard=active_guard,
-                            active_arm_path=active_arm_path, record_expr_slots=False, _skip_ast_fast=True)
-                    if val.source_tokens:
-                        sp = val.source_tokens[0].origin.source_span
-                        res.line = sp.start_line
-                        res.col = sp.start_column
-                    return res
-            elif sc is SourceSyntaxClass.LITERAL:
-                lv: Any = None
-                lt: Any = None
-                lr: Any = None
-                lk: Any = None
-                ckp: Any = None
-                k_v: Any = None
-                kn_v: Any = None
-                lparen_v: Any = None
-                ok = True
-                for f in fields:
-                    fk = f.key
-                    if fk == "value":
-                        lv = f.value
-                    elif fk == "lit_type":
-                        lt = f.value
-                    elif fk == "raw":
-                        lr = f.value
-                    elif fk == "kind_syntax":
-                        lk = f.value
-                    elif fk == "character_kind_prefix":
-                        ckp = f.value
-                    elif fk == "kind":
-                        k_v = f.value
-                    elif fk == "kind_name":
-                        kn_v = f.value
-                    elif fk == "parenthesized":
-                        lparen_v = f.value
-                    else:
-                        ok = False
-                        break
-                if (ok and type(lt) is SyntaxScalar and isinstance(lt.value, str)
-                        and lt.value not in ("COMPLEX", "DOUBLE_COMPLEX")
-                        and type(lv) is SyntaxScalar
-                        and (lparen_v is None or (type(lparen_v) is SyntaxScalar and type(lparen_v.value) is bool))
-                        and (k_v is None or type(k_v) is SyntaxScalar)
-                        and (kn_v is None or type(kn_v) is SyntaxScalar)
-                        and (lr is None or type(lr) is SyntaxAbsent or type(lr) is SyntaxScalar)):
-                    lit_val = lv.value
-                    lit_k = cast(int, k_v.value) if type(k_v) is SyntaxScalar else 0
-                    lit_kn = cast(str, kn_v.value) if type(kn_v) is SyntaxScalar else ""
-                    ks_ok = True
-                    if not ((lk is None or type(lk) is NoKindSuffix) and (ckp is None or type(ckp) is NoKindSuffix)):
-                        if (lk is not None and type(lk) is not NoKindSuffix) and (ckp is not None and type(ckp) is not NoKindSuffix):
-                            ks_ok = False
-                        else:
-                            ks_obj = ckp if (ckp is not None and type(ckp) is not NoKindSuffix) else lk
-                            if isinstance(ks_obj, (NumericKindSuffix, NumericCharacterKindPrefix)) and ks_obj.token.value.isdecimal():
-                                lit_k = int(ks_obj.token.value)
-                                lit_kn = ""
-                                if isinstance(ks_obj, NumericKindSuffix) and lt.value in ("REAL", "DOUBLE") and isinstance(lit_val, str):
-                                    lit_val = lit_val + "_" + ks_obj.token.value
-                            elif isinstance(ks_obj, (NamedKindSuffix, NamedCharacterKindPrefix)):
-                                lit_k = 0
-                                lit_kn = ks_obj.name.token.value.lower()
-                            else:
-                                ks_ok = False
-                    if ks_ok:
-                        res_lit = Literal(
-                            value=lit_val,
-                            lit_type=lt.value,
-                            raw=cast(str, lr.value if type(lr) is SyntaxScalar else None),
-                            kind=lit_k,
-                            kind_name=lit_kn,
-                        )
-                        if val.source_tokens:
-                            sp = val.source_tokens[0].origin.source_span
-                            res_lit.line = sp.start_line
-                            res_lit.col = sp.start_column
-                        if lparen_v is not None:
-                            res_lit.__dict__["parenthesized"] = lparen_v.value
-                        return res_lit
-            elif sc is SourceSyntaxClass.BINARYOP:
-                op_v: Any = None
-                left_v: Any = None
-                right_v: Any = None
-                paren_v: Any = None
-                ok = True
-                for f in fields:
-                    fk = f.key
-                    if fk == "op":
-                        op_v = f.value
-                    elif fk == "left":
-                        left_v = f.value
-                    elif fk == "right":
-                        right_v = f.value
-                    elif fk == "parenthesized":
-                        paren_v = f.value
-                    else:
-                        ok = False
-                        break
-                if (ok and type(op_v) is SyntaxScalar and left_v is not None and right_v is not None
-                        and (paren_v is None or (type(paren_v) is SyntaxScalar and type(paren_v.value) is bool))):
-                    lp = _proj(left_v, depth + 1)
-                    rp = _proj(right_v, depth + 1)
-                    bin_p = BinaryOp(op=cast(str, op_v.value), left=lp, right=rp)
-                    if val.source_tokens:
-                        sp = val.source_tokens[0].origin.source_span
-                        bin_p.line = sp.start_line
-                        bin_p.col = sp.start_column
-                    if paren_v is not None:
-                        bin_p.__dict__["parenthesized"] = paren_v.value
-                    return bin_p
-            elif sc is SourceSyntaxClass.UNARYOP:
-                op_v = None
-                operand_v: Any = None
-                paren_v = None
-                ok = True
-                for f in fields:
-                    fk = f.key
-                    if fk == "op":
-                        op_v = f.value
-                    elif fk == "operand":
-                        operand_v = f.value
-                    elif fk == "parenthesized":
-                        paren_v = f.value
-                    else:
-                        ok = False
-                        break
-                if (ok and type(op_v) is SyntaxScalar and operand_v is not None
-                        and (paren_v is None or (type(paren_v) is SyntaxScalar and type(paren_v.value) is bool))):
-                    op_p = _proj(operand_v, depth + 1)
-                    un_p = UnaryOp(op=cast(str, op_v.value), operand=op_p)
-                    if val.source_tokens:
-                        sp = val.source_tokens[0].origin.source_span
-                        un_p.line = sp.start_line
-                        un_p.col = sp.start_column
-                    if paren_v is not None:
-                        un_p.__dict__["parenthesized"] = paren_v.value
-                    return un_p
-            elif sc is SourceSyntaxClass.MEMBERACCESS:
-                tgt_v: Any = None
-                mem_v: Any = None
-                paren_v = None
-                ok = True
-                for f in fields:
-                    fk = f.key
-                    if fk == "target":
-                        tgt_v = f.value
-                    elif fk == "member":
-                        mem_v = f.value
-                    elif fk == "parenthesized":
-                        paren_v = f.value
-                    else:
-                        ok = False
-                        break
-                if (ok and tgt_v is not None and mem_v is not None
-                        and (paren_v is None or (type(paren_v) is SyntaxScalar and type(paren_v.value) is bool))):
-                    tp = _proj(tgt_v, depth + 1)
-                    mp = _proj(mem_v, depth + 1)
-                    ma_p = MemberAccess(target=tp, member=mp)
-                    if val.source_tokens:
-                        sp = val.source_tokens[0].origin.source_span
-                        ma_p.line = sp.start_line
-                        ma_p.col = sp.start_column
-                    if paren_v is not None:
-                        ma_p.__dict__["parenthesized"] = paren_v.value
-                    return ma_p
-            elif sc is SourceSyntaxClass.ARRAYREF:
-                name_v: Any = None
-                idx_v: Any = None
-                paren_v = None
-                ok = True
-                for f in fields:
-                    fk = f.key
-                    if fk == "name":
-                        name_v = f.value
-                    elif fk == "indices":
-                        idx_v = f.value
-                    elif fk == "parenthesized":
-                        paren_v = f.value
-                    else:
-                        ok = False
-                        break
-                if (ok and name_v is not None and idx_v is not None
-                        and (paren_v is None or (type(paren_v) is SyntaxScalar and type(paren_v.value) is bool))):
-                    np = _proj(name_v, depth + 1)
-                    if type(idx_v) is SyntaxActualArgumentSequence:
-                        idx_p = _proj_actuals(idx_v, depth)[0]
-                    else:
-                        idx_p = _proj(idx_v, depth + 1)
-                    ar_p = ArrayRef(name=np, indices=idx_p)
-                    if val.source_tokens:
-                        sp = val.source_tokens[0].origin.source_span
-                        ar_p.line = sp.start_line
-                        ar_p.col = sp.start_column
-                    if paren_v is not None:
-                        ar_p.__dict__["parenthesized"] = paren_v.value
-                    return ar_p
-            elif sc is SourceSyntaxClass.FUNCTIONCALL:
-                if (len(fields) == 2 and fields[0].key == "name" and fields[1].key == "args"
-                        and type(fields[1].value) is SyntaxActualArgumentSequence):
-                    np = _proj(fields[0].value, depth + 1)
-                    act = _proj_actuals(fields[1].value, depth)
-                    fc_p = FunctionCall(name=np, args=act[0], keyword_args=act[1], paren_args=act[2])
-                    if val.source_tokens:
-                        sp = val.source_tokens[0].origin.source_span
-                        fc_p.line = sp.start_line
-                        fc_p.col = sp.start_column
-                    return fc_p
-            elif sc is SourceSyntaxClass.ASSIGNMENT:
-                tgt_v = None
-                val_v: Any = None
-                is_asg = False
-                lbl_v = 0
-                ln_v = 0
-                cl_v = 0
-                ok = True
-                for f in fields:
-                    fk = f.key
-                    if fk == "target":
-                        tgt_v = f.value
-                    elif fk == "value":
-                        val_v = f.value
-                    elif fk == "is_assign_stmt" and type(f.value) is SyntaxScalar:
-                        is_asg = bool(f.value.value)
-                    elif fk == "label" and type(f.value) is SyntaxScalar:
-                        lbl_v = cast(int, f.value.value)
-                    elif fk == "line" and type(f.value) is SyntaxScalar:
-                        ln_v = cast(int, f.value.value)
-                    elif fk == "col" and type(f.value) is SyntaxScalar:
-                        cl_v = cast(int, f.value.value)
-                    else:
-                        ok = False
-                        break
-                if ok and tgt_v is not None and val_v is not None:
-                    tp = _proj(tgt_v, depth + 1)
-                    vp = _proj(val_v, depth + 1)
-                    if val.source_tokens:
-                        sp = val.source_tokens[0].origin.source_span
-                        if not ln_v:
-                            ln_v = sp.start_line
-                        if not cl_v:
-                            cl_v = sp.start_column
-                    if source_file and not ln_v:
-                        ln_v = 1
-                    return Assignment(
-                        target=tp, value=vp, is_assign_stmt=is_asg,
-                        label=lbl_v, line=ln_v, col=cl_v, source_file=source_file,
-                    )
-            elif sc is SourceSyntaxClass.CALL:
-                cname_v = None
-                cargs_v: Any = None
-                arl_v: Any = None
-                is_intr_v: Any = None
-                cv_v: Any = None
-                lbl_v = 0
-                ln_v = 0
-                cl_v = 0
-                ok = True
-                for f in fields:
-                    fk = f.key
-                    if fk == "name":
-                        cname_v = f.value
-                    elif fk == "args":
-                        cargs_v = f.value
-                    elif fk == "alternate_return_labels":
-                        arl_v = f.value
-                    elif fk == "is_intrinsic":
-                        is_intr_v = f.value
-                    elif fk == "called_via":
-                        cv_v = f.value
-                    elif fk in ("keyword_args", "paren_args", "by_val_args"):
-                        pass
-                    elif fk == "label" and type(f.value) is SyntaxScalar:
-                        lbl_v = cast(int, f.value.value)
-                    elif fk == "line" and type(f.value) is SyntaxScalar:
-                        ln_v = cast(int, f.value.value)
-                    elif fk == "col" and type(f.value) is SyntaxScalar:
-                        cl_v = cast(int, f.value.value)
-                    else:
-                        ok = False
-                        break
-                if ok and cname_v is not None and type(cargs_v) is SyntaxActualArgumentSequence:
-                    np = _proj(cname_v, depth + 1)
-                    act = _proj_actuals(cargs_v, depth)
-                    ckw: dict[str, Any] = {
-                        "name": np, "args": act[0], "keyword_args": act[1],
-                        "paren_args": act[2], "by_val_args": act[3],
-                        "label": lbl_v, "source_file": source_file,
-                    }
-                    if arl_v is not None:
-                        ckw["alternate_return_labels"] = _proj(arl_v, depth + 1)
-                    if is_intr_v is not None:
-                        ckw["is_intrinsic"] = _proj(is_intr_v, depth + 1)
-                    if cv_v is not None:
-                        ckw["called_via"] = _proj(cv_v, depth + 1)
-                    if val.source_tokens:
-                        sp = val.source_tokens[0].origin.source_span
-                        if not ln_v:
-                            ln_v = sp.start_line
-                        if not cl_v:
-                            cl_v = sp.start_column
-                    if source_file and not ln_v:
-                        ln_v = 1
-                    ckw["line"] = ln_v
-                    ckw["col"] = cl_v
-                    return Call(**ckw)
-            elif sc is SourceSyntaxClass.IFBLOCK:
-                cond_v = None
-                then_v = None
-                eib_v = None
-                else_v = None
-                elbl_v = None
-                lbl_v = 0
-                ln_v = 0
-                cl_v = 0
-                ok = True
-                for f in fields:
-                    fk = f.key
-                    if fk == "condition":
-                        cond_v = f.value
-                    elif fk == "then_body":
-                        then_v = f.value
-                    elif fk == "else_if_blocks":
-                        eib_v = f.value
-                    elif fk == "else_body":
-                        else_v = f.value
-                    elif fk == "endif_label":
-                        elbl_v = f.value
-                    elif fk == "label" and type(f.value) is SyntaxScalar:
-                        lbl_v = cast(int, f.value.value)
-                    elif fk == "line" and type(f.value) is SyntaxScalar:
-                        ln_v = cast(int, f.value.value)
-                    elif fk == "col" and type(f.value) is SyntaxScalar:
-                        cl_v = cast(int, f.value.value)
-                    else:
-                        ok = False
-                        break
-                if ok and cond_v is not None and then_v is not None and eib_v is not None and else_v is not None and elbl_v is not None:
-                    cond_p = _proj(cond_v, depth + 1)
-                    then_p = _proj(then_v, depth + 1)
-                    eib_raw = _proj(eib_v, depth + 1)
-                    else_p = _proj(else_v, depth + 1)
-                    elbl_p = _proj(elbl_v, depth + 1)
-                    eib_p = [IfBlock(condition=b[0], then_body=list(b[1])) for b in eib_raw]
-                    if val.source_tokens:
-                        sp = val.source_tokens[0].origin.source_span
-                        if not ln_v:
-                            ln_v = sp.start_line
-                        if not cl_v:
-                            cl_v = sp.start_column
-                    if source_file and not ln_v:
-                        ln_v = 1
-                    return IfBlock(
-                        condition=cond_p, then_body=then_p, else_if_blocks=eib_p,
-                        else_body=else_p, endif_label=elbl_p,
-                        label=lbl_v, line=ln_v, col=cl_v, source_file=source_file,
-                    )
-            elif sc is SourceSyntaxClass.DOLOOP:
-                vn_v = None
-                st_v = None
-                en_v = None
-                sp_v = None
-                bd_v = None
-                sl_v = None
-                dw_v = None
-                wc_v = None
-                cn_v = None
-                lbl_v = 0
-                ln_v = 0
-                cl_v = 0
-                ok = True
-                for f in fields:
-                    fk = f.key
-                    if fk == "var_name":
-                        vn_v = f.value
-                    elif fk == "start":
-                        st_v = f.value
-                    elif fk == "end":
-                        en_v = f.value
-                    elif fk == "step":
-                        sp_v = f.value
-                    elif fk == "body":
-                        bd_v = f.value
-                    elif fk == "stmt_label":
-                        sl_v = f.value
-                    elif fk == "is_do_while":
-                        dw_v = f.value
-                    elif fk == "while_condition":
-                        wc_v = f.value
-                    elif fk == "construct_name":
-                        cn_v = f.value
-                    elif fk == "label" and type(f.value) is SyntaxScalar:
-                        lbl_v = cast(int, f.value.value)
-                    elif fk == "line" and type(f.value) is SyntaxScalar:
-                        ln_v = cast(int, f.value.value)
-                    elif fk == "col" and type(f.value) is SyntaxScalar:
-                        cl_v = cast(int, f.value.value)
-                    else:
-                        ok = False
-                        break
-                if ok and vn_v is not None and st_v is not None and en_v is not None and sp_v is not None and bd_v is not None and sl_v is not None and dw_v is not None and wc_v is not None and cn_v is not None:
-                    vn_p = _proj(vn_v, depth + 1)
-                    st_p = _proj(st_v, depth + 1)
-                    en_p = _proj(en_v, depth + 1)
-                    sp_p = _proj(sp_v, depth + 1)
-                    bd_p = _proj(bd_v, depth + 1)
-                    sl_p = _proj(sl_v, depth + 1)
-                    dw_p = _proj(dw_v, depth + 1)
-                    wc_p = _proj(wc_v, depth + 1)
-                    cn_p = _proj(cn_v, depth + 1)
-                    if val.source_tokens:
-                        sp = val.source_tokens[0].origin.source_span
-                        if not ln_v:
-                            ln_v = sp.start_line
-                        if not cl_v:
-                            cl_v = sp.start_column
-                    if source_file and not ln_v:
-                        ln_v = 1
-                    return DoLoop(
-                        var_name=vn_p, start=st_p, end=en_p, step=sp_p, body=bd_p,
-                        stmt_label=sl_p, is_do_while=dw_p, while_condition=wc_p,
-                        construct_name=cn_p, label=lbl_v, line=ln_v, col=cl_v,
-                        source_file=source_file,
-                    )
-            elif sc is SourceSyntaxClass.GOTO:
-                tl_v = None
-                ia_v = None
-                lv_v = None
-                al_v = None
-                lbl_v = 0
-                ln_v = 0
-                cl_v = 0
-                ok = True
-                for f in fields:
-                    fk = f.key
-                    if fk == "target_label":
-                        tl_v = f.value
-                    elif fk == "is_assigned":
-                        ia_v = f.value
-                    elif fk == "label_variable":
-                        lv_v = f.value
-                    elif fk == "allowed_labels":
-                        al_v = f.value
-                    elif fk == "label" and type(f.value) is SyntaxScalar:
-                        lbl_v = cast(int, f.value.value)
-                    elif fk == "line" and type(f.value) is SyntaxScalar:
-                        ln_v = cast(int, f.value.value)
-                    elif fk == "col" and type(f.value) is SyntaxScalar:
-                        cl_v = cast(int, f.value.value)
-                    else:
-                        ok = False
-                        break
-                if ok and tl_v is not None and ia_v is not None and lv_v is not None and al_v is not None:
-                    tl_p = _proj(tl_v, depth + 1)
-                    ia_p = _proj(ia_v, depth + 1)
-                    lv_p = _proj(lv_v, depth + 1)
-                    al_p = _proj(al_v, depth + 1)
-                    if val.source_tokens:
-                        sp = val.source_tokens[0].origin.source_span
-                        if not ln_v:
-                            ln_v = sp.start_line
-                        if not cl_v:
-                            cl_v = sp.start_column
-                    if source_file and not ln_v:
-                        ln_v = 1
-                    return Goto(
-                        target_label=tl_p, is_assigned=ia_p, label_variable=lv_p,
-                        allowed_labels=al_p, label=lbl_v, line=ln_v, col=cl_v,
-                        source_file=source_file,
-                    )
-            elif sc is SourceSyntaxClass.STOP:
-                msg_v = None
-                ce_v = None
-                lbl_v = 0
-                ln_v = 0
-                cl_v = 0
-                ok = True
-                for f in fields:
-                    fk = f.key
-                    if fk == "message":
-                        msg_v = f.value
-                    elif fk == "code_expr":
-                        ce_v = f.value
-                    elif fk == "message_expr":
-                        pass
-                    elif fk == "label" and type(f.value) is SyntaxScalar:
-                        lbl_v = cast(int, f.value.value)
-                    elif fk == "line" and type(f.value) is SyntaxScalar:
-                        ln_v = cast(int, f.value.value)
-                    elif fk == "col" and type(f.value) is SyntaxScalar:
-                        cl_v = cast(int, f.value.value)
-                    else:
-                        ok = False
-                        break
-                if ok and msg_v is not None and ce_v is not None:
-                    msg_p = _proj(msg_v, depth + 1)
-                    ce_p = _proj(ce_v, depth + 1)
-                    if val.source_tokens:
-                        sp = val.source_tokens[0].origin.source_span
-                        if not ln_v:
-                            ln_v = sp.start_line
-                        if not cl_v:
-                            cl_v = sp.start_column
-                    if source_file and not ln_v:
-                        ln_v = 1
-                    return Stop(
-                        message=msg_p, code_expr=ce_p,
-                        label=lbl_v, line=ln_v, col=cl_v, source_file=source_file,
-                    )
-            elif sc is SourceSyntaxClass.VARIABLEINFO:
-                name_v = None
-                dim_v: Any = None
-                init_v: Any = None
-                clen_v: Any = 0
-                ok = True
-                for f in fields:
-                    fk = f.key
-                    if fk == "name":
-                        name_v = f.value
-                    elif fk == "dimension":
-                        dim_v = f.value
-                    elif fk == "initial_value":
-                        init_v = f.value
-                    elif fk == "char_len":
-                        clen_v = f.value
-                    elif fk == "fortran_type":
-                        pass
-                    else:
-                        ok = False
-                        break
-                if (ok and name_v is not None and dim_v is not None and init_v is not None
-                        and (slot_sink is None or (type(dim_v) is SyntaxSequence and not dim_v.items))):
-                    np = _proj(name_v, depth + 1)
-                    dp = _proj(dim_v, depth + 1)
-                    ip = _proj(init_v, depth + 1)
-                    cp = _proj(clen_v, depth + 1) if isinstance(clen_v, SyntaxBuildValue) else clen_v
-                    return VariableInfo(name=np, dimension=dp, initial_value=ip, char_len=cp, fortran_type=None)
-            elif sc is SourceSyntaxClass.RETURN:
-                ai_v = None
-                av_v = None
-                lbl_v = 0
-                ln_v = 0
-                cl_v = 0
-                ok = True
-                for f in fields:
-                    fk = f.key
-                    if fk == "alternate_index":
-                        ai_v = f.value
-                    elif fk == "alternate_var":
-                        av_v = f.value
-                    elif fk == "label" and type(f.value) is SyntaxScalar:
-                        lbl_v = cast(int, f.value.value)
-                    elif fk == "line" and type(f.value) is SyntaxScalar:
-                        ln_v = cast(int, f.value.value)
-                    elif fk == "col" and type(f.value) is SyntaxScalar:
-                        cl_v = cast(int, f.value.value)
-                    else:
-                        ok = False
-                        break
-                if ok and ai_v is not None and av_v is not None:
-                    ai = _proj(ai_v, depth + 1)
-                    av = _proj(av_v, depth + 1)
-                    if val.source_tokens:
-                        sp = val.source_tokens[0].origin.source_span
-                        if not ln_v:
-                            ln_v = sp.start_line
-                        if not cl_v:
-                            cl_v = sp.start_column
-                    if source_file and not ln_v:
-                        ln_v = 1
-                    return Return(
-                        alternate_index=ai, alternate_var=av,
-                        label=lbl_v, line=ln_v, col=cl_v, source_file=source_file,
-                    )
-            elif sc is SourceSyntaxClass.DECLARATION:
-                dkw: dict[str, Any] = {}
-                ok = True
-                for f in fields:
-                    fk = f.key
-                    if fk in ("kind_selector", "length_selector", "derived_name", "type_parameters"):
-                        ok = False
-                        break
-                    if fk == "dimension" and slot_sink is not None and type(f.value) is SyntaxSequence and f.value.items:
-                        ok = False
-                        break
-                    dkw[fk] = _proj(f.value, depth + 1)
-                if ok:
-                    eff_src = val.projection_source_file or source_file
-                    if eff_src:
-                        dkw["source_file"] = eff_src
-                    decl_p = Declaration(**dkw)
-                    if val.source_tokens:
-                        sp = val.source_tokens[0].origin.source_span
-                        if not decl_p.line:
-                            decl_p.line = sp.start_line
-                        if not decl_p.col:
-                            decl_p.col = sp.start_column
-                    if eff_src and not decl_p.line:
-                        decl_p.line = 1
-                    vt_d = str(dkw.get("var_type", ""))
-                    if vt_d == "CHARACTER" and dkw.get("length", 0):
-                        for vi in decl_p.variables:
-                            if isinstance(vi, VariableInfo) and vi.char_len == 0:
-                                vi.char_len = dkw["length"]
-                    if vt_d not in _NON_TYPE_DECLS and decl_p.fortran_type is None:
-                        from src.ast_nodes import FortranType
-                        kv_d = int(dkw.get("kind", 0) or 0)
-                        ln_d = int(dkw.get("length", 0) or 0)
-                        ldef_d = bool(dkw.get("length_deferred", False))
-                        decl_p.fortran_type = FortranType.from_decl(
-                            vt_d, kv_d, ln_d, decl_p.dimension, deferred=ldef_d)
-                        for vi in decl_p.variables:
-                            if isinstance(vi, VariableInfo) and vi.fortran_type is None:
-                                vi_ln = vi.char_len if isinstance(vi.char_len, int) and vi.char_len else ln_d
-                                vi.fortran_type = FortranType.from_decl(
-                                    vt_d, kv_d, vi_ln, vi.dimension, deferred=ldef_d)
-                    return decl_p
-            elif sc is SourceSyntaxClass.IOSTATEMENT:
-                ikw: dict[str, Any] = {}
-                ok = True
-                for f in fields:
-                    fk = f.key
-                    if fk == "extra_specs":
-                        if type(f.value) is SyntaxMapping and not f.value.entries:
-                            continue
-                        ok = False
-                        break
-                    if fk == "owned_spec_exprs":
-                        if type(f.value) is SyntaxSequence and not f.value.items:
-                            continue
-                        ok = False
-                        break
-                    ikw[fk] = _proj(f.value, depth + 1)
-                if ok:
-                    if source_file and "source_file" not in ikw:
-                        ikw["source_file"] = source_file
-                    io_p = IoStatement(**ikw)
-                    if val.source_tokens:
-                        sp = val.source_tokens[0].origin.source_span
-                        if not io_p.line:
-                            io_p.line = sp.start_line
-                        if not io_p.col:
-                            io_p.col = sp.start_column
-                    if source_file and not io_p.line:
-                        io_p.line = 1
-                    return io_p
-            elif sc is SourceSyntaxClass.SUBROUTINE:
-                if _FIELD_VALUES.get() is None:
-                    skw: dict[str, Any] = {}
-                    ok = True
-                    for f in fields:
-                        fk = f.key
-                        if fk == "is_module_proc":
-                            continue
-                        if fk in ("kind_selector", "length_selector"):
-                            ok = False
-                            break
-                        skw[fk] = _proj(f.value, depth + 1)
-                    if ok and "params" in skw:
-                        res_p: list[Any] = []
-                        alt_r = 0
-                        for p in skw["params"]:
-                            if p == "*":
-                                alt_r += 1
-                                res_p.append({"type": "alt_return", "index": alt_r})
-                            elif isinstance(p, str):
-                                res_p.append({"type": "variable", "name": p.upper()})
-                            else:
-                                res_p.append(p)
-                        skw["params"] = res_p
-                        skw["alternate_returns"] = alt_r
-                        if source_file and "source_file" not in skw:
-                            skw["source_file"] = source_file
-                        sub_p = Subroutine(**skw)
-                        if val.source_tokens:
-                            sp = val.source_tokens[0].origin.source_span
-                            if not sub_p.line:
-                                sub_p.line = sp.start_line
-                            if not sub_p.col:
-                                sub_p.col = sp.start_column
-                        if source_file and not sub_p.line:
-                            sub_p.line = 1
-                        return sub_p
-            elif sc is SourceSyntaxClass.PROGRAM:
-                pkw: dict[str, Any] = {}
-                ok = True
-                for f in fields:
-                    fk = f.key
-                    if fk not in ("name", "body", "contains", "label", "line", "col", "source_file"):
-                        ok = False
-                        break
-                    pkw[fk] = _proj(f.value, depth + 1)
-                if ok and "name" in pkw and "body" in pkw and "contains" in pkw:
-                    if source_file and "source_file" not in pkw:
-                        pkw["source_file"] = source_file
-                    prog_p = Program(**pkw)
-                    if val.source_tokens:
-                        sp = val.source_tokens[0].origin.source_span
-                        if not prog_p.line:
-                            prog_p.line = sp.start_line
-                        if not prog_p.col:
-                            prog_p.col = sp.start_column
-                    if source_file and not prog_p.line:
-                        prog_p.line = 1
-                    return prog_p
-            elif sc is SourceSyntaxClass.MODULE:
-                mkw: dict[str, Any] = {}
-                for f in fields:
-                    mkw[f.key] = _proj(f.value, depth + 1)
-                if source_file and "source_file" not in mkw:
-                    mkw["source_file"] = source_file
-                mod_p = Module(**mkw)
-                if val.source_tokens:
-                    sp = val.source_tokens[0].origin.source_span
-                    if not mod_p.line:
-                        mod_p.line = sp.start_line
-                    if not mod_p.col:
-                        mod_p.col = sp.start_column
-                if source_file and not mod_p.line:
-                    mod_p.line = 1
-                return mod_p
-            elif sc is SourceSyntaxClass.USESTMT:
-                ukw: dict[str, Any] = {}
-                for f in fields:
-                    ukw[f.key] = _proj(f.value, depth + 1)
-                if "rename_pairs" in ukw:
-                    ukw["rename_pairs"] = [(p[0], p[1]) for p in ukw["rename_pairs"]]
-                if source_file and "source_file" not in ukw:
-                    ukw["source_file"] = source_file
-                use_p = UseStmt(**ukw)
-                if val.source_tokens:
-                    sp = val.source_tokens[0].origin.source_span
-                    if not use_p.line:
-                        use_p.line = sp.start_line
-                    if not use_p.col:
-                        use_p.col = sp.start_column
-                if source_file and not use_p.line:
-                    use_p.line = 1
-                return use_p
-            elif sc is SourceSyntaxClass.ASTNODE:
-                akw: dict[str, Any] = {}
-                loop_name_v = None
-                for f in fields:
-                    if f.key == "loop_name":
-                        loop_name_v = _proj(f.value, depth + 1)
-                    else:
-                        akw[f.key] = _proj(f.value, depth + 1)
-                if isinstance(akw.get("node_type"), str):
-                    nt_name = akw["node_type"]
-                    if nt_name != "PAUSE":
-                        akw["node_type"] = NodeType[nt_name]
-                        if source_file and "source_file" not in akw:
-                            akw["source_file"] = source_file
-                        ast_p = ASTNode(**akw)
-                        if val.source_tokens:
-                            sp = val.source_tokens[0].origin.source_span
-                            if not ast_p.line:
-                                ast_p.line = sp.start_line
-                            if not ast_p.col:
-                                ast_p.col = sp.start_column
-                        if source_file and not ast_p.line:
-                            ast_p.line = 1
-                        if isinstance(loop_name_v, str) and loop_name_v:
-                            ast_p.__dict__["loop_name"] = loop_name_v
-                        return ast_p
-            elif sc is SourceSyntaxClass.ARRAYCONSTRUCTOR:
-                if len(fields) == 2 and fields[0].key == "values" and fields[1].key == "type_spec" and type(fields[1].value) is SyntaxAbsent:
-                    vals_p = _proj(fields[0].value, depth + 1)
-                    ac_p = ArrayConstructor(values=vals_p, type_spec=None)
-                    if val.source_tokens:
-                        sp = val.source_tokens[0].origin.source_span
-                        ac_p.line = sp.start_line
-                        ac_p.col = sp.start_column
-                    return ac_p
-            elif sc is SourceSyntaxClass.ALLOCATE:
-                alkw: dict[str, Any] = {}
-                alloc_type_s = ""
-                alloc_clen: Any = None
-                ok = True
-                for f in fields:
-                    fk = f.key
-                    if fk == "length_selector":
-                        ok = False
-                        break
-                    if fk == "alloc_char_len":
-                        alloc_clen = _proj(f.value, depth + 1)
-                        continue
-                    if fk == "alloc_type":
-                        alloc_type_s = cast(str, f.value.value) if type(f.value) is SyntaxScalar else ""
-                        continue
-                    alkw[fk] = _proj(f.value, depth + 1)
-                if ok and "allocations" in alkw:
-                    alkw["allocations"] = [
-                        {"name": a[0], "shape": a[1], "target": a[2],
-                         "char_len": alloc_clen, "alloc_type": alloc_type_s}
-                        for a in alkw["allocations"]
-                    ]
-                    if source_file and "source_file" not in alkw:
-                        alkw["source_file"] = source_file
-                    al_p = Allocate(**alkw)
-                    if val.source_tokens:
-                        sp = val.source_tokens[0].origin.source_span
-                        if not al_p.line:
-                            al_p.line = sp.start_line
-                        if not al_p.col:
-                            al_p.col = sp.start_column
-                    if source_file and not al_p.line:
-                        al_p.line = 1
-                    return al_p
-            elif sc is SourceSyntaxClass.DEALLOCATE:
-                dakw: dict[str, Any] = {}
-                for f in fields:
-                    dakw[f.key] = _proj(f.value, depth + 1)
-                if "allocations" in dakw:
-                    dakw["allocations"] = [
-                        {"name": a[0], "shape": a[1], "target": a[2]}
-                        for a in dakw["allocations"]
-                    ]
-                if source_file and "source_file" not in dakw:
-                    dakw["source_file"] = source_file
-                da_p = Deallocate(**dakw)
-                if val.source_tokens:
-                    sp = val.source_tokens[0].origin.source_span
-                    if not da_p.line:
-                        da_p.line = sp.start_line
-                    if not da_p.col:
-                        da_p.col = sp.start_column
-                if source_file and not da_p.line:
-                    da_p.line = 1
-                return da_p
-            elif sc is SourceSyntaxClass.FUNCTION:
-                if _FIELD_VALUES.get() is None:
-                    fkw: dict[str, Any] = {}
-                    ok = True
-                    for f in fields:
-                        fk = f.key
-                        if fk in ("is_module_proc", "name_token"):
-                            continue
-                        if fk in ("return_kind_selector", "return_length_selector", "kind_selector", "length_selector"):
-                            ok = False
-                            break
-                        fkw[fk] = _proj(f.value, depth + 1)
-                    if ok and "params" in fkw:
-                        fkw["params"] = [
-                            {"type": "variable", "name": p.upper()} if isinstance(p, str) else p
-                            for p in fkw["params"]
-                        ]
-                        if source_file and "source_file" not in fkw:
-                            fkw["source_file"] = source_file
-                        fn_p = Function(**fkw)
-                        if val.source_tokens:
-                            sp = val.source_tokens[0].origin.source_span
-                            if not fn_p.line:
-                                fn_p.line = sp.start_line
-                            if not fn_p.col:
-                                fn_p.col = sp.start_column
-                        if source_file and not fn_p.line:
-                            fn_p.line = 1
-                        return fn_p
-            elif sc is SourceSyntaxClass.TYPEMEMBER:
-                tmkw: dict[str, Any] = {}
-                ok = True
-                for f in fields:
-                    fk = f.key
-                    if fk in ("kind_selector", "length_selector"):
-                        ok = False
-                        break
-                    if fk == "dimension" and slot_sink is not None and type(f.value) is SyntaxSequence and f.value.items:
-                        ok = False
-                        break
-                    tmkw[fk] = _proj(f.value, depth + 1)
-                if ok:
-                    return TypeMember(**tmkw)
-            elif sc is SourceSyntaxClass.TYPEDECLARATION:
-                tdkw: dict[str, Any] = {}
-                for f in fields:
-                    tdkw[f.key] = _proj(f.value, depth + 1)
-                if source_file and "source_file" not in tdkw:
-                    tdkw["source_file"] = source_file
-                td_p = TypeDeclaration(**tdkw)
-                if val.source_tokens:
-                    sp = val.source_tokens[0].origin.source_span
-                    if not td_p.line:
-                        td_p.line = sp.start_line
-                    if not td_p.col:
-                        td_p.col = sp.start_column
-                if source_file and not td_p.line:
-                    td_p.line = 1
-                return td_p
-            elif sc is SourceSyntaxClass.SUBSTRINGREF:
-                sskw: dict[str, Any] = {}
-                ss_paren_v: Any = None
-                for f in fields:
-                    if f.key == "parenthesized":
-                        ss_paren_v = f.value
-                        continue
-                    sskw[f.key] = _proj(f.value, depth + 1)
-                ss_p = SubstringRef(**sskw)
-                if val.source_tokens:
-                    sp = val.source_tokens[0].origin.source_span
-                    ss_p.line = sp.start_line
-                    ss_p.col = sp.start_column
-                if type(ss_paren_v) is SyntaxScalar and type(ss_paren_v.value) is bool:
-                    ss_p.__dict__["parenthesized"] = ss_paren_v.value
-                return ss_p
-            elif sc is SourceSyntaxClass.IMPLIEDDO:
-                idkw: dict[str, Any] = {}
-                for f in fields:
-                    idkw[f.key] = _proj(f.value, depth + 1)
-                id_p = ImpliedDo(**idkw)
-                if val.source_tokens:
-                    sp = val.source_tokens[0].origin.source_span
-                    id_p.line = sp.start_line
-                    id_p.col = sp.start_column
-                return id_p
-            elif sc is SourceSyntaxClass.POINTERASSIGNMENT:
-                pakw: dict[str, Any] = {}
-                for f in fields:
-                    pakw[f.key] = _proj(f.value, depth + 1)
-                if source_file and "source_file" not in pakw:
-                    pakw["source_file"] = source_file
-                pa_p = PointerAssignment(**pakw)
-                if val.source_tokens:
-                    sp = val.source_tokens[0].origin.source_span
-                    if not pa_p.line:
-                        pa_p.line = sp.start_line
-                    if not pa_p.col:
-                        pa_p.col = sp.start_column
-                if source_file and not pa_p.line:
-                    pa_p.line = 1
-                return pa_p
-            elif sc is SourceSyntaxClass.ACCESSIBILITYSTMT:
-                ackw: dict[str, Any] = {}
-                for f in fields:
-                    ackw[f.key] = _proj(f.value, depth + 1)
-                if source_file and "source_file" not in ackw:
-                    ackw["source_file"] = source_file
-                acs_p = AccessibilityStmt(**ackw)
-                if val.source_tokens:
-                    sp = val.source_tokens[0].origin.source_span
-                    if not acs_p.line:
-                        acs_p.line = sp.start_line
-                    if not acs_p.col:
-                        acs_p.col = sp.start_column
-                if source_file and not acs_p.line:
-                    acs_p.line = 1
-                return acs_p
-            elif sc is SourceSyntaxClass.DATASTMT:
-                dtkw: dict[str, Any] = {}
-                for f in fields:
-                    dtkw[f.key] = _proj(f.value, depth + 1)
-                if source_file and "source_file" not in dtkw:
-                    dtkw["source_file"] = source_file
-                dt_p = DataStmt(**dtkw)
-                if val.source_tokens:
-                    sp = val.source_tokens[0].origin.source_span
-                    if not dt_p.line:
-                        dt_p.line = sp.start_line
-                    if not dt_p.col:
-                        dt_p.col = sp.start_column
-                if source_file and not dt_p.line:
-                    dt_p.line = 1
-                return dt_p
-            elif sc is SourceSyntaxClass.EQUIVALENCE:
-                eqkw: dict[str, Any] = {}
-                for f in fields:
-                    eqkw[f.key] = _proj(f.value, depth + 1)
-                return {"__type__": "Equivalence", **eqkw}
-        return _project_value(
-            val, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory,
-            source_file=source_file, slot_sink=slot_sink, active_guard=active_guard,
-            active_arm_path=active_arm_path, record_expr_slots=False,
-            _skip_ast_fast=True, _ast_depth=depth + 1)
-
-    return _proj(val, depth)
+    return _proj_ast_only(
+        val,
+        source_file,
+        depth,
+        (allow_nested_choice, choice_factory, slot_sink, active_guard, active_arm_path),
+    )
 
 def _project_value(
     value: SyntaxBuildValue,

@@ -372,11 +372,19 @@ class _CheckpointEncoder:
         objects = self.objects
         objects_get = objects.get
         st_t = source.SourceToken
+        n_toks = len(tokens)
+        if n_toks == 1:
+            t0 = tokens[0]
+            if type(t0) is st_t:
+                c0_tok = objects_get(id(t0))
+                if c0_tok is not None:
+                    return [c0_tok[1]]
         out: list[Any] = []
         out_append = out.append
         start_idx = 0
-        n_toks = len(tokens)
-        if type(tokens[0]) is st_t and objects_get(id(tokens[0])) is not None:
+        if type(tokens[0]) is st_t and (c0_tok := objects_get(id(tokens[0]))) is not None:
+            out_append(c0_tok[1])
+            start_idx = 1
             while start_idx < n_toks:
                 t = tokens[start_idx]
                 if type(t) is not st_t:
@@ -644,11 +652,26 @@ class _CheckpointEncoder:
             fields_r: list[Any] = []
             for f in node.fields:
                 if type(f) is sf_t:
+                    f_items_r: list[Any] = []
+                    for it in f.items:
+                        if isinstance(it, source.SourceChild):
+                            f_items_r.append({"record": "SourceChild", "node_id": self._encode_node_id_fast(it.node_id)})
+                        elif isinstance(it, source.SourceScalarValue):
+                            sv = it.value
+                            sv_t = type(sv)
+                            if sv is None or sv_t is str or sv_t is int or sv_t is float or sv_t is bool:
+                                f_items_r.append({"record": "SourceScalarValue", "value": sv})
+                            else:
+                                f_items_r.append(self._encode_field_item_fast(it))
+                        elif isinstance(it, source.NoSourceValue):
+                            f_items_r.append({"record": "NoSourceValue"})
+                        else:
+                            f_items_r.append(self._encode_field_item_fast(it))
                     fields_r.append({
                         "record": "SourceField",
                         "field_key": list(f.field_key),
                         "name": {"record": "SourceFieldName", "value": f.name.value},
-                        "items": [self._encode_field_item_fast(it) for it in f.items],
+                        "items": f_items_r,
                     })
                 else:
                     fields_r.append(self.encode(f))

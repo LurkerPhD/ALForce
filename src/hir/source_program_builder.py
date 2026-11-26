@@ -3068,7 +3068,6 @@ def validate_source_program(
     node_map = {node.node_id: node for node in program.nodes}
     actual_ids: list[NodeID] = []
     field_value_ids: list[NodeID] = []
-    visited_actual_nodes: set[NodeID] = set()
     arena = GuardArena.from_snapshot(guard_domain)
     token_epochs: dict[OriginID, Any] = {}
     coalesced_spans: dict[Any, Any] = {}
@@ -3088,7 +3087,8 @@ def validate_source_program(
     if canonical_dag.macro_invocations != program.macro_invocations:
         raise ValueError("source syntax macro invocations differ from independent source provenance")
     canonical_order = tuple(_tokens(canonical_dag.items))
-    canonical_tokens = frozenset(canonical_order)
+    canonical_token_ids = {id(token) for token in canonical_order}
+    canonical_tokens: frozenset[SourceToken] | None = None
     token_positions: dict[SourceToken, list[int]] | None = None
     origin_positions: dict[OriginID, list[int]] | None = None
     conditional_arms: dict[OriginID, list[tuple[ArmID, GuardID]]] = {}
@@ -3142,17 +3142,20 @@ def validate_source_program(
                 for token in _field_source_tokens(item):
                     if not origin_matches_epoch(token.origin, token.macro_epoch, token_epochs, coalesced_spans):
                         raise ValueError("source syntax token epoch differs from its independent source provenance")
-                    if token not in canonical_tokens:
-                        raise ValueError("source syntax token differs from its independent normalized source")
+                    if id(token) not in canonical_token_ids:
+                        if canonical_tokens is None:
+                            canonical_tokens = frozenset(canonical_order)
+                        if token not in canonical_tokens:
+                            raise ValueError("source syntax token differs from its independent normalized source")
                 field_value_ids.extend(_source_field_identity_ids(item))
+                if (item_type is not SourceChild
+                        and item_type is not SourceNameSyntax
+                        and item_type is not SourceLiteralKindSyntax):
+                    _collect_item_actual_ids(item, actual_ids)
             if (source_field.field_key == ("params",)
                     and node.syntax_class in (SourceSyntaxClass.SUBROUTINE,
                                               SourceSyntaxClass.FUNCTION)):
                 _validate_dummy_ordinal_context(source_field.items, arena)
-    for node_id in node_ids:
-        if node_id not in visited_actual_nodes:
-            actual_ids.extend(_source_actual_ids(
-                SourceChild(node_id), node_map, visited_actual_nodes))
     actual_id_set = set(actual_ids)
     field_value_id_set = set(field_value_ids)
     if len(actual_ids) != len(actual_id_set):
@@ -4146,43 +4149,26 @@ def _validate_root_syntax_item(item: SourceRootItem,
                     pending.append(child)
 
 
-def _source_actual_ids(value: SourceSyntaxValue,
-                       node_map: Mapping[NodeID, SourceNode],
-                       visited_nodes: set[NodeID]) -> list[NodeID]:
-    found: list[NodeID] = []
+def _collect_item_actual_ids(value: SourceSyntaxValue, out: list[NodeID]) -> None:
     pending: list[SourceSyntaxValue] = [value]
     while pending:
         current = pending.pop()
-        if isinstance(current, SourceActual):
-            found.append(current.actual_id)
-        elif isinstance(current, SourceChild):
-            if current.node_id in visited_nodes:
-                continue
-            visited_nodes.add(current.node_id)
-            node = node_map.get(current.node_id)
-            if node is None:
-                continue
-            for field in reversed(node.fields):
-                pending.extend(reversed(field.items))
-        elif isinstance(current, SourceChoice):
-            for alternative in reversed(current.alternatives):
-                for child in reversed(alternative.items):
-                    if isinstance(child, (SourceChild, SourceChoice)):
-                        pending.append(child)
-        elif isinstance(current, SourceSequenceValue):
+        ct = type(current)
+        if ct is SourceActual:
+            out.append(current.actual_id)
+        elif ct is SourceSequenceValue:
             pending.extend(reversed(current.items))
-        elif isinstance(current, SourceMappingValue):
+        elif ct is SourceMappingValue:
             for entry in reversed(current.entries):
                 pending.append(entry.value)
-        elif isinstance(current, SourceDummyArgument):
+        elif ct is SourceDummyArgument:
             pending.append(current.value)
-        elif isinstance(current, SourceFieldValueChoice):
+        elif ct is SourceFieldValueChoice:
             for alternative in reversed(current.alternatives):
                 pending.append(alternative.value)
-        elif isinstance(current, SourceUnitBodySyntax):
+        elif ct is SourceUnitBodySyntax:
             for ordered in reversed(current.source_order):
                 pending.append(ordered.child)
-    return found
 
 
 def _source_field_identity_ids(value: SourceSyntaxValue) -> list[NodeID]:

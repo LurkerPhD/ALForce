@@ -471,22 +471,29 @@ def source_actual_variants(node: SourceNode, arena: GuardArena, domain: GuardID,
     return tuple(result)
 
 
+_NO_SOURCE_VALUE = NoSourceValue()
+_NO_SHAPE = NoShape()
+
+
 def source_field(node: SourceNode, field_name: str) -> tuple[SourceSyntaxValue, ...]:
     """Return the items sequence for a named field on a SourceNode."""
+    name_match: tuple[SourceSyntaxValue, ...] | None = None
     for fld in node.fields:
-        if fld.field_key and str(fld.field_key[-1]) == field_name:
-            return fld.items
-    for fld in node.fields:
-        if fld.name.value == field_name:
-            return fld.items
-    return ()
+        fk = fld.field_key
+        if fk:
+            last = fk[-1]
+            if last == field_name or (type(last) is not str and str(last) == field_name):
+                return fld.items
+        if name_match is None and fld.name.value == field_name:
+            name_match = fld.items
+    return () if name_match is None else name_match
 
 
 def source_single_field(node: SourceNode, field_name: str) -> SourceSyntaxValue:
     """Return the single value for a field on a SourceNode, or NoSourceValue."""
     items = source_field(node, field_name)
     if not items:
-        return NoSourceValue()
+        return _NO_SOURCE_VALUE
     return items[0]
 
 
@@ -857,6 +864,14 @@ def source_implied_do_all_parts(
 
 _TRUE_GUARD = GuardArena.true()
 _FALSE_GUARD = GuardArena.false()
+_TRUE_NO_SHAPE_GV: GuardedValue[ShapeState] = GuardedValue(
+    domain=_TRUE_GUARD,
+    cases=(GuardedCase(_TRUE_GUARD, _NO_SHAPE, ()),),
+    missing=_FALSE_GUARD,
+    conflict=_FALSE_GUARD,
+    unknown=_FALSE_GUARD,
+    evidence=(),
+)
 _TRUE_RESOLVED_EVIDENCE: dict[CoverageEvidenceKind, tuple[CoverageEvidence, ...]] = {
     k: (CoverageEvidence(
         kind=k,
@@ -2910,19 +2925,18 @@ class SemanticBuilder:
             bucket.append(record_id)
 
     def _wrap_single_guard_value(self, guard: GuardID, value: _T) -> GuardedValue[_T]:
-        false_g = self.guard_arena().false()
         return GuardedValue(
             domain=guard,
             cases=(GuardedCase(guard, value, ()),),
-            missing=false_g,
-            conflict=false_g,
-            unknown=false_g,
+            missing=_FALSE_GUARD,
+            conflict=_FALSE_GUARD,
+            unknown=_FALSE_GUARD,
             evidence=(),
         )
 
     def _rank_to_shape(self, rank: int, guard: GuardID) -> ShapeState:
         if rank <= 0:
-            return NoShape()
+            return _NO_SHAPE
         return ShapeSpec(
             form=self._wrap_single_guard_value(guard, ShapeForm.EXPLICIT_SHAPE),
             rank=self._wrap_single_guard_value(guard, rank),
@@ -2954,6 +2968,8 @@ class SemanticBuilder:
                 unknown=gr.unknown,
                 evidence=gr.evidence,
             )
+        elif fact.rank <= 0 and fact.guard == _TRUE_GUARD:
+            self._expr_guarded_shapes[fact.node_id] = _TRUE_NO_SHAPE_GV
         else:
             self._expr_guarded_shapes[fact.node_id] = self._wrap_single_guard_value(
                 fact.guard, self._rank_to_shape(fact.rank, fact.guard)

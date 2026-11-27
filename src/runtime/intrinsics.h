@@ -588,6 +588,8 @@ inline f2c_r4    real(f2c_i4 a)          { return static_cast<f2c_r4>(a); }
 inline f2c_r8 real(f2c_i8 a)            { return static_cast<f2c_r8>(a); }
 inline f2c_r4   real(const f2c_c8& z)    { return z.r; }
 inline f2c_r8 real(const f2c_c16& z)   { return z.r; }
+template<typename T, std::enable_if_t<is_scalar_ptr<T>::value, int> = 0>
+inline auto real(const T& p) -> decltype(real(*p.ptr_)) { return real(*p.ptr_); }
 
 // REAL(A, KIND) — the two-argument form selects the result KIND
 // (F2018 16.9.163).  The KIND value is a compile-time selector, not a

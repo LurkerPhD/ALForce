@@ -1,0 +1,1021 @@
+"""F2018 7.5.6.2-7.5.6.3 finalization and INTENT(OUT) reset lowering for Path A."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from typing import Callable, Iterator
+
+from src.abi.names import (
+    elem_extent_of_fn_name,
+    elem_ptr_of_fn_name,
+    elem_stride_of_fn_name,
+    poly_finalize_fn_name,
+    poly_reset_default_fn_name,
+)
+from src.abi.target import DEFAULT_TARGET
+from src.cpp_ir.cpp_types import CppFundamentalType, CppPointerType, CppReferenceType
+from src.cpp_ir.emitter import emit_type
+from src.cpp_ir.expressions import (
+    CppArrayRef,
+    CppBinaryOp,
+    CppConditional,
+    CppExpression,
+    CppF2CArg,
+    CppFunctionCall,
+    CppInitializerList,
+    CppLiteral,
+    CppMemberAccess,
+    CppMethodCall,
+    CppParenExpr,
+    CppStaticCast,
+    CppUnaryOp,
+    CppVariableRef,
+)
+from src.cpp_ir.nodes import (
+    CppExprStmt,
+    CppFor,
+    CppIf,
+    CppStatement,
+    CppVarDecl,
+)
+from src.hir.bound_program import BoundProgram
+from src.hir.guards import GuardArena
+from src.hir.semantic_builder import source_scalar_str
+from src.hir.semantic_plans import (
+    LinkageKind,
+    NoShape,
+    ProcedurePlan,
+    ShapeForm,
+    ShapeSpec,
+    StorageLifetime,
+)
+from src.hir.semantic_values import (
+    DerivedTypeExpr,
+    EntityID,
+    GuardID,
+    Role,
+    ScopeID,
+    TypeExpr,
+    TypeID,
+    UnlimitedPolymorphicTypeExpr,
+)
+from src.intrinsics import runtime_name
+from src.lowering.bound_array import type_expr_to_cpp
+from src.lowering.bound_guards import guarded_case_value, guarded_case_value_or_none
+from src.type_mapping import fortran_descriptor_type_name
+
+
+@dataclass
+class StmtResultTempScope:
+    """Collects nonpointer finalizable function-result temporaries for one statement."""
+
+    pre_stmts: list[CppStatement] = field(default_factory=list)
+    post_stmts: list[CppStatement] = field(default_factory=list)
+    counter: list[int] = field(default_factory=lambda: [0])
+
+
+_STMT_TEMP_SCOPE: ContextVar[StmtResultTempScope | None] = ContextVar(
+    "_ba_stmt_result_temp_scope", default=None
+)
+
+
+@contextmanager
+def stmt_result_temp_scope(
+    active: bool = True,
+    counter: list[int] | None = None,
+) -> Iterator[StmtResultTempScope | None]:
+    """Push a per-statement capture scope for finalizable function result temporaries."""
+    if not active:
+        token = _STMT_TEMP_SCOPE.set(None)
+        try:
+            yield None
+        finally:
+            _STMT_TEMP_SCOPE.reset(token)
+        return
+    scope = StmtResultTempScope(counter=counter if counter is not None else [0])
+    token = _STMT_TEMP_SCOPE.set(scope)
+    try:
+        yield scope
+    finally:
+        _STMT_TEMP_SCOPE.reset(token)
+
+
+def current_stmt_result_temp_scope() -> StmtResultTempScope | None:
+    """Return the active statement result-temporary capture scope, if any."""
+    return _STMT_TEMP_SCOPE.get()
+
+
+def capture_finalizable_result_temp(
+    program: BoundProgram,
+    expr: CppExpression,
+    type_expr: TypeExpr,
+    rank: int,
+    *,
+    is_alloc: bool = False,
+    is_pointer: bool = False,
+    is_poly: bool = False,
+    guard: GuardID | None = None,
+    int_width: int = 4,
+    real_width: int = 4,
+) -> CppExpression:
+    """If inside a statement result scope and *type_expr* needs F2018 7.5.6.3(5)
+    finalization, capture *expr* into a statement temporary and schedule cleanup."""
+    scope = _STMT_TEMP_SCOPE.get()
+    if scope is None or is_pointer:
+        return expr
+    poly_flag = (
+        is_poly
+        or isinstance(type_expr, UnlimitedPolymorphicTypeExpr)
+        or (isinstance(type_expr, DerivedTypeExpr) and type_expr.polymorphic)
+    )
+    needs_fin = poly_flag or (
+        isinstance(type_expr, DerivedTypeExpr)
+        and (
+            is_finalizable_type(program, type_expr.type_id)
+            or (is_alloc and has_alloc_or_finalizable_subcomp(program, type_expr.type_id))
+        )
+    )
+    if not needs_fin:
+        return expr
+    scope.counter[0] += 1
+    tname = f"_f2c_fin_res_{scope.counter[0]}"
+    scope.pre_stmts.append(
+        CppVarDecl(name=tname, type=CppFundamentalType("auto", 0), init_expr=expr)
+    )
+    tref = CppVariableRef(name=tname)
+    fin_stmts = emit_finalize_object(
+        program,
+        tref,
+        type_expr,
+        rank,
+        is_alloc=is_alloc,
+        is_poly=poly_flag,
+        expr_is_abi_desc=False,
+        expr_is_poly_scalar_desc=(rank == 0 and poly_flag),
+        guard=guard,
+        int_width=int_width,
+        real_width=real_width,
+        counter=scope.counter,
+    )
+    if isinstance(type_expr, DerivedTypeExpr) and not poly_flag:
+        fin_stmts.extend(
+            emit_finalize_and_dealloc_subcomponents(
+                program,
+                tref,
+                type_expr.type_id,
+                rank,
+                is_alloc_outer=(is_alloc and rank == 0),
+                guard=guard,
+                int_width=int_width,
+                real_width=real_width,
+                counter=scope.counter,
+            )
+        )
+    if is_alloc:
+        fin_stmts.append(CppExprStmt(expr_obj=CppMethodCall(target=tref, method="deallocate", args=[])))
+        if fin_stmts:
+            scope.post_stmts.append(
+                CppIf(
+                    cond_obj=CppFunctionCall(name=runtime_name("ALLOCATED"), args=[tref], is_intrinsic=True),
+                    then_body=fin_stmts,
+                )
+            )
+    else:
+        scope.post_stmts.extend(fin_stmts)
+    return tref
+
+
+def _role_in(program: BoundProgram, entity_id: EntityID, guard: GuardID | None = None) -> Role | None:
+    if not program.has_entity(entity_id):
+        return None
+    decls = program.entity(entity_id).declarations
+    if not decls:
+        return None
+    g = guard if guard is not None else decls[0].guard
+    return guarded_case_value_or_none(decls[0].role, g)
+
+
+def is_finalizable_type(
+    program: BoundProgram,
+    type_id: TypeID,
+    _seen: frozenset[TypeID] = frozenset(),
+) -> bool:
+    """Return True if *type_id* is finalizable per F2018 7.5.6.1."""
+    if type_id in _seen:
+        return False
+    seen_next = _seen | {type_id}
+    try:
+        layout = program.type_layout(type_id)
+    except Exception:
+        return False
+    if layout.finals:
+        return True
+    for mgv in layout.members:
+        comp = guarded_case_value_or_none(mgv, layout.guard)
+        if comp is None:
+            continue
+        crole = _role_in(program, comp.entity, layout.guard)
+        if crole is not None and (crole.pointer or crole.allocatable):
+            continue
+        ct = guarded_case_value_or_none(comp.type, layout.guard)
+        if isinstance(ct, DerivedTypeExpr) and not ct.polymorphic and is_finalizable_type(program, ct.type_id, seen_next):
+            return True
+    for pgv in layout.parent_types:
+        ptid = guarded_case_value_or_none(pgv, layout.guard)
+        if ptid is not None and is_finalizable_type(program, ptid, seen_next):
+            return True
+    return False
+
+
+def has_alloc_or_finalizable_subcomp(
+    program: BoundProgram,
+    type_id: TypeID,
+    _seen: frozenset[TypeID] = frozenset(),
+) -> bool:
+    """Return True if *type_id* has any nonpointer allocatable subcomponent (PR111674)."""
+    if type_id in _seen:
+        return False
+    seen_next = _seen | {type_id}
+    try:
+        layout = program.type_layout(type_id)
+    except Exception:
+        return False
+    for mgv in layout.members:
+        comp = guarded_case_value_or_none(mgv, layout.guard)
+        if comp is None:
+            continue
+        crole = _role_in(program, comp.entity, layout.guard)
+        if crole is not None and crole.pointer:
+            continue
+        if crole is not None and crole.allocatable:
+            return True
+        ct = guarded_case_value_or_none(comp.type, layout.guard)
+        if isinstance(ct, DerivedTypeExpr) and has_alloc_or_finalizable_subcomp(program, ct.type_id, seen_next):
+            return True
+    for pgv in layout.parent_types:
+        ptid = guarded_case_value_or_none(pgv, layout.guard)
+        if ptid is not None and has_alloc_or_finalizable_subcomp(program, ptid, seen_next):
+            return True
+    return False
+
+
+def has_finalizable_subcomp(
+    program: BoundProgram,
+    type_id: TypeID,
+    _seen: frozenset[TypeID] = frozenset(),
+) -> bool:
+    """Return True if *type_id* has any subcomponent requiring user FINAL invocation."""
+    if type_id in _seen:
+        return False
+    seen_next = _seen | {type_id}
+    try:
+        layout = program.type_layout(type_id)
+    except Exception:
+        return False
+    for mgv in layout.members:
+        comp = guarded_case_value_or_none(mgv, layout.guard)
+        if comp is None:
+            continue
+        crole = _role_in(program, comp.entity, layout.guard)
+        if crole is not None and crole.pointer:
+            continue
+        ct = guarded_case_value_or_none(comp.type, layout.guard)
+        if isinstance(ct, UnlimitedPolymorphicTypeExpr) or (isinstance(ct, DerivedTypeExpr) and ct.polymorphic):
+            if crole is not None and crole.allocatable:
+                return True
+        elif isinstance(ct, DerivedTypeExpr):
+            if crole is not None and crole.allocatable and is_finalizable_type(program, ct.type_id):
+                return True
+            if has_finalizable_subcomp(program, ct.type_id, seen_next):
+                return True
+    for pgv in layout.parent_types:
+        ptid = guarded_case_value_or_none(pgv, layout.guard)
+        if ptid is not None and has_finalizable_subcomp(program, ptid, seen_next):
+            return True
+    return False
+
+
+def _final_proc_plan(program: BoundProgram, eid: EntityID) -> ProcedurePlan | None:
+    for _pid, op in program.operations:
+        if isinstance(op, ProcedurePlan) and op.procedure == eid:
+            return op
+    return None
+
+
+def _select_applicable_final(
+    program: BoundProgram,
+    layout: object,
+    rank: int,
+) -> tuple[EntityID, ProcedurePlan | None, int, bool] | None:
+    """Select rank-matching or elemental FINAL subroutine on *layout* per F2018 7.5.6.2(1)."""
+    candidates: list[tuple[EntityID, ProcedurePlan | None, int, bool, bool]] = []
+    for fgv in getattr(layout, "finals", ()):
+        for fc in fgv.cases:
+            feid = fc.value
+            pplan = _final_proc_plan(program, feid)
+            f_rank = 0
+            f_elem = False
+            f_assumed_shape = False
+            if pplan is not None:
+                f_elem = pplan.is_elemental
+                if pplan.formal_slots and pplan.formal_slots[0].cases:
+                    fd_slot = guarded_case_value_or_none(pplan.formal_slots[0], pplan.guard)
+                    if fd_slot is None:
+                        fd_slot = guarded_case_value(pplan.formal_slots[0])
+                    fd_eid = fd_slot.dummy_entity
+                    fd_decls = program.entity(fd_eid).declarations if program.has_entity(fd_eid) else ()
+                    fd_shape = guarded_case_value_or_none(fd_decls[0].shape, pplan.guard) if fd_decls else None
+                    if isinstance(fd_shape, ShapeSpec):
+                        f_rank = len(fd_shape.dimensions)
+                        f_assumed_shape = any(
+                            c.value in (ShapeForm.ASSUMED_SHAPE, ShapeForm.ASSUMED_RANK)
+                            for c in fd_shape.form.cases
+                        )
+            candidates.append((feid, pplan, f_rank, f_elem, f_assumed_shape))
+    for feid, pplan, f_rank, _f_elem, f_assumed_shape in candidates:
+        if f_rank == rank:
+            return feid, pplan, f_rank, f_assumed_shape
+    for feid, pplan, f_rank, f_elem, f_assumed_shape in candidates:
+        if f_elem and f_rank == 0:
+            return feid, pplan, f_rank, f_assumed_shape
+    return None
+
+
+def _final_call_stmt(
+    program: BoundProgram,
+    feid: EntityID,
+    pplan: ProcedurePlan | None,
+    arg_expr: CppExpression,
+    guard: GuardID,
+) -> CppStatement:
+    fnp = program.single_name_for(feid)
+    if pplan is not None and pplan.linkage is LinkageKind.INTERNAL:
+        return CppExprStmt(expr_obj=CppFunctionCall(name=fnp.emitted_name, args=[arg_expr]))
+    sym = (
+        DEFAULT_TARGET.module_symbol(fnp.module_name, fnp.emitted_name)
+        if fnp.module_name
+        else DEFAULT_TARGET.mangle(fnp.emitted_name)
+    )
+    return CppExprStmt(expr_obj=CppFunctionCall(name=sym, args=[arg_expr]))
+
+
+def _wrap_array_descriptor_for_final(
+    program: BoundProgram,
+    expr: CppExpression,
+    type_expr: TypeExpr,
+    rank: int,
+    expr_is_abi_desc: bool,
+    int_width: int,
+    real_width: int,
+    counter_fn: list[int],
+    *,
+    parent_chain: tuple[str, ...] = (),
+    outer_type_str: str | None = None,
+) -> tuple[list[CppStatement], CppExpression]:
+    if expr_is_abi_desc and not parent_chain:
+        return [], CppF2CArg(inner=expr, int_width=int_width, real_width=real_width)
+    elem_s = emit_type(type_expr_to_cpp(type_expr, int_width, real_width, program=program))
+    desc_t = fortran_descriptor_type_name(elem_s, rank)
+    counter_fn[0] += 1
+    k = counter_fn[0]
+    tgt_name = f"_f2c_fin_t_{k}"
+    dname = f"_f2c_fin_d_{k}"
+    tgt_decl = CppVarDecl(
+        name=tgt_name,
+        type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0), is_rvalue=True),
+        init_expr=expr,
+    )
+    tref = CppVariableRef(name=tgt_name)
+    exts = CppInitializerList(
+        elements=[
+            CppStaticCast(
+                target_type="ptrdiff_t",
+                inner=CppFunctionCall(name=elem_extent_of_fn_name(), args=[tref, CppLiteral(value=str(d))]),
+            )
+            for d in range(rank)
+        ]
+    )
+    lbs = CppInitializerList(elements=[CppLiteral(value="1") for _ in range(rank)])
+    if parent_chain and outer_type_str:
+        ptr_name = f"_f2c_fin_bp_{k}"
+        base_decl = CppVarDecl(
+            name=ptr_name,
+            type=CppPointerType(pointee_type=CppFundamentalType("auto", 0)),
+            init_expr=CppFunctionCall(name=elem_ptr_of_fn_name(), args=[tref]),
+        )
+        member_target: CppExpression = CppMemberAccess(
+            target=CppVariableRef(name=ptr_name), member=parent_chain[0], via_pointer=True
+        )
+        for pm in parent_chain[1:]:
+            member_target = CppMemberAccess(target=member_target, member=pm)
+        chained_ptr = CppConditional(
+            condition=CppVariableRef(name=ptr_name),
+            when_true=CppUnaryOp(op="&", operand=member_target),
+            when_false=CppLiteral(value="nullptr"),
+        )
+        decl = CppVarDecl(
+            name=dname,
+            type=CppFundamentalType("auto", 0),
+            init_expr=CppFunctionCall(
+                name=f"{desc_t}::from_span",
+                args=[
+                    chained_ptr,
+                    exts,
+                    lbs,
+                    CppLiteral(value=f"static_cast<ptrdiff_t>(sizeof({outer_type_str}))"),
+                ],
+            ),
+        )
+        return [tgt_decl, base_decl, decl], CppF2CArg(
+            inner=CppVariableRef(name=dname), int_width=int_width, real_width=real_width
+        )
+    strides = CppInitializerList(
+        elements=[
+            CppStaticCast(
+                target_type="ptrdiff_t",
+                inner=CppFunctionCall(name=elem_stride_of_fn_name(d), args=[tref, CppLiteral(value=str(d))]),
+            )
+            for d in range(rank)
+        ]
+    )
+    decl = CppVarDecl(
+        name=dname,
+        type=CppFundamentalType("auto", 0),
+        init_expr=CppFunctionCall(
+            name=f"{desc_t}::from_strides",
+            args=[
+                CppFunctionCall(name=elem_ptr_of_fn_name(), args=[tref]),
+                exts,
+                lbs,
+                strides,
+            ],
+        ),
+    )
+    return [tgt_decl, decl], CppF2CArg(inner=CppVariableRef(name=dname), int_width=int_width, real_width=real_width)
+
+
+def _flat_elem_loop(
+    expr: CppExpression,
+    rank: int,
+    counter_fn: list[int],
+    body_fn: Callable[[CppExpression], list[CppStatement]],
+) -> list[CppStatement]:
+    counter_fn[0] += 1
+    k = counter_fn[0]
+    tgt_name = f"_f2c_fin_t_{k}"
+    idx_name = f"_f2c_fi_{k}"
+    n_name = f"_f2c_fn_{k}"
+    tgt_decl = CppVarDecl(
+        name=tgt_name,
+        type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0), is_rvalue=True),
+        init_expr=expr,
+    )
+    tref = CppVariableRef(name=tgt_name)
+    ext_expr: CppExpression = CppFunctionCall(
+        name=elem_extent_of_fn_name(), args=[tref, CppLiteral(value="0")]
+    )
+    for d in range(1, rank):
+        ext_expr = CppBinaryOp(
+            left=ext_expr,
+            op=" * ",
+            right=CppFunctionCall(name=elem_extent_of_fn_name(), args=[tref, CppLiteral(value=str(d))]),
+        )
+    n_decl = CppVarDecl(
+        name=n_name,
+        type=CppFundamentalType("ptrdiff_t", 0),
+        init_expr=CppStaticCast(target_type="ptrdiff_t", inner=ext_expr),
+    )
+    elem_ref = CppMethodCall(target=tref, method="flat_elem", args=[CppVariableRef(name=idx_name)])
+    loop = CppFor(
+        init=f"ptrdiff_t {idx_name} = 0",
+        cond_obj=CppBinaryOp(left=CppVariableRef(name=idx_name), op=" < ", right=CppVariableRef(name=n_name)),
+        incr=f"++{idx_name}",
+        body=body_fn(elem_ref),
+    )
+    return [tgt_decl, n_decl, loop]
+
+
+def emit_finalize_object(
+    program: BoundProgram,
+    expr: CppExpression,
+    type_expr: TypeExpr,
+    rank: int,
+    *,
+    is_alloc: bool = False,
+    is_poly: bool = False,
+    expr_is_abi_desc: bool = False,
+    expr_is_poly_scalar_desc: bool = False,
+    guard: GuardID | None = None,
+    int_width: int = 4,
+    real_width: int = 4,
+    counter: list[int] | None = None,
+    parent_chain: tuple[str, ...] = (),
+    outer_type_str: str | None = None,
+) -> list[CppStatement]:
+    """Emit F2018 7.5.6.2 finalization for *expr* without deallocating *expr* itself."""
+    ctr = counter if counter is not None else [0]
+    poly_flag = (
+        is_poly
+        or isinstance(type_expr, UnlimitedPolymorphicTypeExpr)
+        or (isinstance(type_expr, DerivedTypeExpr) and type_expr.polymorphic)
+    )
+    if poly_flag:
+        return [CppExprStmt(expr_obj=CppFunctionCall(name=poly_finalize_fn_name(), args=[expr], is_intrinsic=True))]
+    if not isinstance(type_expr, DerivedTypeExpr):
+        return []
+    try:
+        layout = program.type_layout(type_expr.type_id)
+    except Exception:
+        return []
+    g = guard if guard is not None else layout.guard
+    stmts: list[CppStatement] = []
+    cur_outer_type_str = (
+        outer_type_str
+        if outer_type_str is not None
+        else emit_type(type_expr_to_cpp(type_expr, int_width, real_width, program=program))
+    )
+
+    def _apply_chain(base_el: CppExpression) -> CppExpression:
+        res = base_el
+        for pm in parent_chain:
+            res = CppMemberAccess(target=res, member=pm)
+        return res
+
+    match = _select_applicable_final(program, layout, rank)
+    if match is not None:
+        feid, pplan, f_rank, f_assumed_shape = match
+        if rank == 0:
+            base_arg = (
+                CppParenExpr(
+                    inner=CppUnaryOp(op="*", operand=CppMethodCall(target=expr, method="data", args=[]))
+                )
+                if (is_alloc and rank == 0)
+                else expr
+            )
+            stmts.append(_final_call_stmt(program, feid, pplan, CppF2CArg(inner=base_arg, int_width=int_width, real_width=real_width), g))
+        elif f_rank == rank and f_rank > 0:
+            if f_assumed_shape:
+                pre_d, call_a = _wrap_array_descriptor_for_final(
+                    program,
+                    expr,
+                    type_expr,
+                    rank,
+                    expr_is_abi_desc,
+                    int_width,
+                    real_width,
+                    ctr,
+                    parent_chain=parent_chain,
+                    outer_type_str=cur_outer_type_str,
+                )
+                stmts.extend(pre_d)
+                stmts.append(_final_call_stmt(program, feid, pplan, call_a, g))
+            else:
+                stmts.append(
+                    _final_call_stmt(
+                        program,
+                        feid,
+                        pplan,
+                        CppFunctionCall(name=elem_ptr_of_fn_name(), args=[expr]),
+                        g,
+                    )
+                )
+        elif f_rank == 0:
+            stmts.extend(
+                _flat_elem_loop(
+                    expr,
+                    rank,
+                    ctr,
+                    lambda el: [
+                        _final_call_stmt(
+                            program,
+                            feid,
+                            pplan,
+                            CppF2CArg(inner=_apply_chain(el), int_width=int_width, real_width=real_width),
+                            g,
+                        )
+                    ],
+                )
+            )
+
+    def _emit_components_on(scalar_expr: CppExpression, *, include_parents: bool) -> list[CppStatement]:
+        out: list[CppStatement] = []
+        for mgv in layout.members:
+            comp = guarded_case_value_or_none(mgv, g)
+            if comp is None:
+                continue
+            crole = _role_in(program, comp.entity, g)
+            if crole is not None and (crole.pointer or crole.allocatable):
+                continue
+            ct = guarded_case_value_or_none(comp.type, g)
+            if not isinstance(ct, DerivedTypeExpr) or not is_finalizable_type(program, ct.type_id):
+                continue
+            mname = DEFAULT_TARGET.safe_ident(
+                source_scalar_str(program.node(comp.entity.declaration_node).syntax.source, "name").strip().lower()
+            )
+            cshape = guarded_case_value_or_none(comp.shape, g)
+            crank = len(cshape.dimensions) if isinstance(cshape, ShapeSpec) else 0
+            out.extend(
+                emit_finalize_object(
+                    program,
+                    CppMemberAccess(target=scalar_expr, member=mname),
+                    ct,
+                    crank,
+                    is_alloc=False,
+                    is_poly=ct.polymorphic,
+                    guard=g,
+                    int_width=int_width,
+                    real_width=real_width,
+                    counter=ctr,
+                )
+            )
+        if include_parents:
+            for pgv in layout.parent_types:
+                ptid = guarded_case_value_or_none(pgv, g)
+                if ptid is not None and is_finalizable_type(program, ptid):
+                    pname = DEFAULT_TARGET.safe_ident(program.single_name_for(ptid.defining_entity).emitted_name)
+                    out.extend(
+                        emit_finalize_object(
+                            program,
+                            CppMemberAccess(target=scalar_expr, member=pname),
+                            DerivedTypeExpr(type_id=ptid, polymorphic=False, parameters=()),
+                            0,
+                            guard=g,
+                            int_width=int_width,
+                            real_width=real_width,
+                            counter=ctr,
+                        )
+                    )
+        return out
+
+    if rank == 0:
+        base_s = (
+            CppParenExpr(
+                inner=CppUnaryOp(op="*", operand=CppMethodCall(target=expr, method="data", args=[]))
+            )
+            if is_alloc
+            else CppParenExpr(
+                inner=CppUnaryOp(op="*", operand=CppMethodCall(target=expr, method="ptr", args=[]))
+            )
+            if expr_is_poly_scalar_desc
+            else expr
+        )
+        stmts.extend(_emit_components_on(base_s, include_parents=True))
+    else:
+        has_comp_fin = any(
+            (comp := guarded_case_value_or_none(mgv, g)) is not None
+            and not ((crole := _role_in(program, comp.entity, g)) is not None and (crole.pointer or crole.allocatable))
+            and isinstance((ct := guarded_case_value_or_none(comp.type, g)), DerivedTypeExpr)
+            and is_finalizable_type(program, ct.type_id)
+            for mgv in layout.members
+        )
+        if has_comp_fin:
+            stmts.extend(
+                _flat_elem_loop(
+                    expr,
+                    rank,
+                    ctr,
+                    lambda el: _emit_components_on(_apply_chain(el), include_parents=False),
+                )
+            )
+        for pgv in layout.parent_types:
+            ptid = guarded_case_value_or_none(pgv, g)
+            if ptid is not None and is_finalizable_type(program, ptid):
+                pname = DEFAULT_TARGET.safe_ident(program.single_name_for(ptid.defining_entity).emitted_name)
+                stmts.extend(
+                    emit_finalize_object(
+                        program,
+                        expr,
+                        DerivedTypeExpr(type_id=ptid, polymorphic=False, parameters=()),
+                        rank,
+                        is_alloc=False,
+                        is_poly=False,
+                        expr_is_abi_desc=False,
+                        guard=g,
+                        int_width=int_width,
+                        real_width=real_width,
+                        counter=ctr,
+                        parent_chain=(*parent_chain, pname),
+                        outer_type_str=cur_outer_type_str,
+                    )
+                )
+    return stmts
+
+
+def emit_finalize_and_dealloc_subcomponents(
+    program: BoundProgram,
+    expr: CppExpression,
+    type_id: TypeID,
+    rank: int,
+    *,
+    is_alloc_outer: bool = False,
+    guard: GuardID | None = None,
+    int_width: int = 4,
+    real_width: int = 4,
+    counter: list[int] | None = None,
+) -> list[CppStatement]:
+    """Finalize and deallocate all nonpointer allocatable subcomponents of *expr*."""
+    ctr = counter if counter is not None else [0]
+    try:
+        layout = program.type_layout(type_id)
+    except Exception:
+        return []
+    if not has_alloc_or_finalizable_subcomp(program, type_id):
+        return []
+    g = guard if guard is not None else layout.guard
+
+    def _on_scalar(sc_expr: CppExpression) -> list[CppStatement]:
+        out: list[CppStatement] = []
+        for mgv in layout.members:
+            comp = guarded_case_value_or_none(mgv, g)
+            if comp is None:
+                continue
+            crole = _role_in(program, comp.entity, g)
+            if crole is not None and crole.pointer:
+                continue
+            ct = guarded_case_value_or_none(comp.type, g)
+            mname = DEFAULT_TARGET.safe_ident(
+                source_scalar_str(program.node(comp.entity.declaration_node).syntax.source, "name").strip().lower()
+            )
+            m_acc = CppMemberAccess(target=sc_expr, member=mname)
+            cshape = guarded_case_value_or_none(comp.shape, g)
+            crank = len(cshape.dimensions) if isinstance(cshape, ShapeSpec) else 0
+            if crole is not None and crole.allocatable:
+                sub_fin: list[CppStatement] = []
+                if isinstance(ct, DerivedTypeExpr) or isinstance(ct, UnlimitedPolymorphicTypeExpr):
+                    sub_fin.extend(
+                        emit_finalize_object(
+                            program,
+                            m_acc,
+                            ct,
+                            crank,
+                            is_alloc=True,
+                            is_poly=isinstance(ct, UnlimitedPolymorphicTypeExpr) or ct.polymorphic,
+                            expr_is_abi_desc=False,
+                            guard=g,
+                            int_width=int_width,
+                            real_width=real_width,
+                            counter=ctr,
+                        )
+                    )
+                    if isinstance(ct, DerivedTypeExpr) and not ct.polymorphic and crank == 0:
+                        sub_fin.extend(
+                            emit_finalize_and_dealloc_subcomponents(
+                                program, m_acc, ct.type_id, 0,
+                                is_alloc_outer=True, guard=g, int_width=int_width, real_width=real_width, counter=ctr,
+                            )
+                        )
+                sub_fin.append(CppExprStmt(expr_obj=CppMethodCall(target=m_acc, method="deallocate", args=[])))
+                out.append(
+                    CppIf(
+                        cond_obj=CppFunctionCall(name=runtime_name("ALLOCATED"), args=[m_acc], is_intrinsic=True),
+                        then_body=sub_fin,
+                    )
+                )
+            elif isinstance(ct, DerivedTypeExpr) and has_alloc_or_finalizable_subcomp(program, ct.type_id):
+                out.extend(
+                    emit_finalize_and_dealloc_subcomponents(
+                        program, m_acc, ct.type_id, crank,
+                        guard=g, int_width=int_width, real_width=real_width, counter=ctr,
+                    )
+                )
+        for pgv in layout.parent_types:
+            ptid = guarded_case_value_or_none(pgv, g)
+            if ptid is not None and has_alloc_or_finalizable_subcomp(program, ptid):
+                pname = DEFAULT_TARGET.safe_ident(program.single_name_for(ptid.defining_entity).emitted_name)
+                out.extend(
+                    emit_finalize_and_dealloc_subcomponents(
+                        program, CppMemberAccess(target=sc_expr, member=pname), ptid, 0,
+                        guard=g, int_width=int_width, real_width=real_width, counter=ctr,
+                    )
+                )
+        return out
+
+    if rank == 0:
+        return _on_scalar(
+            CppParenExpr(
+                inner=CppUnaryOp(op="*", operand=CppMethodCall(target=expr, method="data", args=[]))
+            )
+            if is_alloc_outer
+            else expr
+        )
+    return _flat_elem_loop(expr, rank, ctr, _on_scalar)
+
+
+def emit_intent_out_reset(
+    program: BoundProgram,
+    dummy_name: str,
+    type_expr: TypeExpr,
+    shape: object,
+    role: Role,
+    *,
+    is_optional: bool,
+    ptr_param: str,
+    guard: GuardID,
+    int_width: int,
+    real_width: int,
+    counter: list[int] | None = None,
+) -> list[CppStatement]:
+    """Emit F2018 7.5.6.3(7) / 9.7.3.2 / 19.6.6 INTENT(OUT) finalization & default initialization."""
+    if role.pointer:
+        return []
+    ctr = counter if counter is not None else [0]
+    rank = len(shape.dimensions) if isinstance(shape, ShapeSpec) else 0
+    is_poly = isinstance(type_expr, UnlimitedPolymorphicTypeExpr) or (
+        isinstance(type_expr, DerivedTypeExpr) and type_expr.polymorphic
+    )
+    var_ref = CppVariableRef(name=dummy_name)
+    stmts: list[CppStatement] = []
+
+    if role.allocatable:
+        fin_stmts = emit_finalize_object(
+            program,
+            var_ref,
+            type_expr,
+            rank,
+            is_alloc=True,
+            is_poly=is_poly,
+            expr_is_abi_desc=(rank > 0 and not is_poly),
+            guard=guard,
+            int_width=int_width,
+            real_width=real_width,
+            counter=ctr,
+        )
+        if isinstance(type_expr, DerivedTypeExpr) and not is_poly:
+            fin_stmts.extend(
+                emit_finalize_and_dealloc_subcomponents(
+                    program, var_ref, type_expr.type_id, rank,
+                    is_alloc_outer=(rank == 0), guard=guard, int_width=int_width, real_width=real_width, counter=ctr,
+                )
+            )
+        if fin_stmts:
+            stmts.append(
+                CppIf(
+                    cond_obj=CppFunctionCall(name=runtime_name("ALLOCATED"), args=[var_ref], is_intrinsic=True),
+                    then_body=fin_stmts,
+                )
+            )
+        stmts.append(CppExprStmt(expr_obj=CppMethodCall(target=var_ref, method="deallocate", args=[])))
+    elif is_poly:
+        stmts.extend(
+            emit_finalize_object(
+                program,
+                var_ref,
+                type_expr,
+                rank,
+                is_alloc=False,
+                is_poly=True,
+                guard=guard,
+                int_width=int_width,
+                real_width=real_width,
+                counter=ctr,
+            )
+        )
+        stmts.append(
+            CppExprStmt(
+                expr_obj=CppFunctionCall(
+                    name=poly_reset_default_fn_name(),
+                    args=[var_ref],
+                    is_intrinsic=True,
+                )
+            )
+        )
+    elif isinstance(type_expr, DerivedTypeExpr):
+        fin_obj = emit_finalize_object(
+            program,
+            var_ref,
+            type_expr,
+            rank,
+            is_alloc=False,
+            is_poly=False,
+            expr_is_abi_desc=(rank > 0 and any(
+                c.value in (ShapeForm.ASSUMED_SHAPE, ShapeForm.ASSUMED_RANK)
+                for c in shape.form.cases
+            )) if isinstance(shape, ShapeSpec) else False,
+            guard=guard,
+            int_width=int_width,
+            real_width=real_width,
+            counter=ctr,
+        )
+        stmts.extend(fin_obj)
+        stmts.extend(
+            emit_finalize_and_dealloc_subcomponents(
+                program, var_ref, type_expr.type_id, rank,
+                guard=guard, int_width=int_width, real_width=real_width, counter=ctr,
+            )
+        )
+        t_cpp = emit_type(type_expr_to_cpp(type_expr, int_width, real_width, program=program))
+        if rank == 0:
+            stmts.append(
+                CppExprStmt(expr_obj=CppBinaryOp(left=var_ref, op=" = ", right=CppFunctionCall(name=t_cpp, args=[])))
+            )
+        else:
+            stmts.extend(
+                _flat_elem_loop(
+                    var_ref,
+                    rank,
+                    ctr,
+                    lambda el: [
+                        CppExprStmt(expr_obj=CppBinaryOp(left=el, op=" = ", right=CppFunctionCall(name=t_cpp, args=[])))
+                    ],
+                )
+            )
+
+    if not stmts:
+        return []
+    if is_optional:
+        return [CppIf(cond_obj=CppVariableRef(name=ptr_param), then_body=stmts)]
+    return stmts
+
+
+def emit_scope_exit_cleanup(
+    program: BoundProgram,
+    arena: GuardArena,
+    scope_id: ScopeID,
+    entity_ids: list[EntityID] | set[EntityID],
+    int_width: int,
+    real_width: int,
+    *,
+    hoisted_save_entities: set[EntityID] | None = None,
+    block_locals: set[EntityID] | None = None,
+    counter: list[int] | None = None,
+) -> list[CppStatement]:
+    """Emit F2018 7.5.6.3(2-3) finalization & allocatable deallocation at scope exit."""
+    stmts: list[CppStatement] = []
+    ctr = counter if counter is not None else [0]
+    lifetime_by_eid: dict[EntityID, StorageLifetime] = {}
+    for sp in program.storage:
+        if sp.owner == scope_id:
+            for m_case in sp.members:
+                lifetime_by_eid[m_case.entity] = sp.lifetime
+
+    for eid in entity_ids:
+        if hoisted_save_entities and eid in hoisted_save_entities:
+            continue
+        if block_locals and eid in block_locals:
+            continue
+        if not program.has_entity(eid):
+            continue
+        decls = program.entity(eid).declarations
+        if not decls:
+            continue
+        decl = decls[0]
+        g = decl.guard
+        role = guarded_case_value_or_none(decl.role, g)
+        if role is None:
+            continue
+        if role.dummy or role.result or role.save or role.parameter or role.pointer:
+            continue
+        lt = lifetime_by_eid.get(eid)
+        if lt is not None and lt is not StorageLifetime.AUTOMATIC:
+            continue
+        texpr = guarded_case_value_or_none(decl.type, g)
+        if not isinstance(texpr, (DerivedTypeExpr, UnlimitedPolymorphicTypeExpr)):
+            continue
+        shape = guarded_case_value_or_none(decl.shape, g) or NoShape()
+        rank = len(shape.dimensions) if isinstance(shape, ShapeSpec) else 0
+        is_poly = isinstance(texpr, UnlimitedPolymorphicTypeExpr) or (
+            isinstance(texpr, DerivedTypeExpr) and texpr.polymorphic
+        )
+        need_fin = is_poly or (
+            isinstance(texpr, DerivedTypeExpr)
+            and (is_finalizable_type(program, texpr.type_id) or has_alloc_or_finalizable_subcomp(program, texpr.type_id))
+        )
+        if not need_fin and not role.allocatable:
+            continue
+        vname = program.name_for(eid, g, arena).emitted_name
+        vref = CppVariableRef(name=vname)
+        item_stmts = emit_finalize_object(
+            program,
+            vref,
+            texpr,
+            rank,
+            is_alloc=role.allocatable,
+            is_poly=is_poly,
+            expr_is_abi_desc=False,
+            guard=g,
+            int_width=int_width,
+            real_width=real_width,
+            counter=ctr,
+        )
+        if isinstance(texpr, DerivedTypeExpr) and not is_poly:
+            item_stmts.extend(
+                emit_finalize_and_dealloc_subcomponents(
+                    program, vref, texpr.type_id, rank,
+                    is_alloc_outer=(role.allocatable and rank == 0),
+                    guard=g, int_width=int_width, real_width=real_width, counter=ctr,
+                )
+            )
+        if role.allocatable:
+            item_stmts.append(CppExprStmt(expr_obj=CppMethodCall(target=vref, method="deallocate", args=[])))
+            if item_stmts:
+                stmts.append(
+                    CppIf(
+                        cond_obj=CppFunctionCall(name=runtime_name("ALLOCATED"), args=[vref], is_intrinsic=True),
+                        then_body=item_stmts,
+                    )
+                )
+        else:
+            stmts.extend(item_stmts)
+    return stmts

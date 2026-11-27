@@ -28,7 +28,7 @@ from src.cpp_ir.validation import validate_translation_unit
 from src.hir.bound_program import BoundProgram
 from src.hir.guards import GuardArena
 from src.hir.semantic_builder import source_scalar_str, source_single_field
-from src.hir.semantic_values import DerivedTypeExpr, EntityID, EntityKind, FileID, NodeID, OperationID, Role, ScalarConstValue, ScopeKind, StorageKind
+from src.hir.semantic_values import DerivedTypeExpr, EntityID, EntityKind, FileID, NodeID, OperationID, ReferenceID, Role, ScalarConstValue, ScopeKind, StorageKind
 from src.hir.semantic_plans import CallPlan, Initializer, LinkageKind, NoShape, ShapeSpec, StaticByteExtent, StorageLifetime, TypeLayout
 from src.hir.source_model import (
     SourceSyntaxClass,
@@ -137,6 +137,15 @@ def lower_bound_program(
     ext_globals: dict[FileID, list[CppGlobalVar]] = {}
     ext_fwd_decls: dict[FileID, list[str]] = {}
     ext_deps: dict[FileID, tuple[FileID, ...]] = {}
+    file_has_module_unit: dict[FileID, bool] = {}
+    for rn in program.root_nodes():
+        r_tag = rn.node_id.structural_path[1] if len(rn.node_id.structural_path) > 1 else ""
+        if r_tag in ("Module", "Submodule"):
+            file_has_module_unit[rn.node_id.origin.file_id] = True
+    file_header_deps: dict[FileID, set[FileID]] = {}
+    for _eid_exp, exp_plan in program.exports:
+        f_exp = exp_plan.owner.owner_node.origin.file_id
+        file_header_deps.setdefault(f_exp, set()).update(exp_plan.header_dependencies)
 
     max_common_bytes: dict[str, int] = {}
     for splan in program.storage:
@@ -427,6 +436,20 @@ def lower_bound_program(
                                             init=gv_init,
                                         )
                                     )
+                for ms in lower_bound_implicit_decls(
+                    program, root_id, int_width, real_width, emitted_entities, state=mod_state
+                ):
+                    if isinstance(ms, CppVarDecl) and not ms.is_constexpr:
+                        mod_gvs.append(
+                            CppGlobalVar(
+                                name=ms.name,
+                                type=ms.type,
+                                is_extern=(unit_tag != "Submodule"),
+                                is_static=(unit_tag == "Submodule"),
+                                module_name="" if unit_tag == "Submodule" else mod_name,
+                                init=None if is_ext_file else (ms.init or (ms.init_expr.render() if ms.init_expr is not None else "{}")),
+                            )
+                        )
                 global_vars.extend(_prune_and_collapse_global_vars(mod_gvs))
                 if not is_ext_file:
                     mod_scope = next(
@@ -856,8 +879,21 @@ def lower_bound_program(
                 for pc in p_gv.cases:
                     if pc.value in layout_by_tid:
                         _visit_layout(layout_by_tid[pc.value])
+            # Scalar pointer/allocatable subcomponents only require a forward
+            # declaration of the pointee struct; only parent and value/array
+            # edges constrain struct definition ordering.
             for m_gv in ly.members:
                 for mc in m_gv.cases:
+                    mdecls = program.entity(mc.value.entity).declarations
+                    mrole = guarded_case_value_or_none(mdecls[0].role, ly.guard) if mdecls else None
+                    mshape = guarded_case_value_or_none(mc.value.shape, ly.guard)
+                    is_weak_ptr = bool(
+                        mrole is not None
+                        and (mrole.pointer or mrole.allocatable)
+                        and not isinstance(mshape, ShapeSpec)
+                    )
+                    if is_weak_ptr:
+                        continue
                     for tc in mc.value.type.cases:
                         if isinstance(tc.value, DerivedTypeExpr) and tc.value.type_id in layout_by_tid:
                             _visit_layout(layout_by_tid[tc.value.type_id])
@@ -895,7 +931,20 @@ def lower_bound_program(
                 init_expr = None
                 is_comp_alloc = bool(comp_role and comp_role.allocatable)
                 is_comp_ptr = bool(comp_role and comp_role.pointer)
-                if is_comp_alloc and isinstance(m_cpp_type, CppArrayType):
+                is_comp_proc_ptr = bool(is_comp_ptr and comp_role and comp_role.entity_kind is EntityKind.PROCEDURE)
+                if is_comp_proc_ptr:
+                    if comp_decls and comp_decls[0].initializer.cases:
+                        init_val = guarded_case_value_or_none(comp_decls[0].initializer, ly.guard)
+                        if isinstance(init_val, Initializer) and init_val.source_nodes:
+                            from src.lowering.bound_stmt import lower_proc_target_expr
+                            init_expr = lower_proc_target_expr(
+                                program, init_val.source_nodes[0], int_width, real_width,
+                            )
+                        else:
+                            init_expr = CppLiteral(value="nullptr")
+                    else:
+                        init_expr = CppLiteral(value="nullptr")
+                elif is_comp_alloc and isinstance(m_cpp_type, CppArrayType):
                     init_str = "{}"
                 elif (
                     not is_comp_alloc
@@ -906,19 +955,75 @@ def lower_bound_program(
                     init_val = guarded_case_value_or_none(comp_decls[0].initializer, ly.guard)
                     if isinstance(init_val, Initializer) and init_val.source_nodes:
                         init_nid = init_val.source_nodes[0]
+                        seen_init_nids: set[object] = set()
+                        while init_nid not in seen_init_nids:
+                            seen_init_nids.add(init_nid)
+                            in_bnode = program.node(init_nid)
+                            in_src = in_bnode.syntax.source
+                            in_tag = str(in_src.node_id.structural_path[1]) if len(in_src.node_id.structural_path) > 1 else ""
+                            if in_tag != "Identifier" or not isinstance(in_bnode.records, tuple):
+                                break
+                            in_ref = next((r for r in in_bnode.records if isinstance(r, ReferenceID)), None)
+                            if in_ref is None:
+                                break
+                            p_eid = guarded_case_value_or_none(program.reference(in_ref).targets, ly.guard)
+                            if p_eid is None or p_eid.scope.kind is ScopeKind.MODULE or not program.has_entity(p_eid):
+                                break
+                            p_decls = program.entity(p_eid).declarations
+                            if not p_decls:
+                                break
+                            p_role = guarded_case_value_or_none(p_decls[0].role, ly.guard)
+                            p_init = guarded_case_value_or_none(p_decls[0].initializer, ly.guard) if p_decls[0].initializer.cases else None
+                            if p_role is None or not p_role.parameter or not isinstance(p_init, Initializer) or not p_init.source_nodes:
+                                break
+                            init_nid = p_init.source_nodes[0]
                         cval = expr_const_in_domain(program, init_nid)
                         if isinstance(cval, ScalarConstValue):
                             init_expr = lower_scalar_const_value(cval, comp_t, real_width, int_width=int_width)
+                            if (
+                                isinstance(m_cpp_type, CppArrayType)
+                                and isinstance(comp_shape, ShapeSpec)
+                                and comp_shape.dimensions
+                            ):
+                                dim_cnt = 1
+                                static_ok = True
+                                for c_dim in comp_shape.dimensions:
+                                    c_lo = guarded_case_value_or_none(c_dim.lower_value, ly.guard)
+                                    c_hi = guarded_case_value_or_none(c_dim.upper_value, ly.guard)
+                                    if isinstance(c_lo, int) and isinstance(c_hi, int):
+                                        dim_cnt *= max(0, c_hi - c_lo + 1)
+                                    else:
+                                        static_ok = False
+                                        break
+                                if static_ok and 0 < dim_cnt <= 4096:
+                                    s_txt = init_expr.render()
+                                    init_expr = CppLiteral(value="{" + ", ".join([s_txt] * dim_cnt) + "}")
                         else:
-                            init_expr = lower_bound_expr(
-                                program, init_nid, int_width, real_width
-                            )
+                            in2_src = program.node(init_nid).syntax.source
+                            in2_tag = str(in2_src.node_id.structural_path[1]) if len(in2_src.node_id.structural_path) > 1 else ""
+                            if in2_tag == "ArrayConstructor":
+                                from src.lowering.bound_array import lower_array_constructor
+
+                                init_expr = lower_array_constructor(
+                                    program,
+                                    init_nid,
+                                    in2_src,
+                                    int_width,
+                                    real_width,
+                                    lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv),
+                                    elem_type_override=comp_t,
+                                )
+                            else:
+                                init_expr = lower_bound_expr(
+                                    program, init_nid, int_width, real_width
+                                )
                 cpp_members.append(
                     CppStructMember(
                         name=comp_name,
                         type=m_cpp_type,
                         init=init_str,
                         init_expr=init_expr,
+                        is_allocatable=is_comp_alloc,
                     )
                 )
             extends_name = ""
@@ -935,47 +1040,90 @@ def lower_bound_program(
                     bnp = program.single_name_for(bc.value)
                     binding_eids_by_name[bnp.emitted_name.lower()] = bnp.module_name
 
-            def _collect_cpp_bindings(item: object) -> None:
-                if isinstance(item, SourceChild):
-                    bnode = program.node(item.node_id).syntax.source
-                    bname = source_scalar_str(bnode, "name").strip().lower()
-                    if not bname:
-                        return
-                    btarget = source_scalar_str(bnode, "target").strip().lower() or bname
-                    gens: list[str] = []
-                    for g_item in source_field(bnode, "generics"):
-                        if isinstance(g_item, SourceScalarValue) and g_item.value:
-                            gens.append(str(g_item.value).strip().lower())
-                        elif isinstance(g_item, SourceSequenceValue):
-                            for gs in g_item.items:
-                                if isinstance(gs, SourceScalarValue) and gs.value:
-                                    gens.append(str(gs.value).strip().lower())
-                    if gens:
-                        btarget = source_scalar_str(bnode, "target").strip().lower()
-                    tmod = binding_eids_by_name.get(btarget, mod_name_str) if btarget else ""
+            if ly.binding_specs:
+                for bsgv in ly.binding_specs:
+                    bspec = guarded_case_value_or_none(bsgv, ly.guard)
+                    if bspec is None:
+                        continue
+                    tmod = binding_eids_by_name.get(bspec.target, mod_name_str) if bspec.target else ""
                     cpp_bindings.append(
                         CppStructBinding(
-                            name=bname,
-                            target=btarget,
-                            nopass=source_scalar_bool(bnode, "nopass", False),
-                            pass_arg=source_scalar_str(bnode, "pass_arg").strip().lower(),
-                            generics=gens,
-                            iface=source_scalar_str(bnode, "iface").strip().lower(),
-                            deferred=source_scalar_bool(bnode, "deferred", False),
-                            non_overridable=source_scalar_bool(bnode, "non_overridable", False),
+                            name=bspec.name,
+                            target=bspec.target,
+                            nopass=bspec.nopass,
+                            pass_arg=bspec.pass_arg,
+                            generics=list(bspec.generics),
+                            iface=bspec.iface,
+                            deferred=bspec.deferred,
+                            non_overridable=bspec.non_overridable,
                             target_module=tmod,
                         )
                     )
-                elif isinstance(item, SourceSequenceValue):
-                    for s in item.items:
-                        _collect_cpp_bindings(s)
-                elif isinstance(item, SourceChoice):
-                    for alt in item.alternatives:
-                        for s in alt.items:
-                            _collect_cpp_bindings(s)
+            else:
+                saw_empty_tbp = False
 
-            for b_item in source_field(dt_syntax, "bindings"):
-                _collect_cpp_bindings(b_item)
+                def _collect_cpp_bindings(item: object) -> None:
+                    nonlocal saw_empty_tbp
+                    if isinstance(item, SourceChild):
+                        bnode = program.node(item.node_id).syntax.source
+                        bname = source_scalar_str(bnode, "name").strip().lower()
+                        if not bname:
+                            saw_empty_tbp = True
+                            return
+                        btarget = source_scalar_str(bnode, "target").strip().lower() or bname
+                        gens: list[str] = []
+                        for g_item in source_field(bnode, "generics"):
+                            if isinstance(g_item, SourceScalarValue) and g_item.value:
+                                gens.append(str(g_item.value).strip().lower())
+                            elif isinstance(g_item, SourceSequenceValue):
+                                for gs in g_item.items:
+                                    if isinstance(gs, SourceScalarValue) and gs.value:
+                                        gens.append(str(gs.value).strip().lower())
+                        if gens:
+                            btarget = source_scalar_str(bnode, "target").strip().lower()
+                        tmod = binding_eids_by_name.get(btarget, mod_name_str) if btarget else ""
+                        cpp_bindings.append(
+                            CppStructBinding(
+                                name=bname,
+                                target=btarget,
+                                nopass=source_scalar_bool(bnode, "nopass", False),
+                                pass_arg=source_scalar_str(bnode, "pass_arg").strip().lower(),
+                                generics=gens,
+                                iface=source_scalar_str(bnode, "iface").strip().lower(),
+                                deferred=source_scalar_bool(bnode, "deferred", False),
+                                non_overridable=source_scalar_bool(bnode, "non_overridable", False),
+                                target_module=tmod,
+                            )
+                        )
+                    elif isinstance(item, SourceSequenceValue):
+                        for s in item.items:
+                            _collect_cpp_bindings(s)
+                    elif isinstance(item, SourceChoice):
+                        for alt in item.alternatives:
+                            for s in alt.items:
+                                _collect_cpp_bindings(s)
+
+                for b_item in source_field(dt_syntax, "bindings"):
+                    _collect_cpp_bindings(b_item)
+                if saw_empty_tbp or (not cpp_bindings and binding_eids_by_name):
+                    seen_cb = {(cb.name, cb.target) for cb in cpp_bindings}
+                    for b_name_k, b_mod_v in binding_eids_by_name.items():
+                        if (b_name_k, b_name_k) in seen_cb:
+                            continue
+                        seen_cb.add((b_name_k, b_name_k))
+                        cpp_bindings.append(
+                            CppStructBinding(
+                                name=b_name_k,
+                                target=b_name_k,
+                                nopass=False,
+                                pass_arg="",
+                                generics=[],
+                                iface="",
+                                deferred=False,
+                                non_overridable=False,
+                                target_module=b_mod_v,
+                            )
+                        )
 
             finals_list: list[str] = []
             scalar_final = ""
@@ -1052,6 +1200,7 @@ def lower_bound_program(
             constructor_functions=[],
             struct_defs=struct_defs,
         )
+        from src.abi.target import DEFAULT_TARGET
         from src.lowering.bound_call import build_external_contract_fwd_decl
         from src.output_layout import assign_dirs
         source_paths = [Path(path).resolve() for _, path in program.file_paths if path]
@@ -1079,10 +1228,19 @@ def lower_bound_program(
             header = (Path(directory) / f"{dependency_path.stem}.h").as_posix()
             if header not in tu.cpp_includes:
                 tu.cpp_includes.append(header)
+            if (
+                tu.header_name
+                and dependency not in tu_file_ids
+                and file_has_module_unit.get(dependency, False)
+                and not (tu_file_ids & file_header_deps.get(dependency, set()))
+                and header not in tu.includes
+            ):
+                tu.includes.append(header)
         if ordered_ext_deps:
             seen_struct_names = {s.name for s in tu.struct_defs}
             prepended_structs: list[CppStructDef] = []
             seen_gv_keys = {(g.module_name, g.name) for g in tu.global_vars if g.name}
+            pending_ext_fwds: list[str] = []
             for ext_fid in ordered_ext_deps:
                 for sd in ext_structs.get(ext_fid, ()):
                     if sd.name not in seen_struct_names:
@@ -1094,17 +1252,57 @@ def lower_bound_program(
                         if gv.name:
                             seen_gv_keys.add(key)
                         tu.global_vars.append(gv)
-                for fd in ext_fwd_decls.get(ext_fid, ()):
-                    if fd and fd not in tu.cpp_forward_decls and fd not in tu.forward_decls:
-                        tu.cpp_forward_decls.append(fd)
+                pending_ext_fwds.extend(ext_fwd_decls.get(ext_fid, ()))
             if prepended_structs:
                 tu.struct_defs = [*prepended_structs, *tu.struct_defs]
+            header_proc_names: set[str] = set()
+            for sd in tu.struct_defs:
+                for b in sd.bindings:
+                    if b.name and b.target and not getattr(b, "deferred", False):
+                        header_proc_names.add(b.target.lower())
+                        header_proc_names.add(
+                            DEFAULT_TARGET.module_symbol(b.target_module or "", b.target)
+                            if (b.target_module or "")
+                            else DEFAULT_TARGET.mangle(b.target)
+                        )
+                if sd.scalar_final:
+                    header_proc_names.add(
+                        DEFAULT_TARGET.module_symbol(sd.scalar_final_module or "", sd.scalar_final)
+                        if (sd.scalar_final_module or "")
+                        else DEFAULT_TARGET.mangle(sd.scalar_final)
+                    )
+                for af_name, _af_rank in sd.array_finals:
+                    if af_name:
+                        header_proc_names.add(
+                            DEFAULT_TARGET.module_symbol(sd.array_finals_module or "", af_name)
+                            if (sd.array_finals_module or "")
+                            else DEFAULT_TARGET.mangle(af_name)
+                        )
+            for fd in pending_ext_fwds:
+                if not fd:
+                    continue
+                if any(sym in fd for sym in header_proc_names):
+                    if fd not in tu.forward_decls:
+                        tu.forward_decls.append(fd)
+                elif fd not in tu.cpp_forward_decls and fd not in tu.forward_decls:
+                    tu.cpp_forward_decls.append(fd)
+        defined_fn_names = {
+            fn.name
+            for blk in tu.extern_c_blocks
+            for fn in blk.functions
+            if isinstance(fn, CppFunction) and not fn.module_name
+        }
         for plan_id, operation in program.operations:
             if (not isinstance(operation, CallPlan) or not isinstance(plan_id.owner, OperationID)
                     or plan_id.owner.node_id.origin.file_id != file_id):
                 continue
             declaration = build_external_contract_fwd_decl(program, operation, int_width, real_width)
-            if declaration and declaration not in tu.cpp_forward_decls and declaration not in tu.forward_decls:
+            if (
+                declaration
+                and not any(f" {fn_n}(" in declaration or declaration.startswith(f"{fn_n}(") for fn_n in defined_fn_names)
+                and declaration not in tu.cpp_forward_decls
+                and declaration not in tu.forward_decls
+            ):
                 tu.cpp_forward_decls.append(declaration)
         diags = validate_translation_unit(tu)
         if diags:

@@ -689,8 +689,8 @@ using reduce_elem_t = std::decay_t<decltype(array_operand_at(
 
 // The whole-array fold: ``selected(i)`` decides which elements participate.
 // Returns whether anything was selected, so the caller can supply IDENTITY.
-template<typename A, typename Sel>
-inline bool _reduce_all(const A& a, reduce_elem_t<A> (*op)(void*, void*),
+template<typename A, typename Op, typename Sel>
+inline bool _reduce_all(const A& a, Op op,
                         reduce_elem_t<A>& acc, Sel selected) {
     using T = reduce_elem_t<A>;
     const int n = static_cast<int>(array_operand_count(a));
@@ -699,16 +699,19 @@ inline bool _reduce_all(const A& a, reduce_elem_t<A> (*op)(void*, void*),
         if (!selected(i)) continue;
         T v = array_operand_at(a, i);
         if (!have) { acc = v; have = true; }
-        else acc = op(&acc, &v);
+        else {
+            if constexpr (std::is_pointer_v<std::decay_t<Op>>) acc = op(&acc, &v);
+            else acc = op(acc, v);
+        }
     }
     return have;
 }
 
 // The DIM fold: same rule along one dimension, with that dimension dropped
 // from the result's shape (F2018 16.9.161's DIM form).
-template<typename A, typename Sel>
+template<typename A, typename Op, typename Sel>
 inline arr<reduce_elem_t<A>, std::decay_t<A>::_f2c_rank - 1>
-_reduce_dim(const A& a, reduce_elem_t<A> (*op)(void*, void*), int dim,
+_reduce_dim(const A& a, Op op, int dim,
             reduce_elem_t<A> ident, Sel selected) {
     using T = reduce_elem_t<A>;
     constexpr int N = std::decay_t<A>::_f2c_rank;
@@ -735,7 +738,10 @@ _reduce_dim(const A& a, reduce_elem_t<A> (*op)(void*, void*), int dim,
             if (!selected(p)) continue;
             T v = array_operand_at(a, p);
             if (!have) { acc = v; have = true; }
-            else acc = op(&acc, &v);
+            else {
+                if constexpr (std::is_pointer_v<std::decay_t<Op>>) acc = op(&acc, &v);
+                else acc = op(acc, v);
+            }
         }
         r.data()[q] = have ? acc : ident;
         for (int d = 0; d < N - 1; ++d) { if (++ridx[d] < rdims[d]) break; ridx[d] = 0; }
@@ -744,21 +750,30 @@ _reduce_dim(const A& a, reduce_elem_t<A> (*op)(void*, void*), int dim,
 }
 
 // Whole array, no MASK.
-template<typename A, typename = array_operand<A>>
-inline reduce_elem_t<A> reduce(const A& a,
-                               reduce_elem_t<A> (*op)(void*, void*)) {
+template<typename A, typename Op, typename = array_operand<A>>
+inline reduce_elem_t<A> reduce(const A& a, Op op) {
     reduce_elem_t<A> acc{};
     _reduce_all(a, op, acc, [](int) { return true; });
     return acc;
 }
 
 // Whole array with a MASK and an IDENTITY.
-template<typename A, typename M, typename I, typename = array_operand<A>>
-inline reduce_elem_t<A> reduce(const A& a,
-                               reduce_elem_t<A> (*op)(void*, void*),
-                               const M& m, I ident) {
+template<typename A, typename Op, typename M, typename I,
+         typename = array_operand<A>, typename = mask_like<M>>
+inline reduce_elem_t<A> reduce(const A& a, Op op, const M& m, I ident) {
     reduce_elem_t<A> acc{};
     if (!_reduce_all(a, op, acc, [&m](int i) { return mask_at(m, i); }))
+        return static_cast<reduce_elem_t<A>>(ident);
+    return acc;
+}
+
+template<typename A, typename Op, typename M, typename I,
+         typename = array_operand<A>,
+         typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>
+inline reduce_elem_t<A> reduce(const A& a, Op op, M m, I ident) {
+    const bool s = static_cast<bool>(m);
+    reduce_elem_t<A> acc{};
+    if (!_reduce_all(a, op, acc, [s](int) { return s; }))
         return static_cast<reduce_elem_t<A>>(ident);
     return acc;
 }
@@ -766,48 +781,109 @@ inline reduce_elem_t<A> reduce(const A& a,
 // Whole array with a MASK and no IDENTITY: defined whenever anything is
 // selected, and ``T{}`` otherwise (an undefined result the program must not
 // read — F2018 16.9.161 p3 without IDENTITY).
-template<typename A, typename M, typename = array_operand<A>>
-inline reduce_elem_t<A> reduce(const A& a,
-                               reduce_elem_t<A> (*op)(void*, void*),
-                               const M& m) {
+template<typename A, typename Op, typename M,
+         typename = array_operand<A>, typename = mask_like<M>>
+inline reduce_elem_t<A> reduce(const A& a, Op op, const M& m) {
     reduce_elem_t<A> acc{};
     _reduce_all(a, op, acc, [&m](int i) { return mask_at(m, i); });
     return acc;
 }
 
+template<typename A, typename Op, typename M,
+         typename = array_operand<A>,
+         typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>
+inline reduce_elem_t<A> reduce(const A& a, Op op, M m) {
+    const bool s = static_cast<bool>(m);
+    reduce_elem_t<A> acc{};
+    _reduce_all(a, op, acc, [s](int) { return s; });
+    return acc;
+}
+
 // DIM on a rank-one ARRAY: the only dimension IS the one DIM selects, so the
 // result is a SCALAR — the rule every other reduction's DIM form follows.
-template<typename A, typename = array_operand<A>,
+template<typename A, typename Op, typename = array_operand<A>,
          std::enable_if_t<(std::decay_t<A>::_f2c_rank == 1), int> = 0>
-inline reduce_elem_t<A> reduce(const A& a,
-                               reduce_elem_t<A> (*op)(void*, void*), int dim) {
+inline reduce_elem_t<A> reduce(const A& a, Op op, int dim) {
     (void)dim;
     return reduce(a, op);
 }
 
 // DIM on a rank>1 ARRAY.
-template<typename A, typename = array_operand<A>,
+template<typename A, typename Op, typename = array_operand<A>,
          std::enable_if_t<(std::decay_t<A>::_f2c_rank > 1), int> = 0>
 inline arr<reduce_elem_t<A>, std::decay_t<A>::_f2c_rank - 1>
-reduce(const A& a, reduce_elem_t<A> (*op)(void*, void*), int dim) {
+reduce(const A& a, Op op, int dim) {
     return _reduce_dim(a, op, dim, reduce_elem_t<A>{},
                        [](int) { return true; });
 }
 
-// DIM + MASK + IDENTITY, and DIM + MASK without one.
-template<typename A, typename M, typename I, typename = array_operand<A>,
+// DIM + MASK without IDENTITY.
+template<typename A, typename Op, typename M,
+         typename = array_operand<A>, typename = mask_like<M>,
          std::enable_if_t<(std::decay_t<A>::_f2c_rank > 1), int> = 0>
 inline arr<reduce_elem_t<A>, std::decay_t<A>::_f2c_rank - 1>
-reduce(const A& a, reduce_elem_t<A> (*op)(void*, void*), int dim,
-       const M& m, I ident) {
+reduce(const A& a, Op op, int dim, const M& m) {
+    return _reduce_dim(a, op, dim, reduce_elem_t<A>{},
+                       [&m](int i) { return mask_at(m, i); });
+}
+
+template<typename A, typename Op, typename M,
+         typename = array_operand<A>,
+         typename std::enable_if_t<(std::decay_t<A>::_f2c_rank > 1) && is_scalar_mask<M>::value, int> = 0>
+inline arr<reduce_elem_t<A>, std::decay_t<A>::_f2c_rank - 1>
+reduce(const A& a, Op op, int dim, M m) {
+    const bool s = static_cast<bool>(m);
+    return _reduce_dim(a, op, dim, reduce_elem_t<A>{}, [s](int) { return s; });
+}
+
+template<typename A, typename Op, typename M,
+         typename = array_operand<A>, typename = mask_like<M>,
+         std::enable_if_t<(std::decay_t<A>::_f2c_rank == 1), int> = 0>
+inline reduce_elem_t<A> reduce(const A& a, Op op, int dim, const M& m) {
+    (void)dim;
+    return reduce(a, op, m);
+}
+
+template<typename A, typename Op, typename M,
+         typename = array_operand<A>,
+         std::enable_if_t<(std::decay_t<A>::_f2c_rank == 1) && is_scalar_mask<M>::value, int> = 0>
+inline reduce_elem_t<A> reduce(const A& a, Op op, int dim, M m) {
+    (void)dim;
+    return reduce(a, op, m);
+}
+
+// DIM + MASK + IDENTITY.
+template<typename A, typename Op, typename M, typename I,
+         typename = array_operand<A>, typename = mask_like<M>,
+         std::enable_if_t<(std::decay_t<A>::_f2c_rank > 1), int> = 0>
+inline arr<reduce_elem_t<A>, std::decay_t<A>::_f2c_rank - 1>
+reduce(const A& a, Op op, int dim, const M& m, I ident) {
     return _reduce_dim(a, op, dim, static_cast<reduce_elem_t<A>>(ident),
                        [&m](int i) { return mask_at(m, i); });
 }
 
-template<typename A, typename M, typename I, typename = array_operand<A>,
+template<typename A, typename Op, typename M, typename I,
+         typename = array_operand<A>,
+         std::enable_if_t<(std::decay_t<A>::_f2c_rank > 1) && is_scalar_mask<M>::value, int> = 0>
+inline arr<reduce_elem_t<A>, std::decay_t<A>::_f2c_rank - 1>
+reduce(const A& a, Op op, int dim, M m, I ident) {
+    const bool s = static_cast<bool>(m);
+    return _reduce_dim(a, op, dim, static_cast<reduce_elem_t<A>>(ident),
+                       [s](int) { return s; });
+}
+
+template<typename A, typename Op, typename M, typename I,
+         typename = array_operand<A>, typename = mask_like<M>,
          std::enable_if_t<(std::decay_t<A>::_f2c_rank == 1), int> = 0>
-inline reduce_elem_t<A> reduce(const A& a, reduce_elem_t<A> (*op)(void*, void*),
-                               int dim, const M& m, I ident) {
+inline reduce_elem_t<A> reduce(const A& a, Op op, int dim, const M& m, I ident) {
+    (void)dim;
+    return reduce(a, op, m, ident);
+}
+
+template<typename A, typename Op, typename M, typename I,
+         typename = array_operand<A>,
+         std::enable_if_t<(std::decay_t<A>::_f2c_rank == 1) && is_scalar_mask<M>::value, int> = 0>
+inline reduce_elem_t<A> reduce(const A& a, Op op, int dim, M m, I ident) {
     (void)dim;
     return reduce(a, op, m, ident);
 }
@@ -1810,7 +1886,9 @@ inline R count(const fortran_array<T, Rank>& a) {
 }
 
 // ── SUM ─────────────────────────────────────────────────────────
-template<typename A, typename = array_like_rank1<A>>
+template<typename A,
+         typename = std::enable_if_t<
+             is_array_like<A>::value && !is_array_section<std::decay_t<A>>::value>>
 inline auto sum(const A& a) {
     using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
     T s = T(0); auto* d = a.data(); for (int i = 0; i < (int)a.capacity(); i++) s += d[i]; return s;
@@ -1831,7 +1909,8 @@ inline auto sum(const A& a) {
 template<typename A,
          typename std::enable_if_t<
              _has_to_arr<std::decay_t<A>>::value
-             && !is_array_like<std::decay_t<A>>::value, int> = 0>
+             && (!is_array_like<std::decay_t<A>>::value
+                 || is_array_section<std::decay_t<A>>::value), int> = 0>
 inline auto sum(const A& a) { return f2c::sum(a.to_arr()); }
 
 // ── SHAPE(a) — shape of an array (Fortran inquiry function) ──

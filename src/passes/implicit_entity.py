@@ -258,6 +258,7 @@ _SUPPORTED_INTRINSIC_FUNCTIONS = frozenset({
     "IPARITY",
     "PARITY",
     "NORM2",
+    "REDUCE",
     "FINDLOC",
     "EXPONENT",
     "FRACTION",
@@ -625,6 +626,30 @@ def _collect_designators_in_node(
             ).strip()
             fn_upper = raw_fn.upper()
             if fn_upper in _SUPPORTED_INTRINSIC_FUNCTIONS:
+                if fn_upper == "REDUCE":
+                    from src.hir.semantic_builder import source_actual_nodes
+                    from src.hir.source_model import ActualKeywordToken
+                    from src.intrinsics import KEYWORD_DUMMY_ORDER
+                    from src.passes.solve_const import bind_intrinsic_args
+                    _red_acts: list[tuple[str | None, NodeID]] = []
+                    _act_stk: list[object] = list(reversed(source_field(node, "actuals")))
+                    while _act_stk:
+                        _ait = _act_stk.pop()
+                        if isinstance(_ait, SourceActual):
+                            _rkw = _ait.keyword.spelling.lower() if isinstance(_ait.keyword, ActualKeywordToken) else None
+                            for _anid in source_actual_nodes(_ait):
+                                _red_acts.append((_rkw, _anid))
+                        elif isinstance(_ait, SourceSequenceValue):
+                            _act_stk.extend(reversed(_ait.items))
+                    _red_b, _ = bind_intrinsic_args(_red_acts, KEYWORD_DUMMY_ORDER["REDUCE"][0])
+                    _op_skip = _red_b.get("operation")
+                    for _rkw, _raid in _red_acts:
+                        if _raid != _op_skip:
+                            _collect_designators_in_node(
+                                builder, _raid, dc, out, seen,
+                                known_names=known_names, local_vars=local_vars, in_array_ctor=False,
+                            )
+                    return
                 _walk_source_fields(
                     builder, node, dc, out, seen,
                     known_names=known_names, local_vars=local_vars, in_array_ctor=False,
@@ -1086,6 +1111,7 @@ class ImplicitEntityPass(Pass):
             # functions supply a local dummy-name environment and therefore
             # intentionally do not enter its shared ``seen_nodes`` set.
             call_nodes: set[NodeID] = set()
+            ptr_assign_rhs_idents: list[tuple[NodeID, str]] = []
             walked: set[NodeID] = set()
             pending: list[object] = [
                 *(
@@ -1110,6 +1136,17 @@ class ImplicitEntityPass(Pass):
                     path = n.node_id.structural_path
                     if len(path) > 1 and path[1] == "InterfaceBlock":
                         continue
+                    if len(path) > 1 and path[1] == "PointerAssignment":
+                        rhs_f = source_single_field(n, "value")
+                        if isinstance(rhs_f, SourceChild) and builder.has_source_node(rhs_f.node_id):
+                            rhs_n = builder.source_node(rhs_f.node_id)
+                            rhs_path = rhs_n.node_id.structural_path
+                            if len(rhs_path) > 1 and rhs_path[1] == "Identifier":
+                                rhs_nm = (
+                                    source_scalar_str(rhs_n, "name") or source_scalar_str(rhs_n, "base_name")
+                                ).strip()
+                                if rhs_nm:
+                                    ptr_assign_rhs_idents.append((rhs_f.node_id, rhs_nm))
                     if len(path) > 1 and path[1] == "FunctionCall":
                         inner_val_nid = unwrap_percent_val_node(builder, nid, builder.node_guard(nid))
                         if inner_val_nid is not None:
@@ -1228,7 +1265,11 @@ class ImplicitEntityPass(Pass):
                             tag != "Call"
                             and not is_array
                             and not explicit_intrinsic
-                            and (is_dummy_arg or name.upper() not in _SUPPORTED_INTRINSIC_FUNCTIONS)
+                            and (
+                                is_dummy_arg
+                                or name.upper() not in _SUPPORTED_INTRINSIC_FUNCTIONS
+                                or bool(builder.visible_generics_in_scope(unit.unit_scope, name))
+                            )
                         )
                     )
                 )
@@ -1340,6 +1381,73 @@ class ImplicitEntityPass(Pass):
                     if pos_after > next_pos_by_decl.get(dn, 0):
                         next_pos_by_decl[dn] = pos_after
 
+            from src.intrinsics import INTRINSIC_PROCEDURE_SIGNATURES as _INTR_PROC_SIGS
+
+            _intr_type_map = {
+                "real": ("REAL", 0),
+                "dbl": ("DOUBLE PRECISION", 8),
+                "int": ("INTEGER", 0),
+                "cplx": ("COMPLEX", 0),
+                "dcplx": ("DOUBLE COMPLEX", 8),
+                "char": ("CHARACTER", 0),
+                "log": ("LOGICAL", 0),
+            }
+            for rhs_nid, raw_rhs in ptr_assign_rhs_idents:
+                key_rhs = raw_rhs.lower()
+                up_rhs = raw_rhs.upper()
+                if up_rhs not in _INTR_PROC_SIGS or key_rhs in local_only_names or key_rhs in stmt_func_names:
+                    continue
+                rhs_g = builder.node_guard(rhs_nid)
+                exp_g = covered_explicit.get(key_rhs, arena.false())
+                uncov_rhs = arena.and_(rhs_g, arena.not_(exp_g))
+                if arena.satisfiable(uncov_rhs) is Proof.NO:
+                    continue
+                if builder.resolve_name_in_scope(unit.unit_scope, key_rhs, uncov_rhs).cases:
+                    continue
+                if builder.resolve_procedure_unit(unit.unit_scope, key_rhs) is not None:
+                    continue
+                if key_rhs in existing and any(
+                    a.is_external or a.is_procedure or a.is_pointer or a.is_allocatable or a.dim_specs
+                    for a in existing[key_rhs]
+                ):
+                    continue
+                sig_entry = _INTR_PROC_SIGS[up_rhs]
+                i_vt, i_kw = _intr_type_map.get(sig_entry[0], ("REAL", 0))
+                if key_rhs in implicit_seen:
+                    intr_eid = implicit_seen[key_rhs][0]
+                else:
+                    d_pos = next_pos_by_decl.get(rhs_nid, 0)
+                    next_pos_by_decl[rhs_nid] = d_pos + 1
+                    intr_eid = EntityID(
+                        kind=EntityKind.PROCEDURE,
+                        scope=unit.unit_scope,
+                        declaration_node=rhs_nid,
+                        item_position=d_pos,
+                    )
+                    implicit_seen[key_rhs] = (intr_eid, raw_rhs)
+                    builder.set_entity_name(intr_eid, raw_rhs)
+                builder.add_decl_arm(
+                    CollectedDeclArm(
+                        entity_id=intr_eid,
+                        scope_id=unit.unit_scope,
+                        var_name=key_rhs,
+                        guard=uncov_rhs,
+                        var_type=i_vt,
+                        kind_value=i_kw,
+                        kind_name="",
+                        kind_selector_node=None,
+                        kind_selector_token="",
+                        is_parameter=False,
+                        initializer_node=None,
+                        decl_node_id=rhs_nid,
+                        origin=builder.source_node(rhs_nid).origin,
+                        is_intrinsic=True,
+                        is_procedure=True,
+                    )
+                )
+                covered_explicit[key_rhs] = arena.or_(exp_g, uncov_rhs)
+                builder.register_local_entity(unit.unit_scope, key_rhs, intr_eid, uncov_rhs)
+
             for desig_id, raw_name in designators:
                 key_name = raw_name.lower()
                 ref_guard = builder.node_guard(desig_id)
@@ -1347,7 +1455,7 @@ class ImplicitEntityPass(Pass):
                 uncovered = arena.and_(ref_guard, arena.not_(explicit_guard))
                 if arena.satisfiable(uncovered) is Proof.NO:
                     continue
-                if key_name not in local_only_names:
+                if key_name not in local_only_names and not (key_name in cray_ptr_names and key_name in existing):
                     resolved_assoc = builder.resolve_name_in_scope(unit.unit_scope, key_name, uncovered)
                     uncovered = resolved_assoc.unresolved_guard
                     if arena.satisfiable(uncovered) is Proof.NO:

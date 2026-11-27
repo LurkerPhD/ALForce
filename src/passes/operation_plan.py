@@ -40,6 +40,7 @@ from src.hir.semantic_values import (
     IntrinsicTypeExpr,
     EntityID,
     ScopeID,
+    SourceSpan,
     EntityKind,
     AssumedCharacterLength,
     ExplicitCharacterLength,
@@ -52,8 +53,10 @@ from src.hir.semantic_values import (
     NoPlan,
     OperationID,
     OperationKind,
+    OriginID,
     PlanFamily,
     PlanID,
+    Role,
     TypeExpr,
     UnlimitedPolymorphicTypeExpr,
 )
@@ -144,7 +147,68 @@ from src.passes.infrastructure import (
     PassContext,
     PassResult,
 )
+from src.hir.bound_program import BoundDeclaration
 from src.passes.scope_collect import iter_unit_body_nodes
+
+
+def _result_protocol_case(
+    arena: GuardArena,
+    decl: BoundDeclaration,
+    eid: EntityID,
+    g: GuardID,
+    origin: OriginID,
+) -> tuple[GuardedCase[ProcedureResult], HiddenSlot | None]:
+    """Build one guarded ``ProcedureResult`` case and optional hidden slot for *decl*."""
+    typ_match = next(
+        (tc.value for tc in decl.type.cases if arena.satisfiable(arena.and_(g, tc.guard)) is not Proof.NO),
+        None,
+    )
+    is_array_res = any(
+        isinstance(sc.value, ShapeSpec)
+        for sc in decl.shape.cases
+        if arena.satisfiable(arena.and_(g, sc.guard)) is not Proof.NO
+    )
+    res_is_alloc = any(
+        rc.value.allocatable
+        for rc in decl.role.cases
+        if arena.satisfiable(arena.and_(g, rc.guard)) is not Proof.NO
+    )
+    res_is_ptr = any(
+        rc.value.pointer
+        for rc in decl.role.cases
+        if arena.satisfiable(arena.and_(g, rc.guard)) is not Proof.NO
+    )
+    res_is_poly = any(
+        rc.value.polymorphic
+        for rc in decl.role.cases
+        if arena.satisfiable(arena.and_(g, rc.guard)) is not Proof.NO
+    )
+    res_is_dyn = res_is_alloc or res_is_ptr or res_is_poly
+    kind = (
+        ResultKind.VALUE if res_is_dyn
+        else ResultKind.ARRAY_BUFFER if is_array_res
+        else ResultKind.CHARACTER_BUFFER if isinstance(typ_match, IntrinsicTypeExpr)
+        and typ_match.category is IntrinsicCategory.CHARACTER
+        else ResultKind.VALUE
+    )
+    hidden: tuple[HiddenSlot, ...] = ()
+    hidden_slot: HiddenSlot | None = None
+    if kind is not ResultKind.VALUE:
+        slot_kind = (
+            HiddenSlotKind.ARRAY_RESULT
+            if kind is ResultKind.ARRAY_BUFFER
+            else HiddenSlotKind.CHARACTER_LENGTH
+        )
+        hidden_slot = HiddenSlot(slot_kind, 0, decl.type, NoHiddenSource())
+        hidden = (hidden_slot,)
+    return (
+        GuardedCase(
+            g,
+            ResultProtocol(kind, eid, decl.type, hidden, is_allocatable=res_is_alloc, is_pointer=res_is_ptr),
+            (origin,),
+        ),
+        hidden_slot,
+    )
 
 
 class OperationPlanPass(Pass):
@@ -503,26 +567,10 @@ class OperationPlanPass(Pass):
                             g = arena.and_(type_case.guard, shape_case.guard, unit_guard)
                             if arena.satisfiable(g) is Proof.NO:
                                 continue
-                            typ = type_case.value
-                            res_is_dyn = any(
-                                rc.value.allocatable or rc.value.pointer or rc.value.polymorphic
-                                for rc in decl.role.cases
-                                if arena.satisfiable(arena.and_(g, rc.guard)) is not Proof.NO
-                            )
-                            kind = (
-                                ResultKind.VALUE if res_is_dyn
-                                else ResultKind.ARRAY_BUFFER if isinstance(shape_case.value, ShapeSpec)
-                                else ResultKind.CHARACTER_BUFFER if isinstance(typ, IntrinsicTypeExpr)
-                                and typ.category is IntrinsicCategory.CHARACTER
-                                else ResultKind.VALUE
-                            )
-                            hidden: tuple[HiddenSlot, ...] = ()
-                            if kind is not ResultKind.VALUE:
-                                slot_kind = (HiddenSlotKind.ARRAY_RESULT if kind is ResultKind.ARRAY_BUFFER
-                                             else HiddenSlotKind.CHARACTER_LENGTH)
-                                hidden = (HiddenSlot(slot_kind, 0, decl.type, NoHiddenSource()),)
-                                result_hidden.append(GuardedCase(g, hidden[0], (origin,)))
-                            result_cases.append(GuardedCase(g, ResultProtocol(kind, eid, decl.type, hidden), (origin,)))
+                            rcase, hslot = _result_protocol_case(arena, decl, eid, g, origin)
+                            if hslot is not None:
+                                result_hidden.append(GuardedCase(g, hslot, (origin,)))
+                            result_cases.append(rcase)
             hidden_slots = []
             if result_hidden:
                 hidden_slots.append(guarded(arena.or_(*(c.guard for c in result_hidden)), result_hidden))
@@ -634,26 +682,10 @@ class OperationPlanPass(Pass):
                                 rg = arena.and_(tc.guard, sc.guard, ent_guard)
                                 if arena.satisfiable(rg) is Proof.NO:
                                     continue
-                                rtyp = tc.value
-                                r_is_dyn = any(
-                                    rc.value.allocatable or rc.value.pointer or rc.value.polymorphic
-                                    for rc in rdecl.role.cases
-                                    if arena.satisfiable(arena.and_(rg, rc.guard)) is not Proof.NO
-                                )
-                                rkind = (
-                                    ResultKind.VALUE if r_is_dyn
-                                    else ResultKind.ARRAY_BUFFER if isinstance(sc.value, ShapeSpec)
-                                    else ResultKind.CHARACTER_BUFFER if isinstance(rtyp, IntrinsicTypeExpr)
-                                    and rtyp.category is IntrinsicCategory.CHARACTER
-                                    else ResultKind.VALUE
-                                )
-                                rhidden: tuple[HiddenSlot, ...] = ()
-                                if rkind is not ResultKind.VALUE:
-                                    skind = (HiddenSlotKind.ARRAY_RESULT if rkind is ResultKind.ARRAY_BUFFER
-                                             else HiddenSlotKind.CHARACTER_LENGTH)
-                                    rhidden = (HiddenSlot(skind, 0, rdecl.type, NoHiddenSource()),)
-                                    ent_result_hidden.append(GuardedCase(rg, rhidden[0], (origin,)))
-                                ent_result_cases.append(GuardedCase(rg, ResultProtocol(rkind, reid, rdecl.type, rhidden), (origin,)))
+                                rcase, rhslot = _result_protocol_case(arena, rdecl, reid, rg, origin)
+                                if rhslot is not None:
+                                    ent_result_hidden.append(GuardedCase(rg, rhslot, (origin,)))
+                                ent_result_cases.append(rcase)
                 ent_hidden = []
                 if ent_result_hidden:
                     ent_hidden.append(guarded(arena.or_(*(c.guard for c in ent_result_hidden)), ent_result_hidden))
@@ -968,11 +1000,28 @@ class OperationPlanPass(Pass):
                     if procedure is None and iface_proc is None:
                         iface_proc = builder.find_interface_proc(call.scope_id, call.callee_name)
                         if iface_proc is None:
-                            for ca in decls_by_key.get((call.scope_id, call.callee_name), ()):
+                            cand_arms_c = decls_by_key.get((call.scope_id, call.callee_name), ())
+                            if not cand_arms_c:
+                                res_ca_c = builder.resolve_name_in_scope(call.scope_id, call.callee_name, call.guard)
+                                for _rc_c in res_ca_c.cases:
+                                    _orig_c = _rc_c.edge.original_name.lower() if _rc_c.edge is not None else call.callee_name.lower()
+                                    cand_arms_c = tuple(
+                                        a for a in builder.decl_arms_for_scope(_rc_c.entity_id.scope).get(_orig_c, ())
+                                        if a.entity_id == _rc_c.entity_id
+                                    )
+                                    if cand_arms_c:
+                                        break
+                            for ca in cand_arms_c:
                                 if ca.is_procedure and ca.procedure_interface:
-                                    iface_proc = builder.find_interface_proc(call.scope_id, ca.procedure_interface)
+                                    iface_proc = (
+                                        builder.find_interface_proc(call.scope_id, ca.procedure_interface)
+                                        or builder.find_interface_proc(ca.scope_id, ca.procedure_interface)
+                                    )
                                     if iface_proc is None:
-                                        t_u = builder.resolve_procedure_unit(call.scope_id, ca.procedure_interface)
+                                        t_u = (
+                                            builder.resolve_contained_or_external_procedure(call.scope_id, ca.procedure_interface)
+                                            or builder.resolve_contained_or_external_procedure(ca.scope_id, ca.procedure_interface)
+                                        )
                                         if t_u is not None:
                                             procedure = builder.procedure_plan_for_scope(t_u.unit_scope)
                                     break
@@ -1022,6 +1071,10 @@ class OperationPlanPass(Pass):
                 and iface_proc is None
                 and (
                     is_intr_sub
+                    or (
+                        call.callee_name.upper() in FORTRAN_INTRINSIC_TO_C
+                        and not any(a.is_external or a.is_dummy for a in decls_by_key.get((call.scope_id, call.callee_name), ()))
+                    )
                     or builder.resolve_derived_type_in_scope(call.scope_id, call.callee_name, call.guard) is not None
                 )
             ):
@@ -1086,7 +1139,18 @@ class OperationPlanPass(Pass):
                     else ""
                 )
                 iface_attrs = iface_proc.param_attrs.get(iface_dname, ()) if iface_dname and iface_proc is not None else ()
+                iface_raw_t = iface_proc.param_types.get(iface_dname, "").strip() if iface_dname and iface_proc is not None else ""
+                iface_dims = iface_proc.param_dims.get(iface_dname, ()) if iface_dname and iface_proc is not None else ()
+                iface_is_assumed_rank = any(d.strip() == ".." for d in iface_dims)
+                iface_is_assumed_shape = bool(iface_dims) and all(d.strip().endswith(":") for d in iface_dims)
                 iface_is_opt = "OPTIONAL" in iface_attrs
+                iface_is_desc = (
+                    "POINTER" in iface_attrs
+                    or "ALLOCATABLE" in iface_attrs
+                    or iface_raw_t.upper().startswith("CLASS(")
+                    or iface_is_assumed_shape
+                    or iface_is_assumed_rank
+                )
                 iface_is_val = (
                     iface_proc is not None
                     and iface_dname != ""
@@ -1140,23 +1204,40 @@ class OperationPlanPass(Pass):
                             if unwrapped_pct_val or (actual_opt and isinstance(actual_opt.value, PercentValueActual))
                             else formal.representation
                             if formal
-                            else (PassingKind.BY_VALUE if sf_target or iface_is_val else PassingKind.BY_REFERENCE)
+                            else (
+                                PassingKind.BY_VALUE
+                                if sf_target or iface_is_val
+                                else PassingKind.DESCRIPTOR
+                                if iface_is_desc
+                                else PassingKind.BY_REFERENCE
+                            )
                         )
                         dummy_intent = formal.intent if formal else IntentMode.UNSPECIFIED
                         actual_syntax = builder.source_node(actual_node) if actual_node else None
                         actual_tag = str(actual_syntax.node_id.structural_path[1]) if actual_syntax and len(actual_syntax.node_id.structural_path) > 1 else ""
+                        dummy_type_cases: list[tuple[GuardID, TypeExpr | NoTypeExpr]]
+                        formal_decls = builder.bound_declarations(formal.dummy_entity) if formal else ()
+                        formal_alloc_or_ptr_opt = bool(
+                            (
+                                formal_decls
+                                and any(
+                                    rc.value.allocatable or rc.value.pointer
+                                    for fd in formal_decls
+                                    for rc in fd.role.cases
+                                )
+                            )
+                            or ("POINTER" in iface_attrs or "ALLOCATABLE" in iface_attrs)
+                        )
                         is_bare_null_optional = bool(
-                            formal is not None
-                            and formal.optional
+                            ((formal is not None and formal.optional) or iface_is_opt)
+                            and not formal_alloc_or_ptr_opt
                             and actual_syntax is not None
                             and actual_tag == "FunctionCall"
                             and (source_scalar_str(actual_syntax, "name") or source_scalar_str(actual_syntax, "base_name")).strip().lower() == "null"
                             and actual_node is not None
-                            and not source_actuals(actual_node)
+                            and len(source_actuals(actual_node)) <= 1
                         )
                         is_substring = actual_tag == "SubstringRef"
-                        dummy_type_cases: list[tuple[GuardID, TypeExpr | NoTypeExpr]]
-                        formal_decls = builder.bound_declarations(formal.dummy_entity) if formal else ()
                         dummy_shapes: list[tuple[GuardID, Any]] = (
                             [(case.guard, case.value) for fd in formal_decls for case in fd.shape.cases]
                             if formal_decls else [(active, None)]
@@ -1166,6 +1247,22 @@ class OperationPlanPass(Pass):
                             if arena.satisfiable(ent_active) is Proof.NO:
                                 continue
                             actual_decls = builder.bound_declarations(entity) if entity else ()
+                            if actual_syntax is not None and actual_tag in ("MemberAccess", "MemberArrayRef"):
+                                tgt_m_f = source_single_field(actual_syntax, "target")
+                                mem_m_s = source_scalar_str(actual_syntax, "member").strip().lower()
+                                tgt_m_fact = builder.solved_expr(tgt_m_f.node_id) if isinstance(tgt_m_f, SourceChild) else None
+                                if tgt_m_fact is not None and isinstance(tgt_m_fact.type_expr, DerivedTypeExpr) and mem_m_s:
+                                    dt_m = builder.derived_type_for_id(tgt_m_fact.type_expr.type_id)
+                                    comp_m = next((m for m in dt_m.members if m.name == mem_m_s), None) if dt_m is not None else None
+                                    if comp_m is None:
+                                        for _ag_m, anc_m in builder.derived_type_ancestors(tgt_m_fact.type_expr.type_id, ent_active):
+                                            comp_m = next((m for m in anc_m.members if m.name == mem_m_s), None)
+                                            if comp_m is not None:
+                                                break
+                                    if comp_m is not None:
+                                        cdecls_m = builder.bound_declarations(comp_m.entity_id)
+                                        if cdecls_m:
+                                            actual_decls = cdecls_m
                             actual_type_cases: list[tuple[GuardID, TypeExpr | NoTypeExpr]] = (
                                 [(case.guard, case.value) for case in fact.guarded_type.cases]
                                 if fact is not None and fact.guarded_type is not None else
@@ -1244,18 +1341,49 @@ class OperationPlanPass(Pass):
                                                             else:
                                                                 break
                                                 formal_is_ptr = bool(
-                                                    formal_decls
-                                                    and any(
-                                                        rc.value.pointer
-                                                        for fd in formal_decls
-                                                        for rc in fd.role.cases
+                                                    (
+                                                        formal_decls
+                                                        and any(
+                                                            rc.value.pointer
+                                                            for fd in formal_decls
+                                                            for rc in fd.role.cases
+                                                        )
                                                     )
+                                                    or ("POINTER" in iface_attrs)
+                                                )
+                                                actual_is_ptr_func = False
+                                                if actual_tag == "FunctionCall" and bound_ref is not None:
+                                                    for tc_fn in bound_ref.targets.cases:
+                                                        if tc_fn.value in proc_plans_by_eid:
+                                                            pp_fn = proc_plans_by_eid[tc_fn.value]
+                                                            if isinstance(pp_fn.result, ResultProtocol) and pp_fn.result.is_pointer:
+                                                                actual_is_ptr_func = True
+                                                                break
+                                                bound_ref_is_data_obj = bool(
+                                                    bound_ref is not None
+                                                    and any(
+                                                        tc.value.kind is EntityKind.DATA
+                                                        for tc in bound_ref.targets.cases
+                                                    )
+                                                    and not (
+                                                        role is not None
+                                                        and (
+                                                            role.entity_kind is EntityKind.PROCEDURE
+                                                            or role.external
+                                                        )
+                                                    )
+                                                )
+                                                actual_is_call = (
+                                                    (actual_tag == "FunctionCall" and not bound_ref_is_data_obj and not actual_is_ptr_func)
+                                                    or (actual_node is not None and builder.call_override(actual_node) is not None)
                                                 )
                                                 definable = bool(
                                                     (substr_base_ref or bound_ref)
+                                                    and not actual_is_call
                                                     and not binding.parenthesized
                                                     and not (
-                                                        role
+                                                        not actual_is_ptr_func
+                                                        and role
                                                         and (
                                                             role.parameter
                                                             or (role.intent is IntentMode.IN and (not role.pointer or formal_is_ptr))
@@ -1276,16 +1404,20 @@ class OperationPlanPass(Pass):
                                                     and any(f.value is ShapeForm.ASSUMED_SIZE for f in actual_shape.form.cases)
                                                 )
                                                 dummy_is_assumed_rank_val = (
-                                                    isinstance(dummy_shape, ShapeSpec)
-                                                    and any(f.value is ShapeForm.ASSUMED_RANK for f in dummy_shape.form.cases)
+                                                    (isinstance(dummy_shape, ShapeSpec)
+                                                     and any(f.value is ShapeForm.ASSUMED_RANK for f in dummy_shape.form.cases))
+                                                    or iface_is_assumed_rank
                                                 )
                                                 formal_alloc_or_ptr = bool(
-                                                    formal_decls
-                                                    and any(
-                                                        rc.value.allocatable or rc.value.pointer
-                                                        for fd in formal_decls
-                                                        for rc in fd.role.cases
+                                                    (
+                                                        formal_decls
+                                                        and any(
+                                                            rc.value.allocatable or rc.value.pointer
+                                                            for fd in formal_decls
+                                                            for rc in fd.role.cases
+                                                        )
                                                     )
+                                                    or ("POINTER" in iface_attrs or "ALLOCATABLE" in iface_attrs)
                                                 )
                                                 actual_is_poly = isinstance(guarded_actual_type, UnlimitedPolymorphicTypeExpr) or (
                                                     isinstance(guarded_actual_type, DerivedTypeExpr) and guarded_actual_type.polymorphic
@@ -1296,10 +1428,18 @@ class OperationPlanPass(Pass):
                                                 case_rank = (len(actual_shape.dimensions)
                                                              if actual_tag == "Identifier" and isinstance(actual_shape, ShapeSpec)
                                                              else selected_rank)
+                                                is_data_ptr_actual = bool(
+                                                    role
+                                                    and (
+                                                        role.allocatable
+                                                        or (role.pointer and role.entity_kind is not EntityKind.PROCEDURE)
+                                                    )
+                                                )
                                                 descriptor = (
-                                                    assumed_shape_actual
+                                                    (assumed_shape_actual and case_rank > 0)
                                                     or assumed_rank_actual
-                                                    or (bool(role and role.allocatable) and actual_tag == "Identifier")
+                                                    or (is_data_ptr_actual and actual_tag in ("Identifier", "MemberAccess"))
+                                                    or actual_is_ptr_func
                                                     or (actual_is_poly and case_rank > 0 and actual_tag == "Identifier")
                                                     or formal_alloc_or_ptr
                                                 ) and not (actual_is_poly and case_rank == 0 and not dummy_is_poly and not formal_alloc_or_ptr)
@@ -1334,6 +1474,7 @@ class OperationPlanPass(Pass):
                                                     not is_elem_slot
                                                     and (
                                                         ((is_section or (assumed_shape_actual and case_rank > 0)) and form is PassingKind.BY_REFERENCE)
+                                                        or (role is not None and role.pointer and not role.contiguous and case_rank > 0 and form is PassingKind.BY_REFERENCE)
                                                         or (is_substring and case_rank > 0)
                                                     )
                                                 )
@@ -1375,13 +1516,20 @@ class OperationPlanPass(Pass):
                                                     bound_ref.access_plan_id if bound_ref else NoPlan(PlanFamily.ACCESS), copyback,
                                                     TemporaryLifetime.THROUGH_POST_CALL_ACTIONS if copyback else TemporaryLifetime.CALL,
                                                     presence, guarded_dummy_type, guarded_actual_type,
-                                                    dummy_rank=len(dummy_shape.dimensions) if isinstance(dummy_shape, ShapeSpec) else 0,
+                                                    dummy_rank=(
+                                                        len(dummy_shape.dimensions)
+                                                        if isinstance(dummy_shape, ShapeSpec)
+                                                        else (len(iface_dims) if iface_dims else 0)
+                                                    ),
                                                     actual_rank=case_rank, dummy_intent=dummy_intent,
                                                     actual_is_definable=definable, actual_is_noncontiguous=needs_pack,
                                                     actual_is_descriptor=descriptor,
                                                     actual_is_char_array=char_actual and case_rank > 0,
                                                     actual_is_substring=is_substring,
-                                                    hidden_presence_needed=bool(formal and formal.optional and formal.value_mode),
+                                                    hidden_presence_needed=bool(
+                                                        (formal and formal.optional and formal.value_mode)
+                                                        or (iface_is_opt and iface_is_val)
+                                                    ),
                                                     hidden_char_len_needed=(
                                                         False
                                                         if (procedure is not None and procedure.linkage is LinkageKind.BIND_C)
@@ -1408,6 +1556,40 @@ class OperationPlanPass(Pass):
                 slot_values.append(make_guarded_value(
                     arena, call.guard, tuple(merged), kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
                     input_ids=(call_id,)))
+            def _is_indirect_decl_set(decls: tuple[BoundDeclaration, ...]) -> bool:
+                from src.hir.semantic_values import StorageID, StorageKind
+
+                for bd in decls:
+                    for rc in bd.role.cases:
+                        if (
+                            (rc.value.dummy and (rc.value.external or rc.value.entity_kind is EntityKind.PROCEDURE))
+                            or (rc.value.pointer and (rc.value.external or rc.value.entity_kind is EntityKind.PROCEDURE))
+                        ):
+                            return True
+                    for sc in bd.storage.cases:
+                        if isinstance(sc.value, StorageID) and sc.value.kind is StorageKind.CRAY_POINTEE:
+                            return True
+                return False
+
+            def _find_indirect_callee_entity() -> EntityID | None:
+                for cand_name in dict.fromkeys((resolved_callee, call.callee_name)):
+                    resolved_callee_entities = builder.resolve_name_in_scope(
+                        call.scope_id, cand_name, call.guard
+                    )
+                    for _rc in resolved_callee_entities.cases:
+                        _bds = builder.bound_declarations(_rc.entity_id)
+                        if _bds and _is_indirect_decl_set(_bds):
+                            return _rc.entity_id
+                    cur_sc: ScopeID | None = call.scope_id
+                    while cur_sc is not None:
+                        caller_arms_t = decls_by_key.get((cur_sc, cand_name), ())
+                        caller_decls_t = builder.bound_declarations(caller_arms_t[0].entity_id) if caller_arms_t else ()
+                        if caller_decls_t and _is_indirect_decl_set(caller_decls_t):
+                            return caller_arms_t[0].entity_id
+                        cur_sc = builder.parent_scope_of(cur_sc)
+                return None
+
+            indirect_callee_eid = _find_indirect_callee_entity()
             dependencies: tuple[PlanID, ...]
             if sf_target:
                 target: BoundProcedureTarget | ExternalContract | StatementFunctionTarget = StatementFunctionTarget(
@@ -1415,7 +1597,20 @@ class OperationPlanPass(Pass):
                 result: ProcedureResult = ResultProtocol(ResultKind.VALUE, sf_target.entity, sf_target.return_type, ())
                 dependencies = (sf_target.plan_id,)
             elif procedure:
-                target = BoundProcedureTarget(procedure.procedure, procedure.plan_id)
+                if indirect_callee_eid is not None:
+                    proc_pnames = tuple(
+                        builder.entity_name(next(iter(g.cases)).value.dummy_entity)
+                        for g in procedure.formal_slots
+                    )
+                    target = ExternalContract(
+                        LinkageKind.INTERNAL,
+                        resolved_callee,
+                        indirect_callee_eid,
+                        iface_param_names=proc_pnames,
+                        iface_result_dims=iface_proc.result_dims if iface_proc else (),
+                    )
+                else:
+                    target = BoundProcedureTarget(procedure.procedure, procedure.plan_id)
                 if not procedure.result.cases:
                     dc.error("E_UNBOUND", f"procedure '{call.callee_name}' has no covered result protocol")
                     continue
@@ -1430,36 +1625,7 @@ class OperationPlanPass(Pass):
                         result = replace(result, type=caller_decls[0].type)
                 dependencies = (procedure.plan_id,)
             else:
-                dummy_target_eid: EntityID | None = None
-                for cand_name in dict.fromkeys((resolved_callee, call.callee_name)):
-                    resolved_callee_entities = builder.resolve_name_in_scope(
-                        call.scope_id, cand_name, call.guard
-                    )
-                    for _rc in resolved_callee_entities.cases:
-                        _bds = builder.bound_declarations(_rc.entity_id)
-                        if _bds and any(
-                            rc.value.dummy and (rc.value.external or rc.value.entity_kind is EntityKind.PROCEDURE)
-                            for _bd in _bds
-                            for rc in _bd.role.cases
-                        ):
-                            dummy_target_eid = _rc.entity_id
-                            break
-                    if dummy_target_eid is not None:
-                        break
-                    cur_sc: ScopeID | None = call.scope_id
-                    while cur_sc is not None and dummy_target_eid is None:
-                        caller_arms_t = decls_by_key.get((cur_sc, cand_name), ())
-                        caller_decls_t = builder.bound_declarations(caller_arms_t[0].entity_id) if caller_arms_t else ()
-                        if caller_decls_t and any(
-                            rc.value.dummy and (rc.value.external or rc.value.entity_kind is EntityKind.PROCEDURE)
-                            for cd in caller_decls_t
-                            for rc in cd.role.cases
-                        ):
-                            dummy_target_eid = caller_arms_t[0].entity_id
-                            break
-                        cur_sc = builder.parent_scope_of(cur_sc)
-                    if dummy_target_eid is not None:
-                        break
+                dummy_target_eid = indirect_callee_eid
                 iface_pnames = iface_proc.param_names if iface_proc else ()
                 iface_rdims = iface_proc.result_dims if iface_proc else ()
                 if dummy_target_eid is not None:
@@ -1505,7 +1671,22 @@ class OperationPlanPass(Pass):
                             )
                             else ResultKind.VALUE
                         )
-                        result = ResultProtocol(result_kind, decl.entity, decl.type, ())
+                        c_res_alloc = any(
+                            rc.value.allocatable and (rc.value.result or rc.value.entity_kind is not EntityKind.PROCEDURE)
+                            for rc in decl.role.cases
+                        )
+                        c_res_ptr = any(
+                            rc.value.pointer and (rc.value.result or rc.value.entity_kind is not EntityKind.PROCEDURE)
+                            for rc in decl.role.cases
+                        )
+                        result = ResultProtocol(
+                            result_kind,
+                            decl.entity,
+                            decl.type,
+                            (),
+                            is_allocatable=c_res_alloc,
+                            is_pointer=c_res_ptr,
+                        )
                     elif iface_proc is not None and iface_proc.return_type:
                         iface_ret_t = interface_type_str_to_expr(
                             iface_proc.return_type,
@@ -1532,7 +1713,15 @@ class OperationPlanPass(Pass):
                                 and iface_ret_t.category is IntrinsicCategory.CHARACTER
                                 else ResultKind.VALUE
                             )
-                            result = ResultProtocol(result_kind, ret_eid, ret_gv, ())
+                            res_attrs_up = {a.upper() for a in iface_proc.result_attrs}
+                            result = ResultProtocol(
+                                result_kind,
+                                ret_eid,
+                                ret_gv,
+                                (),
+                                is_allocatable="ALLOCATABLE" in res_attrs_up,
+                                is_pointer="POINTER" in res_attrs_up,
+                            )
                 dependencies = ()
             result_alternatives: list[tuple[GuardID, ProcedureResult]] = [(call.guard, result)]
             if procedure is not None:
@@ -1622,12 +1811,21 @@ class OperationPlanPass(Pass):
             ov_node = builder.source_node(ov.node_id)
             ov_guard = builder.node_guard(ov.node_id)
             ov_call_id = PlanID(OperationID(ov.node_id, OperationKind.CALL, 0), PlanFamily.CALL)
-            ov_proc = (
-                builder.procedure_plan_for_scope(ov.target_unit.unit_scope)
-                if ov.target_unit is not None
+            ov_entry_eid = (
+                entry_proc_by_name.get(ov.specific_name.lower())
+                if ov.specific_name
                 else None
             )
-            if ov_proc is None and ov.iface_proc is None:
+            ov_proc = (
+                proc_plans_by_eid.get(ov_entry_eid)
+                if ov_entry_eid is not None
+                else (
+                    builder.procedure_plan_for_scope(ov.target_unit.unit_scope)
+                    if ov.target_unit is not None
+                    else None
+                )
+            )
+            if ov_proc is None and ov.iface_proc is None and ov.ppc_member is None:
                 continue
             ov_formal_groups = ov_proc.formal_slots if ov_proc is not None else ()
             ov_formal_names = (
@@ -1635,36 +1833,85 @@ class OperationPlanPass(Pass):
                 if ov_proc is not None
                 else list(ov.iface_proc.param_names if ov.iface_proc is not None else ())
             )
-            ov_ordered: list[NodeID | None] = [None] * len(ov_formal_names)
-            pass_pos: int | None = None
-            if ov.passed_obj_node is not None and ov.binding is not None and not ov.binding.nopass:
-                if ov.binding.pass_arg and ov.binding.pass_arg in ov_formal_names:
-                    pass_pos = ov_formal_names.index(ov.binding.pass_arg)
-                elif ov_formal_names:
-                    pass_pos = 0
-                if pass_pos is not None and pass_pos < len(ov_ordered):
-                    ov_ordered[pass_pos] = ov.passed_obj_node
             rem_nodes = list(ov.arg_nodes)
             kw_pairs = list(ov.keyword_args)
-            if kw_pairs and len(kw_pairs) == len(rem_nodes):
-                free_pos = 0
-                for kw_s, nid_a in kw_pairs:
-                    if kw_s is not None and kw_s.lower() in ov_formal_names:
-                        ov_ordered[ov_formal_names.index(kw_s.lower())] = nid_a
-                    else:
+            pass_pos: int | None = None
+            if ov_proc is None and ov.iface_proc is None and ov.ppc_member is not None:
+                total_ppc_args = (1 if (ov.passed_obj_node is not None and not ov.ppc_member.nopass) else 0) + len(rem_nodes)
+                ov_ordered: list[NodeID | None] = []
+                if ov.passed_obj_node is not None and not ov.ppc_member.nopass:
+                    pass_pos = 0
+                    ov_ordered.append(ov.passed_obj_node)
+                ov_ordered.extend(rem_nodes)
+                ov_formal_names = [f"arg_{i}" for i in range(total_ppc_args)]
+            else:
+                ov_ordered = [None] * len(ov_formal_names)
+                if ov.passed_obj_node is not None:
+                    is_nopass = (
+                        ov.binding.nopass if ov.binding is not None
+                        else ov.ppc_member.nopass if ov.ppc_member is not None
+                        else False
+                    )
+                    p_arg_name = (
+                        ov.binding.pass_arg if ov.binding is not None
+                        else ov.ppc_member.pass_arg if ov.ppc_member is not None
+                        else ""
+                    )
+                    if not is_nopass:
+                        if p_arg_name and p_arg_name in ov_formal_names:
+                            pass_pos = ov_formal_names.index(p_arg_name)
+                        elif ov_formal_names:
+                            pass_pos = 0
+                            if ov.ppc_member is not None and ov.owner_type is not None and len(ov_formal_names) > 1:
+                                for cand_i, cand_fn in enumerate(ov_formal_names):
+                                    cand_is_owner = False
+                                    if cand_i < len(ov_formal_groups):
+                                        cand_fs = next(iter(ov_formal_groups[cand_i].cases)).value
+                                        cand_t = next((tc.value for tc in cand_fs.type.cases), None)
+                                        cand_is_owner = (
+                                            isinstance(cand_t, DerivedTypeExpr)
+                                            and cand_t.type_id == ov.owner_type.type_id
+                                        )
+                                    elif ov.iface_proc is not None:
+                                        raw_cp = ov.iface_proc.param_types.get(cand_fn, "").strip()
+                                        c_pt = (
+                                            interface_type_str_to_expr(
+                                                raw_cp,
+                                                builder=builder,
+                                                scope_id=ov.iface_proc.scope_id,
+                                                guard=ov_guard,
+                                            )
+                                            if raw_cp
+                                            else None
+                                        )
+                                        cand_is_owner = (
+                                            isinstance(c_pt, DerivedTypeExpr)
+                                            and c_pt.type_id == ov.owner_type.type_id
+                                        )
+                                    if cand_is_owner:
+                                        pass_pos = cand_i
+                                        break
+                        if pass_pos is not None and pass_pos < len(ov_ordered):
+                            ov_ordered[pass_pos] = ov.passed_obj_node
+                if kw_pairs and len(kw_pairs) == len(rem_nodes):
+                    free_pos = 0
+                    for kw_s, nid_a in kw_pairs:
+                        if kw_s is not None and kw_s.lower() in ov_formal_names:
+                            ov_ordered[ov_formal_names.index(kw_s.lower())] = nid_a
+                        else:
+                            while free_pos < len(ov_ordered) and ov_ordered[free_pos] is not None:
+                                free_pos += 1
+                            if free_pos < len(ov_ordered):
+                                ov_ordered[free_pos] = nid_a
+                                free_pos += 1
+                else:
+                    free_pos = 0
+                    for nid_a in rem_nodes:
                         while free_pos < len(ov_ordered) and ov_ordered[free_pos] is not None:
                             free_pos += 1
                         if free_pos < len(ov_ordered):
                             ov_ordered[free_pos] = nid_a
                             free_pos += 1
-            else:
-                free_pos = 0
-                for nid_a in rem_nodes:
-                    while free_pos < len(ov_ordered) and ov_ordered[free_pos] is not None:
-                        free_pos += 1
-                    if free_pos < len(ov_ordered):
-                        ov_ordered[free_pos] = nid_a
-                        free_pos += 1
             ov_bindings: list[ActualBinding] = []
             ov_slots: list[GuardedValue[ArgumentPlan]] = []
             for pos, act_nid in enumerate(ov_ordered):
@@ -1698,9 +1945,29 @@ class OperationPlanPass(Pass):
                         d_type = DerivedTypeExpr(type_id=ov.owner_type.type_id, polymorphic=True, parameters=())
                         d_rep = PassingKind.DESCRIPTOR
                     elif pos < len(ov_formal_names):
-                        raw_pt = ov.iface_proc.param_types.get(ov_formal_names[pos], "").strip()
-                        if raw_pt.upper().startswith("CLASS("):
+                        fn_k = ov_formal_names[pos]
+                        raw_pt = ov.iface_proc.param_types.get(fn_k, "").strip()
+                        if raw_pt:
+                            parsed_pt = interface_type_str_to_expr(
+                                raw_pt, builder=builder, scope_id=ov.iface_proc.scope_id, guard=ov_guard,
+                            )
+                            if parsed_pt is not None:
+                                d_type = parsed_pt
+                        raw_pa = ov.iface_proc.param_attrs.get(fn_k, ())
+                        ov_iface_dims = ov.iface_proc.param_dims.get(fn_k, ())
+                        if (
+                            raw_pt.upper().startswith("CLASS(")
+                            or "POINTER" in raw_pa
+                            or "ALLOCATABLE" in raw_pa
+                            or any(d.strip() == ".." for d in ov_iface_dims)
+                            or (bool(ov_iface_dims) and all(d.strip().endswith(":") for d in ov_iface_dims))
+                        ):
                             d_rep = PassingKind.DESCRIPTOR
+                        elif "VALUE" in raw_pa:
+                            d_rep = PassingKind.BY_VALUE
+                        for pa in raw_pa:
+                            if pa.startswith("INTENT(") and pa.endswith(")"):
+                                d_intent = IntentMode(pa[7:-1].strip().lower())
                 a_fact = builder.solved_expr(act_nid) if act_nid is not None else None
                 a_type = a_fact.type_expr if a_fact is not None else NoTypeExpr()
                 a_rank = a_fact.rank if a_fact is not None else 0
@@ -1718,6 +1985,24 @@ class OperationPlanPass(Pass):
                     else None
                 )
                 a_decls = builder.bound_declarations(a_eid) if a_eid is not None else ()
+                a_syn_ov = builder.source_node(act_nid) if act_nid is not None and builder.has_source_node(act_nid) else None
+                a_tag_ov = str(a_syn_ov.node_id.structural_path[1]) if a_syn_ov is not None and len(a_syn_ov.node_id.structural_path) > 1 else ""
+                if a_syn_ov is not None and a_tag_ov in ("MemberAccess", "MemberArrayRef"):
+                    tgt_mf_ov = source_single_field(a_syn_ov, "target")
+                    mem_ms_ov = source_scalar_str(a_syn_ov, "member").strip().lower()
+                    tgt_mfact_ov = builder.solved_expr(tgt_mf_ov.node_id) if isinstance(tgt_mf_ov, SourceChild) else None
+                    if tgt_mfact_ov is not None and isinstance(tgt_mfact_ov.type_expr, DerivedTypeExpr) and mem_ms_ov:
+                        dt_m_ov = builder.derived_type_for_id(tgt_mfact_ov.type_expr.type_id)
+                        comp_m_ov = next((m for m in dt_m_ov.members if m.name == mem_ms_ov), None) if dt_m_ov is not None else None
+                        if comp_m_ov is None:
+                            for _ag_m_ov, anc_m_ov in builder.derived_type_ancestors(tgt_mfact_ov.type_expr.type_id, ov_guard):
+                                comp_m_ov = next((m for m in anc_m_ov.members if m.name == mem_ms_ov), None)
+                                if comp_m_ov is not None:
+                                    break
+                        if comp_m_ov is not None:
+                            cdecls_m_ov = builder.bound_declarations(comp_m_ov.entity_id)
+                            if cdecls_m_ov:
+                                a_decls = cdecls_m_ov
                 a_role = next(
                     (
                         rc.value for ad in a_decls for rc in ad.role.cases
@@ -1725,12 +2010,55 @@ class OperationPlanPass(Pass):
                     ),
                     None,
                 )
-                a_is_desc = bool(
-                    (a_role and (a_role.allocatable or a_role.pointer or a_role.polymorphic))
-                    or isinstance(a_type, UnlimitedPolymorphicTypeExpr)
-                    or (isinstance(a_type, DerivedTypeExpr) and a_type.polymorphic)
-                    or (formal_s is not None and formal_s.representation is PassingKind.DESCRIPTOR and isinstance(a_type, DerivedTypeExpr) and a_type.polymorphic)
+                a_par_ov = bool(a_syn_ov is not None and source_scalar_bool(a_syn_ov, "parenthesized", False))
+                a_bref_is_data_ov = bool(
+                    a_bref is not None
+                    and any(tc.value.kind is EntityKind.DATA for tc in a_bref.targets.cases)
+                    and not (a_role is not None and (a_role.entity_kind is EntityKind.PROCEDURE or a_role.external))
                 )
+                a_is_call_ov = (
+                    (a_tag_ov == "FunctionCall" and not a_bref_is_data_ov)
+                    or (act_nid is not None and builder.call_override(act_nid) is not None)
+                )
+                a_definable_ov = bool(
+                    a_bref is not None
+                    and not a_is_call_ov
+                    and not a_par_ov
+                    and not (
+                        a_role is not None
+                        and (
+                            a_role.parameter
+                            or (a_role.intent is IntentMode.IN and not a_role.pointer)
+                        )
+                    )
+                )
+                has_elem_via_subs = bool(
+                    ov.called_via_subscripts
+                    and act_nid == ov.passed_obj_node
+                    and all(":" not in sg for _si, sgs in ov.called_via_subscripts for sg in sgs)
+                )
+                if has_elem_via_subs:
+                    a_rank = 0
+                    act_via_tag = (
+                        str(builder.source_node(act_nid).node_id.structural_path[1])
+                        if act_nid is not None and builder.has_source_node(act_nid)
+                        and len(builder.source_node(act_nid).node_id.structural_path) > 1
+                        else ""
+                    )
+                    base_arr_indexed = any(si == 0 for si, _ in ov.called_via_subscripts) and act_via_tag == "Identifier"
+                    a_is_desc = bool(
+                        (not base_arr_indexed and a_role and (a_role.allocatable or a_role.pointer or a_role.polymorphic))
+                        or isinstance(a_type, UnlimitedPolymorphicTypeExpr)
+                        or (isinstance(a_type, DerivedTypeExpr) and a_type.polymorphic)
+                        or (formal_s is not None and formal_s.representation is PassingKind.DESCRIPTOR and isinstance(a_type, DerivedTypeExpr) and a_type.polymorphic)
+                    )
+                else:
+                    a_is_desc = bool(
+                        (a_role and (a_role.allocatable or a_role.pointer or a_role.polymorphic))
+                        or isinstance(a_type, UnlimitedPolymorphicTypeExpr)
+                        or (isinstance(a_type, DerivedTypeExpr) and a_type.polymorphic)
+                        or (formal_s is not None and formal_s.representation is PassingKind.DESCRIPTOR and isinstance(a_type, DerivedTypeExpr) and a_type.polymorphic)
+                    )
                 d_decls = builder.bound_declarations(d_ent) if isinstance(d_ent, EntityID) else ()
                 if (
                     any(
@@ -1752,7 +2080,16 @@ class OperationPlanPass(Pass):
                     ),
                     None,
                 )
-                d_rank = len(d_shape.dimensions) if isinstance(d_shape, ShapeSpec) else 0
+                ov_iface_dims_r = (
+                    ov.iface_proc.param_dims.get(ov_formal_names[pos], ())
+                    if (ov.iface_proc is not None and pos < len(ov_formal_names))
+                    else ()
+                )
+                d_rank = (
+                    len(d_shape.dimensions)
+                    if isinstance(d_shape, ShapeSpec)
+                    else (len(ov_iface_dims_r) if ov_iface_dims_r else 0)
+                )
                 ov_bind = ActualBinding(
                     act_nid if act_nid is not None else AbsentActual(),
                     d_ent,
@@ -1778,7 +2115,7 @@ class OperationPlanPass(Pass):
                     dummy_rank=d_rank,
                     actual_rank=a_rank,
                     dummy_intent=d_intent,
-                    actual_is_definable=a_bref is not None,
+                    actual_is_definable=a_definable_ov,
                     actual_is_noncontiguous=False,
                     actual_is_descriptor=a_is_desc,
                     actual_is_char_array=bool(
@@ -1802,18 +2139,90 @@ class OperationPlanPass(Pass):
                         kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(ov_call_id,),
                     )
                 )
-            if ov_proc is not None and ov.target_unit is not None and ov.target_unit.proc_entity_id is not None:
-                ov_target: BoundProcedureTarget | ExternalContract | StatementFunctionTarget = BoundProcedureTarget(
-                    ov.target_unit.proc_entity_id, ov_proc.plan_id
+            ov_target: BoundProcedureTarget | ExternalContract
+            ov_deps: tuple[PlanID, ...]
+            if ov.ppc_member is not None:
+                ov_target = ExternalContract(
+                    LinkageKind.INTERNAL,
+                    ov.ppc_member.name,
+                    ov.ppc_member.entity_id,
+                    iface_param_names=tuple(ov_formal_names),
+                    iface_result_dims=ov.iface_proc.result_dims if ov.iface_proc is not None else (),
                 )
-                ov_result: ProcedureResult = next(
+                if ov_proc is not None and ov.target_unit is not None:
+                    ov_result = next(
+                        (
+                            rc.value for rc in ov_proc.result.cases
+                            if arena.satisfiable(arena.and_(ov_guard, rc.guard)) is not Proof.NO
+                        ),
+                        NoResult(),
+                    )
+                    ov_deps = (ov_proc.plan_id,)
+                elif ov.iface_proc is not None and ov.iface_proc.return_type:
+                    ip_rt = interface_type_str_to_expr(
+                        ov.iface_proc.return_type,
+                        builder=builder,
+                        scope_id=ov.iface_proc.scope_id,
+                        guard=ov_guard,
+                    )
+                    if ip_rt is not None:
+                        ip_rt_gv = make_guarded_value(
+                            arena, ov_guard, (GuardedCase(ov_guard, ip_rt, (ov_node.origin,)),),
+                            kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(ov_call_id,),
+                        )
+                        ip_rk = (
+                            ResultKind.ARRAY_BUFFER
+                            if ov.iface_proc.result_dims
+                            else ResultKind.CHARACTER_BUFFER
+                            if isinstance(ip_rt, IntrinsicTypeExpr) and ip_rt.category is IntrinsicCategory.CHARACTER
+                            else ResultKind.VALUE
+                        )
+                        ip_res_attrs = {a.upper() for a in ov.iface_proc.result_attrs}
+                        ov_result = ResultProtocol(
+                            ip_rk,
+                            ov.ppc_member.entity_id,
+                            ip_rt_gv,
+                            (),
+                            is_allocatable="ALLOCATABLE" in ip_res_attrs,
+                            is_pointer="POINTER" in ip_res_attrs,
+                        )
+                    else:
+                        ov_result = NoResult()
+                    ov_deps = ()
+                elif ov.node_id == ov.ppc_expr_node and ov_node.node_id.structural_path[1] == "MemberArrayRef":
+                    solved_ppc_f = builder.solved_expr(ov.node_id)
+                    ppc_rt = solved_ppc_f.type_expr if solved_ppc_f is not None else None
+                    if ppc_rt is not None:
+                        ppc_rt_gv = make_guarded_value(
+                            arena, ov_guard, (GuardedCase(ov_guard, ppc_rt, (ov_node.origin,)),),
+                            kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(ov_call_id,),
+                        )
+                        ppc_rk = (
+                            ResultKind.CHARACTER_BUFFER
+                            if isinstance(ppc_rt, IntrinsicTypeExpr) and ppc_rt.category is IntrinsicCategory.CHARACTER
+                            else ResultKind.VALUE
+                        )
+                        ov_result = ResultProtocol(ppc_rk, ov.ppc_member.entity_id, ppc_rt_gv, ())
+                    else:
+                        ov_result = NoResult()
+                    ov_deps = ()
+                else:
+                    ov_result = NoResult()
+                    ov_deps = ()
+            elif ov_proc is not None and ov.target_unit is not None and (ov_entry_eid is not None or ov.target_unit.proc_entity_id is not None):
+                ov_proc_eid = ov_entry_eid if ov_entry_eid is not None else ov.target_unit.proc_entity_id
+                assert ov_proc_eid is not None
+                ov_target = BoundProcedureTarget(
+                    ov_proc_eid, ov_proc.plan_id
+                )
+                ov_result = next(
                     (
                         rc.value for rc in ov_proc.result.cases
                         if arena.satisfiable(arena.and_(ov_guard, rc.guard)) is not Proof.NO
                     ),
                     NoResult(),
                 )
-                ov_deps: tuple[PlanID, ...] = (ov_proc.plan_id,)
+                ov_deps = (ov_proc.plan_id,)
             else:
                 ov_abi = (
                     ov.iface_proc.bind_c_name
@@ -1824,8 +2233,44 @@ class OperationPlanPass(Pass):
                 )
                 ov_target = ExternalContract(LinkageKind.FORTRAN_ABI, ov_abi, NoKnownProcedure())
                 ov_result = NoResult()
+                if ov.iface_proc is not None and ov.iface_proc.return_type:
+                    dt_rt = interface_type_str_to_expr(
+                        ov.iface_proc.return_type,
+                        builder=builder,
+                        scope_id=ov.iface_proc.scope_id,
+                        guard=ov_guard,
+                    )
+                    if dt_rt is not None:
+                        dt_rt_gv = make_guarded_value(
+                            arena, ov_guard, (GuardedCase(ov_guard, dt_rt, (ov_node.origin,)),),
+                            kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(ov_call_id,),
+                        )
+                        dt_rk = (
+                            ResultKind.ARRAY_BUFFER
+                            if ov.iface_proc.result_dims
+                            else ResultKind.CHARACTER_BUFFER
+                            if isinstance(dt_rt, IntrinsicTypeExpr) and dt_rt.category is IntrinsicCategory.CHARACTER
+                            else ResultKind.VALUE
+                        )
+                        dt_res_attrs = {a.upper() for a in ov.iface_proc.result_attrs}
+                        ov_result = ResultProtocol(
+                            dt_rk,
+                            EntityID(EntityKind.PROCEDURE, ov.iface_proc.scope_id, ov.node_id, 0),
+                            dt_rt_gv,
+                            (),
+                            is_allocatable="ALLOCATABLE" in dt_res_attrs,
+                            is_pointer="POINTER" in dt_res_attrs,
+                        )
                 ov_deps = ()
             ov_dispatch = DispatchKind.DYNAMIC if ov.is_dynamic else DispatchKind.DIRECT
+            ov_is_elem = bool(
+                ((ov_proc is not None and ov_proc.is_elemental) or (ov.iface_proc is not None and ov.iface_proc.is_elemental))
+                and any(
+                    c.value.actual_rank > c.value.dummy_rank
+                    for g in ov_slots
+                    for c in g.cases
+                )
+            )
             ov_variant = CallVariant(
                 ov_target,
                 tuple(ov_bindings),
@@ -1835,7 +2280,8 @@ class OperationPlanPass(Pass):
                 ov_dispatch,
                 ov_deps,
                 NormalContinuation(),
-                is_elemental_call=False,
+                is_elemental_call=ov_is_elem,
+                dynamic_binding_name=ov.binding.name.lower() if ov.binding is not None and ov.binding.name else "",
             )
             ov_plan = CallPlan(
                 ov_call_id,
@@ -1845,6 +2291,7 @@ class OperationPlanPass(Pass):
                     kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(ov_call_id,),
                 ),
                 tuple(ov_slots),
+                called_via_subscripts=ov.called_via_subscripts,
             )
             pending_call_plans.append((ov_call_id, ov_plan, ov.node_id))
 

@@ -167,6 +167,19 @@ struct scalar_ptr {
         owned_ = false;
     }
 
+    // Fixed-length CHARACTER scalar pointers keep their declared length
+    // and replace only the target data address (mirroring fstring_view::bind_address).
+    template<typename U>
+    void bind_address(const scalar_ptr<U>& other) {
+        ptr_ = other.ptr_ ? reinterpret_cast<T*>(const_cast<char*>(other.ptr_->data())) : nullptr;
+        owned_ = false;
+    }
+    template<typename A, std::enable_if_t<!is_scalar_ptr<std::decay_t<A>>::value, int> = 0>
+    void bind_address(const A& t) {
+        ptr_ = t.data() ? reinterpret_cast<T*>(const_cast<char*>(t.data())) : nullptr;
+        owned_ = false;
+    }
+
     // Intrinsic assignment to the target: e = value.  An unallocated
     // descriptor is allocated by the assignment (F2018 10.2.1.3 — the
     // standard's rule for an allocatable variable, which is why

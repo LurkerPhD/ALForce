@@ -1396,7 +1396,7 @@ public:
     // DECLARATION's attribute, so a type that offers only ``resize`` cannot
     // serve both (`character(len=5), pointer :: c` → "no member named
     // 'resize_ptr'").
-    int resize_ptr();
+    int resize_ptr(size_t n = 0);
     // DEALLOCATE(p): release only what this pointer allocated; an
     // association to somebody else's target is left untouched (a
     // DEALLOCATE of it is not conforming).
@@ -2510,6 +2510,10 @@ inline size_t char_array_elem_len(const std::string& s) { return s.size(); }
 // descriptor; the element length is the size the ALLOCATE recorded in it.
 template <size_t N, int Rank>
 inline size_t char_array_elem_len(const fortran_array<fstring<N>, Rank>& d) {
+    if constexpr (N > 0) {
+        const ptrdiff_t sp = d.elem_len_bytes();
+        return sp > 0 ? static_cast<size_t>(sp) : N;
+    }
     return static_cast<size_t>(d.elem_len_bytes());
 }
 
@@ -3221,6 +3225,12 @@ public:
         return *this;
     }
 
+    template<typename S>
+    fortran_char& operator=(const substr_proxy<S>& rhs) {
+        assign(rhs.data(), rhs.size());
+        return *this;
+    }
+
     // ── Substring assignment: s(lo:hi) = src ──
 
     void write_substr(size_t lo, size_t hi, const char* src, size_t src_len) {
@@ -3345,6 +3355,22 @@ public:
     }
     bool operator!=(const fstring_view& rhs) const { return !(*this == rhs); }
 
+    template<typename S>
+    bool operator==(const substr_proxy<S>& rhs) const {
+        return fortran_str_compare(data() ? data() : "", len_,
+                                   rhs.data(), rhs.size()) == 0;
+    }
+    template<typename S>
+    bool operator!=(const substr_proxy<S>& rhs) const { return !(*this == rhs); }
+    template<typename S>
+    friend bool operator==(const substr_proxy<S>& lhs, const fortran_char& rhs) {
+        return rhs == lhs;
+    }
+    template<typename S>
+    friend bool operator!=(const substr_proxy<S>& lhs, const fortran_char& rhs) {
+        return !(rhs == lhs);
+    }
+
     // ── Concatenation: s1 // s2 ──
     // The std::string operands need explicit overloads.  <string>'s own
     // operator+(const char*, const std::string&) is a TEMPLATE, and template
@@ -3450,11 +3476,12 @@ inline int fstring_view::resize(size_t n) {
 // ALLOCATE(CHARACTER(LEN*) :: p) where p is a POINTER: the previous target
 // stays allocated (F2018 9.7.1), so unlike ``resize`` above this neither
 // reports the already-allocated condition nor releases the old bytes.
-inline int fstring_view::resize_ptr() {
-    const size_t n = len_ ? len_ : 1;
-    char* fresh = static_cast<char*>(std::malloc(n));
+inline int fstring_view::resize_ptr(size_t n) {
+    if (n > 0) len_ = n;
+    const size_t sz = len_ ? len_ : 1;
+    char* fresh = static_cast<char*>(std::malloc(sz));
     if (!fresh) return 1;
-    std::memset(fresh, ' ', n);
+    std::memset(fresh, ' ', sz);
     data_ = fresh; owned_ = fresh;
     return 0;
 }
@@ -4000,6 +4027,12 @@ template<typename S> inline size_t _slen(const substr_proxy<S>& s) {
 }
 template<typename S> inline const char* _sptr(const substr_proxy<S>& s) {
     return s.data();
+}
+template<typename S> inline size_t _slen(const scalar_ptr<S>& s) {
+    return s.ptr_ ? _slen(*s.ptr_) : 0;
+}
+template<typename S> inline const char* _sptr(const scalar_ptr<S>& s) {
+    return s.ptr_ ? _sptr(*s.ptr_) : "";
 }
 
 // Space-padded CHARACTER relational comparisons for unpadded C++ string expressions
@@ -5483,6 +5516,8 @@ inline std::string _concat_operand(const X& x) {
         return std::string(1, x);
     } else if constexpr (_is_substr_proxy_v<X>) {
         return x.str();
+    } else if constexpr (is_scalar_ptr<std::decay_t<X>>::value) {
+        return x.ptr_ ? _concat_operand(*x.ptr_) : std::string();
     } else if constexpr (_has_data_and_size<std::decay_t<X>>::value) {
         return std::string(x.data(), x.size());
     } else {

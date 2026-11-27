@@ -51,6 +51,7 @@ from src.hir.semantic_values import (
     CoverageInput,
     CoverageState,
     EntityID,
+    EntityKind,
     ExplicitCharacterLength,
     ExplicitKind,
     FileID,
@@ -1050,6 +1051,13 @@ class CollectedEntryRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class ProcedureActualType:
+    """Lightweight marker used only during generic/TBP overload matching for procedure actuals."""
+
+    name: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class CollectedInterfaceProcedure:
     """One explicit or abstract procedure signature inside an InterfaceBlock."""
 
@@ -1071,6 +1079,8 @@ class CollectedInterfaceProcedure:
     guard: GuardID
     is_bind_c: bool = False
     result_dims: tuple[str, ...] = ()
+    result_attrs: tuple[str, ...] = ()
+    is_elemental: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1100,6 +1110,8 @@ class CollectedTypeMemberRecord:
     nopass: bool = False
     pass_arg: str = ""
     char_len_deferred: bool = False
+    is_procedure: bool = False
+    procedure_interface: str = ""
     origin: OriginID | None = None
 
 
@@ -1609,6 +1621,68 @@ class ResolvedCallOverride:
     arg_nodes: tuple[NodeID, ...]
     keyword_args: tuple[tuple[str | None, NodeID], ...] = ()
     is_dynamic: bool = False
+    ppc_member: CollectedTypeMemberRecord | None = None
+    ppc_expr_node: NodeID | None = None
+    called_via_subscripts: tuple[tuple[int, tuple[tuple[str, ...], ...]], ...] = ()
+    specific_name: str = ""
+
+
+def extract_call_via_step_subscripts_from_tokens(
+    tokens: Sequence[str],
+) -> tuple[tuple[int, tuple[tuple[str, ...], ...]], ...]:
+    """Recover per-step subscript token tuples from a CALL statement's tokens."""
+    n = len(tokens)
+    i = 0
+    if i < n and tokens[i].isdigit():
+        i += 1
+    while i < n and tokens[i].lower() != "call":
+        i += 1
+    if i >= n:
+        return ()
+    i += 1
+    steps: list[tuple[int, tuple[tuple[str, ...], ...] | None]] = []
+    step_idx = 0
+    while i < n:
+        tok = tokens[i]
+        if not (tok[0].isalpha() or tok[0] == "_"):
+            break
+        i += 1
+        subs: tuple[tuple[str, ...], ...] | None = None
+        if i < n and tokens[i] == "(":
+            depth = 1
+            j = i + 1
+            groups: list[tuple[str, ...]] = []
+            cur: list[str] = []
+            while j < n and depth > 0:
+                tj = tokens[j]
+                if tj == "(":
+                    depth += 1
+                    cur.append(tj)
+                elif tj == ")":
+                    depth -= 1
+                    if depth == 0:
+                        groups.append(tuple(cur))
+                        break
+                    cur.append(tj)
+                elif tj == "," and depth == 1:
+                    groups.append(tuple(cur))
+                    cur = []
+                else:
+                    cur.append(tj)
+                j += 1
+            if depth != 0:
+                break
+            subs = tuple(g for g in groups if g)
+            i = j + 1
+        steps.append((step_idx, subs))
+        if i < n and tokens[i] == "%":
+            i += 1
+            step_idx += 1
+            continue
+        break
+    if len(steps) < 2:
+        return ()
+    return tuple((s_i, subs) for s_i, subs in steps[:-1] if subs)
 
 
 @dataclass(slots=True)
@@ -2742,36 +2816,40 @@ class SemanticBuilder:
                 else ""
             )
             for sp_name in (*irec.module_procedures, *irec.procedures):
-                if sp_name in seen_names:
+                if (irec.scope_id, sp_name) in seen_names:
                     continue
-                seen_names.add(sp_name)
+                seen_names.add((irec.scope_id, sp_name))
                 target_unit: CollectedUnitRecord | None = None
                 target_entry: CollectedEntryRecord | None = None
-                res = self.resolve_name_in_scope(scope_id, sp_name, guard)
-                for rc in res.cases:
-                    if rc.entity_id in units_by_eid:
-                        target_unit = units_by_eid[rc.entity_id]
-                        break
-                    if rc.entity_id in entries_by_eid:
-                        target_unit, target_entry = entries_by_eid[rc.entity_id]
-                        break
-                if target_unit is None and irec_mod_name:
-                    target_unit = mod_procs_by_mod_and_name.get((irec_mod_name, sp_name.lower()))
+                if irec.scope_id != scope_id:
+                    if irec_mod_name:
+                        target_unit = mod_procs_by_mod_and_name.get((irec_mod_name, sp_name.lower()))
+                    if target_unit is None:
+                        res_def = self.resolve_name_in_scope(irec.scope_id, sp_name, guard)
+                        for rc in res_def.cases:
+                            if rc.entity_id in units_by_eid:
+                                target_unit = units_by_eid[rc.entity_id]
+                                break
+                            if rc.entity_id in entries_by_eid:
+                                target_unit, target_entry = entries_by_eid[rc.entity_id]
+                                break
+                    if target_unit is None:
+                        target_unit = self.resolve_procedure_unit(irec.scope_id, sp_name)
                 if target_unit is None:
-                    target_unit = self.resolve_procedure_unit(scope_id, sp_name)
-                if target_unit is None and sp_name in entries_by_name:
-                    target_unit, target_entry = entries_by_name[sp_name]
-                if target_unit is None and irec.scope_id != scope_id:
-                    res_def = self.resolve_name_in_scope(irec.scope_id, sp_name, guard)
-                    for rc in res_def.cases:
+                    res = self.resolve_name_in_scope(scope_id, sp_name, guard)
+                    for rc in res.cases:
                         if rc.entity_id in units_by_eid:
                             target_unit = units_by_eid[rc.entity_id]
                             break
                         if rc.entity_id in entries_by_eid:
                             target_unit, target_entry = entries_by_eid[rc.entity_id]
                             break
-                    if target_unit is None:
-                        target_unit = self.resolve_procedure_unit(irec.scope_id, sp_name)
+                if target_unit is None and irec_mod_name:
+                    target_unit = mod_procs_by_mod_and_name.get((irec_mod_name, sp_name.lower()))
+                if target_unit is None:
+                    target_unit = self.resolve_procedure_unit(scope_id, sp_name)
+                if target_unit is None and sp_name in entries_by_name:
+                    target_unit, target_entry = entries_by_name[sp_name]
                 iface_proc = (
                     entry_by_name.get(sp_name)
                     or self.find_interface_proc(scope_id, sp_name)
@@ -2780,7 +2858,11 @@ class SemanticBuilder:
                 if target_unit is not None or iface_proc is not None:
                     candidates.append((sp_name, target_unit, iface_proc, target_entry))
 
-        def _types_match(act_t: TypeExpr | None, dum_t: TypeExpr | None) -> bool:
+        def _types_match(act_t: object, dum_t: TypeExpr | None, dum_is_proc: bool = False) -> bool:
+            if isinstance(act_t, ProcedureActualType):
+                return dum_is_proc
+            if dum_is_proc:
+                return False
             if act_t is None or dum_t is None:
                 return True
             if isinstance(dum_t, UnlimitedPolymorphicTypeExpr):
@@ -2818,7 +2900,9 @@ class SemanticBuilder:
                 dnames = list(e_rec.dummy_names if e_rec is not None else u_rec.dummy_names)
                 d_opt: dict[str, bool] = {}
                 d_type: dict[str, TypeExpr | None] = {}
+                d_types_all: dict[str, list[TypeExpr | None]] = {}
                 d_rank: dict[str, int] = {}
+                d_proc: dict[str, bool] = {}
                 for dn in dnames:
                     arms = decls_by_key.get((u_rec.unit_scope, dn), ())
                     bds = self._bound_declarations.get(arms[0].entity_id, ()) if arms else ()
@@ -2827,13 +2911,28 @@ class SemanticBuilder:
                         if bds
                         else any(a.is_optional for a in arms)
                     )
+                    d_proc[dn] = (
+                        any(rc.value.entity_kind is EntityKind.PROCEDURE or rc.value.external for rc in bds[0].role.cases)
+                        if bds
+                        else any(a.is_procedure or a.is_external for a in arms)
+                    )
                     dt: TypeExpr | None = None
+                    dt_cands: list[TypeExpr | None] = []
                     if bds and bds[0].type.cases:
-                        dt = bds[0].type.cases[0].value
+                        dt_cands = [
+                            c.value for c in bds[0].type.cases
+                            if self._arena.satisfiable(self._arena.and_(guard, c.guard)) is not Proof.NO
+                        ]
+                        dt = dt_cands[0] if dt_cands else bds[0].type.cases[0].value
                     elif arms and entity_type_gvs and arms[0].entity_id in entity_type_gvs:
                         gv = entity_type_gvs[arms[0].entity_id]
                         if gv.cases:
-                            dt = gv.cases[0].value  # type: ignore[assignment]
+                            dt_cands = [
+                                c.value  # type: ignore[misc]
+                                for c in gv.cases
+                                if self._arena.satisfiable(self._arena.and_(guard, c.guard)) is not Proof.NO
+                            ]
+                            dt = dt_cands[0] if dt_cands else gv.cases[0].value  # type: ignore[assignment]
                     elif arms:
                         raw_vt = arms[0].var_type
                         if arms[0].kind_value > 0 and "(" not in raw_vt:
@@ -2844,7 +2943,11 @@ class SemanticBuilder:
                             raw_vt, arms[0].char_len_value,
                             builder=self, scope_id=u_rec.unit_scope, guard=guard,
                         )
+                        dt_cands = [dt]
+                    else:
+                        dt_cands = [None]
                     d_type[dn] = dt
+                    d_types_all[dn] = dt_cands or [dt]
                     dr = 0
                     if bds and bds[0].shape.cases and hasattr(bds[0].shape.cases[0].value, "dimensions"):
                         dr = len(bds[0].shape.cases[0].value.dimensions)
@@ -2863,6 +2966,13 @@ class SemanticBuilder:
                     continue
                 dnames = list(i_proc.param_names)
                 d_opt = {dn: "OPTIONAL" in i_proc.param_attrs.get(dn, ()) for dn in dnames}
+                d_proc = {
+                    dn: (
+                        "EXTERNAL" in i_proc.param_attrs.get(dn, ())
+                        or any(pa.upper().startswith("PROCEDURE") for pa in i_proc.param_attrs.get(dn, ()))
+                    )
+                    for dn in dnames
+                }
                 d_type = {
                     dn: interface_type_str_to_expr(
                         i_proc.param_types.get(dn, ""),
@@ -2880,7 +2990,7 @@ class SemanticBuilder:
 
             if len(actual_facts) > len(dnames):
                 continue
-            matched: dict[str, tuple[TypeExpr | None, int]] = {}
+            matched: dict[str, tuple[object, int]] = {}
             pos = 0
             ok = True
             for kw, act_t, act_r in actual_facts:
@@ -2897,7 +3007,8 @@ class SemanticBuilder:
                     dn = dnames[pos]
                     pos += 1
                 matched[dn] = (act_t, act_r)
-                if not _types_match(act_t, d_type[dn]):
+                dt_cands_dn = d_types_all[dn] if u_rec is not None else [d_type[dn]]
+                if not any(_types_match(act_t, cand_dt, d_proc.get(dn, False)) for cand_dt in dt_cands_dn):
                     ok = False
                     break
                 if act_r != d_rank[dn] and not (is_elem and d_rank[dn] == 0 and act_r > 0):

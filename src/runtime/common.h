@@ -2161,6 +2161,18 @@ inline void c_f_pointer(void* cptr, ptr_array<T>& fptr, std::initializer_list<in
     fptr.assign(first, first + n);
 }
 
+template<typename T, typename ShapeArr,
+         std::enable_if_t<std::is_integral_v<typename std::decay_t<ShapeArr>::value_type>, int> = 0>
+inline void c_f_pointer(void* cptr, ptr_array<T>& fptr, const ShapeArr& shape) {
+    std::size_t n = 1;
+    for (ptrdiff_t d = 0; d < shape.size(); ++d) {
+        auto v = shape(static_cast<int>(d + 1));
+        n *= static_cast<std::size_t>(v < 0 ? 0 : v);
+    }
+    T* first = static_cast<T*>(cptr);
+    fptr.assign(first, first + n);
+}
+
 template<typename T>
 inline void c_f_pointer(void* cptr, ptr_array<T>& fptr) {
     T* first = static_cast<T*>(cptr);
@@ -2647,6 +2659,11 @@ inline arr<E, 1> make_array_result(const std::string& bits, const M& mold,
 }  // namespace tr_detail
 
 // ── (1) the BYTES SOURCE denotes ──────────────────────────────
+
+inline std::string transfer_bits(std::nullptr_t) {
+    void* p = nullptr;
+    return std::string(reinterpret_cast<const char*>(&p), sizeof(p));
+}
 
 // A CHARACTER VALUE: its characters.  ``fstring<N>``, the runtime-length
 // ``fstring_view``/``fstring_dyn``, a substring proxy and the deferred-length

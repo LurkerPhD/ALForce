@@ -294,6 +294,7 @@ struct poly_type {
     // larger extensions (F2018 7.3.2.2).
     bool (*finalize_array)(void*, const ptrdiff_t*, const ptrdiff_t*, int,
                            size_t);
+    void (*reset)(void*);
 };
 
 // A value's storage: the element type is the TAG's declared one, so an
@@ -355,6 +356,18 @@ inline void* poly_create_scalar() {
     }
 }
 
+template<typename T>
+inline void poly_reset_scalar(void* p) {
+    using E = typename poly_elem<T>::type;
+    if constexpr (!std::is_same_v<E, char>
+                  && std::is_default_constructible_v<E>
+                  && std::is_copy_assignable_v<E>) {
+        *static_cast<E*>(p) = E{};
+    } else {
+        (void)p;
+    }
+}
+
 // A NATIVE compiler's type_info in the descriptor's second word.  See the
 // header comment: null is "no dynamic type", ours is a valid token, anything
 // else is foreign and must not be interpreted.
@@ -395,6 +408,8 @@ inline const poly_type* poly_tag_scalar() {
         &poly_create_scalar<T>,
         nullptr, 0,
         nullptr,
+        nullptr,
+        &poly_reset_scalar<T>,
     };
     return &tag;
 }
@@ -492,6 +507,7 @@ inline const poly_type* poly_tag_derived() {
         bt, nb,
         poly_final_scalar<T>(),
         poly_final_array<T>(),
+        &poly_reset_scalar<T>,
     };
     return &tag;
 }
@@ -1658,8 +1674,13 @@ struct poly_array {
     // same walk ``flat_elem`` performs, so a strided association finalizes
     // the elements it designates and no others.
     bool finalize_by_tag() {
+        if (!owns) return false;
+        return finalize_elements();
+    }
+
+    bool finalize_elements() {
         const poly_type* tag = type;   // the OBJECT's dynamic type
-        if (_data == nullptr || !owns || tag == nullptr
+        if (_data == nullptr || tag == nullptr
                 || tag->category != poly_derived) {
             return false;
         }
@@ -1699,6 +1720,20 @@ struct poly_array {
         const size_t n = count_of_shape();
         for (size_t i = 0; i < n; ++i) tag->finalize_scalar(base + i * st);
         return true;
+    }
+
+    void reset_elements() {
+        const poly_type* tag = type;
+        if (tag == nullptr) {
+            if constexpr (!std::is_void_v<T>) {
+                tag = tag_of<T>();
+            }
+        }
+        if (_data == nullptr || tag == nullptr || tag->reset == nullptr) return;
+        const size_t st = stride() * static_cast<size_t>(_stride);
+        char* base = static_cast<char*>(_data);
+        const size_t n = count_of_shape();
+        for (size_t i = 0; i < n; ++i) tag->reset(base + i * st);
     }
 
     void deallocate() {
@@ -1785,8 +1820,9 @@ struct poly_array {
 
     // Intrinsic assignment / ALLOCATE(..., SOURCE=) from the SAME
     // polymorphic shape: deep copy; tag and shape follow the source.
-    void assign_poly(const poly_array& rhs) {
-        if (this == &rhs) return;
+    template<typename U>
+    void assign_poly(const poly_array<N, U>& rhs) {
+        if (reinterpret_cast<const void*>(this) == reinterpret_cast<const void*>(&rhs)) return;
         if (rhs._data == nullptr || rhs.type == nullptr) {
             deallocate();
             return;
@@ -1798,12 +1834,19 @@ struct poly_array {
         _data = fresh;
         type = rhs.type;
         len = rhs.len;
+        if constexpr (N == 0) _rank = rhs._rank;
         for (int d = 0; d < _nd(); ++d) {
             _ext[d] = rhs._ext[d];
             _lb[d] = rhs._lb[d];
         }
         has_lower = rhs.has_lower;
         owns = true;
+    }
+
+    poly_array clone() const {
+        poly_array r;
+        r.assign_poly(*this);
+        return r;
     }
 
     poly_array& operator=(const poly_array& rhs) {
@@ -2493,6 +2536,13 @@ struct poly_array {
         return p;
     }
 
+    template<typename... A,
+             std::enable_if_t<sizeof...(A) == N
+                              && (std::is_same_v<std::decay_t<A>, all_bound> && ...), int> = 0>
+    const poly_array<N, T>& operator()(A...) const {
+        return *this;
+    }
+
     // ``ALLOCATE(v(dims), SOURCE=p)`` where *p* is a polymorphic scalar
     // descriptor (``class(t)`` or ``class(*)``): resize storage for *p*'s
     // dynamic type and clone *p*'s dynamic value into each element.
@@ -2527,6 +2577,31 @@ struct poly_array {
                 std::memcpy(base + i * st, src.data, t_src->size);
             }
         }
+    }
+
+    template<typename A>
+    int resize_like(const A& a) {
+        const auto& av = poly_arr_of(a);
+        if (_data != nullptr && type != nullptr && owns) {
+            type->destroy_array(_data);
+        }
+        _data = nullptr;
+        _stride = 1;
+        const int nd = N > 0 ? N : static_cast<int>(_f2c_array_rank(av));
+        if (N == 0) _rank = nd;
+        for (int d = 0; d < nd; ++d) {
+            _ext[d] = static_cast<ptrdiff_t>(av.extent(d));
+            _lb[d] = static_cast<ptrdiff_t>(av.lbound(d));
+        }
+        if constexpr (N == 0) {
+            for (int d = nd; d < f2c_max_rank; ++d) { _ext[d] = 0; _lb[d] = 1; }
+        }
+        has_lower = true;
+        if (type != nullptr) {
+            _data = type->alloc_array(bytes());
+            owns = true;
+        }
+        return 0;
     }
 };
 
@@ -2772,6 +2847,48 @@ inline void poly_move_alloc(poly_array<N, T>& from, poly_array<N, T>& to) {
     to.owns = true;
     from.owns = false;          // the storage now belongs to TO
     from.deallocate();
+}
+
+// Dynamic-type F2018 finalization dispatchers for polymorphic descriptors.
+inline void poly_finalize(poly& p) {
+    if (p.data != nullptr && p.type != nullptr && p.type->finalize_scalar != nullptr) {
+        p.type->finalize_scalar(p.data);
+    }
+}
+
+template<typename T>
+inline void poly_finalize(class_desc<T>& d) {
+    if (d.data == nullptr) return;
+    const poly_type* t = d.type_info != nullptr ? d.type_info : tag_of<T>();
+    if (t != nullptr && t->finalize_scalar != nullptr) {
+        t->finalize_scalar(d.data);
+    }
+}
+
+template<int N, typename T>
+inline void poly_finalize(poly_array<N, T>& a) {
+    a.finalize_elements();
+}
+
+inline void poly_reset_default(poly& p) {
+    if (p.data == nullptr || p.type == nullptr) return;
+    if (p.type->reset != nullptr) {
+        p.type->reset(p.data);
+    }
+}
+
+template<typename T>
+inline void poly_reset_default(class_desc<T>& d) {
+    if (d.data == nullptr) return;
+    const poly_type* t = d.type_info != nullptr ? d.type_info : tag_of<T>();
+    if (t != nullptr && t->reset != nullptr) {
+        t->reset(d.data);
+    }
+}
+
+template<int N, typename T>
+inline void poly_reset_default(poly_array<N, T>& a) {
+    a.reset_elements();
 }
 
 // MOVE_ALLOC(FROM, TO) with a CONCRETE array source and an unlimited-

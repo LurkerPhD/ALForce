@@ -354,6 +354,9 @@ class BoundProgram:
             raise MissingBoundRecord(type_id)
         return found
 
+    def has_type_layout(self, type_id: TypeID) -> bool:
+        return type_id in self._layout_map
+
     def storage_plan(self, storage_id: StorageID) -> StoragePlan:
         found = self._storage_map.get(storage_id)
         if found is None:

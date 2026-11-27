@@ -12,6 +12,9 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from src.cpp_ir.cpp_types import (
     CppType, CppArrayType,
+    CppNamedType,
+    CppPointerType,
+    CppTemplateType, KIND_CLASS_DESC, KIND_POLY,
     CppStringType, is_void_cpp_type,
     is_auto_cpp_type,
     is_scalar_descriptor_type,
@@ -2188,9 +2191,39 @@ def emit_header(tu: CppTranslationUnit) -> str:
             lines.append(f"    {fds}")
         lines.append("} // extern \"C\"")
         lines.append("")
+    struct_names = {sd.name for sd in tu.struct_defs}
+
+    def _type_names_struct(tp: Optional[CppType]) -> bool:
+        if tp is None or not struct_names:
+            return False
+        if isinstance(tp, CppNamedType):
+            return tp.name in struct_names
+        if isinstance(tp, (CppPointerType, CppReferenceType)):
+            return _type_names_struct(tp.pointee_type)
+        if isinstance(tp, CppArrayType):
+            return _type_names_struct(tp.element_type)
+        if isinstance(tp, CppTemplateType):
+            import re
+
+            return _type_names_struct(tp.element_type) or any(
+                re.search(rf"\b{re.escape(sn)}\b", tp.name) is not None
+                for sn in struct_names
+            )
+        return False
+
+    has_preproc_gvs = any(gv.preproc_directive for gv in tu.global_vars)
+    pre_struct_gvs: list[CppGlobalVar] = []
+    post_struct_gvs: list[CppGlobalVar] = list(tu.global_vars)
+    if tu.struct_defs and tu.global_vars and not has_preproc_gvs:
+        pre_struct_gvs = [gv for gv in tu.global_vars if not _type_names_struct(gv.type)]
+        post_struct_gvs = [gv for gv in tu.global_vars if _type_names_struct(gv.type)]
+
+    if pre_struct_gvs:
+        _emit_header_global_vars(tu, lines, global_vars=pre_struct_gvs)
     _emit_struct_defs(tu, lines)
     # Global vars (in header, as extern)
-    _emit_header_global_vars(tu, lines)
+    if post_struct_gvs:
+        _emit_header_global_vars(tu, lines, global_vars=post_struct_gvs)
     lines.append(f"#endif // {guard}")
     return "\n".join(lines)
 
@@ -2379,6 +2412,8 @@ def _structure_ctor_members(sd: CppStructDef,
             # and gap_dg_array_reference_2's ``foo('12')``).
             # ``is_scalar_descriptor_type`` is the ONE predicate for that form.
             if isinstance(t, CppStringType) and t.deferred and t.allocatable:
+                array_member = True
+            if m.is_allocatable and isinstance(t, CppTemplateType) and t.kind in (KIND_CLASS_DESC, KIND_POLY):
                 array_member = True
             params.append((m, t))
     return params if array_member else None
@@ -2669,28 +2704,23 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
 
 def _poly_final_body(sd: CppStructDef, by_name: Dict[str, "CppStructDef"]
                      ) -> str:
-    """The body of the type's ``poly_final<T>::scalar`` hook.
-
-    F2018 7.5.6.2(2): finalization runs the entity's OWN final subroutines and
-    then, if it extends a finalizable parent, the parent component's.  The
-    hook therefore states the WHOLE chain — its own scalar final, then the
-    parent's hook — because the chain must be complete wherever the hook is
-    called from, and the caller (the runtime's dynamic-type walk) knows only
-    the run-time token.
-
-    Composing it here is what makes the runtime walk type-erased: it calls
-    ``tag->finalize_scalar(element)`` and the right chain runs, whichever
-    extension the element actually is.
-
-    The final subroutine's ABI symbol is rendered through the same authority
-    every call site uses, so the dynamic path cannot name a different symbol
-    from the declared-type one.
-    """
+    """The body of the type's ``poly_final<T>::scalar`` hook."""
     from src.abi.target import DEFAULT_TARGET
     calls: List[str] = []
     if sd.scalar_final:
         calls.append(DEFAULT_TARGET.call_symbol(
             sd.scalar_final, sd.scalar_final_module or "") + "(p);")
+    for m in sd.members:
+        if m.is_allocatable or m.is_proc_component or m.array_extents:
+            continue
+        if isinstance(m.type, CppNamedType):
+            comp_sd = by_name.get(m.type.name.lower())
+            if comp_sd is not None and _poly_final_has(comp_sd, by_name):
+                mname = safe_ident(m.name)
+                calls.append(
+                    f"::f2c::poly_final<::{comp_sd.name}>::scalar("
+                    f"static_cast<void*>(&static_cast<::{sd.name}*>(p)->{mname}));"
+                )
     parent = by_name.get((sd.extends or "").lower())
     if parent is not None:
         calls.append(f"::f2c::poly_final<::{parent.name}>::scalar("
@@ -2775,24 +2805,24 @@ def _poly_final_array_has(sd: CppStructDef,
     return False
 
 
-def _poly_final_has(sd: CppStructDef, by_name: Dict[str, "CppStructDef"]
-                    ) -> bool:
-    """Whether the chain through *sd* runs anything at all.
-
-    True when the type declares a scalar final OR any ancestor does: a type
-    with no final of its own still inherits its parent's behaviour (F2018
-    7.5.6.2(2)), and a ``has = false`` here would stop the walk before it
-    reached the parent.
-    """
-    if sd.scalar_final:
-        return True
-    seen: set = set()
+def _poly_final_has(sd: CppStructDef, by_name: Dict[str, "CppStructDef"],
+                    _seen: Optional[Set[str]] = None) -> bool:
+    """Whether ``sd`` or any ancestor or by-value component declares a scalar final."""
+    seen: set = set(_seen or ())
     cur: Optional[CppStructDef] = sd
     while cur is not None and cur.name.lower() not in seen:
         seen.add(cur.name.lower())
-        cur = by_name.get((cur.extends or "").lower())
-        if cur is not None and cur.scalar_final:
+        if cur.scalar_final:
             return True
+        for m in cur.members:
+            if m.is_allocatable or m.is_proc_component or m.array_extents:
+                continue
+            if isinstance(m.type, CppNamedType):
+                comp_sd = by_name.get(m.type.name.lower())
+                if comp_sd is not None and comp_sd.name.lower() not in seen:
+                    if _poly_final_has(comp_sd, by_name, seen):
+                        return True
+        cur = by_name.get((cur.extends or "").lower())
     return False
 
 
@@ -2974,9 +3004,14 @@ def _reference_type_text(t: CppReferenceType) -> str:
     return f"{_module_var_type_text(t.pointee_type)}{ref_op}"
 
 
-def _emit_header_global_vars(tu: CppTranslationUnit, lines: List[str]) -> None:
+def _emit_header_global_vars(
+    tu: CppTranslationUnit,
+    lines: List[str],
+    *,
+    global_vars: Optional[List[CppGlobalVar]] = None,
+) -> None:
     """Emit file-scope global variable declarations into the header."""
-    for gv in tu.global_vars:
+    for gv in (tu.global_vars if global_vars is None else global_vars):
         if gv.is_static and not gv.is_constexpr:
             continue
         if gv.preproc_directive:

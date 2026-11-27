@@ -178,6 +178,7 @@ class CppStructMember:
     # produces: only a proc-component's value can be CALLED, and a call
     # through it injects the object unless the declaration says NOPASS.
     is_proc_component: bool = False
+    is_allocatable: bool = False
     # The component's own ``NOPASS`` spec (F2018 R742).  Absent it, the
     # interface's first dummy is the passed-object dummy, so a call through
     # the component passes the object as its first actual argument.

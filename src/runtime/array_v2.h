@@ -594,7 +594,7 @@ struct arr {
     // instructions, `operator new` +0.45e9, together ~55% of the delta).
     // A bulk copy for a trivially copyable T costs nothing to promise.
     arr(const arr& o) : _view_ptr(o._view_ptr), _owns(o._owns),
-                        _dims(o._dims), _lb(o._lb) {
+                        _dims(o._dims), _lb(o._lb), _step(o._step) {
         if (_is_view()) {
             _p = _view_ptr;
         } else {
@@ -605,10 +605,10 @@ struct arr {
         }
     }
     arr(arr&& o) noexcept : _data(std::move(o._data)), _view_ptr(o._view_ptr),
-                            _owns(o._owns), _dims(o._dims), _lb(o._lb) {
+                            _owns(o._owns), _dims(o._dims), _lb(o._lb), _step(o._step) {
         _p = _is_view() ? _view_ptr : _data.data();
         // o's storage moved away; make o a safe empty owning (no dangling _p).
-        o._view_ptr = nullptr; o._p = o._data.data(); o._owns = true;
+        o._view_ptr = nullptr; o._p = o._data.data(); o._owns = true; o._step = 1;
     }
 
     // Initialize a container from an ARRAY VALUE of a DIFFERENT element type
@@ -2535,6 +2535,8 @@ struct arr {
         }
         T& flat_elem(int i) { return _at(i); }
         const T& flat_elem(int i) const { return _at(i); }
+        template<typename I, std::enable_if_t<std::is_integral_v<std::decay_t<I>>, int> = 0>
+        T& operator()(I i) const { return _at(static_cast<int>(i) - 1); }
     };
 
     // ── slice_proxy arithmetic operators (return arr<T,1>) ──
@@ -5725,13 +5727,27 @@ public:
         return _p + o;
     }
 
-    template<typename... I>
+    template<typename... I,
+             std::enable_if_t<(sizeof...(I) >= 1) && (sizeof...(I) <= R)
+                 && (std::is_integral_v<std::decay_t<I>> && ...), int> = 0>
     T& operator()(I... idx) const {
-        static_assert(sizeof...(I) == R, "section: one subscript per dimension");
-        int is[R] = {static_cast<int>(idx)...};
-        int o = 0;
-        for (int d = 0; d < R; ++d) o += _off[d] + (is[d] - 1) * _step[d];
-        return _p[o];
+        if constexpr (sizeof...(I) == R) {
+            int is[R] = {static_cast<int>(idx)...};
+            int o = 0;
+            for (int d = 0; d < R; ++d) o += _off[d] + (is[d] - 1) * _step[d];
+            return _p[o];
+        } else {
+            int is[sizeof...(I)] = {static_cast<int>(idx)...};
+            int o = 0;
+            int k = 0;
+            for (int d = 0; d < R; ++d) {
+                o += _off[d];
+                if (_step[d] != 0 && k < static_cast<int>(sizeof...(I))) {
+                    o += (is[k++] - 1) * _step[d];
+                }
+            }
+            return _p[o];
+        }
     }
     T& flat_elem(int i) const { return _p[_flat(i)]; }
 

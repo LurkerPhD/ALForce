@@ -1834,6 +1834,35 @@ public:
             _each([&](T* p) { *p = val; });
             return *this;
         }
+        template <typename U,
+                  std::enable_if_t<_is_char_marker
+                      && !_has_to_arr<std::decay_t<U>>::value
+                      && !std::is_same_v<std::decay_t<U>, slice_view>
+                      && !std::is_same_v<std::decay_t<U>, std::initializer_list<T>>
+                      && !std::is_same_v<std::decay_t<U>, T>, int> = 0>
+        slice_view& operator=(const U& val) {
+            const std::size_t w = static_cast<std::size_t>(_arr->_elem_span());
+            if constexpr (std::is_same_v<std::decay_t<U>, char>) {
+                const char ch = val;
+                _each([&](T* p) {
+                    char* dst = reinterpret_cast<char*>(p);
+                    if (w > 0) {
+                        std::memset(dst, ' ', w);
+                        dst[0] = ch;
+                    }
+                });
+            } else {
+                const char* s = _sptr(val);
+                const std::size_t sl = _slen(val);
+                const std::size_t cp = sl < w ? sl : w;
+                _each([&](T* p) {
+                    char* dst = reinterpret_cast<char*>(p);
+                    if (cp) std::memcpy(dst, s, cp);
+                    if (cp < w) std::memset(dst + cp, ' ', w - cp);
+                });
+            }
+            return *this;
+        }
         slice_view& operator=(std::initializer_list<T> il) {
             ptrdiff_t n = 0;
             _each([&](T* p) {
@@ -2208,7 +2237,17 @@ public:
     range _sec_arg(int dim, all_bound t) const {
         int lo, hi; _bound_of(t, dim, lo, hi); return range(lo, hi);
     }
-    int _sec_arg(int, int v) const { return v; }
+    template<typename U>
+    static constexpr bool _is_desc_sec_tag_v =
+        std::is_same_v<std::decay_t<U>, upto_bound>
+        || std::is_same_v<std::decay_t<U>, from_bound>
+        || std::is_same_v<std::decay_t<U>, all_bound>;
+    template<typename U>
+    static constexpr bool _is_desc_sec_nb_v =
+        std::is_integral_v<std::decay_t<U>> || _is_desc_sec_tag_v<U>;
+
+    template<typename I, std::enable_if_t<std::is_integral_v<std::decay_t<I>>, int> = 0>
+    int _sec_arg(int, I v) const { return static_cast<int>(v); }
     range _sec_arg(int _d, F2C_DESC_SEC_R il) const {
         // A brace's ELIDED end is the DIMENSION's own bound (F2018
         // 9.5.3.2/9.5.3.3 R918): ``a(1, 1, :)`` and ``a(1, 1, :3)`` spell the
@@ -2241,14 +2280,83 @@ public:
     auto operator()(T1 x1, T2 x2) {\
         return this->slice(_sec_arg(0, x1), _sec_arg(1, x2));             \
     }
+#define F2C_DESC_SEC_OP2_RU(T1)                                             \
+    template<typename U2, int _R = Rank,                                    \
+             std::enable_if_t<(_R == 2 || _R == 0) && _is_desc_sec_nb_v<U2>, int> = 0> \
+    auto operator()(T1 x1, U2 x2) {\
+        return this->slice(_sec_arg(0, x1), _sec_arg(1, x2));             \
+    }
+#define F2C_DESC_SEC_OP2_UR(T2)                                             \
+    template<typename U1, int _R = Rank,                                    \
+             std::enable_if_t<(_R == 2 || _R == 0) && _is_desc_sec_nb_v<U1>, int> = 0> \
+    auto operator()(U1 x1, T2 x2) {\
+        return this->slice(_sec_arg(0, x1), _sec_arg(1, x2));             \
+    }
 #define F2C_DESC_SEC_OP3(T1, T2, T3)                                        \
     template<int _R = Rank, std::enable_if_t<_R == 3 || _R == 0, int> = 0>   \
     auto operator()(T1 x1, T2 x2, T3 x3) {\
         return this->slice(_sec_arg(0, x1), _sec_arg(1, x2),              \
                            _sec_arg(2, x3));                              \
     }
+#define F2C_DESC_SEC_OP3_RRU(T1, T2)                                        \
+    template<typename U3, int _R = Rank,                                    \
+             std::enable_if_t<(_R == 3 || _R == 0) && _is_desc_sec_nb_v<U3>, int> = 0> \
+    auto operator()(T1 x1, T2 x2, U3 x3) {\
+        return this->slice(_sec_arg(0, x1), _sec_arg(1, x2), _sec_arg(2, x3)); \
+    }
+#define F2C_DESC_SEC_OP3_RUR(T1, T3)                                        \
+    template<typename U2, int _R = Rank,                                    \
+             std::enable_if_t<(_R == 3 || _R == 0) && _is_desc_sec_nb_v<U2>, int> = 0> \
+    auto operator()(T1 x1, U2 x2, T3 x3) {\
+        return this->slice(_sec_arg(0, x1), _sec_arg(1, x2), _sec_arg(2, x3)); \
+    }
+#define F2C_DESC_SEC_OP3_URR(T2, T3)                                        \
+    template<typename U1, int _R = Rank,                                    \
+             std::enable_if_t<(_R == 3 || _R == 0) && _is_desc_sec_nb_v<U1>, int> = 0> \
+    auto operator()(U1 x1, T2 x2, T3 x3) {\
+        return this->slice(_sec_arg(0, x1), _sec_arg(1, x2), _sec_arg(2, x3)); \
+    }
+#define F2C_DESC_SEC_OP3_RUU(T1)                                            \
+    template<typename U2, typename U3, int _R = Rank,                       \
+             std::enable_if_t<(_R == 3 || _R == 0) && _is_desc_sec_nb_v<U2> && _is_desc_sec_nb_v<U3>, int> = 0> \
+    auto operator()(T1 x1, U2 x2, U3 x3) {\
+        return this->slice(_sec_arg(0, x1), _sec_arg(1, x2), _sec_arg(2, x3)); \
+    }
+#define F2C_DESC_SEC_OP3_URU(T2)                                            \
+    template<typename U1, typename U3, int _R = Rank,                       \
+             std::enable_if_t<(_R == 3 || _R == 0) && _is_desc_sec_nb_v<U1> && _is_desc_sec_nb_v<U3>, int> = 0> \
+    auto operator()(U1 x1, T2 x2, U3 x3) {\
+        return this->slice(_sec_arg(0, x1), _sec_arg(1, x2), _sec_arg(2, x3)); \
+    }
+#define F2C_DESC_SEC_OP3_UUR(T3)                                            \
+    template<typename U1, typename U2, int _R = Rank,                       \
+             std::enable_if_t<(_R == 3 || _R == 0) && _is_desc_sec_nb_v<U1> && _is_desc_sec_nb_v<U2>, int> = 0> \
+    auto operator()(U1 x1, U2 x2, T3 x3) {\
+        return this->slice(_sec_arg(0, x1), _sec_arg(1, x2), _sec_arg(2, x3)); \
+    }
 #define F2C_DESC_SEC_OP4(T1, T2, T3, T4)                                    \
     template<int _R = Rank, std::enable_if_t<_R == 4 || _R == 0, int> = 0>   \
+    auto operator()(T1 x1, T2 x2, T3 x3, T4 x4) {\
+        return this->slice(_sec_arg(0, x1), _sec_arg(1, x2),              \
+                           _sec_arg(2, x3), _sec_arg(3, x4));             \
+    }
+#define F2C_DESC_SEC_OP4_3R(T1, T2, T3, T4)                                 \
+    template<typename U, int _R = Rank,                                     \
+             std::enable_if_t<(_R == 4 || _R == 0) && _is_desc_sec_nb_v<U>, int> = 0> \
+    auto operator()(T1 x1, T2 x2, T3 x3, T4 x4) {\
+        return this->slice(_sec_arg(0, x1), _sec_arg(1, x2),              \
+                           _sec_arg(2, x3), _sec_arg(3, x4));             \
+    }
+#define F2C_DESC_SEC_OP4_2R(T1, T2, T3, T4)                                 \
+    template<typename U1, typename U2, int _R = Rank,                       \
+             std::enable_if_t<(_R == 4 || _R == 0) && _is_desc_sec_nb_v<U1> && _is_desc_sec_nb_v<U2>, int> = 0> \
+    auto operator()(T1 x1, T2 x2, T3 x3, T4 x4) {\
+        return this->slice(_sec_arg(0, x1), _sec_arg(1, x2),              \
+                           _sec_arg(2, x3), _sec_arg(3, x4));             \
+    }
+#define F2C_DESC_SEC_OP4_1R(T1, T2, T3, T4)                                 \
+    template<typename U1, typename U2, typename U3, int _R = Rank,          \
+             std::enable_if_t<(_R == 4 || _R == 0) && _is_desc_sec_nb_v<U1> && _is_desc_sec_nb_v<U2> && _is_desc_sec_nb_v<U3>, int> = 0> \
     auto operator()(T1 x1, T2 x2, T3 x3, T4 x4) {\
         return this->slice(_sec_arg(0, x1), _sec_arg(1, x2),              \
                            _sec_arg(2, x3), _sec_arg(3, x4));             \
@@ -2260,74 +2368,93 @@ public:
                            _sec_arg(2, x3), _sec_arg(3, x4),              \
                            _sec_arg(4, x5));                              \
     }
+#define F2C_DESC_SEC_OP5_4R(T1, T2, T3, T4, T5)                             \
+    template<typename U, int _R = Rank,                                     \
+             std::enable_if_t<(_R == 5 || _R == 0) && _is_desc_sec_nb_v<U>, int> = 0> \
+    auto operator()(T1 x1, T2 x2, T3 x3, T4 x4, T5 x5) {\
+        return this->slice(_sec_arg(0, x1), _sec_arg(1, x2),              \
+                           _sec_arg(2, x3), _sec_arg(3, x4), _sec_arg(4, x5)); \
+    }
+#define F2C_DESC_SEC_OP5_3R(T1, T2, T3, T4, T5)                             \
+    template<typename U1, typename U2, int _R = Rank,                       \
+             std::enable_if_t<(_R == 5 || _R == 0) && _is_desc_sec_nb_v<U1> && _is_desc_sec_nb_v<U2>, int> = 0> \
+    auto operator()(T1 x1, T2 x2, T3 x3, T4 x4, T5 x5) {\
+        return this->slice(_sec_arg(0, x1), _sec_arg(1, x2),              \
+                           _sec_arg(2, x3), _sec_arg(3, x4), _sec_arg(4, x5)); \
+    }
+#define F2C_DESC_SEC_OP5_2R(T1, T2, T3, T4, T5)                             \
+    template<typename U1, typename U2, typename U3, int _R = Rank,          \
+             std::enable_if_t<(_R == 5 || _R == 0) && _is_desc_sec_nb_v<U1> && _is_desc_sec_nb_v<U2> && _is_desc_sec_nb_v<U3>, int> = 0> \
+    auto operator()(T1 x1, T2 x2, T3 x3, T4 x4, T5 x5) {\
+        return this->slice(_sec_arg(0, x1), _sec_arg(1, x2),              \
+                           _sec_arg(2, x3), _sec_arg(3, x4), _sec_arg(4, x5)); \
+    }
+#define F2C_DESC_SEC_OP5_1R(T1, T2, T3, T4, T5)                             \
+    template<typename U1, typename U2, typename U3, typename U4, int _R = Rank, \
+             std::enable_if_t<(_R == 5 || _R == 0) && _is_desc_sec_nb_v<U1> && _is_desc_sec_nb_v<U2> && _is_desc_sec_nb_v<U3> && _is_desc_sec_nb_v<U4>, int> = 0> \
+    auto operator()(T1 x1, T2 x2, T3 x3, T4 x4, T5 x5) {\
+        return this->slice(_sec_arg(0, x1), _sec_arg(1, x2),              \
+                           _sec_arg(2, x3), _sec_arg(3, x4), _sec_arg(4, x5)); \
+    }
 
-    // One overload per (brace, fixed) combination in use.
+    // One overload per (brace, fixed/open-bound) combination in use.
     F2C_DESC_SEC_OP1(F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP1(upto_bound)
-    F2C_DESC_SEC_OP1(from_bound)
-    F2C_DESC_SEC_OP1(all_bound)
-    F2C_DESC_SEC_OP2(upto_bound, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP2(from_bound, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP2(F2C_DESC_SEC_I, upto_bound)
-    F2C_DESC_SEC_OP2(F2C_DESC_SEC_I, from_bound)
-    F2C_DESC_SEC_OP2(upto_bound, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP2(F2C_DESC_SEC_R, upto_bound)
     F2C_DESC_SEC_OP2(F2C_DESC_SEC_R, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP2(F2C_DESC_SEC_R, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP2(F2C_DESC_SEC_I, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP2_RU(F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP2_UR(F2C_DESC_SEC_R)
     F2C_DESC_SEC_OP3(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP3(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP3(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP3(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP3(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP3(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP3(F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP3_RRU(F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP3_RUR(F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP3_URR(F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP3_RUU(F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP3_URU(F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP3_UUR(F2C_DESC_SEC_R)
     F2C_DESC_SEC_OP4(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP4(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP4(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP4(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP4(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP4(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP4(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP4(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP4(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP4(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP4(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP4(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP4(F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP4(F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP4(F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP4_3R(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, U)
+    F2C_DESC_SEC_OP4_3R(F2C_DESC_SEC_R, F2C_DESC_SEC_R, U, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP4_2R(F2C_DESC_SEC_R, F2C_DESC_SEC_R, U1, U2)
+    F2C_DESC_SEC_OP4_3R(F2C_DESC_SEC_R, U, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP4_2R(F2C_DESC_SEC_R, U1, F2C_DESC_SEC_R, U2)
+    F2C_DESC_SEC_OP4_2R(F2C_DESC_SEC_R, U1, U2, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP4_1R(F2C_DESC_SEC_R, U1, U2, U3)
+    F2C_DESC_SEC_OP4_3R(U, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP4_2R(U1, F2C_DESC_SEC_R, F2C_DESC_SEC_R, U2)
+    F2C_DESC_SEC_OP4_2R(U1, F2C_DESC_SEC_R, U2, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP4_1R(U1, F2C_DESC_SEC_R, U2, U3)
+    F2C_DESC_SEC_OP4_2R(U1, U2, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP4_1R(U1, U2, F2C_DESC_SEC_R, U3)
+    F2C_DESC_SEC_OP4_1R(U1, U2, U3, F2C_DESC_SEC_R)
     F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
-    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5_4R(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, U)
+    F2C_DESC_SEC_OP5_4R(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, U, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5_3R(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, U1, U2)
+    F2C_DESC_SEC_OP5_4R(F2C_DESC_SEC_R, F2C_DESC_SEC_R, U, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5_3R(F2C_DESC_SEC_R, F2C_DESC_SEC_R, U1, F2C_DESC_SEC_R, U2)
+    F2C_DESC_SEC_OP5_3R(F2C_DESC_SEC_R, F2C_DESC_SEC_R, U1, U2, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5_2R(F2C_DESC_SEC_R, F2C_DESC_SEC_R, U1, U2, U3)
+    F2C_DESC_SEC_OP5_4R(F2C_DESC_SEC_R, U, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5_3R(F2C_DESC_SEC_R, U1, F2C_DESC_SEC_R, F2C_DESC_SEC_R, U2)
+    F2C_DESC_SEC_OP5_3R(F2C_DESC_SEC_R, U1, F2C_DESC_SEC_R, U2, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5_2R(F2C_DESC_SEC_R, U1, F2C_DESC_SEC_R, U2, U3)
+    F2C_DESC_SEC_OP5_3R(F2C_DESC_SEC_R, U1, U2, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5_2R(F2C_DESC_SEC_R, U1, U2, F2C_DESC_SEC_R, U3)
+    F2C_DESC_SEC_OP5_2R(F2C_DESC_SEC_R, U1, U2, U3, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5_1R(F2C_DESC_SEC_R, U1, U2, U3, U4)
+    F2C_DESC_SEC_OP5_4R(U, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5_3R(U1, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, U2)
+    F2C_DESC_SEC_OP5_3R(U1, F2C_DESC_SEC_R, F2C_DESC_SEC_R, U2, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5_2R(U1, F2C_DESC_SEC_R, F2C_DESC_SEC_R, U2, U3)
+    F2C_DESC_SEC_OP5_3R(U1, F2C_DESC_SEC_R, U2, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5_2R(U1, F2C_DESC_SEC_R, U2, F2C_DESC_SEC_R, U3)
+    F2C_DESC_SEC_OP5_2R(U1, F2C_DESC_SEC_R, U2, U3, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5_1R(U1, F2C_DESC_SEC_R, U2, U3, U4)
+    F2C_DESC_SEC_OP5_3R(U1, U2, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5_2R(U1, U2, F2C_DESC_SEC_R, F2C_DESC_SEC_R, U3)
+    F2C_DESC_SEC_OP5_2R(U1, U2, F2C_DESC_SEC_R, U3, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5_1R(U1, U2, F2C_DESC_SEC_R, U3, U4)
+    F2C_DESC_SEC_OP5_2R(U1, U2, U3, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5_1R(U1, U2, U3, F2C_DESC_SEC_R, U4)
+    F2C_DESC_SEC_OP5_1R(U1, U2, U3, U4, F2C_DESC_SEC_R)
 
     // ... and one form for every subscript that DEDUCES: the typed section
     // tags (``:``, ``lo:``, ``:hi``) and fixed indices, in any mixture.
@@ -2476,6 +2603,11 @@ public:
                       "ALLOCATE SOURCE=/MOLD= operand must have the object's rank");
         ptrdiff_t dims[Rank];
         for (int k = 0; k < Rank; ++k) dims[k] = av.dims()[k];
+        if constexpr (_is_char_marker) {
+            size_t w = 0;
+            if (av.capacity() > 0) w = _slen(av.data()[0]);
+            return _resize_impl(dims, Rank, w);
+        }
         return _resize_impl(dims, Rank);
     }
 

@@ -503,6 +503,40 @@ class StorageLifecyclePlanPass(Pass):
         arena: GuardArena = builder.guard_arena()
 
         layouts_by_tid: dict[TypeID, TypeLayout] = {}
+        for im_spec in builder.intrinsic_module_entities():
+            if getattr(im_spec, "kind_category", "") != "intrinsic_type":
+                continue
+            im_tid = TypeID(defining_entity=im_spec.entity_id, declaration_node=im_spec.entity_id.declaration_node)
+            if im_tid in layouts_by_tid:
+                continue
+            im_guard = arena.true()
+            im_orig = (im_spec.entity_id.declaration_node.origin,)
+            im_layout = TypeLayout(
+                type_id=im_tid,
+                guard=im_guard,
+                parent_types=(),
+                members=(),
+                bindings=(),
+                generics=(),
+                finals=(),
+                size=make_guarded_value(
+                    arena,
+                    im_guard,
+                    (GuardedCase(im_guard, StaticByteExtent(8), im_orig),),
+                    kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                    input_ids=(im_spec.entity_id,),
+                ),
+                alignment=make_guarded_value(
+                    arena,
+                    im_guard,
+                    (GuardedCase(im_guard, 8, im_orig),),
+                    kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                    input_ids=(im_spec.entity_id,),
+                ),
+            )
+            layouts_by_tid[im_tid] = im_layout
+            builder.add_layout(im_layout)
+
         for dt in _topo_sort_derived_types(builder, builder.derived_types(), dc):
             type_id = dt.type_id
             comp_gvs: list[GuardedValue[TypeComponent]] = []
@@ -661,9 +695,35 @@ class StorageLifecyclePlanPass(Pass):
                 )
                 for anc_g, anc_dt in builder.derived_type_ancestors(type_id, dt.guard)
             )
+            from src.hir.semantic_plans import TypeBindingSpec
             binding_gvs: list[GuardedValue[EntityID]] = []
+            binding_spec_gvs: list[GuardedValue[TypeBindingSpec]] = []
             generic_gvs: list[GuardedValue[EntityID]] = []
             for b in dt.bindings:
+                binding_spec_gvs.append(
+                    make_guarded_value(
+                        arena,
+                        b.guard,
+                        (
+                            GuardedCase(
+                                b.guard,
+                                TypeBindingSpec(
+                                    name=b.name,
+                                    target=b.target,
+                                    nopass=b.nopass,
+                                    pass_arg=b.pass_arg,
+                                    generics=b.generics,
+                                    iface=b.iface,
+                                    deferred=b.deferred,
+                                    non_overridable=b.non_overridable,
+                                ),
+                                (b.origin,),
+                            ),
+                        ),
+                        kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                        input_ids=(type_id,),
+                    )
+                )
                 if b.generics:
                     for g_spec in b.generics:
                         u_g = builder.resolve_contained_or_external_procedure(dt.scope_id, g_spec)
@@ -712,51 +772,24 @@ class StorageLifecyclePlanPass(Pass):
                 finals=tuple(final_gvs),
                 size=dt_size_gv,
                 alignment=dt_align_gv,
+                binding_specs=tuple(binding_spec_gvs),
             )
             layouts_by_tid[type_id] = dt_layout
             builder.add_layout(dt_layout)
 
-        for im_spec in builder.intrinsic_module_entities():
-            if getattr(im_spec, "kind_category", "") != "intrinsic_type":
-                continue
-            im_tid = TypeID(defining_entity=im_spec.entity_id, declaration_node=im_spec.entity_id.declaration_node)
-            if im_tid in layouts_by_tid:
-                continue
-            im_guard = arena.true()
-            im_orig = (im_spec.entity_id.declaration_node.origin,)
-            im_layout = TypeLayout(
-                type_id=im_tid,
-                guard=im_guard,
-                parent_types=(),
-                members=(),
-                bindings=(),
-                generics=(),
-                finals=(),
-                size=make_guarded_value(
-                    arena,
-                    im_guard,
-                    (GuardedCase(im_guard, StaticByteExtent(8), im_orig),),
-                    kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                    input_ids=(im_spec.entity_id,),
-                ),
-                alignment=make_guarded_value(
-                    arena,
-                    im_guard,
-                    (GuardedCase(im_guard, 8, im_orig),),
-                    kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                    input_ids=(im_spec.entity_id,),
-                ),
-            )
-            layouts_by_tid[im_tid] = im_layout
-            builder.add_layout(im_layout)
-
         ent_layout_info: dict[EntityID, tuple[BoundDeclaration, GuardedValue[ByteExtent], GuardedValue[int]]] = {}
         scope_var_entities: dict[tuple[ScopeID, str], EntityID] = {}
+        scope_proc_entities: dict[tuple[ScopeID, str], EntityID] = {}
         units_by_scope = {u.unit_scope: u for u in builder.units()}
 
         for entity in builder.entities():
             eid = entity.entity_id
-            if eid.kind in (EntityKind.PROCEDURE, EntityKind.SYNTHETIC, EntityKind.DERIVED_TYPE):
+            if eid.kind is EntityKind.PROCEDURE:
+                pname = builder.entity_name(eid).lower()
+                if pname:
+                    scope_proc_entities.setdefault((eid.scope, pname), eid)
+                continue
+            if eid.kind in (EntityKind.SYNTHETIC, EntityKind.DERIVED_TYPE):
                 continue
             decls = entity.declarations
             if not decls:
@@ -1245,7 +1278,7 @@ class StorageLifecyclePlanPass(Pass):
                     if reid is not None and reid in ent_layout_info and reid not in handled_entities and reid not in seen_res:
                         seen_res.add(reid)
                         res_eids.append(reid)
-                if len(res_eids) >= 2:
+                if len(res_eids) >= 1:
                     primary_res = res_eids[0]
                     res_storage_id = StorageID(scope_id, StorageKind.ENTRY_SHARED, primary_res.declaration_node)
                     res_guard = ent_layout_info[primary_res][0].guard
@@ -1307,7 +1340,64 @@ class StorageLifecyclePlanPass(Pass):
             for cprec in builder.cray_pointers_for_scope(scope_id):
                 ptee_eid = scope_var_entities.get((scope_id, cprec.pointee_name))
                 ptr_eid = scope_var_entities.get((scope_id, cprec.pointer_name))
-                if ptee_eid is None or ptr_eid is None or ptee_eid not in ent_layout_info or ptee_eid in handled_entities:
+                if ptr_eid is None:
+                    continue
+                if ptee_eid is None:
+                    proc_ptee = scope_proc_entities.get((scope_id, cprec.pointee_name))
+                    if proc_ptee is not None and proc_ptee not in handled_entities:
+                        pdecls = builder.bound_declarations(proc_ptee)
+                        if pdecls and any(
+                            isinstance(sc.value, StorageID) and sc.value.kind is StorageKind.CRAY_POINTEE
+                            for sc in pdecls[0].storage.cases
+                        ):
+                            bdecl_p = pdecls[0]
+                            cp_storage_id = StorageID(scope_id, StorageKind.CRAY_POINTEE, proc_ptee.declaration_node)
+                            sz_gv_p = make_guarded_value(
+                                arena,
+                                bdecl_p.guard,
+                                (GuardedCase(bdecl_p.guard, StaticByteExtent(0), ()),),
+                                kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                                input_ids=(proc_ptee, cp_storage_id),
+                            )
+                            al_gv_p = make_guarded_value(
+                                arena,
+                                bdecl_p.guard,
+                                (GuardedCase(bdecl_p.guard, 1, ()),),
+                                kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                                input_ids=(proc_ptee, cp_storage_id),
+                            )
+                            off_gv_p = make_guarded_value(
+                                arena,
+                                bdecl_p.guard,
+                                (GuardedCase(bdecl_p.guard, 0, ()),),
+                                kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                                input_ids=(proc_ptee, cp_storage_id),
+                            )
+                            cp_member = StorageMember(
+                                entity=proc_ptee,
+                                guard=bdecl_p.guard,
+                                type=bdecl_p.type,
+                                shape=bdecl_p.shape,
+                                byte_size=sz_gv_p,
+                                byte_offset=off_gv_p,
+                                alignment=al_gv_p,
+                                alias_anchor=ptr_eid,
+                            )
+                            builder.add_storage(
+                                StoragePlan(
+                                    storage_id=cp_storage_id,
+                                    owner=scope_id,
+                                    guard=bdecl_p.guard,
+                                    members=(cp_member,),
+                                    lifetime=StorageLifetime.AUTOMATIC,
+                                    byte_size=sz_gv_p,
+                                    alignment=al_gv_p,
+                                    initialization=(),
+                                )
+                            )
+                            handled_entities.add(proc_ptee)
+                    continue
+                if ptee_eid not in ent_layout_info or ptee_eid in handled_entities:
                     continue
                 bdecl_p, sz_gv_p, al_gv_p = ent_layout_info[ptee_eid]
                 cp_storage_id = StorageID(scope_id, StorageKind.CRAY_POINTEE, ptee_eid.declaration_node)

@@ -224,6 +224,11 @@ struct part_ref_view {
         return static_cast<ptrdiff_t>(_base_byte_step(*_base))
                / static_cast<ptrdiff_t>(sizeof(value_type));
     }
+    ptrdiff_t elem_stride(int d) const {
+        ptrdiff_t r = elem_stride();
+        for (int k = 0; k < d; ++k) r *= static_cast<ptrdiff_t>(extent(k));
+        return r;
+    }
 
     // ── Value form ───────────────────────────────────────────────
     // The materialized ARRAY the reference denotes.  This is what makes the
@@ -547,6 +552,7 @@ inline void ptr_array<T>::bind_to(
     T* first = n > 0 ? std::addressof(target.flat_elem(0)) : nullptr;
     data_ = first;
     size_ = static_cast<std::size_t>(n > 0 ? n : 0);
+    assoc_ = true;
     owns_ = false;
     // The step from one projected element to the next, in elements of T: the
     // component's offset is the same in every base element, so two

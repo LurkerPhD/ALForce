@@ -313,6 +313,8 @@ class ResultProtocol:
     entity: EntityID
     type: GuardedValue[TypeExpr]
     hidden_slots: tuple[HiddenSlot, ...]
+    is_allocatable: bool = False
+    is_pointer: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -516,6 +518,7 @@ class CallVariant:
     dependencies: tuple[PlanID, ...]
     continuation: CallContinuation = NormalContinuation()
     is_elemental_call: bool = False
+    dynamic_binding_name: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -530,6 +533,7 @@ class CallPlan:
     guard: GuardID
     variant: GuardedValue[CallVariant]
     argument_slots: tuple[GuardedValue[ArgumentPlan], ...]
+    called_via_subscripts: tuple[tuple[int, tuple[tuple[str, ...], ...]], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -580,6 +584,20 @@ ByteExtent = StaticByteExtent | DynamicByteExtent | DescriptorByteExtent
 
 
 @dataclass(frozen=True, slots=True)
+class TypeBindingSpec:
+    """Sealed metadata for one type-bound procedure or generic binding on a derived type."""
+
+    name: str
+    target: str
+    nopass: bool = False
+    pass_arg: str = ""
+    generics: tuple[str, ...] = ()
+    iface: str = ""
+    deferred: bool = False
+    non_overridable: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class TypeLayout:
     type_id: TypeID
     guard: GuardID
@@ -590,6 +608,7 @@ class TypeLayout:
     finals: tuple[GuardedValue[EntityID], ...]
     size: GuardedValue[ByteExtent]
     alignment: GuardedValue[int]
+    binding_specs: tuple[GuardedValue[TypeBindingSpec], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

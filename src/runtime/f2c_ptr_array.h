@@ -850,6 +850,12 @@ struct ptr_array {
         return *this;
     }
 
+    template<typename V,
+             std::enable_if_t<_ptr_has_to_arr_v<V>, int> = 0>
+    ptr_array& assign_conforming(const V& v) {
+        return (*this = v);
+    }
+
     // Fortran intrinsic assignment to a POINTER object whose value is
     // ITSELF a ``ptr_array`` (``a%vect = b%vect`` for two pointer
     // components).  It cannot ride ``operator=``: the implicitly-declared
@@ -1005,6 +1011,12 @@ struct ptr_array {
             n = static_cast<std::size_t>(e[0] > 0 ? e[0] : 0);
         }
         const int st = resize(n);
+        if constexpr (_ptr_runtime_char_v<T>) {
+            if (elem_ == 0 && !len_bound_ && av.capacity() > 0) {
+                const std::size_t w = av.data()[0].capacity();
+                if (w > 0) resize_each(w);
+            }
+        }
         set_shape(_sr > 0 ? _sr : 1, e);
         return st;
     }
@@ -1351,32 +1363,49 @@ struct ptr_array {
     struct slice_view {
         T* _start;
         int _count;
-        slice_view(T* start, int count) : _start(start), _count(count) {}
+        int _stride;
+        slice_view(T* start, int count, int stride = 1)
+            : _start(start), _count(count), _stride(stride) {}
         int size() const { return _count; }
-        T& flat_elem(int i) { return _start[i]; }
-        const T& flat_elem(int i) const { return _start[i]; }
+        T& flat_elem(int i) { return _start[i * _stride]; }
+        const T& flat_elem(int i) const { return _start[i * _stride]; }
         T* data() { return _start; }
         const T* data() const { return _start; }
         slice_view& operator=(T val) {
-            for (int i = 0; i < _count; i++) _start[i] = val;
+            for (int i = 0; i < _count; i++) _start[i * _stride] = val;
             return *this;
         }
         slice_view& operator=(std::initializer_list<T> il) {
             int n = static_cast<int>(il.size()) < _count ? static_cast<int>(il.size()) : _count;
-            std::copy(il.begin(), il.begin() + n, _start);
+            for (int i = 0; i < n; i++) _start[i * _stride] = il.begin()[i];
+            return *this;
+        }
+        template<typename V,
+                 std::enable_if_t<_ptr_has_to_arr_v<V>
+                                  && !std::is_same_v<std::decay_t<V>, slice_view>, int> = 0>
+        slice_view& operator=(const V& v) {
+            const auto av = v.to_arr();
+            const int n = static_cast<int>(av.capacity()) < _count ? static_cast<int>(av.capacity()) : _count;
+            for (int i = 0; i < n; ++i) _start[i * _stride] = static_cast<T>(av.flat_elem(i));
             return *this;
         }
     };
 
-    // 1D slice: p.slice({2, 4}) → elements 2..4 of the pointer array
+    // 1D slice: p.slice({2, 4}) or p.slice({1, 3, 2})
     slice_view slice(std::initializer_list<int> range) {
         if (range.size() >= 2) {
             auto it = range.begin();
             int lo = *it++;
-            int hi = *it;
-            return {data_ + (lo - 1), hi - lo + 1};
+            int hi = *it++;
+            int st = (range.size() >= 3 && *it != 0) ? *it : 1;
+            if (lo == 0) lo = lb_;
+            if (hi == 0) hi = lb_ + static_cast<int>(size_) - 1;
+            int cnt = 0;
+            if (st > 0 && hi >= lo) cnt = (hi - lo) / st + 1;
+            else if (st < 0 && lo >= hi) cnt = (lo - hi) / (-st) + 1;
+            return {cnt > 0 ? data_ + (lo - lb_) * stride_ : nullptr, cnt, st * stride_};
         }
-        return {nullptr, 0};
+        return {nullptr, 0, 1};
     }
 
     // Shrink-to-fit no-op (compatibility with codegen fallback)

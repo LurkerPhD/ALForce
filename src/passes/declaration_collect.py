@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
+from dataclasses import replace
 import re
 from typing import Any
 
@@ -41,7 +43,7 @@ from src.hir.semantic_builder import (
     source_scalar_str,
     source_single_field,
 )
-from src.hir.semantic_values import EntityID, EntityKind, FileID, NodeID, OriginID, ScopeID, ScopeKind, TypeID
+from src.hir.semantic_values import EntityID, EntityKind, FileID, GuardID, NodeID, OriginID, ScopeID, ScopeKind, TypeID
 from src.hir.source_model import (
     NoSourceValue,
     SourceChild,
@@ -54,6 +56,7 @@ from src.hir.source_model import (
     SourceSequenceValue,
     SourceTextEvent,
     SourceToken,
+    SourceTokenSlice,
     SourceTypeSelectorSyntax,
     SourceUnitBodySyntax,
 )
@@ -159,9 +162,62 @@ def _collect_derived_type(
             mname = raw_mname.lower()
             if not mname:
                 return
-            m_vtype = normalize_derived_type_spelling(
-                source_scalar_str(mnode, "var_type").strip().upper()
-            )
+            raw_m_vtype = source_scalar_str(mnode, "var_type").strip()
+            m_vt_upper = raw_m_vtype.upper()
+            m_attrs_raw = _extract_attributes(mnode)
+            m_pass_arg = source_scalar_str(mnode, "pass_arg").strip().lower()
+            if (
+                m_vt_upper.startswith("PROCEDURE")
+                or mname == "pass"
+                or any(a.upper().startswith(("PASS", "PROCEDURE")) for a in m_attrs_raw)
+            ):
+                mtoks = [t.lower() for t in _event_tokens_for_span(builder, mnode.origin)]
+                if "::" in mtoks:
+                    colon_idx = mtoks.index("::")
+                    pre_cc = mtoks[:colon_idx]
+                    post_cc = mtoks[colon_idx + 1:]
+                    for ti in range(len(pre_cc) - 3):
+                        if (
+                            pre_cc[ti] == "pass"
+                            and pre_cc[ti + 1] == "("
+                            and pre_cc[ti + 3] == ")"
+                        ):
+                            if not m_pass_arg:
+                                m_pass_arg = pre_cc[ti + 2]
+                            break
+                    if (
+                        m_pass_arg
+                        and mname == m_pass_arg
+                        and mname in pre_cc
+                        and mname not in post_cc
+                    ):
+                        return
+            m_is_proc = False
+            m_proc_iface = ""
+            if (
+                m_vt_upper == "PROCEDURE"
+                or (m_vt_upper.startswith("PROCEDURE(") and m_vt_upper.endswith(")"))
+                or (m_vt_upper.startswith("PROCEDURE_TYPE(") and m_vt_upper.endswith(")"))
+            ):
+                m_is_proc = True
+                if m_vt_upper.startswith("PROCEDURE(") and m_vt_upper.endswith(")"):
+                    m_proc_iface = raw_m_vtype[10:-1].strip().lower()
+                elif m_vt_upper.startswith("PROCEDURE_TYPE(") and m_vt_upper.endswith(")"):
+                    m_proc_iface = f"__type__:{raw_m_vtype[15:-1].strip()}"
+                m_vtype = "PROCEDURE"
+            else:
+                m_vtype = normalize_derived_type_spelling(m_vt_upper)
+            if not m_proc_iface:
+                for ma in m_attrs_raw:
+                    mau = ma.upper()
+                    if mau.startswith("PROCEDURE(") and mau.endswith(")"):
+                        m_is_proc = True
+                        m_proc_iface = ma[10:-1].strip().lower() or m_proc_iface
+                    elif mau.startswith("PROCEDURE_TYPE(") and mau.endswith(")"):
+                        m_is_proc = True
+                        m_proc_iface = f"__type__:{ma[15:-1].strip()}"
+                    elif mau == "PROCEDURE":
+                        m_is_proc = True
             m_kind = source_scalar_int(mnode, "kind", 0)
             if m_vtype == "BYTE":
                 m_vtype = "INTEGER"
@@ -205,6 +261,22 @@ def _collect_derived_type(
                         m_clen_deferred = True
                     elif tok_s.isdigit():
                         m_clen = int(tok_s)
+                elif m_vtype == "CHARACTER" and m_clen <= 0 and not m_clen_name and not m_clen_inq:
+                    def _slice_has_tok(items: object, tok: str) -> bool:
+                        if not isinstance(items, (tuple, list)):
+                            return False
+                        for it in items:
+                            if isinstance(it, SourceToken) and it.spelling.strip() == tok:
+                                return True
+                            if isinstance(it, SourceTokenSlice) and it.token.spelling.strip() == tok:
+                                return True
+                            if isinstance(it, SourceSequenceValue) and _slice_has_tok(it.items, tok):
+                                return True
+                        return False
+                    if _slice_has_tok(ls_fld.source_slices, ":"):
+                        m_clen_deferred = True
+                    elif _slice_has_tok(ls_fld.source_slices, "*"):
+                        m_clen_assumed = True
             if m_vtype == "CHARACTER" and source_scalar_bool(mnode, "is_allocatable", False) and m_clen <= 0 and m_clen_expr_node is None and not m_clen_name and not m_clen_inq and not m_clen_assumed:
                 m_clen_deferred = True
             cl_expr_fld = source_single_field(mnode, "length_expr")
@@ -218,7 +290,7 @@ def _collect_derived_type(
             init_fld = source_single_field(mnode, "initial_value")
             init_nid = init_fld.node_id if isinstance(init_fld, SourceChild) else None
             comp_eid = EntityID(
-                kind=EntityKind.DATA,
+                kind=EntityKind.PROCEDURE if m_is_proc else EntityKind.DATA,
                 scope=scope_id,
                 declaration_node=mnode.node_id,
                 item_position=len(members),
@@ -248,8 +320,10 @@ def _collect_derived_type(
                     is_allocatable=source_scalar_bool(mnode, "is_allocatable", False),
                     is_polymorphic=source_scalar_bool(mnode, "is_polymorphic", False),
                     nopass=source_scalar_bool(mnode, "nopass", False),
-                    pass_arg=source_scalar_str(mnode, "pass_arg").strip().lower(),
+                    pass_arg=m_pass_arg,
                     char_len_deferred=m_clen_deferred,
+                    is_procedure=m_is_proc,
+                    procedure_interface=m_proc_iface,
                     origin=mnode.origin,
                 )
             )
@@ -265,6 +339,7 @@ def _collect_derived_type(
         _visit_members(mem_item)
 
     bindings: list[CollectedTypeBindingRecord] = []
+    empty_tbp_records: list[tuple[GuardID, OriginID]] = []
 
     def _visit_bindings(item: object) -> None:
         if isinstance(item, SourceChild):
@@ -276,6 +351,7 @@ def _collect_derived_type(
                 return
             bname = source_scalar_str(bnode, "name").strip().lower()
             if not bname:
+                empty_tbp_records.append((builder.node_guard(bnode.node_id), bnode.origin))
                 return
             btarget = source_scalar_str(bnode, "target").strip().lower() or bname
             gens = tuple(_extract_str_list(bnode, "generics"))
@@ -298,6 +374,43 @@ def _collect_derived_type(
                 if has_pass_arg and not has_proc_iface:
                     raw_pass = raw_iface
                     raw_iface = ""
+            btoks_bind = [t.lower() for t in _event_tokens_for_span(builder, bnode.origin)]
+            dcolon_idx = -1
+            if "::" in btoks_bind:
+                dcolon_idx = btoks_bind.index("::") + 1
+            else:
+                for ti in range(len(btoks_bind) - 1):
+                    if btoks_bind[ti] == ":" and btoks_bind[ti + 1] == ":":
+                        dcolon_idx = ti + 2
+                        break
+            if (
+                not gens
+                and dcolon_idx >= 0
+                and btoks_bind[0] != "generic"
+                and "=>" not in btoks_bind
+                and "," in btoks_bind[dcolon_idx:]
+            ):
+                multi_names = [
+                    tok for tok in btoks_bind[dcolon_idx:]
+                    if tok != "," and tok.isidentifier()
+                ]
+                if len(multi_names) > 1:
+                    for mn in multi_names:
+                        bindings.append(
+                            CollectedTypeBindingRecord(
+                                name=mn,
+                                target=mn,
+                                nopass=source_scalar_bool(bnode, "nopass", False),
+                                pass_arg=raw_pass,
+                                generics=gens,
+                                deferred=source_scalar_bool(bnode, "deferred", False),
+                                non_overridable=source_scalar_bool(bnode, "non_overridable", False),
+                                iface=raw_iface,
+                                guard=builder.node_guard(bnode.node_id),
+                                origin=bnode.origin,
+                            )
+                        )
+                    return
             bindings.append(
                 CollectedTypeBindingRecord(
                     name=bname,
@@ -322,6 +435,72 @@ def _collect_derived_type(
 
     for bind_item in source_field(node, "bindings"):
         _visit_bindings(bind_item)
+
+    if empty_tbp_records:
+        _starts, _max_ends, _ev_items = _get_file_event_index(builder, node.origin.file_id)
+        td_line = node.origin.source_span.start_line
+        idx_ev = bisect_right(_starts, td_line - 1)
+        in_contains = False
+        existing_bkeys = {(b.name, b.target) for b in bindings}
+        rec_i = 0
+        while idx_ev < len(_ev_items):
+            _s_l, _e_l, ev_toks = _ev_items[idx_ev]
+            idx_ev += 1
+            toks_l = [t.spelling.strip() for t in ev_toks if t.spelling.strip()]
+            if not toks_l:
+                continue
+            lows = [t.lower() for t in toks_l]
+            if lows[0] == "end" and (len(lows) == 1 or lows[1] == "type"):
+                break
+            if lows == ["contains"]:
+                in_contains = True
+                continue
+            if not in_contains or lows[0] != "procedure":
+                continue
+            # Parse bare "procedure name" or attribute-decorated type-bound procedure line
+            g_b, o_b = empty_tbp_records[min(rec_i, len(empty_tbp_records) - 1)]
+            rec_i += 1
+            is_nopass = "nopass" in lows
+            is_def = "deferred" in lows
+            is_nonov = "non_overridable" in lows
+            p_arg = ""
+            i_name = ""
+            for ti in range(len(lows) - 3):
+                if lows[ti] == "pass" and lows[ti + 1] == "(" and lows[ti + 3] == ")":
+                    p_arg = lows[ti + 2]
+                elif lows[ti] == "procedure" and lows[ti + 1] == "(" and lows[ti + 3] == ")":
+                    i_name = lows[ti + 2]
+            if "::" in lows:
+                post = lows[lows.index("::") + 1:]
+                if "=>" in post:
+                    arr_i = post.index("=>")
+                    bn = post[arr_i - 1]
+                    bt = post[arr_i + 1] if arr_i + 1 < len(post) else bn
+                    pairs = [(bn, bt)]
+                else:
+                    pairs = [(tok, tok) for tok in post if tok != "," and tok.isidentifier()]
+            elif len(lows) >= 2 and lows[1].isidentifier():
+                pairs = [(lows[1], lows[1])]
+            else:
+                pairs = []
+            for bn, bt in pairs:
+                if (bn, bt) in existing_bkeys:
+                    continue
+                existing_bkeys.add((bn, bt))
+                bindings.append(
+                    CollectedTypeBindingRecord(
+                        name=bn,
+                        target=bt,
+                        nopass=is_nopass,
+                        pass_arg=p_arg,
+                        generics=(),
+                        deferred=is_def,
+                        non_overridable=is_nonov,
+                        iface=i_name,
+                        guard=g_b,
+                        origin=o_b,
+                    )
+                )
 
     finals = tuple(_extract_str_list(node, "finals"))
 
@@ -474,26 +653,68 @@ def _resolve_decl_dimensions(
     return dim_specs
 
 
+_EVENT_INDEX_CACHE: dict[
+    tuple[int, Any],
+    dict[FileID, tuple[list[int], list[int], list[tuple[int, int, tuple[Any, ...]]]]],
+] = {}
+
+
+def _get_file_event_index(
+    builder: SemanticBuilder,
+    fid: FileID,
+) -> tuple[list[int], list[int], list[tuple[int, int, tuple[Any, ...]]]]:
+    key = (id(builder), builder.compilation_id)
+    by_fid = _EVENT_INDEX_CACHE.get(key)
+    if by_fid is None:
+        if len(_EVENT_INDEX_CACHE) >= 8:
+            _EVENT_INDEX_CACHE.clear()
+        by_fid = {}
+        for sp in builder.source_programs():
+            for sf in sp.files:
+                items: list[tuple[int, int, tuple[Any, ...]]] = []
+                for ev in sf.events:
+                    tev = ev if isinstance(ev, SourceTextEvent) else getattr(ev, "payload", None)
+                    if not isinstance(tev, SourceTextEvent):
+                        continue
+                    sp_ev = ev.origin.source_span
+                    items.append((sp_ev.start_line, sp_ev.end_line, tev.tokens))
+                items.sort(key=lambda it: (it[0], it[1]))
+                starts = [it[0] for it in items]
+                max_ends: list[int] = []
+                cur_max = 0
+                for _s, e, _toks in items:
+                    if e > cur_max:
+                        cur_max = e
+                    max_ends.append(cur_max)
+                by_fid[sf.file_id] = (starts, max_ends, items)
+        _EVENT_INDEX_CACHE[key] = by_fid
+    return by_fid.get(fid, ([], [], []))
+
+
 def _event_tokens_for_span(builder: SemanticBuilder, origin: OriginID) -> list[str]:
     fid = origin.file_id
     lo_line = origin.source_span.start_line
     hi_line = origin.source_span.end_line
+    starts, max_ends, items = _get_file_event_index(builder, fid)
+    if not items:
+        return []
+    right = bisect_right(starts, hi_line)
+    matched: list[tuple[Any, ...]] = []
+    idx = right - 1
+    while idx >= 0 and max_ends[idx] >= lo_line:
+        _s_line, e_line, ev_toks = items[idx]
+        if e_line >= lo_line:
+            matched.append(ev_toks)
+        idx -= 1
+    if not matched:
+        return []
+    matched.reverse()
     toks: list[str] = []
-    for sp in builder.source_programs():
-        for sf in sp.files:
-            if sf.file_id != fid:
-                continue
-            for ev in sf.events:
-                tev = ev if isinstance(ev, SourceTextEvent) else getattr(ev, "payload", None)
-                if not isinstance(tev, SourceTextEvent):
-                    continue
-                sp_ev = ev.origin.source_span
-                if sp_ev.end_line < lo_line or sp_ev.start_line > hi_line:
-                    continue
-                for tok in tev.tokens:
-                    s = tok.spelling.strip()
-                    if s:
-                        toks.append(s)
+    for ev_toks in matched:
+        for tok in ev_toks:
+            s = tok.spelling.strip()
+            if s:
+                toks.append(s)
     return toks
 
 
@@ -669,7 +890,12 @@ def _collect_interface_block(
         pdims: dict[str, tuple[str, ...]] = {}
         for k, v in _mapping_entries(param_dims_map.get(pname)).items():
             if isinstance(v, SourceSequenceValue):
-                pdims[k] = tuple(_scalar(sub) for sub in v.items)
+                pdims[k] = tuple(
+                    "".join(_scalar(tok) for tok in sub.items)
+                    if isinstance(sub, SourceSequenceValue)
+                    else _scalar(sub)
+                    for sub in v.items
+                )
         tp_dims = tp.get("param_dims")
         if isinstance(tp_dims, dict):
             for k, v in tp_dims.items():
@@ -718,6 +944,8 @@ def _collect_interface_block(
             raw_bcn = str(tp["bind_c_name"])
         raw_rdims = tp.get("result_dims")
         rdims_t = tuple(str(x) for x in raw_rdims) if isinstance(raw_rdims, tuple) else ()
+        raw_rattrs = tp.get("result_attrs")
+        rattrs_t = tuple(str(x) for x in raw_rattrs) if isinstance(raw_rattrs, tuple) else ()
         entries.append(
             CollectedInterfaceProcedure(
                 scope_id=target_scope,
@@ -738,6 +966,8 @@ def _collect_interface_block(
                 guard=guard,
                 is_bind_c=is_bc,
                 result_dims=rdims_t,
+                result_attrs=rattrs_t,
+                is_elemental=bool(tp.get("is_elemental")),
             )
         )
 
@@ -1046,6 +1276,34 @@ class DeclarationCollectPass(Pass):
                                 origin=child.origin,
                             )
                         )
+                        ptr_key = (target_scope, ptr_name)
+                        if ptr_key not in entity_counter:
+                            ptr_eid = EntityID(
+                                kind=EntityKind.DATA,
+                                scope=target_scope,
+                                declaration_node=child_id,
+                                item_position=pos * 2,
+                            )
+                            entity_counter[ptr_key] = (ptr_eid, raw_ptr)
+                            builder.set_entity_name(ptr_eid, raw_ptr)
+                            builder.add_decl_arm(
+                                CollectedDeclArm(
+                                    entity_id=ptr_eid,
+                                    scope_id=target_scope,
+                                    var_name=ptr_name,
+                                    guard=ptr_guard,
+                                    var_type="",
+                                    kind_value=0,
+                                    kind_name="",
+                                    kind_selector_node=None,
+                                    kind_selector_token="",
+                                    is_parameter=False,
+                                    initializer_node=None,
+                                    decl_node_id=child_id,
+                                    origin=child.origin,
+                                    is_attr_only=True,
+                                )
+                            )
                         if dim_specs:
                             key = (target_scope, ptee_name)
                             if key in entity_counter:
@@ -1055,7 +1313,7 @@ class DeclarationCollectPass(Pass):
                                     kind=EntityKind.DATA,
                                     scope=target_scope,
                                     declaration_node=child_id,
-                                    item_position=pos,
+                                    item_position=pos * 2 + 1,
                                 )
                                 entity_counter[key] = (ptee_eid, raw_ptee)
                                 builder.set_entity_name(ptee_eid, raw_ptee)
@@ -1085,9 +1343,16 @@ class DeclarationCollectPass(Pass):
                 if tag == "AccessibilityStmt":
                     acc_names = list(_extract_str_list(child, "names"))
                     acc_lower = {n.lower() for n in acc_names}
-                    for gspec in _recover_generic_specs_from_tokens(
-                        _event_tokens_for_span(builder, child.origin)
-                    ):
+                    from src.passes.scope_collect import _collect_logical_statements_for_origin
+                    acc_stmts = _collect_logical_statements_for_origin(
+                        builder,
+                        child.origin.file_id,
+                        builder.node_guard(child.node_id),
+                        child.origin.source_span.start_line,
+                        child.origin.source_span.start_line + 12,
+                    )
+                    acc_toks = acc_stmts[0] if acc_stmts else _event_tokens_for_span(builder, child.origin)
+                    for gspec in _recover_generic_specs_from_tokens(acc_toks):
                         if gspec not in acc_lower:
                             acc_names.append(gspec)
                             acc_lower.add(gspec)
@@ -1279,7 +1544,12 @@ class DeclarationCollectPass(Pass):
                 is_attr_stmt = (
                     var_type in ("EXTERNAL", "INTRINSIC", "PROCEDURE") or (
                         var_type == "" and bool(attrs) and all(
-                            a in ("OPTIONAL", "VALUE", "EXTERNAL", "INTRINSIC", "INTENT(IN)", "INTENT(OUT)", "INTENT(INOUT)", "ALLOCATABLE", "POINTER", "TARGET", "CONTIGUOUS", "SAVE")
+                            a in (
+                                "OPTIONAL", "VALUE", "EXTERNAL", "INTRINSIC",
+                                "INTENT(IN)", "INTENT(OUT)", "INTENT(INOUT)",
+                                "ALLOCATABLE", "POINTER", "TARGET", "CONTIGUOUS",
+                                "SAVE", "VOLATILE", "ASYNCHRONOUS", "PROTECTED",
+                            )
                             for a in attrs))
                 )
                 if is_attr_stmt:
@@ -1337,21 +1607,45 @@ class DeclarationCollectPass(Pass):
                             )
                             entity_counter[key] = (entity_id, raw_name)
                             builder.set_entity_name(entity_id, raw_name)
+                        attr_init_node: NodeID | None = None
+                        attr_init_val = source_single_field(var_node, "initial_value")
+                        if isinstance(attr_init_val, SourceChild):
+                            attr_init_node = attr_init_val.node_id
+                        attr_guard = builder.guard_arena().and_(
+                            decl_guard, builder.node_guard(var_item.node_id)
+                        )
+                        proc_cl_val = source_scalar_int(child, "length", 0) if is_proc_decl else 0
+                        proc_cl_name = source_scalar_str(child, "length_name").strip().lower() if is_proc_decl else ""
+                        proc_cl_inq = source_scalar_bool(child, "length_inquiry", False) if is_proc_decl else False
+                        proc_cl_def = source_scalar_bool(child, "length_deferred", False) if is_proc_decl else False
+                        proc_cl_spec = source_scalar_bool(child, "length_specified", False) if is_proc_decl else False
+                        proc_cl_node: NodeID | None = None
+                        proc_cl_assumed = False
+                        if is_proc_decl and proc_cl_spec:
+                            len_fld_p = source_single_field(child, "length_expr")
+                            if isinstance(len_fld_p, SourceChild):
+                                proc_cl_node = len_fld_p.node_id
+                            elif proc_cl_val == 0 and not proc_cl_name and not proc_cl_def:
+                                proc_cl_assumed = True
                         builder.add_decl_arm(
                             CollectedDeclArm(
                                 entity_id=entity_id,
                                 scope_id=target_scope,
                                 var_name=var_name,
-                                guard=builder.guard_arena().and_(
-                                    decl_guard, builder.node_guard(var_item.node_id)
-                                ),
+                                guard=attr_guard,
                                 var_type="",
                                 kind_value=0,
                                 kind_name="",
                                 kind_selector_node=None,
                                 kind_selector_token="",
+                                char_len_value=proc_cl_val,
+                                char_len_name=proc_cl_name,
+                                char_len_inquiry=proc_cl_inq,
+                                char_len_expr_node=proc_cl_node,
+                                char_len_is_assumed=proc_cl_assumed,
+                                char_len_deferred=proc_cl_def,
                                 is_parameter=False,
-                                initializer_node=None,
+                                initializer_node=attr_init_node,
                                 decl_node_id=child_id,
                                 origin=var_node.origin,
                                 intent=intent_val,
@@ -1369,6 +1663,26 @@ class DeclarationCollectPass(Pass):
                                 is_save="SAVE" in attrs,
                             )
                         )
+                        if "PUBLIC" in attrs:
+                            builder.add_accessibility_record(
+                                CollectedAccessibilityRecord(
+                                    scope_id=target_scope,
+                                    node_id=var_item.node_id,
+                                    access="PUBLIC",
+                                    names=(var_name,),
+                                    guard=attr_guard,
+                                )
+                            )
+                        if "PRIVATE" in attrs:
+                            builder.add_accessibility_record(
+                                CollectedAccessibilityRecord(
+                                    scope_id=target_scope,
+                                    node_id=var_item.node_id,
+                                    access="PRIVATE",
+                                    names=(var_name,),
+                                    guard=attr_guard,
+                                )
+                            )
                         builder.associate_node_record(var_item.node_id, entity_id)
                         builder.associate_node_record(child_id, entity_id)
                     return
@@ -1903,11 +2217,12 @@ class DeclarationCollectPass(Pass):
                         continue
 
                     key = (target_scope, var_name)
+                    is_proc_var = "EXTERNAL" in attrs and "POINTER" in attrs
                     if key in entity_counter:
                         entity_id, preferred = entity_counter[key]
                     else:
                         entity_id = EntityID(
-                            kind=EntityKind.DATA,
+                            kind=EntityKind.PROCEDURE if is_proc_var else EntityKind.DATA,
                             scope=target_scope,
                             declaration_node=var_item.node_id,
                             item_position=pos,
@@ -1943,6 +2258,7 @@ class DeclarationCollectPass(Pass):
                         is_value=is_val_attr,
                         is_from_function_header=from_fn_hdr,
                         is_external="EXTERNAL" in attrs,
+                        is_procedure=is_proc_var,
                         is_pointer="POINTER" in attrs,
                         is_allocatable="ALLOCATABLE" in attrs,
                         is_target="TARGET" in attrs,
@@ -1997,13 +2313,18 @@ class DeclarationCollectPass(Pass):
                     if not pname or pname == unit.name or ent.is_module_procedure or pname in contained_names:
                         continue
                     is_dum_proc = pname in all_dummy_set
-                    if not is_dum_proc and unit.unit_scope.kind is ScopeKind.MODULE:
-                        continue
                     key = (unit.unit_scope, pname)
                     existing_arms = builder.scope_decls_by_key().get(key, ())
                     if any(a.is_procedure or a.is_external for a in existing_arms):
                         continue
-                    if not is_dum_proc and existing_arms:
+                    is_attr_ptr_proc = (
+                        bool(existing_arms)
+                        and all(a.is_attr_only for a in existing_arms)
+                        and any(a.is_pointer for a in existing_arms)
+                    )
+                    if not is_dum_proc and not is_attr_ptr_proc and unit.unit_scope.kind is ScopeKind.MODULE:
+                        continue
+                    if not is_dum_proc and existing_arms and not is_attr_ptr_proc:
                         continue
                     if key in entity_counter:
                         entity_id, _ = entity_counter[key]
@@ -2165,7 +2486,7 @@ class DeclarationCollectPass(Pass):
                     stmt_id, value.node_id, tuple(dummy_names), tuple(dummy_ids),
                     dummy_entities, stmt.origin))
 
-        # Inherit missing dummy/interface declarations for separate MODULE PROCEDUREs in SUBMODULEs.
+        # Inherit missing dummy/interface declarations for separate MODULE PROCEDUREs in SUBMODULEs or MODULEs.
         modules_by_name_dc: dict[str, list[Any]] = {}
         units_by_scope_dc = {u.unit_scope: u for u in builder.units()}
         for u_dc in builder.units():
@@ -2175,18 +2496,22 @@ class DeclarationCollectPass(Pass):
             if not (
                 unit.is_module_procedure
                 and unit.parent_scope is not None
-                and unit.parent_scope.kind is ScopeKind.SUBMODULE
+                and unit.parent_scope.kind in (ScopeKind.SUBMODULE, ScopeKind.MODULE)
             ):
                 continue
             parent_u = units_by_scope_dc.get(unit.parent_scope)
-            anc_name = (
-                parent_u.ancestor_module_name
-                if parent_u is not None and parent_u.ancestor_module_name
-                else unit.enclosing_module_name
-            )
+            if unit.parent_scope.kind is ScopeKind.MODULE:
+                search_mod_scopes = [unit.parent_scope]
+            else:
+                anc_name = (
+                    parent_u.ancestor_module_name
+                    if parent_u is not None and parent_u.ancestor_module_name
+                    else unit.enclosing_module_name
+                )
+                search_mod_scopes = [anc_u.unit_scope for anc_u in modules_by_name_dc.get(anc_name, ())]
             matched_iproc = None
-            for anc_u in modules_by_name_dc.get(anc_name, ()):
-                for irec in builder.interfaces_in_scope(anc_u.unit_scope):
+            for mscope in search_mod_scopes:
+                for irec in builder.interfaces_in_scope(mscope):
                     for ip in irec.entries:
                         if ip.proc_name == unit.name and ip.is_module_procedure:
                             matched_iproc = ip
@@ -2201,7 +2526,7 @@ class DeclarationCollectPass(Pass):
                 d_key = (unit.unit_scope, dname)
                 existing_d = builder.scope_decls_by_key().get(d_key, ())
                 d_attrs = matched_iproc.param_attrs.get(dname, ())
-                is_proc_d = "EXTERNAL" in d_attrs
+                is_proc_d = "EXTERNAL" in d_attrs or any(pa.upper().startswith("PROCEDURE") for pa in d_attrs)
                 if existing_d and not (is_proc_d and not any(a.is_procedure or a.is_external for a in existing_d)):
                     continue
                 if d_key in entity_counter:
@@ -2241,6 +2566,7 @@ class DeclarationCollectPass(Pass):
                         is_value="VALUE" in d_attrs,
                         is_external=is_proc_d,
                         is_procedure=is_proc_d,
+                        is_polymorphic=raw_vt.strip().upper().startswith("CLASS("),
                         procedure_interface=matched_iproc.proc_name if is_proc_d else "",
                         char_len_value=matched_iproc.param_lengths.get(dname, 0),
                     )

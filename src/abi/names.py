@@ -761,6 +761,21 @@ def poly_array_view_fn_name() -> str:
     return "f2c::poly_array_view"
 
 
+def poly_array_shaped_fn_name() -> str:
+    """Re-shape a ``poly_array`` with an explicit-shape dummy's extents/bounds."""
+    return "f2c::poly_array_shaped"
+
+
+def poly_finalize_fn_name() -> str:
+    """Dynamic-type F2018 finalization dispatcher for polymorphic descriptors."""
+    return "f2c::poly_finalize"
+
+
+def poly_reset_default_fn_name() -> str:
+    """Dynamic-type F2018 default-initialization reset for INTENT(OUT) polymorphic dummies."""
+    return "f2c::poly_reset_default"
+
+
 def proc_address_fn_name() -> str:
     """C++ runtime helper turning a C++ callable into the ABI's code address.
 

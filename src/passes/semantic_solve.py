@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import replace
+from typing import Any
 
 from src.hir.bound_program import BoundEntity
 from src.hir.associations import AssociationStepKind
@@ -16,11 +17,13 @@ from src.hir.semantic_builder import (
     CollectedInterfaceProcedure,
     CollectedTypeBindingRecord,
     CollectedUnitRecord,
+    ProcedureActualType,
     ResolvedCallOverride,
     SemanticBuilder,
     SolvedExprFact,
     SourceDimSpec,
     StageToken,
+    extract_call_via_step_subscripts_from_tokens,
     interface_type_str_to_expr,
     make_guarded_value,
     normalize_derived_type_spelling,
@@ -65,6 +68,7 @@ from src.hir.semantic_values import (
     EntityKind,
     ExplicitCharacterLength,
     ExplicitKind,
+    FileID,
     GuardedCase,
     GuardedValue,
     GuardID,
@@ -173,6 +177,34 @@ def _split_iface_ret_spec(raw_spec: str) -> tuple[str, int, str]:
             return vt, 0, inner_rt.lower()
         return vt, 0, ""
     return raw_u, 0, ""
+
+
+def _implicit_spec_for_name(
+    builder: SemanticBuilder,
+    arena: GuardArena,
+    scope_id: ScopeID,
+    name: str,
+    guard: GuardID,
+) -> tuple[str, int, int, str, bool]:
+    """Return ``(var_type, kind_value, char_len_value, char_len_name, char_len_inquiry)`` from IMPLICIT rules."""
+    first_ch = name[:1].lower()
+    imp_rule = next(
+        (
+            r
+            for r in reversed(builder.implicit_rules_for_scope(scope_id))
+            if r.letter == first_ch
+            and arena.satisfiable(arena.and_(guard, r.guard)) is not Proof.NO
+        ),
+        None,
+    )
+    if imp_rule is not None:
+        vt = imp_rule.var_type.strip().upper()
+        if vt == "CHARACTER":
+            clen = imp_rule.kind_or_len if imp_rule.kind_or_len > 0 else 1
+            return vt, 0, clen, imp_rule.length_name, imp_rule.length_inquiry
+        kw = imp_rule.kind_or_len if imp_rule.kind_or_len > 0 else 0
+        return vt, kw, 0, "", False
+    return ("INTEGER" if first_ch in "ijklmn" else "REAL"), 0, 0, "", False
 
 
 class SemanticSolvePass(Pass):
@@ -356,7 +388,32 @@ class SemanticSolvePass(Pass):
                                 vt = "INTEGER" if first_ch in "ijklmn" else "REAL"
                                 kw = 0
                         else:
-                            tu = builder.resolve_procedure_unit(scope_id, a.procedure_interface)
+                            tu = builder.resolve_contained_or_external_procedure(scope_id, a.procedure_interface)
+                            res_arm: CollectedDeclArm | None = None
+                            if tu is not None and tu.unit_kind == "Function":
+                                res_key = (tu.result_name or tu.name).lower()
+                                res_arms = raw_decls_by_key.get((tu.unit_scope, res_key), ())
+                                res_arm = next((ra for ra in res_arms if not ra.is_attr_only), res_arms[0] if res_arms else None)
+                            if res_arm is not None and res_arm.var_type and res_arm.var_type.upper() != "PROCEDURE":
+                                promoted_original.append(
+                                    replace(
+                                        a,
+                                        var_type=res_arm.var_type,
+                                        kind_value=res_arm.kind_value,
+                                        kind_name=res_arm.kind_name,
+                                        kind_selector_node=res_arm.kind_selector_node,
+                                        kind_selector_token=res_arm.kind_selector_token,
+                                        char_len_value=res_arm.char_len_value,
+                                        char_len_name=res_arm.char_len_name,
+                                        char_len_inquiry=res_arm.char_len_inquiry,
+                                        char_len_expr_node=res_arm.char_len_expr_node,
+                                        char_len_is_assumed=res_arm.char_len_is_assumed,
+                                        char_len_deferred=res_arm.char_len_deferred,
+                                        is_attr_only=False,
+                                        is_external=True,
+                                    )
+                                )
+                                continue
                             if tu is not None and tu.prefix_return_type:
                                 vt = tu.prefix_return_type.strip().upper()
                                 kw = 0
@@ -365,26 +422,27 @@ class SemanticSolvePass(Pass):
                         )
                         continue
                     elif a.is_external and not a.is_procedure:
-                        first_ch = name[:1].lower()
-                        imp_rule = next(
-                            (
-                                r
-                                for r in reversed(builder.implicit_rules_for_scope(scope_id))
-                                if r.letter == first_ch
-                                and arena.satisfiable(arena.and_(a.guard, r.guard)) is not Proof.NO
-                            ),
-                            None,
+                        vt, kw, clen_imp, clen_name_imp, clen_inq_imp = _implicit_spec_for_name(
+                            builder, arena, scope_id, name, a.guard
                         )
-                        if imp_rule is not None:
-                            vt = imp_rule.var_type.strip().upper()
-                            kw = (
-                                imp_rule.kind_or_len
-                                if (vt != "CHARACTER" and imp_rule.kind_or_len > 0)
-                                else 0
+                        if vt == "CHARACTER":
+                            promoted_original.append(
+                                replace(
+                                    a,
+                                    var_type=vt,
+                                    kind_value=0,
+                                    char_len_value=clen_imp,
+                                    char_len_name=clen_name_imp,
+                                    char_len_inquiry=clen_inq_imp,
+                                    is_attr_only=False,
+                                    is_external=True,
+                                )
                             )
-                        else:
-                            vt = "INTEGER" if first_ch in "ijklmn" else "REAL"
-                            kw = 0
+                            continue
+                    elif a.var_type and a.var_type.upper() != "PROCEDURE":
+                        vt = a.var_type
+                        kw = a.kind_value
+                        kn = a.kind_name
                     else:
                         fopts_ext = builder.file_compile_options(scope_id.file_id)
                         vt = "INTEGER"
@@ -405,11 +463,33 @@ class SemanticSolvePass(Pass):
             covered = arena.or_(*(arm.guard for arm in typed)) if typed else arena.false()
             for attr in attrs:
                 if arena.implies(attr.guard, covered) is not Proof.YES:
-                    if not attr.is_external and not attr.is_intrinsic and not attr.is_procedure:
-                        dc.error("E_UNBOUND", f"attributes of '{name}' have no type covering their guard")
-                    elif attr.is_intrinsic or attr.is_external or attr.is_procedure:
+                    if attr.is_intrinsic or attr.is_external or attr.is_procedure:
                         typed.append(attr)
-                    continue
+                        continue
+                    uncov = arena.and_(attr.guard, arena.not_(covered))
+                    imp_none_g = builder.implicit_none_guard(scope_id)
+                    imp_ok_g = arena.and_(uncov, arena.not_(imp_none_g))
+                    imp_bad_g = arena.and_(uncov, imp_none_g)
+                    if arena.satisfiable(imp_bad_g) is not Proof.NO:
+                        dc.error("E_UNBOUND", f"attributes of '{name}' have no type covering their guard")
+                    if arena.satisfiable(imp_ok_g) is not Proof.NO:
+                        vt, kw, clen_imp, clen_name_imp, clen_inq_imp = _implicit_spec_for_name(
+                            builder, arena, scope_id, name, imp_ok_g
+                        )
+                        typed.append(
+                            replace(
+                                attr,
+                                guard=imp_ok_g,
+                                var_type=vt,
+                                kind_value=kw,
+                                char_len_value=clen_imp,
+                                char_len_name=clen_name_imp,
+                                char_len_inquiry=clen_inq_imp,
+                                is_attr_only=False,
+                            )
+                        )
+                    if arena.satisfiable(arena.and_(attr.guard, covered)) is Proof.NO:
+                        continue
                 refined: list[CollectedDeclArm] = []
                 for arm in typed:
                     inter = arena.and_(arm.guard, attr.guard)
@@ -1042,7 +1122,7 @@ class SemanticSolvePass(Pass):
             is_poly = upper.startswith("CLASS(")
             if (upper.startswith("TYPE(") or is_poly) and norm.endswith(")"):
                 inner = norm[5:-1].strip() if upper.startswith("TYPE(") else norm[6:-1].strip()
-                if inner.upper() in ("C_PTR", "C_FUNPTR"):
+                if not is_poly:
                     res_ct = builder.resolve_name_in_scope(scope_id, inner.lower(), guard)
                     for rc in res_ct.cases:
                         im_ct = builder.intrinsic_module_entity(rc.entity_id)
@@ -1268,32 +1348,84 @@ class SemanticSolvePass(Pass):
             builder.add_entity(BoundEntity(entity_id=dt.entity_id, declarations=()))
             for mem in dt.members:
                 mem_origin = mem.origin or dt.origin
+                m_vt = mem.var_type
+                m_kw = mem.kind_value
+                m_kn = mem.kind_name
+                m_ks_node = mem.kind_selector_node
+                m_ks_tok = mem.kind_selector_token
+                m_clen_v = mem.char_len_value
+                m_clen_n = mem.char_len_name
+                m_clen_inq = mem.char_len_inquiry
+                m_clen_en = mem.char_len_expr_node
+                m_clen_as = mem.char_len_assumed
+                m_clen_df = mem.char_len_deferred
+                m_poly = mem.is_polymorphic
+                m_type_cases: list[GuardedCase[TypeExpr]] = []
+                if mem.is_procedure:
+                    m_vt = "INTEGER"
+                    m_kw = 0
+                    if mem.procedure_interface.startswith("__type__:"):
+                        m_vt, m_kw, m_kn = _split_iface_ret_spec(mem.procedure_interface[len("__type__:"):])
+                    elif mem.procedure_interface:
+                        m_ip = builder.find_interface_proc(dt.scope_id, mem.procedure_interface)
+                        if m_ip is not None and m_ip.return_type:
+                            m_it = interface_type_str_to_expr(
+                                m_ip.return_type, builder=builder, scope_id=m_ip.scope_id, guard=mem.guard,
+                            )
+                            if m_it is not None:
+                                m_type_cases = [GuardedCase(mem.guard, m_it, (mem_origin,))]
+                        elif m_ip is None:
+                            m_tu = builder.resolve_contained_or_external_procedure(dt.scope_id, mem.procedure_interface)
+                            if m_tu is not None and m_tu.unit_kind == "Function":
+                                m_rk = (m_tu.result_name or m_tu.name).lower()
+                                m_ra = next(
+                                    (ra for ra in decls_by_key.get((m_tu.unit_scope, m_rk), ()) if not ra.is_attr_only),
+                                    None,
+                                )
+                                if m_ra is not None and m_ra.var_type and m_ra.var_type.upper() != "PROCEDURE":
+                                    m_vt = m_ra.var_type
+                                    m_kw = m_ra.kind_value
+                                    m_kn = m_ra.kind_name
+                                    m_ks_node = m_ra.kind_selector_node
+                                    m_ks_tok = m_ra.kind_selector_token
+                                    m_clen_v = m_ra.char_len_value
+                                    m_clen_n = m_ra.char_len_name
+                                    m_clen_inq = m_ra.char_len_inquiry
+                                    m_clen_en = m_ra.char_len_expr_node
+                                    m_clen_as = m_ra.char_len_is_assumed
+                                    m_clen_df = m_ra.char_len_deferred
+                                elif m_tu.prefix_return_type:
+                                    m_vt = m_tu.prefix_return_type.strip().upper()
                 mem_arm = CollectedDeclArm(
                     entity_id=mem.entity_id,
                     scope_id=dt.scope_id,
                     var_name=mem.name,
                     guard=mem.guard,
-                    var_type=mem.var_type,
-                    kind_value=mem.kind_value,
-                    kind_name=mem.kind_name,
-                    kind_selector_node=mem.kind_selector_node,
-                    kind_selector_token=mem.kind_selector_token,
+                    var_type=m_vt,
+                    kind_value=m_kw,
+                    kind_name=m_kn,
+                    kind_selector_node=m_ks_node,
+                    kind_selector_token=m_ks_tok,
                     is_parameter=False,
                     initializer_node=mem.initializer_node,
                     decl_node_id=mem.node_id,
                     origin=mem_origin,
-                    char_len_value=mem.char_len_value,
-                    char_len_name=mem.char_len_name,
-                    char_len_inquiry=bool(mem.char_len_inquiry),
-                    char_len_expr_node=mem.char_len_expr_node,
-                    char_len_is_assumed=mem.char_len_assumed,
+                    char_len_value=m_clen_v,
+                    char_len_name=m_clen_n,
+                    char_len_inquiry=bool(m_clen_inq),
+                    char_len_expr_node=m_clen_en,
+                    char_len_is_assumed=m_clen_as,
                     dim_specs=mem.dim_specs,
                     is_pointer=mem.is_pointer,
                     is_allocatable=mem.is_allocatable,
-                    char_len_deferred=mem.char_len_deferred,
+                    is_external=mem.is_procedure,
+                    is_procedure=mem.is_procedure,
+                    procedure_interface=mem.procedure_interface,
+                    char_len_deferred=m_clen_df,
                 )
-                m_type_cases = _solve_arm_type_cases(mem_arm, dt.scope_id, mem.name, False)
-                if mem.is_polymorphic:
+                if not m_type_cases:
+                    m_type_cases = _solve_arm_type_cases(mem_arm, dt.scope_id, mem.name, False)
+                if m_poly:
                     m_type_cases = [
                         GuardedCase(
                             c.guard,
@@ -1309,7 +1441,7 @@ class SemanticSolvePass(Pass):
                 m_shape_gv = _solve_entity_shape(mem.entity_id, mem.name, [mem_arm])
                 evaluator.entity_shapes[mem.entity_id] = m_shape_gv
                 m_role = Role(
-                    entity_kind=EntityKind.DATA,
+                    entity_kind=EntityKind.PROCEDURE if mem.is_procedure else EntityKind.DATA,
                     parameter=False,
                     statement_function=False,
                     dummy=False,
@@ -1321,9 +1453,9 @@ class SemanticSolvePass(Pass):
                     allocatable=mem.is_allocatable,
                     pointer=mem.is_pointer,
                     target=False,
-                    polymorphic=mem.is_polymorphic,
+                    polymorphic=m_poly,
                     save=False,
-                    external=False,
+                    external=mem.is_procedure,
                     intrinsic=False,
                     contiguous=False,
                     volatile=False,
@@ -1510,7 +1642,7 @@ class SemanticSolvePass(Pass):
                     arm.is_parameter
                     or is_dummy
                     or is_result
-                    or arm.is_external
+                    or (arm.is_external and not (arm.is_procedure and arm.is_pointer))
                     or is_mod_or_sub
                     or eid in stmt_func_entities
                 )
@@ -1544,8 +1676,17 @@ class SemanticSolvePass(Pass):
                 unsaved_guard = arena.and_(arm.guard, arena.not_(saved_guard))
 
                 def _make_role(is_saved_flag: bool) -> Role:
+                    role_ek = (
+                        EntityKind.PROCEDURE
+                        if (
+                            eid.kind is EntityKind.PROCEDURE
+                            or arm.is_procedure
+                            or (arm.is_external and arm.is_pointer)
+                        )
+                        else eid.kind
+                    )
                     return Role(
-                        entity_kind=eid.kind,
+                        entity_kind=role_ek,
                         parameter=arm.is_parameter,
                         statement_function=eid in stmt_func_entities,
                         dummy=is_dummy,
@@ -1588,7 +1729,7 @@ class SemanticSolvePass(Pass):
                 if (
                     arm.is_parameter
                     or is_dummy
-                    or eid.kind in (EntityKind.PROCEDURE, EntityKind.SYNTHETIC, EntityKind.DERIVED_TYPE)
+                    or eid.kind in (EntityKind.SYNTHETIC, EntityKind.DERIVED_TYPE)
                 ):
                     storage_val: StorageBinding = NoStorage()
                 elif (scope_id, var_name) in cray_pointee_by_key:
@@ -1615,6 +1756,8 @@ class SemanticSolvePass(Pass):
                             f"Cray pointee '{var_name}' cannot be initialized by DATA",
                         )
                     storage_val = StorageID(scope_id, StorageKind.CRAY_POINTEE, eid.declaration_node)
+                elif eid.kind is EntityKind.PROCEDURE:
+                    storage_val = NoStorage()
                 elif eq_root in comp_common:
                     cb_name = comp_common[eq_root]
                     cb_nid = scope_common_first_node[(scope_id, cb_name)]
@@ -2241,6 +2384,34 @@ class SemanticSolvePass(Pass):
                     builder.set_solved_expr(SolvedExprFact(node_id, guard, val_res[0], None, rank=val_res[1]))
                 return val_res
             actuals = list(actuals_override) if actuals_override is not None else extract_call_actuals(node)
+            if local_types is not None and low_fn in local_types and not (
+                any(sf.scope_id == scope_id and sf.name == low_fn for sf in builder.stmt_funcs())
+            ):
+                lt_type, lt_rank = local_types[low_fn]
+                if lt_rank > 0:
+                    sec_rank = 0
+                    for _akw, aid in actuals:
+                        a_sp = builder.source_node(aid).node_id.structural_path
+                        a_tag = str(a_sp[1]) if len(a_sp) > 1 else ""
+                        if a_tag == "ArrayTriplet":
+                            sec_rank += 1
+                        else:
+                            af = solve_expr_fact(aid, scope_id, local_types)
+                            if af is not None:
+                                sec_rank += af[1]
+                    guarded_lt_t = make_guarded_value(
+                        arena, guard, (GuardedCase(guard, lt_type, (node.origin,)),), input_ids=(node_id,)
+                    )
+                    guarded_lt_r = make_guarded_value(
+                        arena, guard, (GuardedCase(guard, sec_rank, (node.origin,)),), input_ids=(node_id,)
+                    )
+                    builder.set_solved_expr(
+                        SolvedExprFact(
+                            node_id, guard, lt_type, None, rank=sec_rank,
+                            guarded_type=guarded_lt_t, guarded_rank=guarded_lt_r,
+                        )
+                    )
+                    return lt_type, sec_rank  # type: ignore[return-value]
             dt_ctor = builder.resolve_derived_type_in_scope(scope_id, low_fn, guard)
             if dt_ctor is not None and not any(
                 sf.scope_id == scope_id and sf.name == low_fn for sf in builder.stmt_funcs()
@@ -2344,17 +2515,28 @@ class SemanticSolvePass(Pass):
                 if stmt_func is None and local_types is not None and low_fn in local_types:
                     lt_type, lt_rank = local_types[low_fn]
                     if lt_rank > 0:
+                        sec_rank = 0
                         for _akw, aid in actuals:
-                            solve_expr_fact(aid, scope_id, local_types)
-                        builder.set_solved_expr(SolvedExprFact(node_id, guard, lt_type, None, rank=0))
-                        return lt_type, 0  # type: ignore[return-value]
+                            a_sp = builder.source_node(aid).node_id.structural_path
+                            a_tag = str(a_sp[1]) if len(a_sp) > 1 else ""
+                            if a_tag == "ArrayTriplet":
+                                sec_rank += 1
+                            else:
+                                af = solve_expr_fact(aid, scope_id, local_types)
+                                if af is not None:
+                                    sec_rank += af[1]
+                        builder.set_solved_expr(SolvedExprFact(node_id, guard, lt_type, None, rank=sec_rank))
+                        return lt_type, sec_rank  # type: ignore[return-value]
                 if stmt_func is None:
-                    actual_facts_gen: list[tuple[str | None, IntrinsicTypeExpr | None, int]] = []
+                    actual_facts_gen: list[tuple[str | None, Any, int]] = []
                     for g_kw, g_nodes in grouped_actuals:
-                        g_fact = builder.solved_expr(g_nodes[0]) if g_nodes else None
-                        g_t = g_fact.type_expr if g_fact is not None else None
-                        g_r = g_fact.rank if g_fact is not None else 0
-                        actual_facts_gen.append((g_kw, g_t, g_r))
+                        if g_nodes and _is_proc_designator_actual(g_nodes[0], scope_id, guard, local_types):
+                            actual_facts_gen.append((g_kw, ProcedureActualType(), 0))
+                        else:
+                            g_fact = builder.solved_expr(g_nodes[0]) if g_nodes else None
+                            g_t = g_fact.type_expr if g_fact is not None else None
+                            g_r = g_fact.rank if g_fact is not None else 0
+                            actual_facts_gen.append((g_kw, g_t, g_r))
                     gen_match = builder.resolve_generic_specific(
                         scope_id, low_fn, actual_facts_gen, False, guard,
                         entity_type_gvs=entity_type_gvs, entity_shapes=evaluator.entity_shapes,
@@ -2401,11 +2583,24 @@ class SemanticSolvePass(Pass):
                         if target is None and iface_proc is None:
                             iface_proc = builder.find_interface_proc(scope_id, low_fn)
                             if iface_proc is None:
-                                for ca in decls_by_key.get((scope_id, low_fn), ()):
+                                cand_arms_fn = decls_by_key.get((scope_id, low_fn), ())
+                                if not cand_arms_fn:
+                                    res_ca = builder.resolve_name_in_scope(scope_id, low_fn, guard)
+                                    for rc in res_ca.cases:
+                                        if rc.entity_id in arms_by_entity:
+                                            cand_arms_fn = arms_by_entity[rc.entity_id]
+                                            break
+                                for ca in cand_arms_fn:
                                     if ca.is_procedure and ca.procedure_interface:
-                                        iface_proc = builder.find_interface_proc(scope_id, ca.procedure_interface)
+                                        iface_proc = (
+                                            builder.find_interface_proc(scope_id, ca.procedure_interface)
+                                            or builder.find_interface_proc(ca.scope_id, ca.procedure_interface)
+                                        )
                                         if iface_proc is None:
-                                            target = builder.resolve_procedure_unit(scope_id, ca.procedure_interface)
+                                            target = (
+                                                builder.resolve_contained_or_external_procedure(scope_id, ca.procedure_interface)
+                                                or builder.resolve_contained_or_external_procedure(ca.scope_id, ca.procedure_interface)
+                                            )
                                         break
                 if target is not None and target.unit_kind != "Function":
                     if target.file_id != scope_id.file_id and not target.is_module_procedure:
@@ -2459,6 +2654,12 @@ class SemanticSolvePass(Pass):
                      or decls_by_key.get((target.unit_scope, target.result_name), ()))
                     if target is not None else decls_by_key.get((scope_id, low_fn), ())
                 )
+                if not result_arms and target is None:
+                    res_fn_arms = builder.resolve_name_in_scope(scope_id, low_fn, guard)
+                    for rc in res_fn_arms.cases:
+                        if rc.entity_id in arms_by_entity:
+                            result_arms = arms_by_entity[rc.entity_id]
+                            break
                 if target is None and iface_proc is not None and iface_proc.return_type:
                     iface_res_t = interface_type_str_to_expr(
                         iface_proc.return_type,
@@ -2505,7 +2706,20 @@ class SemanticSolvePass(Pass):
                             )
                         )
                         return dt_expr, 0  # type: ignore[return-value]
-                if not result_arms:
+                from src.intrinsics import FORTRAN_INTRINSIC_TO_C as _FITC_gen
+                _generic_intr_fallthrough = bool(
+                    not result_arms
+                    and target is None
+                    and iface_proc is None
+                    and stmt_func is None
+                    and builder.visible_generics_in_scope(scope_id, low_fn)
+                    and raw_fn.upper() in _FITC_gen
+                    and not any(
+                        a.is_external or a.is_procedure
+                        for a in decls_by_key.get((scope_id, low_fn), ())
+                    )
+                )
+                if not result_arms and not _generic_intr_fallthrough:
                     imp_none_g = builder.implicit_none_guard(scope_id)
                     implicit_none_on_guard = (
                         arena.satisfiable(arena.and_(guard, arena.not_(imp_none_g))) is Proof.NO
@@ -2534,108 +2748,109 @@ class SemanticSolvePass(Pass):
                     _emit_conf(CellKey(node_id, "R4", "call_result"), "E_UNBOUND",
                                f"function '{raw_fn}' has no known result type", node_id=node_id)
                     return None
-                result_entity = result_arms[0].entity_id
-                result_types = entity_type_gvs.get(result_entity)
-                if result_types is None or not result_types.cases:
-                    return None
-                active_results = [case for case in result_types.cases
-                                  if arena.satisfiable(arena.and_(guard, case.guard)) is not Proof.NO]
-                if not active_results:
-                    return None
-                result_type = active_results[0].value
-                if not isinstance(result_type, (IntrinsicTypeExpr, DerivedTypeExpr, UnlimitedPolymorphicTypeExpr, AssumedTypeExpr)):
-                    return None
-                if target is not None:
-                    caller_arms = decls_by_key.get((scope_id, low_fn), ())
-                    explicitly_typed = [arm for arm in caller_arms
-                                        if builder.has_source_node(arm.decl_node_id)
-                                        and builder.source_node(arm.decl_node_id).kind is SourceNodeKind.DECLARATION]
-                    caller_types = entity_type_gvs.get(explicitly_typed[0].entity_id) if explicitly_typed else None
-                    if caller_types is not None:
-                        for caller_case in caller_types.cases:
-                            for result_case in result_types.cases:
-                                if arena.satisfiable(arena.and_(guard, caller_case.guard, result_case.guard)) is Proof.NO:
-                                    continue
-                                left, right = caller_case.value, result_case.value
-                                if isinstance(left, IntrinsicTypeExpr) and isinstance(right, IntrinsicTypeExpr):
-                                    call_fopts = builder.file_compile_options(scope_id.file_id)
-                                    def _eff_k(tp: IntrinsicTypeExpr) -> int:
-                                        if isinstance(tp.kind, ExplicitKind) and isinstance(tp.kind.expression, IntegerLiteral):
-                                            return tp.kind.expression.value
-                                        if tp.category is IntrinsicCategory.INTEGER:
-                                            return call_fopts.int_width
-                                        if tp.category in (IntrinsicCategory.REAL, IntrinsicCategory.COMPLEX):
-                                            return call_fopts.real_width
-                                        return call_fopts.int_width if tp.category is IntrinsicCategory.LOGICAL else 1
-                                    if left.category is not right.category or _eff_k(left) != _eff_k(right):
-                                        _emit_conf(CellKey(node_id, "R4", "call_result_type"), "E_CONFLICT",
-                                                   f"caller declaration of '{raw_fn}' conflicts with its result type",
-                                                   node_id=node_id)
-                explicit_cases: list[GuardedCase[TypeExpr]] = []
-                if target is not None and any(isinstance(case.value, IntrinsicTypeExpr)
-                        and case.value.category is IntrinsicCategory.CHARACTER
-                        and isinstance(case.value.character_length, AssumedCharacterLength)
-                        for case in active_results):
-                    caller_arms = decls_by_key.get((scope_id, low_fn), ())
-                    caller_types = entity_type_gvs.get(caller_arms[0].entity_id) if caller_arms else None
-                    assumed_domain = arena.or_(*(arena.and_(guard, case.guard) for case in active_results
-                        if isinstance(case.value, IntrinsicTypeExpr)
-                        and case.value.category is IntrinsicCategory.CHARACTER
-                        and isinstance(case.value.character_length, AssumedCharacterLength)))
-                    explicit_cases = [case for case in caller_types.cases
-                                      if isinstance(case.value, IntrinsicTypeExpr)
-                                      and case.value.category is IntrinsicCategory.CHARACTER
-                                      and isinstance(case.value.character_length, ExplicitCharacterLength)] if caller_types else []
-                    covered = arena.or_(*(case.guard for case in explicit_cases)) if explicit_cases else arena.false()
-                    if arena.implies(assumed_domain, covered) is not Proof.YES:
-                        _emit_conf(CellKey(node_id, "R4", "assumed_char_result"), "E_UNBOUND",
-                                   f"assumed-length function '{raw_fn}' requires a caller result length",
-                                   node_id=node_id)
+                if result_arms:
+                    result_entity = result_arms[0].entity_id
+                    result_types = entity_type_gvs.get(result_entity)
+                    if result_types is None or not result_types.cases:
                         return None
-                    if (isinstance(result_type, IntrinsicTypeExpr)
-                            and result_type.category is IntrinsicCategory.CHARACTER
-                            and isinstance(result_type.character_length, AssumedCharacterLength)):
-                        matching = next((case.value for case in explicit_cases
-                                         if arena.satisfiable(arena.and_(active_results[0].guard, case.guard))
-                                         is not Proof.NO), None)
-                        if not isinstance(matching, IntrinsicTypeExpr):
+                    active_results = [case for case in result_types.cases
+                                      if arena.satisfiable(arena.and_(guard, case.guard)) is not Proof.NO]
+                    if not active_results:
+                        return None
+                    result_type = active_results[0].value
+                    if not isinstance(result_type, (IntrinsicTypeExpr, DerivedTypeExpr, UnlimitedPolymorphicTypeExpr, AssumedTypeExpr)):
+                        return None
+                    if target is not None:
+                        caller_arms = decls_by_key.get((scope_id, low_fn), ())
+                        explicitly_typed = [arm for arm in caller_arms
+                                            if builder.has_source_node(arm.decl_node_id)
+                                            and builder.source_node(arm.decl_node_id).kind is SourceNodeKind.DECLARATION]
+                        caller_types = entity_type_gvs.get(explicitly_typed[0].entity_id) if explicitly_typed else None
+                        if caller_types is not None:
+                            for caller_case in caller_types.cases:
+                                for result_case in result_types.cases:
+                                    if arena.satisfiable(arena.and_(guard, caller_case.guard, result_case.guard)) is Proof.NO:
+                                        continue
+                                    left, right = caller_case.value, result_case.value
+                                    if isinstance(left, IntrinsicTypeExpr) and isinstance(right, IntrinsicTypeExpr):
+                                        call_fopts = builder.file_compile_options(scope_id.file_id)
+                                        def _eff_k(tp: IntrinsicTypeExpr) -> int:
+                                            if isinstance(tp.kind, ExplicitKind) and isinstance(tp.kind.expression, IntegerLiteral):
+                                                return tp.kind.expression.value
+                                            if tp.category is IntrinsicCategory.INTEGER:
+                                                return call_fopts.int_width
+                                            if tp.category in (IntrinsicCategory.REAL, IntrinsicCategory.COMPLEX):
+                                                return call_fopts.real_width
+                                            return call_fopts.int_width if tp.category is IntrinsicCategory.LOGICAL else 1
+                                        if left.category is not right.category or _eff_k(left) != _eff_k(right):
+                                            _emit_conf(CellKey(node_id, "R4", "call_result_type"), "E_CONFLICT",
+                                                       f"caller declaration of '{raw_fn}' conflicts with its result type",
+                                                       node_id=node_id)
+                    explicit_cases: list[GuardedCase[TypeExpr]] = []
+                    if target is not None and any(isinstance(case.value, IntrinsicTypeExpr)
+                            and case.value.category is IntrinsicCategory.CHARACTER
+                            and isinstance(case.value.character_length, AssumedCharacterLength)
+                            for case in active_results):
+                        caller_arms = decls_by_key.get((scope_id, low_fn), ())
+                        caller_types = entity_type_gvs.get(caller_arms[0].entity_id) if caller_arms else None
+                        assumed_domain = arena.or_(*(arena.and_(guard, case.guard) for case in active_results
+                            if isinstance(case.value, IntrinsicTypeExpr)
+                            and case.value.category is IntrinsicCategory.CHARACTER
+                            and isinstance(case.value.character_length, AssumedCharacterLength)))
+                        explicit_cases = [case for case in caller_types.cases
+                                          if isinstance(case.value, IntrinsicTypeExpr)
+                                          and case.value.category is IntrinsicCategory.CHARACTER
+                                          and isinstance(case.value.character_length, ExplicitCharacterLength)] if caller_types else []
+                        covered = arena.or_(*(case.guard for case in explicit_cases)) if explicit_cases else arena.false()
+                        if arena.implies(assumed_domain, covered) is not Proof.YES:
+                            _emit_conf(CellKey(node_id, "R4", "assumed_char_result"), "E_UNBOUND",
+                                       f"assumed-length function '{raw_fn}' requires a caller result length",
+                                       node_id=node_id)
                             return None
-                        result_type = matching
-                shape = evaluator.entity_shapes.get(result_entity)
-                type_cases: list[GuardedCase[TypeExpr]] = []
-                for result_case in active_results:
-                    active = arena.and_(guard, result_case.guard)
-                    if (isinstance(result_case.value, IntrinsicTypeExpr)
-                            and isinstance(result_case.value.character_length, AssumedCharacterLength)
-                            and target is not None):
-                        for caller_case in explicit_cases:
-                            overlap = arena.and_(active, caller_case.guard)
-                            if arena.satisfiable(overlap) is not Proof.NO:
-                                type_cases.append(GuardedCase(overlap, caller_case.value,
-                                                              (*result_case.provenance, *caller_case.provenance)))
-                    else:
-                        type_cases.append(GuardedCase(active, result_case.value, result_case.provenance))
-                rank_cases = ([GuardedCase(arena.and_(guard, case.guard),
-                    len(case.value.dimensions) if isinstance(case.value, ShapeSpec) else 0, case.provenance)
-                    for case in shape.cases if arena.satisfiable(arena.and_(guard, case.guard)) is not Proof.NO]
-                    if shape else [GuardedCase(guard, 0, (node.origin,))])
-                if target is not None and target.is_elemental:
-                    elem_rank = max((gf[2] for gf in actual_facts_gen), default=0)
-                    if elem_rank > 0:
-                        rank_cases = [GuardedCase(guard, elem_rank, (node.origin,))]
-                guarded_type = make_guarded_value(arena, guard, tuple(type_cases), input_ids=(node_id,))
-                guarded_rank = make_guarded_value(arena, guard, tuple(rank_cases), input_ids=(node_id,))
-                if (arena.satisfiable(guarded_type.missing) is not Proof.NO
-                        or arena.satisfiable(guarded_type.conflict) is not Proof.NO
-                        or arena.satisfiable(guarded_rank.missing) is not Proof.NO
-                        or arena.satisfiable(guarded_rank.conflict) is not Proof.NO):
-                    _emit_conf(CellKey(node_id, "R4", "call_result_coverage"), "E_UNBOUND",
-                               f"function '{raw_fn}' has incomplete or conflicting result facts", node_id=node_id)
-                    return None
-                result_rank = rank_cases[0].value
-                builder.set_solved_expr(SolvedExprFact(node_id, guard, result_type, None, rank=result_rank,
-                                                       guarded_type=guarded_type, guarded_rank=guarded_rank))
-                return result_type, result_rank  # type: ignore[return-value]
+                        if (isinstance(result_type, IntrinsicTypeExpr)
+                                and result_type.category is IntrinsicCategory.CHARACTER
+                                and isinstance(result_type.character_length, AssumedCharacterLength)):
+                            matching = next((case.value for case in explicit_cases
+                                             if arena.satisfiable(arena.and_(active_results[0].guard, case.guard))
+                                             is not Proof.NO), None)
+                            if not isinstance(matching, IntrinsicTypeExpr):
+                                return None
+                            result_type = matching
+                    shape = evaluator.entity_shapes.get(result_entity)
+                    type_cases: list[GuardedCase[TypeExpr]] = []
+                    for result_case in active_results:
+                        active = arena.and_(guard, result_case.guard)
+                        if (isinstance(result_case.value, IntrinsicTypeExpr)
+                                and isinstance(result_case.value.character_length, AssumedCharacterLength)
+                                and target is not None):
+                            for caller_case in explicit_cases:
+                                overlap = arena.and_(active, caller_case.guard)
+                                if arena.satisfiable(overlap) is not Proof.NO:
+                                    type_cases.append(GuardedCase(overlap, caller_case.value,
+                                                                  (*result_case.provenance, *caller_case.provenance)))
+                        else:
+                            type_cases.append(GuardedCase(active, result_case.value, result_case.provenance))
+                    rank_cases = ([GuardedCase(arena.and_(guard, case.guard),
+                        len(case.value.dimensions) if isinstance(case.value, ShapeSpec) else 0, case.provenance)
+                        for case in shape.cases if arena.satisfiable(arena.and_(guard, case.guard)) is not Proof.NO]
+                        if shape else [GuardedCase(guard, 0, (node.origin,))])
+                    if target is not None and target.is_elemental:
+                        elem_rank = max((gf[2] for gf in actual_facts_gen), default=0)
+                        if elem_rank > 0:
+                            rank_cases = [GuardedCase(guard, elem_rank, (node.origin,))]
+                    guarded_type = make_guarded_value(arena, guard, tuple(type_cases), input_ids=(node_id,))
+                    guarded_rank = make_guarded_value(arena, guard, tuple(rank_cases), input_ids=(node_id,))
+                    if (arena.satisfiable(guarded_type.missing) is not Proof.NO
+                            or arena.satisfiable(guarded_type.conflict) is not Proof.NO
+                            or arena.satisfiable(guarded_rank.missing) is not Proof.NO
+                            or arena.satisfiable(guarded_rank.conflict) is not Proof.NO):
+                        _emit_conf(CellKey(node_id, "R4", "call_result_coverage"), "E_UNBOUND",
+                                   f"function '{raw_fn}' has incomplete or conflicting result facts", node_id=node_id)
+                        return None
+                    result_rank = rank_cases[0].value
+                    builder.set_solved_expr(SolvedExprFact(node_id, guard, result_type, None, rank=result_rank,
+                                                           guarded_type=guarded_type, guarded_rank=guarded_rank))
+                    return result_type, result_rank  # type: ignore[return-value]
             if actuals_override is None and source_has_guarded_actuals(node):
                 variant_types: list[GuardedCase[TypeExpr]] = []
                 variant_ranks: list[GuardedCase[int]] = []
@@ -2697,9 +2912,14 @@ class SemanticSolvePass(Pass):
                     and not any(a.is_external or a.dim_specs for a in cand_arms)
                 ):
                     is_intr_mod_proc = True
-            if not is_intr_mod_proc and (local_types is None or low_fn not in local_types) and (
-                bool(decls_by_key.get((scope_id, low_fn)))
-                or (ref_id_sub is not None and ref_id_sub in resolved_refs)
+            if (
+                not is_intr_mod_proc
+                and not builder.visible_generics_in_scope(scope_id, low_fn)
+                and (local_types is None or low_fn not in local_types)
+                and (
+                    bool(decls_by_key.get((scope_id, low_fn)))
+                    or (ref_id_sub is not None and ref_id_sub in resolved_refs)
+                )
             ):
                 if any(kw is not None for kw, _aid in actuals):
                     _emit_conf(
@@ -2761,13 +2981,19 @@ class SemanticSolvePass(Pass):
                 "PACK", "UNPACK", "RESHAPE", "CSHIFT", "EOSHIFT",
                 "TRANSPOSE", "MERGE", "SPREAD", "LOC", "STORAGE_SIZE",
                 "C_SIZEOF", "SIZEOF", "C_LOC", "C_FUNLOC",
-                "SAME_TYPE_AS", "EXTENDS_TYPE_OF",
+                "SAME_TYPE_AS", "EXTENDS_TYPE_OF", "REDUCE",
             })
+            red_op_nid: NodeID | None = None
+            if fn_name == "REDUCE":
+                _b_red_pre, _ = bind_intrinsic_args(actuals, KEYWORD_DUMMY_ORDER["REDUCE"][0])
+                red_op_nid = _b_red_pre.get("operation")
             if fact_overrides is None:
                 states: list[tuple[GuardID, dict[NodeID, tuple[IntrinsicTypeExpr, int]]]] = [(guard, {})]
                 local_type_map = ({name: value[0] for name, value in local_types.items()}
                                   if local_types is not None else None)
                 for _kw, argument_id in actuals:
+                    if argument_id == red_op_nid:
+                        continue
                     argument = solve_expr_fact(argument_id, scope_id, local_types)
                     if argument is None:
                         return None
@@ -2827,6 +3053,8 @@ class SemanticSolvePass(Pass):
                     fact_overrides = states[0][1]
             arg_facts: list[tuple[str | None, NodeID, IntrinsicTypeExpr, int]] = []
             for kw, aid in actuals:
+                if aid == red_op_nid:
+                    continue
                 af = (fact_overrides or {}).get(aid) or solve_expr_fact(aid, scope_id, local_types)
                 if af is None:
                     return None
@@ -3060,7 +3288,12 @@ class SemanticSolvePass(Pass):
             )
             tcases: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
             res_t: TypeExpr | None = None
-            if (
+            if fn_name == "REDUCE":
+                b_red_t, _ = bind_intrinsic_args(actuals, KEYWORD_DUMMY_ORDER["REDUCE"][0])
+                red_arr_nid = b_red_t.get("array")
+                if red_arr_nid is not None and red_arr_nid in arg_map_t:
+                    res_t = arg_map_t[red_arr_nid]
+            elif (
                 fn_name in ("PACK", "UNPACK", "RESHAPE", "CSHIFT", "EOSHIFT", "TRANSPOSE", "MERGE", "SPREAD")
                 and arg_facts
                 and not isinstance(arg_facts[0][2], IntrinsicTypeExpr)
@@ -3072,6 +3305,32 @@ class SemanticSolvePass(Pass):
                 and not isinstance(arg_facts[1][2], IntrinsicTypeExpr)
             ):
                 res_t = arg_facts[1][2]
+            elif fn_name in ("C_LOC", "C_FUNLOC"):
+                target_cptr = "c_ptr" if fn_name == "C_LOC" else "c_funptr"
+                im_cptr = next(
+                    (
+                        s
+                        for s in builder.intrinsic_module_entities()
+                        if getattr(s, "module_name", "") == "ISO_C_BINDING"
+                        and getattr(s, "entity_name", "").lower() == target_cptr
+                    ),
+                    None,
+                )
+                if im_cptr is None:
+                    from src.hir.associations import build_intrinsic_module_specs
+
+                    im_cptr = build_intrinsic_module_specs().get("ISO_C_BINDING", {}).get(target_cptr)
+                if im_cptr is not None:
+                    res_t = DerivedTypeExpr(
+                        type_id=TypeID(
+                            defining_entity=im_cptr.entity_id,
+                            declaration_node=im_cptr.entity_id.declaration_node,
+                        ),
+                        polymorphic=False,
+                        parameters=(),
+                    )
+                else:
+                    res_t = make_intrinsic_type(IntrinsicCategory.INTEGER, 8)
             else:
                 tcases = list(
                     evaluator.infer_call_type_cases(
@@ -3102,7 +3361,7 @@ class SemanticSolvePass(Pass):
                     "C_ASSOCIATED",
                 ):
                     res_t = make_intrinsic_type(IntrinsicCategory.LOGICAL, None)
-                elif fn_name in ("C_SIZEOF", "C_LOC", "C_FUNLOC", "LOC", "MALLOC"):
+                elif fn_name in ("C_SIZEOF", "LOC", "MALLOC"):
                     res_t = make_intrinsic_type(IntrinsicCategory.INTEGER, 8)
             if res_t is None and fn_name in _POLYMORPHIC_ARG_INTRINSICS:
                 if fn_name in ("PACK", "UNPACK", "RESHAPE", "CSHIFT", "EOSHIFT", "TRANSPOSE", "MERGE", "SPREAD") and arg_facts:
@@ -3210,6 +3469,10 @@ class SemanticSolvePass(Pass):
                     res_rank = max(0, src_r - 1)
                 else:
                     res_rank = 1 if fn_name in ("MAXLOC", "MINLOC", "FINDLOC") else 0
+            elif fn_name == "REDUCE":
+                b_red_r, _ = bind_intrinsic_args(actuals, KEYWORD_DUMMY_ORDER["REDUCE"][0])
+                src_r = arg_map_r[b_red_r["array"]] if "array" in b_red_r else 0
+                res_rank = max(0, src_r - 1) if "dim" in b_red_r else 0
             elif fn_name == "MATMUL":
                 r0, r1 = arg_map_r[actuals[0][1]], arg_map_r[actuals[1][1]]
                 res_rank = 2 if (r0 == 2 and r1 == 2) else 1
@@ -3261,6 +3524,34 @@ class SemanticSolvePass(Pass):
             elif fn_name in ELEMENTAL_INTRINSICS or any(ar > 0 for _k, _id, _t, ar in arg_facts):
                 res_rank = max((ar for kw, _id, _t, ar in arg_facts if kw != "kind"), default=0)
 
+            def _subtree_has_call(root_nid: NodeID, target_upper: str) -> bool:
+                stack_c: list[object] = [SourceChild(root_nid)]
+                seen_c: set[NodeID] = set()
+                while stack_c:
+                    it_c = stack_c.pop()
+                    if isinstance(it_c, SourceChild):
+                        cnid = it_c.node_id
+                        if cnid in seen_c or not builder.has_source_node(cnid):
+                            continue
+                        seen_c.add(cnid)
+                        csn = builder.source_node(cnid)
+                        ctag = str(csn.node_id.structural_path[1]) if len(csn.node_id.structural_path) > 1 else ""
+                        if ctag == "FunctionCall":
+                            cname_c = (source_scalar_str(csn, "name") or source_scalar_str(csn, "base_name")).strip().upper()
+                            if cname_c == target_upper:
+                                return True
+                        for cf in csn.fields:
+                            stack_c.extend(cf.items)
+                    elif isinstance(it_c, SourceActual):
+                        for aid_c in source_actual_nodes(it_c):
+                            stack_c.append(SourceChild(aid_c))
+                    elif isinstance(it_c, SourceSequenceValue):
+                        stack_c.extend(it_c.items)
+                    elif isinstance(it_c, SourceChoice):
+                        for alt_c in it_c.alternatives:
+                            stack_c.extend(alt_c.items)
+                return False
+
             const_val: CONST_VALUE | None = None
             if fn_name == "RANK" and actuals:
                 rk_nid = actuals[0][1]
@@ -3290,7 +3581,9 @@ class SemanticSolvePass(Pass):
                 if not is_assumed_rank_arg:
                     const_val = arg_map_r[rk_nid]
             elif (res_rank == 0 and fn_name != "PRESENT"
+                  and fn_name != "REDUCE"
                   and fn_name not in _NON_FOLDED_ARRAY_INTRINSICS
+                  and not _subtree_has_call(node_id, "C_SIZEOF")
                   and not (fn_name == "LEN" and any(
                       isinstance(
                           t.character_length,
@@ -3346,9 +3639,15 @@ class SemanticSolvePass(Pass):
             guard: GuardID,
             u: CollectedUnitRecord | None,
             ip: CollectedInterfaceProcedure | None,
+            specific_name: str = "",
         ) -> tuple[TypeExpr | None, int]:
             if u is not None:
-                rkey = u.result_name or u.name
+                ent_r = (
+                    next((e for e in u.entries if e.name == specific_name.lower()), None)
+                    if specific_name
+                    else None
+                )
+                rkey = (ent_r.result_name or ent_r.name) if ent_r is not None else (u.result_name or u.name)
                 rarms = decls_by_key.get((u.unit_scope, rkey), ()) or decls_by_key.get((u.unit_scope, u.name), ())
                 if rarms:
                     rt_gv = entity_type_gvs.get(rarms[0].entity_id)
@@ -3380,14 +3679,56 @@ class SemanticSolvePass(Pass):
                         return idx_d
             return 0
 
+        def _is_proc_designator_actual(
+            aid: NodeID,
+            scope_id: ScopeID,
+            guard: GuardID,
+            ltypes: dict[str, tuple[IntrinsicTypeExpr, int]] | None = None,
+        ) -> bool:
+            if not builder.has_source_node(aid):
+                return False
+            asn = builder.source_node(aid)
+            atag = str(asn.node_id.structural_path[1]) if len(asn.node_id.structural_path) > 1 else ""
+            if atag != "Identifier":
+                return False
+            aname = (source_scalar_str(asn, "name") or source_scalar_str(asn, "base_name")).strip().lower()
+            if not aname or (ltypes is not None and aname in ltypes):
+                return False
+            ref_a = builder.ref_id_for_node(aid)
+            bref_a = resolved_refs.get(ref_a) if ref_a is not None else None
+            if bref_a is not None:
+                for tc in bref_a.targets.cases:
+                    if arena.satisfiable(arena.and_(guard, tc.guard)) is Proof.NO:
+                        continue
+                    if tc.value.kind is EntityKind.PROCEDURE or tc.value in proc_units_by_eid:
+                        return True
+                    if any(a.is_procedure or a.is_external for a in arms_by_entity.get(tc.value, ())):
+                        return True
+            for cand_u in builder.units():
+                if cand_u.proc_entity_id is not None and cand_u.parent_scope == scope_id and cand_u.name == aname:
+                    return True
+            if (
+                builder.find_interface_proc(scope_id, aname) is not None
+                or builder.resolve_procedure_unit(scope_id, aname) is not None
+            ):
+                return True
+            return any(a.is_procedure or a.is_external for a in decls_by_key.get((scope_id, aname), ()))
+
         def _types_match_dummy(
             guard: GuardID,
-            actual_t: TypeExpr,
+            actual_t: Any,
             actual_r: int,
-            dummy_t: TypeExpr,
+            dummy_t: TypeExpr | None,
             dummy_r: int,
+            dum_is_proc: bool = False,
+            actual_file_id: FileID | None = None,
+            dummy_file_id: FileID | None = None,
         ) -> bool:
-            if actual_r != dummy_r:
+            if isinstance(actual_t, ProcedureActualType):
+                return dum_is_proc
+            if dum_is_proc:
+                return False
+            if dummy_t is None or actual_r != dummy_r:
                 return False
             if isinstance(dummy_t, UnlimitedPolymorphicTypeExpr):
                 return True
@@ -3401,7 +3742,15 @@ class SemanticSolvePass(Pass):
                     )
                 return False
             if isinstance(dummy_t, IntrinsicTypeExpr) and isinstance(actual_t, IntrinsicTypeExpr):
-                return dummy_t.category is actual_t.category
+                if dummy_t.category is not actual_t.category:
+                    return False
+                if actual_file_id is not None and dummy_file_id is not None:
+                    a_fo = builder.file_compile_options(actual_file_id)
+                    d_fo = builder.file_compile_options(dummy_file_id)
+                    return effective_width(actual_t, a_fo.int_width, a_fo.real_width) == effective_width(
+                        dummy_t, d_fo.int_width, d_fo.real_width
+                    )
+                return True
             return False
 
         def _resolve_tbp_target(
@@ -3409,11 +3758,15 @@ class SemanticSolvePass(Pass):
             guard: GuardID,
             dt_rec: CollectedDerivedTypeRecord,
             binding: CollectedTypeBindingRecord,
-            arg_facts: Sequence[tuple[str | None, TypeExpr, int]],
+            arg_facts: Sequence[tuple[str | None, Any, int]],
+            *,
+            receiver_type_id: TypeID | None = None,
+            expected_pass_idx: int | None = None,
         ) -> tuple[CollectedTypeBindingRecord, CollectedDerivedTypeRecord, CollectedUnitRecord | None, CollectedInterfaceProcedure | None] | None:
+            lookup_tid = receiver_type_id or dt_rec.type_id
             if binding.generics:
                 for spec_name in binding.generics:
-                    spec_res = builder.resolve_type_binding(dt_rec.type_id, spec_name, guard)
+                    spec_res = builder.resolve_type_binding(lookup_tid, spec_name, guard)
                     if spec_res is None:
                         continue
                     spec_b, spec_dt = spec_res
@@ -3421,12 +3774,14 @@ class SemanticSolvePass(Pass):
                     if u is None:
                         continue
                     pidx = _passed_dummy_index(spec_b, u)
+                    if expected_pass_idx is not None and (spec_b.nopass or pidx != expected_pass_idx):
+                        continue
                     non_passed_dummies = [
                         dn for di, dn in enumerate(u.dummy_names) if pidx is None or di != pidx
                     ]
                     if len(non_passed_dummies) < len(arg_facts):
                         continue
-                    bound_slots: dict[int, tuple[TypeExpr, int]] = {}
+                    bound_slots: dict[int, tuple[Any, int]] = {}
                     pos_idx = 0
                     saw_kw = False
                     match_ok = True
@@ -3464,16 +3819,31 @@ class SemanticSolvePass(Pass):
                             continue
                         at, ar = bound_slots[s_i]
                         dt_gv = entity_type_gvs.get(darms[0].entity_id)
-                        dt_v = (
-                            next(
-                                (c.value for c in dt_gv.cases if arena.satisfiable(arena.and_(guard, c.guard)) is not Proof.NO),
-                                None,
-                            )
+                        dt_candidates = (
+                            [c.value for c in dt_gv.cases if arena.satisfiable(arena.and_(guard, c.guard)) is not Proof.NO]
                             if dt_gv is not None
-                            else None
+                            else []
+                        )
+                        dum_is_proc = (
+                            darms[0].entity_id.kind is EntityKind.PROCEDURE
+                            or any(a.is_procedure or a.is_external for a in darms)
                         )
                         dr = _entity_rank_under_guard(darms[0].entity_id, guard)
-                        if dt_v is None or not _types_match_dummy(guard, at, ar, dt_v, dr):
+                        if (not dt_candidates and not dum_is_proc) or not (
+                            any(
+                                _types_match_dummy(
+                                    guard,
+                                    at,
+                                    ar,
+                                    dt_v,
+                                    dr,
+                                    dum_is_proc,
+                                    actual_file_id=scope_id.file_id,
+                                    dummy_file_id=darms[0].entity_id.scope.file_id,
+                                )
+                                for dt_v in (dt_candidates or (None,))
+                            )
+                        ):
                             ok = False
                             break
                     if ok:
@@ -3492,14 +3862,14 @@ class SemanticSolvePass(Pass):
             guard: GuardID,
             gen_name: str,
             operands: list[tuple[NodeID, TypeExpr, int]],
-        ) -> tuple[CollectedUnitRecord | None, CollectedInterfaceProcedure | None, CollectedTypeBindingRecord | None, CollectedDerivedTypeRecord | None, int | None] | None:
+        ) -> tuple[CollectedUnitRecord | None, CollectedInterfaceProcedure | None, CollectedTypeBindingRecord | None, CollectedDerivedTypeRecord | None, int | None, str] | None:
             gen_facts = [(None, ot, orank) for _nid, ot, orank in operands]
             gm = builder.resolve_generic_specific(
                 scope_id, gen_name, gen_facts, gen_name == "assignment(=)", guard,
                 entity_type_gvs=entity_type_gvs, entity_shapes=evaluator.entity_shapes,
             )
             if gm is not None:
-                return gm[1], gm[2], None, None, None
+                return gm[1], gm[2], None, None, None, gm[0]
             for idx_op, (_nid, ot, _orank) in enumerate(operands):
                 if isinstance(ot, DerivedTypeExpr):
                     tb = builder.resolve_type_binding(ot.type_id, gen_name, guard)
@@ -3508,10 +3878,14 @@ class SemanticSolvePass(Pass):
                         other_facts = [
                             (None, ot2, or2) for j, (_n2, ot2, or2) in enumerate(operands) if j != idx_op
                         ]
-                        res_tb = _resolve_tbp_target(scope_id, guard, tb_dt, tb_b, other_facts)
+                        res_tb = _resolve_tbp_target(
+                            scope_id, guard, tb_dt, tb_b, other_facts,
+                            receiver_type_id=ot.type_id,
+                            expected_pass_idx=idx_op,
+                        )
                         if res_tb is not None:
                             sp_b, sp_dt, u, ip = res_tb
-                            return u, ip, sp_b, sp_dt, idx_op
+                            return u, ip, sp_b, sp_dt, idx_op, ""
             return None
 
         def solve_expr_fact(
@@ -3678,12 +4052,23 @@ class SemanticSolvePass(Pass):
                 return texpr, 0
             if tag == "ArrayConstructor":
                 ts = source_single_field(node, "type_spec")
-                ts_type: IntrinsicTypeExpr | None = None
+                ts_type: TypeExpr | None = None
                 if isinstance(ts, SourceChild):
                     ts_cases = evaluator.resolve_type_spec_under_guard(ts.node_id, scope_id, guard)
                     if ts_cases:
                         ts_type = ts_cases[0][1]
-                elem_types: list[IntrinsicTypeExpr] = []
+                    elif builder.has_source_node(ts.node_id):
+                        ts_node = builder.source_node(ts.node_id)
+                        dname = source_scalar_str(ts_node, "derived_name").strip().lower()
+                        if not dname:
+                            vt = source_scalar_str(ts_node, "var_type").strip()
+                            if vt.upper().startswith("TYPE(") and vt.endswith(")"):
+                                dname = vt[5:-1].strip().lower()
+                        if dname:
+                            dt_res = builder.resolve_derived_type_in_scope(scope_id, dname, guard)
+                            if dt_res is not None:
+                                ts_type = DerivedTypeExpr(type_id=dt_res.type_id, polymorphic=False, parameters=())
+                elem_types: list[TypeExpr] = []
                 for val_item in source_field(node, "values"):
                     if isinstance(val_item, SourceChild):
                         vf = solve_expr_fact(val_item.node_id, scope_id, local_types)
@@ -3708,7 +4093,7 @@ class SemanticSolvePass(Pass):
                 if res_ac_t is None:
                     return None
                 builder.set_solved_expr(SolvedExprFact(node_id, guard, res_ac_t, None, rank=1))
-                return res_ac_t, 1
+                return res_ac_t, 1  # type: ignore[return-value]
             if tag == "ImpliedDo":
                 ido_all = source_implied_do_all_parts(node)
                 if ido_all is None:
@@ -3781,9 +4166,11 @@ class SemanticSolvePass(Pass):
                 if not isinstance(inner, IntrinsicTypeExpr) or (op not in (".NOT.", "+", "-")):
                     ov = _resolve_defined_op_or_assign(scope_id, guard, op_gen, [(op_child.node_id, inner, inner_r)])
                     if ov is not None:
-                        u, ip, sp_b, sp_dt, pobj_idx = ov
-                        res_ot, res_or = _unit_result_type_rank(guard, u, ip)
+                        u, ip, sp_b, sp_dt, pobj_idx, sp_name = ov
+                        res_ot, res_or = _unit_result_type_rank(guard, u, ip, specific_name=sp_name)
                         if res_ot is not None:
+                            if ((u is not None and u.is_elemental) or (ip is not None and ip.is_elemental)) and inner_r > 0:
+                                res_or = inner_r
                             builder.set_call_override(
                                 ResolvedCallOverride(
                                     node_id=node_id,
@@ -3795,9 +4182,21 @@ class SemanticSolvePass(Pass):
                                     owner_type=sp_dt,
                                     arg_nodes=() if sp_b is not None else (op_child.node_id,),
                                     is_dynamic=bool(sp_b and (sp_b.deferred or (isinstance(inner, DerivedTypeExpr) and inner.polymorphic))),
+                                    specific_name=sp_name,
                                 )
                             )
-                            builder.set_solved_expr(SolvedExprFact(node_id, guard, res_ot, None, rank=res_or))
+                            guarded_u_t = make_guarded_value(
+                                arena, guard, (GuardedCase(guard, res_ot, (node.origin,)),), input_ids=(node_id,)
+                            )
+                            guarded_u_r = make_guarded_value(
+                                arena, guard, (GuardedCase(guard, res_or, (node.origin,)),), input_ids=(node_id,)
+                            )
+                            builder.set_solved_expr(
+                                SolvedExprFact(
+                                    node_id, guard, res_ot, None, rank=res_or,
+                                    guarded_type=guarded_u_t, guarded_rank=guarded_u_r,
+                                )
+                            )
                             return res_ot, res_or  # type: ignore[return-value]
                 if op == ".NOT." and inner.category is not IntrinsicCategory.LOGICAL:
                     _emit_conf(
@@ -3858,9 +4257,11 @@ class SemanticSolvePass(Pass):
                         scope_id, guard, op_gen, [(lc.node_id, lt, lr), (rc.node_id, rt, rr)]
                     )
                     if ov_g is not None:
-                        u, ip, sp_b, sp_dt, pobj_idx = ov_g
-                        res_ot, res_or = _unit_result_type_rank(guard, u, ip)
+                        u, ip, sp_b, sp_dt, pobj_idx, sp_name = ov_g
+                        res_ot, res_or = _unit_result_type_rank(guard, u, ip, specific_name=sp_name)
                         if res_ot is not None:
+                            if ((u is not None and u.is_elemental) or (ip is not None and ip.is_elemental)) and max(lr, rr) > 0:
+                                res_or = max(lr, rr)
                             p_node = (lc.node_id if pobj_idx == 0 else rc.node_id) if (sp_b is not None and pobj_idx is not None) else None
                             p_type = (lt if pobj_idx == 0 else rt) if (sp_b is not None and pobj_idx is not None) else None
                             rem_args = (
@@ -3879,9 +4280,21 @@ class SemanticSolvePass(Pass):
                                     owner_type=sp_dt,
                                     arg_nodes=rem_args,
                                     is_dynamic=bool(sp_b and (sp_b.deferred or (isinstance(p_type, DerivedTypeExpr) and p_type.polymorphic))),
+                                    specific_name=sp_name,
                                 )
                             )
-                            builder.set_solved_expr(SolvedExprFact(node_id, guard, res_ot, None, rank=res_or))
+                            guarded_u_t = make_guarded_value(
+                                arena, guard, (GuardedCase(guard, res_ot, (node.origin,)),), input_ids=(node_id,)
+                            )
+                            guarded_u_r = make_guarded_value(
+                                arena, guard, (GuardedCase(guard, res_or, (node.origin,)),), input_ids=(node_id,)
+                            )
+                            builder.set_solved_expr(
+                                SolvedExprFact(
+                                    node_id, guard, res_ot, None, rank=res_or,
+                                    guarded_type=guarded_u_t, guarded_rank=guarded_u_r,
+                                )
+                            )
                             return res_ot, res_or  # type: ignore[return-value]
                 def _is_hollerith_lit(nid: NodeID) -> bool:
                     if not builder.has_source_node(nid):
@@ -4053,8 +4466,8 @@ class SemanticSolvePass(Pass):
                     op_gen = operator_interface_name(op)
                     ov = _resolve_defined_op_or_assign(scope_id, guard, op_gen, [(lc.node_id, lt, lr), (rc.node_id, rt, rr)])
                     if ov is not None:
-                        u, ip, sp_b, sp_dt, pobj_idx = ov
-                        res_ot, res_or = _unit_result_type_rank(guard, u, ip)
+                        u, ip, sp_b, sp_dt, pobj_idx, sp_name = ov
+                        res_ot, res_or = _unit_result_type_rank(guard, u, ip, specific_name=sp_name)
                         if res_ot is not None:
                             p_node = (lc.node_id if pobj_idx == 0 else rc.node_id) if (sp_b is not None and pobj_idx is not None) else None
                             p_type = (lt if pobj_idx == 0 else rt) if (sp_b is not None and pobj_idx is not None) else None
@@ -4074,9 +4487,21 @@ class SemanticSolvePass(Pass):
                                     owner_type=sp_dt,
                                     arg_nodes=rem_args,
                                     is_dynamic=bool(sp_b and (sp_b.deferred or (isinstance(p_type, DerivedTypeExpr) and p_type.polymorphic))),
+                                    specific_name=sp_name,
                                 )
                             )
-                            builder.set_solved_expr(SolvedExprFact(node_id, guard, res_ot, None, rank=res_or))
+                            guarded_u_t = make_guarded_value(
+                                arena, guard, (GuardedCase(guard, res_ot, (node.origin,)),), input_ids=(node_id,)
+                            )
+                            guarded_u_r = make_guarded_value(
+                                arena, guard, (GuardedCase(guard, res_or, (node.origin,)),), input_ids=(node_id,)
+                            )
+                            builder.set_solved_expr(
+                                SolvedExprFact(
+                                    node_id, guard, res_ot, None, rank=res_or,
+                                    guarded_type=guarded_u_t, guarded_rank=guarded_u_r,
+                                )
+                            )
                             return res_ot, res_or  # type: ignore[return-value]
                     _emit_conf(
                         CellKey(node_id, "R2", "bin_type"),
@@ -4140,16 +4565,96 @@ class SemanticSolvePass(Pass):
                                     comp_type,
                                 )
                             comp_rank = _entity_rank_under_guard(matched_m.entity_id, guard)
-                            if tag == "MemberArrayRef":
+                            if tag == "MemberArrayRef" and matched_m.is_procedure:
+                                ppc_arg_nids: list[NodeID] = []
+                                ppc_kw_pairs: list[tuple[str | None, NodeID]] = []
+                                ppc_arr_parts = source_array_subscripts(node)
+                                ppc_kw_items = list(source_field(node, "keyword_args"))
+                                if ppc_arr_parts is not None and not ppc_kw_items and ppc_arr_parts[1]:
+                                    for sub in ppc_arr_parts[1]:
+                                        if sub.expr_node is not None:
+                                            solve_expr_fact(sub.expr_node, scope_id, local_types)
+                                            ppc_arg_nids.append(sub.expr_node)
+                                            ppc_kw_pairs.append((None, sub.expr_node))
+                                else:
+                                    ppc_stack: list[object] = list(reversed(ppc_kw_items)) + list(reversed(source_field(node, "indices")))
+                                    while ppc_stack:
+                                        idx_item = ppc_stack.pop()
+                                        if isinstance(idx_item, SourceActual):
+                                            pkw = (
+                                                idx_item.keyword.spelling.lower()
+                                                if isinstance(idx_item.keyword, ActualKeywordToken)
+                                                else None
+                                            )
+                                            for an_id in source_actual_nodes(idx_item):
+                                                solve_expr_fact(an_id, scope_id, local_types)
+                                                ppc_arg_nids.append(an_id)
+                                                ppc_kw_pairs.append((pkw, an_id))
+                                        elif isinstance(idx_item, SourceSequenceValue):
+                                            ppc_stack.extend(reversed(idx_item.items))
+                                        elif isinstance(idx_item, SourceChoice):
+                                            for alt in reversed(idx_item.alternatives):
+                                                ppc_stack.extend(reversed(alt.items))
+                                        elif isinstance(idx_item, SourceChild):
+                                            solve_expr_fact(idx_item.node_id, scope_id, local_types)
+                                            ppc_arg_nids.append(idx_item.node_id)
+                                            ppc_kw_pairs.append((None, idx_item.node_id))
+                                ppc_dt_owner = dt_rec
+                                if matched_m not in dt_rec.members:
+                                    for _anc_g, anc_dt in builder.derived_type_ancestors(tgt_type.type_id, guard):
+                                        if matched_m in anc_dt.members:
+                                            ppc_dt_owner = anc_dt
+                                            break
+                                ppc_u: CollectedUnitRecord | None = None
+                                ppc_ip: CollectedInterfaceProcedure | None = None
+                                if matched_m.procedure_interface and not matched_m.procedure_interface.startswith("__type__:"):
+                                    ppc_ip = (
+                                        builder.find_interface_proc(scope_id, matched_m.procedure_interface)
+                                        or builder.find_interface_proc(ppc_dt_owner.scope_id, matched_m.procedure_interface)
+                                    )
+                                    if ppc_ip is None:
+                                        ppc_u = (
+                                            builder.resolve_contained_or_external_procedure(scope_id, matched_m.procedure_interface)
+                                            or builder.resolve_contained_or_external_procedure(ppc_dt_owner.scope_id, matched_m.procedure_interface)
+                                        )
+                                ppc_res_t, ppc_res_r = _unit_result_type_rank(guard, ppc_u, ppc_ip)
+                                if ppc_res_t is not None:
+                                    comp_type = ppc_res_t
+                                    res_rank = ppc_res_r
+                                else:
+                                    res_rank = 0
+                                builder.set_call_override(
+                                    ResolvedCallOverride(
+                                        node_id=node_id,
+                                        target_unit=ppc_u,
+                                        iface_proc=ppc_ip,
+                                        passed_obj_node=None if matched_m.nopass else tgt_field.node_id,
+                                        passed_obj_type=None if matched_m.nopass else tgt_type,
+                                        binding=None,
+                                        owner_type=ppc_dt_owner,
+                                        arg_nodes=tuple(ppc_arg_nids),
+                                        keyword_args=tuple(ppc_kw_pairs),
+                                        is_dynamic=False,
+                                        ppc_member=matched_m,
+                                        ppc_expr_node=node_id,
+                                    )
+                                )
+                            elif tag == "MemberArrayRef":
                                 sec_rank = 0
                                 arr_parts = source_array_subscripts(node)
+                                is_scalar_char_comp = (
+                                    comp_rank == 0
+                                    and isinstance(comp_type, IntrinsicTypeExpr)
+                                    and comp_type.category is IntrinsicCategory.CHARACTER
+                                )
                                 if arr_parts is not None:
                                     for sub in arr_parts[1]:
                                         if sub.is_range:
                                             for bid in (sub.lower_node, sub.upper_node, sub.step_node):
                                                 if bid is not None:
                                                     solve_expr_fact(bid, scope_id, local_types)
-                                            sec_rank += 1
+                                            if not is_scalar_char_comp:
+                                                sec_rank += 1
                                         elif sub.expr_node is not None:
                                             ef = solve_expr_fact(sub.expr_node, scope_id, local_types)
                                             if ef is not None:
@@ -4168,14 +4673,44 @@ class SemanticSolvePass(Pass):
                             if tb_res is not None:
                                 tb_b, tb_dt = tb_res
                                 arg_nids: list[NodeID] = []
-                                arg_facts_tb: list[tuple[str | None, TypeExpr, int]] = []
-                                for idx_item in source_field(node, "indices"):
-                                    if isinstance(idx_item, SourceChild):
-                                        af = solve_expr_fact(idx_item.node_id, scope_id, local_types)
-                                        if af is not None:
-                                            arg_nids.append(idx_item.node_id)
-                                            arg_facts_tb.append((None, af[0], af[1]))
-                                resolved_tb = _resolve_tbp_target(scope_id, guard, tb_dt, tb_b, arg_facts_tb)
+                                kw_pairs_tb: list[tuple[str | None, NodeID]] = []
+                                arg_facts_tb: list[tuple[str | None, Any, int]] = []
+                                tb_stack: list[object] = list(reversed(source_field(node, "keyword_args"))) + list(reversed(source_field(node, "indices")))
+                                while tb_stack:
+                                    idx_item = tb_stack.pop()
+                                    if isinstance(idx_item, SourceActual):
+                                        akw = (
+                                            idx_item.keyword.spelling.lower()
+                                            if isinstance(idx_item.keyword, ActualKeywordToken)
+                                            else None
+                                        )
+                                        for an_id in source_actual_nodes(idx_item):
+                                            arg_nids.append(an_id)
+                                            kw_pairs_tb.append((akw, an_id))
+                                            if _is_proc_designator_actual(an_id, scope_id, guard, local_types):
+                                                arg_facts_tb.append((akw, ProcedureActualType(), 0))
+                                            else:
+                                                af = solve_expr_fact(an_id, scope_id, local_types)
+                                                if af is not None:
+                                                    arg_facts_tb.append((akw, af[0], af[1]))
+                                    elif isinstance(idx_item, SourceSequenceValue):
+                                        tb_stack.extend(reversed(idx_item.items))
+                                    elif isinstance(idx_item, SourceChoice):
+                                        for alt in reversed(idx_item.alternatives):
+                                            tb_stack.extend(reversed(alt.items))
+                                    elif isinstance(idx_item, SourceChild):
+                                        arg_nids.append(idx_item.node_id)
+                                        kw_pairs_tb.append((None, idx_item.node_id))
+                                        if _is_proc_designator_actual(idx_item.node_id, scope_id, guard, local_types):
+                                            arg_facts_tb.append((None, ProcedureActualType(), 0))
+                                        else:
+                                            af = solve_expr_fact(idx_item.node_id, scope_id, local_types)
+                                            if af is not None:
+                                                arg_facts_tb.append((None, af[0], af[1]))
+                                resolved_tb = _resolve_tbp_target(
+                                    scope_id, guard, tb_dt, tb_b, arg_facts_tb,
+                                    receiver_type_id=tgt_type.type_id,
+                                )
                                 if resolved_tb is not None:
                                     sp_b, sp_dt, u, ip = resolved_tb
                                     res_tb_t, res_tb_r = _unit_result_type_rank(guard, u, ip)
@@ -4192,6 +4727,7 @@ class SemanticSolvePass(Pass):
                                                 binding=sp_b,
                                                 owner_type=sp_dt,
                                                 arg_nodes=tuple(arg_nids),
+                                                keyword_args=tuple(kw_pairs_tb),
                                                 is_dynamic=bool(sp_b.deferred or tgt_type.polymorphic),
                                             )
                                         )
@@ -4424,6 +4960,8 @@ class SemanticSolvePass(Pass):
                         act_solve_stack.extend(reversed(item.items))
                 called_via_fld = source_single_field(stmt, "called_via")
                 if isinstance(called_via_fld, SourceChild):
+                    from src.passes.declaration_collect import _event_tokens_for_span as _etfs_cv
+                    cv_subs = extract_call_via_step_subscripts_from_tokens(_etfs_cv(builder, stmt.origin))
                     sub_name = source_scalar_str(stmt, "name").strip().lower()
                     passed_nid = called_via_fld.node_id
                     if builder.has_source_node(passed_nid):
@@ -4438,20 +4976,27 @@ class SemanticSolvePass(Pass):
                                 passed_nid = inner_tgt.node_id
                     via_f = solve_expr_fact(passed_nid, scope_id, local_types)
                     if via_f is not None and isinstance(via_f[0], DerivedTypeExpr) and sub_name:
-                        tb_res = builder.resolve_type_binding(via_f[0].type_id, sub_name, builder.node_guard(child_id))
+                        call_acts = extract_call_actuals(stmt)
+                        act_facts_tb: list[tuple[str | None, Any, int]] = []
+                        for kw, aid in call_acts:
+                            if _is_proc_designator_actual(aid, scope_id, builder.node_guard(child_id), local_types):
+                                act_facts_tb.append((kw, ProcedureActualType(), 0))
+                                continue
+                            af = builder.solved_expr(aid)
+                            if af is not None:
+                                act_facts_tb.append((kw, af.type_expr, af.rank))
+                            else:
+                                af_l = solve_expr_fact(aid, scope_id, local_types)
+                                if af_l is not None:
+                                    act_facts_tb.append((kw, af_l[0], af_l[1]))
+                        c_guard = builder.node_guard(child_id)
+                        tb_res = builder.resolve_type_binding(via_f[0].type_id, sub_name, c_guard)
                         if tb_res is not None:
                             tb_b, tb_dt = tb_res
-                            call_acts = extract_call_actuals(stmt)
-                            act_facts_tb: list[tuple[str | None, TypeExpr, int]] = []
-                            for kw, aid in call_acts:
-                                af = builder.solved_expr(aid)
-                                if af is not None:
-                                    act_facts_tb.append((kw, af.type_expr, af.rank))
-                                else:
-                                    af_l = solve_expr_fact(aid, scope_id, local_types)
-                                    if af_l is not None:
-                                        act_facts_tb.append((kw, af_l[0], af_l[1]))
-                            resolved_tb = _resolve_tbp_target(scope_id, builder.node_guard(child_id), tb_dt, tb_b, act_facts_tb)
+                            resolved_tb = _resolve_tbp_target(
+                                scope_id, c_guard, tb_dt, tb_b, act_facts_tb,
+                                receiver_type_id=via_f[0].type_id,
+                            )
                             if resolved_tb is not None:
                                 sp_b, sp_dt, u, ip = resolved_tb
                                 builder.set_call_override(
@@ -4466,6 +5011,54 @@ class SemanticSolvePass(Pass):
                                         arg_nodes=tuple(aid for _kw, aid in call_acts),
                                         keyword_args=tuple(call_acts),
                                         is_dynamic=bool(sp_b.deferred or via_f[0].polymorphic),
+                                        called_via_subscripts=cv_subs,
+                                    )
+                                )
+                        else:
+                            ppc_dt_rec = builder.derived_type_for_id(via_f[0].type_id)
+                            ppc_owner = ppc_dt_rec
+                            matched_ppc = (
+                                next((m for m in ppc_dt_rec.members if m.name == sub_name and m.is_procedure), None)
+                                if ppc_dt_rec is not None
+                                else None
+                            )
+                            if matched_ppc is None:
+                                for _anc_g, anc_dt in builder.derived_type_ancestors(via_f[0].type_id, c_guard):
+                                    matched_ppc = next(
+                                        (m for m in anc_dt.members if m.name == sub_name and m.is_procedure),
+                                        None,
+                                    )
+                                    if matched_ppc is not None:
+                                        ppc_owner = anc_dt
+                                        break
+                            if matched_ppc is not None:
+                                ppc_u_c: CollectedUnitRecord | None = None
+                                ppc_ip_c: CollectedInterfaceProcedure | None = None
+                                if matched_ppc.procedure_interface and not matched_ppc.procedure_interface.startswith("__type__:"):
+                                    ppc_ip_c = (
+                                        builder.find_interface_proc(scope_id, matched_ppc.procedure_interface)
+                                        or (builder.find_interface_proc(ppc_owner.scope_id, matched_ppc.procedure_interface) if ppc_owner is not None else None)
+                                    )
+                                    if ppc_ip_c is None:
+                                        ppc_u_c = (
+                                            builder.resolve_contained_or_external_procedure(scope_id, matched_ppc.procedure_interface)
+                                            or (builder.resolve_contained_or_external_procedure(ppc_owner.scope_id, matched_ppc.procedure_interface) if ppc_owner is not None else None)
+                                        )
+                                builder.set_call_override(
+                                    ResolvedCallOverride(
+                                        node_id=child_id,
+                                        target_unit=ppc_u_c,
+                                        iface_proc=ppc_ip_c,
+                                        passed_obj_node=None if matched_ppc.nopass else passed_nid,
+                                        passed_obj_type=None if matched_ppc.nopass else via_f[0],
+                                        binding=None,
+                                        owner_type=ppc_owner,
+                                        arg_nodes=tuple(aid for _kw, aid in call_acts),
+                                        keyword_args=tuple(call_acts),
+                                        is_dynamic=False,
+                                        ppc_member=matched_ppc,
+                                        ppc_expr_node=called_via_fld.node_id,
+                                        called_via_subscripts=cv_subs,
                                     )
                                 )
             elif tag == "Assignment":
@@ -4484,7 +5077,7 @@ class SemanticSolvePass(Pass):
                             scope_id, stmt_guard, "assignment(=)", [(tgt.node_id, lt, lr), (val.node_id, rt, rr)]
                         )
                         if ov_asn is not None:
-                            u_a, ip_a, sp_b_a, sp_dt_a, pobj_idx_a = ov_asn
+                            u_a, ip_a, sp_b_a, sp_dt_a, pobj_idx_a, sp_name_a = ov_asn
                             p_node_a = (tgt.node_id if pobj_idx_a == 0 else val.node_id) if (sp_b_a is not None and pobj_idx_a is not None) else None
                             p_type_a = (lt if pobj_idx_a == 0 else rt) if (sp_b_a is not None and pobj_idx_a is not None) else None
                             rem_args_a = (
@@ -4508,6 +5101,7 @@ class SemanticSolvePass(Pass):
                                         and isinstance(p_type_a, DerivedTypeExpr)
                                         and (sp_b_a.deferred or p_type_a.polymorphic)
                                     ),
+                                    specific_name=sp_name_a,
                                 )
                             )
                             return
@@ -4895,6 +5489,18 @@ class SemanticSolvePass(Pass):
                                 assoc_locals[aname] = tf  # type: ignore[assignment]
                 for item in source_field(stmt, "body"):
                     solve_stmt_field_value(scope_id, item, seen_stmts, assoc_locals)
+            elif tag == "BlockConstruct":
+                blk_rec = next((b for b in builder.blocks() if b.block_node_id == child_id), None)
+                blk_scope = blk_rec.block_scope if blk_rec is not None else scope_id
+                for _b_sc_eid, b_arms in decls_by_key.items():
+                    if _b_sc_eid[0] == blk_scope:
+                        for b_arm in b_arms:
+                            if not b_arm.is_parameter and b_arm.initializer_node is not None:
+                                solve_expr_type(b_arm.initializer_node, blk_scope, local_types)
+                ub_items_blk = source_field(stmt, "unit_body")
+                b_items_blk = ub_items_blk if ub_items_blk else source_field(stmt, "body")
+                for b_item_blk in b_items_blk:
+                    solve_stmt_field_value(blk_scope, b_item_blk, seen_stmts, local_types)
             elif tag == "OmpDirective":
                 pass
             elif tag == "ComputedGoto":

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import replace
 from typing import Any
 
 from src.hir.associations import (
@@ -13,6 +14,7 @@ from src.hir.associations import (
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import (
     CellKey,
+    CollectedInterfaceRecord,
     CollectedUnitRecord,
     SemanticBuilder,
     StageToken,
@@ -65,8 +67,26 @@ def _collect_local_entity_map(
                 local.setdefault(unit.parent_scope, {}).setdefault(ent.name, []).append(
                     (ent.proc_entity_id, arena.and_(g, ent.guard))
                 )
+        elif unit.parent_scope is None and unit.proc_entity_id is not None:
+            g = builder.node_guard(unit.unit_node_id)
+            res_shadow = (
+                unit.unit_kind == "Function"
+                and (unit.result_name or unit.name).lower() == unit.name.lower()
+            )
+            if not res_shadow and unit.name not in local.get(unit.unit_scope, {}):
+                local.setdefault(unit.unit_scope, {}).setdefault(unit.name, []).append(
+                    (unit.proc_entity_id, g)
+                )
     for dt in builder.derived_types():
         local.setdefault(dt.scope_id, {}).setdefault(dt.name, []).append((dt.entity_id, dt.guard))
+    decls_by_key = builder.scope_decls_by_key()
+    for cp in builder.cray_pointers():
+        if cp.pointer_name not in local.get(cp.scope_id, {}):
+            cp_arms = decls_by_key.get((cp.scope_id, cp.pointer_name), ())
+            if cp_arms:
+                local.setdefault(cp.scope_id, {}).setdefault(cp.pointer_name, []).append(
+                    (cp_arms[0].entity_id, cp.guard)
+                )
     return local
 
 
@@ -285,8 +305,26 @@ class AssociationClosurePass(Pass):
         local_entities = _collect_local_entity_map(builder, arena)
         module_exports: dict[ScopeID, dict[str, tuple[tuple[EntityID, GuardID, tuple[EntityID, ...]], ...]]] = {}
         module_generic_exports: dict[ScopeID, dict[str, tuple[tuple[Any, GuardID], ...]]] = {}
+        module_iface_proc_exports: dict[ScopeID, dict[str, tuple[tuple[CollectedInterfaceRecord, GuardID], ...]]] = {}
         use_visible: dict[ScopeID, dict[str, tuple[tuple[EntityID, GuardID, tuple[EntityID, ...]], ...]]] = {}
         use_ambiguous: dict[ScopeID, dict[str, GuardID]] = {}
+
+        def _register_iface_proc_import(
+            scope_id: ScopeID,
+            ep_irec: CollectedInterfaceRecord,
+            orig_name: str,
+            loc_name: str,
+            g_eff: GuardID,
+        ) -> None:
+            if loc_name == orig_name:
+                builder.register_generic_use(scope_id, "*", ep_irec, g_eff)
+                return
+            renamed_entries = tuple(
+                replace(ep, proc_name=loc_name) if ep.proc_name == orig_name else ep
+                for ep in ep_irec.entries
+            )
+            renamed_irec = replace(ep_irec, procedures=(loc_name,), entries=renamed_entries)
+            builder.register_generic_use(scope_id, "*", renamed_irec, g_eff)
 
         def _close_scope_uses(scope_id: ScopeID) -> None:
             raw_entries: dict[str, dict[EntityID, tuple[GuardID, tuple[EntityID, ...]]]] = {}
@@ -340,6 +378,23 @@ class AssociationClosurePass(Pass):
                             gk = irec.generic_name or "*"
                             pg_fallback.setdefault(gk, []).append((irec, irec.guard))
                         prov_generics = {k: tuple(v) for k, v in pg_fallback.items()}
+                    prov_iface_procs: dict[str, tuple[tuple[CollectedInterfaceRecord, GuardID], ...]]
+                    if prov.unit_scope in module_iface_proc_exports:
+                        prov_iface_procs = module_iface_proc_exports[prov.unit_scope]
+                    else:
+                        pip_fallback: dict[str, list[tuple[CollectedInterfaceRecord, GuardID]]] = {}
+                        for irec in builder.interfaces_in_scope(prov.unit_scope):
+                            if irec.generic_name:
+                                continue
+                            for ep in irec.entries:
+                                if ep.is_module_procedure:
+                                    continue
+                                single_irec = replace(
+                                    irec, generic_name="", procedures=(ep.proc_name,),
+                                    module_procedures=(), entries=(ep,),
+                                )
+                                pip_fallback.setdefault(ep.proc_name, []).append((single_irec, irec.guard))
+                        prov_iface_procs = {k: tuple(v) for k, v in pip_fallback.items()}
                     if use_rec.only_flag:
                         for loc_name, orig_name in use_rec.rename_pairs:
                             cands = exports.get(orig_name, ())
@@ -359,6 +414,12 @@ class AssociationClosurePass(Pass):
                                     if arena.satisfiable(g_eff) is not Proof.NO:
                                         matched = True
                                         builder.register_generic_use(scope_id, loc_name, irec, g_eff)
+                            if orig_name != "*" and orig_name in prov_iface_procs:
+                                for ep_irec, g_exp in prov_iface_procs[orig_name]:
+                                    g_eff = arena.and_(g_prov, g_exp)
+                                    if arena.satisfiable(g_eff) is not Proof.NO:
+                                        matched = True
+                                        _register_iface_proc_import(scope_id, ep_irec, orig_name, loc_name, g_eff)
                             if not matched:
                                 cerr = builder.mark_conflict(
                                     CellKey(use_rec.node_id, "R3", f"use_priv_{orig_name}"),
@@ -380,7 +441,11 @@ class AssociationClosurePass(Pass):
                                 arena.satisfiable(arena.and_(g_prov, g_exp)) is not Proof.NO
                                 for _ir, g_exp in prov_generics.get(orig_name, ())
                             )
-                            if not has_exp and not has_gen:
+                            has_iface_p = orig_name != "*" and any(
+                                arena.satisfiable(arena.and_(g_prov, g_exp)) is not Proof.NO
+                                for _ir, g_exp in prov_iface_procs.get(orig_name, ())
+                            )
+                            if not has_exp and not has_gen and not has_iface_p:
                                 cerr = builder.mark_conflict(
                                     CellKey(use_rec.node_id, "R3", f"use_priv_{orig_name}"),
                                     f"'{orig_name}' is PRIVATE or missing in MODULE '{prov.name}'",
@@ -389,16 +454,18 @@ class AssociationClosurePass(Pass):
                                 dc.error("E_CONFLICT", str(cerr))
                         for gname_orig, g_items in prov_generics.items():
                             if gname_orig == "*":
-                                for irec, g_exp in g_items:
-                                    g_eff = arena.and_(g_prov, g_exp)
-                                    if arena.satisfiable(g_eff) is not Proof.NO:
-                                        builder.register_generic_use(scope_id, "*", irec, g_eff)
                                 continue
                             for loc_name in rename_map.get(gname_orig, [gname_orig]):
                                 for irec, g_exp in g_items:
                                     g_eff = arena.and_(g_prov, g_exp)
                                     if arena.satisfiable(g_eff) is not Proof.NO:
                                         builder.register_generic_use(scope_id, loc_name, irec, g_eff)
+                        for ep_name, ep_items in prov_iface_procs.items():
+                            for loc_name in rename_map.get(ep_name, [ep_name]):
+                                for ep_irec, g_exp in ep_items:
+                                    g_eff = arena.and_(g_prov, g_exp)
+                                    if arena.satisfiable(g_eff) is not Proof.NO:
+                                        _register_iface_proc_import(scope_id, ep_irec, ep_name, loc_name, g_eff)
                         for orig_name, cands in exports.items():
                             targets = rename_map.get(orig_name, [orig_name])
                             for loc_name in targets:
@@ -513,6 +580,37 @@ class AssociationClosurePass(Pass):
                 if kept_g:
                     gen_exports[gk] = tuple(kept_g)
             module_generic_exports[mod_scope] = gen_exports
+            iface_proc_exports: dict[str, tuple[tuple[CollectedInterfaceRecord, GuardID], ...]] = {}
+            raw_iface_procs: list[tuple[CollectedInterfaceRecord, GuardID]] = [
+                (irec, irec.guard)
+                for irec in builder.interfaces_in_scope(mod_scope)
+                if not irec.generic_name
+            ]
+            for irec, g_u in builder.generic_uses_in_scope(mod_scope).get("*", ()):
+                if not irec.generic_name:
+                    raw_iface_procs.append((irec, g_u))
+            iface_proc_buckets: dict[str, list[tuple[CollectedInterfaceRecord, GuardID]]] = {}
+            for irec, ig in raw_iface_procs:
+                for ep in irec.entries:
+                    if ep.is_module_procedure:
+                        continue
+                    ep_name = ep.proc_name
+                    g_ep = arena.or_(*exp_pub[ep_name]) if ep_name in exp_pub else arena.false()
+                    g_ex = arena.or_(*exp_priv[ep_name]) if ep_name in exp_priv else arena.false()
+                    g_pub_ep = arena.and_(
+                        mod_guard,
+                        arena.or_(g_ep, arena.and_(arena.not_(g_def_priv), arena.not_(g_ex))),
+                    )
+                    ge = arena.and_(ig, ep.guard, g_pub_ep)
+                    if arena.satisfiable(ge) is not Proof.NO:
+                        single_irec = replace(
+                            irec, generic_name="", procedures=(ep_name,),
+                            module_procedures=(), entries=(ep,),
+                        )
+                        iface_proc_buckets.setdefault(ep_name, []).append((single_irec, ge))
+            for ep_name, ep_list in iface_proc_buckets.items():
+                iface_proc_exports[ep_name] = tuple(ep_list)
+            module_iface_proc_exports[mod_scope] = iface_proc_exports
 
         # Close USE for all non-module scopes (units + blocks)
         mod_set = {s for s in topo_mods if units_by_scope[s].unit_kind == "Module"}

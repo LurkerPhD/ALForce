@@ -207,8 +207,12 @@ class NameExportPlanPass(Pass):
             is_stmt_func = any(role.value.statement_function
                                for decl in decls for role in decl.role.cases)
             is_external = any(role.value.external for decl in decls for role in decl.role.cases)
+            is_proc_ptr = any(
+                role.value.pointer and role.value.entity_kind is EntityKind.PROCEDURE and not role.value.dummy and not role.value.result
+                for decl in decls for role in decl.role.cases
+            )
             is_stmt_dummy = any(eid in sf.dummy_entities for sf in builder.stmt_funcs())
-            if eid.kind not in (EntityKind.PROCEDURE, EntityKind.DERIVED_TYPE) and not (is_component or is_stmt_func or is_external or is_stmt_dummy):
+            if (eid.kind not in (EntityKind.PROCEDURE, EntityKind.DERIVED_TYPE) or is_proc_ptr) and not (is_component or is_stmt_func or (is_external and not is_proc_ptr) or is_stmt_dummy):
                 unit_decls.setdefault(eid.scope, []).append(eid)
 
         file_epochs: dict[FileID, tuple[MacroEpochID, ...]] = {}

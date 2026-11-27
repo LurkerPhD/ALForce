@@ -7,7 +7,9 @@ from collections.abc import Mapping
 from src.abi.calling import (ARRAY_RESULT_PARAM_NAME, hidden_len_param_name,
                              hidden_present_param_name, param_void_ptr_name,
                              result_var_name)
-from src.abi.names import as_char_array_fn_name, default_int_type_name, poly_array_type_name, proc_scope_type_name
+from src.abi.names import (as_char_array_fn_name, default_int_type_name,
+                           poly_array_shaped_fn_name, poly_array_type_name,
+                           proc_scope_type_name)
 from src.cpp_ir.cpp_types import CppFundamentalType, CppNamedType, CppPointerType, CppReferenceType, CppStringType, CppType
 from src.cpp_ir.emitter import emit_type
 from src.cpp_ir.expressions import (CppBinaryOp, CppConditional, CppExpression, CppFunctionCall,
@@ -157,6 +159,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
     array_bindings: list[CppStatement] = []
     early: list[CppStatement] = []
     result_bindings: list[CppStatement] = []
+    result_post_slot_stmts: list[CppStatement] = []
     spec: list[CppStatement] = []
     execution: list[CppStatement] = []
     emitted: set[EntityID] = set()
@@ -253,6 +256,51 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                 else:
                     result_bindings.append(CppVarDecl(name=result_name, type=return_type,
                                                       init_expr=None if res_scalar_dyn else CppInitializerList(elements=[])))
+                from src.abi.names import char_length_fn_name as _clfn_res
+                from src.hir.semantic_values import IntrinsicCategory as _IC_res, IntrinsicTypeExpr as _ITE_res
+                set_len_cases: list[tuple[GuardID, list[CppStatement]]] = []
+                for case_sc, (g_tc, typ_tc) in zip(active_types, type_cases):
+                    if isinstance(typ_tc, CppStringType) and typ_tc.pointer_view and not typ_tc.deferred:
+                        len_arg_sc: CppExpression | None = None
+                        if (
+                            isinstance(case_sc.value, _ITE_res)
+                            and case_sc.value.category is _IC_res.CHARACTER
+                            and isinstance(case_sc.value.character_length, SpecificationCharacterLength)
+                        ):
+                            len_arg_sc = CppFunctionCall(
+                                name=_clfn_res(),
+                                args=[
+                                    lower_bound_expr(
+                                        program,
+                                        case_sc.value.character_length.expression_node,
+                                        int_width,
+                                        real_width,
+                                        None,
+                                        optional_bindings=optional,
+                                    )
+                                ],
+                            )
+                        elif typ_tc.length > 0:
+                            len_arg_sc = CppLiteral(value=str(typ_tc.length))
+                        if len_arg_sc is not None:
+                            set_len_cases.append(
+                                (
+                                    g_tc,
+                                    [
+                                        CppExprStmt(
+                                            expr_obj=CppMethodCall(
+                                                target=CppVariableRef(name=result_name),
+                                                method="set_len",
+                                                args=[len_arg_sc],
+                                            )
+                                        )
+                                    ],
+                                )
+                            )
+                if len(set_len_cases) == 1:
+                    result_post_slot_stmts.extend(set_len_cases[0][1])
+                elif set_len_cases:
+                    result_post_slot_stmts.extend(guarded_statements(program, arena, domain, set_len_cases))
         elif result_case.kind is ResultKind.CHARACTER_BUFFER:
             slot_name = result_var_name(unit_name)
             params.append(CppParam(name=slot_name, cpp_name=slot_name,
@@ -376,6 +424,8 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
     from src.hir.semantic_values import TypeExpr
     from src.intrinsics import runtime_name
 
+    proc_res_tmp_counter: list[int] = [0]
+
     def lower_formal(slot: FormalSlot, formal_guard: GuardID,
                      type_choice: TypeExpr | None) -> tuple[CppParam, list[CppStatement], bool]:
         name = program.name_for(slot.dummy_entity, formal_guard, arena).emitted_name
@@ -393,11 +443,15 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             if slot.optional:
                 optional.optional_value_flags[slot.dummy_entity] = hidden_present_param_name(name)
         else:
+            slot_role = next(
+                (rc.value for rc in declaration.role.cases if arena.satisfiable(arena.and_(formal_guard, rc.guard)) is not Proof.NO),
+                None,
+            )
             slot_is_desc_shape = any(
                 isinstance(sc.value, ShapeSpec)
                 and any(fc.value in (ShapeForm.ASSUMED_SHAPE, ShapeForm.ASSUMED_RANK) for fc in sc.value.form.cases)
                 for sc in declaration.shape.cases
-            )
+            ) or (slot_role is not None and (slot_role.allocatable or slot_role.pointer))
             c_abi = None if slot_is_desc_shape else (bind_c_interop_element_type(first_type) if is_bind_c else None)
             param = CppParam(
                 name=name,
@@ -411,12 +465,12 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             entries: list[tuple[GuardID, CppType, CppExpression | None, bool]] = []
             absent_entries: list[tuple[GuardID, CppType, CppExpression | None, bool]] = []
             init: CppExpression
-            slot_role = next(
-                (rc.value for rc in declaration.role.cases if arena.satisfiable(arena.and_(formal_guard, rc.guard)) is not Proof.NO),
-                None,
+            is_proc_dummy = bool(
+                slot.dummy_entity.kind is EntityKind.PROCEDURE
+                or (slot_role is not None and (slot_role.entity_kind is EntityKind.PROCEDURE or slot_role.external))
             )
             is_proc_ptr_dummy = bool(slot.dummy_entity.kind is EntityKind.PROCEDURE and slot_role and slot_role.pointer)
-            is_dyn_dummy = slot_role is not None and not is_proc_ptr_dummy and (
+            is_dyn_dummy = slot_role is not None and not is_proc_dummy and (
                 slot_role.allocatable or slot_role.pointer or slot_role.polymorphic
             )
             for case in types:
@@ -430,13 +484,17 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                     if slot.optional:
                         optional.optional_ptr_names[slot.dummy_entity] = ptr
                     from src.hir.semantic_values import DerivedTypeExpr as _DTE_p, UnlimitedPolymorphicTypeExpr as _UPTE_p
-                    is_poly_case = isinstance(case.value, _UPTE_p) or (
-                        isinstance(case.value, _DTE_p) and case.value.polymorphic
+                    is_poly_case = not is_proc_dummy and (
+                        isinstance(case.value, _UPTE_p)
+                        or (isinstance(case.value, _DTE_p) and case.value.polymorphic)
                     )
                     if (is_dyn_dummy or is_poly_case) and slot_role is not None:
                         dyn_cpp = decl_cpp_type(case.value, shape, slot_role, int_width, real_width, program=program)
                         is_ar_d = isinstance(shape, ShapeSpec) and any(
                             c.value is ShapeForm.ASSUMED_RANK for c in shape.form.cases
+                        )
+                        is_as_d = isinstance(shape, ShapeSpec) and any(
+                            c.value is ShapeForm.ASSUMED_SHAPE for c in shape.form.cases
                         )
                         if is_poly_case and is_ar_d:
                             desc_type = poly_array_type_name(
@@ -449,21 +507,64 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                         else:
                             desc_type = emit_type(dyn_cpp)
                         deref = CppPtrDeref(ptr_name=ptr, target_type=desc_type)
-                        if slot.optional:
-                            absent = f'_f2c_absent_{name}'
-                            absent_entries.append((guard, CppNamedType(name=desc_type),
-                                                   CppInitializerList(elements=[]), False))
-                            init = CppConditional(condition=CppVariableRef(name=ptr), when_true=deref,
-                                                  when_false=CppVariableRef(name=absent))
-                        else:
-                            init = deref
-                        entries.append((guard, CppReferenceType(pointee_type=CppNamedType(name=desc_type)), init, False))
-                        if slot_role.allocatable and slot.intent is IntentMode.OUT:
-                            dealloc_stmt = CppExprStmt(expr_obj=CppMethodCall(target=CppVariableRef(name=name), method='deallocate', args=[]))
+                        if (
+                            is_poly_case
+                            and isinstance(shape, ShapeSpec)
+                            and shape.dimensions
+                            and not is_ar_d
+                            and not is_as_d
+                            and not slot_role.allocatable
+                            and not slot_role.pointer
+                        ):
+                            sh_extents, sh_lbs = _array_dimensions(program, shape, int_width, real_width)
+                            sh_ext_list = CppInitializerList(
+                                elements=[CppStaticCast(target_type="ptrdiff_t", inner=ex) for ex in sh_extents]
+                            )
+                            sh_lb_list = CppInitializerList(
+                                elements=[CppStaticCast(target_type="ptrdiff_t", inner=lb) for lb in sh_lbs]
+                            )
+                            src_desc_expr: CppExpression = deref
                             if slot.optional:
-                                post_case.append(CppIf(cond_obj=CppVariableRef(name=ptr), then_body=[dealloc_stmt]))
+                                absent = f'_f2c_absent_{name}'
+                                absent_entries.append((guard, CppNamedType(name=desc_type),
+                                                       CppInitializerList(elements=[]), False))
+                                src_desc_expr = CppConditional(
+                                    condition=CppVariableRef(name=ptr),
+                                    when_true=deref,
+                                    when_false=CppVariableRef(name=absent),
+                                )
+                            shaped_init = CppFunctionCall(
+                                name=poly_array_shaped_fn_name(),
+                                args=[src_desc_expr, sh_ext_list, sh_lb_list],
+                            )
+                            entries.append((guard, CppNamedType(name=desc_type), shaped_init, False))
+                        else:
+                            if slot.optional or slot_role.pointer:
+                                absent = f'_f2c_absent_{name}'
+                                absent_entries.append((guard, CppNamedType(name=desc_type),
+                                                       CppInitializerList(elements=[]), False))
+                                init = CppConditional(condition=CppVariableRef(name=ptr), when_true=deref,
+                                                      when_false=CppVariableRef(name=absent))
                             else:
-                                post_case.append(dealloc_stmt)
+                                init = deref
+                            entries.append((guard, CppReferenceType(pointee_type=CppNamedType(name=desc_type)), init, False))
+                        if slot.intent is IntentMode.OUT:
+                            from src.lowering.bound_final import emit_intent_out_reset
+                            post_case.extend(
+                                emit_intent_out_reset(
+                                    program,
+                                    name,
+                                    case.value,
+                                    shape,
+                                    slot_role,
+                                    is_optional=slot.optional,
+                                    ptr_param=ptr,
+                                    guard=guard,
+                                    int_width=int_width,
+                                    real_width=real_width,
+                                    counter=proc_res_tmp_counter,
+                                )
+                            )
                     elif not isinstance(shape, ShapeSpec) and isinstance(cpp_type, CppStringType):
                         addr: CppExpression = CppStaticCast(target_type='char*', inner=CppVariableRef(name=ptr))
                         length = _char_length(case.value, name)
@@ -556,7 +657,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                 CppPtrDeref(ptr_name=ptr, target_type="void*"),
                                 False,
                             ))
-                        elif any(rc.value.external for rc in declaration.role.cases):
+                        elif slot.dummy_entity.kind is EntityKind.PROCEDURE or any(rc.value.external for rc in declaration.role.cases):
                             from src.hir.semantic_plans import BoundProcedureTarget, CallPlan, ExternalContract
 
                             has_alt_ret_dummy = False
@@ -603,23 +704,68 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                             entries.append((guard, CppFundamentalType('auto', 0), init, False))
                         else:
                             deref = CppPtrDeref(ptr_name=ptr, target_type=emit_type(cpp_type))
-                            if slot.optional:
+                            guard_loc_dummy = False
+                            if not slot.optional:
+                                from src.hir.semantic_plans import IntrinsicCallPlan as _ICP_loc
+                                from src.hir.semantic_values import ReferenceID as _RID_loc
+                                for _, _op_loc in program.operations:
+                                    if not isinstance(_op_loc, _ICP_loc):
+                                        continue
+                                    for _vc_loc in _op_loc.variant.cases:
+                                        if _vc_loc.value.intrinsic_name.lower() == "loc":
+                                            for _b_loc in _vc_loc.value.actuals:
+                                                _nid_loc = getattr(_b_loc, "expression_node", None)
+                                                if _nid_loc is not None:
+                                                    _bn_loc = program.node(_nid_loc)
+                                                    if isinstance(_bn_loc.records, tuple):
+                                                        for _r_loc in _bn_loc.records:
+                                                            if isinstance(_r_loc, _RID_loc) and any(
+                                                                tc.value == slot.dummy_entity
+                                                                for tc in program.reference(_r_loc).targets.cases
+                                                            ):
+                                                                guard_loc_dummy = True
+                                                                break
+                                                if guard_loc_dummy:
+                                                    break
+                                        if guard_loc_dummy:
+                                            break
+                                    if guard_loc_dummy:
+                                        break
+                            if slot.optional or guard_loc_dummy:
                                 absent = f'_f2c_absent_{name}'
                                 absent_entries.append((guard, cpp_type, CppInitializerList(elements=[]), False))
                                 init = CppConditional(condition=CppVariableRef(name=ptr), when_true=deref,
                                                       when_false=CppVariableRef(name=absent))
                             else:
                                 init = deref
-                            bind_type = (cpp_type if slot.intent is IntentMode.IN and not slot.optional
+                            bind_type = (cpp_type if slot.intent is IntentMode.IN and not slot.optional and not guard_loc_dummy
                                          else CppReferenceType(pointee_type=cpp_type))
                             entries.append((guard, bind_type, init, False))
                     post_cases.append((guard, post_case))
+                    if not (is_dyn_dummy or is_poly_case) and slot_role is not None and slot.intent is IntentMode.OUT:
+                        from src.lowering.bound_final import emit_intent_out_reset
+                        post_case.extend(
+                            emit_intent_out_reset(
+                                program,
+                                name,
+                                case.value,
+                                shape,
+                                slot_role,
+                                is_optional=slot.optional,
+                                ptr_param=ptr,
+                                guard=guard,
+                                int_width=int_width,
+                                real_width=real_width,
+                                counter=proc_res_tmp_counter,
+                            )
+                        )
             if absent_entries:
                 slot_bindings.extend(guarded_statements(program, arena, formal_guard, [
                     (guard, [CppVarDecl(name=f'_f2c_absent_{name}', type=typ, init_expr=init)])
                     for guard, typ, init, _ in absent_entries]))
             is_const = (slot.intent is IntentMode.IN and not slot.optional
                         and not is_dyn_dummy
+                        and not is_proc_ptr_dummy
                         and not any(isinstance(c.value, ShapeSpec) for c in declaration.shape.cases)
                         and not isinstance(first_type, CppStringType))
             slot_bindings.extend(guarded_statements(program, arena, formal_guard, [
@@ -797,7 +943,10 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                has_alternate_returns=bool(active_plan.alternate_return_count),
                                hoisted_save_entities=hoisted_save_entities or {},
                                assign_labels=collect_unit_assign_labels(program, unit),
-                               finit_local_zero=finit_local_zero)
+                               finit_local_zero=finit_local_zero,
+                               res_tmp_counter=proc_res_tmp_counter)
+    from src.lowering.bound_final import emit_scope_exit_cleanup
+    exit_cleanup_computed = False
     entry_start_map: dict[int, list[int]] = {}
     has_explicit_entries = False
     for e_idx, e_item in enumerate(source_field(unit, 'entries')):
@@ -849,6 +998,17 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             lower_bound_body_item(program, arena, item.child, int_width, real_width,
                                   emitted, dest, state=state, enclosing_guard=active_plan.guard)
             if item.phase is not SourceUnitBodyPhase.SPECIFICATION:
+                if not exit_cleanup_computed:
+                    state.exit_cleanup_stmts = emit_scope_exit_cleanup(
+                        program,
+                        arena,
+                        active_plan.owner,
+                        list(emitted),
+                        int_width,
+                        real_width,
+                        hoisted_save_entities=set(hoisted_save_entities or ()),
+                    )
+                    exit_cleanup_computed = True
                 execution.extend(dest)
             elif (dest and all(isinstance(stmt, CppPreprocDirective)
                                or (isinstance(stmt, CppVarDecl) and (stmt.is_const or stmt.is_constexpr))
@@ -892,6 +1052,19 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             parent_optional=optional, finit_local_zero=finit_local_zero,
         )
     )
+    if not execution or not isinstance(execution[-1], CppReturn):
+        execution.extend(
+            emit_scope_exit_cleanup(
+                program,
+                arena,
+                active_plan.owner,
+                list(emitted),
+                int_width,
+                real_width,
+                hoisted_save_entities=set(hoisted_save_entities or ()),
+                counter=state.res_tmp_counter,
+            )
+        )
     if return_name is not None:
         execution.append(CppReturn(value=return_name, value_expr=CppVariableRef(name=return_name)))
     elif active_plan.alternate_return_count:
@@ -908,7 +1081,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                        module_name=active_plan.module_name,
                        return_type=return_type, guarded_return_type=guarded_return_type, params=params,
                        body=[*assign_decls, *scalar_bindings, *array_bindings, *result_bindings,
-                             *spec, *implicit, *proc_data_stmts, *stmt_funcs, *execution], early_decls=early,
+                             *result_post_slot_stmts, *spec, *implicit, *proc_data_stmts, *stmt_funcs, *execution], early_decls=early,
                        is_program=False, is_bind_c=is_bind_c,
                        source_file=source_path, source_unit=unit_name)
 

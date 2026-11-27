@@ -268,6 +268,7 @@ def extract_interface_procs_from_source(
     cur_proc: str | None = None
     cur_is_func = False
     cur_is_mod_proc = False
+    cur_is_elem = False
     cur_res_name = ""
     cur_ret_type = ""
     cur_ret_len = 0
@@ -398,6 +399,8 @@ def extract_interface_procs_from_source(
                 "param_attrs": {k: tuple(v) for k, v in cur_param_attrs.items()},
                 "param_dims": cur_param_dims,
                 "result_dims": res_dims,
+                "result_attrs": tuple(cur_param_attrs.get(eff_res, ())) if cur_is_func else (),
+                "is_elemental": cur_is_elem,
             }
             cur_proc = None
 
@@ -473,6 +476,7 @@ def extract_interface_procs_from_source(
                 continue
             pname = st[kind_idx + 1].strip().lower()
             cur_is_mod_proc = any(t.upper() == "MODULE" for t in st[:kind_idx])
+            cur_is_elem = any(t.upper() == "ELEMENTAL" for t in st[:kind_idx])
             prefix_toks = [t for t in st[:kind_idx] if t.upper() not in _QUALIFIERS]
             ret_t, ret_l = _normalize_iface_type_tokens(prefix_toks) if is_fn else ("", 0)
             after_name = st[kind_idx + 2 :]

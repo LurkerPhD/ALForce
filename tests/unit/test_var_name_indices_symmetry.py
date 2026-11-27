@@ -1,29 +1,13 @@
-"""Variable names in EVERY subscript position must be collected.
+"""Variable names in EVERY subscript position must be collected and resolved symmetrically.
 
-Round-22 audit.  ``hir_utils._HirVarCollector._visit_expr`` visited the
-subscripts of ``HirArrayRef`` but not those of ``HirSubstringRef`` or
-``HirMemberAccess``, because the branch meant to cover "a node with indices"
-was written against a field that no HIR node has:
-
-    elif hasattr(expr, 'base'):        # <-- no node defines `base`
-        self._visit_expr(expr.base)    #     so this never ran
-        for idx in getattr(expr, 'indices', []):
-            self._visit_expr(idx)      #     and this was dead with it
-
-Measured on the collector directly (``include_call_args=False``):
-
-    a%b(IDX)  as an assignment target  -> ['a', 'rhs']      (IDX lost)
-    f(IDX2)   as a substring ref       -> ['f', 'rhs']      (IDX2 lost)
-    arr(IDX3)                          -> ['arr','idx3','rhs']   (kept)
-
-``collect_hir_var_names`` feeds ``CallABIClassifierPass``'s ``local_var_refs``,
-which decides whether a call-shaped name is a local variable or a procedure
-being passed as an argument.  End to end the gap is currently MASKED — a
-declared variable resolves through the symbol table first, so a real deck
-(``a%b(k) = 7`` with k declared) still classifies correctly — which is why
-this is latent rather than live.  It is fixed anyway because it is the same
-class of defect the round-20/21 work was about, and because the dead branch
-carried a STALE FIELD NAME (`base`), the exact thing the new guards forbid.
+Verifies via Path A (``create_full_pipeline()``) that variables used ONLY inside:
+1. derived-type component subscripts (``a%b(idx)``),
+2. character array element substring indices (``f(idx2)(1:2)``),
+3. array subscripts (``arr(idx3)``),
+4. nested subscripts (``a%b(arr(deep))``),
+are all collected into ``BoundProgram.references`` and ``AccessPlan``s (and
+rejected symmetrically by ``CollectionValidationPass`` when undeclared under
+``IMPLICIT NONE``).
 """
 
 from __future__ import annotations
@@ -33,42 +17,126 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from src.hir.nodes import (  # noqa: E402
-    HirArrayRef, HirAssignment, HirMemberAccess, HirSubstringRef, HirVariable,
-)
-from src.passes.hir_utils import collect_hir_var_names  # noqa: E402
+from src.passes.infrastructure import PassContext  # noqa: E402
+from src.passes.pipeline_def import create_full_pipeline  # noqa: E402
+from src.steps.step2_preproc import _build_preproc_file_record  # noqa: E402
+from src.steps.step3_parse import _parse_file_worker  # noqa: E402
 
 
-def _names(target) -> set:
-    stmt = HirAssignment(target=target, value=HirVariable(name="rhs"))
-    return collect_hir_var_names([stmt], include_call_args=False)
+def _run_fortran(src: str, tmp_path: Path, fname: str):
+    p = tmp_path / fname
+    p.write_text(src, encoding="utf-8")
+    pre = _build_preproc_file_record(
+        {"id": p.stem, "path": str(p), "flags": {}},
+        [str(tmp_path)],
+        "gfortran",
+    )
+    parsed = _parse_file_worker(pre)
+    assert parsed["status"] == "ok", parsed.get("errors")
+    ctx = PassContext.from_config(
+        {
+            "int_width": 4,
+            "real_width": 4,
+            "name_suffix": "_",
+            "fortran_compiler": "gfortran",
+            "saveall": False,
+        }
+    )
+    res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
+    return res, ctx
 
 
-def test_member_access_subscript_is_collected():
-    mem = HirMemberAccess(member="b", target=HirVariable(name="a"),
-                          indices=[HirVariable(name="idx")])
-    assert "idx" in _names(mem), (
-        "a variable used only as a derived-type array subscript was not "
-        f"collected; got {sorted(_names(mem))}")
+def _ref_target_names(ctx: PassContext) -> set[str]:
+    bp = ctx.bound_program
+    assert bp is not None
+    out: set[str] = set()
+    for _ref_id, ref in bp.references:
+        for tcase in ref.targets.cases:
+            for np in bp.names_for(tcase.value):
+                out.add(np.emitted_name)
+    return out
 
 
-def test_substring_ref_indices_are_collected():
-    sub = HirSubstringRef(name="f", indices=[HirVariable(name="idx2")])
-    assert "idx2" in _names(sub), (
-        f"substring-ref indices were not collected; got {sorted(_names(sub))}")
+def test_member_access_subscript_is_collected(tmp_path: Path) -> None:
+    src = """\
+subroutine s(rhs)
+  type :: t
+    integer :: b(4)
+  end type t
+  type(t) :: a
+  integer :: rhs
+  a%b(1) = 0
+  a%b(idx) = rhs
+end subroutine s
+"""
+    res, ctx = _run_fortran(src, tmp_path, "mem_idx.f90")
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    assert "idx" in _ref_target_names(ctx)
+    assert "idx" in ctx._emitted[str(tmp_path / "mem_idx.f90")]["cpp"]
 
 
-def test_array_ref_subscript_still_collected():
-    """The control: this always worked and must keep working."""
-    arr = HirArrayRef(name="arr", indices=[HirVariable(name="idx3")])
-    assert "idx3" in _names(arr)
+def test_substring_ref_indices_are_collected(tmp_path: Path) -> None:
+    src = """\
+subroutine s()
+  character(len=4) :: f(4)
+  f(idx2)(1:2) = 'ab'
+end subroutine s
+"""
+    res, ctx = _run_fortran(src, tmp_path, "substr_idx.f90")
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    assert "idx2" in _ref_target_names(ctx)
+    assert "idx2" in ctx._emitted[str(tmp_path / "substr_idx.f90")]["cpp"]
 
 
-def test_nested_subscript_is_collected():
-    """A variable one level deeper must be reached too."""
-    mem = HirMemberAccess(
-        member="b", target=HirVariable(name="a"),
-        indices=[HirArrayRef(name="arr", indices=[HirVariable(name="deep")])])
-    assert "deep" in _names(mem), (
-        f"a variable nested inside a subscript was not collected; "
-        f"got {sorted(_names(mem))}")
+def test_array_ref_subscript_still_collected(tmp_path: Path) -> None:
+    src = """\
+subroutine s(rhs)
+  integer :: arr(4), rhs
+  arr(idx3) = rhs
+end subroutine s
+"""
+    res, ctx = _run_fortran(src, tmp_path, "arr_idx.f90")
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    assert "idx3" in _ref_target_names(ctx)
+    assert "idx3" in ctx._emitted[str(tmp_path / "arr_idx.f90")]["cpp"]
+
+
+def test_nested_subscript_is_collected(tmp_path: Path) -> None:
+    src = """\
+subroutine s(rhs)
+  type :: t
+    integer :: b(4)
+  end type t
+  type(t) :: a
+  integer :: arr(4), rhs
+  arr = 1
+  a%b(arr(deep)) = rhs
+end subroutine s
+"""
+    res, ctx = _run_fortran(src, tmp_path, "nested_idx.f90")
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    assert "deep" in _ref_target_names(ctx)
+    assert "deep" in ctx._emitted[str(tmp_path / "nested_idx.f90")]["cpp"]
+
+
+def test_undeclared_subscripts_rejected_symmetrically_under_implicit_none(tmp_path: Path) -> None:
+    for fname, stmt in (
+        ("u_mem.f90", "a%b(idx) = 1"),
+        ("u_sub.f90", "f(idx2)(1:2) = 'ab'"),
+        ("u_arr.f90", "arr(idx3) = 1"),
+    ):
+        src = f"""\
+subroutine s()
+  implicit none
+  type :: t
+    integer :: b(4)
+  end type t
+  type(t) :: a
+  integer :: arr(4)
+  character(len=4) :: f(4)
+  {stmt}
+end subroutine s
+"""
+        res, _ctx = _run_fortran(src, tmp_path, fname)
+        assert not res.ok
+        assert any(d.code == "E_UNBOUND" for d in res.diagnostics.errors()), fname

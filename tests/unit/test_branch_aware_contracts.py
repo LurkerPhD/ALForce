@@ -15,38 +15,32 @@ import pytest
 SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
 
 
-def test_legacy_hir_inventory_covers_every_legacy_node_and_field():
-    from src.hir import nodes
+def test_legacy_hir_inventory_is_isolated_from_source_model():
     from src.hir.source_model import (
         LEGACY_HIR_FIELD_INVENTORY,
+        SourceFieldName,
+        SourceNodeKind,
         validate_legacy_hir_field_inventory,
     )
 
-    actual = {
-        name: tuple(field.name for field in dataclasses.fields(value))
-        for name, value in vars(nodes).items()
-        if isinstance(value, type) and dataclasses.is_dataclass(value)
-        and name.startswith("Hir")
-    }
-    validate_legacy_hir_field_inventory(LEGACY_HIR_FIELD_INVENTORY, actual)
+    assert not (SRC / "hir" / "nodes.py").exists(), "legacy src/hir/nodes.py must stay deleted"
+    assert isinstance(LEGACY_HIR_FIELD_INVENTORY, types.MappingProxyType)
+    assert all(name.startswith("Hir") for name in LEGACY_HIR_FIELD_INVENTORY)
     assert "cpp_type" in LEGACY_HIR_FIELD_INVENTORY["HirExpr"]
     assert "is_parameter" in LEGACY_HIR_FIELD_INVENTORY["HirSymbol"]
+    assert set(LEGACY_HIR_FIELD_INVENTORY).isdisjoint({k.value for k in SourceNodeKind})
+    assert {f.value for f in SourceFieldName}.isdisjoint(set(LEGACY_HIR_FIELD_INVENTORY))
+    validate_legacy_hir_field_inventory(LEGACY_HIR_FIELD_INVENTORY, dict(LEGACY_HIR_FIELD_INVENTORY))
 
 
 @pytest.mark.parametrize("omission", ["class", "field"])
 def test_legacy_inventory_gate_rejects_an_unregistered_node_or_field(omission):
-    from src.hir import nodes
     from src.hir.source_model import (
         LEGACY_HIR_FIELD_INVENTORY,
         validate_legacy_hir_field_inventory,
     )
 
-    discovered = {
-        name: tuple(field.name for field in dataclasses.fields(value))
-        for name, value in vars(nodes).items()
-        if isinstance(value, type) and dataclasses.is_dataclass(value)
-        and name.startswith("Hir")
-    }
+    discovered = dict(LEGACY_HIR_FIELD_INVENTORY)
     if omission == "class":
         discovered["HirUnregisteredProbe"] = ("node_id", "source_guard")
     else:

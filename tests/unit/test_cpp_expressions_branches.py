@@ -15,8 +15,7 @@ from src.cpp_ir.expressions import (
     CppF2CCommonBind, CppStringLen, FLAT, OP_CALL,
 )
 from src.cpp_ir.cpp_types import CppArrayType, CppStringType
-from src.lowering.expr_hir import is_bare_array_view
-from src.type_mapping import module_array_is_farrs
+from src.type_mapping import local_array_is_farrs, module_array_is_farrs
 
 
 # ── f2c_arg width-widening edge cases ───────────────────────────
@@ -301,18 +300,20 @@ class TestPrecedenceBranches:
 # predicates that remain, and that no producer can re-introduce the form.
 
 class TestEveryElementIsASubscriptCall:
-    def test_bare_array_view_is_never_flat_now(self):
-        # ``is_bare_array_view`` is kept as a named predicate (its several
-        # readers answer in one place while they are unwound) but it is
-        # unconditionally False: there is no bare C array left to describe.
+    def test_module_and_local_array_types_never_use_bare_c_arrays(self):
         cat = CppArrayType(element_type=CppStringType(length=8),
                            extents=["31"], lower_bounds=["1"])
         assert module_array_is_farrs(cat) is True
-        assert is_bare_array_view(cat) is False
         assert cat.is_c_array is False
+        cat_local = CppArrayType(element_type=CppStringType(length=8),
+                                 extents=["31"], lower_bounds=["1"],
+                                 local_inline_storage=True)
+        assert local_array_is_farrs(cat_local) is True
         cat_dyn = CppArrayType(element_type=CppStringType(length=8),
-                               extents=["n"], lower_bounds=["1"])
-        assert is_bare_array_view(cat_dyn) is False
+                               extents=["n"], lower_bounds=["1"],
+                               local_inline_storage=True)
+        assert module_array_is_farrs(cat_dyn) is False
+        assert local_array_is_farrs(cat_dyn) is False
 
     def test_no_lowering_site_builds_a_flat_elem_form(self):
         # The positive half of the contract: the readable form is what the

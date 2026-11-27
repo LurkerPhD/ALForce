@@ -1,26 +1,27 @@
 """
-Source-mapping tests (audit A1): Fortran source position propagation from
-HIR through lowering to CppIR, ``#line`` emission, and mapping-table
-extraction.
+Source-mapping tests: Fortran source span propagation through Path A
+(``SourceProgram`` -> ``BoundProgram``), ``CppStatement.source_loc`` ->
+``#line`` emission in ``src/cpp_ir/emitter.py``, and mapping-table extraction
+in ``EmitPass``.
 """
+
+from pathlib import Path
 
 from src.diagnostics import SourceLocation
 from src.cpp_ir.emitter import (
     emit_translation_unit, extract_line_map,
 )
 from src.cpp_ir.nodes import (
-    CppTranslationUnit, CppExternBlock, CppFunction, CppExprStmt, CppReturn,
+    CppTranslationUnit, CppExternBlock, CppFunction, CppExprStmt,
 )
-from src.cpp_ir.expressions import CppLiteral, CppVariableRef
+from src.cpp_ir.expressions import CppLiteral
 from src.cpp_ir.cpp_types import CppFundamentalType
-from src.hir.nodes import (
-    HirAssignment, HirVariable, HirLiteral,
-)
-from src.lowering.expr_hir import LowerContext
-from src.lowering.stmt_hir import lower_stmt
-from src.symbol_table import ScopedSymbolTable
+from src.hir.source_model import SourceSyntaxClass
 from src.passes.infrastructure import PassContext
 from src.passes.emit_pass import EmitPass
+from src.passes.pipeline_def import create_full_pipeline
+from src.steps.step2_preproc import _build_preproc_file_record
+from src.steps.step3_parse import _parse_file_worker, parse_file_to_source_program
 
 
 def _void():
@@ -102,40 +103,54 @@ class TestExtractLineMap:
         assert m[0]["in_file"] == 'a"b.f'
 
 
-class TestLoweringPropagation:
-    def test_lower_stmt_propagates_source_loc(self):
-        ctx = LowerContext(global_symbols=ScopedSymbolTable())
-        stmt = HirAssignment(
-            target=HirVariable(name="x"),
-            value=HirLiteral(value="1"),
+class TestPathASourceSpanPropagation:
+    def test_source_and_bound_program_preserve_line_numbers(self, tmp_path: Path):
+        p = tmp_path / "span_map.f90"
+        p.write_text(
+            "program p\n"         # line 1
+            "  implicit none\n"   # line 2
+            "  integer :: x\n"    # line 3
+            "  x = 1\n"           # line 4
+            "  x = x + 2\n"       # line 5
+            "end program p\n",    # line 6
+            encoding="utf-8",
         )
-        stmt.source_loc = _loc(line=3)
-        lowered = lower_stmt(stmt, hu=None, ctx=ctx, declared={})
-        assert lowered, "expected lowered statements"
-        for s in lowered:
-            assert s is not None
-            assert getattr(s, "source_loc", None) is not None
-            assert s.source_loc.line == 3
+        prog = parse_file_to_source_program(str(p), [str(tmp_path)], "gfortran")
+        assigns = [n for n in prog.nodes if n.syntax_class is SourceSyntaxClass.ASSIGNMENT]
+        assert sorted(a.origin.source_span.start_line for a in assigns) == [4, 5]
 
-    def test_lower_stmt_without_source_loc_stays_none(self):
-        ctx = LowerContext(global_symbols=ScopedSymbolTable())
-        stmt = HirAssignment(
-            target=HirVariable(name="x"),
-            value=HirLiteral(value="1"),
+        pre = _build_preproc_file_record(
+            {"id": p.stem, "path": str(p), "flags": {}},
+            [str(tmp_path)],
+            "gfortran",
         )
-        lowered = lower_stmt(stmt, hu=None, ctx=ctx, declared={})
-        assert lowered
-        for s in lowered:
-            assert getattr(s, "source_loc", None) is None
-
-    def test_lower_expr_propagates_source_loc(self):
-        from src.lowering.expr_hir import lower_expr
-        expr = HirVariable(name="x")
-        expr.source_loc = _loc(line=5)
-        cpp = lower_expr(expr, LowerContext(global_symbols=ScopedSymbolTable()))
-        assert cpp is not None
-        assert getattr(cpp, "source_loc", None) is not None
-        assert cpp.source_loc.line == 5
+        parsed = _parse_file_worker(pre)
+        assert parsed["status"] == "ok", parsed.get("errors")
+        ctx = PassContext.from_config(
+            {
+                "int_width": 4,
+                "real_width": 4,
+                "name_suffix": "_",
+                "fortran_compiler": "gfortran",
+                "saveall": False,
+            }
+        )
+        res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
+        assert res.ok, [d.message for d in res.diagnostics.errors()]
+        bp = ctx.bound_program
+        assert bp is not None
+        assert bp.source_path(bp.file_paths[0][0]) == str(p)
+        bound_assigns = [
+            bn for bn in bp.nodes
+            if bn.syntax.source.syntax_class is SourceSyntaxClass.ASSIGNMENT
+        ]
+        assert sorted(bn.syntax.source.origin.source_span.start_line for bn in bound_assigns) == [4, 5]
+        bound_binops = [
+            bn for bn in bp.nodes
+            if bn.syntax.source.syntax_class is SourceSyntaxClass.BINARYOP
+        ]
+        assert len(bound_binops) == 1
+        assert bound_binops[0].syntax.source.origin.source_span.start_line == 5
 
 
 class TestEmitPassMap:

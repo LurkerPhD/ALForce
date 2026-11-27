@@ -1,137 +1,103 @@
-"""
-Regression: EQUIVALENCE group anchored by a CHARACTER scalar with a
+"""Regression: EQUIVALENCE group anchored by a CHARACTER scalar with a
 LARGER CHARACTER-array alias must allocate a shared byte buffer spanning
 the whole component — never bind the array view / offset members past the
 scalar's own bytes.
 
 Source: benchmarks/NASTRAN-95/source/mis/na12if.f
-  CHARACTER*12   TEMP,  NEXT,  BLNK
-  CHARACTER*1    T(24), C(1), NUM(10)
+  CHARACTER*12   TEMP,  NEXT
+  CHARACTER*1    T(24)
   EQUIVALENCE    (TEMP,T(1)), (NEXT,T(13))
-
-Prod cycle: edd stem mis/na12if  Failure: CRASHED D01-06-2A
-(SIGSEGV in nk12if_ at na12if.f:26 — the free-field input path
-xread -> ffread -> nk12if).  Generated na12if.cpp kept the anchor as a
-plain 12-byte ``static f2c::fstring<12> temp`` and emitted:
-
-    auto t = f2c::arr<f2c::fstring<1>, 1>(
-        reinterpret_cast<f2c::fstring<1>*>(reinterpret_cast<char*>(&temp)),
-        std::array<int, 1>{24});
-    f2c::fstring<12>& next = *reinterpret_cast<f2c::fstring<12>*>(
-        reinterpret_cast<char*>(&temp) + 12 * sizeof(f2c::fstring<1>));
-
-The equivalence component spans 24 bytes (TEMP = T(1..12), NEXT = T(13..24)),
-so T(13..24) and NEXT write past the 12-byte anchor → memory corruption.
-
-Root cause (src/lowering/equiv_hir.py): three layers all skip this group —
-  1. _scan_buffer_overflow_redirects line ~652: `if isinstance(ptype,
-     CppStringType): continue` — CHARACTER primaries are never overflow-
-     scanned (comment assumes the char-buffer path handles them).
-  2. _detect_char_equiv_groups line ~823: only registers a group when the
-     ALIAS is also a CppStringType with a DIFFERENT length; here the alias
-     T(24) is a CHARACTER*1 ARRAY (CppArrayType of fstring<1>), so the
-     (temp, t) pair is not registered.
-  3. _build_char_buffers guard: no registered (primary, member) pair →
-     no char buffer is built; the bridge group (next, t(13)) is skipped too.
-  Net effect: no shared buffer is ever allocated — the anchor stays a
-  12-byte scalar and every offset view runs off the end.
-
-Correct behavior: a shared _f2c_equiv_* byte buffer of >= 24 bytes must be
-allocated and ALL members (temp, t(1..24), next) bind into it.
 """
 
+from __future__ import annotations
+
+from pathlib import Path
+
 from conftest import equiv_ref_names
-from src.lowering.equiv_hir import emit_equiv_aliases
-from src.symbol_table import ScopedSymbolTable
-from src.hir.nodes import HirSymbol, HirDim
-from src.cpp_ir.cpp_types import CppArrayType, CppStringType
+
+from src.cpp_ir.cpp_types import CppTemplateType
 from src.cpp_ir.nodes import CppVarDecl
+from src.hir.semantic_plans import StaticByteExtent
+from src.hir.semantic_values import StorageKind
+from src.passes.infrastructure import PassContext
+from src.passes.pipeline_def import create_full_pipeline
+from src.steps.step2_preproc import _build_preproc_file_record
+from src.steps.step3_parse import _parse_file_worker
 
 
-def _sym(name, **kw):
-    return HirSymbol(name=name, cpp_name=name, **kw)
-
-
-def _make_unit():
-    """Build the symbol table + declared types for:
-
-        CHARACTER*12 TEMP, NEXT
-        CHARACTER*1  T(24)
-        EQUIVALENCE  (TEMP,T(1)), (NEXT,T(13))
-    """
-    st = ScopedSymbolTable()
-    st.enter_scope("p")
-    st.declare_current("temp", _sym("temp"))
-    st.declare_current("next", _sym("next"))
-    st.declare_current("t", _sym("t", is_array=True,
-                                  dimensions=[HirDim(upper=24)]))
-    fstring12 = CppStringType(length=12)
-    fstring1 = CppStringType(length=1)
-    body = [
-        CppVarDecl(name="temp", type=fstring12, init="{}"),
-        CppVarDecl(name="next", type=fstring12, init="{}"),
-        CppVarDecl(name="t",
-                   type=CppArrayType(element_type=fstring1, extents=["24"]),
-                   init="{}"),
-    ]
-    declared = {
-        "temp": fstring12,
-        "next": fstring12,
-        "t": CppArrayType(element_type=fstring1, extents=["24"]),
-    }
-    equiv_groups = [
-        [
-            {"name": "temp", "indices": [], "offset": 0,
-             "substr_start": None, "substr_end": None},
-            {"name": "t", "indices": ["1"], "offset": 0,
-             "substr_start": None, "substr_end": None},
-        ],
-        [
-            {"name": "next", "indices": [], "offset": 0,
-             "substr_start": None, "substr_end": None},
-            {"name": "t", "indices": ["13"], "offset": 0,
-             "substr_start": None, "substr_end": None},
-        ],
-    ]
-    return st, body, declared, equiv_groups
+def _compile_na12if(tmp_path: Path):
+    src = tmp_path / "na12if.f"
+    src.write_text(
+        """\
+      subroutine p()
+      character*12 temp, next
+      character*1 t(24)
+      equivalence (temp, t(1)), (next, t(13))
+      t(24) = 'x'
+      next = 'abcdefghijkl'
+      end
+""",
+        encoding="utf-8",
+    )
+    pre = _build_preproc_file_record(
+        {"id": "na12if", "path": str(src), "flags": {}},
+        [str(tmp_path)],
+        "gfortran",
+    )
+    parsed = _parse_file_worker(pre)
+    assert parsed["status"] == "ok", parsed.get("errors")
+    ctx = PassContext.from_config({
+        "int_width": 4,
+        "real_width": 4,
+        "name_suffix": "_",
+        "fortran_compiler": "gfortran",
+        "saveall": False,
+    })
+    res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
+    assert res.ok, res.diagnostics.errors()
+    fn = ctx._cpp_units[0].extern_c_blocks[0].functions[0]
+    return ctx.bound_program, [*fn.early_decls, *fn.body]
 
 
 class TestEquivCharScalarArrayOverflow:
-    def test_shared_buffer_allocated(self):
-        """The 24-byte component must be redirected to a shared
-        _f2c_equiv_* buffer (anchor-storage overflow path)."""
-        st, body, declared, equiv_groups = _make_unit()
-        emit_equiv_aliases(body, equiv_groups, declared, symtab=st)
-        bufs = [d for d in body
-                if isinstance(d, CppVarDecl)
-                and d.name.startswith("_f2c_equiv_")]
+    def test_shared_buffer_allocated(self, tmp_path: Path) -> None:
+        """The 24-byte component must allocate a >= 24B shared _f2c_equiv_* buffer."""
+        bp, decls = _compile_na12if(tmp_path)
+        eq_plans = [sp for sp in bp.storage if sp.storage_id.kind is StorageKind.EQUIVALENCE]
+        assert len(eq_plans) == 1
+        sz = eq_plans[0].byte_size.cases[0].value
+        assert isinstance(sz, StaticByteExtent) and sz.byte_count >= 24
+
+        bufs = [
+            d for d in decls
+            if isinstance(d, CppVarDecl)
+            and d.name.startswith("_f2c_equiv_")
+            and isinstance(d.type, CppTemplateType)
+        ]
         assert bufs, (
             "CHARACTER scalar + larger CHARACTER-array alias must allocate "
             "a shared _f2c_equiv_* buffer (na12if: TEMP + T(24) needs 24B)"
         )
 
-    def test_array_view_not_bound_to_scalar_address(self):
-        """T(24) must not be a view over &temp (12-byte scalar storage)."""
-        st, body, declared, equiv_groups = _make_unit()
-        emit_equiv_aliases(body, equiv_groups, declared, symtab=st)
-        decl_t = next(d for d in body
-                      if isinstance(d, CppVarDecl) and d.name == "t")
+    def test_array_view_not_bound_to_scalar_address(self, tmp_path: Path) -> None:
+        """T(24) must bind into the shared buffer, never &temp."""
+        _bp, decls = _compile_na12if(tmp_path)
+        decl_t = next(d for d in decls if isinstance(d, CppVarDecl) and d.name == "t")
         refs = equiv_ref_names(decl_t.init_expr)
-        assert "temp" not in refs, (
-            "array view must not bind to the scalar's storage: " + str(refs)
-        )
-        assert any("_f2c_equiv_" in n for n in refs), (
-            "array view must bind into the shared buffer: " + str(refs)
-        )
+        rendered = decl_t.init_expr.render() if decl_t.init_expr is not None else (decl_t.ref_init or "")
+        assert "temp" not in refs and "temp" not in rendered, f"array view must not bind to scalar storage: {rendered}"
+        assert "_f2c_equiv_" in rendered, f"array view must bind into shared buffer: {rendered}"
 
-    def test_offset_member_not_past_buffer(self):
-        """NEXT (T(13..24), offset 12) must bind inside the buffer, not at
-        &temp + 12 which is past the 12-byte scalar anchor."""
-        st, body, declared, equiv_groups = _make_unit()
-        emit_equiv_aliases(body, equiv_groups, declared, symtab=st)
-        decl_next = next(d for d in body
-                         if isinstance(d, CppVarDecl) and d.name == "next")
-        refs = equiv_ref_names(decl_next.init_expr)
-        assert any("_f2c_equiv_" in n for n in refs), (
-            "offset member must bind into the shared buffer, got: " + str(refs)
-        )
+    def test_offset_member_not_past_buffer(self, tmp_path: Path) -> None:
+        """NEXT (T(13..24), byte offset 12) must bind inside the shared buffer."""
+        bp, decls = _compile_na12if(tmp_path)
+        eq_plan = next(sp for sp in bp.storage if sp.storage_id.kind is StorageKind.EQUIVALENCE)
+        offsets = {
+            bp.single_name_for(m.entity).emitted_name: m.byte_offset.cases[0].value
+            for m in eq_plan.members
+        }
+        assert offsets["next"] == 12
+        decl_next = next(d for d in decls if isinstance(d, CppVarDecl) and d.name == "next")
+        rendered = decl_next.init_expr.render() if decl_next.init_expr is not None else (decl_next.ref_init or "")
+        assert "_f2c_equiv_" in rendered, f"offset member must bind into shared buffer, got: {rendered}"
+        assert "temp" not in rendered, rendered

@@ -113,32 +113,44 @@ def test_no_function_reads_an_unbound_width():
 
 
 def test_internal_resolve_calls_pass_the_widths():
-    """Every threaded helper call must pass both widths.
-
-    Threading the widths through a call chain is exactly where this session's
-    errors clustered: the signature gains the parameters but one of the call
-    sites does not (a differently-formatted line dodges a find-and-replace).
-    Asserting it statically is cheaper than reading a conversion traceback.
-    """
-    import re
-    src = (SRC / "passes" / "operator_overload_resolve.py").read_text()
-    tree = ast.parse(src)
-    # the helpers that take the widths
-    threaded = set()
-    for fn in ast.walk(tree):
-        if not isinstance(fn, ast.FunctionDef):
-            continue
-        args = [a.arg for a in fn.args.args]
-        if args[-2:] == ["int_width", "real_width"]:
-            threaded.add(fn.name)
-    assert threaded, "expected the width-threaded helpers to exist"
+    """Every width-threaded helper in ``src/lowering/bound_*.py`` must receive both widths."""
+    bound_files = sorted((SRC / "lowering").glob("bound_*.py"))
+    assert bound_files
+    threaded: dict[str, int] = {}
+    for pyfile in bound_files:
+        tree = ast.parse(pyfile.read_text(encoding="utf-8"), filename=pyfile.name)
+        for fn in ast.walk(tree):
+            if not isinstance(fn, ast.FunctionDef):
+                continue
+            args = [a.arg for a in fn.args.args]
+            if args[-2:] == ["int_width", "real_width"] and not fn.args.defaults:
+                threaded[fn.name] = len(args)
+    assert threaded, "expected width-threaded helpers in src/lowering/bound_*.py"
     bad = []
-    for n in ast.walk(tree):
-        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
-                and n.func.attr in threaded and len(n.args) < 2:
-            bad.append(f"line {n.lineno}: {n.func.attr}() with {len(n.args)} args")
-    assert not bad, ("threaded helpers must receive int_width, real_width: "
-                     + "; ".join(bad))
+    for pyfile in bound_files:
+        tree = ast.parse(pyfile.read_text(encoding="utf-8"), filename=pyfile.name)
+        for n in ast.walk(tree):
+            if not isinstance(n, ast.Call):
+                continue
+            fname = (
+                n.func.id
+                if isinstance(n.func, ast.Name)
+                else (n.func.attr if isinstance(n.func, ast.Attribute) else None)
+            )
+            if fname not in threaded:
+                continue
+            min_args = threaded[fname]
+            kw_names = {kw.arg for kw in n.keywords if kw.arg}
+            has_star = any(isinstance(a, ast.Starred) for a in n.args) or any(
+                kw.arg is None for kw in n.keywords
+            )
+            if (
+                not has_star
+                and len(n.args) + len(kw_names) < min_args
+                and not ({"int_width", "real_width"} <= kw_names)
+            ):
+                bad.append(f"{pyfile.name}:{n.lineno}: {fname}()")
+    assert not bad, "width-threaded helpers must receive int_width, real_width: " + "; ".join(bad)
 
 
 def test_no_function_reads_an_unbound_ctx():

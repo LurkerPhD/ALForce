@@ -2,101 +2,118 @@
 into the STAT variable.
 
 Source: benchmarks/MYSTRAN/Source/UTIL/ALLOCATE_MODEL_STUF.f90
-Prod cycle: UTIL/ALLOCATE_MODEL_STUF   Failure: CRASHED
-  The generated C++ for this stem contains 150 ``<arr>.resize(...)``
-  calls whose return value (the STAT slot of Fortran ``ALLOCATE(...,STAT=
-  IERR)``) is discarded:
-      sets_ids.resize(lsets);            // return value dropped
-      if (ierr == 0) { ... }             // ierr never written -> always 0
-  On allocation failure the Fortran branch reports the error (FATAL_ERR+1)
-  while the C++ branch silently proceeds on the unallocated array
-  (undefined behavior).  The HIR already carries the STAT variable
-  (``HirAllocate.stat_var``); lowering must emit
-  ``ierr = <target>.resize(...)`` and feed that value into the follow-up
-  ``IF (ierr == 0)`` decision.
+Generated C++ must assign the resize() return value into the STAT variable
+(``ierr = (..., <target>.resize(...))``) rather than discarding it.
 """
 
-from src.hir.nodes import HirAllocate, HirAllocation, HirLiteral
-from src.lowering.stmt_hir import _lower_hir_allocate
-from src.lowering.expr_hir import LowerContext
+from __future__ import annotations
+
+from pathlib import Path
+
 from src.cpp_ir.expressions import CppBinaryOp
 from src.cpp_ir.nodes import CppExprStmt
+from src.passes.infrastructure import PassContext
+from src.passes.pipeline_def import create_full_pipeline
+from src.steps.step2_preproc import _build_preproc_file_record
+from src.steps.step3_parse import _parse_file_worker
 
 
 def _render(expr) -> str:
-    """Best-effort textual render of a CppIR expression (the emitter is not
-    needed for the structural assertion; the binary-op LHS suffices)."""
     try:
         return expr.render()
     except Exception:
         return repr(expr)
 
 
+def _compile_to_cppir(tmp_path: Path, stem: str, source: str):
+    src = tmp_path / f"{stem}.f90"
+    src.write_text(source, encoding="utf-8")
+    pre = _build_preproc_file_record(
+        {"id": stem, "path": str(src), "flags": {}},
+        [str(tmp_path)],
+        "gfortran",
+    )
+    parsed = _parse_file_worker(pre)
+    assert parsed["status"] == "ok", parsed.get("errors")
+    ctx = PassContext.from_config({
+        "int_width": 4,
+        "real_width": 4,
+        "name_suffix": "_",
+        "fortran_compiler": "gfortran",
+        "saveall": False,
+    })
+    res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
+    assert res.ok, res.diagnostics.errors()
+    assert ctx._cpp_units
+    assert ctx._emitted and str(src) in ctx._emitted
+    return ctx._cpp_units[0], ctx._emitted[str(src)]["cpp"]
+
+
 def _stat_assigns(stmts):
-    """Statements that assign the resize() return value into ``ierr``."""
     out = []
     for s in stmts or []:
         if isinstance(s, CppExprStmt) and isinstance(s.expr_obj, CppBinaryOp):
-            op = s.expr_obj.op
-            lhs = _render(s.expr_obj.left)
-            if "=" in op and lhs.strip().lower() == "ierr":
+            if "=" in s.expr_obj.op and _render(s.expr_obj.left).strip().lower() == "ierr":
                 out.append(s)
     return out
 
 
-def _assert_stat_assigned(stmt, lctx):
-    stmts = _lower_hir_allocate(stmt, lctx) or []
-    assigns = _stat_assigns(stmts)
-    rendered = ", ".join(_render(getattr(s, 'expr_obj', s)) for s in stmts)
-    assert assigns, (
-        "ALLOCATE(...,STAT=ierr) must lower to 'ierr = <target>.resize(...)' "
-        "(the resize() return value is the Fortran STAT slot); got: "
-        + (rendered or "<no statements>")
-    )
-
-
 class TestAllocateStatSlot:
-    def test_stat_var_receives_resize_return_value(self):
-        """``ALLOCATE(x(10), STAT=ierr)`` must lower to an assignment
-        ``ierr = x.resize(10)`` — the allocation status feeds the
-        subsequent ``IF (ierr == 0)`` branch."""
-        stmt = HirAllocate(
-            allocations=[HirAllocation(
-                name="x", shape=[HirLiteral(value=10, lit_type="INTEGER")])],
-            stat_var="ierr",
+    def test_stat_var_receives_resize_return_value(self, tmp_path: Path) -> None:
+        """``ALLOCATE(x(10), STAT=ierr)`` assigns the resize() status into ``ierr``."""
+        tu, cpp = _compile_to_cppir(
+            tmp_path,
+            "gapallocstat",
+            """\
+subroutine gapallocstat()
+  integer, allocatable :: x(:)
+  integer :: ierr
+  allocate(x(10), stat=ierr)
+end subroutine gapallocstat
+""",
         )
-        _assert_stat_assigned(stmt, LowerContext(unit_name="gapallocstat"))
+        fn = tu.extern_c_blocks[0].functions[0]
+        assigns = _stat_assigns(fn.body)
+        assert assigns, f"expected ierr assignment in CppIR, got: {cpp}"
+        assert any(".resize(10)" in _render(s.expr_obj.right) for s in assigns), cpp
 
-    def test_stat_var_multi_dim_resize(self):
-        """Multi-dim ALLOCATE (e.g. ALLOCATE(PBAR(LPBAR,MPBAR),STAT=IERR)
-        in ALLOCATE_MODEL_STUF) — the variadic resize() return value must
-        be assigned to the STAT variable too."""
-        stmt = HirAllocate(
-            allocations=[HirAllocation(
-                name="y",
-                shape=[HirLiteral(value=3, lit_type="INTEGER"),
-                       HirLiteral(value=4, lit_type="INTEGER")])],
-            stat_var="ierr",
+    def test_stat_var_multi_dim_resize(self, tmp_path: Path) -> None:
+        """Multi-dim ``ALLOCATE(y(3, 4), STAT=ierr)`` assigns resize(3, 4) into ``ierr``."""
+        tu, cpp = _compile_to_cppir(
+            tmp_path,
+            "gapallocstat2",
+            """\
+subroutine gapallocstat2()
+  integer, allocatable :: y(:,:)
+  integer :: ierr
+  allocate(y(3, 4), stat=ierr)
+end subroutine gapallocstat2
+""",
         )
-        _assert_stat_assigned(stmt, LowerContext(unit_name="gapallocstat2"))
+        fn = tu.extern_c_blocks[0].functions[0]
+        assigns = _stat_assigns(fn.body)
+        assert assigns, f"expected ierr assignment in CppIR, got: {cpp}"
+        assert any(".resize(3, 4)" in _render(s.expr_obj.right) for s in assigns), cpp
 
-    def test_stat_var_external_module_var(self):
-        """ALLOCATE of a USE-imported module ALLOCATABLE (the exact shape
-        ALLOCATE_MODEL_STUF uses: module MODEL_STUF variables are ALLOCATEd
-        with STAT=IERR) — the external-module descriptor resize() return
-        value must be assigned to the STAT variable."""
-        stmt = HirAllocate(
-            allocations=[HirAllocation(
-                name="a", shape=[HirLiteral(value=10, lit_type="INTEGER")])],
-            stat_var="ierr",
+    def test_stat_var_external_module_var(self, tmp_path: Path) -> None:
+        """``ALLOCATE`` of a USE-imported module ALLOCATABLE assigns STAT=ierr."""
+        tu, cpp = _compile_to_cppir(
+            tmp_path,
+            "gapallocstat3",
+            """\
+module gapmstat
+  integer, allocatable :: a(:)
+end module gapmstat
+
+subroutine gapallocstat3()
+  use gapmstat
+  integer :: ierr
+  allocate(a(10), stat=ierr)
+end subroutine gapallocstat3
+""",
         )
-        lctx = LowerContext(
-            unit_name="gapallocstat3",
-            global_symbols=None,
-            external_module_use={
-                ("", "gapallocstat3"): {
-                    "a": {"module": "gapmstat", "name": "a"},
-                },
-            },
-        )
-        _assert_stat_assigned(stmt, lctx)
+        fn = next(f for f in tu.extern_c_blocks[0].functions if "gapallocstat3" in f.name)
+        assigns = _stat_assigns(fn.body)
+        assert assigns, f"expected ierr assignment in CppIR, got: {cpp}"
+        assert any(".resize(10)" in _render(s.expr_obj.right) for s in assigns), cpp
+        assert "gapmstat" in cpp

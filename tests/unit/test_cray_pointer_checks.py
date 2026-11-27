@@ -1,163 +1,192 @@
-"""Unit tests for Cray pointer semantic checks.
+"""Unit tests for Cray pointer semantic checks and lowering in Path A.
 
-Covers audit finding #9: the Cray pointer resolver must perform semantic
-analysis (pointer-is-integer, pointee not initialized, pointee not
-ALLOCATABLE/TARGET) instead of deferring all error detection to the
-backend C++ compiler.
+Verifies semantic analysis in SemanticSolvePass (pointer must be scalar INTEGER
+of any kind; pointee must not be initialized, ALLOCATABLE, TARGET, SAVE, or in
+COMMON/EQUIVALENCE) and end-to-end StoragePlan / CppIR lowering.
 """
+
+from __future__ import annotations
+
+from pathlib import Path
 
 import pytest
 
-from src.passes.cray_pointer_resolver import CrayPointerResolverPass
+from src.hir.semantic_values import StorageID, StorageKind
+from src.lowering.bound_array import cray_pointee_info
 from src.passes.infrastructure import PassContext
-from src.hir.nodes import (
-    HirUnit, HirUnitKind, HirCrayPointerStmt, HirCrayPointerPair, HirSymbol,
-)
-from src.cpp_ir.cpp_types import CppFundamentalType
+from src.passes.pipeline_def import create_full_pipeline
+from src.steps.step2_preproc import _build_preproc_file_record
+from src.steps.step3_parse import _parse_file_worker
 
 
-def _make_ctx(units, cray_map):
-    ctx = PassContext()
-    ctx.hir_units = units
-    ctx._cray_pointer_map = cray_map
-    return ctx
-
-
-def _cray_stmt(pairs):
-    return HirCrayPointerStmt(pairs=[HirCrayPointerPair(
-        pointer_name=p, pointee_name=e) for p, e in pairs])
-
-
-def _sym(name, **kw):
-    defaults = dict(
-        cpp_type=None, is_array=False, is_cray_pointee=False,
-        cray_pointer_name="", init_value=None, init_value_str="",
-        is_allocatable=False, is_f90_target=False, is_common=False,
+def _run_cray(tmp_path: Path, stem: str, source: str):
+    src = tmp_path / f"{stem}.f90"
+    src.write_text(source, encoding="utf-8")
+    pre = _build_preproc_file_record(
+        {"id": stem, "path": str(src), "flags": {}},
+        [str(tmp_path)],
+        "gfortran",
     )
-    defaults.update(kw)
-    return HirSymbol(name=name, **defaults)
+    parsed = _parse_file_worker(pre)
+    assert parsed["status"] == "ok", parsed.get("errors")
+    ctx = PassContext.from_config({
+        "int_width": 4,
+        "real_width": 4,
+        "name_suffix": "_",
+        "fortran_compiler": "gfortran",
+        "saveall": False,
+    })
+    res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
+    cpp = ctx._emitted[str(src)]["cpp"] if (ctx._emitted and str(src) in ctx._emitted) else ""
+    return ctx, res, cpp
 
 
-def _make_unit_ctx(cray_map, pointer=None, pointee=None):
-    """Build a context with one PROGRAM unit named 'p' and given symbols."""
-    unit = HirUnit(kind=HirUnitKind.PROGRAM, name="p",
-                   body=[_cray_stmt(cray_map)])
-    ctx = _make_ctx([unit], cray_map)
-    for nm, sym in [("ptr", pointer), ("a", pointee)]:
-        if sym is not None:
-            ctx.global_symbols[nm] = sym
-    return ctx
-
-
-def _codes(r):
-    return {d.code for d in r.diagnostics.diagnostics}
+def _error_codes(res) -> set[str]:
+    return {d.code for d in res.diagnostics.errors()}
 
 
 class TestCrayPointerChecks:
-    def test_valid_pointer_no_warning(self):
-        ptr = _sym("ptr", cpp_type=CppFundamentalType("f2c_i8", 8))
-        pointee = _sym("a", is_array=True)
-        ctx = _make_unit_ctx({("p", "a"): "ptr"}, pointer=ptr, pointee=pointee)
-        r = CrayPointerResolverPass().run(ctx, {})
-        assert "W031" not in _codes(r)
-
-    def test_pointer_declared_real_warns(self):
-        ptr = _sym("ptr", cpp_type=CppFundamentalType("f2c_real", 8))
-        pointee = _sym("a", is_array=True)
-        ctx = _make_unit_ctx({("p", "a"): "ptr"}, pointer=ptr, pointee=pointee)
-        r = CrayPointerResolverPass().run(ctx, {})
-        assert "W031" in _codes(r)
-
-    @pytest.mark.parametrize("name,size", [
-        ("f2c_i1", 1), ("f2c_i2", 2),
-        ("f2c_i4", 4), ("f2c_i8", 8), ("f2c_i16", 16),
-    ])
-    def test_pointer_declared_integer_kinds_no_warning(self, name, size):
-        # W031 says "must be an integer variable" — every INTEGER kind
-        # satisfies it.  The local kind list used to miss f2c_i1/f2c_i16
-        # (audit round 17 F-5: a drifted copy of
-        # cpp_types.is_integer_cpp_type).
-        ptr = _sym("ptr", cpp_type=CppFundamentalType(name, size))
-        pointee = _sym("a", is_array=True)
-        ctx = _make_unit_ctx({("p", "a"): "ptr"}, pointer=ptr, pointee=pointee)
-        r = CrayPointerResolverPass().run(ctx, {})
-        assert "W031" not in _codes(r)
-
-    def test_pointer_array_warns(self):
-        from src.cpp_ir.cpp_types import CppArrayType
-        ptr = _sym("ptr", is_array=True,
-                   cpp_type=CppArrayType(
-                       element_type=CppFundamentalType("f2c_i8", 8),
-                       extents=["10"]))
-        pointee = _sym("a", is_array=True)
-        ctx = _make_unit_ctx({("p", "a"): "ptr"}, pointer=ptr, pointee=pointee)
-        r = CrayPointerResolverPass().run(ctx, {})
-        assert "W030" in _codes(r)
-
-    def test_pointee_initialized_warns(self):
-        ptr = _sym("ptr", cpp_type=CppFundamentalType("f2c_i8", 8))
-        pointee = _sym("a", is_array=True, init_value="5", init_value_str="5")
-        ctx = _make_unit_ctx({("p", "a"): "ptr"}, pointer=ptr, pointee=pointee)
-        r = CrayPointerResolverPass().run(ctx, {})
-        assert "W032" in _codes(r)
-
-    def test_pointee_allocatable_warns(self):
-        ptr = _sym("ptr", cpp_type=CppFundamentalType("f2c_i8", 8))
-        pointee = _sym("a", is_array=True, is_allocatable=True)
-        ctx = _make_unit_ctx({("p", "a"): "ptr"}, pointer=ptr, pointee=pointee)
-        r = CrayPointerResolverPass().run(ctx, {})
-        assert "W033" in _codes(r)
-
-    def test_pointee_target_warns(self):
-        ptr = _sym("ptr", cpp_type=CppFundamentalType("f2c_i8", 8))
-        pointee = _sym("a", is_array=True, is_f90_target=True)
-        ctx = _make_unit_ctx({("p", "a"): "ptr"}, pointer=ptr, pointee=pointee)
-        r = CrayPointerResolverPass().run(ctx, {})
-        assert "W034" in _codes(r)
-
-
-class TestCrayPointerResolverEndToEnd:
-    def test_marks_pointee_and_pointer_names(self):
-        ptr = _sym("ptr", cpp_type=CppFundamentalType("f2c_i8", 8))
-        pointee = _sym("a", is_array=True,
-                       cpp_type=CppFundamentalType("f2c_real", 8))
-        ctx = _make_unit_ctx({("p", "a"): "ptr"}, pointer=ptr, pointee=pointee)
-        CrayPointerResolverPass().run(ctx, {})
-        sym = ctx.global_symbols["a"]
-        assert sym.is_cray_pointee is True
-        assert sym.cray_pointer_name == "ptr"
-        assert "ptr" in ctx.cray_pointer_names
-
-    def test_precomputes_pointee_structures(self):
-        """The resolver pre-computes the project-wide pointee structures
-        decl_hir reads — guards the per-unit merged-view re-scan removal
-        (O(total symbols) per file, quadratic over a large project)."""
-        ptr = _sym("ptr", cpp_type=CppFundamentalType("f2c_i8", 8))
-        pointee = _sym("a", is_array=True)
-        ctx = _make_unit_ctx({("p", "a"): "ptr"}, pointer=ptr, pointee=pointee)
-        CrayPointerResolverPass().run(ctx, {})
-        assert ctx.cray_pointer_names == {"ptr"}
-        assert ctx.cray_pointee_names == {"a"}
-        assert ctx.cray_ptr_to_pointees == {"ptr": {"a"}}
-
-    def test_implicit_decls_use_precomputed_pointee_sets(self):
-        """build_implicit_decls reads the precomputed sets and still emits
-        the pointee declaration (behavior preserved without re-scanning)."""
-        from src.lowering.decl_hir import build_implicit_decls
-        from src.lowering.expr_hir import LowerContext
-        from src.cpp_ir.nodes import CppVarDecl
-        ptr = _sym("ptr", cpp_type=CppFundamentalType("f2c_i8", 8))
-        pointee = _sym("a", is_array=True,
-                       cpp_type=CppFundamentalType("f2c_real", 8))
-        ctx = _make_unit_ctx({("p", "a"): "ptr"}, pointer=ptr, pointee=pointee)
-        CrayPointerResolverPass().run(ctx, {})
-        lctx = LowerContext(
-            unit_name="p",
-            global_symbols=ctx.global_symbols,
-            cray_pointer_names=ctx.cray_pointer_names,
-            cray_pointee_names=ctx.cray_pointee_names,
-            cray_ptr_to_pointees=ctx.cray_ptr_to_pointees,
+    def test_valid_pointer_no_error(self, tmp_path: Path) -> None:
+        _ctx, res, _cpp = _run_cray(
+            tmp_path,
+            "cray_ok",
+            """\
+program p
+  integer(8) :: ptr
+  real :: a(10)
+  pointer (ptr, a)
+  ptr = 0
+end program p
+""",
         )
-        decls = build_implicit_decls({"a"}, [], lctx)
-        names = {d.name for d in decls if isinstance(d, CppVarDecl)}
-        assert "a" in names
+        assert res.ok, res.diagnostics.errors()
+
+    def test_pointer_declared_real_errors(self, tmp_path: Path) -> None:
+        _ctx, res, _cpp = _run_cray(
+            tmp_path,
+            "cray_real_ptr",
+            """\
+program p
+  real :: ptr
+  real :: a(10)
+  pointer (ptr, a)
+end program p
+""",
+        )
+        assert not res.ok
+        assert "E_STORAGE_CONFLICT" in _error_codes(res)
+
+    @pytest.mark.parametrize("kind", [1, 2, 4, 8])
+    def test_pointer_declared_integer_kinds_no_error(self, tmp_path: Path, kind: int) -> None:
+        """Every INTEGER kind satisfies the Cray pointer integer requirement."""
+        _ctx, res, _cpp = _run_cray(
+            tmp_path,
+            f"cray_ik_{kind}",
+            f"""\
+program p
+  integer({kind}) :: ptr
+  real :: a(10)
+  pointer (ptr, a)
+  ptr = 0
+end program p
+""",
+        )
+        assert res.ok, res.diagnostics.errors()
+
+    def test_pointer_array_errors(self, tmp_path: Path) -> None:
+        _ctx, res, _cpp = _run_cray(
+            tmp_path,
+            "cray_arr_ptr",
+            """\
+program p
+  integer(8) :: ptr(10)
+  real :: a(10)
+  pointer (ptr, a)
+end program p
+""",
+        )
+        assert not res.ok
+        assert "E_STORAGE_CONFLICT" in _error_codes(res)
+
+    def test_pointee_initialized_errors(self, tmp_path: Path) -> None:
+        _ctx, res, _cpp = _run_cray(
+            tmp_path,
+            "cray_ptee_init",
+            """\
+program p
+  integer(8) :: ptr
+  real :: a = 5.0
+  pointer (ptr, a)
+end program p
+""",
+        )
+        assert not res.ok
+        assert "E_STORAGE_CONFLICT" in _error_codes(res)
+
+    def test_pointee_allocatable_errors(self, tmp_path: Path) -> None:
+        _ctx, res, _cpp = _run_cray(
+            tmp_path,
+            "cray_ptee_alloc",
+            """\
+program p
+  integer(8) :: ptr
+  real, allocatable :: a(:)
+  pointer (ptr, a)
+end program p
+""",
+        )
+        assert not res.ok
+        assert "E_STORAGE_CONFLICT" in _error_codes(res)
+
+    def test_pointee_target_errors(self, tmp_path: Path) -> None:
+        _ctx, res, _cpp = _run_cray(
+            tmp_path,
+            "cray_ptee_target",
+            """\
+program p
+  integer(8) :: ptr
+  real, target :: a(10)
+  pointer (ptr, a)
+end program p
+""",
+        )
+        assert not res.ok
+        assert "E_STORAGE_CONFLICT" in _error_codes(res)
+
+
+class TestCrayPointerEndToEnd:
+    def test_storage_plan_and_lowering_emit_live_pointer_dereference(self, tmp_path: Path) -> None:
+        ctx, res, cpp = _run_cray(
+            tmp_path,
+            "cray_e2e",
+            """\
+program p
+  integer :: ptr
+  real :: a(4), buf(4)
+  pointer (ptr, a)
+  ptr = loc(buf)
+  a(1) = 42.0
+end program p
+""",
+        )
+        assert res.ok, res.diagnostics.errors()
+        bp = ctx.bound_program
+        assert bp is not None
+        a_ent = next(
+            ent for ent in bp.entities
+            if any(np.emitted_name.lower() == "a" for np in bp.names_for(ent.entity_id))
+        )
+        ptr_ent = next(
+            ent for ent in bp.entities
+            if any(np.emitted_name.lower() == "ptr" for np in bp.names_for(ent.entity_id))
+        )
+        assert any(
+            isinstance(sc.value, StorageID) and sc.value.kind is StorageKind.CRAY_POINTEE
+            for sc in a_ent.declarations[0].storage.cases
+        )
+        info = cray_pointee_info(bp, a_ent.entity_id)
+        assert info is not None
+        assert info[0] == ptr_ent.entity_id
+        assert any(sp.storage_id.kind is StorageKind.CRAY_POINTEE for sp in bp.storage)
+        assert "f2c_i8 ptr" in cpp
+        assert "static_cast<uintptr_t>(ptr)" in cpp

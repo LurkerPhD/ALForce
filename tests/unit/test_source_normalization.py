@@ -1,14 +1,14 @@
 from src.hir.guards import GuardArena
-from src.hir.source_event_builder import _file_id, _tokens
 from src.hir.semantic_values import ExpansionID, OriginID, SourceSpan
+from src.hir.source_event_builder import _file_id, _tokens
 from src.hir.source_model import MacroEpochID
-from src.lexer.lexer import FortranLexer
-from src.steps.step2_preproc import (
-    FreeFormNormalizerState,
+from src.hir.source_normalization import (
     FixedFormNormalizerState,
+    FreeFormNormalizerState,
     _join_fixed_format,
     _join_fixed_format_mapped,
 )
+from src.lexer.lexer import FortranLexer
 
 
 def test_mapped_fixed_core_matches_legacy_text_for_supported_cases():
@@ -284,4 +284,3 @@ def test_free_continuation_forks_keep_guard_and_physical_origins():
         common.fork(guard_a).feed(_free_tokens("&ONE\n", line_offset=2)[0]),
         common.fork(guard_b).feed(_free_tokens("&TWO\n", line_offset=3)[0]),
     ), arena)) == 2
-

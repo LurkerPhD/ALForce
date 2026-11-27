@@ -1,74 +1,147 @@
-"""哑元名的定义者，是本单元自己的声明，不是别处的同名过程。
+"""A dummy argument's identity comes from its own unit scope, not another file's same-named procedure.
 
-语料事实（``SRC/stgsyl.f``，实编译失败）：
-
-    BLAS/TESTING/dblat2.h:24:23: error: default argument given for
-      parameter 3 of 'void xerbla_(void*, void*, f2c_i4)'
-    BLAS/SRC/xerbla.h:9:23: note: previous specification here
-
-``stgsyl.cpp`` 同时 include 了 ``BLAS/SRC/xerbla.h`` 和
-``BLAS/TESTING/dblat2.h`` —— 两个头各自声明一次 ``xerbla_``，都带同一个尾部
-默认实参，而 C++ 只允许默认实参出现一次。
-
-第二个 include 是 ``LDE`` 引来的：``stgsyl.f`` 把它声明成 **INTEGER 哑元**
-（``INTEGER IJOB, INFO, LDA, LDB, LDC, LDD, LDE, LDF,``），而
-``BLAS/TESTING/dblat2.f:3155`` 定义了 ``LOGICAL FUNCTION LDE``。include 决策
-把 ``LDE`` 当成了跨文件过程调用，于是拉进 ``dblat2.h``。
-
-``_check_call_target`` 里本来就有"哑元不是跨文件调用"的判据，但它把这个判据
-**外包给了被扁平化的全局符号表**：
-
-    if cname_lower in sc.unit_param_names:
-        _csym = self._gs.lookup(cname_lower)          # ← 全局表里是 dblat2 的
-        if not (_csym.is_external or _csym.used_as_function):
-            return                                    # ← 于是没 return
-
-全局符号表按**名字**存，``lde`` 只有一个位置，谁最后写谁赢 —— 结果
-``is_external=True, is_procedure=True``，正是 ``dblat2.f`` 那个函数。于是
-"本单元自己的声明"这个判据被"别处存在同名过程"顶掉了。
-
-**本单元自己的声明**在符号表里是有权威来源的：作用域按单元划分
-（``enter_scope(unit_name)``），``lookup_in_unit(unit, name)`` 只查该单元自己
-的作用域、不做全局回退 —— 它的注释就写着这是给"读宿主局部量"的消费方用的。
-判据必须来自这里，而不是一张按名字合并的表。
-
-本文件断言两件不同的事：
-1. **同一形状的夹具**：``caller`` 的 INTEGER 哑元 ``LDE`` 撞上别处的同名
-   ``LOGICAL FUNCTION LDE``；``caller.cpp`` 不得 include 那个定义者的头，
-   并且 ``g++ -fsyntax-only`` 通过；真正的依赖 ``SRC/xerbla.h`` 仍必须在。
-2. **表示本身**：单元作用域必须把同名哑元与别处的同名过程分开。
+When ``caller`` declares an INTEGER dummy ``LDE`` while another file defines
+``LOGICAL FUNCTION LDE``, ``caller`` must treat ``LDE`` as its own DATA dummy,
+must NOT pull ``lde_def.h`` into ``caller.cpp``'s includes, and must still include
+real callee headers such as ``xerbla.h``.
 """
 
 from __future__ import annotations
 
-def test_lookup_in_unit_separates_same_named_symbols():
-    """表示本身：单元作用域必须把同名哑元与别处的同名过程分开。
+from pathlib import Path
 
-    ``lookup_in_unit`` 的存在意义就是这个（它不做全局回退）；只要它还成立，
-    "哑元是不是外部过程"就有权威判据可问，不必再问按名字合并的全局表。
-    """
-    from src.symbol_table import ScopedSymbolTable
-    from src.hir.nodes import HirSymbol
-
-    st = ScopedSymbolTable()
-    # 全局作用域（scope 0）：别处的同名过程（lde_def.f 的
-    # LOGICAL FUNCTION LDE）。扫描 caller 时它就在这里。
-    st._scopes[0]["lde"] = HirSymbol(name="lde", cpp_name="lde",
-                                     is_external=True, is_procedure=True)
-    # caller 自己的作用域：一个 INTEGER 哑元。
-    st.enter_scope("caller")
-    st._scopes[-1]["lde"] = HirSymbol(name="lde", cpp_name="lde")
-
-    own = st.lookup_in_unit("caller", "lde")
-    assert own is not None and not own.is_external, (
-        "caller 自己的 `lde` 是 INTEGER 哑元，不是外部过程；"
-        f"实际: {own!r}")
-    # 从**别的**单元看（它的作用域里没有 lde），扁平回退命中的是 lde_def 那个
-    # —— 也就是 `_check_call_target` 走全局表时会得到的答案。
-    st.enter_scope("someother")
-    assert st.lookup("lde").is_external, (
-        "不属于本单元时，回退到全局表得到的仍是别处的同名过程 —— 这正是"
-        "`_check_call_target` 不该拿全局表做这个判断的原因；而"
-        "`lookup_in_unit` 对每个单元都给得出它自己的答案")
+from src.hir.semantic_values import EntityKind, FileID, GuardID
+from src.passes.infrastructure import PassContext
+from src.passes.pipeline_def import create_full_pipeline
+from src.steps.step2_preproc import _build_preproc_file_record
+from src.steps.step3_parse import _parse_file_worker
 
 
+def _run_three_files(tmp_path: Path) -> tuple[PassContext, dict[str, Path]]:
+    caller = tmp_path / "caller.f"
+    caller.write_text(
+        "      subroutine caller(lde)\n"
+        "      integer lde\n"
+        "      external xerbla\n"
+        "      call xerbla('X', lde)\n"
+        "      end\n",
+        encoding="utf-8",
+    )
+    lde_def = tmp_path / "lde_def.f"
+    lde_def.write_text(
+        "      logical function lde()\n"
+        "      lde = .true.\n"
+        "      end\n",
+        encoding="utf-8",
+    )
+    xerbla = tmp_path / "xerbla.f"
+    xerbla.write_text(
+        "      subroutine xerbla(srname, info)\n"
+        "      character*(*) srname\n"
+        "      integer info\n"
+        "      end\n",
+        encoding="utf-8",
+    )
+    files = []
+    for path in (caller, lde_def, xerbla):
+        preproc = _build_preproc_file_record(
+            {"id": path.stem, "path": str(path), "flags": {}},
+            [str(tmp_path)],
+            "gfortran",
+        )
+        parsed = _parse_file_worker(preproc)
+        assert parsed["status"] == "ok", parsed.get("errors")
+        files.append(parsed)
+    ctx = PassContext.from_config({
+        "int_width": 4,
+        "real_width": 4,
+        "name_suffix": "_",
+        "fortran_compiler": "gfortran",
+        "saveall": False,
+    })
+    res = create_full_pipeline().run(ctx, {"step": "parse", "files": files}, fail_fast=False)
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    return ctx, {"caller": caller, "lde_def": lde_def, "xerbla": xerbla}
+
+
+def test_dummy_lde_is_isolated_from_external_function_lde(tmp_path: Path) -> None:
+    ctx, paths = _run_three_files(tmp_path)
+    bp = ctx.bound_program
+    assert bp is not None
+
+    caller_fid = FileID((str(paths["caller"]),))
+    lde_def_fid = FileID((str(paths["lde_def"]),))
+    xerbla_fid = FileID((str(paths["xerbla"]),))
+
+    caller_export = next(exp for _, exp in bp.exports if exp.owner.file_id == caller_fid)
+    assert xerbla_fid in caller_export.header_dependencies
+    assert lde_def_fid not in caller_export.header_dependencies
+
+    caller_cpp = ctx._emitted[str(paths["caller"])]["cpp"]
+    assert '#include "xerbla.h"' in caller_cpp
+    assert '#include "lde_def.h"' not in caller_cpp
+
+    caller_lde_entities = [
+        ent
+        for ent in bp.entities
+        if ent.entity_id.scope.file_id == caller_fid
+        and any(np.emitted_name == "lde" for np in bp.names_for(ent.entity_id))
+    ]
+    assert len(caller_lde_entities) == 1
+    role = caller_lde_entities[0].declarations[0].role.cases[0].value
+    assert caller_lde_entities[0].entity_id.kind is EntityKind.DATA
+    assert role.dummy is True
+    assert role.external is False
+
+
+def test_semantic_builder_scope_lookup_separates_dummy_from_other_unit_procedure(tmp_path: Path) -> None:
+    from src.passes.association_closure import AssociationClosurePass
+    from src.passes.ast_to_hir import FortranASTToHIRPass
+    from src.passes.declaration_collect import DeclarationCollectPass
+    from src.passes.implicit_entity import ImplicitEntityPass
+    from src.passes.infrastructure import PassPipeline
+    from src.passes.scope_collect import ScopeCollectPass
+    from src.passes.source_validation import SourceValidationPass
+
+    caller = tmp_path / "caller.f"
+    caller.write_text("      subroutine caller(lde)\n      integer lde\n      end\n", encoding="utf-8")
+    lde_def = tmp_path / "lde_def.f"
+    lde_def.write_text("      logical function lde()\n      lde = .true.\n      end\n", encoding="utf-8")
+    other = tmp_path / "other.f"
+    other.write_text("      subroutine other()\n      end\n", encoding="utf-8")
+
+    files = []
+    for path in (caller, lde_def, other):
+        preproc = _build_preproc_file_record(
+            {"id": path.stem, "path": str(path), "flags": {}},
+            [str(tmp_path)],
+            "gfortran",
+        )
+        parsed = _parse_file_worker(preproc)
+        assert parsed["status"] == "ok", parsed.get("errors")
+        files.append(parsed)
+
+    ctx = PassContext.from_config({"int_width": 4, "real_width": 4, "name_suffix": "_"})
+    res = PassPipeline([
+        FortranASTToHIRPass(),
+        SourceValidationPass(),
+        ScopeCollectPass(),
+        DeclarationCollectPass(),
+        AssociationClosurePass(),
+        ImplicitEntityPass(),
+    ]).run(ctx, {"step": "parse", "files": files})
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    builder = ctx.semantic_builder
+    assert builder is not None
+    arena = builder.guard_arena()
+    true_g: GuardID = arena.true()
+
+    units = {u.name.lower(): u for u in builder.units()}
+    caller_res = builder.resolve_name_in_scope(units["caller"].unit_scope, "lde", true_g)
+    assert len(caller_res.cases) == 1
+    assert caller_res.cases[0].entity_id.scope == units["caller"].unit_scope
+    assert caller_res.cases[0].entity_id.kind is EntityKind.DATA
+
+    other_res = builder.resolve_name_in_scope(units["other"].unit_scope, "lde", true_g)
+    assert not other_res.cases
+    assert builder.resolve_procedure_unit(units["other"].unit_scope, "lde").unit_scope == units["lde"].unit_scope

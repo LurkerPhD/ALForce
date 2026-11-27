@@ -8,63 +8,69 @@ documented exemptions (intrinsic calls, empty array constructors).
 
 import pytest
 
-from src.passes.expr_type_resolution import _promote
-from src.cpp_ir.cpp_types import (
-    CppFundamentalType, CppArrayType, CppStringType, is_integer_cpp_type,
-)
+from src.hir.semantic_values import DefaultKind, ExplicitKind, IntegerLiteral, IntrinsicCategory
+from src.passes.solve_const import make_intrinsic_type, promote_numeric
 from tests.unit.deck_path import deck_path
+
+
+def _promote_default(left, right, int_w: int = 4, real_w: int = 4):
+    if left is None or right is None:
+        return None
+    return promote_numeric(left, right, int_w, real_w)
 
 
 class TestPromote:
     def test_same_kind_keeps_type(self):
-        i4 = CppFundamentalType("f2c_i4", 4)
-        assert _promote(i4, i4) == i4
+        i4 = make_intrinsic_type(IntrinsicCategory.INTEGER, 4)
+        assert _promote_default(i4, i4) == i4
 
     def test_integer_real_promotes_to_real(self):
-        i4 = CppFundamentalType("f2c_i4", 4)
-        r4 = CppFundamentalType("f2c_r4", 4)
-        assert _promote(i4, r4) == r4
+        i4 = make_intrinsic_type(IntrinsicCategory.INTEGER, 4)
+        r4 = make_intrinsic_type(IntrinsicCategory.REAL, 4)
+        assert _promote_default(i4, r4) == r4
 
     def test_real_double_promotes_to_wider(self):
-        r4 = CppFundamentalType("f2c_r4", 4)
-        d8 = CppFundamentalType("f2c_r8", 8)
-        assert _promote(r4, d8) == d8
+        r4 = make_intrinsic_type(IntrinsicCategory.REAL, 4)
+        d8 = make_intrinsic_type(IntrinsicCategory.REAL, 8)
+        assert _promote_default(r4, d8) == d8
 
     def test_complex_real_keeps_real_kind(self):
         # gfortran empirical: KIND(C4+R8)=8, KIND(C8+R4)=8 — the complex
-        # result takes the REAL operand's KIND.
-        #
-        # But KIND is the COMPONENT width, not the type: gfortran reports
-        # `c4+r8` as KIND 8 and the result is still a COMPLEX (verified:
-        # `print *, KIND(c4+r8)` prints 8, and assigning it to a complex
-        # succeeds while `c4+r8` used where a real is required is a type
-        # error).  Returning the real operand's TYPE here — which this test
-        # used to assert — is what made `SQRT((X/S)**2 + (U/S)**2)` in
-        # clahqr emit std::sqrt on a complex and produce NaN (R52 follow-up).
-        c = CppFundamentalType("f2c_c8", 8)
-        r4 = CppFundamentalType("f2c_r4", 4)
-        r8 = CppFundamentalType("f2c_r8", 8)
-        c8 = CppFundamentalType("f2c_c16", 16)
+        # result takes the REAL operand's component KIND, and remains COMPLEX.
+        c = make_intrinsic_type(IntrinsicCategory.COMPLEX, 4)
+        r4 = make_intrinsic_type(IntrinsicCategory.REAL, 4)
+        r8 = make_intrinsic_type(IntrinsicCategory.REAL, 8)
+        c8 = make_intrinsic_type(IntrinsicCategory.COMPLEX, 8)
         # complex4 + real4 → complex4  (component stays 4)
-        assert _promote(r4, c) == c
+        assert _promote_default(r4, c) == c
         # complex4 + real8 → complex8  (component widens to 8, still COMPLEX)
-        assert _promote(c, r8) == c8
+        assert _promote_default(c, r8) == c8
         # complex8 + real4 → complex8
-        assert _promote(r4, c8) == c8
+        assert _promote_default(r4, c8) == c8
         # complex8 + real8 → complex8
-        assert _promote(c8, r8) == c8
+        assert _promote_default(c8, r8) == c8
         # The result must never be the bare real operand's type.
-        assert _promote(c, r8) != r8
+        assert _promote_default(c, r8) != r8
 
     def test_complex_complex_wider_kind(self):
-        c4 = CppFundamentalType("f2c_c8", 8)
-        c8 = CppFundamentalType("f2c_c16", 16)
-        assert _promote(c4, c8) == c8
+        c4 = make_intrinsic_type(IntrinsicCategory.COMPLEX, 4)
+        c8 = make_intrinsic_type(IntrinsicCategory.COMPLEX, 8)
+        assert _promote_default(c4, c8) == c8
 
     def test_unknown_kind_no_guess(self):
-        assert _promote(None, CppFundamentalType("f2c_r4", 4)) is None
-        s = CppStringType(length=3)
-        assert _promote(s, CppFundamentalType("f2c_r4", 4)) is None
+        assert _promote_default(None, make_intrinsic_type(IntrinsicCategory.REAL, 4)) is None
+        s = make_intrinsic_type(IntrinsicCategory.CHARACTER, None, 3)
+        assert _promote_default(s, make_intrinsic_type(IntrinsicCategory.REAL, 4)) is None
+
+    def test_default_kind_preservation(self):
+        i_def = make_intrinsic_type(IntrinsicCategory.INTEGER, None)
+        r_def = make_intrinsic_type(IntrinsicCategory.REAL, None)
+        res = _promote_default(i_def, r_def)
+        assert res is not None
+        assert res.category is IntrinsicCategory.REAL
+        assert isinstance(res.kind, DefaultKind)
+        assert isinstance(make_intrinsic_type(IntrinsicCategory.INTEGER, 4).kind, ExplicitKind)
+        assert make_intrinsic_type(IntrinsicCategory.INTEGER, 4).kind.expression == IntegerLiteral(4, DefaultKind())
 
 
 class TestEndToEndFill:
@@ -105,8 +111,22 @@ class TestEndToEndFill:
         expr_facts = [n for n in bp.nodes if bp.expr_guarded_type(n.node_id) is not None]
         assert len(expr_facts) >= 10
 
-    def test_hollerith_gate_fills_all(self):
-        res, ctx = self._run(str(deck_path("hollerith.f")), False)
+    def test_hollerith_gate_fills_all(self, tmp_path):
+        p = tmp_path / "holl.f"
+        p.write_text(
+            "      program p\n"
+            "      character*3 hols(2)\n"
+            "      data hols /1hX, 2hYz/\n"
+            "      call show(1hx, 1)\n"
+            "      call show(2hUs, 2)\n"
+            "      end\n"
+            "      subroutine show(hol, l)\n"
+            "      character hol*(l)\n"
+            "      write(6, '(a)') hol(1:l)\n"
+            "      end\n",
+            encoding="utf-8",
+        )
+        res, ctx = self._run(str(p), False)
         assert res.ok, [d.message for d in res.diagnostics.errors()]
         bp = ctx.bound_program
         assert bp is not None

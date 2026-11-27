@@ -119,19 +119,19 @@ def test_cppir_never_imports_passes():
 def test_passes_never_imports_lowering():
     """passes/ must not import from lowering/ — circular layer coupling.
 
-    Exception: lower_to_cppir.py (the orchestrator) delegates to lowering/
+    Exception: bound_lowering.py (the orchestrator) delegates to lowering/
     modules.  All other passes must not touch lowering directly.
     """
     passes_dir = SRC / "passes"
     violations = []
     for fpath in sorted(passes_dir.glob("*.py")):
-        if fpath.name in ("lower_to_cppir.py", "bound_lowering.py"):
+        if fpath.name == "bound_lowering.py":
             continue
         for imp in _get_imports(fpath):
             if imp.startswith("src.lowering") or imp == "lowering":
                 violations.append(f"{fpath.name} -> {imp}")
     assert not violations, (
-        f"passes/ (except lower_to_cppir.py) must not import from lowering/.  "
+        f"passes/ (except bound_lowering.py) must not import from lowering/.  "
         f"Use ctx fields to pass data between passes.  "
         f"Violations: {violations}"
     )
@@ -188,9 +188,9 @@ def test_cppir_node_construction_in_transform_py():
     passes_dir = SRC / "passes"
     violations = []
     # Check for CppVarDecl constructions with hardcoded type names
-    # inside passes/ (lower_to_cppir.py is the orchestrator, exempted)
+    # inside passes/ (bound_lowering.py is the orchestrator, exempted)
     for fpath in sorted(passes_dir.glob("*.py")):
-        if fpath.name in ("lower_to_cppir.py", "bound_lowering.py"):
+        if fpath.name == "bound_lowering.py":
             continue
         text = fpath.read_text()
         if 'CppVarDecl(name="' in text or 'CppVarDecl(name=_' in text:
@@ -203,10 +203,10 @@ def test_cppir_node_construction_in_transform_py():
 
     # ── Audit B2: passes must not import CppIR expression construction ──
     # Expression node construction lives in src/cpp_ir/transform.py (or
-    # lowering/).  lower_to_cppir is the orchestration pass, exempted.
+    # lowering/).  bound_lowering is the orchestration pass, exempted.
     expr_violations = []
     for fpath in sorted(passes_dir.glob("*.py")):
-        if fpath.name in ("lower_to_cppir.py", "bound_lowering.py"):
+        if fpath.name == "bound_lowering.py":
             continue
         text = fpath.read_text()
         if "from src.cpp_ir.expressions import" in text:
@@ -218,8 +218,6 @@ def test_cppir_node_construction_in_transform_py():
 
     # ── Audit B2: passes must not import CppIR statement construction ──
     # Statement-node construction belongs in transform.py / lowering/.
-    # Exemptions: lower_to_cppir (orchestrator) and the two analysis passes
-    # whose outputs are structural CppIR nodes (COMMON blocks, struct defs).
     STATEMENT_NODES = {
         "CppVarDecl", "CppExprStmt", "CppStatement", "CppWriteStmt",
         "CppReadStmt", "CppIf", "CppFor", "CppWhile", "CppCompound",
@@ -228,8 +226,7 @@ def test_cppir_node_construction_in_transform_py():
         "CppBackspaceStmt", "CppEndfileStmt", "CppWhereStmt",
         "CppForallStmt", "CppGlobalVar", "CppBreak", "CppContinue",
     }
-    STMT_EXEMPT = {"lower_to_cppir.py", "common_lowering.py",
-                   "type_decl_pass.py"}
+    STMT_EXEMPT: set[str] = set()
     stmt_violations = []
     for fpath in sorted(passes_dir.glob("*.py")):
         if fpath.name in STMT_EXEMPT:
@@ -271,7 +268,7 @@ def test_emitter_no_fortran_format_logic():
     """Emitter must not contain Fortran format conversion logic.
 
     Fortran FORMAT strings are converted to C++-native string literals
-    during lowering (``src.lowering.io_hir.fortran_fmt_to_cpp``) when the
+    during lowering (``src.lowering.bound_stmt``) when the
     ``CppWriteStmt``/``CppReadStmt`` nodes are constructed.  CppIR therefore
     carries C++-native format strings, and the emitter must NOT import from
     ``lowering/`` (reverse dependency — forbidden by the layer rules) nor

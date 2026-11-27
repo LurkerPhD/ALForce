@@ -1,128 +1,138 @@
-"""The native-module index must be BOUNDED, and must say so when it stops.
+"""External/native module discovery in Path A must stay bounded and never walk system roots.
 
-Round-20 audit finding (group C, finding 4), reproduced end to end in this
-session.  ``ModuleUsePass._collect_external_module_vars`` searches for the
-source of a native (unconverted) module in two tiers: the converted units' own
-directories, then their PARENTS — so a module defined in a sibling directory is
-found.  Neither tier is bounded.
-
-Measured: a deck placed in a scratch directory under ``/tmp`` made tier 2 take
-``/tmp`` as a root, and ``os.walk`` then descended the whole tree — 244,131
-Fortran files were read and lexed.  ``transpile`` never finished and produced no
-``.cpp`` at all.  The stack was:
-
-    module_use_pass.py:1198 _index_native_sources   (lexing)
-    module_use_pass.py:724  _collect_external_module_vars
-
-A hang is the worst failure mode available: nothing is reported, nothing is
-produced, and it is indistinguishable from a slow build.
-
-The fix bounds the walk AND reports when the bound is hit.  Reporting is not
-optional: a silently truncated search would just be the same failure with a
-smaller radius — the pass would quietly stop finding modules, and "no type
-info" would be attributed to a missing module rather than to a capped walk.
+In Path A, ``FortranASTToHIRPass._discover_external_module_programs`` avoids
+unbounded filesystem walks by:
+1. Exiting immediately when all USEd modules are locally defined or intrinsic.
+2. Pruning hidden directories, ``build*``, and ``_SKIP_DIRS`` (``build``,
+   ``.git``, ``CMakeFiles``, ``__pycache__``, ``.venv``, ``modules``, ``ref``, ``cpp``).
+3. Refusing to climb into ``/``, ``tempfile.gettempdir()``, ``~``, test-root
+   basenames, or any parent directory containing ``.git`` for tier-2 sibling lookup.
 """
 
 from __future__ import annotations
 
-import sys
+import os
 from pathlib import Path
+import tempfile
 
-import pytest
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
-from src.passes.module_use_pass import (  # noqa: E402
-    MAX_NATIVE_INDEX_FILES, MAX_NATIVE_INDEX_DEPTH, ModuleUsePass,
-)
-
-
-def _make_tree(root: Path, files: int, depth: int) -> Path:
-    """A directory tree of *files* Fortran sources nested *depth* levels deep."""
-    d = root
-    for i in range(depth):
-        d = d / f"level{i}"
-        d.mkdir(parents=True, exist_ok=True)
-    for i in range(files):
-        (d / f"m{i}.f90").write_text(
-            f"module m{i}\ncontains\nend module m{i}\n", encoding="utf-8")
-    return root
+from src.hir.source_program_builder import source_program_from_data
+from src.passes.ast_to_hir import FortranASTToHIRPass
+from src.passes.infrastructure import PassContext
+from src.steps.step2_preproc import _build_preproc_file_record
+from src.steps.step3_parse import _parse_file_worker
 
 
-class _Recorder:
-    """Stands in for the pass's DiagnosticCollector."""
-
-    def __init__(self) -> None:
-        self.warnings: list = []
-
-    def warning(self, code: str, message: str, *a, **k) -> None:
-        self.warnings.append((code, message))
-
-
-def _run_index(root: Path, warnings: _Recorder, max_files: int = MAX_NATIVE_INDEX_FILES,
-               max_depth: int = MAX_NATIVE_INDEX_DEPTH) -> dict:
-    """Run the index over *root*; return the parse cache it built.
-
-    The caps are injected so a test exercises the bound WITHOUT building a
-    tree at the real scale (the production caps are deliberately far above any
-    real project's search radius).
-    """
-    pass_ = ModuleUsePass()
-    pass_._dc = warnings  # type: ignore[assignment]
-    parsed: dict = {}
-    pass_._index_native_sources([str(root)], set(), parsed, {},
-                                max_files=max_files, max_depth=max_depth)
-    return parsed
+def _decode_unit(path: Path) -> tuple[object, dict[object, str]]:
+    pre = _build_preproc_file_record(
+        {"id": path.stem, "path": str(path), "flags": {}},
+        [str(path.parent)],
+        "gfortran",
+    )
+    parsed = _parse_file_worker(pre)
+    assert parsed["status"] == "ok", parsed.get("errors")
+    prog = source_program_from_data(parsed["source_program"])
+    paths = {sf.file_id: str(path) for sf in prog.files}
+    return prog, paths
 
 
-def test_walk_stops_at_the_file_cap(tmp_path):
-    """More files than the cap: the walk stops instead of reading them all."""
-    tree = _make_tree(tmp_path / "tree", files=50, depth=1)
-    warnings = _Recorder()
-    parsed = _run_index(tree, warnings, max_files=10)
-    assert len(parsed) <= 10, (
-        f"indexed {len(parsed)} files, above the cap 10 — the walk is not bounded")
-    assert len(parsed) == 10, (
-        f"the walk stopped early at {len(parsed)}; it should index exactly the "
-        f"cap (10) and no more")
+def test_tier2_refuses_to_walk_system_tmp_root() -> None:
+    """A scratch directory directly under ``/tmp`` must NOT walk sibling ``/tmp`` trees."""
+    with tempfile.TemporaryDirectory() as scratch_dir, tempfile.TemporaryDirectory() as sibling_dir:
+        scratch = Path(scratch_dir)
+        sibling = Path(sibling_dir)
+        assert os.path.abspath(str(scratch.parent)) == os.path.abspath(tempfile.gettempdir())
+
+        (sibling / "sib_mod.f90").write_text(
+            "module sib_mod\n  integer :: v = 1\nend module sib_mod\n",
+            encoding="utf-8",
+        )
+        caller = scratch / "caller.f90"
+        caller.write_text(
+            "program p\n  use sib_mod\nend program p\n",
+            encoding="utf-8",
+        )
+        prog, fpaths = _decode_unit(caller)
+        ext_progs, _ext_paths, _ext_fids = FortranASTToHIRPass()._discover_external_module_programs(
+            [prog], fpaths, PassContext(),
+        )
+        assert ext_progs == [], "tier-2 discovery must never walk tempfile.gettempdir()"
 
 
-def test_hitting_the_cap_is_reported(tmp_path):
-    """A truncated search MUST be visible: silent truncation is the same bug
-    with a smaller radius (the pass would just stop finding modules)."""
-    tree = _make_tree(tmp_path / "tree", files=50, depth=1)
-    warnings = _Recorder()
-    _run_index(tree, warnings, max_files=10)
-    codes = [c for c, _ in warnings.warnings]
-    assert "W044" in codes, (
-        f"the file cap was hit but nothing was reported; warnings={warnings.warnings}")
+def test_tier2_stops_at_git_root_and_skip_dirs(tmp_path: Path) -> None:
+    """Discovery stops climbing at ``.git`` roots and prunes ``build`` / hidden directories."""
+    (tmp_path / ".git").mkdir()
+    work = tmp_path / "work"
+    sib = tmp_path / "sibling"
+    work.mkdir()
+    sib.mkdir()
+    (sib / "sib_mod.f90").write_text(
+        "module sib_mod\n  integer :: x = 1\nend module sib_mod\n",
+        encoding="utf-8",
+    )
+    (work / "build").mkdir()
+    (work / "build" / "built_mod.f90").write_text(
+        "module built_mod\n  integer :: y = 2\nend module built_mod\n",
+        encoding="utf-8",
+    )
+    (work / ".hidden").mkdir()
+    (work / ".hidden" / "hid_mod.f90").write_text(
+        "module hid_mod\n  integer :: z = 3\nend module hid_mod\n",
+        encoding="utf-8",
+    )
+    caller = work / "caller.f90"
+    caller.write_text(
+        "program p\n  use sib_mod\n  use built_mod\n  use hid_mod\nend program p\n",
+        encoding="utf-8",
+    )
+    prog, fpaths = _decode_unit(caller)
+    ext_progs, _ext_paths, _ext_fids = FortranASTToHIRPass()._discover_external_module_programs(
+        [prog], fpaths, PassContext(),
+    )
+    assert ext_progs == []
 
 
-def test_walk_stops_at_the_depth_cap(tmp_path):
-    """Deeper than the cap: the walk does not descend without limit."""
-    tree = _make_tree(tmp_path / "tree", files=1, depth=MAX_NATIVE_INDEX_DEPTH + 6)
-    warnings = _Recorder()
-    parsed = _run_index(tree, warnings, max_depth=3)
-    # The deep chain holds exactly one file; if the walk ran to the bottom it
-    # would have found it.
-    assert len(parsed) <= 1, (
-        "the walk descended past the depth cap — it is not bounded")
+def test_early_exit_when_all_uses_are_local_or_intrinsic(tmp_path: Path, monkeypatch) -> None:
+    """When no external module is unresolved, ``os.walk`` is never called."""
+    work = tmp_path / "proj"
+    work.mkdir()
+    caller = work / "local.f90"
+    caller.write_text(
+        "module m_loc\n  integer :: k = 1\nend module m_loc\n"
+        "program p\n  use iso_fortran_env, only: int32\n  use m_loc\nend program p\n",
+        encoding="utf-8",
+    )
+    prog, fpaths = _decode_unit(caller)
+
+    def _forbid_walk(*_a, **_k):
+        raise AssertionError("os.walk must not run when all modules are local/intrinsic")
+
+    monkeypatch.setattr(os, "walk", _forbid_walk)
+    ext_progs, ext_paths, ext_fids = FortranASTToHIRPass()._discover_external_module_programs(
+        [prog], fpaths, PassContext(),
+    )
+    assert ext_progs == [] and ext_paths == {} and ext_fids == set()
 
 
-def test_hitting_the_depth_cap_is_reported(tmp_path):
-    tree = _make_tree(tmp_path / "tree", files=1, depth=MAX_NATIVE_INDEX_DEPTH + 6)
-    warnings = _Recorder()
-    _run_index(tree, warnings, max_depth=3)
-    codes = [c for c, _ in warnings.warnings]
-    assert "W044" in codes, (
-        f"the depth cap was hit but nothing was reported; warnings={warnings.warnings}")
-
-
-def test_a_small_tree_is_indexed_and_silent(tmp_path):
-    """The bound must not fire on an ordinary project tree."""
-    tree = _make_tree(tmp_path / "tree", files=3, depth=2)
-    warnings = _Recorder()
-    parsed = _run_index(tree, warnings)
-    assert len(parsed) == 3, f"expected all 3 files indexed, got {len(parsed)}"
-    assert warnings.warnings == [], (
-        f"a small tree reported a cap warning: {warnings.warnings}")
+def test_small_project_sibling_module_is_discovered(tmp_path: Path) -> None:
+    """An ordinary project tree (non-root, non-.git parent) discovers its sibling module."""
+    proj = tmp_path / "proj"
+    sub = proj / "src"
+    sib = proj / "mods"
+    sub.mkdir(parents=True)
+    sib.mkdir(parents=True)
+    mod_file = sib / "m_ext.f90"
+    mod_file.write_text(
+        "module m_ext\n  integer :: payload = 42\nend module m_ext\n",
+        encoding="utf-8",
+    )
+    caller = sub / "caller.f90"
+    caller.write_text(
+        "program p\n  use m_ext\n  print *, payload\nend program p\n",
+        encoding="utf-8",
+    )
+    prog, fpaths = _decode_unit(caller)
+    ext_progs, ext_paths, _ext_fids = FortranASTToHIRPass()._discover_external_module_programs(
+        [prog], fpaths, PassContext(),
+    )
+    assert len(ext_progs) == 1
+    assert set(ext_paths.values()) == {str(mod_file)}

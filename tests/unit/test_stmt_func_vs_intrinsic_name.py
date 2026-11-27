@@ -1,76 +1,89 @@
-"""A name is a procedure, not a variable, when THIS unit defines it as one.
-
-Round-24.  Two opposite failures on the same axis, and the fix must satisfy
-both at once:
-
-  * **F-8b (the regression this pins).**  ``gap_xfldef.f`` (a real NASTRAN-95
-    stem, ``mis/xfldef.f``) defines Fortran statement functions ``AND(I,J)``
-    and ``OR(I,J)``.  ``AND`` and ``OR`` are also Fortran INTRINSIC names —
-    they live in ``src.intrinsics.INTRINSIC_NAMES``.  Round 24 added an
-    ``INTRINSIC_NAMES`` filter to stop a *blanket* name read from minting a
-    variable for the intrinsic ``PRESENT`` (which had produced
-    ``f2c_r4 present_ = {0};`` shadowing ``present_()`` — 36 CPP_BUILD_FAIL).
-    The filter is name-keyed, so it also dropped ``AND``: the name was then
-    absent from ``func_call_names``, ``_type_undeclared_vars`` minted
-    ``f2c_i4 and_ = {0};``, and the emitter's statement-function lambda
-    ``auto and_ = [&](...)`` collided with it::
-
-        error: redefinition of 'and_'
-
-    Measured: 4 CPP_BUILD_FAIL (one per config) in the full e2e, and the stem
-    PASSes at ``7f2d0d85`` — so this was a regression introduced by round 24,
-    not a pre-existing defect.  ``tests/e2e_single/gap_xfldef.f`` is the
-    fixture and it is NOT blacklisted.
-
-  * **The blacklist line to avoid.**  The obvious repair — "if the unit
-    defines the name, keep it" — implemented as *"drop the ``INTRINSIC_NAMES``
-    filter entirely"* reintroduces ``present_`` for a call to the INTRINSIC
-    ``PRESENT``.  A name-keyed filter and a name-keyed exempter are the same
-    mistake with opposite signs; both are blind to which of the two the source
-    actually means.
-
-The discriminator is the one the front end already records: ``HirSymbol``
-carries ``is_stmt_func`` (set by StatementFunctionPass for exactly this
-construct), and a name DEFINED as a procedure in this unit is not a variable —
-whatever the name is called.  The unit's own definitions decide, not the
-spelling.
-
-**2026-10-11 迁移**: 三条**驱动真实管线、断言发射文本**的用例 (AND/OR 被调用、
-AND 定义但从不调用、真正的 PRESENT 调用) 已迁到 ``tests/codegen_check/``：
-``statement_function_named_like_an_intrinsic.f``、
-``statement_function_never_called_is_still_a_procedure.f``、
-``intrinsic_call_mints_no_shadowing_variable.f90``。
-留在 unit 的是两条**查 src/ Python 对象**的断言: 内建表里确实有 AND/OR/PRESENT,
-以及 ``HirSymbol`` 确实暴露 ``is_stmt_func`` / ``stmt_func_params``。
-"""
+"""A name is a procedure, not a variable, when THIS unit defines it as one (Path A)."""
 
 from __future__ import annotations
 
-import sys
+import dataclasses
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.hir.bound_program import BoundProgram
+from src.hir.semantic_plans import StatementFunctionPlan, StatementFunctionTarget
+from src.intrinsics import INTRINSIC_NAMES
+from src.passes.infrastructure import PassContext
+from src.passes.pipeline_def import create_full_pipeline
+from src.steps.step2_preproc import _build_preproc_file_record
+from src.steps.step3_parse import _parse_file_worker
 
-from src.hir.nodes import HirSymbol  # noqa: E402
-from src.intrinsics import INTRINSIC_NAMES  # noqa: E402
+
+def _convert(tmp_path: Path, code: str) -> tuple[PassContext, str]:
+    src = tmp_path / "sf_intr.f"
+    src.write_text(code, encoding="utf-8")
+    pre = _build_preproc_file_record(
+        {"id": "sf_intr", "path": str(src), "flags": {}},
+        [str(tmp_path)],
+        "gfortran",
+    )
+    parsed = _parse_file_worker(pre)
+    assert parsed["status"] == "ok", parsed.get("errors")
+    ctx = PassContext.from_config({
+        "int_width": 4,
+        "real_width": 4,
+        "name_suffix": "_",
+        "fortran_compiler": "gfortran",
+        "saveall": False,
+    })
+    res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
+    assert res.ok, [(d.code, d.message) for d in res.diagnostics.errors()]
+    return ctx, ctx._emitted[str(src)]["cpp"]
 
 
-# ── the two names this round collided over ───────────────────────────────
-
-def test_and_and_or_are_in_the_intrinsic_table():
-    """Pins the collision: these are intrinsic names AND the fixture's
-    statement-function names.  If either left the table this test's premise
-    changes and the regression below would stop being exercised."""
+def test_and_and_or_are_in_the_intrinsic_table() -> None:
+    """Pins the collision: AND, OR, and PRESENT all live in ``INTRINSIC_NAMES``."""
     assert "AND" in INTRINSIC_NAMES and "OR" in INTRINSIC_NAMES
     assert "PRESENT" in INTRINSIC_NAMES
 
 
-def test_symbol_records_the_statement_function_definition():
-    """The authority the fix reads must exist and be set for this shape."""
-    import dataclasses
-    names = {f.name for f in dataclasses.fields(HirSymbol)}
-    assert "is_stmt_func" in names, (
-        "HirSymbol.is_stmt_func is the only record that a name is DEFINED as "
-        "a procedure in this unit; without it the discriminator has to be "
-        "name-keyed again")
-    assert "stmt_func_params" in names
+def test_bound_program_records_statement_function_plans() -> None:
+    """Path A records statement functions as ``StatementFunctionPlan`` / ``StatementFunctionTarget``."""
+    sf_fields = {f.name for f in dataclasses.fields(StatementFunctionPlan)}
+    assert {"entity", "dummy_entities", "dummy_types", "return_type"} <= sf_fields
+    assert hasattr(StatementFunctionTarget, "plan_id")
+    assert hasattr(BoundProgram, "stmt_func_plan_for_node")
+    assert hasattr(BoundProgram, "stmt_func_plans_for_scope")
+
+
+def test_stmt_func_named_like_intrinsic_mints_no_shadowing_var(tmp_path: Path) -> None:
+    """Statement functions ``AND(I,J)`` and ``OR(I,J)`` do not mint shadowing variables."""
+    ctx, cpp = _convert(
+        tmp_path,
+        "      SUBROUTINE XFLDEF(I, J, K)\n"
+        "      INTEGER I, J, K\n"
+        "      INTEGER AND, OR\n"
+        "      AND(I, J) = I + J\n"
+        "      OR(I, J) = I * J\n"
+        "      K = AND(1, 2) + OR(3, 4)\n"
+        "      END\n",
+    )
+    bp = ctx.bound_program
+    assert bp is not None
+    sf_names = {
+        bp.names_for(plan.entity)[0].emitted_name
+        for _pid, plan in bp.operations
+        if isinstance(plan, StatementFunctionPlan)
+    }
+    assert sf_names == {"and_", "or_"} or sf_names == {"and", "or"}
+    assert "f2c_i4 and_" not in cpp and "f2c_i4 or_" not in cpp
+    assert "auto and_ = [&]" in cpp or "auto and = [&]" in cpp
+
+
+def test_intrinsic_present_mints_no_shadowing_var(tmp_path: Path) -> None:
+    """Calling intrinsic ``PRESENT(X)`` does not mint a ``present_`` variable."""
+    _ctx, cpp = _convert(
+        tmp_path,
+        "      SUBROUTINE CHECK(X)\n"
+        "      INTEGER, OPTIONAL :: X\n"
+        "      IF (PRESENT(X)) PRINT *, X\n"
+        "      END\n",
+    )
+    assert "f2c_r4 present_" not in cpp
+    assert "f2c_i4 present_" not in cpp
+    assert "present_(" in cpp

@@ -1444,3 +1444,68 @@ def test_m9b_legacy_isolation() -> None:
     ):
         with pytest.raises(BoundValidationError):
             assert_no_legacy_post_seal_access(f"import {mod}\n")
+
+
+def test_bound_validation_scans_emit_pass_and_cpp_ir_and_rejects_mutable_state(
+    tmp_path: Path,
+) -> None:
+    """Verify hardened Phase 5 validation gates on post-seal consumers and BoundProgram."""
+    from src.hir.bound_program import MissingBoundRecord
+    from src.hir.semantic_builder import BoundValidationError
+    from src.hir.semantic_plans import StatementFunctionPlan
+    from src.hir.semantic_values import SourceSpan
+    from src.passes.bound_validation import (
+        iter_post_seal_consumer_paths,
+        validate_bound_program,
+    )
+
+    passes_dir = tmp_path / "passes"
+    cpp_ir_dir = tmp_path / "cpp_ir"
+    passes_dir.mkdir()
+    cpp_ir_dir.mkdir()
+    emit_file = passes_dir / "emit_pass.py"
+    emit_file.write_text("# clean\n", encoding="utf-8")
+    transform_file = cpp_ir_dir / "transform.py"
+    transform_file.write_text("# clean\n", encoding="utf-8")
+
+    discovered = iter_post_seal_consumer_paths(tmp_path)
+    assert emit_file in discovered
+    assert transform_file in discovered
+
+    real_discovered = iter_post_seal_consumer_paths(REPO_ROOT / "src")
+    assert REPO_ROOT / "src" / "passes" / "emit_pass.py" in real_discovered
+    assert REPO_ROOT / "src" / "cpp_ir" / "transform.py" in real_discovered
+
+    scalar_path = REPO_ROOT / "tests" / "e2e_single" / "branch_rebuild_scalar.f90"
+    ctx, res, _ = _run_bound_pipeline(scalar_path)
+    assert res.ok
+    program = ctx.bound_program
+    assert program is not None
+
+    mut_invalid = dataclasses.replace(program, invalid_subdomains=["mut"])  # type: ignore[arg-type]
+    with pytest.raises(BoundValidationError, match="mutable state"):
+        validate_bound_program(mut_invalid)
+
+    bad_nid = NodeID(
+        OriginID(FileID(("foreign",)), SourceSpan(1, 1, 1, 2), ExpansionID(None, (), 0)),
+        ("dangling",),
+    )
+    ent = program.entities[0]
+    scope_id = ent.entity_id.scope
+    dom = ent.declarations[0].role.domain
+    sf_plan_id = PlanID(ent.entity_id, PlanFamily.PROCEDURE)
+    bad_sf = StatementFunctionPlan(
+        plan_id=sf_plan_id,
+        entity=ent.entity_id,
+        owner=scope_id,
+        guard=dom,
+        stmt_node_id=bad_nid,
+        body_node_id=bad_nid,
+        dummy_entities=(),
+        dummy_types=(),
+        return_type=ent.declarations[0].type,
+    )
+    with pytest.raises(MissingBoundRecord):
+        validate_bound_program(
+            dataclasses.replace(program, operations=(*program.operations, (sf_plan_id, bad_sf)))
+        )

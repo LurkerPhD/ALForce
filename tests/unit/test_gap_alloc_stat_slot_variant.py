@@ -1,21 +1,18 @@
 """Discriminating variant of the STAT-slot gap: multi-target
-``ALLOCATE(a(3), b(5), STAT=ierr)`` must follow the Fortran
-stop-on-first-error rule (gfortran: later targets stay deallocated and STAT
-holds the error — verified experimentally with gfortran 12).
-
-A naive fix that assigns every ``resize()`` return value unconditionally
-(``ierr = a.resize(3); ierr = b.resize(5);``) lets a successful later
-allocation overwrite an earlier failure back to 0 — the error branch is
-silently skipped and the later target is allocated although Fortran leaves
-it deallocated.  The second assignment must therefore be guarded by
-``if (ierr == 0)``.
+``ALLOCATE(a(3), b(5), STAT=ierr)`` must follow the Fortran stop-on-first-error
+rule: the second assignment must be guarded by ``if (ierr == 0)``.
 """
 
-from src.hir.nodes import HirAllocate, HirAllocation, HirLiteral
-from src.lowering.stmt_hir import _lower_hir_allocate
-from src.lowering.expr_hir import LowerContext
+from __future__ import annotations
+
+from pathlib import Path
+
 from src.cpp_ir.expressions import CppBinaryOp
 from src.cpp_ir.nodes import CppExprStmt, CppIf
+from src.passes.infrastructure import PassContext
+from src.passes.pipeline_def import create_full_pipeline
+from src.steps.step2_preproc import _build_preproc_file_record
+from src.steps.step3_parse import _parse_file_worker
 
 
 def _render(expr) -> str:
@@ -26,46 +23,54 @@ def _render(expr) -> str:
 
 
 class TestAllocateStatSlotVariant:
-    def test_multi_target_stat_guard_after_first(self):
-        """The second resize must be guarded by ``if (ierr == 0)`` — an
-        unconditional ``ierr = b.resize(5)`` would overwrite a failure
-        from ``a.resize(3)`` back to 0 (masked error, target allocated
-        although Fortran leaves it deallocated)."""
-        stmt = HirAllocate(
-            allocations=[
-                HirAllocation(name="a",
-                              shape=[HirLiteral(value=3, lit_type="INTEGER")]),
-                HirAllocation(name="b",
-                              shape=[HirLiteral(value=5, lit_type="INTEGER")]),
-            ],
-            stat_var="ierr",
+    def test_multi_target_stat_guard_after_first(self, tmp_path: Path) -> None:
+        """The second resize must be guarded by ``if (ierr == 0)``."""
+        src = tmp_path / "gapallocstatvariant.f90"
+        src.write_text(
+            """\
+subroutine gapallocstatvariant()
+  integer, allocatable :: a(:), b(:)
+  integer :: ierr
+  allocate(a(3), b(5), stat=ierr)
+end subroutine gapallocstatvariant
+""",
+            encoding="utf-8",
         )
-        stmts = _lower_hir_allocate(
-            stmt, LowerContext(unit_name="gapallocstatvariant")) or []
+        pre = _build_preproc_file_record(
+            {"id": "gapallocstatvariant", "path": str(src), "flags": {}},
+            [str(tmp_path)],
+            "gfortran",
+        )
+        parsed = _parse_file_worker(pre)
+        assert parsed["status"] == "ok", parsed.get("errors")
+        ctx = PassContext.from_config({
+            "int_width": 4,
+            "real_width": 4,
+            "name_suffix": "_",
+            "fortran_compiler": "gfortran",
+            "saveall": False,
+        })
+        res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
+        assert res.ok, res.diagnostics.errors()
 
-        assert len(stmts) == 2, (
-            "multi-target STAT ALLOCATE must lower to 2 statements "
-            "(first assignment + guarded second); got: "
-            + ", ".join(_render(getattr(s, 'expr_obj', s)) for s in stmts))
+        fn = ctx._cpp_units[0].extern_c_blocks[0].functions[0]
+        alloc_assigns = [
+            s for s in fn.body
+            if isinstance(s, CppExprStmt)
+            and isinstance(s.expr_obj, CppBinaryOp)
+            and "=" in s.expr_obj.op
+            and _render(s.expr_obj.left).strip().lower() == "ierr"
+            and "a.resize(3)" in _render(s.expr_obj.right)
+        ]
+        assert len(alloc_assigns) == 1, f"expected first target 'ierr = (... a.resize(3))'; body={fn.body}"
 
-        first = stmts[0]
-        assert isinstance(first, CppExprStmt) and isinstance(
-            first.expr_obj, CppBinaryOp), (
-            "first target must be 'ierr = a.resize(3)'; got: "
-            + _render(first.expr_obj))
-
-        guard = stmts[1]
-        assert isinstance(guard, CppIf), (
-            "second target must be guarded by 'if (ierr == 0)'; got: "
-            + _render(guard))
+        guards = [s for s in fn.body if isinstance(s, CppIf)]
+        assert len(guards) == 1, f"expected 'if (ierr == 0)' guard for second target; body={fn.body}"
+        guard = guards[0]
         cond = guard.cond_obj
-        assert isinstance(cond, CppBinaryOp) and cond.op.strip() == "==", (
-            "guard condition must compare ierr to 0; got: " + _render(cond))
-        assert _render(cond.left).strip().lower() == "ierr", (
-            "guard must test the STAT variable; got: " + _render(cond))
-
+        assert isinstance(cond, CppBinaryOp) and cond.op.strip() == "=="
+        assert _render(cond.left).strip().lower() == "ierr"
         inner = guard.then_body[0]
-        assert isinstance(inner, CppExprStmt) and isinstance(
-            inner.expr_obj, CppBinaryOp), (
-            "guarded body must be 'ierr = b.resize(5)'; got: "
-            + _render(inner))
+        assert isinstance(inner, CppExprStmt) and isinstance(inner.expr_obj, CppBinaryOp)
+        assert _render(inner.expr_obj.left).strip().lower() == "ierr"
+        assert "b.resize(5)" in _render(inner.expr_obj.right)

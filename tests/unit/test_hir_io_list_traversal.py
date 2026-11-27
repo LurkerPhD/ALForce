@@ -1,40 +1,14 @@
-"""A call the compiler meets only inside an I/O statement must still be walked
-— by the argument counter AND by the ABI classifier.
+"""A call inside an I/O statement must be ABI-classified and counted like any other call.
 
-Round-20 audit, group C finding 2, reproduced end to end in this session.
-
-``HirIoStmt`` carries its ``io_list`` items and its ``fmt_expr`` as real HIR
-expressions, so a call there is a call like any other.  Neither of the two
-walks that decide the calling convention ever looks at them:
-
-  * ``src/hir/call_counts._scan`` — whose per-callee slot maximum sizes the
-    fallback declaration of an undefined callee (ForwardDeclPass) and pads a
-    defined callee's signature (CallArgCountPass);
-  * ``CallABIClassifierPass._classify_stmt`` — which decides whether a
-    CHARACTER actual gets its hidden length slot.
-
-Measured, minimal deck (``PRINT *, FF(C)`` vs ``X = FF(C)``, C a
-``CHARACTER*4``, ``FF`` undefined):
-
-    X = FF(C)              →  f2c_r4 F2C_ABI_PROC(ff)(void*, void*);
-                              ..._PROC(ff)(f2c_arg(c), reinterpret_cast<void*>(4))
-    PRINT *, FF(C)         →  f2c_r4 F2C_ABI_PROC(ff)(void*);
-                              ..._PROC(ff)(f2c_arg(c))
-
-and the two together do not compile:
-
-    error: too many arguments to function 'f2c_r4 ff_(void*)'
-
-There are two failure modes, and the second is the dangerous one.  When the
-I/O-list site is the *only* site, the maximum shrinks to match it and the
-build SUCCEEDS: the callee then reads a string length from a slot the caller
-never pushed.  A missing slot is silent — a build failure is the lucky case.
-
-Both walks must therefore cover the whole statement, and to stop this from
-recurring they share one authority (``hir_utils.HIR_EXPR_CHILD_ATTRS`` /
-``HIR_EXPR_ITEM_ATTRS``) rather than each keeping a private copy that the
-next fix can update in one place only — which is exactly how this defect
-survived round 20's earlier fix to the sibling walker.
+Verifies on Path A (``create_full_pipeline()``) that:
+1. ``PRINT *, FF(C)`` (``CHARACTER*4 :: C``) builds both an ``IOPlan`` and a
+   ``CallPlan`` whose ``ExternalContract.fallback_budget`` reserves 1 visible
+   slot and 1 hidden length slot, and emits the hidden length ``4`` in C++;
+2. ``WRITE(6, FMT(C))`` classifies and counts the call in ``fmt_expr``;
+3. ``X = FF(C)`` and ``PRINT *, FF(C)`` agree on ``ff``'s ABI signature and
+   slot count;
+4. Assignment RHS, array subscript, and binary-operator operand contexts
+   continue to emit the hidden CHARACTER length slot.
 """
 
 from __future__ import annotations
@@ -44,132 +18,127 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from src.cpp_ir.cpp_types import CppStringType  # noqa: E402
-from src.hir.call_counts import collect_call_arg_counts  # noqa: E402
-from src.hir.nodes import (  # noqa: E402
-    HirArrayRef, HirAssignment, HirBinaryOp, HirCallArg, HirFunctionCall,
-    HirIoStmt, HirLiteral, HirSymbol, HirUnit, HirUnitKind, HirVariable,
+from src.hir.semantic_plans import (  # noqa: E402
+    CallPlan,
+    ExternalContract,
+    FallbackSlotBudget,
+    IOPlan,
 )
-from src.passes.call_abi_classifier import CallABIClassifierPass  # noqa: E402
-from src.symbol_table import ScopedSymbolTable  # noqa: E402
-
-# ``FF`` is undefined (an external routine): the caller has no interface, so
-# each CHARACTER actual carries its hidden length slot by position.
-CHAR_LEN = 4
+from src.passes.infrastructure import PassContext  # noqa: E402
+from src.passes.pipeline_def import create_full_pipeline  # noqa: E402
+from src.steps.step2_preproc import _build_preproc_file_record  # noqa: E402
+from src.steps.step3_parse import _parse_file_worker  # noqa: E402
 
 
-def _char_actual(classified: bool = False) -> HirCallArg:
-    """A CHARACTER actual.  *classified* stamps the ABI class and hidden
-    length ``CallABIClassifierPass`` writes — the counter reads those
-    (``arg_abi`` is the single authority for how a call passes each
-    argument) rather than re-deriving character-ness from the symbol."""
-    a = HirCallArg(expr=HirVariable(name="c"))
-    if classified:
-        a.arg_abi = "char_star"
-        a.char_len = CHAR_LEN
-    return a
+def _run_io_probe(body_fortran: str, tmp_path: Path, fname: str):
+    src = (
+        "program p\n"
+        "  implicit none\n"
+        "  external :: ff, fmtf\n"
+        "  real :: ff, x\n"
+        "  character(len=10) :: fmtf\n"
+        "  character(len=4) :: c\n"
+        "  integer :: a(4)\n"
+        "  c = 'abcd'\n"
+        "  a = 1\n"
+        f"{body_fortran}\n"
+        "end program p\n"
+    )
+    p = tmp_path / fname
+    p.write_text(src, encoding="utf-8")
+    pre = _build_preproc_file_record(
+        {"id": p.stem, "path": str(p), "flags": {}},
+        [str(tmp_path)],
+        "gfortran",
+    )
+    parsed = _parse_file_worker(pre)
+    assert parsed["status"] == "ok", parsed.get("errors")
+    ctx = PassContext.from_config(
+        {
+            "int_width": 4,
+            "real_width": 4,
+            "name_suffix": "_",
+            "fortran_compiler": "gfortran",
+            "saveall": False,
+        }
+    )
+    res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    bp = ctx.bound_program
+    assert bp is not None
+    cpp = ctx._emitted[str(p)]["cpp"]
+    return bp, cpp
 
 
-def _undefined_call(*args: HirCallArg) -> HirFunctionCall:
-    return HirFunctionCall(name="ff", args=list(args))
+def _call_plans_for(bp, abi_name: str) -> list[CallPlan]:
+    return [
+        p for _, p in bp.operations
+        if isinstance(p, CallPlan)
+        and any(getattr(c.value.target, "fixed_abi_name", "") == abi_name for c in p.variant.cases)
+    ]
 
 
-def _symbols() -> ScopedSymbolTable:
-    gs = ScopedSymbolTable()
-    gs.enter_scope("p")
-    gs.set_current_unit("p")
-    gs.declare_current("c", HirSymbol(
-        name="c", cpp_name="c", cpp_type=CppStringType(length=CHAR_LEN)))
-    return gs
+def _assert_single_char_arg_budget(plan: CallPlan) -> None:
+    assert any(
+        ac.value.hidden_char_len_needed
+        for slot in plan.argument_slots
+        for ac in slot.cases
+    )
+    for case in plan.variant.cases:
+        variant = case.value
+        target = variant.target
+        assert isinstance(target, ExternalContract)
+        for bcase in target.fallback_budget.cases:
+            budget = bcase.value
+            assert isinstance(budget, FallbackSlotBudget)
+            assert budget.max_visible_slots == 1
+            assert budget.max_hidden_char_len_slots == 1
 
 
-def _unit(body) -> HirUnit:
-    return HirUnit(kind=HirUnitKind.PROGRAM, name="p", body=list(body))
+def test_io_list_call_is_counted_and_classified(tmp_path: Path) -> None:
+    bp, cpp = _run_io_probe("  print *, ff(c)", tmp_path, "io_list.f90")
+    assert any(isinstance(p, IOPlan) for _, p in bp.operations)
+    plans = _call_plans_for(bp, "ff_")
+    assert len(plans) == 1
+    _assert_single_char_arg_budget(plans[0])
+    assert "ff_(" in cpp
+    assert "4)" in cpp or "_f2c_length_0" in cpp
 
 
-# ── the counter: per-callee slot maximums ────────────────────────────────
-
-def test_io_list_call_is_counted():
-    """``PRINT *, FF(C)`` reserves FF's visible slot and its hidden length."""
-    hu = _unit([HirIoStmt(
-        io_type="PRINT", io_list=[_undefined_call(_char_actual(classified=True))])])
-    totals, visibles, hiddens = collect_call_arg_counts([hu], _symbols())
-    assert visibles.get("ff") == 1, (
-        f"the PRINT list's call was not visited; visibles={visibles}")
-    assert hiddens.get("ff") == 1, (
-        f"the hidden CHARACTER length slot was not counted; hiddens={hiddens}")
-    assert totals.get("ff") == 2, (
-        f"expected 2 ABI slots for ff, got {totals.get('ff')}")
+def test_fmt_expr_call_is_counted_and_classified(tmp_path: Path) -> None:
+    bp, cpp = _run_io_probe("  write(6, fmtf(c)) 1", tmp_path, "io_fmt.f90")
+    assert any(isinstance(p, IOPlan) for _, p in bp.operations)
+    plans = _call_plans_for(bp, "fmtf_")
+    assert len(plans) == 1
+    assert any(
+        ac.value.hidden_char_len_needed
+        for slot in plans[0].argument_slots
+        for ac in slot.cases
+    )
+    assert "fmtf_(" in cpp
 
 
-def test_fmt_expr_call_is_counted():
-    """``WRITE(u, FMT(C))`` — the format specifier is a real expression."""
-    hu = _unit([HirIoStmt(io_type="WRITE",
-                          fmt_expr=_undefined_call(_char_actual(classified=True)))])
-    totals, visibles, hiddens = collect_call_arg_counts([hu], _symbols())
-    assert totals.get("ff") == 2, (
-        f"a call in fmt_expr was not counted; totals={totals}")
+def test_an_io_list_call_and_an_assignment_call_agree(tmp_path: Path) -> None:
+    bp, cpp = _run_io_probe(
+        "  x = ff(c)\n  print *, ff(c)",
+        tmp_path,
+        "io_agree.f90",
+    )
+    plans = _call_plans_for(bp, "ff_")
+    assert len(plans) == 2
+    for plan in plans:
+        _assert_single_char_arg_budget(plan)
+    assert cpp.count("ff_(") >= 2
 
 
-def test_an_io_list_call_and_an_assignment_call_agree():
-    """The defect's signature: the same call counted in one context, missed
-    in the other, so the declaration and one of the call sites disagree."""
-    a = _char_actual(classified=True)
-    hu = _unit([
-        # X = FF(C)
-        HirFunctionCall(name="ff", args=[a]),
-        HirIoStmt(io_type="PRINT",
-                  io_list=[_undefined_call(_char_actual(classified=True))]),
-    ])
-    totals, _, _ = collect_call_arg_counts([hu], _symbols())
-    # Without the I/O-list walk only the first site counts; the two contexts
-    # must not disagree about the same callee.
-    assert totals.get("ff") == 2, (
-        "the two call contexts disagree about ff's slot count "
-        f"(got {totals.get('ff')}, expected 2)")
-
-
-# ── the classifier: hidden length slots ──────────────────────────────────
-
-def _classify(stmt, gs: ScopedSymbolTable) -> None:
-    CallABIClassifierPass()._classify_stmt(
-        stmt, gs, set(), set(), "p", {}, {}, {}, None, frozenset())
-
-
-def test_io_list_call_args_are_classified():
-    """A CHARACTER actual in an I/O list needs the same ABI class it gets
-    anywhere else — ``char_star``, which is what emits the hidden length."""
-    gs = _symbols()
-    call = _undefined_call(_char_actual())
-    _classify(HirIoStmt(io_type="PRINT", io_list=[call]), gs)
-    assert call.args[0].arg_abi == "char_star", (
-        f"io_list argument left unclassified (arg_abi={call.args[0].arg_abi!r}); "
-        "the call site then emits no hidden length for it")
-
-
-def test_fmt_expr_call_args_are_classified():
-    gs = _symbols()
-    call = _undefined_call(_char_actual())
-    _classify(HirIoStmt(io_type="WRITE", fmt_expr=call), gs)
-    assert call.args[0].arg_abi == "char_star", (
-        f"fmt_expr argument left unclassified (arg_abi={call.args[0].arg_abi!r})")
-
-
-# ── guard: the contexts that already worked must keep working ────────────
-
-def test_existing_contexts_are_unaffected():
-    """Assignment RHS, subscript and operator operand: the shapes the shared
-    attribute list already covered must keep working."""
-    gs = _symbols()
-    # X = FF(C)
-    assign_value = _undefined_call(_char_actual())
-    _classify(HirAssignment(target=HirVariable(name="x"), value=assign_value), gs)
-    assert assign_value.args[0].arg_abi == "char_star", "assignment RHS regressed"
-    # A(FF(C))
-    subscript = _undefined_call(_char_actual())
-    _classify(HirArrayRef(name="a", indices=[subscript]), gs)
-    assert subscript.args[0].arg_abi == "char_star", "array subscript regressed"
-    # FF(C) + 1
-    operand = _undefined_call(_char_actual())
-    _classify(HirBinaryOp(op="+", left=operand, right=HirLiteral(value="1")), gs)
-    assert operand.args[0].arg_abi == "char_star", "operator operand regressed"
+def test_existing_contexts_are_unaffected(tmp_path: Path) -> None:
+    bp, cpp = _run_io_probe(
+        "  x = ff(c)\n  x = real(a(int(ff(c))))\n  x = ff(c) + 1.0",
+        tmp_path,
+        "io_existing.f90",
+    )
+    plans = _call_plans_for(bp, "ff_")
+    assert len(plans) == 3
+    for plan in plans:
+        _assert_single_char_arg_budget(plan)
+    assert "ff_(" in cpp

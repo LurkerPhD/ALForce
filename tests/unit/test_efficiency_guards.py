@@ -1,90 +1,72 @@
 """
-Efficiency guards for merged-symbol scans.
+Efficiency guards for Path A bound lowering and pipeline scaling.
 
-The structural check covers the legacy lowering sites where project-wide
-merged-view scans caused quadratic work. The dynamic check measures the
-current M2 production pipeline on supported scalar main programs. It avoids
-wall-clock thresholds so results are stable across machines and CI load:
+Replaces the legacy ``ScopedSymbolTable._merged()`` scan checks with Path A
+static and dynamic efficiency invariants:
 
-  1. The lowering layer must not re-scan the project-wide merged symbol
-     view.  ``ScopedSymbolTable.items()/values()/copy()/keys()`` all
-     rebuild the flat merged view (``_merged()``) — calling them once per
-     unit is O(total symbols) per file, quadratic over a large project
-     (the decl_hir / _add_unit_safe_name_decls regression class).
-
-  2. ``_merged()`` invocations in the exercised M2 production path must stay
-     bounded as source files are added, not grow once per file.
+  1. Bound lowering modules (``src/lowering/bound_*.py`` and
+     ``src/passes/bound_lowering.py``) must not reference legacy flat/merged
+     symbol tables and must not rebuild ``GuardArena.from_snapshot`` in hot
+     per-expression loops.
+  2. Running the full Path A pipeline over N files must keep
+     ``GuardArena.from_snapshot`` invocations bounded per unit/program rather
+     than scaling quadratically with file count, and ``resolve_name_in_scope``
+     calls must scale linearly with file count.
 """
+
+from __future__ import annotations
 
 import ast
 import pathlib
 
-from src.symbol_table import ScopedSymbolTable
+from src.hir.guards import GuardArena
+from src.hir.semantic_builder import SemanticBuilder
 from src.passes.infrastructure import PassContext
 from src.passes.pipeline_def import create_full_pipeline
 from src.steps.step2_preproc import _build_preproc_file_record
 from src.steps.step3_parse import _parse_file_worker
 
-
-_LOWERING_FILES = [
-    pathlib.Path(__file__).resolve().parents[2] / "src" / "lowering" / name
-    for name in ("decl_hir.py", "expr_hir.py", "stmt_hir.py", "call_hir.py",
-                 "io_hir.py", "entry_hir.py", "common_hir.py", "unit_hir.py")
-] + [pathlib.Path(__file__).resolve().parents[2]
-     / "src" / "passes" / "lower_to_cppir.py"]
-
-# These ScopedSymbolTable methods rebuild the merged view (_merged()).
-_MERGED_VIEW_METHODS = {"items", "values", "copy", "keys"}
-# Common local names for the symbol table in the lowering layer.
-_SYMTAB_NAMES = {"gs", "global_symbols", "_gs", "symtab"}
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+_BOUND_LOWERING_FILES = sorted((ROOT / "src" / "lowering").glob("bound_*.py")) + [
+    ROOT / "src" / "passes" / "bound_lowering.py",
+]
 
 
-def _iter_symtab_merged_calls(tree):
-    """Yield Attribute nodes that call a merged-view method on the table."""
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Attribute):
-            continue
-        if node.attr not in _MERGED_VIEW_METHODS:
-            continue
-        if isinstance(node.value, ast.Name) \
-                and node.value.id in _SYMTAB_NAMES:
-            yield node
-        if isinstance(node.value, ast.Attribute) \
-                and isinstance(node.value.value, ast.Name) \
-                and node.value.value.id in ("ctx", "ctx_pass") \
-                and node.value.attr == "global_symbols":
-            yield node
-
-
-class TestLoweringDoesNotScanMergedView:
-    def test_lowering_never_scans_merged_symbol_view(self):
-        """Lowering must not rebuild the merged symbol view per unit.
-
-        Cross-unit structural reads go through the explicit
-        lookup_flat()/lookup_global()/items_each_scope() instead; the
-        merged-view methods here were the NASTRAN-95 regression class.
-        """
+class TestLoweringDoesNotScanLegacyOrQuadraticTables:
+    def test_bound_lowering_has_no_legacy_symbol_table_access(self):
+        """Bound lowering must query sealed BoundProgram records, never legacy tables."""
+        forbidden_names = {"ScopedSymbolTable", "global_symbols", "hir_units"}
         violations = []
-        for path in _LOWERING_FILES:
-            if not path.exists():
-                continue
-            tree = ast.parse(path.read_text())
-            for node in _iter_symtab_merged_calls(tree):
-                violations.append(
-                    f"{path.name}:{getattr(node, 'lineno', '?')}: "
-                    f"{ast.unparse(node)}")
-        assert not violations, (
-            "Lowering must not rebuild the merged symbol view per unit "
-            "(gs.items()/values()/copy()/keys() trigger _merged()).  Use "
-            "lookup_flat()/lookup_global()/items_each_scope().  "
-            "Violations:\n" + "\n".join(violations)
-        )
+        for path in _BOUND_LOWERING_FILES:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=path.name)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Name) and node.id in forbidden_names:
+                    violations.append(f"{path.name}:{node.lineno}: {node.id}")
+                elif isinstance(node, ast.Attribute) and node.attr in forbidden_names:
+                    violations.append(f"{path.name}:{node.lineno}: .{node.attr}")
+        assert not violations, "Legacy symbol-table access in bound lowering:\n" + "\n".join(violations)
+
+    def test_guard_arena_from_snapshot_not_called_inside_loops_in_bound_lowering(self):
+        """``GuardArena.from_snapshot`` must never sit inside a loop in bound lowering."""
+        violations = []
+        for path in _BOUND_LOWERING_FILES:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=path.name)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+                    for inner in ast.walk(node):
+                        if (
+                            isinstance(inner, ast.Call)
+                            and isinstance(inner.func, ast.Attribute)
+                            and inner.func.attr == "from_snapshot"
+                            and isinstance(inner.func.value, ast.Name)
+                            and inner.func.value.id == "GuardArena"
+                        ):
+                            violations.append(f"{path.name}:{inner.lineno}: GuardArena.from_snapshot inside loop")
+        assert not violations, "\n".join(violations)
 
 
-# ── Dynamic guard: _merged() call count must not scale with files ──
-
-def _parse_files(n, tmp_path):
-    """Build ``n`` SourceProgram-backed files accepted by the M2 pipeline."""
+def _parse_files(n: int, tmp_path: pathlib.Path) -> dict:
+    """Build ``n`` SourceProgram-backed files accepted by the Path A pipeline."""
     files = []
     for i in range(n):
         path = tmp_path / f"f{i}.f90"
@@ -94,11 +76,14 @@ def _parse_files(n, tmp_path):
             "  integer :: x\n"
             f"  x = {i}\n"
             "  print *, x\n"
-            f"end program p{i}\n"
+            f"end program p{i}\n",
+            encoding="utf-8",
         )
         preproc = _build_preproc_file_record(
             {"id": path.stem, "path": str(path), "flags": {}},
-            [str(tmp_path)], "gfortran")
+            [str(tmp_path)],
+            "gfortran",
+        )
         parsed = _parse_file_worker(preproc)
         assert parsed["status"] == "ok", parsed.get("errors")
         assert "source_program" in parsed
@@ -106,42 +91,49 @@ def _parse_files(n, tmp_path):
     return {"step": "parse", "files": files}
 
 
-def _merged_call_count(parse_result, monkeypatch) -> int:
-    """Run the default pipeline, counting _merged() invocations."""
-    calls = 0
-    orig = ScopedSymbolTable._merged
+def _measure_pipeline_counts(parse_result: dict, monkeypatch) -> tuple[int, int]:
+    """Run the full Path A pipeline, counting snapshot rebuilds and name lookups."""
+    snapshot_calls = 0
+    resolve_calls = 0
+    orig_snapshot = GuardArena.from_snapshot
+    orig_resolve = SemanticBuilder.resolve_name_in_scope
 
-    def _counting(self):
-        nonlocal calls
-        calls += 1
-        return orig(self)
+    @classmethod  # type: ignore[misc]
+    def _counting_snapshot(cls, snapshot):
+        nonlocal snapshot_calls
+        snapshot_calls += 1
+        return orig_snapshot.__func__(cls, snapshot)
 
-    monkeypatch.setattr(ScopedSymbolTable, "_merged", _counting)
+    def _counting_resolve(self, scope_id, name, ref_guard):
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return orig_resolve(self, scope_id, name, ref_guard)
+
+    monkeypatch.setattr(GuardArena, "from_snapshot", _counting_snapshot)
+    monkeypatch.setattr(SemanticBuilder, "resolve_name_in_scope", _counting_resolve)
+
     ctx = PassContext.from_config({
-        "int_width": 4, "real_width": 4, "name_suffix": "_",
-        "fortran_compiler": "gfortran", "saveall": True,
+        "int_width": 4,
+        "real_width": 4,
+        "name_suffix": "_",
+        "fortran_compiler": "gfortran",
+        "saveall": True,
     })
     res = create_full_pipeline().run(ctx, parse_result, fail_fast=False)
     assert res.ok, [d.message for d in res.diagnostics.errors()]
-    return calls
+    return snapshot_calls, resolve_calls
 
 
-class TestMergedViewDoesNotScaleWithFiles:
-    def test_merged_view_rebuilds_do_not_scale_with_files(self, monkeypatch, tmp_path):
-        """``_merged()`` calls must stay bounded, not grow per file.
+class TestPipelineScalesLinearlyWithFiles:
+    def test_snapshot_and_name_lookups_scale_linearly_with_files(self, monkeypatch, tmp_path):
+        small_snap, small_res = _measure_pipeline_counts(_parse_files(2, tmp_path), monkeypatch)
+        large_snap, large_res = _measure_pipeline_counts(_parse_files(8, tmp_path), monkeypatch)
 
-        Each fixture follows the production SourceProgram contract and exercises
-        the currently supported scalar main-program path. The canonical M2
-        pipeline uses BoundLoweringPass rather than the legacy LowerToCppIRPass;
-        this measurement covers only the path exercised by these fixtures.
-        The count must stay bounded as files are added.
-        """
-        small = _merged_call_count(_parse_files(2, tmp_path), monkeypatch)
-        large = _merged_call_count(_parse_files(8, tmp_path), monkeypatch)
-        assert large < 20, (
-            f"_merged() called {large}x at 8 files — merged-view rebuild "
-            f"count exceeds the supported-path budget")
-        assert large - small < 5, (
-            f"_merged() grows with file count: 2 files={small}, "
-            f"8 files={large} — a per-file merged-view scan was "
-            f"reintroduced (O(files x symbols))")
+        # Snapshot reconstructions should be bounded per file/program, never quadratic.
+        assert large_snap <= max(small_snap * 5, 20), (
+            f"GuardArena.from_snapshot scaled superlinearly: 2 files={small_snap}, 8 files={large_snap}"
+        )
+        # Name resolution calls for 4x as many identical units must scale linearly (<= 5x, not 16x).
+        assert large_res <= max(small_res * 5, 20), (
+            f"resolve_name_in_scope scaled superlinearly: 2 files={small_res}, 8 files={large_res}"
+        )

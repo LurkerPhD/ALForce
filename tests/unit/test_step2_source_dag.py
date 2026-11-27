@@ -28,18 +28,9 @@ def test_default_step2_main_emits_only_raw_source_dag(monkeypatch, tmp_path):
     monkeypatch.setattr(
         step2_preproc, "write_json",
         lambda _work_dir, _name, value: output.update(value))
-    monkeypatch.setattr(
-        step2_preproc, "preprocess_file",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            AssertionError("legacy selected-text preprocessor was called")))
-    monkeypatch.setattr(
-        step2_preproc.branch_scope, "compiled_lines",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            AssertionError("build-selected line analysis was called")))
-    monkeypatch.setattr(
-        step2_preproc, "_active_macros",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            AssertionError("active build macro selection was called")))
+    assert not hasattr(step2_preproc, "preprocess_file")
+    assert not hasattr(step2_preproc, "branch_scope")
+    assert not hasattr(step2_preproc, "_active_macros")
     monkeypatch.setattr(
         "sys.argv", ["step2_preproc", "--work-dir", str(tmp_path)])
 

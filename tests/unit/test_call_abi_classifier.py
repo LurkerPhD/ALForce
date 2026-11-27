@@ -1,110 +1,113 @@
-"""Unit tests for CallABIClassifierPass ABI classification matrix.
+"""Path A tests for call argument classification and ABI lowering.
 
-Every argument shape the classifier must distinguish, as a regression net
-for predicate widenings: gap_char_arg_call_count (4159bbc9) widened
-_is_character_expr to include CHARACTER arrays, silently re-classifying a
-CHARACTER array actual (NASTRAN wrtfmt's CHARACTER*1 IFMT(*)) from the
-``array`` ABI to ``char_star`` — a build error that only surfaced on the
-full NASTRAN rebuild.  This matrix pins the array-vs-scalar-vs-literal
-distinction so any future widening breaks a test immediately.
+Pins the distinction between scalar CHARACTER actuals, CHARACTER literals,
+CHARACTER array actuals (must pass ``f2c_arg`` + element length, never scalar
+``.data()``), CHARACTER array elements (scalar CHARACTER), INTEGER variables,
+and INTEGER literals through ``OperationPlanPass`` (``CallPlan``/``ArgumentPlan``)
+and ``BoundLoweringPass``.
 """
 
-import pytest
+from __future__ import annotations
 
-from src.passes.call_abi_classifier import CallABIClassifierPass
-from src.cpp_ir.cpp_types import (
-    CppStringType, CppArrayType, CppFundamentalType,
-)
-from src.symbol_table import ScopedSymbolTable
-from src.hir.nodes import (
-    HirSymbol, HirVariable, HirArrayRef, HirLiteral,
-)
+from pathlib import Path
 
-
-@pytest.fixture()
-def ctx():
-    """(cls, gs) with the current unit set for per-unit lookup."""
-    gs = ScopedSymbolTable()
-    gs.enter_scope("u")
-    gs.set_current_unit("u")
-    gs.declare_current("scalar_char", HirSymbol(
-        name="scalar_char", cpp_name="scalar_char",
-        cpp_type=CppStringType(length=1)))
-    gs.declare_current("char_array", HirSymbol(
-        name="char_array", cpp_name="char_array",
-        cpp_type=CppArrayType(
-            element_type=CppStringType(length=1),
-            extents=["0"], is_assumed_size=True),
-        is_array=True))
-    gs.declare_current("int_var", HirSymbol(
-        name="int_var", cpp_name="int_var",
-        cpp_type=CppFundamentalType("f2c_integer", 4)))
-    return CallABIClassifierPass(), gs
+from src.hir.semantic_plans import ArgumentPlan, CallPlan, PassingKind
+from src.hir.semantic_values import IntrinsicCategory, IntrinsicTypeExpr
+from src.passes.infrastructure import PassContext
+from src.passes.pipeline_def import create_full_pipeline
+from src.steps.step2_preproc import _build_preproc_file_record
+from src.steps.step3_parse import _parse_file_worker
 
 
-# ── _classify_char_arg: unknown callee (declared_char_len <= 0) ──
-
-class TestClassifyCharArgUnknownCallee:
-    def test_scalar_char_var_is_char_star(self, ctx):
-        cls, gs = ctx
-        assert cls._classify_char_arg(
-            HirVariable(name="scalar_char"), 0, set(), gs, 0) == "char_star"
-
-    def test_char_literal_is_char_star(self, ctx):
-        cls, gs = ctx
-        assert cls._classify_char_arg(
-            HirLiteral(value="'U'", lit_type="CHARACTER"),
-            0, set(), gs, 0) == "char_star"
-
-    def test_char_array_var_is_NOT_char_star(self, ctx):
-        # REGRESSION NET: 4159bbc9 classified a CHARACTER ARRAY actual as
-        # char_star → call site emitted .data() on the prologue's raw
-        # pointer (NASTRAN wrtfmt IFMT(*)).  The array must fall through to
-        # the ``array`` ABI branch.
-        cls, gs = ctx
-        assert cls._classify_char_arg(
-            HirVariable(name="char_array"), 0, set(), gs, 0) is None
-
-    def test_int_var_is_not_char(self, ctx):
-        cls, gs = ctx
-        assert cls._classify_char_arg(
-            HirVariable(name="int_var"), 0, set(), gs, 0) is None
-
-    def test_int_literal_is_not_char(self, ctx):
-        cls, gs = ctx
-        assert cls._classify_char_arg(
-            HirLiteral(value="1", lit_type="INTEGER"),
-            0, set(), gs, 0) is None
-
-    def test_char_array_element_is_char_star(self, ctx):
-        # A single element of a CHARACTER array is a scalar CHARACTER value.
-        cls, gs = ctx
-        assert cls._classify_char_arg(
-            HirArrayRef(name="char_array",
-                        indices=[HirLiteral(value="1", lit_type="INTEGER")]),
-            0, set(), gs, 0) == "char_star"
+def _compile_call_case(tmp_path: Path, actual_expr: str) -> tuple[ArgumentPlan, str]:
+    src = tmp_path / "call_case.f90"
+    src.write_text(
+        "subroutine u(scalar_char, char_array, int_var)\n"
+        "  character(len=1) :: scalar_char\n"
+        "  character(len=1) :: char_array(4)\n"
+        "  integer :: int_var\n"
+        "  external ext_sub\n"
+        f"  call ext_sub({actual_expr})\n"
+        "end subroutine u\n",
+        encoding="utf-8",
+    )
+    preproc = _build_preproc_file_record(
+        {"id": src.stem, "path": str(src), "flags": {}},
+        [str(tmp_path)],
+        "gfortran",
+    )
+    parsed = _parse_file_worker(preproc)
+    assert parsed["status"] == "ok", parsed.get("errors")
+    ctx = PassContext.from_config({
+        "int_width": 4,
+        "real_width": 4,
+        "name_suffix": "_",
+        "fortran_compiler": "gfortran",
+        "saveall": False,
+    })
+    res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    assert ctx.bound_program is not None
+    call_plans = [p for _, p in ctx.bound_program.operations if isinstance(p, CallPlan)]
+    assert len(call_plans) == 1
+    arg_plan = call_plans[0].argument_slots[0].cases[0].value
+    return arg_plan, ctx._emitted[str(src)]["cpp"]
 
 
-# ── _classify_arg end-to-end: array-vs-char_star routing ──
+class TestPathACallArgClassification:
+    def test_scalar_char_var_is_scalar_char_with_hidden_len(self, tmp_path: Path):
+        arg, cpp = _compile_call_case(tmp_path, "scalar_char")
+        assert isinstance(arg.actual_type, IntrinsicTypeExpr)
+        assert arg.actual_type.category is IntrinsicCategory.CHARACTER
+        assert arg.actual_rank == 0
+        assert arg.actual_is_char_array is False
+        assert arg.hidden_char_len_needed is True
+        assert "f2c_arg(scalar_char)" in cpp
+        assert "f2c::len<f2c_i4>(scalar_char)" in cpp
 
-class TestClassifyArgRouting:
-    def test_char_array_var_routes_to_array(self, ctx):
-        cls, gs = ctx
-        assert cls._classify_arg(
-            HirVariable(name="char_array"), 0, set(), gs,
-            unit_names=set(), current_params=set(), all_params=set(),
-            declared_char_len=0) == "array"
+    def test_char_literal_is_scalar_char_with_hidden_len(self, tmp_path: Path):
+        arg, cpp = _compile_call_case(tmp_path, "'U'")
+        assert isinstance(arg.actual_type, IntrinsicTypeExpr)
+        assert arg.actual_type.category is IntrinsicCategory.CHARACTER
+        assert arg.actual_rank == 0
+        assert arg.actual_is_char_array is False
+        assert arg.hidden_char_len_needed is True
+        assert "ext_sub_(" in cpp
 
-    def test_scalar_char_var_routes_to_char_star(self, ctx):
-        cls, gs = ctx
-        assert cls._classify_arg(
-            HirVariable(name="scalar_char"), 0, set(), gs,
-            unit_names=set(), current_params=set(), all_params=set(),
-            declared_char_len=0) == "char_star"
+    def test_char_array_var_is_char_array_and_passes_f2c_arg(self, tmp_path: Path):
+        """A CHARACTER array actual must stay an array ABI argument, never scalar .data()."""
+        arg, cpp = _compile_call_case(tmp_path, "char_array")
+        assert isinstance(arg.actual_type, IntrinsicTypeExpr)
+        assert arg.actual_type.category is IntrinsicCategory.CHARACTER
+        assert arg.actual_rank == 1
+        assert arg.actual_is_char_array is True
+        assert arg.hidden_char_len_needed is True
+        assert arg.representation is PassingKind.BY_REFERENCE
+        assert "f2c_arg(" in cpp
+        assert "char_array.data()" not in cpp
 
-    def test_int_var_routes_to_scalar(self, ctx):
-        cls, gs = ctx
-        assert cls._classify_arg(
-            HirVariable(name="int_var"), 0, set(), gs,
-            unit_names=set(), current_params=set(), all_params=set(),
-            declared_char_len=0) == "scalar"
+    def test_int_var_is_non_char_scalar(self, tmp_path: Path):
+        arg, cpp = _compile_call_case(tmp_path, "int_var")
+        assert isinstance(arg.actual_type, IntrinsicTypeExpr)
+        assert arg.actual_type.category is IntrinsicCategory.INTEGER
+        assert arg.actual_rank == 0
+        assert arg.actual_is_char_array is False
+        assert arg.hidden_char_len_needed is False
+        assert "f2c_arg(int_var)" in cpp
+
+    def test_int_literal_is_non_char_scalar(self, tmp_path: Path):
+        arg, cpp = _compile_call_case(tmp_path, "1")
+        assert isinstance(arg.actual_type, IntrinsicTypeExpr)
+        assert arg.actual_type.category is IntrinsicCategory.INTEGER
+        assert arg.actual_rank == 0
+        assert arg.actual_is_char_array is False
+        assert arg.hidden_char_len_needed is False
+        assert "f2c_arg(" in cpp
+
+    def test_char_array_element_is_scalar_char(self, tmp_path: Path):
+        arg, _cpp = _compile_call_case(tmp_path, "char_array(1)")
+        assert isinstance(arg.actual_type, IntrinsicTypeExpr)
+        assert arg.actual_type.category is IntrinsicCategory.CHARACTER
+        assert arg.actual_rank == 0
+        assert arg.actual_is_char_array is False
+        assert arg.hidden_char_len_needed is True

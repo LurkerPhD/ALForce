@@ -84,54 +84,59 @@ class TestDiagnosticNotes:
         assert "note[N1]: see below" in str(d)
 
 
-# ── W001 carries source position through the pipeline ───────────
+# ── Implicit entities and parser diagnostics carry source lines ──
 
 class TestImplicitDiagLocation:
-    def test_w001_has_line_number(self):
-        """Implicitly-typed variable warnings must carry a line/col.
+    def test_implicit_entities_and_parser_diags_preserve_line_numbers(self, tmp_path):
+        """Path A preserves line/col provenance on implicit entities and parse diagnostics."""
+        from src.hir.semantic_values import IntrinsicCategory, IntrinsicTypeExpr
+        from src.passes.infrastructure import PassContext
+        from src.passes.pipeline_def import create_full_pipeline
+        from src.steps.step2_preproc import _build_preproc_file_record
+        from src.steps.step3_parse import _parse_file_worker, parse_file
 
-        The parser stamps line/col onto HIR statements and implicit_resolver
-        records the first reference location (audit finding #6).
-        """
-        from src.passes.infrastructure import PassContext, PassPipeline
-        from src.passes.ast_to_hir import FortranASTToHIRPass
-        from src.passes.symbol_collector import SymbolCollectorPass
-        from src.passes.module_use_pass import ModuleUsePass
-        from src.passes.implicit_resolver import ImplicitResolverPass
-        from src.steps.step3_parse import parse_file
-
-        r = parse_file(
+        src = tmp_path / "t.f"
+        src.write_text(
             "      program p\n"
             "      implicit real (a-h, o-z)\n"
             "      x = 1.0\n"
             "      y = x + 2.0\n"
             "      write(6,*) y\n"
             "      end\n",
-            "t.f", False)
-        parse_result = {
-            "files": [{"status": "ok", "source_path": "t.f", "id": "t",
-                       "units": r["units"]}]
-        }
-        ctx = PassContext()
-        # ModuleUsePass produces ctx.module_use_map, which
-        # ImplicitResolverPass declares in its requires (it must not mint
-        # USE-imported names as locals).  This unit has no USE statements, so
-        # the pass is a no-op here — its presence keeps the isolated pipeline
-        # a valid dependency graph.
-        PassPipeline([
-            FortranASTToHIRPass(),
-            SymbolCollectorPass(),
-            ModuleUsePass(),
-            ImplicitResolverPass(),
-        ]).run(ctx, parse_result)
-        # implicit_resolver's diagnostics collector is internal; capture it
-        # through the pass return instead.
-        ip = ImplicitResolverPass()
-        pr = ip.run(ctx, parse_result)
-        warns = [d for d in pr.diagnostics.warnings() if d.code == "W001"]
-        assert warns, "expected W001 diagnostics"
-        for d in warns:
-            assert d.location.line > 0, f"W001 missing line: {d}"
+            encoding="utf-8",
+        )
+        preproc = _build_preproc_file_record(
+            {"id": "t", "path": str(src), "flags": {}},
+            [str(tmp_path)],
+            "gfortran",
+        )
+        parsed = _parse_file_worker(preproc)
+        assert parsed["status"] == "ok", parsed.get("errors")
+        ctx = PassContext.from_config({
+            "int_width": 4, "real_width": 4, "name_suffix": "_",
+            "fortran_compiler": "gfortran", "saveall": False,
+        })
+        res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
+        assert res.ok, [d.message for d in res.diagnostics.errors()]
+        assert ctx.bound_program is not None
+
+        implicit_names: dict[str, int] = {}
+        for entity in ctx.bound_program.entities:
+            names = {np.emitted_name for np in ctx.bound_program.names_for(entity.entity_id)}
+            for nm in ("x", "y"):
+                if nm in names:
+                    decl = entity.declarations[0]
+                    assert isinstance(decl.type.cases[0].value, IntrinsicTypeExpr)
+                    assert decl.type.cases[0].value.category is IntrinsicCategory.REAL
+                    span = entity.entity_id.declaration_node.origin.source_span
+                    assert span.start_line > 0
+                    implicit_names[nm] = span.start_line
+        assert set(implicit_names) == {"x", "y"}
+
+        bad = parse_file("      integer :: (\n      end\n", "bad.f", False)
+        assert bad["status"] == "error"
+        assert bad["errors"]
+        assert "line=1" in bad["errors"][0]
 
 
 # ── Source line + caret rendering ──────────────────────────────

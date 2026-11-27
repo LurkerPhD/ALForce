@@ -517,26 +517,14 @@ def extract_io_stmt_keyword_specs(
 ) -> dict[str, tuple[bool, str]]:
     """Recover keyword I/O specifiers from *node*'s logical statement tokens."""
     from bisect import bisect_right
-    from src.hir.source_model import SourceTextEvent
 
     fid = node.origin.file_id
     anchor = node.origin.source_span.start_line
     if anchor <= 0:
         return {}
-    items: list[tuple[int, int, tuple[Any, ...]]] = []
-    for sp in builder.source_programs():
-        for sf in sp.files:
-            if sf.file_id != fid:
-                continue
-            for ev in sf.events:
-                tev = ev if isinstance(ev, SourceTextEvent) else getattr(ev, "payload", None)
-                if isinstance(tev, SourceTextEvent):
-                    sp_ev = ev.origin.source_span
-                    items.append((sp_ev.start_line, sp_ev.end_line, tev.tokens))
+    starts, items = builder.text_events_for_file(fid)
     if not items:
         return {}
-    items.sort(key=lambda it: (it[0], it[1]))
-    starts = [it[0] for it in items]
     pos = bisect_right(starts, anchor) - 1
     if pos < 0:
         return {}
@@ -1925,6 +1913,7 @@ class SemanticBuilder:
     _external_file_ids: set[FileID] = field(default_factory=set)
     _file_compile_options: dict[FileID, FileCompileOptions] = field(default_factory=dict)
     _construct_headers: dict[NodeID, Any] = field(default_factory=dict)
+    _io_text_events_by_file: dict[FileID, tuple[list[int], list[tuple[int, int, tuple[Any, ...]]]]] | None = None
 
     def set_construct_header(self, node_id: NodeID, header: Any) -> None:
         self._require_open_write()
@@ -2550,6 +2539,7 @@ class SemanticBuilder:
         """Register decoded SourcePrograms, merged guard mappings, and directives."""
         self._require_open_write()
         self._source_programs = list(programs)
+        self._io_text_events_by_file = None
         self._guard_map = dict(guard_map)
         self._file_paths = dict(file_paths or {})
         for prog_idx, program in enumerate(programs):
@@ -2640,9 +2630,40 @@ class SemanticBuilder:
         self._require_open_read()
         return tuple(self._source_programs)
 
+    def text_events_for_file(
+        self, file_id: FileID
+    ) -> tuple[list[int], list[tuple[int, int, tuple[Any, ...]]]]:
+        """Return cached (starts, items) text-event index for *file_id*."""
+        self._require_open_read()
+        by_file = self._io_text_events_by_file
+        if by_file is None:
+            from src.hir.source_model import SourceTextEvent
+
+            grouped: dict[FileID, list[tuple[int, int, tuple[Any, ...]]]] = {}
+            for sp in self._source_programs:
+                for sf in sp.files:
+                    bucket = grouped.setdefault(sf.file_id, [])
+                    for ev in sf.events:
+                        tev = ev if isinstance(ev, SourceTextEvent) else getattr(ev, "payload", None)
+                        if isinstance(tev, SourceTextEvent):
+                            sp_ev = ev.origin.source_span
+                            bucket.append((sp_ev.start_line, sp_ev.end_line, tev.tokens))
+            by_file = {}
+            for fid_k, items in grouped.items():
+                items.sort(key=lambda it: (it[0], it[1]))
+                by_file[fid_k] = ([it[0] for it in items], items)
+            self._io_text_events_by_file = by_file
+        return by_file.get(file_id, ([], []))
+
     def has_source_node(self, node_id: NodeID) -> bool:
         self._require_open_read()
         return node_id in self._source_nodes
+
+    def has_syntax_class(self, *syntax_classes: SourceSyntaxClass) -> bool:
+        """Return True if any registered SourceNode has one of *syntax_classes*."""
+        self._require_open_read()
+        targets = frozenset(syntax_classes)
+        return any(rec[1].syntax_class in targets for rec in self._source_nodes.values())
 
     def source_node(self, node_id: NodeID) -> SourceNode:
         self._require_open_read()
@@ -3773,3 +3794,22 @@ class SemanticBuilder:
         self._sealed = True
         for domain in SEMANTIC_DOMAINS:
             self._domain_states[domain] = DomainState.SEALED
+        self._source_programs.clear()
+        self._source_nodes.clear()
+        self._cells.clear()
+        self._dependencies.clear()
+        self._nodes.clear()
+        self._units.clear()
+        self._io_text_events_by_file = None
+        self._scope_local_entities.clear()
+        self._scope_use_visible.clear()
+        self._scope_use_ambiguous.clear()
+        self._module_exports.clear()
+        self._node_record_ids.clear()
+        self._node_ref_ids.clear()
+        self._ref_records.clear()
+        self._calls.clear()
+        self._solved_exprs.clear()
+        self._write_plans.clear()
+        self._bound_declarations.clear()
+        self._guard_map.clear()

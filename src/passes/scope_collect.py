@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import re
+from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from src.hir.associations import CollectedBlockRecord
 from src.hir.guards import Proof
@@ -58,6 +60,45 @@ from src.passes.infrastructure import (
 )
 
 
+_LOGICAL_EVENT_INDEX_CACHE: dict[
+    tuple[int, Any],
+    dict[FileID, tuple[list[int], list[int], list[tuple[int, int, int, SourceTextEvent, GuardID]]]],
+] = {}
+
+
+def _get_logical_event_index(
+    builder: SemanticBuilder,
+    file_id: FileID,
+) -> tuple[list[int], list[int], list[tuple[int, int, int, SourceTextEvent, GuardID]]]:
+    key = (id(builder), builder.compilation_id)
+    by_fid = _LOGICAL_EVENT_INDEX_CACHE.get(key)
+    if by_fid is None:
+        if len(_LOGICAL_EVENT_INDEX_CACHE) >= 8:
+            _LOGICAL_EVENT_INDEX_CACHE.clear()
+        raw_by_fid: dict[FileID, list[tuple[int, int, int, SourceTextEvent, GuardID]]] = {}
+        for prog_idx, sp_prog in enumerate(builder.source_programs()):
+            for sf in sp_prog.files:
+                bucket = raw_by_fid.setdefault(sf.file_id, [])
+                for ev in sf.events:
+                    if not isinstance(ev.payload, SourceTextEvent):
+                        continue
+                    sp_ev = ev.origin.source_span
+                    bucket.append((sp_ev.start_line, sp_ev.end_line, prog_idx, ev.payload, ev.guard))
+        by_fid = {}
+        for fid, items in raw_by_fid.items():
+            items.sort(key=lambda it: (it[0], it[1]))
+            starts = [it[0] for it in items]
+            max_ends: list[int] = []
+            cur_max = 0
+            for _s, e, _pi, _tev, _g in items:
+                if e > cur_max:
+                    cur_max = e
+                max_ends.append(cur_max)
+            by_fid[fid] = (starts, max_ends, items)
+        _LOGICAL_EVENT_INDEX_CACHE[key] = by_fid
+    return by_fid.get(file_id, ([], [], []))
+
+
 def _collect_logical_statements_for_origin(
     builder: SemanticBuilder,
     file_id: FileID,
@@ -68,24 +109,26 @@ def _collect_logical_statements_for_origin(
     """Collect logical Fortran token statements (splitting on EOL/; while joining & continuations)."""
     arena = builder.guard_arena()
     lines_map: dict[int, list[str]] = {}
-    for prog_idx, sp_prog in enumerate(builder.source_programs()):
-        for sf in sp_prog.files:
-            if sf.file_id != file_id:
+    starts, max_ends, items = _get_logical_event_index(builder, file_id)
+    if items:
+        lo = bisect_left(max_ends, start_line)
+        hi = bisect_right(starts, end_line) if end_line is not None else len(items)
+        for ev_s, ev_e, prog_idx, tev, raw_guard in items[lo:hi]:
+            if ev_e < start_line:
                 continue
-            for ev in sf.events:
-                if not isinstance(ev.payload, SourceTextEvent):
+            if end_line is not None and ev_s > end_line:
+                break
+            ev_guard = builder.remap_guard(raw_guard, prog_idx)
+            if arena.satisfiable(arena.and_(guard, ev_guard)) is Proof.NO:
+                continue
+            for tok in tev.tokens:
+                s = tok.spelling.strip()
+                if not s:
                     continue
-                ev_guard = builder.remap_guard(ev.guard, prog_idx)
-                if arena.satisfiable(arena.and_(guard, ev_guard)) is Proof.NO:
+                ln = tok.origin.source_span.start_line
+                if ln < start_line or (end_line is not None and ln > end_line):
                     continue
-                for tok in ev.payload.tokens:
-                    s = tok.spelling.strip()
-                    if not s:
-                        continue
-                    ln = tok.origin.source_span.start_line
-                    if ln < start_line or (end_line is not None and ln > end_line):
-                        continue
-                    lines_map.setdefault(ln, []).append(s)
+                lines_map.setdefault(ln, []).append(s)
     stmts: list[list[str]] = []
     cur_stmt: list[str] = []
     continuing = False

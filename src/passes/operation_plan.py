@@ -143,6 +143,7 @@ from src.hir.source_model import (
     SourceNodeKind,
     SourceScalarValue,
     SourceSequenceValue,
+    SourceSyntaxClass,
     SourceTokenSlice,
     SourceUnitBodyPhase,
     SourceUnitBodySyntax,
@@ -843,52 +844,53 @@ class OperationPlanPass(Pass):
             return tuple(labels)
 
         construct_assoc_names_by_origin: dict[object, set[str]] = {}
-        _seen_assoc_walk: set[NodeID] = set()
-        _assoc_stack: list[object] = [SourceChild(node_id=_u.unit_node_id) for _u in builder.units()]
-        _skip_leaf_types = (SourceScalarValue, NoSourceValue, SourceNameSyntax, SourceLiteralKindSyntax, SourceTokenSlice)
-        while _assoc_stack:
-            val = _assoc_stack.pop()
-            if isinstance(val, SourceChild):
-                if val.node_id in _seen_assoc_walk or not builder.has_source_node(val.node_id):
-                    continue
-                _seen_assoc_walk.add(val.node_id)
-                _sn = builder.source_node(val.node_id)
-                _sp = _sn.node_id.structural_path
-                _stag = str(_sp[1]) if len(_sp) > 1 else ""
-                if _stag == "SelectType":
-                    _an = source_scalar_str(_sn, "name").strip().lower()
-                    if _an:
-                        construct_assoc_names_by_origin.setdefault(_sn.node_id.origin.file_id, set()).add(_an)
-                elif _stag == "AssociateConstruct":
-                    for _ai in source_field(_sn, "associations"):
-                        if isinstance(_ai, SourceChild) and builder.has_source_node(_ai.node_id):
-                            _anode_op = builder.source_node(_ai.node_id)
-                            _an = source_scalar_str(_anode_op, "name").strip().lower()
-                            if _an and isinstance(source_single_field(_anode_op, "target"), SourceChild):
-                                construct_assoc_names_by_origin.setdefault(_sn.node_id.origin.file_id, set()).add(_an)
-                for _fld in _sn.fields:
-                    for _it in _fld.items:
+        if builder.has_syntax_class(SourceSyntaxClass.SELECTTYPE, SourceSyntaxClass.ASSOCIATECONSTRUCT):
+            _seen_assoc_walk: set[NodeID] = set()
+            _assoc_stack: list[object] = [SourceChild(node_id=_u.unit_node_id) for _u in builder.units()]
+            _skip_leaf_types = (SourceScalarValue, NoSourceValue, SourceNameSyntax, SourceLiteralKindSyntax, SourceTokenSlice)
+            while _assoc_stack:
+                val = _assoc_stack.pop()
+                if isinstance(val, SourceChild):
+                    if val.node_id in _seen_assoc_walk or not builder.has_source_node(val.node_id):
+                        continue
+                    _seen_assoc_walk.add(val.node_id)
+                    _sn = builder.source_node(val.node_id)
+                    _sp = _sn.node_id.structural_path
+                    _stag = str(_sp[1]) if len(_sp) > 1 else ""
+                    if _stag == "SelectType":
+                        _an = source_scalar_str(_sn, "name").strip().lower()
+                        if _an:
+                            construct_assoc_names_by_origin.setdefault(_sn.node_id.origin.file_id, set()).add(_an)
+                    elif _stag == "AssociateConstruct":
+                        for _ai in source_field(_sn, "associations"):
+                            if isinstance(_ai, SourceChild) and builder.has_source_node(_ai.node_id):
+                                _anode_op = builder.source_node(_ai.node_id)
+                                _an = source_scalar_str(_anode_op, "name").strip().lower()
+                                if _an and isinstance(source_single_field(_anode_op, "target"), SourceChild):
+                                    construct_assoc_names_by_origin.setdefault(_sn.node_id.origin.file_id, set()).add(_an)
+                    for _fld in _sn.fields:
+                        for _it in _fld.items:
+                            if type(_it) not in _skip_leaf_types:
+                                _assoc_stack.append(_it)
+                elif isinstance(val, SourceSequenceValue):
+                    for _it in val.items:
                         if type(_it) not in _skip_leaf_types:
                             _assoc_stack.append(_it)
-            elif isinstance(val, SourceSequenceValue):
-                for _it in val.items:
-                    if type(_it) not in _skip_leaf_types:
-                        _assoc_stack.append(_it)
-            elif isinstance(val, SourceUnitBodySyntax):
-                for _bi in val.source_order:
-                    _assoc_stack.append(_bi.child)
-            elif isinstance(val, SourceChoice):
-                for _alt in val.alternatives:
-                    for _it in _alt.items:
-                        if type(_it) not in _skip_leaf_types:
-                            _assoc_stack.append(_it)
-            elif isinstance(val, SourceFieldValueChoice):
-                for _valt in val.alternatives:
-                    _assoc_stack.append(_valt.value)
-            elif isinstance(val, SourceMappingValue):
-                for _ent in val.entries:
-                    if type(_ent.value) not in _skip_leaf_types:
-                        _assoc_stack.append(_ent.value)
+                elif isinstance(val, SourceUnitBodySyntax):
+                    for _bi in val.source_order:
+                        _assoc_stack.append(_bi.child)
+                elif isinstance(val, SourceChoice):
+                    for _alt in val.alternatives:
+                        for _it in _alt.items:
+                            if type(_it) not in _skip_leaf_types:
+                                _assoc_stack.append(_it)
+                elif isinstance(val, SourceFieldValueChoice):
+                    for _valt in val.alternatives:
+                        _assoc_stack.append(_valt.value)
+                elif isinstance(val, SourceMappingValue):
+                    for _ent in val.entries:
+                        if type(_ent.value) not in _skip_leaf_types:
+                            _assoc_stack.append(_ent.value)
 
         invalid_subdomains_by_node: dict[NodeID, list[GuardID]] = {}
         for _inv_rec in builder.invalid_subdomains():
@@ -2417,42 +2419,48 @@ class OperationPlanPass(Pass):
 
         # Seal compact IntrinsicCallPlan for intrinsic FunctionCall nodes
         unit_scope_by_node = {u.unit_node_id: u.unit_scope for u in builder.units()}
-        node_to_unit_scope: dict[NodeID, ScopeID] = {}
+        node_to_unit_scope: dict[NodeID, ScopeID] | None = None
 
-        _idx_stack: list[tuple[object, ScopeID]] = [
-            (SourceChild(node_id=_u.unit_node_id), _u.unit_scope)
-            for _u in builder.units()
-            if _u.unit_node_id not in node_to_unit_scope
-        ]
-        while _idx_stack:
-            val, cur_scope = _idx_stack.pop()
-            if isinstance(val, SourceChild):
-                if not builder.has_source_node(val.node_id):
-                    continue
-                next_scope = unit_scope_by_node.get(val.node_id, cur_scope)
-                node_to_unit_scope[val.node_id] = next_scope
-                _sn = builder.source_node(val.node_id)
-                for _fld in _sn.fields:
-                    for _it in _fld.items:
-                        _idx_stack.append((_it, next_scope))
-            elif hasattr(val, "source_order"):
-                for _bi in getattr(val, "source_order"):
-                    if hasattr(_bi, "child"):
-                        _idx_stack.append((getattr(_bi, "child"), cur_scope))
-            elif isinstance(val, SourceSequenceValue):
-                for _it in val.items:
-                    _idx_stack.append((_it, cur_scope))
-            elif isinstance(val, SourceChoice):
-                for _alt in val.alternatives:
-                    for _it in _alt.items:
+        def _get_node_to_unit_scope() -> dict[NodeID, ScopeID]:
+            nonlocal node_to_unit_scope
+            if node_to_unit_scope is not None:
+                return node_to_unit_scope
+            node_to_unit_scope = {}
+            _idx_stack: list[tuple[object, ScopeID]] = [
+                (SourceChild(node_id=_u.unit_node_id), _u.unit_scope)
+                for _u in builder.units()
+                if _u.unit_node_id not in node_to_unit_scope
+            ]
+            while _idx_stack:
+                val, cur_scope = _idx_stack.pop()
+                if isinstance(val, SourceChild):
+                    if not builder.has_source_node(val.node_id):
+                        continue
+                    next_scope = unit_scope_by_node.get(val.node_id, cur_scope)
+                    node_to_unit_scope[val.node_id] = next_scope
+                    _sn = builder.source_node(val.node_id)
+                    for _fld in _sn.fields:
+                        for _it in _fld.items:
+                            _idx_stack.append((_it, next_scope))
+                elif hasattr(val, "source_order"):
+                    for _bi in getattr(val, "source_order"):
+                        if hasattr(_bi, "child"):
+                            _idx_stack.append((getattr(_bi, "child"), cur_scope))
+                elif isinstance(val, SourceSequenceValue):
+                    for _it in val.items:
                         _idx_stack.append((_it, cur_scope))
-            elif isinstance(val, SourceFieldValueChoice):
-                for _valt in val.alternatives:
-                    _idx_stack.append((_valt.value, cur_scope))
-            elif hasattr(val, "entries") and isinstance(getattr(val, "entries"), tuple):
-                for _ent in getattr(val, "entries"):
-                    if hasattr(_ent, "value"):
-                        _idx_stack.append((getattr(_ent, "value"), cur_scope))
+                elif isinstance(val, SourceChoice):
+                    for _alt in val.alternatives:
+                        for _it in _alt.items:
+                            _idx_stack.append((_it, cur_scope))
+                elif isinstance(val, SourceFieldValueChoice):
+                    for _valt in val.alternatives:
+                        _idx_stack.append((_valt.value, cur_scope))
+                elif hasattr(val, "entries") and isinstance(getattr(val, "entries"), tuple):
+                    for _ent in getattr(val, "entries"):
+                        if hasattr(_ent, "value"):
+                            _idx_stack.append((getattr(_ent, "value"), cur_scope))
+            return node_to_unit_scope
 
         for nid, tgv in expr_type_map.items():
             if nid in call_plan_nodes or not builder.has_source_node(nid):
@@ -2483,7 +2491,7 @@ class OperationPlanPass(Pass):
                         runtime_tgt = _im_spec.cpp_runtime_ref
                         break
             if not runtime_tgt:
-                _enc_scope = node_to_unit_scope.get(nid)
+                _enc_scope = _get_node_to_unit_scope().get(nid)
                 if _enc_scope is not None:
                     _mod_res = builder.resolve_name_in_scope(_enc_scope, fn_name_ic.lower(), ic_guard)
                     for _mc in _mod_res.cases:

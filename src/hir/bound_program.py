@@ -283,6 +283,7 @@ class BoundProgram:
     _expr_guarded_constant_map: dict[NodeID, GuardedValue[SemanticConstValue]] = field(
         init=False, repr=False, compare=False
     )
+    _immutable_verified: bool = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         node_map: dict[NodeID, BoundNode] = {}
@@ -321,6 +322,7 @@ class BoundProgram:
         object.__setattr__(self, "_expr_guarded_type_map", dict(self.expr_guarded_types))
         object.__setattr__(self, "_expr_guarded_shape_map", dict(self.expr_guarded_shapes))
         object.__setattr__(self, "_expr_guarded_constant_map", dict(self.expr_guarded_constants))
+        object.__setattr__(self, "_immutable_verified", False)
 
     def node(self, node_id: NodeID) -> BoundNode:
         found = self._node_map.get(node_id)
@@ -898,7 +900,7 @@ def validate_and_seal(builder: Any) -> BoundProgram:
         else ()
     )
     builder.seal()
-    return BoundProgram(
+    sealed_program = BoundProgram(
         compilation_id=compilation_id,
         nodes=nodes,
         root_node_ids=root_node_ids,
@@ -923,3 +925,5 @@ def validate_and_seal(builder: Any) -> BoundProgram:
         construct_headers=construct_headers,
         invalid_subdomains=invalid_subdomains,
     )
+    object.__setattr__(sealed_program, "_immutable_verified", True)
+    return sealed_program

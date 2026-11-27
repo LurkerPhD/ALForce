@@ -46,4 +46,10 @@ class SemanticSealPass(Pass):
             return PassResult.failure(dc, partial_output=input_data)
 
         ctx.bound_program = validate_and_seal(builder)
+        from src.passes.declaration_collect import _EVENT_INDEX_CACHE, _LINE_TOKENS_CACHE
+        from src.passes.scope_collect import _LOGICAL_EVENT_INDEX_CACHE
+
+        _EVENT_INDEX_CACHE.clear()
+        _LINE_TOKENS_CACHE.clear()
+        _LOGICAL_EVENT_INDEX_CACHE.clear()
         return PassResult.success(input_data, diagnostics=dc)

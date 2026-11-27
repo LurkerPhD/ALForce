@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+import re
 from typing import Any
 
 from src.hir.bound_program import BoundProgram, MissingBoundRecord, _verify_sealed_immutable
@@ -34,6 +35,7 @@ from src.hir.semantic_builder import BoundValidationError
 from src.hir.semantic_values import (
     CompilationID,
     EntityID,
+    EntityKind,
     GuardID,
     NodeID,
     GuardedValue,
@@ -166,12 +168,32 @@ _FORBIDDEN_LEGACY_MODULE_PREFIXES = (
 )
 
 
+_FORBIDDEN_CTX_RE = re.compile(
+    r"\bctx\s*\.\s*(?:" + "|".join(sorted(_FORBIDDEN_CTX_ATTRS)) + r")\b"
+)
+
 _VERIFIED_POST_SEAL_SOURCES: set[str] = set()
 
 
-def assert_no_legacy_post_seal_access(target: str) -> None:
+def assert_no_legacy_post_seal_access(
+    target: str,
+    *,
+    assume_valid_syntax: bool = False,
+) -> None:
     """Verify post-seal consumer code does not reference legacy AST/symbol-table state."""
     if target in _VERIFIED_POST_SEAL_SOURCES:
+        return
+    if (
+        _FORBIDDEN_CTX_RE.search(target) is None
+        and not any(p in target for p in _FORBIDDEN_LEGACY_MODULE_PREFIXES)
+    ):
+        if not assume_valid_syntax:
+            try:
+                compile(target, "<post-seal>", "exec", ast.PyCF_ONLY_AST)
+            except SyntaxError as exc:
+                raise BoundValidationError(f"invalid Python syntax in post-seal consumer: {exc}") from exc
+        if len(target) <= 8192:
+            _VERIFIED_POST_SEAL_SOURCES.add(target)
         return
     try:
         tree = ast.parse(target)
@@ -214,28 +236,30 @@ def validate_bound_program(
     if expected_compilation_id is not None and program.compilation_id != expected_compilation_id:
         raise MissingBoundRecord(expected_compilation_id)
 
-    verified_ids: set[int] = set()
-    try:
-        for attr_val in (
-            program.nodes,
-            program.root_node_ids,
-            program.entities,
-            program.references,
-            program.operations,
-            program.layouts,
-            program.storage,
-            program.names,
-            program.exports,
-            program.guard_domain,
-            program.constant_values,
-            program.expr_guarded_types,
-            program.expr_guarded_shapes,
-            program.expr_guarded_constants,
-            program.invalid_subdomains,
-        ):
-            _verify_sealed_immutable(attr_val, verified_ids)
-    except (TypeError, ValueError) as exc:
-        raise BoundValidationError(f"mutable state in sealed BoundProgram: {exc}") from exc
+    if not program._immutable_verified:
+        verified_ids: set[int] = set()
+        try:
+            for attr_val in (
+                program.nodes,
+                program.root_node_ids,
+                program.entities,
+                program.references,
+                program.operations,
+                program.layouts,
+                program.storage,
+                program.names,
+                program.exports,
+                program.guard_domain,
+                program.constant_values,
+                program.expr_guarded_types,
+                program.expr_guarded_shapes,
+                program.expr_guarded_constants,
+                program.invalid_subdomains,
+            ):
+                _verify_sealed_immutable(attr_val, verified_ids)
+        except (TypeError, ValueError) as exc:
+            raise BoundValidationError(f"mutable state in sealed BoundProgram: {exc}") from exc
+        object.__setattr__(program, "_immutable_verified", True)
 
     for root_id in program.root_node_ids:
         program.node(root_id)
@@ -371,7 +395,10 @@ def validate_bound_program(
                     elif isinstance(cval, IOLiteralControl):
                         program.node(cval.literal)
                     elif isinstance(cval, IOLabelControl):
-                        program.entity(cval.label)
+                        if cval.label.kind is EntityKind.SYNTHETIC:
+                            program.node(cval.label.declaration_node)
+                        else:
+                            program.entity(cval.label)
             for item_gv in plan.items:
                 for item_c in item_gv.cases:
                     program.reference(item_c.value.reference)
@@ -383,7 +410,10 @@ def validate_bound_program(
             for fmt_c in plan.format_source.cases:
                 fsrc = fmt_c.value
                 if isinstance(fsrc, LabelFormat):
-                    program.entity(fsrc.label)
+                    if fsrc.label.kind is EntityKind.SYNTHETIC:
+                        program.node(fsrc.label.declaration_node)
+                    else:
+                        program.entity(fsrc.label)
                 elif isinstance(fsrc, ExpressionFormat):
                     program.reference(fsrc.reference)
                 elif isinstance(fsrc, LiteralFormat):
@@ -650,7 +680,10 @@ class BoundValidationPass(Pass):
                     st = rel.stat()
                     cache_key = (str(rel), st.st_mtime_ns, st.st_size)
                     if cache_key not in _VERIFIED_POST_SEAL_FILES:
-                        assert_no_legacy_post_seal_access(rel.read_text(encoding="utf-8"))
+                        assert_no_legacy_post_seal_access(
+                            rel.read_text(encoding="utf-8"),
+                            assume_valid_syntax=True,
+                        )
                         _VERIFIED_POST_SEAL_FILES.add(cache_key)
         except (MissingBoundRecord, BoundValidationError) as exc:
             ctx.bound_validated = False

@@ -1331,12 +1331,15 @@ def run_parse(
     """
     setup_logging(work_dir, "step3_parse")
 
+    handoff = pop_live_preproc(work_dir)
     live_models = live_preproc_models
     preproc = preproc_result
-    if preproc is None and live_models is None:
-        handoff = pop_live_preproc(work_dir)
-        if handoff is not None:
-            preproc, live_models = handoff
+    if handoff is not None:
+        handoff_preproc, handoff_models = handoff
+        if preproc is None:
+            preproc = handoff_preproc
+        if live_models is None:
+            live_models = handoff_models
     if preproc is None:
         preproc = read_json(work_dir, "preproc.json")
     files = preproc["files"]

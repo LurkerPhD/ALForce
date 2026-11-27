@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from dataclasses import replace
 import re
 from typing import Any
@@ -622,44 +622,71 @@ def _resolve_decl_dimensions(
             decl_node.origin.source_span.end_line if decl_node is not None else var_node.origin.source_span.end_line,
         )
         raw_name = source_scalar_str(var_node, "name").strip().lower()
-        for sp in builder.source_programs():
-            for sf in sp.files:
-                if sf.file_id != fid:
+        starts, max_ends, items = _get_file_event_index(builder, fid)
+        if items:
+            lo = bisect_left(max_ends, lo_line)
+            hi = bisect_right(starts, hi_line)
+            for sp_s, sp_e, ev_tokens in items[lo:hi]:
+                if sp_e < lo_line or sp_s > hi_line:
                     continue
-                for ev in sf.events:
-                    if not isinstance(ev.payload, SourceTextEvent):
-                        continue
-                    sp_ev = ev.origin.source_span
-                    if sp_ev.end_line < lo_line or sp_ev.start_line > hi_line:
-                        continue
-                    toks = [
-                        tok.spelling.strip()
-                        for tok in ev.payload.tokens
-                        if tok.spelling.strip()
-                    ]
-                    if raw_name:
-                        for i, tk in enumerate(toks):
-                            if tk.lower() == raw_name and i + 1 < len(toks) and toks[i + 1] == "(":
-                                j = i + 2
-                                while j < len(toks) and toks[j] != ")":
-                                    if toks[j] == ".." or (
-                                        toks[j] == "." and j + 1 < len(toks) and toks[j + 1] == "."
-                                    ):
-                                        return (SourceDimSpec(form_hint="assumed_rank"),)
-                                    j += 1
-                    for k, tk in enumerate(toks):
-                        if tk.lower() == "dimension" and k + 1 < len(toks) and toks[k + 1] == "(":
-                            j = k + 2
+                toks = [
+                    tok.spelling.strip()
+                    for tok in ev_tokens
+                    if tok.spelling.strip()
+                ]
+                if raw_name:
+                    for i, tk in enumerate(toks):
+                        if tk.lower() == raw_name and i + 1 < len(toks) and toks[i + 1] == "(":
+                            j = i + 2
                             while j < len(toks) and toks[j] != ")":
                                 if toks[j] == ".." or (
                                     toks[j] == "." and j + 1 < len(toks) and toks[j + 1] == "."
                                 ):
                                     return (SourceDimSpec(form_hint="assumed_rank"),)
                                 j += 1
-                        if tk == ".." or (tk == "." and k + 1 < len(toks) and toks[k + 1] == "."):
-                            if not raw_name:
+                for k, tk in enumerate(toks):
+                    if tk.lower() == "dimension" and k + 1 < len(toks) and toks[k + 1] == "(":
+                        j = k + 2
+                        while j < len(toks) and toks[j] != ")":
+                            if toks[j] == ".." or (
+                                toks[j] == "." and j + 1 < len(toks) and toks[j + 1] == "."
+                            ):
                                 return (SourceDimSpec(form_hint="assumed_rank"),)
+                            j += 1
+                    if tk == ".." or (tk == "." and k + 1 < len(toks) and toks[k + 1] == "."):
+                        if not raw_name:
+                            return (SourceDimSpec(form_hint="assumed_rank"),)
     return dim_specs
+
+
+_LINE_TOKENS_CACHE: dict[
+    tuple[int, Any],
+    dict[FileID, tuple[list[int], dict[int, list[Any]]]],
+] = {}
+
+
+def _get_file_line_tokens(
+    builder: SemanticBuilder,
+    fid: FileID,
+) -> tuple[list[int], dict[int, list[Any]]]:
+    key = (id(builder), builder.compilation_id)
+    by_fid = _LINE_TOKENS_CACHE.get(key)
+    if by_fid is None:
+        if len(_LINE_TOKENS_CACHE) >= 8:
+            _LINE_TOKENS_CACHE.clear()
+        raw_by_fid: dict[FileID, dict[int, list[Any]]] = {}
+        for sp in builder.source_programs():
+            for sf in sp.files:
+                lmap = raw_by_fid.setdefault(sf.file_id, {})
+                for ev in sf.events:
+                    tev = ev if isinstance(ev, SourceTextEvent) else getattr(ev, "payload", None)
+                    if not isinstance(tev, SourceTextEvent):
+                        continue
+                    for tok in tev.tokens:
+                        lmap.setdefault(tok.origin.source_span.start_line, []).append(tok)
+        by_fid = {f_k: (sorted(lmap), lmap) for f_k, lmap in raw_by_fid.items()}
+        _LINE_TOKENS_CACHE[key] = by_fid
+    return by_fid.get(fid, ([], {}))
 
 
 _EVENT_INDEX_CACHE: dict[
@@ -1147,22 +1174,12 @@ class DeclarationCollectPass(Pass):
                         fmt_sline = child.origin.source_span.start_line
                         def _is_q(s: str) -> bool:
                             return len(s) >= 2 and s[0] in ("'", '"') and s[-1] == s[0]
-                        fmt_line_toks: dict[int, list[Any]] = {}
-                        for sp_p in builder.source_programs():
-                            for sf_p in sp_p.files:
-                                if sf_p.file_id != fmt_fid:
-                                    continue
-                                for ev_p in sf_p.events:
-                                    tev_p = ev_p if isinstance(ev_p, SourceTextEvent) else getattr(ev_p, "payload", None)
-                                    if isinstance(tev_p, SourceTextEvent):
-                                        for tok_p in tev_p.tokens:
-                                            ln_p = tok_p.origin.source_span.start_line
-                                            if ln_p >= fmt_sline:
-                                                fmt_line_toks.setdefault(ln_p, []).append(tok_p)
+                        sorted_fmt_lines, fmt_line_toks = _get_file_line_tokens(builder, fmt_fid)
                         raw_paren_toks: list[str] = []
                         in_fmt_paren = False
                         paren_depth = 0
-                        for ln_p in sorted(fmt_line_toks):
+                        start_idx_f = bisect_left(sorted_fmt_lines, fmt_sline)
+                        for ln_p in sorted_fmt_lines[start_idx_f:]:
                             ltoks_p = [
                                 t_p for t_p in fmt_line_toks[ln_p]
                                 if t_p.spelling.strip() and not t_p.spelling.strip().startswith("!")
@@ -1883,20 +1900,16 @@ class DeclarationCollectPass(Pass):
                     common_names_list: list[str] = []
                     s_line = child.origin.source_span.start_line
                     e_line = max(s_line, child.origin.source_span.end_line)
-                    for sp_prog in builder.source_programs():
-                        for sf in sp_prog.files:
-                            if sf.file_id != child.origin.file_id:
-                                continue
-                            line_toks = [
-                                tok.spelling
-                                for ev in sf.events
-                                if isinstance(ev, SourceTextEvent)
-                                for tok in ev.tokens
-                                if s_line <= tok.origin.source_span.start_line <= e_line
-                            ]
-                            stmt_text = "".join(line_toks)
-                            for m_cb in re.finditer(r"/\s*([A-Za-z_][A-Za-z0-9_$]*)\s*/", stmt_text):
-                                common_names_list.append(m_cb.group(1).strip().lower())
+                    sorted_sv_lines, sv_line_toks = _get_file_line_tokens(builder, child.origin.file_id)
+                    sv_lo = bisect_left(sorted_sv_lines, s_line)
+                    sv_hi = bisect_right(sorted_sv_lines, e_line)
+                    stmt_text = "".join(
+                        tok.spelling
+                        for ln_sv in sorted_sv_lines[sv_lo:sv_hi]
+                        for tok in sv_line_toks[ln_sv]
+                    )
+                    for m_cb in re.finditer(r"/\s*([A-Za-z_][A-Za-z0-9_$]*)\s*/", stmt_text):
+                        common_names_list.append(m_cb.group(1).strip().lower())
                     is_bare_save = not save_vars and not common_names_list
                     builder.add_save_stmt_record(
                         CollectedSaveStmtRecord(
@@ -2111,28 +2124,13 @@ class DeclarationCollectPass(Pass):
                         return True
 
                     merged_items: list[tuple[SourceChild, str]] = []
-                    _line_tokens_cache: dict[tuple[FileID, int], list[tuple[int, int, str]]] = {}
 
                     def _line_tokens(fid: FileID, line_no: int) -> list[tuple[int, int, str]]:
-                        ckey = (fid, line_no)
-                        cached = _line_tokens_cache.get(ckey)
-                        if cached is not None:
-                            return cached
-                        toks_out: list[tuple[int, int, str]] = []
-                        for sp_prog in builder.source_programs():
-                            for sf in sp_prog.files:
-                                if sf.file_id != fid:
-                                    continue
-                                for ev in sf.events:
-                                    tev = ev if isinstance(ev, SourceTextEvent) else getattr(ev, "payload", None)
-                                    if not isinstance(tev, SourceTextEvent):
-                                        continue
-                                    for tok in tev.tokens:
-                                        sp = tok.origin.source_span
-                                        if sp.start_line == line_no:
-                                            toks_out.append((sp.start_column, sp.end_column, tok.spelling.strip()))
-                        _line_tokens_cache[ckey] = toks_out
-                        return toks_out
+                        _sorted_l, lmap = _get_file_line_tokens(builder, fid)
+                        return [
+                            (tok.origin.source_span.start_column, tok.origin.source_span.end_column, tok.spelling.strip())
+                            for tok in lmap.get(line_no, ())
+                        ]
 
                     for vi in var_items:
                         assert isinstance(vi, SourceChild)

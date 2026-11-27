@@ -489,7 +489,8 @@ struct fortran_array {
         if (contiguous()) return i;
         ptrdiff_t off = 0;
         ptrdiff_t rem = i;
-        for (int k = 0; k < Rank; ++k) {
+        const int _r = rank();
+        for (int k = 0; k < _r; ++k) {
             const ptrdiff_t e = _extent(k);
             if (e <= 0) break;
             off += (rem % e) * _stride_elems(k);
@@ -1468,9 +1469,13 @@ public:
         // pair, NOT the parent's subscripts — ``LBOUND(s(i:j))`` is 1 and
         // ``UBOUND`` is the element count, which is what the reference
         // compiler answers (measured on gap_dg_bound_7).
+        static constexpr bool _f2c_is_descriptor_slice = true;
         static constexpr int _f2c_rank = R;
         int extent(int k) const { return static_cast<int>(_count(k)); }
         int lbound(int) const { return 1; }
+        size_t char_elem_len() const {
+            return char_array_elem_len(*_arr);
+        }
 
         // IS_CONTIGUOUS's answer for THIS section (F2018 16.9.96): walking
         // the section in array element order, each dimension's step — its
@@ -1576,7 +1581,7 @@ public:
         // The flat index decomposes over the section's own extents, dim 0
         // fastest, exactly the order ``_each`` walks, so the two cannot
         // disagree about which element index ``i`` names.
-        T& flat_elem(int i) const {
+        decltype(auto) flat_elem(int i) const {
             ptrdiff_t rem = i;
             ptrdiff_t off = _base_off;
             for (int k = 0; k < R; ++k) {
@@ -1587,7 +1592,11 @@ public:
                 off += (_start[k] + rel * _step[k]
                         - _arr->_lbound(d)) * _arr->_stride_elems(d);
             }
-            return *_arr->_elem_ptr(off);
+            if constexpr (_is_char_marker) {
+                return _arr->_marker_elem(off);
+            } else {
+                return *_arr->_elem_ptr(off);
+            }
         }
 
         // The ELEMENT WIDTH this section's elements have, in bytes — the
@@ -1616,7 +1625,7 @@ public:
                      && ((sizeof...(I) == R) || sizeof...(I) == 1)
                      && (std::is_convertible_v<std::decay_t<I>, int> && ...),
                      int> = 0>
-        T& operator()(I... idx) const {
+        decltype(auto) operator()(I... idx) const {
             int is[] = {static_cast<int>(idx)...};
             int n = static_cast<int>(sizeof...(I));
             if (n == 1) return flat_elem(is[0] - 1);
@@ -1629,7 +1638,11 @@ public:
                 off += (_start[k] + (is[k] - 1) * _step[k]
                         - _arr->_lbound(d)) * _arr->_stride_elems(d);
             }
-            return *_arr->_elem_ptr(off);
+            if constexpr (_is_char_marker) {
+                return _arr->_marker_elem(off);
+            } else {
+                return *_arr->_elem_ptr(off);
+            }
         }
 
         // Column-major element-wise traversal (innermost dim varies fastest),
@@ -3169,16 +3182,39 @@ private:
     // are read from the operand's own metadata (`extent`/`lbound`), so a
     // section or descriptor operand is asked the same question a
     // container is.
+    template <typename S, typename = void>
+    struct _has_static_f2c_rank : std::false_type {};
+    template <typename S>
+    struct _has_static_f2c_rank<S, std::void_t<decltype(S::_f2c_rank)>> : std::true_type {};
+
+    template <typename S>
+    static auto _src_rank_impl(const S& s, int) -> decltype(static_cast<int>(s.rank())) {
+        if constexpr (_has_static_f2c_rank<S>::value) {
+            if constexpr (S::_f2c_rank > 0) return static_cast<int>(S::_f2c_rank);
+        }
+        return static_cast<int>(s.rank());
+    }
+    template <typename S>
+    static auto _src_rank_impl(const S& s, long) -> decltype(static_cast<int>(S::_f2c_rank)) {
+        return static_cast<int>(S::_f2c_rank);
+    }
+    template <typename S>
+    static int _src_rank_impl(const S& s, ...) {
+        return static_cast<int>(s.dims().size());
+    }
+
     template <typename Src>
     void _realloc_from(const Src& other) {
-        ptrdiff_t dims[Rank];
-        ptrdiff_t lbs[Rank];
-        for (int k = 0; k < Rank; ++k) {
+        int _r = Rank;
+        if constexpr (Rank <= 0) _r = _src_rank_impl(other, 0);
+        ptrdiff_t dims[f2c_max_rank]{};
+        ptrdiff_t lbs[f2c_max_rank]{};
+        for (int k = 0; k < _r && k < f2c_max_rank; ++k) {
             dims[k] = other.extent(k);
             lbs[k] = other.lbound(k);
         }
-        _resize_impl(dims, static_cast<int>(Rank));
-        for (int k = 0; k < Rank; ++k) set_lbound(k, static_cast<int>(lbs[k]));
+        _resize_impl(dims, _r);
+        for (int k = 0; k < _r && k < f2c_max_rank; ++k) set_lbound(k, static_cast<int>(lbs[k]));
     }
 
 public:
@@ -3204,18 +3240,19 @@ public:
     // cannot share this test.
     template <typename Src>
     void _realloc_like(const Src& other) {
-        bool same = _data_ptr() != nullptr;
-        for (int k = 0; same && k < Rank; ++k)
+        const int _r = Rank > 0 ? Rank : _src_rank_impl(other, 0);
+        bool same = _data_ptr() != nullptr && (Rank > 0 || rank() == _r);
+        for (int k = 0; same && k < _r; ++k)
             same = _extent(k) == other.extent(k);
         if (same) return;
-        ptrdiff_t dims[Rank];
-        ptrdiff_t lbs[Rank];
-        for (int k = 0; k < Rank; ++k) {
+        ptrdiff_t dims[f2c_max_rank]{};
+        ptrdiff_t lbs[f2c_max_rank]{};
+        for (int k = 0; k < _r && k < f2c_max_rank; ++k) {
             dims[k] = other.extent(k);
             lbs[k] = other.lbound(k);
         }
-        _resize_impl(dims, static_cast<int>(Rank));
-        for (int k = 0; k < Rank; ++k) set_lbound(k, static_cast<int>(lbs[k]));
+        _resize_impl(dims, _r);
+        for (int k = 0; k < _r && k < f2c_max_rank; ++k) set_lbound(k, static_cast<int>(lbs[k]));
     }
 
     // Pair of _resize_impl's element construction: destroy every element
@@ -3967,6 +4004,12 @@ template <typename R = f2c_i4, int Rank>
 inline R len(const fortran_array<fstring_dyn, Rank>& d) {
     if (d.size() <= 0) return static_cast<R>(d.elem_len_bytes());
     return static_cast<R>(d.base()[0].len());
+}
+
+template <typename R = f2c_i4, typename SV,
+          std::enable_if_t<std::decay_t<SV>::_f2c_is_descriptor_slice, int> = 0>
+inline R len(const SV& s) {
+    return static_cast<R>(s.char_elem_len());
 }
 
 // ── Unary minus over a native-Fortran array descriptor ──

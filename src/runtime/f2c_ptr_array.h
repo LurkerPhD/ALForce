@@ -248,6 +248,7 @@ struct ptr_array {
     // descriptor of {1200, 0}).  ``ndim_ == 0`` means "shape not recorded" and
     // falls back to the flat rank-1 answer, so nothing else changes.
     int ndim_ = 0;
+    int decl_rank_ = 1;
     int ext_[7] = {0, 0, 0, 0, 0, 0, 0};
     // ── Per-dimension ELEMENT STEPS of a strided association ──────
     // A pointer may designate a section whose elements are not adjacent in
@@ -659,6 +660,47 @@ struct ptr_array {
     template<typename A1, typename A2>
     f2c::arrs_section<T, 3> operator()(A1 x1, A2 x2,
                                        std::initializer_list<int> x3) const;
+    template<typename A1, typename A2,
+             std::enable_if_t<
+                 (std::is_integral_v<std::decay_t<A1>>
+                  || std::is_same_v<std::decay_t<A1>, all_bound>
+                  || std::is_same_v<std::decay_t<A1>, upto_bound>
+                  || std::is_same_v<std::decay_t<A1>, from_bound>)
+                 && (std::is_integral_v<std::decay_t<A2>>
+                     || std::is_same_v<std::decay_t<A2>, all_bound>
+                     || std::is_same_v<std::decay_t<A2>, upto_bound>
+                     || std::is_same_v<std::decay_t<A2>, from_bound>)
+                 && (std::is_same_v<std::decay_t<A1>, all_bound>
+                     || std::is_same_v<std::decay_t<A1>, upto_bound>
+                     || std::is_same_v<std::decay_t<A1>, from_bound>
+                     || std::is_same_v<std::decay_t<A2>, all_bound>
+                     || std::is_same_v<std::decay_t<A2>, upto_bound>
+                     || std::is_same_v<std::decay_t<A2>, from_bound>), int> = 0>
+    f2c::arrs_section<T, 2> operator()(A1 x1, A2 x2) const;
+    template<typename A1, typename A2, typename A3,
+             std::enable_if_t<
+                 (std::is_integral_v<std::decay_t<A1>>
+                  || std::is_same_v<std::decay_t<A1>, all_bound>
+                  || std::is_same_v<std::decay_t<A1>, upto_bound>
+                  || std::is_same_v<std::decay_t<A1>, from_bound>)
+                 && (std::is_integral_v<std::decay_t<A2>>
+                     || std::is_same_v<std::decay_t<A2>, all_bound>
+                     || std::is_same_v<std::decay_t<A2>, upto_bound>
+                     || std::is_same_v<std::decay_t<A2>, from_bound>)
+                 && (std::is_integral_v<std::decay_t<A3>>
+                     || std::is_same_v<std::decay_t<A3>, all_bound>
+                     || std::is_same_v<std::decay_t<A3>, upto_bound>
+                     || std::is_same_v<std::decay_t<A3>, from_bound>)
+                 && (std::is_same_v<std::decay_t<A1>, all_bound>
+                     || std::is_same_v<std::decay_t<A1>, upto_bound>
+                     || std::is_same_v<std::decay_t<A1>, from_bound>
+                     || std::is_same_v<std::decay_t<A2>, all_bound>
+                     || std::is_same_v<std::decay_t<A2>, upto_bound>
+                     || std::is_same_v<std::decay_t<A2>, from_bound>
+                     || std::is_same_v<std::decay_t<A3>, all_bound>
+                     || std::is_same_v<std::decay_t<A3>, upto_bound>
+                     || std::is_same_v<std::decay_t<A3>, from_bound>), int> = 0>
+    f2c::arrs_section<T, 3> operator()(A1 x1, A2 x2, A3 x3) const;
 
     // Iteration over ELEMENTS.  For a compiled-width element the pointer
     // arithmetic is the storage's own; a runtime-length association packs its
@@ -1246,10 +1288,20 @@ struct ptr_array {
     // part_ref.h (where the view is complete) — the same arrangement
     // ``to_arr`` uses.  Enabled only for a component of this element type, so
     // it cannot capture a projection of some other type.
+    template <typename Elem, typename = void>
+    struct _part_elem_has_char_window : std::false_type {};
+    template <typename Elem>
+    struct _part_elem_has_char_window<Elem, std::void_t<
+        decltype(std::declval<const Elem&>().data()),
+        decltype(std::declval<const Elem&>().capacity())>> : std::true_type {};
+
     template <typename Base, typename Acc,
-              typename = std::enable_if_t<std::is_same_v<std::decay_t<
+              typename Elem = std::decay_t<
                   decltype(std::declval<const part_ref_view<Base, Acc>&>()
-                               .flat_elem(0))>, T>>>
+                               .flat_elem(0))>,
+              typename = std::enable_if_t<
+                  std::is_same_v<Elem, T>
+                  || (_ptr_is_packed_char_v<T> && _part_elem_has_char_window<Elem>::value)>>
     void bind_to(const part_ref_view<Base, Acc>& target);
 
     // Fortran array pointer to a SUBSTRING designator over an array section
@@ -1423,8 +1475,8 @@ struct ptr_array {
         if (ndim_ > 0) return (d >= 0 && d < ndim_) ? ext_[d] : 0;
         return d == 0 ? static_cast<int>(size_) : 0;
     }
-    // The rank this association has, when it was recorded (0 = flat).
-    int rank() const { return ndim_; }
+    // The rank this association has, or the declared rank when disassociated.
+    int rank() const { return ndim_ > 0 ? ndim_ : decl_rank_; }
     // Record the shape an association gives the pointer.  F2018 9.7.1.2: a
     // pointer's bounds ARE its target's bounds, so a rank-N target states N
     // extents and the container stops answering "rank 1".

@@ -2537,6 +2537,24 @@ struct arr {
         const T& flat_elem(int i) const { return _at(i); }
         template<typename I, std::enable_if_t<std::is_integral_v<std::decay_t<I>>, int> = 0>
         T& operator()(I i) const { return _at(static_cast<int>(i) - 1); }
+        slice_proxy operator()(all_bound) const { return *this; }
+        slice_proxy operator()(std::initializer_list<int> il) const {
+            int lo = 1, hi = 0, step = 1;
+            auto it = il.begin();
+            if (it != il.end()) lo = *it++;
+            if (it != il.end()) hi = *it++;
+            else hi = lo;
+            if (it != il.end()) step = *it;
+            if (lo == sec_elided) lo = step < 0 ? _count : 1;
+            if (hi == sec_elided) hi = step < 0 ? 1 : _count;
+            int cnt = 0;
+            if (step > 0 && hi >= lo) cnt = (hi - lo) / step + 1;
+            else if (step < 0 && lo >= hi) cnt = (lo - hi) / (-step) + 1;
+            if (cnt < 0) cnt = 0;
+            if (lo < 1) lo = 1;
+            T* start = cnt > 0 ? (_start + (lo - 1) * _stride) : _start;
+            return slice_proxy(start, cnt, _stride * step);
+        }
     };
 
     // ── slice_proxy arithmetic operators (return arr<T,1>) ──
@@ -6847,6 +6865,53 @@ template<typename T>
 template<typename A1, typename A2>
 inline arrs_section<T, 3> ptr_array<T>::operator()(
         A1 x1, A2 x2, std::initializer_list<int> x3) const {
+    return _ptr_array_sec<T, 3>(*this, x1, x2, x3);
+}
+template<typename T>
+template<typename A1, typename A2,
+         std::enable_if_t<
+             (std::is_integral_v<std::decay_t<A1>>
+              || std::is_same_v<std::decay_t<A1>, all_bound>
+              || std::is_same_v<std::decay_t<A1>, upto_bound>
+              || std::is_same_v<std::decay_t<A1>, from_bound>)
+             && (std::is_integral_v<std::decay_t<A2>>
+                 || std::is_same_v<std::decay_t<A2>, all_bound>
+                 || std::is_same_v<std::decay_t<A2>, upto_bound>
+                 || std::is_same_v<std::decay_t<A2>, from_bound>)
+             && (std::is_same_v<std::decay_t<A1>, all_bound>
+                 || std::is_same_v<std::decay_t<A1>, upto_bound>
+                 || std::is_same_v<std::decay_t<A1>, from_bound>
+                 || std::is_same_v<std::decay_t<A2>, all_bound>
+                 || std::is_same_v<std::decay_t<A2>, upto_bound>
+                 || std::is_same_v<std::decay_t<A2>, from_bound>), int>>
+inline arrs_section<T, 2> ptr_array<T>::operator()(A1 x1, A2 x2) const {
+    return _ptr_array_sec<T, 2>(*this, x1, x2);
+}
+template<typename T>
+template<typename A1, typename A2, typename A3,
+         std::enable_if_t<
+             (std::is_integral_v<std::decay_t<A1>>
+              || std::is_same_v<std::decay_t<A1>, all_bound>
+              || std::is_same_v<std::decay_t<A1>, upto_bound>
+              || std::is_same_v<std::decay_t<A1>, from_bound>)
+             && (std::is_integral_v<std::decay_t<A2>>
+                 || std::is_same_v<std::decay_t<A2>, all_bound>
+                 || std::is_same_v<std::decay_t<A2>, upto_bound>
+                 || std::is_same_v<std::decay_t<A2>, from_bound>)
+             && (std::is_integral_v<std::decay_t<A3>>
+                 || std::is_same_v<std::decay_t<A3>, all_bound>
+                 || std::is_same_v<std::decay_t<A3>, upto_bound>
+                 || std::is_same_v<std::decay_t<A3>, from_bound>)
+             && (std::is_same_v<std::decay_t<A1>, all_bound>
+                 || std::is_same_v<std::decay_t<A1>, upto_bound>
+                 || std::is_same_v<std::decay_t<A1>, from_bound>
+                 || std::is_same_v<std::decay_t<A2>, all_bound>
+                 || std::is_same_v<std::decay_t<A2>, upto_bound>
+                 || std::is_same_v<std::decay_t<A2>, from_bound>
+                 || std::is_same_v<std::decay_t<A3>, all_bound>
+                 || std::is_same_v<std::decay_t<A3>, upto_bound>
+                 || std::is_same_v<std::decay_t<A3>, from_bound>), int>>
+inline arrs_section<T, 3> ptr_array<T>::operator()(A1 x1, A2 x2, A3 x3) const {
     return _ptr_array_sec<T, 3>(*this, x1, x2, x3);
 }
 

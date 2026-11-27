@@ -262,9 +262,20 @@ def _lower_literal_node(
         return CppLiteral(value=_format_real_value(raw_value, width), lit_type="DOUBLE")
 
     if lit_type in ("CHARACTER", "STRING"):
+        from src.type_mapping import character_literal_payload
+
         cpp_value = literal_to_cpp("CHARACTER", raw_value)
         if cpp_value is None:
             raise ValueError(f"cannot lower CHARACTER literal value {raw_value!r}")
+        payload = character_literal_payload(raw_value)
+        if payload is None:
+            payload = str(raw_value)
+        if "\x00" in payload:
+            return CppFunctionCall(
+                name="std::string",
+                args=[CppStringLiteral(value=cpp_value), CppLiteral(value=str(len(payload)))],
+                is_intrinsic=True,
+            )
         return CppStringLiteral(value=cpp_value)
 
     if lit_type == "REAL":
@@ -620,6 +631,12 @@ def lower_bound_expr(
         if op == "+" and expr_rank_in_domain(program, op_child.node_id) > 0:
             return CppParenExpr(inner=inner) if source_scalar_bool(syntax, "parenthesized", False) else inner
         res: CppExpression = CppUnaryOp(op=cpp_op, operand=inner)
+        if op in ("+", "-") and expr_rank_in_domain(program, node_id) == 0:
+            res_u_t = expr_type_in_domain(program, node_id)
+            if isinstance(res_u_t, IntrinsicTypeExpr) and res_u_t.category is IntrinsicCategory.INTEGER:
+                u_kw = explicit_kind_width(res_u_t) or int_width
+                if u_kw in (1, 2):
+                    res = CppStaticCast(target_type=default_int_type_name(u_kw), inner=res)
         if source_scalar_bool(syntax, "parenthesized", False):
             return CppParenExpr(inner=res)
         return res
@@ -740,6 +757,12 @@ def lower_bound_expr(
                 )
             else:
                 res_b = CppBinaryOp(left=left, op=_BINARY_OP_MAP[op], right=right)
+        if op in ("+", "-", "*", "/") and expr_rank_in_domain(program, node_id) == 0:
+            res_b_t = expr_type_in_domain(program, node_id)
+            if isinstance(res_b_t, IntrinsicTypeExpr) and res_b_t.category is IntrinsicCategory.INTEGER:
+                b_kw = explicit_kind_width(res_b_t) or int_width
+                if b_kw in (1, 2):
+                    res_b = CppStaticCast(target_type=default_int_type_name(b_kw), inner=res_b)
         if source_scalar_bool(syntax, "parenthesized", False):
             return CppParenExpr(inner=res_b)
         return res_b
@@ -803,7 +826,7 @@ def lower_bound_expr(
                 if is_lhs:
                     return CppLiteral(value=f"reinterpret_cast<{real_t}*>(&({tgt_expr.render()}))[{idx_slot}]")
                 return CppFunctionCall(
-                    name="std::real" if member_name == "re" else "std::imag",
+                    name=runtime_name("REAL" if member_name == "re" else "AIMAG"),
                     args=[tgt_expr],
                     is_intrinsic=True,
                 )
@@ -1059,18 +1082,31 @@ def lower_bound_expr(
             )
         )
         if tgt_rank > 0:
+            acc_captures: list[str] = []
+            acc_indices: list[CppExpression] = []
+            if use_indices and not has_slice:
+                for idx_i, idx_e in enumerate(use_indices):
+                    if isinstance(idx_e, (CppLiteral, CppVariableRef)):
+                        acc_indices.append(idx_e)
+                    else:
+                        cap_name = f"_f2c_pidx_{idx_i}"
+                        acc_captures.append(f"{cap_name} = {idx_e.render()}")
+                        acc_indices.append(CppVariableRef(name=cap_name))
+            else:
+                acc_indices = list(use_indices)
             elem_target: CppExpression = CppVariableRef(name="_e")
             if parent_chain and comp is not None:
                 for p_step in parent_chain:
                     elem_target = CppMemberAccess(target=elem_target, member=p_step)
-                acc_node = CppMemberAccess(target=elem_target, member=cpp_member, indices=use_indices)
+                acc_node = CppMemberAccess(target=elem_target, member=cpp_member, indices=acc_indices)
             elif parent_chain and len(parent_chain) > 1:
                 for p_step in parent_chain[:-1]:
                     elem_target = CppMemberAccess(target=elem_target, member=p_step)
-                acc_node = CppMemberAccess(target=elem_target, member=parent_chain[-1], indices=use_indices)
+                acc_node = CppMemberAccess(target=elem_target, member=parent_chain[-1], indices=acc_indices)
             else:
-                acc_node = CppMemberAccess(target=elem_target, member=cpp_member, indices=use_indices)
-            acc = f"[&](auto& _e) -> decltype(auto) {{ return ({acc_node.render()}); }}"
+                acc_node = CppMemberAccess(target=elem_target, member=cpp_member, indices=acc_indices)
+            cap_clause = f"[&, {', '.join(acc_captures)}]" if acc_captures else "[&]"
+            acc = f"{cap_clause}(auto& _e) -> decltype(auto) {{ return ({acc_node.render()}); }}"
             res_m: CppExpression = CppFunctionCall(name=runtime_name("PART_REF"), args=[tgt_expr, CppLiteral(value=acc)], is_intrinsic=True)
         elif has_vector and arr_parts is not None:
             from src.lowering.bound_array import cast_to_c_int_if_wide

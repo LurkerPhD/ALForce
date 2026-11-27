@@ -495,6 +495,154 @@ def source_field(node: SourceNode, field_name: str) -> tuple[SourceSyntaxValue, 
     return () if name_match is None else name_match
 
 
+def is_assignment_shaped_data_stmt(node: SourceNode) -> bool:
+    """Return True when a ``DataStmt`` node encodes an executable assignment misparsed as DATA."""
+    tgt_items = source_field(node, "targets")
+    val_items = source_field(node, "values")
+    return (
+        len(tgt_items) == 3
+        and isinstance(tgt_items[0], SourceChild)
+        and isinstance(tgt_items[1], NoSourceValue)
+        and isinstance(tgt_items[2], SourceChild)
+        and not val_items
+    )
+
+
+def extract_io_stmt_keyword_specs(
+    builder: SemanticBuilder,
+    node: SourceNode,
+    keys: frozenset[str] = frozenset({
+        "ACTION", "POSITION", "DELIM", "SIGN", "PAD", "BLANK", "DECIMAL",
+    }),
+) -> dict[str, tuple[bool, str]]:
+    """Recover keyword I/O specifiers from *node*'s logical statement tokens."""
+    from bisect import bisect_right
+    from src.hir.source_model import SourceTextEvent
+
+    fid = node.origin.file_id
+    anchor = node.origin.source_span.start_line
+    if anchor <= 0:
+        return {}
+    items: list[tuple[int, int, tuple[Any, ...]]] = []
+    for sp in builder.source_programs():
+        for sf in sp.files:
+            if sf.file_id != fid:
+                continue
+            for ev in sf.events:
+                tev = ev if isinstance(ev, SourceTextEvent) else getattr(ev, "payload", None)
+                if isinstance(tev, SourceTextEvent):
+                    sp_ev = ev.origin.source_span
+                    items.append((sp_ev.start_line, sp_ev.end_line, tev.tokens))
+    if not items:
+        return {}
+    items.sort(key=lambda it: (it[0], it[1]))
+    starts = [it[0] for it in items]
+    pos = bisect_right(starts, anchor) - 1
+    if pos < 0:
+        return {}
+
+    _IO_HEADS = frozenset({"OPEN", "CLOSE", "READ", "WRITE", "INQUIRE"})
+
+    def _ev_raw_toks(idx: int) -> list[tuple[str, int]]:
+        return [
+            (t.spelling.strip(), int(t.origin.source_span.start_column))
+            for t in items[idx][2]
+            if t.spelling.strip()
+        ]
+
+    # Walk backward if anchor landed on a continuation line.
+    head_idx = pos
+    for back in range(pos, max(-1, pos - 25), -1):
+        rtoks = _ev_raw_toks(back)
+        if not rtoks:
+            continue
+        is_cont = (rtoks[0][0] == "&") or (rtoks[0][1] == 6 and rtoks[0][0] in ("*", "&", "+"))
+        if is_cont:
+            head_idx = back
+            continue
+        head_tok = rtoks[1][0] if (rtoks[0][0].isdigit() and len(rtoks) > 1) else rtoks[0][0]
+        if head_tok.upper() in _IO_HEADS or back == pos:
+            head_idx = back
+            break
+        if back < pos:
+            break
+
+    # Walk forward assembling tokens across continuations while parentheses balance.
+    combined: list[str] = []
+    depth = 0
+    seen_open_paren = False
+    for fwd in range(head_idx, min(len(items), head_idx + 25)):
+        rtoks = _ev_raw_toks(fwd)
+        if not rtoks:
+            continue
+        if fwd > head_idx:
+            is_cont = (rtoks[0][0] == "&") or (rtoks[0][1] == 6 and rtoks[0][0] in ("*", "&", "+"))
+            if is_cont:
+                rtoks = rtoks[1:]
+            elif not seen_open_paren or depth <= 0:
+                break
+        if rtoks and rtoks[-1][0] == "&":
+            rtoks = rtoks[:-1]
+        for tok_s, _col in rtoks:
+            if tok_s == ";" and depth == 0:
+                break
+            combined.append(tok_s)
+            if tok_s == "(":
+                depth += 1
+                seen_open_paren = True
+            elif tok_s == ")":
+                depth = max(0, depth - 1)
+        if seen_open_paren and depth == 0:
+            break
+
+    open_idx = -1
+    for i, t in enumerate(combined):
+        if t.upper() in _IO_HEADS and i + 1 < len(combined) and combined[i + 1] == "(":
+            open_idx = i + 1
+            break
+    if open_idx < 0:
+        return {}
+
+    args_toks: list[list[str]] = []
+    cur: list[str] = []
+    pdepth = 0
+    for t in combined[open_idx:]:
+        if t == "(":
+            pdepth += 1
+            if pdepth == 1:
+                continue
+        elif t == ")":
+            pdepth -= 1
+            if pdepth == 0:
+                if cur:
+                    args_toks.append(cur)
+                break
+        elif t == "," and pdepth == 1:
+            if cur:
+                args_toks.append(cur)
+                cur = []
+            continue
+        if pdepth >= 1:
+            cur.append(t)
+
+    out: dict[str, tuple[bool, str]] = {}
+    for part in args_toks:
+        if len(part) >= 3 and part[1] == "=" and part[0].upper() in keys:
+            k_low = part[0].lower()
+            val_part = part[2:]
+            if len(val_part) == 1:
+                vs = val_part[0]
+                if len(vs) >= 2 and vs[0] == "'" and vs[-1] == "'":
+                    inner = vs[1:-1].replace("''", "'").replace("\\", "\\\\").replace('"', '\\"')
+                    out[k_low] = (True, inner)
+                elif len(vs) >= 2 and vs[0] == '"' and vs[-1] == '"':
+                    inner = vs[1:-1].replace('""', '"').replace("\\", "\\\\").replace('"', '\\"')
+                    out[k_low] = (True, inner)
+                elif vs.isidentifier():
+                    out[k_low] = (False, vs.lower())
+    return out
+
+
 def source_single_field(node: SourceNode, field_name: str) -> SourceSyntaxValue:
     """Return the single value for a field on a SourceNode, or NoSourceValue."""
     items = source_field(node, field_name)
@@ -1229,6 +1377,7 @@ class CollectedImplicitRule:
     kind_or_len: int
     length_name: str = ""
     length_inquiry: bool = False
+    length_expr_node: NodeID | None = None
     origin: OriginID | None = None
 
 
@@ -1775,6 +1924,15 @@ class SemanticBuilder:
     _derived_types_by_entity: dict[EntityID, CollectedDerivedTypeRecord] = field(default_factory=dict)
     _external_file_ids: set[FileID] = field(default_factory=set)
     _file_compile_options: dict[FileID, FileCompileOptions] = field(default_factory=dict)
+    _construct_headers: dict[NodeID, Any] = field(default_factory=dict)
+
+    def set_construct_header(self, node_id: NodeID, header: Any) -> None:
+        self._require_open_write()
+        self._construct_headers[node_id] = header
+
+    def construct_headers(self) -> tuple[tuple[NodeID, Any], ...]:
+        self._require_open_read()
+        return tuple(self._construct_headers.items())
 
     def set_external_file_ids(self, file_ids: frozenset[FileID] | set[FileID]) -> None:
         self._external_file_ids = set(file_ids)
@@ -2171,6 +2329,95 @@ class SemanticBuilder:
     def namelist_records_for_scope(self, scope_id: ScopeID) -> tuple[CollectedNamelistRecord, ...]:
         self._require_open_read()
         return tuple(r for r in self._namelist_records if r.scope_id == scope_id)
+
+    def visible_namelist_records(
+        self, scope_id: ScopeID, group_name: str = ""
+    ) -> tuple[CollectedNamelistRecord, ...]:
+        """Return NAMELIST records visible in *scope_id* (local, USE-imported, and host ancestors)."""
+        self._require_open_read()
+        target_group = group_name.strip().lower()
+        units_by_name: dict[str, CollectedUnitRecord] = {}
+        for u in self._units:
+            if u.unit_kind in ("Module", "Submodule") and u.name:
+                units_by_name.setdefault(u.name.lower(), u)
+
+        out: list[CollectedNamelistRecord] = []
+        claimed_groups: set[str] = set()
+        cur: ScopeID | None = scope_id
+        visited: set[ScopeID] = set()
+        while cur is not None and cur not in visited:
+            visited.add(cur)
+            scope_locals: dict[str, list[CollectedNamelistRecord]] = {}
+            for rec in self._namelist_records:
+                if rec.scope_id != cur:
+                    continue
+                if target_group and rec.group_name != target_group:
+                    continue
+                if rec.group_name in claimed_groups:
+                    continue
+                scope_locals.setdefault(rec.group_name, []).append(rec)
+            for gname, recs in scope_locals.items():
+                out.extend(recs)
+                claimed_groups.add(gname)
+
+            scope_imported: dict[str, list[CollectedNamelistRecord]] = {}
+            for use_rec in self._use_records.get(cur, ()):
+                mod_u = units_by_name.get(use_rec.module_name.lower())
+                if mod_u is None:
+                    continue
+                mod_scope = mod_u.unit_scope
+                # Respect PRIVATE visibility inside the exporting module when stated.
+                default_private = False
+                explicit_pub: set[str] = set()
+                explicit_priv: set[str] = set()
+                for acc in self._accessibility_records.get(mod_scope, ()):
+                    if not acc.names:
+                        default_private = acc.kind == "PRIVATE"
+                    elif acc.kind == "PUBLIC":
+                        explicit_pub.update(acc.names)
+                    elif acc.kind == "PRIVATE":
+                        explicit_priv.update(acc.names)
+
+                rename_pairs = getattr(use_rec, "rename_pairs", ()) or ()
+                by_remote: dict[str, list[str]] = {}
+                for local_n, remote_n in rename_pairs:
+                    by_remote.setdefault(remote_n, []).append(local_n)
+                only_flag = bool(getattr(use_rec, "only_flag", False))
+
+                for rec in self._namelist_records:
+                    if rec.scope_id != mod_scope:
+                        continue
+                    rname = rec.group_name
+                    if rname in explicit_priv or (default_private and rname not in explicit_pub):
+                        continue
+                    if only_flag:
+                        local_aliases = by_remote.get(rname, ())
+                    else:
+                        local_aliases = by_remote.get(rname, [rname])
+                    for alias in local_aliases:
+                        if target_group and alias != target_group:
+                            continue
+                        if alias in claimed_groups:
+                            continue
+                        eff_rec = (
+                            rec
+                            if alias == rname
+                            else CollectedNamelistRecord(
+                                scope_id=rec.scope_id,
+                                node_id=rec.node_id,
+                                group_name=alias,
+                                member_names=rec.member_names,
+                                guard=rec.guard,
+                                origin=rec.origin,
+                            )
+                        )
+                        scope_imported.setdefault(alias, []).append(eff_rec)
+            for gname, recs in scope_imported.items():
+                out.extend(recs)
+                claimed_groups.add(gname)
+
+            cur = self.parent_scope_of(cur)
+        return tuple(out)
 
     def set_solved_data_actions(
         self, entity_id: EntityID, actions: tuple[GuardedValue[StorageAction], ...]
@@ -2891,6 +3138,7 @@ class SemanticBuilder:
 
             return _eff_kw(act_t) == _eff_kw(dum_t)
 
+        elem_fallback: tuple[str, CollectedUnitRecord | None, CollectedInterfaceProcedure | None] | None = None
         for sp_name, u_rec, i_proc, e_rec in candidates:
             if u_rec is not None:
                 if is_subroutine and u_rec.unit_kind == "Function":
@@ -3018,8 +3266,11 @@ class SemanticBuilder:
                 continue
             if any(dn not in matched and not d_opt.get(dn, False) for dn in dnames):
                 continue
-            return (sp_name, u_rec, i_proc)
-        return None
+            if not is_elem:
+                return (sp_name, u_rec, i_proc)
+            if elem_fallback is None:
+                elem_fallback = (sp_name, u_rec, i_proc)
+        return elem_fallback
 
     def module_export_guard(self, mod_scope: ScopeID, name: str) -> GuardID:
         self._require_open_read()

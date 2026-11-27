@@ -12,6 +12,7 @@ from src.hir.semantic_builder import (
     CollectedCallRecord,
     SemanticBuilder,
     StageToken,
+    is_assignment_shaped_data_stmt,
     source_array_subscripts,
     source_decl_dimensions,
     source_field,
@@ -348,6 +349,13 @@ _SUPPORTED_INTRINSIC_FUNCTIONS = frozenset({
     "ALLOCATED",
     "ASSOCIATED",
     "NULL",
+    "FGETC",
+    "FPUTC",
+    "FTELL",
+    "UNLINK",
+    "FSEEK",
+    "ETIME",
+    "SECOND",
 })
 _SUPPORTED_INTRINSIC_SUBROUTINES = frozenset({
     "ETIME",
@@ -368,10 +376,20 @@ _SUPPORTED_INTRINSIC_SUBROUTINES = frozenset({
     "GETENV",
     "GET_ENVIRONMENT_VARIABLE",
     "GETARG",
+    "GET_COMMAND",
     "GET_COMMAND_ARGUMENT",
+    "EXECUTE_COMMAND_LINE",
     "EXIT",
     "MOVE_ALLOC",
     "FREE",
+    "FGETC",
+    "FPUTC",
+    "FTELL",
+    "UNLINK",
+    "FSEEK",
+    "SLEEP",
+    "SYSTEM",
+    "PERROR",
 })
 
 
@@ -475,10 +493,10 @@ def _collect_designators_in_node(
                 if isinstance(item, SourceChild) and builder.has_source_node(item.node_id):
                     anode = builder.source_node(item.node_id)
                     aname = source_scalar_str(anode, "name").strip().lower()
-                    if aname:
-                        assoc_names.add(aname)
                     tgt_f = source_single_field(anode, "target")
                     if isinstance(tgt_f, SourceChild):
+                        if aname:
+                            assoc_names.add(aname)
                         _collect_designators_in_node(
                             builder, tgt_f.node_id, dc, out, seen,
                             known_names=known_names, local_vars=local_vars, in_array_ctor=in_array_ctor,
@@ -736,6 +754,17 @@ def _collect_designators_in_node(
         if tag == "Format":
             return
         if tag == "DataStmt":
+            if is_assignment_shaped_data_stmt(node):
+                tgt_items_d = source_field(node, "targets")
+                _collect_designators_in_node(
+                    builder, tgt_items_d[0].node_id, dc, out, seen,  # type: ignore[union-attr]
+                    known_names=known_names, local_vars=local_vars, in_array_ctor=False,
+                )
+                _collect_designators_in_node(
+                    builder, tgt_items_d[2].node_id, dc, out, seen,  # type: ignore[union-attr]
+                    known_names=known_names, local_vars=local_vars, in_array_ctor=False,
+                )
+                return
             from src.hir.semantic_builder import source_implied_do_all_parts as _sidap
             def _walk_data_tgt(tid: NodeID, active_locals: frozenset[str]) -> None:
                 tn = builder.source_node(tid)
@@ -813,36 +842,6 @@ def _collect_designators_in_node(
             alternate_var = source_scalar_str(node, "alternate_var").strip()
             if alternate_var and alternate_var.lower() not in local_vars:
                 out.append((node_id, alternate_var))
-        if node.kind is SourceNodeKind.IO_STATEMENT:
-            _IO_VAR_SPEC_KEYS = (
-                "iostat_var", "iomsg_var", "size_out_var", "exist_var", "opened_var",
-                "name_var", "named_var", "sequential_var", "direct_var", "number_var",
-                "access_var", "blank_var", "recl_var", "nextrec_var", "formatted_var",
-                "form_var", "pos_var", "size_var", "action_var", "position_var",
-                "delim_var", "pad_var", "unformatted_var", "stream_var",
-            )
-            for spec_k in _IO_VAR_SPEC_KEYS:
-                sv_str = source_scalar_str(node, spec_k).strip()
-                if sv_str and sv_str.isidentifier() and sv_str.lower() not in local_vars:
-                    out.append((node_id, sv_str))
-            for fld in node.fields:
-                for sub in fld.items:
-                    if isinstance(sub, SourceMappingValue):
-                        for me in sub.entries:
-                            if me.key == "newunit" and isinstance(me.value, SourceScalarValue) and isinstance(me.value.value, str):
-                                nu = me.value.value.strip()
-                                if nu and nu.isidentifier() and nu.lower() not in local_vars:
-                                    out.append((node_id, nu))
-                            elif isinstance(me.value, SourceChild):
-                                _collect_designators_in_node(
-                                    builder, me.value.node_id, dc, out, seen,
-                                    known_names=known_names, local_vars=local_vars, in_array_ctor=False,
-                                )
-            _walk_source_fields(
-                builder, node, dc, out, seen,
-                known_names=known_names, local_vars=local_vars, in_array_ctor=False,
-            )
-            return
         if tag not in _SUPPORTED_EXEC_STATEMENTS:
             if "Call" in tag or tag in ("ExternalStmt", "IntrinsicStmt", "EntryStmt"):
                 family = "R5"
@@ -878,6 +877,37 @@ def _collect_designators_in_node(
             ).error
             dc.error("E_UNSUP", str(err))
             return
+
+    if node.kind is SourceNodeKind.IO_STATEMENT:
+        _IO_VAR_SPEC_KEYS = (
+            "iostat_var", "iomsg_var", "size_out_var", "exist_var", "opened_var",
+            "name_var", "named_var", "sequential_var", "direct_var", "number_var",
+            "access_var", "blank_var", "recl_var", "nextrec_var", "formatted_var",
+            "form_var", "pos_var", "size_var", "action_var", "position_var",
+            "delim_var", "pad_var", "unformatted_var", "stream_var",
+        )
+        for spec_k in _IO_VAR_SPEC_KEYS:
+            sv_str = source_scalar_str(node, spec_k).strip()
+            if sv_str and sv_str.isidentifier() and sv_str.lower() not in local_vars:
+                out.append((node_id, sv_str))
+        for fld in node.fields:
+            for sub in fld.items:
+                if isinstance(sub, SourceMappingValue):
+                    for me in sub.entries:
+                        if me.key == "newunit" and isinstance(me.value, SourceScalarValue) and isinstance(me.value.value, str):
+                            nu = me.value.value.strip()
+                            if nu and nu.isidentifier() and nu.lower() not in local_vars:
+                                out.append((node_id, nu))
+                        elif isinstance(me.value, SourceChild):
+                            _collect_designators_in_node(
+                                builder, me.value.node_id, dc, out, seen,
+                                known_names=known_names, local_vars=local_vars, in_array_ctor=False,
+                            )
+        _walk_source_fields(
+            builder, node, dc, out, seen,
+            known_names=known_names, local_vars=local_vars, in_array_ctor=False,
+        )
+        return
 
     _walk_source_fields(
         builder, node, dc, out, seen,
@@ -1364,11 +1394,13 @@ class ImplicitEntityPass(Pass):
                     for arm in arms
                 )
             }
-            none_guard = builder.implicit_none_guard(unit.unit_scope)
-            custom_rules = list(builder.implicit_rules_for_scope(unit.unit_scope))
+            local_none_guard = builder.implicit_none_guard(unit.unit_scope)
+            host_none_guard = arena.false()
+            local_rules = list(builder.implicit_rules_for_scope(unit.unit_scope))
+            custom_rules = list(local_rules)
             parent_walk = builder.parent_scope_of(unit.unit_scope)
             while parent_walk is not None:
-                none_guard = arena.or_(none_guard, builder.implicit_none_guard(parent_walk))
+                host_none_guard = arena.or_(host_none_guard, builder.implicit_none_guard(parent_walk))
                 if not custom_rules:
                     custom_rules = list(builder.implicit_rules_for_scope(parent_walk))
                 parent_walk = builder.parent_scope_of(parent_walk)
@@ -1499,7 +1531,14 @@ class ImplicitEntityPass(Pass):
                     )
                     continue
 
-                implicit_allowed = arena.and_(uncovered, arena.not_(none_guard))
+                first_char = key_name[:1]
+                local_rule_guards = [r.guard for r in local_rules if r.letter == first_char]
+                local_rule_cov = arena.or_(*local_rule_guards) if local_rule_guards else arena.false()
+                none_for_name = arena.or_(
+                    local_none_guard,
+                    arena.and_(host_none_guard, arena.not_(local_rule_cov)),
+                )
+                implicit_allowed = arena.and_(uncovered, arena.not_(none_for_name))
                 if arena.satisfiable(implicit_allowed) is Proof.NO:
                     continue
 
@@ -1519,7 +1558,6 @@ class ImplicitEntityPass(Pass):
                     builder.set_entity_name(entity_id, raw_name)
 
                 desig_origin = builder.source_node(desig_id).origin
-                first_char = key_name[:1]
                 matching_rules = [r for r in custom_rules if r.letter == first_char]
                 unit_fopts = builder.file_compile_options(unit.unit_scope.file_id)
                 ext_flag = key_name in external_call_names
@@ -1536,11 +1574,16 @@ class ImplicitEntityPass(Pass):
                         if (not is_char and rule.kind_or_len > 0)
                         else (1 if rule.var_type == "BYTE" else 0)
                     )
-                    is_assumed_char = is_char and rule.kind_or_len == -1
+                    is_assumed_char = (
+                        is_char
+                        and rule.kind_or_len == -1
+                        and not rule.length_name
+                        and rule.length_expr_node is None
+                    )
                     r_clen = (
                         rule.kind_or_len
                         if (is_char and rule.kind_or_len > 0)
-                        else (0 if is_assumed_char else (1 if (is_char and not rule.length_name) else 0))
+                        else (0 if (is_assumed_char or rule.length_name or rule.length_expr_node is not None) else (1 if is_char else 0))
                     )
                     builder.add_decl_arm(
                         CollectedDeclArm(
@@ -1560,6 +1603,7 @@ class ImplicitEntityPass(Pass):
                             char_len_value=r_clen,
                             char_len_name=rule.length_name,
                             char_len_inquiry=rule.length_inquiry,
+                            char_len_expr_node=rule.length_expr_node,
                             char_len_is_assumed=is_assumed_char,
                             is_external=ext_flag,
                         )
@@ -1619,7 +1663,14 @@ class ImplicitEntityPass(Pass):
                             initializer_node=None, is_optional=False, is_value=False,
                             intent="", is_external=False))
                         covered_dummy = arena.or_(covered_dummy, guard)
-                    uncovered = arena.and_(sf.guard, arena.not_(covered_dummy), arena.not_(none_guard))
+                    first_char_d = dummy_name[:1]
+                    local_d_guards = [r.guard for r in local_rules if r.letter == first_char_d]
+                    local_d_cov = arena.or_(*local_d_guards) if local_d_guards else arena.false()
+                    none_for_dummy = arena.or_(
+                        local_none_guard,
+                        arena.and_(host_none_guard, arena.not_(local_d_cov)),
+                    )
+                    uncovered = arena.and_(sf.guard, arena.not_(covered_dummy), arena.not_(none_for_dummy))
                     for rule in custom_rules:
                         if rule.letter != dummy_name[:1]:
                             continue
@@ -1637,7 +1688,7 @@ class ImplicitEntityPass(Pass):
                             char_len_name=rule.length_name, char_len_inquiry=rule.length_inquiry,
                             char_len_is_assumed=is_assumed_sf_c))
                         covered_dummy = arena.or_(covered_dummy, active)
-                    remaining = arena.and_(sf.guard, arena.not_(covered_dummy), arena.not_(none_guard))
+                    remaining = arena.and_(sf.guard, arena.not_(covered_dummy), arena.not_(none_for_dummy))
                     if arena.satisfiable(remaining) is not Proof.NO:
                         sf_fopts = builder.file_compile_options(unit.unit_scope.file_id)
                         var_type, width = _default_implicit_type(
@@ -1646,7 +1697,7 @@ class ImplicitEntityPass(Pass):
                         builder.add_decl_arm(CollectedDeclArm(
                             dummy_entity, dummy_entity.scope, dummy_name, remaining, var_type,
                             width, "", None, "", False, None, dummy_id, sf.origin))
-                    missing = arena.and_(sf.guard, arena.not_(covered_dummy), none_guard)
+                    missing = arena.and_(sf.guard, arena.not_(covered_dummy), none_for_dummy)
                     if arena.satisfiable(missing) is not Proof.NO:
                         dc.error("E_UNBOUND", f"statement-function dummy '{dummy_name}' has no type")
                     else:

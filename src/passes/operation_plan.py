@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import re
 from typing import Any
 
 from src.abi.target import AbiTarget, DEFAULT_TARGET
@@ -11,12 +12,14 @@ from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import (
     CellKey,
     CollectedInterfaceProcedure,
+    CollectedInterfaceRecord,
     SemanticBuilder,
     StageToken,
     WritePlanRecord,
     flatten_io_group_node_ids,
     interface_type_str_to_expr,
     make_guarded_value,
+    normalize_derived_type_spelling,
     source_actual_nodes,
     source_actual_variants,
     source_array_subscripts,
@@ -58,6 +61,7 @@ from src.hir.semantic_values import (
     PlanID,
     Role,
     TypeExpr,
+    TypeID,
     UnlimitedPolymorphicTypeExpr,
 )
 from src.hir.semantic_plans import (
@@ -73,6 +77,7 @@ from src.hir.semantic_plans import (
     CallVariant,
     ConversionKind,
     DispatchKind,
+    DtioItemPlan,
     ExternalContract,
     FallbackSlotBudget,
     FormalSlot,
@@ -83,9 +88,11 @@ from src.hir.semantic_plans import (
     IntrinsicCallVariant,
     LinkageKind,
     NoDataConstValue,
+    NoDtioProcedure,
     NoDummyEntity,
     NoFallbackBudget,
     NoHiddenSource,
+    NoIOEntity,
     NoKnownProcedure,
     NoOptionalSource,
     NoPassedObject,
@@ -855,8 +862,9 @@ class OperationPlanPass(Pass):
                 elif _stag == "AssociateConstruct":
                     for _ai in source_field(_sn, "associations"):
                         if isinstance(_ai, SourceChild) and builder.has_source_node(_ai.node_id):
-                            _an = source_scalar_str(builder.source_node(_ai.node_id), "name").strip().lower()
-                            if _an:
+                            _anode_op = builder.source_node(_ai.node_id)
+                            _an = source_scalar_str(_anode_op, "name").strip().lower()
+                            if _an and isinstance(source_single_field(_anode_op, "target"), SourceChild):
                                 construct_assoc_names_by_origin.setdefault(_sn.node_id.origin.file_id, set()).add(_an)
                 for _fld in _sn.fields:
                     for _it in _fld.items:
@@ -908,6 +916,22 @@ class OperationPlanPass(Pass):
                 and builder.find_interface_proc(call.scope_id, call.callee_name) is None
             ):
                 continue
+            call_ref_chk = builder.ref_id_for_node(call.node_id)
+            call_bref_chk = references.get(call_ref_chk) if call_ref_chk is not None else None
+            if (
+                call_bref_chk is not None
+                and call_bref_chk.targets.cases
+                and all(
+                    rc_c.value.kind is EntityKind.DATA
+                    and not any(
+                        r_c.value.entity_kind is EntityKind.PROCEDURE or r_c.value.external
+                        for fd_c in builder.bound_declarations(rc_c.value)
+                        for r_c in fd_c.role.cases
+                    )
+                    for rc_c in call_bref_chk.targets.cases
+                )
+            ):
+                continue
             call_id = PlanID(OperationID(call.node_id, OperationKind.CALL, 0), PlanFamily.CALL)
             source = builder.source_node(call.node_id)
             actuals = source_actuals(call.node_id)
@@ -917,16 +941,42 @@ class OperationPlanPass(Pass):
             iface_proc: CollectedInterfaceProcedure | None = None
             resolved_callee = call.callee_name
             if sf_target is None:
-                actual_facts_op: list[tuple[str | None, TypeExpr | None, int]] = []
+                from src.hir.semantic_builder import ProcedureActualType
+
+                actual_facts_op: list[tuple[str | None, Any, int]] = []
                 for act_item in actuals:
                     kw_s = act_item.keyword.spelling.lower() if isinstance(act_item.keyword, ActualKeywordToken) else None
                     anodes = source_actual_nodes(act_item)
-                    f_op = builder.solved_expr(anodes[0]) if anodes else None
-                    actual_facts_op.append((
-                        kw_s,
-                        f_op.type_expr if f_op is not None else None,
-                        f_op.rank if f_op is not None else 0,
-                    ))
+                    act_nid_op = anodes[0] if anodes else None
+                    is_pa_op = isinstance(_classify_procedure_actual(act_nid_op, call.guard), ProcedureActualInfo)
+                    if not is_pa_op and act_nid_op is not None and builder.has_source_node(act_nid_op):
+                        asn_op = builder.source_node(act_nid_op)
+                        atag_op = str(asn_op.node_id.structural_path[1]) if len(asn_op.node_id.structural_path) > 1 else ""
+                        if atag_op == "Identifier":
+                            aref_op = builder.ref_id_for_node(act_nid_op)
+                            abref_op = references.get(aref_op) if aref_op is not None else None
+                            if abref_op is not None:
+                                is_pa_op = any(
+                                    arena.satisfiable(arena.and_(call.guard, tc.guard)) is not Proof.NO
+                                    and (
+                                        tc.value.kind is EntityKind.PROCEDURE
+                                        or any(
+                                            rc.value.entity_kind is EntityKind.PROCEDURE or rc.value.external
+                                            for d in builder.bound_declarations(tc.value)
+                                            for rc in d.role.cases
+                                        )
+                                    )
+                                    for tc in abref_op.targets.cases
+                                )
+                    if is_pa_op:
+                        actual_facts_op.append((kw_s, ProcedureActualType(), 0))
+                    else:
+                        f_op = builder.solved_expr(act_nid_op) if act_nid_op is not None else None
+                        actual_facts_op.append((
+                            kw_s,
+                            f_op.type_expr if f_op is not None else None,
+                            f_op.rank if f_op is not None else 0,
+                        ))
                 gen_match = builder.resolve_generic_specific(
                     call.scope_id, call.callee_name, actual_facts_op, call.is_subroutine_call, call.guard
                 )
@@ -1041,6 +1091,18 @@ class OperationPlanPass(Pass):
                 "ltime",
                 "gmtime",
                 "second",
+                "fgetc",
+                "fputc",
+                "ftell",
+                "unlink",
+                "flush",
+                "fseek",
+                "sleep",
+                "system",
+                "execute_command_line",
+                "get_command",
+                "get_command_argument",
+                "perror",
             })
             is_intr_sub = call.callee_name.lower() in _INTRINSIC_SUBROUTINES
             if not is_intr_sub and sf_target is None and procedure is None and iface_proc is None:
@@ -1658,11 +1720,23 @@ class OperationPlanPass(Pass):
                 result = NoResult()
                 if not call.is_subroutine_call:
                     has_iface_array_res = bool(iface_proc is not None and iface_proc.result_dims)
+                    has_iface_alloc = bool(iface_proc is not None and "ALLOCATABLE" in iface_proc.result_attrs)
+                    has_iface_ptr = bool(iface_proc is not None and "POINTER" in iface_proc.result_attrs)
                     caller_arms = decls_by_key.get((call.scope_id, call.callee_name), ())
                     if caller_arms and builder.bound_declarations(caller_arms[0].entity_id):
                         decl = builder.bound_declarations(caller_arms[0].entity_id)[0]
+                        c_res_alloc = has_iface_alloc or any(
+                            rc.value.allocatable and (rc.value.result or rc.value.entity_kind is not EntityKind.PROCEDURE)
+                            for rc in decl.role.cases
+                        )
+                        c_res_ptr = has_iface_ptr or any(
+                            rc.value.pointer and (rc.value.result or rc.value.entity_kind is not EntityKind.PROCEDURE)
+                            for rc in decl.role.cases
+                        )
                         result_kind = (
-                            ResultKind.ARRAY_BUFFER
+                            ResultKind.VALUE
+                            if (c_res_alloc or c_res_ptr)
+                            else ResultKind.ARRAY_BUFFER
                             if has_iface_array_res
                             else ResultKind.CHARACTER_BUFFER
                             if any(
@@ -1670,14 +1744,6 @@ class OperationPlanPass(Pass):
                                 for c in decl.type.cases
                             )
                             else ResultKind.VALUE
-                        )
-                        c_res_alloc = any(
-                            rc.value.allocatable and (rc.value.result or rc.value.entity_kind is not EntityKind.PROCEDURE)
-                            for rc in decl.role.cases
-                        )
-                        c_res_ptr = any(
-                            rc.value.pointer and (rc.value.result or rc.value.entity_kind is not EntityKind.PROCEDURE)
-                            for rc in decl.role.cases
                         )
                         result = ResultProtocol(
                             result_kind,
@@ -2021,7 +2087,10 @@ class OperationPlanPass(Pass):
                     or (act_nid is not None and builder.call_override(act_nid) is not None)
                 )
                 a_definable_ov = bool(
-                    a_bref is not None
+                    (
+                        a_bref is not None
+                        or (act_nid == ov.passed_obj_node and a_tag_ov == "Identifier")
+                    )
                     and not a_is_call_ov
                     and not a_par_ov
                     and not (
@@ -2054,7 +2123,11 @@ class OperationPlanPass(Pass):
                     )
                 else:
                     a_is_desc = bool(
-                        (a_role and (a_role.allocatable or a_role.pointer or a_role.polymorphic))
+                        (
+                            a_tag_ov in ("Identifier", "MemberAccess")
+                            and a_role
+                            and (a_role.allocatable or a_role.pointer or a_role.polymorphic)
+                        )
                         or isinstance(a_type, UnlimitedPolymorphicTypeExpr)
                         or (isinstance(a_type, DerivedTypeExpr) and a_type.polymorphic)
                         or (formal_s is not None and formal_s.representation is PassingKind.DESCRIPTOR and isinstance(a_type, DerivedTypeExpr) and a_type.polymorphic)
@@ -2494,6 +2567,143 @@ class OperationPlanPass(Pass):
                 if _rp is not None and _rp.proc_entity_id is not None:
                     user_call_nodes_by_scope.setdefault(_c.scope_id, set()).add(_c.node_id)
 
+        _DT_EDIT_RE = re.compile(
+            r"(?i)(?<![A-Z0-9_])DT(?:'([^']*)'|\"([^\"]*)\")?(?=\s*(?:[,)/(:]|$))"
+        )
+        _module_name_by_scope: dict[ScopeID, str] = {
+            u.unit_scope: u.name.lower()
+            for u in builder.units()
+            if u.unit_kind == "Module" and u.name
+        }
+        _unit_by_proc_eid = {
+            u.proc_entity_id: u
+            for u in builder.units()
+            if u.proc_entity_id is not None
+        }
+        _unit_by_parent_name = {
+            (u.unit_scope.parent, u.name.lower()): u
+            for u in builder.units()
+            if u.unit_kind in ("Subroutine", "Function") and u.name
+        }
+
+        def _module_name_for_scope(sc: ScopeID) -> str:
+            cur: ScopeID | None = sc
+            seen_sc: set[ScopeID] = set()
+            while cur is not None and cur not in seen_sc:
+                seen_sc.add(cur)
+                if cur in _module_name_by_scope:
+                    return _module_name_by_scope[cur]
+                cur = builder.parent_scope_of(cur)
+            return ""
+
+        def _dtio_type_matches(
+            item_tid: TypeID,
+            dtv_tid: TypeID | None,
+            dtv_poly: bool,
+            guard: GuardID,
+        ) -> bool:
+            if dtv_tid is None:
+                return False
+            if item_tid == dtv_tid:
+                return True
+            if dtv_poly:
+                return any(
+                    anc_dt.type_id == dtv_tid
+                    for _ag, anc_dt in builder.derived_type_ancestors(item_tid, guard)
+                )
+            return False
+
+        def _dtio_proc_dummy_info(
+            proc_name: str,
+            search_scope: ScopeID,
+            guard: GuardID,
+            iface_proc: CollectedInterfaceProcedure | None = None,
+        ) -> tuple[EntityID | None, str, TypeID | None, bool]:
+            low_p = proc_name.strip().lower()
+            pu = builder.resolve_procedure_unit(search_scope, low_p)
+            if pu is None:
+                pu = _unit_by_parent_name.get((search_scope, low_p))
+            if pu is None:
+                for rcp in builder.resolve_name_in_scope(search_scope, low_p, guard).cases:
+                    if arena.satisfiable(arena.and_(guard, rcp.guard)) is not Proof.NO:
+                        cand_pu = _unit_by_proc_eid.get(rcp.entity_id)
+                        if cand_pu is not None:
+                            pu = cand_pu
+                            break
+            if pu is not None:
+                mod_n = _module_name_for_scope(pu.unit_scope)
+                dtv_tid: TypeID | None = None
+                dtv_poly = False
+                if pu.dummy_names:
+                    res0 = builder.resolve_name_in_scope(pu.unit_scope, pu.dummy_names[0], guard)
+                    for rc0 in res0.cases:
+                        if arena.satisfiable(arena.and_(guard, rc0.guard)) is Proof.NO:
+                            continue
+                        for bd0 in builder.bound_declarations(rc0.entity_id):
+                            for tc0 in bd0.type.cases:
+                                if (
+                                    isinstance(tc0.value, DerivedTypeExpr)
+                                    and arena.satisfiable(arena.and_(guard, rc0.guard, tc0.guard)) is not Proof.NO
+                                ):
+                                    dtv_tid = tc0.value.type_id
+                                    dtv_poly = tc0.value.polymorphic
+                                    break
+                            if dtv_tid is not None:
+                                break
+                        if dtv_tid is not None:
+                            break
+                return pu.proc_entity_id, mod_n, dtv_tid, dtv_poly
+            proc_eid: EntityID | None = None
+            res_p = builder.resolve_name_in_scope(search_scope, low_p, guard)
+            for rcp in res_p.cases:
+                if arena.satisfiable(arena.and_(guard, rcp.guard)) is not Proof.NO:
+                    proc_eid = rcp.entity_id
+                    break
+            mod_n = _module_name_for_scope(search_scope)
+            if iface_proc is not None and iface_proc.param_names:
+                mod_n = _module_name_for_scope(iface_proc.scope_id) or mod_n
+                p0_name = iface_proc.param_names[0]
+                raw_t0 = normalize_derived_type_spelling(iface_proc.param_types.get(p0_name, ""))
+                up0 = raw_t0.upper()
+                dtv_poly = up0.startswith("CLASS(")
+                dtv_tid_i: TypeID | None = None
+                if (up0.startswith("TYPE(") or up0.startswith("CLASS(")) and raw_t0.endswith(")"):
+                    inner0 = raw_t0[raw_t0.find("(") + 1 : -1].strip()
+                    if inner0 and inner0 != "*":
+                        dt_i = builder.resolve_derived_type_in_scope(iface_proc.scope_id, inner0, guard)
+                        if dt_i is not None:
+                            dtv_tid_i = dt_i.type_id
+                return proc_eid, mod_n, dtv_tid_i, dtv_poly
+            return proc_eid, mod_n, None, False
+
+        def _is_scalar_dt_ptr_or_alloc(item_nid: NodeID, item_rank: int, item_t: DerivedTypeExpr, guard: GuardID) -> bool:
+            if item_rank != 0 or item_t.polymorphic:
+                return False
+            op_id_e = PlanID(OperationID(item_nid, OperationKind.EXPRESSION, 0), PlanFamily.ACCESS)
+            ap = op_index.get(op_id_e)
+            if isinstance(ap, AccessPlan):
+                cpath = next(
+                    (c.value for c in ap.component_path.cases if arena.satisfiable(arena.and_(guard, c.guard)) is not Proof.NO),
+                    (),
+                )
+                target_eid: EntityID | None = cpath[-1] if cpath else next(
+                    (c.value for c in ap.entity.cases if arena.satisfiable(arena.and_(guard, c.guard)) is not Proof.NO),
+                    None,
+                )
+                if target_eid is not None:
+                    for bd in builder.bound_declarations(target_eid):
+                        for rc in bd.role.cases:
+                            if arena.satisfiable(arena.and_(guard, rc.guard)) is not Proof.NO:
+                                return bool(rc.value.pointer or rc.value.allocatable)
+            return False
+
+        def _decode_fmt_literal(raw_lit: str) -> str:
+            s = raw_lit.strip()
+            if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+                q = s[0]
+                return s[1:-1].replace(q + q, q)
+            return s
+
         for unit in builder.units():
             if builder.is_external_file(unit.unit_node_id.origin.file_id):
                 continue
@@ -2546,8 +2756,26 @@ class OperationPlanPass(Pass):
                 fmt_label = source_scalar_int(stmt, "fmt_label", 0)
                 fmt_expr_f = source_single_field(stmt, "fmt_expr")
                 raw_fmt = source_scalar_str(stmt, "fmt", "").strip()
-                is_list_directed = raw_fmt in ("", "*") and fmt_label == 0 and not isinstance(fmt_expr_f, SourceChild)
                 resolved_fmt_text = ""
+                if fmt_label == 0 and isinstance(fmt_expr_f, SourceChild) and builder.has_source_node(fmt_expr_f.node_id):
+                    fn_lbl_src = builder.source_node(fmt_expr_f.node_id)
+                    fn_lbl_sp = fn_lbl_src.node_id.structural_path
+                    if (
+                        len(fn_lbl_sp) > 1
+                        and str(fn_lbl_sp[1]) == "Literal"
+                        and source_scalar_str(fn_lbl_src, "lit_type").strip().upper() == "INTEGER"
+                    ):
+                        cand_lbl = source_scalar_int(fn_lbl_src, "value", 0)
+                        if cand_lbl <= 0:
+                            lit_s = source_scalar_str(fn_lbl_src, "literal").strip()
+                            cand_lbl = int(lit_s) if lit_s.isdigit() else 0
+                        if cand_lbl > 0 and any(
+                                fr.label == cand_lbl
+                                and arena.satisfiable(arena.and_(stmt_guard, fr.guard)) is not Proof.NO
+                                for fr in builder.format_records_for_scope(unit.unit_scope)
+                            ):
+                                fmt_label = cand_lbl
+                is_list_directed = raw_fmt in ("", "*") and fmt_label == 0 and not isinstance(fmt_expr_f, SourceChild)
                 if fmt_label > 0:
                     fmt_rec = next(
                         (
@@ -2575,10 +2803,26 @@ class OperationPlanPass(Pass):
                     fmt_src = LiteralFormat(source_node=child_id)
 
                 nml_group = source_scalar_str(stmt, "nml_group").strip().lower()
+                resolved_nml_group = nml_group
+                if not nml_group and fmt_label == 0 and isinstance(fmt_expr_f, SourceChild) and builder.has_source_node(fmt_expr_f.node_id):
+                    fn_src = builder.source_node(fmt_expr_f.node_id)
+                    f_sp = fn_src.node_id.structural_path
+                    f_tag = str(f_sp[1]) if len(f_sp) > 1 else ""
+                    if f_tag == "Identifier":
+                        cand_nml = (
+                            source_scalar_str(fn_src, "name") or source_scalar_str(fn_src, "base_name")
+                        ).strip().lower()
+                        if cand_nml and any(
+                            arena.satisfiable(arena.and_(stmt_guard, nr.guard)) is not Proof.NO
+                            for nr in builder.visible_namelist_records(unit.unit_scope, cand_nml)
+                        ):
+                            nml_group = cand_nml
+                            resolved_nml_group = cand_nml
+                            fmt_src = ListDirectedFormat()
                 nml_entities: list[GuardedValue[EntityID]] = []
                 if nml_group:
                     nml_recs = [
-                        nr for nr in builder.namelist_records_for_scope(unit.unit_scope)
+                        nr for nr in builder.visible_namelist_records(unit.unit_scope, nml_group)
                         if nr.group_name == nml_group
                         and arena.satisfiable(arena.and_(stmt_guard, nr.guard)) is not Proof.NO
                     ]
@@ -2611,6 +2855,14 @@ class OperationPlanPass(Pass):
                     isinstance(source_single_field(stmt, "internal_file"), SourceChild)
                     or bool(source_scalar_str(stmt, "internal_file"))
                 )
+                if not has_internal_file and isinstance(unit_f, SourceChild):
+                    u_se = builder.solved_expr(unit_f.node_id)
+                    if u_se is not None and u_se.guarded_type is not None:
+                        has_internal_file = any(
+                            isinstance(tc.value, IntrinsicTypeExpr)
+                            and tc.value.category is IntrinsicCategory.CHARACTER
+                            for tc in u_se.guarded_type.cases
+                        )
                 flat_io_children = flatten_io_group_node_ids(
                     source_field(stmt, "io_list"),
                     lambda nid: builder.source_node(nid) if builder.has_source_node(nid) else None,
@@ -2704,6 +2956,232 @@ class OperationPlanPass(Pass):
                     kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
                     input_ids=(plan_id,),
                 )
+                extra_char_specs: list[tuple[str, str, EntityID | NoIOEntity]] = []
+                from src.hir.semantic_builder import extract_io_stmt_keyword_specs
+                from src.passes.declaration_collect import _event_tokens_for_span
+                for sp_k, (sp_is_lit, sp_val) in extract_io_stmt_keyword_specs(builder, stmt).items():
+                    if isinstance(source_single_field(stmt, sp_k), SourceChild) or source_scalar_str(stmt, sp_k).strip():
+                        continue
+                    if sp_is_lit:
+                        extra_char_specs.append((sp_k, sp_val, NoIOEntity()))
+                    elif sp_val:
+                        sp_eid: EntityID | None = None
+                        for sp_rc in builder.resolve_name_in_scope(unit.unit_scope, sp_val, stmt_guard).cases:
+                            if arena.satisfiable(arena.and_(stmt_guard, sp_rc.guard)) is not Proof.NO:
+                                sp_eid = sp_rc.entity_id
+                                break
+                        extra_char_specs.append((sp_k, sp_val, sp_eid if sp_eid is not None else NoIOEntity()))
+
+                dtio_items_list: list[DtioItemPlan] = []
+                err_lbl_io = source_scalar_int(stmt, "err_label", 0)
+                end_lbl_io = source_scalar_int(stmt, "end_label", 0)
+                has_rec_io = (
+                    isinstance(source_single_field(stmt, "rec"), SourceChild)
+                    or bool(source_scalar_str(stmt, "rec", "").strip())
+                )
+                has_pos_io = (
+                    isinstance(source_single_field(stmt, "pos"), SourceChild)
+                    or bool(source_scalar_str(stmt, "pos", "").strip())
+                )
+                if (
+                    io_type in ("WRITE", "PRINT", "READ")
+                    and not nml_group
+                    and not err_lbl_io
+                    and not end_lbl_io
+                    and not has_rec_io
+                    and not has_pos_io
+                ):
+                    fmt_expr_is_lit = False
+                    lit_fmt_str = ""
+                    if resolved_fmt_text:
+                        lit_fmt_str = resolved_fmt_text
+                    elif isinstance(fmt_expr_f, SourceChild) and builder.has_source_node(fmt_expr_f.node_id):
+                        fn_s = builder.source_node(fmt_expr_f.node_id)
+                        fn_sp_s = fn_s.node_id.structural_path
+                        if (
+                            len(fn_sp_s) > 1
+                            and fn_sp_s[1] == "Literal"
+                            and source_scalar_str(fn_s, "lit_type").strip().upper() in ("CHARACTER", "STRING")
+                        ):
+                            fmt_expr_is_lit = True
+                            lit_fmt_str = _decode_fmt_literal(source_scalar_str(fn_s, "literal"))
+                    elif raw_fmt and raw_fmt != "*":
+                        lit_fmt_str = _decode_fmt_literal(raw_fmt)
+
+                    is_runtime_fmt = isinstance(fmt_expr_f, SourceChild) and not fmt_expr_is_lit
+                    is_unformatted_io = (
+                        io_type in ("WRITE", "READ")
+                        and not isinstance(fmt_expr_f, SourceChild)
+                        and not resolved_fmt_text
+                        and raw_fmt == ""
+                        and unit_spec not in ("", "*", "5", "6")
+                        and not has_internal_file
+                    )
+                    dtio_iotype: str | None = None
+                    if not is_runtime_fmt:
+                        if is_unformatted_io:
+                            dtio_iotype = "UNFORMATTED"
+                        elif (raw_fmt == "*" and not resolved_fmt_text and not isinstance(fmt_expr_f, SourceChild)) or (
+                            not raw_fmt and not resolved_fmt_text and not isinstance(fmt_expr_f, SourceChild) and not is_unformatted_io
+                        ):
+                            dtio_iotype = "LISTDIRECTED"
+                        elif lit_fmt_str:
+                            m_dt = _DT_EDIT_RE.search(lit_fmt_str)
+                            if m_dt is not None:
+                                dtio_iotype = "DT" + (m_dt.group(1) or m_dt.group(2) or "")
+
+                    if dtio_iotype is not None:
+                        gen_kw = "read" if io_type == "READ" else "write"
+                        form_kw = "unformatted" if is_unformatted_io else "formatted"
+                        for idx_d, item_nid_d in enumerate(item_nodes):
+                            se_d = builder.solved_expr(item_nid_d)
+                            if se_d is None:
+                                continue
+                            item_t_d = (
+                                next(
+                                    (
+                                        tc.value
+                                        for tc in se_d.guarded_type.cases
+                                        if arena.satisfiable(arena.and_(stmt_guard, tc.guard)) is not Proof.NO
+                                    ),
+                                    se_d.type_expr,
+                                )
+                                if se_d.guarded_type is not None
+                                else se_d.type_expr
+                            )
+                            if not isinstance(item_t_d, DerivedTypeExpr):
+                                continue
+                            item_rk_d = (
+                                next(
+                                    (
+                                        rc.value
+                                        for rc in se_d.guarded_rank.cases
+                                        if arena.satisfiable(arena.and_(stmt_guard, rc.guard)) is not Proof.NO
+                                    ),
+                                    se_d.rank,
+                                )
+                                if se_d.guarded_rank is not None
+                                else se_d.rank
+                            )
+                            matched_plan: DtioItemPlan | None = None
+                            base_dt_d = builder.derived_type_for_id(item_t_d.type_id)
+                            dt_chain_d = (
+                                [(stmt_guard, base_dt_d)] if base_dt_d is not None else []
+                            ) + list(builder.derived_type_ancestors(item_t_d.type_id, stmt_guard))
+                            b_sym_dt: str | None = None
+                            for cg_d, dt_rec_d in dt_chain_d:
+                                for tb_d in dt_rec_d.bindings:
+                                    if (
+                                        tb_d.name == gen_kw
+                                        and len(tb_d.generics) >= 2
+                                        and tb_d.generics[0].lower() == form_kw
+                                        and arena.satisfiable(arena.and_(cg_d, tb_d.guard)) is not Proof.NO
+                                    ):
+                                        b_sym_dt = tb_d.generics[1].lower()
+                                        break
+                                if b_sym_dt is not None:
+                                    break
+                            if b_sym_dt is not None:
+                                impl_resolved = builder.resolve_type_binding(item_t_d.type_id, b_sym_dt, stmt_guard)
+                                if impl_resolved is not None:
+                                    impl_tb, impl_dt = impl_resolved
+                                    if impl_tb.deferred:
+                                        if item_t_d.polymorphic and impl_tb.iface:
+                                            iproc_d = (
+                                                builder.find_interface_proc(impl_dt.scope_id, impl_tb.iface)
+                                                or builder.find_interface_proc(unit.unit_scope, impl_tb.iface)
+                                            )
+                                            if iproc_d is not None and iproc_d.param_names:
+                                                p0_t = normalize_derived_type_spelling(
+                                                    iproc_d.param_types.get(iproc_d.param_names[0], "")
+                                                ).upper()
+                                                matched_plan = DtioItemPlan(
+                                                    item_index=idx_d,
+                                                    proc_entity=NoDtioProcedure(),
+                                                    proc_name="",
+                                                    module_name="",
+                                                    dispatch_binding=impl_tb.name.lower(),
+                                                    dtv_is_polymorphic=p0_t.startswith("CLASS("),
+                                                    item_is_polymorphic=True,
+                                                    item_is_pointer_or_alloc_scalar=False,
+                                                    item_rank=item_rk_d,
+                                                    declared_type_id=item_t_d.type_id,
+                                                    iotype=dtio_iotype,
+                                                )
+                                    else:
+                                        spec_n = (impl_tb.target or impl_tb.name).lower()
+                                        p_eid, p_mod, _dtv_t, dtv_poly = _dtio_proc_dummy_info(
+                                            spec_n, impl_dt.scope_id, stmt_guard
+                                        )
+                                        if p_eid is None and impl_dt.scope_id != unit.unit_scope:
+                                            p_eid, p_mod, _dtv_t, dtv_poly = _dtio_proc_dummy_info(
+                                                spec_n, unit.unit_scope, stmt_guard
+                                            )
+                                        if not p_mod:
+                                            p_mod = _module_name_for_scope(impl_dt.scope_id)
+                                        matched_plan = DtioItemPlan(
+                                            item_index=idx_d,
+                                            proc_entity=p_eid if p_eid is not None else NoDtioProcedure(),
+                                            proc_name=spec_n,
+                                            module_name=p_mod,
+                                            dispatch_binding="",
+                                            dtv_is_polymorphic=dtv_poly,
+                                            item_is_polymorphic=item_t_d.polymorphic,
+                                            item_is_pointer_or_alloc_scalar=_is_scalar_dt_ptr_or_alloc(
+                                                item_nid_d, item_rk_d, item_t_d, stmt_guard
+                                            ),
+                                            item_rank=item_rk_d,
+                                            declared_type_id=item_t_d.type_id,
+                                            iotype=dtio_iotype,
+                                        )
+                            if matched_plan is None:
+                                cand_ifaces: list[tuple[CollectedInterfaceRecord, GuardID]] = [
+                                    (ir, ir.guard)
+                                    for ir in builder.interfaces_in_scope(unit.unit_scope)
+                                    if ir.generic_name == gen_kw
+                                ] + list(builder.visible_generics_in_scope(unit.unit_scope, gen_kw))
+                                seen_iface_ids: set[NodeID] = set()
+                                for irec, ig in cand_ifaces:
+                                    if irec.node_id in seen_iface_ids:
+                                        continue
+                                    seen_iface_ids.add(irec.node_id)
+                                    if arena.satisfiable(arena.and_(stmt_guard, ig)) is Proof.NO:
+                                        continue
+                                    hdr_toks = [t.lower() for t in _event_tokens_for_span(builder, irec.origin)]
+                                    if hdr_toks and ("formatted" in hdr_toks or "unformatted" in hdr_toks):
+                                        if form_kw not in hdr_toks:
+                                            continue
+                                    cand_names = list(irec.module_procedures)
+                                    for cp in irec.procedures:
+                                        if cp not in cand_names:
+                                            cand_names.append(cp)
+                                    for cp in cand_names:
+                                        ep_d = next((e for e in irec.entries if e.proc_name == cp), None)
+                                        p_eid, p_mod, dtv_tid, dtv_poly = _dtio_proc_dummy_info(
+                                            cp, irec.scope_id, stmt_guard, iface_proc=ep_d
+                                        )
+                                        if _dtio_type_matches(item_t_d.type_id, dtv_tid, dtv_poly, stmt_guard):
+                                            matched_plan = DtioItemPlan(
+                                                item_index=idx_d,
+                                                proc_entity=p_eid if p_eid is not None else NoDtioProcedure(),
+                                                proc_name=cp.lower(),
+                                                module_name=p_mod,
+                                                dispatch_binding="",
+                                                dtv_is_polymorphic=dtv_poly,
+                                                item_is_polymorphic=item_t_d.polymorphic,
+                                                item_is_pointer_or_alloc_scalar=_is_scalar_dt_ptr_or_alloc(
+                                                    item_nid_d, item_rk_d, item_t_d, stmt_guard
+                                                ),
+                                                item_rank=item_rk_d,
+                                                declared_type_id=item_t_d.type_id,
+                                                iotype=dtio_iotype,
+                                            )
+                                            break
+                                    if matched_plan is not None:
+                                        break
+                            if matched_plan is not None:
+                                dtio_items_list.append(matched_plan)
+
                 io_plan = IOPlan(
                     plan_id=plan_id,
                     guard=stmt_guard,
@@ -2716,6 +3194,9 @@ class OperationPlanPass(Pass):
                     io_type=io_type,
                     resolved_format_text=resolved_fmt_text,
                     hoisted_item_indices=tuple(hoisted_indices),
+                    resolved_nml_group=resolved_nml_group,
+                    extra_char_specs=tuple(extra_char_specs),
+                    dtio_items=tuple(dtio_items_list),
                 )
                 rec = WritePlanRecord(
                     plan_id=plan_id,

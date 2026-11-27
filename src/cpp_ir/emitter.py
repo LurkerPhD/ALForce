@@ -38,6 +38,7 @@ from src.cpp_ir.nodes import (
     CppWhereStmt, CppForallStmt, CppCommonBlock,
 )
 from src.cpp_ir.expressions import (CppLiteral, CppVariableRef, CppExpression,
+                                    CppConditional,
                                     CppArrayRef, CppFortranArrayRef, CppTemplateInstantiation)
 from src.abi.names import ARRAY_AGGREGATE_PREFIXES, default_int_type_name
 from src.abi.mangle import compiler_header_macros, safe_ident
@@ -298,6 +299,10 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int) -> None:
         elif stmt.init_expr is not None:
             _ie = stmt.init_expr.render(emit_type)
             _iv = _ie.strip()
+            if _is_poly_array_type(cpp_type) and _iv == "{}":
+                lines.append("    " * indent
+                             + f"{prefix}{cpp_type_str} {stmt.name} = {{}};{comment}")
+                return
             if len(cpp_type.extents) > 1 and _iv.startswith('{') \
                     and _iv.endswith('}'):
                 # A rank>=2 ``arr`` cannot take a flat element list: its
@@ -768,6 +773,8 @@ def _bind_format_expr(fmt_expr: Optional[CppExpression], fmt: str,
     are passed through unchanged.
     """
     if fmt_expr is None or not fmt:
+        return [], fmt
+    if is_char and isinstance(fmt_expr, CppConditional):
         return [], fmt
     # A NUMERIC operand is a HOLLERITH format: a ``4HXXXX`` value stored in a
     # numeric object carries its characters in its own bytes (F2018 7.4.4 and
@@ -1246,6 +1253,11 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int) -> None:
         return
 
     # ── External (file) READ ──
+    decl: List[str] = []
+    if stmt.fmt_expr is not None:
+        decl, fmt = _bind_format_expr(stmt.fmt_expr, stmt.fmt_expr.render(emit_type),
+                                      is_char=stmt.fmt_expr_is_char,
+                                      is_array=stmt.fmt_expr_is_array)
     chain = _read_chain_str(stmt, unit, fmt)
 
     item_renders = [item.render(emit_type) for item in stmt.items if item is not None]
@@ -1258,11 +1270,10 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int) -> None:
         # enclosed statement.  Holding the builder in its own block makes
         # that happen at the right point; without it IOSTAT=/SIZE= were
         # written after the program had already tested them.
-        _emit_read_label_handling(stmt, chain, item_renders, lines, ind)
-    elif item_renders:
-        lines.append(ind + f"{chain}, {', '.join(item_renders)};")
+        _emit_read_label_handling(stmt, chain, item_renders, lines, ind, decl=decl)
     else:
-        lines.append(ind + f"{chain};")
+        body = [f"{chain}, {', '.join(item_renders)};"] if item_renders else [f"{chain};"]
+        _emit_io_body(body, decl, ind, lines)
 
 
 def _emit_internal_read(stmt: CppReadStmt, fmt: str, lines: List[str],
@@ -1393,10 +1404,13 @@ def _handler_chain(stmt: CppReadStmt) -> str:
 
 def _emit_read_label_handling(stmt: CppReadStmt, chain: str,
                               item_renders: List[str], lines: List[str],
-                              ind: str) -> None:
+                              ind: str,
+                              decl: Optional[List[str]] = None) -> None:
     """Emit a READ with ERR/END label branches (block-scoped builder)."""
     var = "_f2c_r"
     lines.append(ind + "{")
+    if decl:
+        lines.extend(ind + "    " + d for d in decl)
     lines.append(ind + f"    auto {var} = {chain};")
     if item_renders:
         lines.append(ind + f"    {var}, {', '.join(item_renders)};")

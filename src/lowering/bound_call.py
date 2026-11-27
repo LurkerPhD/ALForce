@@ -75,13 +75,17 @@ def _length(
     *,
     program: BoundProgram | None = None,
     actual_node: NodeID | None = None,
+    int_width: int = 4,
+    real_width: int = 4,
 ) -> CppExpression:
     from src.abi.calling import hidden_len_param_name
     from src.abi.names import char_array_elem_len_fn_name
-    from src.cpp_ir.expressions import CppExpression, CppFunctionCall, CppLiteral, CppStaticCast, CppVariableRef
+    from src.cpp_ir.emitter import emit_type
+    from src.cpp_ir.expressions import CppBinaryOp, CppExpression, CppFunctionCall, CppLiteral, CppStaticCast, CppVariableRef
     from src.hir.semantic_plans import ArgumentPlan
     from src.hir.semantic_values import (
         AssumedCharacterLength,
+        DerivedTypeExpr,
         ExplicitCharacterLength,
         IntegerLiteral,
         IntrinsicCategory,
@@ -90,6 +94,7 @@ def _length(
     )
     from src.hir.semantic_builder import source_scalar_str
     from src.intrinsics import runtime_name
+    from src.lowering.bound_array import type_expr_to_cpp as _cpp_type
     from src.lowering.bound_guards import guarded_case_value_or_none
     from src.type_mapping import f2c_len_type_name
 
@@ -134,6 +139,26 @@ def _length(
                                 target_type=f2c_len_type_name(),
                                 inner=CppLiteral(value=str(clen.expression.value)),
                             )
+    if isinstance(arg.actual_type, DerivedTypeExpr) or (
+        isinstance(arg.actual_type, IntrinsicTypeExpr)
+        and arg.actual_type.category is not IntrinsicCategory.CHARACTER
+    ):
+        elem_cpp_s = emit_type(_cpp_type(arg.actual_type, int_width, real_width, program=program))
+        elem_bytes: CppExpression = CppStaticCast(
+            target_type="ptrdiff_t",
+            inner=CppFunctionCall(name="sizeof", args=[CppLiteral(value=elem_cpp_s)]),
+        )
+        if arg.actual_rank > 0:
+            total_bytes: CppExpression = CppBinaryOp(
+                left=elem_bytes,
+                op=" * ",
+                right=CppStaticCast(
+                    target_type="ptrdiff_t",
+                    inner=CppFunctionCall(name=runtime_name("SIZE", int_width, real_width), args=[expr]),
+                ),
+            )
+            return CppStaticCast(target_type=f2c_len_type_name(), inner=total_bytes)
+        return CppStaticCast(target_type=f2c_len_type_name(), inner=elem_bytes)
     get_length = char_array_elem_len_fn_name() if arg.actual_is_char_array else runtime_name("LEN")
     return CppStaticCast(target_type=f2c_len_type_name(), inner=CppFunctionCall(name=get_length, args=[expr]))
 
@@ -394,7 +419,7 @@ def _slot_parts(
     expr = expression
     flag: CppExpression | None = CppLiteral(value="true") if arg.hidden_presence_needed else None
     length: CppExpression | None = (
-        _length(expr, arg, program=program, actual_node=binding.actual)
+        _length(expr, arg, program=program, actual_node=binding.actual, int_width=int_width, real_width=real_width)
         if arg.hidden_char_len_needed
         else None
     )
@@ -888,7 +913,7 @@ def _slot_parts(
             repacked_char_array = True
 
     if arg.hidden_char_len_needed:
-        length = _length(expr, arg, program=program, actual_node=binding.actual)
+        length = _length(expr, arg, program=program, actual_node=binding.actual, int_width=int_width, real_width=real_width)
     if formal_is_ptr_arr or formal_is_scalar_ptr:
         from src.intrinsics import runtime_name as _rn_pa
         from src.type_mapping import scalar_ptr_type_name as _sptn_pa
@@ -988,6 +1013,8 @@ def _slot_parts(
                 or binding.parenthesized
                 or repacked_char_array
                 or act_is_ptr_var
+                or (arg.dummy_is_assumed_rank and arg.actual_rank > 0 and not formal_is_alloc_or_ptr)
+                or (arg.dummy_is_assumed_rank and arg.actual_rank == 0 and actual_body_is_descriptor)
                 or (isinstance(arg.actual_type, _DTE_c) and arg.actual_type.polymorphic)
             )):
         value_name = slot + "_array"
@@ -1002,12 +1029,17 @@ def _slot_parts(
                      else emit_type(_cpp_type(arg.actual_type, int_width, real_width, program=program)))
         if arg.actual_rank == 0 and arg.dummy_is_assumed_rank:
             desc_type = fortran_descriptor_type_name(elem_type, 0)
+            scalar_ptr_arg: CppExpression = (
+                CppMethodCall(target=array_expr, method="data", args=[])
+                if actual_body_is_descriptor
+                else CppUnaryOp(op="&", operand=array_expr)
+            )
             before.append(CppVarDecl(
                 name=desc_name,
                 type=CppFundamentalType("auto", 0),
                 init_expr=CppFunctionCall(
                     name=desc_type + "::from_scalar",
-                    args=[CppUnaryOp(op="&", operand=array_expr)],
+                    args=[scalar_ptr_arg],
                 ),
             ))
             expr = CppVariableRef(name=desc_name)
@@ -1178,11 +1210,13 @@ def _slot_parts(
                     real_width=real_width,
                 )
                 skip_poly_desc_copy = True
-            elif arg.dummy_rank > 0 and not arg.dummy_is_assumed_rank:
+            elif (arg.dummy_rank > 0 and not arg.dummy_is_assumed_rank) or (
+                arg.dummy_is_assumed_rank and arg.actual_rank > 0
+            ):
                 from src.hir.semantic_plans import ShapeSpec as _SS_c
                 from src.lowering.bound_guards import guarded_case_value_or_none as _gcvon_c
                 d_bounds: list[str] | None = None
-                if isinstance(binding.dummy_entity, EntityID):
+                if not arg.dummy_is_assumed_rank and isinstance(binding.dummy_entity, EntityID):
                     d_decls_b = program.entity(binding.dummy_entity).declarations
                     if d_decls_b:
                         d_shp_b = _gcvon_c(d_decls_b[0].shape)
@@ -1191,14 +1225,16 @@ def _slot_parts(
                                 str(lb if (lb := _gcvon_c(dim.lower_value)) is not None else 1)
                                 for dim in d_shp_b.dimensions
                             ]
+                eff_poly_rank = arg.actual_rank if arg.dummy_is_assumed_rank else arg.dummy_rank
                 if isinstance(arg.dummy_type, _UPTE_c):
                     out_arg = poly_descriptor_arg(
                         expr, act_cpp, int_width, real_width,
-                        poly_rank=arg.dummy_rank, dummy_bounds=d_bounds,
+                        poly_rank=eff_poly_rank, dummy_bounds=d_bounds,
+                        assumed_rank_dummy=arg.dummy_is_assumed_rank,
                     )
                 else:
                     out_arg = poly_array_view_arg(
-                        expr, arg.dummy_rank, act_cpp, int_width, real_width,
+                        expr, eff_poly_rank, act_cpp, int_width, real_width,
                         dummy_bounds=d_bounds,
                     )
             else:
@@ -1207,14 +1243,34 @@ def _slot_parts(
                         expr, act_cpp, int_width, real_width,
                         assumed_rank_dummy=arg.dummy_is_assumed_rank,
                     )
+                elif arg.dummy_is_assumed_rank:
+                    from src.abi.names import poly_scalar_assumed_rank_fn_name as _sar_c
+                    from src.type_mapping import poly_tag_for_cpp_type as _ptfct_c
+
+                    d_elem_cpp = _cpp_type(arg.dummy_type, int_width, real_width, program=program)
+                    parsed_t = _ptfct_c(act_cpp)
+                    if parsed_t is not None:
+                        tag_e, _ = parsed_t
+                        out_arg = CppF2CArg(
+                            inner=CppFunctionCall(
+                                name=f"{_sar_c()}<{emit_type(d_elem_cpp)}>",
+                                args=[expr, CppLiteral(value=tag_e)],
+                            ),
+                            int_width=int_width,
+                            real_width=real_width,
+                        )
+                    else:
+                        out_arg = class_descriptor_arg(
+                            expr, int_width, real_width, tagged=True, actual_cpp_type=act_cpp
+                        )
                 else:
                     out_arg = class_descriptor_arg(
                         expr, int_width, real_width, tagged=True, actual_cpp_type=act_cpp
                     )
-            from src.cpp_ir.expressions import CppIifeExpr as _CIE_c
+            from src.cpp_ir.expressions import CppIifeExpr as _CIE_c, CppSliceRef as _CSR_c
             if not skip_poly_desc_copy and isinstance(out_arg, CppF2CArg) and (
                 out_arg.inner != expr
-                or isinstance(expr, (_CFAR_c, CppFunctionCall, _CIE_c))
+                or isinstance(expr, (_CFAR_c, CppFunctionCall, _CIE_c, _CSR_c))
             ):
                 poly_desc_name = slot + "_poly_desc"
                 before.append(
@@ -1225,7 +1281,8 @@ def _slot_parts(
                     )
                 )
                 if (
-                    arg.actual_rank > 0
+                    out_arg.inner != expr
+                    and arg.actual_rank > 0
                     and arg.actual_is_definable
                     and (arg.actual_is_noncontiguous or arg.actual_is_section)
                     and arg.dummy_intent is not IntentMode.IN
@@ -2211,13 +2268,24 @@ def _call_parts(
                 p_types_pp.extend(f2c_len_type_name() for _ in lengths)
                 ret_pp = "void"
                 if isinstance(variant.result, ResultProtocol) and variant.result.kind is ResultKind.VALUE and variant.result.type.cases:
-                    from src.hir.semantic_plans import NoShape as _NoShape_pp
-                    from src.hir.semantic_values import IntentMode as _IM_pp, Role as _Role_pp, UnlimitedPolymorphicTypeExpr as _UPTE_pp
-                    from src.lowering.bound_array import decl_cpp_type as _dct_pp
+                    from src.hir.semantic_plans import NoShape as _NoShape_pp, ShapeSpec as _ShapeSpec_pp
+                    from src.hir.semantic_values import (
+                        IntentMode as _IM_pp,
+                        Role as _Role_pp,
+                        UnlimitedPolymorphicTypeExpr as _UPTE_pp,
+                    )
+                    from src.lowering.bound_array import decl_cpp_type as _dct_pp, deferred_shape_spec as _dss_pp
                     res_te_pp = guarded_case_value(variant.result.type, domain, arena)
                     res_eid_pp = variant.result.entity
                     res_decls_pp = program.entity(res_eid_pp).declarations if (isinstance(res_eid_pp, EntityID) and program.has_entity(res_eid_pp)) else ()
                     res_role_pp = _gcv_pp(res_decls_pp[0].role, domain, arena) if res_decls_pp and res_decls_pp[0].role.cases else None
+                    res_shape_pp = (
+                        _gcv_pp(res_decls_pp[0].shape, domain, arena)
+                        if res_decls_pp and res_decls_pp[0].shape.cases
+                        else _NoShape_pp()
+                    )
+                    if not isinstance(res_shape_pp, _ShapeSpec_pp) and variant.target.iface_result_dims:
+                        res_shape_pp = _dss_pp(domain, arena, len(variant.target.iface_result_dims))
                     is_poly_pp = isinstance(res_te_pp, _UPTE_pp) or (isinstance(res_te_pp, _DTE_pp) and res_te_pp.polymorphic)
                     if res_role_pp and res_role_pp.result and res_role_pp.pointer and res_role_pp.entity_kind is EntityKind.PROCEDURE:
                         ret_pp = "void*"
@@ -2236,7 +2304,7 @@ def _call_parts(
                             target=False, polymorphic=is_poly_pp or bool(res_role_pp and res_role_pp.polymorphic),
                             save=False, external=False, intrinsic=False, contiguous=False, volatile=False, asynchronous=False,
                         )
-                        ret_pp = _et_pp(_dct_pp(res_te_pp, _NoShape_pp(), syn_role_pp, int_width, real_width, program=program))
+                        ret_pp = _et_pp(_dct_pp(res_te_pp, res_shape_pp if res_shape_pp is not None else _NoShape_pp(), syn_role_pp, int_width, real_width, program=program))
                     else:
                         ret_pp = _et_pp(_cpp_type(res_te_pp, int_width, real_width, program=program))
                 expr = CppFunctionCall(
@@ -3118,9 +3186,9 @@ def lower_bound_user_func_call(
                                         CppTemplateInstantiation, CppVariableRef)
     from src.cpp_ir.nodes import CppExprStmt, CppVarDecl
     from src.hir.guards import Proof
-    from src.hir.semantic_plans import (BoundExpression, BoundProcedureTarget, CallPlan, CallVariant, FormalSlot,
-                                        NoResult, PassingKind, ProcedurePlan, ResultKind, ResultProtocol,
-                                        ShapeForm, ShapeSpec)
+    from src.hir.semantic_plans import (BoundExpression, BoundProcedureTarget, CallPlan, CallVariant,
+                                        ExternalContract, FormalSlot, NoResult, PassingKind, ProcedurePlan,
+                                        ResultKind, ResultProtocol, ShapeForm, ShapeSpec)
     from src.hir.semantic_values import (DefaultCharacterLength, EntityID, ExplicitCharacterLength, GuardID,
                                          IntegerLiteral, NodeID, ReferenceID)
     from src.lowering.bound_guards import guarded_statements
@@ -3352,10 +3420,63 @@ def lower_bound_user_func_call(
                                     ]
                                     if loc_shapes and loc_types:
                                         from src.cpp_ir.cpp_types import CppStringType
+                                        from src.hir.semantic_values import ConstArrayValue as _CAV_loc
+                                        from src.lowering.bound_array import (
+                                            const_array_to_cpp as _cac_loc,
+                                            shape_to_cpp_array_type as _sc_loc,
+                                        )
+                                        from src.lowering.bound_expr import lower_scalar_const_value as _lscv_loc2
                                         from src.lowering.bound_proc import ARR_TEMPLATE, _array_arg, _array_dimensions
 
                                         spec_locals_seen.add(tc_s.value)
                                         loc_shape = loc_shapes[0]
+                                        loc_role_arr = (
+                                            guarded_case_value_or_none(loc_decls[0].role, domain, arena)
+                                            if loc_decls and loc_decls[0].role.cases
+                                            else None
+                                        )
+                                        loc_const_gv = (
+                                            program.constant_value(tc_s.value)
+                                            if (loc_role_arr and loc_role_arr.parameter)
+                                            else None
+                                        )
+                                        loc_const_v = (
+                                            guarded_case_value_or_none(loc_const_gv, domain, arena)
+                                            if loc_const_gv is not None
+                                            else None
+                                        )
+                                        if isinstance(loc_const_v, _CAV_loc):
+                                            loc_elem_cpp = _cpp_type(loc_types[0], int_width, real_width, program=program)
+                                            if (
+                                                isinstance(loc_elem_cpp, CppStringType)
+                                                and loc_elem_cpp.length <= 0
+                                                and loc_const_v.elements
+                                                and isinstance(loc_const_v.elements[0], str)
+                                            ):
+                                                loc_elem_cpp = CppStringType(
+                                                    length=len(loc_const_v.elements[0]),
+                                                    char_kind=loc_elem_cpp.char_kind,
+                                                )
+                                            loc_arr_cpp = _sc_loc(loc_elem_cpp, loc_shape)
+                                            loc_alias = f"_f2c_spec_loc_{rname_loc}"
+                                            loc_init_e = _cac_loc(
+                                                loc_const_v,
+                                                loc_types[0],
+                                                int_width,
+                                                real_width,
+                                                lambda sv, ste, srw: _lscv_loc2(sv, ste, srw, int_width=int_width),
+                                                for_var_decl=True,
+                                            )
+                                            before.append(
+                                                CppVarDecl(
+                                                    name=loc_alias,
+                                                    type=loc_arr_cpp,
+                                                    init_expr=loc_init_e,
+                                                    is_const=True,
+                                                )
+                                            )
+                                            spec_aliases[rname_loc] = loc_alias
+                                            continue
                                         for loc_dim in loc_shape.dimensions:
                                             for loc_bnd in (loc_dim.lower_expression, loc_dim.upper_expression):
                                                 if isinstance(loc_bnd, BoundExpression):
@@ -4209,12 +4330,18 @@ def lower_bound_user_func_call(
     if result.kind is not ResultKind.VALUE:
         raise ValueError("unsupported function result protocol")
     from src.hir.semantic_plans import NoShape as _NS_res
-    from src.lowering.bound_array import decl_cpp_type as _dct_res
+    from src.lowering.bound_array import decl_cpp_type as _dct_res, deferred_shape_spec as _dss_res
     from src.hir.semantic_values import DerivedTypeExpr as _DTE_fin, IntentMode as _IM_res, Role, UnlimitedPolymorphicTypeExpr as _UPTE_fin
     from src.lowering.bound_final import capture_finalizable_result_temp
     res_decls = program.entity(result.entity).declarations if program.has_entity(result.entity) else ()
     res_role = guarded_case_value_or_none(res_decls[0].role, domain, arena) if res_decls else None
     res_shape = (guarded_case_value_or_none(res_decls[0].shape, domain, arena) if res_decls else None) or _NS_res()
+    if (
+        not isinstance(res_shape, ShapeSpec)
+        and isinstance(variant.target, ExternalContract)
+        and variant.target.iface_result_dims
+    ):
+        res_shape = _dss_res(domain, arena, len(variant.target.iface_result_dims))
     res_is_proc = bool(isinstance(result.entity, EntityID) and result.entity.kind is EntityKind.PROCEDURE)
     res_is_proc_ptr_val = bool(
         res_is_proc and res_role and res_role.result and res_role.pointer

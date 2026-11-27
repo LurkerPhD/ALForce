@@ -824,6 +824,31 @@ class IOItem:
 
 
 @dataclass(frozen=True, slots=True)
+class NoDtioProcedure:
+    """Explicitly marks a deferred DTIO call dispatched without a fixed procedure entity."""
+
+
+@dataclass(frozen=True, slots=True)
+class NoIOEntity:
+    """Explicitly marks an I/O specifier string without a bound entity reference."""
+
+
+@dataclass(frozen=True, slots=True)
+class DtioItemPlan:
+    item_index: int
+    proc_entity: EntityID | NoDtioProcedure
+    proc_name: str
+    module_name: str
+    dispatch_binding: str
+    dtv_is_polymorphic: bool
+    item_is_polymorphic: bool
+    item_is_pointer_or_alloc_scalar: bool
+    item_rank: int
+    declared_type_id: TypeID
+    iotype: str
+
+
+@dataclass(frozen=True, slots=True)
 class IOPlan:
     plan_id: PlanID
     guard: GuardID
@@ -836,6 +861,9 @@ class IOPlan:
     io_type: str = ""
     resolved_format_text: str = ""
     hoisted_item_indices: tuple[int, ...] = ()
+    resolved_nml_group: str = ""
+    extra_char_specs: tuple[tuple[str, str, EntityID | NoIOEntity], ...] = ()
+    dtio_items: tuple[DtioItemPlan, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -859,3 +887,13 @@ class ExportPlan:
     definitions: tuple[PlanID, ...]
     header_dependencies: tuple[FileID, ...]
     source_event_slice: tuple[MacroEpochID, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ConstructTokenHeader:
+    """Recovered header/branch token metadata for WHERE / FORALL / DO CONCURRENT."""
+
+    where_elsewhere_headers: tuple[tuple[int, tuple[str, ...]], ...] = ()
+    forall_controls: tuple[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...] = ()
+    do_concurrent_controls: tuple[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...] = ()
+    do_concurrent_mask: tuple[str, ...] = ()

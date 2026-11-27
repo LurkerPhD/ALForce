@@ -714,8 +714,12 @@ def emit_finalize_and_dealloc_subcomponents(
     int_width: int = 4,
     real_width: int = 4,
     counter: list[int] | None = None,
+    _seen_types: frozenset[TypeID] = frozenset(),
 ) -> list[CppStatement]:
     """Finalize and deallocate all nonpointer allocatable subcomponents of *expr*."""
+    if type_id in _seen_types:
+        return []
+    next_seen = _seen_types | {type_id}
     ctr = counter if counter is not None else [0]
     try:
         layout = program.type_layout(type_id)
@@ -744,28 +748,30 @@ def emit_finalize_and_dealloc_subcomponents(
             if crole is not None and crole.allocatable:
                 sub_fin: list[CppStatement] = []
                 if isinstance(ct, DerivedTypeExpr) or isinstance(ct, UnlimitedPolymorphicTypeExpr):
-                    sub_fin.extend(
-                        emit_finalize_object(
-                            program,
-                            m_acc,
-                            ct,
-                            crank,
-                            is_alloc=True,
-                            is_poly=isinstance(ct, UnlimitedPolymorphicTypeExpr) or ct.polymorphic,
-                            expr_is_abi_desc=False,
-                            guard=g,
-                            int_width=int_width,
-                            real_width=real_width,
-                            counter=ctr,
-                        )
-                    )
-                    if isinstance(ct, DerivedTypeExpr) and not ct.polymorphic and crank == 0:
+                    if not (isinstance(ct, DerivedTypeExpr) and ct.type_id in next_seen):
                         sub_fin.extend(
-                            emit_finalize_and_dealloc_subcomponents(
-                                program, m_acc, ct.type_id, 0,
-                                is_alloc_outer=True, guard=g, int_width=int_width, real_width=real_width, counter=ctr,
+                            emit_finalize_object(
+                                program,
+                                m_acc,
+                                ct,
+                                crank,
+                                is_alloc=True,
+                                is_poly=isinstance(ct, UnlimitedPolymorphicTypeExpr) or ct.polymorphic,
+                                expr_is_abi_desc=False,
+                                guard=g,
+                                int_width=int_width,
+                                real_width=real_width,
+                                counter=ctr,
                             )
                         )
+                        if isinstance(ct, DerivedTypeExpr) and not ct.polymorphic and crank == 0:
+                            sub_fin.extend(
+                                emit_finalize_and_dealloc_subcomponents(
+                                    program, m_acc, ct.type_id, 0,
+                                    is_alloc_outer=True, guard=g, int_width=int_width, real_width=real_width, counter=ctr,
+                                    _seen_types=next_seen,
+                                )
+                            )
                 sub_fin.append(CppExprStmt(expr_obj=CppMethodCall(target=m_acc, method="deallocate", args=[])))
                 out.append(
                     CppIf(
@@ -773,21 +779,23 @@ def emit_finalize_and_dealloc_subcomponents(
                         then_body=sub_fin,
                     )
                 )
-            elif isinstance(ct, DerivedTypeExpr) and has_alloc_or_finalizable_subcomp(program, ct.type_id):
+            elif isinstance(ct, DerivedTypeExpr) and ct.type_id not in next_seen and has_alloc_or_finalizable_subcomp(program, ct.type_id):
                 out.extend(
                     emit_finalize_and_dealloc_subcomponents(
                         program, m_acc, ct.type_id, crank,
                         guard=g, int_width=int_width, real_width=real_width, counter=ctr,
+                        _seen_types=next_seen,
                     )
                 )
         for pgv in layout.parent_types:
             ptid = guarded_case_value_or_none(pgv, g)
-            if ptid is not None and has_alloc_or_finalizable_subcomp(program, ptid):
+            if ptid is not None and ptid not in next_seen and has_alloc_or_finalizable_subcomp(program, ptid):
                 pname = DEFAULT_TARGET.safe_ident(program.single_name_for(ptid.defining_entity).emitted_name)
                 out.extend(
                     emit_finalize_and_dealloc_subcomponents(
                         program, CppMemberAccess(target=sc_expr, member=pname), ptid, 0,
                         guard=g, int_width=int_width, real_width=real_width, counter=ctr,
+                        _seen_types=next_seen,
                     )
                 )
         return out
@@ -801,6 +809,46 @@ def emit_finalize_and_dealloc_subcomponents(
             else expr
         )
     return _flat_elem_loop(expr, rank, ctr, _on_scalar)
+
+
+def _has_default_init_component(
+    program: BoundProgram,
+    type_id: TypeID,
+    guard: GuardID,
+    seen: frozenset[TypeID] = frozenset(),
+) -> bool:
+    """Return True if *type_id* or any nonpointer/nonallocatable ancestor/component has explicit default init."""
+    if type_id in seen:
+        return False
+    next_seen = seen | {type_id}
+    layout = program.type_layout(type_id)
+    for mgv in layout.members:
+        comp = guarded_case_value_or_none(mgv, guard)
+        if comp is None:
+            continue
+        decls = program.entity(comp.entity).declarations
+        if not decls:
+            continue
+        comp_decl = decls[0]
+        c_role = guarded_case_value_or_none(comp_decl.role, guard)
+        c_type = guarded_case_value_or_none(comp_decl.type, guard)
+        c_init = guarded_case_value_or_none(comp_decl.initializer, guard)
+        if c_init is not None and not isinstance(c_init, type(None)):
+            from src.hir.semantic_plans import Initializer
+            if isinstance(c_init, Initializer):
+                return True
+        if (
+            isinstance(c_type, DerivedTypeExpr)
+            and not c_type.polymorphic
+            and (c_role is None or (not c_role.pointer and not c_role.allocatable))
+            and _has_default_init_component(program, c_type.type_id, guard, next_seen)
+        ):
+            return True
+    for pgv in layout.parent_types:
+        ptid = guarded_case_value_or_none(pgv, guard)
+        if ptid is not None and _has_default_init_component(program, ptid, guard, next_seen):
+            return True
+    return False
 
 
 def emit_intent_out_reset(
@@ -905,22 +953,23 @@ def emit_intent_out_reset(
                 guard=guard, int_width=int_width, real_width=real_width, counter=ctr,
             )
         )
-        t_cpp = emit_type(type_expr_to_cpp(type_expr, int_width, real_width, program=program))
-        if rank == 0:
-            stmts.append(
-                CppExprStmt(expr_obj=CppBinaryOp(left=var_ref, op=" = ", right=CppFunctionCall(name=t_cpp, args=[])))
-            )
-        else:
-            stmts.extend(
-                _flat_elem_loop(
-                    var_ref,
-                    rank,
-                    ctr,
-                    lambda el: [
-                        CppExprStmt(expr_obj=CppBinaryOp(left=el, op=" = ", right=CppFunctionCall(name=t_cpp, args=[])))
-                    ],
+        if _has_default_init_component(program, type_expr.type_id, guard):
+            t_cpp = emit_type(type_expr_to_cpp(type_expr, int_width, real_width, program=program))
+            if rank == 0:
+                stmts.append(
+                    CppExprStmt(expr_obj=CppBinaryOp(left=var_ref, op=" = ", right=CppFunctionCall(name=t_cpp, args=[])))
                 )
-            )
+            else:
+                stmts.extend(
+                    _flat_elem_loop(
+                        var_ref,
+                        rank,
+                        ctr,
+                        lambda el: [
+                            CppExprStmt(expr_obj=CppBinaryOp(left=el, op=" = ", right=CppFunctionCall(name=t_cpp, args=[])))
+                        ],
+                    )
+                )
 
     if not stmts:
         return []

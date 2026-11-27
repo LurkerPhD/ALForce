@@ -300,7 +300,7 @@ def extract_interface_procs_from_source(
                 parts[-1].append(tok)
         return parts
 
-    def _parse_decl_stmt(st_toks: list[str]) -> tuple[str, int, list[str], list[list[str]]]:
+    def _parse_decl_stmt(st_toks: list[str]) -> tuple[str, int, list[str], tuple[str, ...], list[list[str]]]:
         u0_d = st_toks[0].upper()
         pd_d = 0
         cc_idx_d = -1
@@ -346,10 +346,11 @@ def extract_interface_procs_from_source(
             lhs_d = st_toks[:pos_d]
             rhs_d = st_toks[pos_d:]
         if not rhs_d:
-            return "", 0, [], []
+            return "", 0, [], (), []
         lhs_parts = _split_top_commas(lhs_d)
         type_str_d, clen_d = _normalize_iface_type_tokens(lhs_parts[0])
         attrs_d: list[str] = []
+        attr_dims_d: tuple[str, ...] = ()
         attr_start_d = 1 if type_str_d else 0
         for p_d in lhs_parts[attr_start_d:]:
             au_d = "".join(p_d).strip().upper()
@@ -357,7 +358,12 @@ def extract_interface_procs_from_source(
                 attrs_d.append(au_d)
             elif au_d.startswith("INTENT(") and au_d.endswith(")"):
                 attrs_d.append(au_d)
-        return type_str_d, clen_d, attrs_d, _split_top_commas(rhs_d)
+            elif au_d.startswith("DIMENSION(") and au_d.endswith(")") and "(" in p_d:
+                lp_i = p_d.index("(")
+                attr_dims_d = tuple(
+                    "".join(dp).strip() for dp in _split_top_commas(p_d[lp_i + 1 : -1]) if dp
+                )
+        return type_str_d, clen_d, attrs_d, attr_dims_d, _split_top_commas(rhs_d)
 
     def _flush_nested_proc() -> None:
         nonlocal nested_proc
@@ -447,7 +453,7 @@ def extract_interface_procs_from_source(
                 continue
             if u0 in ("USE", "IMPORT", "IMPLICIT"):
                 continue
-            ntype_str, _nclen, _nattrs, nrhs_items = _parse_decl_stmt(st)
+            ntype_str, _nclen, _nattrs, _ndims, nrhs_items = _parse_decl_stmt(st)
             if ntype_str:
                 for nitem in nrhs_items:
                     if not nitem:
@@ -520,7 +526,7 @@ def extract_interface_procs_from_source(
             if u0 == "INTERFACE":
                 depth += 1
             continue
-        type_str, clen, attrs, rhs_items = _parse_decl_stmt(st)
+        type_str, clen, attrs, attr_dims, rhs_items = _parse_decl_stmt(st)
         for item in rhs_items:
             if not item:
                 continue
@@ -532,6 +538,8 @@ def extract_interface_procs_from_source(
                 dims_t = tuple("".join(dp).strip() for dp in dim_parts if dp)
                 if dims_t:
                     cur_param_dims[vname] = dims_t
+            elif attr_dims:
+                cur_param_dims[vname] = attr_dims
             if type_str:
                 cur_param_types[vname] = type_str
             if clen != 0:

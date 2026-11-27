@@ -545,23 +545,50 @@ inline f2c_l4 allocated(const part_ref_view<Base, Acc>& a) {
 // ``ptr_array`` records.  Declared in f2c_ptr_array.h, beside the other
 // bindings, and defined here where the view's element access is complete.
 template<typename T>
-template<typename Base, typename Acc, typename>
+template<typename Base, typename Acc, typename Elem, typename>
 inline void ptr_array<T>::bind_to(
         const part_ref_view<Base, Acc>& target) {
+    using _Elem = std::decay_t<decltype(target.flat_elem(0))>;
     const int n = target.capacity();
-    T* first = n > 0 ? std::addressof(target.flat_elem(0)) : nullptr;
-    data_ = first;
-    size_ = static_cast<std::size_t>(n > 0 ? n : 0);
-    assoc_ = true;
-    owns_ = false;
-    // The step from one projected element to the next, in elements of T: the
-    // component's offset is the same in every base element, so two
-    // consecutive addresses state it exactly (an EMPTY or one-element view
-    // has no step to state and answers 1, which addresses nothing).
-    stride_ = 1;
-    if (n > 1) {
-        T* second = std::addressof(target.flat_elem(1));
-        stride_ = static_cast<int>(second - first);
+    if constexpr (std::is_same_v<_Elem, T>) {
+        T* first = n > 0 ? std::addressof(target.flat_elem(0)) : nullptr;
+        data_ = first;
+        size_ = static_cast<std::size_t>(n > 0 ? n : 0);
+        assoc_ = true;
+        owns_ = false;
+        // The step from one projected element to the next, in elements of T: the
+        // component's offset is the same in every base element, so two
+        // consecutive addresses state it exactly (an EMPTY or one-element view
+        // has no step to state and answers 1, which addresses nothing).
+        stride_ = 1;
+        if (n > 1) {
+            T* second = std::addressof(target.flat_elem(1));
+            stride_ = static_cast<int>(second - first);
+        }
+    } else {
+        size_ = static_cast<std::size_t>(n > 0 ? n : 0);
+        assoc_ = n > 0;
+        owns_ = false;
+        if (n <= 0) {
+            data_ = nullptr;
+            stride_ = 1;
+        } else {
+            const auto w0 = target.flat_elem(0);
+            data_ = reinterpret_cast<T*>(const_cast<char*>(w0.data()));
+            if constexpr (_ptr_runtime_char_v<T>) {
+                if (!len_bound_) elem_ = w0.capacity();
+            }
+            const std::size_t w = _elem_span() ? _elem_span() : 1;
+            if (n > 1) {
+                const auto w1 = target.flat_elem(1);
+                stride_ = static_cast<int>(
+                    (static_cast<const char*>(w1.data())
+                     - static_cast<const char*>(w0.data()))
+                    / static_cast<ptrdiff_t>(w));
+            } else {
+                stride_ = 1;
+            }
+        }
     }
     lb_ = 1;
     for (int k = 0; k < 7; ++k) lbs_[k] = 1;

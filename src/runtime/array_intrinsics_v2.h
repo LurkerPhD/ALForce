@@ -1961,6 +1961,8 @@ template<typename T, int N>
 inline int rank(const arr<T, N>&) { return N; }
 template<typename T, int N>
 inline int rank(const arrs_section<T, N>& a) { return a.section_rank(); }
+template<typename T>
+inline int rank(const ptr_array<T>& a) { return a.rank(); }
 
 // ── PRODUCT ─────────────────────────────────────────────────────
 template<typename A, typename = array_like_rank1<A>>
@@ -4857,6 +4859,23 @@ inline arr<T, R> pow(const fortran_array<T, R>& a, f2c_r8 y) {
 // function for call to 'foo::foo(int)' (gap_dg_reshape).  Ordering a
 // derived-type array is legal Fortran, so the conversion is what must give
 // way.
+template<typename X> struct _reshape_elem { using type = X; };
+template<typename S> struct _reshape_elem<substr_proxy<S>> { using type = fstring_dyn; };
+template<typename X> using _reshape_elem_t = typename _reshape_elem<std::decay_t<X>>::type;
+template<typename X> struct _reshape_is_substr_proxy : std::false_type {};
+template<typename S> struct _reshape_is_substr_proxy<substr_proxy<S>> : std::true_type {};
+
+template<typename T, typename V>
+inline T _reshape_copy_elem(V&& v) {
+    if constexpr (std::is_same_v<T, fstring_dyn> && _reshape_is_substr_proxy<std::decay_t<V>>::value) {
+        fstring_dyn d(v.size());
+        d = v;
+        return d;
+    } else {
+        return static_cast<T>(std::forward<V>(v));
+    }
+}
+
 template<typename T, typename P>
 inline T _reshape_pad_value(P v) {
     if constexpr (std::is_constructible_v<T, P>) return static_cast<T>(v);
@@ -4887,7 +4906,7 @@ inline auto _reshape_rv(const A& source,
                         const int* dims,
                         P pad,
                         const int* order) {
-    using T = std::decay_t<decltype(array_operand_at(source, 0))>;
+    using T = _reshape_elem_t<decltype(array_operand_at(source, 0))>;
     arr<T, R> r;
     long long total = 1;
     for (int k = 0; k < R; ++k) total *= dims[k];
@@ -4931,12 +4950,12 @@ inline auto _reshape_rv(const A& source,
             for (int k = 0; k < R; ++k) { coords[k] = (int)(rem % dims[k]); rem /= dims[k]; }
             long long f = 0;
             for (int k = 0; k < R; ++k) f += (long long)coords[k] * stride[k];
-            r._data.data()[lin] = (f < m) ? static_cast<T>(array_operand_at(source, (int)f))
+            r._data.data()[lin] = (f < m) ? _reshape_copy_elem<T>(array_operand_at(source, (int)f))
                                           : _reshape_pad_at<T>(pad, f - m);
         }
     } else {
         for (long long lin = 0; lin < total; ++lin)
-            r._data.data()[lin] = (lin < m) ? static_cast<T>(array_operand_at(source, (int)lin))
+            r._data.data()[lin] = (lin < m) ? _reshape_copy_elem<T>(array_operand_at(source, (int)lin))
                                             : _reshape_pad_at<T>(pad, lin - m);
     }
     return r;
@@ -4947,7 +4966,7 @@ template<int R, typename A, typename P,
 inline auto _reshape_r(const A& source,
                        std::initializer_list<int> shape, P pad,
                        const int* order) {
-    using T = std::decay_t<decltype(array_operand_at(source, 0))>;
+    using T = _reshape_elem_t<decltype(array_operand_at(source, 0))>;
     arr<T, R> r;
     if ((int)shape.size() != R) return r;
     int dims[R]; int i = 0;
@@ -4966,7 +4985,7 @@ inline auto _reshape_r(const A& source,
 template<int R, typename A, typename = array_operand<A>>
 inline auto reshape(const A& source,
                     std::initializer_list<int> shape) {
-    using _T = std::decay_t<decltype(array_operand_at(source, 0))>;
+    using _T = _reshape_elem_t<decltype(array_operand_at(source, 0))>;
     // The pad is the element type's ZERO.  ``_T(0)`` is that for an
     // arithmetic element but AMBIGUOUS for a CHARACTER one (``fstring`` has
     // char / const char* / std::string constructors), so the value is
@@ -4990,7 +5009,7 @@ template<int R, typename A, typename = array_operand<A>>
 inline auto reshape(const A& source,
                     std::initializer_list<int> shape,
                     std::initializer_list<int> arg3) {
-    using T = std::decay_t<decltype(array_operand_at(source, 0))>;
+    using T = _reshape_elem_t<decltype(array_operand_at(source, 0))>;
     if (arg3.size() <= 1) {
         T pad_val = arg3.size() > 0 ? _reshape_pad_value<T>(*arg3.begin()) : T{};
         return _reshape_r<R>(source, shape, pad_val, nullptr);
@@ -5065,7 +5084,7 @@ inline auto reshape(const A& source,
                     std::initializer_list<int> shape,
                     std::initializer_list<int> pad,
                     std::initializer_list<int> order) {
-    using T = std::decay_t<decltype(array_operand_at(source, 0))>;
+    using T = _reshape_elem_t<decltype(array_operand_at(source, 0))>;
     int o[R]; int k = 0;
     for (auto x : order) if (k < R) o[k++] = x;
     // PAD is an ARRAY operand (F2018 16.9.163): its elements fill the
@@ -5076,7 +5095,7 @@ inline auto reshape(const A& source,
     // positions take 0 and 0).
     arr<T, 1> pad_arr(static_cast<int>(pad.size()));
     for (int i = 0; i < static_cast<int>(pad.size()); ++i)
-        pad_arr.data()[i] = static_cast<T>(pad.begin()[i]);
+        pad_arr.data()[i] = _reshape_pad_value<T>(pad.begin()[i]);
     return _reshape_r<R>(source, shape, pad_arr, o);
 }
 
@@ -5092,14 +5111,14 @@ inline auto reshape(const A& source,
                     std::initializer_list<int> shape,
                     std::initializer_list<int> pad,
                     const O& order) {
-    using T = std::decay_t<decltype(array_operand_at(source, 0))>;
+    using T = _reshape_elem_t<decltype(array_operand_at(source, 0))>;
     int o[R];
     const int no = array_operand_count(order);
     for (int k = 0; k < R; ++k)
         o[k] = k < no ? static_cast<int>(array_operand_at(order, k)) : k + 1;
     arr<T, 1> pad_arr(static_cast<int>(pad.size()));
     for (int i = 0; i < static_cast<int>(pad.size()); ++i)
-        pad_arr.data()[i] = static_cast<T>(pad.begin()[i]);
+        pad_arr.data()[i] = _reshape_pad_value<T>(pad.begin()[i]);
     return _reshape_r<R>(source, shape, pad_arr, o);
 }
 
@@ -5112,9 +5131,9 @@ inline auto reshape(const A& source,
 template<int R, typename A, typename = array_operand<A>>
 inline auto reshape(const A& source, std::initializer_list<int> shape,
                     std::initializer_list<const char*> pad) {
-    using T = std::decay_t<decltype(array_operand_at(source, 0))>;
+    using T = _reshape_elem_t<decltype(array_operand_at(source, 0))>;
     T pad_val{};
-    if (pad.size() > 0) pad_val = T(*pad.begin());
+    if (pad.size() > 0) pad_val = _reshape_pad_value<T>(*pad.begin());
     return _reshape_r<R>(source, shape, pad_val, nullptr);
 }
 
@@ -5177,7 +5196,7 @@ inline arr<T, R> reshape(std::initializer_list<T> source,
 template<int R, typename A, typename S, typename = array_operand<A>,
          std::enable_if_t<std::is_integral_v<S>, int> = 0>
 inline auto reshape(const A& source, const arr<S, 1>& shape) {
-    using T = std::decay_t<decltype(array_operand_at(source, 0))>;
+    using T = _reshape_elem_t<decltype(array_operand_at(source, 0))>;
     int dims[R];
     for (int k = 0; k < R; ++k)
         dims[k] = (k < shape.capacity())
@@ -5188,7 +5207,7 @@ template<int R, typename A, typename S, typename = array_operand<A>,
          std::enable_if_t<std::is_integral_v<S>, int> = 0>
 inline auto reshape(const A& source, const arr<S, 1>& shape,
                     std::initializer_list<int> arg3) {
-    using T = std::decay_t<decltype(array_operand_at(source, 0))>;
+    using T = _reshape_elem_t<decltype(array_operand_at(source, 0))>;
     int dims[R];
     for (int k = 0; k < R; ++k)
         dims[k] = (k < shape.capacity())
@@ -5225,7 +5244,7 @@ template<int R, typename A, typename S, typename O,
          typename = array_operand<O>>
 inline auto reshape(const A& source, const S& shape,
                     std::initializer_list<int> pad, const O& order) {
-    using T = std::decay_t<decltype(array_operand_at(source, 0))>;
+    using T = _reshape_elem_t<decltype(array_operand_at(source, 0))>;
     int dims[R]; int k = 0;
     for (int i = 0; i < (int)array_operand_count(shape) && k < R; ++i)
         dims[k++] = static_cast<int>(array_operand_at(shape, i));
@@ -5249,14 +5268,14 @@ inline auto reshape(const A& source, const S& shape,
 template<typename A, typename S, typename = array_operand<A>,
          std::enable_if_t<std::is_integral_v<S>, int> = 0>
 inline auto reshape(const A& source, const arr<S, 1>& shape) {
-    using T = std::decay_t<decltype(array_operand_at(source, 0))>;
+    using T = _reshape_elem_t<decltype(array_operand_at(source, 0))>;
     if (shape.capacity() < 2) return arr<T, 2>(static_cast<int>(1), static_cast<int>(1));
     int nr = static_cast<int>(shape.data()[0]),
         nc = static_cast<int>(shape.data()[1]);
     arr<T, 2> r; r._dims = {nr, nc}; r._data.resize(nr * nc); r._p = r._data.data();
     int m = static_cast<int>(array_operand_count(source));
     for (int i = 0; i < nr * nc; i++)
-        r._data[i] = (i < m) ? static_cast<T>(array_operand_at(source, i)) : T(0);
+        r._data[i] = (i < m) ? _reshape_copy_elem<T>(array_operand_at(source, i)) : T{};
     return r;
 }
 // The same with a computed shape AND a PAD/ORDER third argument (the two are
@@ -5265,7 +5284,7 @@ template<typename A, typename S, typename = array_operand<A>,
          std::enable_if_t<std::is_integral_v<S>, int> = 0>
 inline auto reshape(const A& source, const arr<S, 1>& shape,
                     std::initializer_list<int> arg3) {
-    using T = std::decay_t<decltype(array_operand_at(source, 0))>;
+    using T = _reshape_elem_t<decltype(array_operand_at(source, 0))>;
     if (shape.capacity() < 2) return arr<T, 2>(static_cast<int>(1), static_cast<int>(1));
     int nr = static_cast<int>(shape.data()[0]),
         nc = static_cast<int>(shape.data()[1]);
@@ -5277,7 +5296,7 @@ inline auto reshape(const A& source, const arr<S, 1>& shape,
     for (int c = 0, idx = 0; c < nc; c++)
         for (int rw = 0; rw < nr; rw++, ++idx) {
             int fi = (o[0] == 1 ? rw : c) + (o[0] == 1 ? c : rw) * (o[0] == 1 ? nr : nc);
-            r._data[idx] = (fi < m) ? static_cast<T>(array_operand_at(source, fi)) : T(0);
+            r._data[idx] = (fi < m) ? _reshape_copy_elem<T>(array_operand_at(source, fi)) : T{};
         }
     return r;
 }

@@ -7681,7 +7681,7 @@ struct _fmt_array_elem<A, std::enable_if_t<is_array_operand_v<A>>> {
 
 template<typename FmtArr,
          typename E = typename _fmt_array_elem<FmtArr>::type,
-         std::enable_if_t<is_fstring<E>::value, int> = 0>
+         std::enable_if_t<(is_fstring<E>::value || is_fstring_dyn<E>::value), int> = 0>
 inline const char* _array_fmt_text(const FmtArr& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
@@ -7696,7 +7696,7 @@ inline const char* _array_fmt_text(const FmtArr& fmt_arr) {
 
 template<typename Target, typename FmtArr,
          typename E = typename _fmt_array_elem<FmtArr>::type,
-         std::enable_if_t<is_fstring<E>::value, int> = 0>
+         std::enable_if_t<(is_fstring<E>::value || is_fstring_dyn<E>::value), int> = 0>
 inline sprintf_builder<Target> sprintf(Target& target, const FmtArr& fmt_arr) {
     return sprintf_builder<Target>(target, _array_fmt_text(fmt_arr));
 }
@@ -7704,7 +7704,7 @@ inline sprintf_builder<Target> sprintf(Target& target, const FmtArr& fmt_arr) {
 // The ranged form of the same operand: ``WRITE (str(lo:hi), fmt_arr) val``.
 template<typename Target, typename FmtArr,
          typename E = typename _fmt_array_elem<FmtArr>::type,
-         std::enable_if_t<is_fstring<E>::value, int> = 0>
+         std::enable_if_t<(is_fstring<E>::value || is_fstring_dyn<E>::value), int> = 0>
 inline sprintf_builder<Target> sprintf(Target& target, size_t lo, size_t hi,
                                        const FmtArr& fmt_arr) {
     return sprintf_builder<Target>(target, lo, hi, _array_fmt_text(fmt_arr));
@@ -8299,14 +8299,21 @@ inline long long io_item_length(const T& v) {
 
 template<typename T, int D>
 inline long long io_item_length(const f2c::arr<T, D>& a) {
+    if (a.capacity() == 0) return 0;
     return (long long)a.capacity()
            * io_scalar_length<std::decay_t<T>>::value(a.flat_elem(0));
 }
 
 template<typename T, int D>
 inline long long io_item_length(const f2c::fortran_array<T, D>& a) {
-    return (long long)a.size()
-           * io_scalar_length<std::decay_t<T>>::value(a(1));
+    if (a.size() == 0) return 0;
+    if constexpr (is_fstring<std::decay_t<T>>::value
+                  && _ptr_runtime_char<std::decay_t<T>>::value) {
+        return (long long)a.size() * (long long)a.elem_len_bytes();
+    } else {
+        return (long long)a.size()
+               * io_scalar_length<std::decay_t<T>>::value(a(1));
+    }
 }
 
 // Any other array-shaped operand (a section view, a part reference, ...
@@ -8316,9 +8323,15 @@ template<typename T,
          std::enable_if_t<has_size_and_bracket<T>::value
                           && !_is_arr_type<std::decay_t<T>>::value, int> = 0>
 inline long long io_item_length(const T& a) {
-    return (long long)a.size()
-           * io_scalar_length<std::decay_t<decltype(a.flat_elem(0))>>::value(
-                 a.flat_elem(0));
+    if (a.size() == 0) return 0;
+    using E = std::decay_t<decltype(a.flat_elem(0))>;
+    if constexpr (_io_has_elem_len<T>::value && is_fstring<E>::value
+                  && _ptr_runtime_char<E>::value) {
+        return (long long)a.size() * (long long)a.elem_len_bytes();
+    } else {
+        return (long long)a.size()
+               * io_scalar_length<E>::value(a.flat_elem(0));
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════

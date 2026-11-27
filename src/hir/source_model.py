@@ -1913,7 +1913,10 @@ def iter_source_nested_stmt_ids(
         body_fields = SOURCE_CONSTRUCT_BODY_FIELDS.get(tag, ())
         if not body_fields:
             return
-        field_map = {fld.name.value: fld.items for fld in node.fields}
+        field_map = {
+            (fld.field_key[-1] if fld.field_key else fld.name.value): fld.items
+            for fld in node.fields
+        }
         for fname in body_fields:
             for sub in field_map.get(fname, ()):
                 if ((tag == "SelectCase" and fname == "cases")

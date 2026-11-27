@@ -34,6 +34,7 @@ from src.hir.semantic_builder import (
     SemanticBuilder,
     SourceDimSpec,
     StageToken,
+    is_assignment_shaped_data_stmt,
     normalize_derived_type_spelling,
     source_decl_dimensions,
     source_array_subscripts,
@@ -59,6 +60,7 @@ from src.hir.source_model import (
     SourceTokenSlice,
     SourceTypeSelectorSyntax,
     SourceUnitBodySyntax,
+    iter_source_nested_stmt_ids,
 )
 from src.passes.infrastructure import (
     DiagnosticCollector,
@@ -479,6 +481,13 @@ def _collect_derived_type(
                     pairs = [(bn, bt)]
                 else:
                     pairs = [(tok, tok) for tok in post if tok != "," and tok.isidentifier()]
+            elif "=>" not in lows and len(lows) >= 2:
+                start_i = 1
+                if lows[1] == "(":
+                    close_i = lows.index(")", 2) if ")" in lows[2:] else -1
+                    if close_i >= 0:
+                        start_i = close_i + 1
+                pairs = [(tok, tok) for tok in lows[start_i:] if tok != "," and tok.isidentifier()]
             elif len(lows) >= 2 and lows[1].isidentifier():
                 pairs = [(lows[1], lows[1])]
             else:
@@ -710,11 +719,20 @@ def _event_tokens_for_span(builder: SemanticBuilder, origin: OriginID) -> list[s
         return []
     matched.reverse()
     toks: list[str] = []
+    comment_line: int | None = None
     for ev_toks in matched:
         for tok in ev_toks:
+            tline = tok.origin.source_span.start_line
+            if comment_line is not None and tline == comment_line:
+                continue
+            comment_line = None
             s = tok.spelling.strip()
-            if s:
-                toks.append(s)
+            if not s:
+                continue
+            if s.startswith("!"):
+                comment_line = tline
+                continue
+            toks.append(s)
     return toks
 
 
@@ -942,8 +960,9 @@ def _collect_interface_block(
         is_bc = bool(raw_bcn) or bool(tp.get("is_bind_c"))
         if not raw_bcn and is_bc and tp.get("bind_c_name") is not None:
             raw_bcn = str(tp["bind_c_name"])
-        raw_rdims = tp.get("result_dims")
-        rdims_t = tuple(str(x) for x in raw_rdims) if isinstance(raw_rdims, tuple) else ()
+        res_name_d = (_scalar(res_names.get(pname)).strip().lower() or str(tp.get("result_name") or pname).lower())
+        raw_rdims = tp.get("result_dims") or pdims.get(res_name_d, ())
+        rdims_t = tuple(str(x) for x in raw_rdims) if isinstance(raw_rdims, (tuple, list)) else ()
         raw_rattrs = tp.get("result_attrs")
         rattrs_t = tuple(str(x) for x in raw_rattrs) if isinstance(raw_rattrs, tuple) else ()
         entries.append(
@@ -1124,6 +1143,73 @@ class DeclarationCollectPass(Pass):
                     fmt_lbl = source_scalar_int(child, "label", 0)
                     fmt_str = source_scalar_str(child, "format_string")
                     if fmt_lbl > 0:
+                        fmt_fid = child.origin.file_id
+                        fmt_sline = child.origin.source_span.start_line
+                        def _is_q(s: str) -> bool:
+                            return len(s) >= 2 and s[0] in ("'", '"') and s[-1] == s[0]
+                        fmt_line_toks: dict[int, list[Any]] = {}
+                        for sp_p in builder.source_programs():
+                            for sf_p in sp_p.files:
+                                if sf_p.file_id != fmt_fid:
+                                    continue
+                                for ev_p in sf_p.events:
+                                    tev_p = ev_p if isinstance(ev_p, SourceTextEvent) else getattr(ev_p, "payload", None)
+                                    if isinstance(tev_p, SourceTextEvent):
+                                        for tok_p in tev_p.tokens:
+                                            ln_p = tok_p.origin.source_span.start_line
+                                            if ln_p >= fmt_sline:
+                                                fmt_line_toks.setdefault(ln_p, []).append(tok_p)
+                        raw_paren_toks: list[str] = []
+                        in_fmt_paren = False
+                        paren_depth = 0
+                        for ln_p in sorted(fmt_line_toks):
+                            ltoks_p = [
+                                t_p for t_p in fmt_line_toks[ln_p]
+                                if t_p.spelling.strip() and not t_p.spelling.strip().startswith("!")
+                            ]
+                            if not ltoks_p:
+                                continue
+                            if ln_p > fmt_sline:
+                                t0 = ltoks_p[0]
+                                if t0.spelling.strip() == "&" or (
+                                    len(t0.spelling.strip()) == 1 and t0.origin.source_span.start_column == 6
+                                ):
+                                    ltoks_p = ltoks_p[1:]
+                            if ltoks_p and ltoks_p[-1].spelling.strip() == "&":
+                                ltoks_p = ltoks_p[:-1]
+                            for t_p in ltoks_p:
+                                ts_p = t_p.spelling.strip()
+                                if not in_fmt_paren:
+                                    if ts_p == "(":
+                                        in_fmt_paren = True
+                                        paren_depth = 1
+                                        raw_paren_toks.append(ts_p)
+                                else:
+                                    raw_paren_toks.append(ts_p)
+                                    if ts_p == "(":
+                                        paren_depth += 1
+                                    elif ts_p == ")":
+                                        paren_depth -= 1
+                                        if paren_depth == 0:
+                                            break
+                            if in_fmt_paren and paren_depth == 0:
+                                break
+                        if raw_paren_toks and any(
+                            _is_q(raw_paren_toks[idx_f]) and _is_q(raw_paren_toks[idx_f + 1])
+                            for idx_f in range(len(raw_paren_toks) - 1)
+                        ):
+                            rebuilt_parts: list[str] = []
+                            for idx_f, tok_f in enumerate(raw_paren_toks):
+                                if idx_f > 0 and _is_q(raw_paren_toks[idx_f - 1]) and _is_q(tok_f):
+                                    rebuilt_parts.append(" ")
+                                elif (
+                                    idx_f > 0
+                                    and raw_paren_toks[idx_f - 1][-1].isalnum()
+                                    and tok_f[0].isalnum()
+                                ):
+                                    rebuilt_parts.append(" ")
+                                rebuilt_parts.append(tok_f)
+                            fmt_str = "".join(rebuilt_parts)
                         builder.add_format_record(
                             CollectedFormatRecord(
                                 scope_id=target_scope,
@@ -1136,6 +1222,8 @@ class DeclarationCollectPass(Pass):
                         )
                     return
                 if tag == "DataStmt":
+                    if is_assignment_shaped_data_stmt(child):
+                        return
                     builder.add_data_stmt_record(
                         CollectedDataStmtRecord(
                             scope_id=target_scope,
@@ -1420,12 +1508,15 @@ class DeclarationCollectPass(Pass):
                                     k_or_l = raw_kl
                             len_name = ""
                             len_inq = False
+                            len_expr_node: NodeID | None = None
                             if len(items) >= 3 and isinstance(items[2], SourceMappingValue):
                                 for sub_entry in items[2].entries:
                                     if sub_entry.key == "name" and isinstance(sub_entry.value, SourceScalarValue):
                                         len_name = str(sub_entry.value.value).strip().lower()
                                     elif sub_entry.key == "inquiry" and isinstance(sub_entry.value, SourceScalarValue):
                                         len_inq = bool(sub_entry.value.value)
+                                    elif sub_entry.key == "expr" and isinstance(sub_entry.value, SourceChild):
+                                        len_expr_node = sub_entry.value.node_id
                             if r_type == "CHARACTER" and k_or_l == -1 and not len_name:
                                 pass
                             builder.add_implicit_rule(
@@ -1437,6 +1528,7 @@ class DeclarationCollectPass(Pass):
                                     kind_or_len=k_or_l,
                                     length_name=len_name,
                                     length_inquiry=len_inq,
+                                    length_expr_node=len_expr_node,
                                     origin=child.origin,
                                 )
                             )
@@ -2290,8 +2382,32 @@ class DeclarationCollectPass(Pass):
                     builder.associate_node_record(var_item.node_id, entity_id)
                     builder.associate_node_record(child_id, entity_id)
 
+            def _collect_nested_formats(root_id: NodeID, target_scope: ScopeID) -> None:
+                root_node = builder.source_node(root_id)
+                rtag = str(root_node.node_id.structural_path[1]) if len(root_node.node_id.structural_path) > 1 else ""
+                if rtag in ("Format", "BlockConstruct"):
+                    return
+
+                def _non_block_node(nid: NodeID) -> SourceNode | None:
+                    if not builder.has_source_node(nid):
+                        return None
+                    sn = builder.source_node(nid)
+                    stag = str(sn.node_id.structural_path[1]) if len(sn.node_id.structural_path) > 1 else ""
+                    if stag == "BlockConstruct":
+                        return None
+                    return sn
+
+                for nested_id in iter_source_nested_stmt_ids(SourceChild(root_id), _non_block_node):
+                    if nested_id == root_id:
+                        continue
+                    nnode = builder.source_node(nested_id)
+                    ntag = str(nnode.node_id.structural_path[1]) if len(nnode.node_id.structural_path) > 1 else ""
+                    if ntag == "Format":
+                        _collect_node_decl(nested_id, target_scope)
+
             for _phase, child_id in iter_unit_body_nodes(builder, unit_node):
                 _collect_node_decl(child_id, unit.unit_scope)
+                _collect_nested_formats(child_id, unit.unit_scope)
 
             pending_blocks = list(builder.blocks_in_scope(unit.unit_scope))
             while pending_blocks:
@@ -2299,6 +2415,7 @@ class DeclarationCollectPass(Pass):
                 blk_node = builder.source_node(blk.block_node_id)
                 for b_nid in _iter_block_body_node_ids(builder, blk_node):
                     _collect_node_decl(b_nid, blk.block_scope)
+                    _collect_nested_formats(b_nid, blk.block_scope)
                 pending_blocks.extend(builder.blocks_in_scope(blk.block_scope))
 
             contained_names = {
@@ -2542,9 +2659,12 @@ class DeclarationCollectPass(Pass):
                     builder.set_entity_name(eid_d, dname)
                 raw_vt = matched_iproc.param_types.get(dname, "")
                 intent_d = ""
+                proc_iface_d = ""
                 for a in d_attrs:
                     if a.startswith("INTENT(") and a.endswith(")"):
                         intent_d = a[7:-1].strip().upper()
+                    elif a.upper().startswith("PROCEDURE(") and a.endswith(")"):
+                        proc_iface_d = a[10:-1].strip().lower()
                 builder.add_decl_arm(
                     CollectedDeclArm(
                         entity_id=eid_d,
@@ -2566,8 +2686,13 @@ class DeclarationCollectPass(Pass):
                         is_value="VALUE" in d_attrs,
                         is_external=is_proc_d,
                         is_procedure=is_proc_d,
-                        is_polymorphic=raw_vt.strip().upper().startswith("CLASS("),
-                        procedure_interface=matched_iproc.proc_name if is_proc_d else "",
+                        procedure_interface=(
+                            proc_iface_d
+                            if proc_iface_d
+                            else f"__type__:{raw_vt}"
+                            if (is_proc_d and raw_vt)
+                            else ""
+                        ),
                         char_len_value=matched_iproc.param_lengths.get(dname, 0),
                     )
                 )

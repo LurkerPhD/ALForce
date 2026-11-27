@@ -15,6 +15,7 @@ from src.hir.semantic_plans import (
     AccessPlan,
     BoundDeclaration,
     CallPlan,
+    ConstructTokenHeader,
     ExportPlan,
     HiddenSlotKind,
     IntrinsicCallPlan,
@@ -259,6 +260,7 @@ class BoundProgram:
     expr_guarded_constants: tuple[tuple[NodeID, GuardedValue[SemanticConstValue]], ...] = ()
     external_file_ids: tuple[FileID, ...] = ()
     file_compile_options: tuple[tuple[FileID, FileCompileOptions], ...] = ()
+    construct_headers: tuple[tuple[NodeID, ConstructTokenHeader], ...] = ()
     invalid_subdomains: tuple[InvalidSubdomainRecord, ...] = ()
     _node_map: dict[NodeID, BoundNode] = field(init=False, repr=False, compare=False)
     _entity_map: dict[EntityID, BoundEntity] = field(init=False, repr=False, compare=False)
@@ -270,6 +272,7 @@ class BoundProgram:
     _export_map: dict[PlanID, ExportPlan] = field(init=False, repr=False, compare=False)
     _file_path_map: dict[FileID, str] = field(init=False, repr=False, compare=False)
     _file_compile_options_map: dict[FileID, FileCompileOptions] = field(init=False, repr=False, compare=False)
+    _construct_header_map: dict[NodeID, ConstructTokenHeader] = field(init=False, repr=False, compare=False)
     _arm_directive_map: dict[ArmID, str] = field(init=False, repr=False, compare=False)
     _end_directive_map: dict[OriginID, str] = field(init=False, repr=False, compare=False)
     _constant_value_map: dict[EntityID, GuardedValue[SemanticConstValue]] = field(
@@ -311,6 +314,7 @@ class BoundProgram:
         object.__setattr__(self, "_export_map", export_map)
         object.__setattr__(self, "_file_path_map", file_path_map)
         object.__setattr__(self, "_file_compile_options_map", dict(self.file_compile_options))
+        object.__setattr__(self, "_construct_header_map", dict(self.construct_headers))
         object.__setattr__(self, "_arm_directive_map", arm_dir_map)
         object.__setattr__(self, "_end_directive_map", end_dir_map)
         object.__setattr__(self, "_constant_value_map", dict(self.constant_values))
@@ -446,6 +450,9 @@ class BoundProgram:
         self, node_id: NodeID
     ) -> GuardedValue[SemanticConstValue] | None:
         return self._expr_guarded_constant_map.get(node_id)
+
+    def construct_header(self, node_id: NodeID) -> ConstructTokenHeader | None:
+        return self._construct_header_map.get(node_id)
 
     def procedure_plan_for_node(self, unit_node_id: NodeID) -> ProcedurePlan | None:
         bnode = self.node(unit_node_id)
@@ -885,6 +892,11 @@ def validate_and_seal(builder: Any) -> BoundProgram:
         if hasattr(builder, "all_file_compile_options")
         else ()
     )
+    construct_headers = (
+        _verify_sealed_immutable(builder.construct_headers(), verified_ids)
+        if hasattr(builder, "construct_headers")
+        else ()
+    )
     builder.seal()
     return BoundProgram(
         compilation_id=compilation_id,
@@ -908,5 +920,6 @@ def validate_and_seal(builder: Any) -> BoundProgram:
         expr_guarded_constants=expr_guarded_constants,
         external_file_ids=external_file_ids,
         file_compile_options=file_compile_options,
+        construct_headers=construct_headers,
         invalid_subdomains=invalid_subdomains,
     )

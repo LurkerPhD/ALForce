@@ -19,8 +19,8 @@ from src.cpp_ir.nodes import (CppExprStmt, CppFunction, CppGoto, CppIf, CppLabel
                               CppPreprocDirective, CppReturn, CppStatement, CppVarDecl)
 from src.hir.bound_program import BoundProgram
 from src.hir.guards import GuardArena, Proof
-from src.hir.semantic_builder import (source_field, source_scalar_bool, source_scalar_int,
-                                      source_scalar_str, source_single_field)
+from src.hir.semantic_builder import (is_assignment_shaped_data_stmt, source_field, source_scalar_bool,
+                                      source_scalar_int, source_scalar_str, source_single_field)
 from src.hir.semantic_plans import (AlternateReturnContinuation, BoundExpression, LinkageKind, NoResult, NoShape, PassingKind,
                                     ProcedurePlan, ResultKind, ResultProtocol, ShapeForm,
                                     ShapeSpec)
@@ -34,6 +34,7 @@ from src.lowering.bound_expr import lower_bound_expr
 from src.lowering.bound_stmt import (
     BoundLoweringState,
     collect_unit_assign_labels,
+    collect_unit_format_labels,
     lower_bound_body_item,
     lower_bound_implicit_decls,
     lower_scope_data_initializations,
@@ -247,15 +248,24 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                 ]
                 res_is_array_dyn = res_is_dyn and isinstance(res_shape, ShapeSpec)
                 res_scalar_dyn = res_is_dyn and not res_is_array_dyn
+                from src.cpp_ir.cpp_types import CppArrayType as _CAT_bp, is_poly_array_element as _ipae_bp
+
+                def _res_default_init(rt: CppType) -> CppExpression | None:
+                    if res_scalar_dyn:
+                        return None
+                    if isinstance(rt, _CAT_bp) and _ipae_bp(rt.element_type):
+                        return None
+                    return CppInitializerList(elements=[])
+
                 if any(typ != return_type for _, typ in type_cases):
                     guarded_return_type = guarded_parameter(program, arena, domain, [
                         (guard, CppParam(type=typ, is_void_ptr=False)) for guard, typ in type_cases])
                     result_bindings.extend(guarded_statements(program, arena, domain, [
-                        (guard, [CppVarDecl(name=result_name, type=typ, init_expr=None if res_scalar_dyn else CppInitializerList(elements=[]))])
+                        (guard, [CppVarDecl(name=result_name, type=typ, init_expr=_res_default_init(typ))])
                         for guard, typ in type_cases]))
                 else:
                     result_bindings.append(CppVarDecl(name=result_name, type=return_type,
-                                                      init_expr=None if res_scalar_dyn else CppInitializerList(elements=[])))
+                                                      init_expr=_res_default_init(return_type)))
                 from src.abi.names import char_length_fn_name as _clfn_res
                 from src.hir.semantic_values import IntrinsicCategory as _IC_res, IntrinsicTypeExpr as _ITE_res
                 set_len_cases: list[tuple[GuardID, list[CppStatement]]] = []
@@ -568,6 +578,58 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                     elif not isinstance(shape, ShapeSpec) and isinstance(cpp_type, CppStringType):
                         addr: CppExpression = CppStaticCast(target_type='char*', inner=CppVariableRef(name=ptr))
                         length = _char_length(case.value, name)
+                        char_len_obj = getattr(case.value, 'character_length', None)
+                        if isinstance(char_len_obj, SpecificationCharacterLength):
+                            from src.hir.semantic_values import ReferenceID as _RefID_cl
+                            from src.hir.source_model import (
+                                SourceChild as _SC_cl,
+                                SourceChoice as _SCh_cl,
+                                SourceMappingValue as _SMV_cl,
+                                SourceSequenceValue as _SSV_cl,
+                            )
+                            dummy_idx_by_eid = {
+                                sc_cl.value.dummy_entity: sg_i
+                                for sg_i, sg_cl in enumerate(active_plan.formal_slots)
+                                for sc_cl in sg_cl.cases
+                            }
+                            cur_d_idx = dummy_idx_by_eid.get(slot.dummy_entity, -1)
+                            spec_deps_ready = True
+                            st_cl: list[object] = [_SC_cl(char_len_obj.expression_node)]
+                            while st_cl and spec_deps_ready:
+                                it_cl = st_cl.pop()
+                                if isinstance(it_cl, _SC_cl):
+                                    bn_cl = program.node(it_cl.node_id)
+                                    if isinstance(bn_cl.records, tuple):
+                                        for r_cl in bn_cl.records:
+                                            if isinstance(r_cl, _RefID_cl):
+                                                for tc_cl in program.reference(r_cl).targets.cases:
+                                                    if tc_cl.value in dummy_idx_by_eid and dummy_idx_by_eid[tc_cl.value] >= cur_d_idx:
+                                                        spec_deps_ready = False
+                                                        break
+                                    for fld_cl in bn_cl.syntax.source.fields:
+                                        st_cl.extend(fld_cl.items)
+                                elif isinstance(it_cl, _SSV_cl):
+                                    st_cl.extend(it_cl.items)
+                                elif isinstance(it_cl, _SMV_cl):
+                                    st_cl.extend(me_cl.value for me_cl in it_cl.entries)
+                                elif isinstance(it_cl, _SCh_cl):
+                                    for alt_cl in it_cl.alternatives:
+                                        st_cl.extend(alt_cl.items)
+                            if spec_deps_ready:
+                                raw_spec_len = lower_bound_expr(
+                                    program,
+                                    char_len_obj.expression_node,
+                                    int_width,
+                                    real_width,
+                                )
+                                length = CppFunctionCall(
+                                    name='std::max<long long>',
+                                    args=[
+                                        CppLiteral(value='0LL'),
+                                        CppStaticCast(target_type='long long', inner=raw_spec_len),
+                                    ],
+                                    is_intrinsic=True,
+                                )
                         if slot.optional:
                             addr = CppConditional(condition=CppVariableRef(name=ptr), when_true=addr,
                                                   when_false=CppLiteral(value='nullptr'))
@@ -663,6 +725,8 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                             has_alt_ret_dummy = False
                             is_sub_dummy = False
                             is_buf_dummy = False
+                            matched_res_proto = None
+                            matched_tgt_proto = None
                             for _, op_d in program.operations:
                                 if not isinstance(op_d, CallPlan):
                                     continue
@@ -678,11 +742,11 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                         has_alt_ret_dummy = True
                                     elif isinstance(vc_d.value.result, NoResult):
                                         is_sub_dummy = True
-                                    elif (
-                                        isinstance(vc_d.value.result, ResultProtocol)
-                                        and vc_d.value.result.kind in (ResultKind.ARRAY_BUFFER, ResultKind.CHARACTER_BUFFER)
-                                    ):
-                                        is_buf_dummy = True
+                                    elif isinstance(vc_d.value.result, ResultProtocol):
+                                        matched_res_proto = vc_d.value.result
+                                        matched_tgt_proto = tgt_d
+                                        if vc_d.value.result.kind in (ResultKind.ARRAY_BUFFER, ResultKind.CHARACTER_BUFFER):
+                                            is_buf_dummy = True
                             is_void_dummy_proc = isinstance(cpp_type, CppStringType) or is_buf_dummy or (is_sub_dummy and not has_alt_ret_dummy)
                             if is_void_dummy_proc:
                                 init = CppLiteral(
@@ -694,6 +758,36 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                 )
                             else:
                                 ret_t_str = default_int_type_name(4) if has_alt_ret_dummy else emit_type(cpp_type)
+                                if not has_alt_ret_dummy and isinstance(matched_res_proto, ResultProtocol) and matched_res_proto.kind is ResultKind.VALUE:
+                                    from src.hir.semantic_values import DerivedTypeExpr as _DTE_dp, IntentMode as _IM_dp, Role as _Role_dp, UnlimitedPolymorphicTypeExpr as _UPTE_dp
+                                    res_te_d = guarded_case_value_or_none(matched_res_proto.type, guard, arena) if matched_res_proto.type.cases else None
+                                    res_decls_d = program.entity(matched_res_proto.entity).declarations if program.has_entity(matched_res_proto.entity) else ()
+                                    res_role_d = guarded_case_value_or_none(res_decls_d[0].role, guard, arena) if res_decls_d and res_decls_d[0].role.cases else None
+                                    res_shape_d = guarded_case_value_or_none(res_decls_d[0].shape, guard, arena) if res_decls_d and res_decls_d[0].shape.cases else NoShape()
+                                    if (
+                                        not isinstance(res_shape_d, ShapeSpec)
+                                        and isinstance(matched_tgt_proto, ExternalContract)
+                                        and matched_tgt_proto.iface_result_dims
+                                    ):
+                                        from src.lowering.bound_array import deferred_shape_spec as _dss_dp
+                                        res_shape_d = _dss_dp(guard, arena, len(matched_tgt_proto.iface_result_dims))
+                                    is_poly_d = isinstance(res_te_d, _UPTE_dp) or (isinstance(res_te_d, _DTE_dp) and res_te_d.polymorphic)
+                                    if (
+                                        matched_res_proto.is_allocatable
+                                        or matched_res_proto.is_pointer
+                                        or is_poly_d
+                                        or (res_role_d is not None and res_role_d.result and (res_role_d.allocatable or res_role_d.pointer or res_role_d.polymorphic))
+                                    ) and res_te_d is not None:
+                                        syn_role_d = _Role_dp(
+                                            entity_kind=EntityKind.DATA, parameter=False, statement_function=False,
+                                            dummy=False, result=True, component=False, optional=False, value=False,
+                                            intent=_IM_dp.UNSPECIFIED,
+                                            allocatable=matched_res_proto.is_allocatable or bool(res_role_d and res_role_d.allocatable),
+                                            pointer=matched_res_proto.is_pointer or bool(res_role_d and res_role_d.pointer),
+                                            target=False, polymorphic=is_poly_d or bool(res_role_d and res_role_d.polymorphic),
+                                            save=False, external=False, intrinsic=False, contiguous=False, volatile=False, asynchronous=False,
+                                        )
+                                        ret_t_str = emit_type(decl_cpp_type(res_te_d, res_shape_d if res_shape_d is not None else NoShape(), syn_role_d, int_width, real_width, program=program))
                                 init = CppLiteral(
                                     value=(
                                         f"[{ptr}](auto... _args) -> {ret_t_str} {{\n"
@@ -943,6 +1037,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                has_alternate_returns=bool(active_plan.alternate_return_count),
                                hoisted_save_entities=hoisted_save_entities or {},
                                assign_labels=collect_unit_assign_labels(program, unit),
+                               format_labels=collect_unit_format_labels(program, unit),
                                finit_local_zero=finit_local_zero,
                                res_tmp_counter=proc_res_tmp_counter)
     from src.lowering.bound_final import emit_scope_exit_cleanup
@@ -997,7 +1092,19 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             dest: list[CppStatement] = []
             lower_bound_body_item(program, arena, item.child, int_width, real_width,
                                   emitted, dest, state=state, enclosing_guard=active_plan.guard)
-            if item.phase is not SourceUnitBodyPhase.SPECIFICATION:
+            is_spec_data_assign = False
+            if (
+                item.phase is SourceUnitBodyPhase.SPECIFICATION
+                and isinstance(item.child, SourceChild)
+            ):
+                p_syn = program.node(item.child.node_id).syntax.source
+                p_sp = p_syn.node_id.structural_path
+                is_spec_data_assign = (
+                    len(p_sp) > 1
+                    and str(p_sp[1]) == "DataStmt"
+                    and is_assignment_shaped_data_stmt(p_syn)
+                )
+            if item.phase is not SourceUnitBodyPhase.SPECIFICATION or is_spec_data_assign:
                 if not exit_cleanup_computed:
                     state.exit_cleanup_stmts = emit_scope_exit_cleanup(
                         program,

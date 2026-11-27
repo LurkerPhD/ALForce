@@ -3083,10 +3083,10 @@ inline void poly_rank0_sync(const poly& e, poly_array<0>& d) {
 // The value is allocated from its tag, exactly as ``make_poly`` does — one
 // element, no dimensions — and the descriptor reports rank 0 because
 // ``_rank`` is 0 and ``capacity()`` is 1 over zero dimensions.
-template<typename T>
-inline poly_array<0> make_poly_scalar(const T& v, const poly_type* tag,
-                                      size_t n = POLY_LEN_FROM_VALUE) {
-    poly_array<0> p;
+template<typename Decl = void, typename T>
+inline poly_array<0, Decl> make_poly_scalar(const T& v, const poly_type* tag,
+                                            size_t n = POLY_LEN_FROM_VALUE) {
+    poly_array<0, Decl> p;
     p.set_type(tag, n == POLY_LEN_FROM_VALUE ? poly_value_len(v) : n);
     p._rank = 0;
     p.owns = true;

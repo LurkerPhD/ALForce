@@ -7,8 +7,8 @@ from pathlib import Path
 from src.abi.calling import param_void_ptr_name
 from src.abi.names import default_int_type_name, raw_byte_buffer_type_name
 from src.cpp_ir.emitter import emit_fwd_decl
-from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType, CppNamedType, CppTemplateType
-from src.cpp_ir.expressions import CppBinaryOp, CppIifeExpr, CppLiteral, CppVariableRef
+from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType, CppNamedType, CppStringType, CppTemplateType
+from src.cpp_ir.expressions import CppBinaryOp, CppFunctionCall, CppIifeExpr, CppLiteral, CppMethodCall, CppUnaryOp, CppVariableRef
 from src.cpp_ir.nodes import (
     CppCommonBlock,
     CppExprStmt,
@@ -27,10 +27,11 @@ from src.cpp_ir.nodes import (
 from src.cpp_ir.validation import validate_translation_unit
 from src.hir.bound_program import BoundProgram
 from src.hir.guards import GuardArena
-from src.hir.semantic_builder import source_scalar_str, source_single_field
-from src.hir.semantic_values import DerivedTypeExpr, EntityID, EntityKind, FileID, NodeID, OperationID, ReferenceID, Role, ScalarConstValue, ScopeKind, StorageKind
+from src.hir.semantic_builder import is_assignment_shaped_data_stmt, source_scalar_str, source_single_field
+from src.hir.semantic_values import DerivedTypeExpr, EntityID, EntityKind, FileID, IntrinsicCategory, IntrinsicTypeExpr, NodeID, OperationID, ReferenceID, Role, ScalarConstValue, ScopeKind, StorageKind
 from src.hir.semantic_plans import CallPlan, Initializer, LinkageKind, NoShape, ShapeSpec, StaticByteExtent, StorageLifetime, TypeLayout
 from src.hir.source_model import (
+    SourceChild,
     SourceSyntaxClass,
     SourceUnitBodyPhase,
     SourceUnitBodySyntax,
@@ -43,6 +44,7 @@ from src.lowering.bound_proc import lower_bound_internal_lambdas, lower_bound_pr
 from src.lowering.bound_stmt import (
     BoundLoweringState,
     collect_unit_assign_labels,
+    collect_unit_format_labels,
     common_abi_symbol,
     lower_bound_body_item,
     lower_bound_implicit_decls,
@@ -426,6 +428,24 @@ def lower_bound_program(
                                             )
                                         )
                                         gv_init = "{}"
+                                    elif (
+                                        isinstance(ms.type, CppStringType)
+                                        and ms.type.pointer_view
+                                        and ms.init_expr is not None
+                                    ):
+                                        mod_decl_init_stmts.append(
+                                            CppExprStmt(
+                                                expr_obj=CppMethodCall(
+                                                    target=CppVariableRef(
+                                                        name=ms.name,
+                                                        module_name="" if unit_tag == "Submodule" else mod_name,
+                                                    ),
+                                                    method="bind_to" if ms.type.deferred else "bind_address",
+                                                    args=[ms.init_expr],
+                                                )
+                                            )
+                                        )
+                                        gv_init = "{}"
                                     mod_gvs.append(
                                         CppGlobalVar(
                                             name=ms.name,
@@ -670,7 +690,6 @@ def lower_bound_program(
                     )
                 )
                 if proc.entry_entities:
-                    from src.hir.source_model import SourceChild
                     from src.hir.semantic_builder import source_field as _sf, source_scalar_bool as _ssb
                     entry_items = [
                         e_item for e_item in _sf(bnode.syntax.source, "entries")
@@ -712,6 +731,7 @@ def lower_bound_program(
                 unit_name=unit_name,
                 is_function=False,
                 assign_labels=collect_unit_assign_labels(program, unit_syntax),
+                format_labels=collect_unit_format_labels(program, unit_syntax),
                 finit_local_zero=finit_local_zero,
             )
             prog_scope = next(
@@ -774,9 +794,21 @@ def lower_bound_program(
                 for body_item in body.source_order:
                     if body_item.phase is SourceUnitBodyPhase.CONTAINED_UNIT:
                         continue
+                    is_spec_data_assign = False
+                    if (
+                        body_item.phase is SourceUnitBodyPhase.SPECIFICATION
+                        and isinstance(body_item.child, SourceChild)
+                    ):
+                        b_syn = program.node(body_item.child.node_id).syntax.source
+                        b_sp = b_syn.node_id.structural_path
+                        is_spec_data_assign = (
+                            len(b_sp) > 1
+                            and str(b_sp[1]) == "DataStmt"
+                            and is_assignment_shaped_data_stmt(b_syn)
+                        )
                     target = (
                         spec_stmts
-                        if body_item.phase is SourceUnitBodyPhase.SPECIFICATION
+                        if body_item.phase is SourceUnitBodyPhase.SPECIFICATION and not is_spec_data_assign
                         else exec_stmts
                     )
                     lower_bound_body_item(
@@ -947,6 +979,59 @@ def lower_bound_program(
                 elif is_comp_alloc and isinstance(m_cpp_type, CppArrayType):
                     init_str = "{}"
                 elif (
+                    is_comp_ptr
+                    and not is_comp_proc_ptr
+                    and isinstance(comp_shape, NoShape)
+                    and comp_decls
+                    and comp_decls[0].initializer.cases
+                ):
+                    p_init_val = guarded_case_value_or_none(comp_decls[0].initializer, ly.guard)
+                    if isinstance(p_init_val, Initializer) and p_init_val.source_nodes:
+                        ptgt_nid = p_init_val.source_nodes[0]
+                        ptgt_bnode = program.node(ptgt_nid)
+                        ptgt_ref = (
+                            next((r for r in ptgt_bnode.records if isinstance(r, ReferenceID)), None)
+                            if isinstance(ptgt_bnode.records, tuple)
+                            else None
+                        )
+                        ptgt_eid = (
+                            guarded_case_value_or_none(program.reference(ptgt_ref).targets, ly.guard)
+                            if ptgt_ref is not None
+                            else None
+                        )
+                        if ptgt_eid is not None and ptgt_eid.scope.kind is ScopeKind.MODULE:
+                            ptgt_expr = lower_bound_expr(program, ptgt_nid, int_width, real_width)
+                            if not (isinstance(comp_t, IntrinsicTypeExpr) and comp_t.category is IntrinsicCategory.CHARACTER):
+                                init_expr = CppUnaryOp(op="&", operand=ptgt_expr)
+                    if (
+                        init_expr is None
+                        and isinstance(m_cpp_type, CppStringType)
+                        and m_cpp_type.pointer_view
+                        and not m_cpp_type.deferred
+                        and m_cpp_type.length > 0
+                    ):
+                        from src.type_mapping import fstring_view_type_name
+
+                        init_expr = CppFunctionCall(
+                            name=f"{fstring_view_type_name()}::fixed",
+                            args=[CppLiteral(value=str(m_cpp_type.length))],
+                        )
+                elif (
+                    is_comp_ptr
+                    and not is_comp_proc_ptr
+                    and isinstance(comp_shape, NoShape)
+                    and isinstance(m_cpp_type, CppStringType)
+                    and m_cpp_type.pointer_view
+                    and not m_cpp_type.deferred
+                    and m_cpp_type.length > 0
+                ):
+                    from src.type_mapping import fstring_view_type_name
+
+                    init_expr = CppFunctionCall(
+                        name=f"{fstring_view_type_name()}::fixed",
+                        args=[CppLiteral(value=str(m_cpp_type.length))],
+                    )
+                elif (
                     not is_comp_alloc
                     and not is_comp_ptr
                     and comp_decls
@@ -1031,14 +1116,25 @@ def lower_bound_program(
                 p_tid = guarded_case_value(ly.parent_types[0], ly.guard)
                 extends_name = program.single_name_for(p_tid.defining_entity).emitted_name
             from src.hir.semantic_builder import source_field, source_scalar_bool
-            from src.hir.source_model import SourceChild, SourceChoice, SourceScalarValue, SourceSequenceValue
+            from src.hir.source_model import SourceChoice, SourceScalarValue, SourceSequenceValue
             dt_syntax = program.node(ly.type_id.declaration_node).syntax.source
             cpp_bindings: list[CppStructBinding] = []
             binding_eids_by_name: dict[str, str] = {}
+            from src.hir.bound_program import MissingBoundRecord as _MBR_bu
             for bgv in ly.bindings:
                 for bc in bgv.cases:
                     bnp = program.single_name_for(bc.value)
                     binding_eids_by_name[bnp.emitted_name.lower()] = bnp.module_name
+                    try:
+                        decl_syn = program.node(bc.value.declaration_node).syntax.source
+                    except _MBR_bu:
+                        decl_syn = None
+                    if decl_syn is not None:
+                        decl_fname = (
+                            source_scalar_str(decl_syn, "name") or source_scalar_str(decl_syn, "base_name")
+                        ).strip().lower()
+                        if decl_fname:
+                            binding_eids_by_name.setdefault(decl_fname, bnp.module_name)
 
             if ly.binding_specs:
                 for bsgv in ly.binding_specs:

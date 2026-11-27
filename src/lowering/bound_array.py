@@ -158,6 +158,45 @@ ARRAY_OP_INTRINSICS: frozenset[str] = frozenset({
 })
 
 
+def deferred_shape_spec(domain: object, arena: object, rank: int) -> ShapeSpec:
+    """Construct a deferred-shape ShapeSpec of *rank* under *domain*."""
+    from src.hir.guards import GuardArena
+    from src.hir.semantic_plans import DimensionPlan, NoBoundExpression
+    from src.hir.semantic_values import GuardedCase, GuardedValue, GuardID
+
+    assert isinstance(arena, GuardArena) and isinstance(domain, GuardID)
+    false_g = arena.false()
+    form_gv = GuardedValue(
+        domain=domain,
+        cases=(GuardedCase(domain, ShapeForm.DEFERRED_SHAPE, ()),),
+        missing=false_g,
+        conflict=false_g,
+        unknown=false_g,
+        evidence=(),
+    )
+    rank_gv = GuardedValue(
+        domain=domain,
+        cases=(GuardedCase(domain, rank, ()),),
+        missing=false_g,
+        conflict=false_g,
+        unknown=false_g,
+        evidence=(),
+    )
+    empty_gv: GuardedValue[int] = GuardedValue(
+        domain=domain,
+        cases=(),
+        missing=domain,
+        conflict=false_g,
+        unknown=false_g,
+        evidence=(),
+    )
+    dims = tuple(
+        DimensionPlan(NoBoundExpression(), NoBoundExpression(), empty_gv, empty_gv)
+        for _ in range(rank)
+    )
+    return ShapeSpec(form=form_gv, rank=rank_gv, dimensions=dims, codimensions=())
+
+
 def explicit_kind_width(type_expr: TypeExpr | None) -> int | None:
     """Return explicit kind byte width from an IntrinsicTypeExpr, or None."""
     if (
@@ -612,7 +651,42 @@ def lower_array_ref_or_call(
         tgt_syn = tgt_bnode.syntax.source
         tgt_st = tgt_syn.node_id.structural_path
         tgt_tag = str(tgt_st[1]) if len(tgt_st) > 1 else ""
-        if tgt_tag in ("ArrayRef", "FunctionCall") and expr_rank_in_domain(program, base_target_id) == 0:
+        has_base_range_or_vec = False
+        if tgt_tag == "ArrayRef":
+            _ap_sub = source_array_subscripts(tgt_syn)
+            has_base_range_or_vec = bool(
+                _ap_sub is not None
+                and any(
+                    s.is_range or (s.expr_node is not None and expr_rank_in_domain(program, s.expr_node) > 0)
+                    for s in _ap_sub[1]
+                )
+            )
+        if tgt_tag in ("ArrayRef", "FunctionCall") and expr_rank_in_domain(program, base_target_id) == 0 and not has_base_range_or_vec:
+            low_tgt = (
+                source_scalar_str(tgt_syn, "name") or source_scalar_str(tgt_syn, "base_name")
+            ).strip().lower()
+            if local_vars is not None and low_tgt and low_tgt in local_vars:
+                safe_name = local_vars[low_tgt]
+                arr_base = safe_name
+                mod_name = ""
+                if tgt_tag == "ArrayRef":
+                    ap = source_array_subscripts(tgt_syn)
+                    idx_ids = [s.expr_node for s in ap[1] if s.expr_node is not None] if ap else []
+                else:
+                    idx_ids = [aid for _kw, aid in _extract_actuals(tgt_syn)]
+                idx_exprs = [
+                    lower_expr(program, iid, int_width, real_width, local_vars)
+                    for iid in idx_ids
+                ]
+                return CppSubstringRef(
+                    name=arr_base,
+                    safe_name=safe_name,
+                    lo=lo_e,
+                    hi=hi_e,
+                    indices=idx_exprs,
+                    fortran_style_indices=False,
+                    module_name="",
+                )
             tgt_ref_id = (
                 next((r for r in tgt_bnode.records if isinstance(r, ReferenceID)), None)
                 if isinstance(tgt_bnode.records, tuple)
@@ -655,6 +729,8 @@ def lower_array_ref_or_call(
             return lower_const_scalar(const_sub, expr_type_in_domain(program, node_id), real_width)
         parent = lower_expr(program, base_target_id, int_width, real_width, local_vars)
         base_rank = expr_rank_in_domain(program, base_target_id)
+        if base_rank == 0 and has_base_range_or_vec:
+            base_rank = 1
         if base_rank > 0:
             if hi_e is None:
                 return CppFunctionCall(

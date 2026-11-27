@@ -249,7 +249,7 @@ def eval_literal_value(node: SourceNode) -> tuple[SCALAR_VALUE | None, str]:
         return bool(raw), lit_type
     if lit_type in ("DOUBLE", "DOUBLE PRECISION", "REAL"):
         if isinstance(raw, str):
-            norm = raw.replace("d", "e").replace("D", "E")
+            norm = raw.split("_", 1)[0].replace("d", "e").replace("D", "E")
             return float(norm), lit_type
         if isinstance(raw, (int, float)) and not isinstance(raw, bool):
             return float(raw), lit_type
@@ -268,7 +268,7 @@ def eval_literal_value(node: SourceNode) -> tuple[SCALAR_VALUE | None, str]:
         if isinstance(raw, int) and not isinstance(raw, bool):
             return raw, lit_type
         if isinstance(raw, str):
-            return int(raw), lit_type
+            return int(raw.split("_", 1)[0]), lit_type
     return None, lit_type
 
 
@@ -692,7 +692,12 @@ class GuardConstEvaluator:
         return [(inter, None, (arm.origin,))]
 
     def resolve_arm_char_len_cases(
-        self, arm: CollectedDeclArm, scope_id: ScopeID, active_guard: GuardID
+        self,
+        arm: CollectedDeclArm,
+        scope_id: ScopeID,
+        active_guard: GuardID,
+        *,
+        local_types: Mapping[str, IntrinsicTypeExpr] | None = None,
     ) -> list[tuple[GuardID, int, tuple[OriginID, ...]]]:
         inter = self.arena.and_(active_guard, arm.guard)
         if self.arena.satisfiable(inter) is Proof.NO:
@@ -714,7 +719,9 @@ class GuardConstEvaluator:
                     if pc.value.elements and isinstance(pc.value.elements[0], str):
                         out_al.append((ig, len(pc.value.elements[0]), (*pc.provenance, arm.origin)))
                     elif arm.initializer_node is not None:
-                        inits = self.infer_expr_type_under_guard(arm.initializer_node, scope_id, ig)
+                        inits = self.infer_expr_type_under_guard(
+                            arm.initializer_node, scope_id, ig, local_types=local_types
+                        )
                         clen_i = next(
                             (char_len_value(it) for _g, it, _p in inits if it.category is IntrinsicCategory.CHARACTER),
                             None,
@@ -722,7 +729,9 @@ class GuardConstEvaluator:
                         out_al.append((ig, max(0, clen_i) if clen_i is not None else 0, (*pc.provenance, arm.origin)))
             return out_al
         if arm.char_len_expr_node is not None:
-            lvals = self.eval_const_under_guard(arm.char_len_expr_node, scope_id, inter)
+            lvals = self.eval_const_under_guard(
+                arm.char_len_expr_node, scope_id, inter, local_types=local_types
+            )
             out_el: list[tuple[GuardID, int, tuple[OriginID, ...]]] = []
             for lg, lv, lprov in lvals:
                 if isinstance(lv, int) and not isinstance(lv, bool):
@@ -733,7 +742,9 @@ class GuardConstEvaluator:
                 t_arms = self.decls_by_key.get((scope_id, arm.char_len_name), ())
                 out_il: list[tuple[GuardID, int, tuple[OriginID, ...]]] = []
                 for ta in t_arms:
-                    for tg, tl, tprov in self.resolve_arm_char_len_cases(ta, scope_id, inter):
+                    for tg, tl, tprov in self.resolve_arm_char_len_cases(
+                        ta, scope_id, inter, local_types=local_types
+                    ):
                         out_il.append((tg, tl, (*tprov, arm.origin)))
                 return out_il
             dep_eid = self.param_entities_by_key.get((scope_id, arm.char_len_name))
@@ -1032,7 +1043,14 @@ class GuardConstEvaluator:
             if ido_all is not None:
                 var_name, body_ids, _s, _e, _st = ido_all
                 merged_locals = dict(local_types) if local_types else {}
-                merged_locals[var_name.lower()] = make_intrinsic_type(IntrinsicCategory.INTEGER, None)
+                ido_var_t = make_intrinsic_type(IntrinsicCategory.INTEGER, None)
+                for _ig_id, _it_id, _ in self._resolve_entity_intrinsic_types(
+                    scope_id, var_name.lower(), active_guard, node.origin
+                ):
+                    if _it_id.category is IntrinsicCategory.INTEGER:
+                        ido_var_t = _it_id
+                        break
+                merged_locals[var_name.lower()] = ido_var_t
                 return self.infer_expr_type_under_guard(
                     body_ids[0], scope_id, active_guard, local_types=merged_locals
                 )
@@ -1275,8 +1293,10 @@ class GuardConstEvaluator:
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.COMPLEX, 8), (origin,))]
         if fn_name == "INT1":
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, 1), (origin,))]
-        if fn_name == "INT2":
-            return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, 2), (origin,))]
+        if fn_name in ("INT2", "FGETC", "FPUTC", "FTELL", "UNLINK", "FSEEK", "SLEEP", "SYSTEM"):
+            if fn_name == "INT2":
+                return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, 2), (origin,))]
+            return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, None), (origin,))]
         if fn_name == "INT4":
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, 4), (origin,))]
         if fn_name in ("C_SIZEOF", "SIZEOF", "LOC", "INT8", "MCLOCK8"):
@@ -1651,7 +1671,9 @@ class GuardConstEvaluator:
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.COMPLEX, None), (origin,))]
         if fn_name in ("AIMAG", "DIMAG", "IMAG"):
             if actuals:
-                acases = self.infer_expr_type_under_guard(actuals[0][1], scope_id, active_guard)
+                acases = self.infer_expr_type_under_guard(
+                    actuals[0][1], scope_id, active_guard, local_types=local_types
+                )
                 return [
                     (
                         ag,
@@ -1763,13 +1785,14 @@ class GuardConstEvaluator:
         active_guard: GuardID,
         *,
         local_env: Mapping[str, ScalarConstValue] | None = None,
+        local_types: Mapping[str, IntrinsicTypeExpr] | None = None,
     ) -> list[tuple[GuardID, tuple[CONST_VALUE, ...], tuple[OriginID, ...]]]:
         combos: list[tuple[GuardID, tuple[CONST_VALUE, ...], tuple[OriginID, ...]]] = [
             (active_guard, (), ())
         ]
         for nid in nodes:
             vcases = self.eval_const_under_guard(
-                nid, scope_id, active_guard, local_env=local_env
+                nid, scope_id, active_guard, local_env=local_env, local_types=local_types
             )
             nxt: list[tuple[GuardID, tuple[CONST_VALUE, ...], tuple[OriginID, ...]]] = []
             for cg, cvals, cprov in combos:
@@ -2249,6 +2272,7 @@ class GuardConstEvaluator:
         active_guard: GuardID,
         *,
         local_env: Mapping[str, ScalarConstValue] | None = None,
+        local_types: Mapping[str, IntrinsicTypeExpr] | None = None,
     ) -> list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]]:
         eff_iw, eff_rw = self._scope_widths(scope_id)
         fn_name = (
@@ -2637,7 +2661,9 @@ class GuardConstEvaluator:
         if fn_name == "KIND":
             if len(actuals) != 1:
                 return []
-            tcases = self.infer_expr_type_under_guard(actuals[0][1], scope_id, active_guard)
+            tcases = self.infer_expr_type_under_guard(
+                actuals[0][1], scope_id, active_guard, local_types=local_types
+            )
             return [
                 (tg, effective_width(tt, eff_iw, eff_rw), (*tp, node.origin))
                 for tg, tt, tp in tcases
@@ -2645,7 +2671,9 @@ class GuardConstEvaluator:
         if fn_name == "BIT_SIZE":
             if len(actuals) != 1:
                 return []
-            tcases = self.infer_expr_type_under_guard(actuals[0][1], scope_id, active_guard)
+            tcases = self.infer_expr_type_under_guard(
+                actuals[0][1], scope_id, active_guard, local_types=local_types
+            )
             return [
                 (tg, effective_width(tt, eff_iw, eff_rw) * 8, (*tp, node.origin))
                 for tg, tt, tp in tcases
@@ -2664,7 +2692,9 @@ class GuardConstEvaluator:
         ):
             if len(actuals) != 1:
                 return []
-            tcases = self.infer_expr_type_under_guard(actuals[0][1], scope_id, active_guard)
+            tcases = self.infer_expr_type_under_guard(
+                actuals[0][1], scope_id, active_guard, local_types=local_types
+            )
             out_m: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
             for tg, tt, tp in tcases:
                 w = effective_width(tt, eff_iw, eff_rw)
@@ -2734,7 +2764,9 @@ class GuardConstEvaluator:
             if "string" not in bound:
                 return []
             s_id = bound["string"]
-            tcases = self.infer_expr_type_under_guard(s_id, scope_id, active_guard)
+            tcases = self.infer_expr_type_under_guard(
+                s_id, scope_id, active_guard, local_types=local_types
+            )
             out_len: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
             for tg, tt, tp in tcases:
                 if tt.category is IntrinsicCategory.CHARACTER:
@@ -2743,7 +2775,9 @@ class GuardConstEvaluator:
                         out_len.append((tg, clen_v, (*tp, node.origin)))
             if out_len:
                 return out_len
-            for cg, (sv,), cp in self._cross_eval((s_id,), scope_id, active_guard):
+            for cg, (sv,), cp in self._cross_eval(
+                (s_id,), scope_id, active_guard, local_env=local_env, local_types=local_types
+            ):
                 if isinstance(sv, str):
                     out_len.append((cg, len(sv), (*cp, node.origin)))
             return out_len
@@ -3189,6 +3223,7 @@ class GuardConstEvaluator:
         scope_id: ScopeID,
         active_guard: GuardID,
         local_env: Mapping[str, ScalarConstValue] | None,
+        local_types: Mapping[str, IntrinsicTypeExpr] | None = None,
     ) -> list[tuple[GuardID, tuple[ScalarConstValue, ...], tuple[OriginID, ...]]]:
         if not self.builder.has_source_node(item_id):
             return []
@@ -3204,7 +3239,9 @@ class GuardConstEvaluator:
                 (start_id, end_id, step_id) if step_id is not None else (start_id, end_id)
             )
             out_ido: list[tuple[GuardID, tuple[ScalarConstValue, ...], tuple[OriginID, ...]]] = []
-            for cg, bvals, cp in self._cross_eval(b_nodes, scope_id, active_guard, local_env=local_env):
+            for cg, bvals, cp in self._cross_eval(
+                b_nodes, scope_id, active_guard, local_env=local_env, local_types=local_types
+            ):
                 sv, ev = bvals[0], bvals[1]
                 stv: CONST_VALUE = bvals[2] if len(bvals) == 3 else 1
                 if (
@@ -3231,7 +3268,9 @@ class GuardConstEvaluator:
                     for body_id in body_ids:
                         nxt_loop: list[tuple[GuardID, tuple[ScalarConstValue, ...], tuple[OriginID, ...]]] = []
                         for lg, l_elems, lp in loop_combos:
-                            for bg, b_elems, bp in self._expand_ctor_item(body_id, scope_id, lg, step_env):
+                            for bg, b_elems, bp in self._expand_ctor_item(
+                                body_id, scope_id, lg, step_env, local_types=local_types
+                            ):
                                 if len(l_elems) + len(b_elems) > MAX_CONST_ARRAY_ELEMENTS:
                                     continue
                                 ig = self.arena.and_(lg, bg)
@@ -3245,7 +3284,9 @@ class GuardConstEvaluator:
                     cur_idx += stv
                 out_ido.extend(loop_combos)
             return out_ido
-        v_cases = self.eval_const_under_guard(item_id, scope_id, active_guard, local_env=local_env)
+        v_cases = self.eval_const_under_guard(
+            item_id, scope_id, active_guard, local_env=local_env, local_types=local_types
+        )
         out_v: list[tuple[GuardID, tuple[ScalarConstValue, ...], tuple[OriginID, ...]]] = []
         for vg, vv, vp in v_cases:
             if isinstance(vv, ConstArrayValue):
@@ -3373,6 +3414,7 @@ class GuardConstEvaluator:
         active_guard: GuardID,
         *,
         local_env: Mapping[str, ScalarConstValue] | None = None,
+        local_types: Mapping[str, IntrinsicTypeExpr] | None = None,
     ) -> list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]]:
         """Evaluate *node_id* to guarded compile-time constant cases under *active_guard*."""
         if self.arena.satisfiable(active_guard) is Proof.NO:
@@ -3388,8 +3430,12 @@ class GuardConstEvaluator:
                 ]
                 if len(comp_nodes) != 2:
                     return []
-                rcases = self.eval_const_under_guard(comp_nodes[0], scope_id, active_guard, local_env=local_env)
-                icases = self.eval_const_under_guard(comp_nodes[1], scope_id, active_guard, local_env=local_env)
+                rcases = self.eval_const_under_guard(
+                    comp_nodes[0], scope_id, active_guard, local_env=local_env, local_types=local_types
+                )
+                icases = self.eval_const_under_guard(
+                    comp_nodes[1], scope_id, active_guard, local_env=local_env, local_types=local_types
+                )
                 out_cx: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
                 for rg, rv, rp in rcases:
                     for ig, iv, ip in icases:
@@ -3426,7 +3472,7 @@ class GuardConstEvaluator:
                 nxt_ac: list[tuple[GuardID, list[ScalarConstValue], tuple[OriginID, ...]]] = []
                 for cg, elems, cp in combos_ac:
                     for ig, i_elems, ip in self._expand_ctor_item(
-                        val_item.node_id, scope_id, cg, local_env
+                        val_item.node_id, scope_id, cg, local_env, local_types=local_types
                     ):
                         mg = self.arena.and_(cg, ig)
                         if self.arena.satisfiable(mg) is not Proof.NO:
@@ -3486,7 +3532,9 @@ class GuardConstEvaluator:
                         if self.arena.satisfiable(inter) is not Proof.NO:
                             str_cases.append((inter, case.value, (*case.provenance, node.origin)))
             elif base_target_id is not None:
-                str_cases = self.eval_const_under_guard(base_target_id, scope_id, active_guard, local_env=local_env)
+                str_cases = self.eval_const_under_guard(
+                    base_target_id, scope_id, active_guard, local_env=local_env, local_types=local_types
+                )
             out_sub_c: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
             for sg, sv, sprov in str_cases:
                 if isinstance(sv, str):
@@ -3496,12 +3544,16 @@ class GuardConstEvaluator:
                 else:
                     continue
                 lcases = (
-                    self.eval_const_under_guard(lo_id, scope_id, sg, local_env=local_env)
+                    self.eval_const_under_guard(
+                        lo_id, scope_id, sg, local_env=local_env, local_types=local_types
+                    )
                     if lo_id is not None
                     else [(sg, 1, (node.origin,))]
                 )
                 hcases = (
-                    self.eval_const_under_guard(hi_id, scope_id, sg, local_env=local_env)
+                    self.eval_const_under_guard(
+                        hi_id, scope_id, sg, local_env=local_env, local_types=local_types
+                    )
                     if hi_id is not None
                     else [(sg, elem_len_s, sprov)]
                 )
@@ -3568,7 +3620,9 @@ class GuardConstEvaluator:
             op_child = source_single_field(node, "operand")
             if not isinstance(op_child, SourceChild):
                 return []
-            inner = self.eval_const_under_guard(op_child.node_id, scope_id, active_guard, local_env=local_env)
+            inner = self.eval_const_under_guard(
+                op_child.node_id, scope_id, active_guard, local_env=local_env, local_types=local_types
+            )
             out_u: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
             for g, v, prov in inner:
                 res = apply_unary_semantic_const(op, v, apply_unary_const)
@@ -3581,8 +3635,12 @@ class GuardConstEvaluator:
             rc = source_single_field(node, "right")
             if not (isinstance(lc, SourceChild) and isinstance(rc, SourceChild)):
                 return []
-            lcases = self.eval_const_under_guard(lc.node_id, scope_id, active_guard, local_env=local_env)
-            rcases = self.eval_const_under_guard(rc.node_id, scope_id, active_guard, local_env=local_env)
+            lcases = self.eval_const_under_guard(
+                lc.node_id, scope_id, active_guard, local_env=local_env, local_types=local_types
+            )
+            rcases = self.eval_const_under_guard(
+                rc.node_id, scope_id, active_guard, local_env=local_env, local_types=local_types
+            )
             out_b: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
             for lg, lv, lprov in lcases:
                 for rg, rv, rprov in rcases:
@@ -3612,7 +3670,9 @@ class GuardConstEvaluator:
                 and self.builder.visible_generics_in_scope(scope_id, low_fn)
             ):
                 return []
-            return self._eval_intrinsic_call(node, scope_id, active_guard, local_env=local_env)
+            return self._eval_intrinsic_call(
+                node, scope_id, active_guard, local_env=local_env, local_types=local_types
+            )
         if tag in ("MemberAccess", "MemberArrayRef"):
             return self._eval_member_const_under_guard(
                 node, tag, scope_id, active_guard, local_env=local_env

@@ -1509,3 +1509,50 @@ def test_bound_validation_scans_emit_pass_and_cpp_ir_and_rejects_mutable_state(
         validate_bound_program(
             dataclasses.replace(program, operations=(*program.operations, (sf_plan_id, bad_sf)))
         )
+
+
+def test_bound_validation_accepts_synthetic_format_labels_and_rejects_dangling(
+    tmp_path: Path,
+) -> None:
+    """Verify LabelFormat synthetic EntityIDs validate against Format SourceNodes."""
+    from src.hir.bound_program import MissingBoundRecord
+    from src.hir.semantic_plans import IOPlan, LabelFormat
+    from src.hir.semantic_values import GuardedCase, GuardedValue, SourceSpan
+    from src.passes.bound_validation import validate_bound_program
+
+    fmt_src = tmp_path / "fmt_label.f"
+    fmt_src.write_text(
+        "      program p\n"
+        "      integer i\n"
+        "      i = 42\n"
+        "      write(*, 100) i\n"
+        "  100 format(i5)\n"
+        "      end program p\n",
+        encoding="utf-8",
+    )
+    ctx, res, _ = _run_bound_pipeline(fmt_src)
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    program = ctx.bound_program
+    assert program is not None
+    validate_bound_program(program)
+
+    bad_nid = NodeID(
+        OriginID(FileID(("foreign",)), SourceSpan(1, 1, 1, 2), ExpansionID(None, (), 0)),
+        ("ast", "Format", 99),
+    )
+    io_pair = next((pid, op) for pid, op in program.operations if isinstance(op, IOPlan))
+    io_pid, io_plan = io_pair
+    bad_label = EntityID(EntityKind.SYNTHETIC, program.entities[0].entity_id.scope, bad_nid, 0)
+    dom = io_plan.guard
+    bad_fmt = GuardedValue(
+        domain=dom,
+        cases=(GuardedCase(dom, LabelFormat(label=bad_label), (bad_nid.origin,)),),
+        missing=program.entities[0].declarations[0].role.missing,
+        conflict=program.entities[0].declarations[0].role.conflict,
+        unknown=program.entities[0].declarations[0].role.unknown,
+        evidence=(),
+    )
+    bad_io = dataclasses.replace(io_plan, format_source=bad_fmt)
+    new_ops = tuple((pid, bad_io if pid == io_pid else op) for pid, op in program.operations)
+    with pytest.raises(MissingBoundRecord):
+        validate_bound_program(dataclasses.replace(program, operations=new_ops))

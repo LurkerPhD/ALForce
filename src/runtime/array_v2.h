@@ -6615,6 +6615,12 @@ inline void ptr_array_bind_sec_designator(ptr_array<T>& p,
         p.steps_[k] = target.section_step(k + 1);
 }
 
+template<typename T, int N>
+inline void ptr_array_bind_section(ptr_array<T>& p,
+                                   const arrs_section<T, N>& target) {
+    ptr_array_bind_sec_designator(p, target);
+}
+
 // The same association written as a BRACE SECTION: ``p => a(lo:hi)`` lowers
 // its target to ``a({lo, hi})``, whose type is the container's own
 // ``slice_proxy`` — not an ``arr``, so the overload above is not a candidate

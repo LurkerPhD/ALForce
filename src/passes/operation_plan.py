@@ -19,6 +19,7 @@ from src.hir.semantic_builder import (
     make_guarded_value,
     source_actual_nodes,
     source_actual_variants,
+    source_array_subscripts,
     source_field,
     source_scalar_bool,
     source_scalar_int,
@@ -734,6 +735,14 @@ class OperationPlanPass(Pass):
                     return ProcedureActualInfo(
                         ProcedureActualKind.INTRINSIC_PROCEDURE, act_eid, intr_upper, False,
                     )
+            is_proc_ptr = any(
+                rc.value.pointer
+                for d in act_decls
+                for rc in d.role.cases
+                if arena.satisfiable(arena.and_(guard, rc.guard)) is not Proof.NO
+            )
+            if is_proc_ptr:
+                return NoProcedureActual()
             is_dummy_proc = any(
                 rc.value.dummy and rc.value.external
                 for d in act_decls
@@ -1234,10 +1243,24 @@ class OperationPlanPass(Pass):
                                                                 base_nid = next_f.node_id if isinstance(next_f, SourceChild) else None
                                                             else:
                                                                 break
+                                                formal_is_ptr = bool(
+                                                    formal_decls
+                                                    and any(
+                                                        rc.value.pointer
+                                                        for fd in formal_decls
+                                                        for rc in fd.role.cases
+                                                    )
+                                                )
                                                 definable = bool(
                                                     (substr_base_ref or bound_ref)
                                                     and not binding.parenthesized
-                                                    and not (role and (role.parameter or role.intent is IntentMode.IN))
+                                                    and not (
+                                                        role
+                                                        and (
+                                                            role.parameter
+                                                            or (role.intent is IntentMode.IN and (not role.pointer or formal_is_ptr))
+                                                        )
+                                                    )
                                                 )
                                                 if (formal and dummy_intent in (IntentMode.OUT, IntentMode.INOUT)
                                                         and actual_node and not definable):
@@ -1270,22 +1293,39 @@ class OperationPlanPass(Pass):
                                                 dummy_is_poly = isinstance(guarded_dummy_type, UnlimitedPolymorphicTypeExpr) or (
                                                     isinstance(guarded_dummy_type, DerivedTypeExpr) and guarded_dummy_type.polymorphic
                                                 )
+                                                case_rank = (len(actual_shape.dimensions)
+                                                             if actual_tag == "Identifier" and isinstance(actual_shape, ShapeSpec)
+                                                             else selected_rank)
                                                 descriptor = (
                                                     assumed_shape_actual
                                                     or assumed_rank_actual
                                                     or (bool(role and role.allocatable) and actual_tag == "Identifier")
+                                                    or (actual_is_poly and case_rank > 0 and actual_tag == "Identifier")
                                                     or formal_alloc_or_ptr
-                                                ) and not (actual_is_poly and not dummy_is_poly and not formal_alloc_or_ptr)
-                                                case_rank = (len(actual_shape.dimensions)
-                                                             if actual_tag == "Identifier" and isinstance(actual_shape, ShapeSpec)
-                                                             else selected_rank)
+                                                ) and not (actual_is_poly and case_rank == 0 and not dummy_is_poly and not formal_alloc_or_ptr)
                                                 is_elem_slot = bool(
                                                     procedure is not None and procedure.is_elemental and case_rank > 0
                                                 )
+                                                tgt_rank_act = 0
+                                                has_range_member = False
+                                                if actual_syntax is not None and actual_tag in ("MemberAccess", "MemberArrayRef"):
+                                                    tgt_f_act = source_single_field(actual_syntax, "target")
+                                                    tgt_fact_act = builder.solved_expr(tgt_f_act.node_id) if isinstance(tgt_f_act, SourceChild) else None
+                                                    if tgt_fact_act is not None:
+                                                        tgt_rank_act = (
+                                                            max((c.value for c in tgt_fact_act.guarded_rank.cases), default=0)
+                                                            if tgt_fact_act.guarded_rank is not None
+                                                            else tgt_fact_act.rank
+                                                        )
+                                                    if actual_tag == "MemberArrayRef":
+                                                        sub_m = source_array_subscripts(actual_syntax)
+                                                        has_range_member = bool(sub_m is not None and any(s.is_range for s in sub_m[1]))
                                                 is_section = (
                                                     not is_elem_slot
                                                     and (
                                                         (actual_tag in ("ArrayRef", "FunctionCall") and bound_ref is not None)
+                                                        or (actual_tag in ("MemberAccess", "MemberArrayRef") and tgt_rank_act > 0)
+                                                        or has_range_member
                                                         or is_substring
                                                     )
                                                     and case_rank > 0
@@ -1293,7 +1333,7 @@ class OperationPlanPass(Pass):
                                                 needs_pack = (
                                                     not is_elem_slot
                                                     and (
-                                                        ((is_section or assumed_shape_actual) and form is PassingKind.BY_REFERENCE)
+                                                        ((is_section or (assumed_shape_actual and case_rank > 0)) and form is PassingKind.BY_REFERENCE)
                                                         or (is_substring and case_rank > 0)
                                                     )
                                                 )

@@ -68,8 +68,9 @@ from src.hir.semantic_builder import (
     source_single_field,
     source_substring_parts,
 )
-from src.hir.semantic_plans import BoundExpression, ShapeSpec, ShapeState
+from src.hir.semantic_plans import BoundExpression, ShapeForm, ShapeSpec, ShapeState
 from src.hir.semantic_values import (
+    AssumedTypeExpr,
     ConstArrayValue,
     DeferredCharacterLength,
     DerivedTypeExpr,
@@ -173,6 +174,9 @@ def type_expr_to_cpp(
     if isinstance(type_expr, UnlimitedPolymorphicTypeExpr):
         from src.type_mapping import unlimited_polymorphic_cpp_type
         return unlimited_polymorphic_cpp_type()
+    if isinstance(type_expr, AssumedTypeExpr):
+        from src.type_mapping import assumed_type_element_type
+        return assumed_type_element_type()
     if isinstance(type_expr, DerivedTypeExpr):
         if type_expr.type_id.defining_entity.kind is EntityKind.SYNTHETIC:
             return CppPointerType(pointee_type=CppFundamentalType("void", 0))
@@ -247,6 +251,8 @@ def decl_cpp_type(
         elem_cpp = CppStringType(length=0, deferred=True, char_kind=char_k)
 
     is_ptr = bool(role and role.pointer)
+    if is_ptr and role and role.entity_kind is EntityKind.PROCEDURE:
+        return CppPointerType(pointee_type=CppFundamentalType("void", 0))
     is_alloc = bool(role and role.allocatable)
     is_poly_decl = isinstance(type_expr, UnlimitedPolymorphicTypeExpr) or (
         isinstance(type_expr, DerivedTypeExpr)
@@ -279,6 +285,7 @@ def decl_cpp_type(
                 char_len_deferred=len_def,
             )
         if is_alloc:
+            exts_alloc = ["0"] * rank
             if isinstance(elem_cpp, CppStringType) and elem_cpp.deferred:
                 packed = CppStringType(
                     length=0,
@@ -289,12 +296,12 @@ def decl_cpp_type(
                 )
                 return CppArrayType(
                     element_type=packed,
-                    extents=["0"] * rank,
+                    extents=exts_alloc,
                     owning_descriptor=True,
                 )
             return CppArrayType(
                 element_type=elem_cpp,
-                extents=["0"] * rank,
+                extents=exts_alloc,
                 owning_descriptor=True,
             )
         return shape_to_cpp_array_type(elem_cpp, shape)

@@ -746,6 +746,11 @@ def poly_assign_fn_name() -> str:
     return "f2c::poly_assign"
 
 
+def poly_array_type_name(rank: int, elem_type: str = "") -> str:
+    """C++ descriptor type spelling for ``CLASS(*)`` / ``CLASS(T)`` arrays."""
+    return f"f2c::poly_array<{rank}, {elem_type}>" if elem_type else f"f2c::poly_array<{rank}>"
+
+
 def poly_array_view_fn_name() -> str:
     """A NON-OWNING ``class(*)`` array descriptor over an actual's storage.
 

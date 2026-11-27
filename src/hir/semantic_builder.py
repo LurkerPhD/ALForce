@@ -76,6 +76,7 @@ from src.hir.semantic_values import (
     TypeExpr,
     TypeID,
     UnlimitedPolymorphicTypeExpr,
+    AssumedTypeExpr,
 )
 from src.hir.source_model import (
     ActualKeywordToken,
@@ -1424,6 +1425,10 @@ def interface_type_str_to_expr(
     t = raw_type.strip().upper()
     if not t:
         return None
+    if t == "TYPE(*)":
+        return AssumedTypeExpr()
+    if t == "CLASS(*)":
+        return UnlimitedPolymorphicTypeExpr()
     if (t.startswith("TYPE(") or t.startswith("CLASS(")) and t.endswith(")"):
         is_poly = t.startswith("CLASS(")
         inner_dt = t[6:-1].strip() if is_poly else t[5:-1].strip()
@@ -1458,6 +1463,9 @@ def interface_type_str_to_expr(
         inner = inner[:-1].strip()
         if inner.startswith("KIND="):
             inner = inner[5:].strip()
+        elif base == "CHARACTER" and inner == "*":
+            char_len = -1
+            inner = ""
         elif inner.startswith("LEN=") and base == "CHARACTER":
             len_part = inner[4:].strip()
             if len_part == "*":

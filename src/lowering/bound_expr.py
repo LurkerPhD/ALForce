@@ -418,7 +418,9 @@ def lower_bound_expr(
             tag,
             int_width,
             real_width,
-            lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv, optional_bindings=optional_bindings),
+            lambda p, nid, iw, rw, lv: lower_bound_expr(
+                p, nid, iw, rw, lv, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows
+            ),
             lower_scalar_const_value,
             local_vars,
             is_lhs=is_lhs,
@@ -431,7 +433,9 @@ def lower_bound_expr(
             syntax,
             int_width,
             real_width,
-            lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv, optional_bindings=optional_bindings),
+            lambda p, nid, iw, rw, lv: lower_bound_expr(
+                p, nid, iw, rw, lv, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows
+            ),
             local_vars,
         )
 
@@ -452,6 +456,7 @@ def lower_bound_expr(
                 is_read_io=is_read_io,
                 logical_io_tag=logical_io_tag,
                 optional_bindings=optional_bindings,
+                non_ptr_shadows=non_ptr_shadows,
             ),
             local_vars,
             in_io_list=in_io_list,
@@ -571,8 +576,8 @@ def lower_bound_expr(
                 it.node_id for it in source_field(syntax, "value") if isinstance(it, SourceChild)
             ]
             assert len(comp_nodes) == 2
-            r_expr = lower_bound_expr(program, comp_nodes[0], int_width, real_width, local_vars, optional_bindings=optional_bindings)
-            i_expr = lower_bound_expr(program, comp_nodes[1], int_width, real_width, local_vars, optional_bindings=optional_bindings)
+            r_expr = lower_bound_expr(program, comp_nodes[0], int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows)
+            i_expr = lower_bound_expr(program, comp_nodes[1], int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows)
             w = kw if kw is not None else (8 if lit_type == "DOUBLE_COMPLEX" else real_width)
             expr: CppExpression = CppFunctionCall(
                 name=complex_ctor_for_kind(w),
@@ -601,12 +606,12 @@ def lower_bound_expr(
             from src.lowering.bound_call import lower_bound_user_func_call
             return lower_bound_user_func_call(
                 program, _get_arena(), node_id, call_plan,
-                int_width, real_width, local_vars, optional_bindings)
+                int_width, real_width, local_vars, optional_bindings, non_ptr_shadows=non_ptr_shadows)
         op = source_scalar_str(syntax, "op").strip().upper()
         cpp_op = _UNARY_OP_MAP[op]
         op_child = source_single_field(syntax, "operand")
         assert isinstance(op_child, SourceChild)
-        inner = lower_bound_expr(program, op_child.node_id, int_width, real_width, local_vars, optional_bindings=optional_bindings)
+        inner = lower_bound_expr(program, op_child.node_id, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows)
         if op == "+" and expr_rank_in_domain(program, op_child.node_id) > 0:
             return CppParenExpr(inner=inner) if source_scalar_bool(syntax, "parenthesized", False) else inner
         res: CppExpression = CppUnaryOp(op=cpp_op, operand=inner)
@@ -620,13 +625,13 @@ def lower_bound_expr(
             from src.lowering.bound_call import lower_bound_user_func_call
             return lower_bound_user_func_call(
                 program, _get_arena(), node_id, call_plan,
-                int_width, real_width, local_vars, optional_bindings)
+                int_width, real_width, local_vars, optional_bindings, non_ptr_shadows=non_ptr_shadows)
         op = source_scalar_str(syntax, "op").strip().upper()
         lc = source_single_field(syntax, "left")
         rc = source_single_field(syntax, "right")
         assert isinstance(lc, SourceChild) and isinstance(rc, SourceChild)
-        left = lower_bound_expr(program, lc.node_id, int_width, real_width, local_vars, optional_bindings=optional_bindings)
-        right = lower_bound_expr(program, rc.node_id, int_width, real_width, local_vars, optional_bindings=optional_bindings)
+        left = lower_bound_expr(program, lc.node_id, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows)
+        right = lower_bound_expr(program, rc.node_id, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows)
         res_b: CppExpression
         if op == "//":
             if expr_rank_in_domain(program, node_id) > 0:
@@ -740,7 +745,7 @@ def lower_bound_expr(
             from src.lowering.bound_call import lower_bound_user_func_call
             return lower_bound_user_func_call(
                 program, _get_arena(), node_id, call_plan,
-                int_width, real_width, local_vars, optional_bindings)
+                int_width, real_width, local_vars, optional_bindings, non_ptr_shadows=non_ptr_shadows)
         tgt_f = source_single_field(syntax, "target")
         assert isinstance(tgt_f, SourceChild)
         tgt_expr = lower_bound_expr(
@@ -751,6 +756,7 @@ def lower_bound_expr(
             local_vars,
             is_lhs=is_lhs,
             optional_bindings=optional_bindings,
+            non_ptr_shadows=non_ptr_shadows,
         )
         tgt_type = expr_type_in_domain(program, tgt_f.node_id)
         tgt_rank = expr_rank_in_domain(program, tgt_f.node_id)
@@ -896,6 +902,7 @@ def lower_bound_expr(
             ),
             None,
         )
+        cpp_member: str | None = None
         if comp is None and layout.parent_types:
             cur_expr = tgt_expr
             cur_via = via_pointer
@@ -905,10 +912,10 @@ def lower_bound_expr(
                 p_tid = guarded_case_value(p_gv, bound_node.source_guard)
                 p_name = program.single_name_for(p_tid.defining_entity).emitted_name
                 if p_name.lower() == member_name:
-                    res_p = CppMemberAccess(target=cur_expr, member=p_name, via_pointer=cur_via)
-                    if source_scalar_bool(syntax, "parenthesized", False):
-                        return CppParenExpr(inner=res_p)
-                    return res_p
+                    tgt_expr = cur_expr
+                    via_pointer = cur_via
+                    cpp_member = p_name
+                    break
                 cur_expr = CppMemberAccess(target=cur_expr, member=p_name, via_pointer=cur_via)
                 cur_via = False
                 p_layout = program.type_layout(p_tid)
@@ -927,9 +934,11 @@ def lower_bound_expr(
                     tgt_expr = cur_expr
                     via_pointer = False
                     break
-        if comp is None:
+        if comp is None and cpp_member is None:
             raise ValueError(f"unknown component '{member_name}' on type {tgt_type.type_id}")
-        cpp_member = program.single_name_for(comp.entity).emitted_name
+        if cpp_member is None:
+            assert comp is not None
+            cpp_member = program.single_name_for(comp.entity).emitted_name
         idx_exprs: list[CppExpression] = []
         slice_args: list[CppExpression] = []
         has_slice = False
@@ -941,29 +950,29 @@ def lower_bound_expr(
                     if sub.is_range:
                         has_slice = True
                         lo_s = (
-                            lower_bound_expr(program, sub.lower_node, int_width, real_width, local_vars, optional_bindings=optional_bindings).render()
+                            lower_bound_expr(program, sub.lower_node, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows).render()
                             if sub.lower_node is not None
                             else None
                         )
                         hi_s = (
-                            lower_bound_expr(program, sub.upper_node, int_width, real_width, local_vars, optional_bindings=optional_bindings).render()
+                            lower_bound_expr(program, sub.upper_node, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows).render()
                             if sub.upper_node is not None
                             else None
                         )
                         if sub.step_node is not None:
-                            st_s = lower_bound_expr(program, sub.step_node, int_width, real_width, local_vars, optional_bindings=optional_bindings).render()
+                            st_s = lower_bound_expr(program, sub.step_node, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows).render()
                             slice_args.append(CppLiteral(value=f"{{{lo_s or '1'}, {hi_s or '0'}, {st_s}}}"))
                         else:
                             slice_args.append(CppLiteral(value=open_section_arg(lo_s, hi_s)))
                     elif sub.expr_node is not None:
-                        idx_e = lower_bound_expr(program, sub.expr_node, int_width, real_width, local_vars, optional_bindings=optional_bindings)
+                        idx_e = lower_bound_expr(program, sub.expr_node, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows)
                         idx_exprs.append(idx_e)
                         slice_args.append(idx_e)
             else:
                 for idx_item in source_field(syntax, "indices"):
                     if isinstance(idx_item, SourceChild):
                         idx_exprs.append(
-                            lower_bound_expr(program, idx_item.node_id, int_width, real_width, local_vars, optional_bindings=optional_bindings)
+                            lower_bound_expr(program, idx_item.node_id, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows)
                         )
         use_indices = slice_args if has_slice else idx_exprs
         if tgt_rank > 0:
@@ -985,7 +994,9 @@ def lower_bound_expr(
                 tag,
                 int_width,
                 real_width,
-                lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv, optional_bindings=optional_bindings),
+                lambda p, nid, iw, rw, lv: lower_bound_expr(
+                    p, nid, iw, rw, lv, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows
+                ),
                 lower_scalar_const_value,
                 local_vars,
                 is_lhs=is_lhs,
@@ -999,7 +1010,7 @@ def lower_bound_expr(
             from src.lowering.bound_call import lower_bound_user_func_call
             return lower_bound_user_func_call(
                 program, _get_arena(), node_id, call_plan,
-                int_width, real_width, local_vars, optional_bindings)
+                int_width, real_width, local_vars, optional_bindings, non_ptr_shadows=non_ptr_shadows)
         intrinsic_plan = program.intrinsic_plan_for_node(node_id)
         if (intrinsic_plan is not None and _actuals_override is None
                 and len(intrinsic_plan.variant.cases) > 1):
@@ -1028,6 +1039,7 @@ def lower_bound_expr(
                 branch = lower_bound_expr(
                     program, node_id, int_width, real_width, local_vars,
                     is_lhs=is_lhs, in_io_list=in_io_list, optional_bindings=optional_bindings,
+                    non_ptr_shadows=non_ptr_shadows,
                     _actuals_override=tuple(selected_acts),
                     _result_type_override=res_t_ov,
                     _result_rank_override=res_r_ov,
@@ -1103,6 +1115,7 @@ def lower_bound_expr(
                                 raise ValueError("conditional intrinsic has unsupported result type")
                             branch = lower_bound_expr(program, node_id, int_width, real_width, local_vars,
                                 is_lhs=is_lhs, in_io_list=in_io_list, optional_bindings=optional_bindings,
+                                non_ptr_shadows=non_ptr_shadows,
                                 _actuals_override=selected, _result_type_override=selected_type,
                                 _result_rank_override=selected_rank, _argument_type_overrides=arg_types_map,
                                 _argument_rank_overrides=arg_ranks_map, arena=_act_arena)
@@ -1146,7 +1159,9 @@ def lower_bound_expr(
                 tag,
                 int_width,
                 real_width,
-                lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv, optional_bindings=optional_bindings),
+                lambda p, nid, iw, rw, lv: lower_bound_expr(
+                    p, nid, iw, rw, lv, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows
+                ),
                 lower_scalar_const_value,
                 local_vars,
                 is_lhs=is_lhs,
@@ -1246,7 +1261,10 @@ def lower_bound_expr(
         actuals = list(_actuals_override) if _actuals_override is not None else _extract_call_actuals(syntax)
         if fn_name in ("ALLOCATED", "ASSOCIATED", "SAME_TYPE_AS", "EXTENDS_TYPE_OF"):
             dyn_args = [
-                lower_bound_expr(program, nid, int_width, real_width, local_vars, optional_bindings=optional_bindings)
+                lower_bound_expr(
+                    program, nid, int_width, real_width, local_vars,
+                    optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows,
+                )
                 for _kw, nid in actuals
             ]
             return CppFunctionCall(name=runtime_name(fn_name, int_width, real_width), args=dyn_args, is_intrinsic=True)
@@ -1275,7 +1293,9 @@ def lower_bound_expr(
             actuals,
             int_width,
             real_width,
-            lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv, optional_bindings=optional_bindings),
+            lambda p, nid, iw, rw, lv: lower_bound_expr(
+                p, nid, iw, rw, lv, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows
+            ),
             local_vars,
             result_type_override=_result_type_override,
             result_rank_override=_result_rank_override,
@@ -1308,7 +1328,10 @@ def lower_bound_expr(
             for k in srk_order[: max_srk + 1]:
                 if k in bound_srk:
                     srk_args.append(
-                        lower_bound_expr(program, bound_srk[k], int_width, real_width, local_vars, optional_bindings=optional_bindings)
+                        lower_bound_expr(
+                            program, bound_srk[k], int_width, real_width, local_vars,
+                            optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows,
+                        )
                     )
                 else:
                     srk_args.append(CppLiteral(value=srk_defaults[k], lit_type="INTEGER"))
@@ -1358,12 +1381,18 @@ def lower_bound_expr(
                 lowered_args = [CppAggregateInit(type_name=elem_cpp_s, elements=[])]
             else:
                 lowered_args = [
-                    lower_bound_expr(program, nid, int_width, real_width, local_vars, optional_bindings=optional_bindings)
+                    lower_bound_expr(
+                        program, nid, int_width, real_width, local_vars,
+                        optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows,
+                    )
                     for nid in value_nodes
                 ]
         else:
             lowered_args = [
-                lower_bound_expr(program, nid, int_width, real_width, local_vars, optional_bindings=optional_bindings)
+                lower_bound_expr(
+                    program, nid, int_width, real_width, local_vars,
+                    optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows,
+                )
                 for nid in value_nodes
             ]
         if fn_name in BOZ_CONVERSION_VALUE_ARITY:

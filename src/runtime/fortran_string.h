@@ -19,9 +19,19 @@
 #include <cctype>
 #include <ctime>
 #include <chrono>
+#include <type_traits>
 #include "f2c_null.h"
 
 namespace f2c {
+
+template<typename T, std::enable_if_t<std::is_integral_v<T>, int> = 0>
+inline constexpr size_t _clamp_char_len(T n) {
+    if constexpr (std::is_signed_v<T>) {
+        return n > 0 ? static_cast<size_t>(n) : size_t(0);
+    } else {
+        return static_cast<size_t>(n);
+    }
+}
 
 // ── Fortran space-padded CHARACTER comparison core ──
 // Compares two length-delimited buffers, padding the shorter operand
@@ -936,8 +946,10 @@ inline fstring<N> eoshift_boundary_for(fstring<N>) {
 class fstring_view {
 public:
     fstring_view() : data_(nullptr), len_(0) {}
-    fstring_view(char* data, size_t len) : data_(data), len_(len) {}
-    fstring_view(const char* data, size_t len) : data_(const_cast<char*>(data)), len_(len) {}
+    template<typename T, std::enable_if_t<std::is_integral_v<T>, int> = 0>
+    fstring_view(char* data, T len) : data_(data), len_(_clamp_char_len(len)) {}
+    template<typename T, std::enable_if_t<std::is_integral_v<T>, int> = 0>
+    fstring_view(const char* data, T len) : data_(const_cast<char*>(data)), len_(_clamp_char_len(len)) {}
     // ``p => NULL()`` on a CHARACTER pointer: a disassociated pointer is a
     // null address.  LEN follows from the length type parameter (F2018
     // 7.4.4.2): a DEFERRED one is the target's, and there is no target, so
@@ -2177,7 +2189,8 @@ class fstring_dyn {
 public:
     fstring_dyn() = default;
 
-    explicit fstring_dyn(size_t n) { resize(n); }
+    template<typename T, std::enable_if_t<std::is_integral_v<T>, int> = 0>
+    explicit fstring_dyn(T n) { resize(n); }
 
     // A CHARACTER VALUE of its own length — a TRIM/ADJUSTL/REPEAT result or
     // any concatenation, which the runtime spells as std::string.  A
@@ -2192,7 +2205,8 @@ public:
     // ALLOCATE(CHARACTER(LEN=n) :: var) — set the declared length.  The
     // content is undefined after ALLOCATE; space-fill so LEN_TRIM()/TRIM()
     // behave like an empty string (Fortran's space-padding convention).
-    void resize(size_t n) { data_.assign(n, ' '); }
+    template<typename T, std::enable_if_t<std::is_integral_v<T>, int> = 0>
+    void resize(T n) { data_.assign(_clamp_char_len(n), ' '); }
 
     // LEN() — current declared length
     size_t len() const { return data_.size(); }

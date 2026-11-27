@@ -41,7 +41,7 @@ from src.hir.semantic_builder import (
     source_scalar_str,
     source_single_field,
 )
-from src.hir.semantic_values import EntityID, EntityKind, FileID, NodeID, ScopeID, ScopeKind, TypeID
+from src.hir.semantic_values import EntityID, EntityKind, FileID, NodeID, OriginID, ScopeID, ScopeKind, TypeID
 from src.hir.source_model import (
     NoSourceValue,
     SourceChild,
@@ -281,16 +281,33 @@ def _collect_derived_type(
             gens = tuple(_extract_str_list(bnode, "generics"))
             if gens:
                 btarget = source_scalar_str(bnode, "target").strip().lower()
+            raw_pass = source_scalar_str(bnode, "pass_arg").strip().lower()
+            raw_iface = source_scalar_str(bnode, "iface").strip().lower()
+            if not raw_pass and raw_iface:
+                btoks = [t.lower() for t in _event_tokens_for_span(builder, bnode.origin)]
+                has_pass_arg = any(
+                    btoks[i] == "pass" and i + 3 < len(btoks)
+                    and btoks[i + 1] == "(" and btoks[i + 2] == raw_iface and btoks[i + 3] == ")"
+                    for i in range(len(btoks))
+                )
+                has_proc_iface = any(
+                    btoks[i] == "procedure" and i + 3 < len(btoks)
+                    and btoks[i + 1] == "(" and btoks[i + 2] == raw_iface and btoks[i + 3] == ")"
+                    for i in range(len(btoks))
+                )
+                if has_pass_arg and not has_proc_iface:
+                    raw_pass = raw_iface
+                    raw_iface = ""
             bindings.append(
                 CollectedTypeBindingRecord(
                     name=bname,
                     target=btarget,
                     nopass=source_scalar_bool(bnode, "nopass", False),
-                    pass_arg=source_scalar_str(bnode, "pass_arg").strip().lower(),
+                    pass_arg=raw_pass,
                     generics=gens,
                     deferred=source_scalar_bool(bnode, "deferred", False),
                     non_overridable=source_scalar_bool(bnode, "non_overridable", False),
-                    iface=source_scalar_str(bnode, "iface").strip().lower(),
+                    iface=raw_iface,
                     guard=builder.node_guard(bnode.node_id),
                     origin=bnode.origin,
                 )
@@ -443,10 +460,69 @@ def _resolve_decl_dimensions(
                                         return (SourceDimSpec(form_hint="assumed_rank"),)
                                     j += 1
                     for k, tk in enumerate(toks):
+                        if tk.lower() == "dimension" and k + 1 < len(toks) and toks[k + 1] == "(":
+                            j = k + 2
+                            while j < len(toks) and toks[j] != ")":
+                                if toks[j] == ".." or (
+                                    toks[j] == "." and j + 1 < len(toks) and toks[j + 1] == "."
+                                ):
+                                    return (SourceDimSpec(form_hint="assumed_rank"),)
+                                j += 1
                         if tk == ".." or (tk == "." and k + 1 < len(toks) and toks[k + 1] == "."):
                             if not raw_name:
                                 return (SourceDimSpec(form_hint="assumed_rank"),)
     return dim_specs
+
+
+def _event_tokens_for_span(builder: SemanticBuilder, origin: OriginID) -> list[str]:
+    fid = origin.file_id
+    lo_line = origin.source_span.start_line
+    hi_line = origin.source_span.end_line
+    toks: list[str] = []
+    for sp in builder.source_programs():
+        for sf in sp.files:
+            if sf.file_id != fid:
+                continue
+            for ev in sf.events:
+                tev = ev if isinstance(ev, SourceTextEvent) else getattr(ev, "payload", None)
+                if not isinstance(tev, SourceTextEvent):
+                    continue
+                sp_ev = ev.origin.source_span
+                if sp_ev.end_line < lo_line or sp_ev.start_line > hi_line:
+                    continue
+                for tok in tev.tokens:
+                    s = tok.spelling.strip()
+                    if s:
+                        toks.append(s)
+    return toks
+
+
+def _recover_generic_specs_from_tokens(toks: list[str]) -> list[str]:
+    specs: list[str] = []
+    i = 0
+    while i < len(toks):
+        ku = toks[i].upper()
+        if ku in ("OPERATOR", "ASSIGNMENT") and i + 1 < len(toks) and toks[i + 1] == "(":
+            depth = 1
+            j = i + 2
+            inner: list[str] = []
+            while j < len(toks) and depth > 0:
+                if toks[j] == "(":
+                    depth += 1
+                    inner.append(toks[j])
+                elif toks[j] == ")":
+                    depth -= 1
+                    if depth > 0:
+                        inner.append(toks[j])
+                else:
+                    inner.append(toks[j])
+                j += 1
+            if depth == 0 and inner:
+                specs.append(f"{ku.lower()}({''.join(inner).lower()})")
+            i = j
+        else:
+            i += 1
+    return specs
 
 
 def _split_attrs_top_level(raw: str) -> list[str]:
@@ -1007,12 +1083,20 @@ class DeclarationCollectPass(Pass):
                     return
                 tag = child.node_id.structural_path[1] if len(child.node_id.structural_path) > 1 else ""
                 if tag == "AccessibilityStmt":
+                    acc_names = list(_extract_str_list(child, "names"))
+                    acc_lower = {n.lower() for n in acc_names}
+                    for gspec in _recover_generic_specs_from_tokens(
+                        _event_tokens_for_span(builder, child.origin)
+                    ):
+                        if gspec not in acc_lower:
+                            acc_names.append(gspec)
+                            acc_lower.add(gspec)
                     builder.add_accessibility_record(
                         CollectedAccessibilityRecord(
                             scope_id=target_scope,
                             node_id=child_id,
                             access=source_scalar_str(child, "access").strip().upper(),
-                            names=_extract_str_list(child, "names"),
+                            names=tuple(acc_names),
                             guard=builder.node_guard(child_id),
                         )
                     )
@@ -1179,10 +1263,19 @@ class DeclarationCollectPass(Pass):
                 is_proc_decl = var_type == "PROCEDURE"
                 proc_iface = ""
                 if is_proc_decl:
+                    proc_ret_spec = ""
                     for a in attrs:
                         au = a.upper()
                         if au.startswith("PROCEDURE(") and au.endswith(")"):
-                            proc_iface = a[10:-1].strip().lower()
+                            inner_p = a[10:-1].strip()
+                            if inner_p:
+                                proc_iface = inner_p.lower()
+                        elif au.startswith("PROCEDURE_TYPE(") and au.endswith(")"):
+                            inner_t = a[15:-1].strip()
+                            if inner_t:
+                                proc_ret_spec = f"__type__:{inner_t}"
+                    if not proc_iface and proc_ret_spec:
+                        proc_iface = proc_ret_spec
                 is_attr_stmt = (
                     var_type in ("EXTERNAL", "INTRINSIC", "PROCEDURE") or (
                         var_type == "" and bool(attrs) and all(
@@ -1196,6 +1289,7 @@ class DeclarationCollectPass(Pass):
                             if a not in _SUPPORTED_ATTRS
                             and a != "POINTER"
                             and not (a.upper().startswith("PROCEDURE(") and a.endswith(")"))
+                            and not (a.upper().startswith("PROCEDURE_TYPE(") and a.endswith(")"))
                         ]
                         if bad_proc_attrs:
                             family = _unsupported_family_for_attr(bad_proc_attrs[0])

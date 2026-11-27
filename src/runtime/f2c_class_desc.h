@@ -1003,7 +1003,7 @@ struct poly {
     // its dynamic type.  The tag and the CHARACTER length are supplied by
     // the lowering, which reads them off the value's Fortran declaration.
     template<typename T>
-    void assign_value(const T& v, const poly_type* tag, size_t n) {
+    void assign_value(const T& v, const poly_type* tag, size_t n = POLY_LEN_FROM_VALUE) {
         using E = typename poly_elem<std::decay_t<T>>::type;
         void* fresh;
         if constexpr (std::is_same_v<E, char>) {
@@ -1810,6 +1810,14 @@ struct poly_array {
         assign_poly(rhs);
         return *this;
     }
+    poly_array& operator=(std::nullptr_t) {
+        deallocate();
+        return *this;
+    }
+    poly_array& operator=(null_ptr_t) {
+        deallocate();
+        return *this;
+    }
 
     // ``p => q`` between two polymorphic ARRAY descriptors: share the
     // storage and its tag, allocate nothing (F2018 10.2.2).
@@ -2373,87 +2381,15 @@ struct poly_array {
     // ``class(*), allocatable :: z(:)`` and an array-valued
     // ``class(t), allocatable`` result, "no match for 'operator='
     // (f2c::poly_array<1, void> and f2c::poly_array<1, t>)").
-    template<typename A, typename U = T,
-             std::enable_if_t<std::is_void_v<U>, int> = 0,
+    template<typename A,
              std::enable_if_t<!std::is_same_v<std::decay_t<A>,
-                                              poly_array>, int> = 0>
+                                              poly_array>
+                              && !std::is_same_v<std::decay_t<A>,
+                                                 std::nullptr_t>
+                              && !std::is_same_v<std::decay_t<A>,
+                                                 null_ptr_t>, int> = 0>
     poly_array& operator=(const A& src) {
         assign_from(src, poly_source_tag(src));
-        return *this;
-    }
-
-    // ``v(:) = value_array`` — intrinsic assignment from a TYPED array into
-    // a finite polymorphic array: the elements are the declared type's, so
-    // this is an ordinary element-wise copy, written through the SAME
-    // strided element address ``flat_elem`` uses (the array's objects are
-    // the dynamic type's size, which may exceed the declared one).
-    template<typename A, typename U = T,
-             std::enable_if_t<!std::is_void_v<U>, int> = 0,
-             std::enable_if_t<!std::is_same_v<std::decay_t<A>,
-                                              poly_array>, int> = 0>
-    poly_array& operator=(const A& src) {
-        const auto& a = poly_arr_of(src);
-        const size_t n = poly_count_of(a);
-        // The target takes the SOURCE's SHAPE.  F2018 10.2.1.3 (1): for an
-        // allocated allocatable variable, "if expr is an array of different
-        // shape ... the variable is deallocated, then allocated with the
-        // same bounds as expr" — bounds, not element count.  A variable that
-        // is not allocated is allocated with expr's bounds too.
-        //
-        // Writing the count into dimension 1 and 1 into the rest is not that
-        // shape: it is a rank-1 run of the right length, and every extent,
-        // UBOUND, SHAPE and element offset after it reads the wrong geometry.
-        // Measured: gap_dg_class_allocate_22's
-        // ``allocate(y, source=transpose(x))`` gave ``ubound(y)`` = (12,1)
-        // where the source is (6,2), STOP 1.
-        //
-        // The shape readers are the SOURCE's own (``extent``/``lbound``) —
-        // the same pair ``assign_from`` takes, so a rank-erased target and
-        // this fixed-rank one cannot describe the source differently.
-        const int nd = N > 0 ? N : static_cast<int>(_f2c_array_rank(a));
-        bool _shape_differs = (_data == nullptr);
-        if (!_shape_differs) {
-            _shape_differs = (count_of_shape() != n);
-            for (int d = 0; d < nd && !_shape_differs; ++d)
-                _shape_differs =
-                    (_ext[d] != static_cast<ptrdiff_t>(a.extent(d))
-                     || _lb[d] != static_cast<ptrdiff_t>(a.lbound(d)));
-        }
-        // A TYPED value carries its own declared type, and that IS the
-        // dynamic type (a value only ever has the type it was declared
-        // with) — the same rule ``class_desc::operator=(const T&)`` states.
-        // Stating it here is what makes ``u([t(1), t(3)])`` allocate the
-        // component; without it the copy wrote into a shape of zero
-        // elements and left the object unallocated.
-        if (_shape_differs) {
-            if (_data != nullptr && type != nullptr && owns) {
-                type->destroy_array(_data);
-            }
-            _data = nullptr;
-            type = tag_of<std::decay_t<T>>();
-            if (N == 0) _rank = nd;
-            for (int d = 0; d < nd; ++d) {
-                _ext[d] = static_cast<ptrdiff_t>(a.extent(d));
-                _lb[d] = static_cast<ptrdiff_t>(a.lbound(d));
-            }
-            // A rank-erased target may be assigned a LOWER-rank array than
-            // the one it last held, so the entries past the new rank are
-            // cleared (a fixed-rank target's arrays hold exactly N).
-            if constexpr (N == 0) {
-                for (int d = nd; d < f2c_max_rank; ++d) {
-                    _ext[d] = 0;
-                    _lb[d] = 1;
-                }
-            }
-            has_lower = true;
-            _stride = 1;
-            _data = type->alloc_array(bytes());
-            owns = true;
-        }
-        const size_t lim = n;
-        for (size_t i = 0; i < lim; ++i)
-            flat_elem(static_cast<int>(i))
-                = static_cast<T>(poly_elem_ref(a, i));
         return *this;
     }
 
@@ -2530,6 +2466,68 @@ struct poly_array {
                   * static_cast<size_t>(_stride))),
             type);
     }
+
+    // ``v(i, j, ...)`` on an UNLIMITED polymorphic array (``class(*)``):
+    // one element as a non-owning scalar ``f2c::poly`` carrying the array's
+    // dynamic type and CHARACTER length.
+    template<typename... I,
+             std::enable_if_t<(std::is_integral_v<std::decay_t<I>> && ...)
+                              && std::is_void_v<T>, int> = 0>
+    poly operator()(I... idx) const {
+        const int nd = _nd();
+        const ptrdiff_t want = static_cast<ptrdiff_t>(sizeof...(idx));
+        ptrdiff_t at[sizeof...(idx) ? sizeof...(idx) : 1]
+            = {static_cast<ptrdiff_t>(idx)...};
+        ptrdiff_t off = 0, step = 1;
+        for (int d = 0; d < nd; ++d) {
+            const ptrdiff_t i_d = d < want ? at[d] : _lb[d];
+            off += (i_d - _lb[d]) * step;
+            step *= _ext[d];
+        }
+        poly p;
+        p.bind_elem(
+            static_cast<char*>(_data)
+            + static_cast<size_t>(off) * stride()
+              * static_cast<size_t>(_stride),
+            type, len);
+        return p;
+    }
+
+    // ``ALLOCATE(v(dims), SOURCE=p)`` where *p* is a polymorphic scalar
+    // descriptor (``class(t)`` or ``class(*)``): resize storage for *p*'s
+    // dynamic type and clone *p*'s dynamic value into each element.
+    template<typename U, typename Dummy = T,
+             std::enable_if_t<!std::is_void_v<Dummy>, int> = 0>
+    void assign_scalar_class(const class_desc<U>& src) {
+        const poly_type* t_src = src.type_info ? src.type_info : tag_of<U>();
+        if (src.data == nullptr || t_src == nullptr) return;
+        if (_data == nullptr) {
+            _ext[0] = 1;
+            _lb[0] = 1;
+            for (int d = 1; d < _nd(); ++d) { _ext[d] = 1; _lb[d] = 1; }
+            has_lower = false;
+        } else if (type != t_src || stride() != t_src->size) {
+            if (type != nullptr && owns) type->destroy_array(_data);
+            _data = nullptr;
+        }
+        type = t_src;
+        if (_data == nullptr) {
+            _data = t_src->alloc_array(bytes());
+            owns = true;
+        }
+        const size_t n = count_of_shape();
+        char* base = static_cast<char*>(_data);
+        const size_t st = t_src->size * static_cast<size_t>(_stride);
+        for (size_t i = 0; i < n; ++i) {
+            void* cloned = t_src->clone ? t_src->clone(src.data, 1) : nullptr;
+            if (cloned != nullptr) {
+                std::memcpy(base + i * st, cloned, t_src->size);
+                ::operator delete(cloned);
+            } else {
+                std::memcpy(base + i * st, src.data, t_src->size);
+            }
+        }
+    }
 };
 
 template <int N, typename T>
@@ -2562,6 +2560,27 @@ inline void ptr_array_bind_section(ptr_array<T>& p, const poly_array<N, P>& s) {
         p.lbs_[k] = 1;
     }
     p.set_shape(N, _e);
+}
+
+// Polymorphic array pointer bound to a section of a polymorphic array.
+template <int N, typename T, int M, typename U>
+inline void ptr_array_bind_section(poly_array<N, T>& p, const poly_array<M, U>& s) {
+    if (p._data != nullptr && p.type != nullptr && p.owns) {
+        p.type->destroy_array(p._data);
+    }
+    p._data = s._data;
+    p.type = s.type;
+    p.len = s.len;
+    p._stride = s._stride;
+    if constexpr (N == 0) p._rank = s._nd();
+    const int nd = p._nd();
+    const int src_nd = s._nd();
+    for (int d = 0; d < nd; ++d) {
+        p._ext[d] = (d < src_nd) ? s._ext[d] : 1;
+        p._lb[d] = 1;
+    }
+    p.has_lower = false;
+    p.owns = false;
 }
 
 // The ARRAY descriptor half of the array-constructor shape answer
@@ -3003,6 +3022,31 @@ inline void poly_bind_ptr(poly_array<N, T>& p, const A& target,
 // actual's own bounds would make ``lbound(a,1)`` report the actual's
 // (``y(3:6)`` handed to ``a(:)`` must answer 1).  Empty means "the actual's
 // own bounds", which is what a whole-array association means.
+// An RVALUE ``arr<U, R>`` may either be a non-owning view over caller storage
+// (e.g. a contiguous ``ptr_array`` slice where ``_is_view()`` is true) or an
+// owning temporary materialized by a strided/computed section (where
+// ``_is_view()`` is false).  Only a view can safely be aliased without copying;
+// an owning temporary dies at the end of the full-expression, so ``poly_array``
+// must own a copy (F2018 15.5.5.2).
+template<int N, typename U, int R>
+inline poly_array<N> poly_array_view(
+        arr<U, R>&& src, const poly_type* tag,
+        std::initializer_list<ptrdiff_t> lbs = {},
+        size_t elen = POLY_LEN_FROM_VALUE,
+        std::initializer_list<ptrdiff_t> extents = {}) {
+    if (!src._is_view()) {
+        poly_array<N> r;
+        r.assign_from(src, tag, elen);
+        auto li0 = lbs.begin();
+        for (int d = 0; d < N && li0 != lbs.end(); ++d) r._lb[d] = *li0++;
+        auto ei0 = extents.begin();
+        for (int d = 0; d < N && ei0 != extents.end(); ++d) r._ext[d] = *ei0++;
+        return r;
+    }
+    return poly_array_view<N>(
+        static_cast<const arr<U, R>&>(src), tag, lbs, elen, extents);
+}
+
 template<int N, typename A>
 inline poly_array<N> poly_array_view(
         const A& src, const poly_type* tag,

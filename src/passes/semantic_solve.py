@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
 
 from src.hir.bound_program import BoundEntity
@@ -142,6 +143,36 @@ from src.passes.solve_const import (
     promote_numeric,
     unique_const_if_covered,
 )
+
+
+def _split_iface_ret_spec(raw_spec: str) -> tuple[str, int, str]:
+    """Parse an interface return/entity type string into ``(base_type, kind_value, kind_name)``."""
+    raw_u = raw_spec.strip().upper()
+    if raw_u == "DOUBLE PRECISION":
+        return "REAL", 8, ""
+    if raw_u == "DOUBLE COMPLEX":
+        return "COMPLEX", 8, ""
+    if (raw_u.startswith("TYPE(") or raw_u.startswith("CLASS(")) and raw_u.endswith(")"):
+        return raw_u, 0, ""
+    if "*" in raw_u:
+        p_base, p_k = raw_u.split("*", 1)
+        vt = p_base.strip()
+        kw = int(p_k.strip()) if p_k.strip().isdigit() else 0
+        if vt == "COMPLEX" and kw in (8, 16, 32):
+            kw //= 2
+        return vt, kw, ""
+    if "(" in raw_u and raw_u.endswith(")"):
+        vt, inner_rt = raw_u.split("(", 1)
+        vt = vt.strip()
+        inner_rt = inner_rt[:-1].strip()
+        if inner_rt.startswith("KIND="):
+            inner_rt = inner_rt[5:].strip()
+        if inner_rt.isdigit():
+            return vt, int(inner_rt), ""
+        if inner_rt and vt != "CHARACTER":
+            return vt, 0, inner_rt.lower()
+        return vt, 0, ""
+    return raw_u, 0, ""
 
 
 class SemanticSolvePass(Pass):
@@ -307,59 +338,19 @@ class SemanticSolvePass(Pass):
                         vt = "INTEGER"
                         kw = fopts_a.int_width
                         kn = ""
+                        if a.procedure_interface.startswith("__type__:"):
+                            vt, kw, kn = _split_iface_ret_spec(a.procedure_interface[len("__type__:"):])
+                            promoted_original.append(
+                                replace(a, var_type=vt, kind_value=kw, kind_name=kn, is_attr_only=False, is_external=True)
+                            )
+                            continue
                         ip = builder.find_interface_proc(scope_id, a.procedure_interface)
                         if ip is not None and ip.return_type:
-                            raw_rt = ip.return_type.strip().upper()
-                            if raw_rt == "DOUBLE PRECISION":
-                                vt, kw = "REAL", 8
-                            elif raw_rt == "DOUBLE COMPLEX":
-                                vt, kw = "COMPLEX", 8
-                            elif "*" in raw_rt:
-                                p_base, p_k = raw_rt.split("*", 1)
-                                vt = p_base.strip()
-                                kw = int(p_k.strip()) if p_k.strip().isdigit() else 0
-                                if vt == "COMPLEX" and kw in (8, 16, 32):
-                                    kw //= 2
-                            elif "(" in raw_rt and raw_rt.endswith(")"):
-                                vt, inner_rt = raw_rt.split("(", 1)
-                                vt = vt.strip()
-                                inner_rt = inner_rt[:-1].strip()
-                                if inner_rt.startswith("KIND="):
-                                    inner_rt = inner_rt[5:].strip()
-                                if inner_rt.isdigit():
-                                    kw = int(inner_rt)
-                                elif inner_rt and vt != "CHARACTER":
-                                    kn = inner_rt.lower()
-                                    kw = 0
-                                else:
-                                    kw = 0
-                            else:
-                                vt = raw_rt
-                                kw = 0
+                            vt, kw, kn = _split_iface_ret_spec(ip.return_type)
                         elif ip is not None:
                             raw_sub_rt = ip.param_types.get(a.var_name.lower(), "")
                             if raw_sub_rt:
-                                raw_rt_u = raw_sub_rt.strip().upper()
-                                if raw_rt_u == "DOUBLE PRECISION":
-                                    vt, kw = "REAL", 8
-                                elif raw_rt_u == "DOUBLE COMPLEX":
-                                    vt, kw = "COMPLEX", 8
-                                elif "(" in raw_rt_u and raw_rt_u.endswith(")"):
-                                    vt, inner_rt = raw_rt_u.split("(", 1)
-                                    vt = vt.strip()
-                                    inner_rt = inner_rt[:-1].strip()
-                                    if inner_rt.startswith("KIND="):
-                                        inner_rt = inner_rt[5:].strip()
-                                    if inner_rt.isdigit():
-                                        kw = int(inner_rt)
-                                    elif inner_rt and vt != "CHARACTER":
-                                        kn = inner_rt.lower()
-                                        kw = 0
-                                    else:
-                                        kw = 0
-                                else:
-                                    vt = raw_rt_u
-                                    kw = 0
+                                vt, kw, kn = _split_iface_ret_spec(raw_sub_rt)
                             else:
                                 first_ch = name[:1].lower()
                                 vt = "INTEGER" if first_ch in "ijklmn" else "REAL"
@@ -1795,7 +1786,11 @@ class SemanticSolvePass(Pass):
                             node_id=ref.node_id,
                         )
                 if ref.is_write:
-                    in_guards = [arm.guard for arm in arms if arm.intent.upper() == "IN"]
+                    in_guards = [
+                        arm.guard
+                        for arm in arms
+                        if arm.intent.upper() == "IN" and not arm.is_pointer
+                    ]
                     if in_guards:
                         overlap = arena.and_(rc.guard, arena.or_(*in_guards))
                         if arena.satisfiable(overlap) is not Proof.NO:
@@ -1860,7 +1855,7 @@ class SemanticSolvePass(Pass):
             ref_src = builder.source_node(ref.node_id)
             ref_st = ref_src.node_id.structural_path
             ref_tag = str(ref_st[1]) if len(ref_st) > 1 else ""
-            if isinstance(first_type, (IntrinsicTypeExpr, DerivedTypeExpr)) and ref_tag == "Identifier":
+            if isinstance(first_type, (IntrinsicTypeExpr, DerivedTypeExpr, UnlimitedPolymorphicTypeExpr, AssumedTypeExpr)) and ref_tag == "Identifier":
                 ent_sgv = evaluator.entity_shapes.get(eid)
                 ent_r = 0
                 if ent_sgv is not None:
@@ -2104,20 +2099,30 @@ class SemanticSolvePass(Pass):
                     local_types,
                     actuals_override=tuple((None, s[1]) for s in sub_items if s[1] is not None),
                 )
-            ent_rank = _entity_rank_under_guard(eid, guard)
-            t_gv = entity_type_gvs.get(eid)
-            ent_type = (
-                next(
-                    (
-                        tc.value for tc in t_gv.cases
-                        if isinstance(tc.value, (IntrinsicTypeExpr, DerivedTypeExpr))
-                        and arena.satisfiable(arena.and_(guard, tc.guard)) is not Proof.NO
-                    ),
-                    None,
+            arr_raw_name = source_scalar_str(node, "name").strip().lower()
+            lt_entry = local_types.get(arr_raw_name) if (local_types is not None and arr_raw_name) else None
+            ent_type: TypeExpr | None
+            if lt_entry is not None:
+                if isinstance(lt_entry, tuple):
+                    ent_type, ent_rank = lt_entry[0], lt_entry[1]
+                else:
+                    ent_type = lt_entry
+                    ent_rank = _entity_rank_under_guard(eid, guard)
+            else:
+                ent_rank = _entity_rank_under_guard(eid, guard)
+                t_gv = entity_type_gvs.get(eid)
+                ent_type = (
+                    next(
+                        (
+                            tc.value for tc in t_gv.cases
+                            if isinstance(tc.value, (IntrinsicTypeExpr, DerivedTypeExpr, UnlimitedPolymorphicTypeExpr, AssumedTypeExpr))
+                            and arena.satisfiable(arena.and_(guard, tc.guard)) is not Proof.NO
+                        ),
+                        None,
+                    )
+                    if t_gv is not None
+                    else None
                 )
-                if t_gv is not None
-                else None
-            )
             if ent_type is None:
                 return None
             if ent_rank == 0:
@@ -2538,7 +2543,7 @@ class SemanticSolvePass(Pass):
                 if not active_results:
                     return None
                 result_type = active_results[0].value
-                if not isinstance(result_type, (IntrinsicTypeExpr, DerivedTypeExpr)):
+                if not isinstance(result_type, (IntrinsicTypeExpr, DerivedTypeExpr, UnlimitedPolymorphicTypeExpr, AssumedTypeExpr)):
                     return None
                 if target is not None:
                     caller_arms = decls_by_key.get((scope_id, low_fn), ())
@@ -3404,7 +3409,7 @@ class SemanticSolvePass(Pass):
             guard: GuardID,
             dt_rec: CollectedDerivedTypeRecord,
             binding: CollectedTypeBindingRecord,
-            arg_facts: list[tuple[TypeExpr, int]],
+            arg_facts: Sequence[tuple[str | None, TypeExpr, int]],
         ) -> tuple[CollectedTypeBindingRecord, CollectedDerivedTypeRecord, CollectedUnitRecord | None, CollectedInterfaceProcedure | None] | None:
             if binding.generics:
                 for spec_name in binding.generics:
@@ -3421,12 +3426,43 @@ class SemanticSolvePass(Pass):
                     ]
                     if len(non_passed_dummies) < len(arg_facts):
                         continue
+                    bound_slots: dict[int, tuple[TypeExpr, int]] = {}
+                    pos_idx = 0
+                    saw_kw = False
+                    match_ok = True
+                    for kw, at, ar in arg_facts:
+                        if kw is None:
+                            if saw_kw or pos_idx >= len(non_passed_dummies):
+                                match_ok = False
+                                break
+                            bound_slots[pos_idx] = (at, ar)
+                            pos_idx += 1
+                        else:
+                            saw_kw = True
+                            klow = kw.lower()
+                            try:
+                                k_i = non_passed_dummies.index(klow)
+                            except ValueError:
+                                match_ok = False
+                                break
+                            if k_i in bound_slots:
+                                match_ok = False
+                                break
+                            bound_slots[k_i] = (at, ar)
+                    if not match_ok:
+                        continue
                     ok = True
-                    for dn, (at, ar) in zip(non_passed_dummies, arg_facts):
+                    for s_i, dn in enumerate(non_passed_dummies):
                         darms = decls_by_key.get((u.unit_scope, dn), ())
                         if not darms:
                             ok = False
                             break
+                        if s_i not in bound_slots:
+                            if not any(a.is_optional for a in darms):
+                                ok = False
+                                break
+                            continue
+                        at, ar = bound_slots[s_i]
                         dt_gv = entity_type_gvs.get(darms[0].entity_id)
                         dt_v = (
                             next(
@@ -3470,7 +3506,7 @@ class SemanticSolvePass(Pass):
                     if tb is not None:
                         tb_b, tb_dt = tb
                         other_facts = [
-                            (ot2, or2) for j, (_n2, ot2, or2) in enumerate(operands) if j != idx_op
+                            (None, ot2, or2) for j, (_n2, ot2, or2) in enumerate(operands) if j != idx_op
                         ]
                         res_tb = _resolve_tbp_target(scope_id, guard, tb_dt, tb_b, other_facts)
                         if res_tb is not None:
@@ -3503,8 +3539,18 @@ class SemanticSolvePass(Pass):
                             for case in dummy_types.cases
                             if arena.satisfiable(arena.and_(guard, case.guard)) is not Proof.NO),
                             input_ids=(node_id, dummy))
+                    if guarded_type is None:
+                        guarded_type = make_guarded_value(
+                            arena, guard, (GuardedCase(guard, lt_info[0], (node.origin,)),),
+                            input_ids=(node_id,),
+                        )
+                    guarded_rank_lt = make_guarded_value(
+                        arena, guard, (GuardedCase(guard, lt_info[1], (node.origin,)),),
+                        input_ids=(node_id,),
+                    )
                     builder.set_solved_expr(SolvedExprFact(node_id, guard, lt_info[0], rank=lt_info[1],
-                                                           guarded_type=guarded_type))
+                                                           guarded_type=guarded_type,
+                                                           guarded_rank=guarded_rank_lt))
                     return lt_info
             existing_fact = builder.solved_expr(node_id)
             if existing_fact is not None and existing_fact.type_expr is not None:
@@ -4122,13 +4168,13 @@ class SemanticSolvePass(Pass):
                             if tb_res is not None:
                                 tb_b, tb_dt = tb_res
                                 arg_nids: list[NodeID] = []
-                                arg_facts_tb: list[tuple[TypeExpr, int]] = []
+                                arg_facts_tb: list[tuple[str | None, TypeExpr, int]] = []
                                 for idx_item in source_field(node, "indices"):
                                     if isinstance(idx_item, SourceChild):
                                         af = solve_expr_fact(idx_item.node_id, scope_id, local_types)
                                         if af is not None:
                                             arg_nids.append(idx_item.node_id)
-                                            arg_facts_tb.append(af)
+                                            arg_facts_tb.append((None, af[0], af[1]))
                                 resolved_tb = _resolve_tbp_target(scope_id, guard, tb_dt, tb_b, arg_facts_tb)
                                 if resolved_tb is not None:
                                     sp_b, sp_dt, u, ip = resolved_tb
@@ -4211,8 +4257,12 @@ class SemanticSolvePass(Pass):
                 return _solve_call_expr(node, node_id, scope_id, guard, local_types)
             return None
 
-        def solve_expr_type(node_id: NodeID, scope_id: ScopeID) -> IntrinsicTypeExpr | None:
-            res_f = solve_expr_fact(node_id, scope_id)
+        def solve_expr_type(
+            node_id: NodeID,
+            scope_id: ScopeID,
+            local_types: dict[str, tuple[IntrinsicTypeExpr, int]] | None = None,
+        ) -> IntrinsicTypeExpr | None:
+            res_f = solve_expr_fact(node_id, scope_id, local_types)
             return res_f[0] if res_f is not None else None
 
         def solve_select_case_item(
@@ -4220,15 +4270,16 @@ class SemanticSolvePass(Pass):
             case_item: object,
             sel_t: IntrinsicTypeExpr | None,
             seen_stmts: set[NodeID],
+            local_types: dict[str, tuple[IntrinsicTypeExpr, int]] | None = None,
         ) -> None:
             if isinstance(case_item, SourceChoice):
                 for alt in case_item.alternatives:
                     for sub in alt.items:
-                        solve_select_case_item(scope_id, sub, sel_t, seen_stmts)
+                        solve_select_case_item(scope_id, sub, sel_t, seen_stmts, local_types)
                 return
             if isinstance(case_item, SourceFieldValueChoice):
                 for val_alt in case_item.alternatives:
-                    solve_select_case_item(scope_id, val_alt.value, sel_t, seen_stmts)
+                    solve_select_case_item(scope_id, val_alt.value, sel_t, seen_stmts, local_types)
                 return
             if not isinstance(case_item, SourceSequenceValue) or len(case_item.items) < 2:
                 return
@@ -4244,7 +4295,7 @@ class SemanticSolvePass(Pass):
                         if bid in seen_bounds:
                             continue
                         seen_bounds.add(bid)
-                        bt = solve_expr_type(bid, scope_id)
+                        bt = solve_expr_type(bid, scope_id, local_types)
                         if sel_t is not None and bt is not None and sel_t.category is not bt.category:
                             _emit_conf(
                                 CellKey(bid, "R2", "select_case_bound_type"),
@@ -4252,7 +4303,7 @@ class SemanticSolvePass(Pass):
                                 f"SELECT CASE bound type {bt.category.value} does not match selector type {sel_t.category.value}",
                                 node_id=bid,
                             )
-            solve_stmt_field_value(scope_id, body_val, seen_stmts)
+            solve_stmt_field_value(scope_id, body_val, seen_stmts, local_types)
 
         def solve_stmt_field_value(
             scope_id: ScopeID,
@@ -4385,17 +4436,21 @@ class SemanticSolvePass(Pass):
                             inner_tgt = source_single_field(via_sn, "target")
                             if isinstance(inner_tgt, SourceChild):
                                 passed_nid = inner_tgt.node_id
-                    via_f = solve_expr_fact(passed_nid, scope_id)
+                    via_f = solve_expr_fact(passed_nid, scope_id, local_types)
                     if via_f is not None and isinstance(via_f[0], DerivedTypeExpr) and sub_name:
                         tb_res = builder.resolve_type_binding(via_f[0].type_id, sub_name, builder.node_guard(child_id))
                         if tb_res is not None:
                             tb_b, tb_dt = tb_res
                             call_acts = extract_call_actuals(stmt)
-                            act_facts_tb: list[tuple[TypeExpr, int]] = []
-                            for _kw, aid in call_acts:
+                            act_facts_tb: list[tuple[str | None, TypeExpr, int]] = []
+                            for kw, aid in call_acts:
                                 af = builder.solved_expr(aid)
                                 if af is not None:
-                                    act_facts_tb.append((af.type_expr, af.rank))
+                                    act_facts_tb.append((kw, af.type_expr, af.rank))
+                                else:
+                                    af_l = solve_expr_fact(aid, scope_id, local_types)
+                                    if af_l is not None:
+                                        act_facts_tb.append((kw, af_l[0], af_l[1]))
                             resolved_tb = _resolve_tbp_target(scope_id, builder.node_guard(child_id), tb_dt, tb_b, act_facts_tb)
                             if resolved_tb is not None:
                                 sp_b, sp_dt, u, ip = resolved_tb
@@ -4614,26 +4669,26 @@ class SemanticSolvePass(Pass):
                         for key_n in ("target", "char_len"):
                             v = entries.get(key_n)
                             if isinstance(v, SourceChild):
-                                solve_expr_fact(v.node_id, scope_id)
+                                solve_expr_fact(v.node_id, scope_id, local_types)
                         shp = entries.get("shape")
                         if isinstance(shp, SourceSequenceValue):
                             for sp in shp.items:
                                 if isinstance(sp, SourceChild):
-                                    solve_expr_fact(sp.node_id, scope_id)
+                                    solve_expr_fact(sp.node_id, scope_id, local_types)
                                 elif isinstance(sp, SourceSequenceValue):
                                     for bd in sp.items:
                                         if isinstance(bd, SourceChild):
-                                            solve_expr_fact(bd.node_id, scope_id)
+                                            solve_expr_fact(bd.node_id, scope_id, local_types)
                 for fld_n in ("source", "mold", "length_selector"):
                     fv = source_single_field(stmt, fld_n)
                     if isinstance(fv, SourceChild):
-                        solve_expr_fact(fv.node_id, scope_id)
+                        solve_expr_fact(fv.node_id, scope_id, local_types)
                     elif isinstance(fv, SourceTypeSelectorSyntax):
                         ex = fv.expression
                         if isinstance(ex, SourceChild):
-                            solve_expr_fact(ex.node_id, scope_id)
+                            solve_expr_fact(ex.node_id, scope_id, local_types)
                         elif isinstance(ex, SourceSequenceValue) and ex.items and isinstance(ex.items[0], SourceChild):
-                            solve_expr_fact(ex.items[0].node_id, scope_id)
+                            solve_expr_fact(ex.items[0].node_id, scope_id, local_types)
             elif tag == "NullifyStmt":
                 for item in source_field(stmt, "targets"):
                     if isinstance(item, SourceChild):
@@ -4642,11 +4697,11 @@ class SemanticSolvePass(Pass):
                 for fld_n in ("target", "value", "pointer_lower_bound"):
                     fv = source_single_field(stmt, fld_n)
                     if isinstance(fv, SourceChild):
-                        solve_expr_fact(fv.node_id, scope_id)
+                        solve_expr_fact(fv.node_id, scope_id, local_types)
             elif tag == "IfBlock":
                 cond = source_single_field(stmt, "condition")
                 if isinstance(cond, SourceChild):
-                    ct = solve_expr_type(cond.node_id, scope_id)
+                    ct = solve_expr_type(cond.node_id, scope_id, local_types)
                     condition_fact = builder.solved_expr(cond.node_id)
                     condition_types: tuple[GuardedCase[TypeExpr], ...] = (
                         condition_fact.guarded_type.cases if condition_fact and condition_fact.guarded_type else
@@ -4671,7 +4726,7 @@ class SemanticSolvePass(Pass):
                 if source_scalar_bool(stmt, "is_do_while", False):
                     wcond = source_single_field(stmt, "while_condition")
                     if isinstance(wcond, SourceChild):
-                        wt = solve_expr_type(wcond.node_id, scope_id)
+                        wt = solve_expr_type(wcond.node_id, scope_id, local_types)
                         if wt is not None and wt.category is not IntrinsicCategory.LOGICAL:
                             _emit_conf(
                                 CellKey(child_id, "R2", "do_while_cond"),
@@ -4699,7 +4754,7 @@ class SemanticSolvePass(Pass):
                     for bfld_name in ("start", "end", "step"):
                         bfld = source_single_field(stmt, bfld_name)
                         if isinstance(bfld, SourceChild):
-                            bt = solve_expr_type(bfld.node_id, scope_id)
+                            bt = solve_expr_type(bfld.node_id, scope_id, local_types)
                             if bt is not None and (
                                 bt.category not in (IntrinsicCategory.INTEGER, IntrinsicCategory.REAL)
                             ):
@@ -4713,7 +4768,7 @@ class SemanticSolvePass(Pass):
                     solve_stmt_field_value(scope_id, item, seen_stmts, local_types)
             elif tag == "SelectCase":
                 expr_f = source_single_field(stmt, "expression")
-                sel_t = solve_expr_type(expr_f.node_id, scope_id) if isinstance(expr_f, SourceChild) else None
+                sel_t = solve_expr_type(expr_f.node_id, scope_id, local_types) if isinstance(expr_f, SourceChild) else None
                 if sel_t is not None and sel_t.category not in (
                     IntrinsicCategory.INTEGER,
                     IntrinsicCategory.LOGICAL,
@@ -4726,7 +4781,7 @@ class SemanticSolvePass(Pass):
                         node_id=child_id,
                     )
                 for case_item in source_field(stmt, "cases"):
-                    solve_select_case_item(scope_id, case_item, sel_t, seen_stmts)
+                    solve_select_case_item(scope_id, case_item, sel_t, seen_stmts, local_types)
                 for item in source_field(stmt, "default_body"):
                     solve_stmt_field_value(scope_id, item, seen_stmts, local_types)
             elif tag == "SelectType":
@@ -4793,8 +4848,11 @@ class SemanticSolvePass(Pass):
 
                 for br_item in source_field(stmt, "branches"):
                     _solve_select_type_branch(br_item)
+                def_locals = dict(local_types) if local_types is not None else {}
+                if assoc_name_st and sel_fact is not None and assoc_name_st not in def_locals:
+                    def_locals[assoc_name_st] = sel_fact  # type: ignore[assignment]
                 for def_item in source_field(stmt, "default_body"):
-                    solve_stmt_field_value(scope_id, def_item, seen_stmts, local_types)
+                    solve_stmt_field_value(scope_id, def_item, seen_stmts, def_locals or local_types)
             elif tag == "WhereConstruct":
                 mask_f = source_single_field(stmt, "mask_expr")
                 if isinstance(mask_f, SourceChild):

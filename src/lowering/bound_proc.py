@@ -7,8 +7,8 @@ from collections.abc import Mapping
 from src.abi.calling import (ARRAY_RESULT_PARAM_NAME, hidden_len_param_name,
                              hidden_present_param_name, param_void_ptr_name,
                              result_var_name)
-from src.abi.names import as_char_array_fn_name, default_int_type_name, proc_scope_type_name
-from src.cpp_ir.cpp_types import CppFundamentalType, CppNamedType, CppReferenceType, CppStringType, CppType
+from src.abi.names import as_char_array_fn_name, default_int_type_name, poly_array_type_name, proc_scope_type_name
+from src.cpp_ir.cpp_types import CppFundamentalType, CppNamedType, CppPointerType, CppReferenceType, CppStringType, CppType
 from src.cpp_ir.emitter import emit_type
 from src.cpp_ir.expressions import (CppBinaryOp, CppConditional, CppExpression, CppFunctionCall,
                                     CppInitializerList, CppLiteral, CppMethodCall, CppPtrDeref,
@@ -22,7 +22,7 @@ from src.hir.semantic_builder import (source_field, source_scalar_bool, source_s
 from src.hir.semantic_plans import (AlternateReturnContinuation, BoundExpression, LinkageKind, NoResult, NoShape, PassingKind,
                                     ProcedurePlan, ResultKind, ResultProtocol, ShapeForm,
                                     ShapeSpec)
-from src.hir.semantic_values import (AssumedCharacterLength, EntityID, ExplicitCharacterLength,
+from src.hir.semantic_values import (AssumedCharacterLength, EntityID, EntityKind, ExplicitCharacterLength,
                                      GuardID, IntegerLiteral, IntentMode, NodeID,
                                      SpecificationCharacterLength)
 from src.hir.source_model import SourceChild, SourceSyntaxClass, SourceUnitBodyPhase, SourceUnitBodySyntax
@@ -393,7 +393,12 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             if slot.optional:
                 optional.optional_value_flags[slot.dummy_entity] = hidden_present_param_name(name)
         else:
-            c_abi = bind_c_interop_element_type(first_type) if is_bind_c else None
+            slot_is_desc_shape = any(
+                isinstance(sc.value, ShapeSpec)
+                and any(fc.value in (ShapeForm.ASSUMED_SHAPE, ShapeForm.ASSUMED_RANK) for fc in sc.value.form.cases)
+                for sc in declaration.shape.cases
+            )
+            c_abi = None if slot_is_desc_shape else (bind_c_interop_element_type(first_type) if is_bind_c else None)
             param = CppParam(
                 name=name,
                 cpp_name=name,
@@ -410,7 +415,8 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                 (rc.value for rc in declaration.role.cases if arena.satisfiable(arena.and_(formal_guard, rc.guard)) is not Proof.NO),
                 None,
             )
-            is_dyn_dummy = slot_role is not None and (
+            is_proc_ptr_dummy = bool(slot.dummy_entity.kind is EntityKind.PROCEDURE and slot_role and slot_role.pointer)
+            is_dyn_dummy = slot_role is not None and not is_proc_ptr_dummy and (
                 slot_role.allocatable or slot_role.pointer or slot_role.polymorphic
             )
             for case in types:
@@ -429,8 +435,15 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                     )
                     if (is_dyn_dummy or is_poly_case) and slot_role is not None:
                         dyn_cpp = decl_cpp_type(case.value, shape, slot_role, int_width, real_width, program=program)
-                        if isinstance(shape, ShapeSpec) and slot_role.allocatable and not is_poly_case:
-                            rank = len(shape.dimensions)
+                        is_ar_d = isinstance(shape, ShapeSpec) and any(
+                            c.value is ShapeForm.ASSUMED_RANK for c in shape.form.cases
+                        )
+                        if is_poly_case and is_ar_d:
+                            desc_type = poly_array_type_name(
+                                0, "" if isinstance(case.value, _UPTE_p) else emit_type(cpp_type)
+                            )
+                        elif isinstance(shape, ShapeSpec) and slot_role.allocatable and not is_poly_case:
+                            rank = 0 if is_ar_d else len(shape.dimensions)
                             elem = fstring_type_name(0) if isinstance(cpp_type, CppStringType) else emit_type(cpp_type)
                             desc_type = fortran_descriptor_type_name(elem, rank)
                         else:
@@ -536,7 +549,14 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                     ctor_args=[addr, _array_arg(extents), _array_arg(lbs)])
                             entries.append((guard, CppNamedType(name=array_type), init, False))
                     else:
-                        if any(rc.value.external for rc in declaration.role.cases):
+                        if is_proc_ptr_dummy:
+                            entries.append((
+                                guard,
+                                CppReferenceType(pointee_type=CppPointerType(pointee_type=CppFundamentalType("void", 0))),
+                                CppPtrDeref(ptr_name=ptr, target_type="void*"),
+                                False,
+                            ))
+                        elif any(rc.value.external for rc in declaration.role.cases):
                             from src.hir.semantic_plans import BoundProcedureTarget, CallPlan, ExternalContract
 
                             has_alt_ret_dummy = False
@@ -599,6 +619,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                     (guard, [CppVarDecl(name=f'_f2c_absent_{name}', type=typ, init_expr=init)])
                     for guard, typ, init, _ in absent_entries]))
             is_const = (slot.intent is IntentMode.IN and not slot.optional
+                        and not is_dyn_dummy
                         and not any(isinstance(c.value, ShapeSpec) for c in declaration.shape.cases)
                         and not isinstance(first_type, CppStringType))
             slot_bindings.extend(guarded_statements(program, arena, formal_guard, [

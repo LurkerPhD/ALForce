@@ -94,31 +94,12 @@ name = "lowering must not import passes (use LowerContext)"
 type = "forbidden"
 source_modules = ["src.lowering"]
 forbidden_modules = ["src.passes"]
-ignore_imports = [
-    # Type-only import inside `if TYPE_CHECKING:` — an annotation, never
-    # executed at runtime.  tests/unit/test_layer_imports.py excludes
-    # TYPE_CHECKING imports for the same reason; import-linter makes no such
-    # distinction, so the single such edge is named here.
-    "src.lowering.entry_hir -> src.passes.infrastructure",
-]
 
 [[tool.importlinter.contracts]]
 name = "cpp_ir must not import hir (no Fortran knowledge in CppIR)"
 type = "forbidden"
 source_modules = ["src.cpp_ir"]
 forbidden_modules = ["src.hir"]
-ignore_imports = [
-    # TRANSITIVE edges, not direct imports — these are what a transitive
-    # checker adds over tests/unit/test_layer_imports.py (which asserts only
-    # the direct form, and therefore passes).  Both go through a shared
-    # utility module rather than a real dependency of CppIR on Fortran:
-    #   cpp_ir.blockdata -> param_expr  -> hir.nodes
-    #   cpp_ir.transform -> symbol_table -> hir.nodes
-    # Splitting those shared modules by layer is a refactor of the utility
-    # layer, not a lint fix, so the deviation is recorded here explicitly.
-    "src.cpp_ir.blockdata -> src.param_expr",
-    "src.cpp_ir.transform -> src.symbol_table",
-]
 
 [[tool.importlinter.contracts]]
 name = "cpp_ir must not import passes (emitter is stateless)"
@@ -126,30 +107,16 @@ type = "forbidden"
 source_modules = ["src.cpp_ir"]
 forbidden_modules = ["src.passes"]
 
-# `src.passes.lower_to_cppir` is the ORCHESTRATOR: its whole job is to drive
-# the lowering layer, so it is the one pass allowed to import it (the same
-# exemption tests/unit/test_layer_imports.py:128 makes per file, and it is the
-# only file under passes/ that imports lowering/ at all).  `ignore_imports`
-# names that single legal edge; import-linter ERRORS when an ignore pattern
-# matches nothing, which is what keeps this exemption honest — if the
-# orchestrator ever stops importing lowering, this contract fails loudly
-# instead of silently permitting something that no longer exists.
+# `src.passes.bound_lowering` is the ORCHESTRATOR: its whole job is to drive
+# the lowering layer, so it is the one pass allowed to import it. `ignore_imports`
+# names the two legal edges; import-linter ERRORS when an ignore pattern
+# matches nothing, which keeps this exemption exact.
 [[tool.importlinter.contracts]]
 name = "passes must not import lowering (except the orchestrator)"
 type = "forbidden"
 source_modules = ["src.passes"]
 forbidden_modules = ["src.lowering"]
 ignore_imports = [
-    "src.passes.lower_to_cppir -> src.lowering.call_hir",
-    "src.passes.lower_to_cppir -> src.lowering.common_hir",
-    "src.passes.lower_to_cppir -> src.lowering.decl_hir",
-    "src.passes.lower_to_cppir -> src.lowering.entry_hir",
-    "src.passes.lower_to_cppir -> src.lowering.equiv_hir",
-    "src.passes.lower_to_cppir -> src.lowering.expr_hir",
-    "src.passes.lower_to_cppir -> src.lowering.final_hir",
-    "src.passes.lower_to_cppir -> src.lowering.intent_hir",
-    "src.passes.lower_to_cppir -> src.lowering.stmt_hir",
-    "src.passes.lower_to_cppir -> src.lowering.unit_hir",
     "src.passes.bound_lowering -> src.lowering.bound_context",
     "src.passes.bound_lowering -> src.lowering.bound_unit",
 ]

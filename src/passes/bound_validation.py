@@ -6,13 +6,26 @@ import ast
 from pathlib import Path
 from typing import Any
 
-from src.hir.bound_program import BoundProgram, MissingBoundRecord
+from src.hir.bound_program import BoundProgram, MissingBoundRecord, _verify_sealed_immutable
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_plans import (
     AccessPlan,
     BoundProcedureTarget,
     CallPlan,
+    DefaultInitAction,
+    ExpressionFormat,
+    ExternalContract,
     IntrinsicCallPlan,
+    IOLabelControl,
+    IOLiteralControl,
+    IOPlan,
+    IOReferenceControl,
+    LabelFormat,
+    LifecycleCall,
+    LifecyclePlan,
+    LiteralFormat,
+    PassedObject,
+    ProcedureActualInfo,
     ProcedurePlan,
     StatementFunctionPlan,
     StatementFunctionTarget,
@@ -25,6 +38,8 @@ from src.hir.semantic_values import (
     NodeID,
     GuardedValue,
     NoPlan,
+    OperationID,
+    OperationKind,
     PlanFamily,
     PlanID,
     ReferenceID,
@@ -64,6 +79,38 @@ _FORBIDDEN_CTX_ATTRS = frozenset({
 
 _FORBIDDEN_LEGACY_MODULE_PREFIXES = (
     "src.symbol_table",
+    "src.param_expr",
+    "src.const_extent",
+    "src.cpp_ir.blockdata",
+    "src.hir.array_use",
+    "src.hir.bindings",
+    "src.hir.block_scope",
+    "src.hir.bound_dummies",
+    "src.hir.branch_scope",
+    "src.hir.call_args",
+    "src.hir.call_counts",
+    "src.hir.callee_sig",
+    "src.hir.const_expr",
+    "src.hir.cray",
+    "src.hir.dim_expr",
+    "src.hir.entries",
+    "src.hir.finalize",
+    "src.hir.iface_dummies",
+    "src.hir.iface_result_shape",
+    "src.hir.implicit",
+    "src.hir.keyword_args",
+    "src.hir.nodes",
+    "src.hir.owning",
+    "src.hir.params",
+    "src.hir.proc_owner",
+    "src.hir.storage_size",
+    "src.hir.struct_ctor",
+    "src.hir.struct_members",
+    "src.hir.subscripts",
+    "src.hir.type_identity",
+    "src.hir.type_renames",
+    "src.hir.use_visibility",
+    "src.hir.validation",
     "src.lowering.call_hir",
     "src.lowering.common_hir",
     "src.lowering.decl_hir",
@@ -75,37 +122,47 @@ _FORBIDDEN_LEGACY_MODULE_PREFIXES = (
     "src.lowering.io_hir",
     "src.lowering.stmt_hir",
     "src.lowering.unit_hir",
-    "src.passes.callee_signature_pass",
+    "src.passes.array_result_pass",
+    "src.passes.blockdata_gen_pass",
+    "src.passes.blockdata_pass",
     "src.passes.call_abi_classifier",
     "src.passes.call_arg_count",
-    "src.passes.forward_decls",
-    "src.passes.stmt_func_detect",
-    "src.passes.module_use_pass",
-    "src.passes.cross_file_map",
-    "src.passes.cross_file",
-    "src.passes.generic_interface_resolve",
-    "src.passes.entry_expander",
+    "src.passes.callee_signature_pass",
     "src.passes.char_len",
-    "src.passes.array_result_pass",
-    "src.passes.type_decl_pass",
-    "src.passes.operator_overload_resolve",
-    "src.hir.finalize",
-    "src.passes.save_param_pass",
-    "src.passes.param_collect_pass",
+    "src.passes.char_len_resolution",
+    "src.passes.char_to_hollerith",
+    "src.passes.common_data_init",
     "src.passes.common_layout",
     "src.passes.common_lowering",
-    "src.passes.equiv_analyzer",
-    "src.passes.blockdata_pass",
-    "src.passes.blockdata_gen_pass",
-    "src.passes.cray_pointer_resolver",
     "src.passes.cray_fixup",
-    "src.passes.common_data_init",
-    "src.passes.format_collector",
-    "src.passes.namelist_resolve_pass",
-    "src.passes.write_hoist",
+    "src.passes.cray_pointer_resolver",
+    "src.passes.cross_file",
+    "src.passes.cross_file_map",
+    "src.passes.decl_resolution",
+    "src.passes.entry_expander",
+    "src.passes.equiv_analyzer",
+    "src.passes.expr_type_resolution",
     "src.passes.flow_analysis",
-    "src.passes.char_to_hollerith",
+    "src.passes.format_collector",
+    "src.passes.forward_decls",
+    "src.passes.generic_interface_resolve",
+    "src.passes.hir_utils",
+    "src.passes.hir_validation",
     "src.passes.hollerith_resolve_pass",
+    "src.passes.implicit_resolver",
+    "src.passes.kind_resolution",
+    "src.passes.lower_to_cppir",
+    "src.passes.module_type_snapshots",
+    "src.passes.module_use_pass",
+    "src.passes.namelist_resolve_pass",
+    "src.passes.operator_overload_resolve",
+    "src.passes.param_collect_pass",
+    "src.passes.param_resolution",
+    "src.passes.save_param_pass",
+    "src.passes.stmt_func_detect",
+    "src.passes.symbol_collector",
+    "src.passes.type_decl_pass",
+    "src.passes.write_hoist",
 )
 
 
@@ -153,9 +210,32 @@ def validate_bound_program(
     *,
     expected_compilation_id: CompilationID | None = None,
 ) -> None:
-    """Verify every ID, GuardedValue coverage invariant, and reference in BoundProgram."""
+    """Verify every ID, GuardedValue coverage invariant, immutability, and reference in BoundProgram."""
     if expected_compilation_id is not None and program.compilation_id != expected_compilation_id:
         raise MissingBoundRecord(expected_compilation_id)
+
+    verified_ids: set[int] = set()
+    try:
+        for attr_val in (
+            program.nodes,
+            program.root_node_ids,
+            program.entities,
+            program.references,
+            program.operations,
+            program.layouts,
+            program.storage,
+            program.names,
+            program.exports,
+            program.guard_domain,
+            program.constant_values,
+            program.expr_guarded_types,
+            program.expr_guarded_shapes,
+            program.expr_guarded_constants,
+            program.invalid_subdomains,
+        ):
+            _verify_sealed_immutable(attr_val, verified_ids)
+    except (TypeError, ValueError) as exc:
+        raise BoundValidationError(f"mutable state in sealed BoundProgram: {exc}") from exc
 
     for root_id in program.root_node_ids:
         program.node(root_id)
@@ -201,9 +281,28 @@ def validate_bound_program(
     for _plan_id, plan in program.operations:
         if isinstance(plan, ProcedurePlan):
             program.entity(plan.procedure)
+            for entry_case in plan.entry_entities:
+                for ec in entry_case.cases:
+                    program.entity(ec.value)
+            for dep_id in plan.dependencies:
+                program.operation(dep_id)
+            for hs_gv in plan.hidden_slots:
+                for hs_c in hs_gv.cases:
+                    if isinstance(hs_c.value.source, ReferenceID):
+                        program.reference(hs_c.value.source)
+                    elif (
+                        isinstance(hs_c.value.source, NodeID)
+                        and not (
+                            hs_c.value.source.structural_path
+                            and hs_c.value.source.structural_path[0] == "dummy-argument"
+                        )
+                    ):
+                        program.node(hs_c.value.source)
             values: tuple[GuardedValue[Any], ...] = (plan.result, *plan.formal_slots, *plan.hidden_slots)
         elif isinstance(plan, StatementFunctionPlan):
             program.entity(plan.entity)
+            program.node(plan.stmt_node_id)
+            program.node(plan.body_node_id)
             for entity_id in plan.dummy_entities:
                 program.entity(entity_id)
             values = (plan.return_type, *plan.dummy_types)
@@ -212,15 +311,120 @@ def validate_bound_program(
             for call_case in plan.variant.cases:
                 target = call_case.value.target
                 if isinstance(target, BoundProcedureTarget):
+                    program.entity(target.entity)
                     if not isinstance(program.operation(target.procedure_plan), ProcedurePlan):
                         raise BoundValidationError(f"invalid procedure call target {target.procedure_plan}")
                 elif isinstance(target, StatementFunctionTarget):
+                    program.entity(target.entity)
                     if not isinstance(program.operation(target.plan_id), StatementFunctionPlan):
                         raise BoundValidationError(f"invalid statement function target {target.plan_id}")
+                elif isinstance(target, ExternalContract):
+                    if isinstance(target.known_procedure, PlanID):
+                        program.operation(target.known_procedure)
+                    elif isinstance(target.known_procedure, EntityID):
+                        program.entity(target.known_procedure)
+                for dep_id in call_case.value.dependencies:
+                    program.operation(dep_id)
+                if isinstance(call_case.value.passed_object, PassedObject):
+                    po = call_case.value.passed_object
+                    if not isinstance(program.operation(po.object_access), AccessPlan):
+                        raise BoundValidationError(f"invalid passed-object access plan {po.object_access}")
+                for hs_gv in call_case.value.hidden_slots:
+                    for hs_c in hs_gv.cases:
+                        if isinstance(hs_c.value.source, ReferenceID):
+                            program.reference(hs_c.value.source)
+                        elif isinstance(hs_c.value.source, NodeID):
+                            program.node(hs_c.value.source)
+            for arg_gv in plan.argument_slots:
+                for arg_c in arg_gv.cases:
+                    arg_plan = arg_c.value
+                    actual = arg_plan.actual_binding.actual
+                    if isinstance(actual, ReferenceID):
+                        program.reference(actual)
+                    elif isinstance(actual, NodeID):
+                        program.node(actual)
+                    if isinstance(arg_plan.actual_binding.dummy_entity, EntityID):
+                        program.entity(arg_plan.actual_binding.dummy_entity)
+                    if isinstance(arg_plan.actual_binding.optional_source_entity, EntityID):
+                        program.entity(arg_plan.actual_binding.optional_source_entity)
+                    if not isinstance(arg_plan.expression_access, NoPlan):
+                        if not isinstance(program.operation(arg_plan.expression_access), AccessPlan):
+                            raise BoundValidationError(
+                                f"invalid argument expression access plan {arg_plan.expression_access}"
+                            )
+                    for pfx_id in arg_plan.prefix_actions:
+                        program.operation(pfx_id)
+                    if isinstance(arg_plan.procedure_actual, ProcedureActualInfo):
+                        program.entity(arg_plan.procedure_actual.entity)
         elif isinstance(plan, AccessPlan):
+            for ec in plan.entity.cases:
+                program.entity(ec.value)
             values = (plan.entity, plan.kind, plan.component_path, plan.rank, plan.dimensions, plan.descriptor, plan.writable)
         elif isinstance(plan, IntrinsicCallPlan):
             values = (plan.variant,)
+        elif isinstance(plan, IOPlan):
+            for ctrl_gv in plan.controls:
+                for ctrl_c in ctrl_gv.cases:
+                    cval = ctrl_c.value.value
+                    if isinstance(cval, IOReferenceControl):
+                        program.reference(cval.reference)
+                    elif isinstance(cval, IOLiteralControl):
+                        program.node(cval.literal)
+                    elif isinstance(cval, IOLabelControl):
+                        program.entity(cval.label)
+            for item_gv in plan.items:
+                for item_c in item_gv.cases:
+                    program.reference(item_c.value.reference)
+                    if not isinstance(item_c.value.access_plan, NoPlan):
+                        if not isinstance(program.operation(item_c.value.access_plan), AccessPlan):
+                            raise BoundValidationError(
+                                f"invalid IOItem access plan {item_c.value.access_plan}"
+                            )
+            for fmt_c in plan.format_source.cases:
+                fsrc = fmt_c.value
+                if isinstance(fsrc, LabelFormat):
+                    program.entity(fsrc.label)
+                elif isinstance(fsrc, ExpressionFormat):
+                    program.reference(fsrc.reference)
+                elif isinstance(fsrc, LiteralFormat):
+                    program.node(fsrc.source_node)
+            for nml_gv in plan.namelist_entities:
+                for nml_c in nml_gv.cases:
+                    program.entity(nml_c.value)
+            for op_id in plan.operation_plans:
+                if (
+                    op_id.family is PlanFamily.ACCESS
+                    and isinstance(op_id.owner, OperationID)
+                    and op_id.owner.kind is OperationKind.IO
+                ):
+                    program.node(op_id.owner.node_id)
+                else:
+                    program.operation(op_id)
+            for _kw, _txt, ent_ref in plan.extra_char_specs:
+                if isinstance(ent_ref, EntityID):
+                    program.entity(ent_ref)
+            for dt in plan.dtio_items:
+                if isinstance(dt.proc_entity, EntityID):
+                    program.entity(dt.proc_entity)
+                program.type_layout(dt.declared_type_id)
+            continue
+        elif isinstance(plan, LifecyclePlan):
+            for st_c in plan.storage.cases:
+                program.storage_plan(st_c.value)
+            for act_gv in plan.actions:
+                for act_c in act_gv.cases:
+                    for eid in act_c.value.object_path:
+                        program.entity(eid)
+                    for op_c in act_c.value.operation.cases:
+                        if isinstance(op_c.value, LifecycleCall):
+                            if not isinstance(program.operation(op_c.value.call_plan), CallPlan):
+                                raise BoundValidationError(
+                                    f"invalid LifecycleCall target {op_c.value.call_plan}"
+                                )
+                        elif isinstance(op_c.value, DefaultInitAction):
+                            for nid in op_c.value.source_nodes:
+                                program.node(nid)
+            continue
         else:
             continue
         from src.hir.semantic_values import OperationID as _PlanOpID
@@ -257,7 +461,10 @@ def validate_bound_program(
 
     for _ref_id, bref in program.references:
         if not isinstance(bref.access_plan_id, NoPlan):
-            program.operation(bref.access_plan_id)
+            if not isinstance(program.operation(bref.access_plan_id), AccessPlan):
+                raise BoundValidationError(
+                    f"reference {bref.reference_id} points to non-AccessPlan {bref.access_plan_id}"
+                )
         if arena.satisfiable(bref.targets.missing) is not Proof.NO:
             from src.hir.semantic_values import OperationID as _ValOperationID
 
@@ -365,10 +572,10 @@ def validate_bound_program(
                         raise BoundValidationError(
                             f"non-automatic storage arm {splan.storage_id} cannot have DynamicByteExtent"
                         )
-        for act_gv in splan.initialization:
-            for act_c in act_gv.cases:
-                program.entity(act_c.value.entity)
-                for wr in act_c.value.writes:
+        for init_gv in splan.initialization:
+            for init_c in init_gv.cases:
+                program.entity(init_c.value.entity)
+                for wr in init_c.value.writes:
                     program.entity(wr.target.base_entity)
                     if isinstance(wr.pointer_target, DataTargetDesignator):
                         program.entity(wr.pointer_target.base_entity)
@@ -401,9 +608,15 @@ def validate_bound_program(
 def iter_post_seal_consumer_paths(src_root: Path) -> list[Path]:
     """Return every post-seal consumer Python module that must obey legacy isolation."""
     paths = [src_root / "passes" / "bound_lowering.py"]
+    emit_pass = src_root / "passes" / "emit_pass.py"
+    if emit_pass.is_file():
+        paths.append(emit_pass)
     lowering_dir = src_root / "lowering"
     if lowering_dir.is_dir():
         paths.extend(sorted(lowering_dir.glob("bound_*.py")))
+    cpp_ir_dir = src_root / "cpp_ir"
+    if cpp_ir_dir.is_dir():
+        paths.extend(sorted(cpp_ir_dir.glob("*.py")))
     return paths
 
 

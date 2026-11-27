@@ -72,12 +72,12 @@ from src.intrinsics import (
     intrinsic_module_kind,
 )
 from src.kind_defaults import (
+    _MODEL_BY_TYPE,
     KIND_CHARACTER,
     KIND_DOUBLE,
     select_char_kind,
     select_kind_from_precision,
 )
-from src.param_expr import _MODEL_BY_TYPE
 from src.passes.solve_array_const import (
     MAX_CONST_ARRAY_ELEMENTS,
     _col_major_strides,

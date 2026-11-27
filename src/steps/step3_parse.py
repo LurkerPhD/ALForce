@@ -35,6 +35,64 @@ def ast_to_dict(node: Any) -> Any:
     return ast_node_to_dict(node)
 
 
+def _collect_unit_manifest_deps(node: Any, out: list[dict[str, Any]], seen: set[int]) -> None:
+    """Collect minimal UseStmt/InterfaceBlock summaries required by parse.json readers."""
+    if node is None or isinstance(node, (str, int, float, bool, bytes)):
+        return
+    nid = id(node)
+    if nid in seen:
+        return
+    seen.add(nid)
+    if isinstance(node, (list, tuple)):
+        for child in node:
+            _collect_unit_manifest_deps(child, out, seen)
+        return
+    if isinstance(node, dict):
+        tt = node.get("__type__")
+        if tt == "UseStmt":
+            mod = node.get("module_name") or ""
+            if mod:
+                out.append({"__type__": "UseStmt", "module_name": str(mod)})
+            return
+        if tt == "InterfaceBlock":
+            uses = sorted(str(u) for u in (node.get("uses") or ()) if u)
+            if uses:
+                out.append({"__type__": "InterfaceBlock", "uses": uses})
+        for child in node.values():
+            _collect_unit_manifest_deps(child, out, seen)
+        return
+    tname = type(node).__name__
+    if tname == "UseStmt":
+        mod = getattr(node, "module_name", "") or ""
+        if mod:
+            out.append({"__type__": "UseStmt", "module_name": str(mod)})
+        return
+    if tname == "InterfaceBlock":
+        uses = sorted(str(u) for u in (getattr(node, "uses", ()) or ()) if u)
+        if uses:
+            out.append({"__type__": "InterfaceBlock", "uses": uses})
+    if isinstance(node, GuardedSyntaxChoice):
+        for arm in node.alternatives:
+            _collect_unit_manifest_deps(arm.items, out, seen)
+        return
+    for attr in ("body", "contains", "then_body", "else_body", "else_if_blocks",
+                 "cases", "default_body", "elsewhere", "branches", "arm_items", "items"):
+        child = getattr(node, attr, None)
+        if child is not None:
+            _collect_unit_manifest_deps(child, out, seen)
+
+
+def _summarize_unit_for_parse_json(item: Any) -> dict[str, Any]:
+    """Build lightweight unit summary for parse.json without projecting full legacy AST."""
+    deps: list[dict[str, Any]] = []
+    _collect_unit_manifest_deps(item, deps, set())
+    return {
+        "__type__": type(item).__name__,
+        "name": str(getattr(item, "name", "") or ""),
+        "body": deps,
+    }
+
+
 def parse_file(file_text: str, source_file: str, free_format: bool) -> dict:
     """Parse a single Fortran file and return AST as dict."""
     # Tokenize
@@ -163,10 +221,28 @@ def _parse_file_worker_live(
         return failed
     has_guarded_choices = any(
         isinstance(item, GuardedSyntaxChoice) for item in syntax_program.items)
+    if not include_checkpoint:
+        units = (
+            [] if has_guarded_choices
+            else [_summarize_unit_for_parse_json(item) for item in syntax_program.items]
+        )
+        result = {
+            "units": units,
+            "errors": [],
+            "diagnostics": [],
+            "warnings": [],
+            "status": "ok",
+            "id": finfo["id"],
+            "source_path": source_path,
+            "flags": finfo.get("flags", {}),
+            "has_guarded_choices": has_guarded_choices,
+        }
+        if live_source_programs_out is not None:
+            live_source_programs_out[str(finfo["id"])] = source_program
+        return result
     has_inner_choices = (
         not has_guarded_choices and _source_program_has_choices(source_program))
     need_shell_refs = include_checkpoint or has_inner_choices
-    result: dict[str, Any]
     if not need_shell_refs:
         from src.ast_nodes import ast_node_to_dict
         units = (

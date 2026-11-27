@@ -230,10 +230,11 @@ def _run_pipeline_and_report(work_dir: str, output_dir: str, parse_result: dict,
                                   if os.path.dirname(p)])
         print(dc.report(source=sm), file=sys.stderr)
 
-    n_implicit = sum(len(v) for v in ctx.implicit_types.values())
-    n_entries = sum(len(v) for v in ctx.entry_info.values())
-    n_symbols = len(ctx.global_symbols)
-    print(f"  [HIR] {n_symbols} symbols, {n_implicit} implicit vars, {n_entries} entry points")
+    bp = ctx.bound_program
+    n_entities = len(bp.entities) if bp is not None else 0
+    n_nodes = len(bp.nodes) if bp is not None else 0
+    n_storage = len(bp.storage) if bp is not None else 0
+    print(f"  [HIR] {n_entities} entities, {n_nodes} nodes, {n_storage} storage plans")
     return ctx, dc
 
 

@@ -12,6 +12,7 @@ Usage::
 
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+import ast
 import re
 
 from src.ast_nodes import (FortranType, ArrayType, CharacterType,
@@ -1417,8 +1418,7 @@ def _map_array_type(ft: FortranType, flags: TypeMappingFlags) -> CppArrayType:
                     # could not be expanded (measured: gap_dg_pr19926).  The
                     # fold is the same authority ``src/hir/dim_expr`` uses for
                     # its own extents, not a second rule.
-                    from src.const_extent import nonneg_extent as _nonneg
-                    extents.append(_nonneg(
+                    extents.append(nonneg_extent(
                         f"({last_str.lower()})-({lo_str.lower()})+1"))
             else:
                 # Lowercase so Fortran identifiers like N become n.  A
@@ -1426,20 +1426,69 @@ def _map_array_type(ft: FortranType, flags: TypeMappingFlags) -> CppArrayType:
                 # (1, F2018 8.5.8.2), so the extent is N — and a NEGATIVE N
                 # (``INTEGER, PARAMETER :: a(-1)``) leaves an empty range,
                 # whose extent is 0 (5.3.8.3), never a negative count.
-                from src.const_extent import nonneg_extent as _nonneg0
-                extents.append(_nonneg0(last_str.lower() if len(d) <= 2
-                                        else str(d).lower()))
+                extents.append(nonneg_extent(last_str.lower() if len(d) <= 2
+                                             else str(d).lower()))
                 lower_bounds.append("1")
         else:
-            from src.const_extent import nonneg_extent as _nonneg1
             d_str = str(d).strip()
             if d_str in (":", "*"):
                 extents.append("0")
             else:
-                extents.append(_nonneg1(d_str.lower()))
+                extents.append(nonneg_extent(d_str.lower()))
             lower_bounds.append("1")
     return CppArrayType(element_type=elem_cpp, extents=extents,
                         lower_bounds=lower_bounds)
+
+
+def fold_const_extent(s: str) -> str:
+    """Fold a constant integer extent expression to its value."""
+    if not isinstance(s, str):
+        return s
+    t = s.strip()
+    if not t or '**' in t or not re.fullmatch(r'[0-9+\-*() ]+', t):
+        return s
+    v = _eval_int_const(t)
+    return str(v) if v is not None else s
+
+
+def nonneg_extent(s: str) -> str:
+    """Fold *s*, then apply the dimension-extent floor of zero (Fortran 5.3.8.3)."""
+    folded = fold_const_extent(s)
+    try:
+        return "0" if int(folded) < 0 else folded
+    except ValueError:
+        return folded
+
+
+def _eval_int_const(t: str) -> Optional[int]:
+    """Evaluate ``+ - *`` over integer literals, or None."""
+    try:
+        node = ast.parse(t, mode='eval').body
+    except SyntaxError:
+        return None
+
+    def ev(n: Any) -> Optional[int]:
+        if isinstance(n, ast.Constant):
+            return n.value if isinstance(n.value, int) and not isinstance(n.value, bool) else None
+        if isinstance(n, ast.BinOp):
+            a, b = ev(n.left), ev(n.right)
+            if a is None or b is None:
+                return None
+            if isinstance(n.op, ast.Add):
+                return a + b
+            if isinstance(n.op, ast.Sub):
+                return a - b
+            if isinstance(n.op, ast.Mult):
+                return a * b
+            return None
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.UAdd, ast.USub)):
+            v = ev(n.operand)
+            if v is None:
+                return None
+            return v if isinstance(n.op, ast.UAdd) else -v
+        return None
+
+    return ev(node)
 
 
 def _fold_bound(bound: Any, resolve_bound: Optional[Callable[[str], Optional[int]]]) -> Any:
@@ -1971,8 +2020,7 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
             if isinstance(hi, dict):
                 hi = hi.get('value', hi)
             if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
-                from src.const_extent import nonneg_extent as _nonneg
-                extents.append(_nonneg(str(int(hi) - int(lo) + 1)))
+                extents.append(nonneg_extent(str(int(hi) - int(lo) + 1)))
             elif str(hi).strip() in (":", "*") or str(lo).strip() in (":", "*"):
                 # Deferred shape (``a(:)`` / ``a(0:*)``): the extent is carried
                 # by the runtime (f2c::arr / the ABI descriptor), so record the
@@ -1982,8 +2030,7 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
                 lo_sym = _fold_bound(lo, resolve_bound)
                 hi_sym = _fold_bound(hi, resolve_bound)
                 if isinstance(lo_sym, int) and isinstance(hi_sym, int):
-                    from src.const_extent import nonneg_extent as _nonneg
-                    extents.append(_nonneg(str(hi_sym - lo_sym + 1)))
+                    extents.append(nonneg_extent(str(hi_sym - lo_sym + 1)))
                 else:
                     # A bound that did not fold.  Emitting it as raw symbolic
                     # text (the sibling non-member array path does exactly

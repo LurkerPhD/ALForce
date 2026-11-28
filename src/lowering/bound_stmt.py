@@ -2571,9 +2571,9 @@ def _lower_where_branch_stmts(
                             )
                         else:
                             abi_n_w = pplan_w.fixed_abi_name if isinstance(pplan_w, ProcedurePlan) else program.single_name_for(var_case.target.entity).emitted_name
-                            inv_w = CppF2CAbiCall(name="", symbol=abi_n_w, args=all_w_args)
+                            inv_w = CppF2CAbiCall(name="", symbol=DEFAULT_TARGET.source_symbol(abi_n_w), args=all_w_args)
                     elif isinstance(var_case.target, ExternalContract):
-                        inv_w = CppF2CAbiCall(name="", symbol=var_case.target.fixed_abi_name, args=all_w_args)
+                        inv_w = CppF2CAbiCall(name="", symbol=DEFAULT_TARGET.source_symbol(var_case.target.fixed_abi_name), args=all_w_args)
                     else:
                         inv_w = CppBinaryOp(left=lhs_elem, op=" = ", right=rhs_elem)
                     if isinstance(inv_w, (CppFunctionCall, CppF2CAbiCall)):
@@ -4506,7 +4506,7 @@ def _lower_componentwise_defined_assign(
                 name=program.single_name_for(proc.procedure).emitted_name, args=args_c
             )
         else:
-            call_e = CppF2CAbiCall(name="", symbol=proc.fixed_abi_name, args=args_c)
+            call_e = CppF2CAbiCall(name="", symbol=DEFAULT_TARGET.source_symbol(proc.fixed_abi_name), args=args_c)
         target_stmts.append(CppExprStmt(expr_obj=call_e))
 
     if rank == 0:

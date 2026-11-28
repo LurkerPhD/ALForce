@@ -152,6 +152,8 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                           parent_optional: OptionalBindings | None = None,
                           finit_local_zero: bool = False) -> CppFunction:
     """Lower one external procedure (or ENTRY point) from its sealed semantic plans."""
+    from src.lowering.bound_call import reset_retbuf_counter
+    reset_retbuf_counter()
     unit = program.node(unit_node_id).syntax.source
     unit_name = entry_name or source_scalar_str(unit, 'name').lower()
     active_plan = entry_plan or proc_plan
@@ -234,83 +236,154 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
         else:
             emitted.add(result_case.entity)
         if result_case.kind is ResultKind.VALUE:
+            from src.hir.semantic_values import IntrinsicCategory as _IC_rv, IntrinsicTypeExpr as _ITE_rv
+            from src.type_mapping import arr_type_name as _atn_rv, fstring_dyn_type_name as _fdtn_rv
+            from src.abi.names import char_length_fn_name as _clfn_rv
+
+            res_val_spec_char = (
+                not res_is_dyn
+                and not isinstance(res_shape, ShapeSpec)
+                and isinstance(active_types[0].value, _ITE_rv)
+                and active_types[0].value.category is _IC_rv.CHARACTER
+                and isinstance(active_types[0].value.character_length, SpecificationCharacterLength)
+            )
+            res_val_static_arr = (
+                not res_is_dyn
+                and isinstance(res_shape, ShapeSpec)
+            )
+            if res_val_spec_char:
+                result_type = CppNamedType(name=_fdtn_rv())
+            elif res_val_static_arr:
+                assert isinstance(res_shape, ShapeSpec)
+                _arr_el_v = emit_type(type_expr_to_cpp(active_types[0].value, int_width, real_width, program=program))
+                result_type = CppNamedType(name=_atn_rv(_arr_el_v, len(res_shape.dimensions)))
             return_type = result_type
             return_name = result_name
             if not has_hetero_entry_res:
-                type_cases = [
-                    (
-                        case.guard,
-                        decl_cpp_type(case.value, res_shape, res_role, int_width, real_width, program=program)
-                        if res_is_dyn
-                        else type_expr_to_cpp(case.value, int_width, real_width, program=program),
+                if res_val_spec_char:
+                    spec_char_t = active_types[0].value
+                    assert isinstance(spec_char_t, _ITE_rv) and isinstance(
+                        spec_char_t.character_length, SpecificationCharacterLength
                     )
-                    for case in active_types
-                ]
-                res_is_array_dyn = res_is_dyn and isinstance(res_shape, ShapeSpec)
-                res_scalar_dyn = res_is_dyn and not res_is_array_dyn
-                from src.cpp_ir.cpp_types import CppArrayType as _CAT_bp, is_poly_array_element as _ipae_bp
-
-                def _res_default_init(rt: CppType) -> CppExpression | None:
-                    if res_scalar_dyn:
-                        return None
-                    if isinstance(rt, _CAT_bp) and _ipae_bp(rt.element_type):
-                        return None
-                    return CppInitializerList(elements=[])
-
-                if any(typ != return_type for _, typ in type_cases):
-                    guarded_return_type = guarded_parameter(program, arena, domain, [
-                        (guard, CppParam(type=typ, is_void_ptr=False)) for guard, typ in type_cases])
-                    result_bindings.extend(guarded_statements(program, arena, domain, [
-                        (guard, [CppVarDecl(name=result_name, type=typ, init_expr=_res_default_init(typ))])
-                        for guard, typ in type_cases]))
-                else:
-                    result_bindings.append(CppVarDecl(name=result_name, type=return_type,
-                                                      init_expr=_res_default_init(return_type)))
-                from src.abi.names import char_length_fn_name as _clfn_res
-                from src.hir.semantic_values import IntrinsicCategory as _IC_res, IntrinsicTypeExpr as _ITE_res
-                set_len_cases: list[tuple[GuardID, list[CppStatement]]] = []
-                for case_sc, (g_tc, typ_tc) in zip(active_types, type_cases):
-                    if isinstance(typ_tc, CppStringType) and typ_tc.pointer_view and not typ_tc.deferred:
-                        len_arg_sc: CppExpression | None = None
-                        if (
-                            isinstance(case_sc.value, _ITE_res)
-                            and case_sc.value.category is _IC_res.CHARACTER
-                            and isinstance(case_sc.value.character_length, SpecificationCharacterLength)
-                        ):
-                            len_arg_sc = CppFunctionCall(
-                                name=_clfn_res(),
-                                args=[
-                                    lower_bound_expr(
-                                        program,
-                                        case_sc.value.character_length.expression_node,
-                                        int_width,
-                                        real_width,
-                                        None,
-                                        optional_bindings=optional,
-                                    )
-                                ],
+                    result_bindings.append(CppVarDecl(name=result_name, type=return_type))
+                    _scl_expr = lower_bound_expr(
+                        program,
+                        spec_char_t.character_length.expression_node,
+                        int_width,
+                        real_width,
+                        None,
+                        optional_bindings=optional,
+                    )
+                    result_post_slot_stmts.append(
+                        CppExprStmt(
+                            expr_obj=CppMethodCall(
+                                target=CppVariableRef(name=result_name),
+                                method="resize",
+                                args=[CppFunctionCall(name=_clfn_rv(), args=[_scl_expr])],
                             )
-                        elif typ_tc.length > 0:
-                            len_arg_sc = CppLiteral(value=str(typ_tc.length))
-                        if len_arg_sc is not None:
-                            set_len_cases.append(
-                                (
-                                    g_tc,
-                                    [
-                                        CppExprStmt(
-                                            expr_obj=CppMethodCall(
-                                                target=CppVariableRef(name=result_name),
-                                                method="set_len",
-                                                args=[len_arg_sc],
-                                            )
+                        )
+                    )
+                elif res_val_static_arr:
+                    assert isinstance(res_shape, ShapeSpec)
+                    _ext_rv, _lb_rv = _array_dimensions(
+                        program, res_shape, int_width, real_width, local_vars=None
+                    )
+                    _arr_el_v = emit_type(type_expr_to_cpp(active_types[0].value, int_width, real_width, program=program))
+                    _arr_t_str = _atn_rv(_arr_el_v, len(res_shape.dimensions))
+                    _ctor_arg = _ext_rv[0] if len(_ext_rv) == 1 else _array_arg(_ext_rv)
+                    result_bindings.append(
+                        CppVarDecl(
+                            name=result_name,
+                            type=return_type,
+                            init_expr=CppFunctionCall(name=_arr_t_str, args=[_ctor_arg]),
+                        )
+                    )
+                    for _i_lb, _lb_e in enumerate(_lb_rv):
+                        if not (isinstance(_lb_e, CppStaticCast) and isinstance(_lb_e.inner, CppLiteral) and _lb_e.inner.value == "1"):
+                            result_post_slot_stmts.append(
+                                CppExprStmt(
+                                    expr_obj=CppMethodCall(
+                                        target=CppVariableRef(name=result_name),
+                                        method="set_lbound",
+                                        args=[CppLiteral(value=str(_i_lb)), _lb_e],
+                                    )
+                                )
+                            )
+                else:
+                    type_cases = [
+                        (
+                            case.guard,
+                            decl_cpp_type(case.value, res_shape, res_role, int_width, real_width, program=program)
+                            if res_is_dyn
+                            else type_expr_to_cpp(case.value, int_width, real_width, program=program),
+                        )
+                        for case in active_types
+                    ]
+                    res_is_array_dyn = res_is_dyn and isinstance(res_shape, ShapeSpec)
+                    res_scalar_dyn = res_is_dyn and not res_is_array_dyn
+                    from src.cpp_ir.cpp_types import CppArrayType as _CAT_bp, is_poly_array_element as _ipae_bp
+
+                    def _res_default_init(rt: CppType) -> CppExpression | None:
+                        if res_scalar_dyn:
+                            return None
+                        if isinstance(rt, _CAT_bp) and _ipae_bp(rt.element_type):
+                            return None
+                        return CppInitializerList(elements=[])
+
+                    if any(typ != return_type for _, typ in type_cases):
+                        guarded_return_type = guarded_parameter(program, arena, domain, [
+                            (guard, CppParam(type=typ, is_void_ptr=False)) for guard, typ in type_cases])
+                        result_bindings.extend(guarded_statements(program, arena, domain, [
+                            (guard, [CppVarDecl(name=result_name, type=typ, init_expr=_res_default_init(typ))])
+                            for guard, typ in type_cases]))
+                    else:
+                        result_bindings.append(CppVarDecl(name=result_name, type=return_type,
+                                                          init_expr=_res_default_init(return_type)))
+                    from src.abi.names import char_length_fn_name as _clfn_res
+                    from src.hir.semantic_values import IntrinsicCategory as _IC_res, IntrinsicTypeExpr as _ITE_res
+                    set_len_cases: list[tuple[GuardID, list[CppStatement]]] = []
+                    for case_sc, (g_tc, typ_tc) in zip(active_types, type_cases):
+                        if isinstance(typ_tc, CppStringType) and typ_tc.pointer_view and not typ_tc.deferred:
+                            len_arg_sc: CppExpression | None = None
+                            if (
+                                isinstance(case_sc.value, _ITE_res)
+                                and case_sc.value.category is _IC_res.CHARACTER
+                                and isinstance(case_sc.value.character_length, SpecificationCharacterLength)
+                            ):
+                                len_arg_sc = CppFunctionCall(
+                                    name=_clfn_res(),
+                                    args=[
+                                        lower_bound_expr(
+                                            program,
+                                            case_sc.value.character_length.expression_node,
+                                            int_width,
+                                            real_width,
+                                            None,
+                                            optional_bindings=optional,
                                         )
                                     ],
                                 )
-                            )
-                if len(set_len_cases) == 1:
-                    result_post_slot_stmts.extend(set_len_cases[0][1])
-                elif set_len_cases:
-                    result_post_slot_stmts.extend(guarded_statements(program, arena, domain, set_len_cases))
+                            elif typ_tc.length > 0:
+                                len_arg_sc = CppLiteral(value=str(typ_tc.length))
+                            if len_arg_sc is not None:
+                                set_len_cases.append(
+                                    (
+                                        g_tc,
+                                        [
+                                            CppExprStmt(
+                                                expr_obj=CppMethodCall(
+                                                    target=CppVariableRef(name=result_name),
+                                                    method="set_len",
+                                                    args=[len_arg_sc],
+                                                )
+                                            )
+                                        ],
+                                    )
+                                )
+                    if len(set_len_cases) == 1:
+                        result_post_slot_stmts.extend(set_len_cases[0][1])
+                    elif set_len_cases:
+                        result_post_slot_stmts.extend(guarded_statements(program, arena, domain, set_len_cases))
         elif result_case.kind is ResultKind.CHARACTER_BUFFER:
             slot_name = result_var_name(unit_name)
             params.append(CppParam(name=slot_name, cpp_name=slot_name,

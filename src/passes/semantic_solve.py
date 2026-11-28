@@ -4378,11 +4378,22 @@ class SemanticSolvePass(Pass):
                 rt, rr = rf
                 op_gen = operator_interface_name(op)
                 _non_conform_ranks = lr > 0 and rr > 0 and lr != rr
+                _char_kind_mismatch = (
+                    op == "//"
+                    and isinstance(lt, IntrinsicTypeExpr)
+                    and lt.category is IntrinsicCategory.CHARACTER
+                    and isinstance(rt, IntrinsicTypeExpr)
+                    and rt.category is IntrinsicCategory.CHARACTER
+                    and (
+                        (lt.kind.expression.value if isinstance(lt.kind, ExplicitKind) and isinstance(lt.kind.expression, IntegerLiteral) else 1)
+                        != (rt.kind.expression.value if isinstance(rt.kind, ExplicitKind) and isinstance(rt.kind.expression, IntegerLiteral) else 1)
+                    )
+                )
                 if (
                     not isinstance(lt, IntrinsicTypeExpr)
                     or not isinstance(rt, IntrinsicTypeExpr)
                     or op_gen.startswith("operator(.")
-                    or (_non_conform_ranks and bool(builder.visible_generics_in_scope(scope_id, op_gen)))
+                    or ((_non_conform_ranks or _char_kind_mismatch) and bool(builder.visible_generics_in_scope(scope_id, op_gen)))
                 ):
                     ov_g = _resolve_defined_op_or_assign(
                         scope_id, guard, op_gen, [(lc.node_id, lt, lr), (rc.node_id, rt, rr)]

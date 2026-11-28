@@ -1326,6 +1326,7 @@ def lower_bound_program(
                 tu.cpp_includes.append(header)
             if (
                 tu.header_name
+                and (has_module_unit or bool(struct_defs))
                 and dependency not in tu_file_ids
                 and file_has_module_unit.get(dependency, False)
                 and not (tu_file_ids & file_header_deps.get(dependency, set()))

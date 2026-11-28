@@ -26,6 +26,18 @@ def safe_ident(name: str) -> str:
 
 
 @lru_cache(maxsize=65536)
+def escape_intrinsic_ident(name: str) -> str:
+    """Escape a Fortran data identifier for C++ keywords and intrinsic collisions."""
+    from src.intrinsics import FORTRAN_INTRINSIC_TO_C, INTRINSIC_NAMES
+
+    base = DEFAULT_TARGET.safe_ident(name.lower())
+    if name.upper() in FORTRAN_INTRINSIC_TO_C or name.upper() in INTRINSIC_NAMES:
+        if not base.endswith("_"):
+            return base + "_"
+    return base
+
+
+@lru_cache(maxsize=65536)
 def derived_type_name(name: str) -> str:
     """The C++ identifier a Fortran derived type is emitted under.
 

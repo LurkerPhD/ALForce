@@ -183,7 +183,10 @@ class NameExportPlanPass(Pass):
                 if not vis_cases:
                     vis_cases = [GuardedCase(domain, Visibility.PRIVATE, ())]
             else:
-                emitted_name = _alloc_unique(eid.scope, abi.safe_ident(raw_name.lower()))
+                from src.abi.mangle import escape_intrinsic_ident
+
+                base_name = escape_intrinsic_ident(raw_name) if eid.kind is EntityKind.DATA else abi.safe_ident(raw_name.lower())
+                emitted_name = _alloc_unique(eid.scope, base_name)
                 name_kind = NameKind.ALLOCATED
                 vis_cases = [GuardedCase(domain, Visibility.INTERNAL, ())]
             vis_gv = make_guarded_value(

@@ -1637,7 +1637,8 @@ def lower_array_or_elemental_call(
         elif op_plan is not None and op_plan.linkage is LinkageKind.BIND_C:
             op_call = CppFunctionCall(name=op_plan.fixed_abi_name, args=call_args_op)
         elif op_plan is not None:
-            op_call = CppF2CAbiCall(name="", symbol=op_plan.fixed_abi_name, args=call_args_op)
+            from src.abi.target import DEFAULT_TARGET as _ABI_T_arr
+            op_call = CppF2CAbiCall(name="", symbol=_ABI_T_arr.source_symbol(op_plan.fixed_abi_name), args=call_args_op)
         else:
             op_call = CppF2CAbiCall(
                 name="",

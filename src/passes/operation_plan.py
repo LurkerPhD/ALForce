@@ -47,6 +47,7 @@ from src.hir.semantic_values import (
     EntityKind,
     AssumedCharacterLength,
     ExplicitCharacterLength,
+    SpecificationCharacterLength,
     GuardedValue,
     GuardID,
     GuardedCase,
@@ -165,10 +166,16 @@ def _result_protocol_case(
     eid: EntityID,
     g: GuardID,
     origin: OriginID,
+    *,
+    allow_internal_value: bool = False,
 ) -> tuple[GuardedCase[ProcedureResult], HiddenSlot | None]:
     """Build one guarded ``ProcedureResult`` case and optional hidden slot for *decl*."""
     typ_match = next(
         (tc.value for tc in decl.type.cases if arena.satisfiable(arena.and_(g, tc.guard)) is not Proof.NO),
+        None,
+    )
+    shape_match = next(
+        (sc.value for sc in decl.shape.cases if arena.satisfiable(arena.and_(g, sc.guard)) is not Proof.NO),
         None,
     )
     is_array_res = any(
@@ -192,8 +199,26 @@ def _result_protocol_case(
         if arena.satisfiable(arena.and_(g, rc.guard)) is not Proof.NO
     )
     res_is_dyn = res_is_alloc or res_is_ptr or res_is_poly
+    use_internal_value = False
+    if allow_internal_value and not res_is_dyn:
+        if is_array_res:
+            use_internal_value = (
+                isinstance(shape_match, ShapeSpec)
+                and any(
+                    fc.value is ShapeForm.EXPLICIT_SHAPE
+                    for fc in shape_match.form.cases
+                    if arena.satisfiable(arena.and_(g, fc.guard)) is not Proof.NO
+                )
+                and not (
+                    isinstance(typ_match, IntrinsicTypeExpr)
+                    and typ_match.category is IntrinsicCategory.CHARACTER
+                    and isinstance(typ_match.character_length, (AssumedCharacterLength, SpecificationCharacterLength))
+                )
+            )
+        elif isinstance(typ_match, IntrinsicTypeExpr) and typ_match.category is IntrinsicCategory.CHARACTER:
+            use_internal_value = not isinstance(typ_match.character_length, AssumedCharacterLength)
     kind = (
-        ResultKind.VALUE if res_is_dyn
+        ResultKind.VALUE if (res_is_dyn or use_internal_value)
         else ResultKind.ARRAY_BUFFER if is_array_res
         else ResultKind.CHARACTER_BUFFER if isinstance(typ_match, IntrinsicTypeExpr)
         and typ_match.category is IntrinsicCategory.CHARACTER
@@ -481,6 +506,21 @@ class OperationPlanPass(Pass):
             builder.add_operation(plan_id, plan)
             op_index[plan_id] = plan
 
+        internal_proc_eids = {
+            u.proc_entity_id
+            for u in builder.units()
+            if u.is_internal_procedure and u.proc_entity_id is not None
+        }
+        escaping_internal_eids: set[EntityID] = set()
+        if internal_proc_eids:
+            for _rid, ref in builder.references():
+                for tc in ref.targets.cases:
+                    if tc.value in internal_proc_eids:
+                        src_r = builder.source_node(ref.reference_id.node_id)
+                        sp_r = src_r.node_id.structural_path
+                        if len(sp_r) > 1 and str(sp_r[1]) == "Identifier":
+                            escaping_internal_eids.add(tc.value)
+
         for unit in builder.units():
             if unit.unit_kind not in ("Subroutine", "Function") or unit.proc_entity_id is None:
                 continue
@@ -570,12 +610,21 @@ class OperationPlanPass(Pass):
                 if arms and builder.bound_declarations(arms[0].entity_id):
                     eid = arms[0].entity_id
                     decl = builder.bound_declarations(eid)[0]
+                    allow_int_val = (
+                        unit.is_internal_procedure
+                        and unit.proc_entity_id not in escaping_internal_eids
+                        and not unit.entries
+                        and len(decl.type.cases) == 1
+                        and len(decl.shape.cases) == 1
+                    )
                     for type_case in decl.type.cases:
                         for shape_case in decl.shape.cases:
                             g = arena.and_(type_case.guard, shape_case.guard, unit_guard)
                             if arena.satisfiable(g) is Proof.NO:
                                 continue
-                            rcase, hslot = _result_protocol_case(arena, decl, eid, g, origin)
+                            rcase, hslot = _result_protocol_case(
+                                arena, decl, eid, g, origin, allow_internal_value=allow_int_val
+                            )
                             if hslot is not None:
                                 result_hidden.append(GuardedCase(g, hslot, (origin,)))
                             result_cases.append(rcase)

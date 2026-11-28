@@ -101,8 +101,8 @@ def test_io_list_call_is_counted_and_classified(tmp_path: Path) -> None:
     plans = _call_plans_for(bp, "ff_")
     assert len(plans) == 1
     _assert_single_char_arg_budget(plans[0])
-    assert "ff_(" in cpp
-    assert "4)" in cpp or "_f2c_length_0" in cpp
+    assert "F2C_ABI_PROC(ff)(" in cpp
+    assert "4)" in cpp or "len<f2c_i4>" in cpp
 
 
 def test_fmt_expr_call_is_counted_and_classified(tmp_path: Path) -> None:
@@ -115,7 +115,7 @@ def test_fmt_expr_call_is_counted_and_classified(tmp_path: Path) -> None:
         for slot in plans[0].argument_slots
         for ac in slot.cases
     )
-    assert "fmtf_(" in cpp
+    assert "F2C_ABI_PROC(fmtf)(" in cpp
 
 
 def test_an_io_list_call_and_an_assignment_call_agree(tmp_path: Path) -> None:
@@ -128,7 +128,7 @@ def test_an_io_list_call_and_an_assignment_call_agree(tmp_path: Path) -> None:
     assert len(plans) == 2
     for plan in plans:
         _assert_single_char_arg_budget(plan)
-    assert cpp.count("ff_(") >= 2
+    assert cpp.count("F2C_ABI_PROC(ff)(") >= 2
 
 
 def test_existing_contexts_are_unaffected(tmp_path: Path) -> None:
@@ -141,4 +141,4 @@ def test_existing_contexts_are_unaffected(tmp_path: Path) -> None:
     assert len(plans) == 3
     for plan in plans:
         _assert_single_char_arg_budget(plan)
-    assert "ff_(" in cpp
+    assert "F2C_ABI_PROC(ff)(" in cpp

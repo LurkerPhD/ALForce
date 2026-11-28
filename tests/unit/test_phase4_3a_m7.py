@@ -260,7 +260,8 @@ end program
 """,
         int_width=8,
     )
-    assert "_f2c_result_bound_0.set_lbound(0, static_cast<int>(10))" in cpp
+    assert "arr.set_lbound(0, static_cast<int>(10))" in cpp
+    assert "f2c::char_length(arr(11) + arr(10))" in cpp
 
 
 def test_char_result_negative_spec_len_clamped_to_zero(tmp_path: Path) -> None:
@@ -281,4 +282,4 @@ end program
 """,
         int_width=8,
     )
-    assert "std::max<long long>(0LL, static_cast<long long>(" in cpp
+    assert "f2c::char_length(n)" in cpp

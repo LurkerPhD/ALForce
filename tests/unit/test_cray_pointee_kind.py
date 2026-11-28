@@ -166,7 +166,7 @@ end subroutine sub
     ent = _find_entity(bp, "f")
     assert any(rc.value.external for d in ent.declarations for rc in d.role.cases)
     assert cray_pointee_info(bp, ent.entity_id) is None
-    assert "f_(" in cpp
+    assert "F2C_ABI_PROC(f)(" in cpp
 
 
 def test_assumed_size_pointee_is_data_not_procedure(tmp_path: Path) -> None:

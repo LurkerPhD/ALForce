@@ -249,8 +249,8 @@ end module spec_m
     )
     assert ok, errs
     cpp = cpps["spec_len.f90"]
-    assert "_f2c_length_0" in cpp
-    assert "_f2c_length_1" in cpp
+    assert "f2c::retbuf(" in cpp
+    assert "f2c::len<f2c_i4>(_f2c_arg_0_value)" in cpp
     assert "static_cast<f2c::fstring<0>*>(nullptr)" in cpp
 
 
@@ -279,3 +279,72 @@ end module asz_m
     )
     assert ok, errs
     assert "-1" in cpps["assumed_sz.f90"]
+
+
+def test_wave1_spec_expr_slots_internal_value_and_logical_inline(tmp_path: Path) -> None:
+    """Wave 1 redline: no dangling _f2c_slot_ rvalue, internal CONTAINS value results, and typed logical inline."""
+    import re
+
+    ok, errs, cpps = _convert_sources(
+        tmp_path,
+        [
+            (
+                "wave1_redline.f90",
+                """\
+module w1_ext_m
+  implicit none
+contains
+  function ext_arr(a) result(res)
+    integer, intent(in) :: a(:)
+    integer :: res(size(a))
+    res = a + 1
+  end function ext_arr
+
+  function ext_str(a) result(res)
+    integer, intent(in) :: a(:)
+    character(len=size(a)) :: res
+    res = 'ok'
+  end function ext_str
+
+  subroutine take_log(flag)
+    logical, intent(in) :: flag
+  end subroutine take_log
+end module w1_ext_m
+
+program wave1_main
+  use w1_ext_m
+  implicit none
+  integer :: arr(3), out_arr(3)
+  character(len=3) :: out_s
+  arr = [1, 2, 3]
+  out_arr = ext_arr(arr)
+  out_s = ext_str(arr)
+  out_s = int_str(4)
+  out_arr = int_arr(3)
+  call take_log(.false.)
+contains
+  function int_str(k) result(r)
+    integer, intent(in) :: k
+    character(len=k) :: r
+    r = 'abcd'
+  end function int_str
+
+  function int_arr(k) result(r)
+    integer, intent(in) :: k
+    integer :: r(k)
+    r = 7
+  end function int_arr
+end program wave1_main
+""",
+            )
+        ],
+    )
+    assert ok, errs
+    cpp = cpps["wave1_redline.f90"]
+    assert not re.search(r"auto _f2c_slot_\d+\s*=\s*f2c_arg\((?:f2c_[ircl]\d+\(|f2c::)", cpp)
+    assert "f2c::result_slot<" in cpp
+    assert "f2c::retbuf(" in cpp
+    assert "int_str(f2c_arg(static_cast<f2c_i4>(4)))" in cpp
+    assert "int_arr(f2c_arg(static_cast<f2c_i4>(3)))" in cpp
+    assert "static_cast<f2c_l4>(f2c::as_logical(false))" in cpp
+

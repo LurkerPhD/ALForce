@@ -72,7 +72,7 @@ class TestPathACallArgClassification:
         assert arg.actual_rank == 0
         assert arg.actual_is_char_array is False
         assert arg.hidden_char_len_needed is True
-        assert "ext_sub_(" in cpp
+        assert "F2C_ABI_PROC(ext_sub)(" in cpp
 
     def test_char_array_var_is_char_array_and_passes_f2c_arg(self, tmp_path: Path):
         """A CHARACTER array actual must stay an array ABI argument, never scalar .data()."""

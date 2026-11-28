@@ -252,4 +252,4 @@ class TestPathACallLowering:
         assert "f2c_arg(" in cpp
         assert "reinterpret_cast<void*>(&myfunc_)" in cpp
         assert "f2c::len<f2c_i4>(txt)" in cpp
-        assert 'f2c::char_value("world")' in cpp
+        assert 'f2c_arg("world")' in cpp

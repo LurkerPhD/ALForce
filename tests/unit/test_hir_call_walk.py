@@ -81,7 +81,7 @@ def test_select_case_selector_is_walked(tmp_path: Path) -> None:
     )
     assert len(plans) == 1
     assert len(fn_nodes) == 1
-    assert "selefun_" in cpp
+    assert "F2C_ABI_PROC(selefun)(" in cpp
 
 
 def test_select_case_case_body_is_walked(tmp_path: Path) -> None:
@@ -92,7 +92,7 @@ def test_select_case_case_body_is_walked(tmp_path: Path) -> None:
     )
     assert len(plans) == 1
     assert len(fn_nodes) == 1
-    assert "selefun_" in cpp
+    assert "F2C_ABI_PROC(selefun)(" in cpp
 
 
 def test_if_condition_is_walked(tmp_path: Path) -> None:
@@ -103,7 +103,7 @@ def test_if_condition_is_walked(tmp_path: Path) -> None:
     )
     assert len(plans) == 1
     assert len(fn_nodes) == 1
-    assert "selefun_" in cpp
+    assert "F2C_ABI_PROC(selefun)(" in cpp
 
 
 def test_do_while_condition_is_walked(tmp_path: Path) -> None:
@@ -114,7 +114,7 @@ def test_do_while_condition_is_walked(tmp_path: Path) -> None:
     )
     assert len(plans) == 1
     assert len(fn_nodes) == 1
-    assert "selefun_" in cpp
+    assert "F2C_ABI_PROC(selefun)(" in cpp
 
 
 def test_assignment_value_and_target_are_walked(tmp_path: Path) -> None:
@@ -125,7 +125,7 @@ def test_assignment_value_and_target_are_walked(tmp_path: Path) -> None:
     )
     assert len(plans) == 1
     assert len(fn_nodes) == 1
-    assert "selefun_" in cpp
+    assert "F2C_ABI_PROC(selefun)(" in cpp
 
 
 def test_nested_in_binary_and_unary(tmp_path: Path) -> None:
@@ -136,4 +136,4 @@ def test_nested_in_binary_and_unary(tmp_path: Path) -> None:
     )
     assert len(plans) == 1
     assert len(fn_nodes) == 1
-    assert "selefun_" in cpp
+    assert "F2C_ABI_PROC(selefun)(" in cpp

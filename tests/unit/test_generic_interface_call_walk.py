@@ -142,5 +142,5 @@ def test_non_generic_name_is_left_alone(tmp_path: Path):
     """A non-generic external call is not rewritten to ``gi``."""
     ctx, cpp = _run_caller(tmp_path, "k = other(j)")
     assert _resolved_callees(ctx) == ["other"]
-    assert "other_" in cpp
+    assert "F2C_ABI_PROC(other)(" in cpp
     assert "__gm_MOD_gi" not in cpp and "F2C_ABI_MODULE(gm, gi)" not in cpp

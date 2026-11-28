@@ -192,7 +192,7 @@ end subroutine s
     assert bp is not None
     call_plans = [p for _, p in bp.operations if isinstance(p, CallPlan)]
     assert len(call_plans) == 2
-    assert "gap_ufun_" in cpp
+    assert "F2C_ABI_PROC(gap_ufun)(" in cpp
 
 
 def test_iter_source_nested_stmt_ids_visits_every_branch(tmp_path: Path) -> None:

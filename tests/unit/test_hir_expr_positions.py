@@ -107,7 +107,7 @@ end subroutine probe
     plans = _mark_call_plans(ctx)
     assert plans, f"{case_name} produced no CallPlan for gap_mark"
     cpp = "\n".join(v.get("cpp", "") for v in ctx._emitted.values())
-    assert "gap_mark_" in cpp
+    assert "F2C_ABI_PROC(gap_mark)(" in cpp
 
 
 def test_construct_head_variables_are_collected_and_resolved(tmp_path: Path) -> None:

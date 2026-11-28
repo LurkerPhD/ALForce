@@ -180,7 +180,7 @@ end program p
     cpp = cpps["spec_dummy_arr.f90"]
     assert "_f2c_spec_loc_ia_loc" in cpp
     assert "_f2c_spec_loc_la" in cpp
-    assert "_f2c_res_len" in cpp
+    assert "f2c::retbuf(" in cpp
 
 
 def test_submodule_generic_and_entry_int8_resolution(tmp_path: Path) -> None:
@@ -282,7 +282,7 @@ def test_cross_file_subroutine_called_as_function(tmp_path: Path) -> None:
     )
     assert ok, errs
     caller_cpp = cpps["caller_fn.f"]
-    assert "facsf_s_(" in caller_cpp
+    assert "F2C_ABI_PROC(facsf_s)(" in caller_cpp
     assert "return static_cast<" in caller_cpp
     assert "(0);" in caller_cpp
 

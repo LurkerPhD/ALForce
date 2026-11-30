@@ -990,6 +990,11 @@ struct arr {
     // instead — the two facts are read by different rules and must not
     // collapse into one.
     int elem_step() const { return _step; }
+    ptrdiff_t elem_stride(int dim) const {
+        ptrdiff_t step = _step;
+        for (int d = 0; d < dim; ++d) step *= _dims[d];
+        return step;
+    }
 
     // Is this object ALLOCATED (the state ALLOCATE's already-allocated error
     // condition is about)?  An owning ``arr`` holds storage exactly when its

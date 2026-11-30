@@ -47,6 +47,10 @@
 
 namespace f2c {
 
+// Shared element-stride adapter, defined after the array view types.
+template<typename A>
+inline ptrdiff_t elem_stride_of(const A& a, int d);
+
 // The BASE's own shape, when it states one: ``arr`` / ``farrs_view`` /
 // ``fortran_array`` do, a flat view does not.  Read through a trait so the
 // part reference's rank and extents follow the base it was built over
@@ -196,38 +200,12 @@ struct part_ref_view {
     // (measured: gap_dg_pointer_array_8's ``cptr(1:3) => tgt%der%r``, where
     // the descriptor stepped 2 floats instead of 4 and read the integers
     // between the reals, STOP 5).
-    template<typename A, typename = void>
-    struct _part_states_stride : std::false_type {};
-    template<typename A>
-    struct _part_states_stride<A, std::void_t<decltype(
-        std::declval<const A&>().elem_stride())>> : std::true_type {};
-    template<typename A, typename = void>
-    struct _part_states_step : std::false_type {};
-    template<typename A>
-    struct _part_states_step<A, std::void_t<decltype(
-        std::declval<const A&>().elem_step())>> : std::true_type {};
+    ptrdiff_t elem_stride() const { return elem_stride(0); }
 
-    template<typename A>
-    static std::size_t _base_byte_step(const A& a) {
-        if constexpr (_part_states_stride<A>::value) {
-            return sizeof(typename A::value_type)
-                   * static_cast<std::size_t>(a.elem_stride());
-        } else if constexpr (_part_states_step<A>::value) {
-            return sizeof(typename A::value_type)
-                   * static_cast<std::size_t>(a.elem_step());
-        } else {
-            return sizeof(std::decay_t<decltype(a.flat_elem(0))>);
-        }
-    }
-
-    ptrdiff_t elem_stride() const {
-        return static_cast<ptrdiff_t>(_base_byte_step(*_base))
-               / static_cast<ptrdiff_t>(sizeof(value_type));
-    }
     ptrdiff_t elem_stride(int d) const {
-        ptrdiff_t r = elem_stride();
-        for (int k = 0; k < d; ++k) r *= static_cast<ptrdiff_t>(extent(k));
-        return r;
+        const ptrdiff_t base_bytes = f2c::elem_stride_of(*_base, d)
+            * static_cast<ptrdiff_t>(sizeof(std::decay_t<elem_ref_t>));
+        return base_bytes / static_cast<ptrdiff_t>(sizeof(value_type));
     }
 
     // ── Value form ───────────────────────────────────────────────

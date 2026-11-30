@@ -375,6 +375,7 @@ struct fortran_array {
 
     // ── Typed accessors ─────────────────────────────────────────
     T* base() const { return static_cast<T*>(_data_ptr()); }
+    ptrdiff_t elem_stride(int dim) const { return _stride_elems(dim); }
 
     // THE OBJECT A RANK-0 ASSOCIATION DENOTES — the one element this
     // descriptor describes (F2018 11.1.10: in a ``RANK (0)`` case of a

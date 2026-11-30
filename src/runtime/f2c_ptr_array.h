@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <new>        // for std::nothrow
 #include <initializer_list>
+#include <optional>
 #include <stdexcept>
 
 namespace f2c {
@@ -1443,21 +1444,23 @@ struct ptr_array {
         }
     };
 
-    // 1D slice: p.slice({2, 4}) or p.slice({1, 3, 2})
-    slice_view slice(std::initializer_list<int> range) {
-        if (range.size() >= 2) {
-            auto it = range.begin();
-            int lo = *it++;
-            int hi = *it++;
-            int st = (range.size() >= 3 && *it != 0) ? *it : 1;
-            if (lo == 0) lo = lb_;
-            if (hi == 0) hi = lb_ + static_cast<int>(size_) - 1;
-            int cnt = 0;
-            if (st > 0 && hi >= lo) cnt = (hi - lo) / st + 1;
-            else if (st < 0 && lo >= hi) cnt = (lo - hi) / (-st) + 1;
-            return {cnt > 0 ? data_ + (lo - lb_) * stride_ : nullptr, cnt, st * stride_};
-        }
-        return {nullptr, 0, 1};
+    // Omitted bounds are distinct from explicit subscripts, including zero.
+    slice_view slice(std::optional<int> lower, std::optional<int> upper, int step = 1) {
+        if (step == 0) throw std::invalid_argument("array section stride cannot be zero");
+        const int ub = lb_ + static_cast<int>(size_) - 1;
+        const int lo = lower.value_or(step > 0 ? lb_ : ub);
+        const int hi = upper.value_or(step > 0 ? ub : lb_);
+        const auto distance = static_cast<ptrdiff_t>(hi) - lo;
+        const int count = (step > 0 ? distance >= 0 : distance <= 0)
+            ? static_cast<int>(distance / step + 1) : 0;
+        return {count > 0 ? data_ + (static_cast<ptrdiff_t>(lo) - lb_) * stride_ : nullptr,
+                count, step * stride_};
+    }
+
+    slice_view slice(std::initializer_list<int> bounds) {
+        if (bounds.size() < 2) return {nullptr, 0};
+        const auto* b = bounds.begin();
+        return slice(b[0], b[1], bounds.size() >= 3 ? b[2] : 1);
     }
 
     // Shrink-to-fit no-op (compatibility with codegen fallback)

@@ -1025,17 +1025,14 @@ def lower_array_ref_or_call(
             and len(_pa_shp.dimensions) == 1
         ):
             s0 = slices[0]
-            il_elems: list[CppExpression] = [
-                CppLiteral(value=(s0.lo or "0"), lit_type="INTEGER"),
-                CppLiteral(value=(s0.hi or "0"), lit_type="INTEGER"),
+            bounds: list[CppExpression] = [
+                CppLiteral(value=bound, lit_type="INTEGER")
+                if bound else CppLiteral(value="std::nullopt")
+                for bound in (s0.lo, s0.hi)
             ]
             if s0.step is not None:
-                il_elems.append(CppLiteral(value=s0.step, lit_type="INTEGER"))
-            return CppMethodCall(
-                target=base_ref,
-                method="slice",
-                args=[CppInitializerList(elements=il_elems)],
-            )
+                bounds.append(CppLiteral(value=s0.step, lit_type="INTEGER"))
+            return CppMethodCall(target=base_ref, method="slice", args=bounds)
     if len(slices) >= 6:
         slice_args: list[CppExpression] = []
         for s_item in slices:

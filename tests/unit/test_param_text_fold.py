@@ -76,7 +76,7 @@ class TestFoldParamRefsAndStrings:
         assert '"TYPE BUSH"' in cpp
         assert '"B U S H"' in cpp
         assert '"say \\"n\\" now"' in cpp
-        assert "f2c::array<f2c_r4> b(5);" in cpp
+        assert "f2c::array<f2c_r4, 1, f2c::ext<5, 1>, f2c::own> b;" in cpp
         assert "char c_[24];" in cpp
         assert "r = 0.0f;" in cpp
 

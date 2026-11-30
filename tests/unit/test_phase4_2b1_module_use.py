@@ -348,3 +348,77 @@ end program wave1_main
     assert "int_arr(f2c_arg(static_cast<f2c_i4>(3)))" in cpp
     assert "static_cast<f2c_l4>(f2c::as_logical(false))" in cpp
 
+
+def test_wave2_local_farrs_finit_local_zero_direct_fstrs_and_ido(tmp_path: Path) -> None:
+    """Wave 2: local farrs vs whole-array arr, -finit-local-zero, direct fstrs_view, typed ido."""
+    src = tmp_path / "wave2_chk.f90"
+    src.write_text(
+        """\
+module w2_m
+  implicit none
+  type :: pt
+    real :: x
+  end type pt
+contains
+  subroutine take_whole(a, n)
+    integer, intent(in) :: n
+    real, intent(inout) :: a(n)
+    a(1) = 1.0
+  end subroutine take_whole
+
+  subroutine take_chars(s, n)
+    integer, intent(in) :: n
+    character(len=*), intent(inout) :: s(n)
+    s(1) = 'ok'
+  end subroutine take_chars
+
+  subroutine work(n)
+    integer, intent(in) :: n
+    real :: elem_only(2, 3)
+    real :: whole_used(4)
+    type(pt) :: dt_arr(3)
+    integer :: i, vals(2)
+    elem_only(1, 2) = 5.0
+    call take_whole(whole_used, 4)
+    dt_arr(1)%x = elem_only(1, 2)
+    vals = [(i * 2, i = 1, 2)]
+  end subroutine work
+end module w2_m
+""",
+        encoding="utf-8",
+    )
+    from src.passes.infrastructure import PassContext
+    from src.passes.pipeline_def import create_full_pipeline
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    pre = _build_preproc_file_record({"id": "wave2_chk", "path": str(src), "flags": {}}, [str(tmp_path)], "gfortran")
+    parsed = _parse_file_worker(pre)
+    assert parsed["status"] == "ok"
+
+    def _emit_with_flz(flz: bool) -> str:
+        ctx = PassContext.from_config(
+            {
+                "int_width": 4,
+                "real_width": 4,
+                "name_suffix": "_",
+                "fortran_compiler": "gfortran",
+                "finit_local_zero": flz,
+            }
+        )
+        res = create_full_pipeline().run(ctx, {"files": [parsed]})
+        assert res.ok, [d.message for d in res.diagnostics.errors()]
+        return ctx._emitted[str(src)]["cpp"]
+
+    cpp_on = _emit_with_flz(True)
+    cpp_off = _emit_with_flz(False)
+    for cpp in (cpp_on, cpp_off):
+        assert "f2c::array<f2c_r4, 2, f2c::ext<2, 3, 1, 1>, f2c::own> elem_only;" in cpp
+        assert "f2c::array<pt> dt_arr(3);" in cpp
+        assert "f2c_i4 i = {0};" in cpp
+        assert "f2c::fstrs_view s(static_cast<char*>(_p_s), _f2c_len_s," in cpp
+        assert "f2c::ido(1, 2, [=](f2c_i4 i){ return i * 2; })" in cpp
+    assert "f2c::array<f2c_r4> whole_used({4}, f2c_r4{});" in cpp_on
+    assert "f2c::array<f2c_r4> whole_used(4);" in cpp_off
+
+

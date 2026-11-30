@@ -215,7 +215,7 @@ end program p
 """,
     )
     assert ok, errs
-    assert "_ido_i_" in cpp
-    assert "_ido_j_" in cpp
+    assert "f2c_i4 i" in cpp
+    assert "f2c_i4 j" in cpp
     assert "f2c::as_logical(" in cpp
     assert "std::make_tuple(" in cpp

@@ -232,7 +232,7 @@ end program p
     assert ok, errs
     cpp = cpps["cx_fn.f90"]
     assert "f2c_c16 F2C_ABI_PROC(zbeg)" in cpp
-    assert "f2c_i4 k = 0;" in cpp
+    assert "f2c_i4 k = {0};" in cpp
 
 
 def test_array_substring_descriptor_copyout(tmp_path: Path) -> None:

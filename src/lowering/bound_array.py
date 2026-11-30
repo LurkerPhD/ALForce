@@ -409,6 +409,11 @@ def cast_to_c_int_if_wide(
     int_width: int,
 ) -> CppExpression:
     """Cast 64-bit integer subscript/section bounds to C++ ``int`` for brace initializers."""
+    if isinstance(expr, CppLiteral) and expr.lit_type == "INTEGER":
+        s_val = expr.value.strip()
+        digits = s_val[1:] if s_val[:1] in "+-" else s_val
+        if digits.isdigit() and -2147483648 <= int(s_val) <= 2147483647:
+            return expr
     kw = explicit_kind_width(expr_type_in_domain(program, node_id)) or int_width
     if kw > 4:
         return CppStaticCast(target_type="int", inner=expr)

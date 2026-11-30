@@ -94,7 +94,7 @@ def _array_dimensions(
             if isinstance(upper, CppLiteral):
                 extent = CppLiteral(value=str(min(2147483647, max(0, int(upper.value)))))
             elif for_dummy_view:
-                if isinstance(upper, CppVariableRef) and int_width == 4:
+                if isinstance(upper, CppVariableRef):
                     extent = upper
                 else:
                     extent = CppStaticCast(target_type='int', inner=upper)
@@ -1311,6 +1311,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             real_width,
             init_id_suffix=unit_name or "proc",
             exclude_common=True,
+            target_var_decls=[*early, *spec, *implicit],
         )
     )
     from src.lowering.bound_call import lower_bound_stmt_func_decl

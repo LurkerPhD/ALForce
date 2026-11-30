@@ -286,6 +286,7 @@ def _slot_parts(
     called_via_node: object | None = None,
     bind_c_formal_type: object | None = None,
     inline_value: bool = False,
+    is_subroutine_call: bool = False,
 ) -> tuple[list[CppStatement], CppExpression, CppExpression | None, CppExpression | None, list[CppStatement]]:
     """Materialize one independent actual, with its own lifetime and copy-back.
 
@@ -1509,6 +1510,55 @@ def _slot_parts(
                 and (arg.representation is PassingKind.BY_REFERENCE or formal_is_nonptr_proc_dummy)
             ):
                 out_arg = expr
+            elif (
+                is_subroutine_call
+                and arg.actual_rank == 0
+                and arg.representation is PassingKind.BY_REFERENCE
+                and not binding.parenthesized
+                and not is_poly_dummy
+                and not formal_is_alloc_or_ptr
+                and not formal_is_proc_dummy
+                and isinstance(expr, CppVariableRef)
+                and not expr.module_name
+                and isinstance(arg.actual_type, IntrinsicTypeExpr)
+            ):
+                is_char_act = arg.actual_type.category is IntrinsicCategory.CHARACTER
+                use_raw_addr = False
+                is_common_act = False
+                if isinstance(act_bn_pp.records, tuple):
+                    from src.hir.semantic_values import ReferenceID as _RID_raw, StorageKind as _SK_raw
+                    from src.lowering.bound_guards import guarded_case_value_or_none as _gcv_raw
+
+                    for _r_raw in act_bn_pp.records:
+                        if isinstance(_r_raw, _RID_raw) and program.reference(_r_raw).targets.cases:
+                            _ae_raw = _gcv_raw(program.reference(_r_raw).targets, act_bn_pp.source_guard)
+                            if _ae_raw is not None and program.has_entity(_ae_raw):
+                                if is_char_act:
+                                    is_common_act = any(
+                                        sp.storage_id.kind is _SK_raw.COMMON and any(m.entity == _ae_raw for m in sp.members)
+                                        for sp in program.storage
+                                    )
+                                _ad_raw = program.entity(_ae_raw).declarations
+                                if _ad_raw:
+                                    _role_raw = _gcv_raw(_ad_raw[0].role, act_bn_pp.source_guard)
+                                    if (
+                                        _role_raw is not None
+                                        and not _role_raw.parameter
+                                        and not _role_raw.pointer
+                                        and not _role_raw.allocatable
+                                        and not _role_raw.optional
+                                        and not (_role_raw.dummy and _role_raw.intent is IntentMode.IN and not _role_raw.value)
+                                    ):
+                                        use_raw_addr = True
+                                else:
+                                    use_raw_addr = True
+                                break
+                if use_raw_addr and is_char_act and not is_common_act:
+                    out_arg = CppMethodCall(target=expr, method="data", args=[])
+                elif use_raw_addr and not is_char_act:
+                    out_arg = CppUnaryOp(op="&", operand=expr)
+                else:
+                    out_arg = CppF2CArg(inner=expr, int_width=int_width, real_width=real_width)
             else:
                 out_arg = CppF2CArg(inner=expr, int_width=int_width, real_width=real_width)
     if (
@@ -2078,6 +2128,7 @@ def _call_parts(
     selected_guard: object | None = None,
     slot_lengths_out: dict[int, CppExpression] | None = None,
     non_ptr_shadows: frozenset[str] = frozenset(),
+    is_subroutine_call: bool = False,
 ) -> tuple[list[CppStatement], CppExpression, list[CppStatement]]:
     from src.cpp_ir.cpp_types import CppFundamentalType
     from src.cpp_ir.expressions import CppF2CAbiCall, CppFunctionCall, CppLiteral, CppVariableRef
@@ -2144,7 +2195,8 @@ def _call_parts(
                                           called_via_subscripts=plan.called_via_subscripts,
                                           called_via_node=passed_obj_nid_cv,
                                           bind_c_formal_type=bind_c_ft,
-                                          inline_value=inline_value)) for case in live_cases]
+                                          inline_value=inline_value,
+                                          is_subroutine_call=is_subroutine_call)) for case in live_cases]
         if not cases:
             raise ValueError("call argument does not cover selected variant")
         if len(cases) == 1 or all(case[1] == cases[0][1] for case in cases[1:]):
@@ -3248,7 +3300,7 @@ def lower_bound_call_stmt(
             continue
         before, invocation, after = _call_parts(program, arena, plan, int_width, real_width,
             state.local_vars or None, state.optional_bindings, selected_variant=case.value, selected_guard=case.guard,
-            non_ptr_shadows=state.non_ptr_shadows)
+            non_ptr_shadows=state.non_ptr_shadows, is_subroutine_call=True)
         continuation = case.value.continuation
         if isinstance(continuation, AlternateReturnContinuation):
             name = "_f2c_alt_return"

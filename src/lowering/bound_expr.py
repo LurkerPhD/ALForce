@@ -1953,7 +1953,14 @@ def lower_bound_expr(
             ]
 
         if fn_name in ("CMPLX", "DCMPLX"):
-            w = 8 if fn_name == "DCMPLX" else (res_kw if res_kw is not None else real_width)
+            has_kind_sel = any(kw == "kind" for kw, _ in actuals) or (fn_name == "CMPLX" and len(actuals) >= 3)
+            if fn_name == "DCMPLX":
+                w = 8
+            elif has_kind_sel:
+                w = res_kw if res_kw is not None else real_width
+            else:
+                a0_kw = _explicit_kind_width(arg_types[0]) if arg_types else None
+                w = a0_kw if a0_kw is not None else (res_kw if res_kw is not None else real_width)
             res_fn: CppExpression = CppFunctionCall(
                 name=complex_ctor_for_kind(w),
                 args=lowered_args,

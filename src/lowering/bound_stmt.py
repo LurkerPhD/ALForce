@@ -7571,11 +7571,24 @@ def lower_scope_data_initializations(
     init_id_suffix: str = "0",
     only_common: bool = False,
     exclude_common: bool = False,
+    target_var_decls: Sequence[CppStatement] | None = None,
 ) -> list[CppStatement]:
     """Lower all StoragePlan DATA_INITIALIZE actions in *scope_id*."""
     from src.cpp_ir.expressions import CppAddrOf
     from src.hir.semantic_values import StorageKind
     from src.lowering.bound_guards import guarded_statements
+
+    static_scalar_by_name: dict[str, CppVarDecl] = {}
+    if target_var_decls:
+        for d in target_var_decls:
+            if (
+                isinstance(d, CppVarDecl)
+                and d.is_static
+                and not d.is_const
+                and not isinstance(d.type, (CppArrayType, CppTemplateType, CppStringType))
+            ):
+                static_scalar_by_name[d.name] = d
+    _refs_e, _refs_f, shared_storage_eids, _ents_s = _program_ref_index(program)
 
     collected: list[tuple[int, int, GuardID, DataWrite]] = []
     for splan in program.storage:
@@ -7627,6 +7640,22 @@ def lower_scope_data_initializations(
             rhs_val = _const_value_to_cpp(
                 wr.const_value, wr.target_type, int_width, real_width, program=program
             )
+            if (
+                static_scalar_by_name
+                and wg == arena.true()
+                and not wr.target.steps
+                and wr.target.base_entity not in shared_storage_eids
+            ):
+                t_name = (
+                    name_overrides[wr.target.base_entity]
+                    if name_overrides is not None and wr.target.base_entity in name_overrides
+                    else program.single_name_for(wr.target.base_entity).emitted_name
+                )
+                target_decl = static_scalar_by_name.get(t_name)
+                if target_decl is not None:
+                    target_decl.init_expr = rhs_val
+                    target_decl.init = ""
+                    continue
             stmt = CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=rhs_val))
         else:
             continue

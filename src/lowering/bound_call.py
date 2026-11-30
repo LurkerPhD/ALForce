@@ -639,8 +639,34 @@ def _slot_parts(
     if arg.actual_is_substring and arg.actual_rank == 0 and not binding.parenthesized and not arg.needs_char_pad_temp:
         if not isinstance(expr, CppSubstringRef):
             raise ValueError("substring argument has no substring expression")
+        from src.abi.call_lowering import substring_arg_parts
         from src.abi.names import default_int_type_name, default_real_type_name
         from src.intrinsics import runtime_name
+
+        def _is_pure_expr(e_p: CppExpression | None) -> bool:
+            if e_p is None or isinstance(e_p, (CppLiteral, CppVariableRef)):
+                return True
+            if isinstance(e_p, CppUnaryOp):
+                return _is_pure_expr(e_p.operand)
+            if isinstance(e_p, CppBinaryOp):
+                return _is_pure_expr(e_p.left) and _is_pure_expr(e_p.right)
+            if isinstance(e_p, CppStaticCast):
+                return _is_pure_expr(e_p.inner)
+            return False
+
+        if (
+            all(_is_pure_expr(idx_p) for idx_p in expr.indices)
+            and (expr.lo is None or _is_pure_expr(expr.lo))
+            and (expr.hi is None or _is_pure_expr(expr.hi))
+        ):
+            sub_parts_direct = substring_arg_parts(expr, int_width, real_width)
+            if sub_parts_direct is not None:
+                wrapped_sub, sec_len_sub = sub_parts_direct
+                return before, wrapped_sub, flag, (
+                    CppStaticCast(target_type=f2c_len_type_name(), inner=sec_len_sub)
+                    if arg.hidden_char_len_needed
+                    else None
+                ), after
         index_refs: list[CppExpression] = []
         for index, subscript in enumerate(expr.indices):
             index_name = f"{slot}_index_{index}"
@@ -870,6 +896,15 @@ def _slot_parts(
             operand=CppMethodCall(target=CppVariableRef(name=_pf_name), method="data"),
         )
     elif not arg.actual_is_definable and not (
+        isinstance(expr, CppVariableRef)
+        and arg.actual_rank > 0
+        and arg.representation is PassingKind.BY_REFERENCE
+        and not binding.parenthesized
+        and not arg.actual_is_noncontiguous
+        and not arg.actual_is_section
+        and not arg.actual_is_char_array
+        and not is_poly_dummy
+    ) and not (
         actual_body_is_descriptor
         and (
             arg.representation is PassingKind.DESCRIPTOR

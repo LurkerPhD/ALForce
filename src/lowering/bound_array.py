@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 
+from src.abi.mangle import safe_ident
 from src.abi.names import (
     complex_ctor_name,
     default_int_type_name,
@@ -1112,55 +1113,6 @@ def lower_implied_do(
             )
             return CppFunctionCall(name=runtime_name("IDO_REF"), args=ref_args, is_intrinsic=True)
 
-    param_name = f"_ido_{var_name.lower()}_{len(local_vars or {})}"
-    outer_ido = [v for v in (local_vars or {}).values() if v.startswith("_ido_")]
-    is_nonlocal_ido = False
-    sp_ido = node_id.structural_path
-    if "contains" not in sp_ido:
-        root_idx_ido = next((seg for seg in sp_ido if isinstance(seg, int)), None)
-        for rn in program.root_nodes():
-            if rn.node_id.origin.file_id != node_id.origin.file_id:
-                continue
-            rn_idx = next((seg for seg in rn.node_id.structural_path if isinstance(seg, int)), None)
-            if root_idx_ido is not None and rn_idx == root_idx_ido:
-                is_nonlocal_ido = rn.syntax.source.syntax_class in (
-                    SourceSyntaxClass.MODULE,
-                    SourceSyntaxClass.SUBMODULE,
-                    SourceSyntaxClass.BLOCKDATA,
-                )
-                break
-    capture_spec = (
-        ", ".join(dict.fromkeys(outer_ido))
-        if is_nonlocal_ido
-        else ", ".join(["&", *dict.fromkeys(outer_ido)])
-    )
-    next_locals = dict(local_vars) if local_vars else {}
-    next_locals[var_name.lower()] = param_name
-    body_exprs: list[CppExpression] = []
-    for bid in body_ids:
-        b_expr = lower_expr(program, bid, int_width, real_width, next_locals)
-        if logical_io_tag:
-            b_st = program.node(bid).syntax.source.node_id.structural_path
-            b_tag = str(b_st[1]) if len(b_st) > 1 else ""
-            if b_tag != "ImpliedDo":
-                bt = expr_type_in_domain(program, bid)
-                if isinstance(bt, IntrinsicTypeExpr) and bt.category is IntrinsicCategory.LOGICAL and (
-                    logical_io_tag == "all"
-                    or is_aliased_logical_cpp_type(type_expr_to_cpp(bt, int_width, real_width, program=program))
-                ):
-                    b_expr = CppAsLogical(inner=b_expr)
-        body_exprs.append(b_expr)
-    if len(body_exprs) == 1:
-        body_expr: CppExpression = body_exprs[0]
-    else:
-        tuple_fn = "std::forward_as_tuple" if is_read_io else "std::make_tuple"
-        body_expr = CppFunctionCall(name=tuple_fn, args=body_exprs, is_intrinsic=True)
-    lam = CppLambdaExpr(
-        capture=capture_spec,
-        params=[f"auto {param_name}"],
-        body=body_expr,
-        return_type="decltype(auto)" if is_read_io else "",
-    )
     var_kw: int | None = None
     scan_ids: list[NodeID] = list(body_ids)
     while scan_ids:
@@ -1191,8 +1143,61 @@ def lower_implied_do(
         if bid is not None
     ]
     ido_kw = max([var_kw or int_width, *bound_kws])
-    if ido_kw != int_width or len(set(bound_kws)) > 1 or var_kw is not None:
-        ido_t = default_int_type_name(ido_kw)
+    ido_t = default_int_type_name(ido_kw)
+
+    raw_var = safe_ident(var_name.lower())
+    used_ido_names = set((local_vars or {}).values())
+    param_name = raw_var if raw_var not in used_ido_names else f"_ido_{var_name.lower()}_{len(local_vars or {})}"
+    outer_ido = [v for v in (local_vars or {}).values() if v.startswith("_ido_")]
+    is_nonlocal_ido = False
+    sp_ido = node_id.structural_path
+    if "contains" not in sp_ido:
+        root_idx_ido = next((seg for seg in sp_ido if isinstance(seg, int)), None)
+        for rn in program.root_nodes():
+            if rn.node_id.origin.file_id != node_id.origin.file_id:
+                continue
+            rn_idx = next((seg for seg in rn.node_id.structural_path if isinstance(seg, int)), None)
+            if root_idx_ido is not None and rn_idx == root_idx_ido:
+                is_nonlocal_ido = rn.syntax.source.syntax_class in (
+                    SourceSyntaxClass.MODULE,
+                    SourceSyntaxClass.SUBMODULE,
+                    SourceSyntaxClass.BLOCKDATA,
+                )
+                break
+    if is_read_io:
+        capture_spec = "&, " + ", ".join(dict.fromkeys(outer_ido)) if outer_ido else "&"
+    elif is_nonlocal_ido:
+        capture_spec = ", ".join(dict.fromkeys(outer_ido))
+    else:
+        capture_spec = "="
+    next_locals = dict(local_vars) if local_vars else {}
+    next_locals[var_name.lower()] = param_name
+    body_exprs: list[CppExpression] = []
+    for bid in body_ids:
+        b_expr = lower_expr(program, bid, int_width, real_width, next_locals)
+        if logical_io_tag:
+            b_st = program.node(bid).syntax.source.node_id.structural_path
+            b_tag = str(b_st[1]) if len(b_st) > 1 else ""
+            if b_tag != "ImpliedDo":
+                bt = expr_type_in_domain(program, bid)
+                if isinstance(bt, IntrinsicTypeExpr) and bt.category is IntrinsicCategory.LOGICAL and (
+                    logical_io_tag == "all"
+                    or is_aliased_logical_cpp_type(type_expr_to_cpp(bt, int_width, real_width, program=program))
+                ):
+                    b_expr = CppAsLogical(inner=b_expr)
+        body_exprs.append(b_expr)
+    if len(body_exprs) == 1:
+        body_expr: CppExpression = body_exprs[0]
+    else:
+        tuple_fn = "std::forward_as_tuple" if is_read_io else "std::make_tuple"
+        body_expr = CppFunctionCall(name=tuple_fn, args=body_exprs, is_intrinsic=True)
+    lam = CppLambdaExpr(
+        capture=capture_spec,
+        params=[f"{ido_t} {param_name}"],
+        body=body_expr,
+        return_type="decltype(auto)" if is_read_io else "",
+    )
+    if ido_kw != int_width or len(set(bound_kws)) > 1:
         start_e = CppStaticCast(target_type=ido_t, inner=start_e)
         end_e = CppStaticCast(target_type=ido_t, inner=end_e)
         if step_e is not None:
@@ -1308,7 +1313,10 @@ def lower_array_constructor(
 
     if not rendered_elems:
         return CppAggregateInit(type_name=arr_type_name(elem_cpp_s, 1), elements=[])
-    return CppAggregateInit(type_name=arr_type_name(elem_cpp_s, 1), elements=rendered_elems)
+    return CppFunctionCall(
+        name=arr_type_name(elem_cpp_s, 1),
+        args=[CppInitializerList(elements=rendered_elems)],
+    )
 
 
 def _extract_actuals(syntax: SourceNode) -> list[tuple[str | None, NodeID]]:

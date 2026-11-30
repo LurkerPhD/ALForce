@@ -62,6 +62,7 @@ def _array_dimensions(
     real_width: int,
     *,
     local_vars: Mapping[str, str] | None = None,
+    for_dummy_view: bool = False,
 ) -> tuple[list[CppExpression], list[CppExpression]]:
     extents: list[CppExpression] = []
     lower_bounds: list[CppExpression] = []
@@ -92,6 +93,11 @@ def _array_dimensions(
         elif isinstance(lower, CppLiteral) and lower.value == '1':
             if isinstance(upper, CppLiteral):
                 extent = CppLiteral(value=str(min(2147483647, max(0, int(upper.value)))))
+            elif for_dummy_view:
+                if isinstance(upper, CppVariableRef) and int_width == 4:
+                    extent = upper
+                else:
+                    extent = CppStaticCast(target_type='int', inner=upper)
             else:
                 extent = CppFunctionCall(
                     name='std::max<long long>',
@@ -108,6 +114,12 @@ def _array_dimensions(
                 )
         elif isinstance(upper, CppLiteral) and isinstance(lower, CppLiteral):
             extent = CppLiteral(value=str(min(2147483647, max(0, int(upper.value) - int(lower.value) + 1))))
+        elif for_dummy_view:
+            extent = CppBinaryOp(
+                left=CppBinaryOp(left=upper, op=' - ', right=lower),
+                op=' + ',
+                right=CppLiteral(value='1'),
+            )
         else:
             raw_extent = CppBinaryOp(
                 left=CppBinaryOp(
@@ -128,8 +140,16 @@ def _array_dimensions(
                     ),
                 ],
             )
-        extents.append(CppStaticCast(target_type='int', inner=extent))
-        lower_bounds.append(CppStaticCast(target_type='int', inner=lower))
+        if for_dummy_view and isinstance(extent, CppLiteral) and extent.value.isdigit():
+            extents.append(extent)
+        elif for_dummy_view and isinstance(extent, (CppVariableRef, CppStaticCast)):
+            extents.append(extent)
+        else:
+            extents.append(CppStaticCast(target_type='int', inner=extent))
+        if for_dummy_view and isinstance(lower, CppLiteral) and lower.value == '1':
+            lower_bounds.append(lower)
+        else:
+            lower_bounds.append(CppStaticCast(target_type='int', inner=lower))
     return extents, lower_bounds
 
 
@@ -752,11 +772,22 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                             for c in shape.form.cases
                         )
                         desc_rank = 0 if is_assumed_rank else rank
+                        from src.lowering.bound_stmt import _entity_used_as_whole_array
+
                         view_spec = (
                             _static_dummy_view_spec(shape, guard, arena)
-                            if not desc and isinstance(cpp_type, CppFundamentalType) else None
+                            if (
+                                not desc
+                                and isinstance(cpp_type, CppFundamentalType)
+                                and not _entity_used_as_whole_array(program, slot.dummy_entity, rank)
+                            )
+                            else None
                         )
-                        extents, lbs = _array_dimensions(program, shape, int_width, real_width) if view_spec is None else ([], [])
+                        extents, lbs = (
+                            _array_dimensions(program, shape, int_width, real_width, for_dummy_view=not desc)
+                            if view_spec is None
+                            else ([], [])
+                        )
                         if isinstance(cpp_type, CppStringType):
                             view = fstrs_view_type_name()
                             length = _char_length(case.value, name)
@@ -819,7 +850,10 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                 template_args.append(array_extent_type_name(view_spec))
                             else:
                                 array_type = arr_type_name(elem, rank)
-                                ctor_args.extend((_array_arg(extents), _array_arg(lbs)))
+                                all_one_lbs = all(isinstance(lb, CppLiteral) and lb.value == "1" for lb in lbs)
+                                ctor_args.append(_array_arg(extents))
+                                if not all_one_lbs:
+                                    ctor_args.append(_array_arg(lbs))
                             init = CppTemplateInstantiation(template_name=ARR_TEMPLATE,
                                     template_args=template_args, ctor_args=ctor_args)
                             entries.append((guard, CppNamedType(name=array_type), init, False))
@@ -976,7 +1010,11 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                         and not isinstance(first_type, CppStringType))
             slot_bindings.extend(guarded_statements(program, arena, formal_guard, [
                 (guard, [CppVarDecl(name=name, type=typ, init_expr=init,
-                                    init_direct=isinstance(init, CppTemplateInstantiation), is_const=is_const)])
+                                    init_direct=(
+                                        isinstance(init, CppTemplateInstantiation)
+                                        or (isinstance(init, CppFunctionCall) and init.name == fstrs_view_type_name())
+                                    ),
+                                    is_const=is_const)])
                 for guard, typ, init, _ in entries]))
             if any(statements for _, statements in post_cases):
                 slot_bindings.extend(guarded_statements(program, arena, formal_guard, post_cases))

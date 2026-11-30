@@ -425,6 +425,10 @@ class CppUnaryOp(CppExpression):
 
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
         o = self.operand.render(emit_type) if self.operand else ""
+        if self.op == "*" and isinstance(self.operand, (CppStaticCast, CppReinterpretCast)):
+            return f"*{o}"
+        if self.op == "&" and isinstance(self.operand, CppVariableRef):
+            return f"&{o}"
         return f"{self.op}({o})"
 
 

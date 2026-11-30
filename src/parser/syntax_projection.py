@@ -258,7 +258,7 @@ _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
     SourceSyntaxClass.ARRAYCONSTRUCTOR: frozenset({"values", "type_spec"}),
     SourceSyntaxClass.ARRAYREF: frozenset({"name", "indices"}),
     SourceSyntaxClass.ASSIGNMENT: frozenset({"target", "value", "is_assign_stmt"}),
-    SourceSyntaxClass.ASSOCIATECONSTRUCT: frozenset({"name", "associations", "body"}),
+    SourceSyntaxClass.ASSOCIATECONSTRUCT: frozenset({"name", "associations", "body", "end_label"}),
     SourceSyntaxClass.ASSOCIATION: frozenset({"name", "target", "selector_parenthesized"}),
     SourceSyntaxClass.BINARYOP: frozenset({"op", "left", "right"}),
     SourceSyntaxClass.BLOCKCONSTRUCT: frozenset({"name", "body"}),

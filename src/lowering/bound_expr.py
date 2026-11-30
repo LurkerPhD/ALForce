@@ -137,6 +137,14 @@ _UNARY_OP_MAP: dict[str, str] = {
     ".NOT.": "!",
 }
 
+# Elemental math intrinsics whose executable call is kept as a runtime call
+# even when the argument is constant: folding ``SQRT(4.0)`` to ``2.0f`` hides
+# the type-directed helper (real ``std::sqrt`` vs complex ``f2c::csqrt``).
+_EXECUTABLE_MATH_INTRINSICS: frozenset[str] = frozenset({
+    "SQRT", "EXP", "LOG", "LOG10", "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN",
+    "ATAN2", "SINH", "COSH", "TANH",
+})
+
 
 def _format_real_value(raw: object, kind_width: int) -> str:
     text = str(raw).replace("d", "e").replace("D", "E")
@@ -323,13 +331,19 @@ def lower_scalar_const_value(
         quoted = "'" + val.replace("'", "''") + "'"
         return _lower_literal_node(quoted, "CHARACTER", kw, real_width)
     w = kw if kw is not None else real_width
-    return CppFunctionCall(
-        name=complex_ctor_for_kind(w),
-        args=[
-            CppLiteral(value=_format_real_value(repr(val.real), w), lit_type="DOUBLE" if w >= 8 else "REAL"),
-            CppLiteral(value=_format_real_value(repr(val.imag), w), lit_type="DOUBLE" if w >= 8 else "REAL"),
+
+    def _fmt_cx_part(x: float) -> str:
+        s = repr(float(x))
+        if "." not in s and "e" not in s.lower():
+            s += ".0"
+        return s
+
+    return CppAggregateInit(
+        type_name=complex_ctor_name(w),
+        elements=[
+            CppLiteral(value=_fmt_cx_part(val.real), lit_type="DOUBLE" if w >= 8 else "REAL"),
+            CppLiteral(value=_fmt_cx_part(val.imag), lit_type="DOUBLE" if w >= 8 else "REAL"),
         ],
-        is_intrinsic=True,
     )
 
 
@@ -392,6 +406,39 @@ def _bind_call_args(
             bound[param_names[pos_idx]] = nid
             pos_idx += 1
     return bound
+
+
+_LAST_MPA_PROG: BoundProgram | None = None
+_LAST_MPA_EIDS: frozenset[EntityID] = frozenset()
+
+
+def local_mod_param_array_eids(program: BoundProgram) -> frozenset[EntityID]:
+    """Return module PARAMETER array EntityIDs never referenced from another file."""
+    global _LAST_MPA_PROG, _LAST_MPA_EIDS
+    if _LAST_MPA_PROG is program:
+        return _LAST_MPA_EIDS
+    from src.hir.semantic_plans import ShapeSpec
+    from src.hir.semantic_values import ScopeKind
+
+    candidates: dict[EntityID, object] = {}
+    for ent in program.entities:
+        if ent.entity_id.scope.kind is not ScopeKind.MODULE or not ent.declarations:
+            continue
+        is_param = any(rc.value.parameter for decl in ent.declarations for rc in decl.role.cases)
+        is_arr = any(isinstance(sc.value, ShapeSpec) for decl in ent.declarations for sc in decl.shape.cases)
+        if is_param and is_arr:
+            candidates[ent.entity_id] = ent.entity_id.scope.owner_node.origin.file_id
+    if candidates:
+        for rid, ref in program.references:
+            r_file = rid.node_id.origin.file_id
+            for tc in ref.targets.cases:
+                owner_file = candidates.get(tc.value)
+                if owner_file is not None and r_file != owner_file:
+                    candidates.pop(tc.value, None)
+    result = frozenset(candidates.keys())
+    _LAST_MPA_PROG = program
+    _LAST_MPA_EIDS = result
+    return result
 
 
 def lower_bound_expr(
@@ -525,6 +572,10 @@ def lower_bound_expr(
                             return CppLiteral(value=repr(cval), lit_type="REAL")
                         if isinstance(cval, str):
                             return CppStringLiteral(value=literal_to_cpp("CHARACTER", cval) or '""')
+                        if isinstance(cval, complex):
+                            return lower_scalar_const_value(
+                                cval, expr_type_in_domain(program, node_id), real_width, int_width=int_width
+                            )
                         return None
 
                     if len(cv.cases) == 1:
@@ -552,10 +603,11 @@ def lower_bound_expr(
                             )
             safe_name = np.emitted_name
             expr_raw_name = raw_name or safe_name
+            is_local_mpa = bool(np.module_name) and target_eid in local_mod_param_array_eids(program)
             return CppVariableRef(
-                name=safe_name if np.module_name else expr_raw_name,
+                name=safe_name if (np.module_name and not is_local_mpa) else (safe_name if is_local_mpa else expr_raw_name),
                 safe_name=safe_name,
-                module_name=np.module_name,
+                module_name="" if is_local_mpa else np.module_name,
             )
 
         active_exprs: list[tuple[GuardID, CppExpression]] = []
@@ -1367,6 +1419,9 @@ def lower_bound_expr(
             return arr_call
 
         const_val = expr_const_in_domain(program, node_id)
+        _fold_name = (source_scalar_str(syntax, "name") or source_scalar_str(syntax, "base_name")).strip().upper()
+        if const_val is not None and _fold_name in _EXECUTABLE_MATH_INTRINSICS:
+            const_val = None
         if const_val is not None:
             res_c = _lower_const_value(const_val, expr_type_in_domain(program, node_id), int_width, real_width)
             if source_scalar_bool(syntax, "parenthesized", False):

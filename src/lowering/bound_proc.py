@@ -14,7 +14,7 @@ from src.cpp_ir.cpp_types import CppFundamentalType, CppNamedType, CppPointerTyp
 from src.cpp_ir.emitter import emit_type
 from src.cpp_ir.expressions import (CppBinaryOp, CppConditional, CppExpression, CppFunctionCall,
                                     CppInitializerList, CppLiteral, CppMethodCall, CppPtrDeref,
-                                    CppStaticCast, CppTemplateInstantiation, CppVariableRef)
+                                    CppStaticCast, CppTemplateInstantiation, CppUnaryOp, CppVariableRef)
 from src.cpp_ir.nodes import (CppExprStmt, CppFunction, CppGoto, CppIf, CppLabel, CppParam,
                               CppPreprocDirective, CppReturn, CppStatement, CppVarDecl)
 from src.hir.bound_program import BoundProgram
@@ -977,7 +977,13 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                 init = CppConditional(condition=CppVariableRef(name=ptr), when_true=deref,
                                                       when_false=CppVariableRef(name=absent))
                             else:
-                                init = deref
+                                init = CppUnaryOp(
+                                    op="*",
+                                    operand=CppStaticCast(
+                                        target_type=f"{emit_type(cpp_type)}*",
+                                        inner=CppVariableRef(name=ptr),
+                                    ),
+                                )
                             bind_type = (cpp_type if slot.intent is IntentMode.IN and not slot.optional and not guard_loc_dummy
                                          else CppReferenceType(pointee_type=cpp_type))
                             entries.append((guard, bind_type, init, False))
@@ -1216,6 +1222,17 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                         e_idx_u += 1
                 else:
                     non_c += 1
+    from src.lowering.bound_stmt import emit_use_module_var_aliases
+
+    early.extend(
+        emit_use_module_var_aliases(
+            program,
+            unit_node_id,
+            active_plan.owner,
+            state,
+            excluded_names=frozenset(optional.optional_ptr_names.values()),
+        )
+    )
     early.extend(
         lower_scope_storage_bindings(
             program,

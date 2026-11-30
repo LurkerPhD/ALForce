@@ -639,12 +639,16 @@ def lower_array_ref_or_call(
             eid = guarded_case_value(program.reference(ref_id).targets, bnode.source_guard)
             np = program.single_name_for(eid)
             safe_name = np.emitted_name
+            from src.lowering.bound_expr import local_mod_param_array_eids
+
+            is_local_mpa = bool(np.module_name) and eid in local_mod_param_array_eids(program)
+            eff_mod = "" if is_local_mpa else np.module_name
             return CppSubstringRef(
-                name=safe_name if np.module_name else base_name,
+                name=safe_name if (eff_mod or is_local_mpa) else base_name,
                 safe_name=safe_name,
                 lo=lo_e,
                 hi=hi_e,
-                module_name=np.module_name,
+                module_name=eff_mod,
             )
 
         assert base_target_id is not None
@@ -697,9 +701,13 @@ def lower_array_ref_or_call(
                 eid = guarded_case_value(program.reference(tgt_ref_id).targets, tgt_bnode.source_guard)
                 np = program.single_name_for(eid)
                 safe_name = np.emitted_name
+                from src.lowering.bound_expr import local_mod_param_array_eids
+
+                is_local_mpa = bool(np.module_name) and eid in local_mod_param_array_eids(program)
+                eff_mod = "" if is_local_mpa else np.module_name
                 arr_base = (
                     safe_name
-                    if np.module_name
+                    if (eff_mod or is_local_mpa)
                     else (
                         source_scalar_str(tgt_syn, "name")
                         or source_scalar_str(tgt_syn, "base_name")
@@ -722,7 +730,7 @@ def lower_array_ref_or_call(
                     hi=hi_e,
                     indices=idx_exprs,
                     fortran_style_indices=True,
-                    module_name=np.module_name,
+                    module_name=eff_mod,
                 )
 
         const_sub = expr_const_in_domain(program, node_id)
@@ -794,10 +802,13 @@ def lower_array_ref_or_call(
         arr_eid = guarded_case_value(program.reference(ref_id).targets, program.node(node_id).source_guard)
         np = program.single_name_for(arr_eid)
         safe_name = np.emitted_name
-        mod_name = np.module_name
+        from src.lowering.bound_expr import local_mod_param_array_eids
+
+        is_local_mpa = bool(np.module_name) and arr_eid in local_mod_param_array_eids(program)
+        mod_name = "" if is_local_mpa else np.module_name
         raw_base = (
             safe_name
-            if mod_name
+            if (mod_name or is_local_mpa)
             else (
                 raw_ident
                 or safe_name

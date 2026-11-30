@@ -319,8 +319,12 @@ def lower_bound_program(
                     ):
                         if isinstance(ms, CppVarDecl):
                             is_equiv_buf = (
-                                isinstance(ms.type, CppTemplateType)
-                                and ms.type.kind == "raw_byte_buffer"
+                                (isinstance(ms.type, CppTemplateType) and ms.type.kind == "raw_byte_buffer")
+                                or (
+                                    isinstance(ms.type, CppArrayType)
+                                    and ms.type.is_c_array
+                                    and ms.name.startswith(mod_eq_prefix)
+                                )
                             )
                             gv_init_m = ms.init_expr.render() if ms.init_expr is not None else "{}"
                             mod_gvs.append(
@@ -393,10 +397,12 @@ def lower_bound_program(
                                                 and not ms.init_is_scalar_fill
                                                 and "{" in rendered_init
                                                 and not rendered_init.startswith("{")
-                                                and rendered_init.endswith("}")
+                                                and (rendered_init.endswith("}") or rendered_init.endswith("})"))
                                                 and "[" not in rendered_init[:rendered_init.index("{")]
                                             ):
-                                                gv_init = rendered_init[rendered_init.index("{"):]
+                                                gv_init = rendered_init[
+                                                    rendered_init.index("{"):rendered_init.rindex("}") + 1
+                                                ]
                                             else:
                                                 gv_init = rendered_init
                                         else:
@@ -446,13 +452,21 @@ def lower_bound_program(
                                             )
                                         )
                                         gv_init = "{}"
+                                    from src.lowering.bound_expr import local_mod_param_array_eids
+
+                                    local_mpa_names = {
+                                        program.single_name_for(eid).emitted_name
+                                        for eid in local_mod_param_array_eids(program)
+                                        if eid.scope.owner_node == root_id
+                                    }
+                                    is_mod_param_arr = ms.name in local_mpa_names
                                     mod_gvs.append(
                                         CppGlobalVar(
                                             name=ms.name,
                                             type=ms.type,
-                                            is_extern=(unit_tag != "Submodule"),
-                                            is_static=(unit_tag == "Submodule"),
-                                            module_name="" if unit_tag == "Submodule" else mod_name,
+                                            is_extern=(unit_tag != "Submodule" and not is_mod_param_arr),
+                                            is_static=(unit_tag == "Submodule" or is_mod_param_arr),
+                                            module_name="" if (unit_tag == "Submodule" or is_mod_param_arr) else mod_name,
                                             init=gv_init,
                                         )
                                     )
@@ -775,6 +789,11 @@ def lower_bound_program(
                                 init=prog_init_iife.render(),
                             )
                         )
+                from src.lowering.bound_stmt import emit_use_module_var_aliases
+
+                spec_stmts.extend(
+                    emit_use_module_var_aliases(program, root_id, prog_scope, state)
+                )
                 spec_stmts.extend(
                     lower_scope_storage_bindings(
                         program,
@@ -972,10 +991,6 @@ def lower_bound_program(
                             init_expr = lower_proc_target_expr(
                                 program, init_val.source_nodes[0], int_width, real_width,
                             )
-                        else:
-                            init_expr = CppLiteral(value="nullptr")
-                    else:
-                        init_expr = CppLiteral(value="nullptr")
                 elif is_comp_alloc and isinstance(m_cpp_type, CppArrayType):
                     init_str = "{}"
                 elif (

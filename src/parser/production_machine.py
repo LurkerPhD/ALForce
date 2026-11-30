@@ -1559,6 +1559,7 @@ class AssociateConstructFrame(_EvolvableFrame):
     current_paren: bool = False
     associations: tuple[tuple[str, SyntaxBuildValue, bool], ...] = ()
     body: tuple[SyntaxBuildValue, ...] = ()
+    end_label: int = 0
 
     def __post_init__(self) -> None:
         if self.identity.production is not ProductionID.PARSE_ASSOCIATE_CONSTRUCT:
@@ -1566,6 +1567,7 @@ class AssociateConstructFrame(_EvolvableFrame):
         if type(self.phase) is not AssociateConstructPhase:
             raise TypeError("associate-construct phase must be registered")
         if (type(self.stmt_label) is not int or type(self.name) is not str
+                or type(self.end_label) is not int
                 or type(self.current_assoc_name) is not str or type(self.current_paren) is not bool):
             raise TypeError("associate-construct metadata must be scalar")
         if type(self.body) is not tuple or any(type(v) not in _SYNTAX_VALUE_TYPES for v in self.body):

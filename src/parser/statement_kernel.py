@@ -4248,7 +4248,8 @@ class StatementKernel:
             if res.kind is StatementResultKind.BOUNDARY:
                 b = cast(SyntaxBoundary, res.value)
                 if b.kind is BoundaryKind.CONSTRUCT_END:
-                    return ContinueProductionEffect(frame.evolve(phase=AssociateConstructPhase.RETURN))
+                    return ContinueProductionEffect(frame.evolve(
+                        phase=AssociateConstructPhase.RETURN, end_label=b.label or 0))
                 raise ValueError(f"unexpected boundary {b.kind.value} inside ASSOCIATE")
             return ContinueProductionEffect(frame.evolve(phase=AssociateConstructPhase.BODY_LOOP))
         if frame.phase is AssociateConstructPhase.RETURN:
@@ -4282,6 +4283,7 @@ class StatementKernel:
                 SyntaxField("name", SyntaxScalar(frame.name)),
                 SyntaxField("associations", SyntaxSequence(assoc_nodes)),
                 SyntaxField("body", SyntaxSequence(frame.body)),
+                SyntaxField("end_label", SyntaxScalar(frame.end_label)),
             ),
             label=frame.stmt_label,
         ))

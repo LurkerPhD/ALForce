@@ -82,7 +82,7 @@ from src.cpp_ir.nodes import (
     CppWhile,
     CppWriteStmt,
 )
-from src.hir.bound_program import BoundProgram, MissingBoundRecord
+from src.hir.bound_program import BoundProgram, BoundReference, MissingBoundRecord
 from src.hir.semantic_values import ConfigDomainStatus, EntityKind, InvalidSubdomainRecord
 from src.lowering.bound_guards import (
     expr_const_in_domain,
@@ -664,6 +664,50 @@ def _make_cpp_var_decl(
     )
 
 
+_LAST_REF_IDX_PROG: BoundProgram | None = None
+_LAST_REF_IDX_VAL: tuple[
+    dict[EntityID, list[tuple[ReferenceID, BoundReference]]],
+    dict[object, list[tuple[ReferenceID, BoundReference]]],
+    frozenset[EntityID],
+    dict[object, list[EntityID]],
+] | None = None
+
+
+def _program_ref_index(
+    program: BoundProgram,
+) -> tuple[
+    dict[EntityID, list[tuple[ReferenceID, BoundReference]]],
+    dict[object, list[tuple[ReferenceID, BoundReference]]],
+    frozenset[EntityID],
+    dict[object, list[EntityID]],
+]:
+    """Build single-entry cached reference/storage/entity indices for *program*."""
+    global _LAST_REF_IDX_PROG, _LAST_REF_IDX_VAL
+    if _LAST_REF_IDX_PROG is program and _LAST_REF_IDX_VAL is not None:
+        return _LAST_REF_IDX_VAL
+    refs_by_eid: dict[EntityID, list[tuple[ReferenceID, BoundReference]]] = {}
+    refs_by_file: dict[object, list[tuple[ReferenceID, BoundReference]]] = {}
+    for rid, ref in program.references:
+        refs_by_file.setdefault(rid.node_id.origin.file_id, []).append((rid, ref))
+        seen_t: set[EntityID] = set()
+        for tc in ref.targets.cases:
+            if tc.value not in seen_t:
+                seen_t.add(tc.value)
+                refs_by_eid.setdefault(tc.value, []).append((rid, ref))
+    shared_eids: set[EntityID] = set()
+    for sp_rec in program.storage:
+        if sp_rec.common_block_name or len(sp_rec.members) > 1:
+            for m in sp_rec.members:
+                shared_eids.add(m.entity)
+    entities_by_scope: dict[object, list[EntityID]] = {}
+    for ent in program.entities:
+        entities_by_scope.setdefault(ent.entity_id.scope, []).append(ent.entity_id)
+    val = (refs_by_eid, refs_by_file, frozenset(shared_eids), entities_by_scope)
+    _LAST_REF_IDX_PROG = program
+    _LAST_REF_IDX_VAL = val
+    return val
+
+
 def _entity_used_as_whole_array(
     program: BoundProgram,
     eid: EntityID,
@@ -673,11 +717,9 @@ def _entity_used_as_whole_array(
     from src.hir.semantic_builder import source_array_subscripts
     from src.hir.source_model import ActualKeywordToken, SourceActual, SourceSequenceValue
 
-    for sp_rec in program.storage:
-        if (sp_rec.common_block_name or len(sp_rec.members) > 1) and any(
-            m.entity == eid for m in sp_rec.members
-        ):
-            return True
+    refs_by_eid, _refs_by_file, shared_eids, _ents_by_scope = _program_ref_index(program)
+    if eid in shared_eids:
+        return True
 
     def _flatten_sub_items(items: tuple[object, ...]) -> list[object]:
         flat: list[object] = []
@@ -707,9 +749,7 @@ def _entity_used_as_whole_array(
             return False
         return expr_rank_in_domain(program, nid) == 0
 
-    for rid, ref in program.references:
-        if not any(tc.value == eid for tc in ref.targets.cases):
-            continue
+    for rid, _ref in refs_by_eid.get(eid, ()):
         syn = program.node(rid.node_id).syntax.source
         sp = syn.node_id.structural_path
         tag = str(sp[1]) if len(sp) > 1 else ""
@@ -7762,16 +7802,16 @@ def emit_use_module_var_aliases(
             for m in sp_rec.members:
                 cray_eids.add(m.entity)
 
+    _refs_by_eid, refs_by_file, _shared_eids, entities_by_scope = _program_ref_index(program)
     local_declared: set[str] = set(excluded_names)
     local_declared.add(state.unit_name.lower())
-    for ent in program.entities:
-        if ent.entity_id.scope == scope_id:
-            for np_l in program.names_for(ent.entity_id):
-                local_declared.add(np_l.emitted_name.lower())
+    for l_eid in entities_by_scope.get(scope_id, ()):
+        for np_l in program.names_for(l_eid):
+            local_declared.add(np_l.emitted_name.lower())
 
     stmts: list[CppStatement] = []
     seen_aliases: set[str] = set(state.local_vars.keys())
-    for rid, ref in program.references:
+    for rid, ref in refs_by_file.get(u_file, ()):
         nid = rid.node_id
         if nid.origin.file_id != u_file:
             continue

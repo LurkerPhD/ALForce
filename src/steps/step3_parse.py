@@ -1357,7 +1357,15 @@ def run_parse(
     programs: dict[str, Any] = (
         live_source_programs_out if live_source_programs_out is not None else {})
 
-    if jobs <= 1 or len(files) <= 1:
+    total_source_bytes = 0
+    for f in files:
+        sp = f.get("source_path")
+        if isinstance(sp, str):
+            try:
+                total_source_bytes += os.path.getsize(sp)
+            except OSError:
+                total_source_bytes += 200_000
+    if jobs <= 1 or len(files) <= 1 or total_source_bytes < 500_000:
         results = [
             _parse_file_worker_live(
                 f,

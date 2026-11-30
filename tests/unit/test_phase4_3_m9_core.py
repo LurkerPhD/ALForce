@@ -198,7 +198,7 @@ program p
 end program
 """,
     )
-    assert "u.dpc = &(i0)" in cpp
+    assert "u.dpc = &i0" in cpp
 
 
 def test_select_type_keyword_scope_and_explicit_kind(tmp_path: Path) -> None:

@@ -209,7 +209,7 @@ end subroutine s
 """,
     )
     assert ok, errs
-    assert "_f2c_mod_m_equiv_0" in cpp
+    assert "_f2c_mod_m_equiv_val" in cpp
     assert cpp.count("_f2c_tu_data_init_") >= 2
 
 

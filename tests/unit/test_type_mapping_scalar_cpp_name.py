@@ -134,7 +134,8 @@ class TestBlockDataLayoutDelegation:
     def test_mixed_block_emit_cast_targets(self, tmp_path: Path) -> None:
         _ctx, cpp = self._run_mixed_block_data(tmp_path)
         assert "_f2c_blockdata_init_" in cpp
-        assert "reinterpret_cast<f2c_c16*>(::blk_)" in cpp
-        assert "reinterpret_cast<f2c_i8*>(((::blk_) + 16))" in cpp
-        assert "reinterpret_cast<f2c_r8*>(((::blk_) + 24))" in cpp
-        assert "reinterpret_cast<f2c_c16*>(((::blk_) + 32))" in cpp
+        assert "F2C_COMMON(blk), dc, i8, r8, c16;" in cpp
+        assert "f2c::common_ref<f2c_c16> dc;" in cpp
+        assert "f2c::common_ref<f2c_i8> i8;" in cpp
+        assert "f2c::common_ref<f2c_r8> r8;" in cpp
+        assert "f2c::common_ref<f2c_c16> c16;" in cpp

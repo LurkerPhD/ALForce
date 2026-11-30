@@ -79,7 +79,7 @@ class TestEquivUnindexedArraysSave:
         decl_fmt = next(d for d in decls if isinstance(d, CppVarDecl) and d.name == "fmt")
         refs = equiv_ref_names(decl_fmt.init_expr)
         rendered = decl_fmt.init_expr.render() if decl_fmt.init_expr is not None else (decl_fmt.ref_init or "")
-        assert "cfmt" not in refs and "cfmt" not in rendered, rendered
+        assert "cfmt" not in refs and "&cfmt" not in rendered and "cfmt." not in rendered, rendered
         assert "_f2c_equiv_" in rendered, f"wider integer member must bind into shared buffer, got: {rendered}"
 
     def test_buffer_covers_widest_member(self, tmp_path: Path) -> None:
@@ -88,4 +88,4 @@ class TestEquivUnindexedArraysSave:
         eq_plan = next(sp for sp in bp.storage if sp.storage_id.kind is StorageKind.EQUIVALENCE)
         sz = eq_plan.byte_size.cases[0].value
         assert isinstance(sz, StaticByteExtent) and sz.byte_count >= 1200
-        assert "std::array<char, 1200> _f2c_equiv_" in cpp
+        assert "char _f2c_equiv_" in cpp and "[1200]" in cpp

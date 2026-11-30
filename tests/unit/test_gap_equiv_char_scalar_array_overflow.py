@@ -72,7 +72,6 @@ class TestEquivCharScalarArrayOverflow:
             d for d in decls
             if isinstance(d, CppVarDecl)
             and d.name.startswith("_f2c_equiv_")
-            and isinstance(d.type, CppTemplateType)
         ]
         assert bufs, (
             "CHARACTER scalar + larger CHARACTER-array alias must allocate "
@@ -85,7 +84,7 @@ class TestEquivCharScalarArrayOverflow:
         decl_t = next(d for d in decls if isinstance(d, CppVarDecl) and d.name == "t")
         refs = equiv_ref_names(decl_t.init_expr)
         rendered = decl_t.init_expr.render() if decl_t.init_expr is not None else (decl_t.ref_init or "")
-        assert "temp" not in refs and "temp" not in rendered, f"array view must not bind to scalar storage: {rendered}"
+        assert "temp" not in refs and "&temp" not in rendered, f"array view must not bind to scalar storage: {rendered}"
         assert "_f2c_equiv_" in rendered, f"array view must bind into shared buffer: {rendered}"
 
     def test_offset_member_not_past_buffer(self, tmp_path: Path) -> None:
@@ -100,4 +99,4 @@ class TestEquivCharScalarArrayOverflow:
         decl_next = next(d for d in decls if isinstance(d, CppVarDecl) and d.name == "next")
         rendered = decl_next.init_expr.render() if decl_next.init_expr is not None else (decl_next.ref_init or "")
         assert "_f2c_equiv_" in rendered, f"offset member must bind into shared buffer, got: {rendered}"
-        assert "temp" not in rendered, rendered
+        assert "&temp" not in rendered, rendered

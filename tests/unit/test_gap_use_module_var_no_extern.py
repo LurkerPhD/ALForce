@@ -62,7 +62,8 @@ end subroutine bump
         cpp = ctx._emitted[str(sub_file)]["cpp"]
         assert "extern f2c_i4 F2C_ABI_MODULE(counter_mod, fatal_err);" in h
         assert '#include "bump.h"' in cpp
-        assert "F2C_ABI_MODULE(counter_mod, fatal_err) = F2C_ABI_MODULE(counter_mod, fatal_err) + 1;" in cpp
+        assert "auto &fatal_err = F2C_ABI_MODULE(counter_mod, fatal_err);" in cpp
+        assert "fatal_err = fatal_err + 1;" in cpp
 
     def test_same_file_module_only_var_recorded(self, tmp_path: Path) -> None:
         """Positive control: module present in same file resolves and exports ONLY var."""

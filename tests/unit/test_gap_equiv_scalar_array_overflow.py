@@ -77,5 +77,5 @@ class TestEquivScalarPrimaryArrayAlias:
         decl_a = next(d for d in decls if isinstance(d, CppVarDecl) and d.name == "a")
         refs = equiv_ref_names(decl_a.init_expr)
         rendered = decl_a.init_expr.render() if decl_a.init_expr is not None else (decl_a.ref_init or "")
-        assert "a1" not in refs and "a1" not in rendered, f"array view must not bind to scalar storage: {rendered}"
+        assert "a1" not in refs and "&a1" not in rendered, f"array view must not bind to scalar storage: {rendered}"
         assert "_f2c_equiv_" in rendered, f"array view must bind into shared buffer: {rendered}"

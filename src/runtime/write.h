@@ -8297,6 +8297,10 @@ inline long long io_item_length(const T& v) {
     return io_scalar_length<std::decay_t<T>>::value(v);
 }
 
+inline long long io_item_length(const fstrs_view& a) {
+    return static_cast<long long>(a.count()) * static_cast<long long>(a.len());
+}
+
 template<typename T, int D>
 inline long long io_item_length(const f2c::arr<T, D>& a) {
     if (a.capacity() == 0) return 0;

@@ -62,7 +62,7 @@ class TestPathACallArgClassification:
         assert arg.actual_rank == 0
         assert arg.actual_is_char_array is False
         assert arg.hidden_char_len_needed is True
-        assert "f2c_arg(scalar_char)" in cpp
+        assert "scalar_char.data()" in cpp
         assert "f2c::len<f2c_i4>(scalar_char)" in cpp
 
     def test_char_literal_is_scalar_char_with_hidden_len(self, tmp_path: Path):
@@ -93,7 +93,7 @@ class TestPathACallArgClassification:
         assert arg.actual_rank == 0
         assert arg.actual_is_char_array is False
         assert arg.hidden_char_len_needed is False
-        assert "f2c_arg(int_var)" in cpp
+        assert "&int_var" in cpp
 
     def test_int_literal_is_non_char_scalar(self, tmp_path: Path):
         arg, cpp = _compile_call_case(tmp_path, "1")

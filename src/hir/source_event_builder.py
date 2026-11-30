@@ -634,6 +634,19 @@ class _RecursiveEventScan:
 
         def append_text(line_text: str, line_number: int, origin: OriginID) -> None:
             assert self.epoch is not None
+            if not self.frames:
+                b = line_text.rstrip("\r\n")
+                s = b.lstrip()
+                if not s or (s[0] == "!" and not s.startswith("!$")) or (
+                    in_fixed and not prev_continued and b[:1] in ("c", "C", "*", "d", "D") and b[1:2] != "$"
+                ):
+                    record.events.append(SourceEvent(
+                        origin, self.arena.true(), self.epoch,
+                        SourceTextEvent((SourceToken(
+                            line_text, _origin(file_id, expansion, line_number, 1, len(line_text) + 1),
+                            self.epoch),)),
+                    ))
+                    return
             record.events.append(SourceEvent(
                 origin, active_guard(), self.epoch,
                 SourceTextEvent(_tokens(line_text, file_id, expansion,

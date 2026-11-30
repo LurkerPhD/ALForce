@@ -483,12 +483,16 @@ _NO_SHAPE = NoShape()
 
 def source_field(node: SourceNode, field_name: str) -> tuple[SourceSyntaxValue, ...]:
     """Return the items sequence for a named field on a SourceNode."""
+    for fld in node.fields:
+        fk = fld.field_key
+        if fk and fk[-1] == field_name:
+            return fld.items
     name_match: tuple[SourceSyntaxValue, ...] | None = None
     for fld in node.fields:
         fk = fld.field_key
         if fk:
             last = fk[-1]
-            if last == field_name or (type(last) is not str and str(last) == field_name):
+            if type(last) is not str and str(last) == field_name:
                 return fld.items
         if name_match is None and fld.name.value == field_name:
             name_match = fld.items

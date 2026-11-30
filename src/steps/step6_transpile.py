@@ -192,6 +192,7 @@ def _run_pipeline_and_report(work_dir: str, output_dir: str, parse_result: dict,
     ctx.tree_roots = [str(r) for r in (tree_roots or [])]
     if live_source_programs:
         ctx._live_source_programs = live_source_programs
+        ctx._prevalidated_source_programs.update(id(sp) for sp in live_source_programs.values())
     ctx.file_flags = {
         fi.get("id"): FileCompileFlags.from_dict(fi.get("flags", {}))
         for fi in parse_result.get("files", [])

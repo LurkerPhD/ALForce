@@ -347,6 +347,8 @@ class GuardArena:
                 return b
             if b == _TRUE or a == b:
                 return a
+        elif all(g == _TRUE for g in guards):
+            return _TRUE
         items: set[GuardID] = set()
         for guard in guards:
             if guard == _FALSE:
@@ -380,6 +382,8 @@ class GuardArena:
                 return b
             if b == _FALSE or a == b:
                 return a
+        elif all(g == _FALSE for g in guards):
+            return _FALSE
         items: set[GuardID] = set()
         for guard in guards:
             if guard == _TRUE:

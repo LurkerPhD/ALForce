@@ -3086,8 +3086,13 @@ def validate_source_program(
             program.diagnostics, program.guard_domain), program.normalization)
     if canonical_dag.macro_invocations != program.macro_invocations:
         raise ValueError("source syntax macro invocations differ from independent source provenance")
-    canonical_order = tuple(_tokens(canonical_dag.items))
-    canonical_token_ids = {id(token) for token in canonical_order}
+    skip_token_provenance = (
+        _verified_canonical_dag is canonical_dag
+        and not program.macro_epochs
+        and not program.macro_invocations
+    )
+    canonical_order = () if skip_token_provenance else tuple(_tokens(canonical_dag.items))
+    canonical_token_ids = set() if skip_token_provenance else {id(token) for token in canonical_order}
     canonical_tokens: frozenset[SourceToken] | None = None
     token_positions: dict[SourceToken, list[int]] | None = None
     origin_positions: dict[OriginID, list[int]] | None = None
@@ -3139,14 +3144,15 @@ def validate_source_program(
                 if item_type is SourceScalarValue or item_type is NoSourceValue:
                     continue
                 _validate_syntax_value(item, node_map, arena, node.source_guard)
-                for token in _field_source_tokens(item):
-                    if not origin_matches_epoch(token.origin, token.macro_epoch, token_epochs, coalesced_spans):
-                        raise ValueError("source syntax token epoch differs from its independent source provenance")
-                    if id(token) not in canonical_token_ids:
-                        if canonical_tokens is None:
-                            canonical_tokens = frozenset(canonical_order)
-                        if token not in canonical_tokens:
-                            raise ValueError("source syntax token differs from its independent normalized source")
+                if not skip_token_provenance:
+                    for token in _field_source_tokens(item):
+                        if not origin_matches_epoch(token.origin, token.macro_epoch, token_epochs, coalesced_spans):
+                            raise ValueError("source syntax token epoch differs from its independent source provenance")
+                        if id(token) not in canonical_token_ids:
+                            if canonical_tokens is None:
+                                canonical_tokens = frozenset(canonical_order)
+                            if token not in canonical_tokens:
+                                raise ValueError("source syntax token differs from its independent normalized source")
                 field_value_ids.extend(_source_field_identity_ids(item))
                 if (item_type is not SourceChild
                         and item_type is not SourceNameSyntax

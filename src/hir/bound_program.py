@@ -540,7 +540,12 @@ _IMMUTABLE_ATOMS: set[type] = {
 _FROZEN_DC_GETTERS: dict[type, tuple[Any, ...] | None] = {}
 
 
-def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
+def _verify_sealed_immutable(
+    value: Any,
+    verified_ids: set[int],
+    *,
+    trust_source_nodes: bool = False,
+) -> Any:
     """Verify *value* is recursively immutable without aliasing mutable state."""
     atoms = _IMMUTABLE_ATOMS
     bound_syntax_types = _BOUND_SYNTAX_TYPES
@@ -677,7 +682,8 @@ def _verify_sealed_immutable(value: Any, verified_ids: set[int]) -> Any:
                 syn_id = id(syn)
                 if syn_id not in verified_ids:
                     verified_add(syn_id)
-                    stack_append(syn.source)
+                    if not (trust_source_nodes and type(syn.source) is SourceNode):
+                        stack_append(syn.source)
             else:
                 stack_append(syn)
             if type(cur.source_guard) not in atoms:
@@ -829,7 +835,7 @@ def validate_and_seal(builder: Any) -> BoundProgram:
     """Verify recursive immutability of semantic artifacts, seal *builder*, and return BoundProgram."""
     verified_ids: set[int] = set()
     compilation_id = _verify_sealed_immutable(builder.compilation_id, verified_ids)
-    nodes = _verify_sealed_immutable(builder.bound_nodes(), verified_ids)
+    nodes = _verify_sealed_immutable(builder.bound_nodes(), verified_ids, trust_source_nodes=True)
     root_node_ids = _verify_sealed_immutable(builder.root_node_ids(), verified_ids)
     entities = _verify_sealed_immutable(builder.entities(), verified_ids)
     references = _verify_sealed_immutable(builder.references(), verified_ids)

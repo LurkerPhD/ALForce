@@ -16,10 +16,13 @@
 #include <cstddef>
 #include <cassert>
 #include <algorithm>
+#include <cstring>
+#include <functional>
 #include <new>        // for std::nothrow
 #include <initializer_list>
 #include <optional>
 #include <stdexcept>
+#include <vector>
 
 namespace f2c {
 
@@ -1433,13 +1436,43 @@ struct ptr_array {
             for (int i = 0; i < n; i++) _start[i * _stride] = il.begin()[i];
             return *this;
         }
-        template<typename V,
-                 std::enable_if_t<_ptr_has_to_arr_v<V>
-                                  && !std::is_same_v<std::decay_t<V>, slice_view>, int> = 0>
+        slice_view& operator=(const slice_view& src) {
+            return assign_elements(src.data(), src.size(), src._stride);
+        }
+        template<typename V, std::enable_if_t<_ptr_has_to_arr_v<V>, int> = 0>
         slice_view& operator=(const V& v) {
-            const auto av = v.to_arr();
-            const int n = static_cast<int>(av.capacity()) < _count ? static_cast<int>(av.capacity()) : _count;
-            for (int i = 0; i < n; ++i) _start[i * _stride] = static_cast<T>(av.flat_elem(i));
+            const auto& src = v.to_arr();
+            return assign_elements(src.data(), src.capacity(), src.elem_step());
+        }
+
+    private:
+        template<typename U>
+        slice_view& assign_elements(const U* src, int size, ptrdiff_t step) {
+            const int n = std::min(size, _count);
+            if (n <= 0) return *this;
+            // Views into the same storage can have different start pointers.
+            // Compare the byte spans of the elements actually read and written.
+            const T* dst_last = _start + static_cast<ptrdiff_t>(n - 1) * _stride;
+            const U* src_last = src + static_cast<ptrdiff_t>(n - 1) * step;
+            const std::less<const void*> before;
+            const bool overlaps = before(_stride < 0 ? dst_last : _start,
+                                         (step < 0 ? src : src_last) + 1)
+                               && before(step < 0 ? src_last : src,
+                                         (_stride < 0 ? _start : dst_last) + 1);
+            if (overlaps) {
+                if constexpr (std::is_same_v<T, U> && std::is_trivially_copyable_v<T>) {
+                    if (_stride == 1 && step == 1) {
+                        std::memmove(_start, src, static_cast<size_t>(n) * sizeof(T));
+                        return *this;
+                    }
+                }
+                std::vector<T> values;
+                values.reserve(n);
+                for (int i = 0; i < n; ++i) values.emplace_back(src[i * step]);
+                for (int i = 0; i < n; ++i) _start[i * _stride] = values[i];
+            } else {
+                for (int i = 0; i < n; ++i) _start[i * _stride] = static_cast<T>(src[i * step]);
+            }
             return *this;
         }
     };

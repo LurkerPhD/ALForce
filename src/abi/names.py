@@ -99,6 +99,11 @@ def default_logical_type_name(int_width: int) -> str:
     return f"f2c_l{int_width}"
 
 
+def array_extent_type_name(spec: str) -> str:
+    """C++ marker for compile-time array extents followed by lower bounds."""
+    return f"f2c::ext<{spec}>"
+
+
 def farrs_view_type_name(elem_name: str, spec: str) -> str:
     """C++ name for a statically-shaped NON-OWNING array view.
 
@@ -110,7 +115,7 @@ def farrs_view_type_name(elem_name: str, spec: str) -> str:
     """
     parts = [p.strip() for p in spec.split(",") if p.strip()]
     rank = len(parts) // 2
-    return f"f2c::array<{elem_name}, {rank}, f2c::ext<{spec}>>"
+    return f"f2c::array<{elem_name}, {rank}, {array_extent_type_name(spec)}>"
 
 
 def farrs_type_name(elem_name: str, spec: str) -> str:
@@ -130,7 +135,7 @@ def farrs_type_name(elem_name: str, spec: str) -> str:
     """
     parts = [p.strip() for p in spec.split(",") if p.strip()]
     rank = len(parts) // 2
-    return f"f2c::array<{elem_name}, {rank}, f2c::ext<{spec}>, f2c::own>"
+    return f"f2c::array<{elem_name}, {rank}, {array_extent_type_name(spec)}, f2c::own>"
 
 
 def char_array_elems_fn_name() -> str:

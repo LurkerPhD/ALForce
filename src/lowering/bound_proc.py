@@ -7,8 +7,8 @@ from collections.abc import Mapping
 from src.abi.calling import (ARRAY_RESULT_PARAM_NAME, hidden_len_param_name,
                              hidden_present_param_name, param_void_ptr_name,
                              result_var_name)
-from src.abi.names import (as_char_array_fn_name, default_int_type_name,
-                           poly_array_shaped_fn_name, poly_array_type_name,
+from src.abi.names import (array_extent_type_name, as_char_array_fn_name, default_int_type_name,
+                           farrs_view_type_name, poly_array_shaped_fn_name, poly_array_type_name,
                            proc_scope_type_name)
 from src.cpp_ir.cpp_types import CppFundamentalType, CppNamedType, CppPointerType, CppReferenceType, CppStringType, CppType
 from src.cpp_ir.emitter import emit_type
@@ -131,6 +131,35 @@ def _array_dimensions(
         extents.append(CppStaticCast(target_type='int', inner=extent))
         lower_bounds.append(CppStaticCast(target_type='int', inner=lower))
     return extents, lower_bounds
+
+
+def _static_dummy_view_spec(shape: ShapeSpec, guard: GuardID, arena: GuardArena) -> str | None:
+    """Project a proven explicit shape to the pointer-only runtime view."""
+    from src.lowering.bound_guards import guarded_case_value_or_none
+
+    extents: list[int] = []
+    lower_bounds: list[int] = []
+    count = 1
+    try:
+        if guarded_case_value_or_none(shape.form, guard, arena) is not ShapeForm.EXPLICIT_SHAPE:
+            return None
+        for dim in shape.dimensions:
+            lower = guarded_case_value_or_none(dim.lower_value, guard, arena)
+            upper = guarded_case_value_or_none(dim.upper_value, guard, arena)
+            if lower is None and not isinstance(dim.lower_expression, BoundExpression):
+                lower = 1
+            if lower is None or upper is None or not (-2**31 <= lower <= upper < 2**31):
+                return None
+            extent = upper - lower + 1
+            count *= extent
+            if count >= 2**31:
+                return None
+            extents.append(extent)
+            lower_bounds.append(lower)
+    except ValueError:
+        # A nonuniform or uncovered shape cannot be a template argument.
+        return None
+    return ", ".join(map(str, (*extents, *lower_bounds))) if extents else None
 
 
 def _array_arg(values: list[CppExpression]) -> CppExpression:
@@ -723,7 +752,11 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                             for c in shape.form.cases
                         )
                         desc_rank = 0 if is_assumed_rank else rank
-                        extents, lbs = _array_dimensions(program, shape, int_width, real_width)
+                        view_spec = (
+                            _static_dummy_view_spec(shape, guard, arena)
+                            if not desc and isinstance(cpp_type, CppFundamentalType) else None
+                        )
+                        extents, lbs = _array_dimensions(program, shape, int_width, real_width) if view_spec is None else ([], [])
                         if isinstance(cpp_type, CppStringType):
                             view = fstrs_view_type_name()
                             length = _char_length(case.value, name)
@@ -778,11 +811,17 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                 else:
                                     post_case.extend(rebase)
                         else:
-                            array_type = arr_type_name(elem, rank)
                             addr = CppStaticCast(target_type=f'{elem}*', inner=CppVariableRef(name=ptr))
+                            template_args = [elem, str(rank)]
+                            ctor_args: list[CppExpression] = [addr]
+                            if view_spec is not None:
+                                array_type = farrs_view_type_name(elem, view_spec)
+                                template_args.append(array_extent_type_name(view_spec))
+                            else:
+                                array_type = arr_type_name(elem, rank)
+                                ctor_args.extend((_array_arg(extents), _array_arg(lbs)))
                             init = CppTemplateInstantiation(template_name=ARR_TEMPLATE,
-                                    template_args=[elem, str(rank)],
-                                    ctor_args=[addr, _array_arg(extents), _array_arg(lbs)])
+                                    template_args=template_args, ctor_args=ctor_args)
                             entries.append((guard, CppNamedType(name=array_type), init, False))
                     else:
                         if is_proc_ptr_dummy:

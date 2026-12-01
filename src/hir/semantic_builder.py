@@ -2365,10 +2365,10 @@ class SemanticBuilder:
                 explicit_priv: set[str] = set()
                 for acc in self._accessibility_records.get(mod_scope, ()):
                     if not acc.names:
-                        default_private = acc.kind == "PRIVATE"
-                    elif acc.kind == "PUBLIC":
+                        default_private = acc.access == "PRIVATE"
+                    elif acc.access == "PUBLIC":
                         explicit_pub.update(acc.names)
-                    elif acc.kind == "PRIVATE":
+                    elif acc.access == "PRIVATE":
                         explicit_priv.update(acc.names)
 
                 rename_pairs = getattr(use_rec, "rename_pairs", ()) or ()

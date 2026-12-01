@@ -508,3 +508,27 @@ def test_auto_reference_preserves_lvalue_vs_rvalue() -> None:
         1,
     )
     assert lines == ["    auto &&rref = x;", "    auto &lref = y;"]
+
+
+def test_use_module_with_namelist_and_accessibility_does_not_crash(tmp_path: Path) -> None:
+    """USE of a module with PRIVATE/PUBLIC and NAMELIST reads ``acc.access`` without AttributeError."""
+    src = tmp_path / "mod_nml_acc.f90"
+    src.write_text(
+        """\
+module m_nml
+  private
+  integer :: x = 1
+  namelist /my_nml/ x
+  public :: x, my_nml
+end module m_nml
+
+subroutine read_nml()
+  use m_nml
+  x = x + 1
+end subroutine read_nml
+""",
+        encoding="utf-8",
+    )
+    ctx, res = _transpile_files([src])
+    assert res.ok, res.diagnostics.errors()
+    assert "using namespace f2c_mod::m_nml;" in ctx._emitted[str(src)]["cpp"]

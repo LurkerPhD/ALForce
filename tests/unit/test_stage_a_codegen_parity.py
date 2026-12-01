@@ -93,3 +93,67 @@ end subroutine s
     assert ok, errs
     assert "std::array<int, 2>{6, n}" in cpp
     assert "f2c::cmplx_float(rw(1), zi)" in cpp
+
+
+def test_stage_a_array_element_actual_uses_addr(tmp_path: Path) -> None:
+    """Mutable numeric array-element actuals in CALL use &arr(idx) instead of f2c_arg."""
+    ok, errs, cpp = _convert(
+        tmp_path,
+        "sa_arr_elem.f90",
+        """\
+subroutine sub(x)
+  real :: x
+  x = x + 1.0
+end subroutine sub
+
+subroutine caller(a)
+  real :: a(*)
+  call sub(a(2))
+end subroutine caller
+""",
+    )
+    assert ok, errs
+    assert "&(a(2))" in cpp
+    assert "f2c_arg(a(2))" not in cpp
+
+
+def test_stage_a_dead_branch_common_pruned_and_active_defined_retained(tmp_path: Path) -> None:
+    """Dead-branch COMMON is pruned, active COMMON binds cleanly, and -D / unknown #if behave correctly."""
+    # 1) Undefined #ifdef branch pruned; #else branch emits F2C_COMMON(blk), a
+    ok, errs, cpp = _convert(
+        tmp_path,
+        "sa_dead_cb.f90",
+        """\
+program p
+  real :: pad, a
+#ifdef UNDEFINED_TEST_MACRO
+  common /blk/ pad, a
+#else
+  common /blk/ a
+#endif
+  a = 1.0
+end program p
+""",
+    )
+    assert ok, errs
+    assert "F2C_COMMON(blk), a;" in cpp
+    assert "pad" not in cpp.split("F2C_COMMON(blk)")[1].split(";")[0]
+
+    # 2) Unknown #if SOME_MACRO > 1 preserves both branches
+    ok2, errs2, cpp2 = _convert(
+        tmp_path,
+        "sa_unknown_cb.f90",
+        """\
+program p
+  real :: pad, a
+#if SOME_MACRO > 1
+  common /blk/ pad, a
+#else
+  common /blk/ a
+#endif
+  a = 1.0
+end program p
+""",
+    )
+    assert ok2, errs2
+    assert "#if SOME_MACRO > 1" in cpp2

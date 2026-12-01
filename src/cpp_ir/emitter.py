@@ -507,8 +507,9 @@ def _emit_scalar_var_decl(stmt: CppVarDecl, prefix: str, cpp_type_str: str,
     if (isinstance(cpp_type, CppReferenceType)
             and is_auto_cpp_type(cpp_type.pointee_type)
             and stmt.init_expr is not None):
+        ref_op = "&&" if cpp_type.is_rvalue else "&"
         lines.append("    " * indent
-                     + f"auto &{stmt.name} = {stmt.init_expr.render(emit_type)};{comment}")
+                     + f"auto {ref_op}{stmt.name} = {stmt.init_expr.render(emit_type)};{comment}")
         return
     if stmt.init_expr is not None:
         from src.cpp_ir.expressions import CppFunctionCall

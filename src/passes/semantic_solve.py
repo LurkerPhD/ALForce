@@ -5472,9 +5472,15 @@ class SemanticSolvePass(Pass):
                                 )
                             )
                             return
-                        rhs_is_hollerith = (
-                            builder.has_source_node(val.node_id)
-                            and source_scalar_str(builder.source_node(val.node_id), "lit_type").strip().upper() == "HOLLERITH"
+                        _rhs_lit_t = (
+                            source_scalar_str(builder.source_node(val.node_id), "lit_type").strip().upper()
+                            if builder.has_source_node(val.node_id)
+                            else ""
+                        )
+                        rhs_is_hollerith = _rhs_lit_t == "HOLLERITH"
+                        rhs_is_char_lit_to_num = (
+                            _rhs_lit_t in ("CHARACTER", "STRING")
+                            and not str(scope_id.file_id.key[0]).lower().endswith((".f90", ".f95", ".f03", ".f08"))
                         )
                         left_solved = builder.solved_expr(tgt.node_id)
                         right_solved = builder.solved_expr(val.node_id)
@@ -5505,7 +5511,7 @@ class SemanticSolvePass(Pass):
                                         isinstance(left_type, IntrinsicTypeExpr)
                                         and isinstance(right_type, IntrinsicTypeExpr)
                                     ):
-                                        if rhs_is_hollerith and left_type.category in (
+                                        if (rhs_is_hollerith or rhs_is_char_lit_to_num) and left_type.category in (
                                             IntrinsicCategory.INTEGER,
                                             IntrinsicCategory.REAL,
                                             IntrinsicCategory.LOGICAL,
@@ -5551,7 +5557,7 @@ class SemanticSolvePass(Pass):
                                                    "incompatible assignment array ranks", guard=active, node_id=child_id)
                             return
                         elif isinstance(lt, IntrinsicTypeExpr) and isinstance(rt, IntrinsicTypeExpr):
-                            if rhs_is_hollerith and lt.category in (
+                            if (rhs_is_hollerith or rhs_is_char_lit_to_num) and lt.category in (
                                 IntrinsicCategory.INTEGER,
                                 IntrinsicCategory.REAL,
                                 IntrinsicCategory.LOGICAL,
@@ -6063,7 +6069,13 @@ class SemanticSolvePass(Pass):
                                     f"array dimension bound for '{arm.var_name}' must be scalar INTEGER",
                                     node_id=bound,
                                 )
-                if not arm.is_parameter and arm.initializer_node is not None:
+                if arm.initializer_node is not None and (
+                    not arm.is_parameter
+                    or (
+                        builder.has_source_node(arm.initializer_node)
+                        and source_scalar_str(builder.source_node(arm.initializer_node), "base_name").strip().upper() == "TRANSFER"
+                    )
+                ):
                     solve_expr_type(arm.initializer_node, arm.scope_id)
 
         for dt in builder.derived_types():

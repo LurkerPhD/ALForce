@@ -4339,7 +4339,10 @@ def _lower_pointer_assignment(
             return _with_lb_remaps([CppExprStmt(expr_obj=CppFunctionCall(
                 name=runtime_name("POLY_BIND_PTR"), args=pb_args, is_intrinsic=True,
             ))])
-        if val_tag == "ArrayRef":
+        if val_tag == "ArrayRef" or (
+            val_tag == "MemberArrayRef"
+            and not (isinstance(rhs, CppFunctionCall) and rhs.name == runtime_name("PART_REF"))
+        ):
             arr_parts = source_array_subscripts(val_syn)
             if arr_parts is not None:
                 specs = arr_parts[1]
@@ -4347,7 +4350,7 @@ def _lower_pointer_assignment(
                     s.is_range and s.lower_node is None and s.upper_node is None and s.step_node is None
                     for s in specs
                 )
-                if all_elided and isinstance(val_node.records, tuple):
+                if val_tag == "ArrayRef" and all_elided and isinstance(val_node.records, tuple):
                     ref_id = next((r for r in val_node.records if isinstance(r, ReferenceID)), None)
                     if ref_id is not None:
                         b_eid = guarded_case_value(program.reference(ref_id).targets, val_node.source_guard)
@@ -4358,7 +4361,7 @@ def _lower_pointer_assignment(
                         ))])
                 has_range = any(s.is_range for s in specs)
                 if has_range:
-                    if len(specs) == 1 and isinstance(val_node.records, tuple):
+                    if val_tag == "ArrayRef" and len(specs) == 1 and isinstance(val_node.records, tuple):
                         rhs_ref_id = next((r for r in val_node.records if isinstance(r, ReferenceID)), None)
                         if rhs_ref_id is not None:
                             rhs_eid = guarded_case_value(program.reference(rhs_ref_id).targets, val_node.source_guard)
@@ -5361,11 +5364,13 @@ def _lower_bound_stmt_body(
                         val_st = val_syn.node_id.structural_path
                         val_tag = str(val_st[1]) if len(val_st) > 1 else ""
                         val_lit_t = source_scalar_str(val_syn, "lit_type").strip().upper()
-                        if val_tag == "Literal" and val_lit_t == "HOLLERITH":
+                        if val_tag == "Literal" and val_lit_t in ("HOLLERITH", "CHARACTER", "STRING"):
                             from src.cpp_ir.emitter import emit_type
                             from src.lowering.bound_expr import lower_hollerith_expr
                             raw_hv = source_single_field(val_syn, "value")
-                            raw_hs = raw_hv.value if isinstance(raw_hv, SourceScalarValue) else ""
+                            raw_hs = raw_hv.value if isinstance(raw_hv, SourceScalarValue) and isinstance(raw_hv.value, str) else ""
+                            if val_lit_t != "HOLLERITH" and len(raw_hs) >= 2 and raw_hs[0] == raw_hs[-1] and raw_hs[0] in ("'", '"'):
+                                raw_hs = raw_hs[1:-1].replace(raw_hs[0] * 2, raw_hs[0])
                             tcpp = emit_type(type_expr_to_cpp(lt_a, int_width, real_width, program=program))
                             rhs = lower_hollerith_expr(raw_hs, tcpp)
                     def _expr_descriptor_flags(nid_d: NodeID) -> tuple[bool, bool]:

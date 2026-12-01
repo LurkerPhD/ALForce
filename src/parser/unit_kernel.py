@@ -2936,17 +2936,49 @@ class UnitKernel:
 
         if frame.phase is DeclarationPhase.WAIT_INIT:
             if frame.in_data_vals:
+                def _finish_inline_data() -> ContinueProductionEffect:
+                    if len(frame.data_values) > 1:
+                        init_val: SyntaxBuildValue | None = _node(
+                            SourceSyntaxClass.ARRAYCONSTRUCTOR,
+                            (
+                                SyntaxField("values", SyntaxSequence(frame.data_values)),
+                                SyntaxField("type_spec", SyntaxAbsent()),
+                            ),
+                            *frame.data_values,
+                        )
+                    elif len(frame.data_values) == 1:
+                        init_val = frame.data_values[0]
+                    else:
+                        init_val = frame.current_init
+                    return ContinueProductionEffect(frame.evolve(
+                        phase=DeclarationPhase.VAR_LIST,
+                        in_data_vals=False,
+                        current_init=init_val,
+                        data_values=(),
+                        data_repeat_count=None,
+                    ))
+
                 if (item.last_token is not None and item.last_token.kind is TokenKind.OPERATOR
-                        and item.last_token.value == "/" and frame.current_init is not None):
-                    return ContinueProductionEffect(frame.evolve(
-                        phase=DeclarationPhase.VAR_LIST, in_data_vals=False))
+                        and item.last_token.value == "/" and (frame.data_values or frame.current_init is not None)):
+                    return _finish_inline_data()
                 if item.last_return is not None and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY:
+                    ev = cast(SyntaxBuildValue, item.last_return.value)
+                    if frame.data_repeat_count is not None:
+                        expanded = _expand_data_repeat(frame.data_repeat_count, ev)
+                        return ContinueProductionEffect(frame.evolve(
+                            data_values=(*frame.data_values, *expanded),
+                            data_repeat_count=None,
+                        ))
+                    if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "*":
+                        return ContinueProductionEffect(frame.evolve(data_repeat_count=ev))
                     return ContinueProductionEffect(frame.evolve(
-                        current_init=cast(SyntaxBuildValue, item.last_return.value)))
+                        data_values=(*frame.data_values, ev),
+                    ))
                 if obs is None or obs.kind in (TokenKind.EOL, TokenKind.EOF) or (
                         obs.kind is TokenKind.DELIMITER and obs.value == ";"):
-                    return ContinueProductionEffect(frame.evolve(
-                        phase=DeclarationPhase.VAR_LIST, in_data_vals=False))
+                    return _finish_inline_data()
+                if obs.kind is TokenKind.OPERATOR and obs.value == "*":
+                    return ReadTokenEffect(consume=True)
                 if obs.kind is TokenKind.OPERATOR and obs.value == "/":
                     return ReadTokenEffect(consume=True)
                 if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ",":

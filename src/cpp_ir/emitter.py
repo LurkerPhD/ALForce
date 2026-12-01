@@ -688,6 +688,9 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int) -> None:
         return
 
     # ── External (file) WRITE ──
+    fmt_decl: List[str] = []
+    if stmt.fmt_expr is not None and stmt.fmt_expr_is_char and stmt.fmt_expr_is_array:
+        fmt_decl, fmt = _bind_format_expr(stmt.fmt_expr, fmt, is_char=True, is_array=True)
     chain = _write_chain_str(stmt, unit, fmt)
 
     item_renders = [_render_write_item(item, emit_type, stmt.unformatted,
@@ -702,16 +705,25 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int) -> None:
     # falls back to the full chain below, and the runtime overload re-verifies
     # internally (falls back on $ suppression, first write, unformatted, etc).
     if (_is_literal_direct_write(stmt) and not item_renders
-            and not stmt.err_label and not stmt.end_label):
+            and not stmt.err_label and not stmt.end_label and not fmt_decl):
         lines.append(ind + f"{_RN('write')}({unit}, {fmt}, f2c::literal);")
         return
 
-    if stmt.err_label or stmt.end_label:
-        _emit_write_label_handling(stmt, chain, item_renders, lines, ind)
-    elif item_renders:
-        lines.append(ind + f"{chain}, {', '.join(item_renders)};")
+    if fmt_decl:
+        lines.append(ind + "{")
+        for dl in fmt_decl:
+            lines.append(ind + "    " + dl)
+        inner_ind = ind + "    "
     else:
-        lines.append(ind + f"{chain};")
+        inner_ind = ind
+    if stmt.err_label or stmt.end_label:
+        _emit_write_label_handling(stmt, chain, item_renders, lines, inner_ind)
+    elif item_renders:
+        lines.append(inner_ind + f"{chain}, {', '.join(item_renders)};")
+    else:
+        lines.append(inner_ind + f"{chain};")
+    if fmt_decl:
+        lines.append(ind + "}")
 
 
 def _render_write_item(item: CppExpression, emit_type: Callable[[CppType], str],

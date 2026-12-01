@@ -706,7 +706,7 @@ def source_substring_parts(
         ).strip() or None
         if base_name is None:
             return None
-        idx_field = source_field(node, "indices")
+        idx_field = source_field(node, "subscripts") or source_field(node, "indices")
         idx_items = (
             idx_field[0].items
             if (len(idx_field) == 1 and isinstance(idx_field[0], SourceSequenceValue))

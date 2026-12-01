@@ -170,10 +170,10 @@ def _type_key_from_expr_type(
     if type_expr.category is IntrinsicCategory.INTEGER:
         return "int"
     if type_expr.category is IntrinsicCategory.REAL:
-        w = kw if kw is not None else real_width
+        w = max(4, kw) if kw is not None else real_width
         return default_real_type_name(w)
     if type_expr.category is IntrinsicCategory.COMPLEX:
-        w = kw if kw is not None else real_width
+        w = max(4, kw) if kw is not None else real_width
         return complex_ctor_name(w)
     if type_expr.category is IntrinsicCategory.CHARACTER:
         return "char"
@@ -330,7 +330,7 @@ def lower_scalar_const_value(
             return lower_hollerith_expr(val, tcpp)
         quoted = "'" + val.replace("'", "''") + "'"
         return _lower_literal_node(quoted, "CHARACTER", kw, real_width)
-    w = kw if kw is not None else real_width
+    w = max(4, kw) if kw is not None else real_width
 
     def _fmt_cx_part(x: float) -> str:
         s = repr(float(x))
@@ -808,6 +808,15 @@ def lower_bound_expr(
                     is_intrinsic=True,
                 )
             else:
+                if op in (".AND.", ".OR.") and expr_rank_in_domain(program, node_id) == 0:
+                    def _as_bool_sc(e: CppExpression) -> CppExpression:
+                        if isinstance(e, CppLiteral) and e.value in ("true", "false"):
+                            return e
+                        if isinstance(e, CppBinaryOp) and e.op.strip() in ("==", "!=", "<", "<=", ">", ">=", "&&", "||"):
+                            return e
+                        return CppStaticCast(target_type="bool", inner=e)
+                    left = _as_bool_sc(left)
+                    right = _as_bool_sc(right)
                 res_b = CppBinaryOp(left=left, op=_BINARY_OP_MAP[op], right=right)
         if op in ("+", "-", "*", "/") and expr_rank_in_domain(program, node_id) == 0:
             res_b_t = expr_type_in_domain(program, node_id)
@@ -1959,8 +1968,16 @@ def lower_bound_expr(
             elif has_kind_sel:
                 w = res_kw if res_kw is not None else real_width
             else:
-                a0_kw = _explicit_kind_width(arg_types[0]) if arg_types else None
-                w = a0_kw if a0_kw is not None else (res_kw if res_kw is not None else real_width)
+                a0_kw = (
+                    _explicit_kind_width(arg_types[0])
+                    if (
+                        arg_types
+                        and isinstance(arg_types[0], IntrinsicTypeExpr)
+                        and arg_types[0].category is not IntrinsicCategory.COMPLEX
+                    )
+                    else None
+                )
+                w = a0_kw if a0_kw is not None else real_width
             res_fn: CppExpression = CppFunctionCall(
                 name=complex_ctor_for_kind(w),
                 args=lowered_args,

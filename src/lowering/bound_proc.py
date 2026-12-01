@@ -984,8 +984,49 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                         inner=CppVariableRef(name=ptr),
                                     ),
                                 )
-                            bind_type = (cpp_type if slot.intent is IntentMode.IN and not slot.optional and not guard_loc_dummy
-                                         else CppReferenceType(pointee_type=cpp_type))
+                            is_target_passed_dummy = False
+                            if not slot.optional and not guard_loc_dummy and not (slot_role is not None and slot_role.target):
+                                from src.hir.semantic_plans import CallPlan as _CP_tgt
+                                from src.hir.semantic_values import EntityID as _EID_tgt, NodeID as _NID_tgt, ReferenceID as _RID_tgt
+                                for _, _op_tgt in program.operations:
+                                    if not isinstance(_op_tgt, _CP_tgt):
+                                        continue
+                                    for _ag_tgt in _op_tgt.argument_slots:
+                                        for _ac_tgt in _ag_tgt.cases:
+                                            _ab_t = _ac_tgt.value.actual_binding
+                                            _dummy_t = _ab_t.dummy_entity
+                                            if not isinstance(_dummy_t, _EID_tgt) or not program.has_entity(_dummy_t):
+                                                continue
+                                            _fd_t = program.entity(_dummy_t).declarations
+                                            if not _fd_t or not any(_rc.value.target for _rc in _fd_t[0].role.cases):
+                                                continue
+                                            _act_t = _ab_t.actual
+                                            if isinstance(_act_t, _RID_tgt):
+                                                if any(tc.value == slot.dummy_entity for tc in program.reference(_act_t).targets.cases):
+                                                    is_target_passed_dummy = True
+                                                    break
+                                            elif isinstance(_act_t, _NID_tgt):
+                                                _bn_t = program.node(_act_t)
+                                                if isinstance(_bn_t.records, tuple) and any(
+                                                    isinstance(_r_t, _RID_tgt)
+                                                    and any(tc.value == slot.dummy_entity for tc in program.reference(_r_t).targets.cases)
+                                                    for _r_t in _bn_t.records
+                                                ):
+                                                    is_target_passed_dummy = True
+                                                    break
+                                        if is_target_passed_dummy:
+                                            break
+                                    if is_target_passed_dummy:
+                                        break
+                            bind_type = (
+                                cpp_type
+                                if slot.intent is IntentMode.IN
+                                and not slot.optional
+                                and not guard_loc_dummy
+                                and not is_target_passed_dummy
+                                and not (slot_role is not None and slot_role.target)
+                                else CppReferenceType(pointee_type=cpp_type)
+                            )
                             entries.append((guard, bind_type, init, False))
                     post_cases.append((guard, post_case))
                     if not (is_dyn_dummy or is_poly_case) and slot_role is not None and slot.intent is IntentMode.OUT:
@@ -1344,11 +1385,20 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
         execution.append(CppReturn(value=return_name, value_expr=CppVariableRef(name=return_name)))
     elif active_plan.alternate_return_count:
         execution.append(CppReturn(value_expr=CppLiteral(value='0', lit_type='INTEGER')))
+    from src.lowering.bound_stmt import _is_entity_saved_at_guard
+    saved_assign_vars: set[str] = {
+        program.single_name_for(ent_a.entity_id).emitted_name
+        for ent_a in program.entities
+        if ent_a.entity_id.scope == active_plan.owner
+        and program.single_name_for(ent_a.entity_id).emitted_name in state.assign_labels
+        and _is_entity_saved_at_guard(program, arena, ent_a.entity_id, active_plan.guard)
+    }
     assign_decls: list[CppStatement] = [
         CppVarDecl(
             name=f"_f2c_assign_{vname}",
             type=CppFundamentalType(default_int_type_name(int_width), int_width),
             init_expr=CppLiteral(value="0", lit_type="INTEGER"),
+            is_static=(vname in saved_assign_vars),
         )
         for vname in sorted(state.assign_labels)
     ]

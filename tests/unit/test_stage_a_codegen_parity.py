@@ -112,9 +112,27 @@ end subroutine convert
         real_width=8,
     )
     assert ok, errs
-    assert "f2c_c16(scalar)" in cpp
-    assert "f2c_c16(_f2c_ea0.flat_elem(_f2c_ei))" in cpp
-    assert "f2c_c16(widened)" in cpp
+    assert "f2c::cmplx_double(scalar)" in cpp
+    assert "f2c::cmplx_double(_f2c_ea0.flat_elem(_f2c_ei))" in cpp
+    assert "f2c::cmplx_double(widened)" in cpp
+
+
+def test_elemental_two_arg_cmplx_kind8_uses_cmplx_double(tmp_path: Path) -> None:
+    ok, errs, cpp = _convert(
+        tmp_path,
+        "elemental_cmplx_kind8.f90",
+        """\
+subroutine s(r1, r2, z)
+  real(4) :: r1(2), r2(2)
+  complex(8) :: z(2)
+  z = cmplx(r1, r2, kind=8)
+end subroutine s
+""",
+        int_width=4,
+        real_width=4,
+    )
+    assert ok, errs
+    assert "f2c::cmplx_double(" in cpp
 
 
 def test_stage_a_array_element_actual_uses_addr(tmp_path: Path) -> None:

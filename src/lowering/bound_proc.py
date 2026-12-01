@@ -1352,11 +1352,18 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
         )
         for vname in sorted(state.assign_labels)
     ]
+    if result_post_slot_stmts and all(isinstance(s, (CppVarDecl, CppExprStmt)) for s in spec):
+        static_spec = [s for s in spec if isinstance(s, CppVarDecl) and s.is_static and s.init_expr is not None]
+        static_spec_ids = {id(s) for s in static_spec}
+        non_static_spec = [s for s in spec if id(s) not in static_spec_ids]
+    else:
+        static_spec = []
+        non_static_spec = list(spec)
     return CppFunction(name=active_plan.fixed_abi_name if is_bind_c else unit_name,
                        module_name=active_plan.module_name,
                        return_type=return_type, guarded_return_type=guarded_return_type, params=params,
                        body=[*assign_decls, *scalar_bindings, *array_bindings, *result_bindings,
-                             *result_post_slot_stmts, *spec, *implicit, *proc_data_stmts, *stmt_funcs, *execution], early_decls=early,
+                             *static_spec, *result_post_slot_stmts, *non_static_spec, *implicit, *proc_data_stmts, *stmt_funcs, *execution], early_decls=early,
                        is_program=False, is_bind_c=is_bind_c,
                        source_file=source_path, source_unit=unit_name)
 

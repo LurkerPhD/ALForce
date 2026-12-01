@@ -2822,10 +2822,17 @@ def _lower_elemental_loop_call(
                 )
                 init_sc = val_expr
             elif is_char_scalar and not active.actual_is_definable:
+                cv_arg = (
+                    val_expr.args[0]
+                    if isinstance(val_expr, CppFunctionCall)
+                    and val_expr.name == target_object_fn_name()
+                    and len(val_expr.args) == 1
+                    else val_expr
+                )
                 sc_t = CppNamedType(name=fstring_dyn_type_name())
                 init_sc = CppFunctionCall(
                     name=fstring_dyn_type_name(),
-                    args=[CppFunctionCall(name=char_value_fn_name(), args=[val_expr])],
+                    args=[CppFunctionCall(name=char_value_fn_name(), args=[cv_arg])],
                 )
             elif is_scalar_desc_to_non_desc:
                 # Keep the scalar descriptor (scalar_ptr/scalar_alloc) un-dereferenced so
@@ -3487,10 +3494,18 @@ def lower_bound_user_func_call(
             if is_char
             else cpp_type_hint
         )
+        from src.abi.names import target_object_fn_name as _tofn_sp_3500
+        cv_inner = (
+            inner.args[0]
+            if isinstance(inner, CppFunctionCall)
+            and inner.name == _tofn_sp_3500()
+            and len(inner.args) == 1
+            else inner
+        )
         init_v: CppExpression = (
             CppFunctionCall(
                 name=fstring_dyn_type_name(),
-                args=[CppFunctionCall(name=char_value_fn_name(), args=[inner])],
+                args=[CppFunctionCall(name=char_value_fn_name(), args=[cv_inner])],
             )
             if is_char
             else inner

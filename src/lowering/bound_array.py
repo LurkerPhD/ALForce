@@ -1035,6 +1035,8 @@ def lower_array_ref_or_call(
         _pa_decls = program.entity(arr_eid).declarations
         _pa_shp = guarded_case_value_or_none(_pa_decls[0].shape, program.node(node_id).source_guard) if _pa_decls else None
         _pa_role = guarded_case_value_or_none(_pa_decls[0].role, program.node(node_id).source_guard) if _pa_decls else None
+        _pa_type = guarded_case_value_or_none(_pa_decls[0].type, program.node(node_id).source_guard) if _pa_decls else None
+        _pa_is_poly = isinstance(_pa_type, DerivedTypeExpr) and _pa_type.polymorphic
         if (
             _pa_role is not None
             and _pa_role.pointer
@@ -1042,6 +1044,17 @@ def lower_array_ref_or_call(
             and len(_pa_shp.dimensions) == 1
         ):
             s0 = slices[0]
+            if _pa_is_poly:
+                if not s0.lo and not s0.hi and s0.step is None:
+                    return CppMethodCall(target=base_ref, method="slice", args=[CppLiteral(value="{}")])
+                lo_s = s0.lo or "1"
+                if s0.hi:
+                    parts = [lo_s, s0.hi] + ([s0.step] if s0.step is not None else [])
+                    return CppMethodCall(
+                        target=base_ref, method="slice",
+                        args=[CppLiteral(value=f"{{{', '.join(parts)}}}")],
+                    )
+                return CppMethodCall(target=base_ref, method="slice", args=[CppLiteral(value="{}")])
             bounds: list[CppExpression] = [
                 CppLiteral(value=bound, lit_type="INTEGER")
                 if bound else CppLiteral(value="std::nullopt")

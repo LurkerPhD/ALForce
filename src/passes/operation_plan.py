@@ -2783,6 +2783,7 @@ class OperationPlanPass(Pass):
                     "READ": IODirection.READ,
                     "WRITE": IODirection.WRITE,
                     "PRINT": IODirection.WRITE,
+                    "TYPE": IODirection.WRITE,
                     "OPEN": IODirection.OPEN,
                     "CLOSE": IODirection.CLOSE,
                     "INQUIRE": IODirection.INQUIRE,
@@ -2802,7 +2803,7 @@ class OperationPlanPass(Pass):
                     continue
 
                 unit_f = source_single_field(stmt, "unit")
-                if io_type == "PRINT":
+                if io_type in ("PRINT", "TYPE"):
                     unit_spec = "*"
                 elif isinstance(unit_f, SourceScalarValue) and isinstance(unit_f.value, int) and not isinstance(unit_f.value, bool):
                     unit_spec = str(unit_f.value)
@@ -3041,7 +3042,7 @@ class OperationPlanPass(Pass):
                     or bool(source_scalar_str(stmt, "pos", "").strip())
                 )
                 if (
-                    io_type in ("WRITE", "PRINT", "READ")
+                    io_type in ("WRITE", "PRINT", "TYPE", "READ")
                     and not nml_group
                     and not err_lbl_io
                     and not end_lbl_io

@@ -1078,7 +1078,7 @@ def _lower_declaration(
                                 csyn = program.node(cur_pc.node_id).syntax.source
                                 csp = csyn.node_id.structural_path
                                 ctag = str(csp[1]) if len(csp) > 1 else ""
-                                if ctag in ("ArrayConstructor", "ImpliedDo"):
+                                if ctag == "ImpliedDo":
                                     use_source_init_param = True
                                     break
                                 for fld_pc in csyn.fields:
@@ -5756,7 +5756,7 @@ def _lower_bound_stmt_body(
                 ).render()
             if isinstance(uf, SourceScalarValue) and isinstance(uf.value, int) and not isinstance(uf.value, bool):
                 return str(uf.value)
-            ru = "*" if io_type == "PRINT" else source_scalar_str(syntax, "unit", "").strip()
+            ru = "*" if io_type in ("PRINT", "TYPE") else source_scalar_str(syntax, "unit", "").strip()
             if ru in ("", "*") and io_type in ("REWIND", "BACKSPACE", "ENDFILE", "FLUSH"):
                 io_items_raw = [it for it in source_field(syntax, "io_list") if isinstance(it, SourceChild)]
                 if io_items_raw:
@@ -6113,7 +6113,7 @@ def _lower_bound_stmt_body(
                 )
                 ifile_t = expr_type_in_domain(program, ifile_f.node_id)
                 if isinstance(ifile_t, IntrinsicTypeExpr) and ifile_t.category is IntrinsicCategory.CHARACTER:
-                    if io_type in ("WRITE", "PRINT"):
+                    if io_type in ("WRITE", "PRINT", "TYPE"):
                         ifile_e = _as_elem_substr_view(ifile_e, int_width, real_width)
                     if isinstance(ifile_e, CppSubstringRef):
                         if io_type == "READ":

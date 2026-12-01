@@ -757,7 +757,7 @@ def _looks_like_assignment_stmt(cursor: BranchCursor) -> bool:
                     expect_op_or_member = False
                     pos += 1
                     continue
-                if tok.kind is TokenKind.OPERATOR and tok.value in ("%", "."):
+                if tok.kind in (TokenKind.DELIMITER, TokenKind.OPERATOR) and tok.value in ("%", "."):
                     expect_op_or_member = False
                     pos += 1
                     continue
@@ -799,7 +799,7 @@ def _looks_like_assignment_stmt(cursor: BranchCursor) -> bool:
                 expect_op_or_member = False
                 _, cur = cur.advance()
                 continue
-            if tok.kind is TokenKind.OPERATOR and tok.value in ("%", "."):
+            if tok.kind in (TokenKind.DELIMITER, TokenKind.OPERATOR) and tok.value in ("%", "."):
                 expect_op_or_member = False
                 _, cur = cur.advance()
                 continue
@@ -1766,6 +1766,18 @@ class StatementKernel:
                         frame.evolve(phase=SimpleStatementPhase.AFTER_ASSIGN_LHS),
                         obs, CallSiteID.ASSIGN_LHS, stop_at_logical=False, min_precedence=2,
                     )
+                if word == "END":
+                    _, nxt_cur = item.cursor.advance()
+                    nxt_tok = nxt_cur.peek()
+                    if (nxt_tok is not None and not isinstance(nxt_tok, CanonicalTokenChoice)
+                            and nxt_tok.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+                            and nxt_tok.value.upper() == "FILE"):
+                        ident = machine.child_identity(
+                            item, ProductionID.PARSE_IO_STMT, CallSiteID.STMT_BODY_CHILD, obs)
+                        io_child = IoStmtFrame(
+                            ident, IoStmtPhase.ENTER, stmt_label=frame.stmt_label)
+                        return CallProductionEffect(
+                            io_child, ident.return_port, frame.evolve(phase=SimpleStatementPhase.RETURN))
                 bkind = _boundary_for_keyword(word)
                 if bkind is not None:
                     return _boundary_result(bkind, frame.stmt_label)
@@ -4666,17 +4678,23 @@ class StatementKernel:
         if frame.phase is IoStmtPhase.ENTER:
             if obs is not None and obs.kind is TokenKind.KEYWORD and not frame.io_type:
                 io_t = obs.value.upper()
-                if io_t in ("PRINT", "WRITE", "READ"):
+                if io_t in ("PRINT", "TYPE", "WRITE", "READ"):
                     fast_io = self._try_parse_io_fast(item.cursor, io_t, frame.identity, stmt_label=frame.stmt_label)
                     if fast_io is not None:
                         ionode, after_io = fast_io
                         return _stmt_result(ionode, cursor=after_io)
                 _, after_kw = item.cursor.advance()
                 nxt = after_kw.peek()
+                if (io_t == "END" and isinstance(nxt, ReadToken)
+                        and nxt.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+                        and nxt.value.upper() == "FILE"):
+                    io_t = "ENDFILE"
+                    _, after_kw = after_kw.advance()
+                    nxt = after_kw.peek()
                 if io_t == "FORMAT":
                     return ContinueProductionEffect(
                         frame.evolve(phase=IoStmtPhase.FORMAT_BODY, io_type=io_t), cursor=after_kw)
-                if io_t == "PRINT":
+                if io_t in ("PRINT", "TYPE"):
                     return ContinueProductionEffect(
                         frame.evolve(phase=IoStmtPhase.PRINT_FMT, io_type=io_t), cursor=after_kw)
                 if isinstance(nxt, ReadToken) and nxt.kind is TokenKind.DELIMITER and nxt.value == "(":
@@ -4704,7 +4722,7 @@ class StatementKernel:
                 return ReadTokenEffect(consume=True)
             if frame.io_type == "FORMAT":
                 return ContinueProductionEffect(frame.evolve(phase=IoStmtPhase.FORMAT_BODY))
-            if frame.io_type == "PRINT":
+            if frame.io_type in ("PRINT", "TYPE"):
                 return ContinueProductionEffect(frame.evolve(phase=IoStmtPhase.PRINT_FMT))
             if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
                 return ContinueProductionEffect(frame.evolve(phase=IoStmtPhase.SPEC_LIST))
@@ -5099,7 +5117,7 @@ class StatementKernel:
         if cur.returns is None:
             inp = cur.current.input
             pos = cur.current.position
-            if io_t == "PRINT":
+            if io_t in ("PRINT", "TYPE"):
                 pf_tok = _peek_raw_at(inp, pos + 1)
                 if pf_tok is None or type(pf_tok) is CanonicalTokenChoice:
                     return None
@@ -5139,7 +5157,7 @@ class StatementKernel:
                                 return cls._build_io_node(spec_f.evolve(io_list=io_items)), after_list
             return None
         _, after_kw = cur.advance()
-        if io_t == "PRINT":
+        if io_t in ("PRINT", "TYPE"):
             pf_tok = after_kw.peek()
             if not isinstance(pf_tok, ReadToken):
                 return None

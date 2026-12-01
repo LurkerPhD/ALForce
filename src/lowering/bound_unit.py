@@ -1099,24 +1099,30 @@ def lower_bound_program(
                                     s_txt = init_expr.render()
                                     init_expr = CppLiteral(value="{" + ", ".join([s_txt] * dim_cnt) + "}")
                         else:
-                            in2_src = program.node(init_nid).syntax.source
-                            in2_tag = str(in2_src.node_id.structural_path[1]) if len(in2_src.node_id.structural_path) > 1 else ""
-                            if in2_tag == "ArrayConstructor":
-                                from src.lowering.bound_array import lower_array_constructor
+                            from src.hir.semantic_values import ConstArrayValue
+                            if isinstance(cval, ConstArrayValue):
+                                from src.lowering.bound_stmt import _const_value_to_cpp
 
-                                init_expr = lower_array_constructor(
-                                    program,
-                                    init_nid,
-                                    in2_src,
-                                    int_width,
-                                    real_width,
-                                    lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv),
-                                    elem_type_override=comp_t,
-                                )
+                                init_expr = _const_value_to_cpp(cval, comp_t, int_width, real_width, program=program)
                             else:
-                                init_expr = lower_bound_expr(
-                                    program, init_nid, int_width, real_width
-                                )
+                                in2_src = program.node(init_nid).syntax.source
+                                in2_tag = str(in2_src.node_id.structural_path[1]) if len(in2_src.node_id.structural_path) > 1 else ""
+                                if in2_tag == "ArrayConstructor":
+                                    from src.lowering.bound_array import lower_array_constructor
+
+                                    init_expr = lower_array_constructor(
+                                        program,
+                                        init_nid,
+                                        in2_src,
+                                        int_width,
+                                        real_width,
+                                        lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv),
+                                        elem_type_override=comp_t,
+                                    )
+                                else:
+                                    init_expr = lower_bound_expr(
+                                        program, init_nid, int_width, real_width
+                                    )
                 cpp_members.append(
                     CppStructMember(
                         name=comp_name,

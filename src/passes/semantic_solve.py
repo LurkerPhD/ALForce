@@ -3686,7 +3686,7 @@ class SemanticSolvePass(Pass):
                                             break
                 if not is_assumed_rank_arg:
                     const_val = arg_map_r[rk_nid]
-            elif (res_rank == 0 and fn_name != "PRESENT"
+            elif ((res_rank == 0 or fn_name == "TRANSFER") and fn_name != "PRESENT"
                   and fn_name != "REDUCE"
                   and fn_name not in _NON_FOLDED_ARRAY_INTRINSICS
                   and not _subtree_has_call(node_id, "C_SIZEOF")

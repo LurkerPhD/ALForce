@@ -915,8 +915,19 @@ class UnitKernel:
                             return ContinueProductionEffect(frame.evolve(
                                 phase=UnitPhase.NAME, unit_kind="MODULE_PROCEDURE",
                                 is_module_proc=True, header_line=nxt_tok.line, header_col=nxt_tok.col))
-                        if nu in ("SUBROUTINE", "FUNCTION", *_UNIT_PREFIX_WORDS):
+                        if nu in ("SUBROUTINE", "FUNCTION"):
                             return ContinueProductionEffect(frame.evolve(is_module_proc=True)) if not frame.is_module_proc else ReadTokenEffect(consume=True)
+                        if nu in _UNIT_PREFIX_WORDS:
+                            _, after_nxt = nxt_cur.advance()
+                            t_after = after_nxt.peek()
+                            is_mod_name = (
+                                t_after is None
+                                or (not isinstance(t_after, CanonicalTokenChoice)
+                                    and (t_after.kind in (TokenKind.EOL, TokenKind.EOF)
+                                         or (t_after.kind is TokenKind.DELIMITER and t_after.value == ";")))
+                            )
+                            if not is_mod_name:
+                                return ContinueProductionEffect(frame.evolve(is_module_proc=True)) if not frame.is_module_proc else ReadTokenEffect(consume=True)
                 if word == "SUBMODULE":
                     return ContinueProductionEffect(frame.evolve(
                         phase=UnitPhase.SUBMODULE_PARENT, unit_kind="SUBMODULE", header_line=obs.line, header_col=obs.col))
@@ -2390,7 +2401,7 @@ class UnitKernel:
             if (frame.var_type == "RECORD" and item.last_token is not None
                     and item.last_token.kind is TokenKind.OPERATOR and item.last_token.value == "/"
                     and obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)):
-                return ContinueProductionEffect(frame.evolve(var_type=obs.value, attr_stage="RECORD_NAME"))
+                return ContinueProductionEffect(frame.evolve(var_type=f"TYPE({obs.value})", attr_stage="RECORD_NAME"))
             if frame.attr_stage == "RECORD_NAME":
                 if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                     return ReadTokenEffect(consume=True)
@@ -3678,7 +3689,7 @@ class UnitKernel:
                 return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.SKIP_LINE))
             if obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER):
                 wu = obs.value.upper()
-                if wu in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "TYPE", "CLASS", "PROCEDURE"):
+                if wu in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "TYPE", "CLASS", "PROCEDURE", "RECORD"):
                     return ContinueProductionEffect(frame.evolve(
                         phase=TypeDeclPhase.MEMBER_TYPE,
                         cur_var_type=("DOUBLE PRECISION" if wu == "DOUBLE" else wu),
@@ -3709,7 +3720,7 @@ class UnitKernel:
                 if (
                     (_mobs_u == frame.cur_var_type
                      and _mobs_u in ("INTEGER", "REAL", "COMPLEX", "LOGICAL", "CHARACTER",
-                                     "TYPE", "CLASS", "PROCEDURE")
+                                     "TYPE", "CLASS", "PROCEDURE", "RECORD")
                      and _mlast_kw != _mobs_u)
                     or (frame.cur_var_type == "DOUBLE PRECISION"
                         and _mobs_u in ("DOUBLE", "PRECISION")
@@ -3727,6 +3738,8 @@ class UnitKernel:
                         CharacterLengthFrame(ident, CharacterLengthPhase.ENTER),
                         ident.return_port, frame.evolve(phase=TypeDeclPhase.MEMBER_KIND))
                 return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.MEMBER_KIND))
+            if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "/" and frame.cur_var_type == "RECORD":
+                return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.MEMBER_WAIT_DERIVED))
             if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
                 if frame.cur_var_type in ("TYPE", "CLASS", "PROCEDURE"):
                     return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.MEMBER_WAIT_DERIVED))
@@ -3765,9 +3778,14 @@ class UnitKernel:
         if frame.phase is TypeDeclPhase.MEMBER_WAIT_DERIVED:
             if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
                 return ReadTokenEffect(consume=True)
+            if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "/":
+                if frame.cur_var_type == "RECORD":
+                    return ReadTokenEffect(consume=True)
+                _, after_slash = item.cursor.advance()
+                return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.MEMBER_ATTRS), cursor=after_slash)
             if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                if frame.cur_var_type in ("TYPE", "CLASS", "PROCEDURE"):
-                    new_vt = f"TYPE({obs.value})" if frame.cur_var_type in ("TYPE", "CLASS") else f"PROCEDURE({obs.value})"
+                if frame.cur_var_type in ("TYPE", "CLASS", "PROCEDURE", "RECORD"):
+                    new_vt = f"TYPE({obs.value})" if frame.cur_var_type in ("TYPE", "CLASS", "RECORD") else f"PROCEDURE({obs.value})"
                     return ContinueProductionEffect(frame.evolve(
                         cur_var_type=new_vt,
                         cur_attrs=((*frame.cur_attrs, "POLYMORPHIC") if frame.cur_var_type == "CLASS" else frame.cur_attrs),

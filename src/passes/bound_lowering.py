@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from pathlib import Path
-
 from src.abi.target import AbiTarget, DEFAULT_TARGET
 from src.hir.bound_program import BoundProgram
 from src.lowering.bound_context import EmissionContext, TemporaryAllocator
@@ -26,9 +23,6 @@ class BoundLoweringPass(Pass):
     output_type = dict
     requires = {"bound_program", "bound_validated", "abi_target"}
     produces = {"cpp_program", "_cpp_units", "_shared_headers"}
-
-    def __init__(self, *, output_dirs: Mapping[Path, str] | None = None) -> None:
-        self.output_dirs = output_dirs
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         dc = DiagnosticCollector()
@@ -53,7 +47,7 @@ class BoundLoweringPass(Pass):
             emit_ctx,
             int_width=int(ctx.int_width),
             real_width=int(ctx.real_width),
-            output_dirs=self.output_dirs,
+            tree_roots=ctx.tree_roots or None,
         )
         from src.cpp_ir.emitter import CppEmitter
 

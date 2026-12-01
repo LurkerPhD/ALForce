@@ -6,9 +6,6 @@ All pipeline stages import their pass sequences from this module.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from pathlib import Path
-
 from src.passes.ast_to_hir import FortranASTToHIRPass
 from src.passes.association_closure import AssociationClosurePass
 from src.passes.bound_lowering import BoundLoweringPass
@@ -28,14 +25,9 @@ from src.passes.source_validation import SourceValidationPass
 from src.passes.storage_lifecycle_plan import StorageLifecyclePlanPass
 
 
-def create_full_pipeline(
-    *, output_dirs: Mapping[Path, str] | None = None
-) -> PassPipeline:
+def create_full_pipeline() -> PassPipeline:
     """Return the canonical M2 bound pipeline: SourceProgram -> BoundProgram -> CppIR -> C++."""
-    pipeline = PassPipeline([
-        BoundLoweringPass(output_dirs=output_dirs) if cls is BoundLoweringPass else cls()
-        for cls in (*_PHASE1_PASS_CLASSES, *_PHASE2_PASS_CLASSES)
-    ])
+    pipeline = PassPipeline([cls() for cls in (*_PHASE1_PASS_CLASSES, *_PHASE2_PASS_CLASSES)])
     pipeline.purge_ast_after_n_passes = 8
     return pipeline
 

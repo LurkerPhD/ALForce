@@ -95,6 +95,28 @@ end subroutine s
     assert "f2c::cmplx_float(rw(1), zi)" in cpp
 
 
+def test_wide_complex_conversion_preserves_complex_operand(tmp_path: Path) -> None:
+    ok, errs, cpp = _convert(
+        tmp_path,
+        "wide_complex_conversion.f90",
+        """\
+subroutine convert(scalar, values, converted, widened)
+  complex(8) :: scalar, values(2), converted(2)
+  complex(4) :: widened
+  scalar = cmplx(scalar)
+  converted = cmplx(values, kind=8)
+  scalar = dcmplx(widened)
+end subroutine convert
+""",
+        int_width=8,
+        real_width=8,
+    )
+    assert ok, errs
+    assert "f2c_c16(scalar)" in cpp
+    assert "f2c_c16(_f2c_ea0.flat_elem(_f2c_ei))" in cpp
+    assert "f2c_c16(widened)" in cpp
+
+
 def test_stage_a_array_element_actual_uses_addr(tmp_path: Path) -> None:
     """Mutable numeric array-element actuals in CALL use &arr(idx) instead of f2c_arg."""
     ok, errs, cpp = _convert(

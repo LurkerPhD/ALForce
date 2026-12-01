@@ -183,6 +183,13 @@ RANK_INQUIRY_INTRINSICS = frozenset({"RANK"})
 # means when a later slot IS written (``None`` means "drop the argument").
 KEYWORD_DUMMY_ORDER: Dict[str, Tuple[Tuple[str, ...],
                                   Dict[int, Optional[str]]]] = {
+    "BTEST": (("i", "pos"), {}),
+    "IBCLR": (("i", "pos"), {}),
+    "IBSET": (("i", "pos"), {}),
+    "ISHFT": (("i", "shift"), {}),
+    "ISHFTC": (("i", "shift", "size"), {}),
+    "SHIFTL": (("i", "shift"), {}),
+    "SHIFTR": (("i", "shift"), {}),
     # F2018 16.9.123 / 16.9.135 — the runtime declares all five positions.
     "MAXLOC":  (("array", "dim", "mask", "kind", "back"),
                 {1: None, 2: "f2c_l4{true}", 3: None, 4: "f2c_l4{false}"}),
@@ -450,21 +457,11 @@ KIND_SELECTOR_VALUE_ARITY = {
     "SCAN": 3, "VERIFY": 3, "COUNT": 2, "SIZE": 2,
 }
 
-# Intrinsics whose RESULT kind is the VALUE operand's own kind, and whose
-# runtime helper deduces that kind from the emitted operand.  One list, two
-# readers: lowering states the operand's kind explicitly when C++ would
-# otherwise lose it, and the same set names the intrinsics whose bare-literal
-# operand must carry the file's default kind.
-#
-#   ISHFT  16.9.96 — "the result has the same type and type parameters as I"
-#   ISHFTC 16.9.94 — the same, restricted to SIZE's bits
-#   MASKL / MASKR 16.9.126 / 16.9.127 — the leftmost / rightmost I bits
-#
-# Measured: ``ISHFT(96_1, 2)`` answered 384 where a 1-byte result is -128,
-# and ``ISHFT(-1_1, -1)`` answered 2147483647 where it is 127
-# (gap_dg_ishft_1) — C++ promoted the 1-byte operand to ``int`` and the
-# helper then deduced a 32-bit result.
-VALUE_KIND_INTRINSICS = frozenset({"ISHFT", "ISHFTC", "MASKL", "MASKR"})
+# These runtime helpers deduce the bit domain from operand I. Lowering fixes
+# I's bound kind before calling them, including when BTEST returns LOGICAL.
+VALUE_KIND_INTRINSICS = frozenset({
+    "BTEST", "IBCLR", "IBSET", "ISHFT", "ISHFTC", "SHIFTL", "SHIFTR",
+})
 
 # ── Conversions whose BOZ actual is the RESULT's bit pattern ─────────
 # A BOZ literal constant has no type (F2018 7.4.6): it is a bit string, and

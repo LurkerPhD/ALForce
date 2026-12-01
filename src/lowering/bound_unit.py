@@ -541,10 +541,17 @@ def lower_bound_program(
                         None,
                     )
                     if mod_scope is not None:
+                        seen_init_eids: set[EntityID] = set()
                         for sp in program.storage:
-                            if sp.owner != mod_scope or sp.storage_id.kind is not StorageKind.EQUIVALENCE:
+                            if sp.owner != mod_scope or sp.storage_id.kind not in (
+                                StorageKind.EQUIVALENCE,
+                                StorageKind.COMMON,
+                            ):
                                 continue
                             for mem in sp.members:
+                                if mem.entity in seen_init_eids:
+                                    continue
+                                seen_init_eids.add(mem.entity)
                                 m_ent = program.entity(mem.entity)
                                 if not m_ent.declarations:
                                     continue

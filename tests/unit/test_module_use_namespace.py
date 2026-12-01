@@ -532,3 +532,50 @@ end subroutine read_nml
     ctx, res = _transpile_files([src])
     assert res.ok, res.diagnostics.errors()
     assert "using namespace f2c_mod::m_nml;" in ctx._emitted[str(src)]["cpp"]
+
+
+def test_module_common_decl_initializer_preserved_and_runs(tmp_path: Path) -> None:
+    """Module COMMON scalar declaration initializers (e.g. ``integer :: logfil = 2``) run at startup."""
+    if not shutil.which("g++"):
+        pytest.skip("g++ not available")
+
+    src = tmp_path / "mod_common_decl_init.f90"
+    src.write_text(
+        """\
+module m_cinit
+  integer :: logfil = 2, ndigit = 6
+  common /dbg_init/ logfil, ndigit
+end module m_cinit
+
+program main
+  use m_cinit
+  if (logfil /= 2 .or. ndigit /= 6) stop 1
+  print *, "PASS", logfil, ndigit
+end program main
+""",
+        encoding="utf-8",
+    )
+    ctx, res = _transpile_files([src])
+    assert res.ok, res.diagnostics.errors()
+    em = ctx._emitted[str(src)]
+    assert "f2c_mod::m_cinit::logfil = 2;" in em["cpp"]
+    assert "f2c_mod::m_cinit::ndigit = 6;" in em["cpp"]
+    (tmp_path / "mod_common_decl_init.h").write_text(em["h"], encoding="utf-8")
+    (tmp_path / "mod_common_decl_init.cpp").write_text(em["cpp"], encoding="utf-8")
+
+    inc_dir = Path(__file__).resolve().parents[2] / "src"
+    shim = tmp_path / "main_shim.cpp"
+    shim.write_text('extern "C" void MAIN__();\nint main() { MAIN__(); return 0; }\n', encoding="utf-8")
+    subprocess.run(
+        [
+            "g++", "-std=c++17",
+            str(tmp_path / "mod_common_decl_init.cpp"),
+            str(shim),
+            "-I", str(tmp_path), "-I", str(inc_dir),
+            "-o", str(tmp_path / "prog_cinit"),
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    run = subprocess.run([str(tmp_path / "prog_cinit")], cwd=tmp_path, capture_output=True, text=True, check=True)
+    assert "PASS" in run.stdout

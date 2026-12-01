@@ -1341,6 +1341,7 @@ def _validate_type_parameter_sequence(sequence: SourceSequenceValue) -> None:
 
 
 _EXPECTED_SYNTAX_FIELDS: dict[SourceSyntaxClass, tuple[str, ...]] = {}
+_EXPECTED_FIELD_KEYS: dict[SourceSyntaxClass, tuple[tuple[str], ...]] = {}
 
 
 def validate_source_node_schema(node: SourceNode) -> None:
@@ -1382,18 +1383,21 @@ def validate_source_node_schema(node: SourceNode) -> None:
                 f"expected={expected_cached}, actual=()"
             )
         _EXPECTED_SYNTAX_FIELDS[syntax_class] = expected_cached
+        _EXPECTED_FIELD_KEYS[syntax_class] = tuple((name,) for name in expected_cached)
     expected = expected_cached
+    expected_keys = _EXPECTED_FIELD_KEYS[syntax_class]
     node_fields = node.fields
     n_fields = len(node_fields)
+    if (syntax_class not in _NATIVE_SOURCE_NODE_FIELDS
+            and not (node.kind is SourceNodeKind.TYPE_SPECIFICATION
+                     and syntax_class is SourceSyntaxClass.DECLARATION)
+            and n_fields == len(expected_keys)
+            and all(f.field_key == k for f, k in zip(node_fields, expected_keys))):
+        return
     actual = tuple(
         field.field_key[0] if len(field.field_key) == 1 else None
         for field in node_fields
     )
-    if (syntax_class not in _NATIVE_SOURCE_NODE_FIELDS
-            and not (node.kind is SourceNodeKind.TYPE_SPECIFICATION
-                     and syntax_class is SourceSyntaxClass.DECLARATION)
-            and actual == expected):
-        return
     if syntax_class in _NATIVE_SOURCE_NODE_FIELDS:
         if syntax_class is SourceSyntaxClass.LITERAL:
             if actual in (

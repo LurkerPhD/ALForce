@@ -188,6 +188,60 @@ def _array_arg(values: list[CppExpression]) -> CppExpression:
                                     ctor_args=values, is_aggregate=True)
 
 
+_FORMAL_OP_ENTITY_CACHE: dict[object, tuple[frozenset[EntityID], frozenset[EntityID]]] = {}
+
+
+def _formal_op_entity_sets(program: BoundProgram) -> tuple[frozenset[EntityID], frozenset[EntityID]]:
+    """Precompute entities passed to LOC() or TARGET dummy formals once per BoundProgram."""
+    cached = _FORMAL_OP_ENTITY_CACHE.get(program.compilation_id)
+    if cached is not None:
+        return cached
+    from src.hir.semantic_plans import CallPlan as _CP_tgt, IntrinsicCallPlan as _ICP_loc
+    from src.hir.semantic_values import EntityID as _EID_tgt, NodeID as _NID_tgt, ReferenceID as _RID_loc
+
+    loc_entities: set[EntityID] = set()
+    target_entities: set[EntityID] = set()
+    for _, op in program.operations:
+        if isinstance(op, _ICP_loc):
+            for vc in op.variant.cases:
+                if vc.value.intrinsic_name.lower() == "loc":
+                    for b in vc.value.actuals:
+                        nid = getattr(b, "expression_node", None)
+                        if nid is not None:
+                            bn = program.node(nid)
+                            if isinstance(bn.records, tuple):
+                                for r in bn.records:
+                                    if isinstance(r, _RID_loc):
+                                        for tc in program.reference(r).targets.cases:
+                                            loc_entities.add(tc.value)
+        elif isinstance(op, _CP_tgt):
+            for ag in op.argument_slots:
+                for ac in ag.cases:
+                    ab = ac.value.actual_binding
+                    dummy = ab.dummy_entity
+                    if not isinstance(dummy, _EID_tgt) or not program.has_entity(dummy):
+                        continue
+                    fd = program.entity(dummy).declarations
+                    if not fd or not any(rc.value.target for rc in fd[0].role.cases):
+                        continue
+                    act = ab.actual
+                    if isinstance(act, _RID_loc):
+                        for tc in program.reference(act).targets.cases:
+                            target_entities.add(tc.value)
+                    elif isinstance(act, _NID_tgt):
+                        bn = program.node(act)
+                        if isinstance(bn.records, tuple):
+                            for r in bn.records:
+                                if isinstance(r, _RID_loc):
+                                    for tc in program.reference(r).targets.cases:
+                                        target_entities.add(tc.value)
+    res = (frozenset(loc_entities), frozenset(target_entities))
+    if len(_FORMAL_OP_ENTITY_CACHE) > 32:
+        _FORMAL_OP_ENTITY_CACHE.clear()
+    _FORMAL_OP_ENTITY_CACHE[program.compilation_id] = res
+    return res
+
+
 def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id: NodeID,
                           proc_plan: ProcedurePlan, int_width: int, real_width: int,
                           source_path: str, *, _selected_result: object | None = None,
@@ -944,33 +998,8 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                             entries.append((guard, CppFundamentalType('auto', 0), init, False))
                         else:
                             deref = CppPtrDeref(ptr_name=ptr, target_type=emit_type(cpp_type))
-                            guard_loc_dummy = False
-                            if not slot.optional:
-                                from src.hir.semantic_plans import IntrinsicCallPlan as _ICP_loc
-                                from src.hir.semantic_values import ReferenceID as _RID_loc
-                                for _, _op_loc in program.operations:
-                                    if not isinstance(_op_loc, _ICP_loc):
-                                        continue
-                                    for _vc_loc in _op_loc.variant.cases:
-                                        if _vc_loc.value.intrinsic_name.lower() == "loc":
-                                            for _b_loc in _vc_loc.value.actuals:
-                                                _nid_loc = getattr(_b_loc, "expression_node", None)
-                                                if _nid_loc is not None:
-                                                    _bn_loc = program.node(_nid_loc)
-                                                    if isinstance(_bn_loc.records, tuple):
-                                                        for _r_loc in _bn_loc.records:
-                                                            if isinstance(_r_loc, _RID_loc) and any(
-                                                                tc.value == slot.dummy_entity
-                                                                for tc in program.reference(_r_loc).targets.cases
-                                                            ):
-                                                                guard_loc_dummy = True
-                                                                break
-                                                if guard_loc_dummy:
-                                                    break
-                                        if guard_loc_dummy:
-                                            break
-                                    if guard_loc_dummy:
-                                        break
+                            loc_entities, target_entities = _formal_op_entity_sets(program)
+                            guard_loc_dummy = (not slot.optional) and (slot.dummy_entity in loc_entities)
                             if slot.optional or guard_loc_dummy:
                                 absent = f'_f2c_absent_{name}'
                                 absent_entries.append((guard, cpp_type, CppInitializerList(elements=[]), False))
@@ -984,40 +1013,13 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                         inner=CppVariableRef(name=ptr),
                                     ),
                                 )
-                            is_target_passed_dummy = False
-                            if not slot.optional and not guard_loc_dummy and not (slot_role is not None and slot_role.target):
-                                from src.hir.semantic_plans import CallPlan as _CP_tgt
-                                from src.hir.semantic_values import EntityID as _EID_tgt, NodeID as _NID_tgt, ReferenceID as _RID_tgt
-                                for _, _op_tgt in program.operations:
-                                    if not isinstance(_op_tgt, _CP_tgt):
-                                        continue
-                                    for _ag_tgt in _op_tgt.argument_slots:
-                                        for _ac_tgt in _ag_tgt.cases:
-                                            _ab_t = _ac_tgt.value.actual_binding
-                                            _dummy_t = _ab_t.dummy_entity
-                                            if not isinstance(_dummy_t, _EID_tgt) or not program.has_entity(_dummy_t):
-                                                continue
-                                            _fd_t = program.entity(_dummy_t).declarations
-                                            if not _fd_t or not any(_rc.value.target for _rc in _fd_t[0].role.cases):
-                                                continue
-                                            _act_t = _ab_t.actual
-                                            if isinstance(_act_t, _RID_tgt):
-                                                if any(tc.value == slot.dummy_entity for tc in program.reference(_act_t).targets.cases):
-                                                    is_target_passed_dummy = True
-                                                    break
-                                            elif isinstance(_act_t, _NID_tgt):
-                                                _bn_t = program.node(_act_t)
-                                                if isinstance(_bn_t.records, tuple) and any(
-                                                    isinstance(_r_t, _RID_tgt)
-                                                    and any(tc.value == slot.dummy_entity for tc in program.reference(_r_t).targets.cases)
-                                                    for _r_t in _bn_t.records
-                                                ):
-                                                    is_target_passed_dummy = True
-                                                    break
-                                        if is_target_passed_dummy:
-                                            break
-                                    if is_target_passed_dummy:
-                                        break
+                            is_target_passed_dummy = (
+                                slot.intent is IntentMode.IN
+                                and not slot.optional
+                                and not guard_loc_dummy
+                                and not (slot_role is not None and slot_role.target)
+                                and (slot.dummy_entity in target_entities)
+                            )
                             bind_type = (
                                 cpp_type
                                 if slot.intent is IntentMode.IN

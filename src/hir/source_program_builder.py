@@ -651,14 +651,90 @@ def _native_syntax_values(
                 continue
             if step_kind == "eval":
                 _, value, guard, path = entry
-                if isinstance(value, ExpressionProductionResult):
+                vt = type(value)
+                if vt is ExpressionProductionResult:
+                    work.append(("eval", value.expression, guard, (*path, "expression")))
+                elif vt is SyntaxTokenValue:
+                    parts = slices(value)
+                    if "type_parameters" in path:
+                        if len(parts) != 1:
+                            raise ValueError("type parameter delimiter must have one exact source slice")
+                        part = parts[0]
+                        if part.spelling in ("*", ":"):
+                            results.append(SourceTypeParameterMarkerSyntax(
+                                part,
+                                SourceSyntaxDiagnostic(
+                                    part.token.origin,
+                                    f"{part.spelling!r} is not allowed as an array-constructor type parameter",
+                                ),
+                            ))
+                        else:
+                            results.append(parts[0])
+                    elif (len(parts) == 1 and parts[0].start == 0
+                          and parts[0].end == len(parts[0].token.spelling)):
+                        results.append(parts[0].token)
+                    else:
+                        results.append(SourceSequenceValue(tuple(parts)))
+                elif vt is SyntaxNameSyntax:
+                    results.append(name_value(value))
+                elif vt is SyntaxSequence or vt is SyntaxActualArgumentSequence:
+                    work.append(("finish_sequence", len(value.items)))
+                    for index in range(len(value.items) - 1, -1, -1):
+                        work.append(("eval", value.items[index], guard, (*path, index)))
+                elif vt is SyntaxScalar:
+                    results.append(SourceScalarValue(value.value))
+                elif vt is SyntaxAbsent:
+                    results.append(NoSourceValue())
+                elif vt is ActualArgumentProductionResult:
+                    keyword = (
+                        name_value(value.keyword)
+                        if isinstance(value.keyword, SyntaxNameSyntax)
+                        else NoSourceValue())
+                    work.append(("finish_actual_arg", keyword, value.parenthesized))
+                    work.append(("eval", value.expression, guard, (*path, "expression")))
+                elif vt is SelectorProductionResult:
+                    work.append(("finish_selector_result", value.selector.value))
+                    work.append(("eval", value.expression, guard, (*path, "expression")))
+                    work.append(("eval", value.syntax, guard, (*path, "syntax")))
+                elif vt is SyntaxTypeParameter:
+                    tokens = syntax_value_tokens(value)
+                    if not tokens:
+                        raise ValueError("type parameter has no exact source token origin")
+                    work.append(("finish_type_param", tokens[0].origin, guard))
+                    work.append(("eval", value.value, guard, (*path, "value")))
+                    work.append(("eval", value.keyword_clause, guard, (*path, "keyword")))
+                elif vt is SyntaxTypeParameterKeyword:
+                    equal_parts = slices(value.equals)
+                    if len(equal_parts) != 1:
+                        raise ValueError("type parameter equals must have one exact source slice")
+                    results.append(SourceTypeParameterKeywordSyntax(
+                        name_value(value.name), equal_parts[0]))
+                elif vt is SyntaxMapping:
+                    keys = tuple(k for k, _v in value.entries)
+                    work.append(("finish_mapping", keys))
+                    for index in range(len(value.entries) - 1, -1, -1):
+                        k, val = value.entries[index]
+                        work.append(("eval", val, guard, (*path, k)))
+                elif vt is SyntaxChoice:
+                    source_choice = source_choice_for(value)
+                    work.append(("finish_choice", value, source_choice))
+                    for index in range(len(value.alternatives) - 1, -1, -1):
+                        arm = value.alternatives[index]
+                        if isinstance(arm.value, SyntaxMissingTypeParameterValue):
+                            work.append(("const", NoSourceValue()))
+                        else:
+                            work.append(("eval", arm.value, arm.guard, (*path, "choice", index)))
+                elif vt in (NoKindSuffix, NumericKindSuffix, NamedKindSuffix,
+                            NumericCharacterKindPrefix, NamedCharacterKindPrefix):
+                    results.append(kind_value(value, guard))
+                elif isinstance(value, ExpressionProductionResult):
                     work.append(("eval", value.expression, guard, (*path, "expression")))
                 elif isinstance(value, SelectorProductionResult):
                     work.append(("finish_selector_result", value.selector.value))
                     work.append(("eval", value.expression, guard, (*path, "expression")))
                     work.append(("eval", value.syntax, guard, (*path, "syntax")))
                 elif isinstance(value, ActualArgumentProductionResult):
-                    keyword: SourceSyntaxValue = (
+                    keyword = (
                         name_value(value.keyword)
                         if isinstance(value.keyword, SyntaxNameSyntax)
                         else NoSourceValue())
@@ -753,8 +829,8 @@ def _native_syntax_values(
                             and tuple(field.key for field in value.fields[:3])
                             == ("var_type", "kind", "kind_name")):
                         node_kind = SourceNodeKind.TYPE_SPECIFICATION
-                    field_plan: list[tuple[str, str, Any]] = []
-                    subtasks: list[tuple[Any, ...]] = []
+                    field_plan = []
+                    subtasks = []
                     for field in value.fields:
                         if (field.key == "args" and value.syntax_class in (
                                 SourceSyntaxClass.CALL, SourceSyntaxClass.FUNCTIONCALL)):
@@ -1090,8 +1166,10 @@ def build_source_program(
             lst_tl.append(idx)
     proof_arena = GuardArena.from_snapshot(bundle.guard_domain)
 
+    single_guard_domain = not bundle.guard_domain.atoms and not bundle.guard_domain.groups
+
     def same_guard(left: GuardID, right: GuardID) -> bool:
-        return _same_guard(proof_arena, left, right)
+        return left == right if single_guard_domain else _same_guard(proof_arena, left, right)
 
     token_cursor = 0
     nodes: dict[NodeID, SourceNode] = {}
@@ -1910,14 +1988,19 @@ def build_source_program(
             if mapped_list is None:
                 raise ValueError("native expression-list slot was not consumed")
             native_lists[field_key] = mapped_list
-        if syntax_class.value in _UNIT_SYNTAX_CLASSES:
-            skip = {"body", "contains"}
-        else:
-            skip = set()
         if syntax_class is SourceSyntaxClass.SUBROUTINE:
-            skip.add("alternate_returns")
-        if syntax_class in (SourceSyntaxClass.CALL, SourceSyntaxClass.FUNCTIONCALL):
-            skip.update({"args", "keyword_args", "paren_args", "by_val_args"})
+            skip: frozenset[str] = frozenset({"body", "contains", "alternate_returns"})
+        elif syntax_class.value in _UNIT_SYNTAX_CLASSES:
+            skip = frozenset({"body", "contains"})
+        elif syntax_class in (SourceSyntaxClass.CALL, SourceSyntaxClass.FUNCTIONCALL):
+            skip = frozenset({"args", "keyword_args", "paren_args", "by_val_args"})
+        else:
+            skip = frozenset()
+        compat_len_key = (
+            "return_length_selector"
+            if syntax_class is SourceSyntaxClass.FUNCTION
+            else "length_selector"
+        )
         for field_name, field_value in raw_fields:
             if field_name in native_lists:
                 source_fields.append(SourceField(
@@ -1949,15 +2032,14 @@ def build_source_program(
                     source_fields.append(SourceField(("actuals",),
                         SourceFieldName.ACTUALS, (actual_items,)))
                 continue
-            compatibility_selector_fields = {
-                "kind_expr": "kind_selector",
-                "return_kind": "return_kind_selector",
-                "length_expr": ("return_length_selector"
-                                if syntax_class is SourceSyntaxClass.FUNCTION
-                                else "length_selector"),
-                "char_len": "length_selector",
-            }
-            selector_field = compatibility_selector_fields.get(field_name)
+            selector_field: str | None = None
+            if selector_syntaxes:
+                if field_name == "kind_expr":
+                    selector_field = "kind_selector"
+                elif field_name == "return_kind":
+                    selector_field = "return_kind_selector"
+                elif field_name == "length_expr" or field_name == "char_len":
+                    selector_field = compat_len_key
             if selector_field is not None and selector_field in selector_syntaxes:
                 # The legacy semantic expression may contain a transient
                 # SyntaxChoice. Its exact source authority is the typed native
@@ -2041,10 +2123,11 @@ def build_source_program(
         vt = type(value)
         if (vt is str or vt is int or vt is bool or vt is float) and id(value) not in native_slots_by_projected:
             return SourceScalarValue(value)
-        native_value = native_expression_value(
-            value, guard, structural_path, arm_path)
-        if native_value is not None:
-            return native_value
+        if id(value) in native_slots_by_projected:
+            native_value = native_expression_value(
+                value, guard, structural_path, arm_path)
+            if native_value is not None:
+                return native_value
         if vt is SourceFieldValueChoice:
             return cast(SourceFieldValueChoice, value)
         if vt is GuardedSyntaxChoice:

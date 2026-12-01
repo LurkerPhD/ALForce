@@ -341,13 +341,19 @@ class GuardArena:
             return guards[0]
         if n == 2:
             a, b = guards
+            if a is _FALSE or b is _FALSE:
+                return _FALSE
+            if a is _TRUE:
+                return b
+            if b is _TRUE or a is b:
+                return a
             if a == _FALSE or b == _FALSE:
                 return _FALSE
             if a == _TRUE:
                 return b
             if b == _TRUE or a == b:
                 return a
-        elif all(g == _TRUE for g in guards):
+        elif all(g is _TRUE or g == _TRUE for g in guards):
             return _TRUE
         items: set[GuardID] = set()
         for guard in guards:
@@ -376,13 +382,19 @@ class GuardArena:
             return guards[0]
         if n == 2:
             a, b = guards
+            if a is _TRUE or b is _TRUE:
+                return _TRUE
+            if a is _FALSE:
+                return b
+            if b is _FALSE or a is b:
+                return a
             if a == _TRUE or b == _TRUE:
                 return _TRUE
             if a == _FALSE:
                 return b
             if b == _FALSE or a == b:
                 return a
-        elif all(g == _FALSE for g in guards):
+        elif all(g is _FALSE or g == _FALSE for g in guards):
             return _FALSE
         items: set[GuardID] = set()
         for guard in guards:
@@ -404,9 +416,9 @@ class GuardArena:
         return GuardID(("or", *sorted((g.expression_key for g in items), key=repr)))
 
     def not_(self, guard: GuardID) -> GuardID:
-        if guard == _TRUE:
+        if guard is _TRUE or guard == _TRUE:
             return _FALSE
-        if guard == _FALSE:
+        if guard is _FALSE or guard == _FALSE:
             return _TRUE
         if guard.expression_key[:1] == ("not",):
             return _nested_guard(guard.expression_key[1])
@@ -466,10 +478,10 @@ class GuardArena:
         raise ValueError(f"unknown guard expression tag: {key[0]!r}")
 
     def satisfiable(self, guard: GuardID) -> Proof:
-        if guard == _FALSE:
+        if guard is _FALSE or guard == _FALSE:
             return Proof.NO
         n_constraints = len(self._constraints)
-        if n_constraints == 0 and guard == _TRUE:
+        if n_constraints == 0 and (guard is _TRUE or guard == _TRUE):
             return Proof.YES
         if n_constraints != self._sat_cache_n:
             self._sat_cache.clear()

@@ -17,7 +17,7 @@ from src.hir.guards import GuardArena, Proof
 from src.hir.source_epochs import SourceMacroEnvironmentIndex
 from src.hir.source_normalization import (
     FixedFormNormalizerState, FreeFormNormalizerState,
-    MappedFixedLogicalLine, MappedFreeLogicalLine, _is_fixed_format,
+    MappedFixedLogicalLine, MappedFreeLogicalLine, _is_cpp_directive, _is_fixed_format,
     _expand_fixed_form_tabs, _strip_inline_comment,
 )
 from src.lexer.lexer import FortranLexer, TokenKind
@@ -1341,21 +1341,28 @@ def _normalize_expanded_source_items(
         last_run_start = 0
         last_run_scanned_end = 0
         for spelling, start, end in _lexemes(line.text):
-            contributors: list[SourceToken] = []
-            last_src: SourceToken | None = None
-            for source in mapped[start - 1:end - 1]:
-                source = source or fallback
-                if source is None or source is last_src:
+            s0 = start - 1
+            e0 = end - 1
+            first = mapped[s0] if s0 < len(mapped) else None
+            contributors: list[SourceToken]
+            if first is not None and (e0 - s0 == 1 or all(m is first for m in mapped[s0:e0])):
+                contributors = [first]
+            else:
+                contributors = []
+                last_src: SourceToken | None = None
+                for source in mapped[s0:e0]:
+                    source = source or fallback
+                    if source is None or source is last_src:
+                        continue
+                    last_src = source
+                    if all(
+                        source.origin != previous.origin
+                        or source.macro_epoch != previous.macro_epoch
+                        for previous in contributors
+                    ):
+                        contributors.append(source)
+                if not contributors:
                     continue
-                last_src = source
-                if all(
-                    source.origin != previous.origin
-                    or source.macro_epoch != previous.macro_epoch
-                    for previous in contributors
-                ):
-                    contributors.append(source)
-            if not contributors:
-                continue
             if len(contributors) == 1:
                 src_tok = contributors[0]
                 orig = src_tok.origin
@@ -1899,7 +1906,8 @@ def _normalize_expanded_source_items(
         following_width: int = 0,
     ) -> tuple[tuple[SourceItem, ...], _NormalizationState]:
         output: list[SourceItem] = []
-        widths = remaining_physical_widths(sequence, following_width)
+        has_choice = any(isinstance(it, SourceChoice) for it in sequence)
+        widths = remaining_physical_widths(sequence, following_width) if has_choice else ()
         position = 0
         seq_len = len(sequence)
         while position < seq_len:
@@ -1908,6 +1916,65 @@ def _normalize_expanded_source_items(
                 if isinstance(state, _NormalizationCursor):
                     buf: list[SourceToken] = list(state.physical_line)
                     had_initial = bool(buf)
+                    # Batch-collect plain physical lines in FixedForm to avoid O(N^2) tuple copies in feed().
+                    if (
+                        not had_initial
+                        and isinstance(state.normalizer, FixedFormNormalizerState)
+                        and not state.include_stack
+                        and state.pending_prefix is None
+                        and not state.physical_fragment
+                        and not state.normalizer.completed_lines
+                    ):
+                        batch_lines: list[tuple[SourceToken, ...]] = list(state.normalizer.pending_lines)
+                        switched = False
+                        while position < seq_len:
+                            tok = sequence[position]
+                            if not isinstance(tok, SourceToken):
+                                break
+                            spelling = tok.spelling
+                            if "\n" not in spelling and "\r" not in spelling:
+                                buf.append(tok)
+                            else:
+                                for fragment in spelling.splitlines(keepends=True):
+                                    buf.append(SourceToken(
+                                        fragment, tok.origin, tok.macro_epoch,
+                                        tok.contributing_origins))
+                                    if fragment.endswith(("\n", "\r")):
+                                        line_tup = tuple(buf)
+                                        buf.clear()
+                                        line_text = "".join(t.spelling for t in line_tup).rstrip("\r\n")
+                                        directive = _SOURCE_FORM_DIRECTIVE.fullmatch(line_text)
+                                        if directive is not None or _is_cpp_directive(line_text):
+                                            state = replace(
+                                                state,
+                                                normalizer=replace(
+                                                    state.normalizer,
+                                                    pending_lines=tuple(batch_lines),
+                                                ),
+                                            )
+                                            batch_lines.clear()
+                                            state, emitted = feed_line(state, line_tup)
+                                            output.extend(emitted)
+                                            if not isinstance(state.normalizer, FixedFormNormalizerState):
+                                                switched = True
+                                                position += 1
+                                                break
+                                        else:
+                                            batch_lines.append(line_tup)
+                                if switched:
+                                    break
+                            position += 1
+                        if not switched and batch_lines and isinstance(state.normalizer, FixedFormNormalizerState):
+                            state = replace(
+                                state,
+                                normalizer=replace(
+                                    state.normalizer,
+                                    pending_lines=tuple(batch_lines),
+                                ),
+                            )
+                        if buf:
+                            state = replace(state, physical_line=tuple(buf))
+                        continue
                     while position < seq_len:
                         tok = sequence[position]
                         if not isinstance(tok, SourceToken):

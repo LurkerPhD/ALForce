@@ -454,6 +454,17 @@ class CppExprStmt(CppStatement):
 
 
 @dataclass
+class CppUsingStmt(CppStatement):
+    """A C++ ``using`` directive or declaration inside a block.
+
+    When ``names`` is empty, emits ``using namespace <namespace>;``.
+    When ``names`` is non-empty, emits ``using <namespace>::n1, <namespace>::n2;``.
+    """
+    namespace: str = ""
+    names: tuple[str, ...] = ()
+
+
+@dataclass
 class CppPreprocDirective(CppStatement):
     """A C preprocessor directive line inherited verbatim into the C++.
 
@@ -620,6 +631,7 @@ class CppGlobalVar:
     #: other global keeps the ``init`` text form the existing call sites use.
     ref_init: Optional['CppExpression'] = None
     preproc_directive: str = ""
+    is_ext_module_stub: bool = False
 
 
 @dataclass

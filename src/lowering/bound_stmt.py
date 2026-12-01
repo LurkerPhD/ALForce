@@ -8,7 +8,11 @@ import re
 
 from src.abi.call_lowering import class_descriptor_arg, descriptor_value_expr
 from src.abi.mangle import safe_ident
-from src.abi.names import default_int_type_name, raw_byte_buffer_type_name
+from src.abi.names import (
+    default_int_type_name,
+    module_namespace_name,
+    raw_byte_buffer_type_name,
+)
 from src.abi.target import DEFAULT_TARGET
 from src.ast_nodes import NodeType
 from src.cpp_ir.analysis import body_defines_label, body_has_goto_to
@@ -77,6 +81,7 @@ from src.cpp_ir.nodes import (
     CppRewindStmt,
     CppStatement,
     CppSwitch,
+    CppUsingStmt,
     CppVarDecl,
     CppWhereStmt,
     CppWhile,
@@ -7821,6 +7826,97 @@ def lower_storage_member_binding(
     return CppVarDecl(name=name, type=creftype, init_expr=init_iife)
 
 
+_CPP_GLOBAL_CONFLICT_NAMES: frozenset[str] = frozenset({
+    "abs", "access", "alarm", "atof", "atoi", "atol", "bsearch", "calloc",
+    "chdir", "clock", "close", "cos", "div", "erf", "erfc", "exec", "exit",
+    "exp", "fclose", "feof", "ferror", "fflush", "fopen", "fork", "fprintf",
+    "fread", "free", "fseek", "ftell", "fwrite", "gamma", "getcwd", "getenv",
+    "index", "j0", "j1", "jn", "kill", "ldiv", "lgamma", "link", "log",
+    "longjmp", "malloc", "open", "pause", "perror", "pow", "printf", "qsort",
+    "raise", "rand", "read", "realloc", "remove", "rename", "rewind", "rindex",
+    "scanf", "setjmp", "signal", "sin", "sleep", "sprintf", "sqrt", "srand",
+    "sscanf", "stat", "strtod", "strtol", "system", "tan", "time", "tmpfile",
+    "tmpnam", "unlink", "wait", "write", "y0", "y1", "yn",
+})
+
+
+def _source_node_tag(sn: object) -> str:
+    """Return the syntax tag from a SourceNode's structural_path."""
+    nid = getattr(sn, "node_id", None)
+    sp = getattr(nid, "structural_path", None)
+    return str(sp[1]) if isinstance(sp, tuple) and len(sp) > 1 else ""
+
+
+def _iter_unit_body_children(
+    program: BoundProgram,
+    unit_syn: object,
+) -> list[object]:
+    """Return syntax nodes from a unit's ``unit_body`` field, unwrapping ``SourceUnitBodySyntax``."""
+    from src.hir.source_model import SourceChild, SourceNode, SourceUnitBodySyntax
+
+    if not isinstance(unit_syn, SourceNode):
+        return []
+    out: list[object] = []
+    for body in source_field(unit_syn, "unit_body"):
+        if isinstance(body, SourceUnitBodySyntax):
+            for item in body.source_order:
+                ch = item.child
+                if isinstance(ch, SourceChild):
+                    out.append(program.node(ch.node_id).syntax.source)
+                else:
+                    out.append(ch)
+        else:
+            out.append(body)
+    return out
+
+
+def _collect_unit_only_modules(
+    program: BoundProgram,
+    unit_node_id: NodeID,
+) -> set[str]:
+    """Return lowercase module names imported with ``ONLY:`` in this unit or host module."""
+    from src.hir.source_model import SourceNode
+
+    only_mods: set[str] = set()
+    unit_syn = program.node(unit_node_id).syntax.source
+    unit_syns: list[object] = [unit_syn]
+    u_sp = unit_node_id.structural_path
+    if len(u_sp) > 3:
+        u_file = unit_node_id.origin.file_id
+        mod_path = u_sp[:3]
+        for rn in program.root_nodes():
+            if rn.node_id.origin.file_id == u_file and rn.node_id.structural_path[:3] == mod_path:
+                unit_syns.append(rn.syntax.source)
+                break
+    for usyn in unit_syns:
+        for child in _iter_unit_body_children(program, usyn):
+            if isinstance(child, SourceNode) and _source_node_tag(child) == "UseStmt":
+                if source_scalar_bool(child, "only_flag", False):
+                    mname = source_scalar_str(child, "module_name", "").strip().lower()
+                    if mname:
+                        only_mods.add(mname)
+    return only_mods
+
+
+def _modules_with_preproc_decls(program: BoundProgram) -> set[str]:
+    """Return lowercase module names whose top-level body contains preprocessor directives."""
+    from src.hir.source_model import SourceNode
+
+    preproc_mods: set[str] = set()
+    for rn in program.root_nodes():
+        syn = rn.syntax.source
+        if not isinstance(syn, SourceNode) or _source_node_tag(syn) != "Module":
+            continue
+        mname = source_scalar_str(syn, "name", "").strip().lower()
+        if not mname:
+            continue
+        for child in _iter_unit_body_children(program, syn):
+            if not isinstance(child, SourceNode) or _source_node_tag(child) == "PreprocDirective":
+                preproc_mods.add(mname)
+                break
+    return preproc_mods
+
+
 def emit_use_module_var_aliases(
     program: BoundProgram,
     unit_node_id: NodeID,
@@ -7829,7 +7925,7 @@ def emit_use_module_var_aliases(
     *,
     excluded_names: frozenset[str] = frozenset(),
 ) -> list[CppStatement]:
-    """Emit ``auto &alias = F2C_ABI_MODULE(mod, sym);`` at procedure head for USE-imported variables."""
+    """Emit block-scoped ``using`` or alias bindings at procedure head for USE-imported variables."""
     from src.abi.mangle import safe_ident
     from src.hir.semantic_values import ScopeKind, StorageKind
 
@@ -7837,10 +7933,19 @@ def emit_use_module_var_aliases(
     u_owner_path = u_sp[2:]
     u_file = unit_node_id.origin.file_id
     cray_eids: set[EntityID] = set()
+    common_eids: set[EntityID] = set()
+    equiv_eids: set[EntityID] = set()
     for sp_rec in program.storage:
-        if sp_rec.storage_id.kind is StorageKind.CRAY_POINTEE:
+        kind = sp_rec.storage_id.kind
+        if kind is StorageKind.CRAY_POINTEE:
             for m in sp_rec.members:
                 cray_eids.add(m.entity)
+        elif kind is StorageKind.COMMON:
+            for m in sp_rec.members:
+                common_eids.add(m.entity)
+        elif kind is StorageKind.EQUIVALENCE:
+            for m in sp_rec.members:
+                equiv_eids.add(m.entity)
 
     _refs_by_eid, refs_by_file, _shared_eids, entities_by_scope = _program_ref_index(program)
     local_declared: set[str] = set(excluded_names)
@@ -7849,7 +7954,15 @@ def emit_use_module_var_aliases(
         for np_l in program.names_for(l_eid):
             local_declared.add(np_l.emitted_name.lower())
 
-    stmts: list[CppStatement] = []
+    only_modules = _collect_unit_only_modules(program, unit_node_id)
+    preproc_modules = _modules_with_preproc_decls(program)
+    ext_file_ids = frozenset(program.external_file_ids)
+
+    # Collect per-module imports preserving encounter order.
+    # Each entry: (raw_alias, safe_alias, orig_ident, raw_mod_name, raw_emitted_name, is_fallback)
+    mod_imports: dict[str, list[tuple[str, str, str, str, str, bool]]] = {}
+    mod_scopes: dict[str, object] = {}
+    mod_is_ext: dict[str, bool] = {}
     seen_aliases: set[str] = set(state.local_vars.keys())
     for rid, ref in refs_by_file.get(u_file, ()):
         nid = rid.node_id
@@ -7889,13 +8002,91 @@ def emit_use_module_var_aliases(
         if safe_alias != raw_alias and safe_alias in local_declared:
             continue
         state.local_vars[raw_alias] = safe_alias
-        stmts.append(
-            CppVarDecl(
-                name=safe_alias,
-                type=CppFundamentalType("auto", 0),
-                init_expr=CppVariableRef(name=np.emitted_name, module_name=np.module_name),
-            )
+
+        mod_lower = np.module_name.strip().lower()
+        orig_ident = safe_ident(np.emitted_name.lower())
+        is_ext_ent = eid.scope.file_id in ext_file_ids
+        is_fallback = (
+            (eid in equiv_eids)
+            or (is_ext_ent and eid in common_eids)
+            or (mod_lower in preproc_modules)
         )
+        mod_imports.setdefault(mod_lower, []).append(
+            (raw_alias, safe_alias, orig_ident, np.module_name, np.emitted_name, is_fallback)
+        )
+        mod_scopes[mod_lower] = eid.scope
+        if is_ext_ent:
+            mod_is_ext[mod_lower] = True
+
+    if not mod_imports:
+        return []
+
+    # Compute exported names per module to detect cross-namespace or C/POSIX collisions.
+    mod_all_names: dict[str, set[str]] = {}
+    for mod_lower, m_scope in mod_scopes.items():
+        exported: set[str] = set()
+        for m_eid in entities_by_scope.get(m_scope, ()):
+            if m_eid in cray_eids or not program.has_entity(m_eid):
+                continue
+            m_ent = program.entity(m_eid)
+            if not m_ent.declarations:
+                continue
+            if any(
+                rc.value.parameter or rc.value.external or rc.value.entity_kind is not EntityKind.DATA
+                for decl in m_ent.declarations
+                for rc in decl.role.cases
+            ):
+                continue
+            for m_np in program.names_for(m_eid):
+                exported.add(safe_ident(m_np.emitted_name.lower()))
+        mod_all_names[mod_lower] = exported
+
+    stmts: list[CppStatement] = []
+    fallback_decls: list[CppStatement] = []
+    for mod_lower, entries in mod_imports.items():
+        safe_mod = safe_ident(mod_lower)
+        ns = module_namespace_name(safe_mod)
+        other_names: set[str] = set()
+        for other_mod, o_names in mod_all_names.items():
+            if other_mod != mod_lower:
+                other_names.update(o_names)
+        own_names = mod_all_names.get(mod_lower, set())
+        can_use_namespace = (
+            mod_lower not in only_modules
+            and mod_lower not in preproc_modules
+            and not mod_is_ext.get(mod_lower, False)
+            and bool(own_names)
+            and not (own_names & _CPP_GLOBAL_CONFLICT_NAMES)
+            and not (own_names & other_names)
+        )
+
+        direct_names: list[str] = []
+        for _raw_alias, safe_alias, orig_ident, raw_mod, raw_emitted, is_fallback in entries:
+            if is_fallback:
+                fallback_decls.append(
+                    CppVarDecl(
+                        name=safe_alias,
+                        type=CppFundamentalType("auto", 0),
+                        init_expr=CppVariableRef(name=raw_emitted, module_name=raw_mod),
+                    )
+                )
+            elif safe_alias != orig_ident:
+                fallback_decls.append(
+                    CppVarDecl(
+                        name=safe_alias,
+                        type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0)),
+                        init_expr=CppVariableRef(name=f"{ns}::{orig_ident}"),
+                    )
+                )
+            elif not can_use_namespace:
+                direct_names.append(orig_ident)
+
+        if can_use_namespace:
+            stmts.append(CppUsingStmt(namespace=ns))
+        elif direct_names:
+            stmts.append(CppUsingStmt(namespace=ns, names=tuple(direct_names)))
+
+    stmts.extend(fallback_decls)
     return stmts
 
 

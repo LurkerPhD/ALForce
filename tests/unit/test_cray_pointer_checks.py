@@ -190,3 +190,26 @@ end program p
         assert any(sp.storage_id.kind is StorageKind.CRAY_POINTEE for sp in bp.storage)
         assert "f2c_i8 ptr" in cpp
         assert "static_cast<uintptr_t>(ptr)" in cpp
+
+    def test_loc_and_slice_of_cray_pointee_array(self, tmp_path: Path) -> None:
+        """``LOC(a)`` lowers to pointer address and ``a(1:3, icut, md)`` slices the Cray view."""
+        _ctx, res, cpp = _run_cray(
+            tmp_path,
+            "cray_loc_slice",
+            """\
+program p
+  integer*8 :: ptr, addr
+  integer :: icut, md
+  real*8 :: uvect(3), a(3, 10, *)
+  pointer (ptr, a)
+  icut = 1
+  md = 1
+  addr = loc(a)
+  uvect(1:3) = a(1:3, icut, md)
+end program p
+""",
+        )
+        assert res.ok, res.diagnostics.errors()
+        assert "f2c::loc(reinterpret_cast<void*>(static_cast<uintptr_t>(ptr)))" in cpp
+        assert "reinterpret_cast<f2c_r8*>(static_cast<uintptr_t>(ptr))" in cpp
+        assert "({1, 3}, icut, md)" in cpp

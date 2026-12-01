@@ -255,9 +255,11 @@ def test_m5d_explicit_shape_arrays_constructors_sections_and_intrinsics_compile(
     assert has_explicit_shape
 
     access_kinds = {
-        rec.kind
+        case.value
         for _pid, rec in ctx.bound_program.operations
-        if hasattr(rec, "kind") and isinstance(rec.kind, AccessKind)
+        if hasattr(rec, "kind") and hasattr(rec.kind, "cases")
+        for case in rec.kind.cases
+        if isinstance(case.value, AccessKind)
     }
     assert AccessKind.ARRAY in access_kinds
     assert AccessKind.SECTION in access_kinds
@@ -1576,7 +1578,7 @@ end program main
     assert res.ok, res.diagnostics.errors()
     cpp = ctx._emitted[str(src)]["cpp"]
     assert "->val" in cpp
-    assert ".extent(0)" in cpp
+    assert "f2c::elem_extent_of(" in cpp
     assert ".dims()" not in cpp
 
     cpp_path = tmp_path / "wave3_gate.cpp"

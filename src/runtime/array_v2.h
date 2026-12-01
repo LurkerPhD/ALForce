@@ -219,7 +219,7 @@ inline int section_count(int lo, int hi, int st) {
 // arr::operator= for the walk and the measured cost.
 template<typename T, int N, int R, typename E, typename S, int SOp, bool SRev, int Op>
 struct arr_accum_section {
-    T* _dst;                 // destination storage, already view-resolved
+    const T* _dst;           // left operand storage, already view-resolved
     const int* _dim;         // destination extents (N of them)
     int _cap;
     // R is the SECTION's rank, deliberately independent of the destination's
@@ -233,6 +233,10 @@ struct arr_accum_section {
     const int* _step_ptr() const { return _rhs._step_ptr(); }
     const int* _cnt_ptr() const { return _rhs._cnt_ptr(); }
     const int* _off_ptr() const { return _rhs._off_ptr(); }
+    // Materialize into an owning arr<T, N> when the expression is consumed
+    // as a value (e.g. section assignment or chained arithmetic) rather than
+    // assigned directly to an arr<T, N>.
+    arr<T, N> to_arr() const;
 };
 
 // ── Traits: unified array-operand detection for assignment ────
@@ -1822,19 +1826,18 @@ struct arr {
     }
     // Accumulating form: ``arr +/- node`` is held lazily by
     // ``arr_accum_section`` so the assignment below fuses it.
-    // NON-const on purpose: this form is only ever a WRITE destination
-    // (``b = b + sec*s``), and the fused walk writes through the pointer it
-    // hands out.  A const ``arr`` cannot supply a mutable data pointer, so
-    // ``b + sec*s`` on a const array correctly fails to compile.
+    // Lvalue-only (&) and non-const: only a living non-const arr can back
+    // the raw pointers in arr_accum_section; const arr or rvalue
+    // temporaries fall through to the free _has_to_arr operators.
     template<typename E, typename S, int SOp, bool SRev, int R>
     arr_accum_section<T, N, R, E, S, SOp, SRev, 0>
-    operator+(const arrs_section_scalar_op<T, R, E, S, SOp, SRev>& b) {
+    operator+(const arrs_section_scalar_op<T, R, E, S, SOp, SRev>& b) & {
         return {_is_view() ? _view_ptr : _data.data(), _dims.data(),
                 capacity(), b};
     }
     template<typename E, typename S, int SOp, bool SRev, int R>
     arr_accum_section<T, N, R, E, S, SOp, SRev, 1>
-    operator-(const arrs_section_scalar_op<T, R, E, S, SOp, SRev>& b) {
+    operator-(const arrs_section_scalar_op<T, R, E, S, SOp, SRev>& b) & {
         return {_is_view() ? _view_ptr : _data.data(), _dims.data(),
                 capacity(), b};
     }
@@ -6326,6 +6329,15 @@ struct arrs_section_scalar_op2 {
         return ra;
     }
 };
+
+template<typename T, int N, int R, typename E, typename S, int SOp, bool SRev, int Op>
+inline arr<T, N> arr_accum_section<T, N, R, E, S, SOp, SRev, Op>::to_arr() const {
+    std::array<int, N> dims;
+    for (int d = 0; d < N; ++d) dims[d] = _dim[d];
+    arr<T, N> res(dims);
+    res = *this;
+    return res;
+}
 
 // Turn section arguments into (offset, step, count) per dimension, in FLAT
 // elements.  ``shape`` supplies this array's extent/lbound per dimension

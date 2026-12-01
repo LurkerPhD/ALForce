@@ -2005,9 +2005,9 @@ def _resolve_scalar_intrinsic_callee(
     if fn_name == "ATAN" and len(arg_types) == 2:
         fn_name = "ATAN2"
     res_kw = explicit_kind_width(res_type)
-    if fn_name in ("CMPLX", "DCMPLX") and has_single_complex_operand(arg_types):
+    if fn_name in ("CMPLX", "DCMPLX"):
         width = 8 if fn_name == "DCMPLX" else (res_kw or real_width)
-        return complex_conversion_callee(width, arg_types)
+        return complex_ctor_for_kind(width)
     if fn_name in ("INT", "IFIX", "IDINT"):
         if res_kw is not None:
             return int_cast_type_name(res_kw)
@@ -2045,20 +2045,3 @@ def _resolve_scalar_intrinsic_callee(
                 if td:
                     return td
     return runtime_name(fn_name, int_width, real_width)
-
-
-def has_single_complex_operand(arg_types: Sequence[TypeExpr | None]) -> bool:
-    return (
-        len(arg_types) == 1
-        and isinstance(arg_types[0], IntrinsicTypeExpr)
-        and arg_types[0].category is IntrinsicCategory.COMPLEX
-    )
-
-
-def complex_conversion_callee(width: int, arg_types: Sequence[TypeExpr | None]) -> str:
-    # The wide runtime helper takes real components. Passing a complex value
-    # to it implicitly discards the imaginary part. The ABI type constructor
-    # uses its complex copy or widening constructor and evaluates the operand once.
-    if width >= 8 and has_single_complex_operand(arg_types):
-        return complex_ctor_name(8)
-    return complex_ctor_for_kind(width)

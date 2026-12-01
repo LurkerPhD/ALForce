@@ -563,6 +563,14 @@ inline f2c_c8  cmplx_float(const f2c_c8& z)  { return z; }
 inline f2c_c8  cmplx_float(const f2c_c16& z) {
     return {static_cast<f2c_r4>(z.r), static_cast<f2c_r4>(z.i)};
 }
+inline f2c_c16 cmplx_double(const f2c_c8& z) {
+    return {static_cast<f2c_r8>(z.r), static_cast<f2c_r8>(z.i)};
+}
+inline f2c_c16 cmplx_double(const f2c_c16& z) { return z; }
+inline f2c_c16 dcmplx(const f2c_c8& z) {
+    return {static_cast<f2c_r8>(z.r), static_cast<f2c_r8>(z.i)};
+}
+inline f2c_c16 dcmplx(const f2c_c16& z) { return z; }
 
 // ── CONJG — complex conjugate ──────────────────────────────────
 

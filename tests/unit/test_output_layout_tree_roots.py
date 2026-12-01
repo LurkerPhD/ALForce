@@ -106,6 +106,47 @@ def test_generated_include_addresses_the_written_header(tmp_path):
     assert '#include "Source/library/values.h"' in generated
 
 
+def test_create_full_pipeline_honors_ctx_tree_roots(tmp_path):
+    from src.passes.infrastructure import PassContext
+    from src.passes.pipeline_def import create_full_pipeline
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    root = tmp_path / 'corpus'
+    library = root / 'Source' / 'library' / 'values.f90'
+    consumer = root / 'Source' / 'client' / 'consumer.f90'
+    library.parent.mkdir(parents=True)
+    consumer.parent.mkdir(parents=True)
+    library.write_text('module values\ninteger :: value = 42\nend module\n')
+    consumer.write_text(
+        'program consumer\nuse values, only: value\nprint *, value\nend program\n'
+    )
+
+    files = []
+    for path in (library, consumer):
+        rec = _build_preproc_file_record(
+            {'id': path.stem, 'path': str(path), 'flags': {}},
+            [str(root)],
+            'gfortran',
+        )
+        parsed = _parse_file_worker(rec)
+        assert parsed['status'] == 'ok', parsed.get('errors')
+        files.append(parsed)
+
+    ctx = PassContext.from_config({
+        'int_width': 4,
+        'real_width': 4,
+        'name_suffix': '_',
+        'fortran_compiler': 'gfortran',
+        'saveall': False,
+    })
+    ctx.tree_roots = [str(root)]
+    res = create_full_pipeline().run(ctx, {'step': 'parse', 'files': files}, fail_fast=False)
+    assert res.ok, res.diagnostics.errors()
+    consumer_tu = next(tu for tu in ctx._cpp_units if tu.source_path == str(consumer))
+    assert 'Source/library/values.h' in consumer_tu.cpp_includes
+
+
 def test_a_file_at_the_root_is_flat(tmp_path):
     root = tmp_path / 'src'
     root.mkdir()

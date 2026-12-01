@@ -7,7 +7,7 @@ from pathlib import Path
 from src.abi.calling import param_void_ptr_name
 from src.abi.names import default_int_type_name, raw_byte_buffer_type_name
 from src.cpp_ir.emitter import emit_fwd_decl
-from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType, CppNamedType, CppStringType, CppTemplateType
+from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType, CppNamedType, CppReferenceType, CppStringType, CppTemplateType
 from src.cpp_ir.expressions import CppBinaryOp, CppFunctionCall, CppIifeExpr, CppLiteral, CppMethodCall, CppUnaryOp, CppVariableRef
 from src.cpp_ir.nodes import (
     CppCommonBlock,
@@ -227,6 +227,21 @@ def lower_bound_program(
                     sym = common_abi_symbol(splan.common_block_name)
                     if sym not in proc_abi_syms:
                         tu_commons.setdefault(sym, splan.common_block_name)
+            if tu_commons:
+                global_vars.append(
+                    CppGlobalVar(
+                        preproc_directive=(
+                            "#ifndef F2C_ATTR_COMMON_BA\n"
+                            "#if defined(__GNUC__) || defined(__clang__)\n"
+                            "#define F2C_ATTR_COMMON_BA __attribute__((common))\n"
+                            "#else\n"
+                            "#define F2C_ATTR_COMMON_BA\n"
+                            "#endif\n"
+                            "#endif"
+                        ),
+                        is_extern=False,
+                    )
+                )
             for sym, bname in sorted(tu_commons.items()):
                 cb_sz = max_common_bytes.get(bname, 1)
                 tu_common_blocks.append(CppCommonBlock(name=bname, cpp_name=sym, size=cb_sz))
@@ -235,11 +250,6 @@ def lower_bound_program(
                         preproc_directive=(
                             f"#ifndef F2C_COMMON_DEF_{sym}\n"
                             f"#define F2C_COMMON_DEF_{sym}\n"
-                            f"#if defined(__GNUC__) || defined(__clang__)\n"
-                            f"#define F2C_ATTR_COMMON_BA __attribute__((common))\n"
-                            f"#else\n"
-                            f"#define F2C_ATTR_COMMON_BA\n"
-                            f"#endif\n"
                             f'extern "C" {{ alignas(16) F2C_ATTR_COMMON_BA char {sym}[{cb_sz}]; }}\n'
                             f"#endif"
                         ),
@@ -304,7 +314,7 @@ def lower_bound_program(
                     (sp.owner for sp in program.storage if sp.owner.owner_node == root_id),
                     None,
                 )
-                if mod_scope_early is not None and not is_ext_file:
+                if mod_scope_early is not None:
                     mod_eq_prefix = f"_f2c_mod_{mod_name}_equiv_"
                     for ms in lower_scope_storage_bindings(
                         program,
@@ -318,6 +328,20 @@ def lower_bound_program(
                         equiv_prefix=mod_eq_prefix,
                     ):
                         if isinstance(ms, CppVarDecl):
+                            if is_ext_file:
+                                if isinstance(ms.type, CppReferenceType):
+                                    mod_gvs.append(
+                                        CppGlobalVar(
+                                            name=ms.name,
+                                            type=ms.type,
+                                            is_extern=True,
+                                            is_static=False,
+                                            module_name=mod_name,
+                                            init=None,
+                                            ref_init=None,
+                                        )
+                                    )
+                                continue
                             is_equiv_buf = (
                                 (isinstance(ms.type, CppTemplateType) and ms.type.kind == "raw_byte_buffer")
                                 or (
@@ -326,18 +350,32 @@ def lower_bound_program(
                                     and ms.name.startswith(mod_eq_prefix)
                                 )
                             )
-                            gv_init_m = ms.init_expr.render() if ms.init_expr is not None else "{}"
-                            mod_gvs.append(
-                                CppGlobalVar(
-                                    name=ms.name,
-                                    type=ms.type,
-                                    is_extern=False if is_equiv_buf else (unit_tag != "Submodule"),
-                                    is_static=True if is_equiv_buf else (unit_tag == "Submodule"),
-                                    module_name="" if (is_equiv_buf or unit_tag == "Submodule") else mod_name,
-                                    alignas=ms.alignas,
-                                    init=gv_init_m,
+                            if isinstance(ms.type, CppReferenceType):
+                                mod_gvs.append(
+                                    CppGlobalVar(
+                                        name=ms.name,
+                                        type=ms.type,
+                                        is_extern=(unit_tag != "Submodule"),
+                                        is_static=(unit_tag == "Submodule"),
+                                        module_name="" if unit_tag == "Submodule" else mod_name,
+                                        alignas=ms.alignas,
+                                        init=None,
+                                        ref_init=ms.init_expr,
+                                    )
                                 )
-                            )
+                            else:
+                                gv_init_m = ms.init_expr.render() if ms.init_expr is not None else "{}"
+                                mod_gvs.append(
+                                    CppGlobalVar(
+                                        name=ms.name,
+                                        type=ms.type,
+                                        is_extern=False if is_equiv_buf else (unit_tag != "Submodule"),
+                                        is_static=True if is_equiv_buf else (unit_tag == "Submodule"),
+                                        module_name="" if (is_equiv_buf or unit_tag == "Submodule") else mod_name,
+                                        alignas=ms.alignas,
+                                        init=gv_init_m,
+                                    )
+                                )
                 mod_decl_init_stmts: list[CppStatement] = []
                 if isinstance(mod_body, SourceUnitBodySyntax):
                     for body_item in mod_body.source_order:

@@ -6142,7 +6142,13 @@ def _lower_bound_stmt_body(
                                 if_decls = program.entity(if_eid).declarations
                                 if if_decls:
                                     if_st = guarded_case_value_or_none(if_decls[0].storage, bnode.source_guard)
-                                    if isinstance(if_st, StorageID) and if_st.kind == StorageKind.COMMON:
+                                    if (
+                                        isinstance(if_st, StorageID)
+                                        and if_st.kind == StorageKind.COMMON
+                                        and not is_uncond_module_common_scalar(
+                                            program, if_st, if_eid, bnode.source_guard
+                                        )
+                                    ):
                                         internal_file_name = f"(*({internal_file_name})._ptr)"
                 else:
                     cpp_unit = ifile_e.render()
@@ -7955,6 +7961,45 @@ def _storage_member_layout(
     return (elem_sz * total_elems, elem_align, True)
 
 
+def is_uncond_module_common_scalar(
+    program: BoundProgram,
+    storage_id: StorageID,
+    entity_id: EntityID,
+    guard: GuardID,
+    arena: GuardArena | None = None,
+) -> bool:
+    """Return True if *entity_id* is an unconditional scalar member of a module COMMON block."""
+    from src.hir.semantic_plans import ShapeSpec
+    from src.hir.semantic_values import ScopeKind, StorageKind
+
+    if storage_id.kind is not StorageKind.COMMON or storage_id.owner.kind is not ScopeKind.MODULE:
+        return False
+    splan = next((sp for sp in program.storage if sp.storage_id == storage_id), None)
+    if splan is None:
+        return False
+    mem = next((m for m in splan.members if m.entity == entity_id), None)
+    if mem is None:
+        return False
+    if arena is None:
+        arena = GuardArena.from_snapshot(program.guard_domain)
+    if (
+        len(mem.byte_offset.cases) != 1
+        or arena.satisfiable(mem.byte_offset.missing) is not Proof.NO
+        or arena.satisfiable(arena.and_(splan.guard, arena.not_(mem.guard))) is not Proof.NO
+    ):
+        return False
+    shape_v = guarded_case_value_or_none(mem.shape, guard, arena)
+    if isinstance(shape_v, ShapeSpec):
+        return False
+    b_ent = program.entity(entity_id)
+    b_role = (
+        guarded_case_value_or_none(b_ent.declarations[0].role, guard, arena)
+        if b_ent.declarations
+        else None
+    )
+    return not (b_role is not None and b_role.pointer)
+
+
 def _lower_uncond_scalar_ref(
     name: str,
     cpp_t: CppType,
@@ -8208,6 +8253,37 @@ def lower_scope_storage_bindings(
                         prev_g = state.emitted_guards.get(mem.entity, arena.false())
                         state.emitted_guards[mem.entity] = arena.or_(prev_g, mem.guard)
                 else:
+                    if iife_capture == "":
+                        from src.lowering.bound_array import type_expr_to_cpp
+
+                        shape_v_cb = guarded_case_value_or_none(mem.shape, splan.guard, arena)
+                        b_ent_cb = program.entity(mem.entity)
+                        b_role_cb = (
+                            guarded_case_value_or_none(b_ent_cb.declarations[0].role, splan.guard, arena)
+                            if b_ent_cb.declarations
+                            else None
+                        )
+                        if (
+                            not isinstance(shape_v_cb, ShapeSpec)
+                            and not (b_role_cb is not None and b_role_cb.pointer)
+                        ):
+                            m_name_cb = program.single_name_for(mem.entity).emitted_name
+                            off_cb_v = guarded_case_value_or_none(mem.byte_offset, splan.guard, arena)
+                            off_cb = int(off_cb_v) if off_cb_v is not None else 0
+                            texpr_cb = guarded_case_value(mem.type, splan.guard, arena)
+                            cpp_t_cb = type_expr_to_cpp(texpr_cb, int_width, real_width, program=program)
+                            t_str_cb = emit_type(cpp_t_cb)
+                            addr_cb: CppExpression = (
+                                CppBinaryOp(
+                                    left=CppLiteral(value=f"::{sym}", lit_type="OTHER"),
+                                    op=" + ",
+                                    right=CppLiteral(value=str(off_cb), lit_type="INTEGER"),
+                                )
+                                if off_cb
+                                else CppLiteral(value=f"::{sym}", lit_type="OTHER")
+                            )
+                            stmts.append(_lower_uncond_scalar_ref(m_name_cb, cpp_t_cb, t_str_cb, addr_cb))
+                            continue
                     stmts.append(
                         lower_storage_member_binding(
                             program, mem, f"::{sym}", int_width, real_width, iife_capture=iife_capture

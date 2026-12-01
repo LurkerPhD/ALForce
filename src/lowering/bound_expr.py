@@ -941,6 +941,11 @@ def lower_bound_expr(
                                 )
                             ):
                                 is_cref = tgt_storage.kind in (StorageKind.COMMON, StorageKind.EQUIVALENCE)
+                                if tgt_storage.kind is StorageKind.COMMON:
+                                    from src.lowering.bound_stmt import is_uncond_module_common_scalar as _iumcs_be
+
+                                    if _iumcs_be(program, tgt_storage, tgt_eid, tgt_bnode.source_guard):
+                                        is_cref = False
                                 if tgt_storage.kind is StorageKind.ENTRY_SHARED:
                                     eq_sp = next((sp for sp in program.storage if sp.storage_id == tgt_storage), None)
                                     if eq_sp is not None and len(eq_sp.members) >= 2:

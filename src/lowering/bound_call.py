@@ -1416,10 +1416,42 @@ def _slot_parts(
                 name=char_array_elems_fn_name() if arg.actual_is_char_array else elem_ptr_of_fn_name(),
                 args=[expr],
             )
-            out_arg = CppFunctionCall(
-                name="const_cast<void*>",
-                args=[CppStaticCast(target_type="const void*", inner=raw_ptr)],
-            )
+            is_mutable_desc_var = False
+            if (
+                not arg.actual_is_char_array
+                and isinstance(expr, CppVariableRef)
+                and isinstance(binding.actual, NodeID)
+            ):
+                from src.hir.semantic_values import ReferenceID as _RID_ep
+                from src.lowering.bound_guards import guarded_case_value_or_none as _gcv_ep
+
+                act_bn_ep = program.node(binding.actual)
+                if isinstance(act_bn_ep.records, tuple):
+                    for _r_ep in act_bn_ep.records:
+                        if isinstance(_r_ep, _RID_ep) and program.reference(_r_ep).targets.cases:
+                            _ae_ep = _gcv_ep(program.reference(_r_ep).targets, act_bn_ep.source_guard)
+                            if _ae_ep is not None and program.has_entity(_ae_ep):
+                                _ad_ep = program.entity(_ae_ep).declarations
+                                if _ad_ep:
+                                    _role_ep = _gcv_ep(_ad_ep[0].role, act_bn_ep.source_guard)
+                                    if (
+                                        _role_ep is not None
+                                        and not _role_ep.parameter
+                                        and not (
+                                            _role_ep.dummy
+                                            and _role_ep.intent is IntentMode.IN
+                                            and not _role_ep.value
+                                        )
+                                    ):
+                                        is_mutable_desc_var = True
+                                break
+            if is_mutable_desc_var:
+                out_arg = raw_ptr
+            else:
+                out_arg = CppFunctionCall(
+                    name="const_cast<void*>",
+                    args=[CppStaticCast(target_type="const void*", inner=raw_ptr)],
+                )
         elif (
             arg.actual_is_descriptor
             and arg.actual_rank == 0

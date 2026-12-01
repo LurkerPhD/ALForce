@@ -28,6 +28,7 @@ from src.cpp_ir.expressions import (
     CppMemberAccess,
     CppMethodCall,
     CppParenExpr,
+    CppReinterpretCast,
     CppSliceRange,
     CppStaticCast,
     CppStringLiteral,
@@ -1924,6 +1925,32 @@ def lower_bound_expr(
             ]
         elif fn_name == "LOC":
             def _loc_scalar_arg(nid: NodeID, arg_expr: CppExpression, is_proc_a: bool) -> CppExpression:
+                if not is_proc_a:
+                    bn_c = program.node(nid)
+                    syn_c = bn_c.syntax.source
+                    sp_c = syn_c.node_id.structural_path
+                    if len(sp_c) > 1 and str(sp_c[1]) == "Identifier" and isinstance(bn_c.records, tuple):
+                        ref_c = next((r for r in bn_c.records if isinstance(r, ReferenceID)), None)
+                        if ref_c is not None and program.reference(ref_c).targets.cases:
+                            eid_c = guarded_case_value_or_none(program.reference(ref_c).targets, bn_c.source_guard)
+                            if eid_c is not None and program.has_entity(eid_c):
+                                from src.lowering.bound_array import cray_pointee_info
+
+                                cray_info = cray_pointee_info(program, eid_c)
+                                if cray_info is not None:
+                                    ptr_eid, _mem = cray_info
+                                    ptr_np = program.single_name_for(ptr_eid)
+                                    return CppReinterpretCast(
+                                        target_type="void*",
+                                        inner=CppStaticCast(
+                                            target_type="uintptr_t",
+                                            inner=CppVariableRef(
+                                                name=ptr_np.emitted_name,
+                                                safe_name=ptr_np.emitted_name,
+                                                module_name=ptr_np.module_name,
+                                            ),
+                                        ),
+                                    )
                 if is_proc_a or expr_rank_in_domain(program, nid) > 0:
                     return arg_expr
                 bn_l = program.node(nid)

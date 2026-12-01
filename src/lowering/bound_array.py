@@ -1063,6 +1063,18 @@ def lower_array_ref_or_call(
             if s0.step is not None:
                 bounds.append(CppLiteral(value=s0.step, lit_type="INTEGER"))
             return CppMethodCall(target=base_ref, method="slice", args=bounds)
+    slice_target = base_ref
+    slice_raw_base = raw_base
+    slice_mod_name = mod_name
+    slice_safe_name = safe_name
+    if arr_eid is not None and cray_pointee_info(program, arr_eid) is not None:
+        cray_view = cray_pointee_view_expr(program, arr_eid, int_width, real_width)
+        if cray_view is not None:
+            slice_target = cray_view
+            cray_s = cray_view.render()
+            slice_raw_base = cray_s
+            slice_mod_name = ""
+            slice_safe_name = cray_s
     if len(slices) >= 6:
         slice_args: list[CppExpression] = []
         for s_item in slices:
@@ -1078,8 +1090,8 @@ def lower_array_ref_or_call(
                 lo_c = s_item.lo or "1"
                 hi_c = s_item.hi or "0"
                 slice_args.append(CppLiteral(value=f"{range_type_name()}{{{lo_c}, {hi_c}}}"))
-        return CppMethodCall(target=base_ref, method="slice", args=slice_args)
-    return CppSliceRef(name=raw_base, module_name=mod_name, safe_name=safe_name, slices=slices)
+        return CppMethodCall(target=slice_target, method="slice", args=slice_args)
+    return CppSliceRef(name=slice_raw_base, module_name=slice_mod_name, safe_name=slice_safe_name, slices=slices)
 
 
 def lower_implied_do(

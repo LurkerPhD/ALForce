@@ -235,3 +235,22 @@ end subroutine caller
     assert ok, errs
     assert "F2C_ABI_PROC(ext_sub)(f2c::elem_ptr_of(mut));" in cpp
     assert "const_cast<void*>(static_cast<const void*>(f2c::elem_ptr_of(cin)))" in cpp
+
+
+def test_real_hollerith_string_relational_compiles_and_matches(tmp_path: Path) -> None:
+    """Quoted Hollerith/character literals compare against REAL/INTEGER in ``==``/``/=``."""
+    ok, errs, cpp = _convert(
+        tmp_path,
+        "hollerith_rel.f",
+        """\
+      program main
+      real ra
+      ra = "4H1234"
+      if (ra == "4H1234") then
+        print *, "YES"
+      endif
+      end
+""",
+    )
+    assert ok, errs
+    assert "f2c::hollerith<f2c_r4>" in cpp

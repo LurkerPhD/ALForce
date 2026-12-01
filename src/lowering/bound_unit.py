@@ -1399,7 +1399,7 @@ def lower_bound_program(
                 _collect_ext_closure(dependency)
                 continue
             dependency_path = Path(program.source_path(dependency)).resolve()
-            directory = output_dirs[dependency_path]
+            directory = output_dirs.get(dependency_path, "")
             header = (Path(directory) / f"{dependency_path.stem}.h").as_posix()
             if header not in tu.cpp_includes:
                 tu.cpp_includes.append(header)

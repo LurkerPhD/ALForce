@@ -83,7 +83,7 @@ def _write_output_files(emitted: dict, inplace: bool, src_dir_map: dict,
         if not inplace:
             # ``assign_dirs`` keys by resolved Path; ``sp`` is the spelling
             # the parse step recorded, so resolve before looking up.
-            d = subdirs[Path(sp).resolve()]
+            d = subdirs.get(Path(sp).resolve(), "")
             out_sub = os.path.join(output_dir, d) if d else output_dir
             os.makedirs(out_sub, exist_ok=True)
             p_cpp = os.path.join(out_sub, f"{base}.cpp")
@@ -378,9 +378,9 @@ def run_transpile(work_dir: str, output_dir: str,
 
     # ── Write output files ──
     failed_sources = {sp for sp, _ in errors}
-    assert ctx.generated_output_dirs is not None
+    subdirs = ctx.generated_output_dirs or {}
     result_files, outputs = _write_output_files(
-        emitted, inplace, src_dir_map, output_dir, failed_sources, ctx.generated_output_dirs)
+        emitted, inplace, src_dir_map, output_dir, failed_sources, subdirs)
 
     # ── Per-file fallback: failed files get a header only, no .cpp ──
     _write_fallback_headers(errors, output_dir, outputs, tree_roots)

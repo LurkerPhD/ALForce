@@ -120,13 +120,17 @@ def test_bit_operand_and_mask_kind_projections_scalar(tmp_path: Path) -> None:
 
 def test_bit_operand_and_mask_kind_projections_elemental(tmp_path: Path) -> None:
     code = (
-        "subroutine se(arr, out_sh, out_ib, out_is)\n"
+        "subroutine se(arr, arr1, out_sh, out_ib, out_is, out_m8, out_md)\n"
         "  implicit none\n"
         "  integer, intent(in) :: arr(2)\n"
-        "  integer, intent(out) :: out_sh(2), out_ib(2), out_is(2)\n"
+        "  integer(1), intent(in) :: arr1(2)\n"
+        "  integer, intent(out) :: out_sh(2), out_ib(2), out_is(2), out_md(2)\n"
+        "  integer(8), intent(out) :: out_m8(2)\n"
         "  out_sh = ishftc(shift=arr, i=1)\n"
         "  out_ib = ibits(1, 0, arr)\n"
         "  out_is = ibset(0, arr)\n"
+        "  out_m8 = maskl(arr, kind=8)\n"
+        "  out_md = maskr(arr1)\n"
         "end subroutine se\n"
     )
     for width in (4, 8):
@@ -134,3 +138,5 @@ def test_bit_operand_and_mask_kind_projections_elemental(tmp_path: Path) -> None
         assert f"f2c::ishftc(static_cast<f2c_i{width}>(1), _f2c_ea1.flat_elem(_f2c_ei))" in cpp
         assert f"f2c::ibits(static_cast<f2c_i{width}>(1), 0, _f2c_ea2.flat_elem(_f2c_ei))" in cpp
         assert f"f2c::ibset(static_cast<f2c_i{width}>(0), _f2c_ea1.flat_elem(_f2c_ei))" in cpp
+        assert "f2c::maskl(static_cast<f2c_i8>(_f2c_ea0.flat_elem(_f2c_ei)))" in cpp
+        assert f"f2c::maskr(static_cast<f2c_i{width}>(_f2c_ea0.flat_elem(_f2c_ei)))" in cpp

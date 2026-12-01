@@ -544,15 +544,6 @@ ELEMENTAL_ARRAY_DIRECT = frozenset({
     "IABS",  # f2c::abs
     "CABS",  # f2c::abs
     "CDABS", # f2c::abs
-    # MASKL/MASKR are elemental (F2018 16.9.126/16.9.127) and their array form
-    # lives in the runtime like ABS's, so an array argument keeps the direct
-    # array call and yields an ``arr`` the whole-array operators accept.  They
-    # cannot take the IMPLIED_DO route: that expansion yields a generator, and
-    # the mask is used in arithmetic — ``z = maskl(y, kind=4) + 1``
-    # (gap_dg_maskl_1 / gap_dg_maskr_1) — which a generator has no operators
-    # for.
-    "MASKL", # f2c::maskl
-    "MASKR", # f2c::maskr
     # AIMAG/DIMAG are elemental (F2018 16.9.13) and their array form lives in
     # the runtime beside CONJG's, so an array argument keeps the direct call
     # and yields an ``arr`` the whole-array operators accept.  The IMPLIED_DO
@@ -703,13 +694,10 @@ ELEMENTAL_ARRAY_IMPLIED_DO = frozenset({
     "REAL", "DBLE", "SNGL",
     # The bit/real elemental intrinsics whose runtime helper takes SCALARS only
     # (common.h / intrinsics.h), so an ARRAY argument applies the scalar
-    # overload per element through f2c::ido.  Both are elemental per the
-    # standard, which is what ELEMENTAL_ARRAY_IMPLIED_DO states here.  The
-    # result is a GENERATOR, so this group serves a standalone array value
-    # (``z = sqrt(a)``, ``call s(sqrt(a))``) and not an operand of a larger
-    # array expression — a name whose result must take part in one belongs in
-    # ELEMENTAL_ARRAY_DIRECT instead (cf. MASKL/MASKR there).
-    "ISHFTC", "RRSPACING",
+    # overload per element via lower_array_or_elemental_call, which
+    # materializes a full f2c::arr<ret_cpp_s, rank> and lets MASKL/MASKR
+    # project operand I to the bound result KIND.
+    "ISHFTC", "MASKL", "MASKR", "RRSPACING",
     # The Bessel functions are ELEMENTAL per the standard (F2008 16.9.24),
     # and their runtime helpers take scalars only, so an ARRAY argument
     # elementizes through the generator — the same shape ISHFTC/RRSPACING

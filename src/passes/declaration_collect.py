@@ -12,7 +12,7 @@ from src.hir.associations import (
     CollectedImportRecord,
     CollectedUseRecord,
 )
-from src.hir.guards import Proof
+from src.hir.guards import Proof, evaluate_guard_in_build
 from src.hir.semantic_builder import (
     CellKey,
     CollectedCommonBlockRecord,
@@ -51,6 +51,8 @@ from src.hir.source_model import (
     SourceChoice,
     SourceMappingEntry,
     SourceMappingValue,
+    SourceMacroDefineEvent,
+    SourceMacroUndefEvent,
     SourceNode,
     SourceNodeKind,
     SourceScalarValue,
@@ -67,6 +69,7 @@ from src.passes.infrastructure import (
     Pass,
     PassContext,
     PassResult,
+    flags_for_file,
 )
 from src.passes.scope_collect import (
     extract_interface_procs_from_source,
@@ -1080,6 +1083,42 @@ class DeclarationCollectPass(Pass):
 
         entity_counter: dict[tuple[object, str], tuple[EntityID, str]] = {}
 
+        # Per-file build macro environment for dead-branch COMMON pruning.
+        file_flag_ids = getattr(ctx, "source_file_flag_ids", None) or {}
+        file_path_map = dict(builder.file_paths())
+        file_defined_macros_map: dict[FileID, set[str]] = {}
+        for sp_prog in builder.source_programs():
+            for sf in sp_prog.files:
+                defs = file_defined_macros_map.setdefault(sf.file_id, set())
+                for ev in sf.events:
+                    if isinstance(ev.payload, (SourceMacroDefineEvent, SourceMacroUndefEvent)):
+                        defs.add(ev.payload.name)
+        file_active_macros_cache: dict[FileID, tuple[dict[str, str | None], frozenset[str]]] = {}
+
+        def _build_macros_for_file(fid: FileID) -> tuple[dict[str, str | None], frozenset[str]]:
+            cached = file_active_macros_cache.get(fid)
+            if cached is not None:
+                return cached
+            ff = flags_for_file(ctx, file_flag_ids.get(fid, ""), file_path_map.get(fid, ""))
+            comp = (ff.compiler or getattr(ctx, "compiler", "gfortran") or "gfortran").lower()
+            if "ifort" in comp or "ifx" in comp:
+                active: dict[str, str | None] = {"F2C_COMPILER_IFORT": "1", "__INTEL_COMPILER": "1"}
+            else:
+                active = {"F2C_COMPILER_GFORTRAN": "1", "__GFORTRAN__": "1"}
+            for d_flag in ff.defines:
+                if d_flag.startswith("-D"):
+                    body = d_flag[2:]
+                    if "=" in body:
+                        mname, mval = body.split("=", 1)
+                        active[mname.strip()] = mval.strip()
+                    else:
+                        active[body.strip()] = None
+                elif d_flag.startswith("-U"):
+                    active.pop(d_flag[2:].strip(), None)
+            res_m = (active, frozenset(file_defined_macros_map.get(fid, ())))
+            file_active_macros_cache[fid] = res_m
+            return res_m
+
         for unit in builder.units():
             unit_node = builder.source_node(unit.unit_node_id)
             dummy_set = frozenset(unit.dummy_names) | frozenset(
@@ -1947,6 +1986,17 @@ class DeclarationCollectPass(Pass):
                     return
 
                 if var_type == "COMMON":
+                    arena_cb = builder.guard_arena()
+                    effective_cb_guard = decl_guard
+                    if decl_guard != arena_cb.true():
+                        act_macros, fdef_macros = _build_macros_for_file(target_scope.file_id)
+                        eval_cb = evaluate_guard_in_build(
+                            decl_guard, arena_cb, act_macros, fdef_macros
+                        )
+                        if eval_cb is False:
+                            return
+                        if eval_cb is True:
+                            effective_cb_guard = arena_cb.true()
                     cname = source_scalar_str(child, "common_name").strip().lower()
                     cb_names: list[str] = []
                     cb_nodes: list[NodeID] = []
@@ -1987,8 +2037,8 @@ class DeclarationCollectPass(Pass):
                                 entity_id=entity_id,
                                 scope_id=target_scope,
                                 var_name=var_name,
-                                guard=builder.guard_arena().and_(
-                                    decl_guard, builder.node_guard(var_item.node_id)
+                                guard=arena_cb.and_(
+                                    effective_cb_guard, builder.node_guard(var_item.node_id)
                                 ),
                                 var_type="DIMENSION",
                                 kind_value=0,
@@ -2011,7 +2061,7 @@ class DeclarationCollectPass(Pass):
                                 node_id=child_id,
                                 member_names=tuple(cb_names),
                                 member_nodes=tuple(cb_nodes),
-                                guard=decl_guard,
+                                guard=effective_cb_guard,
                                 origin=child.origin,
                             )
                         )

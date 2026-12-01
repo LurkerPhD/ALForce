@@ -674,3 +674,85 @@ def select_guarded_case(
             f"expected 1 active guarded case under {active_guard}, found {len(matched)}"
         )
     return matched[0]
+
+
+def evaluate_guard_in_build(
+    guard: GuardID,
+    arena: GuardArena,
+    active_macros: Mapping[str, str | None],
+    file_defined_macros: frozenset[str] = frozenset(),
+) -> bool | None:
+    """Evaluate *guard* under a build's active macro table, or return None if unknown.
+
+    Used for dead-branch storage pruning (e.g. COMMON blocks) without stripping
+    conditional compilation branches from general codegen.
+    """
+    memo: dict[GuardID, bool | None] = {}
+
+    def _eval(g: GuardID) -> bool | None:
+        if g in memo:
+            return memo[g]
+        key = g.expression_key
+        tag = key[0] if key else None
+        res: bool | None = None
+        if tag == "bool":
+            res = bool(key[1])
+        elif tag == "not":
+            sub = _eval(_nested_guard(key[1]))
+            res = None if sub is None else (not sub)
+        elif tag == "and":
+            all_true = True
+            for part in key[1:]:
+                sub = _eval(_nested_guard(part))
+                if sub is False:
+                    res = False
+                    all_true = False
+                    break
+                if sub is None:
+                    all_true = False
+            else:
+                res = True if all_true else None
+        elif tag == "or":
+            all_false = True
+            for part in key[1:]:
+                sub = _eval(_nested_guard(part))
+                if sub is True:
+                    res = True
+                    all_false = False
+                    break
+                if sub is None:
+                    all_false = False
+            else:
+                res = False if all_false else None
+        elif tag == "atom" and len(key) == 2 and isinstance(key[1], str):
+            atom = arena._atoms.get(key[1])
+            if atom is not None and len(atom.source_key) == 2 and isinstance(atom.source_key[1], str):
+                kind, name = atom.source_key[0], atom.source_key[1]
+                if kind in ("macro-defined", "macro-nonzero", "macro-value-positive", "macro-value-negative"):
+                    if name in file_defined_macros:
+                        res = None
+                    elif name not in active_macros:
+                        res = False
+                    elif kind == "macro-defined":
+                        res = True
+                    else:
+                        val_str = active_macros[name]
+                        if val_str is None:
+                            # `-DNAME` with no `=val` defaults to 1 in C preprocessor.
+                            res = True if kind in ("macro-nonzero", "macro-value-positive") else False
+                        else:
+                            try:
+                                ival = int(val_str, 0)
+                            except ValueError:
+                                res = None
+                            else:
+                                if kind == "macro-nonzero":
+                                    res = ival != 0
+                                elif kind == "macro-value-positive":
+                                    res = ival > 0
+                                else:
+                                    res = ival < 0
+        memo[g] = res
+        return res
+
+    return _eval(guard)

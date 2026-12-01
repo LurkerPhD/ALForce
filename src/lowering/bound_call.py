@@ -1504,6 +1504,8 @@ def _slot_parts(
                             ):
                                 is_proc_ptr_val = True
                                 break
+            from src.cpp_ir.expressions import CppFortranArrayRef as _CFAR_arr
+
             if (
                 is_proc_ptr_val
                 and not formal_is_alloc_or_ptr
@@ -1556,6 +1558,42 @@ def _slot_parts(
                 if use_raw_addr and is_char_act and not is_common_act:
                     out_arg = CppMethodCall(target=expr, method="data", args=[])
                 elif use_raw_addr and not is_char_act:
+                    out_arg = CppUnaryOp(op="&", operand=expr)
+                else:
+                    out_arg = CppF2CArg(inner=expr, int_width=int_width, real_width=real_width)
+            elif (
+                is_subroutine_call
+                and arg.actual_rank == 0
+                and arg.representation is PassingKind.BY_REFERENCE
+                and not binding.parenthesized
+                and not is_poly_dummy
+                and not formal_is_alloc_or_ptr
+                and not formal_is_proc_dummy
+                and arg.actual_is_definable
+                and not arg.actual_is_section
+                and isinstance(arg.actual_type, IntrinsicTypeExpr)
+                and arg.actual_type.category is not IntrinsicCategory.CHARACTER
+                and isinstance(expr, _CFAR_arr)
+            ):
+                use_raw_elem_addr = True
+                if act_bn_pp is not None and isinstance(act_bn_pp.records, tuple):
+                    from src.hir.semantic_values import ReferenceID as _RID_arr
+                    from src.lowering.bound_guards import guarded_case_value_or_none as _gcv_arr
+
+                    for _r_arr in act_bn_pp.records:
+                        if isinstance(_r_arr, _RID_arr) and program.reference(_r_arr).targets.cases:
+                            _ae_arr = _gcv_arr(program.reference(_r_arr).targets, act_bn_pp.source_guard)
+                            if _ae_arr is not None and program.has_entity(_ae_arr):
+                                _ad_arr = program.entity(_ae_arr).declarations
+                                if _ad_arr:
+                                    _role_arr = _gcv_arr(_ad_arr[0].role, act_bn_pp.source_guard)
+                                    if _role_arr is not None and (
+                                        _role_arr.parameter
+                                        or (_role_arr.dummy and _role_arr.intent is IntentMode.IN and not _role_arr.value)
+                                    ):
+                                        use_raw_elem_addr = False
+                                break
+                if use_raw_elem_addr:
                     out_arg = CppUnaryOp(op="&", operand=expr)
                 else:
                     out_arg = CppF2CArg(inner=expr, int_width=int_width, real_width=real_width)

@@ -65,6 +65,7 @@ class PassContext:
     work_dir: str = ".f2c_work"
     output_dir: str = ".f2c_output"
     tree_roots: List[str] = field(default_factory=list)
+    generated_output_dirs: dict[Path, str] | None = None
 
     # ── Branch-aware M2 bound pipeline artifacts ──
     source_program: Any = None

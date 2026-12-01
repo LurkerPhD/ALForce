@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from src.abi.target import AbiTarget, DEFAULT_TARGET
 from src.hir.bound_program import BoundProgram
 from src.lowering.bound_context import EmissionContext, TemporaryAllocator
 from src.lowering.bound_unit import lower_bound_program
+from src.output_layout import assign_dirs
 from src.passes.infrastructure import (
     DiagnosticCollector,
     Pass,
@@ -43,11 +46,18 @@ class BoundLoweringPass(Pass):
             temporary_allocator=TemporaryAllocator(),
             emitted_nodes=set(),
         )
+        output_dirs = ctx.generated_output_dirs
+        if output_dirs is None:
+            output_dirs = assign_dirs(
+                (Path(path) for file_id, path in program.file_paths
+                 if path and file_id not in program.external_file_ids),
+                ctx.tree_roots,
+            )
         units = lower_bound_program(
             emit_ctx,
             int_width=int(ctx.int_width),
             real_width=int(ctx.real_width),
-            tree_roots=ctx.tree_roots or None,
+            output_dirs=output_dirs,
         )
         from src.cpp_ir.emitter import CppEmitter
 

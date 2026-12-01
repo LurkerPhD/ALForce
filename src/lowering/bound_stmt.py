@@ -5734,7 +5734,7 @@ def _lower_bound_stmt_body(
             if ref_io is not None and program.reference(ref_io).targets.cases:
                 eid_io = guarded_case_value(program.reference(ref_io).targets, bnode.source_guard)
                 np_io = program.single_name_for(eid_io)
-                return CppVariableRef(name=np_io.emitted_name, module_name=np_io.module_name).render()
+                return module_var_ref_expr(program, eid_io, np_io).render()
             return low_n
 
         def _io_spec_var_name(fld_name: str) -> str:
@@ -7511,7 +7511,7 @@ def _lower_data_designator_expr(
         expr: CppExpression = CppVariableRef(name=name_overrides[base_eid])
     else:
         np = program.single_name_for(base_eid)
-        expr = CppVariableRef(name=np.emitted_name, module_name=np.module_name)
+        expr = module_var_ref_expr(program, base_eid, np)
 
     cur_type: TypeExpr | None = None
     b_ent = program.entity(base_eid)
@@ -8191,6 +8191,69 @@ def is_uncond_module_common_scalar(
     return not (b_role is not None and b_role.pointer)
 
 
+_MOD_COMMON_VIEW_CACHE: dict[int, tuple[BoundProgram, frozenset[EntityID]]] = {}
+
+
+def module_common_view_only_eids(program: BoundProgram) -> frozenset[EntityID]:
+    """Return EntityIDs of module COMMON scalars emitted only as ``f2c_mod::<mod>::<var>`` views."""
+    key = id(program)
+    cached = _MOD_COMMON_VIEW_CACHE.get(key)
+    if cached is not None and cached[0] is program:
+        return cached[1]
+    from src.hir.semantic_values import ScopeKind, StorageKind
+
+    ext_file_ids = frozenset(program.external_file_ids)
+    preproc_mods = _modules_with_preproc_decls(program)
+    module_root_names: dict[object, tuple[str, str]] = {}
+    for rn in program.root_nodes():
+        syn = rn.syntax.source
+        tag = _source_node_tag(syn)
+        if tag in ("Module", "Submodule"):
+            module_root_names[rn.node_id] = (tag, source_scalar_str(syn, "name", "").strip().lower())
+
+    blocked_eids: set[EntityID] = set()
+    for sp_rec in program.storage:
+        if sp_rec.storage_id.kind in (StorageKind.EQUIVALENCE, StorageKind.CRAY_POINTEE):
+            for m in sp_rec.members:
+                blocked_eids.add(m.entity)
+
+    arena = GuardArena.from_snapshot(program.guard_domain)
+    view_eids: set[EntityID] = set()
+    for sp_rec in program.storage:
+        if (
+            sp_rec.storage_id.kind is not StorageKind.COMMON
+            or sp_rec.owner.kind is not ScopeKind.MODULE
+            or sp_rec.owner.file_id in ext_file_ids
+        ):
+            continue
+        mod_info = module_root_names.get(sp_rec.owner.owner_node)
+        if mod_info is None or mod_info[0] != "Module" or mod_info[1] in preproc_mods:
+            continue
+        for m in sp_rec.members:
+            if m.entity in blocked_eids:
+                continue
+            if is_uncond_module_common_scalar(program, sp_rec.storage_id, m.entity, sp_rec.guard, arena):
+                view_eids.add(m.entity)
+
+    res = frozenset(view_eids)
+    if len(_MOD_COMMON_VIEW_CACHE) > 64:
+        _MOD_COMMON_VIEW_CACHE.clear()
+    _MOD_COMMON_VIEW_CACHE[key] = (program, res)
+    return res
+
+
+def module_var_ref_expr(program: BoundProgram, eid: EntityID, np: object) -> CppVariableRef:
+    """Return a ``CppVariableRef`` targeting ``f2c_mod::<mod>::<var>`` for view-only COMMON scalars."""
+    from src.abi.mangle import safe_ident
+    from src.hir.semantic_plans import NamePlan
+
+    assert isinstance(np, NamePlan)
+    if np.module_name and eid in module_common_view_only_eids(program):
+        ns = module_namespace_name(safe_ident(np.module_name.lower()))
+        return CppVariableRef(name=f"{ns}::{safe_ident(np.emitted_name.lower())}")
+    return CppVariableRef(name=np.emitted_name, module_name=np.module_name)
+
+
 def _lower_uncond_scalar_ref(
     name: str,
     cpp_t: CppType,
@@ -8473,7 +8536,8 @@ def lower_scope_storage_bindings(
                                 if off_cb
                                 else CppLiteral(value=f"::{sym}", lit_type="OTHER")
                             )
-                            stmts.append(_lower_uncond_scalar_ref(m_name_cb, cpp_t_cb, t_str_cb, addr_cb))
+                            decl_cb = _lower_uncond_scalar_ref(m_name_cb, cpp_t_cb, t_str_cb, addr_cb)
+                            stmts.append(replace(decl_cb, common_block_sym=sym, common_byte_offset=off_cb))
                             continue
                     stmts.append(
                         lower_storage_member_binding(

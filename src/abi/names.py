@@ -32,6 +32,27 @@ def module_namespace_name(safe_mod_name: str) -> str:
     return f"{MODULE_NAMESPACE_PREFIX}::{safe_mod_name}"
 
 
+_COMMON_SCALAR_LAYOUT: dict[str, tuple[int, int]] = {
+    "f2c_i1": (1, 1),
+    "f2c_l1": (1, 1),
+    "f2c_i2": (2, 2),
+    "f2c_l2": (2, 2),
+    "f2c_i4": (4, 4),
+    "f2c_r4": (4, 4),
+    "f2c_l4": (4, 4),
+    "f2c_i8": (8, 8),
+    "f2c_r8": (8, 8),
+    "f2c_l8": (8, 8),
+    "f2c_c8": (8, 4),
+    "f2c_c16": (16, 8),
+}
+
+
+def common_scalar_layout(type_name: str) -> tuple[int, int] | None:
+    """Return ``(byte_size, natural_align)`` for a scalar C++ ABI type name, or None."""
+    return _COMMON_SCALAR_LAYOUT.get(type_name)
+
+
 def int_cast_type_name(width: int) -> str:
     """C++ static_cast target for a kind-parameterized INTEGER intrinsic.
 

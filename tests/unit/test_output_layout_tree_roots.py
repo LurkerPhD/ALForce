@@ -106,6 +106,35 @@ def test_generated_include_addresses_the_written_header(tmp_path):
     assert '#include "Source/library/values.h"' in generated
 
 
+def test_native_module_does_not_change_the_generated_header_root(tmp_path):
+    translated = tmp_path / 'project' / 'translated'
+    translated.mkdir(parents=True)
+    library = translated / 'values.f90'
+    consumer = translated / 'consumer.f90'
+    native = translated.parent / 'native.f90'
+    library.write_text('module values\ninteger :: value = 42\nend module\n')
+    consumer.write_text(
+        'program consumer\nuse values, only: value\n'
+        'use native_values, only: offset\nprint *, value + offset\nend program\n'
+    )
+    native.write_text('module native_values\ninteger, parameter :: offset = 8\nend module\n')
+    output = tmp_path / 'generated'
+    result = subprocess.run(
+        [sys.executable, '-m', 'src.pipeline', '--fc', 'gfortran',
+         '--output-dir', str(output), str(library), str(consumer)],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (output / 'values.h').is_file()
+    generated = (output / 'consumer.cpp').read_text()
+    assert '#include "values.h"' in generated
+    assert '+ 8' in generated
+    assert not (output / 'native.cpp').exists()
+
+
 def test_create_full_pipeline_honors_ctx_tree_roots(tmp_path):
     from src.passes.infrastructure import PassContext
     from src.passes.pipeline_def import create_full_pipeline

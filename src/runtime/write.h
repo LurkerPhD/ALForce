@@ -6469,7 +6469,9 @@ inline bool _sprintf_spec_mismatch(const char* spec) {
 
 template<typename Target>
 struct sprintf_builder {
-    Target& target;
+    using _target_t = std::conditional_t<std::is_same_v<Target, fstring_view>,
+                                         fstring_view, Target&>;
+    _target_t target;
     const char* fmt;
     char _buf[512];
     size_t _pos;
@@ -6719,7 +6721,7 @@ struct sprintf_builder {
         _buf[_pos > _max_pos ? _pos : _max_pos] = '\0';
     }
 
-    sprintf_builder(Target& t, const char* f, bool keep_trailing_records = false)
+    sprintf_builder(_target_t t, const char* f, bool keep_trailing_records = false)
         : target(t), fmt(f), _pos(0), _range_hi(t.capacity()),
           _keep_trailing(keep_trailing_records) { _buf[0] = '\0'; }
 
@@ -6731,7 +6733,7 @@ struct sprintf_builder {
     // simply continues in place.  Set by ``sprintf_array_builder``.
     void set_array_records() { _array_records = true; }
 
-    sprintf_builder(Target& t, size_t lo, size_t hi, const char* f)
+    sprintf_builder(_target_t t, size_t lo, size_t hi, const char* f)
         : target(t), fmt(f), _pos(0), is_range(true), _range_lo(lo), _range_hi(hi) { _buf[0] = '\0'; }
 
     sprintf_builder(const sprintf_builder&) = delete;
@@ -7600,9 +7602,13 @@ struct sprintf_builder {
     size_t text_size() const { return _pos > _max_pos ? _pos : _max_pos; }
 };
 
-template<typename Target>
+template<typename Target,
+         std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>, int> = 0>
 inline sprintf_builder<Target> sprintf(Target& target, const char* fmt) {
     return sprintf_builder<Target>(target, fmt);
+}
+inline sprintf_builder<fstring_view> sprintf(fstring_view target, const char* fmt) {
+    return sprintf_builder<fstring_view>(target, fmt);
 }
 
 // ── An assumed-length CHARACTER format operand ──
@@ -7620,26 +7626,39 @@ inline sprintf_builder<Target> sprintf(Target& target, const char* fmt) {
 // Fortran takes the operand's VALUE: the dummy's declared length IS the
 // format text (trailing blanks included — the format processor ignores them),
 // so the character range is the view's, never a NUL check on the same buffer.
-template<typename Target>
+template<typename Target,
+         std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>, int> = 0>
 inline sprintf_builder<Target> sprintf(Target& target, const fstring_view& fmt) {
     return sprintf_builder<Target>(target, fmt.data());
+}
+inline sprintf_builder<fstring_view> sprintf(fstring_view target, const fstring_view& fmt) {
+    return sprintf_builder<fstring_view>(target, fmt.data());
 }
 
 // Substring range sprintf: f2c::sprintf(buf, lo, hi, "(i3)"), val;
 // Overwrites only target[lo..hi] (1-based, inclusive), preserving
 // characters outside the range.
-template<typename Target>
+template<typename Target,
+         std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>, int> = 0>
 inline sprintf_builder<Target> sprintf(Target& target, size_t lo, size_t hi, const char* fmt) {
     return sprintf_builder<Target>(target, lo, hi, fmt);
+}
+inline sprintf_builder<fstring_view> sprintf(fstring_view target, size_t lo, size_t hi, const char* fmt) {
+    return sprintf_builder<fstring_view>(target, lo, hi, fmt);
 }
 
 // The range form of the same operand (WRITE (str(lo:hi), fmt) val): the range
 // bounds the TARGET, the view bounds the format — the two lengths of one
 // statement, neither standing in for the other.
-template<typename Target>
+template<typename Target,
+         std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>, int> = 0>
 inline sprintf_builder<Target> sprintf(Target& target, size_t lo, size_t hi,
                                        const fstring_view& fmt) {
     return sprintf_builder<Target>(target, lo, hi, fmt.data());
+}
+inline sprintf_builder<fstring_view> sprintf(fstring_view target, size_t lo, size_t hi,
+                                             const fstring_view& fmt) {
+    return sprintf_builder<fstring_view>(target, lo, hi, fmt.data());
 }
 
 // ── A CHARACTER ARRAY as the format operand ──
@@ -7696,18 +7715,33 @@ inline const char* _array_fmt_text(const FmtArr& fmt_arr) {
 
 template<typename Target, typename FmtArr,
          typename E = typename _fmt_array_elem<FmtArr>::type,
-         std::enable_if_t<(is_fstring<E>::value || is_fstring_dyn<E>::value), int> = 0>
+         std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>
+                          && (is_fstring<E>::value || is_fstring_dyn<E>::value), int> = 0>
 inline sprintf_builder<Target> sprintf(Target& target, const FmtArr& fmt_arr) {
     return sprintf_builder<Target>(target, _array_fmt_text(fmt_arr));
+}
+template<typename FmtArr,
+         typename E = typename _fmt_array_elem<FmtArr>::type,
+         std::enable_if_t<(is_fstring<E>::value || is_fstring_dyn<E>::value), int> = 0>
+inline sprintf_builder<fstring_view> sprintf(fstring_view target, const FmtArr& fmt_arr) {
+    return sprintf_builder<fstring_view>(target, _array_fmt_text(fmt_arr));
 }
 
 // The ranged form of the same operand: ``WRITE (str(lo:hi), fmt_arr) val``.
 template<typename Target, typename FmtArr,
          typename E = typename _fmt_array_elem<FmtArr>::type,
-         std::enable_if_t<(is_fstring<E>::value || is_fstring_dyn<E>::value), int> = 0>
+         std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>
+                          && (is_fstring<E>::value || is_fstring_dyn<E>::value), int> = 0>
 inline sprintf_builder<Target> sprintf(Target& target, size_t lo, size_t hi,
                                        const FmtArr& fmt_arr) {
     return sprintf_builder<Target>(target, lo, hi, _array_fmt_text(fmt_arr));
+}
+template<typename FmtArr,
+         typename E = typename _fmt_array_elem<FmtArr>::type,
+         std::enable_if_t<(is_fstring<E>::value || is_fstring_dyn<E>::value), int> = 0>
+inline sprintf_builder<fstring_view> sprintf(fstring_view target, size_t lo, size_t hi,
+                                             const FmtArr& fmt_arr) {
+    return sprintf_builder<fstring_view>(target, lo, hi, _array_fmt_text(fmt_arr));
 }
 
 // ── Array internal file, formatted ────────────────────────────────
@@ -7865,7 +7899,9 @@ inline sprintf_array_builder<Target> sprintf_array(Target&& target,
 // then copies result to the target fstring.
 template<typename Target>
 struct sprintf_list_builder {
-    Target& target;
+    using _target_t = std::conditional_t<std::is_same_v<Target, fstring_view>,
+                                         fstring_view, Target&>;
+    _target_t target;
     char _buf[512];
     size_t _pos;
     // IOSTAT= target of the internal WRITE, when the statement carried one.
@@ -7880,7 +7916,7 @@ struct sprintf_list_builder {
     // ARRAY internal file needs the record text before its own destructor
     // distributes it across the elements.
     bool _finished = false;
-    sprintf_list_builder(Target& t) : target(t), _pos(0) { _buf[0] = '\0'; }
+    sprintf_list_builder(_target_t t) : target(t), _pos(0) { _buf[0] = '\0'; }
 
     template<typename T>
     sprintf_list_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
@@ -8140,9 +8176,13 @@ struct sprintf_list_builder {
     }
 };
 
-template<typename Target>
+template<typename Target,
+         std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>, int> = 0>
 inline sprintf_list_builder<Target> sprintf(Target& target) {
     return sprintf_list_builder<Target>(target);
+}
+inline sprintf_list_builder<fstring_view> sprintf(fstring_view target) {
+    return sprintf_list_builder<fstring_view>(target);
 }
 
 // ── Array internal file, list-directed ────────────────────────────

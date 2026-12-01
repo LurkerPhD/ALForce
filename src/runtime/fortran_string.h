@@ -4870,18 +4870,48 @@ inline void fstring<N>::write_substr(size_t lo, size_t hi, const fstring_view& o
 }
 
 // ── GETENV — Fortran getenv intrinsic ────────────────────────────
-// Gets an environment variable value into a Fortran fstring.
-template<size_t N>
-inline void getenv(const char* name, f2c::fstring<N>& value) {
-    const char* env_val = std::getenv(name);
+// Gets an environment variable value into a Fortran CHARACTER buffer.
+// Trailing blanks in NAME are ignored; VALUE is left-justified and blank-padded.
+inline void getenv(const char* name, fstring_view value) {
+    const size_t cap = value.capacity();
+    if (cap == 0 || value.data() == nullptr) return;
+    std::memset(value.data(), ' ', cap);
+    if (!name) return;
+    size_t nlen = std::strlen(name);
+    while (nlen > 0 && name[nlen - 1] == ' ') --nlen;
+    std::string key(name, nlen);
+    const char* env_val = std::getenv(key.c_str());
     if (env_val) {
         size_t len = std::strlen(env_val);
-        size_t copy = len < N ? len : N;
-        std::memset(value.data(), ' ', N);
+        size_t copy = len < cap ? len : cap;
         std::memcpy(value.data(), env_val, copy);
-    } else {
-        std::memset(value.data(), ' ', N);
     }
+}
+
+template<size_t N>
+inline void getenv(const char* name, f2c::fstring<N>& value) {
+    getenv(name, fstring_view(value.data(), N));
+}
+
+template<size_t NN>
+inline void getenv(const f2c::fstring<NN>& name, fstring_view value) {
+    std::string key(name.data(), NN);
+    getenv(key.c_str(), value);
+}
+
+template<size_t NN, size_t N>
+inline void getenv(const f2c::fstring<NN>& name, f2c::fstring<N>& value) {
+    getenv(name, fstring_view(value.data(), N));
+}
+
+inline void getenv(const fstring_view& name, fstring_view value) {
+    std::string key(name.data(), name.len());
+    getenv(key.c_str(), value);
+}
+
+template<size_t N>
+inline void getenv(const fstring_view& name, f2c::fstring<N>& value) {
+    getenv(name, fstring_view(value.data(), N));
 }
 
 // ── GET_ENVIRONMENT_VARIABLE — Fortran 2003 intrinsic ───────────

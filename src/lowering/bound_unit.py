@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 
@@ -116,14 +116,10 @@ def lower_bound_program(
     *,
     int_width: int,
     real_width: int,
-    tree_roots: Sequence[str] | None = None,
+    output_dirs: Mapping[Path, str],
 ) -> list[CppTranslationUnit]:
     """Lower all root PROGRAM units in a sealed BoundProgram into CppTranslationUnits."""
     program = emit_ctx.bound_program
-    from src.output_layout import assign_dirs
-
-    file_paths = [Path(path) for _, path in program.file_paths if path]
-    output_dirs = assign_dirs(file_paths, tree_roots or None) if file_paths else {}
     arena = GuardArena.from_snapshot(program.guard_domain)
     external_file_set = frozenset(program.external_file_ids)
     default_int_width = int_width
@@ -1403,7 +1399,7 @@ def lower_bound_program(
                 _collect_ext_closure(dependency)
                 continue
             dependency_path = Path(program.source_path(dependency)).resolve()
-            directory = output_dirs.get(dependency_path, "")
+            directory = output_dirs[dependency_path]
             header = (Path(directory) / f"{dependency_path.stem}.h").as_posix()
             if header not in tu.cpp_includes:
                 tu.cpp_includes.append(header)

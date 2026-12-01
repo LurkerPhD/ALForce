@@ -10,7 +10,7 @@ import shutil
 
 import argparse
 from pathlib import Path
-from collections.abc import Iterable
+from collections.abc import Mapping
 from typing import Any, Dict, List, Optional, Set, Tuple
 from src.pipeline_utils import (
     PipelineError, read_json, write_json, setup_logging, StepError,
@@ -18,6 +18,7 @@ from src.pipeline_utils import (
 )
 from src.diagnostics import (DiagnosticCollector, E_CODEGEN_TYPE,
                              E_PARSE_UNSUPPORTED)
+from src.output_layout import assign_dirs
 from src.passes.infrastructure import PassContext
 
 
@@ -53,21 +54,10 @@ def _bundle_runtime(output_dir: str) -> None:
                         ignore=_ignore_build_artifacts, symlinks=True)
 
 
-def _output_subdirs(emitted_paths: Iterable[str], source_paths: List[str],
-                    tree_roots: Optional[List[str]] = None) -> dict:
-    """Map each emitted source path to the directory below the output root."""
-    from src.output_layout import assign_dirs
-    paths = [Path(p) for p in dict.fromkeys(
-        list(emitted_paths) + list(source_paths)) if p]
-    if not paths:
-        return {}
-    return assign_dirs(paths, tree_roots or None)
-
-
 def _write_output_files(emitted: dict, inplace: bool, src_dir_map: dict,
                         output_dir: str,
                         failed_sources: Set[str],
-                        subdirs: Optional[dict] = None
+                        subdirs: Mapping[Path, str]
                         ) -> Tuple[List[dict], List[str]]:
     """Write emitted .cpp/.h files; returns (result_files, outputs).
 
@@ -84,7 +74,6 @@ def _write_output_files(emitted: dict, inplace: bool, src_dir_map: dict,
     """
     result_files = []
     outputs = []
-    subdirs = subdirs or {}
     for sp, src in emitted.items():
         if sp in failed_sources:
             continue  # failed file → fallback header only (see below)
@@ -94,7 +83,7 @@ def _write_output_files(emitted: dict, inplace: bool, src_dir_map: dict,
         if not inplace:
             # ``assign_dirs`` keys by resolved Path; ``sp`` is the spelling
             # the parse step recorded, so resolve before looking up.
-            d = subdirs.get(Path(sp).resolve(), "")
+            d = subdirs[Path(sp).resolve()]
             out_sub = os.path.join(output_dir, d) if d else output_dir
             os.makedirs(out_sub, exist_ok=True)
             p_cpp = os.path.join(out_sub, f"{base}.cpp")
@@ -184,6 +173,8 @@ def _run_pipeline_and_report(work_dir: str, output_dir: str, parse_result: dict,
     ctx.work_dir = work_dir
     ctx.output_dir = output_dir
     ctx.tree_roots = [str(r) for r in (tree_roots or [])]
+    # Native modules supply interfaces but do not own generated output paths.
+    ctx.generated_output_dirs = assign_dirs(map(Path, source_paths), ctx.tree_roots)
     if live_source_programs:
         ctx._live_source_programs = live_source_programs
         ctx._prevalidated_source_programs.update(id(sp) for sp in live_source_programs.values())
@@ -387,9 +378,9 @@ def run_transpile(work_dir: str, output_dir: str,
 
     # ── Write output files ──
     failed_sources = {sp for sp, _ in errors}
-    subdirs = _output_subdirs(emitted.keys(), source_paths, tree_roots)
+    assert ctx.generated_output_dirs is not None
     result_files, outputs = _write_output_files(
-        emitted, inplace, src_dir_map, output_dir, failed_sources, subdirs)
+        emitted, inplace, src_dir_map, output_dir, failed_sources, ctx.generated_output_dirs)
 
     # ── Per-file fallback: failed files get a header only, no .cpp ──
     _write_fallback_headers(errors, output_dir, outputs, tree_roots)

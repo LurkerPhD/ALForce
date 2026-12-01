@@ -157,3 +157,80 @@ end program p
     )
     assert ok2, errs2
     assert "#if SOME_MACRO > 1" in cpp2
+
+
+def test_b1_unconditional_module_common_scalar_emits_ref_and_branched_keeps_common_ref(tmp_path: Path) -> None:
+    """Unconditional module scalar COMMON members emit T& without []() IIFE; branched keeps common_ref."""
+    src = tmp_path / "b1_mod_cb.f90"
+    src.write_text(
+        """\
+module m_cb
+  integer :: a, b
+  character(len=8) :: msg
+  common /blk/ a, b, msg
+contains
+  subroutine wr(buf)
+    character(len=16), intent(out) :: buf
+    write(msg, '(I4)') a + b
+    buf = msg
+  end subroutine wr
+end module m_cb
+""",
+        encoding="utf-8",
+    )
+    pre = _build_preproc_file_record({"id": src.stem, "path": str(src), "flags": {}}, [str(tmp_path)], "gfortran")
+    parsed = _parse_file_worker(pre)
+    assert parsed["status"] == "ok", parsed.get("errors")
+    ctx = PassContext.from_config(
+        {"int_width": 4, "real_width": 4, "name_suffix": "_", "fortran_compiler": "gfortran", "saveall": False}
+    )
+    res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
+    assert res.ok, res.diagnostics.errors()
+    cpp = ctx._emitted[str(src)]["cpp"]
+    hdr = ctx._emitted[str(src)]["h"]
+    assert "[]()" not in cpp
+    assert "common_ref<" not in cpp
+    assert "._ptr" not in cpp
+    assert "extern f2c_i4& F2C_ABI_MODULE(m_cb, a);" in hdr
+    assert "f2c_i4& F2C_ABI_MODULE(m_cb, a) = *reinterpret_cast<f2c_i4*>(::blk_);" in cpp
+    assert "f2c_i4& F2C_ABI_MODULE(m_cb, b) = *reinterpret_cast<f2c_i4*>(::blk_ + 4);" in cpp
+
+    ok_br, errs_br, cpp_br = _convert(
+        tmp_path,
+        "b1_prog_cb_br.f90",
+        """\
+program p_cb_br
+  integer :: pad, a
+#if SOME_MACRO > 1
+  common /blk2/ pad, a
+#else
+  common /blk2/ a
+#endif
+  a = 1
+end program p_cb_br
+""",
+    )
+    assert ok_br, errs_br
+    assert "#if SOME_MACRO > 1" in cpp_br
+    assert "common_ref<f2c_i4>" in cpp_br
+
+
+def test_b2_mutable_allocatable_elem_ptr_of_omits_const_cast(tmp_path: Path) -> None:
+    """Mutable ALLOCATABLE actuals drop redundant const_cast around elem_ptr_of; INTENT(IN) keeps it."""
+    ok, errs, cpp = _convert(
+        tmp_path,
+        "b2_elem_ptr.f90",
+        """\
+subroutine caller(cin)
+  integer, allocatable, intent(in) :: cin(:)
+  integer, allocatable :: mut(:)
+  allocate(mut(4))
+  mut = 1
+  call ext_sub(mut)
+  call ext_sub(cin)
+end subroutine caller
+""",
+    )
+    assert ok, errs
+    assert "F2C_ABI_PROC(ext_sub)(f2c::elem_ptr_of(mut));" in cpp
+    assert "const_cast<void*>(static_cast<const void*>(f2c::elem_ptr_of(cin)))" in cpp

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 from src.abi.calling import param_void_ptr_name
@@ -1407,7 +1408,7 @@ def lower_bound_program(
                     if not gv.name or key not in seen_gv_keys:
                         if gv.name:
                             seen_gv_keys.add(key)
-                        tu.global_vars.append(gv)
+                        tu.global_vars.append(replace(gv, is_ext_module_stub=True))
                 pending_ext_fwds.extend(ext_fwd_decls.get(ext_fid, ()))
             if prepended_structs:
                 tu.struct_defs = [*prepended_structs, *tu.struct_defs]

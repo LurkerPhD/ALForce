@@ -24,6 +24,12 @@ F2C_DOUBLE_CTOR = "f2c_r8"       # DOUBLE PRECISION is 8 bytes in every config
 F2C_LOGICAL_CTOR = "f2c_l{w}"   # TEMPLATE: see F2C_INTEGER_CTOR
 F2C_PTR_INT = "f2c_ptr_int"  # intptr_t (Cray ptr / LOC)
 ARRAY_AGGREGATE_PREFIXES = ("f2c::array<", "f2c::arr<")
+MODULE_NAMESPACE_PREFIX = "f2c_mod"
+
+
+def module_namespace_name(safe_mod_name: str) -> str:
+    """Return the C++ namespace name for exported variables of a Fortran module."""
+    return f"{MODULE_NAMESPACE_PREFIX}::{safe_mod_name}"
 
 
 def int_cast_type_name(width: int) -> str:

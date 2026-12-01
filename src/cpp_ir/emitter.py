@@ -27,7 +27,7 @@ from src.cpp_ir.nodes import (
     CppStructMember,
     CppFunction,
     CppGlobalVar,
-    CppStatement, CppCompound, CppPreprocessorChoice, CppVarDecl, CppExprStmt, CppReturn, CppParam,
+    CppStatement, CppCompound, CppPreprocessorChoice, CppVarDecl, CppExprStmt, CppUsingStmt, CppReturn, CppParam,
     CppPreprocDirective,
     CppOmpDirective,
     CppFor, CppIf, CppWhile, CppGoto, CppContinue, CppBreak, CppLabel, CppSwitch,
@@ -40,7 +40,7 @@ from src.cpp_ir.nodes import (
 from src.cpp_ir.expressions import (CppLiteral, CppVariableRef, CppExpression,
                                     CppConditional,
                                     CppArrayRef, CppFortranArrayRef, CppTemplateInstantiation)
-from src.abi.names import ARRAY_AGGREGATE_PREFIXES, default_int_type_name
+from src.abi.names import ARRAY_AGGREGATE_PREFIXES, default_int_type_name, module_namespace_name
 from src.abi.mangle import compiler_header_macros, safe_ident
 from src.abi.target import DEFAULT_TARGET
 from src.abi.calling import param_void_ptr_name, expand_void_params
@@ -495,6 +495,12 @@ def _emit_scalar_var_decl(stmt: CppVarDecl, prefix: str, cpp_type_str: str,
     if (is_auto_cpp_type(cpp_type)
             and isinstance(stmt.init_expr, CppVariableRef)
             and stmt.init_expr.module_name):
+        lines.append("    " * indent
+                     + f"auto &{stmt.name} = {stmt.init_expr.render(emit_type)};{comment}")
+        return
+    if (isinstance(cpp_type, CppReferenceType)
+            and is_auto_cpp_type(cpp_type.pointee_type)
+            and stmt.init_expr is not None):
         lines.append("    " * indent
                      + f"auto &{stmt.name} = {stmt.init_expr.render(emit_type)};{comment}")
         return
@@ -1824,6 +1830,16 @@ def _emit_expr_stmt(stmt: CppExprStmt, lines: List[str], indent: int) -> None:
     lines.append("    " * indent + f"{stmt.expr_obj.render(emit_type)};")
 
 
+def _emit_using_stmt(stmt: CppUsingStmt, lines: List[str], indent: int) -> None:
+    """Emit a block-scoped C++ ``using`` directive or declaration."""
+    pad = "    " * indent
+    if stmt.names:
+        targets = ", ".join(f"{stmt.namespace}::{n}" for n in stmt.names)
+        lines.append(f"{pad}using {targets};")
+    else:
+        lines.append(f"{pad}using namespace {stmt.namespace};")
+
+
 def _emit_preproc_directive(stmt: CppPreprocDirective, lines: List[str],
                             indent: int) -> None:
     """Emit a C preprocessor directive verbatim (column 0, no semicolon).
@@ -2003,6 +2019,7 @@ _EMIT_STMT_DISPATCH: Dict[type, Callable[[Any, List[str], int], None]] = {
     CppCompound: _emit_compound,
     CppVarDecl: _emit_var_decl,
     CppExprStmt: _emit_expr_stmt,
+    CppUsingStmt: _emit_using_stmt,
     CppPreprocDirective: _emit_preproc_directive,
     CppOmpDirective: _emit_omp_directive,
     CppReturn: _emit_return,
@@ -2253,6 +2270,7 @@ def emit_header(tu: CppTranslationUnit) -> str:
     # Global vars (in header, as extern)
     if post_struct_gvs:
         _emit_header_global_vars(tu, lines, global_vars=post_struct_gvs)
+    _emit_header_module_namespaces(tu, lines)
     lines.append(f"#endif // {guard}")
     return "\n".join(lines)
 
@@ -3031,6 +3049,74 @@ def _reference_type_text(t: CppReferenceType) -> str:
     """``<module variable type>&`` — the type of a storage-association view."""
     ref_op = "&&" if t.is_rvalue else "&"
     return f"{_module_var_type_text(t.pointee_type)}{ref_op}"
+
+
+def _preproc_depth_delta(directive: str) -> int:
+    """Return net ``#if*``/``#endif`` nesting depth change for a directive string."""
+    delta = 0
+    for raw_line in directive.splitlines():
+        line = raw_line.strip()
+        if line.startswith(("#if ", "#if(", "#ifdef ", "#ifndef ")):
+            delta += 1
+        elif line.startswith("#endif"):
+            delta -= 1
+    return delta
+
+
+def _emit_header_module_namespaces(
+    tu: CppTranslationUnit,
+    lines: List[str],
+) -> None:
+    """Emit ``namespace f2c_mod::<mod>`` inline-reference aliases for module globals."""
+    static_gv_names = {g.name for g in tu.global_vars if g.is_static and g.name}
+    grouped: Dict[str, List[tuple[str, str, str, bool]]] = {}
+    seen_per_ns: Dict[str, set[str]] = {}
+    pp_depth = 0
+    for gv in tu.global_vars:
+        if gv.preproc_directive:
+            pp_depth = max(0, pp_depth + _preproc_depth_delta(gv.preproc_directive))
+            continue
+        if pp_depth > 0 or not gv.module_name:
+            continue
+        if gv.is_static or gv.is_constexpr or gv.is_constexpr_def:
+            continue
+        if isinstance(gv.type, CppReferenceType) and gv.ref_init is None:
+            continue
+        if isinstance(gv.type, CppArrayType) and getattr(gv.type, "is_cray_pointee", False):
+            continue
+        if not gv.name:
+            continue
+        if isinstance(gv.type, CppReferenceType):
+            assert gv.ref_init is not None
+            rhs = gv.ref_init.render()
+            if static_gv_names and any(
+                re.search(rf"\b{re.escape(sname)}\b", rhs) for sname in static_gv_names
+            ):
+                continue
+        else:
+            rhs = _global_var_name(gv)
+        safe_mod = safe_ident(gv.module_name.lower())
+        ns = module_namespace_name(safe_mod)
+        alias = safe_ident(gv.name.lower())
+        seen = seen_per_ns.setdefault(ns, set())
+        if alias in seen:
+            continue
+        seen.add(alias)
+        grouped.setdefault(ns, []).append((safe_mod, alias, rhs, gv.is_ext_module_stub))
+
+    for ns, entries in grouped.items():
+        lines.append("")
+        lines.append(f"namespace {ns} {{")
+        for safe_mod, alias, rhs, is_ext_stub in entries:
+            if is_ext_stub:
+                guard = f"F2C_MOD_ALIAS_{safe_mod}_{alias}"
+                lines.append(f"#ifndef {guard}")
+                lines.append(f"#define {guard}")
+                lines.append(f"inline auto& {alias} = {rhs};")
+                lines.append("#endif")
+            else:
+                lines.append(f"inline auto& {alias} = {rhs};")
+        lines.append(f"}} // namespace {ns}")
 
 
 def _emit_header_global_vars(

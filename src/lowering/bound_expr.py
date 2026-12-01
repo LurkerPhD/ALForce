@@ -90,10 +90,12 @@ from src.hir.source_model import (
 from src.intrinsics import (
     BOZ_CONVERSION_VALUE_ARITY,
     BOZ_FIXED_RESULT_WIDTH,
+    KEYWORD_DUMMY_ORDER,
     KIND_SELECTOR_VALUE_ARITY,
     OPERAND_KIND_INTRINSICS,
     ORDERED_ARGUMENT_INTRINSICS,
     TYPE_ONLY_INQUIRY_INTRINSICS,
+    VALUE_KIND_INTRINSICS,
     complex_ctor_for_kind,
     conversion_cast_width,
     runtime_name,
@@ -107,6 +109,7 @@ from src.lowering.bound_array import (
     lower_array_or_elemental_call,
     lower_array_ref_or_call,
     lower_implied_do,
+    project_bit_value_kind,
     type_expr_to_cpp,
 )
 from src.type_mapping import literal_to_cpp
@@ -1607,6 +1610,10 @@ def lower_bound_expr(
                             fn_name = orig_intr.upper()
                         break
         actuals = list(_actuals_override) if _actuals_override is not None else _extract_call_actuals(syntax)
+        if fn_name in VALUE_KIND_INTRINSICS and any(kw is not None for kw, _ in actuals):
+            dummy_names, _ = KEYWORD_DUMMY_ORDER[fn_name]
+            bit_actuals = _bind_call_args(actuals, dummy_names)
+            actuals = [(None, bit_actuals[name]) for name in dummy_names if name in bit_actuals]
         if fn_name in ("ALLOCATED", "ASSOCIATED", "SAME_TYPE_AS", "EXTENDS_TYPE_OF"):
             is_proc_assoc = False
             if fn_name == "ASSOCIATED" and len(actuals) == 2:
@@ -1793,6 +1800,8 @@ def lower_bound_expr(
                 )
                 for nid, is_proc_a in zip(value_nodes, proc_arg_flags)
             ]
+        if fn_name in VALUE_KIND_INTRINSICS and lowered_args:
+            lowered_args[0] = project_bit_value_kind(lowered_args[0], arg_types[0], int_width)
         if fn_name in BOZ_CONVERSION_VALUE_ARITY:
             boz_w = BOZ_FIXED_RESULT_WIDTH.get(fn_name) or res_kw or real_width
             if boz_w in (4, 8):

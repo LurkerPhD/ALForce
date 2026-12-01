@@ -118,6 +118,7 @@ from src.intrinsics import (
     ORDERED_ARGUMENT_INTRINSICS,
     TAGGED_INTRINSIC_ARGS,
     TYPE_ONLY_INQUIRY_INTRINSICS,
+    VALUE_KIND_INTRINSICS,
     complex_ctor_for_kind,
     conversion_cast_width,
     runtime_name,
@@ -401,6 +402,14 @@ def decl_cpp_type(
             element_type=elem_cpp,
         )
     return elem_cpp
+
+
+def project_bit_value_kind(
+    value: CppExpression, operand_type: TypeExpr | None, int_width: int,
+) -> CppExpression:
+    """Give a kind-deducing runtime helper the bound integer type of I."""
+    width = explicit_kind_width(operand_type) or int_width
+    return CppStaticCast(target_type=default_int_type_name(width), inner=value)
 
 
 def cast_to_c_int_if_wide(
@@ -1944,6 +1953,8 @@ def lower_array_or_elemental_call(
                 call_args.append(CppLiteral(value=f"{aname}.flat_elem({elem_idx_var})"))
             else:
                 call_args.append(arg_e)
+        if fn_name in VALUE_KIND_INTRINSICS:
+            call_args[0] = project_bit_value_kind(call_args[0], arg_types[0], int_width)
         lead = f"_f2c_ea{first_arr_idx}"
         scalar_call = CppFunctionCall(name=scalar_fn, args=call_args, is_intrinsic=True)
         inner_lam = CppLambdaExpr(

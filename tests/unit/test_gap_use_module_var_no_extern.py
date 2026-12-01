@@ -61,8 +61,9 @@ end subroutine bump
         h = ctx._emitted[str(sub_file)]["h"]
         cpp = ctx._emitted[str(sub_file)]["cpp"]
         assert "extern f2c_i4 F2C_ABI_MODULE(counter_mod, fatal_err);" in h
+        assert "namespace f2c_mod::counter_mod" in h
         assert '#include "bump.h"' in cpp
-        assert "auto &fatal_err = F2C_ABI_MODULE(counter_mod, fatal_err);" in cpp
+        assert "using f2c_mod::counter_mod::fatal_err;" in cpp
         assert "fatal_err = fatal_err + 1;" in cpp
 
     def test_same_file_module_only_var_recorded(self, tmp_path: Path) -> None:

@@ -113,6 +113,7 @@ from src.intrinsics import (
     ELEMENTAL_INTRINSICS,
     KEYWORD_DUMMY_ORDER,
     KIND_SELECTOR_VALUE_ARITY,
+    MASK_KIND_INTRINSICS,
     OPERAND_AS_WRITTEN_INTRINSICS,
     OPERAND_KIND_INTRINSICS,
     ORDERED_ARGUMENT_INTRINSICS,
@@ -1953,8 +1954,10 @@ def lower_array_or_elemental_call(
                 call_args.append(CppLiteral(value=f"{aname}.flat_elem({elem_idx_var})"))
             else:
                 call_args.append(arg_e)
-        if fn_name in VALUE_KIND_INTRINSICS:
+        if fn_name in VALUE_KIND_INTRINSICS and call_args:
             call_args[0] = project_bit_value_kind(call_args[0], arg_types[0], int_width)
+        elif fn_name in MASK_KIND_INTRINSICS and call_args:
+            call_args[0] = project_bit_value_kind(call_args[0], res_type, int_width)
         lead = f"_f2c_ea{first_arr_idx}"
         scalar_call = CppFunctionCall(name=scalar_fn, args=call_args, is_intrinsic=True)
         inner_lam = CppLambdaExpr(

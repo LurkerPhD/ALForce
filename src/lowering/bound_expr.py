@@ -92,6 +92,7 @@ from src.intrinsics import (
     BOZ_FIXED_RESULT_WIDTH,
     KEYWORD_DUMMY_ORDER,
     KIND_SELECTOR_VALUE_ARITY,
+    MASK_KIND_INTRINSICS,
     OPERAND_KIND_INTRINSICS,
     ORDERED_ARGUMENT_INTRINSICS,
     TYPE_ONLY_INQUIRY_INTRINSICS,
@@ -1802,6 +1803,8 @@ def lower_bound_expr(
             ]
         if fn_name in VALUE_KIND_INTRINSICS and lowered_args:
             lowered_args[0] = project_bit_value_kind(lowered_args[0], arg_types[0], int_width)
+        elif fn_name in MASK_KIND_INTRINSICS and lowered_args:
+            lowered_args[0] = project_bit_value_kind(lowered_args[0], res_type, int_width)
         if fn_name in BOZ_CONVERSION_VALUE_ARITY:
             boz_w = BOZ_FIXED_RESULT_WIDTH.get(fn_name) or res_kw or real_width
             if boz_w in (4, 8):

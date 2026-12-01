@@ -101,6 +101,7 @@ from src.intrinsics import (
 )
 from src.lowering.bound_context import OptionalBindings
 from src.lowering.bound_array import (
+    complex_conversion_callee,
     const_array_to_cpp,
     explicit_kind_width,
     lower_array_constructor,
@@ -2015,7 +2016,7 @@ def lower_bound_expr(
                 )
                 w = a0_kw if a0_kw is not None else real_width
             res_fn: CppExpression = CppFunctionCall(
-                name=complex_ctor_for_kind(w),
+                name=complex_conversion_callee(w, arg_types),
                 args=lowered_args,
                 is_intrinsic=True,
             )

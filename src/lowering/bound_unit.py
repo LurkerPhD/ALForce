@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 
@@ -115,9 +116,14 @@ def lower_bound_program(
     *,
     int_width: int,
     real_width: int,
+    output_dirs: Mapping[Path, str] | None = None,
 ) -> list[CppTranslationUnit]:
     """Lower all root PROGRAM units in a sealed BoundProgram into CppTranslationUnits."""
     program = emit_ctx.bound_program
+    if output_dirs is None:
+        from src.output_layout import assign_dirs
+
+        output_dirs = assign_dirs(Path(path) for _, path in program.file_paths if path)
     arena = GuardArena.from_snapshot(program.guard_domain)
     external_file_set = frozenset(program.external_file_ids)
     default_int_width = int_width
@@ -1378,9 +1384,6 @@ def lower_bound_program(
         )
         from src.abi.target import DEFAULT_TARGET
         from src.lowering.bound_call import build_external_contract_fwd_decl
-        from src.output_layout import assign_dirs
-        source_paths = [Path(path).resolve() for _, path in program.file_paths if path]
-        layout = assign_dirs(source_paths, None)
         visited_ext: set[FileID] = set()
         ordered_ext_deps: list[FileID] = []
 
@@ -1400,7 +1403,7 @@ def lower_bound_program(
                 _collect_ext_closure(dependency)
                 continue
             dependency_path = Path(program.source_path(dependency)).resolve()
-            directory = layout.get(dependency_path, "")
+            directory = output_dirs[dependency_path]
             header = (Path(directory) / f"{dependency_path.stem}.h").as_posix()
             if header not in tu.cpp_includes:
                 tu.cpp_includes.append(header)

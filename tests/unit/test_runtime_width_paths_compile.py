@@ -35,6 +35,7 @@ def test_path_a_not_and_ishft_emit_clean_widths_without_placeholders(tmp_path: P
         "  integer :: x, y\n"
         "  x = 0\n"
         "  y = not(x) + ishft(ishft(x, 1), -1) + pnot + psh\n"
+        "  y = ishft(shift=x, i=1) + ishft(1_4, x) + y\n"
         "  print *, y\n"
         "end program bit_widths\n",
         encoding="utf-8",
@@ -59,5 +60,6 @@ def test_path_a_not_and_ishft_emit_clean_widths_without_placeholders(tmp_path: P
         cpp = ctx._emitted[str(src)]["cpp"]
         assert "{w}" not in cpp
         assert f"f2c::bit_not<f2c_i{width}>" in cpp
-        assert "f2c::ishft(" in cpp
+        assert f"f2c::ishft(static_cast<f2c_i{width}>(1), x)" in cpp
+        assert "f2c::ishft(static_cast<f2c_i4>(f2c_i4(1)), x)" in cpp
         assert f"f2c::bit_not<f2c_i{width}><f2c_i{width}>" not in cpp

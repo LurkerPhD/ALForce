@@ -3366,37 +3366,71 @@ public:
 // bounds instead of every step-th one (measured: gap_dg_dependency_22's
 // `uda(1)%ia(9:1:-1)`, which also made the assignment read the destination it
 // was writing).
-#define F2C_FARRS_SEC_OP1(T1)                                              \
-    auto operator()(T1 x1) {                                               \
-        range _r = _as_range(x1);                                          \
-        return _r.step == 1 ? _as_arr().slice(_r)                          \
+    auto operator()(F2C_SEC_R x1) {
+        range _r = _as_range(x1);
+        return _r.step == 1 ? _as_arr().slice(_r)
                             : _as_arr().slice_stride(_r); }
-#define F2C_FARRS_SEC_OP2(T1, T2)                                          \
-    auto operator()(T1 x1, T2 x2) {                                        \
-        int _o[R], _s[R], _c[R], _e[R];                                    \
-        _sec_scan<R>(_shape_of(), _o, _s, _c, _e,                          \
-                     _as_range(x1), _as_range(x2));                        \
+
+    auto operator()(F2C_SEC_R x1, F2C_SEC_R x2) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2));
         return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
-#define F2C_FARRS_SEC_OP3(T1, T2, T3)                                      \
-    auto operator()(T1 x1, T2 x2, T3 x3) {                                 \
-        int _o[R], _s[R], _c[R], _e[R];                                    \
-        _sec_scan<R>(_shape_of(), _o, _s, _c, _e,                          \
-                     _as_range(x1), _as_range(x2), _as_range(x3));         \
+
+    template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
+    auto operator()(F2C_SEC_R x1, A2 x2) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2));
         return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
-    F2C_FARRS_SEC_OP1(F2C_SEC_R)
-    F2C_FARRS_SEC_OP2(F2C_SEC_R, F2C_SEC_R)
-    F2C_FARRS_SEC_OP2(F2C_SEC_R, F2C_SEC_I)
-    F2C_FARRS_SEC_OP2(F2C_SEC_I, F2C_SEC_R)
-    F2C_FARRS_SEC_OP3(F2C_SEC_R, F2C_SEC_R, F2C_SEC_R)
-    F2C_FARRS_SEC_OP3(F2C_SEC_I, F2C_SEC_R, F2C_SEC_R)
-    F2C_FARRS_SEC_OP3(F2C_SEC_R, F2C_SEC_I, F2C_SEC_R)
-    F2C_FARRS_SEC_OP3(F2C_SEC_R, F2C_SEC_R, F2C_SEC_I)
-    F2C_FARRS_SEC_OP3(F2C_SEC_R, F2C_SEC_I, F2C_SEC_I)
-    F2C_FARRS_SEC_OP3(F2C_SEC_I, F2C_SEC_R, F2C_SEC_I)
-    F2C_FARRS_SEC_OP3(F2C_SEC_I, F2C_SEC_I, F2C_SEC_R)
-#undef F2C_FARRS_SEC_OP1
-#undef F2C_FARRS_SEC_OP2
-#undef F2C_FARRS_SEC_OP3
+
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_SEC_R x2) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2));
+        return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+
+    auto operator()(F2C_SEC_R x1, F2C_SEC_R x2, F2C_SEC_R x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
+        return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+
+    template<typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(F2C_SEC_R x1, F2C_SEC_R x2, A3 x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
+        return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+
+    template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
+    auto operator()(F2C_SEC_R x1, A2 x2, F2C_SEC_R x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
+        return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+
+    template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0,
+             typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(F2C_SEC_R x1, A2 x2, A3 x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
+        return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_SEC_R x2, F2C_SEC_R x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
+        return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0,
+             typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_SEC_R x2, A3 x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
+        return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0,
+             typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
+    auto operator()(A1 x1, A2 x2, F2C_SEC_R x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
+        return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
 
     // A section whose dims are all BARE — no braced bound anywhere, at least
     // one open-bound tag (``a(:)`` → ``a(f2c::sec::all)``, ``a(:, 2)``).
@@ -3460,13 +3494,17 @@ public:
     farrs_view() : _p(nullptr) {}
     explicit farrs_view(T* src) : _p(src) {}
 
-    template<typename... I>
+    template<typename... I,
+             std::enable_if_t<(std::is_convertible_v<std::decay_t<I>, int>
+                               && ...), int> = 0>
     __attribute__((always_inline)) T& operator()(I... idx) {
         static_assert(sizeof...(I) == R, "farrs_view: one subscript per dimension");
         int is[R] = {static_cast<int>(idx)...};
         return _p[_off<0>(is)];
     }
-    template<typename... I>
+    template<typename... I,
+             std::enable_if_t<(std::is_convertible_v<std::decay_t<I>, int>
+                               && ...), int> = 0>
     __attribute__((always_inline)) const T& operator()(I... idx) const {
         static_assert(sizeof...(I) == R, "farrs_view: one subscript per dimension");
         int is[R] = {static_cast<int>(idx)...};
@@ -3581,6 +3619,9 @@ public:
 #define F2C_VIEW_SEC_R std::initializer_list<int>
 #define F2C_VIEW_SEC_I int
     static range _sec_arg(int v) { return range(v, v, 1, true); }
+    static all_bound  _sec_arg(all_bound t)  { return t; }
+    static upto_bound _sec_arg(upto_bound t) { return t; }
+    static from_bound _sec_arg(from_bound t) { return t; }
     static range _sec_arg(F2C_VIEW_SEC_R il) {
         auto it = il.begin();
         switch (il.size()) {
@@ -3592,19 +3633,9 @@ public:
     }
 #define F2C_VIEW_SEC_OP1(T1)                                                    \
     template<int _R = R, std::enable_if_t<_R == 1, int> = 0>                    \
-    auto operator()(T1 x1) { return _as_arr().slice(_sec_arg(x1)); }
-#define F2C_VIEW_SEC_OP2(T1, T2)                                        \
-    template<int _R = R, std::enable_if_t<_R == 2, int> = 0>          \
-    auto operator()(T1 x1, T2 x2) {                                   \
-        int _o[R], _s[R], _c[R], _e[R];                                      \
-        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2));\
-        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
-#define F2C_VIEW_SEC_OP3(T1, T2, T3)                                    \
-    template<int _R = R, std::enable_if_t<_R == 3, int> = 0>          \
-    auto operator()(T1 x1, T2 x2, T3 x3) {                            \
-        int _o[R], _s[R], _c[R], _e[R];                                      \
-        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2), _sec_arg(x3));\
-        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
+    auto operator()(T1 x1) {                                                    \
+        range _r = _sec_arg(x1);                                                \
+        return _r.step == 1 ? _as_arr().slice(_r) : _as_arr().slice_stride(_r); }
 #define F2C_VIEW_SEC_OP4(T1, T2, T3, T4)                                \
     template<int _R = R, std::enable_if_t<_R == 4, int> = 0>          \
     auto operator()(T1 x1, T2 x2, T3 x3, T4 x4) {                     \
@@ -3618,16 +3649,77 @@ public:
         _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2), _sec_arg(x3), _sec_arg(x4), _sec_arg(x5));\
         return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
     F2C_VIEW_SEC_OP1(F2C_VIEW_SEC_R)
-    F2C_VIEW_SEC_OP2(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R)
-    F2C_VIEW_SEC_OP2(F2C_VIEW_SEC_R, F2C_VIEW_SEC_I)
-    F2C_VIEW_SEC_OP2(F2C_VIEW_SEC_I, F2C_VIEW_SEC_R)
-    F2C_VIEW_SEC_OP3(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R)
-    F2C_VIEW_SEC_OP3(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I)
-    F2C_VIEW_SEC_OP3(F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R)
-    F2C_VIEW_SEC_OP3(F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I)
-    F2C_VIEW_SEC_OP3(F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R)
-    F2C_VIEW_SEC_OP3(F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I)
-    F2C_VIEW_SEC_OP3(F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R)
+
+    template<int _R = R, std::enable_if_t<_R == 2, int> = 0>
+    auto operator()(F2C_VIEW_SEC_R x1, F2C_VIEW_SEC_R x2) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2));
+        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
+
+    template<int _R = R, std::enable_if_t<_R == 2, int> = 0,
+             typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
+    auto operator()(F2C_VIEW_SEC_R x1, A2 x2) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2));
+        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
+
+    template<int _R = R, std::enable_if_t<_R == 2, int> = 0,
+             typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_VIEW_SEC_R x2) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2));
+        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
+
+    template<int _R = R, std::enable_if_t<_R == 3, int> = 0>
+    auto operator()(F2C_VIEW_SEC_R x1, F2C_VIEW_SEC_R x2, F2C_VIEW_SEC_R x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2), _sec_arg(x3));
+        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
+
+    template<int _R = R, std::enable_if_t<_R == 3, int> = 0,
+             typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(F2C_VIEW_SEC_R x1, F2C_VIEW_SEC_R x2, A3 x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2), _sec_arg(x3));
+        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
+
+    template<int _R = R, std::enable_if_t<_R == 3, int> = 0,
+             typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
+    auto operator()(F2C_VIEW_SEC_R x1, A2 x2, F2C_VIEW_SEC_R x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2), _sec_arg(x3));
+        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
+
+    template<int _R = R, std::enable_if_t<_R == 3, int> = 0,
+             typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0,
+             typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(F2C_VIEW_SEC_R x1, A2 x2, A3 x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2), _sec_arg(x3));
+        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
+
+    template<int _R = R, std::enable_if_t<_R == 3, int> = 0,
+             typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_VIEW_SEC_R x2, F2C_VIEW_SEC_R x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2), _sec_arg(x3));
+        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
+
+    template<int _R = R, std::enable_if_t<_R == 3, int> = 0,
+             typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0,
+             typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_VIEW_SEC_R x2, A3 x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2), _sec_arg(x3));
+        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
+
+    template<int _R = R, std::enable_if_t<_R == 3, int> = 0,
+             typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0,
+             typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
+    auto operator()(A1 x1, A2 x2, F2C_VIEW_SEC_R x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2), _sec_arg(x3));
+        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
     F2C_VIEW_SEC_OP4(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R)
     F2C_VIEW_SEC_OP4(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I)
     F2C_VIEW_SEC_OP4(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R)
@@ -3674,6 +3766,20 @@ public:
     F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R)
     F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I)
     F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R)
+#undef F2C_VIEW_SEC_R
+#undef F2C_VIEW_SEC_I
+#undef F2C_VIEW_SEC_OP1
+#undef F2C_VIEW_SEC_OP4
+#undef F2C_VIEW_SEC_OP5
+
+    template<typename... A,
+             std::enable_if_t<(sizeof...(A) == R)
+                 && (_is_sec_slot<std::decay_t<A>>::value && ...)
+                 && (_is_open_tag<std::decay_t<A>>::value || ...), int> = 0>
+    auto operator()(A... a) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(a)...);
+        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
 
     template<typename... A,
              std::enable_if_t<(sizeof...(A) >= 2) && (sizeof...(A) < R)

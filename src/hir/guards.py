@@ -10,7 +10,7 @@ import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from src.hir.semantic_values import GuardExpressionPart, GuardedValue, GuardID
 from src.hir.source_model import (
@@ -370,6 +370,57 @@ class GuardArena:
         for item in items:
             if self.not_(item) in items:
                 return _FALSE
+
+        # Simplify negated conjunctions: A & !(A & B) -> A & !B, !A & !(A & B) -> !A.
+        if any(
+            g.expression_key[:1] == ("not",)
+            and isinstance(g.expression_key[1], tuple)
+            and g.expression_key[1][:1] == ("and",)
+            for g in items
+        ):
+            def _neg_key(k: GuardExpressionPart) -> GuardExpressionPart:
+                if isinstance(k, tuple) and k[:1] == ("not",):
+                    return k[1]
+                return ("not", k)
+
+            changed = True
+            while changed:
+                changed = False
+                item_keys = {g.expression_key for g in items}
+                next_items: set[GuardID] = set()
+                for g in items:
+                    ek = g.expression_key
+                    if (
+                        ek[:1] == ("not",)
+                        and isinstance(ek[1], tuple)
+                        and ek[1][:1] == ("and",)
+                    ):
+                        sub = ek[1][1:]
+                        if any(_neg_key(s) in item_keys for s in sub):
+                            changed = True
+                            continue
+                        rem = [s for s in sub if s not in item_keys]
+                        if not rem:
+                            return _FALSE
+                        if len(rem) == 1:
+                            ng = self.not_(_nested_guard(rem[0]))
+                            if self.not_(ng) in next_items or self.not_(ng) in items:
+                                return _FALSE
+                            next_items.add(ng)
+                            changed = True
+                            continue
+                        if len(rem) < len(sub):
+                            next_items.add(GuardID(("not", ("and", *rem))))
+                            changed = True
+                            continue
+                    next_items.add(g)
+                items = next_items
+                if not items:
+                    return _TRUE
+                for item in items:
+                    if self.not_(item) in items:
+                        return _FALSE
+
         if len(items) == 1:
             return next(iter(items))
         return GuardID(("and", *sorted((g.expression_key for g in items), key=repr)))
@@ -413,6 +464,79 @@ class GuardArena:
                 return _TRUE
         if len(items) == 1:
             return next(iter(items))
+        if 2 <= len(items) <= 32:
+            def _neg_key(k: GuardExpressionPart) -> GuardExpressionPart:
+                if isinstance(k, tuple) and k[:1] == ("not",):
+                    return k[1]
+                return ("not", k)
+
+            clauses: list[frozenset[GuardExpressionPart]] = []
+            seen_clauses: set[frozenset[GuardExpressionPart]] = set()
+            for g in items:
+                ek = g.expression_key
+                cl = frozenset(ek[1:] if ek[:1] == ("and",) else (ek,))
+                if cl not in seen_clauses:
+                    seen_clauses.add(cl)
+                    clauses.append(cl)
+
+            changed = True
+            while changed:
+                changed = False
+                # Absorption: drop strict supersets of another clause.
+                filtered = [
+                    c for i, c in enumerate(clauses)
+                    if not any(i != j and other < c for j, other in enumerate(clauses))
+                ]
+                if len(filtered) != len(clauses):
+                    clauses = filtered
+                    changed = True
+                    continue
+                # Complementary pair resolution: (X & A) | (X & !A) -> X.
+                n_cl = len(clauses)
+                for i in range(n_cl):
+                    ci = clauses[i]
+                    for j in range(i + 1, n_cl):
+                        cj = clauses[j]
+                        if len(ci) != len(cj):
+                            continue
+                        d1 = ci - cj
+                        d2 = cj - ci
+                        if len(d1) == 1 and len(d2) == 1:
+                            k1 = next(iter(d1))
+                            k2 = next(iter(d2))
+                            is_unknown_lit = isinstance(k1, tuple) and (
+                                k1[:1] == ("unknown",)
+                                or (
+                                    k1[:1] == ("not",)
+                                    and isinstance(k1[1], tuple)
+                                    and k1[1][:1] == ("unknown",)
+                                )
+                            )
+                            if not is_unknown_lit and _neg_key(k1) == k2:
+                                merged = ci & cj
+                                if not merged:
+                                    return _TRUE
+                                next_clauses = [
+                                    c for idx, c in enumerate(clauses)
+                                    if idx != i and idx != j
+                                ]
+                                if merged not in next_clauses:
+                                    next_clauses.append(merged)
+                                clauses = next_clauses
+                                changed = True
+                                break
+                    if changed:
+                        break
+
+            simplified: list[GuardID] = []
+            for cl in clauses:
+                if len(cl) == 1:
+                    simplified.append(_nested_guard(next(iter(cl))))
+                else:
+                    simplified.append(self.and_(*(_nested_guard(k) for k in cl)))
+            if len(simplified) == 1:
+                return simplified[0]
+            return GuardID(("or", *sorted((g.expression_key for g in simplified), key=repr)))
         return GuardID(("or", *sorted((g.expression_key for g in items), key=repr)))
 
     def not_(self, guard: GuardID) -> GuardID:
@@ -440,26 +564,33 @@ class GuardArena:
         return guard
 
     def _atoms_in(self, guard: GuardID) -> set[str]:
-        key = guard.expression_key
-        if key[0] == "atom":
-            return {str(key[1])}
-        if key[0] in {"and", "or"}:
-            return set().union(*(self._atoms_in(_nested_guard(x))
-                                 for x in key[1:]))
-        if key[0] == "not":
-            return self._atoms_in(_nested_guard(key[1]))
-        return set()
+        out: set[str] = set()
+
+        def _walk(key: tuple[Any, ...]) -> None:
+            tag = key[0]
+            if tag == "atom":
+                out.add(str(key[1]))
+            elif tag in {"and", "or"}:
+                for sub in key[1:]:
+                    _walk(sub)
+            elif tag == "not":
+                _walk(key[1])
+
+        _walk(guard.expression_key)
+        return out
 
     def _contains_unknown(self, guard: GuardID) -> bool:
-        key = guard.expression_key
-        if key[0] == "unknown":
-            return True
-        if key[0] in {"and", "or"}:
-            return any(self._contains_unknown(_nested_guard(x))
-                       for x in key[1:])
-        if key[0] == "not":
-            return self._contains_unknown(_nested_guard(key[1]))
-        return False
+        def _walk(key: tuple[Any, ...]) -> bool:
+            tag = key[0]
+            if tag == "unknown":
+                return True
+            if tag in {"and", "or"}:
+                return any(_walk(sub) for sub in key[1:])
+            if tag == "not":
+                return _walk(key[1])
+            return False
+
+        return _walk(guard.expression_key)
 
     def _evaluate(self, guard: GuardID, assignment: Mapping[str, bool]) -> bool:
         key = guard.expression_key

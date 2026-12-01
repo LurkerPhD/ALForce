@@ -135,6 +135,22 @@ def test_native_module_does_not_change_the_generated_header_root(tmp_path):
     assert not (output / 'native.cpp').exists()
 
 
+def test_write_output_files_falls_back_to_root_for_unmapped_source(tmp_path):
+    from src.steps.step6_transpile import _write_output_files
+
+    out_dir = tmp_path / 'out'
+    out_dir.mkdir()
+    src_path = str(tmp_path / 'extra.f90')
+    emitted = {src_path: {'cpp': '// cpp\n', 'h': '// h\n'}}
+    result_files, outputs = _write_output_files(
+        emitted, False, {}, str(out_dir), set(), {},
+    )
+    assert len(result_files) == 1
+    assert (out_dir / 'extra.cpp').is_file()
+    assert (out_dir / 'extra.h').is_file()
+    assert str(out_dir / 'extra.cpp') in outputs
+
+
 def test_create_full_pipeline_honors_ctx_tree_roots(tmp_path):
     from src.passes.infrastructure import PassContext
     from src.passes.pipeline_def import create_full_pipeline

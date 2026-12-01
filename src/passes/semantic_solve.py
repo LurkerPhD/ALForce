@@ -4446,7 +4446,7 @@ class SemanticSolvePass(Pass):
                     return (
                         len(sp) > 1
                         and str(sp[1]) == "Literal"
-                        and source_scalar_str(sn, "lit_type").strip().upper() == "HOLLERITH"
+                        and source_scalar_str(sn, "lit_type").strip().upper() in ("HOLLERITH", "CHARACTER", "STRING")
                     )
 
                 left_fact = builder.solved_expr(lc.node_id)
@@ -4558,7 +4558,7 @@ class SemanticSolvePass(Pass):
                     return (
                         len(sp) > 1
                         and str(sp[1]) == "Literal"
-                        and source_scalar_str(sn, "lit_type").strip().upper() == "HOLLERITH"
+                        and source_scalar_str(sn, "lit_type").strip().upper() in ("HOLLERITH", "CHARACTER", "STRING")
                     )
                 if isinstance(lt, IntrinsicTypeExpr) and isinstance(rt, IntrinsicTypeExpr):
                     if op == "//":

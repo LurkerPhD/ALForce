@@ -769,30 +769,30 @@ def lower_bound_expr(
                 rt_b = expr_type_in_domain(program, rc.node_id)
                 lsyn = program.node(lc.node_id).syntax.source
                 rsyn = program.node(rc.node_id).syntax.source
-                l_is_h = (
-                    len(lsyn.node_id.structural_path) > 1
-                    and str(lsyn.node_id.structural_path[1]) == "Literal"
-                    and source_scalar_str(lsyn, "lit_type").strip().upper() == "HOLLERITH"
-                )
-                r_is_h = (
-                    len(rsyn.node_id.structural_path) > 1
-                    and str(rsyn.node_id.structural_path[1]) == "Literal"
-                    and source_scalar_str(rsyn, "lit_type").strip().upper() == "HOLLERITH"
-                )
+                l_lit_t = source_scalar_str(lsyn, "lit_type").strip().upper() if len(lsyn.node_id.structural_path) > 1 and str(lsyn.node_id.structural_path[1]) == "Literal" else ""
+                r_lit_t = source_scalar_str(rsyn, "lit_type").strip().upper() if len(rsyn.node_id.structural_path) > 1 and str(rsyn.node_id.structural_path[1]) == "Literal" else ""
+                l_is_h = l_lit_t in ("HOLLERITH", "CHARACTER", "STRING")
+                r_is_h = r_lit_t in ("HOLLERITH", "CHARACTER", "STRING")
+
+                def _hollerith_payload(syn_n: SourceNode, lit_t: str) -> str:
+                    raw_hv = source_single_field(syn_n, "value")
+                    raw_hs = raw_hv.value if isinstance(raw_hv, SourceScalarValue) and isinstance(raw_hv.value, str) else ""
+                    if lit_t != "HOLLERITH" and len(raw_hs) >= 2 and raw_hs[0] == raw_hs[-1] and raw_hs[0] in ("'", '"'):
+                        raw_hs = raw_hs[1:-1].replace(raw_hs[0] * 2, raw_hs[0])
+                    return raw_hs
+
                 if r_is_h and isinstance(lt_b, IntrinsicTypeExpr) and lt_b.category in (
                     IntrinsicCategory.INTEGER, IntrinsicCategory.REAL, IntrinsicCategory.LOGICAL
                 ):
                     from src.cpp_ir.emitter import emit_type
-                    raw_hv = source_single_field(rsyn, "value")
                     tcpp = emit_type(type_expr_to_cpp(lt_b, int_width, real_width, program=program))
-                    right = lower_hollerith_expr(raw_hv.value if isinstance(raw_hv, SourceScalarValue) else "", tcpp)
+                    right = lower_hollerith_expr(_hollerith_payload(rsyn, r_lit_t), tcpp)
                 elif l_is_h and isinstance(rt_b, IntrinsicTypeExpr) and rt_b.category in (
                     IntrinsicCategory.INTEGER, IntrinsicCategory.REAL, IntrinsicCategory.LOGICAL
                 ):
                     from src.cpp_ir.emitter import emit_type
-                    raw_hv = source_single_field(lsyn, "value")
                     tcpp = emit_type(type_expr_to_cpp(rt_b, int_width, real_width, program=program))
-                    left = lower_hollerith_expr(raw_hv.value if isinstance(raw_hv, SourceScalarValue) else "", tcpp)
+                    left = lower_hollerith_expr(_hollerith_payload(lsyn, l_lit_t), tcpp)
             else:
                 lt_b = expr_type_in_domain(program, lc.node_id)
                 rt_b = expr_type_in_domain(program, rc.node_id)

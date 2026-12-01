@@ -183,13 +183,18 @@ RANK_INQUIRY_INTRINSICS = frozenset({"RANK"})
 # means when a later slot IS written (``None`` means "drop the argument").
 KEYWORD_DUMMY_ORDER: Dict[str, Tuple[Tuple[str, ...],
                                   Dict[int, Optional[str]]]] = {
+    "BIT_SIZE": (("i",), {}),
     "BTEST": (("i", "pos"), {}),
     "IBCLR": (("i", "pos"), {}),
+    "IBITS": (("i", "pos", "len"), {}),
     "IBSET": (("i", "pos"), {}),
     "ISHFT": (("i", "shift"), {}),
     "ISHFTC": (("i", "shift", "size"), {}),
+    "LEADZ": (("i",), {}),
+    "POPCNT": (("i",), {}),
     "SHIFTL": (("i", "shift"), {}),
     "SHIFTR": (("i", "shift"), {}),
+    "TRAILZ": (("i",), {}),
     # F2018 16.9.123 / 16.9.135 — the runtime declares all five positions.
     "MAXLOC":  (("array", "dim", "mask", "kind", "back"),
                 {1: None, 2: "f2c_l4{true}", 3: None, 4: "f2c_l4{false}"}),
@@ -460,8 +465,15 @@ KIND_SELECTOR_VALUE_ARITY = {
 # These runtime helpers deduce the bit domain from operand I. Lowering fixes
 # I's bound kind before calling them, including when BTEST returns LOGICAL.
 VALUE_KIND_INTRINSICS = frozenset({
-    "BTEST", "IBCLR", "IBSET", "ISHFT", "ISHFTC", "SHIFTL", "SHIFTR",
+    "BIT_SIZE", "BTEST", "IBCLR", "IBITS", "IBSET",
+    "ISHFT", "ISHFTC", "LEADZ", "POPCNT", "SHIFTL", "SHIFTR", "TRAILZ",
 })
+
+# MASKL(I [, KIND]) / MASKR(I [, KIND]) — F2018 16.9.122-123: the result kind
+# is KIND if present else default integer, independent of I's kind. The runtime
+# helper deduces the mask width from its single value parameter, so lowering
+# casts I to the bound RESULT integer kind.
+MASK_KIND_INTRINSICS = frozenset({"MASKL", "MASKR"})
 
 # ── Conversions whose BOZ actual is the RESULT's bit pattern ─────────
 # A BOZ literal constant has no type (F2018 7.4.6): it is a bit string, and

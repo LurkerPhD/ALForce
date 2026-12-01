@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -77,6 +78,32 @@ def test_a_nested_tree_keeps_the_whole_relative_path(tmp_path):
     a = root / 'EMG' / 'EMG1' / 'x.f90'
     a.write_text('')
     assert assign_dirs([a], [root]) == {a.resolve(): 'EMG/EMG1'}
+
+
+def test_generated_include_addresses_the_written_header(tmp_path):
+    root = tmp_path / 'corpus'
+    library = root / 'Source' / 'library' / 'values.f90'
+    consumer = root / 'Source' / 'client' / 'consumer.f90'
+    library.parent.mkdir(parents=True)
+    consumer.parent.mkdir(parents=True)
+    library.write_text('module values\ninteger :: value = 42\nend module\n')
+    consumer.write_text(
+        'program consumer\nuse values, only: value\nprint *, value\nend program\n'
+    )
+    output = tmp_path / 'generated'
+    result = subprocess.run(
+        [sys.executable, '-m', 'src.pipeline', '--fc', 'gfortran',
+         '--tree-root', str(root), '--output-dir', str(output),
+         str(library), str(consumer)],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (output / 'Source/library/values.h').is_file()
+    generated = (output / 'Source/client/consumer.cpp').read_text()
+    assert '#include "Source/library/values.h"' in generated
 
 
 def test_a_file_at_the_root_is_flat(tmp_path):

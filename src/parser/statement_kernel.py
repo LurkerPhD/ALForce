@@ -4201,9 +4201,15 @@ class StatementKernel:
                 return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
                 return ReadTokenEffect(consume=True)
-            if obs is not None and obs.kind is TokenKind.EOL:
+            if obs is not None and (
+                obs.kind is TokenKind.EOL
+                or (obs.kind is TokenKind.DELIMITER and obs.value == ";")
+            ):
                 return ReadTokenEffect(consume=True)
-            if item.last_token is not None and item.last_token.kind is TokenKind.EOL:
+            if item.last_token is not None and (
+                item.last_token.kind is TokenKind.EOL
+                or (item.last_token.kind is TokenKind.DELIMITER and item.last_token.value == ";")
+            ):
                 return ContinueProductionEffect(frame.evolve(phase=AssociateConstructPhase.BODY_LOOP))
             if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and not frame.current_assoc_name:
                 return ContinueProductionEffect(frame.evolve(

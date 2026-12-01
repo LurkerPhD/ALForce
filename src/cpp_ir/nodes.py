@@ -419,6 +419,8 @@ class CppVarDecl(CppStatement):
     #: cannot, because a bare name (``zero``) and a whole-array variable
     #: (``b``) are spelled identically.
     init_is_scalar_fill: bool = False
+    common_block_sym: str = ""
+    common_byte_offset: int = -1
 
     def __post_init__(self) -> None:
         # Auto-convert legacy string init to CppLiteral init_expr
@@ -632,6 +634,9 @@ class CppGlobalVar:
     ref_init: Optional['CppExpression'] = None
     preproc_directive: str = ""
     is_ext_module_stub: bool = False
+    is_common_view_only: bool = False
+    common_block_sym: str = ""
+    common_byte_offset: int = -1
 
 
 @dataclass

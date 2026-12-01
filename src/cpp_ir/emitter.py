@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from src.cpp_ir.cpp_types import (
     CppType, CppArrayType,
+    CppFundamentalType,
     CppNamedType,
     CppPointerType,
     CppTemplateType, KIND_CLASS_DESC, KIND_POLY,
@@ -40,7 +41,12 @@ from src.cpp_ir.nodes import (
 from src.cpp_ir.expressions import (CppLiteral, CppVariableRef, CppExpression,
                                     CppConditional,
                                     CppArrayRef, CppFortranArrayRef, CppTemplateInstantiation)
-from src.abi.names import ARRAY_AGGREGATE_PREFIXES, default_int_type_name, module_namespace_name
+from src.abi.names import (
+    ARRAY_AGGREGATE_PREFIXES,
+    common_scalar_layout,
+    default_int_type_name,
+    module_namespace_name,
+)
 from src.abi.mangle import compiler_header_macros, safe_ident
 from src.abi.target import DEFAULT_TARGET
 from src.abi.calling import param_void_ptr_name, expand_void_params
@@ -3063,6 +3069,69 @@ def _preproc_depth_delta(directive: str) -> int:
     return delta
 
 
+def _common_scalar_layout(t: CppType) -> Optional[tuple[int, int]]:
+    """Return ``(byte_size, natural_align)`` for a scalar C++ type, or None."""
+    if isinstance(t, CppFundamentalType):
+        return common_scalar_layout(t.name)
+    if isinstance(t, CppStringType) and not t.deferred:
+        s_len = str(t.length).strip()
+        if s_len.isdigit() and int(s_len) > 0:
+            return (int(s_len), 1)
+    return None
+
+
+def _emit_struct_common_block(
+    sym: str,
+    entries: List[tuple[str, str, int, CppType]],
+    lines: List[str],
+) -> bool:
+    """Emit a ``struct _f2c_common_<sym>`` + anonymous-ns structured binding if contiguous."""
+    if len(entries) < 2:
+        return False
+    ordered = sorted(entries, key=lambda item: item[2])
+    cur_off = 0
+    fields: List[tuple[str, str]] = []
+    seen_names: set[str] = set()
+    for alias, _rhs, off, pt in ordered:
+        if off < 0 or alias in seen_names:
+            return False
+        layout = _common_scalar_layout(pt)
+        if layout is None:
+            return False
+        sz, align = layout
+        if off != cur_off or (off % align) != 0:
+            return False
+        seen_names.add(alias)
+        fields.append((emit_type(pt), alias))
+        cur_off += sz
+
+    struct_name = f"_f2c_common_{sym}"
+    lines.append(f"struct {struct_name} {{")
+    # Group consecutive same-type fields (up to 8 per line) for readability.
+    idx = 0
+    while idx < len(fields):
+        t_str = fields[idx][0]
+        group: List[str] = []
+        while idx < len(fields) and fields[idx][0] == t_str and len(group) < 8:
+            group.append(fields[idx][1])
+            idx += 1
+        lines.append(f"    {t_str} {', '.join(group)};")
+    lines.append("};")
+    lines.append("namespace {")
+    names = [alias for _t, alias in fields]
+    if len(names) <= 8:
+        lines.append(f"auto& [{', '.join(names)}] = *reinterpret_cast<{struct_name}*>(::{sym});")
+    else:
+        lines.append("auto& [")
+        for start in range(0, len(names), 8):
+            chunk = ", ".join(names[start:start + 8])
+            sep = "," if start + 8 < len(names) else ""
+            lines.append(f"    {chunk}{sep}")
+        lines.append(f"] = *reinterpret_cast<{struct_name}*>(::{sym});")
+    lines.append("}")
+    return True
+
+
 def _emit_header_module_namespaces(
     tu: CppTranslationUnit,
     lines: List[str],
@@ -3070,6 +3139,7 @@ def _emit_header_module_namespaces(
     """Emit ``namespace f2c_mod::<mod>`` inline-reference aliases for module globals."""
     static_gv_names = {g.name for g in tu.global_vars if g.is_static and g.name}
     grouped: Dict[str, List[tuple[str, str, str, bool]]] = {}
+    common_grouped: Dict[str, Dict[str, List[tuple[str, str, int, CppType]]]] = {}
     seen_per_ns: Dict[str, set[str]] = {}
     pp_depth = 0
     for gv in tu.global_vars:
@@ -3102,11 +3172,21 @@ def _emit_header_module_namespaces(
         if alias in seen:
             continue
         seen.add(alias)
+        if gv.is_common_view_only and isinstance(gv.type, CppReferenceType) and gv.common_block_sym:
+            common_grouped.setdefault(ns, {}).setdefault(gv.common_block_sym, []).append(
+                (alias, rhs, gv.common_byte_offset, gv.type.pointee_type)
+            )
+            grouped.setdefault(ns, [])
+            continue
         grouped.setdefault(ns, []).append((safe_mod, alias, rhs, gv.is_ext_module_stub))
 
     for ns, entries in grouped.items():
         lines.append("")
         lines.append(f"namespace {ns} {{")
+        for sym, cb_entries in common_grouped.get(ns, {}).items():
+            if not _emit_struct_common_block(sym, cb_entries, lines):
+                for alias, rhs, _off, _pt in cb_entries:
+                    lines.append(f"inline auto& {alias} = {rhs};")
         for safe_mod, alias, rhs, is_ext_stub in entries:
             if is_ext_stub:
                 guard = f"F2C_MOD_ALIAS_{safe_mod}_{alias}"
@@ -3137,6 +3217,8 @@ def _emit_header_global_vars(
             # linkage; declaring it `extern` here would both conflict with that
             # definition and expose a name the linker cannot resolve.  The
             # definition is the single declaration.
+            continue
+        if gv.is_common_view_only:
             continue
         # A REFERENCE global is the module's storage-association VIEW (a
         # COMMON member or an EQUIVALENCE member): the storage lives in the
@@ -3468,6 +3550,8 @@ def _emit_global_var(gv: CppGlobalVar, lines: List[str]) -> None:
         return
     if gv.is_constexpr:
         return  # constexpr goes in header only
+    if gv.is_common_view_only:
+        return  # module COMMON scalar is exposed solely via f2c_mod::<mod>
     # ── REFERENCE global (module storage association) ──
     # A COMMON member or EQUIVALENCE member declared at MODULE scope is not
     # independent storage: it is a view of the block / shared component.  The

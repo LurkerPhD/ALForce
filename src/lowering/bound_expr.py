@@ -604,8 +604,12 @@ def lower_bound_expr(
             safe_name = np.emitted_name
             expr_raw_name = raw_name or safe_name
             is_local_mpa = bool(np.module_name) and target_eid in local_mod_param_array_eids(program)
+            if np.module_name and not is_local_mpa:
+                from src.lowering.bound_stmt import module_var_ref_expr
+
+                return module_var_ref_expr(program, target_eid, np)
             return CppVariableRef(
-                name=safe_name if (np.module_name and not is_local_mpa) else (safe_name if is_local_mpa else expr_raw_name),
+                name=safe_name if is_local_mpa else expr_raw_name,
                 safe_name=safe_name,
                 module_name="" if is_local_mpa else np.module_name,
             )

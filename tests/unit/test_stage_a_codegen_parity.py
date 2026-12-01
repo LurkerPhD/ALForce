@@ -191,9 +191,10 @@ end module m_cb
     assert "[]()" not in cpp
     assert "common_ref<" not in cpp
     assert "._ptr" not in cpp
-    assert "extern f2c_i4& F2C_ABI_MODULE(m_cb, a);" in hdr
-    assert "f2c_i4& F2C_ABI_MODULE(m_cb, a) = *reinterpret_cast<f2c_i4*>(::blk_);" in cpp
-    assert "f2c_i4& F2C_ABI_MODULE(m_cb, b) = *reinterpret_cast<f2c_i4*>(::blk_ + 4);" in cpp
+    assert "struct _f2c_common_blk_ {" in hdr
+    assert "auto& [a, b, msg] = *reinterpret_cast<_f2c_common_blk_*>(::blk_);" in hdr
+    assert "F2C_ABI_MODULE(m_cb, a)" not in hdr
+    assert "F2C_ABI_MODULE(m_cb, a)" not in cpp
 
     ok_br, errs_br, cpp_br = _convert(
         tmp_path,

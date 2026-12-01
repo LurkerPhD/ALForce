@@ -352,6 +352,14 @@ def lower_bound_program(
                                 )
                             )
                             if isinstance(ms.type, CppReferenceType):
+                                from src.lowering.bound_stmt import _modules_with_preproc_decls
+
+                                is_view_only = (
+                                    unit_tag == "Module"
+                                    and not is_ext_file
+                                    and mod_name not in _modules_with_preproc_decls(program)
+                                    and bool(ms.common_block_sym)
+                                )
                                 mod_gvs.append(
                                     CppGlobalVar(
                                         name=ms.name,
@@ -362,6 +370,9 @@ def lower_bound_program(
                                         alignas=ms.alignas,
                                         init=None,
                                         ref_init=ms.init_expr,
+                                        is_common_view_only=is_view_only,
+                                        common_block_sym=ms.common_block_sym,
+                                        common_byte_offset=ms.common_byte_offset,
                                     )
                                 )
                             else:
@@ -544,10 +555,12 @@ def lower_bound_program(
                                 if isinstance(init_v, Initializer) and init_v.source_nodes:
                                     m_rhs = lower_bound_expr(program, init_v.source_nodes[0], int_width, real_width)
                                     m_np = program.single_name_for(mem.entity)
+                                    from src.lowering.bound_stmt import module_var_ref_expr
+
                                     mod_decl_init_stmts.append(
                                         CppExprStmt(
                                             expr_obj=CppBinaryOp(
-                                                left=CppVariableRef(name=m_np.emitted_name, module_name=mod_name),
+                                                left=module_var_ref_expr(program, mem.entity, m_np),
                                                 op=" = ",
                                                 right=m_rhs,
                                             )

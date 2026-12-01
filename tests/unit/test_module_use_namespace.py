@@ -142,7 +142,7 @@ end subroutine conf_sub
 
 
 def test_module_common_scalar_namespace_zero_siof(tmp_path: Path) -> None:
-    """Module COMMON scalar emits ``inline auto& x = *reinterpret_cast<...>(::blk_...);``."""
+    """Contiguous module COMMON scalars emit struct + structured binding without F2C_ABI_MODULE symbols."""
     src = tmp_path / "mod_common.f90"
     src.write_text(
         """\
@@ -163,8 +163,10 @@ end subroutine comm_sub
     h = ctx._emitted[str(src)]["h"]
     cpp = ctx._emitted[str(src)]["cpp"]
     assert "namespace f2c_mod::m_comm {" in h
-    assert "inline auto& c_a = *reinterpret_cast<" in h
-    assert "inline auto& c_b = *reinterpret_cast<" in h
+    assert "struct _f2c_common_blk_m_ {" in h
+    assert "auto& [c_a, c_b] = *reinterpret_cast<_f2c_common_blk_m_*>(::blk_m_);" in h
+    assert "F2C_ABI_MODULE(m_comm, c_a)" not in h
+    assert "F2C_ABI_MODULE(m_comm, c_a)" not in cpp
     assert "using namespace f2c_mod::m_comm;" in cpp
 
 
@@ -334,3 +336,146 @@ def test_external_module_included_via_two_consumer_headers_compiles(tmp_path: Pa
         cwd=tmp_path,
         check=True,
     )
+
+
+def test_module_common_interleaved_array_falls_back_to_inline_auto(tmp_path: Path) -> None:
+    """Non-contiguous scalar offsets (interleaved array) fall back to ``inline auto&`` without F2C_ABI_MODULE."""
+    src = tmp_path / "mod_common_gap.f90"
+    src.write_text(
+        """\
+module m_gap
+  integer :: s1, arr(4), s2
+  common /blk_gap/ s1, arr, s2
+end module m_gap
+
+subroutine use_gap()
+  use m_gap
+  s2 = s1 + 1
+end subroutine use_gap
+""",
+        encoding="utf-8",
+    )
+    ctx, res = _transpile_files([src])
+    assert res.ok, res.diagnostics.errors()
+    h = ctx._emitted[str(src)]["h"]
+    cpp = ctx._emitted[str(src)]["cpp"]
+    assert "struct _f2c_common_blk_gap_" not in h
+    assert "inline auto& s1 = *reinterpret_cast<f2c_i4*>(::blk_gap_);" in h
+    assert "inline auto& s2 = *reinterpret_cast<f2c_i4*>(::blk_gap_ + 20);" in h
+    assert "F2C_ABI_MODULE(m_gap, s1)" not in h
+    assert "F2C_ABI_MODULE(m_gap, s1)" not in cpp
+
+
+def test_module_common_scalar_data_init_compiles_and_runs(tmp_path: Path) -> None:
+    """Module COMMON scalar initialized by DATA uses ``f2c_mod::`` and runs cleanly."""
+    if not shutil.which("g++"):
+        pytest.skip("g++ not available")
+
+    src = tmp_path / "mod_common_data.f90"
+    src.write_text(
+        """\
+module m_cdata
+  integer :: c1, c2
+  common /blk_d/ c1, c2
+  data c1 /42/, c2 /99/
+end module m_cdata
+
+program main
+  use m_cdata
+  if (c1 /= 42 .or. c2 /= 99) stop 1
+  print *, "PASS", c1, c2
+end program main
+""",
+        encoding="utf-8",
+    )
+    ctx, res = _transpile_files([src])
+    assert res.ok, res.diagnostics.errors()
+    em = ctx._emitted[str(src)]
+    (tmp_path / "mod_common_data.h").write_text(em["h"], encoding="utf-8")
+    (tmp_path / "mod_common_data.cpp").write_text(em["cpp"], encoding="utf-8")
+
+    inc_dir = Path(__file__).resolve().parents[2] / "src"
+    shim = tmp_path / "main_shim.cpp"
+    shim.write_text('extern "C" void MAIN__();\nint main() { MAIN__(); return 0; }\n', encoding="utf-8")
+    subprocess.run(
+        [
+            "g++", "-std=c++17",
+            str(tmp_path / "mod_common_data.cpp"),
+            str(shim),
+            "-I", str(tmp_path), "-I", str(inc_dir),
+            "-o", str(tmp_path / "prog_cdata"),
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    run = subprocess.run([str(tmp_path / "prog_cdata")], cwd=tmp_path, capture_output=True, text=True, check=True)
+    assert "PASS" in run.stdout
+
+
+def test_module_common_bidirectional_fortran_cpp_and_clean_elf(tmp_path: Path) -> None:
+    """Converted module with COMMON /blk/ links with native Fortran and emits zero extra ELF symbols."""
+    if not (shutil.which("gfortran") and shutil.which("g++")):
+        pytest.skip("gfortran or g++ not available")
+
+    mod_f90 = tmp_path / "m_cb_bi.f90"
+    mod_f90.write_text(
+        """\
+module m_cb_bi
+  integer :: a, b
+  common /blk_bi/ a, b
+end module m_cb_bi
+""",
+        encoding="utf-8",
+    )
+    ctx, res = _transpile_files([mod_f90])
+    assert res.ok, res.diagnostics.errors()
+    em = ctx._emitted[str(mod_f90)]
+    (tmp_path / "m_cb_bi.h").write_text(em["h"], encoding="utf-8")
+    (tmp_path / "m_cb_bi.cpp").write_text(em["cpp"], encoding="utf-8")
+
+    inc_dir = Path(__file__).resolve().parents[2] / "src"
+    subprocess.run(
+        [
+            "g++", "-std=c++17", "-O3", "-c",
+            str(tmp_path / "m_cb_bi.cpp"),
+            "-I", str(tmp_path), "-I", str(inc_dir),
+            "-o", str(tmp_path / "m_cb_bi.o"),
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    nm_out = subprocess.check_output(["nm", "-C", str(tmp_path / "m_cb_bi.o")], text=True)
+    assert "blk_bi_" in nm_out
+    assert "__m_cb_bi_MOD_" not in nm_out
+    if shutil.which("readelf"):
+        sec_out = subprocess.check_output(["readelf", "-S", str(tmp_path / "m_cb_bi.o")], text=True)
+        assert ".init_array" not in sec_out
+
+    driver_f90 = tmp_path / "driver_bi.f90"
+    driver_f90.write_text(
+        """\
+program main
+  use m_cb_bi
+  a = 11
+  b = 22
+  if (a + b /= 33) stop 1
+  print *, "PASS"
+end program main
+""",
+        encoding="utf-8",
+    )
+    subprocess.run(["gfortran", "-fsyntax-only", "-J", str(tmp_path), str(mod_f90)], cwd=tmp_path, check=True)
+    subprocess.run(
+        [
+            "gfortran",
+            str(driver_f90),
+            str(tmp_path / "m_cb_bi.o"),
+            "-I", str(tmp_path),
+            "-lstdc++",
+            "-o", str(tmp_path / "prog_bi"),
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    run = subprocess.run([str(tmp_path / "prog_bi")], cwd=tmp_path, capture_output=True, text=True, check=True)
+    assert "PASS" in run.stdout

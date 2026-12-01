@@ -6142,7 +6142,7 @@ def _lower_bound_stmt_body(
                                 if_decls = program.entity(if_eid).declarations
                                 if if_decls:
                                     if_st = guarded_case_value_or_none(if_decls[0].storage, bnode.source_guard)
-                                    if isinstance(if_st, StorageID) and if_st.kind in (StorageKind.COMMON, StorageKind.EQUIVALENCE):
+                                    if isinstance(if_st, StorageID) and if_st.kind == StorageKind.COMMON:
                                         internal_file_name = f"(*({internal_file_name})._ptr)"
                 else:
                     cpp_unit = ifile_e.render()

@@ -3686,7 +3686,7 @@ class SemanticSolvePass(Pass):
                                             break
                 if not is_assumed_rank_arg:
                     const_val = arg_map_r[rk_nid]
-            elif ((res_rank == 0 or fn_name == "TRANSFER") and fn_name != "PRESENT"
+            elif (res_rank == 0 and fn_name != "PRESENT"
                   and fn_name != "REDUCE"
                   and fn_name not in _NON_FOLDED_ARRAY_INTRINSICS
                   and not _subtree_has_call(node_id, "C_SIZEOF")
@@ -6082,7 +6082,13 @@ class SemanticSolvePass(Pass):
             for mem in dt.members:
                 if mem.initializer_node is not None:
                     mf = solve_expr_fact(mem.initializer_node, dt.scope_id)
-                    if mf is not None and mf[1] == 0:
+                    if mf is not None and (
+                        mf[1] == 0
+                        or (
+                            builder.has_source_node(mem.initializer_node)
+                            and source_scalar_str(builder.source_node(mem.initializer_node), "base_name").strip().upper() == "TRANSFER"
+                        )
+                    ):
                         m_const_cases = evaluator.eval_const_under_guard(
                             mem.initializer_node, dt.scope_id, mem.guard
                         )
@@ -6094,7 +6100,7 @@ class SemanticSolvePass(Pass):
                                     mem.guard,
                                     mf[0],
                                     m_cval,
-                                    rank=0,
+                                    rank=mf[1],
                                 )
                             )
 

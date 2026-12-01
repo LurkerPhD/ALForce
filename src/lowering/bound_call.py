@@ -3876,11 +3876,19 @@ def lower_bound_user_func_call(
                                     and _ft0.category is IntrinsicCategory.CHARACTER
                                 )
                                 _cpp0 = _cpp_type(_ft0, int_width, real_width, program=program)
-                                _inline_alias = _try_bind_scalar_spec_alias(
-                                    idx_s,
-                                    _cpp0,
-                                    is_by_value=_fm0.representation is PassingKind.BY_VALUE,
-                                    is_char=_is_ch0,
+                                _inline_alias = (
+                                    _try_bind_scalar_spec_alias(
+                                        idx_s,
+                                        _cpp0,
+                                        is_by_value=_fm0.representation is PassingKind.BY_VALUE,
+                                        is_char=_is_ch0,
+                                    )
+                                    if not (
+                                        _is_ch0
+                                        and isinstance(_ft0, IntrinsicTypeExpr)
+                                        and isinstance(_ft0.character_length, SpecificationCharacterLength)
+                                    )
+                                    else None
                                 )
                                 if _inline_alias is not None:
                                     spec_aliases[rname_s] = _inline_alias

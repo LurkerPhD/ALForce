@@ -1057,7 +1057,9 @@ class UnitKernel:
                 tok = cur.peek()
                 if isinstance(tok, CanonicalTokenChoice):
                     return ContinueProductionEffect(frame, cursor=cur) if cur is not item.cursor else ReadTokenEffect(consume=False)
-                if tok is not None and ((tok.kind is TokenKind.KEYWORD and tok.value.upper() in (frame.unit_kind, "DATA", "MODULE", "PROCEDURE"))
+                if tok is not None and ((tok.kind is TokenKind.KEYWORD and (
+                        tok.value.upper() in (frame.unit_kind, "MODULE", "PROCEDURE")
+                        or (frame.unit_kind == "BLOCK" and tok.value.upper() == "DATA")))
                                         or (tok.kind is TokenKind.DELIMITER and tok.value == ")")):
                     _, cur = cur.advance()
                     continue

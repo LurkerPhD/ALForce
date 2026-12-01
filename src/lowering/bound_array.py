@@ -1177,7 +1177,7 @@ def lower_implied_do(
     raw_var = safe_ident(var_name.lower())
     used_ido_names = set((local_vars or {}).values())
     param_name = raw_var if raw_var not in used_ido_names else f"_ido_{var_name.lower()}_{len(local_vars or {})}"
-    outer_ido = [v for v in (local_vars or {}).values() if v.startswith("_ido_")]
+    outer_ido = [v for v in (local_vars or {}).values() if v.isidentifier() and v != param_name]
     is_nonlocal_ido = False
     sp_ido = node_id.structural_path
     if "contains" not in sp_ido:

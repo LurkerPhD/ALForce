@@ -479,3 +479,32 @@ end program main
     )
     run = subprocess.run([str(tmp_path / "prog_bi")], cwd=tmp_path, capture_output=True, text=True, check=True)
     assert "PASS" in run.stdout
+
+
+def test_auto_reference_preserves_lvalue_vs_rvalue() -> None:
+    """``CppReferenceType(auto)`` emits ``auto &&`` for rvalue refs and ``auto &`` for lvalue refs."""
+    from src.cpp_ir.cpp_types import CppFundamentalType, CppReferenceType
+    from src.cpp_ir.emitter import _emit_statement
+    from src.cpp_ir.expressions import CppVariableRef
+    from src.cpp_ir.nodes import CppVarDecl
+
+    lines: list[str] = []
+    _emit_statement(
+        CppVarDecl(
+            name="rref",
+            type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0), is_rvalue=True),
+            init_expr=CppVariableRef(name="x"),
+        ),
+        lines,
+        1,
+    )
+    _emit_statement(
+        CppVarDecl(
+            name="lref",
+            type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0), is_rvalue=False),
+            init_expr=CppVariableRef(name="y"),
+        ),
+        lines,
+        1,
+    )
+    assert lines == ["    auto &&rref = x;", "    auto &lref = y;"]

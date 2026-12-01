@@ -3379,6 +3379,7 @@ def _as_elem_substr_view(expr: CppExpression, int_width: int, real_width: int) -
 
 def _expr_descriptor_info(
     program: BoundProgram,
+    arena: GuardArena,
     guard: GuardID,
     nid_d: NodeID,
 ) -> tuple[bool, bool, bool]:
@@ -3386,34 +3387,57 @@ def _expr_descriptor_info(
     bn_d = program.node(nid_d)
     syn_d = bn_d.syntax.source
     tag_d = str(syn_d.node_id.structural_path[1]) if len(syn_d.node_id.structural_path) > 1 else ""
-    t_eid: EntityID | None = None
+    t_eids: list[EntityID] = []
     if tag_d == "Identifier":
         r_id = next((r for r in bn_d.records if isinstance(r, ReferenceID)), None) if isinstance(bn_d.records, tuple) else None
         if r_id is not None and program.reference(r_id).targets.cases:
-            t_eid = guarded_case_value(program.reference(r_id).targets, guard)
+            for tc in program.reference(r_id).targets.cases:
+                if arena.satisfiable(arena.and_(guard, tc.guard)) is not Proof.NO:
+                    t_eids.append(tc.value)
     elif tag_d in ("MemberAccess", "MemberArrayRef"):
-        t_eid = _member_component_entity(program, syn_d, bn_d.source_guard)
+        m_eid = _member_component_entity(program, syn_d, guard)
+        if m_eid is not None:
+            t_eids.append(m_eid)
     elif tag_d == "FunctionCall":
         cp_d = program.call_plan_for_node(nid_d)
         if cp_d is not None and cp_d.variant.cases:
-            cv_d = guarded_case_value(cp_d.variant, guard)
-            if hasattr(cv_d.result, "entity") and isinstance(cv_d.result.entity, EntityID):
-                t_eid = cv_d.result.entity
-    if t_eid is not None and program.has_entity(t_eid):
+            for vc in cp_d.variant.cases:
+                if arena.satisfiable(arena.and_(guard, vc.guard)) is not Proof.NO:
+                    res_ent = getattr(vc.value.result, "entity", None)
+                    if isinstance(res_ent, EntityID):
+                        t_eids.append(res_ent)
+    is_alloc = False
+    is_ptr = False
+    is_ashape_dummy = False
+    for t_eid in t_eids:
+        if not program.has_entity(t_eid):
+            continue
         decls_d = program.entity(t_eid).declarations
-        if decls_d:
-            r_d = guarded_case_value_or_none(decls_d[0].role, guard)
-            s_d = guarded_case_value_or_none(decls_d[0].shape, guard)
-            is_ashape_dummy = bool(
-                r_d is not None
-                and r_d.dummy
-                and isinstance(s_d, ShapeSpec)
-                and s_d.form is ShapeForm.ASSUMED_SHAPE
+        if not decls_d:
+            continue
+        role_cases = [
+            rc for rc in decls_d[0].role.cases
+            if arena.satisfiable(arena.and_(guard, rc.guard)) is not Proof.NO
+        ]
+        shape_cases = [
+            sc for sc in decls_d[0].shape.cases
+            if arena.satisfiable(arena.and_(guard, sc.guard)) is not Proof.NO
+        ]
+        if any(rc.value.allocatable for rc in role_cases):
+            is_alloc = True
+        if any(rc.value.pointer for rc in role_cases):
+            is_ptr = True
+        if any(rc.value.dummy for rc in role_cases) and any(
+            isinstance(sc.value, ShapeSpec)
+            and any(
+                fc.value is ShapeForm.ASSUMED_SHAPE
+                and arena.satisfiable(arena.and_(arena.and_(guard, sc.guard), fc.guard)) is not Proof.NO
+                for fc in sc.value.form.cases
             )
-            if r_d is not None:
-                return r_d.allocatable, r_d.pointer, is_ashape_dummy
-            return False, False, is_ashape_dummy
-    return False, False, False
+            for sc in shape_cases
+        ):
+            is_ashape_dummy = True
+    return is_alloc, is_ptr, is_ashape_dummy
 
 
 def _lower_associate_construct(
@@ -3502,7 +3526,7 @@ def _lower_associate_construct(
         assoc_lvars[aname] = safe_aname
         assoc_entity_names.add(aname)
         assoc_entity_names.add(safe_aname)
-        sel_alloc, sel_ptr, sel_ashape = _expr_descriptor_info(program, program.node(tgt_nid).source_guard, tgt_nid)
+        sel_alloc, sel_ptr, sel_ashape = _expr_descriptor_info(program, arena, program.node(tgt_nid).source_guard, tgt_nid)
         sel_t_cf = expr_type_in_domain(program, tgt_nid)
         sel_is_poly = isinstance(sel_t_cf, UnlimitedPolymorphicTypeExpr) or (
             isinstance(sel_t_cf, DerivedTypeExpr) and sel_t_cf.polymorphic
@@ -5379,11 +5403,11 @@ def _lower_bound_stmt_body(
                             tcpp = emit_type(type_expr_to_cpp(lt_a, int_width, real_width, program=program))
                             rhs = lower_hollerith_expr(raw_hs, tcpp)
                     def _expr_descriptor_flags(nid_d: NodeID) -> tuple[bool, bool]:
-                        a_d, p_d, _ = _expr_descriptor_info(program, bnode.source_guard, nid_d)
+                        a_d, p_d, _ = _expr_descriptor_info(program, arena, bnode.source_guard, nid_d)
                         return a_d, p_d
 
                     orig_l_alloc_da, orig_l_ptr_da, lhs_is_ashape_dummy = _expr_descriptor_info(
-                        program, bnode.source_guard, tgt.node_id
+                        program, arena, bnode.source_guard, tgt.node_id
                     )
                     lhs_ident_name = (
                         source_scalar_str(tgt_syn_raw, "name").strip().lower()

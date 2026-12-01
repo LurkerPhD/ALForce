@@ -41,7 +41,7 @@ from src.cpp_ir.nodes import (
     CppVarDecl,
 )
 from src.hir.bound_program import BoundProgram
-from src.hir.guards import GuardArena
+from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import source_scalar_str
 from src.hir.semantic_plans import (
     LinkageKind,
@@ -54,6 +54,7 @@ from src.hir.semantic_plans import (
 from src.hir.semantic_values import (
     DerivedTypeExpr,
     EntityID,
+    GuardedValue,
     GuardID,
     Role,
     ScopeID,
@@ -63,7 +64,11 @@ from src.hir.semantic_values import (
 )
 from src.intrinsics import runtime_name
 from src.lowering.bound_array import type_expr_to_cpp
-from src.lowering.bound_guards import guarded_case_value, guarded_case_value_or_none
+from src.lowering.bound_guards import (
+    guarded_case_value,
+    guarded_case_value_or_none,
+    guarded_statements,
+)
 from src.type_mapping import fortran_descriptor_type_name
 
 
@@ -993,11 +998,18 @@ def emit_scope_exit_cleanup(
     """Emit F2018 7.5.6.3(2-3) finalization & allocatable deallocation at scope exit."""
     stmts: list[CppStatement] = []
     ctr = counter if counter is not None else [0]
-    lifetime_by_eid: dict[EntityID, StorageLifetime] = {}
+    non_auto_guards_by_eid: dict[EntityID, list[GuardID]] = {}
     for sp in program.storage:
         if sp.owner == scope_id:
-            for m_case in sp.members:
-                lifetime_by_eid[m_case.entity] = sp.lifetime
+            if isinstance(sp.guarded_lifetime, GuardedValue):
+                for lc in sp.guarded_lifetime.cases:
+                    if lc.value is not StorageLifetime.AUTOMATIC:
+                        lg = arena.and_(sp.guard, lc.guard)
+                        for m_case in sp.members:
+                            non_auto_guards_by_eid.setdefault(m_case.entity, []).append(lg)
+            elif sp.lifetime is not StorageLifetime.AUTOMATIC:
+                for m_case in sp.members:
+                    non_auto_guards_by_eid.setdefault(m_case.entity, []).append(sp.guard)
 
     for eid in entity_ids:
         if hoisted_save_entities and eid in hoisted_save_entities:
@@ -1010,61 +1022,106 @@ def emit_scope_exit_cleanup(
         if not decls:
             continue
         decl = decls[0]
-        g = decl.guard
-        role = guarded_case_value_or_none(decl.role, g)
-        if role is None:
-            continue
-        if role.dummy or role.result or role.save or role.parameter or role.pointer:
-            continue
-        lt = lifetime_by_eid.get(eid)
-        if lt is not None and lt is not StorageLifetime.AUTOMATIC:
-            continue
-        texpr = guarded_case_value_or_none(decl.type, g)
-        if not isinstance(texpr, (DerivedTypeExpr, UnlimitedPolymorphicTypeExpr)):
-            continue
-        shape = guarded_case_value_or_none(decl.shape, g) or NoShape()
-        rank = len(shape.dimensions) if isinstance(shape, ShapeSpec) else 0
-        is_poly = isinstance(texpr, UnlimitedPolymorphicTypeExpr) or (
-            isinstance(texpr, DerivedTypeExpr) and texpr.polymorphic
-        )
-        need_fin = is_poly or (
-            isinstance(texpr, DerivedTypeExpr)
-            and (is_finalizable_type(program, texpr.type_id) or has_alloc_or_finalizable_subcomp(program, texpr.type_id))
-        )
-        if not need_fin and not role.allocatable:
-            continue
-        vname = program.name_for(eid, g, arena).emitted_name
-        vref = CppVariableRef(name=vname)
-        item_stmts = emit_finalize_object(
-            program,
-            vref,
-            texpr,
-            rank,
-            is_alloc=role.allocatable,
-            is_poly=is_poly,
-            expr_is_abi_desc=False,
-            guard=g,
-            int_width=int_width,
-            real_width=real_width,
-            counter=ctr,
-        )
-        if isinstance(texpr, DerivedTypeExpr) and not is_poly:
-            item_stmts.extend(
-                emit_finalize_and_dealloc_subcomponents(
-                    program, vref, texpr.type_id, rank,
-                    is_alloc_outer=(role.allocatable and rank == 0),
-                    guard=g, int_width=int_width, real_width=real_width, counter=ctr,
+        per_arm_cleanups: list[tuple[GuardID, list[CppStatement]]] = []
+        for rc in decl.role.cases:
+            role = rc.value
+            if role.dummy or role.result or role.save or role.parameter or role.pointer:
+                continue
+            g_r = arena.and_(decl.guard, rc.guard)
+            for nag in non_auto_guards_by_eid.get(eid, ()):
+                g_r = arena.and_(g_r, arena.not_(nag))
+            if arena.satisfiable(g_r) is Proof.NO:
+                continue
+            for tc in decl.type.cases:
+                texpr = tc.value
+                if not isinstance(texpr, (DerivedTypeExpr, UnlimitedPolymorphicTypeExpr)):
+                    continue
+                g_rt = arena.and_(g_r, tc.guard)
+                if arena.satisfiable(g_rt) is Proof.NO:
+                    continue
+                shape_pairs: list[tuple[GuardID, ShapeSpec | NoShape]] = (
+                    [(sc.guard, sc.value) for sc in decl.shape.cases]
+                    if decl.shape.cases
+                    else [(g_rt, NoShape())]
                 )
-            )
-        if role.allocatable:
-            item_stmts.append(CppExprStmt(expr_obj=CppMethodCall(target=vref, method="deallocate", args=[])))
-            if item_stmts:
-                stmts.append(
-                    CppIf(
-                        cond_obj=CppFunctionCall(name=runtime_name("ALLOCATED"), args=[vref], is_intrinsic=True),
-                        then_body=item_stmts,
+                for sg, shape in shape_pairs:
+                    g_rts = arena.and_(g_rt, sg)
+                    if arena.satisfiable(g_rts) is Proof.NO:
+                        continue
+                    rank = len(shape.dimensions) if isinstance(shape, ShapeSpec) else 0
+                    is_poly = isinstance(texpr, UnlimitedPolymorphicTypeExpr) or (
+                        isinstance(texpr, DerivedTypeExpr) and texpr.polymorphic
                     )
-                )
+                    need_fin = is_poly or (
+                        isinstance(texpr, DerivedTypeExpr)
+                        and (
+                            is_finalizable_type(program, texpr.type_id)
+                            or has_alloc_or_finalizable_subcomp(program, texpr.type_id)
+                        )
+                    )
+                    if not need_fin and not role.allocatable:
+                        continue
+                    vname = program.name_for(eid, g_rts, arena).emitted_name
+                    vref = CppVariableRef(name=vname)
+                    item_stmts = emit_finalize_object(
+                        program,
+                        vref,
+                        texpr,
+                        rank,
+                        is_alloc=role.allocatable,
+                        is_poly=is_poly,
+                        expr_is_abi_desc=False,
+                        guard=g_rts,
+                        int_width=int_width,
+                        real_width=real_width,
+                        counter=ctr,
+                    )
+                    if isinstance(texpr, DerivedTypeExpr) and not is_poly:
+                        item_stmts.extend(
+                            emit_finalize_and_dealloc_subcomponents(
+                                program,
+                                vref,
+                                texpr.type_id,
+                                rank,
+                                is_alloc_outer=(role.allocatable and rank == 0),
+                                guard=g_rts,
+                                int_width=int_width,
+                                real_width=real_width,
+                                counter=ctr,
+                            )
+                        )
+                    arm_stmts: list[CppStatement] = []
+                    if role.allocatable:
+                        item_stmts.append(
+                            CppExprStmt(expr_obj=CppMethodCall(target=vref, method="deallocate", args=[]))
+                        )
+                        if item_stmts:
+                            arm_stmts.append(
+                                CppIf(
+                                    cond_obj=CppFunctionCall(
+                                        name=runtime_name("ALLOCATED"),
+                                        args=[vref],
+                                        is_intrinsic=True,
+                                    ),
+                                    then_body=item_stmts,
+                                )
+                            )
+                    else:
+                        arm_stmts.extend(item_stmts)
+                    if arm_stmts:
+                        per_arm_cleanups.append((g_rts, arm_stmts))
+        if not per_arm_cleanups:
+            continue
+        true_g = arena.true()
+        if (
+            len(per_arm_cleanups) == 1
+            and arena.implies(true_g, per_arm_cleanups[0][0]) is Proof.YES
+        ):
+            stmts.extend(per_arm_cleanups[0][1])
         else:
-            stmts.extend(item_stmts)
+            covered = arena.or_(*(ga for ga, _ in per_arm_cleanups))
+            rem = arena.and_(true_g, arena.not_(covered))
+            if arena.satisfiable(rem) is not Proof.NO:
+                per_arm_cleanups.append((rem, []))
+            stmts.extend(guarded_statements(program, arena, true_g, per_arm_cleanups))
     return stmts

@@ -105,3 +105,48 @@ def test_comment_coalescing_preserves_omp_sentinels_and_ifdef_branches(tmp_path:
     )
     assert "#ifdef ALT" in cpp
     assert "#pragma omp parallel for" in cpp
+
+
+def test_batched_fixed_form_preserves_continuations_ifdef_and_dir_free(tmp_path: Path) -> None:
+    """Batched fixed-form normalization handles continuations, #ifdef directives, and !DIR$ FREE."""
+    from src.hir.source_event_builder import build_source_event_bundle, token_dag_from_source_bundle
+
+    src = (
+        "      PROGRAM P\n"
+        "      INTEGER :: X\n"
+        "      X = 1 +\n"
+        "     1 2\n"
+        "#ifdef KEEP_ALT\n"
+        "      X = X + 10\n"
+        "#endif\n"
+        "!DIR$ FREE\n"
+        "x = x + 3\n"
+        "      END PROGRAM P\n"
+    )
+    bundle = build_source_event_bundle(src, str(tmp_path / "fixed_batch.F"), lambda *_: None, lambda *_: None, fixed_form=True)
+    dag = token_dag_from_source_bundle(bundle, fixed_form=True)
+    spellings = [getattr(x, "spelling", None) for x in dag.items]
+    assert "3" in spellings
+    _bp, cpp = _run_to_bound(tmp_path, "fixed_batch_2.F", src)
+    assert "x = 1 + 2;" in cpp
+    assert "#ifdef KEEP_ALT" in cpp
+
+
+def test_precomputed_formal_loc_and_target_sets_preserve_abi(tmp_path: Path) -> None:
+    """Precomputed LOC()/TARGET dummy sets preserve by-ref vs by-value formal bindings."""
+    _bp, cpp = _run_to_bound(
+        tmp_path,
+        "formal_sets.f90",
+        "subroutine takes_tgt(y)\n"
+        "  integer, target :: y\n"
+        "end subroutine takes_tgt\n\n"
+        "subroutine caller(a, b, c)\n"
+        "  integer, intent(in) :: a, b, c\n"
+        "  integer(8) :: addr\n"
+        "  addr = loc(a)\n"
+        "  call takes_tgt(b)\n"
+        "end subroutine caller\n",
+    )
+    assert "f2c::loc(_p_a)" in cpp
+    assert "const f2c_i4& b =" in cpp
+    assert "const f2c_i4 c =" in cpp

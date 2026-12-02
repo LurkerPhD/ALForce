@@ -413,14 +413,14 @@ def _bind_call_args(
     return bound
 
 
-_LAST_MPA_PROG: BoundProgram | None = None
+_LAST_MPA_CID: object = None
 _LAST_MPA_EIDS: frozenset[EntityID] = frozenset()
 
 
 def local_mod_param_array_eids(program: BoundProgram) -> frozenset[EntityID]:
     """Return module PARAMETER array EntityIDs never referenced from another file."""
-    global _LAST_MPA_PROG, _LAST_MPA_EIDS
-    if _LAST_MPA_PROG is program:
+    global _LAST_MPA_CID, _LAST_MPA_EIDS
+    if _LAST_MPA_CID == program.compilation_id:
         return _LAST_MPA_EIDS
     from src.hir.semantic_plans import ShapeSpec
     from src.hir.semantic_values import ScopeKind
@@ -441,7 +441,7 @@ def local_mod_param_array_eids(program: BoundProgram) -> frozenset[EntityID]:
                 if owner_file is not None and r_file != owner_file:
                     candidates.pop(tc.value, None)
     result = frozenset(candidates.keys())
-    _LAST_MPA_PROG = program
+    _LAST_MPA_CID = program.compilation_id
     _LAST_MPA_EIDS = result
     return result
 

@@ -18,4 +18,20 @@ if _PROJECT_ROOT not in sys.path:
 from src.pipeline import main  # noqa: E402  (must follow the sys.path setup above)
 
 if __name__ == "__main__":
-    main()
+    import atexit
+    import logging
+
+    exit_code = 0
+    try:
+        main()
+    except SystemExit as exc:
+        if isinstance(exc.code, int):
+            exit_code = exc.code
+        elif exc.code is not None:
+            print(exc.code, file=sys.stderr)
+            exit_code = 1
+    atexit._run_exitfuncs()
+    logging.shutdown()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(exit_code)

@@ -672,7 +672,7 @@ def _make_cpp_var_decl(
     )
 
 
-_LAST_REF_IDX_PROG: BoundProgram | None = None
+_LAST_REF_IDX_CID: object = None
 _LAST_REF_IDX_VAL: tuple[
     dict[EntityID, list[tuple[ReferenceID, BoundReference]]],
     dict[object, list[tuple[ReferenceID, BoundReference]]],
@@ -690,8 +690,8 @@ def _program_ref_index(
     dict[object, list[EntityID]],
 ]:
     """Build single-entry cached reference/storage/entity indices for *program*."""
-    global _LAST_REF_IDX_PROG, _LAST_REF_IDX_VAL
-    if _LAST_REF_IDX_PROG is program and _LAST_REF_IDX_VAL is not None:
+    global _LAST_REF_IDX_CID, _LAST_REF_IDX_VAL
+    if _LAST_REF_IDX_CID == program.compilation_id and _LAST_REF_IDX_VAL is not None:
         return _LAST_REF_IDX_VAL
     refs_by_eid: dict[EntityID, list[tuple[ReferenceID, BoundReference]]] = {}
     refs_by_file: dict[object, list[tuple[ReferenceID, BoundReference]]] = {}
@@ -711,7 +711,7 @@ def _program_ref_index(
     for ent in program.entities:
         entities_by_scope.setdefault(ent.entity_id.scope, []).append(ent.entity_id)
     val = (refs_by_eid, refs_by_file, frozenset(shared_eids), entities_by_scope)
-    _LAST_REF_IDX_PROG = program
+    _LAST_REF_IDX_CID = program.compilation_id
     _LAST_REF_IDX_VAL = val
     return val
 

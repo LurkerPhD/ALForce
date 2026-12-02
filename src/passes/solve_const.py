@@ -1211,7 +1211,7 @@ class GuardConstEvaluator:
             if (scope_id, low_fn) in self.decls_by_key:
                 out_fa: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
                 for arm in self.decls_by_key[(scope_id, low_fn)]:
-                    if arm.var_type in ("PARAMETER", "DIMENSION"):
+                    if arm.is_attr_only or not arm.var_type or arm.var_type in ("PARAMETER", "DIMENSION"):
                         continue
                     cat = intrinsic_category(arm.var_type)
                     for kg, kw, kp in self.resolve_arm_kind_cases(arm, scope_id, active_guard):
@@ -1220,7 +1220,8 @@ class GuardConstEvaluator:
                                 out_fa.append((lg, make_intrinsic_type(cat, kw, lw), (*kp, *lp, node.origin)))
                         else:
                             out_fa.append((kg, make_intrinsic_type(cat, kw), (*kp, node.origin)))
-                return out_fa
+                if out_fa:
+                    return out_fa
             actuals = extract_call_actuals(node)
             return self.infer_call_type_cases(
                 raw_fn.upper(), actuals, scope_id, active_guard, node.origin, local_types=local_types

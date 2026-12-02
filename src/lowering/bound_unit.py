@@ -134,6 +134,52 @@ class _LowerSharedState:
 _FORK_LOWER_CTX: tuple[EmissionContext, int, int, Mapping[Path, str], _LowerSharedState, list[tuple[FileID, set[FileID], list[NodeID]]]] | None = None
 
 
+def _read_kb_field(path: str, field_name: str) -> int | None:
+    try:
+        with open(path, encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith(field_name + ":"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _fork_jobs_for_memory(
+    file_count: int,
+    *,
+    cpu_count: int,
+    vm_rss_kb: int | None,
+    mem_available_kb: int | None,
+    cpu_cap: int = 8,
+) -> int:
+    """Worker count whose forked copy-on-write dirtying fits in available RAM.
+
+    Measured on ARPACK-NG: every forked lowering worker dirties roughly half
+    of the parent heap (CPython refcount writes), so N workers cost about
+    ``N * 0.55 * parent_rss``.  Unknown memory figures keep the CPU cap.
+    """
+    cap = max(1, min(cpu_count, cpu_cap, file_count))
+    if vm_rss_kb is None or mem_available_kb is None:
+        return cap
+    per_worker_kb = max(int(vm_rss_kb * 0.55), 128 * 1024)
+    reserve_kb = max(4 * 1024 * 1024, mem_available_kb // 5)
+    usable_kb = max(0, mem_available_kb - reserve_kb)
+    return max(1, min(cap, usable_kb // per_worker_kb))
+
+
+def _safe_fork_lower_jobs(file_count: int, *, cpu_cap: int = 8) -> int:
+    import os
+
+    return _fork_jobs_for_memory(
+        file_count,
+        cpu_count=os.cpu_count() or 1,
+        vm_rss_kb=_read_kb_field("/proc/self/status", "VmRSS"),
+        mem_available_kb=_read_kb_field("/proc/meminfo", "MemAvailable"),
+        cpu_cap=cpu_cap,
+    )
+
+
 def _fork_lower_chunk(chunk_indices: tuple[int, int]) -> list[CppTranslationUnit]:
     assert _FORK_LOWER_CTX is not None
     emit_ctx, default_int_width, default_real_width, output_dirs, shared, reg_files = _FORK_LOWER_CTX
@@ -281,7 +327,7 @@ def lower_bound_program(
             and threading.active_count() == 1
             and "fork" in multiprocessing.get_all_start_methods()
         ):
-            jobs = min(os.cpu_count() or 1, 8, len(reg_files))
+            jobs = _safe_fork_lower_jobs(len(reg_files))
             if jobs > 1:
                 step = (len(reg_files) + jobs - 1) // jobs
                 chunks = [

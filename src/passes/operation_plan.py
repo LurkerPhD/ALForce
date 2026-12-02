@@ -1653,6 +1653,7 @@ class OperationPlanPass(Pass):
                                                     actual_is_section=is_section,
                                                     dummy_is_assumed_rank=dummy_is_assumed_rank_val,
                                                     actual_is_assumed_size=actual_is_assumed_size_val,
+                                                    dummy_is_alloc_or_ptr=formal_alloc_or_ptr,
                                                     procedure_actual=proc_actual), (source.origin,)))
                 # Equal descriptions can arise from intersecting a formal's
                 # type, role and shape guards.  Merge them within this slot;
@@ -2214,6 +2215,20 @@ class OperationPlanPass(Pass):
                     if isinstance(d_shape, ShapeSpec)
                     else (len(ov_iface_dims_r) if ov_iface_dims_r else 0)
                 )
+                ov_iface_attrs_r = (
+                    ov.iface_proc.param_attrs.get(ov_formal_names[pos], ())
+                    if (ov.iface_proc is not None and pos < len(ov_formal_names))
+                    else ()
+                )
+                ov_dummy_alloc_or_ptr = (
+                    ("POINTER" in ov_iface_attrs_r or "ALLOCATABLE" in ov_iface_attrs_r)
+                    or any(
+                        rc.value.allocatable or rc.value.pointer
+                        for dd in d_decls
+                        for rc in dd.role.cases
+                        if arena.satisfiable(arena.and_(ov_guard, rc.guard)) is not Proof.NO
+                    )
+                )
                 ov_bind = ActualBinding(
                     act_nid if act_nid is not None else AbsentActual(),
                     d_ent,
@@ -2255,6 +2270,7 @@ class OperationPlanPass(Pass):
                     ),
                     needs_char_pad_temp=False,
                     actual_is_section=False,
+                    dummy_is_alloc_or_ptr=ov_dummy_alloc_or_ptr,
                     procedure_actual=_classify_procedure_actual(act_nid, ov_guard),
                 )
                 ov_slots.append(

@@ -121,6 +121,7 @@ from src.hir.semantic_plans import (
     DtioItemPlan,
     IOPlan,
     Initializer,
+    IntrinsicCallPlan,
     NoDataConstValue,
     NoGuardedLifetime,
     NoInitializer,
@@ -5430,7 +5431,39 @@ def _lower_bound_stmt_body(
                         )
                     ]
             else:
-                raise ValueError("CALL statement has no sealed call plan")
+                _ic_call_var = None
+                if isinstance(bnode.records, tuple):
+                    for _ic_rec in bnode.records:
+                        if isinstance(_ic_rec, PlanID) and _ic_rec.family is PlanFamily.INTRINSIC_CALL:
+                            _ic_call_plan = program.operation(_ic_rec)
+                            if isinstance(_ic_call_plan, IntrinsicCallPlan):
+                                _ic_call_var = guarded_case_value_or_none(
+                                    _ic_call_plan.variant, bnode.source_guard, arena
+                                )
+                            break
+                if _ic_call_var is None or not _ic_call_var.runtime_target:
+                    raise ValueError("CALL statement has no sealed call plan")
+                ic_actuals = _extract_call_actuals(syntax)
+                stmts = [
+                    CppExprStmt(
+                        expr_obj=CppFunctionCall(
+                            name=_ic_call_var.runtime_target,
+                            args=[
+                                lower_bound_expr(
+                                    program,
+                                    nid,
+                                    int_width,
+                                    real_width,
+                                    local_vars=active_state.local_vars or None,
+                                    optional_bindings=active_state.optional_bindings,
+                                    non_ptr_shadows=active_state.non_ptr_shadows,
+                                )
+                                for _kw_ic, nid in ic_actuals
+                            ],
+                            is_intrinsic=True,
+                        )
+                    )
+                ]
         else:
             stmts = lower_bound_call_stmt(program, arena, node_id, call_plan,
                                           int_width, real_width, active_state)

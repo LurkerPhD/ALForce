@@ -9,7 +9,10 @@ import re
 from src.abi.call_lowering import class_descriptor_arg, descriptor_value_expr
 from src.abi.mangle import safe_ident
 from src.abi.names import (
+    absent_char_out_fn_name,
     default_int_type_name,
+    default_logical_type_name,
+    make_char_out_slot_fn_name,
     module_namespace_name,
     raw_byte_buffer_type_name,
 )
@@ -5172,70 +5175,260 @@ def _lower_bound_stmt_body(
             if not fn_name:
                 pass
             elif fn_name in FORTRAN_INTRINSIC_TO_C or fn_name.lower() in BUILTIN_ARG_STRATEGY or fn_name.lower() in BUILTIN_RUNTIME_NAME:
+                from src.lowering.bound_expr import _bind_call_args
                 actual_pairs = _extract_call_actuals(syntax)
-                actual_nodes = [nid for _kw, nid in actual_pairs]
-                call_args: list[CppExpression] = [
-                    lower_bound_expr(
-                        program, nid, int_width, real_width,
+
+                def _opt_ptr_name(nid: NodeID) -> str | None:
+                    if active_state.optional_bindings is None:
+                        return None
+                    bnode = program.node(nid)
+                    if not isinstance(bnode.records, tuple):
+                        return None
+                    ref_id = next((r for r in bnode.records if isinstance(r, ReferenceID)), None)
+                    if ref_id is None:
+                        return None
+                    ref = program.reference(ref_id)
+                    if not ref.targets.cases:
+                        return None
+                    eid = guarded_case_value(ref.targets, bnode.source_guard, arena)
+                    return active_state.optional_bindings.optional_ptr_names.get(eid)
+
+                def _char_slot_arg(nid: NodeID | None) -> CppExpression:
+                    if nid is None:
+                        return CppFunctionCall(name=absent_char_out_fn_name(), args=[], is_intrinsic=True)
+                    expr = lower_bound_expr(
+                        program,
+                        nid,
+                        int_width,
+                        real_width,
+                        local_vars=active_state.local_vars or None,
+                        is_lhs=True,
+                        optional_bindings=active_state.optional_bindings,
+                        non_ptr_shadows=active_state.non_ptr_shadows,
+                    )
+                    mc = CppFunctionCall(name=make_char_out_slot_fn_name(), args=[expr], is_intrinsic=True)
+                    ptr_name = _opt_ptr_name(nid)
+                    if ptr_name is None:
+                        return mc
+                    return CppConditional(
+                        condition=CppBinaryOp(
+                            left=CppVariableRef(name=ptr_name),
+                            op=" != ",
+                            right=CppLiteral(value="nullptr"),
+                        ),
+                        when_true=mc,
+                        when_false=CppFunctionCall(name=absent_char_out_fn_name(), args=[], is_intrinsic=True),
+                    )
+
+                def _scalar_ptr_arg(
+                    nid: NodeID | None,
+                    *,
+                    is_out: bool = True,
+                    null_cpp_type: str | None = None,
+                ) -> CppExpression:
+                    eff_null_type = null_cpp_type or default_int_type_name(int_width)
+                    if nid is None:
+                        return CppLiteral(value=f"static_cast<{eff_null_type}*>(nullptr)")
+                    expr = lower_bound_expr(
+                        program,
+                        nid,
+                        int_width,
+                        real_width,
+                        local_vars=active_state.local_vars or None,
+                        is_lhs=is_out,
+                        optional_bindings=active_state.optional_bindings,
+                        non_ptr_shadows=active_state.non_ptr_shadows,
+                    )
+                    addr = CppUnaryOp(op="&", operand=expr)
+                    ptr_name = _opt_ptr_name(nid)
+                    if ptr_name is None:
+                        return addr
+                    return CppConditional(
+                        condition=CppBinaryOp(
+                            left=CppVariableRef(name=ptr_name),
+                            op=" != ",
+                            right=CppLiteral(value="nullptr"),
+                        ),
+                        when_true=addr,
+                        when_false=CppLiteral(value=f"static_cast<decltype({addr.render()})>(nullptr)"),
+                    )
+
+                if fn_name == "DATE_AND_TIME":
+                    bound_dt = _bind_call_args(actual_pairs, ("date", "time", "zone", "values"))
+                    v_nid = bound_dt.get("values")
+                    if v_nid is not None:
+                        v_expr = lower_bound_expr(
+                            program,
+                            v_nid,
+                            int_width,
+                            real_width,
+                            local_vars=active_state.local_vars or None,
+                            is_lhs=True,
+                            optional_bindings=active_state.optional_bindings,
+                            non_ptr_shadows=active_state.non_ptr_shadows,
+                        )
+                        values_arg: CppExpression = (
+                            CppMethodCall(target=v_expr, method="data")
+                            if expr_rank_in_domain(program, v_nid) > 0
+                            else CppUnaryOp(op="&", operand=v_expr)
+                        )
+                    else:
+                        values_arg = CppLiteral(value=f"static_cast<{default_int_type_name(int_width)}*>(nullptr)")
+                    stmts = [
+                        CppExprStmt(
+                            expr_obj=CppFunctionCall(
+                                name=runtime_name(fn_name, int_width, real_width),
+                                args=[
+                                    _char_slot_arg(bound_dt.get("date")),
+                                    _char_slot_arg(bound_dt.get("time")),
+                                    _char_slot_arg(bound_dt.get("zone")),
+                                    values_arg,
+                                ],
+                                is_intrinsic=True,
+                            )
+                        )
+                    ]
+                elif fn_name == "GET_COMMAND_ARGUMENT":
+                    bound_gca = _bind_call_args(actual_pairs, ("number", "value", "length", "status", "errmsg"))
+                    num_nid = bound_gca["number"]
+                    num_expr = lower_bound_expr(
+                        program,
+                        num_nid,
+                        int_width,
+                        real_width,
                         local_vars=active_state.local_vars or None,
                         optional_bindings=active_state.optional_bindings,
+                        non_ptr_shadows=active_state.non_ptr_shadows,
                     )
-                    for nid in actual_nodes
-                ]
-                strat = BUILTIN_ARG_STRATEGY.get(fn_name.lower())
-                callee_c = BUILTIN_RUNTIME_NAME.get(fn_name.lower()) or runtime_name(fn_name, int_width, real_width)
-                if strat == "passthrough_zero" and not call_args:
-                    call_args = [CppLiteral(value="0", lit_type="INTEGER")]
-                elif strat == "addr_for_scalar":
-                    call_args = [
-                        (
-                            CppMethodCall(target=a, method="data")
-                            if expr_rank_in_domain(program, nid) > 0
-                            else CppUnaryOp(op="&", operand=a)
+                    stmts = [
+                        CppExprStmt(
+                            expr_obj=CppFunctionCall(
+                                name=runtime_name(fn_name, int_width, real_width),
+                                args=[
+                                    num_expr,
+                                    _char_slot_arg(bound_gca.get("value")),
+                                    _scalar_ptr_arg(bound_gca.get("length")),
+                                    _scalar_ptr_arg(bound_gca.get("status")),
+                                    _char_slot_arg(bound_gca.get("errmsg")),
+                                ],
+                                is_intrinsic=True,
+                            )
                         )
-                        for nid, a in zip(actual_nodes, call_args)
                     ]
-                elif strat == "poly_move_alloc" and len(actual_nodes) == 2:
-                    from src.abi.names import class_move_alloc_fn_name, poly_move_alloc_fn_name
-                    from src.type_mapping import poly_tag_for_cpp_type
-                    from_nid, to_nid = actual_nodes
-                    from_t = expr_type_in_domain(program, from_nid)
-                    to_t = expr_type_in_domain(program, to_nid)
-                    from_is_poly = isinstance(from_t, UnlimitedPolymorphicTypeExpr) or (
-                        isinstance(from_t, DerivedTypeExpr) and from_t.polymorphic
+                elif fn_name == "GET_ENVIRONMENT_VARIABLE":
+                    bound_gev = _bind_call_args(
+                        actual_pairs, ("name", "value", "length", "status", "trim_name", "errmsg")
                     )
-                    if isinstance(to_t, DerivedTypeExpr) and to_t.polymorphic:
-                        callee_c = class_move_alloc_fn_name()
-                        if not from_is_poly and from_t is not None:
-                            from_cpp = type_expr_to_cpp(from_t, int_width, real_width, program=program)
-                            from_tag = poly_tag_for_cpp_type(from_cpp)
-                            if from_tag is not None:
-                                call_args = [call_args[0], call_args[1], CppLiteral(value=from_tag[0])]
-                    elif isinstance(to_t, UnlimitedPolymorphicTypeExpr):
-                        callee_c = poly_move_alloc_fn_name()
-                        if not from_is_poly and from_t is not None:
-                            from_cpp = type_expr_to_cpp(from_t, int_width, real_width, program=program)
-                            from_tag = poly_tag_for_cpp_type(from_cpp)
-                            if from_tag is not None:
-                                call_args = [call_args[0], call_args[1], CppLiteral(value=from_tag[0])]
-                elif strat == "deref_array":
-                    call_args = [
-                        (
-                            CppMethodCall(target=a, method="data")
-                            if expr_rank_in_domain(program, nid) > 0
-                            else a
+                    name_nid = bound_gev["name"]
+                    name_expr = lower_bound_expr(
+                        program,
+                        name_nid,
+                        int_width,
+                        real_width,
+                        local_vars=active_state.local_vars or None,
+                        optional_bindings=active_state.optional_bindings,
+                        non_ptr_shadows=active_state.non_ptr_shadows,
+                    )
+                    stmts = [
+                        CppExprStmt(
+                            expr_obj=CppFunctionCall(
+                                name=runtime_name(fn_name, int_width, real_width),
+                                args=[
+                                    name_expr,
+                                    _char_slot_arg(bound_gev.get("value")),
+                                    _scalar_ptr_arg(bound_gev.get("length")),
+                                    _scalar_ptr_arg(bound_gev.get("status")),
+                                    _scalar_ptr_arg(
+                                        bound_gev.get("trim_name"),
+                                        is_out=False,
+                                        null_cpp_type=f"const {default_logical_type_name(4)}",
+                                    ),
+                                    _char_slot_arg(bound_gev.get("errmsg")),
+                                ],
+                                is_intrinsic=True,
+                            )
                         )
-                        for nid, a in zip(actual_nodes, call_args)
                     ]
-                stmts = [
-                    CppExprStmt(
-                        expr_obj=CppFunctionCall(
-                            name=callee_c,
-                            args=call_args,
-                            is_intrinsic=True,
+                elif fn_name == "SYSTEM_CLOCK" and any(kw is not None for kw, _ in actual_pairs):
+                    bound_sc = _bind_call_args(actual_pairs, ("count", "count_rate", "count_max"))
+                    int_t = default_int_type_name(int_width)
+                    stmts = [
+                        CppExprStmt(
+                            expr_obj=CppFunctionCall(
+                                name=runtime_name(fn_name, int_width, real_width),
+                                args=[
+                                    _scalar_ptr_arg(bound_sc.get("count"), null_cpp_type=int_t),
+                                    _scalar_ptr_arg(bound_sc.get("count_rate"), null_cpp_type=int_t),
+                                    _scalar_ptr_arg(bound_sc.get("count_max"), null_cpp_type=int_t),
+                                ],
+                                is_intrinsic=True,
+                            )
                         )
-                    )
-                ]
+                    ]
+                else:
+                    actual_nodes = [nid for _kw, nid in actual_pairs]
+                    call_args: list[CppExpression] = [
+                        lower_bound_expr(
+                            program, nid, int_width, real_width,
+                            local_vars=active_state.local_vars or None,
+                            optional_bindings=active_state.optional_bindings,
+                        )
+                        for nid in actual_nodes
+                    ]
+                    strat = BUILTIN_ARG_STRATEGY.get(fn_name.lower())
+                    callee_c = BUILTIN_RUNTIME_NAME.get(fn_name.lower()) or runtime_name(fn_name, int_width, real_width)
+                    if strat == "passthrough_zero" and not call_args:
+                        call_args = [CppLiteral(value="0", lit_type="INTEGER")]
+                    elif strat == "addr_for_scalar":
+                        call_args = [
+                            (
+                                CppMethodCall(target=a, method="data")
+                                if expr_rank_in_domain(program, nid) > 0
+                                else CppUnaryOp(op="&", operand=a)
+                            )
+                            for nid, a in zip(actual_nodes, call_args)
+                        ]
+                    elif strat == "poly_move_alloc" and len(actual_nodes) == 2:
+                        from src.abi.names import class_move_alloc_fn_name, poly_move_alloc_fn_name
+                        from src.type_mapping import poly_tag_for_cpp_type
+                        from_nid, to_nid = actual_nodes
+                        from_t = expr_type_in_domain(program, from_nid)
+                        to_t = expr_type_in_domain(program, to_nid)
+                        from_is_poly = isinstance(from_t, UnlimitedPolymorphicTypeExpr) or (
+                            isinstance(from_t, DerivedTypeExpr) and from_t.polymorphic
+                        )
+                        if isinstance(to_t, DerivedTypeExpr) and to_t.polymorphic:
+                            callee_c = class_move_alloc_fn_name()
+                            if not from_is_poly and from_t is not None:
+                                from_cpp = type_expr_to_cpp(from_t, int_width, real_width, program=program)
+                                from_tag = poly_tag_for_cpp_type(from_cpp)
+                                if from_tag is not None:
+                                    call_args = [call_args[0], call_args[1], CppLiteral(value=from_tag[0])]
+                        elif isinstance(to_t, UnlimitedPolymorphicTypeExpr):
+                            callee_c = poly_move_alloc_fn_name()
+                            if not from_is_poly and from_t is not None:
+                                from_cpp = type_expr_to_cpp(from_t, int_width, real_width, program=program)
+                                from_tag = poly_tag_for_cpp_type(from_cpp)
+                                if from_tag is not None:
+                                    call_args = [call_args[0], call_args[1], CppLiteral(value=from_tag[0])]
+                    elif strat == "deref_array":
+                        call_args = [
+                            (
+                                CppMethodCall(target=a, method="data")
+                                if expr_rank_in_domain(program, nid) > 0
+                                else a
+                            )
+                            for nid, a in zip(actual_nodes, call_args)
+                        ]
+                    stmts = [
+                        CppExprStmt(
+                            expr_obj=CppFunctionCall(
+                                name=callee_c,
+                                args=call_args,
+                                is_intrinsic=True,
+                            )
+                        )
+                    ]
             else:
                 raise ValueError("CALL statement has no sealed call plan")
         else:

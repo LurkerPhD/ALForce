@@ -892,3 +892,13 @@ def is_internal_temp_name(name: str) -> bool:
 def raw_byte_buffer_type_name(byte_count: int) -> str:
     """Return the C++ ``std::array<char, N>`` type spelling for raw storage buffers."""
     return f"std::array<char, {max(1, byte_count)}>"
+
+
+def make_char_out_slot_fn_name() -> str:
+    """Return the C++ helper wrapping a present CHARACTER output actual for intrinsic subroutines."""
+    return "f2c::make_char_out_slot"
+
+
+def absent_char_out_fn_name() -> str:
+    """Return the C++ helper representing an absent CHARACTER output actual for intrinsic subroutines."""
+    return "f2c::absent_char_out"

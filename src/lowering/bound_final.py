@@ -34,6 +34,7 @@ from src.cpp_ir.expressions import (
     CppVariableRef,
 )
 from src.cpp_ir.nodes import (
+    CppCompound,
     CppExprStmt,
     CppFor,
     CppIf,
@@ -313,9 +314,9 @@ def _select_applicable_final(
     program: BoundProgram,
     layout: object,
     rank: int,
-) -> tuple[EntityID, ProcedurePlan | None, int, bool] | None:
+) -> tuple[EntityID, ProcedurePlan | None, int, bool, GuardID] | None:
     """Select rank-matching or elemental FINAL subroutine on *layout* per F2018 7.5.6.2(1)."""
-    candidates: list[tuple[EntityID, ProcedurePlan | None, int, bool, bool]] = []
+    candidates: list[tuple[EntityID, ProcedurePlan | None, int, bool, bool, GuardID]] = []
     for fgv in getattr(layout, "finals", ()):
         for fc in fgv.cases:
             feid = fc.value
@@ -338,13 +339,13 @@ def _select_applicable_final(
                             c.value in (ShapeForm.ASSUMED_SHAPE, ShapeForm.ASSUMED_RANK)
                             for c in fd_shape.form.cases
                         )
-            candidates.append((feid, pplan, f_rank, f_elem, f_assumed_shape))
-    for feid, pplan, f_rank, _f_elem, f_assumed_shape in candidates:
+            candidates.append((feid, pplan, f_rank, f_elem, f_assumed_shape, fc.guard))
+    for feid, pplan, f_rank, _f_elem, f_assumed_shape, fguard in candidates:
         if f_rank == rank:
-            return feid, pplan, f_rank, f_assumed_shape
-    for feid, pplan, f_rank, f_elem, f_assumed_shape in candidates:
+            return feid, pplan, f_rank, f_assumed_shape, fguard
+    for feid, pplan, f_rank, f_elem, f_assumed_shape, fguard in candidates:
         if f_elem and f_rank == 0:
-            return feid, pplan, f_rank, f_assumed_shape
+            return feid, pplan, f_rank, f_assumed_shape, fguard
     return None
 
 
@@ -354,16 +355,24 @@ def _final_call_stmt(
     pplan: ProcedurePlan | None,
     arg_expr: CppExpression,
     guard: GuardID,
+    final_guard: GuardID | None = None,
 ) -> CppStatement:
     fnp = program.single_name_for(feid)
     if pplan is not None and pplan.linkage is LinkageKind.INTERNAL:
-        return CppExprStmt(expr_obj=CppFunctionCall(name=fnp.emitted_name, args=[arg_expr]))
-    sym = (
-        DEFAULT_TARGET.module_symbol(fnp.module_name, fnp.emitted_name)
-        if fnp.module_name
-        else DEFAULT_TARGET.mangle(fnp.emitted_name)
-    )
-    return CppExprStmt(expr_obj=CppFunctionCall(name=sym, args=[arg_expr]))
+        stmt: CppStatement = CppExprStmt(expr_obj=CppFunctionCall(name=fnp.emitted_name, args=[arg_expr]))
+    else:
+        sym = (
+            DEFAULT_TARGET.module_symbol(fnp.module_name, fnp.emitted_name)
+            if fnp.module_name
+            else DEFAULT_TARGET.mangle(fnp.emitted_name)
+        )
+        stmt = CppExprStmt(expr_obj=CppFunctionCall(name=sym, args=[arg_expr]))
+    if final_guard is not None:
+        arena = GuardArena.from_snapshot(program.guard_domain)
+        if arena.implies(guard, final_guard) is not Proof.YES:
+            guarded = guarded_statements(program, arena, guard, [(final_guard, [stmt])])
+            return guarded[0] if len(guarded) == 1 else CppCompound(stmts=guarded)
+    return stmt
 
 
 def _wrap_array_descriptor_for_final(
@@ -550,7 +559,7 @@ def emit_finalize_object(
 
     match = _select_applicable_final(program, layout, rank)
     if match is not None:
-        feid, pplan, f_rank, f_assumed_shape = match
+        feid, pplan, f_rank, f_assumed_shape, fguard = match
         if rank == 0:
             base_arg = (
                 CppParenExpr(
@@ -559,7 +568,7 @@ def emit_finalize_object(
                 if (is_alloc and rank == 0)
                 else expr
             )
-            stmts.append(_final_call_stmt(program, feid, pplan, CppF2CArg(inner=base_arg, int_width=int_width, real_width=real_width), g))
+            stmts.append(_final_call_stmt(program, feid, pplan, CppF2CArg(inner=base_arg, int_width=int_width, real_width=real_width), g, fguard))
         elif f_rank == rank and f_rank > 0:
             if f_assumed_shape:
                 pre_d, call_a = _wrap_array_descriptor_for_final(
@@ -575,7 +584,7 @@ def emit_finalize_object(
                     outer_type_str=cur_outer_type_str,
                 )
                 stmts.extend(pre_d)
-                stmts.append(_final_call_stmt(program, feid, pplan, call_a, g))
+                stmts.append(_final_call_stmt(program, feid, pplan, call_a, g, fguard))
             else:
                 stmts.append(
                     _final_call_stmt(
@@ -584,6 +593,7 @@ def emit_finalize_object(
                         pplan,
                         CppFunctionCall(name=elem_ptr_of_fn_name(), args=[expr]),
                         g,
+                        fguard,
                     )
                 )
         elif f_rank == 0:
@@ -599,6 +609,7 @@ def emit_finalize_object(
                             pplan,
                             CppF2CArg(inner=_apply_chain(el), int_width=int_width, real_width=real_width),
                             g,
+                            fguard,
                         )
                     ],
                 )

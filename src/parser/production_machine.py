@@ -195,6 +195,10 @@ class CallSiteID(Enum):
     SELECT_TYPE_SELECTOR = "select_type_selector"
     SELECT_TYPE_BODY_STMT = "select_type_body_stmt"
     CALL_ARG_EXPR = "call_arg_expr"
+    TYPE_BODY_SEGMENT = "type_body_segment"
+    TYPE_CONTAINS_SEGMENT = "type_contains_segment"
+    PROGRAM_FILE_SEGMENT = "program_file_segment"
+    INTERFACE_BODY_SEGMENT = "interface_body_segment"
 
 
 class ControlKind(Enum):
@@ -426,6 +430,10 @@ _CALL_SITE_RETURN_PORT = {
     CallSiteID.SELECT_TYPE_SELECTOR: ReturnPortID.EXPRESSION_PRIMARY,
     CallSiteID.SELECT_TYPE_BODY_STMT: ReturnPortID.STATEMENT_RESULT,
     CallSiteID.CALL_ARG_EXPR: ReturnPortID.EXPRESSION_PRIMARY,
+    CallSiteID.TYPE_BODY_SEGMENT: ReturnPortID.STATEMENT_RESULT,
+    CallSiteID.TYPE_CONTAINS_SEGMENT: ReturnPortID.STATEMENT_RESULT,
+    CallSiteID.PROGRAM_FILE_SEGMENT: ReturnPortID.STATEMENT_RESULT,
+    CallSiteID.INTERFACE_BODY_SEGMENT: ReturnPortID.STATEMENT_RESULT,
 }
 
 
@@ -1409,6 +1417,7 @@ class StatementBodyFrame(_EvolvableFrame):
     stop_at_return_depth: int = -1
     choice_path_depth: int = -1
     is_contains_body: bool = False
+    is_program_file_body: bool = False
 
     def __post_init__(self) -> None:
         if self.identity.production is not ProductionID.PARSE_STATEMENT_BODY:
@@ -1423,6 +1432,8 @@ class StatementBodyFrame(_EvolvableFrame):
             raise TypeError("statement-body choice_path_depth must be an integer")
         if type(self.is_contains_body) is not bool:
             raise TypeError("statement-body is_contains_body must be concrete")
+        if type(self.is_program_file_body) is not bool:
+            raise TypeError("statement-body is_program_file_body must be concrete")
         if type(self.items) is not tuple or any(
                 type(v) not in _SYNTAX_VALUE_TYPES for v in self.items):
             raise TypeError("statement-body items must retain typed syntax")
@@ -2240,6 +2251,8 @@ class TypeDeclPhase(Enum):
     BINDING_SPEC = "binding_spec"
     BINDING_TARGET = "binding_target"
     FINAL_LIST = "final_list"
+    AFTER_BODY_SEGMENT = "after_body_segment"
+    AFTER_CONTAINS_SEGMENT = "after_contains_segment"
     SKIP_LINE = "skip_line"
     RETURN = "return"
 
@@ -2257,7 +2270,10 @@ class TypeDeclFrame(_EvolvableFrame):
     members: tuple[SyntaxBuildValue, ...] = ()
     bindings: tuple[SyntaxBuildValue, ...] = ()
     finals: tuple[str, ...] = ()
+    final_entries: tuple[tuple[str, SyntaxTokenValue], ...] = ()
     in_contains: bool = False
+    stop_at_return_depth: int = -1
+    choice_path_depth: int = -1
     cur_var_type: str = ""
     cur_kind: int = 0
     cur_kind_name: str = ""
@@ -2293,6 +2309,10 @@ class TypeDeclFrame(_EvolvableFrame):
             raise TypeError("type-decl phase must be registered")
         if type(self.stmt_label) is not int or self.stmt_label < 0:
             raise ValueError("type-decl label must be non-negative")
+        if type(self.stop_at_return_depth) is not int:
+            raise TypeError("type-decl stop_at_return_depth must be an integer")
+        if type(self.choice_path_depth) is not int:
+            raise TypeError("type-decl choice_path_depth must be an integer")
 
 
 class InterfacePhase(Enum):
@@ -2300,6 +2320,7 @@ class InterfacePhase(Enum):
     HEADER = "header"
     BODY_LOOP = "body_loop"
     AFTER_UNIT = "after_unit"
+    AFTER_BODY_SEGMENT = "after_body_segment"
     MOD_PROC_LIST = "mod_proc_list"
     RETURN = "return"
 
@@ -2318,6 +2339,9 @@ class InterfaceFrame(_EvolvableFrame):
     nested: tuple[SyntaxBuildValue, ...] = ()
     paren_depth: int = 0
     header_kind: str = ""
+    first_token: SyntaxTokenValue | None = None
+    stop_at_return_depth: int = -1
+    choice_path_depth: int = -1
 
     def __post_init__(self) -> None:
         if self.identity.production is not ProductionID.PARSE_INTERFACE:
@@ -2326,6 +2350,12 @@ class InterfaceFrame(_EvolvableFrame):
             raise TypeError("interface phase must be registered")
         if type(self.stmt_label) is not int or self.stmt_label < 0:
             raise ValueError("interface label must be non-negative")
+        if self.first_token is not None and type(self.first_token) is not SyntaxTokenValue:
+            raise TypeError("interface first_token must retain its typed source token")
+        if type(self.stop_at_return_depth) is not int:
+            raise TypeError("interface stop_at_return_depth must be an integer")
+        if type(self.choice_path_depth) is not int:
+            raise TypeError("interface choice_path_depth must be an integer")
 
 
 class ForallConstructPhase(Enum):
@@ -5123,6 +5153,19 @@ class ProductionMachine:
                 control_answer=None, completed=True),))
         raise AssertionError("registered production effect has no machine route")
 
+    def _remaining_paths_guard(
+        self,
+        remaining_paths: tuple[tuple[SourceArmPathEntry, ...], ...],
+    ) -> GuardID:
+        non_empty = tuple(
+            self.guards.and_(*(e.guard for e in path))
+            for path in remaining_paths
+            if path
+        )
+        if not non_empty:
+            return self.guards.true()
+        return self._factored_guard_union(non_empty)
+
     def _close_sole_live_choice(
         self, item: MachineWorkItem, value: ProductionPortValue,
     ) -> tuple[MachineWorkItem, ProductionPortValue]:
@@ -5159,10 +5202,12 @@ class ProductionMachine:
                     actual.keyword, actual.parenthesized),))
             return (item._clone(
                 source_paths=remaining,
-                active_guard=(self.guards.true()
-                              if not any(path for path in remaining)
-                              else item.active_guard)), closed_actual)
-        if (type(frame) is not StatementBodyFrame
+                active_guard=self._remaining_paths_guard(remaining)), closed_actual)
+        if (((type(frame) is not StatementBodyFrame
+                and not (type(frame) is TypeDeclFrame
+                         and frame.phase in (TypeDeclPhase.BODY_LOOP, TypeDeclPhase.CONTAINS_LOOP))
+                and not (type(frame) is InterfaceFrame
+                         and frame.phase is InterfacePhase.BODY_LOOP)))
                 or frame.choice_path_depth < 0
                 or len(item.source_paths[0]) != frame.choice_path_depth + 1
                 or source_choice is None
@@ -5179,8 +5224,7 @@ class ProductionMachine:
         remaining = tuple(dict.fromkeys(
             tuple(e for e in path if e.arm_id != entry.arm_id)
             for path in item.source_paths))
-        guard = (self.guards.true()
-                 if not any(path for path in remaining) else item.active_guard)
+        guard = self._remaining_paths_guard(remaining)
         if value.kind is StatementResultKind.NO_STATEMENT:
             closed: ProductionPortValue = value
         else:
@@ -5470,6 +5514,14 @@ class ProductionMachine:
                     and top_frame.phase is StatementBodyPhase.NEXT_STMT
                     and top_frame.stop_at_return_depth >= 0):
                 stop_depth = top_frame.stop_at_return_depth
+            elif (type(top_frame) is TypeDeclFrame
+                    and top_frame.phase in (TypeDeclPhase.BODY_LOOP, TypeDeclPhase.CONTAINS_LOOP)
+                    and top_frame.stop_at_return_depth >= 0):
+                stop_depth = top_frame.stop_at_return_depth
+            elif (type(top_frame) is InterfaceFrame
+                    and top_frame.phase is InterfacePhase.BODY_LOOP
+                    and top_frame.stop_at_return_depth >= 0):
+                stop_depth = top_frame.stop_at_return_depth
             elif (type(top_frame) is ExpressionListFrame
                     and top_frame.phase in (ExpressionListPhase.ENTER,
                                             ExpressionListPhase.SEPARATOR)
@@ -5513,7 +5565,11 @@ class ProductionMachine:
                         source_paths=selected_paths,
                         last_token=None, last_return=None, control_answer=None)
                     if ((stop_depth >= 0 and _cursor_return_depth(branch) <= stop_depth)
-                            or (type(top_frame) is StatementBodyFrame
+                            or ((type(top_frame) is StatementBodyFrame
+                                 or (type(top_frame) is TypeDeclFrame
+                                     and top_frame.phase in (TypeDeclPhase.BODY_LOOP, TypeDeclPhase.CONTAINS_LOOP))
+                                 or (type(top_frame) is InterfaceFrame
+                                     and top_frame.phase is InterfacePhase.BODY_LOOP))
                                 and isinstance(branch.peek(), CanonicalTokenChoice))):
                         finished.append(selected._with_token(
                             branch, None, current.lookahead_results))
@@ -5679,8 +5735,16 @@ class ProductionMachine:
                     choices = tuple(c for c in choices if len(c.alternatives) == 1)
                     if not choices:
                         continue
+                cur_inp = cursors[key].current.input
+                in_flight_arm_ids = (
+                    {entry.arm_id for entry in cur_inp.inherited_arm_path}
+                    if isinstance(cur_inp, CanonicalSourceInput)
+                    else set()
+                )
                 for source_choice in choices:
                     arm_ids = {arm.arm_id for arm in source_choice.alternatives}
+                    if arm_ids & in_flight_arm_ids:
+                        continue
                     by_arm: dict[object, MachineWorkItem] = {}
                     compatible = True
                     for item in group:
@@ -5929,20 +5993,22 @@ class ProductionMachine:
                                 joined_val = syntax_choice
                     first = group[0]
                     assert first.last_return is not None
+                    remaining_paths = tuple(dict.fromkeys(
+                        tuple(entry for entry in path if entry.arm_id not in arm_ids)
+                        for item in group for path in item.source_paths))
                     joined_item = first._clone(
                         cursor=cursors[key],
                         active_guard=(
                             self.guards.true()
-                            if not any(
-                                entry.arm_id not in arm_ids
-                                for item in group for path in item.source_paths for entry in path
+                            if not any(path for path in remaining_paths)
+                            else (
+                                self._remaining_paths_guard(remaining_paths)
+                                if len(present_arms) == 1
+                                else self._factored_guard_union(tuple(
+                                    item.active_guard for item in group))
                             )
-                            else self._factored_guard_union(tuple(
-                                item.active_guard for item in group))
                         ),
-                        source_paths=tuple(dict.fromkeys(
-                            tuple(entry for entry in path if entry.arm_id not in arm_ids)
-                            for item in group for path in item.source_paths)),
+                        source_paths=remaining_paths,
                         last_token=None,
                         last_return=ProductionResume(
                             first.last_return.caller,

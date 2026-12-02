@@ -300,9 +300,11 @@ def extract_interface_procs_from_source(
     builder: SemanticBuilder,
     node: SourceNode,
     guard: GuardID,
+    *,
+    start_line: int | None = None,
 ) -> dict[str, dict[str, object]]:
     """Recover per-procedure BIND(C), return_type, param_types/lengths/attrs/dims for an InterfaceBlock."""
-    s_line = node.origin.source_span.start_line
+    s_line = start_line if start_line is not None else node.origin.source_span.start_line
     stmts = _collect_logical_statements_for_origin(builder, node.origin.file_id, guard, s_line)
     if not stmts:
         return {}

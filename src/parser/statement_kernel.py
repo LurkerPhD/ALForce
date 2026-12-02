@@ -624,6 +624,7 @@ def _call_choice_body_segment(
     continuation: ProductionFrame,
     *,
     is_contains_body: bool = False,
+    is_program_file_body: bool = False,
     cursor: BranchCursor | None = None,
 ) -> CallProductionEffect:
     ident = machine.child_identity_at_cursor(
@@ -634,6 +635,7 @@ def _call_choice_body_segment(
         stop_at_return_depth=_cursor_return_depth(cursor if cursor is not None else item.cursor),
         choice_path_depth=len(item.source_paths[0]),
         is_contains_body=is_contains_body,
+        is_program_file_body=is_program_file_body,
     )
     return CallProductionEffect(child, ident.return_port, continuation, cursor=cursor)
 
@@ -2442,7 +2444,10 @@ class StatementKernel:
         if (isinstance(raw_obs, CanonicalTokenChoice)
                 and frame.phase not in (
                     IfConstructPhase.BODY_LOOP, IfConstructPhase.ELSE_BODY_LOOP,
-                    IfConstructPhase.AFTER_BODY_CHILD, IfConstructPhase.WAIT_SINGLE_STMT)):
+                    IfConstructPhase.AFTER_BODY_CHILD, IfConstructPhase.WAIT_SINGLE_STMT)
+                and not (frame.phase is IfConstructPhase.RETURN
+                         and item.last_token is not None
+                         and item.last_token.kind is TokenKind.EOL)):
             if (item.last_token is not None and item.last_token.kind is TokenKind.EOL
                     and frame.phase in (IfConstructPhase.AFTER_ELSEIF_COND,)):
                 return ContinueProductionEffect(frame.evolve(phase=IfConstructPhase.BODY_LOOP))
@@ -2989,7 +2994,10 @@ class StatementKernel:
     ) -> ProductionEffect:
         raw_obs = item.cursor.peek()
         if (isinstance(raw_obs, CanonicalTokenChoice)
-                and frame.phase not in (DoConstructPhase.BODY_LOOP, DoConstructPhase.AFTER_BODY_CHILD)):
+                and frame.phase not in (DoConstructPhase.BODY_LOOP, DoConstructPhase.AFTER_BODY_CHILD)
+                and not (frame.phase is DoConstructPhase.RETURN
+                         and item.last_token is not None
+                         and item.last_token.kind is TokenKind.EOL)):
             if (item.last_token is not None and item.last_token.kind is TokenKind.EOL
                     and frame.phase is not DoConstructPhase.RETURN):
                 return ContinueProductionEffect(frame.evolve(phase=DoConstructPhase.BODY_LOOP))
@@ -3514,6 +3522,7 @@ class StatementKernel:
                 machine, item, CallSiteID.STMT_BODY_CHILD,
                 frame.evolve(phase=StatementBodyPhase.AFTER_STMT),
                 is_contains_body=frame.is_contains_body,
+                is_program_file_body=frame.is_program_file_body,
             )
         obs = None if isinstance(raw_obs, CanonicalTokenChoice) else raw_obs
         if frame.phase is StatementBodyPhase.NEXT_STMT:
@@ -3534,6 +3543,41 @@ class StatementKernel:
             if obs is None or obs.kind is TokenKind.EOF:
                 return ReturnValueEffect(StatementProductionResult(
                     StatementResultKind.STATEMENT_SEGMENT, SyntaxSequence(frame.items)))
+            if frame.is_program_file_body:
+                if obs.kind in (TokenKind.CPP_DIRECTIVE, TokenKind.OMP_DIRECTIVE):
+                    if obs.kind is TokenKind.CPP_DIRECTIVE:
+                        dnode = _node_stmt(
+                            SourceSyntaxClass.CPPDIRECTIVE,
+                            (SyntaxField("text", SyntaxScalar(obs.value)),
+                             SyntaxField("line", SyntaxScalar(obs.line))),
+                        )
+                    else:
+                        dnode = _node_stmt(
+                            SourceSyntaxClass.OMPDIRECTIVE,
+                            (SyntaxField("payload", SyntaxScalar(obs.value)),
+                             SyntaxField("line", SyntaxScalar(obs.line))),
+                        )
+                    return ContinueProductionEffect(
+                        frame.evolve(items=(*frame.items, dnode)),
+                        cursor=item.cursor.advance()[1],
+                    )
+                if obs.kind is TokenKind.KEYWORD and obs.value.upper() == "TYPE":
+                    _, nxt_c = item.cursor.advance()
+                    nxt_t = nxt_c.peek()
+                    if not (nxt_t is not None and not isinstance(nxt_t, CanonicalTokenChoice)
+                            and nxt_t.kind is TokenKind.DELIMITER and nxt_t.value == "("):
+                        ident = machine.child_identity(
+                            item, ProductionID.PARSE_TYPE_DECL, CallSiteID.PROGRAM_UNIT, obs)
+                        td_child = TypeDeclFrame(ident, TypeDeclPhase.ENTER)
+                        return CallProductionEffect(
+                            td_child, ident.return_port,
+                            frame.evolve(phase=StatementBodyPhase.AFTER_STMT))
+                ident = machine.child_identity(
+                    item, ProductionID.PARSE_UNIT, CallSiteID.PROGRAM_UNIT, obs)
+                child_pf = UnitFrame(ident, UnitPhase.PREFIX)
+                return CallProductionEffect(
+                    child_pf, ident.return_port,
+                    frame.evolve(phase=StatementBodyPhase.AFTER_STMT))
             if frame.is_contains_body:
                 if obs.kind is TokenKind.KEYWORD and obs.value.upper() == "CONTAINS":
                     return ReadTokenEffect(consume=True)
@@ -3759,7 +3803,10 @@ class StatementKernel:
     ) -> ProductionEffect:
         raw_obs = item.cursor.peek()
         if (isinstance(raw_obs, CanonicalTokenChoice)
-                and frame.phase not in (SelectCasePhase.BODY_LOOP, SelectCasePhase.AFTER_CHILD)):
+                and frame.phase not in (SelectCasePhase.BODY_LOOP, SelectCasePhase.AFTER_CHILD)
+                and not (frame.phase is SelectCasePhase.RETURN
+                         and item.last_token is not None
+                         and item.last_token.kind is TokenKind.EOL)):
             if (item.last_token is not None and item.last_token.kind is TokenKind.EOL
                     and frame.phase in (SelectCasePhase.AFTER_EXPR,)):
                 return ContinueProductionEffect(frame.evolve(phase=SelectCasePhase.BODY_LOOP))
@@ -3957,7 +4004,10 @@ class StatementKernel:
     ) -> ProductionEffect:
         raw_obs = item.cursor.peek()
         if (isinstance(raw_obs, CanonicalTokenChoice)
-                and frame.phase not in (WhereConstructPhase.BODY_LOOP, WhereConstructPhase.AFTER_CHILD)):
+                and frame.phase not in (WhereConstructPhase.BODY_LOOP, WhereConstructPhase.AFTER_CHILD)
+                and not (frame.phase is WhereConstructPhase.RETURN
+                         and item.last_token is not None
+                         and item.last_token.kind is TokenKind.EOL)):
             if (item.last_token is not None and item.last_token.kind is TokenKind.EOL
                     and frame.phase in (WhereConstructPhase.AFTER_MASK,)):
                 return ContinueProductionEffect(frame.evolve(phase=WhereConstructPhase.BODY_LOOP))
@@ -4101,7 +4151,10 @@ class StatementKernel:
     ) -> ProductionEffect:
         raw_obs = item.cursor.peek()
         if (isinstance(raw_obs, CanonicalTokenChoice)
-                and frame.phase not in (BlockConstructPhase.BODY_LOOP, BlockConstructPhase.AFTER_CHILD)):
+                and frame.phase not in (BlockConstructPhase.BODY_LOOP, BlockConstructPhase.AFTER_CHILD)
+                and not (frame.phase is BlockConstructPhase.RETURN
+                         and item.last_token is not None
+                         and item.last_token.kind is TokenKind.EOL)):
             if (item.last_token is not None and item.last_token.kind is TokenKind.EOL
                     and frame.phase in (BlockConstructPhase.ENTER,)):
                 return ContinueProductionEffect(frame.evolve(phase=BlockConstructPhase.BODY_LOOP))
@@ -4177,7 +4230,10 @@ class StatementKernel:
     ) -> ProductionEffect:
         raw_obs = item.cursor.peek()
         if (isinstance(raw_obs, CanonicalTokenChoice)
-                and frame.phase not in (AssociateConstructPhase.BODY_LOOP, AssociateConstructPhase.AFTER_CHILD)):
+                and frame.phase not in (AssociateConstructPhase.BODY_LOOP, AssociateConstructPhase.AFTER_CHILD)
+                and not (frame.phase is AssociateConstructPhase.RETURN
+                         and item.last_token is not None
+                         and item.last_token.kind is TokenKind.EOL)):
             if (item.last_token is not None and item.last_token.kind is TokenKind.EOL
                     and frame.phase in (AssociateConstructPhase.ASSOC_HEADER,)):
                 return ContinueProductionEffect(frame.evolve(phase=AssociateConstructPhase.BODY_LOOP))
@@ -5351,7 +5407,10 @@ class StatementKernel:
     ) -> ProductionEffect:
         raw_obs = item.cursor.peek()
         if (isinstance(raw_obs, CanonicalTokenChoice)
-                and frame.phase not in (ForallConstructPhase.BODY_LOOP, ForallConstructPhase.AFTER_CHILD)):
+                and frame.phase not in (ForallConstructPhase.BODY_LOOP, ForallConstructPhase.AFTER_CHILD)
+                and not (frame.phase is ForallConstructPhase.RETURN
+                         and item.last_token is not None
+                         and item.last_token.kind is TokenKind.EOL)):
             return ReadTokenEffect(consume=False)
         obs = None if isinstance(raw_obs, CanonicalTokenChoice) else raw_obs
 
@@ -5535,7 +5594,10 @@ class StatementKernel:
     ) -> ProductionEffect:
         raw_obs = item.cursor.peek()
         if (isinstance(raw_obs, CanonicalTokenChoice)
-                and frame.phase not in (SelectTypePhase.BODY_LOOP, SelectTypePhase.AFTER_CHILD)):
+                and frame.phase not in (SelectTypePhase.BODY_LOOP, SelectTypePhase.AFTER_CHILD)
+                and not (frame.phase is SelectTypePhase.RETURN
+                         and item.last_token is not None
+                         and item.last_token.kind is TokenKind.EOL)):
             return ReadTokenEffect(consume=False)
         obs = None if isinstance(raw_obs, CanonicalTokenChoice) else raw_obs
 

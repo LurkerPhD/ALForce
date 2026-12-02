@@ -762,6 +762,21 @@ class StorageLifecyclePlanPass(Pass):
                             input_ids=(type_id, u_f.proc_entity_id),
                         )
                     )
+            for fname, fguard, forigin in dt.guarded_finals:
+                eff_fguard = arena.and_(dt.guard, fguard)
+                if arena.satisfiable(eff_fguard) is Proof.NO:
+                    continue
+                u_f = builder.resolve_contained_or_external_procedure(dt.scope_id, fname)
+                if u_f is not None and u_f.proc_entity_id is not None:
+                    final_gvs.append(
+                        make_guarded_value(
+                            arena,
+                            eff_fguard,
+                            (GuardedCase(eff_fguard, u_f.proc_entity_id, (forigin,)),),
+                            kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                            input_ids=(type_id, u_f.proc_entity_id),
+                        )
+                    )
             dt_layout = TypeLayout(
                 type_id=type_id,
                 guard=dt.guard,

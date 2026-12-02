@@ -697,9 +697,23 @@ class UnitKernel:
         item: MachineWorkItem,
         frame: ProgramFileFrame,
     ) -> ProductionEffect:
-        obs = item.cursor.peek()
-        if (isinstance(obs, CanonicalTokenChoice)):
-            return ReadTokenEffect(consume=False)
+        raw_obs = item.cursor.peek()
+        if isinstance(raw_obs, CanonicalTokenChoice):
+            if frame.phase is ProgramFilePhase.NEXT_UNIT and not frame.pending_directives:
+                ident = machine.child_identity_at_cursor(
+                    item, ProductionID.PARSE_STATEMENT_BODY, CallSiteID.PROGRAM_FILE_SEGMENT)
+                seg = StatementBodyFrame(
+                    ident,
+                    StatementBodyPhase.NEXT_STMT,
+                    stop_at_return_depth=_cursor_return_depth(item.cursor),
+                    choice_path_depth=len(item.source_paths[0]),
+                    is_program_file_body=True,
+                )
+                return CallProductionEffect(
+                    seg, ident.return_port, frame.evolve(phase=ProgramFilePhase.AFTER_UNIT))
+            if frame.phase is not ProgramFilePhase.AFTER_UNIT:
+                return ReadTokenEffect(consume=False)
+        obs = None if isinstance(raw_obs, CanonicalTokenChoice) else raw_obs
         if frame.phase is ProgramFilePhase.NEXT_UNIT:
             if obs is not None and obs.kind is TokenKind.EOL:
                 return ReadTokenEffect(consume=True)
@@ -747,26 +761,34 @@ class UnitKernel:
             if item.last_return is None:
                 raise ValueError("program-file unit return missing")
             res = cast(StatementProductionResult, item.last_return.value)
-            if res.kind is StatementResultKind.ONE_STATEMENT:
-                uval = res.value
+            if res.kind in (StatementResultKind.ONE_STATEMENT, StatementResultKind.STATEMENT_SEGMENT):
+                added = (
+                    res.value.items
+                    if res.kind is StatementResultKind.STATEMENT_SEGMENT
+                    and type(res.value) is SyntaxSequence
+                    else (res.value,)
+                )
                 pending = frame.pending_directives
-                if (pending and type(uval) is SyntaxNode
-                        and uval.syntax_class is not SourceSyntaxClass.TYPEDECLARATION):
-                    uval = SyntaxNode(
-                        uval.syntax_class,
-                        tuple(
-                            SyntaxField("body", SyntaxSequence((*pending, *f.value.items)))
-                            if f.key == "body" and type(f.value) is SyntaxSequence
-                            else f
-                            for f in uval.fields
-                        ),
-                        uval.source_tokens,
-                        uval.projection_source_file,
-                    )
-                    pending = ()
+                if pending and len(added) == 1:
+                    uval = added[0]
+                    if (type(uval) is SyntaxNode
+                            and uval.syntax_class is not SourceSyntaxClass.TYPEDECLARATION):
+                        uval = SyntaxNode(
+                            uval.syntax_class,
+                            tuple(
+                                SyntaxField("body", SyntaxSequence((*pending, *f.value.items)))
+                                if f.key == "body" and type(f.value) is SyntaxSequence
+                                else f
+                                for f in uval.fields
+                            ),
+                            uval.source_tokens,
+                            uval.projection_source_file,
+                        )
+                        added = (uval,)
+                        pending = ()
                 return ContinueProductionEffect(frame.evolve(
                     phase=ProgramFilePhase.NEXT_UNIT,
-                    units=(*frame.units, uval),
+                    units=(*frame.units, *added),
                     pending_directives=pending,
                 ))
             return ContinueProductionEffect(frame.evolve(phase=ProgramFilePhase.NEXT_UNIT))
@@ -778,6 +800,8 @@ class UnitKernel:
         item: MachineWorkItem,
         frame: UnitFrame,
     ) -> ProductionEffect:
+        if frame.phase is UnitPhase.CLOSE and item.last_token is not None and item.last_token.kind is TokenKind.EOL:
+            return _stmt_result(_build_unit_node(frame))
         raw_obs = item.cursor.peek()
         if isinstance(raw_obs, CanonicalTokenChoice):
             if frame.phase is UnitPhase.BODY_LOOP:
@@ -3646,9 +3670,49 @@ class UnitKernel:
         item: MachineWorkItem,
         frame: TypeDeclFrame,
     ) -> ProductionEffect:
-        obs = item.cursor.peek()
-        if (isinstance(obs, CanonicalTokenChoice)):
+        raw_obs = item.cursor.peek()
+        if frame.phase is TypeDeclPhase.AFTER_BODY_SEGMENT:
+            if item.last_return is None:
+                raise ValueError("type-body choice segment return missing")
+            res = cast(StatementProductionResult, item.last_return.value)
+            if res.kind in (StatementResultKind.ONE_STATEMENT, StatementResultKind.STATEMENT_SEGMENT):
+                added = (
+                    res.value.items
+                    if res.kind is StatementResultKind.STATEMENT_SEGMENT
+                    and type(res.value) is SyntaxSequence
+                    else (res.value,)
+                )
+                return ContinueProductionEffect(frame.evolve(
+                    phase=TypeDeclPhase.BODY_LOOP,
+                    members=(*frame.members, *added),
+                ))
+            return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.BODY_LOOP))
+
+        if frame.phase is TypeDeclPhase.AFTER_CONTAINS_SEGMENT:
+            if item.last_return is None:
+                raise ValueError("type-contains choice segment return missing")
+            res = cast(StatementProductionResult, item.last_return.value)
+            if res.kind in (StatementResultKind.ONE_STATEMENT, StatementResultKind.STATEMENT_SEGMENT):
+                added = (
+                    res.value.items
+                    if res.kind is StatementResultKind.STATEMENT_SEGMENT
+                    and type(res.value) is SyntaxSequence
+                    else (res.value,)
+                )
+                return ContinueProductionEffect(frame.evolve(
+                    phase=TypeDeclPhase.CONTAINS_LOOP,
+                    bindings=(*frame.bindings, *added),
+                ))
+            return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.CONTAINS_LOOP))
+
+        if (isinstance(raw_obs, CanonicalTokenChoice)
+                and item.last_return is None
+                and frame.phase not in (TypeDeclPhase.BODY_LOOP, TypeDeclPhase.CONTAINS_LOOP)
+                and not (frame.phase is TypeDeclPhase.RETURN
+                         and item.last_token is not None
+                         and item.last_token.kind is TokenKind.EOL)):
             return ReadTokenEffect(consume=False)
+        obs = None if isinstance(raw_obs, CanonicalTokenChoice) else raw_obs
 
         if frame.phase is TypeDeclPhase.ENTER:
             if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() in ("TYPE", "STRUCTURE"):
@@ -3703,6 +3767,42 @@ class UnitKernel:
             return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.BODY_LOOP))
 
         if frame.phase is TypeDeclPhase.BODY_LOOP:
+            if frame.stop_at_return_depth >= 0:
+                if (isinstance(raw_obs, CanonicalTokenChoice)
+                        and frame.choice_path_depth >= 0
+                        and len(item.source_paths[0]) <= frame.choice_path_depth
+                        and not frame.members):
+                    return ReadTokenEffect(consume=False)
+                if (_cursor_return_depth(item.cursor) <= frame.stop_at_return_depth
+                        or obs is None or obs.kind is TokenKind.EOF
+                        or (obs.kind is TokenKind.KEYWORD
+                            and obs.value.upper() in ("ENDTYPE", "ENDSTRUCTURE", "END", "CONTAINS"))):
+                    return ReturnValueEffect(StatementProductionResult(
+                        StatementResultKind.STATEMENT_SEGMENT, SyntaxSequence(frame.members)))
+                if isinstance(raw_obs, CanonicalTokenChoice):
+                    ident = machine.child_identity_at_cursor(
+                        item, ProductionID.PARSE_TYPE_DECL, CallSiteID.TYPE_BODY_SEGMENT)
+                    seg_child = TypeDeclFrame(
+                        ident, TypeDeclPhase.BODY_LOOP,
+                        stop_at_return_depth=_cursor_return_depth(item.cursor),
+                        choice_path_depth=len(item.source_paths[0]),
+                    )
+                    return CallProductionEffect(
+                        seg_child, ident.return_port,
+                        frame.evolve(phase=TypeDeclPhase.AFTER_BODY_SEGMENT))
+            elif isinstance(raw_obs, CanonicalTokenChoice):
+                if not frame.is_structure:
+                    ident = machine.child_identity_at_cursor(
+                        item, ProductionID.PARSE_TYPE_DECL, CallSiteID.TYPE_BODY_SEGMENT)
+                    seg_child = TypeDeclFrame(
+                        ident, TypeDeclPhase.BODY_LOOP,
+                        stop_at_return_depth=_cursor_return_depth(item.cursor),
+                        choice_path_depth=len(item.source_paths[0]),
+                    )
+                    return CallProductionEffect(
+                        seg_child, ident.return_port,
+                        frame.evolve(phase=TypeDeclPhase.AFTER_BODY_SEGMENT))
+                return ReadTokenEffect(consume=False)
             if obs is not None and (obs.kind is TokenKind.EOL or (obs.kind is TokenKind.DELIMITER and obs.value == ";")):
                 return ReadTokenEffect(consume=True)
             if obs is None or obs.kind is TokenKind.EOF:
@@ -3973,6 +4073,64 @@ class UnitKernel:
             )
 
         if frame.phase is TypeDeclPhase.CONTAINS_LOOP:
+            if frame.stop_at_return_depth >= 0:
+                if (isinstance(raw_obs, CanonicalTokenChoice)
+                        and frame.choice_path_depth >= 0
+                        and len(item.source_paths[0]) <= frame.choice_path_depth
+                        and not frame.bindings and not frame.final_entries):
+                    return ReadTokenEffect(consume=False)
+                if (_cursor_return_depth(item.cursor) <= frame.stop_at_return_depth
+                        or obs is None or obs.kind is TokenKind.EOF
+                        or (obs.kind is TokenKind.KEYWORD
+                            and obs.value.upper() in ("ENDTYPE", "END"))):
+                    final_nodes = tuple(
+                        _node(
+                            SourceSyntaxClass.TYPEBOUNDPROCEDURE,
+                            (
+                                SyntaxField("name", SyntaxScalar("")),
+                                SyntaxField("target", SyntaxScalar(fn)),
+                                SyntaxField("nopass", SyntaxScalar(False)),
+                                SyntaxField("pass_arg", SyntaxScalar("")),
+                                SyntaxField("generics", SyntaxSequence(())),
+                                SyntaxField("deferred", SyntaxScalar(False)),
+                                SyntaxField("non_overridable", SyntaxScalar(False)),
+                                SyntaxField("iface", SyntaxScalar("")),
+                                SyntaxField("is_final", SyntaxScalar(True)),
+                            ),
+                            tokens=(ftok,),
+                        )
+                        for fn, ftok in frame.final_entries
+                    )
+                    return ReturnValueEffect(StatementProductionResult(
+                        StatementResultKind.STATEMENT_SEGMENT,
+                        SyntaxSequence((*frame.bindings, *final_nodes)),
+                    ))
+                if isinstance(raw_obs, CanonicalTokenChoice):
+                    ident = machine.child_identity_at_cursor(
+                        item, ProductionID.PARSE_TYPE_DECL, CallSiteID.TYPE_CONTAINS_SEGMENT)
+                    seg_child = TypeDeclFrame(
+                        ident, TypeDeclPhase.CONTAINS_LOOP,
+                        in_contains=True,
+                        stop_at_return_depth=_cursor_return_depth(item.cursor),
+                        choice_path_depth=len(item.source_paths[0]),
+                    )
+                    return CallProductionEffect(
+                        seg_child, ident.return_port,
+                        frame.evolve(phase=TypeDeclPhase.AFTER_CONTAINS_SEGMENT))
+            elif isinstance(raw_obs, CanonicalTokenChoice):
+                if not frame.is_structure:
+                    ident = machine.child_identity_at_cursor(
+                        item, ProductionID.PARSE_TYPE_DECL, CallSiteID.TYPE_CONTAINS_SEGMENT)
+                    seg_child = TypeDeclFrame(
+                        ident, TypeDeclPhase.CONTAINS_LOOP,
+                        in_contains=True,
+                        stop_at_return_depth=_cursor_return_depth(item.cursor),
+                        choice_path_depth=len(item.source_paths[0]),
+                    )
+                    return CallProductionEffect(
+                        seg_child, ident.return_port,
+                        frame.evolve(phase=TypeDeclPhase.AFTER_CONTAINS_SEGMENT))
+                return ReadTokenEffect(consume=False)
             if obs is not None and obs.kind in (TokenKind.CPP_DIRECTIVE, TokenKind.OMP_DIRECTIVE):
                 return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == "CONTAINS":
@@ -4004,7 +4162,10 @@ class UnitKernel:
             if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 fn = obs.value.lower()
                 if not frame.finals or frame.finals[-1] != fn:
-                    return ContinueProductionEffect(frame.evolve(finals=(*frame.finals, fn)))
+                    return ContinueProductionEffect(frame.evolve(
+                        finals=(*frame.finals, fn),
+                        final_entries=(*frame.final_entries, (fn, SyntaxTokenValue.from_read_token(obs))),
+                    ))
                 return ReadTokenEffect(consume=True)
             return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.CONTAINS_LOOP))
 
@@ -4123,12 +4284,62 @@ class UnitKernel:
         item: MachineWorkItem,
         frame: InterfaceFrame,
     ) -> ProductionEffect:
-        obs = item.cursor.peek()
-        if (isinstance(obs, CanonicalTokenChoice)):
+        raw_obs = item.cursor.peek()
+        if frame.phase is InterfacePhase.AFTER_BODY_SEGMENT:
+            if item.last_return is None:
+                raise ValueError("interface-body choice segment return missing")
+            res = cast(StatementProductionResult, item.last_return.value)
+            if res.kind in (StatementResultKind.ONE_STATEMENT, StatementResultKind.STATEMENT_SEGMENT):
+                added = (
+                    res.value.items
+                    if res.kind is StatementResultKind.STATEMENT_SEGMENT
+                    and type(res.value) is SyntaxSequence
+                    else (res.value,)
+                )
+                return ContinueProductionEffect(frame.evolve(
+                    phase=InterfacePhase.BODY_LOOP,
+                    nested=(*frame.nested, *added),
+                ))
+            return ContinueProductionEffect(frame.evolve(phase=InterfacePhase.BODY_LOOP))
+
+        if frame.phase is InterfacePhase.AFTER_UNIT:
+            if item.last_return is None:
+                raise ValueError("INTERFACE unit return missing")
+            res = cast(StatementProductionResult, item.last_return.value)
+            if res.kind is StatementResultKind.ONE_STATEMENT:
+                uval = res.value
+                if type(uval) is SyntaxNode and uval.syntax_class is SourceSyntaxClass.INTERFACEBLOCK:
+                    return ContinueProductionEffect(frame.evolve(
+                        phase=InterfacePhase.BODY_LOOP,
+                        nested=(*frame.nested, uval),
+                    ))
+                procs = frame.procedures
+                if type(uval) is SyntaxNode:
+                    for f in uval.fields:
+                        if f.key == "name" and isinstance(f.value, SyntaxScalar) and isinstance(f.value.value, str) and f.value.value:
+                            procs = (*procs, f.value.value)
+                            break
+                return ContinueProductionEffect(frame.evolve(
+                    phase=InterfacePhase.BODY_LOOP,
+                    procedures=procs,
+                    proc_bodies=(*frame.proc_bodies, uval),
+                ))
+            return ContinueProductionEffect(frame.evolve(phase=InterfacePhase.BODY_LOOP))
+
+        if (isinstance(raw_obs, CanonicalTokenChoice)
+                and item.last_return is None
+                and frame.phase is not InterfacePhase.BODY_LOOP
+                and not (frame.phase is InterfacePhase.RETURN
+                         and item.last_token is not None
+                         and item.last_token.kind is TokenKind.EOL)):
             return ReadTokenEffect(consume=False)
+        obs = None if isinstance(raw_obs, CanonicalTokenChoice) else raw_obs
 
         if frame.phase is InterfacePhase.ENTER:
             if obs is not None and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) and obs.value.upper() in ("ABSTRACT", "INTERFACE"):
+                if frame.first_token is None:
+                    return ContinueProductionEffect(frame.evolve(
+                        first_token=SyntaxTokenValue.from_read_token(obs)))
                 return ReadTokenEffect(consume=True)
             return ContinueProductionEffect(frame.evolve(phase=InterfacePhase.HEADER))
 
@@ -4155,12 +4366,58 @@ class UnitKernel:
             return ReadTokenEffect(consume=True)
 
         if frame.phase is InterfacePhase.BODY_LOOP:
+            if frame.stop_at_return_depth >= 0:
+                if (isinstance(raw_obs, CanonicalTokenChoice)
+                        and frame.choice_path_depth >= 0
+                        and len(item.source_paths[0]) <= frame.choice_path_depth
+                        and not (frame.procedures or frame.module_procedures or frame.proc_bodies or frame.nested)):
+                    return ReadTokenEffect(consume=False)
+                if (_cursor_return_depth(item.cursor) <= frame.stop_at_return_depth
+                        or obs is None or obs.kind is TokenKind.EOF
+                        or (obs.kind is TokenKind.KEYWORD
+                            and obs.value.upper() in ("ENDINTERFACE", "END"))):
+                    seg_items = (
+                        (_build_interface_node(frame),)
+                        if (frame.procedures or frame.module_procedures or frame.proc_bodies or frame.nested)
+                        else ()
+                    )
+                    return ReturnValueEffect(StatementProductionResult(
+                        StatementResultKind.STATEMENT_SEGMENT, SyntaxSequence(seg_items)))
+                if isinstance(raw_obs, CanonicalTokenChoice):
+                    ident = machine.child_identity_at_cursor(
+                        item, ProductionID.PARSE_INTERFACE, CallSiteID.INTERFACE_BODY_SEGMENT)
+                    seg_child = InterfaceFrame(
+                        ident, InterfacePhase.BODY_LOOP,
+                        name=frame.name,
+                        is_abstract=frame.is_abstract,
+                        stop_at_return_depth=_cursor_return_depth(item.cursor),
+                        choice_path_depth=len(item.source_paths[0]),
+                    )
+                    return CallProductionEffect(
+                        seg_child, ident.return_port,
+                        frame.evolve(phase=InterfacePhase.AFTER_BODY_SEGMENT))
+            elif isinstance(raw_obs, CanonicalTokenChoice):
+                ident = machine.child_identity_at_cursor(
+                    item, ProductionID.PARSE_INTERFACE, CallSiteID.INTERFACE_BODY_SEGMENT)
+                seg_child = InterfaceFrame(
+                    ident, InterfacePhase.BODY_LOOP,
+                    name=frame.name,
+                    is_abstract=frame.is_abstract,
+                    stop_at_return_depth=_cursor_return_depth(item.cursor),
+                    choice_path_depth=len(item.source_paths[0]),
+                )
+                return CallProductionEffect(
+                    seg_child, ident.return_port,
+                    frame.evolve(phase=InterfacePhase.AFTER_BODY_SEGMENT))
             if obs is not None and obs.kind is TokenKind.EOL:
                 return ReadTokenEffect(consume=True)
             if obs is None or obs.kind is TokenKind.EOF:
                 raise ValueError(f"unclosed INTERFACE {frame.name} at EOF")
             if obs.kind is TokenKind.KEYWORD and obs.value.upper() in ("ENDINTERFACE", "END"):
                 return ContinueProductionEffect(frame.evolve(phase=InterfacePhase.RETURN))
+            if frame.first_token is None:
+                return ContinueProductionEffect(frame.evolve(
+                    first_token=SyntaxTokenValue.from_read_token(obs)))
             if obs.kind is TokenKind.KEYWORD and obs.value.upper() == "MODULE":
                 _, nxt_c = item.cursor.advance()
                 nxt_t = nxt_c.peek()
@@ -4196,30 +4453,6 @@ class UnitKernel:
                         module_procedures=(*frame.module_procedures, pn),
                     ))
                 return ReadTokenEffect(consume=True)
-            return ContinueProductionEffect(frame.evolve(phase=InterfacePhase.BODY_LOOP))
-
-        if frame.phase is InterfacePhase.AFTER_UNIT:
-            if item.last_return is None:
-                raise ValueError("INTERFACE unit return missing")
-            res = cast(StatementProductionResult, item.last_return.value)
-            if res.kind is StatementResultKind.ONE_STATEMENT:
-                uval = res.value
-                if type(uval) is SyntaxNode and uval.syntax_class is SourceSyntaxClass.INTERFACEBLOCK:
-                    return ContinueProductionEffect(frame.evolve(
-                        phase=InterfacePhase.BODY_LOOP,
-                        nested=(*frame.nested, uval),
-                    ))
-                procs = frame.procedures
-                if type(uval) is SyntaxNode:
-                    for f in uval.fields:
-                        if f.key == "name" and isinstance(f.value, SyntaxScalar) and isinstance(f.value.value, str) and f.value.value:
-                            procs = (*procs, f.value.value)
-                            break
-                return ContinueProductionEffect(frame.evolve(
-                    phase=InterfacePhase.BODY_LOOP,
-                    procedures=procs,
-                    proc_bodies=(*frame.proc_bodies, uval),
-                ))
             return ContinueProductionEffect(frame.evolve(phase=InterfacePhase.BODY_LOOP))
 
         if frame.phase is InterfacePhase.RETURN:
@@ -4632,7 +4865,12 @@ def _build_interface_node(frame: InterfaceFrame) -> SyntaxNode:
         SyntaxField("uses", SyntaxSequence(tuple(SyntaxScalar(u) for u in dict.fromkeys(uses_list)))),
     ]
 
-    return _node_stmt(SourceSyntaxClass.INTERFACEBLOCK, tuple(fields), label=frame.stmt_label)
+    return _node(
+        SourceSyntaxClass.INTERFACEBLOCK,
+        (SyntaxField._fast("label", SyntaxScalar(frame.stmt_label)), *fields),
+        *(cast(SyntaxBuildValue, f.value) for f in fields),
+        leading_tokens=(frame.first_token,) if frame.first_token is not None else (),
+    )
 
 
 def _build_unit_node(frame: UnitFrame) -> SyntaxNode:

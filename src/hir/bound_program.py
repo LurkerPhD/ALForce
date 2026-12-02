@@ -304,6 +304,7 @@ class BoundProgram:
         init=False, repr=False, compare=False
     )
     _immutable_verified: bool = field(init=False, repr=False, compare=False)
+    _lazy: dict[str, Any] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         node_map: dict[NodeID, BoundNode] = {}
@@ -352,6 +353,7 @@ class BoundProgram:
             {sid: tuple(plans) for sid, plans in stmt_func_grouped.items()},
         )
         object.__setattr__(self, "_immutable_verified", False)
+        object.__setattr__(self, "_lazy", {})
 
     def node(self, node_id: NodeID) -> BoundNode:
         found = self._node_map.get(node_id)
@@ -528,6 +530,118 @@ class BoundProgram:
                 if isinstance(rec, StatementFunctionPlan):
                     return rec
         return None
+
+    def guard_arena(self) -> GuardArena:
+        """Shared GuardArena over this program's guard domain (built once)."""
+        arena = self._lazy.get("arena")
+        if arena is None:
+            arena = GuardArena.from_snapshot(self.guard_domain)
+            self._lazy["arena"] = arena
+        return arena  # type: ignore[no-any-return]
+
+    def storage_plan_or_none(self, storage_id: StorageID) -> StoragePlan | None:
+        return self._storage_map.get(storage_id)
+
+    def storage_for_scope(self, scope_id: object) -> tuple[StoragePlan, ...]:
+        idx = self._lazy.get("storage_by_scope")
+        if idx is None:
+            grouped: dict[object, list[StoragePlan]] = {}
+            for sp in self.storage:
+                grouped.setdefault(sp.owner, []).append(sp)
+            idx = {k: tuple(v) for k, v in grouped.items()}
+            self._lazy["storage_by_scope"] = idx
+        return idx.get(scope_id, ())  # type: ignore[no-any-return]
+
+    def storage_kind_entity_sets(
+        self,
+    ) -> tuple[frozenset[EntityID], frozenset[EntityID], frozenset[EntityID]]:
+        """(CRAY_POINTEE, COMMON, EQUIVALENCE) member entities across all storage plans."""
+        cached = self._lazy.get("storage_kind_eids")
+        if cached is None:
+            from src.hir.semantic_values import StorageKind
+
+            cray: set[EntityID] = set()
+            common: set[EntityID] = set()
+            equiv: set[EntityID] = set()
+            for sp in self.storage:
+                kind = sp.storage_id.kind
+                if kind is StorageKind.CRAY_POINTEE:
+                    target = cray
+                elif kind is StorageKind.COMMON:
+                    target = common
+                elif kind is StorageKind.EQUIVALENCE:
+                    target = equiv
+                else:
+                    continue
+                for m in sp.members:
+                    target.add(m.entity)
+            cached = (frozenset(cray), frozenset(common), frozenset(equiv))
+            self._lazy["storage_kind_eids"] = cached
+        return cached  # type: ignore[no-any-return]
+
+    def exports_for_owner_node(self, owner_node: NodeID) -> tuple[ExportPlan, ...]:
+        idx = self._lazy.get("exports_by_owner_node")
+        if idx is None:
+            grouped: dict[NodeID, list[ExportPlan]] = {}
+            for _pid, exp in self.exports:
+                grouped.setdefault(exp.owner.owner_node, []).append(exp)
+            idx = {k: tuple(v) for k, v in grouped.items()}
+            self._lazy["exports_by_owner_node"] = idx
+        return idx.get(owner_node, ())  # type: ignore[no-any-return]
+
+    def entities_in_scope(self, scope_id: object) -> tuple[BoundEntity, ...]:
+        idx = self._lazy.get("entities_by_scope")
+        if idx is None:
+            grouped: dict[object, list[BoundEntity]] = {}
+            for ent in self.entities:
+                grouped.setdefault(ent.entity_id.scope, []).append(ent)
+            idx = {k: tuple(v) for k, v in grouped.items()}
+            self._lazy["entities_by_scope"] = idx
+        return idx.get(scope_id, ())  # type: ignore[no-any-return]
+
+    def internal_proc_actual_entities(self) -> frozenset[EntityID]:
+        """Entities passed as INTERNAL_PROCEDURE actuals in any call plan."""
+        cached = self._lazy.get("internal_proc_actuals")
+        if cached is None:
+            from src.hir.semantic_plans import ProcedureActualInfo
+
+            found: set[EntityID] = set()
+            for _pid, op in self.operations:
+                if not isinstance(op, CallPlan):
+                    continue
+                for grp in op.argument_slots:
+                    for acase in grp.cases:
+                        pa = acase.value.procedure_actual
+                        if isinstance(pa, ProcedureActualInfo) and pa.kind is ProcedureActualKind.INTERNAL_PROCEDURE:
+                            found.add(pa.entity)
+            cached = frozenset(found)
+            self._lazy["internal_proc_actuals"] = cached
+        return cached  # type: ignore[no-any-return]
+
+    def call_plans_for_target(self, target: EntityID) -> tuple[CallPlan, ...]:
+        """Call plans having a variant whose target is *target* (known external or bound procedure)."""
+        idx = self._lazy.get("call_plans_by_target")
+        if idx is None:
+            from src.hir.semantic_plans import BoundProcedureTarget, ExternalContract
+
+            grouped: dict[EntityID, list[CallPlan]] = {}
+            for _pid, op in self.operations:
+                if not isinstance(op, CallPlan):
+                    continue
+                seen: set[EntityID] = set()
+                for vc in op.variant.cases:
+                    tgt = vc.value.target
+                    key: EntityID | None = None
+                    if isinstance(tgt, ExternalContract) and isinstance(tgt.known_procedure, EntityID):
+                        key = tgt.known_procedure
+                    elif isinstance(tgt, BoundProcedureTarget):
+                        key = tgt.entity
+                    if key is not None and key not in seen:
+                        seen.add(key)
+                        grouped.setdefault(key, []).append(op)
+            idx = {k: tuple(v) for k, v in grouped.items()}
+            self._lazy["call_plans_by_target"] = idx
+        return idx.get(target, ())  # type: ignore[no-any-return]
 
     def stmt_func_plans_for_scope(self, scope_id: ScopeID) -> tuple[StatementFunctionPlan, ...]:
         return self._stmt_func_plans_by_scope.get(scope_id, ())

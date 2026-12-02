@@ -927,9 +927,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                             is_buf_dummy = False
                             matched_res_proto = None
                             matched_tgt_proto = None
-                            for _, op_d in program.operations:
-                                if not isinstance(op_d, CallPlan):
-                                    continue
+                            for op_d in program.call_plans_for_target(slot.dummy_entity):
                                 for vc_d in op_d.variant.cases:
                                     tgt_d = vc_d.value.target
                                     is_tgt_d = (
@@ -1388,13 +1386,16 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
     elif active_plan.alternate_return_count:
         execution.append(CppReturn(value_expr=CppLiteral(value='0', lit_type='INTEGER')))
     from src.lowering.bound_stmt import _is_entity_saved_at_guard
-    saved_assign_vars: set[str] = {
-        program.single_name_for(ent_a.entity_id).emitted_name
-        for ent_a in program.entities
-        if ent_a.entity_id.scope == active_plan.owner
-        and program.single_name_for(ent_a.entity_id).emitted_name in state.assign_labels
-        and _is_entity_saved_at_guard(program, arena, ent_a.entity_id, active_plan.guard)
-    }
+    saved_assign_vars: set[str] = (
+        {
+            program.single_name_for(ent_a.entity_id).emitted_name
+            for ent_a in program.entities_in_scope(active_plan.owner)
+            if program.single_name_for(ent_a.entity_id).emitted_name in state.assign_labels
+            and _is_entity_saved_at_guard(program, arena, ent_a.entity_id, active_plan.guard)
+        }
+        if state.assign_labels
+        else set()
+    )
     assign_decls: list[CppStatement] = [
         CppVarDecl(
             name=f"_f2c_assign_{vname}",
@@ -1621,16 +1622,8 @@ def lower_bound_internal_lambdas(
             if arena.satisfiable(rem) is not Proof.NO:
                 arms.append((rem, []))
             dest.extend(guarded_statements(program, arena, arena.true(), arms))
-    needs_proc_scope = any(
-        isinstance(op_p, CallPlan)
-        and any(
-            isinstance(acase.value.procedure_actual, ProcedureActualInfo)
-            and acase.value.procedure_actual.kind is ProcedureActualKind.INTERNAL_PROCEDURE
-            and acase.value.procedure_actual.entity in eid_to_cid
-            for grp in op_p.argument_slots
-            for acase in grp.cases
-        )
-        for _, op_p in program.operations
+    needs_proc_scope = bool(eid_to_cid) and bool(
+        program.internal_proc_actual_entities().intersection(eid_to_cid)
     )
     prefix_scope: list[CppStatement] = []
     if needs_proc_scope:

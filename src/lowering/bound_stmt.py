@@ -1548,7 +1548,7 @@ def lower_bound_implicit_decls(
     state: BoundLoweringState | None = None,
 ) -> list[CppStatement]:
     """Emit CppVarDecls for implicit entities not covered by an explicit Declaration."""
-    arena = GuardArena.from_snapshot(program.guard_domain)
+    arena = program.guard_arena()
     stmts: list[CppStatement] = []
     unit = program.node(unit_node_id)
     export_id = (next((record for record in unit.records
@@ -7857,8 +7857,8 @@ def lower_scope_data_initializations(
     _refs_e, _refs_f, shared_storage_eids, _ents_s = _program_ref_index(program)
 
     collected: list[tuple[int, int, GuardID, DataWrite]] = []
-    for splan in program.storage:
-        if splan.owner != scope_id or not splan.initialization:
+    for splan in program.storage_for_scope(scope_id):
+        if not splan.initialization:
             continue
         is_common = splan.storage_id.kind is StorageKind.COMMON
         if only_common and not is_common:
@@ -8148,8 +8148,15 @@ def _collect_unit_only_modules(
     return only_mods
 
 
+_LAST_PREPROC_MODS_CID: object = None
+_LAST_PREPROC_MODS_VAL: set[str] | None = None
+
+
 def _modules_with_preproc_decls(program: BoundProgram) -> set[str]:
     """Return lowercase module names whose top-level body contains preprocessor directives."""
+    global _LAST_PREPROC_MODS_CID, _LAST_PREPROC_MODS_VAL
+    if _LAST_PREPROC_MODS_CID == program.compilation_id and _LAST_PREPROC_MODS_VAL is not None:
+        return _LAST_PREPROC_MODS_VAL
     from src.hir.source_model import SourceNode
 
     preproc_mods: set[str] = set()
@@ -8164,6 +8171,8 @@ def _modules_with_preproc_decls(program: BoundProgram) -> set[str]:
             if not isinstance(child, SourceNode) or _source_node_tag(child) == "PreprocDirective":
                 preproc_mods.add(mname)
                 break
+    _LAST_PREPROC_MODS_CID = program.compilation_id
+    _LAST_PREPROC_MODS_VAL = preproc_mods
     return preproc_mods
 
 
@@ -8182,20 +8191,7 @@ def emit_use_module_var_aliases(
     u_sp = unit_node_id.structural_path
     u_owner_path = u_sp[2:]
     u_file = unit_node_id.origin.file_id
-    cray_eids: set[EntityID] = set()
-    common_eids: set[EntityID] = set()
-    equiv_eids: set[EntityID] = set()
-    for sp_rec in program.storage:
-        kind = sp_rec.storage_id.kind
-        if kind is StorageKind.CRAY_POINTEE:
-            for m in sp_rec.members:
-                cray_eids.add(m.entity)
-        elif kind is StorageKind.COMMON:
-            for m in sp_rec.members:
-                common_eids.add(m.entity)
-        elif kind is StorageKind.EQUIVALENCE:
-            for m in sp_rec.members:
-                equiv_eids.add(m.entity)
+    cray_eids, common_eids, equiv_eids = program.storage_kind_entity_sets()
 
     _refs_by_eid, refs_by_file, _shared_eids, entities_by_scope = _program_ref_index(program)
     local_declared: set[str] = set(excluded_names)
@@ -8415,14 +8411,14 @@ def is_uncond_module_common_scalar(
 
     if storage_id.kind is not StorageKind.COMMON or storage_id.owner.kind is not ScopeKind.MODULE:
         return False
-    splan = next((sp for sp in program.storage if sp.storage_id == storage_id), None)
+    splan = program.storage_plan_or_none(storage_id)
     if splan is None:
         return False
     mem = next((m for m in splan.members if m.entity == entity_id), None)
     if mem is None:
         return False
     if arena is None:
-        arena = GuardArena.from_snapshot(program.guard_domain)
+        arena = program.guard_arena()
     if (
         len(mem.byte_offset.cases) != 1
         or arena.satisfiable(mem.byte_offset.missing) is not Proof.NO
@@ -8467,7 +8463,7 @@ def module_common_view_only_eids(program: BoundProgram) -> frozenset[EntityID]:
             for m in sp_rec.members:
                 blocked_eids.add(m.entity)
 
-    arena = GuardArena.from_snapshot(program.guard_domain)
+    arena = program.guard_arena()
     view_eids: set[EntityID] = set()
     for sp_rec in program.storage:
         if (
@@ -8591,9 +8587,7 @@ def lower_scope_storage_bindings(
     eq_idx = 0
     unit_pfx = state.unit_name.lower() if state is not None and state.unit_name else ""
     used_equiv_names: set[str] = set()
-    for splan in program.storage:
-        if splan.owner != scope_id:
-            continue
+    for splan in program.storage_for_scope(scope_id):
         skind = splan.storage_id.kind
         if only_common and skind is not StorageKind.COMMON:
             continue

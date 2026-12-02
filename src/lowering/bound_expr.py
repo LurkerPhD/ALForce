@@ -470,7 +470,7 @@ def lower_bound_expr(
     def _get_arena() -> GuardArena:
         nonlocal arena
         if arena is None:
-            arena = GuardArena.from_snapshot(program.guard_domain)
+            arena = program.guard_arena()
         return arena
 
     bound_node = program.node(node_id)
@@ -956,7 +956,7 @@ def lower_bound_expr(
                                     if _iumcs_be(program, tgt_storage, tgt_eid, tgt_bnode.source_guard):
                                         is_cref = False
                                 if tgt_storage.kind is StorageKind.ENTRY_SHARED:
-                                    eq_sp = next((sp for sp in program.storage if sp.storage_id == tgt_storage), None)
+                                    eq_sp = program.storage_plan_or_none(tgt_storage)
                                     if eq_sp is not None and len(eq_sp.members) >= 2:
                                         if tgt_role.result:
                                             from src.cpp_ir.emitter import emit_type as _et_be

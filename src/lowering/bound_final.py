@@ -368,7 +368,7 @@ def _final_call_stmt(
         )
         stmt = CppExprStmt(expr_obj=CppFunctionCall(name=sym, args=[arg_expr]))
     if final_guard is not None:
-        arena = GuardArena.from_snapshot(program.guard_domain)
+        arena = program.guard_arena()
         if arena.implies(guard, final_guard) is not Proof.YES:
             guarded = guarded_statements(program, arena, guard, [(final_guard, [stmt])])
             return guarded[0] if len(guarded) == 1 else CppCompound(stmts=guarded)
@@ -1010,8 +1010,7 @@ def emit_scope_exit_cleanup(
     stmts: list[CppStatement] = []
     ctr = counter if counter is not None else [0]
     non_auto_guards_by_eid: dict[EntityID, list[GuardID]] = {}
-    for sp in program.storage:
-        if sp.owner == scope_id:
+    for sp in program.storage_for_scope(scope_id):
             if isinstance(sp.guarded_lifetime, GuardedValue):
                 for lc in sp.guarded_lifetime.cases:
                     if lc.value is not StorageLifetime.AUTOMATIC:

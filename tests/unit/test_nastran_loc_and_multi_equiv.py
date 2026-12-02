@@ -58,3 +58,37 @@ def test_loc_on_uppercase_dummy_uses_lowercase_void_ptr_param(tmp_path: Path) ->
     text = _cpp_text(ctx)
     assert "f2c::loc(_p_i)" in text
     assert "_p_I" not in text
+
+
+def test_cross_file_proc_actual_uses_header_without_local_void_decl(tmp_path: Path) -> None:
+    def_src = tmp_path / "def_mod.f"
+    def_src.write_text(
+        "      INTEGER FUNCTION FOO(X)\n"
+        "      INTEGER X, BAR\n"
+        "      FOO = X + 1\n"
+        "      RETURN\n"
+        "      ENTRY BAR(X)\n"
+        "      BAR = X + 2\n"
+        "      RETURN\n"
+        "      END\n",
+        encoding="utf-8",
+    )
+    caller_src = tmp_path / "caller.f"
+    caller_src.write_text(
+        "      SUBROUTINE CALLER(N)\n"
+        "      INTEGER N, BAR, Y\n"
+        "      EXTERNAL BAR\n"
+        "      Y = BAR(N)\n"
+        "      CALL APPLY(BAR)\n"
+        "      END\n",
+        encoding="utf-8",
+    )
+
+    ctx, res, _ = _run_bound_pipeline(caller_src, extra_sources=[def_src])
+
+    assert res.ok, res.diagnostics.errors()
+    emitter = CppEmitter()
+    caller_tu = next(tu for tu in ctx.cpp_program if Path(tu.source_path).name == "caller.f")
+    caller_cpp = str(emitter.emit_translation_unit(caller_tu))
+    assert '#include "def_mod.h"' in caller_cpp
+    assert "void bar_();" not in caller_cpp

@@ -16,6 +16,7 @@ from src.hir.semantic_values import (
     NodeID,
     OriginID,
     SourceID,
+    _HASH_UNSET,
     _CachedHash,
 )
 
@@ -556,6 +557,9 @@ class SourceUnitBodyItem:
     child: "SourceRootItem"
     alternative_phases: tuple[SourceUnitBodyAlternativePhase, ...] = ()
 
+    def __reduce__(self) -> tuple[type[SourceUnitBodyItem], tuple[Any, ...]]:
+        return (type(self), (self.phase, self.child, self.alternative_phases))
+
 
 @dataclass(frozen=True, slots=True)
 class SourceUnitBodySyntax:
@@ -564,6 +568,18 @@ class SourceUnitBodySyntax:
     contained_units: tuple["SourceRootItem", ...]
     source_directives: tuple["SourceRootItem", ...]
     source_order: tuple[SourceUnitBodyItem, ...]
+
+    def __reduce__(self) -> tuple[type[SourceUnitBodySyntax], tuple[Any, ...]]:
+        return (
+            type(self),
+            (
+                self.specification_items,
+                self.execution_items,
+                self.contained_units,
+                self.source_directives,
+                self.source_order,
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -575,14 +591,10 @@ class SourceToken(_CachedHash):
     __hash__ = _CachedHash.__hash__
 
     def __post_init__(self) -> None:
-        try:
-            object.__setattr__(
-                self,
-                "_h",
-                hash((self.spelling, self.origin, self.macro_epoch, self.contributing_origins)),
-            )
-        except TypeError:
-            object.__setattr__(self, "_h", None)
+        object.__setattr__(self, "_h", _HASH_UNSET)
+
+    def _compute_hash(self) -> int:
+        return hash((self.spelling, self.origin, self.macro_epoch, self.contributing_origins))
 
     def __reduce__(self) -> tuple[type[SourceToken], tuple[Any, ...]]:
         return (
@@ -806,12 +818,18 @@ class SourceAlternative:
     items: tuple[SourceItem, ...]
     diagnostic: SourceDiagnostic = NoSourceDiagnostic()
 
+    def __reduce__(self) -> tuple[type[SourceAlternative], tuple[Any, ...]]:
+        return (type(self), (self.arm_id, self.guard, self.items, self.diagnostic))
+
 
 @dataclass(frozen=True, slots=True)
 class SourceChoice:
     alternatives: tuple[SourceAlternative, ...]
     continuation_key: tuple[str | int, ...]
     source_guard: GuardID
+
+    def __reduce__(self) -> tuple[type[SourceChoice], tuple[Any, ...]]:
+        return (type(self), (self.alternatives, self.continuation_key, self.source_guard))
 
 
 SourceItem = SourceToken | SourceChild | SourceChoice
@@ -883,6 +901,12 @@ class SourceFieldValueAlternative:
     value: "SourceSyntaxValue"
     diagnostic: SourceDiagnostic = NoSourceDiagnostic()
 
+    def __reduce__(self) -> tuple[type[SourceFieldValueAlternative], tuple[Any, ...]]:
+        return (
+            type(self),
+            (self.arm_id, self.guard, self.origin, self.source_tokens, self.value, self.diagnostic),
+        )
+
 
 def source_field_value_choice_path(
     continuation_key: tuple[str | int, ...], source_guard: GuardID,
@@ -912,6 +936,12 @@ class SourceFieldValueChoice:
     continuation_key: tuple[str | int, ...]
     source_guard: GuardID
     alternatives: tuple[SourceFieldValueAlternative, ...]
+
+    def __reduce__(self) -> tuple[type[SourceFieldValueChoice], tuple[Any, ...]]:
+        return (
+            type(self),
+            (self.node_id, self.origin, self.continuation_key, self.source_guard, self.alternatives),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1148,6 +1178,9 @@ class SourceEvent:
     macro_epoch: MacroEpochID
     payload: SourceEventPayload
 
+    def __reduce__(self) -> tuple[type[SourceEvent], tuple[Any, ...]]:
+        return (type(self), (self.origin, self.guard, self.macro_epoch, self.payload))
+
 
 @dataclass(frozen=True, slots=True)
 class SourceExpansionEntry:
@@ -1165,6 +1198,21 @@ class SourceFile:
     source_id: SourceID
     epoch_ids: tuple[MacroEpochID, ...]
     expansion_entries: tuple[SourceExpansionEntry, ...]
+
+    def __reduce__(self) -> tuple[type[SourceFile], tuple[Any, ...]]:
+        return (
+            type(self),
+            (
+                self.file_id,
+                self.origins,
+                self.root_items,
+                self.events,
+                self.guard_domain,
+                self.source_id,
+                self.epoch_ids,
+                self.expansion_entries,
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)

@@ -5018,21 +5018,14 @@ class SemanticSolvePass(Pass):
             cached_ls = file_logical_stmts_cache.get(file_id)
             if cached_ls is not None:
                 return cached_ls
-            from src.hir.source_model import SourceTextEvent
             line_map: dict[int, list[str]] = {}
-            for sp_prog in builder.source_programs():
-                for sf in sp_prog.files:
-                    if sf.file_id != file_id:
+            _starts, text_items = builder.text_events_for_file(file_id)
+            for _sl, _el, toks in text_items:
+                for tok in toks:
+                    t_s = tok.spelling.strip()
+                    if not t_s or t_s.startswith("!"):
                         continue
-                    for ev in sf.events:
-                        tev = ev if isinstance(ev, SourceTextEvent) else getattr(ev, "payload", None)
-                        if not isinstance(tev, SourceTextEvent):
-                            continue
-                        for tok in tev.tokens:
-                            t_s = tok.spelling.strip()
-                            if not t_s or t_s.startswith("!"):
-                                continue
-                            line_map.setdefault(tok.origin.source_span.start_line, []).append(t_s)
+                    line_map.setdefault(tok.origin.source_span.start_line, []).append(t_s)
             stmts_out: list[tuple[int, int, tuple[str, ...]]] = []
             cur_toks: list[str] = []
             cur_start = 0

@@ -93,6 +93,7 @@ from src.hir.source_model import (
     SourceConditionalArmEvent,
     SourceConditionalEndEvent,
     SourceDummyArgument,
+    SourceField,
     SourceFieldValueChoice,
     SourceForm,
     SourceMacroDefineEvent,
@@ -109,8 +110,27 @@ from src.hir.source_model import (
     SourceSyntaxClass,
     SourceSyntaxValue,
     SourceTextEvent,
+    SourceToken,
+    SourceTokenSlice,
     SourceUnitBodySyntax,
 )
+
+_REMAP_LEAF_TYPES: frozenset[type] = frozenset((
+    type(None),
+    str,
+    int,
+    float,
+    bool,
+    OriginID,
+    NodeID,
+    FileID,
+    NoSourceValue,
+    SourceNameSyntax,
+    SourceChild,
+    SourceScalarValue,
+    SourceToken,
+    SourceTokenSlice,
+))
 
 
 class DomainState(Enum):
@@ -1962,6 +1982,8 @@ class SemanticBuilder:
         return tuple(sorted(self._file_compile_options.items(), key=lambda it: repr(it[0].key)))
 
     _identity_guard_programs: dict[int, bool] = field(default_factory=dict)
+    _decl_arms_by_scope: dict[ScopeID, dict[str, list[CollectedDeclArm]]] = field(default_factory=dict)
+    _scope_decls_by_key_cache: dict[tuple[ScopeID, str], tuple[CollectedDeclArm, ...]] | None = None
 
     def __post_init__(self) -> None:
         self._arena = GuardArena.from_snapshot(self.guard_domain)
@@ -3541,18 +3563,23 @@ class SemanticBuilder:
     def add_decl_arm(self, arm: CollectedDeclArm) -> None:
         self._require_open_write("entities")
         self._decl_arms.setdefault((arm.scope_id, arm.var_name), []).append(arm)
+        self._decl_arms_by_scope.setdefault(arm.scope_id, {}).setdefault(arm.var_name, []).append(arm)
+        self._scope_decls_by_key_cache = None
 
     def decl_arms_for_scope(self, scope_id: ScopeID) -> Mapping[str, tuple[CollectedDeclArm, ...]]:
         self._require_open_read()
-        return {
-            name: tuple(arms)
-            for (s_id, name), arms in self._decl_arms.items()
-            if s_id == scope_id
-        }
+        by_name = self._decl_arms_by_scope.get(scope_id)
+        if not by_name:
+            return {}
+        return {name: tuple(arms) for name, arms in by_name.items()}
 
     def scope_decls_by_key(self) -> dict[tuple[ScopeID, str], tuple[CollectedDeclArm, ...]]:
         self._require_open_read()
-        return {k: tuple(v) for k, v in self._decl_arms.items()}
+        cached = self._scope_decls_by_key_cache
+        if cached is None:
+            cached = {k: tuple(v) for k, v in self._decl_arms.items()}
+            self._scope_decls_by_key_cache = cached
+        return cached
 
     def replace_decl_arms(
         self,
@@ -3561,7 +3588,10 @@ class SemanticBuilder:
         arms: Sequence[CollectedDeclArm],
     ) -> None:
         self._require_open_write("entities")
-        self._decl_arms[(scope_id, var_name)] = list(arms)
+        arms_list = list(arms)
+        self._decl_arms[(scope_id, var_name)] = arms_list
+        self._decl_arms_by_scope.setdefault(scope_id, {})[var_name] = arms_list
+        self._scope_decls_by_key_cache = None
 
     def set_entity_name(self, entity_id: EntityID, name: str) -> None:
         self._require_open_write("entities")
@@ -3727,34 +3757,50 @@ class SemanticBuilder:
                 self._identity_guard_programs[prog_idx] = is_id
             if is_id:
                 return value
-        if value is None or isinstance(value, (str, int, float, bool, Enum)):
+        vtype = type(value)
+        if vtype in _REMAP_LEAF_TYPES:
             return value
-        if type(value) is GuardID:
+        if vtype is GuardID:
             return self.remap_guard(value, prog_idx)
-        if isinstance(value, (OriginID, NodeID, FileID, NoSourceValue, SourceNameSyntax)):
-            return value
-        if isinstance(value, tuple):
-            return tuple(
-                self._remap_source_value(item, prog_idx, owner_guard=owner_guard)
-                for item in value
+        if vtype is tuple:
+            if not value:
+                return value
+            remap_val = self._remap_source_value
+            changed = False
+            out_list = []
+            for item in value:
+                new_item = remap_val(item, prog_idx, owner_guard=owner_guard)
+                if new_item is not item:
+                    changed = True
+                out_list.append(new_item)
+            return tuple(out_list) if changed else value
+        if vtype is SourceField:
+            new_items = self._remap_source_value(
+                value.items, prog_idx, owner_guard=owner_guard
             )
+            if new_items is value.items:
+                return value
+            return SourceField(field_key=value.field_key, name=value.name, items=new_items)
+        if isinstance(value, Enum):
+            return value
         if is_dataclass(value) and not isinstance(value, type):
             changes = {}
-            cls = type(value)
-            fld_names = _REMAP_DC_FIELDS.get(cls)
+            fld_names = _REMAP_DC_FIELDS.get(vtype)
             if fld_names is None:
-                fld_names = tuple(cls.__dataclass_fields__.keys())
-                _REMAP_DC_FIELDS[cls] = fld_names
+                fld_names = tuple(vtype.__dataclass_fields__.keys())
+                _REMAP_DC_FIELDS[vtype] = fld_names
+            true_guard = self._arena.true()
+            remap_val = self._remap_source_value
             for fld_name in fld_names:
                 old_val = getattr(value, fld_name)
-                new_val = self._remap_source_value(
+                new_val = remap_val(
                     old_val, prog_idx, owner_guard=owner_guard
                 )
                 if (
                     owner_guard is not None
                     and fld_name == "source_guard"
                     and type(new_val) is GuardID
-                    and new_val == self._arena.true()
+                    and new_val == true_guard
                 ):
                     new_val = owner_guard
                 if new_val is not old_val:
@@ -3766,8 +3812,12 @@ class SemanticBuilder:
         """Materialize immutable BoundNodes for every registered SourceNode."""
         self._require_open_write()
         root_ids: set[NodeID] = {u.unit_node_id for u in self._units}
+        remap_guard = self.remap_guard
+        remap_val = self._remap_source_value
+        add_bound_node = self.add_bound_node
+        node_record_ids = self._node_record_ids
         for node_id, (prog_idx, src_node, remapped_guard) in self._source_nodes.items():
-            orig_remapped = self.remap_guard(src_node.source_guard, prog_idx)
+            orig_remapped = remap_guard(src_node.source_guard, prog_idx)
             owner_override = (
                 remapped_guard
                 if remapped_guard != orig_remapped
@@ -3775,14 +3825,14 @@ class SemanticBuilder:
             )
             remapped_node = cast(
                 SourceNode,
-                self._remap_source_value(
+                remap_val(
                     src_node, prog_idx, owner_guard=owner_override
                 ),
             )
             if remapped_node.source_guard != remapped_guard:
                 remapped_node = replace(remapped_node, source_guard=remapped_guard)
             syntax = wrap_bound_syntax(remapped_node)
-            recs = self._node_record_ids.get(node_id)
+            recs = node_record_ids.get(node_id)
             records: BoundAssociations = tuple(recs) if recs else NoBoundAssociations()
             bound_node = BoundNode(
                 node_id=node_id,
@@ -3790,7 +3840,7 @@ class SemanticBuilder:
                 source_guard=remapped_guard,
                 records=records,
             )
-            self.add_bound_node(bound_node, is_root=node_id in root_ids)
+            add_bound_node(bound_node, is_root=node_id in root_ids)
 
     def seal(self) -> None:
         """Permanently seal SemanticBuilder so every subsequent read or write fails."""
@@ -3817,4 +3867,6 @@ class SemanticBuilder:
         self._solved_exprs.clear()
         self._write_plans.clear()
         self._bound_declarations.clear()
+        self._decl_arms_by_scope.clear()
+        self._scope_decls_by_key_cache = None
         self._guard_map.clear()

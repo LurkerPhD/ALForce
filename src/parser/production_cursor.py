@@ -230,8 +230,8 @@ class CanonicalSourceInput:
                 type(entry) is not SourceArmPathEntry for entry in self.inherited_arm_path):
             raise TypeError("canonical input arm path must be immutable registered entries")
         if (self.owner.items is not self.source_items or self.inherited_arm_path) and (
-                self.inherited_arm_path not in _source_fragment_paths(
-                    self.owner.items, self.source_items)):
+                not _has_source_fragment_at_path(
+                    self.owner.items, self.source_items, self.inherited_arm_path)):
             raise ValueError("canonical input fragment is outside its inherited source path")
         source_tokens = (
             frozenset(self.source_items)
@@ -523,12 +523,54 @@ def _source_fragment_paths(
     return tuple(paths)
 
 
+def _has_source_fragment_at_path(
+    root: tuple[SourceItem, ...],
+    fragment: tuple[SourceItem, ...],
+    target_path: tuple[SourceArmPathEntry, ...],
+) -> bool:
+    """Return True if *fragment* appears as a contiguous DAG slice at *target_path*."""
+    if not target_path:
+        return _is_identity_subsequence(root, fragment)
+    target_len = len(target_path)
+    pending: list[tuple[tuple[SourceItem, ...], int]] = [(root, 0)]
+    while pending:
+        items, depth = pending.pop()
+        if depth == target_len:
+            if _is_identity_subsequence(items, fragment):
+                return True
+            continue
+        expected = target_path[depth]
+        exp_arm = expected.arm_id
+        exp_guard = expected.guard
+        for item in reversed(items):
+            if type(item) is SourceChoice:
+                for alternative in reversed(item.alternatives):
+                    if alternative.arm_id == exp_arm and alternative.guard == exp_guard:
+                        pending.append((alternative.items, depth + 1))
+    return False
+
+
 def _is_identity_subsequence(
     items: tuple[SourceItem, ...], fragment: tuple[SourceItem, ...],
 ) -> bool:
-    if not fragment:
+    if items is fragment:
+        return True
+    frag_len = len(fragment)
+    if frag_len == 0:
         return not items
-    last_start = len(items) - len(fragment)
-    return any(all(items[start + offset] is part
-                   for offset, part in enumerate(fragment))
-               for start in range(last_start + 1))
+    items_len = len(items)
+    if frag_len > items_len:
+        return False
+    first = fragment[0]
+    last_start = items_len - frag_len
+    for start in range(last_start + 1):
+        if items[start] is not first:
+            continue
+        matched = True
+        for offset in range(1, frag_len):
+            if items[start + offset] is not fragment[offset]:
+                matched = False
+                break
+        if matched:
+            return True
+    return False

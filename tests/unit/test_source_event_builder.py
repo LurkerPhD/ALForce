@@ -1142,3 +1142,49 @@ def test_token_dag_preserves_continuation_guard_after_conditional_without_else(t
     res = _parse_file_worker(pre)
     assert res["status"] == "ok"
     assert res["errors"] == []
+
+
+def test_fixed_form_one_arm_omp_choices_do_not_taint_subsequent_guards(tmp_path):
+    source = (
+        "      SUBROUTINE SAMPLE(N, X, Y)\n"
+        "#if defined(_OPENMP)\n"
+        "      USE OMP_LIB\n"
+        "#endif\n"
+        "      INTEGER N\n"
+        "      REAL X(N), Y(N)\n"
+        "#if defined(_OPENMP)\n"
+        "!$OMP PARALLEL PRIVATE(I)\n"
+        "!$OMP$ SHARED(N, X, Y)\n"
+        "!$OMP MASTER\n"
+        "#endif\n"
+        "      DO 10 I = 1, N\n"
+        "#if defined(_OPENMP) && _OPENMP >= 201307\n"
+        "         Y(I) = X(I) + 1.0\n"
+        "#else\n"
+        "         Y(I) = X(I) + 2.0\n"
+        "#endif\n"
+        "   10 CONTINUE\n"
+        "#if defined(_OPENMP)\n"
+        "!$OMP END MASTER\n"
+        "!$OMP END PARALLEL\n"
+        "#endif\n"
+        "      END\n"
+    )
+    src_path = tmp_path / "fixed_omp_seq.F"
+    src_path.write_text(source)
+    dag = token_dag_from_source_file(
+        build_source_event_file(source, str(src_path)), fixed_form=True)
+    choices = [item for item in dag.items if isinstance(item, SourceChoice)]
+    assert len(choices) == 4
+    arena = GuardArena.from_snapshot(dag.guard_domain)
+    third_guards = [arm.guard for arm in choices[2].alternatives]
+    assert len(third_guards) == 2
+    assert all(arena.satisfiable(guard) is not Proof.NO for guard in third_guards)
+
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    pre = _build_preproc_file_record({"id": str(src_path), "path": str(src_path)}, [], "gfortran")
+    res = _parse_file_worker(pre)
+    assert res["status"] == "ok", res.get("errors")
+    assert res["errors"] == []

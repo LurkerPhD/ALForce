@@ -415,6 +415,7 @@ class ArgumentPlan:
     actual_is_section: bool = False
     dummy_is_assumed_rank: bool = False
     actual_is_assumed_size: bool = False
+    dummy_is_alloc_or_ptr: bool = False
     procedure_actual: ProcedureActualInfo | NoProcedureActual = NoProcedureActual()
 
 

@@ -545,12 +545,15 @@ def _slot_parts(
         return before, actual_value, flag, length, after
 
     formal_is_alloc_or_ptr = (
-        isinstance(binding.dummy_entity, EntityID)
-        and not formal_is_nonptr_proc_dummy
-        and any(
-            rc.value.allocatable or rc.value.pointer
-            for fd in program.entity(binding.dummy_entity).declarations
-            for rc in fd.role.cases
+        arg.dummy_is_alloc_or_ptr
+        or (
+            isinstance(binding.dummy_entity, EntityID)
+            and not formal_is_nonptr_proc_dummy
+            and any(
+                rc.value.allocatable or rc.value.pointer
+                for fd in program.entity(binding.dummy_entity).declarations
+                for rc in fd.role.cases
+            )
         )
     )
     if arg.representation is PassingKind.BY_VALUE:
@@ -586,6 +589,7 @@ def _slot_parts(
 
     repacked_char_array = False or (
         not isinstance(binding.dummy_entity, EntityID)
+        and not formal_is_alloc_or_ptr
         and arg.representation is PassingKind.DESCRIPTOR
         and not (
             isinstance(arg.dummy_type, _UPTE_c)

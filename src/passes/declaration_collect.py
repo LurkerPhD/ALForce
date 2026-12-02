@@ -344,6 +344,7 @@ def _collect_derived_type(
         _visit_members(mem_item)
 
     bindings: list[CollectedTypeBindingRecord] = []
+    guarded_finals: list[tuple[str, GuardID, OriginID]] = []
     empty_tbp_records: list[tuple[GuardID, OriginID]] = []
 
     def _visit_bindings(item: object) -> None:
@@ -353,6 +354,11 @@ def _collect_derived_type(
             bnode = builder.source_node(item.node_id)
             btag = bnode.node_id.structural_path[1] if len(bnode.node_id.structural_path) > 1 else ""
             if btag != "TypeBoundProcedure":
+                return
+            if source_scalar_bool(bnode, "is_final", False):
+                ftarget = source_scalar_str(bnode, "target").strip().lower()
+                if ftarget:
+                    guarded_finals.append((ftarget, builder.node_guard(bnode.node_id), bnode.origin))
                 return
             bname = source_scalar_str(bnode, "name").strip().lower()
             if not bname:
@@ -532,6 +538,7 @@ def _collect_derived_type(
             origin=node.origin,
             bindings=tuple(bindings),
             finals=finals,
+            guarded_finals=tuple(guarded_finals),
         )
     )
 
@@ -878,6 +885,7 @@ def _collect_interface_block(
     builder: SemanticBuilder,
     node: SourceNode,
     target_scope: ScopeID,
+    interface_start_line: int | None = None,
 ) -> None:
     """Extract CollectedInterfaceRecord (and nested blocks) from an InterfaceBlock node."""
     def _mapping_entries(val: object) -> dict[str, object]:
@@ -906,7 +914,9 @@ def _collect_interface_block(
     bind_c_params_map = _mapping_entries(source_single_field(node, "bind_c_params"))
     bind_c_res_map = _mapping_entries(source_single_field(node, "bind_c_result"))
     proc_params_map = _mapping_entries(source_single_field(node, "proc_params"))
-    tok_procs = extract_interface_procs_from_source(builder, node, guard)
+    tok_procs = extract_interface_procs_from_source(
+        builder, node, guard, start_line=interface_start_line
+    )
 
     seen_procs: list[str] = []
     for p in (*procs, *mod_procs):
@@ -1032,9 +1042,31 @@ def _collect_interface_block(
             origin=node.origin,
         )
     )
+    eff_iface_line = (
+        interface_start_line
+        if interface_start_line is not None
+        else node.origin.source_span.start_line
+    )
+
+    def _walk_nested(item: object, in_choice: bool) -> None:
+        if isinstance(item, SourceChild):
+            if builder.has_source_node(item.node_id):
+                _collect_interface_block(
+                    builder,
+                    builder.source_node(item.node_id),
+                    target_scope,
+                    interface_start_line=(eff_iface_line if in_choice else None),
+                )
+        elif isinstance(item, SourceChoice):
+            for alt in item.alternatives:
+                for sub in alt.items:
+                    _walk_nested(sub, True)
+        elif isinstance(item, SourceSequenceValue):
+            for seq_sub in item.items:
+                _walk_nested(seq_sub, in_choice)
+
     for nested_item in source_field(node, "nested"):
-        if isinstance(nested_item, SourceChild) and builder.has_source_node(nested_item.node_id):
-            _collect_interface_block(builder, builder.source_node(nested_item.node_id), target_scope)
+        _walk_nested(nested_item, False)
 
 
 def _iter_block_body_node_ids(builder: SemanticBuilder, block_node: SourceNode) -> list[NodeID]:

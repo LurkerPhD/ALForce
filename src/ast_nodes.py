@@ -1363,6 +1363,9 @@ class TypeBoundProcedure:
     #: result type and dummies (F2018 15.4.3.2), so it is recorded here rather
     #: than discarded.
     iface: str = ""
+    #: ``FINAL :: s1, s2`` (F2018 R454): marks a finalizer entry emitted inside
+    #: a guarded CONTAINS segment so its guard survives into ``DeclarationCollect``.
+    is_final: bool = False
 
 
 @dataclass

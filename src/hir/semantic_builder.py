@@ -1289,6 +1289,7 @@ class CollectedDerivedTypeRecord:
     origin: OriginID
     bindings: tuple[CollectedTypeBindingRecord, ...] = ()
     finals: tuple[str, ...] = ()
+    guarded_finals: tuple[tuple[str, GuardID, OriginID], ...] = ()
 
 
 def normalize_derived_type_spelling(raw_type: str) -> str:

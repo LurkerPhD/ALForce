@@ -352,7 +352,7 @@ SOURCE_AST_FIELD_REGISTRY = MappingProxyType({
     SourceSyntaxClass.MEMBERACCESS: ('node_type', 'line', 'col', 'source_file', 'label', 'target', 'member'),
     SourceSyntaxClass.FUNCTIONCALL: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'args', 'is_intrinsic', 'keyword_args', 'paren_args'),
     SourceSyntaxClass.TYPEMEMBER: ('name', 'var_type', 'kind', 'kind_name', 'char_len', 'length_name', 'length_inquiry', 'length_expr', 'dimension', 'initial_value', 'is_pointer', 'is_allocatable', 'is_polymorphic', 'nopass', 'pass_arg'),
-    SourceSyntaxClass.TYPEBOUNDPROCEDURE: ('name', 'target', 'nopass', 'pass_arg', 'generics', 'deferred', 'non_overridable', 'iface'),
+    SourceSyntaxClass.TYPEBOUNDPROCEDURE: ('name', 'target', 'nopass', 'pass_arg', 'generics', 'deferred', 'non_overridable', 'iface', 'is_final'),
     SourceSyntaxClass.TYPEDECLARATION: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'members', 'is_sequence', 'bindings', 'finals', 'extends', 'access'),
     SourceSyntaxClass.STRUCTUREDECLARATION: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'members'),
     SourceSyntaxClass.INTERFACEBLOCK: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'procedures', 'module_procedures', 'bind_c_names', 'proc_return_types', 'proc_result_names', 'proc_param_types', 'proc_param_ranks', 'proc_param_lengths', 'proc_param_dims', 'bind_c_params', 'bind_c_result', 'uses', 'proc_params', 'nested'),

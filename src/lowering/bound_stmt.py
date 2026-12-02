@@ -6412,19 +6412,24 @@ def _lower_bound_stmt_body(
                         internal_file_name = ifile_e.render()
                         internal_file_array = expr_rank_in_domain(program, ifile_f.node_id) > 0
                         if not internal_file_array:
+                            from src.hir.semantic_plans import ShapeSpec as _SS_if
                             from src.hir.semantic_values import StorageKind
                             if_bnode = program.node(ifile_f.node_id)
+                            if_sp_io = if_bnode.node_id.structural_path
+                            if_is_ident = len(if_sp_io) > 1 and str(if_sp_io[1]) == "Identifier"
                             if_ref = next(
                                 (r for r in (if_bnode.records if isinstance(if_bnode.records, tuple) else ()) if isinstance(r, ReferenceID)),
                                 None,
                             )
-                            if if_ref is not None and program.reference(if_ref).targets.cases:
+                            if if_is_ident and if_ref is not None and program.reference(if_ref).targets.cases:
                                 if_eid = guarded_case_value(program.reference(if_ref).targets, bnode.source_guard)
                                 if_decls = program.entity(if_eid).declarations
                                 if if_decls:
                                     if_st = guarded_case_value_or_none(if_decls[0].storage, bnode.source_guard)
+                                    if_shp = guarded_case_value_or_none(if_decls[0].shape, bnode.source_guard)
                                     if (
-                                        isinstance(if_st, StorageID)
+                                        not isinstance(if_shp, _SS_if)
+                                        and isinstance(if_st, StorageID)
                                         and if_st.kind == StorageKind.COMMON
                                         and not is_uncond_module_common_scalar(
                                             program, if_st, if_eid, bnode.source_guard

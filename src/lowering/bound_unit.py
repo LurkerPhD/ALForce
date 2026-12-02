@@ -298,7 +298,6 @@ def lower_bound_program(
                     reg_files,
                 )
                 try:
-                    gc.collect()
                     gc.freeze()
                     mp_ctx = multiprocessing.get_context("fork")
                     with mp_ctx.Pool(processes=jobs) as pool:

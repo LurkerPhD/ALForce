@@ -1880,10 +1880,15 @@ class SemanticBuilder:
     _lifecycles: list[LifecyclePlan] = field(default_factory=list)
     _names: list[NamePlan] = field(default_factory=list)
     _save_stmt_records: list[CollectedSaveStmtRecord] = field(default_factory=list)
+    _save_stmt_records_by_scope: dict[ScopeID, list[CollectedSaveStmtRecord]] = field(default_factory=dict)
     _data_stmt_records: list[CollectedDataStmtRecord] = field(default_factory=list)
+    _data_stmt_records_by_scope: dict[ScopeID, list[CollectedDataStmtRecord]] = field(default_factory=dict)
     _common_blocks: list[CollectedCommonBlockRecord] = field(default_factory=list)
+    _common_blocks_by_scope: dict[ScopeID, list[CollectedCommonBlockRecord]] = field(default_factory=dict)
     _equivalence_groups: list[CollectedEquivalenceGroupRecord] = field(default_factory=list)
+    _equivalence_groups_by_scope: dict[ScopeID, list[CollectedEquivalenceGroupRecord]] = field(default_factory=dict)
     _cray_pointers: list[CollectedCrayPointerRecord] = field(default_factory=list)
+    _cray_pointers_by_scope: dict[ScopeID, list[CollectedCrayPointerRecord]] = field(default_factory=dict)
     _format_records: list[CollectedFormatRecord] = field(default_factory=list)
     _namelist_records: list[CollectedNamelistRecord] = field(default_factory=list)
     _solved_data_actions: dict[EntityID, tuple[GuardedValue[StorageAction], ...]] = field(default_factory=dict)
@@ -1905,6 +1910,14 @@ class SemanticBuilder:
     _end_directives: dict[OriginID, str] = field(default_factory=dict)
     _conditional_groups: dict[OriginID, list[tuple[ArmID, GuardID]]] = field(default_factory=dict)
     _units: list[CollectedUnitRecord] = field(default_factory=list)
+    _units_by_scope: dict[ScopeID, CollectedUnitRecord] = field(default_factory=dict)
+    _units_by_proc_eid: dict[EntityID, CollectedUnitRecord] = field(default_factory=dict)
+    _ext_proc_units_by_name: dict[str, list[CollectedUnitRecord]] = field(default_factory=dict)
+    _proc_units_by_parent_name: dict[tuple[ScopeID | None, str], list[CollectedUnitRecord]] = field(default_factory=dict)
+    _mod_procs_by_mod_and_name: dict[tuple[str, str], CollectedUnitRecord] = field(default_factory=dict)
+    _entries_by_eid: dict[EntityID, tuple[CollectedUnitRecord, CollectedEntryRecord]] = field(default_factory=dict)
+    _entries_by_name: dict[str, tuple[CollectedUnitRecord, CollectedEntryRecord]] = field(default_factory=dict)
+    _file_parent_parts_cache: dict[FileID, tuple[str, ...]] = field(default_factory=dict)
     _stmt_funcs: list[CollectedStmtFuncRecord] = field(default_factory=list)
     _calls: list[CollectedCallRecord] = field(default_factory=list)
     _implicit_none: dict[ScopeID, GuardID] = field(default_factory=dict)
@@ -2281,6 +2294,7 @@ class SemanticBuilder:
     def add_save_stmt_record(self, rec: CollectedSaveStmtRecord) -> None:
         self._require_open_write("entities")
         self._save_stmt_records.append(rec)
+        self._save_stmt_records_by_scope.setdefault(rec.scope_id, []).append(rec)
 
     def save_stmt_records(self) -> tuple[CollectedSaveStmtRecord, ...]:
         self._require_open_read()
@@ -2288,11 +2302,12 @@ class SemanticBuilder:
 
     def save_stmt_records_in_scope(self, scope_id: ScopeID) -> tuple[CollectedSaveStmtRecord, ...]:
         self._require_open_read()
-        return tuple(r for r in self._save_stmt_records if r.scope_id == scope_id)
+        return tuple(self._save_stmt_records_by_scope.get(scope_id, ()))
 
     def add_data_stmt_record(self, rec: CollectedDataStmtRecord) -> None:
         self._require_open_write("entities")
         self._data_stmt_records.append(rec)
+        self._data_stmt_records_by_scope.setdefault(rec.scope_id, []).append(rec)
 
     def data_stmt_records(self) -> tuple[CollectedDataStmtRecord, ...]:
         self._require_open_read()
@@ -2300,11 +2315,12 @@ class SemanticBuilder:
 
     def data_stmt_records_in_scope(self, scope_id: ScopeID) -> tuple[CollectedDataStmtRecord, ...]:
         self._require_open_read()
-        return tuple(r for r in self._data_stmt_records if r.scope_id == scope_id)
+        return tuple(self._data_stmt_records_by_scope.get(scope_id, ()))
 
     def add_common_block(self, rec: CollectedCommonBlockRecord) -> None:
         self._require_open_write("entities")
         self._common_blocks.append(rec)
+        self._common_blocks_by_scope.setdefault(rec.scope_id, []).append(rec)
 
     def common_blocks(self) -> tuple[CollectedCommonBlockRecord, ...]:
         self._require_open_read()
@@ -2312,11 +2328,12 @@ class SemanticBuilder:
 
     def common_blocks_for_scope(self, scope_id: ScopeID) -> tuple[CollectedCommonBlockRecord, ...]:
         self._require_open_read()
-        return tuple(r for r in self._common_blocks if r.scope_id == scope_id)
+        return tuple(self._common_blocks_by_scope.get(scope_id, ()))
 
     def add_equivalence_group(self, rec: CollectedEquivalenceGroupRecord) -> None:
         self._require_open_write("entities")
         self._equivalence_groups.append(rec)
+        self._equivalence_groups_by_scope.setdefault(rec.scope_id, []).append(rec)
 
     def equivalence_groups(self) -> tuple[CollectedEquivalenceGroupRecord, ...]:
         self._require_open_read()
@@ -2324,11 +2341,12 @@ class SemanticBuilder:
 
     def equivalence_groups_for_scope(self, scope_id: ScopeID) -> tuple[CollectedEquivalenceGroupRecord, ...]:
         self._require_open_read()
-        return tuple(r for r in self._equivalence_groups if r.scope_id == scope_id)
+        return tuple(self._equivalence_groups_by_scope.get(scope_id, ()))
 
     def add_cray_pointer(self, rec: CollectedCrayPointerRecord) -> None:
         self._require_open_write("entities")
         self._cray_pointers.append(rec)
+        self._cray_pointers_by_scope.setdefault(rec.scope_id, []).append(rec)
 
     def cray_pointers(self) -> tuple[CollectedCrayPointerRecord, ...]:
         self._require_open_read()
@@ -2336,7 +2354,7 @@ class SemanticBuilder:
 
     def cray_pointers_for_scope(self, scope_id: ScopeID) -> tuple[CollectedCrayPointerRecord, ...]:
         self._require_open_read()
-        return tuple(r for r in self._cray_pointers if r.scope_id == scope_id)
+        return tuple(self._cray_pointers_by_scope.get(scope_id, ()))
 
     def add_format_record(self, rec: CollectedFormatRecord) -> None:
         self._require_open_write("entities")
@@ -2731,6 +2749,21 @@ class SemanticBuilder:
     def add_unit(self, unit: CollectedUnitRecord) -> None:
         self._require_open_write("entities")
         self._units.append(unit)
+        self._units_by_scope[unit.unit_scope] = unit
+        if unit.proc_entity_id is not None:
+            self._units_by_proc_eid[unit.proc_entity_id] = unit
+            self._proc_units_by_parent_name.setdefault(
+                (unit.parent_scope, unit.name), []
+            ).append(unit)
+            if unit.parent_scope is None:
+                self._ext_proc_units_by_name.setdefault(unit.name, []).append(unit)
+            if unit.is_module_procedure and unit.enclosing_module_name:
+                self._mod_procs_by_mod_and_name.setdefault(
+                    (unit.enclosing_module_name, unit.name), unit
+                )
+        for ent in unit.entries:
+            self._entries_by_eid[ent.proc_entity_id] = (unit, ent)
+            self._entries_by_name.setdefault(ent.name, (unit, ent))
 
     def units(self) -> tuple[CollectedUnitRecord, ...]:
         self._require_open_read()
@@ -2759,28 +2792,34 @@ class SemanticBuilder:
     def resolve_procedure_unit(self, caller_scope: ScopeID, name: str) -> CollectedUnitRecord | None:
         """Resolve a compilation-local external procedure by file, then nearest source tree."""
         self._require_open_read()
-        caller = next((unit for unit in self._units if unit.unit_scope == caller_scope), None)
+        caller = self._units_by_scope.get(caller_scope)
         if caller is None:
             return None
-        caller_parts = Path(self._file_paths.get(caller.file_id, "")).parent.parts
-        candidates = [
-            unit for unit in self._units
-            if unit.proc_entity_id is not None
-            and unit.parent_scope is None
-            and unit.name == name.lower()
-        ]
+        candidates = self._ext_proc_units_by_name.get(name.lower())
+        if not candidates:
+            return None
+        if len(candidates) == 1:
+            return candidates[0]
+        parts_cache = self._file_parent_parts_cache
+        caller_parts = parts_cache.get(caller.file_id)
+        if caller_parts is None:
+            caller_parts = Path(self._file_paths.get(caller.file_id, "")).parent.parts
+            parts_cache[caller.file_id] = caller_parts
 
         def order(unit: CollectedUnitRecord) -> tuple[int, int, str]:
             path = self._file_paths.get(unit.file_id, "")
+            u_parts = parts_cache.get(unit.file_id)
+            if u_parts is None:
+                u_parts = Path(path).parent.parts
+                parts_cache[unit.file_id] = u_parts
             common = 0
-            for left, right in zip(caller_parts, Path(path).parent.parts):
+            for left, right in zip(caller_parts, u_parts):
                 if left != right:
                     break
                 common += 1
             return (0 if unit.file_id == caller.file_id else 1, -common, path)
 
-        candidates.sort(key=order)
-        return candidates[0] if candidates else None
+        return min(candidates, key=order)
 
     def resolve_contained_or_external_procedure(self, scope_id: ScopeID, name: str) -> CollectedUnitRecord | None:
         """Resolve a procedure in *scope_id*, its enclosing/USE scopes, or external units."""
@@ -2788,16 +2827,16 @@ class SemanticBuilder:
         low = name.lower()
         cur: ScopeID | None = scope_id
         while cur is not None:
-            for unit in self._units:
-                if unit.proc_entity_id is not None and unit.parent_scope == cur and unit.name == low:
-                    return unit
+            matched = self._proc_units_by_parent_name.get((cur, low))
+            if matched:
+                return matched[0]
             cur = cur.parent
         res = self.resolve_name_in_scope(scope_id, low, self._arena.true())
         if res.cases:
             for rc in res.cases:
-                for unit in self._units:
-                    if unit.proc_entity_id == rc.entity_id:
-                        return unit
+                matched_eid = self._units_by_proc_eid.get(rc.entity_id)
+                if matched_eid is not None:
+                    return matched_eid
         return self.resolve_procedure_unit(scope_id, name)
 
     def procedure_plans(self) -> tuple[ProcedurePlan, ...]:
@@ -3089,19 +3128,11 @@ class SemanticBuilder:
         if not generics:
             return None
         decls_by_key = self.scope_decls_by_key()
-        units_by_eid = {u.proc_entity_id: u for u in self._units if u.proc_entity_id is not None}
-        mod_procs_by_mod_and_name: dict[tuple[str, str], CollectedUnitRecord] = {}
-        for u in self._units:
-            if u.proc_entity_id is not None and u.is_module_procedure and u.enclosing_module_name:
-                mod_procs_by_mod_and_name.setdefault((u.enclosing_module_name, u.name), u)
-        entries_by_eid: dict[EntityID, tuple[CollectedUnitRecord, CollectedEntryRecord]] = {
-            e.proc_entity_id: (u, e) for u in self._units for e in u.entries
-        }
-        entries_by_name: dict[str, tuple[CollectedUnitRecord, CollectedEntryRecord]] = {}
-        for u in self._units:
-            for e in u.entries:
-                entries_by_name.setdefault(e.name, (u, e))
-        units_by_scope = {u.unit_scope: u for u in self._units}
+        units_by_eid = self._units_by_proc_eid
+        mod_procs_by_mod_and_name = self._mod_procs_by_mod_and_name
+        entries_by_eid = self._entries_by_eid
+        entries_by_name = self._entries_by_name
+        units_by_scope = self._units_by_scope
         candidates: list[
             tuple[str, CollectedUnitRecord | None, CollectedInterfaceProcedure | None, CollectedEntryRecord | None]
         ] = []
@@ -3895,6 +3926,19 @@ class SemanticBuilder:
         self._dependencies.clear()
         self._nodes.clear()
         self._units.clear()
+        self._units_by_scope.clear()
+        self._units_by_proc_eid.clear()
+        self._ext_proc_units_by_name.clear()
+        self._proc_units_by_parent_name.clear()
+        self._mod_procs_by_mod_and_name.clear()
+        self._entries_by_eid.clear()
+        self._entries_by_name.clear()
+        self._file_parent_parts_cache.clear()
+        self._save_stmt_records_by_scope.clear()
+        self._data_stmt_records_by_scope.clear()
+        self._common_blocks_by_scope.clear()
+        self._equivalence_groups_by_scope.clear()
+        self._cray_pointers_by_scope.clear()
         self._io_text_events_by_file = None
         self._scope_local_entities.clear()
         self._scope_use_visible.clear()

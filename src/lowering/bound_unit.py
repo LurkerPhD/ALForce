@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -112,252 +112,81 @@ def _prune_and_collapse_global_vars(items: list[CppGlobalVar]) -> list[CppGlobal
     return root
 
 
-@dataclass(frozen=True)
-class _LowerSharedState:
-    program: BoundProgram
-    arena: GuardArena
-    external_file_set: frozenset[FileID]
-    ext_structs: dict[FileID, list[CppStructDef]]
-    ext_globals: dict[FileID, list[CppGlobalVar]]
-    ext_fwd_decls: dict[FileID, list[str]]
-    ext_deps: dict[FileID, tuple[FileID, ...]]
-    file_has_module_unit: dict[FileID, bool]
-    file_header_deps: dict[FileID, set[FileID]]
-    max_common_bytes: dict[str, int]
-    common_storage_by_file: dict[FileID, list[StoragePlan]]
-    storage_by_owner_scope: dict[ScopeID, list[StoragePlan]]
-    first_owner_by_node: dict[NodeID, ScopeID]
-    omp_lib_guards_by_file: dict[FileID, list[GuardID]]
-    call_ops_by_file: dict[FileID, list[CallPlan]]
-
-
-_FORK_LOWER_CTX: tuple[EmissionContext, int, int, Mapping[Path, str], _LowerSharedState, list[tuple[FileID, set[FileID], list[NodeID]]]] | None = None
-
-
-def _read_kb_field(path: str, field_name: str) -> int | None:
-    try:
-        with open(path, encoding="ascii") as fh:
-            for line in fh:
-                if line.startswith(field_name + ":"):
-                    return int(line.split()[1])
-    except (OSError, ValueError, IndexError):
-        return None
-    return None
-
-
-def _fork_jobs_for_memory(
-    file_count: int,
-    *,
-    cpu_count: int,
-    vm_rss_kb: int | None,
-    mem_available_kb: int | None,
-    cpu_cap: int = 8,
-) -> int:
-    """Worker count whose forked copy-on-write dirtying fits in available RAM.
-
-    Measured on ARPACK-NG: every forked lowering worker dirties roughly half
-    of the parent heap (CPython refcount writes), so N workers cost about
-    ``N * 0.55 * parent_rss``.  Unknown memory figures keep the CPU cap.
-    """
-    cap = max(1, min(cpu_count, cpu_cap, file_count))
-    if vm_rss_kb is None or mem_available_kb is None:
-        return cap
-    per_worker_kb = max(int(vm_rss_kb * 0.55), 128 * 1024)
-    reserve_kb = max(4 * 1024 * 1024, mem_available_kb // 5)
-    usable_kb = max(0, mem_available_kb - reserve_kb)
-    return max(1, min(cap, usable_kb // per_worker_kb))
-
-
-def _safe_fork_lower_jobs(file_count: int, *, cpu_cap: int = 8) -> int:
-    import os
-
-    return _fork_jobs_for_memory(
-        file_count,
-        cpu_count=os.cpu_count() or 1,
-        vm_rss_kb=_read_kb_field("/proc/self/status", "VmRSS"),
-        mem_available_kb=_read_kb_field("/proc/meminfo", "MemAvailable"),
-        cpu_cap=cpu_cap,
-    )
-
-
-def _fork_lower_chunk(chunk_indices: tuple[int, int]) -> list[CppTranslationUnit]:
-    assert _FORK_LOWER_CTX is not None
-    emit_ctx, default_int_width, default_real_width, output_dirs, shared, reg_files = _FORK_LOWER_CTX
-    start_i, end_i = chunk_indices
-    return lower_bound_program(
-        emit_ctx,
-        int_width=default_int_width,
-        real_width=default_real_width,
-        output_dirs=output_dirs,
-        _shared=shared,
-        _file_subset=reg_files[start_i:end_i],
-    )
-
-
 def lower_bound_program(
     emit_ctx: EmissionContext,
     *,
     int_width: int,
     real_width: int,
     output_dirs: Mapping[Path, str],
-    _shared: _LowerSharedState | None = None,
-    _file_subset: list[tuple[FileID, set[FileID], list[NodeID]]] | None = None,
 ) -> list[CppTranslationUnit]:
     """Lower all root PROGRAM units in a sealed BoundProgram into CppTranslationUnits."""
     default_int_width = int_width
     default_real_width = real_width
-    if _shared is not None and _file_subset is not None:
-        program = _shared.program
-        arena = _shared.arena
-        external_file_set = _shared.external_file_set
-        ext_structs = _shared.ext_structs
-        ext_globals = _shared.ext_globals
-        ext_fwd_decls = _shared.ext_fwd_decls
-        ext_deps = _shared.ext_deps
-        file_has_module_unit = _shared.file_has_module_unit
-        file_header_deps = _shared.file_header_deps
-        max_common_bytes = _shared.max_common_bytes
-        common_storage_by_file = _shared.common_storage_by_file
-        storage_by_owner_scope = _shared.storage_by_owner_scope
-        first_owner_by_node = _shared.first_owner_by_node
-        omp_lib_guards_by_file = _shared.omp_lib_guards_by_file
-        call_ops_by_file = _shared.call_ops_by_file
-        units: list[CppTranslationUnit] = []
-        ordered_files = _file_subset
-    else:
-        program = emit_ctx.bound_program
-        arena = GuardArena.from_snapshot(program.guard_domain)
-        external_file_set = frozenset(program.external_file_ids)
-        by_path: dict[str, tuple[FileID, set[FileID], list[NodeID]]] = {}
-        ext_by_file: dict[FileID, list[NodeID]] = {}
-        file_has_module_unit = {}
-        for root_node in program.root_nodes():
-            fid = root_node.node_id.origin.file_id
-            r_tag = root_node.node_id.structural_path[1] if len(root_node.node_id.structural_path) > 1 else ""
-            if r_tag in ("Module", "Submodule"):
-                file_has_module_unit[fid] = True
-            if fid in external_file_set:
-                ext_by_file.setdefault(fid, []).append(root_node.node_id)
+    program = emit_ctx.bound_program
+    arena = GuardArena.from_snapshot(program.guard_domain)
+    external_file_set = frozenset(program.external_file_ids)
+    by_path: dict[str, tuple[FileID, set[FileID], list[NodeID]]] = {}
+    ext_by_file: dict[FileID, list[NodeID]] = {}
+    file_has_module_unit = {}
+    for root_node in program.root_nodes():
+        fid = root_node.node_id.origin.file_id
+        r_tag = root_node.node_id.structural_path[1] if len(root_node.node_id.structural_path) > 1 else ""
+        if r_tag in ("Module", "Submodule"):
+            file_has_module_unit[fid] = True
+        if fid in external_file_set:
+            ext_by_file.setdefault(fid, []).append(root_node.node_id)
+        else:
+            spath = program.source_path(fid)
+            if spath not in by_path:
+                by_path[spath] = (fid, {fid}, [root_node.node_id])
             else:
-                spath = program.source_path(fid)
-                if spath not in by_path:
-                    by_path[spath] = (fid, {fid}, [root_node.node_id])
-                else:
-                    _pfid, fset, rids = by_path[spath]
-                    fset.add(fid)
-                    rids.append(root_node.node_id)
-        ext_structs = {}
-        ext_globals = {}
-        ext_fwd_decls = {}
-        ext_deps = {}
-        file_header_deps = {}
-        for _eid_exp, exp_plan in program.exports:
-            f_exp = exp_plan.owner.owner_node.origin.file_id
-            file_header_deps.setdefault(f_exp, set()).update(exp_plan.header_dependencies)
+                _pfid, fset, rids = by_path[spath]
+                fset.add(fid)
+                rids.append(root_node.node_id)
+    ext_structs = {}
+    ext_globals = {}
+    ext_fwd_decls = {}
+    ext_deps = {}
+    file_header_deps: dict[FileID, set[FileID]] = {}
+    for _eid_exp, exp_plan in program.exports:
+        f_exp = exp_plan.owner.owner_node.origin.file_id
+        file_header_deps.setdefault(f_exp, set()).update(exp_plan.header_dependencies)
 
-        max_common_bytes = {}
-        common_storage_by_file = {}
-        storage_by_owner_scope = {}
-        first_owner_by_node = {}
-        for splan in program.storage:
-            storage_by_owner_scope.setdefault(splan.owner, []).append(splan)
-            first_owner_by_node.setdefault(splan.owner.owner_node, splan.owner)
-            if splan.storage_id.kind is StorageKind.COMMON:
-                common_storage_by_file.setdefault(splan.owner.file_id, []).append(splan)
-                sz = max(
-                    (int(c.value.byte_count) for c in splan.byte_size.cases if isinstance(c.value, StaticByteExtent)),
-                    default=1,
-                )
-                max_common_bytes[splan.common_block_name] = max(
-                    max_common_bytes.get(splan.common_block_name, 0),
-                    max(1, sz),
-                )
-
-        omp_lib_guards_by_file = {}
-        for bn in program.nodes:
-            if (
-                bn.syntax.source.syntax_class is SourceSyntaxClass.USESTMT
-                and source_scalar_str(bn.syntax.source, "module_name", "").strip().lower() == "omp_lib"
-            ):
-                omp_lib_guards_by_file.setdefault(bn.node_id.origin.file_id, []).append(bn.source_guard)
-
-        call_ops_by_file = {}
-        for plan_id, operation in program.operations:
-            if isinstance(operation, CallPlan) and isinstance(plan_id.owner, OperationID):
-                call_ops_by_file.setdefault(plan_id.owner.node_id.origin.file_id, []).append(operation)
-
-        units = []
-        ext_files: list[tuple[FileID, set[FileID], list[NodeID]]] = [
-            (fid, {fid}, rids) for fid, rids in ext_by_file.items()
-        ]
-        reg_files: list[tuple[FileID, set[FileID], list[NodeID]]] = list(by_path.values())
-        shared = _LowerSharedState(
-            program=program,
-            arena=arena,
-            external_file_set=external_file_set,
-            ext_structs=ext_structs,
-            ext_globals=ext_globals,
-            ext_fwd_decls=ext_fwd_decls,
-            ext_deps=ext_deps,
-            file_has_module_unit=file_has_module_unit,
-            file_header_deps=file_header_deps,
-            max_common_bytes=max_common_bytes,
-            common_storage_by_file=common_storage_by_file,
-            storage_by_owner_scope=storage_by_owner_scope,
-            first_owner_by_node=first_owner_by_node,
-            omp_lib_guards_by_file=omp_lib_guards_by_file,
-            call_ops_by_file=call_ops_by_file,
-        )
-        if ext_files:
-            lower_bound_program(
-                emit_ctx,
-                int_width=default_int_width,
-                real_width=default_real_width,
-                output_dirs=output_dirs,
-                _shared=shared,
-                _file_subset=ext_files,
+    max_common_bytes: dict[str, int] = {}
+    common_storage_by_file: dict[FileID, list[StoragePlan]] = {}
+    storage_by_owner_scope: dict[ScopeID, list[StoragePlan]] = {}
+    first_owner_by_node: dict[NodeID, ScopeID] = {}
+    for splan in program.storage:
+        storage_by_owner_scope.setdefault(splan.owner, []).append(splan)
+        first_owner_by_node.setdefault(splan.owner.owner_node, splan.owner)
+        if splan.storage_id.kind is StorageKind.COMMON:
+            common_storage_by_file.setdefault(splan.owner.file_id, []).append(splan)
+            sz = max(
+                (int(c.value.byte_count) for c in splan.byte_size.cases if isinstance(c.value, StaticByteExtent)),
+                default=1,
             )
-        import gc
-        import multiprocessing
-        import os
-        import threading
+            max_common_bytes[splan.common_block_name] = max(
+                max_common_bytes.get(splan.common_block_name, 0),
+                max(1, sz),
+            )
 
+    omp_lib_guards_by_file: dict[FileID, list[GuardID]] = {}
+    for bn in program.nodes:
         if (
-            len(reg_files) >= 16
-            and threading.active_count() == 1
-            and "fork" in multiprocessing.get_all_start_methods()
+            bn.syntax.source.syntax_class is SourceSyntaxClass.USESTMT
+            and source_scalar_str(bn.syntax.source, "module_name", "").strip().lower() == "omp_lib"
         ):
-            jobs = _safe_fork_lower_jobs(len(reg_files))
-            if jobs > 1:
-                step = (len(reg_files) + jobs - 1) // jobs
-                chunks = [
-                    (i, min(i + step, len(reg_files)))
-                    for i in range(0, len(reg_files), step)
-                ]
-                global _FORK_LOWER_CTX
-                _FORK_LOWER_CTX = (
-                    emit_ctx,
-                    default_int_width,
-                    default_real_width,
-                    output_dirs,
-                    shared,
-                    reg_files,
-                )
-                try:
-                    gc.freeze()
-                    mp_ctx = multiprocessing.get_context("fork")
-                    with mp_ctx.Pool(processes=jobs) as pool:
-                        for chunk_units in pool.map(_fork_lower_chunk, chunks):
-                            units.extend(chunk_units)
-                    for _fid, _fset, rids in reg_files:
-                        emit_ctx.emitted_nodes.update(rids)
-                    return units
-                except (OSError, EOFError, BrokenPipeError, ValueError):
-                    units.clear()
-                finally:
-                    gc.unfreeze()
-                    _FORK_LOWER_CTX = None
-        ordered_files = reg_files
+            omp_lib_guards_by_file.setdefault(bn.node_id.origin.file_id, []).append(bn.source_guard)
+
+    call_ops_by_file: dict[FileID, list[CallPlan]] = {}
+    for plan_id, operation in program.operations:
+        if isinstance(operation, CallPlan) and isinstance(plan_id.owner, OperationID):
+            call_ops_by_file.setdefault(plan_id.owner.node_id.origin.file_id, []).append(operation)
+
+    units: list[CppTranslationUnit] = []
+    ordered_files: list[tuple[FileID, set[FileID], list[NodeID]]] = [
+        (fid, {fid}, rids) for fid, rids in ext_by_file.items()
+    ] + list(by_path.values())
     for file_id, tu_file_ids, root_ids in ordered_files:
         is_ext_file = file_id in external_file_set
         fopts = program.compile_options_or_none(file_id)

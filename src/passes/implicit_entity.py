@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import Any
 
 from src.ast_nodes import NodeType
 from src.hir.guards import GuardArena, Proof
@@ -24,7 +25,7 @@ from src.hir.semantic_builder import (
     source_substring_parts,
     unwrap_percent_val_node,
 )
-from src.hir.semantic_values import EntityID, EntityKind, GuardID, NodeID
+from src.hir.semantic_values import EntityID, EntityKind, GuardID, NodeID, ScopeID
 from src.hir.source_model import (
     SourceActual,
     SourceChild,
@@ -1017,6 +1018,15 @@ class ImplicitEntityPass(Pass):
 
         arena: GuardArena = builder.guard_arena()
 
+        stmt_funcs_all = builder.stmt_funcs()
+        stmt_func_by_scope_node: dict[tuple[ScopeID, NodeID], Any] = {}
+        stmt_funcs_by_scope: dict[ScopeID, list[Any]] = {}
+        stmt_func_by_scope_name: dict[tuple[ScopeID, str], Any] = {}
+        for sf in stmt_funcs_all:
+            stmt_func_by_scope_node.setdefault((sf.scope_id, sf.stmt_node_id), sf)
+            stmt_funcs_by_scope.setdefault(sf.scope_id, []).append(sf)
+            stmt_func_by_scope_name.setdefault((sf.scope_id, sf.name), sf)
+
         ordered_units = sorted(
             builder.solve_unit_order(),
             key=lambda u: 1 if (u.is_internal_procedure or u.is_module_procedure) else 0,
@@ -1040,8 +1050,7 @@ class ImplicitEntityPass(Pass):
                         )
             for phase, child_id in iter_unit_body_nodes(builder, unit_node):
                 child = builder.source_node(child_id)
-                stmt_func = next((sf for sf in builder.stmt_funcs()
-                                  if sf.scope_id == unit.unit_scope and sf.stmt_node_id == child_id), None)
+                stmt_func = stmt_func_by_scope_node.get((unit.unit_scope, child_id))
                 if stmt_func is not None:
                     designators.append((child_id, stmt_func.name))
                     _collect_designators_in_node(
@@ -1134,7 +1143,7 @@ class ImplicitEntityPass(Pass):
             for srec in builder.save_stmt_records_in_scope(unit.unit_scope):
                 for vn in srec.var_names:
                     designators.append((srec.node_id, vn))
-            stmt_func_names = {sf.name for sf in builder.stmt_funcs() if sf.scope_id == unit.unit_scope}
+            stmt_func_names = {sf.name for sf in stmt_funcs_by_scope.get(unit.unit_scope, ())}
             function_call_names: set[str] = set()
             external_call_names: set[str] = set()
             # Discover calls independently of the designator walk: statement
@@ -1549,8 +1558,8 @@ class ImplicitEntityPass(Pass):
                 else:
                     decl_pos = next_pos_by_decl.get(desig_id, 0)
                     next_pos_by_decl[desig_id] = decl_pos + 1
-                    stmt_entity = next((sf.entity_id for sf in builder.stmt_funcs()
-                                        if sf.scope_id == unit.unit_scope and sf.name == key_name), None)
+                    _sf_match = stmt_func_by_scope_name.get((unit.unit_scope, key_name))
+                    stmt_entity = _sf_match.entity_id if _sf_match is not None else None
                     entity_id = stmt_entity or EntityID(
                         kind=EntityKind.DATA, scope=unit.unit_scope,
                         declaration_node=desig_id, item_position=decl_pos)
@@ -1639,9 +1648,7 @@ class ImplicitEntityPass(Pass):
             # Statement-function dummy names have local identities but inherit
             # the type of the same name in the enclosing scoping unit.
             outer_decls = builder.decl_arms_for_scope(unit.unit_scope)
-            for sf in builder.stmt_funcs():
-                if sf.scope_id != unit.unit_scope:
-                    continue
+            for sf in stmt_funcs_by_scope.get(unit.unit_scope, ()):
                 for dummy_name, dummy_id, dummy_entity in zip(
                         sf.dummy_names, sf.dummy_node_ids, sf.dummy_entities):
                     inherited = [arm for arm in outer_decls.get(dummy_name, ())

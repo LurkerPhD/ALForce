@@ -96,6 +96,7 @@ from src.hir.source_model import (
     SourceConditionalEndEvent,
     SourceDummyArgument,
     SourceField,
+    SourceFieldName,
     SourceFieldValueChoice,
     SourceForm,
     SourceMacroDefineEvent,
@@ -503,12 +504,14 @@ def source_actual_variants(node: SourceNode, arena: GuardArena, domain: GuardID,
 
 _NO_SOURCE_VALUE = NoSourceValue()
 _NO_SHAPE = NoShape()
+_STR_TO_FIELD_NAME: dict[str, SourceFieldName] = {m.value: m for m in SourceFieldName}
 
 
 def source_field(node: SourceNode, field_name: str) -> tuple[SourceSyntaxValue, ...]:
     """Return the items sequence for a named field on a SourceNode."""
     str_match: tuple[SourceSyntaxValue, ...] | None = None
     name_match: tuple[SourceSyntaxValue, ...] | None = None
+    target_enum = _STR_TO_FIELD_NAME.get(field_name)
     for fld in node.fields:
         fk = fld.field_key
         if fk:
@@ -517,7 +520,7 @@ def source_field(node: SourceNode, field_name: str) -> tuple[SourceSyntaxValue, 
                 return fld.items
             if str_match is None and type(last) is not str and str(last) == field_name:
                 str_match = fld.items
-        if name_match is None and fld.name.value == field_name:
+        if name_match is None and fld.name is target_enum:
             name_match = fld.items
     if str_match is not None:
         return str_match

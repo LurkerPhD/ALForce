@@ -92,3 +92,22 @@ def test_cross_file_proc_actual_uses_header_without_local_void_decl(tmp_path: Pa
     caller_cpp = str(emitter.emit_translation_unit(caller_tu))
     assert '#include "def_mod.h"' in caller_cpp
     assert "void bar_();" not in caller_cpp
+
+
+def test_common_char_array_elem_internal_write_has_no_ptr_deref(tmp_path: Path) -> None:
+    src = tmp_path / "common_char_io.f"
+    src.write_text(
+        "      SUBROUTINE S()\n"
+        "      CHARACTER*80 DSNAMES(21)\n"
+        "      COMMON /BLK/ DSNAMES\n"
+        "      WRITE(DSNAMES(13), '(I2)') 13\n"
+        "      END\n",
+        encoding="utf-8",
+    )
+
+    ctx, res, _ = _run_bound_pipeline(src)
+
+    assert res.ok, res.diagnostics.errors()
+    text = _cpp_text(ctx)
+    assert "f2c::sprintf(dsnames(13)" in text
+    assert "._ptr" not in text

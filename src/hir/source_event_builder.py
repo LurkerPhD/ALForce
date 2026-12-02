@@ -18,9 +18,9 @@ from src.hir.source_epochs import SourceMacroEnvironmentIndex
 from src.hir.source_normalization import (
     FixedFormNormalizerState, FreeFormNormalizerState,
     MappedFixedLogicalLine, MappedFreeLogicalLine, _is_cpp_directive, _is_fixed_format,
-    _expand_fixed_form_tabs, _strip_inline_comment,
+    _expand_fixed_form_tabs, _is_inside_hollerith, _is_inside_string, _strip_inline_comment,
 )
-from src.lexer.lexer import FortranLexer, TokenKind
+from src.lexer.lexer import FortranLexer, TokenKind, is_omp_directive
 from src.hir.source_model import (
     ArmID,
     ConditionalArmKind,
@@ -1901,9 +1901,134 @@ def _normalize_expanded_source_items(
             prefix = remaining if remaining.text else None
         return replace(state, normalizer=reset, pending_prefix=prefix), emitted
 
+    first_fixed_cont_cache: dict[tuple[int, int, str], bool | None] = {}
+    first_fixed_cont_seqs: dict[int, tuple[_NormalizationInputItem, ...]] = {}
+
+    def _scan_first_fixed_continues(
+        seq: tuple[_NormalizationInputItem, ...], start_pos: int, fc_mode: str,
+    ) -> bool | None:
+        key = (id(seq), start_pos, fc_mode)
+        if key in first_fixed_cont_cache:
+            return first_fixed_cont_cache[key]
+        first_fixed_cont_seqs[id(seq)] = seq
+        idx = start_pos
+        n_seq = len(seq)
+        res: bool | None = None
+        while idx < n_seq:
+            cur_item = seq[idx]
+            if isinstance(cur_item, _IncludeBoundary):
+                res = True
+                break
+            if isinstance(cur_item, SourceChoice):
+                arm_results = [
+                    _scan_first_fixed_continues(
+                        cast(tuple[_NormalizationInputItem, ...], alt.items), 0, fc_mode)
+                    for alt in cur_item.alternatives
+                ]
+                if any(r is True for r in arm_results):
+                    res = True
+                    break
+                is_partial = arena.implies(arena.true(), cur_item.source_guard) is not Proof.YES
+                if not is_partial and all(r is False for r in arm_results):
+                    res = False
+                    break
+                idx += 1
+                continue
+            if not isinstance(cur_item, SourceToken):
+                idx += 1
+                continue
+            # Scan physical lines within this contiguous SourceToken run.
+            line_chunks: list[str] = []
+            decided: bool | None = None
+            while idx < n_seq and isinstance(seq[idx], SourceToken):
+                sp = cast(SourceToken, seq[idx]).spelling
+                if "\n" not in sp and "\r" not in sp:
+                    line_chunks.append(sp)
+                    idx += 1
+                    continue
+                for frag in sp.splitlines(keepends=True):
+                    line_chunks.append(frag)
+                    if frag.endswith(("\n", "\r")):
+                        raw_line = "".join(line_chunks).rstrip("\r\n")
+                        line_chunks.clear()
+                        if (_is_cpp_directive(raw_line)
+                                or _SOURCE_FORM_DIRECTIVE.fullmatch(raw_line) is not None):
+                            decided = False
+                            break
+                        if raw_line.strip() == "":
+                            continue
+                        if raw_line[0] in "Cc*!" and not is_omp_directive(raw_line):
+                            continue
+                        expanded = _expand_fixed_form_tabs(raw_line, fc_mode)
+                        decided = len(expanded) >= 6 and expanded[5] not in (" ", "0", "\t")
+                        break
+                if decided is not None:
+                    break
+                idx += 1
+            if decided is not None:
+                res = decided
+                break
+            if line_chunks:
+                # Physical line spans into a following choice/include boundary.
+                res = True
+                break
+        first_fixed_cont_cache[key] = res
+        return res
+
+    def _first_fixed_line_continues_at(
+        seq: tuple[_NormalizationInputItem, ...], start_pos: int, fc_mode: str,
+        following_continues: bool = False,
+    ) -> bool:
+        scanned = _scan_first_fixed_continues(seq, start_pos, fc_mode)
+        return scanned if scanned is not None else following_continues
+
+    def _pending_fixed_is_complete(
+        cursor: _NormalizationCursor, seq: tuple[_NormalizationInputItem, ...],
+        start_pos: int, following_continues: bool,
+    ) -> bool:
+        normalizer = cursor.normalizer
+        if (not isinstance(normalizer, FixedFormNormalizerState)
+                or cursor.physical_line
+                or cursor.physical_fragment
+                or not normalizer.pending_lines):
+            return False
+        flushed = normalizer._flush_pending()
+        if flushed:
+            last_text = flushed[-1].text.rstrip("\r\n")
+            if _is_inside_string(last_text) or _is_inside_hollerith(last_text):
+                return False
+        return not _first_fixed_line_continues_at(
+            seq, start_pos, normalizer.fc, following_continues)
+
+    def _flush_complete_fixed(
+        cursor: _NormalizationCursor,
+    ) -> tuple[_NormalizationCursor, tuple[SourceItem, ...]]:
+        normalizer = cursor.normalizer
+        assert isinstance(normalizer, FixedFormNormalizerState)
+        lines: tuple[MappedFixedLogicalLine | MappedFreeLogicalLine, ...] = (
+            *normalizer.completed_lines, *normalizer._flush_pending())
+        prefix = cursor.pending_prefix
+        if prefix is not None and lines:
+            first_l, *rest_l = lines
+            lines = (
+                MappedFreeLogicalLine(
+                    prefix.text + first_l.text,
+                    (*prefix.character_sources, *first_l.character_sources)),
+                *rest_l,
+            )
+            prefix = None
+        emitted = tuple(it for line in lines for it in line_items(line))
+        reset = replace(
+            normalizer,
+            pending_lines=(),
+            completed_lines=(),
+            continuation_prefix_emitted=False,
+        )
+        return replace(cursor, normalizer=reset, pending_prefix=prefix), emitted
+
     def normalize_sequence(
         sequence: tuple[_NormalizationInputItem, ...], state: _NormalizationState,
-        following_width: int = 0,
+        following_width: int = 0, following_continues: bool = False,
     ) -> tuple[tuple[SourceItem, ...], _NormalizationState]:
         output: list[SourceItem] = []
         has_choice = any(isinstance(it, SourceChoice) for it in sequence)
@@ -2010,6 +2135,39 @@ def _normalize_expanded_source_items(
                 output.append(item)
                 position += 1
                 continue
+            def _pre_flush_state(
+                cur_state: _NormalizationState,
+            ) -> tuple[_NormalizationState, tuple[SourceItem, ...]]:
+                if isinstance(cur_state, _NormalizationCursor):
+                    if _pending_fixed_is_complete(
+                        cur_state, sequence, position, following_continues,
+                    ):
+                        return _flush_complete_fixed(cur_state)
+                    return cur_state, ()
+                flushed_branches: list[_NormalizationBranch] = []
+                flushed_outputs: list[tuple[SourceItem, ...]] = []
+                changed = False
+                for br in cur_state.alternatives:
+                    next_br_state, br_out = _pre_flush_state(br.state)
+                    if next_br_state is not br.state or br_out:
+                        changed = True
+                    flushed_branches.append(
+                        _NormalizationBranch(br.arm_id, br.guard, next_br_state))
+                    flushed_outputs.append(br_out)
+                if not changed:
+                    return cur_state, ()
+                factored = factor_branch_outputs(
+                    tuple(flushed_branches),
+                    tuple(flushed_outputs),
+                    cur_state.continuation_key,
+                    arena.or_(*(br.guard for br in flushed_branches)),
+                )
+                return collapse(cur_state.continuation_key, tuple(flushed_branches)), factored
+
+            is_partial_choice = arena.implies(arena.true(), item.source_guard) is not Proof.YES
+            if is_partial_choice:
+                state, pre_flushed = _pre_flush_state(state)
+                output.extend(pre_flushed)
             remaining_width = widths[position]
             state, partial_output = factor_partial_boundary(state, remaining_width)
             output.extend(partial_output)
@@ -2018,9 +2176,12 @@ def _normalize_expanded_source_items(
             if isinstance(state, _ForkedNormalizationCursor):
                 branch_outputs: list[tuple[SourceItem, ...]] = []
                 branches: list[_NormalizationBranch] = []
+                after_continues = _first_fixed_line_continues_at(
+                    sequence, position + 1, fc, following_continues)
                 for branch in state.alternatives:
                     child_items, child_state = normalize_sequence(
-                        (item,), branch.state, widths[position + 1])
+                        (item,), branch.state, widths[position + 1],
+                        after_continues)
                     branch_outputs.append(child_items)
                     branches.append(_NormalizationBranch(
                         branch.arm_id, branch.guard, child_state))
@@ -2033,6 +2194,14 @@ def _normalize_expanded_source_items(
                 continue
 
             entry_state = state
+            arm_fc = (
+                state.normalizer.fc
+                if isinstance(state, _NormalizationCursor)
+                and isinstance(state.normalizer, FixedFormNormalizerState)
+                else fc
+            )
+            after_continues = _first_fixed_line_continues_at(
+                sequence, position + 1, arm_fc, following_continues)
             alternatives: list[SourceAlternative] = []
             branches = []
             for alternative in item.alternatives:
@@ -2040,7 +2209,13 @@ def _normalize_expanded_source_items(
                 branch_state = fork(state, alternative.guard)
                 branch_items, branch_state = normalize_sequence(
                     cast(tuple[_NormalizationInputItem, ...],
-                         alternative.items), branch_state, widths[position + 1])
+                         alternative.items), branch_state, widths[position + 1],
+                    after_continues)
+                if is_partial_choice and isinstance(branch_state, _NormalizationCursor) and _pending_fixed_is_complete(
+                    branch_state, sequence, position + 1, following_continues,
+                ):
+                    branch_state, arm_flushed = _flush_complete_fixed(branch_state)
+                    branch_items = (*branch_items, *arm_flushed)
                 alternatives.append(SourceAlternative(
                     alternative.arm_id, branch_guard, branch_items))
                 branches.append(_NormalizationBranch(

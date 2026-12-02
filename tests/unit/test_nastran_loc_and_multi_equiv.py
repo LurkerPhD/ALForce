@@ -111,3 +111,32 @@ def test_common_char_array_elem_internal_write_has_no_ptr_deref(tmp_path: Path) 
     text = _cpp_text(ctx)
     assert "f2c::sprintf(dsnames(13)" in text
     assert "._ptr" not in text
+
+
+def test_hoisted_save_explicit_shape_arrays_construct_with_bounds(tmp_path: Path) -> None:
+    src = tmp_path / "hoist_arr.f"
+    src.write_text(
+        "      SUBROUTINE SUB(K)\n"
+        "      INTEGER K, X, CARD1(80), B(0:5)\n"
+        "      SAVE X, CARD1, B\n"
+        "      CARD1(1) = K\n"
+        "      B(0) = K\n"
+        "      X = K\n"
+        "      RETURN\n"
+        "      ENTRY ENT(K)\n"
+        "      K = CARD1(1) + B(0) + X\n"
+        "      RETURN\n"
+        "      END\n",
+        encoding="utf-8",
+    )
+
+    ctx, res, _ = _run_bound_pipeline(src)
+
+    assert res.ok, res.diagnostics.errors()
+    text = _cpp_text(ctx)
+    assert "static f2c::array<f2c_i4> _f2c_save_sub__card1(80);" in text
+    assert (
+        "static f2c::array<f2c_i4> _f2c_save_sub__b(std::array<int, 1>{6}, std::array<int, 1>{0});"
+        in text
+    )
+    assert "static f2c_i4 _f2c_save_sub__x = {};" in text

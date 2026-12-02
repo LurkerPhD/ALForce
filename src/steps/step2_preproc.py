@@ -144,11 +144,13 @@ def run_preproc(
 
     manifest = read_json(work_dir, "manifest.json")
     manifest_files = manifest["files"]
+    resolved_inc = list(include_dirs or [])
     preproc: Dict[str, Any] = {
         "step": "preproc",
+        "include_dirs": resolved_inc,
+        "fc": fc,
         "files": [],
     }
-    resolved_inc = list(include_dirs or [])
     models: Dict[str, Tuple[Any, Any]] = {}
 
     for finfo in manifest_files:

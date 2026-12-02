@@ -104,7 +104,11 @@ class PassContext:
     _lower_errors: List[tuple] = field(default_factory=list)
 
     def _purge_ast_after_hir_conversion(self) -> None:
-        """Mark the Phase 1 -> Phase 2 input purge boundary."""
+        """Release Phase 1 SourceProgram inputs at the Phase 1 -> Phase 2 gate."""
+        self.source_program = None
+        self.source_programs.clear()
+        self._live_source_programs.clear()
+        self._prevalidated_source_programs.clear()
 
     @classmethod
     def from_config(cls, config: dict) -> 'PassContext':

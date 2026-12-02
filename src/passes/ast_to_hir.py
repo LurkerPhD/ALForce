@@ -240,6 +240,7 @@ class FortranASTToHIRPass(Pass):
 
         ctx.source_programs = decoded_programs
         ctx.source_program = decoded_programs[0] if decoded_programs else None
+        ctx._live_source_programs.clear()
         ctx.source_file_paths = source_file_paths
         ctx.source_file_flag_ids = file_flag_ids
         ctx.source_flag_ids_by_path = flag_ids_by_path

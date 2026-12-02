@@ -1427,7 +1427,8 @@ def run_parse(
         results = []
         try:
             mp_ctx = multiprocessing.get_context(start_method)
-            with mp_ctx.Pool(processes=effective_jobs, maxtasksperchild=64) as pool:
+            mtpc = None if use_fork else 64
+            with mp_ctx.Pool(processes=effective_jobs, maxtasksperchild=mtpc) as pool:
                 for f, (res, prog) in zip(
                     files,
                     pool.imap(_parse_file_pool_worker, _task_iter(), chunksize=chunksize),

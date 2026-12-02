@@ -732,18 +732,29 @@ class FixedFormNormalizerState:
 
     def feed(self, tokens: Tuple[SourceToken, ...]) -> FixedFormNormalizerState:
         text = "".join(token.spelling for token in tokens)
-        if not _is_cpp_directive(text.rstrip("\r\n")):
+        raw = text.rstrip("\r\n")
+        if _is_cpp_directive(raw):
+            flushed = self._flush_pending()
+            source_map = tuple(token for token in tokens
+                               for _character in token.spelling)
+            directive = MappedFixedLogicalLine(text, source_map)
             return FixedFormNormalizerState(
-                self.guard, self.fc, self.fpp,
-                (*self.pending_lines, tokens), self.completed_lines,
-                self.continuation_prefix_emitted)
-        flushed = self._flush_pending()
-        source_map = tuple(token for token in tokens
-                           for _character in token.spelling)
-        directive = MappedFixedLogicalLine(text, source_map)
+                self.guard, self.fc, self.fpp, (),
+                (*self.completed_lines, *flushed, directive))
+        if len(self.pending_lines) >= 8 and raw.strip():
+            is_omp = is_omp_directive(raw)
+            is_comment = (raw[0] in "Cc*!" or raw.lstrip().startswith("!")) and not is_omp
+            if not is_comment:
+                exp = _expand_fixed_form_tabs(raw, self.fc)
+                if len(exp) < 6 or exp[5] in (" ", "0"):
+                    flushed = self._flush_pending()
+                    return FixedFormNormalizerState(
+                        self.guard, self.fc, self.fpp,
+                        (tokens,), (*self.completed_lines, *flushed), False)
         return FixedFormNormalizerState(
-            self.guard, self.fc, self.fpp, (),
-            (*self.completed_lines, *flushed, directive))
+            self.guard, self.fc, self.fpp,
+            (*self.pending_lines, tokens), self.completed_lines,
+            self.continuation_prefix_emitted)
 
     def finish(self) -> FixedFormNormalizationResult:
         return FixedFormNormalizationResult(

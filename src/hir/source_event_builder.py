@@ -2179,17 +2179,20 @@ def _normalize_expanded_source_items(
                 after_continues = _first_fixed_line_continues_at(
                     sequence, position + 1, fc, following_continues)
                 for branch in state.alternatives:
+                    if arena.satisfiable(branch.guard) is Proof.NO:
+                        continue
                     child_items, child_state = normalize_sequence(
                         (item,), branch.state, widths[position + 1],
                         after_continues)
                     branch_outputs.append(child_items)
                     branches.append(_NormalizationBranch(
                         branch.arm_id, branch.guard, child_state))
-                output.extend(factor_branch_outputs(
-                    tuple(branches), tuple(branch_outputs),
-                    state.continuation_key,
-                    arena.or_(*(branch.guard for branch in branches))))
-                state = collapse(state.continuation_key, tuple(branches))
+                if branches:
+                    output.extend(factor_branch_outputs(
+                        tuple(branches), tuple(branch_outputs),
+                        state.continuation_key,
+                        arena.or_(*(branch.guard for branch in branches))))
+                    state = collapse(state.continuation_key, tuple(branches))
                 position += 1
                 continue
 
@@ -2206,6 +2209,8 @@ def _normalize_expanded_source_items(
             branches = []
             for alternative in item.alternatives:
                 branch_guard = arena.and_(state.guard, alternative.guard)
+                if state.guard != arena.true() and arena.satisfiable(branch_guard) is Proof.NO:
+                    continue
                 branch_state = fork(state, alternative.guard)
                 branch_items, branch_state = normalize_sequence(
                     cast(tuple[_NormalizationInputItem, ...],
@@ -2220,6 +2225,9 @@ def _normalize_expanded_source_items(
                     alternative.arm_id, branch_guard, branch_items))
                 branches.append(_NormalizationBranch(
                     alternative.arm_id, branch_guard, branch_state))
+            if not branches:
+                position += 1
+                continue
             state = collapse(item.continuation_key, tuple(branches))
             if isinstance(state, _NormalizationCursor) and (
                 state_signature(state) == state_signature(entry_state)

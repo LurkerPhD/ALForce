@@ -271,6 +271,7 @@ def lower_bound_program(
                 _shared=shared,
                 _file_subset=ext_files,
             )
+        import gc
         import multiprocessing
         import os
         import threading
@@ -297,6 +298,8 @@ def lower_bound_program(
                     reg_files,
                 )
                 try:
+                    gc.collect()
+                    gc.freeze()
                     mp_ctx = multiprocessing.get_context("fork")
                     with mp_ctx.Pool(processes=jobs) as pool:
                         for chunk_units in pool.map(_fork_lower_chunk, chunks):
@@ -307,6 +310,7 @@ def lower_bound_program(
                 except (OSError, EOFError, BrokenPipeError, ValueError):
                     units.clear()
                 finally:
+                    gc.unfreeze()
                     _FORK_LOWER_CTX = None
         ordered_files = reg_files
     for file_id, tu_file_ids, root_ids in ordered_files:

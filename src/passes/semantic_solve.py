@@ -2519,6 +2519,8 @@ class SemanticSolvePass(Pass):
                 sf.scope_id == scope_id and sf.name == low_fn for sf in builder.stmt_funcs()
             ):
                 for _kw, aid in actuals:
+                    if _is_proc_designator_actual(aid, scope_id, guard, local_types):
+                        continue
                     if solve_expr_fact(aid, scope_id, local_types) is None:
                         return None
                 dt_expr = DerivedTypeExpr(
@@ -2583,6 +2585,8 @@ class SemanticSolvePass(Pass):
                                        "statement function cannot be passed as an actual argument",
                                        node_id=actual_id)
                             return None
+                        if stmt_func is None and _is_proc_designator_actual(actual_id, scope_id, guard, local_types):
+                            continue
                         actual_fact = solve_expr_fact(actual_id, scope_id, local_types)
                         if actual_fact is None:
                             return None
@@ -3094,7 +3098,10 @@ class SemanticSolvePass(Pass):
                 local_type_map = ({name: value[0] for name, value in local_types.items()}
                                   if local_types is not None else None)
                 for _kw, argument_id in actuals:
-                    if argument_id == red_op_nid:
+                    if argument_id == red_op_nid or (
+                        fn_name == "C_FUNLOC"
+                        and _is_proc_designator_actual(argument_id, scope_id, guard, local_types)
+                    ):
                         continue
                     argument = solve_expr_fact(argument_id, scope_id, local_types)
                     if argument is None:
@@ -3155,7 +3162,10 @@ class SemanticSolvePass(Pass):
                     fact_overrides = states[0][1]
             arg_facts: list[tuple[str | None, NodeID, IntrinsicTypeExpr, int]] = []
             for kw, aid in actuals:
-                if aid == red_op_nid:
+                if aid == red_op_nid or (
+                    fn_name == "C_FUNLOC"
+                    and _is_proc_designator_actual(aid, scope_id, guard, local_types)
+                ):
                     continue
                 af = (fact_overrides or {}).get(aid) or solve_expr_fact(aid, scope_id, local_types)
                 if af is None:

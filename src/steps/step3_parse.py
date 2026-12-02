@@ -1405,7 +1405,18 @@ def run_parse(
         # overhead and IPC bundle/dag pickling.
         import multiprocessing
         import threading
-        chunksize = max(1, min(32, len(files) // (jobs * 4)))
+        use_fork = (
+            not live_models
+            and threading.active_count() == 1
+            and "fork" in multiprocessing.get_all_start_methods()
+        )
+        start_method = "fork" if use_fork else "forkserver"
+        effective_jobs = (
+            min(jobs, max(1, (len(files) + 11) // 12))
+            if use_fork
+            else jobs
+        )
+        chunksize = max(1, min(32, len(files) // (effective_jobs * 4)))
 
         def _task_iter() -> Any:
             for f in files:
@@ -1414,15 +1425,9 @@ def run_parse(
                 yield (f, bd, default_inc, default_fc)
 
         results = []
-        use_fork = (
-            not live_models
-            and threading.active_count() == 1
-            and "fork" in multiprocessing.get_all_start_methods()
-        )
-        start_method = "fork" if use_fork else "forkserver"
         try:
             mp_ctx = multiprocessing.get_context(start_method)
-            with mp_ctx.Pool(processes=jobs, maxtasksperchild=64) as pool:
+            with mp_ctx.Pool(processes=effective_jobs, maxtasksperchild=64) as pool:
                 for f, (res, prog) in zip(
                     files,
                     pool.imap(_parse_file_pool_worker, _task_iter(), chunksize=chunksize),

@@ -7,18 +7,30 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, Generic, TypeAlias, TypeVar
 
 
+_HASH_UNSET: Any = object()
+
+
 class _CachedHash:
     """Immutable slot-backed cached hash for frozen identity dataclasses."""
 
     __slots__ = ("_h",)
     if TYPE_CHECKING:
-        _h: int | None
+        _h: Any
 
     def __hash__(self) -> int:
         h = self._h
+        if h is _HASH_UNSET:
+            try:
+                h = self._compute_hash()
+            except TypeError:
+                h = None
+            object.__setattr__(self, "_h", h)
         if h is None:
             raise TypeError(f"unhashable type: {type(self).__name__!r}")
         return h
+
+    def _compute_hash(self) -> int:
+        raise NotImplementedError
 
     def __deepcopy__(self, _memo: Any) -> Any:
         return self
@@ -184,14 +196,10 @@ class SourceSpan(_CachedHash):
     __hash__ = _CachedHash.__hash__
 
     def __post_init__(self) -> None:
-        try:
-            object.__setattr__(
-                self,
-                "_h",
-                hash((self.start_line, self.start_column, self.end_line, self.end_column)),
-            )
-        except TypeError:
-            object.__setattr__(self, "_h", None)
+        object.__setattr__(self, "_h", _HASH_UNSET)
+
+    def _compute_hash(self) -> int:
+        return hash((self.start_line, self.start_column, self.end_line, self.end_column))
 
     def __reduce__(self) -> tuple[type[SourceSpan], tuple[Any, ...]]:
         return (
@@ -208,11 +216,10 @@ class OriginID(_CachedHash):
     __hash__ = _CachedHash.__hash__
 
     def __post_init__(self) -> None:
-        try:
-            object.__setattr__(
-                self, "_h", hash((self.file_id, self.source_span, self.expansion_id)))
-        except TypeError:
-            object.__setattr__(self, "_h", None)
+        object.__setattr__(self, "_h", _HASH_UNSET)
+
+    def _compute_hash(self) -> int:
+        return hash((self.file_id, self.source_span, self.expansion_id))
 
     def __reduce__(self) -> tuple[type[OriginID], tuple[Any, ...]]:
         return (type(self), (self.file_id, self.source_span, self.expansion_id))

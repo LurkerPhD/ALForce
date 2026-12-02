@@ -674,6 +674,35 @@ _LINE_TOKENS_CACHE: dict[
     dict[FileID, tuple[list[int], dict[int, list[Any]]]],
 ] = {}
 
+_STRIPPED_LINE_TOKENS_CACHE: dict[
+    tuple[int, Any],
+    dict[tuple[FileID, int], list[tuple[int, int, str]]],
+] = {}
+
+
+def _get_stripped_line_tokens(
+    builder: SemanticBuilder,
+    fid: FileID,
+    line_no: int,
+) -> list[tuple[int, int, str]]:
+    key = (id(builder), builder.compilation_id)
+    scache = _STRIPPED_LINE_TOKENS_CACHE.get(key)
+    if scache is None:
+        if len(_STRIPPED_LINE_TOKENS_CACHE) >= 8:
+            _STRIPPED_LINE_TOKENS_CACHE.clear()
+        scache = {}
+        _STRIPPED_LINE_TOKENS_CACHE[key] = scache
+    lkey = (fid, line_no)
+    cached = scache.get(lkey)
+    if cached is None:
+        _sorted_l, lmap = _get_file_line_tokens(builder, fid)
+        cached = [
+            (tok.origin.source_span.start_column, tok.origin.source_span.end_column, tok.spelling.strip())
+            for tok in lmap.get(line_no, ())
+        ]
+        scache[lkey] = cached
+    return cached
+
 
 def _get_file_line_tokens(
     builder: SemanticBuilder,
@@ -2208,11 +2237,7 @@ class DeclarationCollectPass(Pass):
                     merged_items: list[tuple[SourceChild, str]] = []
 
                     def _line_tokens(fid: FileID, line_no: int) -> list[tuple[int, int, str]]:
-                        _sorted_l, lmap = _get_file_line_tokens(builder, fid)
-                        return [
-                            (tok.origin.source_span.start_column, tok.origin.source_span.end_column, tok.spelling.strip())
-                            for tok in lmap.get(line_no, ())
-                        ]
+                        return _get_stripped_line_tokens(builder, fid, line_no)
 
                     for vi in var_items:
                         assert isinstance(vi, SourceChild)

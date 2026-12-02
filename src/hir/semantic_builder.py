@@ -83,10 +83,12 @@ from src.hir.source_model import (
     ActualKeywordToken,
     ArmID,
     ConditionalArmKind,
+    ExpressionActual,
     GuardDomainSnapshot,
     GuardedExpressionActual,
     NoActualKeyword,
     NoSourceValue,
+    PercentValueActual,
     SourceChoice,
     SourceActual,
     SourceChild,
@@ -130,6 +132,8 @@ _REMAP_LEAF_TYPES: frozenset[type] = frozenset((
     SourceScalarValue,
     SourceToken,
     SourceTokenSlice,
+    ExpressionActual,
+    PercentValueActual,
 ))
 
 
@@ -503,19 +507,20 @@ _NO_SHAPE = NoShape()
 
 def source_field(node: SourceNode, field_name: str) -> tuple[SourceSyntaxValue, ...]:
     """Return the items sequence for a named field on a SourceNode."""
-    for fld in node.fields:
-        fk = fld.field_key
-        if fk and fk[-1] == field_name:
-            return fld.items
+    str_match: tuple[SourceSyntaxValue, ...] | None = None
     name_match: tuple[SourceSyntaxValue, ...] | None = None
     for fld in node.fields:
         fk = fld.field_key
         if fk:
             last = fk[-1]
-            if type(last) is not str and str(last) == field_name:
+            if last == field_name:
                 return fld.items
+            if str_match is None and type(last) is not str and str(last) == field_name:
+                str_match = fld.items
         if name_match is None and fld.name.value == field_name:
             name_match = fld.items
+    if str_match is not None:
+        return str_match
     return () if name_match is None else name_match
 
 
@@ -3757,12 +3762,23 @@ class SemanticBuilder:
             is_id = self._identity_guard_programs.get(prog_idx)
             if is_id is None:
                 gd = self._source_programs[prog_idx].guard_domain
-                is_id = not gd.atoms and not gd.unknowns
+                is_id = not gd.unknowns and (
+                    not gd.atoms
+                    or all(
+                        self._guard_map.get((atom.key, prog_idx)) == GuardID(("atom", atom.key))
+                        for atom in gd.atoms
+                    )
+                )
                 self._identity_guard_programs[prog_idx] = is_id
             if is_id:
                 return value
         vtype = type(value)
         if vtype in _REMAP_LEAF_TYPES:
+            return value
+        if vtype is SourceActual and (
+            type(value.value) is ExpressionActual
+            or type(value.value) is PercentValueActual
+        ):
             return value
         if vtype is GuardID:
             return self.remap_guard(value, prog_idx)

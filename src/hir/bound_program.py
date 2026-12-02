@@ -62,12 +62,16 @@ from src.hir.semantic_values import (
     EntityID,
     EntityKind,
     ExpansionID,
+    ExplicitCharacterLength,
+    ExplicitKind,
     FileID,
     GuardedCase,
     GuardedValue,
     GuardID,
+    IntegerLiteral,
     IntentMode,
     IntrinsicCategory,
+    IntrinsicTypeExpr,
     InvalidSubdomainRecord,
     FileCompileOptions,
     NodeID,
@@ -621,7 +625,14 @@ def _verify_sealed_immutable(
                     if type(c0.guard) not in atoms:
                         stack_append(c0.guard)
                     cval = c0.value
-                    if type(cval) not in atoms:
+                    if type(cval) is IntrinsicTypeExpr:
+                        if (
+                            type(cval.category) not in atoms
+                            or type(cval.kind) not in atoms
+                            or type(cval.character_length) not in atoms
+                        ):
+                            stack_append(cval)
+                    elif type(cval) not in atoms:
                         stack_append(cval)
                 else:
                     stack_append(c0)
@@ -805,6 +816,36 @@ def _verify_sealed_immutable(
         if vtype is BoundDesignatorSyntax:
             verified_add(obj_id)
             stack_append(cur.source)
+            continue
+        if vtype is IntrinsicTypeExpr:
+            if (
+                type(cur.category) in atoms
+                and type(cur.kind) in atoms
+                and type(cur.character_length) in atoms
+            ):
+                continue
+            verified_add(obj_id)
+            if type(cur.category) not in atoms:
+                stack_append(cur.category)
+            if type(cur.kind) not in atoms:
+                stack_append(cur.kind)
+            if type(cur.character_length) not in atoms:
+                stack_append(cur.character_length)
+            continue
+        if vtype is IntegerLiteral:
+            if type(cur.value) in atoms and type(cur.kind) in atoms:
+                continue
+            verified_add(obj_id)
+            if type(cur.value) not in atoms:
+                stack_append(cur.value)
+            if type(cur.kind) not in atoms:
+                stack_append(cur.kind)
+            continue
+        if vtype is ExplicitKind or vtype is ExplicitCharacterLength:
+            if type(cur.expression) in atoms:
+                continue
+            verified_add(obj_id)
+            stack_append(cur.expression)
             continue
         if vtype is frozenset:
             if not cur:

@@ -529,6 +529,12 @@ class SourceActual:
     value: SourceActualValue
     parenthesized: bool
 
+    def __reduce__(self) -> tuple[type[SourceActual], tuple[Any, ...]]:
+        return (
+            type(self),
+            (self.actual_id, self.source_ordinal, self.keyword, self.value, self.parenthesized),
+        )
+
 
 class SourceUnitBodyPhase(Enum):
     SPECIFICATION = "specification"
@@ -605,6 +611,9 @@ class SourceTokenSlice:
     def spelling(self) -> str:
         return self.token.spelling[self.start:self.end]
 
+    def __reduce__(self) -> tuple[type[SourceTokenSlice], tuple[Any, ...]]:
+        return (type(self), (self.token, self.start, self.end))
+
 
 @dataclass(frozen=True, slots=True)
 class SourceNameSyntax:
@@ -621,6 +630,9 @@ class SourceNameSyntax:
             raise TypeError("source name requires immutable exact token slices")
         if _source_slice_spelling(self.source_slices) != self.spelling:
             raise ValueError("source name slices do not spell the retained name")
+
+    def __reduce__(self) -> tuple[type[SourceNameSyntax], tuple[Any, ...]]:
+        return (type(self), (self.spelling, self.source_slices))
 
 
 class SourceLiteralKindSite(Enum):
@@ -762,6 +774,9 @@ class SourceTypeSelectorSiteSyntax:
 class SourceChild:
     node_id: NodeID
 
+    def __reduce__(self) -> tuple[type[SourceChild], tuple[Any, ...]]:
+        return (type(self), (self.node_id,))
+
 
 @dataclass(frozen=True, slots=True)
 class NoSourceDiagnostic:
@@ -806,10 +821,16 @@ SourceItem = SourceToken | SourceChild | SourceChoice
 class SourceScalarValue:
     value: str | int | float | bool
 
+    def __reduce__(self) -> tuple[type[SourceScalarValue], tuple[Any, ...]]:
+        return (type(self), (self.value,))
+
 
 @dataclass(frozen=True, slots=True)
 class SourceSequenceValue:
     items: tuple["SourceSyntaxValue", ...]
+
+    def __reduce__(self) -> tuple[type[SourceSequenceValue], tuple[Any, ...]]:
+        return (type(self), (self.items,))
 
 
 @dataclass(frozen=True, slots=True)
@@ -1019,6 +1040,9 @@ class SourceField:
     name: SourceFieldName
     items: tuple[SourceSyntaxValue, ...]
 
+    def __reduce__(self) -> tuple[type[SourceField], tuple[Any, ...]]:
+        return (type(self), (self.field_key, self.name, self.items))
+
 
 @dataclass(frozen=True, slots=True)
 class SourceNode:
@@ -1029,10 +1053,19 @@ class SourceNode:
     fields: tuple[SourceField, ...]
     syntax_class: SourceSyntaxClass = SourceSyntaxClass.GENERIC
 
+    def __reduce__(self) -> tuple[type[SourceNode], tuple[Any, ...]]:
+        return (
+            type(self),
+            (self.node_id, self.kind, self.origin, self.source_guard, self.fields, self.syntax_class),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class SourceTextEvent:
     tokens: tuple[SourceToken, ...]
+
+    def __reduce__(self) -> tuple[type[SourceTextEvent], tuple[Any, ...]]:
+        return (type(self), (self.tokens,))
 
 
 @dataclass(frozen=True, slots=True)

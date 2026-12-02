@@ -1564,7 +1564,7 @@ def _slot_parts(
                 use_raw_addr = False
                 is_common_act = False
                 if isinstance(act_bn_pp.records, tuple):
-                    from src.hir.semantic_values import ReferenceID as _RID_raw, StorageKind as _SK_raw
+                    from src.hir.semantic_values import ReferenceID as _RID_raw
                     from src.lowering.bound_guards import guarded_case_value_or_none as _gcv_raw
 
                     for _r_raw in act_bn_pp.records:
@@ -1572,10 +1572,7 @@ def _slot_parts(
                             _ae_raw = _gcv_raw(program.reference(_r_raw).targets, act_bn_pp.source_guard)
                             if _ae_raw is not None and program.has_entity(_ae_raw):
                                 if is_char_act:
-                                    is_common_act = any(
-                                        sp.storage_id.kind is _SK_raw.COMMON and any(m.entity == _ae_raw for m in sp.members)
-                                        for sp in program.storage
-                                    )
+                                    is_common_act = _ae_raw in program.storage_kind_entity_sets()[1]
                                 _ad_raw = program.entity(_ae_raw).declarations
                                 if _ad_raw:
                                     _role_raw = _gcv_raw(_ad_raw[0].role, act_bn_pp.source_guard)
@@ -4886,7 +4883,7 @@ def build_external_contract_fwd_decl(
     from src.lowering.bound_guards import guarded_function
 
     assert isinstance(plan, CallPlan)
-    arena = GuardArena.from_snapshot(program.guard_domain)
+    arena = program.guard_arena()
     cases = [(case.guard, _external_contract_fwd_function(
         program, plan, case.value, case.guard, int_width, real_width)) for case in plan.variant.cases]
     function = guarded_function(program, arena, plan.guard, cases)
@@ -4923,7 +4920,7 @@ def _external_contract_fwd_function(
     name = (abi_name[:-1] if variant.target.linkage is LinkageKind.FORTRAN_ABI and abi_name.endswith("_")
             else abi_name)
     result = variant.result
-    arena = GuardArena.from_snapshot(program.guard_domain)
+    arena = program.guard_arena()
     return_type: CppType = CppFundamentalType("void", 0)
     guarded_return_type: CppParam | None = None
     params: list[CppParam] = []

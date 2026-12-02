@@ -123,7 +123,7 @@ def lower_bound_program(
     default_int_width = int_width
     default_real_width = real_width
     program = emit_ctx.bound_program
-    arena = GuardArena.from_snapshot(program.guard_domain)
+    arena = program.guard_arena()
     external_file_set = frozenset(program.external_file_ids)
     by_path: dict[str, tuple[FileID, set[FileID], list[NodeID]]] = {}
     ext_by_file: dict[FileID, list[NodeID]] = {}
@@ -941,9 +941,7 @@ def lower_bound_program(
             from src.lowering.bound_call import lower_bound_stmt_func_decl
             from src.lowering.bound_guards import guarded_statements
             stmt_funcs: list[CppStatement] = []
-            for _, export in program.exports:
-                if export.owner.owner_node != root_id:
-                    continue
+            for export in program.exports_for_owner_node(root_id):
                 for sf in program.stmt_func_plans_for_scope(export.owner):
                     stmt_funcs.extend(guarded_statements(program, arena, export.guard, [
                         (sf.guard, [lower_bound_stmt_func_decl(program, arena, sf, int_width, real_width)]),
@@ -1356,9 +1354,12 @@ def lower_bound_program(
                 )
             )
 
-        dependency_ids = {dependency for _, export in program.exports
-                          if export.owner.owner_node in root_ids
-                          for dependency in export.header_dependencies}
+        dependency_ids = {
+            dependency
+            for rid in root_ids
+            for export in program.exports_for_owner_node(rid)
+            for dependency in export.header_dependencies
+        }
         if is_ext_file:
             ext_structs[file_id] = struct_defs
             ext_globals[file_id] = global_vars

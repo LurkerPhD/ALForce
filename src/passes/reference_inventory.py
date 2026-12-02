@@ -887,6 +887,10 @@ class ReferenceInventoryPass(Pass):
 
         decls_by_key = builder.scope_decls_by_key()
         call_keys = frozenset((call.node_id, call.scope_id) for call in builder.calls())
+        stmt_func_by_scope_node: dict[tuple[ScopeID, NodeID], Any] = {
+            (sf.scope_id, sf.stmt_node_id): sf
+            for sf in builder.stmt_funcs()
+        }
         for unit in builder.units():
             unit_node: SourceNode = builder.source_node(unit.unit_node_id)
             seen_nodes: set[NodeID] = set()
@@ -906,8 +910,7 @@ class ReferenceInventoryPass(Pass):
                 if is_ext_file and phase in (SourceUnitBodyPhase.EXECUTION, SourceUnitBodyPhase.GUARDED):
                     continue
                 child = builder.source_node(child_id)
-                stmt_func = next((sf for sf in builder.stmt_funcs()
-                                  if sf.scope_id == unit.unit_scope and sf.stmt_node_id == child_id), None)
+                stmt_func = stmt_func_by_scope_node.get((unit.unit_scope, child_id))
                 if stmt_func is not None:
                     dummy_map = dict(zip(stmt_func.dummy_names, stmt_func.dummy_entities))
                     _collect_refs_recursive(builder, unit.unit_scope, stmt_func.body_node_id, dc,

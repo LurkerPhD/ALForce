@@ -80,6 +80,9 @@ class NameExportPlanPass(Pass):
             cb_sym = abi.mangle(cbrec.block_name) if cbrec.block_name else "__BLNK__"
             occupied_by_scope.setdefault(cbrec.scope_id.file_id, set()).add(cb_sym)
 
+        stmt_dummy_eids = {
+            e for sf in builder.stmt_funcs() for e in sf.dummy_entities
+        }
         sorted_entities = sorted(
             (ent for ent in builder.entities() if ent.entity_id.kind is not EntityKind.SYNTHETIC),
             key=lambda ent: (
@@ -214,7 +217,7 @@ class NameExportPlanPass(Pass):
                 role.value.pointer and role.value.entity_kind is EntityKind.PROCEDURE and not role.value.dummy and not role.value.result
                 for decl in decls for role in decl.role.cases
             )
-            is_stmt_dummy = any(eid in sf.dummy_entities for sf in builder.stmt_funcs())
+            is_stmt_dummy = eid in stmt_dummy_eids
             if (eid.kind not in (EntityKind.PROCEDURE, EntityKind.DERIVED_TYPE) or is_proc_ptr) and not (is_component or is_stmt_func or (is_external and not is_proc_ptr) or is_stmt_dummy):
                 unit_decls.setdefault(eid.scope, []).append(eid)
 

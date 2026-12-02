@@ -1180,7 +1180,18 @@ class DeclarationCollectPass(Pass):
             file_active_macros_cache[fid] = res_m
             return res_m
 
-        for unit in builder.units():
+        all_units_dc = builder.units()
+        contained_names_by_parent: dict[ScopeID | None, set[str]] = {}
+        mod_scope_by_name_sf: dict[str, ScopeID] = {}
+        for _u_dc in all_units_dc:
+            contained_names_by_parent.setdefault(_u_dc.parent_scope, set()).add(_u_dc.name)
+            if _u_dc.unit_kind == "Module":
+                mod_scope_by_name_sf[_u_dc.name] = _u_dc.unit_scope
+        use_by_scope_sf: dict[ScopeID, list[CollectedUseRecord]] = {}
+        for ur_sf in builder.all_use_records():
+            use_by_scope_sf.setdefault(ur_sf.scope_id, []).append(ur_sf)
+
+        for unit in all_units_dc:
             unit_node = builder.source_node(unit.unit_node_id)
             dummy_set = frozenset(unit.dummy_names) | frozenset(
                 dn for e in unit.entries for dn in e.dummy_names
@@ -2523,9 +2534,7 @@ class DeclarationCollectPass(Pass):
                     _collect_nested_formats(b_nid, blk.block_scope)
                 pending_blocks.extend(builder.blocks_in_scope(blk.block_scope))
 
-            contained_names = {
-                u.name for u in builder.units() if u.parent_scope == unit.unit_scope
-            }
+            contained_names = contained_names_by_parent.get(unit.unit_scope, ())
             all_dummy_set = {d.lower() for d in unit.dummy_names}
             for ent_u in unit.entries:
                 all_dummy_set.update(d.lower() for d in ent_u.dummy_names)
@@ -2621,14 +2630,6 @@ class DeclarationCollectPass(Pass):
                 )
                 if not is_declared_array and not arms:
                     decls_map_sf = builder.scope_decls_by_key()
-                    use_by_scope_sf: dict[ScopeID, list[CollectedUseRecord]] = {}
-                    for ur_sf in builder.all_use_records():
-                        use_by_scope_sf.setdefault(ur_sf.scope_id, []).append(ur_sf)
-                    mod_scope_by_name_sf = {
-                        u_sf.name: u_sf.unit_scope
-                        for u_sf in builder.units()
-                        if u_sf.unit_kind == "Module"
-                    }
                     walk_sf: ScopeID | None = unit.unit_scope
                     while walk_sf is not None and not is_declared_array:
                         if walk_sf != unit.unit_scope:
@@ -2711,10 +2712,11 @@ class DeclarationCollectPass(Pass):
         # Inherit missing dummy/interface declarations for separate MODULE PROCEDUREs in SUBMODULEs or MODULEs.
         modules_by_name_dc: dict[str, list[Any]] = {}
         units_by_scope_dc = {u.unit_scope: u for u in builder.units()}
-        for u_dc in builder.units():
+        for u_dc in all_units_dc:
             if u_dc.unit_kind == "Module":
                 modules_by_name_dc.setdefault(u_dc.name, []).append(u_dc)
-        for unit in builder.units():
+
+        for unit in all_units_dc:
             if not (
                 unit.is_module_procedure
                 and unit.parent_scope is not None

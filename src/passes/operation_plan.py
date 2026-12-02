@@ -947,11 +947,14 @@ class OperationPlanPass(Pass):
                 invalid_subdomains_by_node.setdefault(_inv_rec.node_id, []).append(_inv_rec.guard)
         entry_proc_by_name: dict[str, EntityID] = {}
         explicit_proc_entities: set[EntityID] = set()
+        proc_units_by_parent_name: dict[tuple[ScopeID | None, str], list[Any]] = {}
         for _cand_u in builder.units():
-            if _cand_u.proc_entity_id is not None and (
-                _cand_u.is_module_procedure or _cand_u.is_internal_procedure
-            ):
-                explicit_proc_entities.add(_cand_u.proc_entity_id)
+            if _cand_u.proc_entity_id is not None:
+                proc_units_by_parent_name.setdefault(
+                    (_cand_u.parent_scope, _cand_u.name), []
+                ).append(_cand_u)
+                if _cand_u.is_module_procedure or _cand_u.is_internal_procedure:
+                    explicit_proc_entities.add(_cand_u.proc_entity_id)
             for _cand_e in _cand_u.entries:
                 entry_proc_by_name.setdefault(_cand_e.name, _cand_e.proc_entity_id)
 
@@ -1038,17 +1041,13 @@ class OperationPlanPass(Pass):
                     elif target_unit is not None:
                         procedure = builder.procedure_plan_for_scope(target_unit.unit_scope)
                 else:
-                    for cand_u_op in builder.units():
-                        if (
-                            cand_u_op.proc_entity_id is not None
-                            and cand_u_op.parent_scope == call.scope_id
-                            and cand_u_op.name == call.callee_name.lower()
-                        ):
-                            cand_p = builder.procedure_plan_for_scope(cand_u_op.unit_scope)
-                            if cand_p is not None:
-                                ig = arena.and_(call.guard, cand_p.guard)
-                                if arena.satisfiable(ig) is not Proof.NO:
-                                    proc_candidates.append((ig, cand_p))
+                    low_callee_op = call.callee_name.lower()
+                    for cand_u_op in proc_units_by_parent_name.get((call.scope_id, low_callee_op), ()):
+                        cand_p = builder.procedure_plan_for_scope(cand_u_op.unit_scope)
+                        if cand_p is not None:
+                            ig = arena.and_(call.guard, cand_p.guard)
+                            if arena.satisfiable(ig) is not Proof.NO:
+                                proc_candidates.append((ig, cand_p))
                     if proc_candidates:
                         procedure = proc_candidates[0][1]
                     if procedure is None:
@@ -1064,17 +1063,12 @@ class OperationPlanPass(Pass):
                     if procedure is None:
                         walk_op: ScopeID | None = builder.parent_scope_of(call.scope_id)
                         while walk_op is not None:
-                            for cand_u_op in builder.units():
-                                if (
-                                    cand_u_op.proc_entity_id is not None
-                                    and cand_u_op.parent_scope == walk_op
-                                    and cand_u_op.name == call.callee_name.lower()
-                                ):
-                                    cand_p = builder.procedure_plan_for_scope(cand_u_op.unit_scope)
-                                    if cand_p is not None:
-                                        ig = arena.and_(call.guard, cand_p.guard)
-                                        if arena.satisfiable(ig) is not Proof.NO:
-                                            proc_candidates.append((ig, cand_p))
+                            for cand_u_op in proc_units_by_parent_name.get((walk_op, low_callee_op), ()):
+                                cand_p = builder.procedure_plan_for_scope(cand_u_op.unit_scope)
+                                if cand_p is not None:
+                                    ig = arena.and_(call.guard, cand_p.guard)
+                                    if arena.satisfiable(ig) is not Proof.NO:
+                                        proc_candidates.append((ig, cand_p))
                             if proc_candidates:
                                 procedure = proc_candidates[0][1]
                                 break

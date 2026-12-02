@@ -532,6 +532,10 @@ class SemanticSolvePass(Pass):
         proc_units_by_eid = {
             u.proc_entity_id: u for u in builder.units() if u.proc_entity_id is not None
         }
+        proc_units_by_parent_name: dict[tuple[ScopeID | None, str], Any] = {}
+        for _cand_u in builder.units():
+            if _cand_u.proc_entity_id is not None:
+                proc_units_by_parent_name.setdefault((_cand_u.parent_scope, _cand_u.name), _cand_u)
         entry_by_name: dict[str, tuple[CollectedUnitRecord, CollectedEntryRecord]] = {}
         for _cand_u in builder.units():
             for _cand_e in _cand_u.entries:
@@ -1197,8 +1201,17 @@ class SemanticSolvePass(Pass):
                         break
 
         entity_type_gvs: dict[EntityID, GuardedValue[TypeExpr]] = {}
-        stmt_func_entities = {sf.entity_id for sf in builder.stmt_funcs()}
-        stmt_func_dummies = {entity for sf in builder.stmt_funcs() for entity in sf.dummy_entities}
+        stmt_funcs_all = builder.stmt_funcs()
+        stmt_func_entities = {sf.entity_id for sf in stmt_funcs_all}
+        stmt_func_dummies = {entity for sf in stmt_funcs_all for entity in sf.dummy_entities}
+        stmt_func_by_scope_name: dict[tuple[ScopeID, str], Any] = {}
+        stmt_func_stmt_nodes: set[NodeID] = set()
+        stmt_func_dummy_by_scope_name: dict[tuple[ScopeID, str], EntityID] = {}
+        for _sf in stmt_funcs_all:
+            stmt_func_by_scope_name.setdefault((_sf.scope_id, _sf.name), _sf)
+            stmt_func_stmt_nodes.add(_sf.stmt_node_id)
+            for _dname, _dentity in zip(_sf.dummy_names, _sf.dummy_entities):
+                stmt_func_dummy_by_scope_name.setdefault((_dentity.scope, _dname), _dentity)
 
         def _resolve_derived_type_expr(
             scope_id: ScopeID,
@@ -2486,9 +2499,7 @@ class SemanticSolvePass(Pass):
                     builder.set_solved_expr(SolvedExprFact(node_id, guard, val_res[0], None, rank=val_res[1]))
                 return val_res
             actuals = list(actuals_override) if actuals_override is not None else extract_call_actuals(node)
-            if local_types is not None and low_fn in local_types and not (
-                any(sf.scope_id == scope_id and sf.name == low_fn for sf in builder.stmt_funcs())
-            ):
+            if local_types is not None and low_fn in local_types and (scope_id, low_fn) not in stmt_func_by_scope_name:
                 lt_type, lt_rank = local_types[low_fn]
                 if lt_rank > 0:
                     sec_rank = 0
@@ -2515,9 +2526,7 @@ class SemanticSolvePass(Pass):
                     )
                     return lt_type, sec_rank  # type: ignore[return-value]
             dt_ctor = builder.resolve_derived_type_in_scope(scope_id, low_fn, guard)
-            if dt_ctor is not None and not any(
-                sf.scope_id == scope_id and sf.name == low_fn for sf in builder.stmt_funcs()
-            ):
+            if dt_ctor is not None and (scope_id, low_fn) not in stmt_func_by_scope_name:
                 for _kw, aid in actuals:
                     if _is_proc_designator_actual(aid, scope_id, guard, local_types):
                         continue
@@ -2565,8 +2574,7 @@ class SemanticSolvePass(Pass):
                         grouped_actuals.append((keyword, list(source_actual_nodes(actual_item))))
                     elif isinstance(actual_item, SourceSequenceValue):
                         act_stack.extend(reversed(actual_item.items))
-                stmt_func = next((sf for sf in builder.stmt_funcs()
-                                  if sf.scope_id == scope_id and sf.name == low_fn), None)
+                stmt_func = stmt_func_by_scope_name.get((scope_id, low_fn))
                 if stmt_func is not None and (len(grouped_actuals) != len(stmt_func.dummy_entities)
                                               or any(kw is not None for kw, _ in grouped_actuals)):
                     _emit_conf(CellKey(node_id, "R4", "stmt_func_arguments"), "E_CONFLICT",
@@ -2579,8 +2587,7 @@ class SemanticSolvePass(Pass):
                         actual_path = actual_source.node_id.structural_path
                         actual_name = source_scalar_str(actual_source, "name").strip().lower()
                         if (len(actual_path) > 1 and actual_path[1] == "Identifier"
-                                and any(sf.scope_id == scope_id and sf.name == actual_name
-                                        for sf in builder.stmt_funcs())):
+                                and (scope_id, actual_name) in stmt_func_by_scope_name):
                             _emit_conf(CellKey(actual_id, "R4", "stmt_func_actual"), "E_CONFLICT",
                                        "statement function cannot be passed as an actual argument",
                                        node_id=actual_id)
@@ -2651,10 +2658,7 @@ class SemanticSolvePass(Pass):
                         _sp_name, target, iface_proc = gen_match
                         matched_entry = entry_by_name[_sp_name][1] if _sp_name in entry_by_name else None
                     else:
-                        for cand_c in builder.units():
-                            if cand_c.proc_entity_id is not None and cand_c.parent_scope == scope_id and cand_c.name == low_fn:
-                                target = cand_c
-                                break
+                        target = proc_units_by_parent_name.get((scope_id, low_fn))
                         if target is None:
                             res_fn = builder.resolve_name_in_scope(scope_id, low_fn, guard)
                             for rc in res_fn.cases:
@@ -2664,10 +2668,7 @@ class SemanticSolvePass(Pass):
                         if target is None:
                             walk_s: ScopeID | None = builder.parent_scope_of(scope_id)
                             while walk_s is not None:
-                                for cand_c in builder.units():
-                                    if cand_c.proc_entity_id is not None and cand_c.parent_scope == walk_s and cand_c.name == low_fn:
-                                        target = cand_c
-                                        break
+                                target = proc_units_by_parent_name.get((walk_s, low_fn))
                                 if target is not None:
                                     break
                                 walk_s = builder.parent_scope_of(walk_s)
@@ -3829,9 +3830,8 @@ class SemanticSolvePass(Pass):
                         return True
                     if any(a.is_procedure or a.is_external for a in arms_by_entity.get(tc.value, ())):
                         return True
-            for cand_u in builder.units():
-                if cand_u.proc_entity_id is not None and cand_u.parent_scope == scope_id and cand_u.name == aname:
-                    return True
+            if (scope_id, aname) in proc_units_by_parent_name:
+                return True
             if (
                 builder.find_interface_proc(scope_id, aname) is not None
                 or builder.resolve_procedure_unit(scope_id, aname) is not None
@@ -4041,9 +4041,7 @@ class SemanticSolvePass(Pass):
                 if local_types is not None and raw in local_types:
                     lt_info = local_types[raw]
                     ref_id = builder.ref_id_for_node(node_id)
-                    dummy = next((entity for sf in builder.stmt_funcs()
-                                  for name, entity in zip(sf.dummy_names, sf.dummy_entities)
-                                  if name == raw and ref_id is not None and entity.scope == ref_id.owner), None)
+                    dummy = stmt_func_dummy_by_scope_name.get((ref_id.owner, raw)) if ref_id is not None else None
                     dummy_types = entity_type_gvs.get(dummy) if dummy is not None else None
                     guarded_type: GuardedValue[TypeExpr] | None = None
                     if dummy_types is not None:
@@ -5297,8 +5295,7 @@ class SemanticSolvePass(Pass):
                         _emit_conf(CellKey(child_id, "R4", "call_data"), "E_CONFLICT",
                                    f"data entity '{call.callee_name}' cannot be invoked by CALL",
                                    guard=invalid_data_guard, node_id=child_id)
-                    if any(sf.scope_id == scope_id and sf.name == call.callee_name
-                           for sf in builder.stmt_funcs()):
+                    if (scope_id, call.callee_name) in stmt_func_by_scope_name:
                         _emit_conf(CellKey(child_id, "R4", "stmt_func_call"), "E_CONFLICT",
                                    "statement function cannot be invoked by CALL", node_id=child_id)
                 act_solve_stack: list[object] = list(reversed(source_field(stmt, "actuals")))
@@ -5314,8 +5311,7 @@ class SemanticSolvePass(Pass):
                         actual_path = actual_source.node_id.structural_path
                         actual_name = source_scalar_str(actual_source, "name").strip().lower()
                         if (len(actual_path) > 1 and actual_path[1] == "Identifier"
-                                and any(sf.scope_id == scope_id and sf.name == actual_name
-                                        for sf in builder.stmt_funcs())):
+                                and (scope_id, actual_name) in stmt_func_by_scope_name):
                             _emit_conf(CellKey(item.node_id, "R4", "stmt_func_actual"), "E_CONFLICT",
                                        "statement function cannot be passed as an actual argument",
                                        node_id=item.node_id)
@@ -5430,7 +5426,7 @@ class SemanticSolvePass(Pass):
                                     )
                                 )
             elif tag == "Assignment" or (tag == "DataStmt" and is_assignment_shaped_data_stmt(stmt)):
-                if tag == "Assignment" and any(sf.stmt_node_id == child_id for sf in builder.stmt_funcs()):
+                if tag == "Assignment" and child_id in stmt_func_stmt_nodes:
                     return
                 if tag == "DataStmt":
                     data_tgt_items = source_field(stmt, "targets")

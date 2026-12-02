@@ -1200,11 +1200,13 @@ class StorageLifecyclePlanPass(Pass):
                         for sc in ent_layout_info[e_cand][0].storage.cases:
                             if isinstance(sc.value, StorageID) and sc.value.kind is StorageKind.EQUIVALENCE:
                                 anchor_node = sc.value.declaration_node
+                                anchor_slot = sc.value.slot
                                 break
                         break
                 else:
                     anchor_node = anchor_eid.declaration_node
-                eq_storage_id = StorageID(scope_id, StorageKind.EQUIVALENCE, anchor_node)
+                    anchor_slot = anchor_eid.item_position
+                eq_storage_id = StorageID(scope_id, StorageKind.EQUIVALENCE, anchor_node, anchor_slot)
                 eq_guard = ent_layout_info[anchor_eid][0].guard
                 eq_members: list[StorageMember] = []
                 eq_inits: list[GuardedValue[StorageAction]] = []

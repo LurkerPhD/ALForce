@@ -617,16 +617,17 @@ class StorageID(_CachedHash):
     owner: ScopeID
     kind: StorageKind
     declaration_node: NodeID
+    slot: int = 0
     __hash__ = _CachedHash.__hash__
 
     def __post_init__(self) -> None:
         try:
-            object.__setattr__(self, "_h", hash((self.owner, self.kind, self.declaration_node)))
+            object.__setattr__(self, "_h", hash((self.owner, self.kind, self.declaration_node, self.slot)))
         except TypeError:
             object.__setattr__(self, "_h", None)
 
     def __reduce__(self) -> tuple[type[StorageID], tuple[Any, ...]]:
-        return (type(self), (self.owner, self.kind, self.declaration_node))
+        return (type(self), (self.owner, self.kind, self.declaration_node, self.slot))
 
 
 @dataclass(frozen=True, slots=True)

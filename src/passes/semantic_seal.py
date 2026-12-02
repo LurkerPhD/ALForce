@@ -45,7 +45,10 @@ class SemanticSealPass(Pass):
             ctx.bound_program = None
             return PassResult.failure(dc, partial_output=input_data)
 
-        ctx.bound_program = validate_and_seal(builder)
+        ctx.bound_program = validate_and_seal(
+            builder,
+            fortran_compiler=str(getattr(ctx, "fortran_compiler", "gfortran") or "gfortran"),
+        )
         from src.passes.declaration_collect import _EVENT_INDEX_CACHE, _LINE_TOKENS_CACHE
         from src.passes.scope_collect import _LOGICAL_EVENT_INDEX_CACHE
 

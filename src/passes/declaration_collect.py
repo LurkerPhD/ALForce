@@ -1187,9 +1187,6 @@ class DeclarationCollectPass(Pass):
             contained_names_by_parent.setdefault(_u_dc.parent_scope, set()).add(_u_dc.name)
             if _u_dc.unit_kind == "Module":
                 mod_scope_by_name_sf[_u_dc.name] = _u_dc.unit_scope
-        use_by_scope_sf: dict[ScopeID, list[CollectedUseRecord]] = {}
-        for ur_sf in builder.all_use_records():
-            use_by_scope_sf.setdefault(ur_sf.scope_id, []).append(ur_sf)
 
         for unit in all_units_dc:
             unit_node = builder.source_node(unit.unit_node_id)
@@ -2590,8 +2587,14 @@ class DeclarationCollectPass(Pass):
                         )
                     )
 
-            # Statement functions occur in the specification portion, before
-            # the first executable statement, and have their own dummy scope.
+        # Statement-function detection runs AFTER all units' declarations and USE statements
+        # have been collected, so USE-imported arrays in any module ordering are visible.
+        use_by_scope_sf: dict[ScopeID, list[CollectedUseRecord]] = {}
+        for ur_sf in builder.all_use_records():
+            use_by_scope_sf.setdefault(ur_sf.scope_id, []).append(ur_sf)
+        decls_map_sf = builder.scope_decls_by_key()
+        for unit in all_units_dc:
+            unit_node = builder.source_node(unit.unit_node_id)
             if builder.is_external_file(unit.unit_node_id.origin.file_id):
                 continue
             arena = builder.guard_arena()
@@ -2629,7 +2632,6 @@ class DeclarationCollectPass(Pass):
                     for arm in arms
                 )
                 if not is_declared_array and not arms:
-                    decls_map_sf = builder.scope_decls_by_key()
                     walk_sf: ScopeID | None = unit.unit_scope
                     while walk_sf is not None and not is_declared_array:
                         if walk_sf != unit.unit_scope:

@@ -215,6 +215,11 @@ class BoundLoweringState:
     res_tmp_counter: list[int] = field(default_factory=lambda: [0])
 
 
+def _assign_label_code_map(labels: tuple[int, ...]) -> dict[int, int]:
+    """Map assigned label numbers to 1-based codes (ifort -i8 stores codes directly in the var)."""
+    return {lbl: idx + 1 for idx, lbl in enumerate(labels)}
+
+
 def collect_unit_assign_labels(
     program: BoundProgram,
     unit: SourceNode,
@@ -458,9 +463,10 @@ def lower_bound_body_item(
         first_arm = item.alternatives[0].arm_id
         assert isinstance(first_arm, ArmID)
         origin = first_arm.conditional_origin
+        arm_results: list[tuple[ArmID, list[CppStatement]]] = []
         for alt in item.alternatives:
             assert isinstance(alt.arm_id, ArmID)
-            body_stmts.append(CppPreprocDirective(text=program.arm_directive(alt.arm_id)))
+            arm_stmts: list[CppStatement] = []
             for sub in alt.items:
                 lower_bound_body_item(
                     program,
@@ -469,10 +475,16 @@ def lower_bound_body_item(
                     int_width,
                     real_width,
                     emitted_entities,
-                    body_stmts,
+                    arm_stmts,
                     state=active_state,
                     enclosing_guard=alt.guard,
                 )
+            arm_results.append((alt.arm_id, arm_stmts))
+        if not any(arm_stmts for _arm_id, arm_stmts in arm_results):
+            return
+        for arm_id, arm_stmts in arm_results:
+            body_stmts.append(CppPreprocDirective(text=program.arm_directive(arm_id)))
+            body_stmts.extend(arm_stmts)
         body_stmts.append(CppPreprocDirective(text=program.end_directive(origin)))
 
 
@@ -5489,18 +5501,27 @@ def _lower_bound_stmt_body(
             tgt_tag_raw = str(tgt_sp_raw[1]) if len(tgt_sp_raw) > 1 else ""
             if tag == "Assignment" and source_scalar_bool(syntax, "is_assign_stmt", False):
                 assign_var = source_scalar_str(tgt_syn_raw, "name").strip().lower()
-                rhs_assign = lower_bound_expr(
-                    program,
-                    val.node_id,
-                    int_width,
-                    real_width,
-                    local_vars=active_state.local_vars or None,
-                    optional_bindings=active_state.optional_bindings,
-                )
+                if program.fortran_compiler == "ifort" and int_width == 8:
+                    code_map = _assign_label_code_map(active_state.assign_labels.get(assign_var, ()))
+                    val_syn_a = program.node(val.node_id).syntax.source
+                    lbl_num = source_scalar_int(val_syn_a, "value", 0)
+                    code_val = code_map.get(lbl_num, lbl_num)
+                    lhs_assign = CppVariableRef(name=active_state.local_vars.get(assign_var, assign_var))
+                    rhs_assign: CppExpression = CppLiteral(value=str(code_val), lit_type="INTEGER")
+                else:
+                    lhs_assign = CppVariableRef(name=f"_f2c_assign_{assign_var}")
+                    rhs_assign = lower_bound_expr(
+                        program,
+                        val.node_id,
+                        int_width,
+                        real_width,
+                        local_vars=active_state.local_vars or None,
+                        optional_bindings=active_state.optional_bindings,
+                    )
                 stmts = [
                     CppExprStmt(
                         expr_obj=CppBinaryOp(
-                            left=CppVariableRef(name=f"_f2c_assign_{assign_var}"),
+                            left=lhs_assign,
                             op=" = ",
                             right=rhs_assign,
                         )
@@ -6308,13 +6329,18 @@ def _lower_bound_stmt_body(
                             fmt_sel = CppStringLiteral(value=active_state.format_labels[matched_lbls[0]])
                         else:
                             fmt_sel = CppStringLiteral(value='""')
-                            assign_ref = CppVariableRef(name=f"_f2c_assign_{id_name}")
+                            is_ifort_i8_fmt = program.fortran_compiler == "ifort" and int_width == 8
+                            fmt_codes = _assign_label_code_map(active_state.assign_labels[id_name]) if is_ifort_i8_fmt else {}
+                            assign_ref = CppVariableRef(
+                                name=active_state.local_vars.get(id_name, id_name) if is_ifort_i8_fmt else f"_f2c_assign_{id_name}"
+                            )
                             for lbl in reversed(matched_lbls):
+                                cmp_val = fmt_codes.get(lbl, lbl) if is_ifort_i8_fmt else lbl
                                 fmt_sel = CppConditional(
                                     condition=CppBinaryOp(
                                         left=assign_ref,
                                         op=" == ",
-                                        right=CppLiteral(value=str(lbl), lit_type="INTEGER"),
+                                        right=CppLiteral(value=str(cmp_val), lit_type="INTEGER"),
                                     ),
                                     when_true=CppStringLiteral(value=active_state.format_labels[lbl]),
                                     when_false=fmt_sel,
@@ -7383,18 +7409,29 @@ def _lower_bound_stmt_body(
             ]
             if not lbl_vals:
                 lbl_vals = list(active_state.assign_labels.get(label_var, ()))
-            selector_name = (
-                f"_f2c_assign_{label_var}"
-                if label_var in active_state.assign_labels
-                else active_state.local_vars.get(label_var, label_var)
-            )
-            cases = [
-                CppCase(
-                    value=str(lbl),
-                    body=[CppGoto(label=lbl), CppExprStmt(expr_obj=CppLiteral(value="break"))],
+            if program.fortran_compiler == "ifort" and int_width == 8:
+                code_map = _assign_label_code_map(active_state.assign_labels.get(label_var, ()))
+                selector_name = active_state.local_vars.get(label_var, label_var)
+                cases = [
+                    CppCase(
+                        value=str(code_map.get(lbl, lbl)),
+                        body=[CppGoto(label=lbl), CppExprStmt(expr_obj=CppLiteral(value="break"))],
+                    )
+                    for lbl in lbl_vals
+                ]
+            else:
+                selector_name = (
+                    f"_f2c_assign_{label_var}"
+                    if label_var in active_state.assign_labels
+                    else active_state.local_vars.get(label_var, label_var)
                 )
-                for lbl in lbl_vals
-            ]
+                cases = [
+                    CppCase(
+                        value=str(lbl),
+                        body=[CppGoto(label=lbl), CppExprStmt(expr_obj=CppLiteral(value="break"))],
+                    )
+                    for lbl in lbl_vals
+                ]
             stmts = [CppSwitch(expr_obj=CppVariableRef(name=selector_name), cases=cases)]
         else:
             target_label = source_scalar_int(syntax, "target_label", 0)

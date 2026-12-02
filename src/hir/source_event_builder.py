@@ -2171,8 +2171,11 @@ def _normalize_expanded_source_items(
             remaining_width = widths[position]
             state, partial_output = factor_partial_boundary(state, remaining_width)
             output.extend(partial_output)
-            state, boundary_output = factor_choice_boundary(state)
-            output.extend(boundary_output)
+            if not fixed_form or _first_fixed_line_continues_at(
+                sequence, position, fc, following_continues,
+            ):
+                state, boundary_output = factor_choice_boundary(state)
+                output.extend(boundary_output)
             if isinstance(state, _ForkedNormalizationCursor):
                 branch_outputs: list[tuple[SourceItem, ...]] = []
                 branches: list[_NormalizationBranch] = []

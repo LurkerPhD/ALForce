@@ -415,6 +415,7 @@ _FIXED_NONMERGE_WORDS = frozenset({
     "ENUM", "ENUMERATOR", "BIND", "CODIMENSION", "PASS", "NOPASS",
     "DEFERRED", "NON_OVERRIDABLE", "GENERIC", "FINAL", "EXTENDS", "IS",
     "CONCURRENT", "ONLY", "ABSTRACT",
+    "ERROR", "NON_RECURSIVE", "RESULT", "CRITICAL", "SYNC", "CHANGE", "TEAM",
 })
 
 
@@ -1070,7 +1071,7 @@ class FortranLexer:
                     # The blanks sit INSIDE one keyword ("END IF" ≡ ENDIF,
                     # "DOUBLE PRECISION" ≡ DOUBLEPRECISION, "GOT O" ≡ GOTO).
                     j = j2
-                elif next_word.upper() in FORTRAN_KEYWORDS:
+                elif self.free_format and next_word.upper() in FORTRAN_KEYWORDS:
                     # A keyword that follows a name is a SEPARATE token, not a
                     # suffix of it: the two are distinct tokens in the source
                     # and the statement needs them apart.  Merging on "the

@@ -5062,6 +5062,140 @@ inline void get_command_argument(I number, fstring<N>& value) {
     get_command_argument(number, value, length, status);
 }
 
+// ── Optional-slot helpers for F2003/F2018 intrinsic subroutines ──
+// Keyword calls (e.g. date_and_time(date=d, time=t),
+// get_command_argument(i, length=l, status=s)) and deferred-length
+// allocatable CHARACTER actuals (fortran_char) route through char_out_slot
+// so absent arguments are explicitly represented without positional ambiguity.
+struct char_out_slot {
+    char* data;
+    size_t len;
+    bool present;
+};
+
+inline char_out_slot absent_char_out() {
+    return {nullptr, 0, false};
+}
+
+template<size_t N>
+inline char_out_slot make_char_out_slot(fstring<N>& s) {
+    return {s.data(), N, true};
+}
+
+inline char_out_slot make_char_out_slot(fstring_view s) {
+    return {s.data(), s.capacity(), true};
+}
+
+inline char_out_slot make_char_out_slot(fortran_char& s) {
+    return {s.data(), s.len(), true};
+}
+
+inline char_out_slot make_char_out_slot(fstring_dyn& s) {
+    return {s.data(), s.len(), true};
+}
+
+template<typename S>
+inline char_out_slot make_char_out_slot(substr_proxy<S> p) {
+    return {p.data(), p.size(), true};
+}
+
+inline std::string _char_in_str(const char* s) {
+    return std::string(s ? s : "");
+}
+
+template<size_t N>
+inline std::string _char_in_str(const fstring<N>& s) {
+    return std::string(s.data(), N);
+}
+
+inline std::string _char_in_str(const fstring_view& s) {
+    return std::string(s.data() ? s.data() : "", s.len());
+}
+
+inline std::string _char_in_str(const fortran_char& s) {
+    return std::string(s.data() ? s.data() : "", s.len());
+}
+
+inline std::string _char_in_str(const fstring_dyn& s) {
+    return std::string(s.data() ? s.data() : "", s.len());
+}
+
+inline std::string _char_in_str(const std::string& s) {
+    return s;
+}
+
+template<typename I, typename L = f2c_i4, typename S = f2c_i4>
+inline void get_command_argument(I number, char_out_slot value,
+                                 L* length, S* status,
+                                 char_out_slot errmsg = absent_char_out()) {
+    ensure_command_args();
+    f2c_i4 stat = 0;
+    size_t arglen = 0;
+    const bool valid = number >= 0 && static_cast<int>(number) < _f2c_argc && _f2c_argv != nullptr;
+    if (valid) {
+        arglen = std::strlen(_f2c_argv[static_cast<int>(number)]);
+    } else {
+        stat = 42;
+    }
+    if (value.present) {
+        if (value.data && value.len > 0) {
+            std::memset(value.data, ' ', value.len);
+        }
+        if (valid) {
+            const size_t cap = value.data ? value.len : 0;
+            const size_t copy = arglen < cap ? arglen : cap;
+            if (copy > 0) {
+                std::memcpy(value.data, _f2c_argv[static_cast<int>(number)], copy);
+            }
+            if (arglen > cap) {
+                stat = -1;
+            }
+        }
+    }
+    if (length != nullptr) *length = static_cast<L>(arglen);
+    if (status != nullptr) *status = static_cast<S>(stat);
+    if (errmsg.present && errmsg.data && errmsg.len > 0 && stat != 0) {
+        f2c::fstring_view(errmsg.data, errmsg.len) =
+            (stat == -1) ? "Argument truncated" : "Invalid command argument";
+    }
+}
+
+template<typename N, typename L = f2c_i4, typename S = f2c_i4, typename TN = f2c_l4>
+inline void get_environment_variable(const N& name, char_out_slot value,
+                                     L* length, S* status,
+                                     const TN* trim_name = nullptr,
+                                     char_out_slot errmsg = absent_char_out()) {
+    std::string key = _char_in_str(name);
+    if (trim_name == nullptr || static_cast<bool>(*trim_name)) {
+        while (!key.empty() && key.back() == ' ') key.pop_back();
+    }
+    const char* env_val = std::getenv(key.c_str());
+    if (env_val != nullptr) {
+        const size_t l = std::strlen(env_val);
+        f2c_i4 stat = 0;
+        if (value.present) {
+            if (value.data && value.len > 0) {
+                std::memset(value.data, ' ', value.len);
+            }
+            const size_t cap = value.data ? value.len : 0;
+            const size_t copy = l < cap ? l : cap;
+            if (copy > 0) std::memcpy(value.data, env_val, copy);
+            if (l > cap) stat = -1;
+        }
+        if (length != nullptr) *length = static_cast<L>(l);
+        if (status != nullptr) *status = static_cast<S>(stat);
+    } else {
+        if (value.present && value.data && value.len > 0) {
+            std::memset(value.data, ' ', value.len);
+        }
+        if (length != nullptr) *length = static_cast<L>(0);
+        if (status != nullptr) *status = static_cast<S>(1);
+        if (errmsg.present && errmsg.data && errmsg.len > 0) {
+            f2c::fstring_view(errmsg.data, errmsg.len) = "Environment variable not set";
+        }
+    }
+}
+
 // ── SYSTEM — Fortran SYSTEM intrinsic ────────────────────────────
 // Executes a shell command and returns the exit status.
 // Converts the fstring command to a null-terminated C string for std::system().
@@ -5408,6 +5542,42 @@ inline void date_and_time(f2c::fstring<ND>& date, f2c::fstring<NT>& time,
     f2c::fstring_view tv(time.data(), NT);
     f2c::fstring_view zv(zone.data(), NZ);
     date_and_time(dv, tv, zv, values);
+}
+
+template<typename V = f2c_i4>
+inline void date_and_time(char_out_slot date, char_out_slot time,
+                          char_out_slot zone, V* values) {
+    auto now = std::chrono::system_clock::now();
+    std::time_t t = std::chrono::system_clock::to_time_t(now);
+    std::tm* tm = std::localtime(&t);
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        now - std::chrono::system_clock::from_time_t(t)).count();
+    char buf[16];
+    if (date.present && date.data && date.len > 0) {
+        std::strftime(buf, sizeof(buf), "%Y%m%d", tm);
+        f2c::fstring_view(date.data, date.len) = buf;
+    }
+    if (time.present && time.data && time.len > 0) {
+        std::strftime(buf, sizeof(buf), "%H%M%S", tm);
+        std::snprintf(buf + 6, sizeof(buf) - 6, ".%03d", static_cast<int>(ms));
+        f2c::fstring_view(time.data, time.len) = buf;
+    }
+    int tz_min = static_cast<int>(tm->tm_gmtoff / 60);
+    if (zone.present && zone.data && zone.len > 0) {
+        int abs_min = std::abs(tz_min);
+        std::snprintf(buf, sizeof(buf), "%+03d%02d", tz_min / 60, abs_min % 60);
+        f2c::fstring_view(zone.data, zone.len) = buf;
+    }
+    if (values != nullptr) {
+        values[0] = static_cast<V>(tm->tm_year + 1900);
+        values[1] = static_cast<V>(tm->tm_mon + 1);
+        values[2] = static_cast<V>(tm->tm_mday);
+        values[3] = static_cast<V>(tz_min);
+        values[4] = static_cast<V>(tm->tm_hour);
+        values[5] = static_cast<V>(tm->tm_min);
+        values[6] = static_cast<V>(tm->tm_sec);
+        values[7] = static_cast<V>(ms);
+    }
 }
 
 // IDATE — g77 extension, returns day/month/year as INTEGER(3)

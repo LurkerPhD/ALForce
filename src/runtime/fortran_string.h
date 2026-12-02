@@ -3067,6 +3067,34 @@ public:
         : len_(0), data_(nullptr) {}
 #endif
 
+    fortran_char(const fortran_char& rhs)
+#ifdef F2C_ABI_IFORT
+        : data_(nullptr), len_(0)
+#else
+        : len_(0), data_(nullptr)
+#endif
+    {
+        if (rhs.data_ != nullptr) {
+            void* mem = std::malloc(rhs.len_ == 0 ? 1 : rhs.len_);
+            if (mem) {
+                if (rhs.len_ > 0) std::memcpy(mem, rhs.data_, rhs.len_);
+                data_ = mem;
+                len_ = rhs.len_;
+            }
+        }
+    }
+
+    fortran_char(fortran_char&& rhs) noexcept
+#ifdef F2C_ABI_IFORT
+        : data_(rhs.data_), len_(rhs.len_)
+#else
+        : len_(rhs.len_), data_(rhs.data_)
+#endif
+    {
+        rhs.data_ = nullptr;
+        rhs.len_ = 0;
+    }
+
     // ALLOCATE(CHARACTER(LEN=n) :: var) — set the declared length.  Content
     // is undefined after ALLOCATE; space-fill so LEN_TRIM()/TRIM() behave
     // like an empty string (Fortran's space-padding convention), matching
@@ -3255,7 +3283,25 @@ public:
     }
 
     fortran_char& operator=(const fortran_char& rhs) {
-        if (this != &rhs) assign(rhs.data(), rhs.len_);
+        if (this != &rhs) {
+            if (rhs.data_ != nullptr) {
+                assign(rhs.data(), rhs.len_);
+            } else {
+                deallocate();
+                len_ = 0;
+            }
+        }
+        return *this;
+    }
+
+    fortran_char& operator=(fortran_char&& rhs) noexcept {
+        if (this != &rhs) {
+            deallocate();
+            data_ = rhs.data_;
+            len_ = rhs.len_;
+            rhs.data_ = nullptr;
+            rhs.len_ = 0;
+        }
         return *this;
     }
 
@@ -3406,6 +3452,39 @@ public:
                                    rhs.data(), rhs.len()) == 0;
     }
     bool operator!=(const fstring_view& rhs) const { return !(*this == rhs); }
+    friend bool operator==(const fstring_view& lhs, const fortran_char& rhs) { return rhs == lhs; }
+    friend bool operator!=(const fstring_view& lhs, const fortran_char& rhs) { return rhs != lhs; }
+    friend bool operator<(const fstring_view& lhs, const fortran_char& rhs) {
+        return fortran_str_compare(lhs.data(), lhs.len(), rhs.data() ? rhs.data() : "", rhs.len_) < 0;
+    }
+    friend bool operator<=(const fstring_view& lhs, const fortran_char& rhs) {
+        return fortran_str_compare(lhs.data(), lhs.len(), rhs.data() ? rhs.data() : "", rhs.len_) <= 0;
+    }
+    friend bool operator>(const fstring_view& lhs, const fortran_char& rhs) {
+        return fortran_str_compare(lhs.data(), lhs.len(), rhs.data() ? rhs.data() : "", rhs.len_) > 0;
+    }
+    friend bool operator>=(const fstring_view& lhs, const fortran_char& rhs) {
+        return fortran_str_compare(lhs.data(), lhs.len(), rhs.data() ? rhs.data() : "", rhs.len_) >= 0;
+    }
+
+    template<size_t M>
+    friend bool operator==(const fstring<M>& lhs, const fortran_char& rhs) { return rhs == lhs; }
+    template<size_t M>
+    friend bool operator!=(const fstring<M>& lhs, const fortran_char& rhs) { return rhs != lhs; }
+
+    bool operator==(const fstring_dyn& rhs) const {
+        return fortran_str_compare(data() ? data() : "", len_, rhs.data(), rhs.len()) == 0;
+    }
+    bool operator!=(const fstring_dyn& rhs) const { return !(*this == rhs); }
+    friend bool operator==(const fstring_dyn& lhs, const fortran_char& rhs) { return rhs == lhs; }
+    friend bool operator!=(const fstring_dyn& lhs, const fortran_char& rhs) { return rhs != lhs; }
+
+    bool operator==(const std::string& rhs) const {
+        return fortran_str_compare(data() ? data() : "", len_, rhs.data(), rhs.size()) == 0;
+    }
+    bool operator!=(const std::string& rhs) const { return !(*this == rhs); }
+    friend bool operator==(const std::string& lhs, const fortran_char& rhs) { return rhs == lhs; }
+    friend bool operator!=(const std::string& lhs, const fortran_char& rhs) { return rhs != lhs; }
 
     template<typename S>
     bool operator==(const substr_proxy<S>& rhs) const {

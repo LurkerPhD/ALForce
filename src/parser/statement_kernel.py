@@ -4491,10 +4491,14 @@ class StatementKernel:
                     call_args_items=(*frame.call_args_items, ev), pending_kw=""))
             if (obs is not None and obs.kind is TokenKind.DELIMITER
                     and (obs.value == "," or (
-                        obs.value == "(" and (
+                        obs.value == "("
+                        and frame.args is None
+                        and not frame.call_args_items
+                        and not frame.alt_labels
+                        and (
                             item.last_token is None
                             or item.last_token.kind is not TokenKind.DELIMITER
-                            or item.last_token.value != "(")))):
+                            or item.last_token.value not in ("(", ","))))):
                 return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind in (TokenKind.DELIMITER, TokenKind.OPERATOR) and obs.value == "%":
                 return ReadTokenEffect(consume=True)
@@ -5907,6 +5911,7 @@ def _build_allocate_item(ev: SyntaxBuildValue) -> SyntaxSequence:
 def _call_has_alt_return(cursor: BranchCursor) -> bool:
     cur = cursor
     depth = 0
+    at_arg_start = True
     while True:
         tok = cur.peek()
         if tok is None or isinstance(tok, CanonicalTokenChoice):
@@ -5915,12 +5920,16 @@ def _call_has_alt_return(cursor: BranchCursor) -> bool:
             return False
         if tok.kind is TokenKind.DELIMITER and tok.value == "(":
             depth += 1
+            at_arg_start = False
         elif tok.kind is TokenKind.DELIMITER and tok.value == ")":
             if depth == 0:
                 return False
             depth -= 1
-        elif depth == 0 and tok.kind is TokenKind.OPERATOR and tok.value == "*":
-            return True
+            at_arg_start = False
+        elif depth == 0:
+            if at_arg_start and tok.kind is TokenKind.OPERATOR and tok.value == "*":
+                return True
+            at_arg_start = tok.kind is TokenKind.DELIMITER and tok.value == ","
         _, cur = cur.advance()
 
 

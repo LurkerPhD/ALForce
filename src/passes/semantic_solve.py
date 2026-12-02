@@ -5275,7 +5275,10 @@ class SemanticSolvePass(Pass):
                         and target_unit.unit_kind == "Function"
                         and not target_unit.is_internal_procedure
                         and not target_unit.is_module_procedure
-                        and str(getattr(ctx, "fortran_compiler", "gfortran") or "gfortran").strip().lower() in ("ifort", "ifx")
+                        and (
+                            target_unit.unit_scope.file_id != scope_id.file_id
+                            or str(getattr(ctx, "fortran_compiler", "gfortran") or "gfortran").strip().lower() in ("ifort", "ifx")
+                        )
                     )
                     if target_unit is not None and target_unit.unit_kind == "Function" and not allow_call_to_external_fn:
                         _emit_conf(CellKey(child_id, "R4", "call_kind"), "E_CONFLICT",

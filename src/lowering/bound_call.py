@@ -3358,7 +3358,7 @@ def lower_bound_call_stmt(
     from src.cpp_ir.cpp_types import CppFundamentalType
     from src.cpp_ir.expressions import CppVariableRef
     from src.cpp_ir.nodes import CppBreak, CppCase, CppCompound, CppExprStmt, CppGoto, CppSwitch, CppVarDecl
-    from src.hir.semantic_plans import AlternateReturnContinuation, CallPlan
+    from src.hir.semantic_plans import AlternateReturnContinuation, CallPlan, ResultKind, ResultProtocol
     from src.hir.semantic_values import GuardID
     from src.cpp_ir.emitter import emit_type
     from src.lowering.bound_guards import guarded_statements
@@ -3374,6 +3374,17 @@ def lower_bound_call_stmt(
                 is_function=False, non_ptr_shadows=state.non_ptr_shadows,
             )
             alternatives.append((case.guard, [CppCompound(stmts=elem_stmts)]))
+            continue
+        if (not isinstance(case.value.continuation, AlternateReturnContinuation)
+                and isinstance(case.value.result, ResultProtocol)
+                and case.value.result.kind in (ResultKind.CHARACTER_BUFFER, ResultKind.ARRAY_BUFFER)):
+            fn_expr = lower_bound_user_func_call(
+                program, arena, None, plan, int_width, real_width,
+                state.local_vars or None, state.optional_bindings,
+                _selected_variant=case.value, _selected_guard=case.guard,
+                non_ptr_shadows=state.non_ptr_shadows,
+            )
+            alternatives.append((case.guard, [CppExprStmt(expr_obj=fn_expr)]))
             continue
         before, invocation, after = _call_parts(program, arena, plan, int_width, real_width,
             state.local_vars or None, state.optional_bindings, selected_variant=case.value, selected_guard=case.guard,

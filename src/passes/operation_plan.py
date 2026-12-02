@@ -785,6 +785,9 @@ class OperationPlanPass(Pass):
         call_plans: dict[PlanID, CallPlan] = {}
         pending_call_plans: list[tuple[PlanID, CallPlan, NodeID]] = []
         proc_plans_by_eid = {p.procedure: p for p in builder.procedure_plans()}
+        defined_abi_names = {
+            op.fixed_abi_name for op in proc_plans_by_eid.values() if op.fixed_abi_name
+        }
 
         def _classify_procedure_actual(
             act_nid: NodeID | None, guard: GuardID,
@@ -862,12 +865,9 @@ class OperationPlanPass(Pass):
                 p_sym = pplan_act.fixed_abi_name
             else:
                 p_sym = abi.mangle(builder.entity_name(act_eid))
-            same_file_defined = any(
-                op.owner.file_id == act_eid.scope.file_id and op.fixed_abi_name == p_sym
-                for op in proc_plans_by_eid.values()
-            )
+            needs_fwd = p_sym not in defined_abi_names
             return ProcedureActualInfo(
-                ProcedureActualKind.EXTERNAL_PROCEDURE, act_eid, p_sym, not same_file_defined,
+                ProcedureActualKind.EXTERNAL_PROCEDURE, act_eid, p_sym, needs_fwd,
             )
 
         def source_actuals(node_id: NodeID) -> list[SourceActual]:

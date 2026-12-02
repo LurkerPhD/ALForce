@@ -7,7 +7,8 @@ from src.hir.bound_program import BoundEntity
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import SemanticBuilder, StageToken, make_guarded_value
 from src.hir.semantic_plans import (BoundProcedureTarget, CallPlan, ExportPlan, LinkageKind,
-                                    NameKind, NamePlan, ProcedurePlan, Visibility)
+                                    NameKind, NamePlan, ProcedureActualInfo,
+                                    ProcedureActualKind, ProcedurePlan, Visibility)
 from src.hir.semantic_values import (
     CoverageEvidenceKind,
     DerivedTypeExpr,
@@ -228,6 +229,11 @@ class NameExportPlanPass(Pass):
                 file_epochs[sf.file_id] = sp_epochs
         proc_by_plan_id = {p.plan_id: p for p in builder.procedure_plans()}
         call_scope_by_node = {call.node_id: call.scope_id for call in builder.calls()}
+        proc_file_by_abi_name: dict[str, FileID] = {
+            p.fixed_abi_name: p.owner.file_id
+            for p in builder.procedure_plans()
+            if p.fixed_abi_name
+        }
         call_header_deps_by_scope: dict[ScopeID, set[FileID]] = {}
         for _, call_plan in builder.operations():
             if not isinstance(call_plan, CallPlan) or not isinstance(call_plan.plan_id.owner, OperationID):
@@ -239,6 +245,17 @@ class NameExportPlanPass(Pass):
                 target = case.value.target
                 if isinstance(target, BoundProcedureTarget) and target.entity.scope.file_id != c_scope.file_id:
                     call_header_deps_by_scope.setdefault(c_scope, set()).add(target.entity.scope.file_id)
+            for grp in call_plan.argument_slots:
+                for acase in grp.cases:
+                    pa = acase.value.procedure_actual
+                    if (
+                        isinstance(pa, ProcedureActualInfo)
+                        and pa.kind is ProcedureActualKind.EXTERNAL_PROCEDURE
+                        and pa.fixed_abi_name
+                    ):
+                        def_fid = proc_file_by_abi_name.get(pa.fixed_abi_name)
+                        if def_fid is not None and def_fid != c_scope.file_id:
+                            call_header_deps_by_scope.setdefault(c_scope, set()).add(def_fid)
 
         ref_header_deps_by_scope: dict[ScopeID, set[FileID]] = {}
         for ref_id, bref in builder.references():

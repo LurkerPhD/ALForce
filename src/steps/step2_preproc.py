@@ -134,6 +134,7 @@ def run_preproc(
     fc: str = "gfortran",
     force: bool = False,
     live_models_out: Optional[Dict[str, Tuple[Any, Any]]] = None,
+    defer_models: bool = False,
 ) -> Dict[str, Any]:
     """Preprocess all discovered files and hand off live models in memory.
 
@@ -157,6 +158,20 @@ def run_preproc(
         filepath = finfo["path"]
         if not os.path.exists(filepath):
             print(f"WARNING: File not found: {filepath}", file=sys.stderr)
+            continue
+
+        if defer_models:
+            flags = FileCompileFlags.from_dict(finfo.get("flags", {}))
+            is_fixed = flags.fixed_format if flags.fixed_format is not None else _is_fixed_format(str(filepath))
+            entry: Dict[str, Any] = {
+                "id": finfo["id"],
+                "source_path": str(filepath),
+                "flags": finfo.get("flags", {}),
+                "format": "free" if not is_fixed else "fixed",
+            }
+            if finfo.get("external_macro_candidate_sets"):
+                entry["external_macro_candidate_sets"] = finfo["external_macro_candidate_sets"]
+            preproc["files"].append(entry)
             continue
 
         bundle_obj, dag_obj, is_free = _resolve_and_build_models(

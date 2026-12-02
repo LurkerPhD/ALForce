@@ -667,7 +667,10 @@ def lower_bound_program(
                         s_emitted = program.single_name_for(seid).emitted_name
                         h_name = f"_f2c_save_{proc_lname}_{s_emitted}"
                         hoisted_map[seid] = h_name
-                        s_init = "{}"
+                        # Leave init empty when there is no explicit initializer so _emit_global_var
+                        # constructs explicit-shape CppArrayType globals with their (extents[, lbs])
+                        # instead of `= {}` (empty 0-element array), while non-arrays still emit `= {}`.
+                        s_init = ""
                         s_init_val = guarded_case_value_or_none(sbdecl.initializer, sbdecl.guard)
                         if isinstance(s_init_val, Initializer):
                             inodes = s_init_val.source_nodes

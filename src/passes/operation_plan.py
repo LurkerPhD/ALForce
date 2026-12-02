@@ -1152,11 +1152,71 @@ class OperationPlanPass(Pass):
             is_intr_sub = call.callee_name.lower() in _INTRINSIC_SUBROUTINES
             if not is_intr_sub and sf_target is None and procedure is None and iface_proc is None:
                 _res_im_op = builder.resolve_name_in_scope(call.scope_id, call.callee_name, call.guard)
-                if any(
-                    (_im_op := builder.intrinsic_module_entity(_c_op.entity_id)) is not None
-                    and _im_op.kind_category == "intrinsic_proc"
-                    for _c_op in _res_im_op.cases
-                ):
+                _im_match = next(
+                    (
+                        _im_op
+                        for _c_op in _res_im_op.cases
+                        if (_im_op := builder.intrinsic_module_entity(_c_op.entity_id)) is not None
+                        and _im_op.kind_category == "intrinsic_proc"
+                    ),
+                    None,
+                )
+                if _im_match is not None:
+                    if call.is_subroutine_call and _im_match.cpp_runtime_ref:
+                        # Intrinsic-module SUBROUTINE (e.g. OMP_SET_NUM_THREADS): seal an
+                        # IntrinsicCallPlan so a CALL statement lowers like the function form.
+                        _sub_plan_id = PlanID(
+                            OperationID(call.node_id, OperationKind.CALL, 1), PlanFamily.INTRINSIC_CALL
+                        )
+                        _sub_cases: list[GuardedCase[IntrinsicCallVariant]] = []
+                        for _sub_guard, _sub_acts in source_actual_variants(
+                            source, arena, call.guard, lambda child_id: builder.node_guard(child_id)
+                        ):
+                            _sub_arg_t: list[TypeExpr | NoTypeExpr] = []
+                            _sub_arg_s: list[ShapeState] = []
+                            for _kw_s, _anid_s in _sub_acts:
+                                _t_gv = expr_type_map.get(_anid_s)
+                                _t_v: TypeExpr | NoTypeExpr = NoTypeExpr()
+                                if _t_gv is not None:
+                                    for _tc_s in _t_gv.cases:
+                                        if arena.satisfiable(arena.and_(_sub_guard, _tc_s.guard)) is not Proof.NO:
+                                            _t_v = _tc_s.value
+                                            break
+                                _s_gv = expr_shape_map.get(_anid_s)
+                                _s_v: ShapeState = NoShape()
+                                if _s_gv is not None:
+                                    for _sc_s in _s_gv.cases:
+                                        if arena.satisfiable(arena.and_(_sub_guard, _sc_s.guard)) is not Proof.NO:
+                                            _s_v = _sc_s.value
+                                            break
+                                _sub_arg_t.append(_t_v)
+                                _sub_arg_s.append(_s_v)
+                            _sub_cases.append(GuardedCase(
+                                _sub_guard,
+                                IntrinsicCallVariant(
+                                    intrinsic_name=call.callee_name.upper(),
+                                    runtime_target=_im_match.cpp_runtime_ref,
+                                    actuals=tuple(IntrinsicActual(kw or "", anid) for kw, anid in _sub_acts),
+                                    arg_types=tuple(_sub_arg_t),
+                                    arg_shapes=tuple(_sub_arg_s),
+                                    result_type=NoTypeExpr(),
+                                    result_shape=NoShape(),
+                                    const_value=NoDataConstValue(),
+                                ),
+                                (source.origin,),
+                            ))
+                        if _sub_cases:
+                            _sub_plan = IntrinsicCallPlan(
+                                plan_id=_sub_plan_id,
+                                guard=call.guard,
+                                variant=make_guarded_value(
+                                    arena, call.guard, tuple(_sub_cases),
+                                    kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(_sub_plan_id,),
+                                ),
+                            )
+                            builder.add_operation(_sub_plan_id, _sub_plan)
+                            builder.associate_node_record(call.node_id, _sub_plan_id)
+                            op_index[_sub_plan_id] = _sub_plan
                     continue
             if is_intr_sub:
                 resolved_intr_targets = builder.resolve_name_in_scope(

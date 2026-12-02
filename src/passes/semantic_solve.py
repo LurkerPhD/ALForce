@@ -1668,13 +1668,13 @@ class SemanticSolvePass(Pass):
             root = _eq_find((sc_id, vname))
             comp_common.setdefault(root, bname)
 
-        comp_anchor_node: dict[tuple[ScopeID, str], NodeID] = {}
+        comp_anchor: dict[tuple[ScopeID, str], tuple[NodeID, int]] = {}
         for (sc_id, vname), arms in decls_by_key.items():
             if not arms:
                 continue
             root = _eq_find((sc_id, vname))
-            if root not in comp_anchor_node:
-                comp_anchor_node[root] = arms[0].entity_id.declaration_node
+            if root not in comp_anchor:
+                comp_anchor[root] = (arms[0].entity_id.declaration_node, arms[0].entity_id.item_position)
 
         entry_res_anchor_by_scope: dict[ScopeID, NodeID] = {}
         for u in builder.units():
@@ -1878,8 +1878,8 @@ class SemanticSolvePass(Pass):
                     cb_nid = scope_common_first_node[(scope_id, cb_name)]
                     storage_val = StorageID(scope_id, StorageKind.COMMON, cb_nid)
                 elif var_name in equiv_members_by_scope.get(scope_id, ()):
-                    anc_nid = comp_anchor_node.get(eq_root, eid.declaration_node)
-                    storage_val = StorageID(scope_id, StorageKind.EQUIVALENCE, anc_nid)
+                    anc_nid, anc_slot = comp_anchor.get(eq_root, (eid.declaration_node, eid.item_position))
+                    storage_val = StorageID(scope_id, StorageKind.EQUIVALENCE, anc_nid, anc_slot)
                 elif (
                     is_result
                     and scope_id in entry_res_anchor_by_scope

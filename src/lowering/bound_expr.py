@@ -1929,8 +1929,9 @@ def lower_bound_expr(
                                     from src.abi.calling import param_void_ptr_name as _pvpn_loc
                                     from src.cpp_ir.nodes import CppParam as _CppParam_loc
 
+                                    p_lname = arg_expr.name.lower()
                                     p_vname = _pvpn_loc(
-                                        _CppParam_loc(name=arg_expr.name, cpp_name=arg_expr.name, type=CppFundamentalType("void", 0))
+                                        _CppParam_loc(name=p_lname, cpp_name=p_lname, type=CppFundamentalType("void", 0))
                                     )
                                     return CppVariableRef(name=p_vname)
                 return CppUnaryOp(op="&", operand=arg_expr)
@@ -2002,8 +2003,9 @@ def lower_bound_expr(
                                 from src.cpp_ir.cpp_types import CppFundamentalType as _CppFT_loc
                                 from src.cpp_ir.nodes import CppParam as _CppParam_loc
 
+                                p_lname = arg_expr.name.lower()
                                 p_vname = _pvpn_loc(
-                                    _CppParam_loc(name=arg_expr.name, cpp_name=arg_expr.name, type=_CppFT_loc("void", 0))
+                                    _CppParam_loc(name=p_lname, cpp_name=p_lname, type=_CppFT_loc("void", 0))
                                 )
                                 return CppVariableRef(name=p_vname)
                 return arg_expr

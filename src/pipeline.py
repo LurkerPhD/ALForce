@@ -97,7 +97,8 @@ def run_step(step_name: str, script: str, work_dir: str,
              bisect_limit: Optional[int] = None,
              debug_pipeline: bool = False,
              source_map: bool = False,
-             dump_ir: bool = False) -> Optional[dict]:
+             dump_ir: bool = False,
+             defer_preproc_models: bool = False) -> Optional[dict]:
     """Run a single pipeline step -- in-process when possible, subprocess otherwise."""
     step_fn = _import_step_function(step_name)
     if step_fn is not None:
@@ -124,6 +125,9 @@ def run_step(step_name: str, script: str, work_dir: str,
             kwargs["force"] = force
             live_preproc: Dict[str, Any] = {}
             kwargs["live_models_out"] = live_preproc
+            if defer_preproc_models and "defer_models" in getattr(
+                    getattr(step_fn, "__code__", None), "co_varnames", ()):
+                kwargs["defer_models"] = True
         elif step_name == "parse":
             pre_res = _IN_PROCESS_RESULTS.pop((work_dir, "preproc"), None)
             pre_models = _IN_PROCESS_MODELS.pop((work_dir, "preproc"), None)
@@ -454,6 +458,7 @@ def _resolve_input_paths(args: argparse.Namespace
 def _run_pipeline_steps(args: argparse.Namespace, paths: List[str],
                         start_idx: int, end_idx: int) -> None:
     """Run the pipeline steps from *start_idx* through *end_idx*."""
+    will_parse_in_process = any(STEPS[j][0] == "parse" for j in range(start_idx, end_idx + 1))
     try:
         for i in range(start_idx, end_idx + 1):
             step_name, script = STEPS[i]
@@ -486,7 +491,8 @@ def _run_pipeline_steps(args: argparse.Namespace, paths: List[str],
                     bisect_limit=args.bisect_limit,
                     debug_pipeline=args.debug_pipeline,
                     source_map=args.source_map,
-                    dump_ir=args.dump_ir)
+                    dump_ir=args.dump_ir,
+                    defer_preproc_models=will_parse_in_process)
     finally:
         clear_live_handoffs(args.work_dir)
         _IN_PROCESS_RESULTS.pop((args.work_dir, "preproc"), None)

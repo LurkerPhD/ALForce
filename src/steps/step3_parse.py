@@ -322,7 +322,12 @@ def _parse_file_pool_worker(
     if live_bd is None and "source_token_dag" not in finfo:
         from src.steps.step2_preproc import _resolve_and_build_models
         b_obj, d_obj, _ = _resolve_and_build_models(
-            {"id": finfo["id"], "path": finfo["source_path"], "flags": finfo.get("flags", {})},
+            {
+                "id": finfo["id"],
+                "path": finfo["source_path"],
+                "flags": finfo.get("flags", {}),
+                "external_macro_candidate_sets": finfo.get("external_macro_candidate_sets", []),
+            },
             default_include_dirs, default_fc,
         )
         live_bd = (b_obj, d_obj)
@@ -1373,24 +1378,33 @@ def run_parse(
                 total_source_bytes += os.path.getsize(sp)
             except OSError:
                 total_source_bytes += 200_000
-    if jobs <= 1 or len(files) <= 1 or total_source_bytes < 500_000:
-        results = [
-            _parse_file_worker_live(
-                f,
-                live_bundle_dag=(
-                    live_models.pop(str(f.get("id", "")), None)
-                    if live_models else None),
-                live_source_programs_out=programs,
-                include_checkpoint=False,
-            )
-            for f in files
-        ]
+    if jobs <= 1 or len(files) <= 1 or (total_source_bytes < 500_000 and (bool(live_models) or len(files) < 8)):
+        results = []
+        for f in files:
+            fid = str(f.get("id", ""))
+            bd = live_models.pop(fid, None) if live_models else None
+            if bd is None and "source_token_dag" not in f:
+                res, prog = _parse_file_pool_worker((f, None, default_inc, default_fc))
+                results.append(res)
+                if prog is not None:
+                    programs[fid] = prog
+            else:
+                results.append(
+                    _parse_file_worker_live(
+                        f,
+                        live_bundle_dag=bd,
+                        live_source_programs_out=programs,
+                        include_checkpoint=False,
+                    )
+                )
     else:
         # Use forkserver so workers never inherit a multi-GB parent heap via CoW
         # and cyclic GC cannot duplicate parent preproc models across all workers.
-        # Pop live_models lazily as tasks are dispatched and recycle workers
-        # periodically so long-lived worker arenas stay bounded.
+        # When live_models is empty (deferred preproc), the parent heap holds no
+        # preproc models, so single-threaded fork avoids forkserver cold-import
+        # overhead and IPC bundle/dag pickling.
         import multiprocessing
+        import threading
         chunksize = max(1, min(32, len(files) // (jobs * 4)))
 
         def _task_iter() -> Any:
@@ -1400,8 +1414,14 @@ def run_parse(
                 yield (f, bd, default_inc, default_fc)
 
         results = []
+        use_fork = (
+            not live_models
+            and threading.active_count() == 1
+            and "fork" in multiprocessing.get_all_start_methods()
+        )
+        start_method = "fork" if use_fork else "forkserver"
         try:
-            mp_ctx = multiprocessing.get_context("forkserver")
+            mp_ctx = multiprocessing.get_context(start_method)
             with mp_ctx.Pool(processes=jobs, maxtasksperchild=64) as pool:
                 for f, (res, prog) in zip(
                     files,

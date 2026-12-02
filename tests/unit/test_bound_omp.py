@@ -95,3 +95,71 @@ def test_custom_macro_omp_choice_moves_past_loop_prelude() -> None:
     cpp = emit_translation_unit(tu)
     assert "#ifdef USE_MY_OMP" in cpp
     assert "#pragma omp parallel do" in cpp
+
+
+def test_critical_block_wraps_multiple_statements_in_compound(tmp_path: Path) -> None:
+    """!$omp critical(name) ... !$omp end critical(name) wraps all enclosed statements in braces."""
+    src = tmp_path / "crit.F90"
+    src.write_text(
+        """\
+module crit_mod
+  implicit none
+contains
+  subroutine push_item(a, b, flag)
+    integer, intent(inout) :: a, b
+    logical, intent(in) :: flag
+    !$omp critical(my_crit)
+    a = a + 1
+    if (flag) then
+      b = b + 2
+    else
+      b = b + 3
+    end if
+    !$omp end critical(my_crit)
+  end subroutine push_item
+end module crit_mod
+""",
+        encoding="utf-8",
+    )
+    ctx, res, _ = _run_bound_pipeline(src, fail_fast=False)
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    cpp = ctx._emitted[str(src)]["cpp"]
+    assert "#pragma omp critical(my_crit)\n    {" in cpp
+    assert "a = a + 1;" in cpp
+    assert "b = b + 2;" in cpp
+    assert "b = b + 3;" in cpp
+
+
+def test_nested_parallel_and_critical_blocks_wrap_cleanly(tmp_path: Path) -> None:
+    """Nested !$omp parallel ... !$omp critical ... !$omp end critical ... !$omp end parallel wraps both."""
+    src = tmp_path / "nest.F90"
+    src.write_text(
+        """\
+module nest_mod
+  implicit none
+contains
+  subroutine work(a, b)
+    integer, intent(inout) :: a, b
+    !$omp parallel default(none) shared(a, b)
+    a = a + 1
+    !$omp critical
+    b = b + 1
+    a = a + 2
+    !$omp end critical
+    !$omp end parallel
+  end subroutine work
+end module nest_mod
+""",
+        encoding="utf-8",
+    )
+    ctx, res, _ = _run_bound_pipeline(src, fail_fast=False)
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    cpp = ctx._emitted[str(src)]["cpp"]
+    assert "#pragma omp parallel" in cpp
+    assert "#pragma omp critical" in cpp
+    # Outer parallel wraps a = a + 1 and the inner critical compound
+    lines = cpp.splitlines()
+    par_idx = next(i for i, ln in enumerate(lines) if ln.startswith("#pragma omp parallel"))
+    assert lines[par_idx + 1].strip() == "{"
+    crit_idx = next(i for i, ln in enumerate(lines) if ln.startswith("#pragma omp critical"))
+    assert lines[crit_idx + 1].strip() == "{"

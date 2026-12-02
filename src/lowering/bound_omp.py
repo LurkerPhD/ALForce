@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import re
 
 from src.abi.mangle import safe_ident as _safe_ident
@@ -32,6 +33,48 @@ _OMP_DIRECTIVE_NAMES = frozenset((
 ))
 
 _OMP_SAME_SPELLING = _OMP_DIRECTIVE_NAMES - frozenset(("workshare", "do", "end"))
+
+_OMP_LOOP_NAMES = frozenset(("do", "for", "loop", "simd", "distribute", "taskloop"))
+
+_OMP_STANDALONE_DIRECTIVES = frozenset(("barrier", "taskwait", "taskyield", "flush", "cancel"))
+
+
+@dataclass
+class _CppOmpEndMarker(CppStatement):
+    """Internal marker for a Fortran ``!$omp end <construct>`` directive."""
+
+    construct: tuple[str, ...] = ()
+
+
+def _omp_construct_words(payload: str) -> tuple[str, ...]:
+    """Extract leading lowercased OpenMP directive-name words from *payload*."""
+    words: list[str] = []
+    allowed = _OMP_DIRECTIVE_NAMES | {"for"}
+    for tok in payload.split():
+        word = tok.split("(", 1)[0].lower()
+        if word in allowed:
+            words.append(word)
+        else:
+            break
+    return tuple(words)
+
+
+def _is_loop_omp(stmt: CppStatement) -> bool:
+    """Return True if *stmt* is a loop OpenMP directive or choice containing one."""
+    if isinstance(stmt, CppOmpDirective):
+        return bool(set(_omp_construct_words(stmt.payload)) & _OMP_LOOP_NAMES)
+    if isinstance(stmt, CppPreprocessorChoice):
+        return any(_is_loop_omp(s) for arm in stmt.arms for s in arm.body)
+    return False
+
+
+def _is_single_omp_target(body: list[CppStatement]) -> bool:
+    """Return True if *body* is a single target statement (optionally preceded by pragmas)."""
+    return (
+        bool(body)
+        and not isinstance(body[-1], (CppOmpDirective, CppPreprocDirective, CppPreprocessorChoice))
+        and all(isinstance(s, CppOmpDirective) for s in body[:-1])
+    )
 
 _OMP_CLAUSE_KEYWORDS = frozenset((
     "if", "num_threads", "default", "shared", "private", "firstprivate",
@@ -96,6 +139,12 @@ def omp_payload_to_c(payload: str) -> tuple[str | None, bool]:
 
 def lower_omp_directive(payload: str) -> list[CppStatement]:
     """Lower an OpenMP sentinel directive payload into ``CppOmpDirective`` nodes."""
+    words = _omp_construct_words(payload)
+    if len(words) >= 2 and words[0] == "end":
+        end_words = words[1:]
+        if not (set(end_words) & _OMP_LOOP_NAMES):
+            return [_CppOmpEndMarker(construct=end_words)]
+        return []
     c_payload, mapped = omp_payload_to_c(payload)
     if c_payload is None:
         return []
@@ -112,9 +161,43 @@ def _insert_before_last_loop(
         for idx in range(len(stmt.stmts) - 1, -1, -1):
             inner = _insert_before_last_loop(pragmas, stmt.stmts[idx])
             if inner is not None:
-                stmt.stmts = [*stmt.stmts[:idx], *inner, *stmt.stmts[idx + 1:]]
+                if isinstance(stmt.stmts[idx], (CppFor, CppWhile, CppForallStmt)):
+                    insert_at = idx
+                    while insert_at > 0 and isinstance(stmt.stmts[insert_at - 1], CppOmpDirective):
+                        insert_at -= 1
+                    stmt.stmts = [
+                        *stmt.stmts[:insert_at],
+                        *pragmas,
+                        *stmt.stmts[insert_at:idx],
+                        stmt.stmts[idx],
+                        *stmt.stmts[idx + 1:],
+                    ]
+                else:
+                    stmt.stmts = [*stmt.stmts[:idx], *inner, *stmt.stmts[idx + 1:]]
                 return [stmt]
     return None
+
+
+def _find_single_loop_insert_idx(body: list[CppStatement]) -> int | None:
+    """If *body* executes a single loop (with only prelude/preproc/omp around it), return insert index."""
+    loop_idx = -1
+    for idx, s in enumerate(body):
+        if isinstance(s, (CppFor, CppWhile, CppForallStmt)):
+            if loop_idx >= 0:
+                return None
+            loop_idx = idx
+        elif isinstance(s, CppPreprocDirective):
+            continue
+        elif loop_idx < 0 and (_is_loop_prelude_stmt(s) or isinstance(s, CppOmpDirective)):
+            continue
+        else:
+            return None
+    if loop_idx < 0:
+        return None
+    insert_at = loop_idx
+    while insert_at > 0 and isinstance(body[insert_at - 1], CppOmpDirective):
+        insert_at -= 1
+    return insert_at
 
 
 def _is_loop_prelude_stmt(stmt: CppStatement) -> bool:
@@ -132,19 +215,96 @@ def _extract_omp_choice(choice: CppPreprocessorChoice) -> tuple[str, list[CppSta
     """Classify a preprocessor choice wrapping OpenMP directives."""
     if all(not arm.body for arm in choice.arms):
         return "empty", []
-    if all(isinstance(s, CppOmpDirective) for arm in choice.arms for s in arm.body):
+    if all(isinstance(s, (CppOmpDirective, _CppOmpEndMarker)) for arm in choice.arms for s in arm.body):
         if (
             choice.arms
             and _OPENMP_GUARD_RE.match(choice.arms[0].directive.strip())
             and all(not arm.body for arm in choice.arms[1:])
         ):
             return "unwrap", list(choice.arms[0].body)
-        return "choice", [choice]
+        filtered = CppPreprocessorChoice(
+            arms=[
+                CppPreprocessorArm(
+                    directive=arm.directive,
+                    body=[s for s in arm.body if not isinstance(s, _CppOmpEndMarker)],
+                )
+                for arm in choice.arms
+            ],
+            end_directive=choice.end_directive,
+        )
+        if all(not arm.body for arm in filtered.arms):
+            return "empty", []
+        return "choice", [filtered]
     return "other", []
+
+
+def _wrap_omp_blocks(stmts: list[CppStatement]) -> list[CppStatement]:
+    """Wrap paired Fortran ``!$omp <block> ... !$omp end <block>`` bodies in ``CppCompound``."""
+    expanded: list[CppStatement] = []
+    for st in stmts:
+        if isinstance(st, CppPreprocessorChoice):
+            kind, items = _extract_omp_choice(st)
+            if kind == "empty":
+                continue
+            if kind == "unwrap":
+                expanded.extend(items)
+                continue
+        expanded.append(st)
+
+    frames: list[tuple[tuple[str, ...], CppOmpDirective, list[CppStatement]]] = []
+    result: list[CppStatement] = []
+    for st in expanded:
+        cur = frames[-1][2] if frames else result
+        if isinstance(st, CppOmpDirective):
+            words = _omp_construct_words(st.payload)
+            if words and words[0] not in _OMP_STANDALONE_DIRECTIVES and not (set(words) & _OMP_LOOP_NAMES):
+                frames.append((words, st, []))
+            else:
+                cur.append(st)
+        elif isinstance(st, _CppOmpEndMarker):
+            match_idx = -1
+            for k in range(len(frames) - 1, -1, -1):
+                if frames[k][0] == st.construct:
+                    match_idx = k
+                    break
+            if match_idx >= 0:
+                while len(frames) - 1 > match_idx:
+                    _, inner_d, inner_body = frames.pop()
+                    frames[-1][2].append(inner_d)
+                    frames[-1][2].extend(inner_body)
+                _, d, body = frames.pop()
+                body = reattach_pending_omp_directives(body)
+                dst = frames[-1][2] if frames else result
+                loop_insert_at = _find_single_loop_insert_idx(body)
+                if len(body) == 1 and isinstance(body[0], CppCompound) and _find_single_loop_insert_idx(body[0].stmts) is not None:
+                    placed = _insert_before_last_loop([d], body[0])
+                    if placed is not None:
+                        dst.extend(placed)
+                    else:
+                        dst.append(d)
+                        dst.extend(body)
+                elif loop_insert_at is not None:
+                    dst.extend(body[:loop_insert_at])
+                    dst.append(d)
+                    dst.extend(body[loop_insert_at:])
+                elif _is_single_omp_target(body):
+                    dst.append(d)
+                    dst.extend(body)
+                else:
+                    dst.append(d)
+                    dst.append(CppCompound(stmts=body))
+        else:
+            cur.append(st)
+
+    for _, d, body in frames:
+        result.append(d)
+        result.extend(body)
+    return result
 
 
 def reattach_pending_omp_directives(stmts: list[CppStatement]) -> list[CppStatement]:
     """Pass pending OpenMP pragmas through preprocessor markers and loop bound declarations."""
+    stmts = _wrap_omp_blocks(stmts)
     out: list[CppStatement] = []
     pending: list[CppStatement] = []
     i = 0
@@ -201,19 +361,20 @@ def reattach_pending_omp_directives(stmts: list[CppStatement]) -> list[CppStatem
                 end_directive=st.end_directive,
             )
         if pending:
-            # Skip over hoisted DoLoop trip/bound VarDecls and init ExprStmts
-            # so pragmas land directly on the loop statement rather than a decl.
-            j = i
-            while j < n and _is_loop_prelude_stmt(stmts[j]):
-                j += 1
-            if j < n and isinstance(stmts[j], (CppFor, CppWhile, CppForallStmt, CppCompound)):
-                placed = _insert_before_last_loop(pending, stmts[j])
-                if placed is not None:
-                    out.extend(stmts[i:j])
-                    out.extend(placed)
-                    pending = []
-                    i = j + 1
-                    continue
+            if any(_is_loop_omp(p) for p in pending):
+                # Skip over hoisted DoLoop trip/bound VarDecls and init ExprStmts
+                # so pragmas land directly on the loop statement rather than a decl.
+                j = i
+                while j < n and _is_loop_prelude_stmt(stmts[j]):
+                    j += 1
+                if j < n and isinstance(stmts[j], (CppFor, CppWhile, CppForallStmt, CppCompound)):
+                    placed = _insert_before_last_loop(pending, stmts[j])
+                    if placed is not None:
+                        out.extend(stmts[i:j])
+                        out.extend(placed)
+                        pending = []
+                        i = j + 1
+                        continue
             out.extend(pending)
             pending = []
         out.append(st)

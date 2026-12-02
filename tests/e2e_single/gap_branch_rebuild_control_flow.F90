@@ -87,5 +87,4 @@ program branch_rebuild_control_flow
   goto 540
 530 s = s + 300
 540 write(*, '(I6,1X,I6)') s, x
-  return
 end program branch_rebuild_control_flow

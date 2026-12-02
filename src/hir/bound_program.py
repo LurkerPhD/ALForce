@@ -279,6 +279,7 @@ class BoundProgram:
     file_compile_options: tuple[tuple[FileID, FileCompileOptions], ...] = ()
     construct_headers: tuple[tuple[NodeID, ConstructTokenHeader], ...] = ()
     invalid_subdomains: tuple[InvalidSubdomainRecord, ...] = ()
+    fortran_compiler: str = "gfortran"
     _node_map: dict[NodeID, BoundNode] = field(init=False, repr=False, compare=False)
     _entity_map: dict[EntityID, BoundEntity] = field(init=False, repr=False, compare=False)
     _reference_map: dict[ReferenceID, BoundReference] = field(init=False, repr=False, compare=False)
@@ -1014,7 +1015,7 @@ def _verify_sealed_immutable(
     return value
 
 
-def validate_and_seal(builder: Any) -> BoundProgram:
+def validate_and_seal(builder: Any, *, fortran_compiler: str = "gfortran") -> BoundProgram:
     """Verify recursive immutability of semantic artifacts, seal *builder*, and return BoundProgram."""
     verified_ids: set[int] = set()
     compilation_id = _verify_sealed_immutable(builder.compilation_id, verified_ids)
@@ -1113,6 +1114,7 @@ def validate_and_seal(builder: Any) -> BoundProgram:
         file_compile_options=file_compile_options,
         construct_headers=construct_headers,
         invalid_subdomains=invalid_subdomains,
+        fortran_compiler=fortran_compiler,
     )
     object.__setattr__(sealed_program, "_immutable_verified", True)
     return sealed_program

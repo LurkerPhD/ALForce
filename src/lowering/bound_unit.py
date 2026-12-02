@@ -951,14 +951,18 @@ def lower_bound_program(
                 program, arena, root_id, int_width, real_width, source_path,
                 finit_local_zero=finit_local_zero,
             )
-            assign_decls: list[CppStatement] = [
-                CppVarDecl(
-                    name=f"_f2c_assign_{vname}",
-                    type=CppFundamentalType(default_int_type_name(int_width), int_width),
-                    init_expr=CppLiteral(value="0", lit_type="INTEGER"),
-                )
-                for vname in sorted(state.assign_labels)
-            ]
+            assign_decls: list[CppStatement] = (
+                []
+                if program.fortran_compiler == "ifort" and int_width == 8
+                else [
+                    CppVarDecl(
+                        name=f"_f2c_assign_{vname}",
+                        type=CppFundamentalType(default_int_type_name(int_width), int_width),
+                        init_expr=CppLiteral(value="0", lit_type="INTEGER"),
+                    )
+                    for vname in sorted(state.assign_labels)
+                ]
+            )
             functions.append(
                 CppFunction(
                     name=unit_name,

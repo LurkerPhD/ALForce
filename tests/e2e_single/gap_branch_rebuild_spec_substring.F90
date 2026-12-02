@@ -76,5 +76,7 @@ program gap_branch_rebuild_spec_substring
     pause 'hold'
   end if
 
-  print *, n, m, p_sub, i1, i2, i3, i4, trim(s), ' | ', trim(dyn_adj)
+  print *, n, m, p_sub, i1
+  print *, i2, i3, i4
+  print *, trim(s), ' | ', trim(dyn_adj)
 end program gap_branch_rebuild_spec_substring

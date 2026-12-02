@@ -26,9 +26,9 @@ program gap_branch_rebuild_calls
   str = 'wxyz  '
   call branch_target( &
 #ifdef USE_A
-    vec(1:5:2), &
+    vec(1:3), &
 #else
-    vec(2:6:2), &
+    vec(4:6), &
 #endif
 #ifdef USE_B
     10, &

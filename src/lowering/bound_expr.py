@@ -817,7 +817,11 @@ def lower_bound_expr(
                     is_intrinsic=True,
                 )
             else:
-                if op in (".AND.", ".OR.") and expr_rank_in_domain(program, node_id) == 0:
+                if (
+                    op in (".AND.", ".OR.")
+                    and expr_rank_in_domain(program, node_id) == 0
+                    and program.fortran_compiler != "ifort"
+                ):
                     def _as_bool_sc(e: CppExpression) -> CppExpression:
                         if isinstance(e, CppLiteral) and e.value in ("true", "false"):
                             return e

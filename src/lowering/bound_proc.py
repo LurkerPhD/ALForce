@@ -1396,15 +1396,19 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
         if state.assign_labels
         else set()
     )
-    assign_decls: list[CppStatement] = [
-        CppVarDecl(
-            name=f"_f2c_assign_{vname}",
-            type=CppFundamentalType(default_int_type_name(int_width), int_width),
-            init_expr=CppLiteral(value="0", lit_type="INTEGER"),
-            is_static=(vname in saved_assign_vars),
-        )
-        for vname in sorted(state.assign_labels)
-    ]
+    assign_decls: list[CppStatement] = (
+        []
+        if program.fortran_compiler == "ifort" and int_width == 8
+        else [
+            CppVarDecl(
+                name=f"_f2c_assign_{vname}",
+                type=CppFundamentalType(default_int_type_name(int_width), int_width),
+                init_expr=CppLiteral(value="0", lit_type="INTEGER"),
+                is_static=(vname in saved_assign_vars),
+            )
+            for vname in sorted(state.assign_labels)
+        ]
+    )
     if result_post_slot_stmts and all(isinstance(s, (CppVarDecl, CppExprStmt)) for s in spec):
         static_spec = [s for s in spec if isinstance(s, CppVarDecl) and s.is_static and s.init_expr is not None]
         static_spec_ids = {id(s) for s in static_spec}

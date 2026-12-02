@@ -469,7 +469,7 @@ class SemanticSolvePass(Pass):
             attrs = [arm for arm in original if arm.is_attr_only]
             if not attrs:
                 continue
-            typed = list(builder.scope_decls_by_key().get((scope_id, name), ()))
+            typed = list(builder.decl_arms_for_key(scope_id, name))
             typed = [arm for arm in typed if not arm.is_attr_only]
             covered = arena.or_(*(arm.guard for arm in typed)) if typed else arena.false()
             for attr in attrs:

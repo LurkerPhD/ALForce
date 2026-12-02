@@ -283,6 +283,9 @@ class BoundProgram:
     _expr_guarded_constant_map: dict[NodeID, GuardedValue[SemanticConstValue]] = field(
         init=False, repr=False, compare=False
     )
+    _stmt_func_plans_by_scope: dict[ScopeID, tuple[StatementFunctionPlan, ...]] = field(
+        init=False, repr=False, compare=False
+    )
     _immutable_verified: bool = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -322,6 +325,15 @@ class BoundProgram:
         object.__setattr__(self, "_expr_guarded_type_map", dict(self.expr_guarded_types))
         object.__setattr__(self, "_expr_guarded_shape_map", dict(self.expr_guarded_shapes))
         object.__setattr__(self, "_expr_guarded_constant_map", dict(self.expr_guarded_constants))
+        stmt_func_grouped: dict[ScopeID, list[StatementFunctionPlan]] = {}
+        for _, plan in self.operations:
+            if isinstance(plan, StatementFunctionPlan):
+                stmt_func_grouped.setdefault(plan.owner, []).append(plan)
+        object.__setattr__(
+            self,
+            "_stmt_func_plans_by_scope",
+            {sid: tuple(plans) for sid, plans in stmt_func_grouped.items()},
+        )
         object.__setattr__(self, "_immutable_verified", False)
 
     def node(self, node_id: NodeID) -> BoundNode:
@@ -501,8 +513,7 @@ class BoundProgram:
         return None
 
     def stmt_func_plans_for_scope(self, scope_id: ScopeID) -> tuple[StatementFunctionPlan, ...]:
-        return tuple(plan for _, plan in self.operations
-                     if isinstance(plan, StatementFunctionPlan) and plan.owner == scope_id)
+        return self._stmt_func_plans_by_scope.get(scope_id, ())
 
     def invalid_subdomains_for_node(self, node_id: NodeID) -> tuple[InvalidSubdomainRecord, ...]:
         return tuple(rec for rec in self.invalid_subdomains if rec.node_id == node_id)

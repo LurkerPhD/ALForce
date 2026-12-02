@@ -8408,15 +8408,15 @@ def is_uncond_module_common_scalar(
     return not (b_role is not None and b_role.pointer)
 
 
-_MOD_COMMON_VIEW_CACHE: dict[int, tuple[BoundProgram, frozenset[EntityID]]] = {}
+_MOD_COMMON_VIEW_CACHE: dict[object, frozenset[EntityID]] = {}
 
 
 def module_common_view_only_eids(program: BoundProgram) -> frozenset[EntityID]:
     """Return EntityIDs of module COMMON scalars emitted only as ``f2c_mod::<mod>::<var>`` views."""
-    key = id(program)
+    key = program.compilation_id
     cached = _MOD_COMMON_VIEW_CACHE.get(key)
-    if cached is not None and cached[0] is program:
-        return cached[1]
+    if cached is not None:
+        return cached
     from src.hir.semantic_values import ScopeKind, StorageKind
 
     ext_file_ids = frozenset(program.external_file_ids)
@@ -8455,7 +8455,7 @@ def module_common_view_only_eids(program: BoundProgram) -> frozenset[EntityID]:
     res = frozenset(view_eids)
     if len(_MOD_COMMON_VIEW_CACHE) > 64:
         _MOD_COMMON_VIEW_CACHE.clear()
-    _MOD_COMMON_VIEW_CACHE[key] = (program, res)
+    _MOD_COMMON_VIEW_CACHE[key] = res
     return res
 
 

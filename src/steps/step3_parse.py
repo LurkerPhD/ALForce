@@ -142,9 +142,6 @@ def _parse_file_worker(finfo: dict) -> dict:
     return _parse_file_worker_live(finfo)
 
 
-_POOL_PREPROC_MODELS: dict[str, tuple[Any, Any]] = {}
-
-
 def _parse_file_worker_live(
     finfo: dict,
     live_bundle_dag: tuple[Any, Any] | None = None,
@@ -310,15 +307,23 @@ def _parse_file_worker_live(
     return result
 
 
-def _parse_file_pool_worker(finfo: dict) -> tuple[dict, Any]:
+def _parse_file_pool_worker(
+    task: dict | tuple[dict, Any, list[str], str],
+) -> tuple[dict, Any]:
     """Pool entry: parse one preprocessed file and return (lightweight result, SourceProgram)."""
+    if isinstance(task, tuple):
+        finfo, live_bd, default_include_dirs, default_fc = task
+    else:
+        finfo = task
+        live_bd = None
+        default_include_dirs = []
+        default_fc = "gfortran"
     fid = str(finfo.get("id", ""))
-    live_bd = _POOL_PREPROC_MODELS.get(fid)
     if live_bd is None and "source_token_dag" not in finfo:
         from src.steps.step2_preproc import _resolve_and_build_models
         b_obj, d_obj, _ = _resolve_and_build_models(
             {"id": finfo["id"], "path": finfo["source_path"], "flags": finfo.get("flags", {})},
-            [], "gfortran",
+            default_include_dirs, default_fc,
         )
         live_bd = (b_obj, d_obj)
     progs_out: dict[str, Any] = {}
@@ -1351,8 +1356,11 @@ def run_parse(
             step="parse",
         )
 
+    default_inc = list(preproc.get("include_dirs") or [])
+    default_fc = str(preproc.get("fc") or "gfortran")
+
     if jobs <= 0:
-        jobs = min(os.cpu_count() or 1, len(files))
+        jobs = min(os.cpu_count() or 1, 12, len(files))
 
     programs: dict[str, Any] = (
         live_source_programs_out if live_source_programs_out is not None else {})
@@ -1378,30 +1386,42 @@ def run_parse(
             for f in files
         ]
     else:
-        # multiprocessing.Pool.imap is used instead of ProcessPoolExecutor.map:
-        # the latter serializes each task/result through separate queues with
-        # heavy overhead (~10s for this workload), while Pool.imap with a
-        # chunksize transfers batched results in ~1.5s.
-        from multiprocessing import Pool
-        if live_models:
-            _POOL_PREPROC_MODELS.clear()
-            _POOL_PREPROC_MODELS.update(live_models)
+        # Use forkserver so workers never inherit a multi-GB parent heap via CoW
+        # and cyclic GC cannot duplicate parent preproc models across all workers.
+        # Pop live_models lazily as tasks are dispatched and recycle workers
+        # periodically so long-lived worker arenas stay bounded.
+        import multiprocessing
         chunksize = max(1, min(32, len(files) // (jobs * 4)))
-        try:
-            with Pool(processes=jobs) as pool:
-                pairs = list(pool.imap(_parse_file_pool_worker, files, chunksize=chunksize))
-        except (OSError, EOFError, BrokenPipeError):
-            # Pool unavailable (e.g. restricted fork / low memory) → serial.
-            pairs = [_parse_file_pool_worker(f) for f in files]
-        finally:
-            _POOL_PREPROC_MODELS.clear()
-        if live_models is not None:
-            live_models.clear()
+
+        def _task_iter() -> Any:
+            for f in files:
+                fid = str(f.get("id", ""))
+                bd = live_models.pop(fid, None) if live_models else None
+                yield (f, bd, default_inc, default_fc)
+
         results = []
-        for f, (res, prog) in zip(files, pairs):
-            results.append(res)
-            if prog is not None:
-                programs[str(f.get("id", ""))] = prog
+        try:
+            mp_ctx = multiprocessing.get_context("forkserver")
+            with mp_ctx.Pool(processes=jobs, maxtasksperchild=64) as pool:
+                for f, (res, prog) in zip(
+                    files,
+                    pool.imap(_parse_file_pool_worker, _task_iter(), chunksize=chunksize),
+                ):
+                    results.append(res)
+                    if prog is not None:
+                        programs[str(f.get("id", ""))] = prog
+        except (OSError, EOFError, BrokenPipeError, ValueError):
+            # Pool unavailable (e.g. restricted forkserver / low memory) → serial.
+            for f in files[len(results):]:
+                fid = str(f.get("id", ""))
+                bd = live_models.pop(fid, None) if live_models else None
+                res, prog = _parse_file_pool_worker((f, bd, default_inc, default_fc))
+                results.append(res)
+                if prog is not None:
+                    programs[fid] = prog
+        finally:
+            if live_models is not None:
+                live_models.clear()
 
     parse_result = {
         "step": "parse",

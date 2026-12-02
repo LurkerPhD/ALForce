@@ -2511,7 +2511,7 @@ class DeclarationCollectPass(Pass):
                         continue
                     is_dum_proc = pname in all_dummy_set
                     key = (unit.unit_scope, pname)
-                    existing_arms = builder.scope_decls_by_key().get(key, ())
+                    existing_arms = builder.decl_arms_for_key(unit.unit_scope, pname)
                     if any(a.is_procedure or a.is_external for a in existing_arms):
                         continue
                     is_attr_ptr_proc = (
@@ -2589,7 +2589,7 @@ class DeclarationCollectPass(Pass):
                 assert name is not None
                 low_sf_target = name.lower()
                 key = (unit.unit_scope, low_sf_target)
-                arms = builder.scope_decls_by_key().get(key, ())
+                arms = builder.decl_arms_for_key(unit.unit_scope, low_sf_target)
                 is_declared_array = any(
                     arm.dim_specs and arena.satisfiable(arena.and_(eligible_guard, arm.guard)) is not Proof.NO
                     for arm in arms
@@ -2721,7 +2721,7 @@ class DeclarationCollectPass(Pass):
                 continue
             for d_idx, dname in enumerate(unit.dummy_names):
                 d_key = (unit.unit_scope, dname)
-                existing_d = builder.scope_decls_by_key().get(d_key, ())
+                existing_d = builder.decl_arms_for_key(unit.unit_scope, dname)
                 d_attrs = matched_iproc.param_attrs.get(dname, ())
                 is_proc_d = "EXTERNAL" in d_attrs or any(pa.upper().startswith("PROCEDURE") for pa in d_attrs)
                 if existing_d and not (is_proc_d and not any(a.is_procedure or a.is_external for a in existing_d)):

@@ -3573,6 +3573,10 @@ class SemanticBuilder:
             return {}
         return {name: tuple(arms) for name, arms in by_name.items()}
 
+    def decl_arms_for_key(self, scope_id: ScopeID, var_name: str) -> tuple[CollectedDeclArm, ...]:
+        self._require_open_read()
+        return tuple(self._decl_arms.get((scope_id, var_name), ()))
+
     def scope_decls_by_key(self) -> dict[tuple[ScopeID, str], tuple[CollectedDeclArm, ...]]:
         self._require_open_read()
         cached = self._scope_decls_by_key_cache
@@ -3781,6 +3785,23 @@ class SemanticBuilder:
             if new_items is value.items:
                 return value
             return SourceField(field_key=value.field_key, name=value.name, items=new_items)
+        if vtype is SourceNode:
+            new_guard = self.remap_guard(value.source_guard, prog_idx)
+            if owner_guard is not None and new_guard == self._arena.true():
+                new_guard = owner_guard
+            new_fields = self._remap_source_value(
+                value.fields, prog_idx, owner_guard=owner_guard
+            )
+            if new_guard == value.source_guard and new_fields is value.fields:
+                return value
+            return SourceNode(
+                node_id=value.node_id,
+                kind=value.kind,
+                origin=value.origin,
+                source_guard=new_guard,
+                fields=new_fields,
+                syntax_class=value.syntax_class,
+            )
         if isinstance(value, Enum):
             return value
         if is_dataclass(value) and not isinstance(value, type):

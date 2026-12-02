@@ -28,10 +28,10 @@ from src.cpp_ir.nodes import (
 )
 from src.cpp_ir.validation import validate_translation_unit
 from src.hir.bound_program import BoundProgram
-from src.hir.guards import GuardArena
+from src.hir.guards import GuardArena, GuardID
 from src.hir.semantic_builder import is_assignment_shaped_data_stmt, source_scalar_str, source_single_field
-from src.hir.semantic_values import DerivedTypeExpr, EntityID, EntityKind, FileID, IntrinsicCategory, IntrinsicTypeExpr, NodeID, OperationID, ReferenceID, Role, ScalarConstValue, ScopeKind, StorageKind
-from src.hir.semantic_plans import CallPlan, Initializer, LinkageKind, NoShape, ShapeSpec, StaticByteExtent, StorageLifetime, TypeLayout
+from src.hir.semantic_values import DerivedTypeExpr, EntityID, EntityKind, FileID, IntrinsicCategory, IntrinsicTypeExpr, NodeID, OperationID, ReferenceID, Role, ScalarConstValue, ScopeID, ScopeKind, StorageKind
+from src.hir.semantic_plans import CallPlan, Initializer, LinkageKind, NoShape, ShapeSpec, StaticByteExtent, StorageLifetime, StoragePlan, TypeLayout
 from src.hir.source_model import (
     SourceChild,
     SourceSyntaxClass,
@@ -153,8 +153,14 @@ def lower_bound_program(
         file_header_deps.setdefault(f_exp, set()).update(exp_plan.header_dependencies)
 
     max_common_bytes: dict[str, int] = {}
+    common_storage_by_file: dict[FileID, list[StoragePlan]] = {}
+    storage_by_owner_scope: dict[ScopeID, list[StoragePlan]] = {}
+    first_owner_by_node: dict[NodeID, ScopeID] = {}
     for splan in program.storage:
+        storage_by_owner_scope.setdefault(splan.owner, []).append(splan)
+        first_owner_by_node.setdefault(splan.owner.owner_node, splan.owner)
         if splan.storage_id.kind is StorageKind.COMMON:
+            common_storage_by_file.setdefault(splan.owner.file_id, []).append(splan)
             sz = max(
                 (int(c.value.byte_count) for c in splan.byte_size.cases if isinstance(c.value, StaticByteExtent)),
                 default=1,
@@ -163,6 +169,14 @@ def lower_bound_program(
                 max_common_bytes.get(splan.common_block_name, 0),
                 max(1, sz),
             )
+
+    omp_lib_guards_by_file: dict[FileID, list[GuardID]] = {}
+    for bn in program.nodes:
+        if (
+            bn.syntax.source.syntax_class is SourceSyntaxClass.USESTMT
+            and source_scalar_str(bn.syntax.source, "module_name", "").strip().lower() == "omp_lib"
+        ):
+            omp_lib_guards_by_file.setdefault(bn.node_id.origin.file_id, []).append(bn.source_guard)
 
     units: list[CppTranslationUnit] = []
     # Process external module files first so converted units can inline their externs/structs/fwd_decls.
@@ -189,11 +203,9 @@ def lower_bound_program(
 
         if not is_ext_file:
             omp_guards = [
-                bn.source_guard
-                for bn in program.nodes
-                if bn.node_id.origin.file_id in tu_file_ids
-                and bn.syntax.source.syntax_class is SourceSyntaxClass.USESTMT
-                and source_scalar_str(bn.syntax.source, "module_name", "").strip().lower() == "omp_lib"
+                g
+                for fid_u in tu_file_ids
+                for g in omp_lib_guards_by_file.get(fid_u, ())
             ]
             if omp_guards:
                 omp_g = arena.or_(*omp_guards)
@@ -225,8 +237,8 @@ def lower_bound_program(
                 if p_plan is not None and not p_plan.module_name:
                     proc_abi_syms.add(p_plan.fixed_abi_name)
             tu_commons: dict[str, str] = {}
-            for splan in program.storage:
-                if splan.storage_id.kind is StorageKind.COMMON and splan.owner.file_id in tu_file_ids:
+            for fid_u in tu_file_ids:
+                for splan in common_storage_by_file.get(fid_u, ()):
                     sym = common_abi_symbol(splan.common_block_name)
                     if sym not in proc_abi_syms:
                         tu_commons.setdefault(sym, splan.common_block_name)
@@ -267,10 +279,7 @@ def lower_bound_program(
             unit_tag = bnode.node_id.structural_path[1] if len(bnode.node_id.structural_path) > 1 else ""
             if unit_tag == "BlockData":
                 if not is_ext_file:
-                    bd_scope = next(
-                        (sp.owner for sp in program.storage if sp.owner.owner_node == root_id),
-                        None,
-                    )
+                    bd_scope = first_owner_by_node.get(root_id)
                     if bd_scope is not None:
                         bd_bindings = lower_scope_storage_bindings(
                             program,
@@ -313,10 +322,7 @@ def lower_bound_program(
                 mod_state = BoundLoweringState(unit_name=mod_name, is_function=False, is_module_scope=True)
                 mod_body = source_single_field(unit_syntax, "unit_body")
                 mod_gvs: list[CppGlobalVar] = []
-                mod_scope_early = next(
-                    (sp.owner for sp in program.storage if sp.owner.owner_node == root_id),
-                    None,
-                )
+                mod_scope_early = first_owner_by_node.get(root_id)
                 if mod_scope_early is not None:
                     mod_eq_prefix = f"_f2c_mod_{mod_name}_equiv_"
                     for ms in lower_scope_storage_bindings(
@@ -538,14 +544,11 @@ def lower_bound_program(
                         )
                 global_vars.extend(_prune_and_collapse_global_vars(mod_gvs))
                 if not is_ext_file:
-                    mod_scope = next(
-                        (sp.owner for sp in program.storage if sp.owner.owner_node == root_id),
-                        None,
-                    )
+                    mod_scope = first_owner_by_node.get(root_id)
                     if mod_scope is not None:
                         seen_init_eids: set[EntityID] = set()
-                        for sp in program.storage:
-                            if sp.owner != mod_scope or sp.storage_id.kind not in (
+                        for sp in storage_by_owner_scope.get(mod_scope, ()):
+                            if sp.storage_id.kind not in (
                                 StorageKind.EQUIVALENCE,
                                 StorageKind.COMMON,
                             ):
@@ -620,8 +623,8 @@ def lower_bound_program(
                 hoisted_equiv_map: dict[object, str] = {}
                 if proc.entry_entities:
                     proc_lname = program.single_name_for(proc.procedure).emitted_name
-                    for splan in program.storage:
-                        if splan.owner != proc.owner or splan.lifetime is not StorageLifetime.SAVED:
+                    for splan in storage_by_owner_scope.get(proc.owner, ()):
+                        if splan.lifetime is not StorageLifetime.SAVED:
                             continue
                         if splan.storage_id.kind is StorageKind.EQUIVALENCE:
                             eq_hname = f"_f2c_save_equiv_{proc_lname}_{len(hoisted_equiv_map)}"
@@ -809,10 +812,7 @@ def lower_bound_program(
                 format_labels=collect_unit_format_labels(program, unit_syntax),
                 finit_local_zero=finit_local_zero,
             )
-            prog_scope = next(
-                (sp.owner for sp in program.storage if sp.owner.owner_node == root_id),
-                None,
-            )
+            prog_scope = first_owner_by_node.get(root_id)
             if prog_scope is not None:
                 if not is_ext_file:
                     prog_common_bindings = lower_scope_storage_bindings(
@@ -922,10 +922,7 @@ def lower_bound_program(
             implicit_stmts = lower_bound_implicit_decls(
                 program, root_id, int_width, real_width, emitted_entities, state=state
             )
-            prog_scope = next(
-                (sp.owner for sp in program.storage if sp.owner.owner_node == root_id),
-                None,
-            )
+            prog_scope = first_owner_by_node.get(root_id)
             prog_data_stmts = (
                 lower_scope_data_initializations(
                     program,

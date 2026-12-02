@@ -55,7 +55,10 @@ def _collect_refs_recursive(
     in_array_ctor: bool = False,
     is_write_ctx: bool | None = None,
     stmt_func_dummies: Mapping[str, EntityID] | None = None,
+    call_keys: frozenset[tuple[NodeID, ScopeID]] | None = None,
 ) -> None:
+    if call_keys is None:
+        call_keys = frozenset((call.node_id, call.scope_id) for call in builder.calls())
     if seen is not None and not local_vars and not in_array_ctor:
         if node_id in seen:
             return
@@ -73,7 +76,7 @@ def _collect_refs_recursive(
         if isinstance(sel_fld, SourceChild):
             _collect_refs_recursive(
                 builder, scope_id, sel_fld.node_id, dc, seen,
-                decls_by_key=decls_by_key, local_vars=local_vars,
+                decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
                 in_array_ctor=False, is_write_ctx=False,
                 stmt_func_dummies=stmt_func_dummies,
             )
@@ -91,7 +94,7 @@ def _collect_refs_recursive(
             if isinstance(item, SourceChild):
                 _collect_refs_recursive(
                     builder, scope_id, item.node_id, dc, seen,
-                    decls_by_key=decls_by_key, local_vars=branch_local,
+                    decls_by_key=decls_by_key, call_keys=call_keys, local_vars=branch_local,
                     in_array_ctor=False, is_write_ctx=None,
                     stmt_func_dummies=stmt_func_dummies,
                 )
@@ -119,7 +122,7 @@ def _collect_refs_recursive(
                     if isinstance(part, SourceChild):
                         _collect_refs_recursive(
                             builder, scope_id, part.node_id, dc, seen,
-                            decls_by_key=decls_by_key, local_vars=local_vars,
+                            decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
                             in_array_ctor=False, is_write_ctx=False,
                             stmt_func_dummies=stmt_func_dummies,
                         )
@@ -129,7 +132,7 @@ def _collect_refs_recursive(
                 if isinstance(b_item, SourceChild):
                     _collect_refs_recursive(
                         builder, scope_id, b_item.node_id, dc, seen,
-                        decls_by_key=decls_by_key, local_vars=fa_local,
+                        decls_by_key=decls_by_key, call_keys=call_keys, local_vars=fa_local,
                         in_array_ctor=False, is_write_ctx=None,
                         stmt_func_dummies=stmt_func_dummies,
                     )
@@ -147,7 +150,7 @@ def _collect_refs_recursive(
                         assoc_names.add(aname)
                     _collect_refs_recursive(
                         builder, scope_id, tgt_f.node_id, dc, seen,
-                        decls_by_key=decls_by_key, local_vars=local_vars,
+                        decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
                         in_array_ctor=False, is_write_ctx=False,
                         stmt_func_dummies=stmt_func_dummies,
                     )
@@ -156,7 +159,7 @@ def _collect_refs_recursive(
             if isinstance(b_item, SourceChild):
                 _collect_refs_recursive(
                     builder, scope_id, b_item.node_id, dc, seen,
-                    decls_by_key=decls_by_key, local_vars=assoc_local,
+                    decls_by_key=decls_by_key, call_keys=call_keys, local_vars=assoc_local,
                     in_array_ctor=False, is_write_ctx=None,
                     stmt_func_dummies=stmt_func_dummies,
                 )
@@ -182,7 +185,7 @@ def _collect_refs_recursive(
                     return
                 _collect_refs_recursive(
                     builder, target_scope, item.node_id, dc, seen,
-                    decls_by_key=decls_by_key, local_vars=local_vars,
+                    decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
                     in_array_ctor=in_array_ctor, is_write_ctx=is_write_ctx,
                     stmt_func_dummies=stmt_func_dummies,
                 )
@@ -213,7 +216,7 @@ def _collect_refs_recursive(
                     continue
                 _collect_refs_recursive(
                     builder, target_scope, b_item_blk.node_id, dc, seen,
-                    decls_by_key=decls_by_key, local_vars=local_vars,
+                    decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
                     in_array_ctor=in_array_ctor, is_write_ctx=is_write_ctx,
                     stmt_func_dummies=stmt_func_dummies,
                 )
@@ -252,7 +255,7 @@ def _collect_refs_recursive(
             if base_target_id is not None:
                 _collect_refs_recursive(
                     builder, scope_id, base_target_id, dc, seen,
-                    decls_by_key=decls_by_key, local_vars=local_vars,
+                    decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
                     in_array_ctor=in_array_ctor, is_write_ctx=write_here,
                     stmt_func_dummies=stmt_func_dummies,
                 )
@@ -260,7 +263,7 @@ def _collect_refs_recursive(
                 if cid is not None:
                     _collect_refs_recursive(
                         builder, scope_id, cid, dc, seen,
-                        decls_by_key=decls_by_key, local_vars=local_vars,
+                        decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
                         in_array_ctor=in_array_ctor, is_write_ctx=False,
                         stmt_func_dummies=stmt_func_dummies,
                     )
@@ -289,7 +292,7 @@ def _collect_refs_recursive(
                     if cid is not None:
                         _collect_refs_recursive(
                             builder, scope_id, cid, dc, seen,
-                            decls_by_key=decls_by_key, local_vars=local_vars,
+                            decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
                             in_array_ctor=in_array_ctor, is_write_ctx=False,
                             stmt_func_dummies=stmt_func_dummies,
                         )
@@ -300,13 +303,13 @@ def _collect_refs_recursive(
             tgt_items_r = source_field(node, "targets")
             _collect_refs_recursive(
                 builder, scope_id, tgt_items_r[0].node_id, dc, seen,  # type: ignore[union-attr]
-                decls_by_key=decls_by_key, local_vars=local_vars,
+                decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
                 in_array_ctor=False, is_write_ctx=True,
                 stmt_func_dummies=stmt_func_dummies,
             )
             _collect_refs_recursive(
                 builder, scope_id, tgt_items_r[2].node_id, dc, seen,  # type: ignore[union-attr]
-                decls_by_key=decls_by_key, local_vars=local_vars,
+                decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
                 in_array_ctor=False, is_write_ctx=False,
                 stmt_func_dummies=stmt_func_dummies,
             )
@@ -324,7 +327,7 @@ def _collect_refs_recursive(
                         if cid is not None:
                             _collect_refs_recursive(
                                 builder, scope_id, cid, dc, seen,
-                                decls_by_key=decls_by_key, local_vars=active_locals,
+                                decls_by_key=decls_by_key, call_keys=call_keys, local_vars=active_locals,
                                 in_array_ctor=False, is_write_ctx=False,
                                 stmt_func_dummies=stmt_func_dummies,
                             )
@@ -334,7 +337,7 @@ def _collect_refs_recursive(
                     return
             _collect_refs_recursive(
                 builder, scope_id, tid, dc, seen,
-                decls_by_key=decls_by_key, local_vars=active_locals,
+                decls_by_key=decls_by_key, call_keys=call_keys, local_vars=active_locals,
                 in_array_ctor=True, is_write_ctx=True,
                 stmt_func_dummies=stmt_func_dummies,
             )
@@ -366,14 +369,14 @@ def _collect_refs_recursive(
                         if isinstance(vf, SourceChild):
                             _collect_refs_recursive(
                                 builder, scope_id, vf.node_id, dc, seen,
-                                decls_by_key=decls_by_key, local_vars=local_vars,
+                                decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
                                 in_array_ctor=False, is_write_ctx=False,
                                 stmt_func_dummies=stmt_func_dummies,
                             )
                 else:
                     _collect_refs_recursive(
                         builder, scope_id, item.node_id, dc, seen,
-                        decls_by_key=decls_by_key, local_vars=local_vars,
+                        decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
                         in_array_ctor=False, is_write_ctx=False,
                         stmt_func_dummies=stmt_func_dummies,
                     )
@@ -390,7 +393,7 @@ def _collect_refs_recursive(
                 if cid is not None:
                     _collect_refs_recursive(
                         builder, scope_id, cid, dc, seen,
-                        decls_by_key=decls_by_key, local_vars=local_vars,
+                        decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
                         in_array_ctor=False, is_write_ctx=False,
                         stmt_func_dummies=stmt_func_dummies,
                     )
@@ -399,7 +402,7 @@ def _collect_refs_recursive(
                 for body_id in body_ids:
                     _collect_refs_recursive(
                         builder, scope_id, body_id, dc, seen,
-                        decls_by_key=decls_by_key,
+                        decls_by_key=decls_by_key, call_keys=call_keys,
                         local_vars=next_lv_r,
                         in_array_ctor=True,
                         is_write_ctx=False,
@@ -422,7 +425,7 @@ def _collect_refs_recursive(
                 for body_id in body_ids:
                     _collect_refs_recursive(
                         builder, scope_id, body_id, dc, seen,
-                        decls_by_key=decls_by_key, local_vars=local_vars,
+                        decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
                         in_array_ctor=False, is_write_ctx=is_write_ctx,
                         stmt_func_dummies=stmt_func_dummies,
                     )
@@ -433,8 +436,7 @@ def _collect_refs_recursive(
         fn_name = (
             source_scalar_str(node, "name") or source_scalar_str(node, "base_name")
         ).strip()
-        is_user_call = any(call.node_id == node_id and call.scope_id == scope_id
-                           for call in builder.calls())
+        is_user_call = (node_id, scope_id) in call_keys
         is_intrinsic_decl = any(
             arm.is_intrinsic for arm in decls_by_key.get((scope_id, fn_name.lower()), ())
         )
@@ -519,7 +521,7 @@ def _collect_refs_recursive(
         if isinstance(tgt_f, SourceChild):
             _collect_refs_recursive(
                 builder, scope_id, tgt_f.node_id, dc, seen,
-                decls_by_key=decls_by_key, local_vars=local_vars,
+                decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
                 in_array_ctor=False, is_write_ctx=True,
                 stmt_func_dummies=stmt_func_dummies,
             )
@@ -527,7 +529,7 @@ def _collect_refs_recursive(
         if isinstance(val_f, SourceChild):
             _collect_refs_recursive(
                 builder, scope_id, val_f.node_id, dc, seen,
-                decls_by_key=decls_by_key, local_vars=local_vars,
+                decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
                 in_array_ctor=False, is_write_ctx=False,
                 stmt_func_dummies=stmt_func_dummies,
             )
@@ -564,7 +566,7 @@ def _collect_refs_recursive(
         if isinstance(tgt_fld, SourceChild):
             _collect_refs_recursive(
                 builder, scope_id, tgt_fld.node_id, dc, seen,
-                decls_by_key=decls_by_key, local_vars=local_vars,
+                decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
                 in_array_ctor=in_array_ctor, is_write_ctx=write_here,
                 stmt_func_dummies=stmt_func_dummies,
             )
@@ -573,7 +575,7 @@ def _collect_refs_recursive(
                 if isinstance(val, SourceChild):
                     _collect_refs_recursive(
                         builder, scope_id, val.node_id, dc, seen,
-                        decls_by_key=decls_by_key, local_vars=local_vars,
+                        decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
                         in_array_ctor=in_array_ctor, is_write_ctx=False,
                         stmt_func_dummies=stmt_func_dummies,
                     )
@@ -717,7 +719,7 @@ def _collect_refs_recursive(
                 if isinstance(item, SourceChild):
                     _collect_refs_recursive(
                         builder, scope_id, item.node_id, dc, seen,
-                        decls_by_key=decls_by_key, local_vars=next_local, in_array_ctor=next_in_ac,
+                        decls_by_key=decls_by_key, call_keys=call_keys, local_vars=next_local, in_array_ctor=next_in_ac,
                         stmt_func_dummies=stmt_func_dummies,
                     )
                 elif isinstance(item, SourceMappingValue):
@@ -725,7 +727,7 @@ def _collect_refs_recursive(
                         if isinstance(me.value, SourceChild):
                             _collect_refs_recursive(
                                 builder, scope_id, me.value.node_id, dc, seen,
-                                decls_by_key=decls_by_key, local_vars=next_local, in_array_ctor=next_in_ac,
+                                decls_by_key=decls_by_key, call_keys=call_keys, local_vars=next_local, in_array_ctor=next_in_ac,
                                 stmt_func_dummies=stmt_func_dummies,
                             )
         return
@@ -738,7 +740,7 @@ def _collect_refs_recursive(
         if isinstance(val, SourceChild):
             _collect_refs_recursive(
                 builder, scope_id, val.node_id, dc, seen,
-                decls_by_key=decls_by_key, local_vars=next_local, in_array_ctor=next_in_ac,
+                decls_by_key=decls_by_key, call_keys=call_keys, local_vars=next_local, in_array_ctor=next_in_ac,
                 stmt_func_dummies=stmt_func_dummies,
             )
         elif isinstance(val, SourceActual):
@@ -748,7 +750,7 @@ def _collect_refs_recursive(
         elif hasattr(val, "expression_node") and isinstance(getattr(val, "expression_node"), NodeID):
             _collect_refs_recursive(
                 builder, scope_id, getattr(val, "expression_node"), dc, seen,
-                decls_by_key=decls_by_key, local_vars=next_local, in_array_ctor=next_in_ac,
+                decls_by_key=decls_by_key, call_keys=call_keys, local_vars=next_local, in_array_ctor=next_in_ac,
                 stmt_func_dummies=stmt_func_dummies,
             )
         elif isinstance(val, SourceChoice):
@@ -775,19 +777,20 @@ def _collect_selector_refs(
     seen: set[NodeID],
     decls_by_key: Mapping[tuple[ScopeID, str], tuple[CollectedDeclArm, ...]],
     local_vars: frozenset[str] = frozenset(),
+    call_keys: frozenset[tuple[NodeID, ScopeID]] | None = None,
 ) -> None:
     if not isinstance(sel, SourceTypeSelectorSyntax):
         return
     expr = sel.expression
     if isinstance(expr, SourceChild):
         _collect_refs_recursive(
-            builder, scope_id, expr.node_id, dc, seen, decls_by_key=decls_by_key, local_vars=local_vars
+            builder, scope_id, expr.node_id, dc, seen, decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars
         )
     elif isinstance(expr, SourceSequenceValue):
         for sub in expr.items:
             if isinstance(sub, SourceChild):
                 _collect_refs_recursive(
-                    builder, scope_id, sub.node_id, dc, seen, decls_by_key=decls_by_key, local_vars=local_vars
+                    builder, scope_id, sub.node_id, dc, seen, decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars
                 )
 
 
@@ -800,6 +803,7 @@ def _collect_decl_refs(
     decls_by_key: Mapping[tuple[ScopeID, str], tuple[Any, ...]] | None,
     *,
     local_vars: frozenset[str] = frozenset(),
+    call_keys: frozenset[tuple[NodeID, ScopeID]] | None = None,
 ) -> None:
     """Collect references in selectors, bounds, and initializers of a Declaration."""
     eff_seen = seen if seen is not None else set()
@@ -812,6 +816,7 @@ def _collect_decl_refs(
         eff_seen,
         eff_decls,
         local_vars=local_vars,
+        call_keys=call_keys,
     )
     _collect_selector_refs(
         builder,
@@ -821,6 +826,7 @@ def _collect_decl_refs(
         eff_seen,
         eff_decls,
         local_vars=local_vars,
+        call_keys=call_keys,
     )
     for var_item in source_field(decl_node, "variables"):
         if isinstance(var_item, SourceChild):
@@ -833,6 +839,7 @@ def _collect_decl_refs(
                 eff_seen,
                 eff_decls,
                 local_vars=local_vars,
+                call_keys=call_keys,
             )
             for dspec in source_decl_dimensions(vnode, decl_node):
                 for cid in (dspec.lower_node, dspec.upper_node):
@@ -845,6 +852,7 @@ def _collect_decl_refs(
                             eff_seen,
                             decls_by_key=eff_decls,
                             local_vars=local_vars,
+                            call_keys=call_keys,
                         )
             init_v = source_single_field(vnode, "initial_value")
             if isinstance(init_v, SourceChild):
@@ -856,6 +864,7 @@ def _collect_decl_refs(
                     eff_seen,
                     decls_by_key=eff_decls,
                     local_vars=local_vars,
+                    call_keys=call_keys,
                 )
 
 
@@ -877,6 +886,7 @@ class ReferenceInventoryPass(Pass):
             return PassResult.failure(dc, partial_output=input_data)
 
         decls_by_key = builder.scope_decls_by_key()
+        call_keys = frozenset((call.node_id, call.scope_id) for call in builder.calls())
         for unit in builder.units():
             unit_node: SourceNode = builder.source_node(unit.unit_node_id)
             seen_nodes: set[NodeID] = set()
@@ -889,7 +899,7 @@ class ReferenceInventoryPass(Pass):
                             hdr_nid,
                             dc,
                             seen_nodes,
-                            decls_by_key=decls_by_key,
+                            decls_by_key=decls_by_key, call_keys=call_keys,
                         )
             is_ext_file = builder.is_external_file(unit.unit_node_id.origin.file_id)
             for phase, child_id in iter_unit_body_nodes(builder, unit_node):
@@ -901,7 +911,7 @@ class ReferenceInventoryPass(Pass):
                 if stmt_func is not None:
                     dummy_map = dict(zip(stmt_func.dummy_names, stmt_func.dummy_entities))
                     _collect_refs_recursive(builder, unit.unit_scope, stmt_func.body_node_id, dc,
-                                            seen_nodes, decls_by_key=decls_by_key,
+                                            seen_nodes, decls_by_key=decls_by_key, call_keys=call_keys,
                                             stmt_func_dummies=dummy_map)
                     continue
                 if child.kind is SourceNodeKind.TYPE_SPECIFICATION and phase in (
@@ -913,24 +923,24 @@ class ReferenceInventoryPass(Pass):
                             mnode = builder.source_node(mem_item.node_id)
                             _collect_selector_refs(
                                 builder, unit.unit_scope, source_single_field(mnode, "kind_selector"),
-                                dc, seen_nodes, decls_by_key,
+                                dc, seen_nodes, decls_by_key, call_keys=call_keys,
                             )
                             _collect_selector_refs(
                                 builder, unit.unit_scope, source_single_field(mnode, "length_selector"),
-                                dc, seen_nodes, decls_by_key,
+                                dc, seen_nodes, decls_by_key, call_keys=call_keys,
                             )
                             for dspec in source_decl_dimensions(mnode, mnode):
                                 for cid in (dspec.lower_node, dspec.upper_node):
                                     if cid is not None:
                                         _collect_refs_recursive(
                                             builder, unit.unit_scope, cid, dc, seen_nodes,
-                                            decls_by_key=decls_by_key,
+                                            decls_by_key=decls_by_key, call_keys=call_keys,
                                         )
                             init_m = source_single_field(mnode, "initial_value")
                             if isinstance(init_m, SourceChild):
                                 _collect_refs_recursive(
                                     builder, unit.unit_scope, init_m.node_id, dc, seen_nodes,
-                                    decls_by_key=decls_by_key,
+                                    decls_by_key=decls_by_key, call_keys=call_keys,
                                 )
                     continue
                 if child.kind is SourceNodeKind.DECLARATION and phase in (
@@ -944,6 +954,7 @@ class ReferenceInventoryPass(Pass):
                         dc,
                         seen_nodes,
                         decls_by_key,
+                        call_keys=call_keys,
                     )
                     continue
                 child_sp = child.node_id.structural_path
@@ -958,7 +969,7 @@ class ReferenceInventoryPass(Pass):
                         child_id,
                         dc,
                         seen_nodes,
-                        decls_by_key=decls_by_key,
+                        decls_by_key=decls_by_key, call_keys=call_keys,
                     )
             for cp in builder.cray_pointers_for_scope(unit.unit_scope):
                 for dspec in cp.dim_specs:
@@ -970,7 +981,7 @@ class ReferenceInventoryPass(Pass):
                                 cid,
                                 dc,
                                 seen_nodes,
-                                decls_by_key=decls_by_key,
+                                decls_by_key=decls_by_key, call_keys=call_keys,
                             )
 
         ctx.reference_inventory = tuple(rec.reference_id for rec in builder.ref_records())

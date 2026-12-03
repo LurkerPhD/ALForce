@@ -1671,6 +1671,91 @@ public:
             return size();
         }
 
+        // This section as ONE arithmetic run of elements — ``a(1, :)``,
+        // ``a(:, j)``, a dense block — as (first element, element stride,
+        // count).  False when it is not (several strided dimensions) or when
+        // the descriptor's elements are wider than T.  The lazy
+        // element-wise expressions walk such a run with a single counter.
+        bool _linear(const T*& p0, std::ptrdiff_t& stride, int& cnt) const {
+            cnt = 0; p0 = nullptr; stride = 1;
+            if (_empty()) return true;
+            if (_arr->_elem_span() != static_cast<ptrdiff_t>(sizeof(T))) return false;
+            ptrdiff_t off = _base_off, run = 1, active_step = 1;
+            long long n = 1;
+            int active = 0;
+            bool dense = true;
+            for (int k = 0; k < R; ++k) {
+                const int d = _dim[k];
+                const ptrdiff_t se = _arr->_stride_elems(d);
+                const ptrdiff_t c = _count(k);
+                const ptrdiff_t st = static_cast<ptrdiff_t>(_step[k]) * se;
+                off += (_start[k] - _arr->_lbound(d)) * se;
+                n *= c;
+                if (c > 1) {
+                    ++active; active_step = st;
+                    if (st != run) dense = false;
+                    run *= c;
+                }
+            }
+            p0 = _arr->_elem_ptr(off);
+            cnt = static_cast<int>(n);
+            if (active <= 1) { stride = active == 0 ? 1 : active_step; return true; }
+            if (dense) return true;
+            return false;
+        }
+
+        // The section as a leaf of a lazy element-wise expression (see the
+        // ``_ew_*`` family in array_v2.h).  Arithmetic elements only: the
+        // other element types keep their eager operators.
+        struct _ew_leaf_t {
+            using _f2c_ew_tag = void;
+            using value_type = T;
+            const slice_view* _sv;
+            const T* _p0 = nullptr;
+            std::ptrdiff_t _stride = 1;
+            int _cnt = 0;
+            bool _ln = false;
+            explicit _ew_leaf_t(const slice_view& sv) : _sv(&sv) {
+                _ln = sv._linear(_p0, _stride, _cnt);
+                if (!_ln) _cnt = static_cast<int>(sv.size());
+            }
+            bool _lin() const { return _ln; }
+            int _n() const { return _cnt; }
+            T _at(int i) const { return _p0[static_cast<std::ptrdiff_t>(i) * _stride]; }
+            T _atg(int i) const { return _sv->flat_elem(i); }
+            bool _clash(std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
+                        std::ptrdiff_t stride) const {
+                if (_cnt <= 0) return false;
+                std::uintptr_t l = 0, h = 0;
+                if (_ln) {
+                    const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(_p0);
+                    const std::uintptr_t b = reinterpret_cast<std::uintptr_t>(
+                        _p0 + static_cast<std::ptrdiff_t>(_cnt - 1) * _stride);
+                    l = a < b ? a : b;
+                    h = a < b ? b : a;
+                } else {
+                    _sv->_byte_span(l, h);
+                }
+                if (h < lo || l > hi) return false;
+                if (_ln && reinterpret_cast<std::uintptr_t>(_p0) == base && _stride == stride)
+                    return false;
+                return true;
+            }
+            arr<T, 1> to_arr() const {
+                arr<T, 1> r(_cnt);
+                T* o = r.data();
+                if (_ln) { for (int i = 0; i < _cnt; ++i) o[i] = _at(i); }
+                else     { for (int i = 0; i < _cnt; ++i) o[i] = _atg(i); }
+                return r;
+            }
+            operator arr<T, 1>() const { return to_arr(); }
+        };
+        template <typename U = T,
+                  std::enable_if_t<R == 1 && std::is_arithmetic_v<U>
+                                   && !std::is_same_v<U, bool>
+                                   && !_is_char_marker, int> = 0>
+        __attribute__((always_inline)) _ew_leaf_t _ew_leaf() const { return _ew_leaf_t(*this); }
+
         // The byte span this section's elements occupy, as a CONSERVATIVE
         // bound (a strided section's span includes its gaps).  Fortran's
         // intrinsic assignment evaluates the right-hand side in full before
@@ -2014,18 +2099,22 @@ public:
             return result;
         }
 
+        template <typename U = T, std::enable_if_t<!(R == 1 && std::is_arithmetic_v<U> && !std::is_same_v<U, bool> && !_is_char_marker), int> = 0>
         friend arr<_value_elem_t, R> operator+(const slice_view& a,
                                                const slice_view& b) {
             return a.to_arr() + b.to_arr();
         }
+        template <typename U = T, std::enable_if_t<!(R == 1 && std::is_arithmetic_v<U> && !std::is_same_v<U, bool> && !_is_char_marker), int> = 0>
         friend arr<_value_elem_t, R> operator-(const slice_view& a,
                                                const slice_view& b) {
             return a.to_arr() - b.to_arr();
         }
+        template <typename U = T, std::enable_if_t<!(R == 1 && std::is_arithmetic_v<U> && !std::is_same_v<U, bool> && !_is_char_marker), int> = 0>
         friend arr<_value_elem_t, R> operator*(const slice_view& a,
                                                const slice_view& b) {
             return a.to_arr() * b.to_arr();
         }
+        template <typename U = T, std::enable_if_t<!(R == 1 && std::is_arithmetic_v<U> && !std::is_same_v<U, bool> && !_is_char_marker), int> = 0>
         friend arr<_value_elem_t, R> operator/(const slice_view& a,
                                                const slice_view& b) {
             return a.to_arr() / b.to_arr();
@@ -2033,27 +2122,33 @@ public:
         // Scalar operands only — an array operand must never fall into the
         // scalar overload (static_cast<T>(arr) is invalid); the
         // array-operand overloads below are selected instead.
-        template <typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+        template <typename S, std::enable_if_t<std::is_arithmetic_v<S>
+                                              && !(R == 1 && std::is_arithmetic_v<T> && !std::is_same_v<T, bool> && !_is_char_marker), int> = 0>
         friend arr<T, R> operator+(const slice_view& a, S s) {
             return a.to_arr() + static_cast<T>(s);
         }
-        template <typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+        template <typename S, std::enable_if_t<std::is_arithmetic_v<S>
+                                              && !(R == 1 && std::is_arithmetic_v<T> && !std::is_same_v<T, bool> && !_is_char_marker), int> = 0>
         friend arr<T, R> operator-(const slice_view& a, S s) {
             return a.to_arr() - static_cast<T>(s);
         }
-        template <typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+        template <typename S, std::enable_if_t<std::is_arithmetic_v<S>
+                                              && !(R == 1 && std::is_arithmetic_v<T> && !std::is_same_v<T, bool> && !_is_char_marker), int> = 0>
         friend arr<T, R> operator*(const slice_view& a, S s) {
             return a.to_arr() * static_cast<T>(s);
         }
-        template <typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+        template <typename S, std::enable_if_t<std::is_arithmetic_v<S>
+                                              && !(R == 1 && std::is_arithmetic_v<T> && !std::is_same_v<T, bool> && !_is_char_marker), int> = 0>
         friend arr<T, R> operator/(const slice_view& a, S s) {
             return a.to_arr() / static_cast<T>(s);
         }
-        template <typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+        template <typename S, std::enable_if_t<std::is_arithmetic_v<S>
+                                              && !(R == 1 && std::is_arithmetic_v<T> && !std::is_same_v<T, bool> && !_is_char_marker), int> = 0>
         friend arr<T, R> operator+(S s, const slice_view& a) {
             return static_cast<T>(s) + a.to_arr();
         }
-        template <typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+        template <typename S, std::enable_if_t<std::is_arithmetic_v<S>
+                                              && !(R == 1 && std::is_arithmetic_v<T> && !std::is_same_v<T, bool> && !_is_char_marker), int> = 0>
         friend arr<T, R> operator*(S s, const slice_view& a) {
             return static_cast<T>(s) * a.to_arr();
         }

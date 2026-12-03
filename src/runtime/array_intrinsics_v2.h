@@ -13,7 +13,7 @@ template<typename T, int N>
 inline arr<T, N> abs(const arr<T, N>& a) {
     arr<T, N> r; int n = a.capacity();
     r._data.resize(n); r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data();
-    for (int i = 0; i < n; i++) r._data[i] = std::abs(a.data()[i]);
+    for (int i = 0; i < n; i++) r._data.data()[i] = std::abs(a.data()[i]);
     return r;
 }
 
@@ -31,14 +31,14 @@ template<typename T, int N>
 inline arr<T, N> maskl(const arr<T, N>& a) {
     arr<T, N> r; int n = a.capacity();
     r._data.resize(n); r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data();
-    for (int i = 0; i < n; i++) r._data[i] = maskl(a.data()[i]);
+    for (int i = 0; i < n; i++) r._data.data()[i] = maskl(a.data()[i]);
     return r;
 }
 template<typename T, int N>
 inline arr<T, N> maskr(const arr<T, N>& a) {
     arr<T, N> r; int n = a.capacity();
     r._data.resize(n); r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data();
-    for (int i = 0; i < n; i++) r._data[i] = maskr(a.data()[i]);
+    for (int i = 0; i < n; i++) r._data.data()[i] = maskr(a.data()[i]);
     return r;
 }
 template<typename T, int N, typename S>
@@ -65,7 +65,7 @@ template<typename T, int N>
 inline arr<T, N> conjg(const arr<T, N>& a) {
     arr<T, N> r; int n = a.capacity();
     r._data.resize(n); r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data();
-    for (int i = 0; i < n; i++) r._data[i] = conjg(a.data()[i]);
+    for (int i = 0; i < n; i++) r._data.data()[i] = conjg(a.data()[i]);
     return r;
 }
 
@@ -99,7 +99,7 @@ aimag(const arr<T, N>& a) {
     using R = std::remove_cv_t<decltype(aimag(std::declval<T>()))>;
     arr<R, N> r; int n = a.capacity();
     r._data.resize(n); r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data();
-    for (int i = 0; i < n; i++) r._data[i] = aimag(a.data()[i]);
+    for (int i = 0; i < n; i++) r._data.data()[i] = aimag(a.data()[i]);
     return r;
 }
 template<typename T, int N>
@@ -108,7 +108,7 @@ dimag(const arr<T, N>& a) {
     using R = std::remove_cv_t<decltype(dimag(std::declval<T>()))>;
     arr<R, N> r; int n = a.capacity();
     r._data.resize(n); r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data();
-    for (int i = 0; i < n; i++) r._data[i] = dimag(a.data()[i]);
+    for (int i = 0; i < n; i++) r._data.data()[i] = dimag(a.data()[i]);
     return r;
 }
 
@@ -4464,7 +4464,7 @@ inline arr<T, 1> pack(const arr<T, N>& a, const arr<f2c_l4, N>& mask) {
     arr<T, 1> r; r._dims = {static_cast<int>(cnt)}; r._data.resize(static_cast<int>(cnt)); r._p = r._data.data();
     const T* ad = a._is_view() ? a._view_ptr : a._data.data();
     f2c_i4 j = 0;
-    for (long long i = 0; i < na; i++) if (md[i]) r._data[j++] = ad[i];
+    for (long long i = 0; i < na; i++) if (md[i]) r._data.data()[j++] = ad[i];
     return r;
 }
 
@@ -4790,7 +4790,7 @@ inline arr<_pow_scalar_t<T, U>, N> pow(const arr<T, N>& a, U y) {
     // could not express it: it is AMBIGUOUS for a complex R and the only
     // conversion that does exist, ``operator f2c_r4``, would DISCARD the
     // imaginary part.
-    for (int i = 0; i < n; i++) r._data[i] = f2c::pow(d[i], y);
+    for (int i = 0; i < n; i++) r._data.data()[i] = f2c::pow(d[i], y);
     return r;
 }
 
@@ -4799,7 +4799,7 @@ template<typename T, int N>
 inline arr<T, N> pow_int(const arr<T, N>& a, f2c_i4 m) {
     int n = a.capacity(); auto* d = a.data();
     arr<T, N> r; r._dims = a.dims(); r._data.resize(n); r._p = r._data.data();
-    for (int i = 0; i < n; i++) r._data[i] = f2c::pow_int(d[i], m);
+    for (int i = 0; i < n; i++) r._data.data()[i] = f2c::pow_int(d[i], m);
     return r;
 }
 
@@ -5275,7 +5275,7 @@ inline auto reshape(const A& source, const arr<S, 1>& shape) {
     arr<T, 2> r; r._dims = {nr, nc}; r._data.resize(nr * nc); r._p = r._data.data();
     int m = static_cast<int>(array_operand_count(source));
     for (int i = 0; i < nr * nc; i++)
-        r._data[i] = (i < m) ? _reshape_copy_elem<T>(array_operand_at(source, i)) : T{};
+        r._data.data()[i] = (i < m) ? _reshape_copy_elem<T>(array_operand_at(source, i)) : T{};
     return r;
 }
 // The same with a computed shape AND a PAD/ORDER third argument (the two are
@@ -5296,7 +5296,7 @@ inline auto reshape(const A& source, const arr<S, 1>& shape,
     for (int c = 0, idx = 0; c < nc; c++)
         for (int rw = 0; rw < nr; rw++, ++idx) {
             int fi = (o[0] == 1 ? rw : c) + (o[0] == 1 ? c : rw) * (o[0] == 1 ? nr : nc);
-            r._data[idx] = (fi < m) ? _reshape_copy_elem<T>(array_operand_at(source, fi)) : T{};
+            r._data.data()[idx] = (fi < m) ? _reshape_copy_elem<T>(array_operand_at(source, fi)) : T{};
         }
     return r;
 }
@@ -5317,7 +5317,7 @@ inline arr<T, 2> reshape(const arr<T, 1>& source, std::initializer_list<int> sha
         int nr = *it++, nc = *it++;
         arr<T, 2> r; r._dims = {nr, nc}; r._data.resize(nr * nc); std::fill(r._data.begin(), r._data.end(), pad_val); r._p = r._data.data();
         int m = source.capacity();
-        for (int i = 0; i < nr * nc; i++) r._data[i] = (i < m) ? source.data()[i] : pad_val;
+        for (int i = 0; i < nr * nc; i++) r._data.data()[i] = (i < m) ? source.data()[i] : pad_val;
         return r;
     } else {
         if (shape.size() < 2) return arr<T, 2>(source.data(), {1, 1});
@@ -5333,7 +5333,7 @@ inline arr<T, 2> reshape(const arr<T, 1>& source, std::initializer_list<int> sha
             for (int rw = 0; rw < nr; rw++) {
                 int fi = (o1 == 1 ? rw : c) + (o1 == 1 ? c : rw) * (o1 == 1 ? nr : nc);
                 int cm = (o2 == 1 ? rw : c) + (o2 == 1 ? c : rw) * (o2 == 1 ? nr : nc);
-                r._data[idx++] = (fi < m) ? source.data()[fi] : T(0);
+                r._data.data()[idx++] = (fi < m) ? source.data()[fi] : T(0);
             }
         return r;
     }
@@ -5349,7 +5349,7 @@ inline arr<T, 2> reshape(const arr<T, 1>& source, std::initializer_list<int> sha
     int nr = *it++, nc = *it++;
     arr<T, 2> r; r._dims = {nr, nc}; r._data.resize(nr * nc); std::fill(r._data.begin(), r._data.end(), static_cast<T>(pad)); r._p = r._data.data();
     int m = source.capacity();
-    for (int i = 0; i < nr * nc; i++) r._data[i] = (i < m) ? source.data()[i] : static_cast<T>(pad);
+    for (int i = 0; i < nr * nc; i++) r._data.data()[i] = (i < m) ? source.data()[i] : static_cast<T>(pad);
     return r;
 }
 

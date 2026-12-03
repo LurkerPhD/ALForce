@@ -34,8 +34,10 @@ from src.hir.semantic_plans import (
 from src.hir.semantic_builder import BoundValidationError
 from src.hir.semantic_values import (
     CompilationID,
+    ConfigDomainStatus,
     EntityID,
     EntityKind,
+    FileID,
     GuardID,
     NodeID,
     GuardedValue,
@@ -264,6 +266,7 @@ def validate_bound_program(
     for root_id in program.root_node_ids:
         program.node(root_id)
 
+    arena = GuardArena.from_snapshot(program.guard_domain)
     for node in program.nodes:
         if not isinstance(node.records, tuple):
             continue
@@ -271,7 +274,12 @@ def validate_bound_program(
             if isinstance(rec_id, EntityID):
                 program.entity(rec_id)
             elif isinstance(rec_id, ReferenceID):
-                program.reference(rec_id)
+                try:
+                    program.reference(rec_id)
+                except MissingBoundRecord:
+                    inv_g = program.invalid_guard_for_node(rec_id.node_id, arena)
+                    if arena.satisfiable(arena.and_(node.source_guard, arena.not_(inv_g))) is not Proof.NO:
+                        raise
             elif isinstance(rec_id, TypeID):
                 program.type_layout(rec_id)
             elif isinstance(rec_id, StorageID):
@@ -287,7 +295,30 @@ def validate_bound_program(
                 else:
                     program.operation(rec_id)
 
-    arena = GuardArena.from_snapshot(program.guard_domain)
+    _file_inv_cache: dict[FileID, tuple[GuardID, set[GuardID]]] = {}
+
+    def _file_invalid_guards(file_id: FileID) -> tuple[GuardID, set[GuardID]]:
+        cached = _file_inv_cache.get(file_id)
+        if cached is not None:
+            return cached
+        parts: list[GuardID] = []
+        unknowns: set[GuardID] = set()
+        for rec in program.invalid_subdomains:
+            if rec.status not in (
+                ConfigDomainStatus.SOURCE_INVALID,
+                ConfigDomainStatus.INPUT_MISSING,
+            ):
+                continue
+            if rec.scope_id.file_id != file_id:
+                continue
+            if arena.satisfiable(rec.guard) is Proof.UNKNOWN:
+                unknowns.add(rec.guard)
+            else:
+                parts.append(arena.not_(rec.guard))
+        result = (arena.and_(*parts) if parts else arena.true(), unknowns)
+        _file_inv_cache[file_id] = result
+        return result
+
     def validate_expr_facts(node_id: NodeID, value: GuardedValue[Any]) -> None:
         program.node(node_id)
         inv_g = program.invalid_guard_for_node(node_id, arena)
@@ -459,13 +490,36 @@ def validate_bound_program(
             continue
         from src.hir.semantic_values import OperationID as _PlanOpID
 
-        plan_inv_g = (
-            program.invalid_guard_for_node(_plan_id.owner.node_id, arena)
-            if isinstance(_plan_id.owner, _PlanOpID)
-            else arena.false()
-        )
+        not_plan_inv_g = arena.true()
+        file_unknown_inv_guards: set[GuardID] = set()
+        if isinstance(_plan_id.owner, _PlanOpID):
+            op_nid = _plan_id.owner.node_id
+            inv_parts: list[GuardID] = []
+            for rec in program.invalid_subdomains:
+                if rec.status not in (
+                    ConfigDomainStatus.SOURCE_INVALID,
+                    ConfigDomainStatus.INPUT_MISSING,
+                ):
+                    continue
+                if rec.node_id == op_nid:
+                    if arena.satisfiable(rec.guard) is Proof.UNKNOWN:
+                        file_unknown_inv_guards.add(rec.guard)
+                    else:
+                        inv_parts.append(arena.not_(rec.guard))
+                elif rec.scope_id.file_id == op_nid.origin.file_id:
+                    if arena.satisfiable(rec.guard) is Proof.UNKNOWN:
+                        file_unknown_inv_guards.add(rec.guard)
+                    else:
+                        inv_parts.append(arena.not_(rec.guard))
+            if inv_parts:
+                not_plan_inv_g = arena.and_(*inv_parts)
         for value in values:
-            effective_missing = arena.and_(value.missing, arena.not_(plan_inv_g))
+            if value.domain in file_unknown_inv_guards or value.missing in file_unknown_inv_guards:
+                continue
+            effective_domain = arena.and_(value.domain, not_plan_inv_g)
+            if arena.satisfiable(effective_domain) is Proof.NO:
+                continue
+            effective_missing = arena.and_(value.missing, not_plan_inv_g)
             if (not value.cases or arena.satisfiable(effective_missing) is not Proof.NO
                     or arena.satisfiable(value.conflict) is not Proof.NO):
                 raise BoundValidationError(f"incomplete or conflicting plan {plan.plan_id}")
@@ -475,18 +529,30 @@ def validate_bound_program(
                 raise BoundValidationError(f"prototype is not a procedure plan: {prototype}")
     for entity in program.entities:
         program.names_for(entity.entity_id)
+        not_ent_inv_g, unknown_ent_inv = _file_invalid_guards(entity.entity_id.scope.file_id)
         for decl in entity.declarations:
+            if (
+                decl.guard in unknown_ent_inv
+                or arena.satisfiable(arena.and_(decl.guard, not_ent_inv_g)) is Proof.NO
+            ):
+                continue
             if not decl.type.cases:
                 raise BoundValidationError(f"entity {entity.entity_id} has empty type cases")
             if arena.satisfiable(decl.type.conflict) is not Proof.NO:
                 raise BoundValidationError(f"entity {entity.entity_id} has conflicting types")
-            if arena.satisfiable(decl.type.missing) is not Proof.NO:
+            if (
+                decl.type.missing not in unknown_ent_inv
+                and arena.satisfiable(arena.and_(decl.type.missing, not_ent_inv_g)) is not Proof.NO
+            ):
                 raise BoundValidationError(f"entity {entity.entity_id} has uncovered type domain")
             if not decl.shape.cases:
                 raise BoundValidationError(f"entity {entity.entity_id} has empty shape cases")
             if arena.satisfiable(decl.shape.conflict) is not Proof.NO:
                 raise BoundValidationError(f"entity {entity.entity_id} has conflicting shapes")
-            if arena.satisfiable(decl.shape.missing) is not Proof.NO:
+            if (
+                decl.shape.missing not in unknown_ent_inv
+                and arena.satisfiable(arena.and_(decl.shape.missing, not_ent_inv_g)) is not Proof.NO
+            ):
                 raise BoundValidationError(f"entity {entity.entity_id} has uncovered shape domain")
 
     for _ref_id, bref in program.references:
@@ -502,18 +568,18 @@ def validate_bound_program(
                 bref.access_plan_id.owner.node_id
                 if isinstance(bref.access_plan_id, PlanID)
                 and isinstance(bref.access_plan_id.owner, _ValOperationID)
-                else None
+                else bref.reference_id.node_id
             )
-            inv_g = (
-                program.invalid_guard_for_node(ref_nid, arena)
-                if ref_nid is not None
-                else arena.false()
+            inv_g = program.invalid_guard_for_node(ref_nid, arena)
+            not_ref_file_inv_g, unknown_ref_file_inv = _file_invalid_guards(
+                bref.reference_id.owner.file_id
             )
-            uncovered = arena.and_(bref.targets.missing, arena.not_(inv_g))
-            if arena.satisfiable(uncovered) is not Proof.NO:
-                raise BoundValidationError(
-                    f"unbound reference {bref.reference_id}: missing target coverage"
-                )
+            if bref.targets.missing not in unknown_ref_file_inv:
+                uncovered = arena.and_(bref.targets.missing, arena.not_(inv_g), not_ref_file_inv_g)
+                if arena.satisfiable(uncovered) is not Proof.NO:
+                    raise BoundValidationError(
+                        f"unbound reference {bref.reference_id}: missing target coverage"
+                    )
         for case in bref.targets.cases:
             program.entity(case.value)
 
@@ -611,7 +677,13 @@ def validate_bound_program(
                         program.entity(wr.pointer_target.base_entity)
 
     for entity in program.entities:
+        not_ent_inv_g, unknown_ent_inv = _file_invalid_guards(entity.entity_id.scope.file_id)
         for decl in entity.declarations:
+            if (
+                decl.guard in unknown_ent_inv
+                or arena.satisfiable(arena.and_(decl.guard, not_ent_inv_g)) is Proof.NO
+            ):
+                continue
             for sc in decl.storage.cases:
                 if isinstance(sc.value, _ValStorageID):
                     program.storage_plan(sc.value)
@@ -626,9 +698,13 @@ def validate_bound_program(
         ent_n = program.entity(np.entity)
         if any(rc.value.component for d in ent_n.declarations for rc in d.role.cases):
             continue
+        not_np_inv_g, _ = _file_invalid_guards(np.entity.scope.file_id)
         ns_key = (np.namespace_scope, np.emitted_name)
         for prev_eid, prev_g in seen_alloc_names.get(ns_key, ()):
-            if prev_eid != np.entity and arena.satisfiable(arena.and_(prev_g, np.guard)) is not Proof.NO:
+            if (
+                prev_eid != np.entity
+                and arena.satisfiable(arena.and_(prev_g, np.guard, not_np_inv_g)) is not Proof.NO
+            ):
                 raise BoundValidationError(
                     f"duplicate NamePlan emitted_name '{np.emitted_name}' in scope {np.namespace_scope}"
                 )

@@ -140,6 +140,7 @@ from src.hir.semantic_values import (
     DeferredCharacterLength,
     DerivedTypeExpr,
     EntityID,
+    FileID,
     GuardID,
     IntrinsicCategory,
     IntrinsicTypeExpr,
@@ -804,6 +805,29 @@ def _entity_used_as_whole_array(
     return False
 
 
+def _file_input_missing_info(
+    program: BoundProgram,
+    arena: GuardArena,
+    file_id: FileID,
+) -> tuple[GuardID, set[GuardID], str]:
+    known: list[GuardID] = []
+    unknown: set[GuardID] = set()
+    first_reason = ""
+    for rec in program.invalid_subdomains:
+        if rec.status is not ConfigDomainStatus.INPUT_MISSING:
+            continue
+        if rec.scope_id.file_id != file_id:
+            continue
+        if not first_reason:
+            first_reason = rec.reason
+        if arena.satisfiable(rec.guard) is Proof.UNKNOWN:
+            unknown.add(rec.guard)
+        else:
+            known.append(arena.not_(rec.guard))
+    not_known = arena.and_(*known) if known else arena.true()
+    return not_known, unknown, first_reason
+
+
 def _is_entity_saved_at_guard(
     program: BoundProgram,
     arena: GuardArena,
@@ -816,7 +840,10 @@ def _is_entity_saved_at_guard(
     bdecl = entity.declarations[0]
     for sc in bdecl.storage.cases:
         if isinstance(sc.value, StorageID) and arena.satisfiable(arena.and_(guard, sc.guard)) is not Proof.NO:
-            splan = program.storage_plan(sc.value)
+            try:
+                splan = program.storage_plan(sc.value)
+            except MissingBoundRecord:
+                continue
             if not isinstance(splan.guarded_lifetime, NoGuardedLifetime):
                 for lc in splan.guarded_lifetime.cases:
                     if arena.satisfiable(arena.and_(guard, lc.guard)) is not Proof.NO:
@@ -872,11 +899,34 @@ def _emit_guarded_var_decls(
 
     group_cover = _matching_conditional_group_cover(program, arena, entry_guards)
     if group_cover is None:
-        raise UnsupportedConstructError(
-            "R2",
-            "guarded declaration types do not map to source conditional groups",
-            node_id=decl_node_id,
-        )
+        from src.lowering.bound_guards import guarded_statements
+
+        decl_domain = arena.or_(*entry_guards)
+        cases: list[tuple[GuardID, list[CppStatement]]] = [
+            (
+                g,
+                [
+                    _make_cpp_var_decl(
+                        emitted_name,
+                        cpp_t,
+                        init_e,
+                        is_param,
+                        is_fill,
+                        is_st,
+                        is_module_scope=is_module_scope,
+                    )
+                ],
+            )
+            for g, cpp_t, init_e, is_fill, is_st in entries
+        ]
+        try:
+            return guarded_statements(program, arena, decl_domain, cases)
+        except ValueError as exc:
+            raise UnsupportedConstructError(
+                "R2",
+                "guarded declaration types do not map to source conditional groups",
+                node_id=decl_node_id,
+            ) from exc
 
     def emit_type_cases(
         group_index: int, case_indices: tuple[int, ...]
@@ -5640,6 +5690,36 @@ def _lower_bound_stmt_body(
                             )
                         )
                     ]
+                elif (
+                    isinstance(lhs, CppFunctionCall)
+                    and lhs.name
+                    in (
+                        runtime_name("SUBSTRING_VALUE", int_width, real_width),
+                        runtime_name("SUBSTRING_FROM_VALUE", int_width, real_width),
+                    )
+                    and len(lhs.args) >= 2
+                ):
+                    sub_target = lhs.args[0]
+                    lo_w = lhs.args[1]
+                    hi_w = (
+                        lhs.args[2]
+                        if lhs.name == runtime_name("SUBSTRING_VALUE", int_width, real_width)
+                        and len(lhs.args) >= 3
+                        else CppFunctionCall(
+                            name="static_cast<int>",
+                            args=[CppMethodCall(target=sub_target, method="len")],
+                            is_intrinsic=True,
+                        )
+                    )
+                    stmts = [
+                        CppExprStmt(
+                            expr_obj=CppMethodCall(
+                                target=sub_target,
+                                method="write_substr",
+                                args=[lo_w, hi_w, rhs],
+                            )
+                        )
+                    ]
                 else:
                     lt_a = expr_type_in_domain(program, tgt.node_id)
                     rt_a = expr_type_in_domain(program, val.node_id)
@@ -6012,14 +6092,19 @@ def _lower_bound_stmt_body(
                 return active_state.local_vars[low_n]
             refs_io = bnode.records if isinstance(bnode.records, tuple) else ()
             ref_io = next(
-                (r for r in refs_io if isinstance(r, ReferenceID) and r.field_path == (fld_name,)),
+                (
+                    r for r in refs_io
+                    if isinstance(r, ReferenceID)
+                    and (r.field_path == (fld_name,) or (r.field_path and r.field_path[-1] == fld_name))
+                ),
                 None,
             )
             if ref_io is not None and program.reference(ref_io).targets.cases:
                 eid_io = guarded_case_value(program.reference(ref_io).targets, bnode.source_guard)
                 np_io = program.single_name_for(eid_io)
                 return module_var_ref_expr(program, eid_io, np_io).render()
-            return low_n
+            from src.abi.target import DEFAULT_TARGET
+            return DEFAULT_TARGET.safe_ident(low_n)
 
         def _io_spec_var_name(fld_name: str) -> str:
             fv = source_single_field(syntax, fld_name)
@@ -7677,6 +7762,23 @@ def lower_bound_stmt(
     if tag in ("TypeDeclaration", "StructureDeclaration"):
         return []
 
+    stmt_label = source_scalar_int(syntax, "stmt_label" if tag == "DoLoop" else "label", 0)
+    if program.invalid_subdomains:
+        not_im_g, unknown_im, im_reason = _file_input_missing_info(
+            program, arena, node_id.origin.file_id
+        )
+        if bnode.source_guard in unknown_im or (
+            not_im_g != arena.true()
+            and arena.satisfiable(arena.and_(bnode.source_guard, not_im_g)) is Proof.NO
+        ):
+            from src.cpp_ir.nodes import CppPreprocDirective
+
+            err_msg = (im_reason or "unresolved input dependency").replace('"', '\\"')
+            im_err_stmt: CppStatement = CppPreprocDirective(text=f'#error "{err_msg}"')
+            if tag != "Declaration" and stmt_label > 0:
+                return [CppLabel(label=stmt_label), im_err_stmt]
+            return [im_err_stmt]
+
     if tag == "Declaration":
         return _lower_declaration(
             program,
@@ -7688,7 +7790,28 @@ def lower_bound_stmt(
             active_state,
         )
 
-    stmt_label = source_scalar_int(syntax, "stmt_label" if tag == "DoLoop" else "label", 0)
+    inv_recs: tuple[InvalidSubdomainRecord, ...] = ()
+    known_inv: list[GuardID] = []
+    not_known_inv = arena.true()
+    if program.invalid_subdomains:
+        inv_recs = _collect_invalid_subdomains_in_syntax(program, syntax)
+        if inv_recs:
+            unknown_inv = {
+                r.guard for r in inv_recs if arena.satisfiable(r.guard) is Proof.UNKNOWN
+            }
+            known_inv = [
+                r.guard for r in inv_recs if arena.satisfiable(r.guard) is not Proof.UNKNOWN
+            ]
+            if known_inv:
+                not_known_inv = arena.and_(*(arena.not_(g) for g in known_inv))
+            pre_valid_g = arena.and_(bnode.source_guard, not_known_inv)
+            if bnode.source_guard in unknown_inv or arena.satisfiable(pre_valid_g) is Proof.NO:
+                from src.cpp_ir.nodes import CppPreprocDirective
+
+                err_msg = inv_recs[0].reason.replace('"', '\\"')
+                err_stmt: CppStatement = CppPreprocDirective(text=f'#error "{err_msg}"')
+                return [CppLabel(label=stmt_label), err_stmt] if stmt_label > 0 else [err_stmt]
+
     use_res_temp_scope = tag not in ("PointerAssignment", "Deallocate") and not (
         tag == "DoLoop" and source_scalar_bool(syntax, "is_do_while", False)
     )
@@ -7715,29 +7838,27 @@ def lower_bound_stmt(
 
     if stmt_label > 0:
         stmts = [CppLabel(label=stmt_label), *stmts]
-    if program.invalid_subdomains and stmts:
-        inv_recs = _collect_invalid_subdomains_in_syntax(program, syntax)
-        if inv_recs:
-            inv_g = arena.or_(*(r.guard for r in inv_recs))
-            valid_g = arena.and_(bnode.source_guard, arena.not_(inv_g))
-            if arena.satisfiable(inv_g) is not Proof.NO:
-                from src.cpp_ir.nodes import CppPreprocDirective
-                from src.lowering.bound_guards import guarded_statements
+    if inv_recs and stmts and known_inv:
+        inv_g = arena.or_(*known_inv)
+        valid_g = arena.and_(bnode.source_guard, not_known_inv)
+        if arena.satisfiable(inv_g) is not Proof.NO:
+            from src.cpp_ir.nodes import CppPreprocDirective
+            from src.lowering.bound_guards import guarded_statements
 
-                err_msg = inv_recs[0].reason.replace('"', '\\"')
-                err_stmt: CppStatement = CppPreprocDirective(text=f'#error "{err_msg}"')
-                if arena.satisfiable(valid_g) is not Proof.NO:
-                    stmts = guarded_statements(
-                        program,
-                        arena,
-                        bnode.source_guard,
-                        [
-                            (valid_g, stmts),
-                            (inv_g, [err_stmt]),
-                        ],
-                    )
-                else:
-                    stmts = [err_stmt]
+            err_msg = inv_recs[0].reason.replace('"', '\\"')
+            post_err_stmt: CppStatement = CppPreprocDirective(text=f'#error "{err_msg}"')
+            if arena.satisfiable(valid_g) is not Proof.NO:
+                stmts = guarded_statements(
+                    program,
+                    arena,
+                    bnode.source_guard,
+                    [
+                        (valid_g, stmts),
+                        (inv_g, [post_err_stmt]),
+                    ],
+                )
+            else:
+                stmts = [post_err_stmt]
     return stmts
 
 
@@ -7759,7 +7880,7 @@ def _collect_invalid_subdomains_in_syntax(
 
     by_node: dict[NodeID, list[InvalidSubdomainRecord]] = {}
     for rec in program.invalid_subdomains:
-        if rec.status is ConfigDomainStatus.SOURCE_INVALID:
+        if rec.status in (ConfigDomainStatus.SOURCE_INVALID, ConfigDomainStatus.INPUT_MISSING):
             by_node.setdefault(rec.node_id, []).append(rec)
     if not by_node:
         return ()

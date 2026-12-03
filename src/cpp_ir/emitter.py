@@ -1912,6 +1912,7 @@ def _render_guarded_param_choice(
     render: Callable[[CppParam, Set[str]], str],
     *,
     comma: bool,
+    trailing_comma: bool = False,
 ) -> tuple[str, Set[str]]:
     lines: list[str] = []
     branch_names: set[str] = set()
@@ -1922,10 +1923,14 @@ def _render_guarded_param_choice(
         branch_used = set(base_used)
         if arm.param.guard_arms:
             nested, branch_used = _render_guarded_param_choice(
-                arm.param, branch_used, render, comma=comma)
+                arm.param, branch_used, render, comma=comma, trailing_comma=trailing_comma)
             lines.append(nested.strip("\n"))
         else:
-            lines.append((", " if comma else "") + render(arm.param, branch_used))
+            lines.append(
+                (", " if comma else "")
+                + render(arm.param, branch_used)
+                + (", " if trailing_comma else "")
+            )
         branch_names.update(branch_used)
     lines.append(param.guard_end_directive)
     return "\n" + "\n".join(lines) + "\n", branch_names
@@ -1937,9 +1942,8 @@ def _render_guarded_params(params: List[CppParam], render: Callable[[CppParam, S
     used: Set[str] = set()
     has_previous = False
     partial = _guard_param_is_partial
-    choice = lambda param, base_used, *, comma: _render_guarded_param_choice(param, base_used, render, comma=comma)  # noqa: E731
 
-    for param in params:
+    for idx, param in enumerate(params):
         if not param.guard_arms:
             if has_previous:
                 result += ", "
@@ -1948,10 +1952,16 @@ def _render_guarded_params(params: List[CppParam], render: Callable[[CppParam, S
             continue
         optional = partial(param)
         if optional and not has_previous:
-            raise ValueError("conditionally absent parameter requires a preceding parameter")
+            has_following = idx + 1 < len(params)
+            rendered, arm_names = _render_guarded_param_choice(
+                param, used, render, comma=False, trailing_comma=has_following
+            )
+            result += rendered
+            used.update(arm_names)
+            continue
         if not optional and has_previous:
             result += ", "
-        rendered, arm_names = choice(param, used, comma=optional)
+        rendered, arm_names = _render_guarded_param_choice(param, used, render, comma=optional)
         result += rendered
         used.update(arm_names)
         has_previous = True

@@ -2530,7 +2530,8 @@ class SemanticBuilder:
         guards = [
             rec.guard
             for rec in self._invalid_subdomains
-            if rec.node_id == node_id and rec.status is ConfigDomainStatus.SOURCE_INVALID
+            if rec.node_id == node_id
+            and rec.status in (ConfigDomainStatus.SOURCE_INVALID, ConfigDomainStatus.INPUT_MISSING)
         ]
         if not guards:
             return self._arena.false()

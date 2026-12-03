@@ -38,6 +38,7 @@ from src.hir.semantic_plans import (
 from src.hir.semantic_values import (
     AssumedCharacterLength,
     AssumedTypeExpr,
+    ConfigDomainStatus,
     CoverageEvidenceKind,
     DefaultCharacterLength,
     DefaultKind,
@@ -537,11 +538,48 @@ class StorageLifecyclePlanPass(Pass):
             layouts_by_tid[im_tid] = im_layout
             builder.add_layout(im_layout)
 
+        im_known_guards = [
+            rec.guard
+            for rec in builder.invalid_subdomains()
+            if rec.status is ConfigDomainStatus.INPUT_MISSING
+            and arena.satisfiable(rec.guard) is not Proof.UNKNOWN
+        ]
+        not_input_missing_guard = (
+            arena.and_(*(arena.not_(g) for g in im_known_guards))
+            if im_known_guards
+            else arena.true()
+        )
+        source_invalid_by_scope: dict[ScopeID, list[GuardID]] = {}
+        for rec in builder.invalid_subdomains():
+            if (
+                rec.status is ConfigDomainStatus.SOURCE_INVALID
+                and arena.satisfiable(rec.guard) is not Proof.UNKNOWN
+            ):
+                source_invalid_by_scope.setdefault(rec.scope_id, []).append(rec.guard)
+
+        def _not_invalid_guard_for_scope(scope_id: ScopeID) -> GuardID:
+            parts: list[GuardID] = []
+            if not_input_missing_guard != arena.true():
+                parts.append(not_input_missing_guard)
+            cur: ScopeID | None = scope_id
+            while cur is not None:
+                for g in source_invalid_by_scope.get(cur, ()):
+                    parts.append(arena.not_(g))
+                cur = builder.parent_scope_of(cur) or cur.parent
+            return arena.and_(*parts) if parts else arena.true()
+
         for dt in _topo_sort_derived_types(builder, builder.derived_types(), dc):
             type_id = dt.type_id
+            dt_eff_guard = (
+                arena.and_(dt.guard, not_input_missing_guard)
+                if not_input_missing_guard != arena.true()
+                else dt.guard
+            )
+            if arena.satisfiable(dt_eff_guard) is Proof.NO:
+                dt_eff_guard = dt.guard
             comp_gvs: list[GuardedValue[TypeComponent]] = []
             cells: list[tuple[GuardID, int, int, tuple[OriginID, ...]]] = [
-                (dt.guard, 0, 1, (dt.origin,))
+                (dt_eff_guard, 0, 1, (dt.origin,))
             ]
             if dt.extends_name:
                 ancs = builder.derived_type_ancestors(type_id, dt.guard)
@@ -663,14 +701,14 @@ class StorageLifecyclePlanPass(Pass):
             )
             dt_size_gv = make_guarded_value(
                 arena,
-                dt.guard,
+                dt_eff_guard,
                 size_cases,
                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
                 input_ids=(dt.entity_id, type_id),
             )
             dt_align_gv = make_guarded_value(
                 arena,
-                dt.guard,
+                dt_eff_guard,
                 align_cases,
                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
                 input_ids=(dt.entity_id, type_id),
@@ -848,9 +886,17 @@ class StorageLifecyclePlanPass(Pass):
                 )
 
             ent_opts = builder.file_compile_options(eid.scope.file_id)
+            scope_not_inv = _not_invalid_guard_for_scope(eid.scope)
+            ent_eff_guard = (
+                arena.and_(bdecl.guard, scope_not_inv)
+                if scope_not_inv != arena.true()
+                else bdecl.guard
+            )
+            if arena.satisfiable(ent_eff_guard) is Proof.NO:
+                continue
             resolved_ent = _resolve_decl_size_align_cases(
                 arena,
-                bdecl.guard,
+                ent_eff_guard,
                 bdecl.role,
                 bdecl.type,
                 bdecl.shape,
@@ -868,14 +914,14 @@ class StorageLifecyclePlanPass(Pass):
             ent_size_cases, ent_align_cases = resolved_ent
             size_gv = make_guarded_value(
                 arena,
-                bdecl.guard,
+                ent_eff_guard,
                 tuple(ent_size_cases),
                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
                 input_ids=(eid, type_id),
             )
             align_gv = make_guarded_value(
                 arena,
-                bdecl.guard,
+                ent_eff_guard,
                 tuple(ent_align_cases),
                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
                 input_ids=(eid, type_id),

@@ -6264,6 +6264,10 @@ inline write_builder write(int unit, const f2c::fixed_arr<f2c_r4, N>& fmt_arr) {
 // declared ``f2c::farrs_view`` made ``WRITE (L,FMT)`` a hard error in 1830-
 // stem NASTRAN (mis/ofppnt.f: ``CHARACTER*1 FMT(1200)``).  Every container
 // surface the concatenation needs.
+inline write_builder write(int unit, const std::string& fmt) {
+    return write(unit, fmt.c_str());
+}
+
 template<typename FmtArr,
          typename E = std::decay_t<decltype(
              std::declval<const FmtArr&>().flat_elem(0))>,
@@ -6273,7 +6277,7 @@ inline write_builder write(int unit, const FmtArr& fmt_arr) {
     _fmt_buf.clear();
     int cap = (int)fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
-        const E& el = fmt_arr(ai + 1);
+        auto el = fmt_arr.flat_elem(ai);
         // ``el.capacity()`` rather than ``E::capacity()``: the trait also
         // admits proxies whose capacity() is non-static, and an ill-formed
         // call in the BODY is a hard error, not a SFINAE rejection.

@@ -20,6 +20,29 @@
 #include <type_traits>
 #include <cassert>
 
+namespace std {
+template<> struct common_type<f2c_c16, f2c_c16> { using type = f2c_c16; };
+template<> struct common_type<f2c_c8,  f2c_c8>  { using type = f2c_c8;  };
+template<> struct common_type<f2c_c16, f2c_c8>  { using type = f2c_c16; };
+template<> struct common_type<f2c_c8,  f2c_c16> { using type = f2c_c16; };
+template<> struct common_type<f2c_c16, f2c_r8>  { using type = f2c_c16; };
+template<> struct common_type<f2c_r8,  f2c_c16> { using type = f2c_c16; };
+template<> struct common_type<f2c_c16, f2c_r4>  { using type = f2c_c16; };
+template<> struct common_type<f2c_r4,  f2c_c16> { using type = f2c_c16; };
+template<> struct common_type<f2c_c16, int>     { using type = f2c_c16; };
+template<> struct common_type<int,     f2c_c16> { using type = f2c_c16; };
+template<> struct common_type<f2c_c16, f2c_i8>  { using type = f2c_c16; };
+template<> struct common_type<f2c_i8,  f2c_c16> { using type = f2c_c16; };
+template<> struct common_type<f2c_c8,  f2c_r8>  { using type = f2c_c16; };
+template<> struct common_type<f2c_r8,  f2c_c8>  { using type = f2c_c16; };
+template<> struct common_type<f2c_c8,  f2c_r4>  { using type = f2c_c8;  };
+template<> struct common_type<f2c_r4,  f2c_c8>  { using type = f2c_c8;  };
+template<> struct common_type<f2c_c8,  int>     { using type = f2c_c8;  };
+template<> struct common_type<int,     f2c_c8>  { using type = f2c_c8;  };
+template<> struct common_type<f2c_c8,  f2c_i8>  { using type = f2c_c8;  };
+template<> struct common_type<f2c_i8,  f2c_c8>  { using type = f2c_c8;  };
+} // namespace std
+
 namespace f2c {
 
 // ── Range descriptor for array slicing ──
@@ -3601,40 +3624,72 @@ public:
         range _r = _as_range(x1);
         return _r.step == 1 ? _as_arr().slice(_r)
                             : _as_arr().slice_stride(_r); }
+    auto operator()(F2C_SEC_R x1) const {
+        range _r = _as_range(x1);
+        return _r.step == 1 ? _as_arr().slice(_r)
+                            : _as_arr().slice_stride(_r); }
 
     auto operator()(F2C_SEC_R x1, F2C_SEC_R x2) {
         int _o[R], _s[R], _c[R], _e[R];
         _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2));
         return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+    auto operator()(F2C_SEC_R x1, F2C_SEC_R x2) const {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2));
+        return arrs_section<T, R>(const_cast<T*>(_buf), _o, _s, _c, _e); }
 
     template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
     auto operator()(F2C_SEC_R x1, A2 x2) {
         int _o[R], _s[R], _c[R], _e[R];
         _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2));
         return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+    template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
+    auto operator()(F2C_SEC_R x1, A2 x2) const {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2));
+        return arrs_section<T, R>(const_cast<T*>(_buf), _o, _s, _c, _e); }
 
     template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0>
     auto operator()(A1 x1, F2C_SEC_R x2) {
         int _o[R], _s[R], _c[R], _e[R];
         _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2));
         return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_SEC_R x2) const {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2));
+        return arrs_section<T, R>(const_cast<T*>(_buf), _o, _s, _c, _e); }
 
     auto operator()(F2C_SEC_R x1, F2C_SEC_R x2, F2C_SEC_R x3) {
         int _o[R], _s[R], _c[R], _e[R];
         _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
         return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+    auto operator()(F2C_SEC_R x1, F2C_SEC_R x2, F2C_SEC_R x3) const {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
+        return arrs_section<T, R>(const_cast<T*>(_buf), _o, _s, _c, _e); }
 
     template<typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
     auto operator()(F2C_SEC_R x1, F2C_SEC_R x2, A3 x3) {
         int _o[R], _s[R], _c[R], _e[R];
         _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
         return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+    template<typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(F2C_SEC_R x1, F2C_SEC_R x2, A3 x3) const {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
+        return arrs_section<T, R>(const_cast<T*>(_buf), _o, _s, _c, _e); }
 
     template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
     auto operator()(F2C_SEC_R x1, A2 x2, F2C_SEC_R x3) {
         int _o[R], _s[R], _c[R], _e[R];
         _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
         return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+    template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
+    auto operator()(F2C_SEC_R x1, A2 x2, F2C_SEC_R x3) const {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
+        return arrs_section<T, R>(const_cast<T*>(_buf), _o, _s, _c, _e); }
 
     template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0,
              typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
@@ -3642,12 +3697,23 @@ public:
         int _o[R], _s[R], _c[R], _e[R];
         _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
         return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+    template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0,
+             typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(F2C_SEC_R x1, A2 x2, A3 x3) const {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
+        return arrs_section<T, R>(const_cast<T*>(_buf), _o, _s, _c, _e); }
 
     template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0>
     auto operator()(A1 x1, F2C_SEC_R x2, F2C_SEC_R x3) {
         int _o[R], _s[R], _c[R], _e[R];
         _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
         return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_SEC_R x2, F2C_SEC_R x3) const {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
+        return arrs_section<T, R>(const_cast<T*>(_buf), _o, _s, _c, _e); }
 
     template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0,
              typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
@@ -3655,6 +3721,12 @@ public:
         int _o[R], _s[R], _c[R], _e[R];
         _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
         return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0,
+             typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_SEC_R x2, A3 x3) const {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
+        return arrs_section<T, R>(const_cast<T*>(_buf), _o, _s, _c, _e); }
 
     template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0,
              typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
@@ -3662,6 +3734,12 @@ public:
         int _o[R], _s[R], _c[R], _e[R];
         _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
         return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0,
+             typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
+    auto operator()(A1 x1, A2 x2, F2C_SEC_R x3) const {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
+        return arrs_section<T, R>(const_cast<T*>(_buf), _o, _s, _c, _e); }
 
     // A section whose dims are all BARE — no braced bound anywhere, at least
     // one open-bound tag (``a(:)`` → ``a(f2c::sec::all)``, ``a(:, 2)``).
@@ -3678,6 +3756,14 @@ public:
         int _o[R], _s[R], _c[R], _e[R];
         _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(a)...);
         return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+    template<typename... A,
+             std::enable_if_t<(sizeof...(A) == R)
+                 && (_is_sec_slot<std::decay_t<A>>::value && ...)
+                 && (_is_open_tag<std::decay_t<A>>::value || ...), int> = 0>
+    auto operator()(A... a) const {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(a)...);
+        return arrs_section<T, R>(const_cast<T*>(_buf), _o, _s, _c, _e); }
 
 private:
     arr<T, R> _as_arr() const {
@@ -4194,8 +4280,6 @@ template<typename T, int R>
 inline constexpr bool _is_arrs_section_v<arrs_section<T, R>> = true;
 template<typename T, int R, typename E, typename S, int SOp, bool SRev>
 inline constexpr bool _is_arrs_section_v<arrs_section_scalar_op<T, R, E, S, SOp, SRev>> = true;
-template<typename T, int R, typename E, typename S, int SOp, bool SRev, int Op>
-inline constexpr bool _is_arrs_section_v<arrs_section_scalar_op2<T, R, E, S, SOp, SRev, Op>> = true;
 
 // Unary minus over any array operand, EXCEPT a section.
 //
@@ -4211,37 +4295,27 @@ template<typename A, std::enable_if_t<_has_to_arr<A>::value
                                       && !_is_arrs_section_v<std::decay_t<A>>, int> = 0>
 inline auto operator-(const A& a) { return _arr_ew_neg(a.to_arr()); }
 
-template<typename A, typename S,
-         std::enable_if_t<_has_to_arr<A>::value
-                          && !_is_arrs_section_v<std::decay_t<A>>
-                          && (std::is_arithmetic_v<S>
-                              || std::is_same_v<std::decay_t<S>,
-                                                typename std::decay_t<decltype(std::declval<A>().to_arr())>::value_type>), int> = 0>
+template<typename A, typename S, typename Enable = void>
+struct _to_arr_scalar_ok : std::false_type {};
+template<typename A, typename S>
+struct _to_arr_scalar_ok<
+    A, S, std::enable_if_t<_has_to_arr<A>::value && !_is_arrs_section_v<std::decay_t<A>>>>
+    : std::bool_constant<
+          std::is_arithmetic_v<S>
+          || std::is_same_v<std::decay_t<S>, f2c_c8>
+          || std::is_same_v<std::decay_t<S>, f2c_c16>> {};
+
+template<typename A, typename S, std::enable_if_t<_to_arr_scalar_ok<A, S>::value, int> = 0>
 inline auto operator*(const A& a, S s) { return a.to_arr() * s; }
-template<typename A, typename S,
-         std::enable_if_t<_has_to_arr<A>::value
-                          && !_is_arrs_section_v<std::decay_t<A>>
-                          && std::is_arithmetic_v<S>, int> = 0>
+template<typename A, typename S, std::enable_if_t<_to_arr_scalar_ok<A, S>::value, int> = 0>
 inline auto operator+(const A& a, S s) { return a.to_arr() + s; }
-template<typename A, typename S,
-         std::enable_if_t<_has_to_arr<A>::value
-                          && !_is_arrs_section_v<std::decay_t<A>>
-                          && std::is_arithmetic_v<S>, int> = 0>
+template<typename A, typename S, std::enable_if_t<_to_arr_scalar_ok<A, S>::value, int> = 0>
 inline auto operator-(const A& a, S s) { return a.to_arr() - s; }
-template<typename A, typename S,
-         std::enable_if_t<_has_to_arr<A>::value
-                          && !_is_arrs_section_v<std::decay_t<A>>
-                          && std::is_arithmetic_v<S>, int> = 0>
+template<typename A, typename S, std::enable_if_t<_to_arr_scalar_ok<A, S>::value, int> = 0>
 inline auto operator/(const A& a, S s) { return a.to_arr() / s; }
-template<typename A, typename S,
-         std::enable_if_t<_has_to_arr<A>::value
-                          && !_is_arrs_section_v<std::decay_t<A>>
-                          && std::is_arithmetic_v<S>, int> = 0>
+template<typename A, typename S, std::enable_if_t<_to_arr_scalar_ok<A, S>::value, int> = 0>
 inline auto operator*(S s, const A& a) { return a.to_arr() * s; }
-template<typename A, typename S,
-         std::enable_if_t<_has_to_arr<A>::value
-                          && !_is_arrs_section_v<std::decay_t<A>>
-                          && std::is_arithmetic_v<S>, int> = 0>
+template<typename A, typename S, std::enable_if_t<_to_arr_scalar_ok<A, S>::value, int> = 0>
 inline auto operator+(S s, const A& a) { return a.to_arr() + s; }
 
 // ``*`` and ``+`` commute, so the two forms above can share one spelling;
@@ -4254,7 +4328,7 @@ inline auto operator+(S s, const A& a) { return a.to_arr() + s; }
 #define F2C_ARR_EW_SCALAR_FIRST(NAME, OP)                                     \
     template<typename T, int N, typename S,                                   \
              std::enable_if_t<_is_array_elem_v<T>                             \
-                              && std::is_arithmetic_v<S>, int> = 0>           \
+                              && (std::is_arithmetic_v<S> || std::is_same_v<std::decay_t<S>, T>), int> = 0> \
     inline arr<std::common_type_t<T, S>, N> NAME(S s, const arr<T, N>& a) {   \
         using R = std::common_type_t<T, S>;                                   \
         arr<R, N> r(a.dims());                                                \
@@ -4271,12 +4345,16 @@ F2C_ARR_EW_SCALAR_FIRST(_arr_ew_rdiv, /)
 template<typename A, typename S,
          std::enable_if_t<_has_to_arr<A>::value
                           && !_is_arrs_section_v<std::decay_t<A>>
-                          && std::is_arithmetic_v<S>, int> = 0>
+                          && (std::is_arithmetic_v<S>
+                              || std::is_same_v<std::decay_t<S>, f2c_c8>
+                              || std::is_same_v<std::decay_t<S>, f2c_c16>), int> = 0>
 inline auto operator-(S s, const A& a) { return _arr_ew_rsub(s, a.to_arr()); }
 template<typename A, typename S,
          std::enable_if_t<_has_to_arr<A>::value
                           && !_is_arrs_section_v<std::decay_t<A>>
-                          && std::is_arithmetic_v<S>, int> = 0>
+                          && (std::is_arithmetic_v<S>
+                              || std::is_same_v<std::decay_t<S>, f2c_c8>
+                              || std::is_same_v<std::decay_t<S>, f2c_c16>), int> = 0>
 inline auto operator/(S s, const A& a) { return _arr_ew_rdiv(s, a.to_arr()); }
 
 // ── Scalar COMPARISON over any array operand ────────────────────────
@@ -4583,6 +4661,49 @@ inline auto operator*(S s, const arr<T,N>& a)
     for (int i = 0; i < n; ++i) rp[i] = s * ap[i];
     return r;
 }
+
+#define F2C_ARR_COMPLEX_MIXED_OP(NAME, OP)                                    \
+    template<typename T, int N, typename S,                                   \
+             std::enable_if_t<                                                \
+                 _is_array_elem_v<T>                                          \
+                 && (std::is_same_v<S, f2c_c8> || std::is_same_v<S, f2c_c16>) \
+                 && !std::is_same_v<S, T>, int> = 0>                          \
+    inline auto operator OP(const arr<T,N>& a, S s)                           \
+        -> arr<std::decay_t<decltype(std::declval<T>() OP std::declval<S>())>, N> { \
+        using R = std::decay_t<decltype(std::declval<T>() OP std::declval<S>())>; \
+        arr<R,N> r(a.dims());                                                 \
+        const int n = a.capacity();                                           \
+        const T* __restrict ap = a.data();                                    \
+        R* __restrict rp = r.data();                                          \
+        for (int i = 0; i < n; ++i) rp[i] = ap[i] OP s;                       \
+        return r;                                                             \
+    }
+F2C_ARR_COMPLEX_MIXED_OP(_cmplx_add, +)
+F2C_ARR_COMPLEX_MIXED_OP(_cmplx_sub, -)
+F2C_ARR_COMPLEX_MIXED_OP(_cmplx_mul, *)
+F2C_ARR_COMPLEX_MIXED_OP(_cmplx_div, /)
+#undef F2C_ARR_COMPLEX_MIXED_OP
+
+#define F2C_ARR_COMPLEX_MIXED_LHS(OP)                                         \
+    template<typename T, int N, typename S,                                   \
+             std::enable_if_t<                                                \
+                 _is_array_elem_v<T>                                          \
+                 && (std::is_same_v<S, f2c_c8> || std::is_same_v<S, f2c_c16>) \
+                 && !std::is_same_v<S, T>, int> = 0>                          \
+    inline auto operator OP(S s, const arr<T,N>& a)                           \
+        -> arr<std::decay_t<decltype(std::declval<S>() OP std::declval<T>())>, N> { \
+        using R = std::decay_t<decltype(std::declval<S>() OP std::declval<T>())>; \
+        arr<R,N> r(a.dims());                                                 \
+        const int n = a.capacity();                                           \
+        const T* __restrict ap = a.data();                                    \
+        R* __restrict rp = r.data();                                          \
+        for (int i = 0; i < n; ++i) rp[i] = s OP ap[i];                       \
+        return r;                                                             \
+    }
+F2C_ARR_COMPLEX_MIXED_LHS(+)
+F2C_ARR_COMPLEX_MIXED_LHS(-)
+F2C_ARR_COMPLEX_MIXED_LHS(/)
+#undef F2C_ARR_COMPLEX_MIXED_LHS
 
 // Comparison operators return arr<f2c_l4, N>.  The true value must be the
 // TARGET COMPILER's canonical one, taken from F2C_LOGICAL_TRUE_4 — not a
@@ -5366,8 +5487,7 @@ template<typename A, typename... Sel,
              && (_vs_rank_n<Sel...>::value > 0)
              && (sizeof...(Sel) == std::decay_t<A>::_f2c_rank), int> = 0>
 inline auto vector_subscript(const A& a, Sel... sel) {
-    using T = std::decay_t<decltype(
-        a(std::declval<int>(), std::declval<int>()))>;
+    using T = std::decay_t<decltype(a.flat_elem(0))>;
     constexpr int N = std::decay_t<A>::_f2c_rank;
     constexpr int R = _vs_rank_n<Sel...>::value;
     std::vector<int> lists[N];
@@ -6031,6 +6151,8 @@ public:
     int lbound(int) const { return 1; }
     int size() const { return _count(); }
     int capacity() const { return _count(); }
+    template<typename Src>
+    void assign_elements(const Src& src) { *this = src; }
     // IS_CONTIGUOUS's answer for THIS section (F2018 16.9.96): walking the
     // section in array element order, each dimension's step must be the
     // running count of the ones before it.  A dim with step 0 was a SCALAR
@@ -7061,9 +7183,15 @@ inline auto _ew_wrap_sec(const arrs_section_scalar_op2<T, R, E, S, SOp, SRev, Op
     auto wb = _ew_wrap_sec(x._b);
     return _ew_bin<decltype(wa), decltype(wb), Op>{wa, wb};
 }
+template<typename S>
+inline constexpr bool _is_ew_scalar_v =
+    std::is_arithmetic_v<std::decay_t<S>>
+    || std::is_same_v<std::decay_t<S>, f2c_c8>
+    || std::is_same_v<std::decay_t<S>, f2c_c16>;
+
 template<typename X>
 inline auto _ew_wrap(const X& x) {
-    if constexpr (std::is_arithmetic_v<X>) return _ew_scl<X>{x};
+    if constexpr (_is_ew_scalar_v<X>) return _ew_scl<X>{x};
     else if constexpr (_is_ew_expr<X>::value) return x;
     else return _ew_wrap_sec(x);
 }
@@ -7081,12 +7209,12 @@ __attribute__((always_inline)) inline auto _ew_make(const A& a, const B& b) {
         return _ew_make<OPN>(a, b);                                              \
     }                                                                            \
     template<typename A, typename S,                                             \
-             std::enable_if_t<_ew_operand_v<A> && std::is_arithmetic_v<S>, int> = 0> \
+             std::enable_if_t<_ew_operand_v<A> && _is_ew_scalar_v<S>, int> = 0>  \
     __attribute__((always_inline)) inline auto operator SYM(const A& a, S s) {   \
         return _ew_make<OPN>(a, s);                                              \
     }                                                                            \
     template<typename S, typename B,                                             \
-             std::enable_if_t<_ew_operand_v<B> && std::is_arithmetic_v<S>, int> = 0> \
+             std::enable_if_t<_ew_operand_v<B> && _is_ew_scalar_v<S>, int> = 0>  \
     __attribute__((always_inline)) inline auto operator SYM(S s, const B& b) {   \
         return _ew_make<OPN>(s, b);                                              \
     }
@@ -7724,6 +7852,60 @@ template<typename A1, typename A2, typename A3,
                  || std::is_same_v<std::decay_t<A3>, from_bound>), int>>
 inline arrs_section<T, 3> ptr_array<T>::operator()(A1 x1, A2 x2, A3 x3) const {
     return _ptr_array_sec<T, 3>(*this, x1, x2, x3);
+}
+template<typename T>
+inline arrs_section<T, 4> ptr_array<T>::operator()(
+        std::initializer_list<int> x1, std::initializer_list<int> x2,
+        std::initializer_list<int> x3, std::initializer_list<int> x4) const {
+    return _ptr_array_sec<T, 4>(*this, x1, x2, x3, x4);
+}
+template<typename T>
+template<typename A3, typename A4>
+inline arrs_section<T, 4> ptr_array<T>::operator()(
+        std::initializer_list<int> x1, std::initializer_list<int> x2,
+        A3 x3, A4 x4) const {
+    return _ptr_array_sec<T, 4>(*this, x1, x2, x3, x4);
+}
+template<typename T>
+template<typename A4>
+inline arrs_section<T, 4> ptr_array<T>::operator()(
+        std::initializer_list<int> x1, std::initializer_list<int> x2,
+        std::initializer_list<int> x3, A4 x4) const {
+    return _ptr_array_sec<T, 4>(*this, x1, x2, x3, x4);
+}
+template<typename T>
+template<typename A1, typename A2, typename A3, typename A4,
+         std::enable_if_t<
+             (std::is_integral_v<std::decay_t<A1>>
+              || std::is_same_v<std::decay_t<A1>, all_bound>
+              || std::is_same_v<std::decay_t<A1>, upto_bound>
+              || std::is_same_v<std::decay_t<A1>, from_bound>)
+             && (std::is_integral_v<std::decay_t<A2>>
+                 || std::is_same_v<std::decay_t<A2>, all_bound>
+                 || std::is_same_v<std::decay_t<A2>, upto_bound>
+                 || std::is_same_v<std::decay_t<A2>, from_bound>)
+             && (std::is_integral_v<std::decay_t<A3>>
+                 || std::is_same_v<std::decay_t<A3>, all_bound>
+                 || std::is_same_v<std::decay_t<A3>, upto_bound>
+                 || std::is_same_v<std::decay_t<A3>, from_bound>)
+             && (std::is_integral_v<std::decay_t<A4>>
+                 || std::is_same_v<std::decay_t<A4>, all_bound>
+                 || std::is_same_v<std::decay_t<A4>, upto_bound>
+                 || std::is_same_v<std::decay_t<A4>, from_bound>)
+             && (std::is_same_v<std::decay_t<A1>, all_bound>
+                 || std::is_same_v<std::decay_t<A1>, upto_bound>
+                 || std::is_same_v<std::decay_t<A1>, from_bound>
+                 || std::is_same_v<std::decay_t<A2>, all_bound>
+                 || std::is_same_v<std::decay_t<A2>, upto_bound>
+                 || std::is_same_v<std::decay_t<A2>, from_bound>
+                 || std::is_same_v<std::decay_t<A3>, all_bound>
+                 || std::is_same_v<std::decay_t<A3>, upto_bound>
+                 || std::is_same_v<std::decay_t<A3>, from_bound>
+                 || std::is_same_v<std::decay_t<A4>, all_bound>
+                 || std::is_same_v<std::decay_t<A4>, upto_bound>
+                 || std::is_same_v<std::decay_t<A4>, from_bound>), int>>
+inline arrs_section<T, 4> ptr_array<T>::operator()(A1 x1, A2 x2, A3 x3, A4 x4) const {
+    return _ptr_array_sec<T, 4>(*this, x1, x2, x3, x4);
 }
 
 // The pointer-valued form of the same statement (declared in

@@ -93,13 +93,17 @@ def _adapt_fragment(
     canonical_items: list[ReadToken | CanonicalTokenChoice] = []
     run: list[SourceToken] = []
     logical_fragment = bool(source_arm_path)
+    after_choice = False
 
     def flush() -> None:
+        nonlocal after_choice
         if run:
             canonical_items.extend(_lex_run(
                 tuple(run), dag, source_path, normalization,
-                logical_fragment=logical_fragment))
+                logical_fragment=logical_fragment,
+                after_choice=after_choice))
             run.clear()
+            after_choice = False
 
     for item in source_items:
         if isinstance(item, SourceToken):
@@ -131,6 +135,7 @@ def _adapt_fragment(
                 source_arm.arm_id, source_arm.guard, arm_input))
         canonical_items.append(CanonicalTokenChoice(item, tuple(alternatives)))
         logical_fragment = True
+        after_choice = True
     flush()
     if include_eof:
         canonical_items.append(_eof_token(dag, source_path))
@@ -170,6 +175,7 @@ def _lex_run(
     source_path: str,
     normalization: SourceNormalizationConfig,
     *, logical_fragment: bool = False,
+    after_choice: bool = False,
 ) -> tuple[ReadToken, ...]:
     mapped = _mapped_run(source_tokens)
     padding = ""
@@ -253,6 +259,24 @@ def _lex_run(
             token.kind, token.value, span.start_line, span.start_column,
             source_file)
         result.append(ReadToken(frozen, lexeme, slices, dag.source_id))
+    if after_choice and "\n" in mapped.text:
+        nl_pos = mapped.text.find("\n")
+        prefix = mapped.text[:nl_pos]
+        stripped_prefix = prefix.lstrip(" \t\r")
+        if (stripped_prefix == "" or (not is_fixed and stripped_prefix.startswith("!"))) and (
+            not result or result[0].token.kind is not TokenKind.EOL
+        ):
+            eol_slices, _ = _source_slices_range(mapped, nl_pos, nl_pos + 1, 0)
+            if eol_slices:
+                first_eol = eol_slices[0].token
+                eol_span = first_eol.origin.source_span
+                eol_fid = first_eol.origin.file_id.key[0]
+                if isinstance(eol_fid, str):
+                    eol_lexeme = "".join(part.spelling for part in eol_slices)
+                    eol_tok = CanonicalLexicalToken(
+                        TokenKind.EOL, "\n", eol_span.start_line, eol_span.start_column, eol_fid
+                    )
+                    result.insert(0, ReadToken(eol_tok, eol_lexeme, eol_slices, dag.source_id))
     return tuple(result)
 
 

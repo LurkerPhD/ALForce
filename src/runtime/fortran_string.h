@@ -340,8 +340,8 @@ public:
     // array-reference constructor that follows: partial ordering picks the
     // more specialized ``const char(&)[M]`` there, while a non-template
     // ``const char*`` would beat it outright on the non-template tie-break.
-    template<typename C, std::enable_if_t<std::is_same_v<C, char>, int> = 0>
-    constexpr fstring(C* s) : data_{} {
+    template<typename P, std::enable_if_t<std::is_same_v<P, const char*> || std::is_same_v<P, char*>, int> = 0>
+    constexpr fstring(const P& s) : data_{} {
         for (size_t i = 0; i < N; ++i) data_[i] = ' ';
         if (s) {
             size_t len = 0;
@@ -1149,7 +1149,7 @@ public:
     // Core assign: copy n chars from s, pad rest with spaces
     void assign(const char* s, size_t n) {
         size_t copy = n < len_ ? n : len_;
-        std::memcpy(data_, s, copy);
+        if (copy > 0 && s) std::memmove(data_, s, copy);
         if (copy < len_) {
             std::memset(data_ + copy, ' ', len_ - copy);
         }
@@ -1317,15 +1317,20 @@ public:
 
     // ── Substring write: str(lo:hi) = value ──
 
+    void write_substr(size_t lo, size_t hi, const char* s) {
+        if (!s) return;
+        write_substr(lo, hi, s, std::strlen(s));
+    }
+
     // write_substr(lo, hi, "literal", len) — char literal
     void write_substr(size_t lo, size_t hi, const char* s, size_t n) {
         if (lo < 1) lo = 1;
         if (hi > len_) hi = len_;
-        if (lo > hi) return;
+        if (lo > hi || !s) return;
         size_t start = lo - 1;
         size_t count = hi - lo + 1;
         size_t copy = n < count ? n : count;
-        std::memcpy(data_ + start, s, copy);
+        std::memmove(data_ + start, s, copy);
         // If source is shorter than range, remaining positions are space-padded
         if (copy < count) {
             std::memset(data_ + start + copy, ' ', count - copy);
@@ -2280,7 +2285,7 @@ public:
 
     void assign(const char* s, size_t n) {
         size_t copy = n < data_.size() ? n : data_.size();
-        if (copy > 0) std::memcpy(&data_[0], s, copy);
+        if (copy > 0 && s) std::memmove(&data_[0], s, copy);
         if (copy < data_.size())
             std::memset(&data_[0] + copy, ' ', data_.size() - copy);
     }
@@ -2330,6 +2335,15 @@ public:
     fstring_dyn& operator=(fstring_dyn&&) = default;
 
     // ── Substring assignment: s(lo:hi) = src ──
+
+    void write_substr(size_t lo, size_t hi, const char* src) {
+        if (!src) return;
+        write_substr(lo, hi, src, std::strlen(src));
+    }
+
+    void write_substr(size_t lo, size_t hi, char c) {
+        write_substr(lo, hi, &c, 1);
+    }
 
     void write_substr(size_t lo, size_t hi, const char* src, size_t src_len) {
         if (!src) return;
@@ -3247,8 +3261,18 @@ public:
     // a POINTER is wrapped by the F90 pointer path — so the reallocation
     // rule applies unconditionally.)
     void assign(const char* s, size_t n) {
+        // Snapshot when s aliases [data_, data_ + len_) because resize(n) may
+        // realloc/free data_ and space-fill it before copying.
+        if (s && data_ && n > 0 &&
+            s >= static_cast<const char*>(data_) &&
+            s < static_cast<const char*>(data_) + len_) {
+            std::string tmp(s, n);
+            if (len_ != n) resize(n);
+            if (data_) std::memcpy(data_, tmp.data(), n);
+            return;
+        }
         if (len_ != n || !data_) resize(n);
-        if (n > 0 && data_) std::memcpy(data_, s, n);
+        if (n > 0 && data_ && s) std::memcpy(data_, s, n);
     }
 
     template<size_t M>
@@ -3334,6 +3358,15 @@ public:
     void bind_address(const A& t) { data_ = const_cast<char*>(t.data()); }
 
     // ── Substring assignment: s(lo:hi) = src ──
+
+    void write_substr(size_t lo, size_t hi, const char* src) {
+        if (!src) return;
+        write_substr(lo, hi, src, std::strlen(src));
+    }
+
+    void write_substr(size_t lo, size_t hi, char c) {
+        write_substr(lo, hi, &c, 1);
+    }
 
     void write_substr(size_t lo, size_t hi, const char* src, size_t src_len) {
         if (!src || !data_) return;

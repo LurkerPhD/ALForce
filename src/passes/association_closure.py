@@ -21,7 +21,7 @@ from src.hir.semantic_builder import (
     source_scalar_str,
     source_single_field,
 )
-from src.hir.semantic_values import EntityID, GuardID, ScopeID
+from src.hir.semantic_values import ConfigDomainStatus, EntityID, GuardID, InvalidSubdomainRecord, ScopeID
 from src.hir.source_model import (
     SourceChild,
     SourceChoice,
@@ -264,13 +264,26 @@ class AssociationClosurePass(Pass):
                 if not user_mods:
                     intr_mod = intrinsic_specs.get(mod_upper)
             if not user_mods and intr_mod is None:
-                err = builder.mark_unsupported(
-                    CellKey(use_rec.node_id, "R3", "use_missing"),
-                    "R3",
-                    f"unresolved module '{use_rec.module_name}'",
-                    use_rec.node_id,
-                ).error
-                dc.error("E_UNSUP", str(err))
+                if use_rec.guard == arena.true():
+                    err = builder.mark_unsupported(
+                        CellKey(use_rec.node_id, "R3", "use_missing"),
+                        "R3",
+                        f"unresolved module '{use_rec.module_name}'",
+                        use_rec.node_id,
+                    ).error
+                    dc.error("E_UNSUP", str(err))
+                else:
+                    builder.add_invalid_subdomain(
+                        InvalidSubdomainRecord(
+                            guard=use_rec.guard,
+                            node_id=use_rec.node_id,
+                            scope_id=use_rec.scope_id,
+                            status=ConfigDomainStatus.INPUT_MISSING,
+                            reason=f"unresolved module '{use_rec.module_name}'",
+                            candidate_entities=(),
+                        )
+                    )
+                    dc.warning("W_UNSUP", f"[R3] unresolved guarded module '{use_rec.module_name}'")
                 continue
             resolved_uses.setdefault(use_rec.scope_id, []).append((use_rec, user_mods, intr_mod))
             for prov in user_mods:

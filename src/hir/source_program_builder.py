@@ -1400,8 +1400,14 @@ def build_source_program(
         slot = matches[0]
         if canonical_arm_path(slot.outer_arm_path) != arm_path:
             raise ValueError("native expression field slot has a different inherited arm path")
-        if (not same_guard(slot.outer_guard, guard)
-                or not same_guard(slot.slot.active_guard, guard)):
+        def _slot_guard_covers(slot_guard: GuardID) -> bool:
+            return (
+                same_guard(slot_guard, guard)
+                or proof_arena.implies(guard, slot_guard) is Proof.YES
+            )
+
+        if (not _slot_guard_covers(slot.outer_guard)
+                or not _slot_guard_covers(slot.slot.active_guard)):
             raise ValueError(
                 "native expression field slot guard differs from its AST owner: "
                 f"slot={slot.outer_guard.expression_key!r}/"
@@ -1430,7 +1436,7 @@ def build_source_program(
         if id(slot) in consumed_native_slot_ids:
             raise ValueError("native expression slot was consumed without a source value")
         projected, native_nodes = _native_syntax_values(
-            (slot.slot.native_result,), dag, slot.outer_guard, proof_arena,
+            (slot.slot.native_result,), dag, guard, proof_arena,
             root_paths=(structural_path,), dag_index=dag_index)
         for native_node in native_nodes:
             if native_node.node_id in nodes:
@@ -1527,8 +1533,10 @@ def build_source_program(
             if canonical_arm_path(guarded_slot.outer_arm_path) != arm_path:
                 raise ValueError(
                     "native expression field slot has a different inherited arm path")
-            if (not same_guard(guarded_slot.outer_guard, guard)
-                    or not same_guard(slot.active_guard, guard)):
+            if (not (same_guard(guarded_slot.outer_guard, guard)
+                     or proof_arena.implies(guard, guarded_slot.outer_guard) is Proof.YES)
+                    or not (same_guard(slot.active_guard, guard)
+                            or proof_arena.implies(guard, slot.active_guard) is Proof.YES)):
                 raise ValueError("native expression field slot guard differs from its AST owner")
             if slot.activation.source_id != dag.source_id:
                 raise ValueError(
@@ -1539,7 +1547,7 @@ def build_source_program(
                         raise ValueError(
                             "native expression field slot contains a foreign source arm path")
             projected, native_nodes = _native_syntax_values(
-                (slot.native_result,), dag, guarded_slot.outer_guard, proof_arena,
+                (slot.native_result,), dag, guard, proof_arena,
                 root_paths=(structural_path,), dag_index=dag_index)
             for native_node in native_nodes:
                 if native_node.node_id in nodes:
@@ -2471,7 +2479,7 @@ def build_source_program(
                 tuple[SourceChoice, dict[int, int], tuple[SourceChoice, ...]]
             ] = []
             syntax_domain = proof_arena.or_(
-                *(alternative.guard for alternative in item.alternatives))
+                *(proof_arena.and_(guard, alternative.guard) for alternative in item.alternatives))
 
             def projection_guards_match(left: GuardID, right: GuardID) -> bool:
                 relation = proof_arena.equivalent(left, right)
@@ -2525,11 +2533,12 @@ def build_source_program(
                 used_source_alternatives: set[int] = set()
                 for syntax_index, syntax_alternative in enumerate(
                         item.alternatives):
+                    eff_syntax_guard = proof_arena.and_(guard, syntax_alternative.guard)
                     matching_indices = [
                         index for index, effective_guard in enumerate(
                             effective_arm_guards)
                         if projection_guards_match(
-                            effective_guard, syntax_alternative.guard)
+                            effective_guard, eff_syntax_guard)
                     ]
                     if len(matching_indices) != 1:
                         break

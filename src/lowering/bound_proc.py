@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import re
 
 from src.abi.calling import (ARRAY_RESULT_PARAM_NAME, hidden_len_param_name,
                              hidden_present_param_name, param_void_ptr_name,
@@ -16,7 +17,7 @@ from src.cpp_ir.expressions import (CppBinaryOp, CppConditional, CppExpression, 
                                     CppInitializerList, CppLiteral, CppMethodCall, CppPtrDeref,
                                     CppStaticCast, CppTemplateInstantiation, CppUnaryOp, CppVariableRef)
 from src.cpp_ir.nodes import (CppExprStmt, CppFunction, CppGoto, CppIf, CppLabel, CppParam,
-                              CppPreprocDirective, CppReturn, CppStatement, CppVarDecl)
+                              CppPreprocDirective, CppPreprocessorChoice, CppReturn, CppStatement, CppVarDecl)
 from src.hir.bound_program import BoundProgram
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import (is_assignment_shaped_data_stmt, source_field, source_scalar_bool,
@@ -240,6 +241,56 @@ def _formal_op_entity_sets(program: BoundProgram) -> tuple[frozenset[EntityID], 
         _FORMAL_OP_ENTITY_CACHE.clear()
     _FORMAL_OP_ENTITY_CACHE[program.compilation_id] = res
     return res
+
+
+def _order_dependent_bindings(stmts: list[CppStatement]) -> list[CppStatement]:
+    """Topologically order bindings when one references another's C++ variable name."""
+    if len(stmts) <= 1:
+        return stmts
+
+    def _decl_names(st: CppStatement) -> set[str]:
+        if isinstance(st, CppVarDecl):
+            return {st.name}
+        if isinstance(st, CppPreprocessorChoice):
+            return {
+                sub.name for arm in st.arms for sub in arm.body if isinstance(sub, CppVarDecl)
+            }
+        return set()
+
+    decl_sets = [_decl_names(s) for s in stmts]
+    name_to_idx: dict[str, int] = {}
+    for i, dset in enumerate(decl_sets):
+        for n in dset:
+            name_to_idx.setdefault(n, i)
+    if not name_to_idx:
+        return stmts
+    reprs = [repr(s) for s in stmts]
+    deps: list[set[int]] = [set() for _ in stmts]
+    rdeps: list[set[int]] = [set() for _ in stmts]
+    for i, text in enumerate(reprs):
+        for name, j in name_to_idx.items():
+            if j != i and f"'{name}'" in text and re.search(rf"CppVariableRef\([^)]*name='{re.escape(name)}'", text):
+                deps[i].add(j)
+                rdeps[j].add(i)
+    if not any(deps):
+        return stmts
+    ready = [i for i in range(len(stmts)) if not deps[i]]
+    ordered: list[CppStatement] = []
+    emitted_idx: set[int] = set()
+    while ready:
+        ready.sort()
+        cur = ready.pop(0)
+        ordered.append(stmts[cur])
+        emitted_idx.add(cur)
+        for nxt in rdeps[cur]:
+            deps[nxt].discard(cur)
+            if not deps[nxt] and nxt not in emitted_idx:
+                ready.append(nxt)
+    if len(ordered) < len(stmts):
+        for i, s in enumerate(stmts):
+            if i not in emitted_idx:
+                ordered.append(s)
+    return ordered
 
 
 def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id: NodeID,
@@ -1074,6 +1125,16 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
         is_array = any(isinstance(case.value, ShapeSpec) for case in declaration.shape.cases)
         return param, slot_bindings, is_array
 
+    not_im_g = arena.true()
+    unknown_im: set[GuardID] = set()
+    im_reason = ""
+    if program.invalid_subdomains:
+        from src.lowering.bound_stmt import _file_input_missing_info
+
+        not_im_g, unknown_im, im_reason = _file_input_missing_info(
+            program, arena, unit.node_id.origin.file_id
+        )
+
     for slot_group in active_plan.formal_slots:
         signature_cases: list[tuple[GuardID, CppParam | None]] = []
         body_cases: list[tuple[GuardID, list[CppStatement]]] = []
@@ -1094,7 +1155,39 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                 guard = arena.and_(domain, guard)
                 if arena.satisfiable(guard) is Proof.NO:
                     continue
-                param, body_stmts, slot_is_array = lower_formal(slot, guard, type_choice)
+                slot_decl = program.entity(slot.dummy_entity).declarations[0]
+                has_type = any(
+                    arena.satisfiable(arena.and_(guard, tc.guard)) is not Proof.NO
+                    for tc in slot_decl.type.cases
+                )
+                if not has_type and (
+                    guard in unknown_im
+                    or (
+                        not_im_g != arena.true()
+                        and arena.satisfiable(arena.and_(guard, not_im_g)) is Proof.NO
+                    )
+                ):
+                    stub_name = program.name_for(slot.dummy_entity, guard, arena).emitted_name
+                    err_msg = (im_reason or "unresolved input dependency").replace('"', '\\"')
+                    signature_cases.append(
+                        (
+                            guard,
+                            CppParam(
+                                name=stub_name,
+                                cpp_name=stub_name,
+                                type=CppFundamentalType("void", 0),
+                                is_void_ptr=True,
+                            ),
+                        )
+                    )
+                    body_cases.append((guard, [CppPreprocDirective(text=f'#error "{err_msg}"')]))
+                    continue
+                formal_guard = guard
+                if not_im_g != arena.true():
+                    eff_guard = arena.and_(guard, not_im_g)
+                    if arena.satisfiable(eff_guard) is not Proof.NO:
+                        formal_guard = eff_guard
+                param, body_stmts, slot_is_array = lower_formal(slot, formal_guard, type_choice)
                 signature_cases.append((guard, param))
                 body_cases.append((guard, body_stmts))
                 is_array = is_array or slot_is_array
@@ -1420,10 +1513,11 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
     else:
         static_spec = []
         non_static_spec = list(spec)
+    ordered_array_bindings = _order_dependent_bindings(array_bindings)
     return CppFunction(name=active_plan.fixed_abi_name if is_bind_c else unit_name,
                        module_name=active_plan.module_name,
                        return_type=return_type, guarded_return_type=guarded_return_type, params=params,
-                       body=[*assign_decls, *scalar_bindings, *array_bindings, *result_bindings,
+                       body=[*assign_decls, *scalar_bindings, *ordered_array_bindings, *result_bindings,
                              *static_spec, *result_post_slot_stmts, *non_static_spec, *implicit, *proc_data_stmts, *stmt_funcs, *execution], early_decls=early,
                        is_program=False, is_bind_c=is_bind_c,
                        source_file=source_path, source_unit=unit_name)

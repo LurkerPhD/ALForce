@@ -265,7 +265,20 @@ template <typename V, typename = void> struct _is_ew_expr : std::false_type {};
 template <typename V>
 struct _is_ew_expr<V, std::void_t<typename V::_f2c_ew_tag>> : std::true_type {};
 // Which operand pairs build such a tree (defined with the nodes).
-template <typename A, typename B> struct _ew_pair_ok;
+// Which operand pairs build such a tree (defined with the nodes).
+template<typename A, typename B> struct _ew_pair_ok;
+// How an operand takes part in such a tree (specialized with the nodes):
+//   1 = a tree node   2 = a section-times-scalar chain   3 = a bare section
+//   4 = anything exposing ``_ew_leaf()`` (a descriptor section)   0 = not ours
+template<typename X, typename = void> struct _ew_kind { static constexpr int value = 0; };
+template<typename X>
+struct _ew_kind<X, std::void_t<decltype(std::declval<const X&>()._ew_leaf())>> {
+    static constexpr int value = 4;
+};
+// An operand the scalar / unary operators below build a tree from.
+template<typename X>
+inline constexpr bool _ew_operand_v =
+    _is_ew_expr<std::decay_t<X>>::value || _ew_kind<std::decay_t<X>>::value == 4;
 
 // ── Trait: element types the whole-array operators are defined for ──────
 // These are the types `arr` may back with a numeric kernel: the intrinsic
@@ -546,8 +559,13 @@ public:
     void resize(std::size_t n) {
         const std::size_t cap = _ptr == _inline ? K : _cap;
         if (n <= cap) {
+            // First sizing of the inline buffer: zero the elements handed
+            // out, like the fresh heap pages the vector used to give.
+            if (_ptr == _inline && n > 0 && _cap == 0) {
+                std::memset(static_cast<void*>(_inline), 0, n * sizeof(T));
+                _cap = K;                              // "has been sized"
+            }
             _sz = n;
-            if (_ptr == _inline && n > 0) _cap = K;   // "has been sized"
             return;
         }
         T* p = static_cast<T*>(std::malloc(n * sizeof(T)));
@@ -602,7 +620,7 @@ private:
     T* _ptr = _inline;
     std::size_t _sz = 0;
     std::size_t _cap = 0;       // 0 = never sized; K or heap capacity otherwise
-    alignas(T) T _inline[K] = {};   // zeroed, like the fresh heap pages the vector handed out
+    alignas(T) T _inline[K];
 };
 
 template<typename T>
@@ -610,7 +628,7 @@ struct _arr_storage_of {
     using type = std::conditional_t<
         _is_array_elem_v<T> && !std::is_same_v<T, bool>
             && std::is_trivially_copyable_v<T>,
-        _small_buffer<T, (sizeof(T) <= 4 ? 16 : (sizeof(T) <= 8 ? 12 : 8))>,
+        _small_buffer<T, (sizeof(T) <= 4 ? 16 : (sizeof(T) <= 8 ? 16 : 8))>,
         std::vector<T, _no_init_allocator<T>>>;
 };
 
@@ -4131,7 +4149,7 @@ inline auto operator>=(const A& a, const B& b) {
 // scalar by value, needing no conversion) and the eager path is taken
 // anyway — which is exactly what it did until this trait was added.
 template<typename V>
-inline constexpr bool _is_arrs_section_v = _is_ew_expr<V>::value;
+inline constexpr bool _is_arrs_section_v = _ew_operand_v<V>;
 template<typename T, int R>
 inline constexpr bool _is_arrs_section_v<arrs_section<T, R>> = true;
 template<typename T, int R, typename E, typename S, int SOp, bool SRev>
@@ -6955,7 +6973,6 @@ struct _ew_neg {
 // LOGICAL sections keep the eager operators, whose element rules differ.
 //   1 = a tree node        2 = a section-times-scalar chain (one or two leaves)
 //   3 = a bare section     0 = not ours
-template<typename X> struct _ew_kind { static constexpr int value = 0; };
 template<typename T, int R>
 struct _ew_kind<arrs_section<T, R>> { static constexpr int value = std::is_arithmetic_v<T> ? 3 : 0; };
 template<typename T, int R, typename E, typename S, int Op, bool Rev>
@@ -6976,9 +6993,14 @@ struct _ew_pair_ok {
     static constexpr int a = _ew_kind<std::decay_t<A>>::value;
     static constexpr int b = _ew_kind<std::decay_t<B>>::value;
     static constexpr bool value = (a == 1 && b >= 1) || (b == 1 && a >= 2) || (a == 2 && b == 2)
-                                  || (a == 3 && b == 3) || (a == 2 && b == 3);
+                                  || (a == 3 && b == 3) || (a == 2 && b == 3)
+                                  || (a == 4 && b >= 1) || (b == 4 && a >= 1);
 };
 
+template<typename X, std::enable_if_t<_ew_kind<std::decay_t<X>>::value == 4, int> = 0>
+__attribute__((always_inline)) inline auto _ew_wrap_sec(const X& x) {
+    return x._ew_leaf();
+}
 template<typename T, int R>
 inline _ew_sec<T, R> _ew_wrap_sec(const arrs_section<T, R>& x) {
     return _ew_sec<T, R>(x);
@@ -7017,12 +7039,12 @@ __attribute__((always_inline)) inline auto _ew_make(const A& a, const B& b) {
         return _ew_make<OPN>(a, b);                                              \
     }                                                                            \
     template<typename A, typename S,                                             \
-             std::enable_if_t<_is_ew_expr<A>::value && std::is_arithmetic_v<S>, int> = 0> \
+             std::enable_if_t<_ew_operand_v<A> && std::is_arithmetic_v<S>, int> = 0> \
     __attribute__((always_inline)) inline auto operator SYM(const A& a, S s) {   \
         return _ew_make<OPN>(a, s);                                              \
     }                                                                            \
     template<typename S, typename B,                                             \
-             std::enable_if_t<_is_ew_expr<B>::value && std::is_arithmetic_v<S>, int> = 0> \
+             std::enable_if_t<_ew_operand_v<B> && std::is_arithmetic_v<S>, int> = 0> \
     __attribute__((always_inline)) inline auto operator SYM(S s, const B& b) {   \
         return _ew_make<OPN>(s, b);                                              \
     }
@@ -7032,9 +7054,10 @@ F2C_EW_OPERATOR(*, 2)
 F2C_EW_OPERATOR(/, 3)
 #undef F2C_EW_OPERATOR
 
-template<typename A, std::enable_if_t<_is_ew_expr<A>::value, int> = 0>
+template<typename A, std::enable_if_t<_ew_operand_v<A>, int> = 0>
 __attribute__((always_inline)) inline auto operator-(const A& a) {
-    return _ew_neg<A>{a};
+    auto w = _ew_wrap(a);
+    return _ew_neg<decltype(w)>{w};
 }
 
 template<typename T, int N, int R, typename E, typename S, int SOp, bool SRev, int Op>

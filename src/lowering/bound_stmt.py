@@ -110,6 +110,7 @@ from src.hir.semantic_builder import (
     source_scalar_str,
     source_single_field,
 )
+from src.lowering.bound_scalarize import try_lower_scalarized_array_assign as _try_scalarized_array_assign
 from src.hir.semantic_plans import (
     BoundExpression,
     DataComponentStep,
@@ -5627,6 +5628,24 @@ def _lower_bound_stmt_body(
                             )
                         )
                     ]
+                elif (
+                    expr_rank_in_domain(program, tgt.node_id) > 0
+                    and (
+                        scalarized := _try_scalarized_array_assign(
+                            program,
+                            arena,
+                            bnode.source_guard,
+                            tgt.node_id,
+                            val.node_id,
+                            lhs,
+                            int_width,
+                            real_width,
+                            active_state,
+                        )
+                    )
+                    is not None
+                ):
+                    stmts = scalarized
                 else:
                     lt_a = expr_type_in_domain(program, tgt.node_id)
                     rt_a = expr_type_in_domain(program, val.node_id)

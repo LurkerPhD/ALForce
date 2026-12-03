@@ -8082,6 +8082,14 @@ struct sprintf_list_builder {
             std::string s = fortran_list_real<9>((double)val);
             snprintf(tmp, sizeof(tmp), "%s", s.c_str());
             _last_char = false;
+        } else if constexpr (std::is_same_v<T, f2c_r8>) {
+            std::string s = fortran_list_real<F2C_SIGD_R8>(val);
+            snprintf(tmp, sizeof(tmp), "%s", s.c_str());
+            _last_char = false;
+        } else if constexpr (std::is_floating_point_v<T>) {
+            std::string s = fortran_list_real_ld(static_cast<long double>(val));
+            snprintf(tmp, sizeof(tmp), "%s", s.c_str());
+            _last_char = false;
         } else {
             snprintf(tmp, sizeof(tmp), " %d", (int)val);
             _last_char = false;

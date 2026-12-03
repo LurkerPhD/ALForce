@@ -199,6 +199,7 @@ class CppTranslationUnit:
     """A single ``.cpp`` file."""
     source_path: str = ""                # original .f path (for header comment)
     header_name: str = ""                # corresponding .h file basename
+    header_guard_path: str = ""          # relative path for unique include guard
     includes: List[str] = field(default_factory=list)
     cpp_includes: List[str] = field(default_factory=list)  # headers used only by this .cpp
     extern_c_blocks: List[CppExternBlock] = field(default_factory=list)

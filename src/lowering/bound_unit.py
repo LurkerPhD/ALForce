@@ -1397,9 +1397,12 @@ def lower_bound_program(
             ext_fwd_decls[file_id] = [emit_fwd_decl(fn, param_void_ptr_name) for fn in functions if not fn.is_program]
             ext_deps[file_id] = tuple(sorted(dependency_ids, key=lambda item: repr(item.key)))
             continue
+        own_dir = output_dirs.get(Path(source_path).resolve(), "")
+        tu_header_name = f"{Path(source_path).stem}.h" if (has_module_unit or any(not fn.is_program for fn in functions) or bool(struct_defs)) else ""
         tu = CppTranslationUnit(
             source_path=source_path,
-            header_name=f"{Path(source_path).stem}.h" if (has_module_unit or any(not fn.is_program for fn in functions) or bool(struct_defs)) else "",
+            header_name=tu_header_name,
+            header_guard_path=(Path(own_dir) / tu_header_name).as_posix() if (tu_header_name and own_dir) else "",
             includes=[],
             cpp_includes=[],
             extern_c_blocks=[CppExternBlock(functions=functions)] if functions else [],

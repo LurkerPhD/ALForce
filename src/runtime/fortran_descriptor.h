@@ -1676,7 +1676,7 @@ public:
         // count).  False when it is not (several strided dimensions) or when
         // the descriptor's elements are wider than T.  The lazy
         // element-wise expressions walk such a run with a single counter.
-        bool _linear(const T*& p0, std::ptrdiff_t& stride, int& cnt) const {
+        __attribute__((always_inline)) bool _linear(const T*& p0, std::ptrdiff_t& stride, int& cnt) const {
             cnt = 0; p0 = nullptr; stride = 1;
             if (_empty()) return true;
             if (_arr->_elem_span() != static_cast<ptrdiff_t>(sizeof(T))) return false;
@@ -1715,15 +1715,15 @@ public:
             std::ptrdiff_t _stride = 1;
             int _cnt = 0;
             bool _ln = false;
-            explicit _ew_leaf_t(const slice_view& sv) : _sv(&sv) {
+            __attribute__((always_inline)) explicit _ew_leaf_t(const slice_view& sv) : _sv(&sv) {
                 _ln = sv._linear(_p0, _stride, _cnt);
                 if (!_ln) _cnt = static_cast<int>(sv.size());
             }
-            bool _lin() const { return _ln; }
-            int _n() const { return _cnt; }
-            T _at(int i) const { return _p0[static_cast<std::ptrdiff_t>(i) * _stride]; }
+            __attribute__((always_inline)) bool _lin() const { return _ln; }
+            __attribute__((always_inline)) int _n() const { return _cnt; }
+            __attribute__((always_inline)) T _at(int i) const { return _p0[static_cast<std::ptrdiff_t>(i) * _stride]; }
             T _atg(int i) const { return _sv->flat_elem(i); }
-            bool _clash(std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
+            __attribute__((always_inline)) bool _clash(std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
                         std::ptrdiff_t stride) const {
                 if (_cnt <= 0) return false;
                 std::uintptr_t l = 0, h = 0;

@@ -124,3 +124,20 @@ def test_overlapping_self_slice_and_allocatable_whole_lhs_do_not_scalarize(tmp_p
     text = _cpp_text(ctx)
     assert "_lv0" not in text
     assert "alloc_a = b + c;" in text
+
+
+def test_self_read_inside_intrinsic_call_does_not_scalarize(tmp_path: Path) -> None:
+    src = tmp_path / "norm3.f90"
+    src.write_text(
+        "SUBROUTINE NORM3(NORMAL)\n"
+        "  REAL*8 NORMAL(3)\n"
+        "  NORMAL = NORMAL / SQRT(DOT_PRODUCT(NORMAL, NORMAL))\n"
+        "END SUBROUTINE\n",
+        encoding="utf-8",
+    )
+
+    ctx, res, _ = _run_bound_pipeline(src)
+
+    assert res.ok, res.diagnostics.errors()
+    text = _cpp_text(ctx)
+    assert "_lv0" not in text

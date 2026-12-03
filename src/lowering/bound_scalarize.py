@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -36,7 +37,7 @@ from src.hir.semantic_values import (
     NodeID,
     ReferenceID,
 )
-from src.hir.source_model import SourceChild, SourceSyntaxClass
+from src.hir.source_model import SourceActual, SourceChild, SourceSyntaxClass
 from src.intrinsics import runtime_name
 from src.lowering.bound_expr import lower_bound_expr
 from src.lowering.bound_guards import expr_rank_in_domain, expr_type_in_domain, guarded_case_value_or_none
@@ -100,6 +101,8 @@ def _is_safe_array_entity(
         return False
     owner_syn = program.node(eid.scope.owner_node).syntax.source
     if owner_syn.syntax_class is SourceSyntaxClass.MODULE:
+        if role is not None and role.allocatable:
+            return True
         shp = guarded_case_value_or_none(bdecl.shape, domain, arena)
         if not isinstance(shp, ShapeSpec) or not shp.dimensions:
             return False
@@ -122,7 +125,12 @@ def _is_contiguous_array_entity(
     ent = program.entity(eid)
     if not ent.declarations:
         return False
-    shp = guarded_case_value_or_none(ent.declarations[0].shape, domain, arena)
+    bdecl = ent.declarations[0]
+    role = guarded_case_value_or_none(bdecl.role, domain, arena)
+    owner_syn = program.node(eid.scope.owner_node).syntax.source
+    if owner_syn.syntax_class is SourceSyntaxClass.MODULE and role is not None and role.allocatable:
+        return False
+    shp = guarded_case_value_or_none(bdecl.shape, domain, arena)
     if not isinstance(shp, ShapeSpec) or not shp.dimensions:
         return False
     form = guarded_case_value_or_none(shp.form, domain, arena)
@@ -369,6 +377,28 @@ def try_lower_scalarized_array_assign(
                 flat_e = CppBinaryOp(left=flat_e, op=" + ", right=t)
         return CppArrayRef(name=pname, indices=[flat_e], elem_form="FLAT")
 
+    def _iter_child_node_ids(val: object) -> Iterator[NodeID]:
+        if isinstance(val, SourceChild):
+            yield val.node_id
+            return
+        if isinstance(val, SourceActual):
+            yield from _iter_child_node_ids(val.value)
+            return
+        expr_nid = getattr(val, "expression_node", None)
+        if isinstance(expr_nid, NodeID):
+            yield expr_nid
+        items = getattr(val, "items", None)
+        if items is not None:
+            for item in items:
+                yield from _iter_child_node_ids(item)
+        arms = getattr(val, "arms", None)
+        if arms is not None:
+            for arm in arms:
+                arm_items = getattr(arm, "items", None)
+                if arm_items is not None:
+                    for item in arm_items:
+                        yield from _iter_child_node_ids(item)
+
     def _contains_tgt_or_call(nid: NodeID) -> bool:
         syn = program.node(nid).syntax.source
         sp = syn.node_id.structural_path
@@ -383,13 +413,9 @@ def try_lower_scalarized_array_assign(
         if ref_e == tgt_eid:
             return True
         for sf in syn.fields:
-            for item in sf.items:
-                if isinstance(item, SourceChild) and _contains_tgt_or_call(item.node_id):
+            for child_nid in _iter_child_node_ids(sf):
+                if _contains_tgt_or_call(child_nid):
                     return True
-                if hasattr(item, "items"):
-                    for sub in getattr(item, "items"):
-                        if isinstance(sub, SourceChild) and _contains_tgt_or_call(sub.node_id):
-                            return True
         return False
 
     def _lower_scalar_with_hoist(nid: NodeID) -> CppExpression:
@@ -431,7 +457,7 @@ def try_lower_scalarized_array_assign(
             optional_bindings=active_state.optional_bindings,
             non_ptr_shadows=active_state.non_ptr_shadows,
         )
-        if isinstance(expr, CppFortranArrayRef):
+        if isinstance(expr, (CppFortranArrayRef, CppFunctionCall)):
             key = expr.render()
             if key not in inv_cache:
                 iname = f"__inv{len(hoisted_invs)}"
@@ -536,8 +562,9 @@ def try_lower_scalarized_array_assign(
             if ref_eid is None or not _is_safe_array_entity(program, arena, domain, ref_eid, is_whole_lhs=False):
                 return None
             for sub_item in source_field(syn, "subscripts"):
-                if isinstance(sub_item, SourceChild) and _contains_tgt_or_call(sub_item.node_id):
-                    return None
+                for child_nid in _iter_child_node_ids(sub_item):
+                    if _contains_tgt_or_call(child_nid):
+                        return None
             arr_e = lower_bound_expr(
                 program,
                 nid,

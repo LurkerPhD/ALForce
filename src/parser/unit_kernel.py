@@ -3319,9 +3319,12 @@ class UnitKernel:
         if (isinstance(obs, CanonicalTokenChoice)):
             return ReadTokenEffect(consume=False)
         dk = frame.decl_kind
-        if obs is not None and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) and obs.value.upper() == dk and not (
-                item.last_token is not None and item.last_token.value.upper() == dk):
-            return ReadTokenEffect(consume=True)
+        if (not frame.spec_kw_consumed and obs is not None
+                and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+                and obs.value.upper() == dk):
+            _, after_kw = item.cursor.advance()
+            return ContinueProductionEffect(
+                frame.evolve(spec_kw_consumed=True), cursor=after_kw)
         if dk == "ENUM":
             if obs is None or obs.kind is TokenKind.EOF:
                 return _stmt_result(_build_decl_node(frame))

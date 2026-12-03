@@ -1670,7 +1670,15 @@ class OperationPlanPass(Pass):
                                                               if isinstance(guarded_actual_type, IntrinsicTypeExpr) else None)
                                                 dummy_len = (guarded_dummy_type.character_length
                                                              if isinstance(guarded_dummy_type, IntrinsicTypeExpr) else None)
-                                                needs_pad = (case_rank == 0 and isinstance(actual_len, ExplicitCharacterLength)
+                                                is_array_elem_actual = (
+                                                    case_rank == 0
+                                                    and (
+                                                        actual_tag in ("ArrayRef", "MemberArrayRef")
+                                                        or (actual_tag == "FunctionCall" and bound_ref is not None)
+                                                    )
+                                                )
+                                                needs_pad = (case_rank == 0 and not is_array_elem_actual
+                                                             and isinstance(actual_len, ExplicitCharacterLength)
                                                              and isinstance(actual_len.expression, IntegerLiteral)
                                                              and isinstance(dummy_len, ExplicitCharacterLength)
                                                              and isinstance(dummy_len.expression, IntegerLiteral)

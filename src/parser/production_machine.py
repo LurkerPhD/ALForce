@@ -1674,6 +1674,7 @@ class DeclarationFrame(_EvolvableFrame):
     access_names: tuple[str, ...] = ()
     import_mode: str = "ALL"
     attr_stage: str = ""
+    spec_kw_consumed: bool = False
     current_length_selector: SelectorProductionResult | None = None
     data_target_groups: tuple[int, ...] = ()
     data_value_groups: tuple[int, ...] = ()
@@ -1740,6 +1741,7 @@ class DeclarationFrame(_EvolvableFrame):
         access_names: Any = _MISSING,
         import_mode: Any = _MISSING,
         attr_stage: Any = _MISSING,
+        spec_kw_consumed: Any = _MISSING,
         current_length_selector: Any = _MISSING,
         data_target_groups: Any = _MISSING,
         data_value_groups: Any = _MISSING,
@@ -1791,6 +1793,7 @@ class DeclarationFrame(_EvolvableFrame):
         _DF_access_names(nf, self.access_names if access_names is _MISSING else access_names)
         _DF_import_mode(nf, self.import_mode if import_mode is _MISSING else import_mode)
         _DF_attr_stage(nf, self.attr_stage if attr_stage is _MISSING else attr_stage)
+        _DF_spec_kw_consumed(nf, self.spec_kw_consumed if spec_kw_consumed is _MISSING else spec_kw_consumed)
         _DF_current_length_selector(nf, self.current_length_selector if current_length_selector is _MISSING else current_length_selector)
         _DF_data_target_groups(nf, self.data_target_groups if data_target_groups is _MISSING else data_target_groups)
         _DF_data_value_groups(nf, self.data_value_groups if data_value_groups is _MISSING else data_value_groups)
@@ -1863,6 +1866,7 @@ _DF_pending_local_name = getattr(DeclarationFrame, "pending_local_name").__set__
 _DF_access_names = getattr(DeclarationFrame, "access_names").__set__
 _DF_import_mode = getattr(DeclarationFrame, "import_mode").__set__
 _DF_attr_stage = getattr(DeclarationFrame, "attr_stage").__set__
+_DF_spec_kw_consumed = getattr(DeclarationFrame, "spec_kw_consumed").__set__
 _DF_current_length_selector = getattr(DeclarationFrame, "current_length_selector").__set__
 _DF_data_target_groups = getattr(DeclarationFrame, "data_target_groups").__set__
 _DF_data_value_groups = getattr(DeclarationFrame, "data_value_groups").__set__

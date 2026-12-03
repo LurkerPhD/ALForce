@@ -1216,7 +1216,7 @@ def lower_implied_do(
                     SourceSyntaxClass.BLOCKDATA,
                 )
                 break
-    if is_read_io:
+    if is_read_io or (in_io_list and not is_nonlocal_ido):
         capture_spec = "&, " + ", ".join(dict.fromkeys(outer_ido)) if outer_ido else "&"
     elif is_nonlocal_ido:
         capture_spec = ", ".join(dict.fromkeys(outer_ido))

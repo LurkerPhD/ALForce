@@ -758,6 +758,28 @@ def lower_bound_program(
                                 init=common_init_iife.render(),
                             )
                         )
+                hoisted_assign_map: dict[str, str] = {}
+                if proc.entry_entities and not (program.fortran_compiler == "ifort" and int_width == 8):
+                    proc_lname = program.single_name_for(proc.procedure).emitted_name
+                    entry_assign_labels = collect_unit_assign_labels(program, bnode.syntax.source)
+                    if entry_assign_labels:
+                        saved_names_in_hoist = {
+                            program.single_name_for(eid).emitted_name
+                            for eid in hoisted_map
+                        }
+                        for vname in sorted(entry_assign_labels):
+                            if vname in saved_names_in_hoist:
+                                assign_gname = f"_f2c_save_{proc_lname}__assign_{vname}"
+                                hoisted_assign_map[vname] = assign_gname
+                                global_vars.append(
+                                    CppGlobalVar(
+                                        name=assign_gname,
+                                        type=CppFundamentalType(default_int_type_name(int_width), int_width),
+                                        is_extern=False,
+                                        is_static=True,
+                                        init="0",
+                                    )
+                                )
                 functions.append(
                     lower_bound_procedure(
                         program,
@@ -769,6 +791,7 @@ def lower_bound_program(
                         source_path,
                         hoisted_save_entities=hoisted_map,
                         hoisted_equiv_buffers=hoisted_equiv_map,
+                        hoisted_assign_vars=hoisted_assign_map,
                         finit_local_zero=finit_local_zero,
                     )
                 )
@@ -802,6 +825,7 @@ def lower_bound_program(
                                 entry_plan=ep, entry_index=e_idx, entry_name=ename,
                                 hoisted_save_entities=hoisted_map,
                                 hoisted_equiv_buffers=hoisted_equiv_map,
+                                hoisted_assign_vars=hoisted_assign_map,
                                 finit_local_zero=finit_local_zero,
                             )
                         )

@@ -141,3 +141,22 @@ def test_self_read_inside_intrinsic_call_does_not_scalarize(tmp_path: Path) -> N
     assert res.ok, res.diagnostics.errors()
     text = _cpp_text(ctx)
     assert "_lv0" not in text
+
+
+def test_offset_subexpression_parenthesizes_lhs_lower_bound(tmp_path: Path) -> None:
+    src = tmp_path / "ppe_parens.f90"
+    src.write_text(
+        "SUBROUTINE PPE(K, GP, UNIT_PPE, NORMAL, PSH)\n"
+        "  INTEGER K, GP\n"
+        "  REAL*8 UNIT_PPE(24), NORMAL(3), PSH(4)\n"
+        "  UNIT_PPE(K+1:K+3) = UNIT_PPE(K+1:K+3) + NORMAL * PSH(GP)\n"
+        "END SUBROUTINE\n",
+        encoding="utf-8",
+    )
+
+    ctx, res, _ = _run_bound_pipeline(src)
+
+    assert res.ok, res.diagnostics.errors()
+    text = _cpp_text(ctx)
+    assert "1 - k + 1" not in text
+    assert "(k + 1)" in text

@@ -1,0 +1,4 @@
+positive_positive|-DSIGN_A_POSITIVE -DSIGN_B_POSITIVE
+positive_negative|-DSIGN_A_POSITIVE -USIGN_B_POSITIVE
+negative_positive|-USIGN_A_POSITIVE -DSIGN_B_POSITIVE
+negative_negative|-USIGN_A_POSITIVE -USIGN_B_POSITIVE

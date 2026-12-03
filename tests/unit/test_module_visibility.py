@@ -1,149 +1,157 @@
-"""Unit tests for module USE visibility (PRIVATE) filtering and cycle detection.
+"""Unit tests for module USE visibility (PRIVATE/PUBLIC) and cycle detection in Path A."""
 
-Covers audit finding #8: PRIVATE module variables must not be importable via
-USE, and USE dependency cycles must be diagnosed (not silently accepted).
-"""
+from __future__ import annotations
 
-import pytest
+from pathlib import Path
 
-from src.passes.infrastructure import PassContext, PassPipeline
-from src.passes.module_use_pass import ModuleUsePass
-from src.passes.ast_to_hir import FortranASTToHIRPass
-from src.cpp_ir.cpp_types import CppFundamentalType
-from src.hir.nodes import (
-    HirUnit, HirUnitKind, HirDeclaration, HirSymbol, HirUseStmt,
-)
+from src.passes.infrastructure import PassContext
+from src.passes.pipeline_def import create_full_pipeline
+from src.steps.step2_preproc import _build_preproc_file_record
+from src.steps.step3_parse import _parse_file_worker
 
 
-def _make_ctx(h_units):
-    ctx = PassContext()
-    ctx.hir_units = h_units
-    return ctx
-
-
-def _module(name, body, private_default=False, private_names=None,
-            public_names=None, contains=None):
-    return HirUnit(
-        kind=HirUnitKind.MODULE, name=name, file_id="t.f90",
-        body=body,
-        private_default=private_default,
-        private_names=private_names or [],
-        public_names=public_names or [],
-        contains=contains or [],
+def _run_fortran(tmp_path: Path, code: str):
+    p = tmp_path / "t.f90"
+    p.write_text(code, encoding="utf-8")
+    pre = _build_preproc_file_record(
+        {"id": "t", "path": str(p), "flags": {}},
+        [str(tmp_path)],
+        "gfortran",
     )
-
-
-def _decl(varnames, attributes=None):
-    return HirDeclaration(
-        var_type="INTEGER",
-        variables=[HirSymbol(name=n, cpp_name=n,
-                             cpp_type=CppFundamentalType("f2c_integer", 4))
-                   for n in varnames],
-        attributes=attributes or [],
-    )
-
-
-def _use(module_name):
-    return HirUseStmt(module_name=module_name)
-
-
-def _prog(name):
-    return HirUnit(kind=HirUnitKind.PROGRAM, name=name, file_id="t.f90",
-                   body=[_use("m")])
+    parsed = _parse_file_worker(pre)
+    assert parsed["status"] == "ok", parsed.get("errors")
+    ctx = PassContext.from_config({
+        "int_width": 4,
+        "real_width": 4,
+        "name_suffix": "_",
+        "fortran_compiler": "gfortran",
+        "saveall": False,
+    })
+    return ctx, create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
 
 
 class TestPrivateVisibility:
-    def test_default_private_hides_vars(self):
-        mod = _module("m", [_decl(["pub"]), _decl(["secret"])],
-                      private_default=True, public_names=["pub"])
-        ctx = _make_ctx([mod, _prog("p")])
-        ModuleUsePass().run(ctx, {})
-        assert ctx.module_visibility["m"] == {
-            "pub": "public", "secret": "private"
-        }
-        # USE must only import public vars
-        imports = set()
-        for names in ctx.module_use_map.values():
-            imports.update(names)
-        assert "pub" in imports
-        assert "secret" not in imports
+    def test_default_private_hides_vars(self, tmp_path: Path) -> None:
+        base = (
+            "module m\n"
+            "  implicit none\n"
+            "  private\n"
+            "  public :: pub\n"
+            "  integer :: pub = 1\n"
+            "  integer :: secret = 2\n"
+            "end module m\n"
+        )
+        _c1, ok_res = _run_fortran(
+            tmp_path,
+            base + "program p\n  use m\n  implicit none\n  integer :: x\n  x = pub\nend program p\n",
+        )
+        assert ok_res.ok, [d.message for d in ok_res.diagnostics.errors()]
 
-    def test_private_attribute_hides_var(self):
-        mod = _module("m", [_decl(["a"]), _decl(["b"], attributes=["PRIVATE"])])
-        ctx = _make_ctx([mod, _prog("p")])
-        ModuleUsePass().run(ctx, {})
-        imports = set()
-        for names in ctx.module_use_map.values():
-            imports.update(names)
-        assert "a" in imports
-        assert "b" not in imports
+        _c2, bad_res = _run_fortran(
+            tmp_path,
+            base + "program p\n  use m, only: secret\nend program p\n",
+        )
+        assert not bad_res.ok
+        assert any("PRIVATE" in d.message or "E_CONFLICT" in d.code for d in bad_res.diagnostics.errors())
 
-    def test_public_default_imports_all(self):
-        mod = _module("m", [_decl(["x"]), _decl(["y"])])
-        ctx = _make_ctx([mod, _prog("p")])
-        ModuleUsePass().run(ctx, {})
-        imports = set()
-        for names in ctx.module_use_map.values():
-            imports.update(names)
-        assert imports == {"x", "y"}
+    def test_private_attribute_hides_var(self, tmp_path: Path) -> None:
+        base = (
+            "module m\n"
+            "  implicit none\n"
+            "  integer :: a = 1\n"
+            "  integer, private :: b = 2\n"
+            "end module m\n"
+        )
+        _c1, ok_res = _run_fortran(
+            tmp_path,
+            base + "program p\n  use m\n  implicit none\n  integer :: x\n  x = a\nend program p\n",
+        )
+        assert ok_res.ok, [d.message for d in ok_res.diagnostics.errors()]
 
-    def test_private_default_with_public_list(self):
-        mod = _module("m", [_decl(["a"]), _decl(["b"])],
-                      private_default=True, public_names=["b"])
-        ctx = _make_ctx([mod, _prog("p")])
-        ModuleUsePass().run(ctx, {})
-        imports = set()
-        for names in ctx.module_use_map.values():
-            imports.update(names)
-        assert imports == {"b"}
+        _c2, bad_res = _run_fortran(
+            tmp_path,
+            base + "program p\n  use m\n  implicit none\n  integer :: x\n  x = b\nend program p\n",
+        )
+        assert not bad_res.ok
+
+    def test_public_default_imports_all(self, tmp_path: Path) -> None:
+        _c, res = _run_fortran(
+            tmp_path,
+            "module m\n  implicit none\n  integer :: x = 1, y = 2\nend module m\n"
+            "program p\n  use m\n  implicit none\n  integer :: z\n  z = x + y\nend program p\n",
+        )
+        assert res.ok, [d.message for d in res.diagnostics.errors()]
+
+    def test_private_default_with_public_list(self, tmp_path: Path) -> None:
+        base = (
+            "module m\n"
+            "  implicit none\n"
+            "  private\n"
+            "  public :: b\n"
+            "  integer :: a = 1, b = 2\n"
+            "end module m\n"
+        )
+        _c1, ok_res = _run_fortran(
+            tmp_path,
+            base + "program p\n  use m\n  implicit none\n  integer :: z\n  z = b\nend program p\n",
+        )
+        assert ok_res.ok, [d.message for d in ok_res.diagnostics.errors()]
+
+        _c2, bad_res = _run_fortran(
+            tmp_path,
+            base + "program p\n  use m\n  implicit none\n  integer :: z\n  z = a\nend program p\n",
+        )
+        assert not bad_res.ok
 
 
 class TestUseCycleDetection:
-    def test_no_cycle(self):
-        a = _module("a", [_use("b")])
-        b = _module("b", [])
-        ctx = _make_ctx([a, b, _prog("p")])
-        r = ModuleUsePass().run(ctx, {})
-        assert not [d for d in r.diagnostics.diagnostics
-                    if d.code == "W040"]
+    def test_no_cycle(self, tmp_path: Path) -> None:
+        _c, res = _run_fortran(
+            tmp_path,
+            "module b\nend module b\n"
+            "module a\n  use b\nend module a\n"
+            "program p\n  use a\nend program p\n",
+        )
+        assert res.ok, [d.message for d in res.diagnostics.errors()]
 
-    def test_direct_self_cycle(self):
-        a = _module("a", [_use("a")])
-        ctx = _make_ctx([a, _prog("p")])
-        r = ModuleUsePass().run(ctx, {})
-        cycles = [d for d in r.diagnostics.diagnostics if d.code == "W040"]
-        assert len(cycles) == 1
-        assert "a" in cycles[0].message
+    def test_direct_self_cycle(self, tmp_path: Path) -> None:
+        _c, res = _run_fortran(
+            tmp_path,
+            "module a\n  use a\nend module a\n"
+            "program p\n  use a\nend program p\n",
+        )
+        assert not res.ok
+        cycles = [d for d in res.diagnostics.errors() if "circular" in d.message.lower()]
+        assert cycles and "a" in cycles[0].message.lower()
 
-    def test_two_module_cycle(self):
-        a = _module("a", [_use("b")])
-        b = _module("b", [_use("a")])
-        ctx = _make_ctx([a, b, _prog("p")])
-        r = ModuleUsePass().run(ctx, {})
-        cycles = [d for d in r.diagnostics.diagnostics if d.code == "W040"]
-        assert len(cycles) >= 1
-        # the cycle path mentions both modules
-        assert "a" in cycles[0].message and "b" in cycles[0].message
+    def test_two_module_cycle(self, tmp_path: Path) -> None:
+        _c, res = _run_fortran(
+            tmp_path,
+            "module a\n  use b\nend module a\n"
+            "module b\n  use a\nend module b\n"
+            "program p\n  use a\nend program p\n",
+        )
+        assert not res.ok
+        cycles = [d for d in res.diagnostics.errors() if "circular" in d.message.lower()]
+        assert cycles
+        msg = cycles[0].message.lower()
+        assert "a" in msg and "b" in msg
 
-    def test_transitive_cycle(self):
-        a = _module("a", [_use("b")])
-        b = _module("b", [_use("c")])
-        c = _module("c", [_use("a")])
-        ctx = _make_ctx([a, b, c, _prog("p")])
-        r = ModuleUsePass().run(ctx, {})
-        cycles = [d for d in r.diagnostics.diagnostics if d.code == "W040"]
-        assert len(cycles) >= 1
+    def test_transitive_cycle(self, tmp_path: Path) -> None:
+        _c, res = _run_fortran(
+            tmp_path,
+            "module a\n  use b\nend module a\n"
+            "module b\n  use c\nend module b\n"
+            "module c\n  use a\nend module c\n"
+            "program p\n  use a\nend program p\n",
+        )
+        assert not res.ok
+        cycles = [d for d in res.diagnostics.errors() if "circular" in d.message.lower()]
+        assert cycles
 
 
 class TestPipelineWiring:
-    def test_visibility_wired_through_ast_to_hir(self):
-        # Full pipeline from dict AST: private_default/public_names must
-        # survive AST → HIR and reach ModuleUsePass.
-        from src.passes.pipeline_def import create_full_pipeline
-        from src.parser.parser import FortranParser
-        from src.lexer.lexer import tokenize
-        from src.steps.step3_parse import ast_to_dict
-
+    def test_visibility_wired_through_ast_to_hir(self, tmp_path: Path) -> None:
         src = (
             "module m\n"
             "  implicit none\n"
@@ -158,20 +166,29 @@ class TestPipelineWiring:
             "  x = pub\n"
             "end program p\n"
         )
-        toks = tokenize(src, "t.f90", free_format=True)
-        p = FortranParser(toks)
-        units = [ast_to_dict(u) for u in p.parse()]
-        parse_result = {
-            "files": [{"status": "ok", "source_path": "t.f90", "id": "t",
-                       "units": units}]
-        }
+        p = tmp_path / "t.f90"
+        p.write_text(src, encoding="utf-8")
+        preproc = _build_preproc_file_record(
+            {"id": "t", "path": str(p), "flags": {}},
+            [str(tmp_path)],
+            "gfortran",
+        )
+        parsed = _parse_file_worker(preproc)
+        assert parsed["status"] == "ok", parsed.get("errors")
         ctx = PassContext()
-        pipe = create_full_pipeline()
-        pipe.run(ctx, parse_result)
-        assert ctx.module_visibility["m"]["pub"] == "public"
-        assert ctx.module_visibility["m"]["secret"] == "private"
-        imports = set()
-        for names in ctx.module_use_map.values():
-            imports.update(names)
-        assert "pub" in imports
-        assert "secret" not in imports
+        res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
+        assert res.ok, [d.message for d in res.diagnostics.errors()]
+
+        bad = tmp_path / "t_bad.f90"
+        bad.write_text(
+            src.replace("  integer :: x\n  x = pub", "  implicit none\n  integer :: x\n  x = secret"),
+            encoding="utf-8",
+        )
+        bad_pre = _build_preproc_file_record(
+            {"id": "t_bad", "path": str(bad), "flags": {}},
+            [str(tmp_path)],
+            "gfortran",
+        )
+        bad_parsed = _parse_file_worker(bad_pre)
+        bad_res = create_full_pipeline().run(PassContext(), {"step": "parse", "files": [bad_parsed]}, fail_fast=False)
+        assert not bad_res.ok

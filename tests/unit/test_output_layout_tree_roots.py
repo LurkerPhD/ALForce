@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -77,6 +78,118 @@ def test_a_nested_tree_keeps_the_whole_relative_path(tmp_path):
     a = root / 'EMG' / 'EMG1' / 'x.f90'
     a.write_text('')
     assert assign_dirs([a], [root]) == {a.resolve(): 'EMG/EMG1'}
+
+
+def test_generated_include_addresses_the_written_header(tmp_path):
+    root = tmp_path / 'corpus'
+    library = root / 'Source' / 'library' / 'values.f90'
+    consumer = root / 'Source' / 'client' / 'consumer.f90'
+    library.parent.mkdir(parents=True)
+    consumer.parent.mkdir(parents=True)
+    library.write_text('module values\ninteger :: value = 42\nend module\n')
+    consumer.write_text(
+        'program consumer\nuse values, only: value\nprint *, value\nend program\n'
+    )
+    output = tmp_path / 'generated'
+    result = subprocess.run(
+        [sys.executable, '-m', 'src.pipeline', '--fc', 'gfortran',
+         '--tree-root', str(root), '--output-dir', str(output),
+         str(library), str(consumer)],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (output / 'Source/library/values.h').is_file()
+    generated = (output / 'Source/client/consumer.cpp').read_text()
+    assert '#include "Source/library/values.h"' in generated
+
+
+def test_native_module_does_not_change_the_generated_header_root(tmp_path):
+    translated = tmp_path / 'project' / 'translated'
+    translated.mkdir(parents=True)
+    library = translated / 'values.f90'
+    consumer = translated / 'consumer.f90'
+    native = translated.parent / 'native.f90'
+    library.write_text('module values\ninteger :: value = 42\nend module\n')
+    consumer.write_text(
+        'program consumer\nuse values, only: value\n'
+        'use native_values, only: offset\nprint *, value + offset\nend program\n'
+    )
+    native.write_text('module native_values\ninteger, parameter :: offset = 8\nend module\n')
+    output = tmp_path / 'generated'
+    result = subprocess.run(
+        [sys.executable, '-m', 'src.pipeline', '--fc', 'gfortran',
+         '--output-dir', str(output), str(library), str(consumer)],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (output / 'values.h').is_file()
+    generated = (output / 'consumer.cpp').read_text()
+    assert '#include "values.h"' in generated
+    assert '+ 8' in generated
+    assert not (output / 'native.cpp').exists()
+
+
+def test_write_output_files_falls_back_to_root_for_unmapped_source(tmp_path):
+    from src.steps.step6_transpile import _write_output_files
+
+    out_dir = tmp_path / 'out'
+    out_dir.mkdir()
+    src_path = str(tmp_path / 'extra.f90')
+    emitted = {src_path: {'cpp': '// cpp\n', 'h': '// h\n'}}
+    result_files, outputs = _write_output_files(
+        emitted, False, {}, str(out_dir), set(), {},
+    )
+    assert len(result_files) == 1
+    assert (out_dir / 'extra.cpp').is_file()
+    assert (out_dir / 'extra.h').is_file()
+    assert str(out_dir / 'extra.cpp') in outputs
+
+
+def test_create_full_pipeline_honors_ctx_tree_roots(tmp_path):
+    from src.passes.infrastructure import PassContext
+    from src.passes.pipeline_def import create_full_pipeline
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    root = tmp_path / 'corpus'
+    library = root / 'Source' / 'library' / 'values.f90'
+    consumer = root / 'Source' / 'client' / 'consumer.f90'
+    library.parent.mkdir(parents=True)
+    consumer.parent.mkdir(parents=True)
+    library.write_text('module values\ninteger :: value = 42\nend module\n')
+    consumer.write_text(
+        'program consumer\nuse values, only: value\nprint *, value\nend program\n'
+    )
+
+    files = []
+    for path in (library, consumer):
+        rec = _build_preproc_file_record(
+            {'id': path.stem, 'path': str(path), 'flags': {}},
+            [str(root)],
+            'gfortran',
+        )
+        parsed = _parse_file_worker(rec)
+        assert parsed['status'] == 'ok', parsed.get('errors')
+        files.append(parsed)
+
+    ctx = PassContext.from_config({
+        'int_width': 4,
+        'real_width': 4,
+        'name_suffix': '_',
+        'fortran_compiler': 'gfortran',
+        'saveall': False,
+    })
+    ctx.tree_roots = [str(root)]
+    res = create_full_pipeline().run(ctx, {'step': 'parse', 'files': files}, fail_fast=False)
+    assert res.ok, res.diagnostics.errors()
+    consumer_tu = next(tu for tu in ctx._cpp_units if tu.source_path == str(consumer))
+    assert 'Source/library/values.h' in consumer_tu.cpp_includes
 
 
 def test_a_file_at_the_root_is_flat(tmp_path):

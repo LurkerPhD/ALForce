@@ -8,7 +8,7 @@ a C++ language construct that can appear in the generated output.
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import List, Optional, Any, Tuple, Union, TYPE_CHECKING
+from typing import Iterator, List, Optional, Any, Tuple, Union, TYPE_CHECKING
 if TYPE_CHECKING:
     from src.cpp_ir.expressions import CppExpression
 from src.cpp_ir.cpp_types import CppType, CppFundamentalType
@@ -178,6 +178,7 @@ class CppStructMember:
     # produces: only a proc-component's value can be CALLED, and a call
     # through it injects the object unless the declaration says NOPASS.
     is_proc_component: bool = False
+    is_allocatable: bool = False
     # The component's own ``NOPASS`` spec (F2018 R742).  Absent it, the
     # interface's first dummy is the passed-object dummy, so a call through
     # the component passes the object as its first actual argument.
@@ -204,6 +205,7 @@ class CppTranslationUnit:
     global_vars: List[CppGlobalVar] = field(default_factory=list)
     common_blocks: List[CppCommonBlock] = field(default_factory=list)
     forward_decls: List[str] = field(default_factory=list)  # extern "C" { void f_(); }
+    cpp_forward_decls: List[str] = field(default_factory=list)
     constructor_functions: List[CppFunction] = field(default_factory=list)
     struct_defs: List[CppStructDef] = field(default_factory=list)  # derived type definitions for header
 
@@ -217,6 +219,12 @@ class CppExternBlock:
 # ═══════════════════════════════════════════════════════════════════
 # Functions
 # ═══════════════════════════════════════════════════════════════════
+
+@dataclass
+class CppPreprocessorFunctionArm:
+    directive: str = ""
+    function: Optional['CppFunction'] = None
+
 
 @dataclass
 class CppFunction:
@@ -239,6 +247,25 @@ class CppFunction:
     #: producer did not record it.
     source_file: str = ""
     source_unit: str = ""
+    guarded_return_type: Optional['CppParam'] = None
+    guard_arms: List[CppPreprocessorFunctionArm] = field(default_factory=list)
+    guard_end_directive: str = "#endif"
+
+
+def cpp_function_leaves(func: CppFunction) -> Iterator[CppFunction]:
+    """Visit definitions in mutually exclusive function alternatives."""
+    if not func.guard_arms:
+        yield func
+    else:
+        for arm in func.guard_arms:
+            if arm.function is not None:
+                yield from cpp_function_leaves(arm.function)
+
+
+@dataclass
+class CppPreprocessorParamArm:
+    directive: str = ""
+    param: Optional['CppParam'] = None
 
 
 @dataclass
@@ -306,6 +333,8 @@ class CppParam:
     # the caller's pointer, as F2018 15.5.2.4 requires.  See
     # ``abi.calling._emit_proc_pointer_binding``.
     is_proc_pointer: bool = False
+    guard_arms: List[CppPreprocessorParamArm] = field(default_factory=list)
+    guard_end_directive: str = "#endif"
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -345,6 +374,18 @@ class CppCompound(CppStatement):
 
 
 @dataclass
+class CppPreprocessorArm:
+    directive: str = ""
+    body: List[CppStatement] = field(default_factory=list)
+
+
+@dataclass
+class CppPreprocessorChoice(CppStatement):
+    arms: List[CppPreprocessorArm] = field(default_factory=list)
+    end_directive: str = "#endif"
+
+
+@dataclass
 class CppVarDecl(CppStatement):
     """A variable declaration (with optional initializer).
 
@@ -356,6 +397,7 @@ class CppVarDecl(CppStatement):
     type: CppType = field(default_factory=lambda: CppFundamentalType(F2C_INTEGER_CTOR, 4))
     init: Optional[str] = None           # raw string (auto-converted to init_expr)
     init_expr: Optional['CppExpression'] = None  # canonical typed initializer
+    init_direct: bool = False           # direct construction from initializer arguments
     is_static: bool = False
     is_const: bool = False
     is_constexpr: bool = False
@@ -377,6 +419,8 @@ class CppVarDecl(CppStatement):
     #: cannot, because a bare name (``zero``) and a whole-array variable
     #: (``b``) are spelled identically.
     init_is_scalar_fill: bool = False
+    common_block_sym: str = ""
+    common_byte_offset: int = -1
 
     def __post_init__(self) -> None:
         # Auto-convert legacy string init to CppLiteral init_expr
@@ -409,6 +453,17 @@ class CppExprStmt(CppStatement):
             self.expr_obj = CppLiteral(value="")
         elif isinstance(self.expr_obj, str):
             self.expr_obj = CppLiteral(value=self.expr_obj)
+
+
+@dataclass
+class CppUsingStmt(CppStatement):
+    """A C++ ``using`` directive or declaration inside a block.
+
+    When ``names`` is empty, emits ``using namespace <namespace>;``.
+    When ``names`` is non-empty, emits ``using <namespace>::n1, <namespace>::n2;``.
+    """
+    namespace: str = ""
+    names: tuple[str, ...] = ()
 
 
 @dataclass
@@ -577,6 +632,11 @@ class CppGlobalVar:
     #: (an address cast into the shared storage), not a value literal.  Every
     #: other global keeps the ``init`` text form the existing call sites use.
     ref_init: Optional['CppExpression'] = None
+    preproc_directive: str = ""
+    is_ext_module_stub: bool = False
+    is_common_view_only: bool = False
+    common_block_sym: str = ""
+    common_byte_offset: int = -1
 
 
 @dataclass
@@ -1112,6 +1172,8 @@ class CppElsewhere:
 # fails when a container class gains a body field that is not listed.
 _BODY_ATTRS_BY_CLASS = {
     "CppCompound": ('stmts',),
+    "CppPreprocessorChoice": ('arms',),
+    "CppPreprocessorArm": ('body',),
     "CppFor": ('body',),
     "CppWhile": ('body',),
     "CppForallStmt": ('body',),
@@ -1242,6 +1304,12 @@ def _register_aux_subclasses() -> None:
                 and hasattr(cls, '__dataclass_fields__'):
             if cls in _STMT_REGISTRY.values():
                 continue
+            _AUX_REGISTRY[cls.__name__] = cls
+    from src.cpp_ir import expressions as _e
+    for name in dir(_e):
+        cls = getattr(_e, name)
+        if (isinstance(cls, type) and cls.__module__ == _e.__name__
+                and hasattr(cls, '__dataclass_fields__') and cls not in _EXPR_REGISTRY.values()):
             _AUX_REGISTRY[cls.__name__] = cls
 
 

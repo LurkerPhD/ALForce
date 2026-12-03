@@ -2161,6 +2161,18 @@ inline void c_f_pointer(void* cptr, ptr_array<T>& fptr, std::initializer_list<in
     fptr.assign(first, first + n);
 }
 
+template<typename T, typename ShapeArr,
+         std::enable_if_t<std::is_integral_v<typename std::decay_t<ShapeArr>::value_type>, int> = 0>
+inline void c_f_pointer(void* cptr, ptr_array<T>& fptr, const ShapeArr& shape) {
+    std::size_t n = 1;
+    for (ptrdiff_t d = 0; d < shape.size(); ++d) {
+        auto v = shape(static_cast<int>(d + 1));
+        n *= static_cast<std::size_t>(v < 0 ? 0 : v);
+    }
+    T* first = static_cast<T*>(cptr);
+    fptr.assign(first, first + n);
+}
+
 template<typename T>
 inline void c_f_pointer(void* cptr, ptr_array<T>& fptr) {
     T* first = static_cast<T*>(cptr);
@@ -2412,6 +2424,12 @@ inline fstring<N>& fstring<N>::operator=(const common_ref<fstring<M>>& other) {
     return *this = static_cast<const fstring<M>&>(other);
 }
 
+template<size_t M>
+inline fstring_view& fstring_view::operator=(const common_ref<fstring<M>>& other) {
+    assign(other._ptr->data(), other._ptr->capacity());
+    return *this;
+}
+
 // ── Hollerith constant: interpret N bytes as a bit pattern stored in f2c_r4 ──
 inline f2c_r4 hollerith_to_real(const char* bytes, size_t count) {
     f2c_r4 result = f2c_r4{0};
@@ -2568,7 +2586,11 @@ inline std::size_t mold_elem_bytes(const M& mold) {
         (void)mold;
         return std::extent_v<M> - 1;
     } else if constexpr (is_fstring_like<std::decay_t<E>>::value) {
-        return char_array_elem_len(mold);
+        if constexpr (std::is_same_v<std::decay_t<M>, fortran_char>) {
+            return mold.size();
+        } else {
+            return char_array_elem_len(mold);
+        }
     } else {
         (void)mold;
         return sizeof(E);
@@ -2638,6 +2660,11 @@ inline arr<E, 1> make_array_result(const std::string& bits, const M& mold,
 
 // ── (1) the BYTES SOURCE denotes ──────────────────────────────
 
+inline std::string transfer_bits(std::nullptr_t) {
+    void* p = nullptr;
+    return std::string(reinterpret_cast<const char*>(&p), sizeof(p));
+}
+
 // A CHARACTER VALUE: its characters.  ``fstring<N>``, the runtime-length
 // ``fstring_view``/``fstring_dyn``, a substring proxy and the deferred-length
 // descriptor all spell the same two accessors.
@@ -2668,7 +2695,15 @@ inline std::string transfer_bits(const char (&v)[N]) {
 // ``count() * LEN`` characters — its ``capacity()`` is the element LENGTH.
 inline std::string transfer_bits(const fstrs_view& v) {
     if (!v.data()) return std::string();
-    return std::string(v.data(), v.count() * v.size());
+    std::string out;
+    const int n = static_cast<int>(v.count());
+    const std::size_t el = v.size();
+    out.reserve(static_cast<std::size_t>(n) * el);
+    for (int i = 0; i < n; ++i) {
+        auto e = v.flat_elem(i);
+        if (e.data()) out.append(e.data(), e.size());
+    }
+    return out;
 }
 
 // An UNLIMITED-POLYMORPHIC value: the bytes of its DYNAMIC value, which only
@@ -2783,6 +2818,17 @@ template<typename T, std::size_t N, typename S, std::enable_if_t<
 inline arr<fstring<N>, 1> transfer(const T& src, const fstring<N>& mold,
                                    S size) {
     return tr_detail::make_array_result<fstring<N>>(
+        transfer_bits(src), mold, static_cast<long long>(size));
+}
+
+template<typename T, typename M, typename S, std::enable_if_t<
+    (std::is_same_v<std::decay_t<M>, fstring_view>
+     || std::is_same_v<std::decay_t<M>, fstring_dyn>
+     || std::is_same_v<std::decay_t<M>, fortran_char>
+     || std::is_same_v<std::decay_t<M>, std::string>)
+    && std::is_integral_v<S>, int> = 0>
+inline arr<fstring_dyn, 1> transfer(const T& src, const M& mold, S size) {
+    return tr_detail::make_array_result<fstring_dyn>(
         transfer_bits(src), mold, static_cast<long long>(size));
 }
 

@@ -16,9 +16,13 @@
 #include <cstddef>
 #include <cassert>
 #include <algorithm>
+#include <cstring>
+#include <functional>
 #include <new>        // for std::nothrow
 #include <initializer_list>
+#include <optional>
 #include <stdexcept>
+#include <vector>
 
 namespace f2c {
 
@@ -248,6 +252,7 @@ struct ptr_array {
     // descriptor of {1200, 0}).  ``ndim_ == 0`` means "shape not recorded" and
     // falls back to the flat rank-1 answer, so nothing else changes.
     int ndim_ = 0;
+    int decl_rank_ = 1;
     int ext_[7] = {0, 0, 0, 0, 0, 0, 0};
     // ── Per-dimension ELEMENT STEPS of a strided association ──────
     // A pointer may designate a section whose elements are not adjacent in
@@ -659,6 +664,47 @@ struct ptr_array {
     template<typename A1, typename A2>
     f2c::arrs_section<T, 3> operator()(A1 x1, A2 x2,
                                        std::initializer_list<int> x3) const;
+    template<typename A1, typename A2,
+             std::enable_if_t<
+                 (std::is_integral_v<std::decay_t<A1>>
+                  || std::is_same_v<std::decay_t<A1>, all_bound>
+                  || std::is_same_v<std::decay_t<A1>, upto_bound>
+                  || std::is_same_v<std::decay_t<A1>, from_bound>)
+                 && (std::is_integral_v<std::decay_t<A2>>
+                     || std::is_same_v<std::decay_t<A2>, all_bound>
+                     || std::is_same_v<std::decay_t<A2>, upto_bound>
+                     || std::is_same_v<std::decay_t<A2>, from_bound>)
+                 && (std::is_same_v<std::decay_t<A1>, all_bound>
+                     || std::is_same_v<std::decay_t<A1>, upto_bound>
+                     || std::is_same_v<std::decay_t<A1>, from_bound>
+                     || std::is_same_v<std::decay_t<A2>, all_bound>
+                     || std::is_same_v<std::decay_t<A2>, upto_bound>
+                     || std::is_same_v<std::decay_t<A2>, from_bound>), int> = 0>
+    f2c::arrs_section<T, 2> operator()(A1 x1, A2 x2) const;
+    template<typename A1, typename A2, typename A3,
+             std::enable_if_t<
+                 (std::is_integral_v<std::decay_t<A1>>
+                  || std::is_same_v<std::decay_t<A1>, all_bound>
+                  || std::is_same_v<std::decay_t<A1>, upto_bound>
+                  || std::is_same_v<std::decay_t<A1>, from_bound>)
+                 && (std::is_integral_v<std::decay_t<A2>>
+                     || std::is_same_v<std::decay_t<A2>, all_bound>
+                     || std::is_same_v<std::decay_t<A2>, upto_bound>
+                     || std::is_same_v<std::decay_t<A2>, from_bound>)
+                 && (std::is_integral_v<std::decay_t<A3>>
+                     || std::is_same_v<std::decay_t<A3>, all_bound>
+                     || std::is_same_v<std::decay_t<A3>, upto_bound>
+                     || std::is_same_v<std::decay_t<A3>, from_bound>)
+                 && (std::is_same_v<std::decay_t<A1>, all_bound>
+                     || std::is_same_v<std::decay_t<A1>, upto_bound>
+                     || std::is_same_v<std::decay_t<A1>, from_bound>
+                     || std::is_same_v<std::decay_t<A2>, all_bound>
+                     || std::is_same_v<std::decay_t<A2>, upto_bound>
+                     || std::is_same_v<std::decay_t<A2>, from_bound>
+                     || std::is_same_v<std::decay_t<A3>, all_bound>
+                     || std::is_same_v<std::decay_t<A3>, upto_bound>
+                     || std::is_same_v<std::decay_t<A3>, from_bound>), int> = 0>
+    f2c::arrs_section<T, 3> operator()(A1 x1, A2 x2, A3 x3) const;
 
     // Iteration over ELEMENTS.  For a compiled-width element the pointer
     // arithmetic is the storage's own; a runtime-length association packs its
@@ -850,6 +896,12 @@ struct ptr_array {
         return *this;
     }
 
+    template<typename V,
+             std::enable_if_t<_ptr_has_to_arr_v<V>, int> = 0>
+    ptr_array& assign_conforming(const V& v) {
+        return (*this = v);
+    }
+
     // Fortran intrinsic assignment to a POINTER object whose value is
     // ITSELF a ``ptr_array`` (``a%vect = b%vect`` for two pointer
     // components).  It cannot ride ``operator=``: the implicitly-declared
@@ -1005,6 +1057,12 @@ struct ptr_array {
             n = static_cast<std::size_t>(e[0] > 0 ? e[0] : 0);
         }
         const int st = resize(n);
+        if constexpr (_ptr_runtime_char_v<T>) {
+            if (elem_ == 0 && !len_bound_ && av.capacity() > 0) {
+                const std::size_t w = av.data()[0].capacity();
+                if (w > 0) resize_each(w);
+            }
+        }
         set_shape(_sr > 0 ? _sr : 1, e);
         return st;
     }
@@ -1234,10 +1292,20 @@ struct ptr_array {
     // part_ref.h (where the view is complete) — the same arrangement
     // ``to_arr`` uses.  Enabled only for a component of this element type, so
     // it cannot capture a projection of some other type.
+    template <typename Elem, typename = void>
+    struct _part_elem_has_char_window : std::false_type {};
+    template <typename Elem>
+    struct _part_elem_has_char_window<Elem, std::void_t<
+        decltype(std::declval<const Elem&>().data()),
+        decltype(std::declval<const Elem&>().capacity())>> : std::true_type {};
+
     template <typename Base, typename Acc,
-              typename = std::enable_if_t<std::is_same_v<std::decay_t<
+              typename Elem = std::decay_t<
                   decltype(std::declval<const part_ref_view<Base, Acc>&>()
-                               .flat_elem(0))>, T>>>
+                               .flat_elem(0))>,
+              typename = std::enable_if_t<
+                  std::is_same_v<Elem, T>
+                  || (_ptr_is_packed_char_v<T> && _part_elem_has_char_window<Elem>::value)>>
     void bind_to(const part_ref_view<Base, Acc>& target);
 
     // Fortran array pointer to a SUBSTRING designator over an array section
@@ -1351,32 +1419,81 @@ struct ptr_array {
     struct slice_view {
         T* _start;
         int _count;
-        slice_view(T* start, int count) : _start(start), _count(count) {}
+        int _stride;
+        slice_view(T* start, int count, int stride = 1)
+            : _start(start), _count(count), _stride(stride) {}
         int size() const { return _count; }
-        T& flat_elem(int i) { return _start[i]; }
-        const T& flat_elem(int i) const { return _start[i]; }
+        T& flat_elem(int i) { return _start[i * _stride]; }
+        const T& flat_elem(int i) const { return _start[i * _stride]; }
         T* data() { return _start; }
         const T* data() const { return _start; }
         slice_view& operator=(T val) {
-            for (int i = 0; i < _count; i++) _start[i] = val;
+            for (int i = 0; i < _count; i++) _start[i * _stride] = val;
             return *this;
         }
         slice_view& operator=(std::initializer_list<T> il) {
             int n = static_cast<int>(il.size()) < _count ? static_cast<int>(il.size()) : _count;
-            std::copy(il.begin(), il.begin() + n, _start);
+            for (int i = 0; i < n; i++) _start[i * _stride] = il.begin()[i];
+            return *this;
+        }
+        slice_view& operator=(const slice_view& src) {
+            return assign_elements(src.data(), src.size(), src._stride);
+        }
+        template<typename V, std::enable_if_t<_ptr_has_to_arr_v<V>, int> = 0>
+        slice_view& operator=(const V& v) {
+            const auto& src = v.to_arr();
+            return assign_elements(src.data(), src.capacity(), src.elem_step());
+        }
+
+    private:
+        template<typename U>
+        slice_view& assign_elements(const U* src, int size, ptrdiff_t step) {
+            const int n = std::min(size, _count);
+            if (n <= 0) return *this;
+            // Views into the same storage can have different start pointers.
+            // Compare the byte spans of the elements actually read and written.
+            const T* dst_last = _start + static_cast<ptrdiff_t>(n - 1) * _stride;
+            const U* src_last = src + static_cast<ptrdiff_t>(n - 1) * step;
+            const std::less<const void*> before;
+            const bool overlaps = before(_stride < 0 ? dst_last : _start,
+                                         (step < 0 ? src : src_last) + 1)
+                               && before(step < 0 ? src_last : src,
+                                         (_stride < 0 ? _start : dst_last) + 1);
+            if (overlaps) {
+                if constexpr (std::is_same_v<T, U> && std::is_trivially_copyable_v<T>) {
+                    if (_stride == 1 && step == 1) {
+                        std::memmove(_start, src, static_cast<size_t>(n) * sizeof(T));
+                        return *this;
+                    }
+                }
+                std::vector<T> values;
+                values.reserve(n);
+                for (int i = 0; i < n; ++i) values.emplace_back(src[i * step]);
+                for (int i = 0; i < n; ++i) _start[i * _stride] = values[i];
+            } else {
+                for (int i = 0; i < n; ++i) _start[i * _stride] = static_cast<T>(src[i * step]);
+            }
             return *this;
         }
     };
 
-    // 1D slice: p.slice({2, 4}) → elements 2..4 of the pointer array
-    slice_view slice(std::initializer_list<int> range) {
-        if (range.size() >= 2) {
-            auto it = range.begin();
-            int lo = *it++;
-            int hi = *it;
-            return {data_ + (lo - 1), hi - lo + 1};
-        }
-        return {nullptr, 0};
+    // Omitted bounds are distinct from explicit subscripts, including zero.
+    slice_view slice(std::optional<int> lower, std::optional<int> upper, int step = 1) {
+        if (step == 0) throw std::invalid_argument("array section stride cannot be zero");
+        const int ub = lb_ + static_cast<int>(size_) - 1;
+        const int lo = lower.value_or(step > 0 ? lb_ : ub);
+        const int hi = upper.value_or(step > 0 ? ub : lb_);
+        const auto distance = static_cast<ptrdiff_t>(hi) - lo;
+        const int count = (step > 0 ? distance >= 0 : distance <= 0)
+            ? static_cast<int>(distance / step + 1) : 0;
+        return {count > 0 ? data_ + (static_cast<ptrdiff_t>(lo) - lb_) * stride_ : nullptr,
+                count, step * stride_};
+    }
+
+    slice_view slice(std::initializer_list<int> bounds) {
+        if (bounds.size() < 2) return {nullptr, 0};
+        const auto* b = bounds.begin();
+        return slice(b[0], b[1], bounds.size() >= 3 ? b[2] : 1);
     }
 
     // Shrink-to-fit no-op (compatibility with codegen fallback)
@@ -1394,8 +1511,8 @@ struct ptr_array {
         if (ndim_ > 0) return (d >= 0 && d < ndim_) ? ext_[d] : 0;
         return d == 0 ? static_cast<int>(size_) : 0;
     }
-    // The rank this association has, when it was recorded (0 = flat).
-    int rank() const { return ndim_; }
+    // The rank this association has, or the declared rank when disassociated.
+    int rank() const { return ndim_ > 0 ? ndim_ : decl_rank_; }
     // Record the shape an association gives the pointer.  F2018 9.7.1.2: a
     // pointer's bounds ARE its target's bounds, so a rank-N target states N
     // extents and the container stops answering "rank 1".

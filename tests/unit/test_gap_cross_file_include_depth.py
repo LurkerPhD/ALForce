@@ -1,88 +1,89 @@
 """Regression: the callee's ``#include`` path must be where the header is
 actually written — one rule, both sides (see :mod:`src.output_layout`).
-
-History, because this file once asserted the opposite.  At that time
-``CrossFileMapPass`` derived the header path from the sources' common parent
-(keeping every component) while the build organized ``cpp_candidates`` by the
-immediate parent only (``stem_to_subdir = src.parent.name``).  The two
-disagreed, and the build failed:
-
-    ELMDAT1.cpp:9:10: fatal error: EMG/EMG1/GET_ELEM_AGRID_BGRID.h: No such file or directory
-
-The fix at the time made the *include* single-level, matching the writer.
-That was the right answer to the wrong question: it made one side imitate the
-other instead of giving both the same rule.  The multi-level spelling was
-never wrong in itself — it was wrong only because nothing was written there.
-
-Both sides now use the same rule (a file's path below its tree's root), so
-``EMG/EMG1/GET_ELEM_AGRID_BGRID.h`` is correct *and* present: the emitter
-writes it to ``cpp_candidates/EMG/EMG1/`` and the include names that path.
-MYSTRAN survived the old flattening only because none of its 1964 sources
-share a basename, so the wrong directory names never collided with anything;
-LAPACK's ``BLAS/SRC`` against ``SRC`` did, and 3444 of its keys named files
-that did not exist.
 """
 
+from __future__ import annotations
 
-import pytest
+from pathlib import Path
 
+from src.output_layout import assign_dirs
 from src.passes.infrastructure import PassContext
-from src.passes.cross_file_map import CrossFileMapPass
-from src.hir.nodes import HirUnit, HirUnitKind
+from src.passes.pipeline_def import create_full_pipeline
+from src.steps.step2_preproc import _build_preproc_file_record
+from src.steps.step3_parse import _parse_file_worker
 
 
-def _unit(name, file_id, source_file):
-    return HirUnit(kind=HirUnitKind.SUBROUTINE, name=name,
-                   file_id=file_id, source_file=source_file, body=[])
+def _run_multi(files: list[tuple[Path, str]]) -> tuple[PassContext, object]:
+    parsed_files = []
+    for path, body in files:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+        pre = _build_preproc_file_record(
+            {"id": path.stem, "path": str(path), "flags": {}},
+            [str(path.parent)],
+            "gfortran",
+        )
+        parsed = _parse_file_worker(pre)
+        assert parsed["status"] == "ok", parsed.get("errors")
+        parsed_files.append(parsed)
+    ctx = PassContext.from_config({
+        "int_width": 4,
+        "real_width": 4,
+        "name_suffix": "_",
+        "fortran_compiler": "gfortran",
+        "saveall": False,
+    })
+    res = create_full_pipeline().run(ctx, {"step": "parse", "files": parsed_files}, fail_fast=False)
+    assert res.ok, res.diagnostics.errors()
+    return ctx, res
 
 
 class TestCrossFileHeaderPathDepth:
-    def test_nested_callee_header_path_is_the_callee_s_own_relative_path(self):
-        """A callee's header path is where the emitter actually writes it.
+    def test_nested_callee_header_path_is_the_callees_own_relative_path(self, tmp_path: Path) -> None:
+        """``EMG/EMG1/callee.f90`` is included as ``EMG/EMG1/callee.h`` in ``caller.cpp``."""
+        root = tmp_path / "proj" / "Source"
+        caller = root / "EMG" / "EMG1" / "caller.f90"
+        callee = root / "EMG" / "EMG1" / "callee.f90"
+        other = root / "UTIL" / "other.f90"
 
-        The include and the placement come from ONE rule
-        (:mod:`src.output_layout`), so the two cannot disagree — the failure
-        this guards is a file written to one directory and included from
-        another.  ``EMG/EMG1/callee.f90`` is therefore reached as
-        ``#include "EMG/EMG1/callee.h"``, the same path below the tree root
-        the emitter uses.
+        ctx, _res = _run_multi([
+            (
+                caller,
+                "subroutine caller()\n  call get_elem_agrid_bgrid()\nend subroutine caller\n",
+            ),
+            (
+                callee,
+                "subroutine get_elem_agrid_bgrid()\nend subroutine get_elem_agrid_bgrid\n",
+            ),
+            (
+                other,
+                "subroutine other()\nend subroutine other\n",
+            ),
+        ])
 
-        The previous spelling (``EMG1/callee.h``, the immediate parent only)
-        was correct only while the writer was also flattening to the last
-        component; MYSTRAN happened to survive that because none of its 1964
-        sources share a basename, so nothing ever collided.  LAPACK's
-        ``BLAS/SRC`` against ``SRC`` did collide.
-        """
-        root = "/proj/Source"
-        caller = _unit("caller", "caller.f90",
-                       f"{root}/EMG/EMG1/caller.f90")
-        callee = _unit("get_elem_agrid_bgrid", "callee.f90",
-                       f"{root}/EMG/EMG1/callee.f90")
-        # A file in a sibling top-level dir: the tree the layout is relative
-        # to, supplied as data exactly as the pipeline supplies it.
-        other = _unit("other", "other.f90", f"{root}/UTIL/other.f90")
+        caller_tu = next(tu for tu in ctx._cpp_units if Path(tu.source_path).resolve() == caller.resolve())
+        assert "EMG/EMG1/callee.h" in caller_tu.cpp_includes, caller_tu.cpp_includes
+        caller_cpp = ctx._emitted[str(caller)]["cpp"]
+        assert '#include "EMG/EMG1/callee.h"' in caller_cpp
+        assert assign_dirs([caller, callee, other], [root])[callee.resolve()] == "EMG/EMG1"
 
-        ctx = PassContext()
-        ctx.hir_units = [caller, callee, other]
-        ctx.tree_roots = [root]
-        CrossFileMapPass().run(ctx, {})
+    def test_a_single_level_callee_keeps_matching_layout(self, tmp_path: Path) -> None:
+        """A single-level tree under an explicit root spells ``mis/na12if.h`` and flat commonpath spells ``na12if.h``."""
+        root = tmp_path / "proj" / "source"
+        caller = root / "mis" / "caller.f"
+        callee = root / "mis" / "na12if.f"
 
-        assert ctx.file_id_to_header["callee.f90"] == "EMG/EMG1/callee.h", (
-            "the include spelling must be the callee's path below its tree "
-            "root — the same directory the emitter writes the header to; got "
-            f"{ctx.file_id_to_header.get('callee.f90')!r}"
-        )
+        ctx, _res = _run_multi([
+            (
+                caller,
+                "      subroutine caller()\n      call na12if()\n      end\n",
+            ),
+            (
+                callee,
+                "      subroutine na12if()\n      end\n",
+            ),
+        ])
 
-    def test_a_single_level_callee_is_unaffected(self):
-        """A flat tree keeps the bare spelling, which is why the old rule
-        looked right everywhere it was exercised before LAPACK."""
-        root = "/proj/source"
-        caller = _unit("caller", "caller.f90", f"{root}/mis/caller.f")
-        callee = _unit("na12if", "na12if.f", f"{root}/mis/na12if.f")
-
-        ctx = PassContext()
-        ctx.hir_units = [caller, callee]
-        ctx.tree_roots = [root]
-        CrossFileMapPass().run(ctx, {})
-
-        assert ctx.file_id_to_header["na12if.f"] == "mis/na12if.h"
+        caller_tu = next(tu for tu in ctx._cpp_units if Path(tu.source_path).resolve() == caller.resolve())
+        assert "na12if.h" in caller_tu.cpp_includes
+        assert assign_dirs([caller, callee], [root])[callee.resolve()] == "mis"

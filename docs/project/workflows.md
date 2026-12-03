@@ -561,6 +561,42 @@ bisect_final_probe        # 仅 --all-cpp: 最终全 C++ 探测; 红→ABORT(不
 
 ---
 
+### Phase T 测试选择与增量验证
+
+测试引擎从可选的 `tests/suites/impact_policy.json` 读取分支策略；策略中列出的路径必须存在。未提供策略时，运行时头文件变更保守升级到 core。核心集默认从 `HEAD` 采集覆盖，也可显式指定版本、语义矩阵和内建函数清单。
+
+测试库保留全部发现的 stem；`tests/suites/families/` 是按**最高所需里程碑能力族**
+划分的非重叠解锁切片（外加正交的 `M10_branch_matrix`），
+`tests/suites/core.txt` 由所选基线的全流水线分支覆盖贪心集、
+去重语义断言矩阵、标准表面内建覆盖和高风险回归共同构成的快速门禁（排除 `common`
+黑名单）。通过 `test.py run --suite <name>` 执行清单时，
+每个 stem 都必须仍存在于当前测试发现结果中；缺项或重复项属于配置错误，
+不得静默跳过。按需重建清单：
+
+```bash
+python3 scripts_v2/build_test_suites.py
+python3 scripts_v2/build_test_suites.py --core --jobs 24
+```
+
+改动 `src/` 后，`build_impact_index.py` 为洁净基线（默认 `HEAD`）构建紧凑的
+规范化 v2 函数体到 stem 倒排索引（排除仅 import 时执行的 `def` 头部行与 docstring）；
+`test.py run --affected` 通过 `git diff --base` 与基线 `src/` 摘要校验新鲜度
+（工作树正常改码**不会**触发重建），仅按函数体改动选测；`--mode fast` 默认
+gfortran/i4（显式 `--fc` / `-i` 优先），`--mode matrix` 跑全配置矩阵。顶层或模块
+作用域改动、核心基础设施变更、索引基线过期、未映射的运行时头文件，以及无法安全映射的情况，
+均保守升级到 `core.txt`。索引中转换失败或未索引的 stem 也保留在受影响集合中。
+首次完整建索引及重建命令为：
+
+```bash
+python3 scripts_v2/build_impact_index.py --jobs 24
+python3 scripts_v2/test.py run --affected --mode fast
+python3 scripts_v2/test.py run --suite core
+```
+
+子集执行使用已配置构建树中的单 stem verdict 目标，不改变 CMake 注册图；
+因此子集与全量运行共用同一配置指纹。清理构建目录或改变编译配置后，再按
+常规 `test.py` 流程执行，不要手工拼接转换、编译和对照循环。
+
 ## 5. 三套流水线的关系
 
 ```
@@ -589,6 +625,36 @@ find_bad_apples (find_bad_apples.py)
 ---
 
 ## 6. 参考命令速查
+
+### 分支感知 e2e 宏矩阵
+
+`tests/e2e_single/<stem>.<ext>` 可配套一个 `<stem>.branch` 文件，声明除默认
+宏配置以外的 Fortran/C++ 宏组合，每行格式为 `label|FLAGS`，例如：
+
+```text
+wide|-DUSE_WIDE_KIND
+legacy|-DAPI_LEVEL=1 -UAPI_LEVEL_2
+function|-DSELECT_KIND(x)=x
+```
+
+这是 `scripts_v2/test.py run` 的 e2e 验收元数据，不改变常规四配置。转换只
+生成一次；矩阵中的每个配置都分别编译/运行 Fortran reference，并用相同宏
+编译这份生成 C++，再逐一比较输出。任一 reference 构建/运行异常或 C++ 对照
+失败都会使该 stem 失败。标签在一个文件中必须唯一；宏参数只允许独立的
+`-DNAME[=VALUE]` 和 `-UNAME` 参数，避免 shell 解释和配置歧义。默认无宏配置
+由既有 e2e 路径覆盖，无需重复列出。`-D` 可以定义对象宏，也可以定义
+函数宏（例如 `-DSELECT_KIND(x)=x`）；函数宏定义作为一个参数传给 Fortran
+和 C++ 编译器，不由 shell 再拆分。
+
+Ninja 构建失败必须按失败 edge 的完整输出路径归属到对应 stem。标准
+`e2e_multi` 的矩阵对象文件位于
+`cmake/<stem>/CMakeFiles/f2c_<stem>_matrix_<label>_{cpp,ref}.dir/`，而
+非矩阵目标通常从 `CMakeFiles/` 开始；两种路径都必须归类为对应的 C++ 或
+Fortran 构建失败。若失败未被归属，runner 会将其当作构建目录故障重建，不能
+据此声称该 stem 已得到有效 verdict。
+
+该入口只证明文件中声明的宏矩阵，不把有限样本解释为所有预处理器程序的形式
+证明。涉及互斥/嵌套分支的语义用例必须列出能选择各臂的有效组合。
 
 | 任务 | 命令 |
 |------|------|

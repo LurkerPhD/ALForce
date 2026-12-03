@@ -405,6 +405,19 @@ class CppBinaryOp(CppExpression):
 
 
 @dataclass
+class CppConditional(CppExpression):
+    """C++ conditional expression, preserving the value category of its arms."""
+    condition: Optional[CppExpression] = None
+    when_true: Optional[CppExpression] = None
+    when_false: Optional[CppExpression] = None
+
+    def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
+        assert self.condition is not None and self.when_true is not None and self.when_false is not None
+        return (f"({self.condition.render(emit_type)} ? "
+                f"{self.when_true.render(emit_type)} : {self.when_false.render(emit_type)})")
+
+
+@dataclass
 class CppUnaryOp(CppExpression):
     """Unary operation: OP operand."""
     op: str = ""
@@ -412,7 +425,79 @@ class CppUnaryOp(CppExpression):
 
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
         o = self.operand.render(emit_type) if self.operand else ""
+        if self.op == "*" and isinstance(self.operand, (CppStaticCast, CppReinterpretCast)):
+            return f"*{o}"
+        if self.op == "&" and isinstance(self.operand, CppVariableRef):
+            return f"&{o}"
         return f"{self.op}({o})"
+
+
+@dataclass
+class CppPreprocessorArgArm:
+    directive: str
+    expr: Optional[CppExpression] = None
+
+
+@dataclass
+class CppPreprocessorArgChoice(CppExpression):
+    arms: List[CppPreprocessorArgArm] = field(default_factory=list)
+    end_directive: str = "#endif"
+
+    def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
+        return _render_arg_choice(self, emit_type, with_comma=False)
+
+
+def _arg_choice_partial(choice: CppPreprocessorArgChoice) -> bool:
+    return any(arm.expr is None or (isinstance(arm.expr, CppPreprocessorArgChoice)
+                                    and _arg_choice_partial(arm.expr)) for arm in choice.arms)
+
+
+def _render_arg_choice(choice: CppPreprocessorArgChoice, emit_type: Optional[EmitTypeFn],
+                       *, with_comma: bool) -> str:
+    lines = []
+    for arm in choice.arms:
+        lines.append(arm.directive)
+        if isinstance(arm.expr, CppPreprocessorArgChoice):
+            lines.append(_render_arg_choice(arm.expr, emit_type, with_comma=with_comma).strip("\n"))
+        elif arm.expr is not None:
+            lines.append((", " if with_comma else "") + arm.expr.render(emit_type))
+    lines.append(choice.end_directive)
+    return "\n" + "\n".join(lines) + "\n"
+
+
+def _render_call_args(args: List[CppExpression], emit_type: Optional[EmitTypeFn]) -> str:
+    if not any(isinstance(arg, CppPreprocessorArgChoice) for arg in args):
+        return ", ".join(arg.render(emit_type) for arg in args)
+    result = ""
+    has_previous = False
+    for arg in args:
+        if isinstance(arg, CppPreprocessorArgChoice) and _arg_choice_partial(arg):
+            if not has_previous:
+                raise ValueError("conditionally absent call argument requires a preceding argument")
+            result += _render_arg_choice(arg, emit_type, with_comma=True)
+        else:
+            if has_previous:
+                result += ", "
+            result += arg.render(emit_type)
+            has_previous = True
+    return result
+
+
+@dataclass
+class CppIifeExpr(CppExpression):
+    stmts: List[Any] = field(default_factory=list)
+    return_type: Optional['CppType'] = None
+    capture: str = "&"
+
+    def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
+        from src.cpp_ir.emitter import _emit_statement, emit_type as default_emit_type
+        render_type = emit_type or default_emit_type
+        result_type = " -> " + render_type(self.return_type) if self.return_type else ""
+        lines = [f"[{self.capture}](){result_type} {{"]
+        for stmt in self.stmts:
+            _emit_statement(stmt, lines, 1)
+        lines.append("}()")
+        return "\n".join(lines)
 
 
 @dataclass
@@ -423,8 +508,7 @@ class CppFunctionCall(CppExpression):
     is_intrinsic: bool = False
 
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
-        rendered_args = [a.render(emit_type) for a in self.args]
-        return f"{self.name}({', '.join(rendered_args)})"
+        return f"{self.name}({_render_call_args(self.args, emit_type)})"
 
 
 @dataclass
@@ -443,10 +527,9 @@ class CppF2CAbiCall(CppExpression):
     symbol: str = ""
 
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
-        rendered_args = [a.render(emit_type) for a in self.args]
         sym = self.symbol or DEFAULT_TARGET.call_symbol(self.name,
                                                         self.mod_name)
-        return f"{sym}({', '.join(rendered_args)})"
+        return f"{sym}({_render_call_args(self.args, emit_type)})"
 
 
 @dataclass
@@ -635,6 +718,7 @@ class CppSubstringRef(CppNamedBase):
     #: to another container's spelling.
     elem_form: str = ""
 
+    base_only: bool = False  # Render the selected character object without taking a substring.
     raw_array_elem: str = ""             # fixed-size member slice: base is a raw
                                          # C array ``T member[N]`` (no .slice()) —
                                          # render f2c::raw_array_slice<T>(base, ...)
@@ -725,6 +809,9 @@ class CppSubstringRef(CppNamedBase):
                 # /funits/ deck was mis-read as its default (T00-00-1A printed
                 # `(NONE )` where the golden has `(t00001a.ftn15 )`).
                 prefix = f"{sn}({', '.join(idx_strs)})"
+
+        if self.base_only:
+            return prefix
 
         if self.is_char_array:
             if self.raw_array_elem:
@@ -1529,6 +1616,9 @@ def _rewrite_in_slot(value: Any, fn: Callable[['CppExpression'], Any]) -> Any:
     """Apply *fn* to a list element that is (or carries) a child expression."""
     if isinstance(value, CppExpression):
         return fn(value)
+    if isinstance(value, CppPreprocessorArgArm) and value.expr is not None:
+        value.expr = fn(value.expr)
+        return value
     # ``namelist_items`` pairs a member path with the expression it names.
     if (isinstance(value, tuple) and len(value) == 2
             and isinstance(value[1], CppExpression)):

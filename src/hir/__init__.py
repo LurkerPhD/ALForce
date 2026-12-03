@@ -1,47 +1,17 @@
-"""
-High-level Intermediate Representation (HIR).
+"""Branch-aware HIR package: SourceProgram, GuardArena, SemanticBuilder, BoundProgram."""
 
-HIR represents Fortran program units with all semantic information
-resolved — types, COMMON layouts, EQUIVALENCE aliases, ENTRY dispatch,
-FORMAT strings, etc.
-
-It is the bridge between the Fortran AST (parse output) and the
-CppIR (codegen input).  Each lowering pass consumes HIR and produces
-more-lowered HIR, until the final pass produces CppIR.
-"""
-
-from src.hir.nodes import (
-    # Units
-    HirUnit, HirUnitKind,
-    # Symbols
-    HirSymbol, HirParam, HirEntry, HirDim,
-    # Statements
-    HirStmt, HirAssignment, HirCall, HirIf, HirElseIf,
-    HirArithmeticIf, HirDoLoop, HirGoto, HirReturn, HirStop,
-    HirContinue, HirCycle, HirExit, HirSelectCase, HirCase,
-    HirCaseSelector, HirIoStmt, HirFormat, HirDataStmt, HirDataPair,
-    HirAllocate, HirAllocation, HirDeallocate, HirWhere, HirElsewhere,
-    HirDeclaration, HirBlockEnd,
-    # Expressions
-    HirExpr, HirLiteral, HirVariable, HirArrayRef, HirSubstringRef,
-    HirBinaryOp, HirUnaryOp, HirFunctionCall, HirMemberAccess,
-    HirImpliedDo, HirArrayConstructor,
-    # COMMON / EQUIVALENCE
-    HirEquivMember,
-)
+from src.hir.bound_program import BoundNode, BoundProgram, MissingBoundRecord
+from src.hir.guards import GuardArena, Proof
+from src.hir.semantic_builder import SemanticBuilder
+from src.hir.source_model import SourceNode, SourceProgram
 
 __all__ = [
-    'HirUnit', 'HirUnitKind',
-    'HirSymbol', 'HirParam', 'HirEntry', 'HirDim',
-    'HirStmt', 'HirAssignment', 'HirCall', 'HirIf', 'HirElseIf',
-    'HirArithmeticIf', 'HirDoLoop', 'HirGoto', 'HirReturn', 'HirStop',
-    'HirContinue', 'HirCycle', 'HirExit', 'HirSelectCase', 'HirCase',
-    'HirCaseSelector', 'HirIoStmt', 'HirFormat', 'HirDataStmt', 'HirDataPair',
-    'HirAllocate', 'HirAllocation', 'HirDeallocate', 'HirWhere', 'HirElsewhere',
-    'HirDeclaration',
-    'HirBlockEnd',
-    'HirExpr', 'HirLiteral', 'HirVariable', 'HirArrayRef', 'HirSubstringRef',
-    'HirBinaryOp', 'HirUnaryOp', 'HirFunctionCall', 'HirMemberAccess',
-    'HirImpliedDo', 'HirArrayConstructor',
-    'HirEquivMember',
+    "BoundNode",
+    "BoundProgram",
+    "GuardArena",
+    "MissingBoundRecord",
+    "Proof",
+    "SemanticBuilder",
+    "SourceNode",
+    "SourceProgram",
 ]

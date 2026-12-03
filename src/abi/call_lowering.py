@@ -1408,7 +1408,9 @@ def _wrap_external_func(ea: object, mod_name: str = "",
 
 
 def intrinsic_procedure_address(name: str, int_width: int = 4,
-                                real_width: int = 4) -> Optional[CppExpression]:
+                                real_width: int = 4,
+                                *,
+                                len_by_value: bool = False) -> Optional[CppExpression]:
     """The ``void*`` code address of the INTRINSIC procedure *name*, or None.
 
     A Fortran intrinsic written where a procedure is expected denotes the
@@ -1482,18 +1484,32 @@ def intrinsic_procedure_address(name: str, int_width: int = 4,
                 inner=CppVariableRef(name=p.split()[-1]))))
     char_slots: List[Tuple[CppExpression, CppExpression]] = []
     if char_data:
-        # A hidden length crosses as an integer in a ``void*`` slot.
-        char_len_params = [
-            f"void* _a{len(data_params) + i}"
-            for i in range(len(char_data))]
-        len_params.extend(char_len_params)
-        char_slots = [
-            (d, CppStaticCast(
-                target_type="size_t",
-                inner=CppFunctionCall(
-                    name="reinterpret_cast<uintptr_t>",
-                    args=[CppVariableRef(name=p.split()[-1])])))
-            for d, p in zip(char_data, char_len_params)]
+        if len_by_value:
+            from src.type_mapping import f2c_len_type_name
+            char_len_params = [
+                f"{f2c_len_type_name()} _len{i}"
+                for i in range(len(char_data))
+            ]
+            len_params.extend(char_len_params)
+            char_slots = [
+                (d, CppStaticCast(
+                    target_type="size_t",
+                    inner=CppVariableRef(name=p.split()[-1])))
+                for d, p in zip(char_data, char_len_params)
+            ]
+        else:
+            # A hidden length crosses as an integer in a ``void*`` slot.
+            char_len_params = [
+                f"void* _a{len(data_params) + i}"
+                for i in range(len(char_data))]
+            len_params.extend(char_len_params)
+            char_slots = [
+                (d, CppStaticCast(
+                    target_type="size_t",
+                    inner=CppFunctionCall(
+                        name="reinterpret_cast<uintptr_t>",
+                        args=[CppVariableRef(name=p.split()[-1])])))
+                for d, p in zip(char_data, char_len_params)]
     params = data_params + len_params
 
     upper = (name or "").upper()

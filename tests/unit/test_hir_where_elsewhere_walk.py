@@ -1,32 +1,14 @@
-"""A call inside an ELSEWHERE branch must be classified and counted like any
-other call.
+"""A call inside an ELSEWHERE, WHERE, SELECT CASE, or FORALL branch must be ABI-classified and counted.
 
-Round-21 audit, finding H-2 (🔴), reproduced end to end in this session.
-
-``HirWhere`` has TWO body fields — ``body`` and ``elsewhere`` (a list of
-``HirElsewhere``, each carrying its own ``body``) — and the two walks that
-decide the calling convention each spelled out a private field list that had
-``body`` but not ``elsewhere``.  A call in the ELSEWHERE branch was therefore
-neither ABI-classified nor counted, while the enclosing WHERE body was:
-
-    WHERE (a > 1.0)
-       a = 0.0
-    ELSEWHERE
-       a = FF(C, I)          ! C is CHARACTER*4, FF undefined
-    END WHERE
-
-emitted, before the fix:
-
-    f2c_r4 F2C_ABI_PROC(ff)(f2c_arg(c), f2c_arg(i));
-
-— no hidden CHARACTER length slot, and no declaration for ``ff`` at all (the
-count was zero, so the fallback forward declaration was never emitted).
-
-This is the ''silence'' failure mode: the count and the classifier shared the
-same gap, so they agreed with each other on a wrong convention instead of
-disagreeing loudly.  Both now read ``CONSTRUCT_BODY_ATTRS``, the shared
-authority — the same repair shape as the round-20 C-2 fix, whose own guard
-could not catch this (it checked expression attributes, not body attributes).
+Verifies on Path A that:
+1. ``SOURCE_CONSTRUCT_BODY_FIELDS`` lists both ``body`` and ``elsewhere_body``
+   for ``WhereConstruct``, ``cases`` and ``default_body`` for ``SelectCase``,
+   and ``body`` for ``ForallConstruct``;
+2. ``iter_source_nested_stmt_ids`` visits statements inside all of those bodies;
+3. ``create_full_pipeline()`` plans ``CallPlan``s with consistent
+   ``HiddenSlotKind.CHAR_LEN`` and ``FallbackSlotBudget`` for calls to
+   ``ff(c)`` (``CHARACTER*4 :: c``) inside ``ELSEWHERE``, ``WHERE``,
+   ``SELECT CASE``, and ``FORALL``, and emits the hidden length slot in C++.
 """
 
 from __future__ import annotations
@@ -36,121 +18,146 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from src.cpp_ir.cpp_types import CppStringType  # noqa: E402
-from src.hir.call_counts import collect_call_arg_counts  # noqa: E402
-from src.hir.nodes import (  # noqa: E402
-    HirCallArg, HirElsewhere, HirForall, HirFunctionCall, HirSelectCase,
-    HirCase, HirSymbol, HirUnit, HirUnitKind, HirVariable, HirWhere,
+from src.hir.semantic_plans import (  # noqa: E402
+    CallPlan,
+    ExternalContract,
+    FallbackSlotBudget,
 )
-from src.passes.call_abi_classifier import CallABIClassifierPass  # noqa: E402
-from src.symbol_table import ScopedSymbolTable  # noqa: E402
-
-CHAR_LEN = 4
-
-
-def _char_actual(classified: bool = False) -> HirCallArg:
-    a = HirCallArg(expr=HirVariable(name="c"))
-    if classified:
-        a.arg_abi = "char_star"
-        a.char_len = CHAR_LEN
-    return a
+from src.hir.source_model import (  # noqa: E402
+    SOURCE_CONSTRUCT_BODY_FIELDS,
+    SourceSyntaxClass,
+    iter_source_nested_stmt_ids,
+)
+from src.passes.infrastructure import PassContext  # noqa: E402
+from src.passes.pipeline_def import create_full_pipeline  # noqa: E402
+from src.steps.step2_preproc import _build_preproc_file_record  # noqa: E402
+from src.steps.step3_parse import _parse_file_worker, parse_file_to_source_program  # noqa: E402
 
 
-def _call(classified: bool = False) -> HirFunctionCall:
-    """A call to the undefined ``ff``.  The counter reads the ABI class the
-    classifier stamps (``arg_abi`` is the single authority for how a call
-    passes each argument), so the counting tests pass *classified=True* — the
-    state the real pipeline is in when CallArgCountPass runs."""
-    return HirFunctionCall(name="ff", args=[_char_actual(classified)])
+def _run_where_probe(body_fortran: str, tmp_path: Path, fname: str):
+    src = (
+        "program p\n"
+        "  implicit none\n"
+        "  external :: ff\n"
+        "  real :: ff, a(3)\n"
+        "  character(len=4) :: c\n"
+        "  integer :: i, n\n"
+        "  a = 0.0\n"
+        "  c = 'abcd'\n"
+        "  n = 1\n"
+        f"{body_fortran}\n"
+        "end program p\n"
+    )
+    p = tmp_path / fname
+    p.write_text(src, encoding="utf-8")
+    prog = parse_file_to_source_program(str(p), [str(tmp_path)], "gfortran")
+    pre = _build_preproc_file_record(
+        {"id": p.stem, "path": str(p), "flags": {}},
+        [str(tmp_path)],
+        "gfortran",
+    )
+    parsed = _parse_file_worker(pre)
+    assert parsed["status"] == "ok", parsed.get("errors")
+    ctx = PassContext.from_config(
+        {
+            "int_width": 4,
+            "real_width": 4,
+            "name_suffix": "_",
+            "fortran_compiler": "gfortran",
+            "saveall": False,
+        }
+    )
+    res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    bp = ctx.bound_program
+    assert bp is not None
+    cpp = ctx._emitted[str(p)]["cpp"]
+    return prog, bp, cpp
 
 
-def _symbols() -> ScopedSymbolTable:
-    gs = ScopedSymbolTable()
-    gs.enter_scope("p")
-    gs.set_current_unit("p")
-    gs.declare_current("c", HirSymbol(
-        name="c", cpp_name="c", cpp_type=CppStringType(length=CHAR_LEN)))
-    return gs
+def _ff_plans(bp) -> list[CallPlan]:
+    return [
+        p for _, p in bp.operations
+        if isinstance(p, CallPlan)
+        and any(getattr(c.value.target, "fixed_abi_name", "") == "ff_" for c in p.variant.cases)
+    ]
 
 
-def _unit(body) -> HirUnit:
-    return HirUnit(kind=HirUnitKind.PROGRAM, name="p", body=list(body))
+def _assert_char_slot_classified(plan: CallPlan) -> None:
+    assert any(
+        ac.value.hidden_char_len_needed
+        for slot in plan.argument_slots
+        for ac in slot.cases
+    )
+    for case in plan.variant.cases:
+        assert isinstance(case.value.target, ExternalContract)
+        for bcase in case.value.target.fallback_budget.cases:
+            assert isinstance(bcase.value, FallbackSlotBudget)
+            assert bcase.value.max_visible_slots == 1
+            assert bcase.value.max_hidden_char_len_slots == 1
 
 
-def _where(**kw) -> HirWhere:
-    return HirWhere(mask=None, **kw)
+def test_call_in_elsewhere_body_is_counted_and_classified(tmp_path: Path) -> None:
+    assert SOURCE_CONSTRUCT_BODY_FIELDS["WhereConstruct"] == ("body", "elsewhere_body")
+    prog, bp, cpp = _run_where_probe(
+        "  where (a > 1.0)\n    a = 0.0\n  elsewhere (a <= 1.0)\n    a = ff(c)\n  end where",
+        tmp_path,
+        "elsewhere_call.f90",
+    )
+    node_map = {n.node_id: n for n in prog.nodes}
+    where_nodes = [n for n in prog.nodes if n.syntax_class is SourceSyntaxClass.WHERECONSTRUCT]
+    assert len(where_nodes) == 1
+    branch_counts = {
+        fname: sum(
+            1
+            for wf in where_nodes[0].fields
+            if wf.field_key == (fname,)
+            for witem in wf.items
+            for nid in iter_source_nested_stmt_ids(witem, node_map.get)
+            if node_map[nid].syntax_class is SourceSyntaxClass.ASSIGNMENT
+        )
+        for fname in SOURCE_CONSTRUCT_BODY_FIELDS["WhereConstruct"]
+    }
+    assert branch_counts == {"body": 1, "elsewhere_body": 1}
+    plans = _ff_plans(bp)
+    assert len(plans) == 1
+    _assert_char_slot_classified(plans[0])
+    assert "F2C_ABI_PROC(ff)(" in cpp
+    assert "4)" in cpp or "len<f2c_i4>" in cpp
 
 
-# ── the counter ──────────────────────────────────────────────────────────
-
-def test_call_in_elsewhere_body_is_counted():
-    hu = _unit([_where(body=[], elsewhere=[HirElsewhere(body=[_call(True)])])])
-    totals, visibles, hiddens = collect_call_arg_counts([hu], _symbols())
-    assert visibles.get("ff") == 1, (
-        f"the ELSEWHERE call was not visited; visibles={visibles}")
-    assert hiddens.get("ff") == 1, (
-        f"the hidden CHARACTER length slot was not counted; hiddens={hiddens}")
-
-
-def test_call_in_where_body_is_counted():
-    """The branch that already worked must keep working."""
-    hu = _unit([_where(body=[_call(True)])])
-    totals, _, hiddens = collect_call_arg_counts([hu], _symbols())
-    assert totals.get("ff") == 2 and hiddens.get("ff") == 1
+def test_where_body_and_elsewhere_agree_on_slot_count(tmp_path: Path) -> None:
+    _prog, bp, cpp = _run_where_probe(
+        "  where (a > 1.0)\n    a = ff(c)\n  elsewhere\n    a = ff(c)\n  end where",
+        tmp_path,
+        "where_agree.f90",
+    )
+    plans = _ff_plans(bp)
+    assert len(plans) == 2
+    for plan in plans:
+        _assert_char_slot_classified(plan)
+    assert cpp.count("F2C_ABI_PROC(ff)(") >= 2
 
 
-def test_where_body_and_elsewhere_agree_on_the_slot_count():
-    """The defect's signature: two branches of the same construct disagree."""
-    hu = _unit([_where(body=[_call(True)],
-                       elsewhere=[HirElsewhere(body=[_call(True)])])])
-    totals, _, _ = collect_call_arg_counts([hu], _symbols())
-    assert totals.get("ff") == 2, (
-        "WHERE body and ELSEWHERE disagree about ff's ABI slot count "
-        f"(got {totals.get('ff')}, expected 2)")
+def test_call_in_select_case_default_body_is_counted_and_classified(tmp_path: Path) -> None:
+    _prog, bp, cpp = _run_where_probe(
+        "  select case (n)\n  case (1)\n    a(1) = 1.0\n  case default\n    a(1) = ff(c)\n  end select",
+        tmp_path,
+        "case_def.f90",
+    )
+    plans = _ff_plans(bp)
+    assert len(plans) == 1
+    _assert_char_slot_classified(plans[0])
+    assert "F2C_ABI_PROC(ff)(" in cpp
 
 
-def test_call_in_select_case_default_body_is_counted():
-    """SELECT CASE's default block is the sibling gap (H-6 reported the same
-    shape in the other walkers)."""
-    hu = _unit([HirSelectCase(expression=None, cases=[HirCase(body=[_call(True)])],
-                              default_body=[])])
-    totals, _, _ = collect_call_arg_counts([hu], _symbols())
-    assert totals.get("ff") == 2, f"SELECT CASE branch missed; totals={totals}"
-
-
-def test_call_in_forall_body_is_counted():
-    hu = _unit([HirForall(indices=[], mask=None, body=[_call(True)])])
-    totals, _, _ = collect_call_arg_counts([hu], _symbols())
-    assert totals.get("ff") == 2, f"FORALL body missed; totals={totals}"
-
-
-# ── the classifier ───────────────────────────────────────────────────────
-
-def _classify(stmt, gs: ScopedSymbolTable) -> None:
-    CallABIClassifierPass()._classify_stmt(
-        stmt, gs, set(), set(), "p", {}, {}, {}, None, frozenset())
-
-
-def test_elsewhere_call_args_are_classified():
-    gs = _symbols()
-    call = _call()
-    _classify(_where(body=[], elsewhere=[HirElsewhere(body=[call])]), gs)
-    assert call.args[0].arg_abi == "char_star", (
-        f"ELSEWHERE argument left unclassified (arg_abi={call.args[0].arg_abi!r}); "
-        "the call site then emits no hidden length for it")
-
-
-def test_where_body_call_args_still_classified():
-    gs = _symbols()
-    call = _call()
-    _classify(_where(body=[call]), gs)
-    assert call.args[0].arg_abi == "char_star"
-
-
-def test_select_case_default_call_args_are_classified():
-    gs = _symbols()
-    call = _call()
-    _classify(HirSelectCase(expression=None, cases=[],
-                            default_body=[call]), gs)
-    assert call.args[0].arg_abi == "char_star", (
-        "SELECT CASE default-branch argument left unclassified")
+def test_call_in_forall_body_is_counted_and_classified(tmp_path: Path) -> None:
+    _prog, bp, cpp = _run_where_probe(
+        "  forall (i = 1:3)\n    a(i) = ff(c)\n  end forall",
+        tmp_path,
+        "forall_call.f90",
+    )
+    plans = _ff_plans(bp)
+    assert len(plans) == 1
+    _assert_char_slot_classified(plans[0])
+    assert "F2C_ABI_PROC(ff)(" in cpp

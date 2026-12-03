@@ -17,12 +17,18 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional, Tuple
 
 
 # ── File I/O constants ─────────────────────────────────────────────
 
 _FILE_READ_BUFFER_SIZE = 8192  # bytes per chunk when hashing files
+
+# In-process live model handoff keyed by normalized work_dir so step2 -> step3
+# -> step6 never serialize/deserialize heavy source checkpoints on disk, even
+# when external test/index harnesses wrap step3_parse.run_parse.
+_LIVE_PREPROC_HANDOFF: Dict[str, Tuple[Dict[str, Any], Dict[str, Any]]] = {}
+_LIVE_PARSE_HANDOFF: Dict[str, Tuple[Dict[str, Any], Dict[str, Any]]] = {}
 
 
 # ── Pipeline Error Hierarchy ───────────────────────────────────────
@@ -68,9 +74,7 @@ def read_json(work_dir: str, filename: str) -> dict:
 def write_json(work_dir: str, filename: str, data: dict) -> None:
     """Write an intermediate JSON file to the work directory.
 
-    Compact (no indentation): the checkpoint files can be large (parse.json
-    for a whole project is hundreds of MB); pretty-printing roughly doubles
-    both size and write time.  Consumers parse the content, not the layout.
+    Compact (no indentation): consumers parse the content, not the layout.
     """
     path = Path(work_dir) / filename
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -84,9 +88,48 @@ def write_json(work_dir: str, filename: str, data: dict) -> None:
     # surrogateescape) destroyed the byte as U+FFFD — the literal then
     # reached the emitted C++ as a replacement character (measured:
     # gfortran.dg/string_0xfe_0xff_1.f90).
-    text = json.dumps(data, ensure_ascii=True)
+    text = json.dumps(data, ensure_ascii=True, separators=(",", ":"), check_circular=False)
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
+
+
+def stash_live_preproc(
+    work_dir: str,
+    preproc_data: Dict[str, Any],
+    models: Dict[str, Tuple[Any, Any]],
+) -> None:
+    """Store in-memory preproc models for the immediately following parse step."""
+    _LIVE_PREPROC_HANDOFF[os.path.abspath(work_dir)] = (preproc_data, models)
+
+
+def pop_live_preproc(
+    work_dir: str,
+) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """Consume and return stashed in-memory preproc models for *work_dir*."""
+    return _LIVE_PREPROC_HANDOFF.pop(os.path.abspath(work_dir), None)
+
+
+def stash_live_parse(
+    work_dir: str,
+    parse_data: Dict[str, Any],
+    programs: Dict[str, Any],
+) -> None:
+    """Store in-memory SourceProgram objects for the immediately following transpile step."""
+    _LIVE_PARSE_HANDOFF[os.path.abspath(work_dir)] = (parse_data, programs)
+
+
+def pop_live_parse(
+    work_dir: str,
+) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """Consume and return stashed in-memory SourceProgram objects for *work_dir*."""
+    return _LIVE_PARSE_HANDOFF.pop(os.path.abspath(work_dir), None)
+
+
+def clear_live_handoffs(work_dir: str) -> None:
+    """Release any unconsumed in-memory handoff state for *work_dir*."""
+    key = os.path.abspath(work_dir)
+    _LIVE_PREPROC_HANDOFF.pop(key, None)
+    _LIVE_PARSE_HANDOFF.pop(key, None)
 
 
 # ── File Hashing ───────────────────────────────────────────────────

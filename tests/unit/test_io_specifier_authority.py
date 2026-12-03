@@ -60,23 +60,33 @@ ROOT = Path(__file__).resolve().parents[2]
 # Consumers that must agree with the authority.  A new consumer is added
 # here; the guard then fails until that consumer uses the authority.
 INQUIRE_RESULT_CONSUMERS = [
-    "src/passes/implicit_resolver.py",
-    "src/parser/parser.py",
+    "src/passes/implicit_entity.py",
+    "src/passes/reference_inventory.py",
 ]
 
 
 def _string_literals(path: str, suffix: str) -> set:
-    """Every string literal ending in *suffix* in the module's source.
+    """Every string literal ending in *suffix* inside the I/O-statement handler.
 
-    Derived from the source under test by AST, never re-listed here — a
-    hand-copied list in this file would be the same defect a third time.
+    Derived from the source under test by AST, scoped to the ``IO_STATEMENT``
+    / ``IoStatement`` branch so unrelated statement handlers (such as
+    ``alternate_var`` on RETURN or ``stat_var`` on ALLOCATE) are not conflated
+    with INQUIRE I/O specifiers.
     """
     tree = ast.parse((ROOT / path).read_text())
     found = set()
     for node in ast.walk(tree):
-        if (isinstance(node, ast.Constant) and isinstance(node.value, str)
-                and node.value.endswith(suffix)):
-            found.add(node.value)
+        if isinstance(node, ast.If) and (
+            "IO_STATEMENT" in ast.unparse(node.test)
+            or "IoStatement" in ast.unparse(node.test)
+        ):
+            for sub in ast.walk(node):
+                if (
+                    isinstance(sub, ast.Constant)
+                    and isinstance(sub.value, str)
+                    and sub.value.endswith(suffix)
+                ):
+                    found.add(sub.value)
     return found
 
 
@@ -176,9 +186,9 @@ def test_char_expr_specs_are_real_fields_and_the_parser_uses_them():
 
     # The parser must READ the authority, not DEFINE a local copy.  Importing
     # the name is the fix; assigning to it is the defect that drifted.
-    assert not _defines("src/parser/parser.py", "_CHAR_EXPR_IO_SPECS"), (
-        "parser.py defines a local _CHAR_EXPR_IO_SPECS again — import it "
+    assert not _defines("src/parser/statement_kernel.py", "_CHAR_EXPR_IO_SPECS"), (
+        "statement_kernel.py defines a local _CHAR_EXPR_IO_SPECS again — import it "
         "from src.io_specifiers instead")
-    assert _consumer_uses_authority("src/parser/parser.py",
+    assert _consumer_uses_authority("src/parser/statement_kernel.py",
                                     "CHAR_EXPR_IO_SPECS"), (
-        "parser.py no longer reads the CHAR_EXPR_IO_SPECS authority")
+        "statement_kernel.py no longer reads the CHAR_EXPR_IO_SPECS authority")

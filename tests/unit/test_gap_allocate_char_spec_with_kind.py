@@ -171,9 +171,12 @@ class TestAllocateCharacterSpecGate:
 
     @staticmethod
     def _run(stmt: str):
-        from src.passes.infrastructure import PassContext, PassPipeline
-        from src.passes.pipeline_def import _PIPELINE_PASSES
-        from src.compile_commands import FileCompileFlags
+        from pathlib import Path
+        import tempfile
+        from src.passes.infrastructure import PassContext
+        from src.passes.pipeline_def import create_full_pipeline
+        from src.steps.step2_preproc import _build_preproc_file_record
+        from src.steps.step3_parse import _parse_file_worker
 
         src = (
             "program p\n"
@@ -189,20 +192,21 @@ class TestAllocateCharacterSpecGate:
             "  print *, len(buf)\n"
             "end program p\n"
         )
-        ast = FortranParser(
-            tokenize(src, source_file="t.f90", free_format=True),
-            "t.f90").parse()
-        units = [ast_to_dict(u) for u in ast]
-        pr = {"files": [{"status": "ok", "units": units,
-                         "source_path": "t.f90", "id": "f001",
-                         "flags": {}}]}
-        ctx = PassContext.from_config(
-            {"int_width": 4, "real_width": 4, "name_suffix": "_",
-             "fortran_compiler": "gfortran", "saveall": False})
-        ctx.file_flags = {"f001": FileCompileFlags()}
-        pipe = PassPipeline(_PIPELINE_PASSES)
-        pipe.stop_after = _PIPELINE_PASSES[31].name
-        return pipe.run(ctx, pr)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "t.f90"
+            p.write_text(src, encoding="utf-8")
+            preproc = _build_preproc_file_record(
+                {"id": "f001", "path": str(p), "flags": {}},
+                [str(p.parent)],
+                "gfortran",
+            )
+            parsed = _parse_file_worker(preproc)
+            assert parsed["status"] == "ok", parsed.get("errors")
+            ctx = PassContext.from_config(
+                {"int_width": 4, "real_width": 4, "name_suffix": "_",
+                 "fortran_compiler": "gfortran", "saveall": False})
+            pipe = create_full_pipeline()
+            return pipe.run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
 
     def test_kind_first_selector_clears_the_hir_gate(self):
         """The production spelling must pass the gate.

@@ -122,7 +122,8 @@ def type_to_string(t: CppType) -> str:
             return t.signature
         return f"{type_to_string(t.pointee_type)}*"
     if isinstance(t, CppReferenceType):
-        return f"{type_to_string(t.pointee_type)}&"
+        ref_op = "&&" if t.is_rvalue else "&"
+        return f"{type_to_string(t.pointee_type)}{ref_op}"
     if isinstance(t, CppTemplateType):
         return t.name
     if isinstance(t, CppNamedType):

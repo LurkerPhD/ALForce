@@ -4,7 +4,8 @@
 Subcommands:
   list                      list discovered tests
   run [tests...]            run tests (default: all) and save fingerprints
-      --filter STR  --fc FC  -i 4|8  -j N  --mode debug|release  --cc CC
+      --filter STR  --suite NAME|PATH  --affected [--base REV]
+      --fc FC  -i 4|8  -j N  --mode debug|release|fast|matrix  --cc CC
       --dir DIR     run an ALTERNATIVE test tree instead of <repo>/tests
   report                    summarize saved fingerprints
 
@@ -18,6 +19,7 @@ failure — this is the v2 contract that replaces v1's ambiguous behavior).
 
 
 import argparse
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -43,6 +45,76 @@ BAD_STATUSES = {runner.BUILD_FAIL, runner.CONVERT_FAIL,
 
 def _kind_of(name: str) -> str:
     return runner.classify_test(name)
+
+
+def _resolve_suite_file(suite: str) -> Path:
+    """Resolve a suite name below tests/suites or an explicit file path."""
+    candidate = Path(suite).expanduser()
+    if candidate.is_file():
+        return candidate.resolve()
+    base = PROJECT_ROOT / 'tests' / 'suites'
+    named = base / candidate
+    if not named.suffix:
+        named = named.with_suffix('.txt')
+    if named.is_file():
+        return named.resolve()
+    raise FileNotFoundError(f"suite manifest not found: {suite}")
+
+
+def _read_suite(path: Path, discovered: set[str]) -> list[str]:
+    """Read a strict manifest; a missing stem is never silently skipped."""
+    names = []
+    missing = []
+    for line_number, raw in enumerate(path.read_text().splitlines(), 1):
+        value = raw.strip()
+        if not value or value.startswith('#'):
+            continue
+        if value not in discovered:
+            missing.append(f'{value} (line {line_number})')
+        else:
+            names.append(value)
+    if missing:
+        raise ValueError('NOT_FOUND in suite manifest: ' + ', '.join(missing))
+    if not names:
+        raise ValueError(f'NOT_FOUND: suite manifest is empty: {path}')
+    if len(names) != len(set(names)):
+        raise ValueError(f'duplicate stems in suite manifest: {path}')
+    return names
+
+
+def _filter_kind(tests: list[str] | None, kind: str) -> list[str]:
+    """Apply kind filtering without turning an explicit empty selection into all tests."""
+    candidates = runner.discover_tests() if tests is None else tests
+    return [test for test in candidates if runner.classify_test(test) == kind]
+
+
+def _resolve_affected(base: str) -> tuple[list[str], str, int]:
+    """Read or build the complete impact index against *base*, then resolve the diff."""
+    from build_impact_index import (DB_PATH, SCHEMA_VERSION, _git_src_digest,
+                                    _inventory_digest, _tracked_tests,
+                                    affected_selection, build_index)
+
+    runner.set_test_dir(None)
+    rebuild = True
+    if DB_PATH.is_file():
+        try:
+            conn = sqlite3.connect(f'file:{DB_PATH}?mode=ro', uri=True)
+            meta = dict(conn.execute('SELECT key,value FROM meta'))
+            conn.close()
+            rebuild = (meta.get('schema_version') != SCHEMA_VERSION
+                       or meta.get('scope') != 'complete'
+                       or meta.get('base_src_digest') != _git_src_digest(base)
+                       or meta.get('inventory_digest') !=
+                       _inventory_digest(_tracked_tests()))
+        except sqlite3.Error:
+            rebuild = True
+    errors = 0
+    if rebuild:
+        log.action(f'[affected] building or refreshing the coverage impact index for {base}',
+                   action=Action.INFO)
+        _, errors = build_index(rev=base)
+    names, reason = affected_selection(base)
+    return names, reason, errors
 
 
 def _make_progress(tests, args) -> 'progress.TestProgress':
@@ -140,6 +212,49 @@ def _cmd_run_locked(args) -> int:
     if _apply_test_dir(args):
         return 1
     _mark('resolve test tree')
+    affected_mode = None
+    if getattr(args, 'affected', False):
+        if args.dir or getattr(args, 'suite', None) or args.names or args.filter:
+            log.action('--affected cannot be combined with --dir, --suite, '
+                       'names, or --filter', action=Action.ERROR)
+            return 1
+        affected_mode = args.mode or 'fast'
+        if affected_mode not in ('fast', 'matrix'):
+            log.action('--affected requires --mode fast or --mode matrix',
+                       action=Action.ERROR)
+            return 1
+        try:
+            selected, reason, index_errors = _resolve_affected(args.base)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as e:
+            log.action(f'--affected failed: {e}', action=Action.ERROR)
+            return 1
+        log.action(f'[affected] {reason}; selected {len(selected)} stems',
+                   action=Action.INFO)
+        if index_errors:
+            log.action(f'[affected] {index_errors} coverage conversions failed; '
+                       'those stems remain included conservatively',
+                       action=Action.INFO)
+        if not selected:
+            return 0
+        args.names = selected
+        if affected_mode == 'fast':
+            if args.fc is None:
+                args.fc = 'gfortran'
+            if args.i is None:
+                args.i = 4
+    elif args.mode in ('fast', 'matrix'):
+        log.action('--mode fast|matrix is only valid with --affected',
+                   action=Action.ERROR)
+        return 1
+    suite_names = None
+    if getattr(args, 'suite', None):
+        try:
+            suite_path = _resolve_suite_file(args.suite)
+            suite_names = _read_suite(suite_path,
+                                      set(runner.discover_tests()))
+        except (OSError, ValueError) as e:
+            log.action(str(e), action=Action.ERROR)
+            return 1
 
     # todo_v2.yml is synced after EVERY run (full or partial) — the old
     # `update` subcommand is gone, its behavior is unconditional now.
@@ -153,15 +268,19 @@ def _cmd_run_locked(args) -> int:
                    f"{e}", action=Action.ERROR)
         return 1
     _mark('validate todo_v2.yml')
-    tests = args.names or None
+    tests = (args.names if affected_mode else (args.names or suite_names))
+    if args.names and suite_names:
+        tests = [name for name in args.names if name in set(suite_names)]
     if args.filter:
         all_t = runner.discover_tests()
         tests = [t for t in all_t if args.filter.lower() in t.lower()]
         if args.names:
             tests = [t for t in tests if t in args.names]
+        if suite_names is not None:
+            suite = set(suite_names)
+            tests = [t for t in tests if t in suite]
     if args.kind:
-        tests = [t for t in (tests or runner.discover_tests())
-                 if runner.classify_test(t) == args.kind]
+        tests = _filter_kind(tests, args.kind)
         if not tests:
             log.action(f"{C['yellow']}no {args.kind} tests selected"
                        f"{C['reset']}", action=Action.INFO)
@@ -183,8 +302,9 @@ def _cmd_run_locked(args) -> int:
         _by_kind.setdefault(kind, []).append((end - r.elapsed, end))
         prog.update(r)
 
+    run_mode = args.mode if args.mode in ('debug', 'release', 'd', 'r') else 'release'
     results = runner.run_all(tests, fc=args.fc, int8=args.i,
-                             jobs=None, mode=args.mode, cc=args.cc,
+                             jobs=None, mode=run_mode, cc=args.cc,
                              on_result=_record)
     _mark('run tests (build + ctest)')
     # The results cache and todo_v2.yml describe THIS repository's suite: the
@@ -296,11 +416,19 @@ def main() -> int:
                             'runtime/, e2e_gen/).  Each root gets its own '
                             'build dir')
     p_run.add_argument('--filter', default='', help='filter by name substring')
+    p_run.add_argument('--suite', default=None,
+                       help='run a strict manifest from tests/suites/<name>.txt '
+                            'or an explicit manifest path')
     p_run.add_argument('--fc', default=None, help='fortran compiler (default: both)')
     p_run.add_argument('-i', type=int, choices=[4, 8], default=None,
                        help='integer size (default: both)')
-    p_run.add_argument('--mode', '-m', choices=['debug', 'release', 'd', 'r'],
-                       default='release')
+    p_run.add_argument('--mode', '-m',
+                       choices=['debug', 'release', 'd', 'r', 'fast', 'matrix'],
+                       default=None)
+    p_run.add_argument('--affected', action='store_true',
+                       help='run tests selected from the source-function impact index')
+    p_run.add_argument('--base', default='HEAD',
+                       help='git revision to compare with --affected (default: HEAD)')
     p_run.add_argument('--kind', choices=list(runner.ALL_KINDS), default=None,
                        help='only run tests of this kind (e2e_single/e2e_multi/'
                             'codegen_check/unit)')
@@ -320,6 +448,7 @@ def main() -> int:
         args.func = cmd_run
         args.names = []
         args.filter = ''
+        args.suite = None
         args.kind = None
         args.dir = None
         args.fc = None

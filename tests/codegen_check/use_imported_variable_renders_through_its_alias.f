@@ -1,6 +1,5 @@
 C CODEGEN_CHECK
-C CHECK: HAS auto &elgp = F2C_ABI_MODULE(model_stuf, elgp);
-C CHECK: HAS auto &lunout = F2C_ABI_MODULE(model_stuf, lunout);
+C CHECK: HAS using f2c_mod::model_stuf::elgp, f2c_mod::model_stuf::lunout;
 C CHECK: HAS f2c::array<f2c_r8, 2> bi(
 C CHECK: HAS f2c::write(lunout, "(F8.1)")
 C CHECK: NOT 6 * F2C_ABI_MODULE

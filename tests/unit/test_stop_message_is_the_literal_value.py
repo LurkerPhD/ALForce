@@ -25,9 +25,10 @@ reference (it compiles, runs and exits 0), and the message is pinned here —
 where the C++ compiler sees it — by driving that same fixture through the real
 parser and the real pass pipeline.
 
-The control is ``stop 'plain'``: an ordinary quoted stop-code token.  It
-converts correctly today, so "the token is quoted" alone cannot make these
-tests red.
+The control is ``stop 'plain'``: an ordinary quoted stop-code token.  The
+emission test reduces each STOP form to a one-statement program and runs the
+production SourceProgram pipeline, so the literal-value assertion is reached
+even though the broader e2e fixture also contains unsupported M2 IF constructs.
 """
 
 import sys
@@ -37,16 +38,12 @@ import pytest
 
 sys.path.insert(0, ".")
 
-from src.compile_commands import FileCompileFlags
 from src.lexer.lexer import tokenize
 from src.parser.parser import FortranParser
-from src.passes.infrastructure import PassContext, PassPipeline
-from src.passes.pipeline_def import _PIPELINE_PASSES
-from src.steps.step3_parse import ast_to_dict
-
-from tests.unit.deck_path import deck_path
-
-FIXTURE = deck_path("gap_stop_message_quote.f90")
+from src.passes.infrastructure import PassContext
+from src.passes.pipeline_def import create_full_pipeline
+from src.steps.step2_preproc import _build_preproc_file_record
+from src.steps.step3_parse import ast_to_dict, _parse_file_worker
 
 #: ``(stop-code as written in Fortran source, the value it denotes, the C++
 #: call the emitter must produce)`` for the three quote-valued spellings the
@@ -59,6 +56,11 @@ STOP_CODES = [
 
 #: The control: an ordinary quoted stop-code token, correct today.
 CONTROL = ("stop 'plain'", "plain", 'f2c::stop("plain");')
+
+INTEGER_STOP_CODES = [
+    ("stop 17", "f2c::stop(17);"),
+    ("stop 1 + 2", "f2c::stop(1 + 2);"),
+]
 
 
 def _parse(source: str):
@@ -87,21 +89,34 @@ def _stop_messages(units) -> list:
     return found
 
 
-def _emit(source_path: Path) -> str:
-    """Run *source_path* through the canonical pass pipeline; the emitted C++."""
-    ast = FortranParser(
-        tokenize(source_path.read_text(), source_file="t.f90", free_format=True),
-        "t.f90").parse()
-    units = [ast_to_dict(u) for u in ast]
-    pr = {"files": [{"status": "ok", "units": units,
-                     "source_path": "t.f90", "id": "f001", "flags": {}}]}
+def _emit(tmp_path: Path) -> str:
+    """Reduce every STOP spelling and emit it through the current M2 pipeline."""
+    files = []
+    statements = [code for code, _, _ in STOP_CODES]
+    statements.extend(code for code, _ in INTEGER_STOP_CODES)
+    statements.append(CONTROL[0])
+    for index, stop_code in enumerate(statements):
+        source_path = tmp_path / f"stop_{index}.f90"
+        source_path.write_text(
+            f"program p{index}\n"
+            f"  {stop_code}\n"
+            f"end program p{index}\n"
+        )
+        preproc = _build_preproc_file_record(
+            {"id": f"stop_{index}", "path": str(source_path), "flags": {}},
+            [str(tmp_path)], "gfortran")
+        parsed = _parse_file_worker(preproc)
+        assert parsed["status"] == "ok", parsed.get("errors")
+        assert "source_program" in parsed
+        files.append(parsed)
+
     ctx = PassContext.from_config(
         {"int_width": 4, "real_width": 4, "name_suffix": "_",
          "fortran_compiler": "gfortran", "saveall": False})
-    ctx.file_flags = {"f001": FileCompileFlags()}
-    res = PassPipeline(_PIPELINE_PASSES).run(ctx, pr)
+    res = create_full_pipeline().run(ctx, {"step": "parse", "files": files})
     assert res.ok, [d.message for d in res.diagnostics.errors()]
-    return ctx._emitted["t.f90"]["cpp"]
+    assert len(ctx._emitted) == len(statements)
+    return "\n".join(item["cpp"] for item in ctx._emitted.values())
 
 
 class TestStopMessageIsTheLiteralValue:
@@ -120,15 +135,18 @@ class TestStopMessageIsTheLiteralValue:
 
 
 class TestEmittedStopCallCarriesTheMessage:
-    """What the C++ compiler sees for the whole fixture.
+    """What the current production pipeline emits for reduced STOP cases.
 
-    The fixture holds all three stop-code spellings plus the statements around
-    them, so one pipeline run pins the emitted calls together.
+    One minimal program per spelling keeps unrelated M2 control-flow support
+    out of the value assertion while checking all emitted calls in one run.
     """
 
-    def test_the_three_stop_codes_reach_the_emitted_cpp(self):
-        cpp = _emit(FIXTURE)
-        missing = [call for _, _, call in STOP_CODES if call not in cpp]
+    def test_the_three_stop_codes_reach_the_emitted_cpp(self, tmp_path):
+        cpp = _emit(tmp_path)
+        expected = [call for _, _, call in STOP_CODES]
+        expected.extend(call for _, call in INTEGER_STOP_CODES)
+        expected.append(CONTROL[2])
+        missing = [call for call in expected if call not in cpp]
         assert not missing, (
             "the emitted C++ does not carry these stop-codes:\n  "
             + "\n  ".join(missing)

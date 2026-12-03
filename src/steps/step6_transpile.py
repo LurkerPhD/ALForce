@@ -10,11 +10,15 @@ import shutil
 
 import argparse
 from pathlib import Path
-from collections.abc import Iterable
-from typing import Dict, List, Optional, Set, Tuple
-from src.pipeline_utils import read_json, write_json, setup_logging, StepError
+from collections.abc import Mapping
+from typing import Any, Dict, List, Optional, Set, Tuple
+from src.pipeline_utils import (
+    PipelineError, read_json, write_json, setup_logging, StepError,
+    pop_live_parse,
+)
 from src.diagnostics import (DiagnosticCollector, E_CODEGEN_TYPE,
                              E_PARSE_UNSUPPORTED)
+from src.output_layout import assign_dirs
 from src.passes.infrastructure import PassContext
 
 
@@ -50,27 +54,10 @@ def _bundle_runtime(output_dir: str) -> None:
                         ignore=_ignore_build_artifacts, symlinks=True)
 
 
-def _output_subdirs(emitted_paths: Iterable[str], source_paths: List[str],
-                    tree_roots: Optional[List[str]] = None) -> dict:
-    """Map each emitted source path to the directory below the output root.
-
-    The rule is :mod:`src.output_layout`'s; the roots are supplied by the
-    caller that knows the corpus (``--tree-root``), so this step never has to
-    know *how* they were found.  With no roots the rule falls back to the
-    sources' own common parent, which is the single-tree case.
-    """
-    from src.output_layout import assign_dirs
-    paths = [Path(p) for p in dict.fromkeys(
-        list(emitted_paths) + list(source_paths)) if p]
-    if not paths:
-        return {}
-    return assign_dirs(paths, tree_roots or None)
-
-
 def _write_output_files(emitted: dict, inplace: bool, src_dir_map: dict,
                         output_dir: str,
                         failed_sources: Set[str],
-                        subdirs: Optional[dict] = None
+                        subdirs: Mapping[Path, str]
                         ) -> Tuple[List[dict], List[str]]:
     """Write emitted .cpp/.h files; returns (result_files, outputs).
 
@@ -87,7 +74,6 @@ def _write_output_files(emitted: dict, inplace: bool, src_dir_map: dict,
     """
     result_files = []
     outputs = []
-    subdirs = subdirs or {}
     for sp, src in emitted.items():
         if sp in failed_sources:
             continue  # failed file → fallback header only (see below)
@@ -169,7 +155,8 @@ def _run_pipeline_and_report(work_dir: str, output_dir: str, parse_result: dict,
                              bisect_limit: Optional[int] = None,
                              debug_pipeline: bool = False,
                              source_map: bool = False, dump_ir: bool = False,
-                             tree_roots: Optional[List[str]] = None
+                             tree_roots: Optional[List[str]] = None,
+                             live_source_programs: Optional[Dict[str, Any]] = None,
                              ) -> Tuple[PassContext, DiagnosticCollector]:
     """Run the full pass pipeline and report diagnostics; returns (ctx, dc)."""
     from src.passes.infrastructure import PassContext
@@ -186,6 +173,11 @@ def _run_pipeline_and_report(work_dir: str, output_dir: str, parse_result: dict,
     ctx.work_dir = work_dir
     ctx.output_dir = output_dir
     ctx.tree_roots = [str(r) for r in (tree_roots or [])]
+    # Native modules supply interfaces but do not own generated output paths.
+    ctx.generated_output_dirs = assign_dirs(map(Path, source_paths), ctx.tree_roots)
+    if live_source_programs:
+        ctx._live_source_programs = live_source_programs
+        ctx._prevalidated_source_programs.update(id(sp) for sp in live_source_programs.values())
     ctx.file_flags = {
         fi.get("id"): FileCompileFlags.from_dict(fi.get("flags", {}))
         for fi in parse_result.get("files", [])
@@ -224,10 +216,11 @@ def _run_pipeline_and_report(work_dir: str, output_dir: str, parse_result: dict,
                                   if os.path.dirname(p)])
         print(dc.report(source=sm), file=sys.stderr)
 
-    n_implicit = sum(len(v) for v in ctx.implicit_types.values())
-    n_entries = sum(len(v) for v in ctx.entry_info.values())
-    n_symbols = len(ctx.global_symbols)
-    print(f"  [HIR] {n_symbols} symbols, {n_implicit} implicit vars, {n_entries} entry points")
+    bp = ctx.bound_program
+    n_entities = len(bp.entities) if bp is not None else 0
+    n_nodes = len(bp.nodes) if bp is not None else 0
+    n_storage = len(bp.storage) if bp is not None else 0
+    print(f"  [HIR] {n_entities} entities, {n_nodes} nodes, {n_storage} storage plans")
     return ctx, dc
 
 
@@ -277,14 +270,34 @@ def run_transpile(work_dir: str, output_dir: str,
                  bisect_limit: Optional[int] = None,
                  debug_pipeline: bool = False,
                  source_map: bool = False, dump_ir: bool = False,
-                 tree_roots: Optional[List[str]] = None) -> dict:
+                 tree_roots: Optional[List[str]] = None,
+                 live_source_programs: Optional[Dict[str, Any]] = None) -> dict:
     global _RUN_TRANSPILE_LOG_SETUP
     if not _RUN_TRANSPILE_LOG_SETUP:
         setup_logging(work_dir, "step6_transpile")
         _RUN_TRANSPILE_LOG_SETUP = True
 
+    handoff = pop_live_parse(work_dir)
+    if handoff is not None:
+        handoff_parse, handoff_progs = handoff
+        if parse_result is None:
+            parse_result = handoff_parse
+        if live_source_programs is None:
+            live_source_programs = handoff_progs
     if parse_result is None:
         parse_result = read_json(work_dir, "parse.json")
+    for fi in parse_result.get("files", []):
+        if fi.get("status", "ok") != "ok":
+            continue
+        fid = str(fi.get("id", ""))
+        has_live = bool(live_source_programs and fid and fid in live_source_programs)
+        if not has_live and "source_program" not in fi:
+            raise PipelineError(
+                "In-memory SourceProgram is not available (on-disk source "
+                "checkpoints are disabled); run the pipeline from the beginning "
+                "without --from-step",
+                step="transpile",
+            )
     src_dir_map = _init_run(work_dir, output_dir, inplace)
 
     # Collect the parsed files' source paths (used by the pipeline and by
@@ -304,7 +317,8 @@ def run_transpile(work_dir: str, output_dir: str,
         fno_automatic, stop_after=stop_after, pass_filter=pass_filter,
         finit_local_zero=finit_local_zero,
         bisect_limit=bisect_limit, debug_pipeline=debug_pipeline,
-        source_map=source_map, dump_ir=dump_ir, tree_roots=tree_roots)
+        source_map=source_map, dump_ir=dump_ir, tree_roots=tree_roots,
+        live_source_programs=live_source_programs)
 
     # ── Emitted source text (already produced by EmitPass in pipeline) ──
     emitted, shared, errors = _collect_emitted_and_errors(
@@ -364,7 +378,7 @@ def run_transpile(work_dir: str, output_dir: str,
 
     # ── Write output files ──
     failed_sources = {sp for sp, _ in errors}
-    subdirs = _output_subdirs(emitted.keys(), source_paths, tree_roots)
+    subdirs = ctx.generated_output_dirs or {}
     result_files, outputs = _write_output_files(
         emitted, inplace, src_dir_map, output_dir, failed_sources, subdirs)
 

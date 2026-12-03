@@ -25,6 +25,7 @@ from src.cpp_ir.nodes import (
     CppCompound,
     CppVarDecl,
     CppExprStmt,
+    CppUsingStmt,
     CppReturn,
     CppFor,
     CppIf,

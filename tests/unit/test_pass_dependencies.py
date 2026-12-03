@@ -20,7 +20,8 @@ SRC = pathlib.Path(__file__).resolve().parents[2] / "src" / "passes"
 # Config/flag fields that are intentionally not declared per-pass.
 WHITELIST = {
     "int_width", "real_width", "fortran_compiler", "name_suffix",
-    "fno_automatic", "source_map", "work_dir", "output_dir",
+    "fno_automatic", "source_map", "work_dir", "output_dir", "tree_roots",
+    "generated_output_dirs",
 }
 
 

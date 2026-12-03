@@ -167,5 +167,32 @@ def test_files_absent_from_the_database_still_convert(tmp_path):
     assert "flags" not in missing or missing["flags"] == {}
 
 
+def test_all_declared_macro_candidate_sets_survive_per_file_flag_projection(tmp_path):
+    paths = _write_sources(tmp_path, 1)
+    db = tmp_path / "compile_commands.json"
+    db.write_text(json.dumps([
+        {"directory": str(tmp_path), "file": paths[0],
+         "arguments": ["gfortran", "-c", "-DDECL=integer", paths[0]]},
+        {"directory": str(tmp_path), "file": paths[0],
+         "arguments": ["gfortran", "-c", "-DDECL=real", paths[0]]},
+    ]))
+
+    manifest = _build(tmp_path, paths, db)
+    entry = manifest["files"][0]
+    candidate_sets = entry["external_macro_candidate_sets"]
+
+    assert len(candidate_sets) == 2
+    assert {tuple(candidate["operations"]) for candidate in candidate_sets} == {
+        ("-DDECL=integer",), ("-DDECL=real",)}
+    assert all(candidate["candidate_universe_complete"] is False
+               for candidate in candidate_sets)
+    assert all(candidate["candidate_source_kind"] == "compile_commands"
+               and candidate["candidate_source_digest"]
+               for candidate in candidate_sets)
+    # The compatibility flag projection remains one per-file value; it is not
+    # used as the source-level macro candidate inventory.
+    assert entry["flags"]["defines"] == ["-DDECL=real"]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

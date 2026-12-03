@@ -32,7 +32,10 @@ edd/tdd gates call — runs the unit tests in-process via `_run_unit_test`, and
 hands only the build tests to this flow.
 
 The driver (`run.py`) therefore never *judges* anything: it builds, then reads the
-artifacts. A repeat run re-runs Ninja, which does nothing, and re-reads the same
+artifacts. The full graph is configured once per compiler/width/test-root
+combination; a subset run asks Ninja for only the selected per-test verdict
+targets. It does not reconfigure CMake or change which tests the graph knows
+about. A repeat run re-runs Ninja, which does nothing, and re-reads the same
 files. That is the whole of "repeat `test.py run` does not re-run the Fortran
 build/run".
 
@@ -57,6 +60,14 @@ and no fingerprint table is needed.
 * `flow_add_codegen_check` — conversion + a structural assertion
 * `flow_add_runtime` — compile a probe; its exit status is the verdict
 * `flow_convert` — the conversion edge, content-aware
+
+An e2e source may have a sibling `<source>.branch` file containing additional
+macro rows (`label|-DNAME[=VALUE] -DNAME(args)=replacement -UOTHER`). The flow
+converts once, compiles that same generated C++ under every row, builds and runs
+a matching Fortran reference per row, then aggregates all comparisons into the
+stem's one verdict.
+The sidecar participates in both configure and result fingerprints, so changing
+the matrix cannot reuse a stale target graph or cached PASS.
 
 `tests/cmake/alforce_test.cmake` includes the same `flow_cmake.cmake` module
 this flow does, which provides the API the 297 `tests/e2e_multi/<name>/CMakeLists.txt`

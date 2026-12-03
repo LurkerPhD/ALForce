@@ -1,84 +1,99 @@
-"""The ``char ← single-character literal`` arm must strip ONE delimiter pair.
+"""Single-character literal delimiter stripping and escaping in Path A.
 
-``_char_literal_single_quote`` fires when an assignment's target symbol is the
-C++ ``char`` scalar and the value is a single-character literal.  It located the
-literal's content with ``CppStringLiteral.value.strip('"')`` — a character-class
-strip that removes EVERY leading/trailing quote instead of the one outer pair.
-The interior arrives already C-escaped, so for a literal whose value ends with a
-quote (Fortran ``'"'``, emitted as ``"\\""``) the strip ate the escape and the
-closing delimiter together and emitted the invalid C++ character constant
-``'\\'``; a value ending with a backslash was mangled the same way.
-
-The arm currently has no end-to-end trigger: no producer gives a symbol the
-scalar ``char`` cpp_type any more (CHARACTER lowering yields ``CppStringType``,
-and none of the corpora's generated code contains a scalar ``char``
-declaration).  These tests therefore exercise the arm where its behaviour
-lives — calling it directly — and pin the emitted character constant, which is
-what the C++ compiler sees.
+Fortran character literals containing quotes or backslashes (``'"'``,
+``'\\'``, ``''''``, ``'a"b'``) must strip exactly one outer delimiter pair
+and C-escape the payload via ``src.type_mapping.character_literal_payload`` /
+``character_literal_cpp`` / ``literal_to_cpp`` and
+``src.lowering.bound_expr._lower_literal_node``, rather than character-class
+stripping that mangles trailing quotes or backslashes.
 """
 
-from src.cpp_ir.cpp_types import CppFundamentalType
-from src.cpp_ir.expressions import CppLiteral, CppStringLiteral
-from src.hir.nodes import HirAssignment, HirSymbol, HirVariable
-from src.lowering.expr_hir import LowerContext, _lower_char_literal
-from src.lowering.stmt_hir import _char_literal_single_quote
-from src.symbol_table import ScopedSymbolTable
+from __future__ import annotations
+
+from pathlib import Path
+
+from src.cpp_ir.expressions import CppStringLiteral
+from src.lowering.bound_expr import _lower_literal_node
+from src.passes.infrastructure import PassContext
+from src.passes.pipeline_def import create_full_pipeline
+from src.steps.step2_preproc import _build_preproc_file_record
+from src.steps.step3_parse import _parse_file_worker
+from src.type_mapping import (
+    character_literal_cpp,
+    character_literal_payload,
+    literal_to_cpp,
+)
 
 
-def _char_ctx(name: str = "q") -> LowerContext:
-    """A context whose one symbol is the C++ ``char`` scalar (the arm's guard)."""
-    st = ScopedSymbolTable()
-    st.enter_scope("p")
-    st.declare_current(name, HirSymbol(
-        name=name, cpp_name=name, cpp_type=CppFundamentalType("char", 1)))
-    return LowerContext(global_symbols=st)
+def _lower_char(fortran_literal: str) -> str:
+    expr = _lower_literal_node(fortran_literal, "CHARACTER", kw=None, real_width=4)
+    assert isinstance(expr, CppStringLiteral), (
+        f"{fortran_literal!r} lowered to {type(expr).__name__} instead of CppStringLiteral"
+    )
+    return expr.value
 
 
-def _arm(fortran_literal: str) -> str:
-    """Lower *fortran_literal* and run the arm; return the emitted text."""
-    val = _lower_char_literal(fortran_literal)
-    out = _char_literal_single_quote(
-        HirAssignment(target=HirVariable(name="q")), val, _char_ctx())
-    assert isinstance(out, CppLiteral), (
-        f"{fortran_literal!r} did not lower to a character constant: "
-        f"{type(out).__name__} {getattr(out, 'value', None)!r}")
-    return out.value
+class TestSingleCharEscaping:
+    def test_plain_character_keeps_its_value(self) -> None:
+        assert character_literal_payload("'a'") == "a"
+        assert _lower_char("'a'") == '"a"'
+
+    def test_quote_only_literal_is_properly_escaped(self) -> None:
+        # Must strip ONE outer delimiter pair, leaving payload '"' -> '"\\""'.
+        assert character_literal_payload("'\"'") == '"'
+        assert character_literal_cpp('"') == '"\\""'
+        assert literal_to_cpp("CHARACTER", "'\"'") == '"\\""'
+        assert _lower_char("'\"'") == '"\\""'
+
+    def test_backslash_only_literal_is_properly_escaped(self) -> None:
+        assert character_literal_payload("'\\'") == "\\"
+        assert literal_to_cpp("CHARACTER", "'\\'") == '"\\\\"'
+        assert _lower_char("'\\'") == '"\\\\"'
+
+    def test_apostrophe_only_literal_collapses_doubled_quote(self) -> None:
+        assert character_literal_payload("''''") == "'"
+        assert literal_to_cpp("CHARACTER", "''''") == '"\'"'
+        assert _lower_char("''''") == '"\'"'
+
+    def test_quote_in_the_middle_keeps_full_string(self) -> None:
+        assert character_literal_payload("'a\"b'") == 'a"b'
+        assert _lower_char("'a\"b'") == '"a\\"b"'
 
 
-class TestSingleCharArm:
-    def test_plain_character_keeps_its_value(self):
-        assert _arm("'a'") == "'a'"
-
-    def test_quote_only_literal_is_a_valid_character_constant(self):
-        # Forbidden result: the character-class strip produced '\' (an
-        # unterminated escape ⇒ "stray '\'" / "missing terminating" in C++).
-        assert _arm("'\"'") == "'\\\"'"
-
-    def test_backslash_only_literal_is_a_valid_character_constant(self):
-        assert _arm("'\\'") == "'\\\\'"
-
-    def test_apostrophe_only_literal_escapes_the_delimiter(self):
-        assert _arm("''''") == "'\\''"
-
-
-class TestNonSingleCharacterFallsThrough:
-    def test_quote_in_the_middle_is_not_a_single_character(self):
-        # Control: the same character in the MIDDLE stays a string literal —
-        # "contains a quote" alone must not enter this arm.
-        val = _lower_char_literal("'a\"b'")
-        out = _char_literal_single_quote(
-            HirAssignment(target=HirVariable(name="q")), val, _char_ctx())
-        assert out is val
-        assert isinstance(out, CppStringLiteral)
-
-    def test_non_char_target_is_left_alone(self):
-        val = _lower_char_literal("'a'")
-        st = ScopedSymbolTable()
-        st.enter_scope("p")
-        st.declare_current("q", HirSymbol(
-            name="q", cpp_name="q",
-            cpp_type=CppFundamentalType("f2c_integer", 4)))
-        out = _char_literal_single_quote(
-            HirAssignment(target=HirVariable(name="q")), val,
-            LowerContext(global_symbols=st))
-        assert out is val
+class TestPipelineCharLiteralEmission:
+    def test_quote_and_backslash_literals_survive_full_pipeline(self, tmp_path: Path) -> None:
+        src = tmp_path / "char_lits.f90"
+        src.write_text(
+            "program p\n"
+            "  implicit none\n"
+            "  character(len=1) :: q1, q2, q3\n"
+            "  character(len=3) :: s\n"
+            "  q1 = '\"'\n"
+            "  q2 = '\\'\n"
+            "  q3 = ''''\n"
+            "  s = 'a\"b'\n"
+            "  print *, q1, q2, q3, s\n"
+            "end program p\n",
+            encoding="utf-8",
+        )
+        pre = _build_preproc_file_record(
+            {"id": "char_lits", "path": str(src), "flags": {}},
+            [str(tmp_path)],
+            "gfortran",
+        )
+        parsed = _parse_file_worker(pre)
+        assert parsed["status"] == "ok", parsed.get("errors")
+        ctx = PassContext.from_config({
+            "int_width": 4,
+            "real_width": 4,
+            "name_suffix": "_",
+            "fortran_compiler": "gfortran",
+            "saveall": False,
+        })
+        res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
+        assert res.ok, [(d.code, d.message) for d in res.diagnostics.errors()]
+        cpp = ctx._emitted[str(src)]["cpp"]
+        assert '"\\""' in cpp
+        assert '"\\\\"' in cpp
+        assert '"\'"' in cpp
+        assert '"a\\"b"' in cpp

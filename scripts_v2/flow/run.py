@@ -108,6 +108,9 @@ def _cmake_fingerprint(cfg_args: list[str], tests_root: Path) -> str:
     for base in (tests_root, HERE):
         files += list(base.rglob('CMakeLists.txt'))
         files += list(base.rglob('*.cmake'))
+    # Per-e2e macro matrices change the generated target graph without
+    # changing a Fortran source or CMake list; they are configure inputs too.
+    files += list(tests_root.rglob('*.branch'))
     for f in sorted(set(files)):
         try:
             st = f.stat()
@@ -122,6 +125,35 @@ def _registered(bd: Path) -> list[str]:
     """The tests CMake registered, read back from ctest (no second list)."""
     out = _run(['ctest', '--test-dir', str(bd), '-N']).stdout
     return re.findall(r'Test\s+#\d+:\s+(\S+)', out)
+
+
+def _targets_for_tests(bd: Path, tests: list[str]) -> list[str]:
+    """Resolve each test to its isolated Ninja verdict target.
+
+    Tests registered through the shared flow own ``f2c_<name>_verdict``;
+    raw tests in e2e_multi directories are wrapped as
+    ``f2c_<name>_flow_verdict``. Missing targets are an infrastructure error:
+    silently falling back to the default target would run the full corpus.
+    """
+    result = _run(['ninja', '-C', str(bd), '-t', 'targets', 'all'])
+    if result.returncode != 0:
+        raise RuntimeError(f"could not inspect Ninja targets in {bd}: "
+                           f"{result.stderr.strip()}")
+    available = {line.split(':', 1)[0].strip()
+                 for line in result.stdout.splitlines() if ':' in line}
+    targets = []
+    missing = []
+    for test in tests:
+        candidates = (f'f2c_{test}_verdict', f'f2c_{test}_flow_verdict')
+        target = next((name for name in candidates if name in available), None)
+        if target is None:
+            missing.append(test)
+        else:
+            targets.append(target)
+    if missing:
+        raise RuntimeError('registered tests have no verdict Ninja target: '
+                           + ', '.join(missing))
+    return targets
 
 
 def _failed_stages(ninja_out: str, tests: list[str], fc: str) -> dict[str, str]:
@@ -164,11 +196,25 @@ def _failed_stages(ninja_out: str, tests: list[str], fc: str) -> dict[str, str]:
                 # e2e_multi directory builds its own and calls it f2c_<t>_cpp.
                 elif out in (f'gen/{t}/{t}_cpp', f'gen/{t}/f2c_{t}_cpp') \
                         or out.startswith(f'CMakeFiles/{t}_cpp.dir/') \
-                        or out.startswith(f'CMakeFiles/f2c_{t}_cpp.dir/'):
+                        or out.startswith(f'CMakeFiles/f2c_{t}_cpp.dir/') \
+                        or re.match(
+                            rf'(?:.*/)?CMakeFiles/'
+                            rf'f2c_{re.escape(t)}_matrix_.+_cpp\.dir/',
+                            out) \
+                        or re.match(
+                            rf'gen/{re.escape(t)}/f2c_{re.escape(t)}_'
+                            rf'matrix_[^/]+_cpp$', out):
                     fail.setdefault(t, runner.CPP_BUILD_FAIL)
                 elif out in (f'gen/{t}/{t}_ref', f'gen/{t}/f2c_{t}_{fc}') \
                         or out.startswith(f'CMakeFiles/{t}_ref.dir/') \
-                        or out.startswith(f'CMakeFiles/f2c_{t}_{fc}.dir/'):
+                        or out.startswith(f'CMakeFiles/f2c_{t}_{fc}.dir/') \
+                        or re.match(
+                            rf'(?:.*/)?CMakeFiles/'
+                            rf'f2c_{re.escape(t)}_matrix_.+_ref\.dir/',
+                            out) \
+                        or re.match(
+                            rf'gen/{re.escape(t)}/f2c_{re.escape(t)}_'
+                            rf'matrix_[^/]+_ref$', out):
                     fail.setdefault(t, runner.FORTRAN_BUILD_FAIL)
     return fail
 
@@ -274,15 +320,9 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
     # conversion types REAL as f2c_r4 and the DATA-initialised EQUIVALENCE
     # overlaps come out 0-filled (gap_equiv_data_cross_type DIFFs on i8 only).
     int_args = ['-DREAL8=ON', '-DGFORTRAN_DP8=ON'] if int8 else []
-    only = sorted(selected) if selected is not None else None
-    # ALWAYS spell EVERY -D axis, including the empty ones.  A cached CMake
-    # value is NOT cleared by omitting its -D, so a build dir that was last
-    # configured for a filtered run (`-DONLY=2int`) would keep ONLY=2int under a
-    # full run that simply omitted the flag — registering one test and calling
-    # it a pass.  Spelling it empty (`-DONLY=`) is what clears it, and it also
-    # makes cfg_args a complete description of the cache (so a matching
-    # fingerprint really does mean the build dir is already what we want).
-    only_arg = [f'-DONLY={",".join(only or [])}']
+    # Keep CMake's graph complete. Subsets select verdict targets below and
+    # therefore do not alter this configure fingerprint.
+    only_arg = ['-DONLY=']
     # The compiler NAMES come from the config; their PATHS come from the
     # environment.  An ifort configuration needs Intel oneAPI sourced (that is
     # what puts `ifort` on PATH and gives it its runtime), and CMake must be
@@ -297,6 +337,7 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
                 f'-DCMAKE_CXX_COMPILER={cc}',
                 f'-DINT8={"ON" if int8 else "OFF"}',
                 *only_arg, *int_args, f'-DSKIP={",".join(skip)}',
+                f'-DCMAKE_CXX_COMPILER_LAUNCHER={shutil.which("ccache") or ""}',
                 # The test tree CMake globs its kinds from.  Spelled like every
                 # other axis, and for the same reason: this driver OWNS the
                 # configure (see CMAKE_SUPPRESS_REGENERATION below), so a build
@@ -357,11 +398,17 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
         fp_file.write_text(args_fp)
         tests = _registered(bd)
         reg_file.write_text('\n'.join(tests))
-    if selected:
+    if selected is not None:
         tests = [t for t in tests if t in set(selected)]
+    if not tests:
+        log.action(f"[config] {label} — end (0 tests selected)",
+                   action=Action.INFO)
+        return []
     # Build EVERYTHING (verdicts are build artifacts) and keep going past
-    # failures so one broken test does not hide the rest.
-    nj = _run(['ninja', '-C', str(bd), '-k', '0'], env=env)
+    # failures so one broken test does not hide the rest. A subset names only
+    # its registered verdict targets; a full run uses Ninja's default target.
+    targets = (_targets_for_tests(bd, tests) if selected is not None else [])
+    nj = _run(['ninja', '-C', str(bd), '-k', '0', *targets], env=env)
     failed = _failed_stages(nj.stdout + nj.stderr, tests, fc)
     # A NON-ZERO ninja exit that no test accounts for is the BUILD being
     # broken, not the tests failing, and the two must not be reported the same
@@ -400,9 +447,13 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
         fp_file.write_text(args_fp)
         tests = _registered(bd)
         reg_file.write_text('\n'.join(tests))
-        if selected:
+        if selected is not None:
             tests = [t for t in tests if t in set(selected)]
-        nj = _run(['ninja', '-C', str(bd), '-k', '0'], env=env)
+        if not tests:
+            return []
+        targets = (_targets_for_tests(bd, tests)
+                   if selected is not None else [])
+        nj = _run(['ninja', '-C', str(bd), '-k', '0', *targets], env=env)
         failed = _failed_stages(nj.stdout + nj.stderr, tests, fc)
         if nj.returncode != 0 and not failed:
             # Still broken after a clean regeneration: that is an

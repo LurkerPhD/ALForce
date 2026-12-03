@@ -1,29 +1,14 @@
 """A GOTO anywhere in a construct must be visible to the label scanners.
 
-Round-24 audit, finding F-6 (🔴).  Three separate walkers each spelled out
-their own container list, and all three omitted ``default_body`` and
-``elsewhere``:
-
-  * ``src/cpp_ir/analysis.body_has_goto_to`` — its ONLY caller is
-    ``_lower_hir_do``, which uses it to decide whether a DO's terminal label
-    may be stripped.  An invisible GOTO means the label is stripped and the
-    emitted C++ still jumps to it:
-
-        error: label 'label_30' used but not defined
-
-    and the tool reports the unit as fine ("Generated 1 file(s), 0 error(s)").
-
-  * ``src/lowering/entry_hir._hir_scan_goto_targets`` and
-    ``src/passes/lower_to_cppir.LowerToCppIRPass._scan_goto_targets`` — they
-    collect the labels an ENTRY / main body must keep, so the same omission
-    drops the target from the set the continuation decision uses.
-
-All three share the round-20/21/23 root cause: a walker that hand-spells which
-fields hold containers instead of reading the authority.  The two IR layers
-need their OWN authority (``cpp_ir`` may not import ``src.hir`` — the layer
-contract in pyproject.toml), and ``lowering`` must import from
-``src.hir.nodes`` directly rather than ``src.passes.hir_utils``, which would
-be a ``lowering -> passes`` edge.
+Covers both:
+1. The CppIR walker ``src.cpp_ir.analysis.body_has_goto_to`` (which reads
+   ``cpp_stmt_body_attrs`` across ``CppWhereStmt``, ``CppElsewhere``,
+   ``CppForallStmt``, ``CppLambda``, ``CppCompound``, ``CppFor``, ``CppWhile``,
+   ``CppIf``);
+2. Path A ``SourceProgram`` traversal via ``iter_source_nested_stmt_ids`` and
+   ``SOURCE_CONSTRUCT_BODY_FIELDS`` + end-to-end ``create_full_pipeline()``
+   lowering of ``GOTO`` inside ``SELECT CASE`` (``CASE DEFAULT``), ``WHERE``,
+   ``ELSEWHERE``, and ``DO`` loops so terminal labels are never stripped.
 """
 
 from __future__ import annotations
@@ -33,16 +18,29 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from src.cpp_ir.analysis import body_has_goto_to  # noqa: E402
 from src.cpp_ir.cpp_types import CppFundamentalType  # noqa: E402
 from src.cpp_ir.nodes import (  # noqa: E402
-    CppCompound, CppElsewhere, CppForallStmt, CppFor, CppGoto, CppIf,
-    CppLambda, CppVarDecl, CppWhereStmt, CppWhile,
+    CppCompound,
+    CppElsewhere,
+    CppFor,
+    CppForallStmt,
+    CppGoto,
+    CppIf,
+    CppLambda,
+    CppVarDecl,
+    CppWhereStmt,
+    CppWhile,
 )
-from src.cpp_ir.analysis import body_has_goto_to  # noqa: E402
-from src.hir.nodes import (  # noqa: E402
-    HirCase, HirElsewhere, HirGoto, HirSelectCase, HirWhere,
+from src.hir.source_model import (  # noqa: E402
+    SOURCE_CONSTRUCT_BODY_FIELDS,
+    SourceSyntaxClass,
+    iter_source_nested_stmt_ids,
 )
-from src.lowering.entry_hir import _hir_scan_goto_targets  # noqa: E402
+from src.passes.infrastructure import PassContext  # noqa: E402
+from src.passes.pipeline_def import create_full_pipeline  # noqa: E402
+from src.steps.step2_preproc import _build_preproc_file_record  # noqa: E402
+from src.steps.step3_parse import _parse_file_worker, parse_file_to_source_program  # noqa: E402
 
 
 def _int_var(name: str) -> CppVarDecl:
@@ -53,16 +51,17 @@ def _int_var(name: str) -> CppVarDecl:
 
 def test_goto_in_a_where_body_is_seen():
     """The audit's F-6 reproduction, at the unit level."""
-    assert body_has_goto_to([CppWhereStmt(body=[CppGoto(label=30)],
-                                          elsewhere=[])], 30) is True, (
-        "a GOTO in a WHERE body is invisible, so the DO terminal label is "
-        "stripped and the emitted C++ fails to compile")
+    assert body_has_goto_to(
+        [CppWhereStmt(body=[CppGoto(label=30)], elsewhere=[])],
+        30,
+    ) is True
 
 
 def test_goto_in_an_elsewhere_branch_is_seen():
     assert body_has_goto_to(
         [CppWhereStmt(body=[], elsewhere=[CppElsewhere(body=[CppGoto(label=31)])])],
-        31) is True
+        31,
+    ) is True
 
 
 def test_goto_in_a_forall_is_seen():
@@ -74,52 +73,158 @@ def test_goto_in_a_lambda_is_seen():
 
 
 def test_the_scanner_still_sees_the_shapes_it_always_did():
-    """Controls — these must keep working (they are what the hand-written
-    list did cover)."""
     assert body_has_goto_to([CppGoto(label=1)], 1) is True
     assert body_has_goto_to([CppCompound(stmts=[CppGoto(label=2)])], 2) is True
     assert body_has_goto_to([CppFor(body=[CppGoto(label=3)])], 3) is True
     assert body_has_goto_to([CppWhile(body=[CppGoto(label=4)])], 4) is True
-    assert body_has_goto_to(
-        [CppIf(then_body=[], else_body=[CppGoto(label=5)])], 5) is True
+    assert body_has_goto_to([CppIf(then_body=[], else_body=[CppGoto(label=5)])], 5) is True
 
 
 def test_the_scanner_does_not_invent_a_goto():
     assert body_has_goto_to(
-        [CppWhereStmt(body=[_int_var("x")], elsewhere=[])], 99) is False
+        [CppWhereStmt(body=[_int_var("x")], elsewhere=[])],
+        99,
+    ) is False
     assert body_has_goto_to([_int_var("y")], 99) is False
 
 
-# ── the HIR walker (_hir_scan_goto_targets) ──────────────────────────────
+# ── Path A SourceProgram walker & lowering ───────────────────────────────
 
-def test_select_case_default_goto_target_is_collected():
-    """A GOTO inside CASE DEFAULT is a target the ENTRY/main continuation
-    must keep; missing it drops the label definition from the emitted C++."""
-    stmt = HirSelectCase(
-        cases=[HirCase(body=[])],
-        default_body=[HirGoto(target_label=30)])
-    targets: set = set()
-    _hir_scan_goto_targets([stmt], targets)
-    assert 30 in targets, (
-        "a GOTO in a SELECT CASE DEFAULT block is not collected, so the "
-        "label it targets is not kept (round-24 audit, F-6)")
+def _nested_goto_targets(src_text: str, tmp_path: Path, fname: str) -> set[int]:
+    p = tmp_path / fname
+    p.write_text(src_text, encoding="utf-8")
+    prog = parse_file_to_source_program(str(p), [str(tmp_path)], "gfortran")
+    node_map = {n.node_id: n for n in prog.nodes}
+    targets: set[int] = set()
+
+    def _walk_item(item) -> None:
+        for nid in iter_source_nested_stmt_ids(item, node_map.get):
+            nd = node_map[nid]
+            if nd.syntax_class is SourceSyntaxClass.GOTO:
+                for gfld in nd.fields:
+                    if gfld.field_key == ("target_label",) and gfld.items:
+                        val = getattr(gfld.items[0], "value", None)
+                        if isinstance(val, int):
+                            targets.add(val)
+            tag = str(nd.node_id.structural_path[1]) if len(nd.node_id.structural_path) > 1 else ""
+            if tag == "WhereConstruct":
+                for fname_w in SOURCE_CONSTRUCT_BODY_FIELDS[tag]:
+                    for wf in nd.fields:
+                        if wf.field_key == (fname_w,):
+                            for witem in wf.items:
+                                _walk_item(witem)
+
+    for root_item in prog.files[0].root_items:
+        unit = node_map[root_item.node_id]
+        for fld in unit.fields:
+            if fld.field_key == ("body",):
+                for body_item in fld.items:
+                    _walk_item(body_item)
+    return targets
 
 
-def test_where_elsewhere_goto_target_is_collected():
-    stmt = HirWhere(mask=None, body=[],
-                    elsewhere=[HirElsewhere(body=[HirGoto(target_label=31)])])
-    targets: set = set()
-    _hir_scan_goto_targets([stmt], targets)
-    assert 31 in targets
+def _lower_cpp(src_text: str, tmp_path: Path, fname: str) -> str:
+    p = tmp_path / fname
+    p.write_text(src_text, encoding="utf-8")
+    pre = _build_preproc_file_record(
+        {"id": p.stem, "path": str(p), "flags": {}},
+        [str(tmp_path)],
+        "gfortran",
+    )
+    parsed = _parse_file_worker(pre)
+    assert parsed["status"] == "ok", parsed.get("errors")
+    ctx = PassContext.from_config(
+        {
+            "int_width": 4,
+            "real_width": 4,
+            "name_suffix": "_",
+            "fortran_compiler": "gfortran",
+            "saveall": False,
+        }
+    )
+    res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    return ctx._emitted[str(p)]["cpp"]
 
 
-def test_the_targets_that_always_worked_still_are():
-    """Controls: a plain GOTO, an IF branch, a CASE branch."""
-    for stmt, want in (
-            (HirGoto(target_label=1), 1),
-            (HirWhere(mask=None, body=[HirGoto(target_label=2)], elsewhere=[]), 2),
-            (HirSelectCase(cases=[HirCase(body=[HirGoto(target_label=3)])],
-                           default_body=[]), 3)):
-        targets: set = set()
-        _hir_scan_goto_targets([stmt], targets)
-        assert want in targets, f"lost the label {want} from {type(stmt).__name__}"
+def test_select_case_default_goto_target_is_collected(tmp_path: Path):
+    """A GOTO inside CASE DEFAULT is walked via SOURCE_CONSTRUCT_BODY_FIELDS and lowered with its label."""
+    assert "default_body" in SOURCE_CONSTRUCT_BODY_FIELDS["SelectCase"]
+    src = """\
+program p
+  implicit none
+  integer :: i, k
+  k = 2
+  do 30 i = 1, 3
+    select case (i)
+    case (1)
+      k = k + 1
+    case default
+      goto 30
+    end select
+    k = k + 10
+30 continue
+  print *, k
+end program p
+"""
+    assert 30 in _nested_goto_targets(src, tmp_path, "sel_goto.f90")
+    cpp = _lower_cpp(src, tmp_path, "sel_goto_l.f90")
+    assert "goto label_30;" in cpp
+    assert "label_30:" in cpp
+
+
+def test_where_elsewhere_goto_target_is_collected(tmp_path: Path):
+    """A GOTO inside WHERE/ELSEWHERE is walked via iter_source_nested_stmt_ids."""
+    assert "elsewhere_body" in SOURCE_CONSTRUCT_BODY_FIELDS["WhereConstruct"]
+    src = """\
+program p
+  implicit none
+  integer :: a(3), b(3), i
+  a = (/ 1, -2, 3 /)
+  b = 0
+  do 31 i = 1, 2
+    where (a > 0)
+      b = 1
+    elsewhere (a <= 0)
+      goto 31
+    end where
+    b = 2
+31 continue
+  print *, b
+end program p
+"""
+    assert 31 in _nested_goto_targets(src, tmp_path, "where_goto.f90")
+    cpp = _lower_cpp(src, tmp_path, "where_goto_l.f90")
+    assert "goto label_31;" in cpp
+    assert "label_31:" in cpp
+
+
+def test_the_targets_that_always_worked_still_are(tmp_path: Path):
+    """Controls: plain GOTO, IF/ELSEIF/ELSE, WHERE body, and CASE branch."""
+    src = """\
+subroutine s(n)
+  implicit none
+  integer :: n, a(2), b(2)
+  a = 1
+  if (n < 0) then
+    goto 1
+  elseif (n == 0) then
+    goto 2
+  else
+    select case (n)
+    case (1)
+      goto 3
+    end select
+  end if
+  where (a > 0)
+    b = 1
+  elsewhere
+    b = 2
+  end where
+1 continue
+2 continue
+3 continue
+end subroutine s
+"""
+    targets = _nested_goto_targets(src, tmp_path, "ctrl_goto.f90")
+    assert {1, 2, 3} <= targets

@@ -23,6 +23,34 @@ F2C_REAL_CTOR = "f2c_r{w}"      # TEMPLATE: see F2C_INTEGER_CTOR
 F2C_DOUBLE_CTOR = "f2c_r8"       # DOUBLE PRECISION is 8 bytes in every config
 F2C_LOGICAL_CTOR = "f2c_l{w}"   # TEMPLATE: see F2C_INTEGER_CTOR
 F2C_PTR_INT = "f2c_ptr_int"  # intptr_t (Cray ptr / LOC)
+ARRAY_AGGREGATE_PREFIXES = ("f2c::array<", "f2c::arr<")
+MODULE_NAMESPACE_PREFIX = "f2c_mod"
+
+
+def module_namespace_name(safe_mod_name: str) -> str:
+    """Return the C++ namespace name for exported variables of a Fortran module."""
+    return f"{MODULE_NAMESPACE_PREFIX}::{safe_mod_name}"
+
+
+_COMMON_SCALAR_LAYOUT: dict[str, tuple[int, int]] = {
+    "f2c_i1": (1, 1),
+    "f2c_l1": (1, 1),
+    "f2c_i2": (2, 2),
+    "f2c_l2": (2, 2),
+    "f2c_i4": (4, 4),
+    "f2c_r4": (4, 4),
+    "f2c_l4": (4, 4),
+    "f2c_i8": (8, 8),
+    "f2c_r8": (8, 8),
+    "f2c_l8": (8, 8),
+    "f2c_c8": (8, 4),
+    "f2c_c16": (16, 8),
+}
+
+
+def common_scalar_layout(type_name: str) -> tuple[int, int] | None:
+    """Return ``(byte_size, natural_align)`` for a scalar C++ ABI type name, or None."""
+    return _COMMON_SCALAR_LAYOUT.get(type_name)
 
 
 def int_cast_type_name(width: int) -> str:
@@ -98,6 +126,11 @@ def default_logical_type_name(int_width: int) -> str:
     return f"f2c_l{int_width}"
 
 
+def array_extent_type_name(spec: str) -> str:
+    """C++ marker for compile-time array extents followed by lower bounds."""
+    return f"f2c::ext<{spec}>"
+
+
 def farrs_view_type_name(elem_name: str, spec: str) -> str:
     """C++ name for a statically-shaped NON-OWNING array view.
 
@@ -109,7 +142,7 @@ def farrs_view_type_name(elem_name: str, spec: str) -> str:
     """
     parts = [p.strip() for p in spec.split(",") if p.strip()]
     rank = len(parts) // 2
-    return f"f2c::array<{elem_name}, {rank}, f2c::ext<{spec}>>"
+    return f"f2c::array<{elem_name}, {rank}, {array_extent_type_name(spec)}>"
 
 
 def farrs_type_name(elem_name: str, spec: str) -> str:
@@ -129,7 +162,7 @@ def farrs_type_name(elem_name: str, spec: str) -> str:
     """
     parts = [p.strip() for p in spec.split(",") if p.strip()]
     rank = len(parts) // 2
-    return f"f2c::array<{elem_name}, {rank}, f2c::ext<{spec}>, f2c::own>"
+    return f"f2c::array<{elem_name}, {rank}, {array_extent_type_name(spec)}, f2c::own>"
 
 
 def char_array_elems_fn_name() -> str:
@@ -398,6 +431,31 @@ def elem_stride_of_fn_name(dim: Optional[int] = None) -> str:
     (铁律 2).
     """
     return "f2c::elem_stride_of"
+
+
+def elem_ptr_of_fn_name() -> str:
+    """Runtime adapter for the first element of an array association."""
+    return "f2c::elem_ptr_of"
+
+
+def elem_extent_of_fn_name() -> str:
+    """Runtime adapter for a section's retained dimension extent."""
+    return "f2c::elem_extent_of"
+
+
+def char_array_pack_type_name() -> str:
+    """Call-scoped contiguous byte storage for CHARACTER array actuals."""
+    return "f2c::char_array_pack"
+
+
+def copy_array_value_fn_name(rank: int) -> str:
+    """Runtime value materializer for a rank-specific array actual."""
+    return f"f2c::copy_array_value<{rank}>"
+
+
+def value_of_fn_name() -> str:
+    """Runtime adapter that materializes a non-definable value."""
+    return "f2c::value_of"
 
 
 def null_descriptor_slot_fn_name() -> str:
@@ -720,6 +778,11 @@ def poly_assign_fn_name() -> str:
     return "f2c::poly_assign"
 
 
+def poly_array_type_name(rank: int, elem_type: str = "") -> str:
+    """C++ descriptor type spelling for ``CLASS(*)`` / ``CLASS(T)`` arrays."""
+    return f"f2c::poly_array<{rank}, {elem_type}>" if elem_type else f"f2c::poly_array<{rank}>"
+
+
 def poly_array_view_fn_name() -> str:
     """A NON-OWNING ``class(*)`` array descriptor over an actual's storage.
 
@@ -728,6 +791,21 @@ def poly_array_view_fn_name() -> str:
     rather than at a copy; ``f2c::poly_array_view`` is that builder.
     """
     return "f2c::poly_array_view"
+
+
+def poly_array_shaped_fn_name() -> str:
+    """Re-shape a ``poly_array`` with an explicit-shape dummy's extents/bounds."""
+    return "f2c::poly_array_shaped"
+
+
+def poly_finalize_fn_name() -> str:
+    """Dynamic-type F2018 finalization dispatcher for polymorphic descriptors."""
+    return "f2c::poly_finalize"
+
+
+def poly_reset_default_fn_name() -> str:
+    """Dynamic-type F2018 default-initialization reset for INTENT(OUT) polymorphic dummies."""
+    return "f2c::poly_reset_default"
 
 
 def proc_address_fn_name() -> str:
@@ -804,3 +882,23 @@ def hoisted_param_name(unit_name: str, name: str) -> str:
     through ``F2C_ABI_MODULE``.
     """
     return f"_f2c_pconst_{unit_name}_{name}"
+
+
+def is_internal_temp_name(name: str) -> bool:
+    """Return True if *name* uses the internal ``_f2c_`` ABI temporary prefix."""
+    return name.startswith("_f2c_")
+
+
+def raw_byte_buffer_type_name(byte_count: int) -> str:
+    """Return the C++ ``std::array<char, N>`` type spelling for raw storage buffers."""
+    return f"std::array<char, {max(1, byte_count)}>"
+
+
+def make_char_out_slot_fn_name() -> str:
+    """Return the C++ helper wrapping a present CHARACTER output actual for intrinsic subroutines."""
+    return "f2c::make_char_out_slot"
+
+
+def absent_char_out_fn_name() -> str:
+    """Return the C++ helper representing an absent CHARACTER output actual for intrinsic subroutines."""
+    return "f2c::absent_char_out"

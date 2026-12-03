@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import shlex
+import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -290,3 +291,43 @@ def compile_command_map(path: Path, *,
     return {str(c.file): c.flags
             for c in parse_compile_commands(path, tree_root=tree_root,
                                             corpus_root=corpus_root)}
+
+
+def compile_command_maps(
+    path: Path, *, tree_root: Path | str | None = None,
+    corpus_root: Path | str | None = None,
+) -> tuple[dict[str, FileCompileFlags], dict[str, tuple[dict[str, object], ...]]]:
+    """Read per-file legacy flags and every declared macro candidate set.
+
+    The flag map retains its historical one-entry-per-file behavior for the
+    legacy pipeline. The candidate map is separate source input: it preserves
+    every distinct macro operation set declared for that source file and
+    never selects the current compile command as the source variant.
+    """
+    commands = parse_compile_commands(
+        path, tree_root=tree_root, corpus_root=corpus_root)
+    source_digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    flags_by_path: dict[str, FileCompileFlags] = {}
+    candidate_ops: dict[str, set[tuple[str, tuple[str, ...]]]] = {}
+    for command in commands:
+        file_key = str(command.file)
+        flags_by_path[file_key] = command.flags
+        candidate_ops.setdefault(file_key, set()).add(
+            (command.flags.compiler, tuple(command.flags.defines)))
+    candidates_by_path: dict[str, tuple[dict[str, object], ...]] = {}
+    for file_key, operation_sets in candidate_ops.items():
+        records: list[dict[str, object]] = []
+        for compiler, operations in sorted(operation_sets):
+            digest = hashlib.sha256(repr((file_key, compiler, operations)).encode(
+                "utf-8")).hexdigest()
+            records.append({
+                "candidate_set_id": digest,
+                "compiler": compiler,
+                "operations": operations,
+                "candidate_source_kind": "compile_commands",
+                "candidate_source_path": str(path.resolve()),
+                "candidate_source_digest": source_digest,
+                "candidate_universe_complete": False,
+            })
+        candidates_by_path[file_key] = tuple(records)
+    return flags_by_path, candidates_by_path

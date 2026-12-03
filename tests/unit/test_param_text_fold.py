@@ -1,120 +1,137 @@
-"""Unit tests for the PARAMETER-reference fold applied to file-scope text.
+"""Unit tests for PARAMETER folding and string-literal preservation in Path A.
 
-A file-scope object's initializer and shape are evaluated outside any program
-unit, so neither may NAME a unit-scoped PARAMETER — Fortran folds the
-constant to its VALUE there (`DATA R /P/`, `COMMON /C/ A(N)`, `REAL B(N-1)`).
-
-The fold operates on RENDERED C++ text, so it must be blind to anything that
-is not code: a substitution inside a string literal corrupts program data.
-Regression: MYSTRAN's `WRITE(...,'...TYPE BUSH')` came out as
-`...TYPE BU(0.0)H` because `S` is also a PARAMETER name in that program.
+PARAMETER constants used in bounds, ``DATA``, and ``COMMON`` must fold cleanly
+via Path A without ever rewriting string literals (such as ``'TYPE BUSH'`` or
+``'B U S H'`` when ``S`` is also a PARAMETER).  Also pins constant-value
+folding rules (kind suffixes stripped from values, invalid ``.NOT.`` on
+integers rejected, negative integer power handled as integer arithmetic).
 """
 
-import pytest
+from __future__ import annotations
 
-from src.passes.lower_to_cppir import _fold_param_refs
+from pathlib import Path
+
+from src.passes.infrastructure import PassContext
+from src.passes.pipeline_def import create_full_pipeline
+from src.passes.solve_const import apply_unary_const
+from src.steps.step2_preproc import _build_preproc_file_record
+from src.steps.step3_parse import _parse_file_worker
+from src.type_mapping import fold_const_extent, nonneg_extent
 
 
-PV = {'s': '0.0', 'n': '6', 'k': '3', 'alpha': '2.5E0'}
+def _run_fortran(tmp_path: Path, code: str) -> tuple[PassContext, object, Path]:
+    src = tmp_path / "pfold.f90"
+    src.write_text(code, encoding="utf-8")
+    pre = _build_preproc_file_record(
+        {"id": "pfold", "path": str(src), "flags": {}},
+        [str(tmp_path)],
+        "gfortran",
+    )
+    parsed = _parse_file_worker(pre)
+    assert parsed["status"] == "ok", parsed.get("errors")
+    ctx = PassContext.from_config({
+        "int_width": 4,
+        "real_width": 4,
+        "name_suffix": "_",
+        "fortran_compiler": "gfortran",
+        "saveall": False,
+    })
+    res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
+    return ctx, res, src
 
 
-class TestFoldParamRefs:
-    def test_folds_a_bare_identifier(self):
-        assert _fold_param_refs("n", PV) == "(6)"
+def _param_values(ctx: PassContext) -> dict[str, object]:
+    bp = ctx.bound_program
+    assert bp is not None
+    out: dict[str, object] = {}
+    for ent in bp.entities:
+        cv = bp.constant_value(ent.entity_id)
+        if cv and cv.cases:
+            for np in bp.names_for(ent.entity_id):
+                out[np.emitted_name] = cv.cases[0].value
+    return out
 
-    def test_folds_inside_an_expression(self):
-        assert _fold_param_refs("n - 1", PV) == "(6) - 1"
 
-    def test_wraps_the_value_to_keep_precedence(self):
-        # `-A + B` with A folded to a negative constant must not re-associate.
-        assert _fold_param_refs("x + k", {'k': '-1'}) == "x + (-1)"
+class TestFoldParamRefsAndStrings:
+    def test_folds_bounds_data_and_common_without_corrupting_string_literals(self, tmp_path: Path) -> None:
+        code = (
+            "program p\n"
+            "  implicit none\n"
+            "  real, parameter :: s = 0.0\n"
+            "  integer, parameter :: n = 6, k = -1\n"
+            "  real :: a(n), b(n - 1), r\n"
+            "  common /c/ a\n"
+            "  data r /s/\n"
+            "  a(1) = 1.0\n"
+            "  b(1) = r\n"
+            "  write(*, *) 'TYPE BUSH'\n"
+            "  write(*, *) 'B U S H'\n"
+            "  write(*, *) 'say \"n\" now'\n"
+            "  write(*, *) k + 4\n"
+            "end program p\n"
+        )
+        ctx, res, src = _run_fortran(tmp_path, code)
+        assert res.ok, [d.message for d in res.diagnostics.errors()]
+        cpp = ctx._emitted[str(src)]["cpp"]
+        assert '"TYPE BUSH"' in cpp
+        assert '"B U S H"' in cpp
+        assert '"say \\"n\\" now"' in cpp
+        assert "f2c::array<f2c_r4, 1, f2c::ext<5, 1>, f2c::own> b;" in cpp
+        assert "char c_[24];" in cpp
+        assert "r = 0.0f;" in cpp
 
-    def test_leaves_a_longer_identifier_alone(self):
-        # A word-boundary match: `n` must not rewrite `ncols`.
-        assert _fold_param_refs("ncols", PV) == "ncols"
-
-    def test_leaves_an_unknown_identifier_alone(self):
-        assert _fold_param_refs("other", PV) == "other"
-
-    # ── The regression this module exists for ──
-
-    def test_does_not_touch_a_double_quoted_string_literal(self):
-        assert _fold_param_refs('"TYPE BUSH"', PV) == '"TYPE BUSH"'
-
-    def test_does_not_touch_a_single_quoted_string_literal(self):
-        assert _fold_param_refs("'TYPE BUSH'", PV) == "'TYPE BUSH'"
-
-    def test_does_not_touch_a_letter_separated_literal(self):
-        # The MYSTRAN form: letters separated by spaces, so `S` IS a whole
-        # word and a naive word-boundary substitution rewrites it —
-        #   Got:      ...T Y P E   B U (0.0) H
-        #   Expected: ...T Y P E   B U S H
-        assert _fold_param_refs('"B U S H"', PV) == '"B U S H"'
-
-    def test_folds_code_but_not_a_literal_in_the_same_text(self):
-        assert _fold_param_refs('f2c::write(6), "BUSH", k', PV) \
-            == 'f2c::write(6), "BUSH", (3)'
-
-    def test_does_not_touch_an_escaped_quote_inside_a_literal(self):
-        assert _fold_param_refs(r'"a\"b s"', PV) == r'"a\"b s"'
-
-    def test_does_not_touch_a_comment(self):
-        assert _fold_param_refs("k; // uses s here", PV) == "(3); // uses s here"
-
-    def test_handles_a_literal_containing_the_other_quote_kind(self):
-        assert _fold_param_refs("'say \"n\" now'", PV) == "'say \"n\" now'"
+    def test_fold_const_extent_and_nonneg_extent(self) -> None:
+        assert fold_const_extent("6") == "6"
+        assert fold_const_extent("6 - 1") == "5"
+        assert nonneg_extent("-3") == "0"
+        assert fold_const_extent("ncols") == "ncols"
 
 
 class TestConstantValueChannel:
-    """The fold's VALUE channel: what a constant equals, not what it renders to.
+    def test_an_integer_kind_suffix_is_not_part_of_the_value(self, tmp_path: Path) -> None:
+        ctx, res, _ = _run_fortran(
+            tmp_path,
+            "program p\n"
+            "  implicit none\n"
+            "  integer(8), parameter :: val = 2_8 + 1\n"
+            "  print *, val\n"
+            "end program p\n",
+        )
+        assert res.ok, [d.message for d in res.diagnostics.errors()]
+        assert _param_values(ctx)["val"] == 3
 
-    ``_resolve_binary`` used to answer "what does this operand equal" by
-    parsing "what does this operand render to" — ``int(lv)`` on rendered text
-    — which works only while the two coincide.  An operand that renders as a
-    CALL (``f2c::model_minexponent(0.)``) made every operator above it
-    unresolvable, so the initializer rendered empty and the whole PARAMETER
-    was dropped (half of LAPACK's BLAS).  ``_value_of`` is the separate
-    channel, and these pin the cases where a value must NOT be read off the
-    text.
-    """
+    def test_a_real_kind_suffix_is_not_part_of_the_value(self, tmp_path: Path) -> None:
+        ctx, res, _ = _run_fortran(
+            tmp_path,
+            "program p\n"
+            "  implicit none\n"
+            "  real(8), parameter :: val = 0.5_8 * 1\n"
+            "  print *, val\n"
+            "end program p\n",
+        )
+        assert res.ok, [d.message for d in res.diagnostics.errors()]
+        assert _param_values(ctx)["val"] == 0.5
 
-    def test_an_integer_kind_suffix_is_not_part_of_the_value(self):
-        # ``2_8`` is the integer 2 with kind 8, so ``2_8 + 1`` is 3.  Read as
-        # text it parses as 28, folding the expression to 29 — a silently
-        # wrong constant, which is worse than the unresolved one the
-        # text-parsing fold used to return here.
-        from src.param_expr import resolve_hir_param_expr
-        from src.hir.nodes import HirLiteral, HirBinaryOp
-        two_8 = HirLiteral(lit_type='INTEGER', value='2_8')
-        one = HirLiteral(lit_type='INTEGER', value='1')
-        assert resolve_hir_param_expr(HirBinaryOp(op='+', left=two_8,
-                                                  right=one)) == '3'
+    def test_a_not_operator_on_integer_does_not_fold_to_its_operand(self, tmp_path: Path) -> None:
+        assert apply_unary_const(".NOT.", 1) is None
+        _ctx, res, _ = _run_fortran(
+            tmp_path,
+            "program p\n"
+            "  implicit none\n"
+            "  logical, parameter :: bad = .not. 1\n"
+            "end program p\n",
+        )
+        assert not res.ok
 
-    def test_a_real_kind_suffix_is_not_part_of_the_value(self):
-        from src.param_expr import resolve_hir_param_expr
-        from src.hir.nodes import HirLiteral, HirBinaryOp
-        half = HirLiteral(lit_type='REAL', value='0.5_8')
-        one = HirLiteral(lit_type='INTEGER', value='1')
-        assert resolve_hir_param_expr(HirBinaryOp(op='*', left=half,
-                                                  right=one)) == '0.5'
-
-    def test_a_not_operator_does_not_fold_to_its_operand(self):
-        # `.NOT.` shares the unary node with the sign operators, and its
-        # result is a logical — answering the operand's value would be
-        # silently wrong rather than merely unresolved.
-        from src.param_expr import resolve_hir_param_expr
-        from src.hir.nodes import HirLiteral, HirUnaryOp
-        one = HirLiteral(lit_type='INTEGER', value='1')
-        assert resolve_hir_param_expr(
-            HirUnaryOp(op='.NOT.', operand=one)) is None
-
-    def test_an_exact_negative_integer_power_is_left_unresolved(self):
-        # INTEGER ** negative INTEGER is integer arithmetic whose value this
-        # fold does not model; it must stay unresolved rather than answer the
-        # float the source never asked for.
-        from src.param_expr import resolve_hir_param_expr
-        from src.hir.nodes import HirLiteral, HirBinaryOp
-        two = HirLiteral(lit_type='INTEGER', value='2')
-        minus_one = HirLiteral(lit_type='INTEGER', value='-1')
-        assert resolve_hir_param_expr(
-            HirBinaryOp(op='**', left=two, right=minus_one)) is None
+    def test_an_integer_negative_power_stays_integer_zero(self, tmp_path: Path) -> None:
+        ctx, res, _ = _run_fortran(
+            tmp_path,
+            "program p\n"
+            "  implicit none\n"
+            "  integer, parameter :: pval = 2 ** (-1)\n"
+            "  print *, pval\n"
+            "end program p\n",
+        )
+        assert res.ok, [d.message for d in res.diagnostics.errors()]
+        assert _param_values(ctx)["pval"] == 0
+        assert isinstance(_param_values(ctx)["pval"], int)

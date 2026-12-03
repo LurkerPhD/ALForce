@@ -1,0 +1,165 @@
+"""Unit tests for OpenMP directive reattachment across preprocessor choices."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from src.cpp_ir.emitter import emit_translation_unit
+from src.cpp_ir.expressions import CppBinaryOp, CppLiteral, CppVariableRef
+from src.cpp_ir.nodes import (
+    CppExprStmt,
+    CppFor,
+    CppFunction,
+    CppOmpDirective,
+    CppPreprocessorArm,
+    CppPreprocessorChoice,
+    CppTranslationUnit,
+    CppVarDecl,
+    CppExternBlock,
+)
+from src.cpp_ir.cpp_types import CppFundamentalType
+from src.lowering.bound_omp import reattach_pending_omp_directives
+from tests.unit.test_bound_pipeline_gate import _run_bound_pipeline
+
+
+def test_openmp_guard_choice_unwrapped_before_loop(tmp_path: Path) -> None:
+    """#if defined(_OPENMP) around OpenMP directives unwraps onto the following loop."""
+    src = tmp_path / "sb.F"
+    src.write_text(
+        """\
+      SUBROUTINE SB(N)
+      INTEGER N, I, S
+      S = 0
+#if defined(_OPENMP)
+!$OMP PARALLEL
+!$OMP MASTER
+#endif
+      DO 10 I = 1, N
+      S = S + I
+   10 CONTINUE
+#if defined(_OPENMP)
+!$OMP END MASTER
+!$OMP END PARALLEL
+#endif
+      WRITE (6, *) S
+      END
+""",
+        encoding="utf-8",
+    )
+    ctx, res, _ = _run_bound_pipeline(src, fail_fast=False)
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    lines = ctx._emitted[str(src)]["cpp"].splitlines()
+    pragmas = [i for i, ln in enumerate(lines) if ln.startswith("#pragma omp")]
+    assert len(pragmas) == 2
+    assert pragmas[1] == pragmas[0] + 1
+    assert lines[pragmas[1] + 1].lstrip().startswith("for (")
+
+
+def test_custom_macro_omp_choice_moves_past_loop_prelude() -> None:
+    """Custom macro choice wrapping OMP pragmas moves past _do_* decl/init onto the loop."""
+    choice = CppPreprocessorChoice(
+        arms=[
+            CppPreprocessorArm("#ifdef USE_MY_OMP", [CppOmpDirective(payload="parallel do", mapped=True)]),
+            CppPreprocessorArm("#else", []),
+        ],
+        end_directive="#endif",
+    )
+    decl = CppVarDecl(name="_do_end_1", type=CppFundamentalType("f2c_i4", 4))
+    assign = CppExprStmt(
+        expr_obj=CppBinaryOp(
+            left=CppVariableRef(name="_do_end_1"),
+            op=" = ",
+            right=CppVariableRef(name="n"),
+        )
+    )
+    loop = CppFor(
+        init="i = 1",
+        cond_obj=CppBinaryOp(
+            left=CppVariableRef(name="i"),
+            op=" <= ",
+            right=CppVariableRef(name="_do_end_1"),
+        ),
+        incr="++i",
+        body=[CppExprStmt(expr_obj=CppLiteral(value="0"))],
+    )
+    reattached = reattach_pending_omp_directives([choice, decl, assign, loop])
+    assert isinstance(reattached[0], CppVarDecl)
+    assert isinstance(reattached[1], CppExprStmt)
+    assert isinstance(reattached[2], CppPreprocessorChoice)
+    assert isinstance(reattached[3], CppFor)
+    tu = CppTranslationUnit(
+        extern_c_blocks=[
+            CppExternBlock(functions=[CppFunction(name="f", body=reattached)])
+        ]
+    )
+    cpp = emit_translation_unit(tu)
+    assert "#ifdef USE_MY_OMP" in cpp
+    assert "#pragma omp parallel do" in cpp
+
+
+def test_critical_block_wraps_multiple_statements_in_compound(tmp_path: Path) -> None:
+    """!$omp critical(name) ... !$omp end critical(name) wraps all enclosed statements in braces."""
+    src = tmp_path / "crit.F90"
+    src.write_text(
+        """\
+module crit_mod
+  implicit none
+contains
+  subroutine push_item(a, b, flag)
+    integer, intent(inout) :: a, b
+    logical, intent(in) :: flag
+    !$omp critical(my_crit)
+    a = a + 1
+    if (flag) then
+      b = b + 2
+    else
+      b = b + 3
+    end if
+    !$omp end critical(my_crit)
+  end subroutine push_item
+end module crit_mod
+""",
+        encoding="utf-8",
+    )
+    ctx, res, _ = _run_bound_pipeline(src, fail_fast=False)
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    cpp = ctx._emitted[str(src)]["cpp"]
+    assert "#pragma omp critical(my_crit)\n    {" in cpp
+    assert "a = a + 1;" in cpp
+    assert "b = b + 2;" in cpp
+    assert "b = b + 3;" in cpp
+
+
+def test_nested_parallel_and_critical_blocks_wrap_cleanly(tmp_path: Path) -> None:
+    """Nested !$omp parallel ... !$omp critical ... !$omp end critical ... !$omp end parallel wraps both."""
+    src = tmp_path / "nest.F90"
+    src.write_text(
+        """\
+module nest_mod
+  implicit none
+contains
+  subroutine work(a, b)
+    integer, intent(inout) :: a, b
+    !$omp parallel default(none) shared(a, b)
+    a = a + 1
+    !$omp critical
+    b = b + 1
+    a = a + 2
+    !$omp end critical
+    !$omp end parallel
+  end subroutine work
+end module nest_mod
+""",
+        encoding="utf-8",
+    )
+    ctx, res, _ = _run_bound_pipeline(src, fail_fast=False)
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    cpp = ctx._emitted[str(src)]["cpp"]
+    assert "#pragma omp parallel" in cpp
+    assert "#pragma omp critical" in cpp
+    # Outer parallel wraps a = a + 1 and the inner critical compound
+    lines = cpp.splitlines()
+    par_idx = next(i for i, ln in enumerate(lines) if ln.startswith("#pragma omp parallel"))
+    assert lines[par_idx + 1].strip() == "{"
+    crit_idx = next(i for i, ln in enumerate(lines) if ln.startswith("#pragma omp critical"))
+    assert lines[crit_idx + 1].strip() == "{"

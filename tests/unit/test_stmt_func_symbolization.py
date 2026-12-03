@@ -1,77 +1,90 @@
-"""Unit tests for statement-function symbolization.
+"""Unit tests for statement-function symbolization in Path A."""
 
-Covers audit finding #3: statement functions must be symbolized (a name
-category + dummy-argument list on the symbol) rather than only recorded in
-a sidecar set.
-"""
+from __future__ import annotations
 
+from pathlib import Path
+
+from src.hir.semantic_plans import StatementFunctionPlan
 from src.passes.infrastructure import PassContext
-from src.passes.stmt_func_detect import StatementFunctionPass
-from src.hir.nodes import (
-    HirUnit, HirUnitKind, HirAssignment, HirArrayRef, HirVariable,
-    HirLiteral,
-)
+from src.passes.pipeline_def import create_full_pipeline
+from src.steps.step2_preproc import _build_preproc_file_record
+from src.steps.step3_parse import _parse_file_worker
 
 
-def _make_ctx_with_stmt_func(unit_name="p", stmt_name="f",
-                             dummy_names=("x",)):
-    target = HirArrayRef(
-        name=stmt_name,
-        indices=[HirVariable(name=n) for n in dummy_names])
-    stmt = HirAssignment(target=target, value=HirLiteral(value=1))
-    hu = HirUnit(kind=HirUnitKind.PROGRAM, name=unit_name, body=[stmt])
-    ctx = PassContext()
-    ctx.hir_units = [hu]
-    # Mirror the real pipeline: SymbolCollectorPass enters a unit scope
-    # before StatementFunctionPass runs.
-    ctx.global_symbols.enter_scope(unit_name)
-    return ctx
+def _run_code(tmp_path: Path, code: str) -> tuple[PassContext, Path]:
+    src = tmp_path / "sf.f90"
+    src.write_text(code, encoding="utf-8")
+    pre = _build_preproc_file_record(
+        {"id": "sf", "path": str(src), "flags": {}},
+        [str(tmp_path)],
+        "gfortran",
+    )
+    parsed = _parse_file_worker(pre)
+    assert parsed["status"] == "ok", parsed.get("errors")
+    ctx = PassContext.from_config({
+        "int_width": 4,
+        "real_width": 4,
+        "name_suffix": "_",
+        "fortran_compiler": "gfortran",
+        "saveall": False,
+    })
+    res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
+    assert res.ok, [(d.code, d.message) for d in res.diagnostics.errors()]
+    return ctx, src
 
 
 class TestStmtFuncSymbolization:
-    def test_name_marked_as_stmt_func(self):
-        ctx = _make_ctx_with_stmt_func()
-        StatementFunctionPass().run(ctx, {})
-        gs = ctx.global_symbols
-        gs.set_current_unit("p")
-        sym = gs.lookup_current("f")
-        assert sym is not None
-        assert sym.is_stmt_func is True
-        gs.set_current_unit(None)
+    def test_name_marked_as_stmt_func(self, tmp_path: Path) -> None:
+        ctx, src = _run_code(
+            tmp_path,
+            "program p\n"
+            "  integer :: f, x\n"
+            "  f(x) = 1\n"
+            "  print *, f(2)\n"
+            "end program p\n",
+        )
+        bp = ctx.bound_program
+        assert bp is not None
+        sf_plans = [
+            plan for _pid, plan in bp.operations
+            if isinstance(plan, StatementFunctionPlan)
+        ]
+        assert len(sf_plans) == 1
+        assert bp.names_for(sf_plans[0].entity)[0].emitted_name == "f"
+        assert "auto f = [&]" in ctx._emitted[str(src)]["cpp"]
 
-    def test_dummy_params_recorded(self):
-        ctx = _make_ctx_with_stmt_func(dummy_names=("x", "y"))
-        StatementFunctionPass().run(ctx, {})
-        gs = ctx.global_symbols
-        gs.set_current_unit("p")
-        sym = gs.lookup_current("f")
-        assert sym.stmt_func_params == ["x", "y"]
-        gs.set_current_unit(None)
+    def test_dummy_params_recorded(self, tmp_path: Path) -> None:
+        ctx, _ = _run_code(
+            tmp_path,
+            "program p\n"
+            "  integer :: f, x, y\n"
+            "  f(x, y) = x + y\n"
+            "  print *, f(1, 2)\n"
+            "end program p\n",
+        )
+        bp = ctx.bound_program
+        assert bp is not None
+        sf_plans = [
+            plan for _pid, plan in bp.operations
+            if isinstance(plan, StatementFunctionPlan)
+        ]
+        assert len(sf_plans) == 1
+        assert len(sf_plans[0].dummy_entities) == 2
+        assert len(sf_plans[0].dummy_types) == 2
 
-    def test_sidecar_set_still_populated(self):
-        ctx = _make_ctx_with_stmt_func()
-        StatementFunctionPass().run(ctx, {})
-        gs = ctx.global_symbols
-        gs.set_current_unit("p")
-        sym = gs.lookup_current("f")
-        assert sym is not None and sym.is_stmt_func is True
-        gs.set_current_unit(None)
-
-    def test_array_target_not_marked(self):
-        # A known-array target must not be mis-detected as a statement function.
-        target = HirArrayRef(name="a", indices=[HirVariable(name="i")])
-        stmt = HirAssignment(target=target, value=HirLiteral(value=1))
-        hu = HirUnit(kind=HirUnitKind.PROGRAM, name="p", body=[stmt])
-        ctx = PassContext()
-        ctx.hir_units = [hu]
-        # Array-ness is per-unit: declare `a` in unit p's own scope.
-        ctx.global_symbols.enter_scope("p")
-        ctx.global_symbols.declare_current("a", type("A", (), {"is_array": True})())
-        ctx.global_symbols.set_current_unit(None)
-        StatementFunctionPass().run(ctx, {})
-        gs = ctx.global_symbols
-        gs.set_current_unit("p")
-        sym = gs.lookup_current("a")
-        assert sym is None or getattr(sym, 'is_stmt_func', False) is False
-        gs.set_current_unit(None)
-        assert stmt.is_stmt_func is False
+    def test_array_target_not_marked(self, tmp_path: Path) -> None:
+        ctx, _ = _run_code(
+            tmp_path,
+            "program p\n"
+            "  integer :: a(3), i\n"
+            "  i = 1\n"
+            "  a(i) = 1\n"
+            "end program p\n",
+        )
+        bp = ctx.bound_program
+        assert bp is not None
+        sf_plans = [
+            plan for _pid, plan in bp.operations
+            if isinstance(plan, StatementFunctionPlan)
+        ]
+        assert sf_plans == []

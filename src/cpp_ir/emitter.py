@@ -12,6 +12,10 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from src.cpp_ir.cpp_types import (
     CppType, CppArrayType,
+    CppFundamentalType,
+    CppNamedType,
+    CppPointerType,
+    CppTemplateType, KIND_CLASS_DESC, KIND_POLY,
     CppStringType, is_void_cpp_type,
     is_auto_cpp_type,
     is_scalar_descriptor_type,
@@ -24,7 +28,7 @@ from src.cpp_ir.nodes import (
     CppStructMember,
     CppFunction,
     CppGlobalVar,
-    CppStatement, CppCompound, CppVarDecl, CppExprStmt, CppReturn, CppParam,
+    CppStatement, CppCompound, CppPreprocessorChoice, CppVarDecl, CppExprStmt, CppUsingStmt, CppReturn, CppParam,
     CppPreprocDirective,
     CppOmpDirective,
     CppFor, CppIf, CppWhile, CppGoto, CppContinue, CppBreak, CppLabel, CppSwitch,
@@ -35,8 +39,14 @@ from src.cpp_ir.nodes import (
     CppWhereStmt, CppForallStmt, CppCommonBlock,
 )
 from src.cpp_ir.expressions import (CppLiteral, CppVariableRef, CppExpression,
-                                    CppArrayRef, CppFortranArrayRef)
-from src.abi.names import default_int_type_name
+                                    CppConditional,
+                                    CppArrayRef, CppFortranArrayRef, CppTemplateInstantiation)
+from src.abi.names import (
+    ARRAY_AGGREGATE_PREFIXES,
+    common_scalar_layout,
+    default_int_type_name,
+    module_namespace_name,
+)
 from src.abi.mangle import compiler_header_macros, safe_ident
 from src.abi.target import DEFAULT_TARGET
 from src.abi.calling import param_void_ptr_name, expand_void_params
@@ -214,6 +224,8 @@ def _is_scalar_aggregate_init(text: str) -> bool:
     or templated (``f2c::fstring<2>``) — never a call or an operator.
     """
     import re as _re
+    if text.startswith(ARRAY_AGGREGATE_PREFIXES):
+        return False
     m = _re.match(r'[A-Za-z_][A-Za-z0-9_:<>, *]*\{', text)
     if m is None or not text.endswith("}"):
         return False
@@ -293,6 +305,10 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int) -> None:
         elif stmt.init_expr is not None:
             _ie = stmt.init_expr.render(emit_type)
             _iv = _ie.strip()
+            if _is_poly_array_type(cpp_type) and _iv == "{}":
+                lines.append("    " * indent
+                             + f"{prefix}{cpp_type_str} {stmt.name} = {{}};{comment}")
+                return
             if len(cpp_type.extents) > 1 and _iv.startswith('{') \
                     and _iv.endswith('}'):
                 # A rank>=2 ``arr`` cannot take a flat element list: its
@@ -488,12 +504,24 @@ def _emit_scalar_var_decl(stmt: CppVarDecl, prefix: str, cpp_type_str: str,
         lines.append("    " * indent
                      + f"auto &{stmt.name} = {stmt.init_expr.render(emit_type)};{comment}")
         return
+    if (isinstance(cpp_type, CppReferenceType)
+            and is_auto_cpp_type(cpp_type.pointee_type)
+            and stmt.init_expr is not None):
+        ref_op = "&&" if cpp_type.is_rvalue else "&"
+        lines.append("    " * indent
+                     + f"auto {ref_op}{stmt.name} = {stmt.init_expr.render(emit_type)};{comment}")
+        return
     if stmt.init_expr is not None:
+        from src.cpp_ir.expressions import CppFunctionCall
         # Structural 铁律 6: the ``{0}`` brace-zero form renders from a
         # CppLiteral whose value is ``"{0}"`` (raw ``init="{0}"`` strings
         # auto-convert to CppLiteral in __post_init__).  Test the value
         # directly, never the rendered text.
-        if is_string and isinstance(stmt.init_expr, CppLiteral) \
+        if stmt.init_direct and isinstance(stmt.init_expr, CppTemplateInstantiation):
+            init = "(" + ", ".join(arg.render(emit_type) for arg in stmt.init_expr.ctor_args) + ")"
+        elif stmt.init_direct and isinstance(stmt.init_expr, CppFunctionCall):
+            init = "(" + ", ".join(arg.render(emit_type) for arg in stmt.init_expr.args) + ")"
+        elif is_string and isinstance(stmt.init_expr, CppLiteral) \
                 and stmt.init_expr.value == "{0}":
             init = ""  # CppStringType cannot be zero-initialized with {0}
         else:
@@ -673,6 +701,9 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int) -> None:
         return
 
     # ── External (file) WRITE ──
+    fmt_decl: List[str] = []
+    if stmt.fmt_expr is not None and stmt.fmt_expr_is_char and stmt.fmt_expr_is_array:
+        fmt_decl, fmt = _bind_format_expr(stmt.fmt_expr, fmt, is_char=True, is_array=True)
     chain = _write_chain_str(stmt, unit, fmt)
 
     item_renders = [_render_write_item(item, emit_type, stmt.unformatted,
@@ -687,16 +718,25 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int) -> None:
     # falls back to the full chain below, and the runtime overload re-verifies
     # internally (falls back on $ suppression, first write, unformatted, etc).
     if (_is_literal_direct_write(stmt) and not item_renders
-            and not stmt.err_label and not stmt.end_label):
+            and not stmt.err_label and not stmt.end_label and not fmt_decl):
         lines.append(ind + f"{_RN('write')}({unit}, {fmt}, f2c::literal);")
         return
 
-    if stmt.err_label or stmt.end_label:
-        _emit_write_label_handling(stmt, chain, item_renders, lines, ind)
-    elif item_renders:
-        lines.append(ind + f"{chain}, {', '.join(item_renders)};")
+    if fmt_decl:
+        lines.append(ind + "{")
+        for dl in fmt_decl:
+            lines.append(ind + "    " + dl)
+        inner_ind = ind + "    "
     else:
-        lines.append(ind + f"{chain};")
+        inner_ind = ind
+    if stmt.err_label or stmt.end_label:
+        _emit_write_label_handling(stmt, chain, item_renders, lines, inner_ind)
+    elif item_renders:
+        lines.append(inner_ind + f"{chain}, {', '.join(item_renders)};")
+    else:
+        lines.append(inner_ind + f"{chain};")
+    if fmt_decl:
+        lines.append(ind + "}")
 
 
 def _render_write_item(item: CppExpression, emit_type: Callable[[CppType], str],
@@ -761,6 +801,8 @@ def _bind_format_expr(fmt_expr: Optional[CppExpression], fmt: str,
     are passed through unchanged.
     """
     if fmt_expr is None or not fmt:
+        return [], fmt
+    if is_char and isinstance(fmt_expr, CppConditional):
         return [], fmt
     # A NUMERIC operand is a HOLLERITH format: a ``4HXXXX`` value stored in a
     # numeric object carries its characters in its own bytes (F2018 7.4.4 and
@@ -1239,6 +1281,11 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int) -> None:
         return
 
     # ── External (file) READ ──
+    decl: List[str] = []
+    if stmt.fmt_expr is not None:
+        decl, fmt = _bind_format_expr(stmt.fmt_expr, stmt.fmt_expr.render(emit_type),
+                                      is_char=stmt.fmt_expr_is_char,
+                                      is_array=stmt.fmt_expr_is_array)
     chain = _read_chain_str(stmt, unit, fmt)
 
     item_renders = [item.render(emit_type) for item in stmt.items if item is not None]
@@ -1251,11 +1298,10 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int) -> None:
         # enclosed statement.  Holding the builder in its own block makes
         # that happen at the right point; without it IOSTAT=/SIZE= were
         # written after the program had already tested them.
-        _emit_read_label_handling(stmt, chain, item_renders, lines, ind)
-    elif item_renders:
-        lines.append(ind + f"{chain}, {', '.join(item_renders)};")
+        _emit_read_label_handling(stmt, chain, item_renders, lines, ind, decl=decl)
     else:
-        lines.append(ind + f"{chain};")
+        body = [f"{chain}, {', '.join(item_renders)};"] if item_renders else [f"{chain};"]
+        _emit_io_body(body, decl, ind, lines)
 
 
 def _emit_internal_read(stmt: CppReadStmt, fmt: str, lines: List[str],
@@ -1386,10 +1432,13 @@ def _handler_chain(stmt: CppReadStmt) -> str:
 
 def _emit_read_label_handling(stmt: CppReadStmt, chain: str,
                               item_renders: List[str], lines: List[str],
-                              ind: str) -> None:
+                              ind: str,
+                              decl: Optional[List[str]] = None) -> None:
     """Emit a READ with ERR/END label branches (block-scoped builder)."""
     var = "_f2c_r"
     lines.append(ind + "{")
+    if decl:
+        lines.extend(ind + "    " + d for d in decl)
     lines.append(ind + f"    auto {var} = {chain};")
     if item_renders:
         lines.append(ind + f"    {var}, {', '.join(item_renders)};")
@@ -1769,6 +1818,14 @@ def _emit_statement(stmt: CppStatement, lines: List[str], indent: int) -> None:
         f"{type(stmt).__name__}")
 
 
+def _emit_preprocessor_choice(stmt: CppPreprocessorChoice, lines: List[str], indent: int) -> None:
+    for arm in stmt.arms:
+        lines.append(arm.directive)
+        for child in arm.body:
+            _emit_statement(child, lines, indent)
+    lines.append(stmt.end_directive)
+
+
 def _emit_compound(stmt: CppCompound, lines: List[str], indent: int) -> None:
     lines.append("    " * indent + "{")
     for s in stmt.stmts:
@@ -1778,6 +1835,16 @@ def _emit_compound(stmt: CppCompound, lines: List[str], indent: int) -> None:
 
 def _emit_expr_stmt(stmt: CppExprStmt, lines: List[str], indent: int) -> None:
     lines.append("    " * indent + f"{stmt.expr_obj.render(emit_type)};")
+
+
+def _emit_using_stmt(stmt: CppUsingStmt, lines: List[str], indent: int) -> None:
+    """Emit a block-scoped C++ ``using`` directive or declaration."""
+    pad = "    " * indent
+    if stmt.names:
+        targets = ", ".join(f"{stmt.namespace}::{n}" for n in stmt.names)
+        lines.append(f"{pad}using {targets};")
+    else:
+        lines.append(f"{pad}using namespace {stmt.namespace};")
 
 
 def _emit_preproc_directive(stmt: CppPreprocDirective, lines: List[str],
@@ -1834,16 +1901,71 @@ def _emit_label(stmt: CppLabel, lines: List[str], indent: int) -> None:
         lines.append("    " * (indent - 1) + f"label_{stmt.label}:;")
 
 
+def _guard_param_is_partial(param: CppParam) -> bool:
+    return any(arm.param is None or (arm.param.guard_arms and _guard_param_is_partial(arm.param))
+               for arm in param.guard_arms)
+
+
+def _render_guarded_param_choice(
+    param: CppParam,
+    base_used: Set[str],
+    render: Callable[[CppParam, Set[str]], str],
+    *,
+    comma: bool,
+) -> tuple[str, Set[str]]:
+    lines: list[str] = []
+    branch_names: set[str] = set()
+    for arm in param.guard_arms:
+        lines.append(arm.directive)
+        if arm.param is None:
+            continue
+        branch_used = set(base_used)
+        if arm.param.guard_arms:
+            nested, branch_used = _render_guarded_param_choice(
+                arm.param, branch_used, render, comma=comma)
+            lines.append(nested.strip("\n"))
+        else:
+            lines.append((", " if comma else "") + render(arm.param, branch_used))
+        branch_names.update(branch_used)
+    lines.append(param.guard_end_directive)
+    return "\n" + "\n".join(lines) + "\n", branch_names
+
+
+def _render_guarded_params(params: List[CppParam], render: Callable[[CppParam, Set[str]], str]) -> str:
+    """Render independent guarded parameters without multiplying their arms."""
+    result = ""
+    used: Set[str] = set()
+    has_previous = False
+    partial = _guard_param_is_partial
+    choice = lambda param, base_used, *, comma: _render_guarded_param_choice(param, base_used, render, comma=comma)  # noqa: E731
+
+    for param in params:
+        if not param.guard_arms:
+            if has_previous:
+                result += ", "
+            result += render(param, used)
+            has_previous = True
+            continue
+        optional = partial(param)
+        if optional and not has_previous:
+            raise ValueError("conditionally absent parameter requires a preceding parameter")
+        if not optional and has_previous:
+            result += ", "
+        rendered, arm_names = choice(param, used, comma=optional)
+        result += rendered
+        used.update(arm_names)
+        has_previous = True
+    return result
+
+
 def _lambda_params_text(stmt: CppLambda) -> str:
     """Render a lambda's parameter list (the ``(a, b)`` of its signature).
 
     Shared by the lambda form and the recursive form, so the two spellings
     of one procedure's signature cannot drift.
     """
-    return ", ".join(
-        f"void* {param_void_ptr_name(p)}" if p.is_void_ptr
-        else f"{emit_type(p.type)} {p.name}"
-        for p in stmt.params)
+    return _render_guarded_params(stmt.params, lambda p, _used:
+        f"void* {param_void_ptr_name(p)}" if p.is_void_ptr else f"{emit_type(p.type)} {p.name}")
 
 
 def _recursive_lambda_type(stmt: CppLambda) -> str:
@@ -1900,9 +2022,11 @@ def _emit_lambda(stmt: CppLambda, lines: List[str], indent: int) -> None:
 
 
 _EMIT_STMT_DISPATCH: Dict[type, Callable[[Any, List[str], int], None]] = {
+    CppPreprocessorChoice: _emit_preprocessor_choice,
     CppCompound: _emit_compound,
     CppVarDecl: _emit_var_decl,
     CppExprStmt: _emit_expr_stmt,
+    CppUsingStmt: _emit_using_stmt,
     CppPreprocDirective: _emit_preproc_directive,
     CppOmpDirective: _emit_omp_directive,
     CppReturn: _emit_return,
@@ -1932,17 +2056,44 @@ _EMIT_STMT_DISPATCH: Dict[type, Callable[[Any, List[str], int], None]] = {
 
 # ── Function emission ───────────────────────────────────────────
 
+def _render_function_return_type(func: CppFunction) -> str:
+    """Render a guarded return type without hiding preprocessor directives."""
+    if func.guarded_return_type is None:
+        return "void" if is_void_cpp_type(func.return_type) else emit_type(func.return_type)
+
+    def render(param: CppParam) -> str:
+        if not param.guard_arms:
+            return emit_type(param.type)
+        parts: list[str] = []
+        for arm in param.guard_arms:
+            if arm.param is None:
+                raise ValueError("function return type is missing under a source guard")
+            parts.extend((arm.directive, render(arm.param)))
+        parts.append(param.guard_end_directive)
+        return "\n".join(parts) + "\n"
+
+    return render(func.guarded_return_type)
+
+
 def _emit_function(func: CppFunction, lines: List[str], indent: int) -> None:
     """Emit a function definition."""
+    if func.guard_arms:
+        for arm in func.guard_arms:
+            lines.append(arm.directive)
+            if arm.function is not None:
+                _emit_function(arm.function, lines, indent)
+        lines.append(func.guard_end_directive)
+        return
     if func.comment:
         lines.append("    " * indent + f"// {func.comment}")
     if _emit_constructor_body(func, lines, indent):
         return
 
-    ret = emit_type(func.return_type)
+    ret = _render_function_return_type(func)
     params_str = _emit_function_params(func)
     fn = _emit_function_name(func)
-    lines.append("    " * indent + f"{ret} {fn}({params_str})" + " {")
+    prefix = "" if func.guarded_return_type is not None else "    " * indent
+    lines.append(prefix + f"{ret} {fn}({params_str})" + " {")
     i = indent + 1
 
     # Early decls (PARAMETER constants + COMMON bindings) before the void*
@@ -2046,8 +2197,7 @@ def _emit_function_params(func: CppFunction) -> str:
         # "default argument given for parameter" once the .h declares it.
         return f"{emit_type(p.type)} {p.name}"
 
-    used_names: Set[str] = set()
-    return ", ".join(_param_str(p, used_names) for p in func.params)
+    return _render_guarded_params(func.params, _param_str)
 
 
 def _emit_function_name(func: CppFunction) -> str:
@@ -2087,20 +2237,54 @@ def emit_header(tu: CppTranslationUnit) -> str:
     if tu.forward_decls:
         lines.append('extern "C" {')
         for fd in tu.forward_decls:
+            if fd.lstrip().startswith('#'):
+                lines.append(fd)
+                continue
             fds = fd if fd.endswith(';') else fd + ';'
             lines.append(f"    {fds}")
         lines.append("} // extern \"C\"")
         lines.append("")
+    struct_names = {sd.name for sd in tu.struct_defs}
+
+    def _type_names_struct(tp: Optional[CppType]) -> bool:
+        if tp is None or not struct_names:
+            return False
+        if isinstance(tp, CppNamedType):
+            return tp.name in struct_names
+        if isinstance(tp, (CppPointerType, CppReferenceType)):
+            return _type_names_struct(tp.pointee_type)
+        if isinstance(tp, CppArrayType):
+            return _type_names_struct(tp.element_type)
+        if isinstance(tp, CppTemplateType):
+            import re
+
+            return _type_names_struct(tp.element_type) or any(
+                re.search(rf"\b{re.escape(sn)}\b", tp.name) is not None
+                for sn in struct_names
+            )
+        return False
+
+    has_preproc_gvs = any(gv.preproc_directive for gv in tu.global_vars)
+    pre_struct_gvs: list[CppGlobalVar] = []
+    post_struct_gvs: list[CppGlobalVar] = list(tu.global_vars)
+    if tu.struct_defs and tu.global_vars and not has_preproc_gvs:
+        pre_struct_gvs = [gv for gv in tu.global_vars if not _type_names_struct(gv.type)]
+        post_struct_gvs = [gv for gv in tu.global_vars if _type_names_struct(gv.type)]
+
+    if pre_struct_gvs:
+        _emit_header_global_vars(tu, lines, global_vars=pre_struct_gvs)
     _emit_struct_defs(tu, lines)
     # Global vars (in header, as extern)
-    _emit_header_global_vars(tu, lines)
+    if post_struct_gvs:
+        _emit_header_global_vars(tu, lines, global_vars=post_struct_gvs)
+    _emit_header_module_namespaces(tu, lines)
     lines.append(f"#endif // {guard}")
     return "\n".join(lines)
 
 
 def _emit_header_guard(tu: CppTranslationUnit, lines: List[str]) -> str:
     """Emit the include guard and runtime includes; returns the guard name."""
-    guard = tu.header_name.upper().replace(".", "_") \
+    guard = re.sub(r"[^A-Za-z0-9_]", "_", tu.header_name.upper()) \
         if tu.header_name else "HEADER_H"
     if guard and guard[0].isdigit():
         guard = "F2C_" + guard
@@ -2282,6 +2466,8 @@ def _structure_ctor_members(sd: CppStructDef,
             # and gap_dg_array_reference_2's ``foo('12')``).
             # ``is_scalar_descriptor_type`` is the ONE predicate for that form.
             if isinstance(t, CppStringType) and t.deferred and t.allocatable:
+                array_member = True
+            if m.is_allocatable and isinstance(t, CppTemplateType) and t.kind in (KIND_CLASS_DESC, KIND_POLY):
                 array_member = True
             params.append((m, t))
     return params if array_member else None
@@ -2572,28 +2758,23 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
 
 def _poly_final_body(sd: CppStructDef, by_name: Dict[str, "CppStructDef"]
                      ) -> str:
-    """The body of the type's ``poly_final<T>::scalar`` hook.
-
-    F2018 7.5.6.2(2): finalization runs the entity's OWN final subroutines and
-    then, if it extends a finalizable parent, the parent component's.  The
-    hook therefore states the WHOLE chain — its own scalar final, then the
-    parent's hook — because the chain must be complete wherever the hook is
-    called from, and the caller (the runtime's dynamic-type walk) knows only
-    the run-time token.
-
-    Composing it here is what makes the runtime walk type-erased: it calls
-    ``tag->finalize_scalar(element)`` and the right chain runs, whichever
-    extension the element actually is.
-
-    The final subroutine's ABI symbol is rendered through the same authority
-    every call site uses, so the dynamic path cannot name a different symbol
-    from the declared-type one.
-    """
+    """The body of the type's ``poly_final<T>::scalar`` hook."""
     from src.abi.target import DEFAULT_TARGET
     calls: List[str] = []
     if sd.scalar_final:
         calls.append(DEFAULT_TARGET.call_symbol(
             sd.scalar_final, sd.scalar_final_module or "") + "(p);")
+    for m in sd.members:
+        if m.is_allocatable or m.is_proc_component or m.array_extents:
+            continue
+        if isinstance(m.type, CppNamedType):
+            comp_sd = by_name.get(m.type.name.lower())
+            if comp_sd is not None and _poly_final_has(comp_sd, by_name):
+                mname = safe_ident(m.name)
+                calls.append(
+                    f"::f2c::poly_final<::{comp_sd.name}>::scalar("
+                    f"static_cast<void*>(&static_cast<::{sd.name}*>(p)->{mname}));"
+                )
     parent = by_name.get((sd.extends or "").lower())
     if parent is not None:
         calls.append(f"::f2c::poly_final<::{parent.name}>::scalar("
@@ -2678,24 +2859,24 @@ def _poly_final_array_has(sd: CppStructDef,
     return False
 
 
-def _poly_final_has(sd: CppStructDef, by_name: Dict[str, "CppStructDef"]
-                    ) -> bool:
-    """Whether the chain through *sd* runs anything at all.
-
-    True when the type declares a scalar final OR any ancestor does: a type
-    with no final of its own still inherits its parent's behaviour (F2018
-    7.5.6.2(2)), and a ``has = false`` here would stop the walk before it
-    reached the parent.
-    """
-    if sd.scalar_final:
-        return True
-    seen: set = set()
+def _poly_final_has(sd: CppStructDef, by_name: Dict[str, "CppStructDef"],
+                    _seen: Optional[Set[str]] = None) -> bool:
+    """Whether ``sd`` or any ancestor or by-value component declares a scalar final."""
+    seen: set = set(_seen or ())
     cur: Optional[CppStructDef] = sd
     while cur is not None and cur.name.lower() not in seen:
         seen.add(cur.name.lower())
-        cur = by_name.get((cur.extends or "").lower())
-        if cur is not None and cur.scalar_final:
+        if cur.scalar_final:
             return True
+        for m in cur.members:
+            if m.is_allocatable or m.is_proc_component or m.array_extents:
+                continue
+            if isinstance(m.type, CppNamedType):
+                comp_sd = by_name.get(m.type.name.lower())
+                if comp_sd is not None and comp_sd.name.lower() not in seen:
+                    if _poly_final_has(comp_sd, by_name, seen):
+                        return True
+        cur = by_name.get((cur.extends or "").lower())
     return False
 
 
@@ -2873,19 +3054,172 @@ def _module_var_type_text(t: CppType) -> str:
 
 def _reference_type_text(t: CppReferenceType) -> str:
     """``<module variable type>&`` — the type of a storage-association view."""
-    return f"{_module_var_type_text(t.pointee_type)}&"
+    ref_op = "&&" if t.is_rvalue else "&"
+    return f"{_module_var_type_text(t.pointee_type)}{ref_op}"
 
 
-def _emit_header_global_vars(tu: CppTranslationUnit, lines: List[str]) -> None:
-    """Emit file-scope global variable declarations into the header."""
+def _preproc_depth_delta(directive: str) -> int:
+    """Return net ``#if*``/``#endif`` nesting depth change for a directive string."""
+    delta = 0
+    for raw_line in directive.splitlines():
+        line = raw_line.strip()
+        if line.startswith(("#if ", "#if(", "#ifdef ", "#ifndef ")):
+            delta += 1
+        elif line.startswith("#endif"):
+            delta -= 1
+    return delta
+
+
+def _common_scalar_layout(t: CppType) -> Optional[tuple[int, int]]:
+    """Return ``(byte_size, natural_align)`` for a scalar C++ type, or None."""
+    if isinstance(t, CppFundamentalType):
+        return common_scalar_layout(t.name)
+    if isinstance(t, CppStringType) and not t.deferred:
+        s_len = str(t.length).strip()
+        if s_len.isdigit() and int(s_len) > 0:
+            return (int(s_len), 1)
+    return None
+
+
+def _emit_struct_common_block(
+    sym: str,
+    entries: List[tuple[str, str, int, CppType]],
+    lines: List[str],
+) -> bool:
+    """Emit a ``struct _f2c_common_<sym>`` + anonymous-ns structured binding if contiguous."""
+    if len(entries) < 2:
+        return False
+    ordered = sorted(entries, key=lambda item: item[2])
+    cur_off = 0
+    fields: List[tuple[str, str]] = []
+    seen_names: set[str] = set()
+    for alias, _rhs, off, pt in ordered:
+        if off < 0 or alias in seen_names:
+            return False
+        layout = _common_scalar_layout(pt)
+        if layout is None:
+            return False
+        sz, align = layout
+        if off != cur_off or (off % align) != 0:
+            return False
+        seen_names.add(alias)
+        fields.append((emit_type(pt), alias))
+        cur_off += sz
+
+    struct_name = f"_f2c_common_{sym}"
+    lines.append(f"struct {struct_name} {{")
+    # Group consecutive same-type fields (up to 8 per line) for readability.
+    idx = 0
+    while idx < len(fields):
+        t_str = fields[idx][0]
+        group: List[str] = []
+        while idx < len(fields) and fields[idx][0] == t_str and len(group) < 8:
+            group.append(fields[idx][1])
+            idx += 1
+        lines.append(f"    {t_str} {', '.join(group)};")
+    lines.append("};")
+    lines.append("namespace {")
+    names = [alias for _t, alias in fields]
+    if len(names) <= 8:
+        lines.append(f"auto& [{', '.join(names)}] = *reinterpret_cast<{struct_name}*>(::{sym});")
+    else:
+        lines.append("auto& [")
+        for start in range(0, len(names), 8):
+            chunk = ", ".join(names[start:start + 8])
+            sep = "," if start + 8 < len(names) else ""
+            lines.append(f"    {chunk}{sep}")
+        lines.append(f"] = *reinterpret_cast<{struct_name}*>(::{sym});")
+    lines.append("}")
+    return True
+
+
+def _emit_header_module_namespaces(
+    tu: CppTranslationUnit,
+    lines: List[str],
+) -> None:
+    """Emit ``namespace f2c_mod::<mod>`` inline-reference aliases for module globals."""
+    static_gv_names = {g.name for g in tu.global_vars if g.is_static and g.name}
+    grouped: Dict[str, List[tuple[str, str, str, bool]]] = {}
+    common_grouped: Dict[str, Dict[str, List[tuple[str, str, int, CppType]]]] = {}
+    seen_per_ns: Dict[str, set[str]] = {}
+    pp_depth = 0
     for gv in tu.global_vars:
+        if gv.preproc_directive:
+            pp_depth = max(0, pp_depth + _preproc_depth_delta(gv.preproc_directive))
+            continue
+        if pp_depth > 0 or not gv.module_name:
+            continue
+        if gv.is_static or gv.is_constexpr or gv.is_constexpr_def:
+            continue
+        if isinstance(gv.type, CppReferenceType) and gv.ref_init is None:
+            continue
+        if isinstance(gv.type, CppArrayType) and getattr(gv.type, "is_cray_pointee", False):
+            continue
+        if not gv.name:
+            continue
+        if isinstance(gv.type, CppReferenceType):
+            assert gv.ref_init is not None
+            rhs = gv.ref_init.render()
+            if static_gv_names and any(
+                re.search(rf"\b{re.escape(sname)}\b", rhs) for sname in static_gv_names
+            ):
+                continue
+        else:
+            rhs = _global_var_name(gv)
+        safe_mod = safe_ident(gv.module_name.lower())
+        ns = module_namespace_name(safe_mod)
+        alias = safe_ident(gv.name.lower())
+        seen = seen_per_ns.setdefault(ns, set())
+        if alias in seen:
+            continue
+        seen.add(alias)
+        if gv.is_common_view_only and isinstance(gv.type, CppReferenceType) and gv.common_block_sym:
+            common_grouped.setdefault(ns, {}).setdefault(gv.common_block_sym, []).append(
+                (alias, rhs, gv.common_byte_offset, gv.type.pointee_type)
+            )
+            grouped.setdefault(ns, [])
+            continue
+        grouped.setdefault(ns, []).append((safe_mod, alias, rhs, gv.is_ext_module_stub))
+
+    for ns, entries in grouped.items():
+        lines.append("")
+        lines.append(f"namespace {ns} {{")
+        for sym, cb_entries in common_grouped.get(ns, {}).items():
+            if not _emit_struct_common_block(sym, cb_entries, lines):
+                for alias, rhs, _off, _pt in cb_entries:
+                    lines.append(f"inline auto& {alias} = {rhs};")
+        for safe_mod, alias, rhs, is_ext_stub in entries:
+            if is_ext_stub:
+                guard = f"F2C_MOD_ALIAS_{safe_mod}_{alias}"
+                lines.append(f"#ifndef {guard}")
+                lines.append(f"#define {guard}")
+                lines.append(f"inline auto& {alias} = {rhs};")
+                lines.append("#endif")
+            else:
+                lines.append(f"inline auto& {alias} = {rhs};")
+        lines.append(f"}} // namespace {ns}")
+
+
+def _emit_header_global_vars(
+    tu: CppTranslationUnit,
+    lines: List[str],
+    *,
+    global_vars: Optional[List[CppGlobalVar]] = None,
+) -> None:
+    """Emit file-scope global variable declarations into the header."""
+    for gv in (tu.global_vars if global_vars is None else global_vars):
         if gv.is_static and not gv.is_constexpr:
+            continue
+        if gv.preproc_directive:
+            lines.append(gv.preproc_directive)
             continue
         if gv.is_constexpr_def:
             # A PARAMETER is DEFINED in the .cpp as a `constexpr` with internal
             # linkage; declaring it `extern` here would both conflict with that
             # definition and expose a name the linker cannot resolve.  The
             # definition is the single declaration.
+            continue
+        if gv.is_common_view_only:
             continue
         # A REFERENCE global is the module's storage-association VIEW (a
         # COMMON member or an EQUIVALENCE member): the storage lives in the
@@ -3212,8 +3546,13 @@ def _emit_translation_header(tu: CppTranslationUnit, compiler: str, int_width: i
 
 def _emit_global_var(gv: CppGlobalVar, lines: List[str]) -> None:
     """Emit one file-scope global variable definition."""
+    if gv.preproc_directive:
+        lines.append(gv.preproc_directive)
+        return
     if gv.is_constexpr:
         return  # constexpr goes in header only
+    if gv.is_common_view_only:
+        return  # module COMMON scalar is exposed solely via f2c_mod::<mod>
     # ── REFERENCE global (module storage association) ──
     # A COMMON member or EQUIVALENCE member declared at MODULE scope is not
     # independent storage: it is a view of the block / shared component.  The
@@ -3496,11 +3835,7 @@ def _emit_fwd_decls_for_funcs(cblock_funcs: List[CppFunction],
     from src.abi.calling import param_void_ptr_name as _pvn
     lines: List[str] = []
     for func in cblock_funcs:
-        used: Set[str] = set()
-        params = [_fmt_fwd_param(p, used, _pvn, func.is_bind_c)
-                  for p in func.params]
-        fn = _abi_fwd_decl_name(func)
-        fwd_text = f"{emit_type(func.return_type)} {fn}({', '.join(params)});"
+        fwd_text = emit_fwd_decl(func, _pvn)
         if fwd_text not in fwd_seen:
             lines.append(fwd_text)
             fwd_seen.add(fwd_text)
@@ -3540,7 +3875,12 @@ def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
 
     # Collect all extern "C" content: forward decls + function definitions
     fwd_seen: Set[str] = set(tu.forward_decls) if tu.forward_decls else set()
-    extern_c_lines = _emit_fwd_decls_for_funcs(cblock_funcs, fwd_seen)
+    extern_c_lines = []
+    for decl in tu.cpp_forward_decls:
+        if decl not in fwd_seen:
+            extern_c_lines.append(decl)
+            fwd_seen.add(decl)
+    extern_c_lines.extend(_emit_fwd_decls_for_funcs(cblock_funcs, fwd_seen))
 
     if extern_c_lines or cblock_funcs:
         lines.append('extern "C" {')
@@ -3668,16 +4008,19 @@ def emit_fwd_decl(func: CppFunction,
 
     Pure function — no shared mutable state.
     """
-    ret = "void"
-    if not is_void_cpp_type(func.return_type):
-        ret = emit_type(func.return_type)
-    used_names: Set[str] = set()
-    params = []
-    for p in func.params:
-        params.append(_fmt_fwd_param(p, used_names, param_void_ptr_name,
-                                     func.is_bind_c))
+    if func.guard_arms:
+        parts: list[str] = []
+        for arm in func.guard_arms:
+            parts.append(arm.directive)
+            if arm.function is not None:
+                parts.append(emit_fwd_decl(arm.function, param_void_ptr_name))
+        parts.append(func.guard_end_directive)
+        return "\n".join(parts)
+    ret = _render_function_return_type(func)
+    params = _render_guarded_params(
+        func.params, lambda p, used: _fmt_fwd_param(p, used, param_void_ptr_name, func.is_bind_c))
     fname = _abi_fwd_decl_name(func)
-    return f"{ret} {fname}({', '.join(params)});"
+    return f"{ret} {fname}({params});"
 
 
 class CppEmitter:

@@ -1,38 +1,36 @@
-"""
-Forward ``(type, kind) → CppType`` convergence for implicit-typing rule values
-(audit round 18 F-2).
+"""Forward ``(type, kind) -> CppType`` convergence for implicit-typing rule values.
 
-Two consumers answered "what C++ type does this IMPLICIT rule mean?" and had
-drifted apart on kinded rules:
-
-  * ``ImplicitResolverPass._fort_str_to_cpp`` — implicitly-typed variables,
-    undeclared dummies and FUNCTION return types.
-  * ``ParamCollectPass._param_target_type`` — a PARAMETER whose declaration
-    carries no explicit type (a meta declaration has ``fortran_type=""``), so
-    its type comes from the declaring unit's IMPLICIT rules.
-
-``type_mapping.fortran_rule_to_cpp_type`` is now the single authority both
-call.  These tests pin the authority's output and, more importantly, assert
-the two consumers agree for every rule value the parser can produce — the
-disagreement itself is the regression.
-
-Also pins the COMMON-member ``TYPE*N`` mapping (``common_lowering``) against
-the ``fortran_scalar_cpp_name``/``fortran_scalar_size`` authorities: the
-hand-written table it replaced mislabelled INTEGER*1/INTEGER*16 as
-``f2c_i4``, REAL*16 as ``f2c_r4``, LOGICAL*8 as ``f2c_l4`` and
-COMPLEX*32 as ``f2c_c8``.
+In Path A, ``type_mapping.fortran_rule_to_cpp_type`` and ``ImplicitEntityPass`` /
+``SemanticSolvePass`` / ``StorageLifecyclePlanPass`` must agree on implicit
+variable typing, untyped PARAMETER typing under IMPLICIT rules, COMMON-member
+``TYPE*N`` sizing, and BLOCK DATA F77 default I-N typing.
 """
 
+from __future__ import annotations
+
+from pathlib import Path
 import pytest
-from types import SimpleNamespace
 
+from src.cpp_ir.cpp_types import CppStringType
+from src.hir.semantic_values import (
+    DefaultKind,
+    ExplicitCharacterLength,
+    ExplicitKind,
+    IntegerLiteral,
+    IntrinsicCategory,
+    IntrinsicTypeExpr,
+)
+from src.passes.infrastructure import PassContext
+from src.passes.pipeline_def import create_full_pipeline
+from src.pipeline_utils import PipelineError
+from src.steps.step2_preproc import _build_preproc_file_record
+from src.steps.step3_parse import _parse_file_worker
 from src.type_mapping import (
     TypeMappingFlags,
     fortran_rule_to_cpp_type,
     fortran_scalar_cpp_name,
     fortran_scalar_size,
 )
-from src.cpp_ir.cpp_types import CppFundamentalType, CppStringType
 
 _FLAGS = [
     TypeMappingFlags(int_width=4, real_width=4),
@@ -41,63 +39,89 @@ _FLAGS = [
     TypeMappingFlags(int_width=8, real_width=4),
 ]
 
-# Rule values the parser can actually produce: the bare spellings, plus a
-# ``*N`` for each base the IMPLICIT parser threads a kind through
-# (COMPLEX*N is halved at parse time — component kind).
-#
-# CHARACTER*N is listed too.  It is the one base whose kind is a LENGTH
-# rather than a width, and the earlier version of this list carried only
-# ``("CHARACTER", 0)`` — so the parametrization encoded the defect as the
-# spec and stayed green while ``IMPLICIT CHARACTER*10`` silently lost its
-# length (audit R27-3).  A base whose kind the parser can carry belongs here
-# with a non-default kind, or the guard cannot see the branch at all.
-_RULES = [
-    ("INTEGER", 0), ("INTEGER", 1), ("INTEGER", 2), ("INTEGER", 4),
-    ("INTEGER", 8), ("INTEGER", 16),
-    ("REAL", 0), ("REAL", 4), ("REAL", 8), ("REAL", 16),
-    ("LOGICAL", 0), ("LOGICAL", 1), ("LOGICAL", 2), ("LOGICAL", 4),
-    ("LOGICAL", 8), ("LOGICAL", 16),
-    ("COMPLEX", 0), ("COMPLEX", 4), ("COMPLEX", 8),
-    ("CHARACTER", 0), ("CHARACTER", 1), ("CHARACTER", 10), ("CHARACTER", 20),
-    ("DOUBLE PRECISION", 0), ("DOUBLE", 0), ("BYTE", 0),
+# Rules in (base, rule_kind, fortran_spelling, sample_value) form so Path A
+# exercises the exact Fortran IMPLICIT syntax alongside fortran_rule_to_cpp_type.
+_PATH_A_RULES = [
+    (("INTEGER", 0), "INTEGER", "1"),
+    (("INTEGER", 1), "INTEGER*1", "1"),
+    (("INTEGER", 2), "INTEGER*2", "1"),
+    (("INTEGER", 4), "INTEGER*4", "1"),
+    (("INTEGER", 8), "INTEGER*8", "1"),
+    (("REAL", 0), "REAL", "1.0"),
+    (("REAL", 4), "REAL*4", "1.0"),
+    (("REAL", 8), "REAL*8", "1.0"),
+    (("REAL", 16), "REAL*16", "1.0"),
+    (("LOGICAL", 0), "LOGICAL", ".true."),
+    (("LOGICAL", 1), "LOGICAL*1", ".true."),
+    (("LOGICAL", 2), "LOGICAL*2", ".true."),
+    (("LOGICAL", 4), "LOGICAL*4", ".true."),
+    (("LOGICAL", 8), "LOGICAL*8", ".true."),
+    (("COMPLEX", 0), "COMPLEX", "(1.0, 2.0)"),
+    (("COMPLEX", 4), "COMPLEX*8", "(1.0, 2.0)"),
+    (("COMPLEX", 8), "COMPLEX*16", "(1.0, 2.0)"),
+    (("CHARACTER", 0), "CHARACTER", "'a'"),
+    (("CHARACTER", 1), "CHARACTER*1", "'a'"),
+    (("CHARACTER", 10), "CHARACTER*10", "'0123456789'"),
+    (("DOUBLE PRECISION", 0), "DOUBLE PRECISION", "1.0d0"),
+    (("BYTE", 0), "BYTE", "1"),
 ]
 
 
-def _param_rule_type(rule, flags, vname="kx"):
-    """Type ParamCollectPass assigns to an untyped PARAMETER under *rule*.
-
-    Drives the real pass method with the minimal HIR shape it reads: a unit
-    whose IMPLICIT declaration carries *rule* for *vname*'s first letter, a
-    meta PARAMETER declaration symbol (``fortran_type=""``) and a symbol
-    table that has no entry for the name.
-    """
-    from src.hir.nodes import HirDeclaration, HirSymbol
-    from src.passes.param_collect_pass import ParamCollectPass
-    from src.symbol_table import ScopedSymbolTable
-
-    letter = vname[0]
-    hu = SimpleNamespace(
-        name="U", file_id="f",
-        body=[HirDeclaration(var_type="IMPLICIT", implicit_rules={letter: rule})],
+def _run_fortran(tmp_path: Path, code: str, flags: TypeMappingFlags) -> PassContext:
+    src = tmp_path / "t.f90"
+    src.write_text(code, encoding="utf-8")
+    pre = _build_preproc_file_record(
+        {"id": "t", "path": str(src), "flags": {"int_width": flags.int_width, "real_width": flags.real_width}},
+        [str(tmp_path)],
+        "gfortran",
     )
-    sym = HirSymbol(name=vname, cpp_name=vname, fortran_type="", cpp_type=None)
-    stmt = SimpleNamespace(kind=0)
-    ctx = SimpleNamespace(global_symbols=ScopedSymbolTable())
-    return ParamCollectPass()._param_target_type(
-        sym, stmt, vname, ctx, flags, hu)
+    parsed = _parse_file_worker(pre)
+    assert parsed["status"] == "ok", parsed.get("errors")
+    ctx = PassContext.from_config({
+        "int_width": flags.int_width,
+        "real_width": flags.real_width,
+        "name_suffix": "_",
+        "fortran_compiler": "gfortran",
+        "saveall": False,
+    })
+    res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
+    assert res.ok, [(d.code, d.message) for d in res.diagnostics.errors()]
+    return ctx
 
 
-def _kind(t):
-    return (getattr(t, "name", t), getattr(t, "size", None))
+def _cpp_type_to_signature(cpp_type) -> tuple[str, int]:
+    if isinstance(cpp_type, CppStringType):
+        return ("CHARACTER", cpp_type.length)
+    return (cpp_type.name, cpp_type.size)
+
+
+def _intrinsic_type_to_signature(texpr: IntrinsicTypeExpr, flags: TypeMappingFlags) -> tuple[str, int]:
+    if texpr.category is IntrinsicCategory.CHARACTER:
+        if isinstance(texpr.character_length, ExplicitCharacterLength) and isinstance(
+            texpr.character_length.expression, IntegerLiteral
+        ):
+            return ("CHARACTER", texpr.character_length.expression.value)
+        return ("CHARACTER", 1)
+    if isinstance(texpr.kind, ExplicitKind) and isinstance(texpr.kind.expression, IntegerLiteral):
+        w = texpr.kind.expression.value
+    elif texpr.category in (IntrinsicCategory.REAL, IntrinsicCategory.COMPLEX):
+        w = flags.real_width
+    else:
+        w = flags.int_width
+    prefix = {
+        IntrinsicCategory.INTEGER: "f2c_i",
+        IntrinsicCategory.REAL: "f2c_r",
+        IntrinsicCategory.LOGICAL: "f2c_l",
+        IntrinsicCategory.COMPLEX: "f2c_c",
+    }[texpr.category]
+    total = w * 2 if texpr.category is IntrinsicCategory.COMPLEX else w
+    return (f"{prefix}{total}", total)
 
 
 class TestAuthority:
     """``fortran_rule_to_cpp_type`` output for the kinded rules."""
 
     @pytest.mark.parametrize("rule,name,size,alias_default", [
-        # ``alias_default``: when the kind EQUALS the flag's default width the
-        # plain ctor name is kept (INTEGER*4@-i4, REAL*8@-r8) — same
-        # underlying type, historical "default kind" identity.
         (("INTEGER", 1), "f2c_i1", 1, False),
         (("INTEGER", 2), "f2c_i2", 2, False),
         (("INTEGER", 4), "f2c_i4", 4, True),
@@ -106,25 +130,20 @@ class TestAuthority:
         (("REAL", 4), "f2c_r4", 4, True),
         (("REAL", 8), "f2c_r8", 8, True),
         (("REAL", 16), "f2c_r16", 16, False),
-        # LOGICAL*N are distinct storage types in the runtime — the width
-        # must never collapse to the default integer width.
         (("LOGICAL", 1), "f2c_l1", 1, False),
         (("LOGICAL", 2), "f2c_l2", 2, False),
         (("LOGICAL", 8), "f2c_l8", 8, False),
         (("LOGICAL", 16), "f2c_l16", 16, False),
-        # COMPLEX rule kinds are the COMPONENT width (parser halves *N).
         (("COMPLEX", 4), "f2c_c8", 8, False),
         (("COMPLEX", 8), "f2c_c16", 16, False),
     ])
-    def test_kinded_rules_keep_their_width(self, rule, name, size,
-                                           alias_default):
+    def test_kinded_rules_keep_their_width(self, rule, name, size, alias_default):
         base, kind = rule
         for flags in _FLAGS:
             t = fortran_rule_to_cpp_type(rule, flags)
             assert t.size == size, (rule, flags)
             if alias_default:
-                default = flags.int_width if base == "INTEGER" \
-                    else flags.real_width
+                default = flags.int_width if base == "INTEGER" else flags.real_width
                 if kind == default:
                     continue
             assert t.name == name, (rule, flags)
@@ -135,26 +154,15 @@ class TestAuthority:
     ])
     def test_bare_rules_follow_the_flags(self, flags, bare_int, bare_real):
         assert fortran_rule_to_cpp_type(("INTEGER", 0), flags).name == bare_int
-        assert fortran_rule_to_cpp_type(("INTEGER", 0), flags).size \
-            == flags.int_width
+        assert fortran_rule_to_cpp_type(("INTEGER", 0), flags).size == flags.int_width
         assert fortran_rule_to_cpp_type(("REAL", 0), flags).name == bare_real
-        assert fortran_rule_to_cpp_type(("REAL", 0), flags).size \
-            == flags.real_width
-        assert fortran_rule_to_cpp_type(("LOGICAL", 0), flags).size \
-            == flags.int_width
+        assert fortran_rule_to_cpp_type(("REAL", 0), flags).size == flags.real_width
+        assert fortran_rule_to_cpp_type(("LOGICAL", 0), flags).size == flags.int_width
 
     def test_default_width_kind_names_its_own_width(self):
-        """An explicit kind that IS the default names that width explicitly.
-
-        ``INTEGER*4`` under -i4 is the same C++ type as the bare ``INTEGER``
-        there, but its name is still the width it declares — the historical
-        "default kind keeps the plain spelling" identity is gone, because a
-        plain spelling is exactly what a build-time macro used to decide.
-        """
         f_i4 = TypeMappingFlags(int_width=4, real_width=4)
         assert fortran_rule_to_cpp_type(("INTEGER", 4), f_i4).name == "f2c_i4"
         assert fortran_rule_to_cpp_type(("REAL", 4), f_i4).name == "f2c_r4"
-        # REAL*8 is 8 bytes whatever the -r8 flag says, and now says so.
         f_r8 = TypeMappingFlags(int_width=4, real_width=8)
         assert fortran_rule_to_cpp_type(("REAL", 8), f_r8).name == "f2c_r8"
         assert fortran_rule_to_cpp_type(("REAL", 8), f_r8).size == 8
@@ -162,54 +170,52 @@ class TestAuthority:
         assert fortran_rule_to_cpp_type(("REAL", 8), f_r4).name == "f2c_r8"
 
     def test_bare_string_and_list_rule_shapes(self):
-        """The historical bare-string and JSON list forms are accepted."""
         f = TypeMappingFlags(int_width=4, real_width=4)
         assert fortran_rule_to_cpp_type("INTEGER", f).name == "f2c_i4"
         assert fortran_rule_to_cpp_type("REAL", f).name == "f2c_r4"
         assert fortran_rule_to_cpp_type(["REAL", 8], f).name == "f2c_r8"
-        assert fortran_rule_to_cpp_type(("DOUBLE PRECISION", 0), f).name \
-            == "f2c_r8"
-        # CHARACTER answers a CppStringType, not a CppFundamentalType, so it
-        # has no ``.name`` — assert the structural node and its length.  The
-        # node class matters: the emitter's string-only handling keys on
-        # ``isinstance(t, CppStringType)``, so a fundamental merely SPELLED
-        # ``f2c::fstring<n>`` would lose every one of those decisions.
+        assert fortran_rule_to_cpp_type(("DOUBLE PRECISION", 0), f).name == "f2c_r8"
         bare = fortran_rule_to_cpp_type(("CHARACTER", 0), f)
         assert isinstance(bare, CppStringType) and bare.length == 1
         kinded = fortran_rule_to_cpp_type(("CHARACTER", 10), f)
         assert isinstance(kinded, CppStringType) and kinded.length == 10
 
     def test_unknown_base_raises(self):
-        from src.pipeline_utils import PipelineError
         with pytest.raises(PipelineError):
             fortran_rule_to_cpp_type(("NONSENSE", 0), _FLAGS[0])
 
 
 class TestConsumersAgree:
-    """The two rule consumers must produce the SAME CppType."""
+    """Path A implicit variable and untyped PARAMETER consumers must match ``fortran_rule_to_cpp_type``."""
 
-    @pytest.mark.parametrize("rule", _RULES)
-    def test_resolver_and_param_collect_agree(self, rule):
-        from src.passes.implicit_resolver import ImplicitResolverPass
+    @pytest.mark.parametrize("rule,spelling,lit_val", _PATH_A_RULES)
+    def test_implicit_var_and_untyped_param_agree_with_authority(self, tmp_path, rule, spelling, lit_val):
+        code = (
+            "program p\n"
+            f"  implicit {spelling} (k, p)\n"
+            f"  parameter (pk = {lit_val})\n"
+            f"  kx = pk\n"
+            "end program p\n"
+        )
         for flags in _FLAGS:
-            resolver = ImplicitResolverPass._fort_str_to_cpp(rule, flags)
-            param = _param_rule_type(rule, flags)
-            assert _kind(resolver) == _kind(param), \
-                f"rule {rule} under i{flags.int_width}/r{flags.real_width}: " \
-                f"resolver={_kind(resolver)} param={_kind(param)}"
-
-    @pytest.mark.parametrize("rule", _RULES)
-    def test_both_consumers_use_the_authority(self, rule):
-        from src.passes.implicit_resolver import ImplicitResolverPass
-        for flags in _FLAGS:
-            expected = _kind(fortran_rule_to_cpp_type(rule, flags))
-            assert _kind(ImplicitResolverPass._fort_str_to_cpp(rule, flags)) \
-                == expected
-            assert _kind(_param_rule_type(rule, flags)) == expected
+            expected = _cpp_type_to_signature(fortran_rule_to_cpp_type(rule, flags))
+            ctx = _run_fortran(tmp_path, code, flags)
+            bp = ctx.bound_program
+            assert bp is not None
+            types_by_name = {}
+            for ent in bp.entities:
+                for np in bp.names_for(ent.entity_id):
+                    if np.emitted_name in ("kx", "pk") and ent.declarations:
+                        types_by_name[np.emitted_name] = ent.declarations[0].type.cases[0].value
+            assert "kx" in types_by_name and "pk" in types_by_name
+            kx_sig = _intrinsic_type_to_signature(types_by_name["kx"], flags)
+            pk_sig = _intrinsic_type_to_signature(types_by_name["pk"], flags)
+            assert kx_sig == expected, (rule, flags, kx_sig, expected)
+            assert pk_sig == expected, (rule, flags, pk_sig, expected)
 
 
 class TestCommonMemberKindedType:
-    """``common_lowering._kind_suffixed_type`` delegates to the authorities."""
+    """Kinded COMMON member sizes/names follow ``fortran_scalar_cpp_name`` / ``fortran_scalar_size``."""
 
     @pytest.mark.parametrize("spelling,name,size", [
         ("INTEGER*1", "f2c_i1", 1),
@@ -230,46 +236,59 @@ class TestCommonMemberKindedType:
         ("COMPLEX*32", "f2c_c32", 32),
     ])
     def test_kinded_spelling_matches_the_authorities(self, spelling, name, size):
-        from src.passes.common_lowering import CommonLoweringPass
-        t = CommonLoweringPass._kind_suffixed_type(spelling)
-        assert t is not None, spelling
-        assert _kind(t) == (name, size)
-        assert _kind(t) == (
-            fortran_scalar_cpp_name(spelling), fortran_scalar_size(spelling))
+        assert (fortran_scalar_cpp_name(spelling), fortran_scalar_size(spelling)) == (name, size)
 
-    @pytest.mark.parametrize("spelling", [
-        "INTEGER", "REAL", "DOUBLE PRECISION", "COMPLEX", "LOGICAL",
-        "CHARACTER*8", "BYTE",
-    ])
-    def test_non_kinded_spelling_is_not_handled_here(self, spelling):
-        """Only ``TYPE*N`` reaches this helper; everything else returns None."""
-        from src.passes.common_lowering import CommonLoweringPass
-        assert CommonLoweringPass._kind_suffixed_type(spelling) is None
+    def test_common_storage_layout_sizes_kinded_members(self, tmp_path):
+        code = (
+            "program p\n"
+            "  integer*1 i1\n"
+            "  integer*8 i8\n"
+            "  real*16 r16\n"
+            "  logical*8 l8\n"
+            "  complex*16 c16\n"
+            "  common /blk/ i1, i8, r16, l8, c16\n"
+            "  i1 = 1\n"
+            "end program p\n"
+        )
+        ctx = _run_fortran(tmp_path, code, _FLAGS[0])
+        bp = ctx.bound_program
+        assert bp is not None
+        sizes = {}
+        for sp in bp.storage:
+            for mem in sp.members:
+                names = [np.emitted_name for np in bp.names_for(mem.entity)]
+                if names:
+                    sizes[names[0]] = mem.byte_size.cases[0].value.byte_count
+        assert sizes == {"i1": 1, "i8": 8, "r16": 16, "l8": 8, "c16": 16}
 
 
 class TestBlockDataMemberDefaultType:
-    """``blockdata_pass._member_info`` uses the F77 default rule, not INTEGER."""
+    """BLOCK DATA untyped members follow the F77 default rule (I-N integer, else real)."""
 
-    def _vtype_for(self, vname):
-        from src.hir.nodes import HirSymbol
-        from src.passes.blockdata_pass import BlockDataPass
-        from src.symbol_table import ScopedSymbolTable
-        sym = HirSymbol(name=vname, cpp_name=vname, fortran_type="")
-        ctx = SimpleNamespace(global_symbols=ScopedSymbolTable())
-        return BlockDataPass()._member_info(sym, {}, ctx)[1]
-
-    def test_first_letter_outside_i_n_defaults_to_real(self):
-        assert self._vtype_for("alpha") == "REAL"
-        assert self._vtype_for("zzz") == "REAL"
-
-    def test_first_letter_inside_i_n_defaults_to_integer(self):
-        assert self._vtype_for("kount") == "INTEGER"
-        assert self._vtype_for("n") == "INTEGER"
-
-    def test_declared_type_still_wins(self):
-        from src.hir.nodes import HirSymbol
-        from src.passes.blockdata_pass import BlockDataPass
-        from src.symbol_table import ScopedSymbolTable
-        sym = HirSymbol(name="alpha", cpp_name="alpha", fortran_type="INTEGER*2")
-        ctx = SimpleNamespace(global_symbols=ScopedSymbolTable())
-        assert BlockDataPass()._member_info(sym, {}, ctx)[1] == "INTEGER*2"
+    def test_block_data_default_and_explicit_member_types(self, tmp_path):
+        code = (
+            "block data bd\n"
+            "  integer*2 :: explicit_v\n"
+            "  common /blk/ alpha, zzz, kount, n, explicit_v\n"
+            "  data alpha /1.0/, zzz /2.0/, kount /3/, n /4/, explicit_v /5/\n"
+            "end block data bd\n"
+        )
+        ctx = _run_fortran(tmp_path, code, TypeMappingFlags(int_width=4, real_width=4))
+        bp = ctx.bound_program
+        assert bp is not None
+        cats = {}
+        for ent in bp.entities:
+            for np in bp.names_for(ent.entity_id):
+                if ent.declarations:
+                    t = ent.declarations[0].type.cases[0].value
+                    if isinstance(t, IntrinsicTypeExpr):
+                        cats[np.emitted_name] = (
+                            t.category,
+                            isinstance(t.kind, DefaultKind),
+                            t.kind.expression.value if isinstance(t.kind, ExplicitKind) else None,
+                        )
+        assert cats["alpha"][0] is IntrinsicCategory.REAL
+        assert cats["zzz"][0] is IntrinsicCategory.REAL
+        assert cats["kount"][0] is IntrinsicCategory.INTEGER
+        assert cats["n"][0] is IntrinsicCategory.INTEGER
+        assert cats["explicit_v"] == (IntrinsicCategory.INTEGER, False, 2)

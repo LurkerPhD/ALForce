@@ -135,6 +135,8 @@
 #include <utility>
 
 namespace f2c {
+// The gfortran ABI passes nondeferred CHARACTER lengths by value as size_t.
+using f2c_len_t = std::size_t;
 namespace proc_detail {
 
 // One bound closure: the object the address was taken of, the type-erased

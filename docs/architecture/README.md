@@ -15,6 +15,7 @@
 | [`pass-context.md`](pass-context.md) | `PassContext` 契约、`requires`/`produces`、依赖门与 AST purge |
 | [`walkthrough.md`](walkthrough.md) | **一个真实案例走完整条链**：`victim.f` 的 文本→tokens→AST→HIR→ctx→CppIR→C++，每步标出来源 pass |
 | [`invariants.md`](invariants.md) | 8 条编译器不变量，以及每条由什么**强制**（不是靠约定） |
+| [`branch-aware-hir.md`](branch-aware-hir.md) | Branch-aware 重建的目标规格：源条件、批量语义求解、BoundProgram、ABI 与生产硬边界；不代表已实现 |
 
 ### 逐行参考章 — [`../kernel/`](../kernel/)
 

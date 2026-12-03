@@ -516,47 +516,31 @@ def test_no_abi_convention_prefix_matching():
     )
 
 
-def test_flow_analysis_named_exprs_is_exhaustive():
-    """``_NAMED_EXPRS`` must list every ``HirExpr`` declaring a ``name`` field.
+def test_bound_syntax_kinds_is_exhaustive():
+    """``BOUND_SYNTAX_KINDS`` must cover every ``BoundSyntax`` variant and ``SourceNodeKind``."""
+    import typing
 
-    ``FlowAnalysisPass`` answers "does this ASSIGN target have a single
-    name?" with ``isinstance(stmt.target, _NAMED_EXPRS)``.  That is only
-    equivalent to the dynamic probe it replaced — ``hasattr(target, 'name')``
-    — while the tuple stays exhaustive.  Adding a new ``HirExpr`` subclass
-    with a ``name`` field would be silently skipped by the ``isinstance``
-    form where the ``hasattr`` form would have caught it, quietly dropping
-    flow facts rather than failing.
+    from src.hir.bound_program import BOUND_SYNTAX_KINDS, BoundSyntax
+    from src.hir.source_model import SourceNodeKind
 
-    Pinning the tuple to the classes that actually declare the field turns
-    that silent drift into a failing test: it is the reason the tuple is
-    safe to keep even though it duplicates information the node definitions
-    already carry.
-    """
-    import dataclasses
-
-    from src.hir import nodes as hir_nodes
-    from src.passes.flow_analysis import _NAMED_EXPRS
-
-    def _all_subclasses(cls):
-        for sub in cls.__subclasses__():
-            yield sub
-            yield from _all_subclasses(sub)
-
-    def _declares_name(cls) -> bool:
-        try:
-            return any(f.name == "name" for f in dataclasses.fields(cls))
-        except TypeError:  # not a dataclass — carries no declared fields
-            return False
-
-    declared = {c.__name__ for c in _all_subclasses(hir_nodes.HirExpr)
-                if _declares_name(c)}
-    listed = {c.__name__ for c in _NAMED_EXPRS}
-
-    assert declared == listed, (
-        "flow_analysis._NAMED_EXPRS drifted from the HirExpr classes that "
-        "actually declare a `name` field, so `isinstance(target, "
-        "_NAMED_EXPRS)` no longer matches `hasattr(target, 'name')`.\n"
-        f"  declares `name` but is NOT listed: {sorted(declared - listed)}\n"
-        f"  listed but does NOT declare `name`: {sorted(listed - declared)}\n"
-        "Update _NAMED_EXPRS to restore the equivalence."
+    syntax_variants = set(typing.get_args(BoundSyntax))
+    listed = set(BOUND_SYNTAX_KINDS)
+    assert syntax_variants == listed, (
+        "BOUND_SYNTAX_KINDS drifted from BoundSyntax union variants:\n"
+        f"  missing: {sorted(c.__name__ for c in syntax_variants - listed)}\n"
+        f"  extra: {sorted(c.__name__ for c in listed - syntax_variants)}"
     )
+    assert set(BOUND_SYNTAX_KINDS.values()) == set(SourceNodeKind)
+
+
+def test_legacy_modules_are_removed_from_src():
+    """Every module banned in ``_FORBIDDEN_LEGACY_MODULE_PREFIXES`` must stay deleted."""
+    from src.passes.bound_validation import _FORBIDDEN_LEGACY_MODULE_PREFIXES
+
+    root = SRC.parent
+    lingering = [
+        mod
+        for mod in _FORBIDDEN_LEGACY_MODULE_PREFIXES
+        if (root / (mod.replace(".", "/") + ".py")).exists()
+    ]
+    assert not lingering, f"Deleted legacy modules reappeared in src/: {lingering}"

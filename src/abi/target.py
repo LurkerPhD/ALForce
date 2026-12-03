@@ -454,6 +454,21 @@ class AbiTarget:
         """
         return f"F2C_ABI_PROC({name})"
 
+    def source_symbol(self, linker_symbol: str) -> str:
+        """Source-level spelling of an already-mangled procedure linker symbol.
+
+        A plan stores the FINAL linker symbol (``mangle()``).  A call site
+        spells the macro form instead, so one generated source compiles for
+        every target compiler.  Module symbols are already macros and a
+        symbol that does not carry this target's suffix passes through.
+        """
+        if linker_symbol.startswith("F2C_ABI_"):
+            return linker_symbol
+        suffix = self.name_suffix
+        if suffix and linker_symbol.endswith(suffix):
+            return self.proc_symbol(linker_symbol[:-len(suffix)])
+        return linker_symbol
+
     def module_symbol(self, module: str, name: str) -> str:
         """C++ source-level symbol expression for a module-contained symbol.
 

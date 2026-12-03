@@ -183,6 +183,18 @@ RANK_INQUIRY_INTRINSICS = frozenset({"RANK"})
 # means when a later slot IS written (``None`` means "drop the argument").
 KEYWORD_DUMMY_ORDER: Dict[str, Tuple[Tuple[str, ...],
                                   Dict[int, Optional[str]]]] = {
+    "BIT_SIZE": (("i",), {}),
+    "BTEST": (("i", "pos"), {}),
+    "IBCLR": (("i", "pos"), {}),
+    "IBITS": (("i", "pos", "len"), {}),
+    "IBSET": (("i", "pos"), {}),
+    "ISHFT": (("i", "shift"), {}),
+    "ISHFTC": (("i", "shift", "size"), {}),
+    "LEADZ": (("i",), {}),
+    "POPCNT": (("i",), {}),
+    "SHIFTL": (("i", "shift"), {}),
+    "SHIFTR": (("i", "shift"), {}),
+    "TRAILZ": (("i",), {}),
     # F2018 16.9.123 / 16.9.135 — the runtime declares all five positions.
     "MAXLOC":  (("array", "dim", "mask", "kind", "back"),
                 {1: None, 2: "f2c_l4{true}", 3: None, 4: "f2c_l4{false}"}),
@@ -450,21 +462,18 @@ KIND_SELECTOR_VALUE_ARITY = {
     "SCAN": 3, "VERIFY": 3, "COUNT": 2, "SIZE": 2,
 }
 
-# Intrinsics whose RESULT kind is the VALUE operand's own kind, and whose
-# runtime helper deduces that kind from the emitted operand.  One list, two
-# readers: lowering states the operand's kind explicitly when C++ would
-# otherwise lose it, and the same set names the intrinsics whose bare-literal
-# operand must carry the file's default kind.
-#
-#   ISHFT  16.9.96 — "the result has the same type and type parameters as I"
-#   ISHFTC 16.9.94 — the same, restricted to SIZE's bits
-#   MASKL / MASKR 16.9.126 / 16.9.127 — the leftmost / rightmost I bits
-#
-# Measured: ``ISHFT(96_1, 2)`` answered 384 where a 1-byte result is -128,
-# and ``ISHFT(-1_1, -1)`` answered 2147483647 where it is 127
-# (gap_dg_ishft_1) — C++ promoted the 1-byte operand to ``int`` and the
-# helper then deduced a 32-bit result.
-VALUE_KIND_INTRINSICS = frozenset({"ISHFT", "ISHFTC", "MASKL", "MASKR"})
+# These runtime helpers deduce the bit domain from operand I. Lowering fixes
+# I's bound kind before calling them, including when BTEST returns LOGICAL.
+VALUE_KIND_INTRINSICS = frozenset({
+    "BIT_SIZE", "BTEST", "IBCLR", "IBITS", "IBSET",
+    "ISHFT", "ISHFTC", "LEADZ", "POPCNT", "SHIFTL", "SHIFTR", "TRAILZ",
+})
+
+# MASKL(I [, KIND]) / MASKR(I [, KIND]) — F2018 16.9.122-123: the result kind
+# is KIND if present else default integer, independent of I's kind. The runtime
+# helper deduces the mask width from its single value parameter, so lowering
+# casts I to the bound RESULT integer kind.
+MASK_KIND_INTRINSICS = frozenset({"MASKL", "MASKR"})
 
 # ── Conversions whose BOZ actual is the RESULT's bit pattern ─────────
 # A BOZ literal constant has no type (F2018 7.4.6): it is a bit string, and
@@ -535,15 +544,6 @@ ELEMENTAL_ARRAY_DIRECT = frozenset({
     "IABS",  # f2c::abs
     "CABS",  # f2c::abs
     "CDABS", # f2c::abs
-    # MASKL/MASKR are elemental (F2018 16.9.126/16.9.127) and their array form
-    # lives in the runtime like ABS's, so an array argument keeps the direct
-    # array call and yields an ``arr`` the whole-array operators accept.  They
-    # cannot take the IMPLIED_DO route: that expansion yields a generator, and
-    # the mask is used in arithmetic — ``z = maskl(y, kind=4) + 1``
-    # (gap_dg_maskl_1 / gap_dg_maskr_1) — which a generator has no operators
-    # for.
-    "MASKL", # f2c::maskl
-    "MASKR", # f2c::maskr
     # AIMAG/DIMAG are elemental (F2018 16.9.13) and their array form lives in
     # the runtime beside CONJG's, so an array argument keeps the direct call
     # and yields an ``arr`` the whole-array operators accept.  The IMPLIED_DO
@@ -694,13 +694,10 @@ ELEMENTAL_ARRAY_IMPLIED_DO = frozenset({
     "REAL", "DBLE", "SNGL",
     # The bit/real elemental intrinsics whose runtime helper takes SCALARS only
     # (common.h / intrinsics.h), so an ARRAY argument applies the scalar
-    # overload per element through f2c::ido.  Both are elemental per the
-    # standard, which is what ELEMENTAL_ARRAY_IMPLIED_DO states here.  The
-    # result is a GENERATOR, so this group serves a standalone array value
-    # (``z = sqrt(a)``, ``call s(sqrt(a))``) and not an operand of a larger
-    # array expression — a name whose result must take part in one belongs in
-    # ELEMENTAL_ARRAY_DIRECT instead (cf. MASKL/MASKR there).
-    "ISHFTC", "RRSPACING",
+    # overload per element via lower_array_or_elemental_call, which
+    # materializes a full f2c::arr<ret_cpp_s, rank> and lets MASKL/MASKR
+    # project operand I to the bound result KIND.
+    "ISHFTC", "MASKL", "MASKR", "RRSPACING",
     # The Bessel functions are ELEMENTAL per the standard (F2008 16.9.24),
     # and their runtime helpers take scalars only, so an ARRAY argument
     # elementizes through the generator — the same shape ISHFTC/RRSPACING
@@ -1035,7 +1032,14 @@ FORTRAN_INTRINSIC_TO_C = {
     # the runtime entries read the object's own bound metadata, which is
     # exactly what a non-1 lower bound (``arr(-10:10)``) makes observable.
     "LBOUND": "f2c::lbound<f2c_i{w}>",
+    "LBOUND_EXPR": "f2c::lbound_expr<f2c_i{w}>",
     "UBOUND": "f2c::ubound<f2c_i{w}>",
+    "STR_REL_EQ": "f2c::str_rel_eq",
+    "STR_REL_NE": "f2c::str_rel_ne",
+    "STR_REL_LT": "f2c::str_rel_lt",
+    "STR_REL_LE": "f2c::str_rel_le",
+    "STR_REL_GT": "f2c::str_rel_gt",
+    "STR_REL_GE": "f2c::str_rel_ge",
     # RANK(ARRAY) — F2018 16.9.163: the number of dimensions.  A compile-time
     # constant for every representation whose rank is part of its C++ type,
     # and a descriptor-header read for an assumed-rank dummy (``x(..)``),

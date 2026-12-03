@@ -1,0 +1,1491 @@
+"""Post-seal PROGRAM translation-unit lowering from BoundProgram into CppTranslationUnit."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+from src.abi.calling import param_void_ptr_name
+from src.abi.names import default_int_type_name, raw_byte_buffer_type_name
+from src.cpp_ir.emitter import emit_fwd_decl
+from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType, CppNamedType, CppReferenceType, CppStringType, CppTemplateType
+from src.cpp_ir.expressions import CppBinaryOp, CppFunctionCall, CppIifeExpr, CppLiteral, CppMethodCall, CppUnaryOp, CppVariableRef
+from src.cpp_ir.nodes import (
+    CppCommonBlock,
+    CppExprStmt,
+    CppExternBlock,
+    CppFunction,
+    CppGlobalVar,
+    CppPreprocDirective,
+    CppReturn,
+    CppStatement,
+    CppStructBinding,
+    CppStructDef,
+    CppStructMember,
+    CppTranslationUnit,
+    CppVarDecl,
+)
+from src.cpp_ir.validation import validate_translation_unit
+from src.hir.bound_program import BoundProgram
+from src.hir.guards import GuardArena, GuardID
+from src.hir.semantic_builder import is_assignment_shaped_data_stmt, source_scalar_str, source_single_field
+from src.hir.semantic_values import DerivedTypeExpr, EntityID, EntityKind, FileID, IntrinsicCategory, IntrinsicTypeExpr, NodeID, OperationID, ReferenceID, Role, ScalarConstValue, ScopeID, ScopeKind, StorageKind
+from src.hir.semantic_plans import CallPlan, Initializer, LinkageKind, NoShape, ShapeSpec, StaticByteExtent, StorageLifetime, StoragePlan, TypeLayout
+from src.hir.source_model import (
+    SourceChild,
+    SourceSyntaxClass,
+    SourceUnitBodyPhase,
+    SourceUnitBodySyntax,
+)
+from src.lowering.bound_array import decl_cpp_type, type_expr_to_cpp
+from src.lowering.bound_context import EmissionContext
+from src.lowering.bound_expr import lower_bound_expr, lower_scalar_const_value
+from src.lowering.bound_guards import expr_const_in_domain, guarded_case_value, guarded_case_value_or_none
+from src.lowering.bound_proc import lower_bound_internal_lambdas, lower_bound_procedure
+from src.lowering.bound_stmt import (
+    BoundLoweringState,
+    collect_unit_assign_labels,
+    collect_unit_format_labels,
+    common_abi_symbol,
+    lower_bound_body_item,
+    lower_bound_implicit_decls,
+    lower_scope_data_initializations,
+    lower_scope_storage_bindings,
+)
+
+
+def _prune_and_collapse_global_vars(items: list[CppGlobalVar]) -> list[CppGlobalVar]:
+    """Prune empty #ifdef/#endif groups and collapse identical 2-arm module variable defs."""
+    stack: list[list[tuple[str, list[CppGlobalVar]]]] = []
+    root: list[CppGlobalVar] = []
+
+    def _emit_to_current(item: CppGlobalVar) -> None:
+        if stack:
+            stack[-1][-1][1].append(item)
+        else:
+            root.append(item)
+
+    def _gv_sig(gv: CppGlobalVar) -> tuple[object, ...]:
+        return (gv.name, gv.type, gv.is_extern, gv.is_static, gv.module_name, gv.init)
+
+    for item in items:
+        d = item.preproc_directive.strip()
+        if d.startswith("#if"):
+            stack.append([(item.preproc_directive, [])])
+        elif d.startswith(("#elif", "#else")) and stack:
+            stack[-1].append((item.preproc_directive, []))
+        elif d.startswith("#endif") and stack:
+            arms = stack.pop()
+            non_dir_arms = [
+                [x for x in arm_items if not x.preproc_directive]
+                for _dir_text, arm_items in arms
+            ]
+            if all(not nd for nd in non_dir_arms):
+                continue
+            if (
+                len(arms) == 2
+                and arms[1][0].strip().startswith("#else")
+                and len(arms[0][1]) == 1
+                and len(arms[1][1]) == 1
+                and not arms[0][1][0].preproc_directive
+                and not arms[1][1][0].preproc_directive
+                and _gv_sig(arms[0][1][0]) == _gv_sig(arms[1][1][0])
+            ):
+                _emit_to_current(arms[0][1][0])
+                continue
+            for dir_text, arm_items in arms:
+                _emit_to_current(CppGlobalVar(preproc_directive=dir_text, is_extern=False))
+                for sub in arm_items:
+                    _emit_to_current(sub)
+            _emit_to_current(item)
+        else:
+            _emit_to_current(item)
+
+    while stack:
+        arms = stack.pop()
+        for dir_text, arm_items in arms:
+            _emit_to_current(CppGlobalVar(preproc_directive=dir_text, is_extern=False))
+            for sub in arm_items:
+                _emit_to_current(sub)
+    return root
+
+
+def lower_bound_program(
+    emit_ctx: EmissionContext,
+    *,
+    int_width: int,
+    real_width: int,
+    output_dirs: Mapping[Path, str],
+) -> list[CppTranslationUnit]:
+    """Lower all root PROGRAM units in a sealed BoundProgram into CppTranslationUnits."""
+    default_int_width = int_width
+    default_real_width = real_width
+    program = emit_ctx.bound_program
+    arena = program.guard_arena()
+    external_file_set = frozenset(program.external_file_ids)
+    by_path: dict[str, tuple[FileID, set[FileID], list[NodeID]]] = {}
+    ext_by_file: dict[FileID, list[NodeID]] = {}
+    file_has_module_unit = {}
+    for root_node in program.root_nodes():
+        fid = root_node.node_id.origin.file_id
+        r_tag = root_node.node_id.structural_path[1] if len(root_node.node_id.structural_path) > 1 else ""
+        if r_tag in ("Module", "Submodule"):
+            file_has_module_unit[fid] = True
+        if fid in external_file_set:
+            ext_by_file.setdefault(fid, []).append(root_node.node_id)
+        else:
+            spath = program.source_path(fid)
+            if spath not in by_path:
+                by_path[spath] = (fid, {fid}, [root_node.node_id])
+            else:
+                _pfid, fset, rids = by_path[spath]
+                fset.add(fid)
+                rids.append(root_node.node_id)
+    ext_structs = {}
+    ext_globals = {}
+    ext_fwd_decls = {}
+    ext_deps = {}
+    file_header_deps: dict[FileID, set[FileID]] = {}
+    for _eid_exp, exp_plan in program.exports:
+        f_exp = exp_plan.owner.owner_node.origin.file_id
+        file_header_deps.setdefault(f_exp, set()).update(exp_plan.header_dependencies)
+
+    max_common_bytes: dict[str, int] = {}
+    common_storage_by_file: dict[FileID, list[StoragePlan]] = {}
+    storage_by_owner_scope: dict[ScopeID, list[StoragePlan]] = {}
+    first_owner_by_node: dict[NodeID, ScopeID] = {}
+    for splan in program.storage:
+        storage_by_owner_scope.setdefault(splan.owner, []).append(splan)
+        first_owner_by_node.setdefault(splan.owner.owner_node, splan.owner)
+        if splan.storage_id.kind is StorageKind.COMMON:
+            common_storage_by_file.setdefault(splan.owner.file_id, []).append(splan)
+            sz = max(
+                (int(c.value.byte_count) for c in splan.byte_size.cases if isinstance(c.value, StaticByteExtent)),
+                default=1,
+            )
+            max_common_bytes[splan.common_block_name] = max(
+                max_common_bytes.get(splan.common_block_name, 0),
+                max(1, sz),
+            )
+
+    omp_lib_guards_by_file: dict[FileID, list[GuardID]] = {}
+    for bn in program.nodes:
+        if (
+            bn.syntax.source.syntax_class is SourceSyntaxClass.USESTMT
+            and source_scalar_str(bn.syntax.source, "module_name", "").strip().lower() == "omp_lib"
+        ):
+            omp_lib_guards_by_file.setdefault(bn.node_id.origin.file_id, []).append(bn.source_guard)
+
+    call_ops_by_file: dict[FileID, list[CallPlan]] = {}
+    for plan_id, operation in program.operations:
+        if isinstance(operation, CallPlan) and isinstance(plan_id.owner, OperationID):
+            call_ops_by_file.setdefault(plan_id.owner.node_id.origin.file_id, []).append(operation)
+
+    units: list[CppTranslationUnit] = []
+    ordered_files: list[tuple[FileID, set[FileID], list[NodeID]]] = [
+        (fid, {fid}, rids) for fid, rids in ext_by_file.items()
+    ] + list(by_path.values())
+    for file_id, tu_file_ids, root_ids in ordered_files:
+        is_ext_file = file_id in external_file_set
+        fopts = program.compile_options_or_none(file_id)
+        if fopts is not None:
+            int_width = fopts.int_width
+            real_width = fopts.real_width
+            finit_local_zero = fopts.finit_local_zero
+        else:
+            int_width = default_int_width
+            real_width = default_real_width
+            finit_local_zero = False
+        source_path = program.source_path(file_id)
+        functions: list[CppFunction] = []
+        global_vars: list[CppGlobalVar] = []
+        has_module_unit = False
+
+        if not is_ext_file:
+            omp_guards = [
+                g
+                for fid_u in tu_file_ids
+                for g in omp_lib_guards_by_file.get(fid_u, ())
+            ]
+            if omp_guards:
+                omp_g = arena.or_(*omp_guards)
+                if omp_g == arena.true():
+                    global_vars.append(CppGlobalVar(preproc_directive="#include <omp.h>", is_extern=False, is_static=True))
+                else:
+                    from src.lowering.bound_guards import guarded_statements
+                    from src.cpp_ir.emitter import _emit_statement
+
+                    g_stmts = guarded_statements(
+                        program,
+                        arena,
+                        arena.true(),
+                        [(omp_g, [CppPreprocDirective(text="#include <omp.h>")]), (arena.not_(omp_g), [])],
+                    )
+                    rendered_lines: list[str] = []
+                    for gs in g_stmts:
+                        _emit_statement(gs, rendered_lines, indent=0)
+                    if rendered_lines:
+                        global_vars.append(
+                            CppGlobalVar(preproc_directive="\n".join(rendered_lines), is_extern=False, is_static=True)
+                        )
+
+        tu_common_blocks: list[CppCommonBlock] = []
+        if not is_ext_file and max_common_bytes:
+            proc_abi_syms: set[str] = set()
+            for rid in root_ids:
+                p_plan = program.procedure_plan_for_node(rid)
+                if p_plan is not None and not p_plan.module_name:
+                    proc_abi_syms.add(p_plan.fixed_abi_name)
+            tu_commons: dict[str, str] = {}
+            for fid_u in tu_file_ids:
+                for splan in common_storage_by_file.get(fid_u, ()):
+                    sym = common_abi_symbol(splan.common_block_name)
+                    if sym not in proc_abi_syms:
+                        tu_commons.setdefault(sym, splan.common_block_name)
+            if tu_commons:
+                global_vars.append(
+                    CppGlobalVar(
+                        preproc_directive=(
+                            "#ifndef F2C_ATTR_COMMON_BA\n"
+                            "#if defined(__GNUC__) || defined(__clang__)\n"
+                            "#define F2C_ATTR_COMMON_BA __attribute__((common))\n"
+                            "#else\n"
+                            "#define F2C_ATTR_COMMON_BA\n"
+                            "#endif\n"
+                            "#endif"
+                        ),
+                        is_extern=False,
+                    )
+                )
+            for sym, bname in sorted(tu_commons.items()):
+                cb_sz = max_common_bytes.get(bname, 1)
+                tu_common_blocks.append(CppCommonBlock(name=bname, cpp_name=sym, size=cb_sz))
+                global_vars.append(
+                    CppGlobalVar(
+                        preproc_directive=(
+                            f"#ifndef F2C_COMMON_DEF_{sym}\n"
+                            f"#define F2C_COMMON_DEF_{sym}\n"
+                            f'extern "C" {{ alignas(16) F2C_ATTR_COMMON_BA char {sym}[{cb_sz}]; }}\n'
+                            f"#endif"
+                        ),
+                        is_extern=False,
+                    )
+                )
+        for root_id in root_ids:
+            emitted_entities: set[EntityID] = set()
+            bnode = program.node(root_id)
+            emit_ctx.emitted_nodes.add(root_id)
+            emit_ctx.node_position = root_id
+            unit_tag = bnode.node_id.structural_path[1] if len(bnode.node_id.structural_path) > 1 else ""
+            if unit_tag == "BlockData":
+                if not is_ext_file:
+                    bd_scope = first_owner_by_node.get(root_id)
+                    if bd_scope is not None:
+                        bd_bindings = lower_scope_storage_bindings(
+                            program,
+                            arena,
+                            bd_scope,
+                            int_width,
+                            real_width,
+                            emitted_entities,
+                            include_entry_shared_results=False,
+                            iife_capture="&",
+                        )
+                        bd_data_stmts = lower_scope_data_initializations(
+                            program,
+                            arena,
+                            bd_scope,
+                            int_width,
+                            real_width,
+                            wrap_static_once=False,
+                        )
+                        if bd_data_stmts:
+                            bd_init_iife = CppIifeExpr(
+                                stmts=[*bd_bindings, *bd_data_stmts, CppReturn(value_expr=CppLiteral(value="true"))],
+                                return_type=CppFundamentalType("bool", 1),
+                                capture="",
+                            )
+                            global_vars.append(
+                                CppGlobalVar(
+                                    name=f"_f2c_blockdata_init_{len(global_vars)}",
+                                    type=CppFundamentalType("bool", 1),
+                                    is_extern=False,
+                                    is_static=True,
+                                    init=bd_init_iife.render(),
+                                )
+                            )
+                continue
+            if unit_tag in ("Module", "Submodule"):
+                has_module_unit = True
+                unit_syntax = bnode.syntax.source
+                mod_name = source_scalar_str(unit_syntax, "name", "").lower()
+                mod_state = BoundLoweringState(unit_name=mod_name, is_function=False, is_module_scope=True)
+                mod_body = source_single_field(unit_syntax, "unit_body")
+                mod_gvs: list[CppGlobalVar] = []
+                mod_scope_early = first_owner_by_node.get(root_id)
+                if mod_scope_early is not None:
+                    mod_eq_prefix = f"_f2c_mod_{mod_name}_equiv_"
+                    for ms in lower_scope_storage_bindings(
+                        program,
+                        arena,
+                        mod_scope_early,
+                        int_width,
+                        real_width,
+                        emitted_entities,
+                        include_entry_shared_results=False,
+                        iife_capture="",
+                        equiv_prefix=mod_eq_prefix,
+                    ):
+                        if isinstance(ms, CppVarDecl):
+                            if is_ext_file:
+                                if isinstance(ms.type, CppReferenceType):
+                                    mod_gvs.append(
+                                        CppGlobalVar(
+                                            name=ms.name,
+                                            type=ms.type,
+                                            is_extern=True,
+                                            is_static=False,
+                                            module_name=mod_name,
+                                            init=None,
+                                            ref_init=None,
+                                        )
+                                    )
+                                continue
+                            is_equiv_buf = (
+                                (isinstance(ms.type, CppTemplateType) and ms.type.kind == "raw_byte_buffer")
+                                or (
+                                    isinstance(ms.type, CppArrayType)
+                                    and ms.type.is_c_array
+                                    and ms.name.startswith(mod_eq_prefix)
+                                )
+                            )
+                            if isinstance(ms.type, CppReferenceType):
+                                from src.lowering.bound_stmt import _modules_with_preproc_decls
+
+                                is_view_only = (
+                                    unit_tag == "Module"
+                                    and not is_ext_file
+                                    and mod_name not in _modules_with_preproc_decls(program)
+                                    and bool(ms.common_block_sym)
+                                )
+                                mod_gvs.append(
+                                    CppGlobalVar(
+                                        name=ms.name,
+                                        type=ms.type,
+                                        is_extern=(unit_tag != "Submodule"),
+                                        is_static=(unit_tag == "Submodule"),
+                                        module_name="" if unit_tag == "Submodule" else mod_name,
+                                        alignas=ms.alignas,
+                                        init=None,
+                                        ref_init=ms.init_expr,
+                                        is_common_view_only=is_view_only,
+                                        common_block_sym=ms.common_block_sym,
+                                        common_byte_offset=ms.common_byte_offset,
+                                    )
+                                )
+                            else:
+                                gv_init_m = ms.init_expr.render() if ms.init_expr is not None else "{}"
+                                mod_gvs.append(
+                                    CppGlobalVar(
+                                        name=ms.name,
+                                        type=ms.type,
+                                        is_extern=False if is_equiv_buf else (unit_tag != "Submodule"),
+                                        is_static=True if is_equiv_buf else (unit_tag == "Submodule"),
+                                        module_name="" if (is_equiv_buf or unit_tag == "Submodule") else mod_name,
+                                        alignas=ms.alignas,
+                                        init=gv_init_m,
+                                    )
+                                )
+                mod_decl_init_stmts: list[CppStatement] = []
+                if isinstance(mod_body, SourceUnitBodySyntax):
+                    for body_item in mod_body.source_order:
+                        if body_item.phase is SourceUnitBodyPhase.SPECIFICATION:
+                            mod_stmts: list[CppStatement] = []
+                            lower_bound_body_item(
+                                program, arena, body_item.child,
+                                int_width, real_width, emitted_entities, mod_stmts,
+                                state=mod_state,
+                            )
+                            for ms in mod_stmts:
+                                if isinstance(ms, CppPreprocDirective):
+                                    mod_gvs.append(
+                                        CppGlobalVar(
+                                            preproc_directive=ms.text,
+                                            is_extern=False,
+                                        )
+                                    )
+                                elif isinstance(ms, CppVarDecl) and ms.is_constexpr and not is_ext_file:
+                                    from src.abi.mangle import safe_ident as _safe_ident_gv
+                                    safe_gv_name = _safe_ident_gv(ms.name)
+                                    if ms.init_expr is not None and not any(
+                                        (gv.is_constexpr or gv.is_constexpr_def) and gv.name == safe_gv_name
+                                        for gv in (*global_vars, *mod_gvs)
+                                    ):
+                                        mod_gvs.append(
+                                            CppGlobalVar(
+                                                name=safe_gv_name,
+                                                type=ms.type,
+                                                is_extern=False,
+                                                is_static=False,
+                                                is_constexpr=False,
+                                                is_constexpr_def=True,
+                                                module_name="",
+                                                init=ms.init_expr.render(),
+                                            )
+                                        )
+                                elif isinstance(ms, CppVarDecl) and not ms.is_constexpr:
+                                    if is_ext_file:
+                                        mod_gvs.append(
+                                            CppGlobalVar(
+                                                name=ms.name,
+                                                type=ms.type,
+                                                is_extern=True,
+                                                is_static=False,
+                                                module_name=mod_name,
+                                                init=None,
+                                            )
+                                        )
+                                        continue
+                                    gv_init = ms.init
+                                    if not gv_init:
+                                        if ms.init_expr is not None:
+                                            rendered_init = ms.init_expr.render()
+                                            if (
+                                                isinstance(ms.type, CppArrayType)
+                                                and not ms.init_is_scalar_fill
+                                                and "{" in rendered_init
+                                                and not rendered_init.startswith("{")
+                                                and (rendered_init.endswith("}") or rendered_init.endswith("})"))
+                                                and "[" not in rendered_init[:rendered_init.index("{")]
+                                            ):
+                                                gv_init = rendered_init[
+                                                    rendered_init.index("{"):rendered_init.rindex("}") + 1
+                                                ]
+                                            else:
+                                                gv_init = rendered_init
+                                        else:
+                                            gv_init = "{}"
+                                    from src.type_mapping import module_array_is_farrs
+
+                                    if (
+                                        isinstance(ms.type, CppArrayType)
+                                        and ms.type.extents
+                                        and not ms.init_is_scalar_fill
+                                        and module_array_is_farrs(ms.type)
+                                        and gv_init
+                                        and not gv_init.lstrip().startswith("{")
+                                    ):
+                                        mod_decl_init_stmts.append(
+                                            CppExprStmt(
+                                                expr_obj=CppBinaryOp(
+                                                    left=CppVariableRef(
+                                                        name=ms.name,
+                                                        module_name="" if unit_tag == "Submodule" else mod_name,
+                                                    ),
+                                                    op=" = ",
+                                                    right=(
+                                                        ms.init_expr
+                                                        if ms.init_expr is not None
+                                                        else CppLiteral(value=gv_init)
+                                                    ),
+                                                )
+                                            )
+                                        )
+                                        gv_init = "{}"
+                                    elif (
+                                        isinstance(ms.type, CppStringType)
+                                        and ms.type.pointer_view
+                                        and ms.init_expr is not None
+                                    ):
+                                        mod_decl_init_stmts.append(
+                                            CppExprStmt(
+                                                expr_obj=CppMethodCall(
+                                                    target=CppVariableRef(
+                                                        name=ms.name,
+                                                        module_name="" if unit_tag == "Submodule" else mod_name,
+                                                    ),
+                                                    method="bind_to" if ms.type.deferred else "bind_address",
+                                                    args=[ms.init_expr],
+                                                )
+                                            )
+                                        )
+                                        gv_init = "{}"
+                                    from src.lowering.bound_expr import local_mod_param_array_eids
+
+                                    local_mpa_names = {
+                                        program.single_name_for(eid).emitted_name
+                                        for eid in local_mod_param_array_eids(program)
+                                        if eid.scope.owner_node == root_id
+                                    }
+                                    is_mod_param_arr = ms.name in local_mpa_names
+                                    mod_gvs.append(
+                                        CppGlobalVar(
+                                            name=ms.name,
+                                            type=ms.type,
+                                            is_extern=(unit_tag != "Submodule" and not is_mod_param_arr),
+                                            is_static=(unit_tag == "Submodule" or is_mod_param_arr),
+                                            module_name="" if (unit_tag == "Submodule" or is_mod_param_arr) else mod_name,
+                                            init=gv_init,
+                                        )
+                                    )
+                for ms in lower_bound_implicit_decls(
+                    program, root_id, int_width, real_width, emitted_entities, state=mod_state
+                ):
+                    if isinstance(ms, CppVarDecl) and not ms.is_constexpr:
+                        mod_gvs.append(
+                            CppGlobalVar(
+                                name=ms.name,
+                                type=ms.type,
+                                is_extern=(unit_tag != "Submodule"),
+                                is_static=(unit_tag == "Submodule"),
+                                module_name="" if unit_tag == "Submodule" else mod_name,
+                                init=None if is_ext_file else (ms.init or (ms.init_expr.render() if ms.init_expr is not None else "{}")),
+                            )
+                        )
+                global_vars.extend(_prune_and_collapse_global_vars(mod_gvs))
+                if not is_ext_file:
+                    mod_scope = first_owner_by_node.get(root_id)
+                    if mod_scope is not None:
+                        seen_init_eids: set[EntityID] = set()
+                        for sp in storage_by_owner_scope.get(mod_scope, ()):
+                            if sp.storage_id.kind not in (
+                                StorageKind.EQUIVALENCE,
+                                StorageKind.COMMON,
+                            ):
+                                continue
+                            for mem in sp.members:
+                                if mem.entity in seen_init_eids:
+                                    continue
+                                seen_init_eids.add(mem.entity)
+                                m_ent = program.entity(mem.entity)
+                                if not m_ent.declarations:
+                                    continue
+                                mb = m_ent.declarations[0]
+                                if any(c.value.parameter for c in mb.role.cases):
+                                    continue
+                                init_v = guarded_case_value_or_none(mb.initializer, mb.guard)
+                                if isinstance(init_v, Initializer) and init_v.source_nodes:
+                                    m_rhs = lower_bound_expr(program, init_v.source_nodes[0], int_width, real_width)
+                                    m_np = program.single_name_for(mem.entity)
+                                    from src.lowering.bound_stmt import module_var_ref_expr
+
+                                    mod_decl_init_stmts.append(
+                                        CppExprStmt(
+                                            expr_obj=CppBinaryOp(
+                                                left=module_var_ref_expr(program, mem.entity, m_np),
+                                                op=" = ",
+                                                right=m_rhs,
+                                            )
+                                        )
+                                    )
+                    mod_data_stmts = (
+                        lower_scope_data_initializations(
+                            program, arena, mod_scope, int_width, real_width, wrap_static_once=False
+                        )
+                        if mod_scope is not None
+                        else []
+                    )
+                    if mod_decl_init_stmts or mod_data_stmts:
+                        mod_init_iife = CppIifeExpr(
+                            stmts=[*mod_decl_init_stmts, *mod_data_stmts, CppReturn(value_expr=CppLiteral(value="true"))],
+                            return_type=CppFundamentalType("bool", 1),
+                            capture="",
+                        )
+                        global_vars.append(
+                            CppGlobalVar(
+                                name=f"_f2c_tu_data_init_{len(global_vars)}",
+                                type=CppFundamentalType("bool", 1),
+                                is_extern=False,
+                                is_static=True,
+                                init=mod_init_iife.render(),
+                            )
+                        )
+                continue
+            proc = program.procedure_plan_for_node(root_id)
+            if proc is not None:
+                if proc.linkage is LinkageKind.INTERNAL:
+                    continue
+                if is_ext_file:
+                    functions.append(
+                        lower_bound_procedure(
+                            program,
+                            arena,
+                            root_id,
+                            proc,
+                            int_width,
+                            real_width,
+                            source_path,
+                            skip_body=True,
+                        )
+                    )
+                    continue
+                hoisted_map: dict[EntityID, str] = {}
+                hoisted_equiv_map: dict[object, str] = {}
+                if proc.entry_entities:
+                    proc_lname = program.single_name_for(proc.procedure).emitted_name
+                    for splan in storage_by_owner_scope.get(proc.owner, ()):
+                        if splan.lifetime is not StorageLifetime.SAVED:
+                            continue
+                        if splan.storage_id.kind is StorageKind.EQUIVALENCE:
+                            eq_hname = f"_f2c_save_equiv_{proc_lname}_{len(hoisted_equiv_map)}"
+                            hoisted_equiv_map[splan.storage_id] = eq_hname
+                            eq_sz = max(
+                                (int(c.value.byte_count) for c in splan.byte_size.cases if isinstance(c.value, StaticByteExtent)),
+                                default=1,
+                            )
+                            eq_al = max((int(c.value) for c in splan.alignment.cases), default=1)
+                            global_vars.append(
+                                CppGlobalVar(
+                                    name=eq_hname,
+                                    type=CppTemplateType(
+                                        kind="raw_byte_buffer",
+                                        name=raw_byte_buffer_type_name(eq_sz),
+                                    ),
+                                    is_extern=False,
+                                    is_static=True,
+                                    alignas=str(eq_al) if eq_al > 1 else "",
+                                    init="{}",
+                                )
+                            )
+                            continue
+                        if not splan.members:
+                            continue
+                        seid = splan.members[0].entity
+                        sent = program.entity(seid)
+                        if not sent.declarations:
+                            continue
+                        sbdecl = sent.declarations[0]
+                        if not sbdecl.type.cases:
+                            continue
+                        s_role = guarded_case_value_or_none(sbdecl.role, sbdecl.guard)
+                        s_shape = guarded_case_value_or_none(sbdecl.shape, sbdecl.guard) or NoShape()
+                        s_cpp_t = decl_cpp_type(
+                            guarded_case_value(sbdecl.type, sbdecl.guard), s_shape, s_role, int_width, real_width, program=program
+                        )
+                        s_emitted = program.single_name_for(seid).emitted_name
+                        h_name = f"_f2c_save_{proc_lname}_{s_emitted}"
+                        hoisted_map[seid] = h_name
+                        # Leave init empty when there is no explicit initializer so _emit_global_var
+                        # constructs explicit-shape CppArrayType globals with their (extents[, lbs])
+                        # instead of `= {}` (empty 0-element array), while non-arrays still emit `= {}`.
+                        s_init = ""
+                        s_init_val = guarded_case_value_or_none(sbdecl.initializer, sbdecl.guard)
+                        if isinstance(s_init_val, Initializer):
+                            inodes = s_init_val.source_nodes
+                            if inodes and not (s_role and (s_role.pointer or s_role.allocatable)):
+                                s_init = lower_bound_expr(program, inodes[0], int_width, real_width).render()
+                        global_vars.append(
+                            CppGlobalVar(
+                                name=h_name,
+                                type=s_cpp_t,
+                                is_extern=False,
+                                is_static=True,
+                                init=s_init,
+                            )
+                        )
+                    if hoisted_map or hoisted_equiv_map:
+                        hoisted_eq_emitted: set[EntityID] = set()
+                        hoisted_eq_bindings = lower_scope_storage_bindings(
+                            program,
+                            arena,
+                            proc.owner,
+                            int_width,
+                            real_width,
+                            hoisted_eq_emitted,
+                            hoisted_equiv_buffers=hoisted_equiv_map,
+                            include_entry_shared_results=False,
+                            iife_capture="&",
+                        )
+                        entry_data_stmts = lower_scope_data_initializations(
+                            program,
+                            arena,
+                            proc.owner,
+                            int_width,
+                            real_width,
+                            name_overrides=hoisted_map,
+                            wrap_static_once=False,
+                        )
+                        if entry_data_stmts:
+                            entry_init_iife = CppIifeExpr(
+                                stmts=[*hoisted_eq_bindings, *entry_data_stmts, CppReturn(value_expr=CppLiteral(value="true"))],
+                                return_type=CppFundamentalType("bool", 1),
+                                capture="",
+                            )
+                            global_vars.append(
+                                CppGlobalVar(
+                                    name=f"_f2c_tu_data_init_{len(global_vars)}",
+                                    type=CppFundamentalType("bool", 1),
+                                    is_extern=False,
+                                    is_static=True,
+                                    init=entry_init_iife.render(),
+                                )
+                            )
+                if not (hoisted_map or hoisted_equiv_map):
+                    common_bindings = lower_scope_storage_bindings(
+                        program,
+                        arena,
+                        proc.owner,
+                        int_width,
+                        real_width,
+                        set(),
+                        only_common=True,
+                        include_entry_shared_results=False,
+                        iife_capture="&",
+                    )
+                    common_data_stmts = lower_scope_data_initializations(
+                        program,
+                        arena,
+                        proc.owner,
+                        int_width,
+                        real_width,
+                        only_common=True,
+                        wrap_static_once=False,
+                    )
+                    if common_data_stmts:
+                        common_init_iife = CppIifeExpr(
+                            stmts=[*common_bindings, *common_data_stmts, CppReturn(value_expr=CppLiteral(value="true"))],
+                            return_type=CppFundamentalType("bool", 1),
+                            capture="",
+                        )
+                        global_vars.append(
+                            CppGlobalVar(
+                                name=f"_f2c_tu_data_init_{len(global_vars)}",
+                                type=CppFundamentalType("bool", 1),
+                                is_extern=False,
+                                is_static=True,
+                                init=common_init_iife.render(),
+                            )
+                        )
+                functions.append(
+                    lower_bound_procedure(
+                        program,
+                        arena,
+                        root_id,
+                        proc,
+                        int_width,
+                        real_width,
+                        source_path,
+                        hoisted_save_entities=hoisted_map,
+                        hoisted_equiv_buffers=hoisted_equiv_map,
+                        finit_local_zero=finit_local_zero,
+                    )
+                )
+                if proc.entry_entities:
+                    from src.hir.semantic_builder import source_field as _sf, source_scalar_bool as _ssb
+                    entry_items = [
+                        e_item for e_item in _sf(bnode.syntax.source, "entries")
+                        if isinstance(e_item, SourceChild)
+                    ]
+                    if not entry_items:
+                        from src.hir.semantic_builder import source_single_field as _ssf
+                        ub = _ssf(bnode.syntax.source, "unit_body")
+                        if isinstance(ub, SourceUnitBodySyntax):
+                            entry_items = [
+                                bi.child for bi in ub.source_order
+                                if bi.phase is SourceUnitBodyPhase.CONTAINED_UNIT
+                                and isinstance(bi.child, SourceChild)
+                                and program.node(bi.child.node_id).syntax.source.syntax_class is SourceSyntaxClass.SUBROUTINE
+                                and _ssb(program.node(bi.child.node_id).syntax.source, "is_entry", False)
+                            ]
+                    for e_idx, e_item in enumerate(entry_items):
+                        ep = program.procedure_plan_for_node(e_item.node_id)
+                        if ep is None:
+                            continue
+                        enode = program.node(e_item.node_id).syntax.source
+                        ename = source_scalar_str(enode, "name").strip().lower()
+                        functions.append(
+                            lower_bound_procedure(
+                                program, arena, root_id, proc,
+                                int_width, real_width, source_path,
+                                entry_plan=ep, entry_index=e_idx, entry_name=ename,
+                                hoisted_save_entities=hoisted_map,
+                                hoisted_equiv_buffers=hoisted_equiv_map,
+                                finit_local_zero=finit_local_zero,
+                            )
+                        )
+                continue
+            unit_syntax = bnode.syntax.source
+            unit_name = source_scalar_str(unit_syntax, "name", "main").lower()
+            spec_stmts: list[CppStatement] = []
+            exec_stmts: list[CppStatement] = []
+            state = BoundLoweringState(
+                unit_name=unit_name,
+                is_function=False,
+                assign_labels=collect_unit_assign_labels(program, unit_syntax),
+                format_labels=collect_unit_format_labels(program, unit_syntax),
+                finit_local_zero=finit_local_zero,
+            )
+            prog_scope = first_owner_by_node.get(root_id)
+            if prog_scope is not None:
+                if not is_ext_file:
+                    prog_common_bindings = lower_scope_storage_bindings(
+                        program,
+                        arena,
+                        prog_scope,
+                        int_width,
+                        real_width,
+                        set(),
+                        only_common=True,
+                        include_entry_shared_results=False,
+                        iife_capture="&",
+                    )
+                    prog_common_data = lower_scope_data_initializations(
+                        program,
+                        arena,
+                        prog_scope,
+                        int_width,
+                        real_width,
+                        only_common=True,
+                        wrap_static_once=False,
+                    )
+                    if prog_common_data:
+                        prog_init_iife = CppIifeExpr(
+                            stmts=[*prog_common_bindings, *prog_common_data, CppReturn(value_expr=CppLiteral(value="true"))],
+                            return_type=CppFundamentalType("bool", 1),
+                            capture="",
+                        )
+                        global_vars.append(
+                            CppGlobalVar(
+                                name=f"_f2c_tu_data_init_{len(global_vars)}",
+                                type=CppFundamentalType("bool", 1),
+                                is_extern=False,
+                                is_static=True,
+                                init=prog_init_iife.render(),
+                            )
+                        )
+                from src.lowering.bound_stmt import emit_use_module_var_aliases
+
+                spec_stmts.extend(
+                    emit_use_module_var_aliases(program, root_id, prog_scope, state)
+                )
+                spec_stmts.extend(
+                    lower_scope_storage_bindings(
+                        program,
+                        arena,
+                        prog_scope,
+                        int_width,
+                        real_width,
+                        emitted_entities,
+                        include_entry_shared_results=False,
+                        iife_capture="&",
+                        state=state,
+                    )
+                )
+
+            body = source_single_field(unit_syntax, "unit_body")
+            if isinstance(body, SourceUnitBodySyntax):
+                for body_item in body.source_order:
+                    if body_item.phase is SourceUnitBodyPhase.CONTAINED_UNIT:
+                        continue
+                    is_spec_data_assign = False
+                    if (
+                        body_item.phase is SourceUnitBodyPhase.SPECIFICATION
+                        and isinstance(body_item.child, SourceChild)
+                    ):
+                        b_syn = program.node(body_item.child.node_id).syntax.source
+                        b_sp = b_syn.node_id.structural_path
+                        is_spec_data_assign = (
+                            len(b_sp) > 1
+                            and str(b_sp[1]) == "DataStmt"
+                            and is_assignment_shaped_data_stmt(b_syn)
+                        )
+                    target = (
+                        spec_stmts
+                        if body_item.phase is SourceUnitBodyPhase.SPECIFICATION and not is_spec_data_assign
+                        else exec_stmts
+                    )
+                    lower_bound_body_item(
+                        program,
+                        arena,
+                        body_item.child,
+                        int_width,
+                        real_width,
+                        emitted_entities,
+                        target,
+                        state=state,
+                        enclosing_guard=bnode.source_guard,
+                    )
+            else:
+                for fname, target in (("specification", spec_stmts), ("execution", exec_stmts)):
+                    fld_val = source_single_field(unit_syntax, fname)
+                    lower_bound_body_item(
+                        program,
+                        arena,
+                        fld_val,
+                        int_width,
+                        real_width,
+                        emitted_entities,
+                        target,
+                        state=state,
+                    )
+
+            from src.lowering.bound_omp import reattach_pending_omp_directives
+            exec_stmts = reattach_pending_omp_directives(exec_stmts)
+
+            implicit_stmts = lower_bound_implicit_decls(
+                program, root_id, int_width, real_width, emitted_entities, state=state
+            )
+            prog_scope = first_owner_by_node.get(root_id)
+            prog_data_stmts = (
+                lower_scope_data_initializations(
+                    program,
+                    arena,
+                    prog_scope,
+                    int_width,
+                    real_width,
+                    init_id_suffix=unit_name or "main",
+                    exclude_common=True,
+                )
+                if prog_scope is not None
+                else []
+            )
+            from src.lowering.bound_call import lower_bound_stmt_func_decl
+            from src.lowering.bound_guards import guarded_statements
+            stmt_funcs: list[CppStatement] = []
+            for export in program.exports_for_owner_node(root_id):
+                for sf in program.stmt_func_plans_for_scope(export.owner):
+                    stmt_funcs.extend(guarded_statements(program, arena, export.guard, [
+                        (sf.guard, [lower_bound_stmt_func_decl(program, arena, sf, int_width, real_width)]),
+                        (arena.and_(export.guard, arena.not_(sf.guard)), []),
+                    ]))
+            internal_lambdas = lower_bound_internal_lambdas(
+                program, arena, root_id, int_width, real_width, source_path,
+                finit_local_zero=finit_local_zero,
+            )
+            assign_decls: list[CppStatement] = (
+                []
+                if program.fortran_compiler == "ifort" and int_width == 8
+                else [
+                    CppVarDecl(
+                        name=f"_f2c_assign_{vname}",
+                        type=CppFundamentalType(default_int_type_name(int_width), int_width),
+                        init_expr=CppLiteral(value="0", lit_type="INTEGER"),
+                    )
+                    for vname in sorted(state.assign_labels)
+                ]
+            )
+            functions.append(
+                CppFunction(
+                    name=unit_name,
+                    return_type=CppFundamentalType(name="void", size=0),
+                    params=[],
+                    body=[*assign_decls, *spec_stmts, *implicit_stmts, *prog_data_stmts, *stmt_funcs, *internal_lambdas, *exec_stmts],
+                    early_decls=[],
+                    is_program=True,
+                    source_file=source_path,
+                    source_unit=unit_name,
+                )
+            )
+        file_layouts = [
+            ly for ly in program.layouts
+            if ly.type_id.defining_entity.kind is EntityKind.DERIVED_TYPE
+            and ly.type_id.defining_entity.scope.file_id in tu_file_ids
+        ]
+        layout_by_tid = {ly.type_id: ly for ly in file_layouts}
+        ordered_layouts: list[TypeLayout] = []
+        visited_tids: set[object] = set()
+
+        def _visit_layout(ly: TypeLayout) -> None:
+            if ly.type_id in visited_tids:
+                return
+            visited_tids.add(ly.type_id)
+            for p_gv in ly.parent_types:
+                for pc in p_gv.cases:
+                    if pc.value in layout_by_tid:
+                        _visit_layout(layout_by_tid[pc.value])
+            # Scalar pointer/allocatable subcomponents only require a forward
+            # declaration of the pointee struct; only parent and value/array
+            # edges constrain struct definition ordering.
+            for m_gv in ly.members:
+                for mc in m_gv.cases:
+                    mdecls = program.entity(mc.value.entity).declarations
+                    mrole = guarded_case_value_or_none(mdecls[0].role, ly.guard) if mdecls else None
+                    mshape = guarded_case_value_or_none(mc.value.shape, ly.guard)
+                    is_weak_ptr = bool(
+                        mrole is not None
+                        and (mrole.pointer or mrole.allocatable)
+                        and not isinstance(mshape, ShapeSpec)
+                    )
+                    if is_weak_ptr:
+                        continue
+                    for tc in mc.value.type.cases:
+                        if isinstance(tc.value, DerivedTypeExpr) and tc.value.type_id in layout_by_tid:
+                            _visit_layout(layout_by_tid[tc.value.type_id])
+            ordered_layouts.append(ly)
+
+        for ly in file_layouts:
+            _visit_layout(ly)
+
+        struct_defs: list[CppStructDef] = []
+        for ly in ordered_layouts:
+            def_eid = ly.type_id.defining_entity
+            s_name = program.single_name_for(def_eid).emitted_name
+            mod_name_str = ""
+            if def_eid.scope.kind is ScopeKind.MODULE:
+                owner_node = program.node(def_eid.scope.owner_node)
+                mod_name_str = source_scalar_str(owner_node.syntax.source, "name", "").lower()
+            cpp_members: list[CppStructMember] = []
+            for m_gv in ly.members:
+                comp = guarded_case_value_or_none(m_gv, ly.guard)
+                if comp is None:
+                    continue
+                comp_name = source_scalar_str(
+                    program.node(comp.entity.declaration_node).syntax.source, "name"
+                ).strip().lower()
+                comp_t = guarded_case_value_or_none(comp.type, ly.guard)
+                if comp_t is None:
+                    continue
+                comp_decls = program.entity(comp.entity).declarations
+                comp_role = guarded_case_value_or_none(comp_decls[0].role, ly.guard) if comp_decls else None
+                comp_shape = guarded_case_value_or_none(comp.shape, ly.guard) or NoShape()
+                m_cpp_type = decl_cpp_type(
+                    comp_t, comp_shape, comp_role, int_width, real_width, program=program
+                )
+                init_str: str | None = None
+                init_expr = None
+                is_comp_alloc = bool(comp_role and comp_role.allocatable)
+                is_comp_ptr = bool(comp_role and comp_role.pointer)
+                is_comp_proc_ptr = bool(is_comp_ptr and comp_role and comp_role.entity_kind is EntityKind.PROCEDURE)
+                if is_comp_proc_ptr:
+                    if comp_decls and comp_decls[0].initializer.cases:
+                        init_val = guarded_case_value_or_none(comp_decls[0].initializer, ly.guard)
+                        if isinstance(init_val, Initializer) and init_val.source_nodes:
+                            from src.lowering.bound_stmt import lower_proc_target_expr
+                            init_expr = lower_proc_target_expr(
+                                program, init_val.source_nodes[0], int_width, real_width,
+                            )
+                elif is_comp_alloc and isinstance(m_cpp_type, CppArrayType):
+                    init_str = "{}"
+                elif (
+                    is_comp_ptr
+                    and not is_comp_proc_ptr
+                    and isinstance(comp_shape, NoShape)
+                    and comp_decls
+                    and comp_decls[0].initializer.cases
+                ):
+                    p_init_val = guarded_case_value_or_none(comp_decls[0].initializer, ly.guard)
+                    if isinstance(p_init_val, Initializer) and p_init_val.source_nodes:
+                        ptgt_nid = p_init_val.source_nodes[0]
+                        ptgt_bnode = program.node(ptgt_nid)
+                        ptgt_ref = (
+                            next((r for r in ptgt_bnode.records if isinstance(r, ReferenceID)), None)
+                            if isinstance(ptgt_bnode.records, tuple)
+                            else None
+                        )
+                        ptgt_eid = (
+                            guarded_case_value_or_none(program.reference(ptgt_ref).targets, ly.guard)
+                            if ptgt_ref is not None
+                            else None
+                        )
+                        if ptgt_eid is not None and ptgt_eid.scope.kind is ScopeKind.MODULE:
+                            ptgt_expr = lower_bound_expr(program, ptgt_nid, int_width, real_width)
+                            if not (isinstance(comp_t, IntrinsicTypeExpr) and comp_t.category is IntrinsicCategory.CHARACTER):
+                                init_expr = CppUnaryOp(op="&", operand=ptgt_expr)
+                    if (
+                        init_expr is None
+                        and isinstance(m_cpp_type, CppStringType)
+                        and m_cpp_type.pointer_view
+                        and not m_cpp_type.deferred
+                        and m_cpp_type.length > 0
+                    ):
+                        from src.type_mapping import fstring_view_type_name
+
+                        init_expr = CppFunctionCall(
+                            name=f"{fstring_view_type_name()}::fixed",
+                            args=[CppLiteral(value=str(m_cpp_type.length))],
+                        )
+                elif (
+                    is_comp_ptr
+                    and not is_comp_proc_ptr
+                    and isinstance(comp_shape, NoShape)
+                    and isinstance(m_cpp_type, CppStringType)
+                    and m_cpp_type.pointer_view
+                    and not m_cpp_type.deferred
+                    and m_cpp_type.length > 0
+                ):
+                    from src.type_mapping import fstring_view_type_name
+
+                    init_expr = CppFunctionCall(
+                        name=f"{fstring_view_type_name()}::fixed",
+                        args=[CppLiteral(value=str(m_cpp_type.length))],
+                    )
+                elif (
+                    not is_comp_alloc
+                    and not is_comp_ptr
+                    and comp_decls
+                    and comp_decls[0].initializer.cases
+                ):
+                    init_val = guarded_case_value_or_none(comp_decls[0].initializer, ly.guard)
+                    if isinstance(init_val, Initializer) and init_val.source_nodes:
+                        init_nid = init_val.source_nodes[0]
+                        seen_init_nids: set[object] = set()
+                        while init_nid not in seen_init_nids:
+                            seen_init_nids.add(init_nid)
+                            in_bnode = program.node(init_nid)
+                            in_src = in_bnode.syntax.source
+                            in_tag = str(in_src.node_id.structural_path[1]) if len(in_src.node_id.structural_path) > 1 else ""
+                            if in_tag != "Identifier" or not isinstance(in_bnode.records, tuple):
+                                break
+                            in_ref = next((r for r in in_bnode.records if isinstance(r, ReferenceID)), None)
+                            if in_ref is None:
+                                break
+                            p_eid = guarded_case_value_or_none(program.reference(in_ref).targets, ly.guard)
+                            if p_eid is None or p_eid.scope.kind is ScopeKind.MODULE or not program.has_entity(p_eid):
+                                break
+                            p_decls = program.entity(p_eid).declarations
+                            if not p_decls:
+                                break
+                            p_role = guarded_case_value_or_none(p_decls[0].role, ly.guard)
+                            p_init = guarded_case_value_or_none(p_decls[0].initializer, ly.guard) if p_decls[0].initializer.cases else None
+                            if p_role is None or not p_role.parameter or not isinstance(p_init, Initializer) or not p_init.source_nodes:
+                                break
+                            init_nid = p_init.source_nodes[0]
+                        cval = expr_const_in_domain(program, init_nid)
+                        if isinstance(cval, ScalarConstValue):
+                            init_expr = lower_scalar_const_value(cval, comp_t, real_width, int_width=int_width)
+                            if (
+                                isinstance(m_cpp_type, CppArrayType)
+                                and isinstance(comp_shape, ShapeSpec)
+                                and comp_shape.dimensions
+                            ):
+                                dim_cnt = 1
+                                static_ok = True
+                                for c_dim in comp_shape.dimensions:
+                                    c_lo = guarded_case_value_or_none(c_dim.lower_value, ly.guard)
+                                    c_hi = guarded_case_value_or_none(c_dim.upper_value, ly.guard)
+                                    if isinstance(c_lo, int) and isinstance(c_hi, int):
+                                        dim_cnt *= max(0, c_hi - c_lo + 1)
+                                    else:
+                                        static_ok = False
+                                        break
+                                if static_ok and 0 < dim_cnt <= 4096:
+                                    s_txt = init_expr.render()
+                                    init_expr = CppLiteral(value="{" + ", ".join([s_txt] * dim_cnt) + "}")
+                        else:
+                            from src.hir.semantic_values import ConstArrayValue
+                            if isinstance(cval, ConstArrayValue):
+                                from src.lowering.bound_stmt import _const_value_to_cpp
+
+                                init_expr = _const_value_to_cpp(cval, comp_t, int_width, real_width, program=program)
+                            else:
+                                in2_src = program.node(init_nid).syntax.source
+                                in2_tag = str(in2_src.node_id.structural_path[1]) if len(in2_src.node_id.structural_path) > 1 else ""
+                                if in2_tag == "ArrayConstructor":
+                                    from src.lowering.bound_array import lower_array_constructor
+
+                                    init_expr = lower_array_constructor(
+                                        program,
+                                        init_nid,
+                                        in2_src,
+                                        int_width,
+                                        real_width,
+                                        lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv),
+                                        elem_type_override=comp_t,
+                                    )
+                                else:
+                                    init_expr = lower_bound_expr(
+                                        program, init_nid, int_width, real_width
+                                    )
+                cpp_members.append(
+                    CppStructMember(
+                        name=comp_name,
+                        type=m_cpp_type,
+                        init=init_str,
+                        init_expr=init_expr,
+                        is_allocatable=is_comp_alloc,
+                    )
+                )
+            extends_name = ""
+            if ly.parent_types and ly.parent_types[0].cases:
+                p_tid = guarded_case_value(ly.parent_types[0], ly.guard)
+                extends_name = program.single_name_for(p_tid.defining_entity).emitted_name
+            from src.hir.semantic_builder import source_field, source_scalar_bool
+            from src.hir.source_model import SourceChoice, SourceScalarValue, SourceSequenceValue
+            dt_syntax = program.node(ly.type_id.declaration_node).syntax.source
+            cpp_bindings: list[CppStructBinding] = []
+            binding_eids_by_name: dict[str, str] = {}
+            from src.hir.bound_program import MissingBoundRecord as _MBR_bu
+            for bgv in ly.bindings:
+                for bc in bgv.cases:
+                    bnp = program.single_name_for(bc.value)
+                    binding_eids_by_name[bnp.emitted_name.lower()] = bnp.module_name
+                    try:
+                        decl_syn = program.node(bc.value.declaration_node).syntax.source
+                    except _MBR_bu:
+                        decl_syn = None
+                    if decl_syn is not None:
+                        decl_fname = (
+                            source_scalar_str(decl_syn, "name") or source_scalar_str(decl_syn, "base_name")
+                        ).strip().lower()
+                        if decl_fname:
+                            binding_eids_by_name.setdefault(decl_fname, bnp.module_name)
+
+            if ly.binding_specs:
+                for bsgv in ly.binding_specs:
+                    bspec = guarded_case_value_or_none(bsgv, ly.guard)
+                    if bspec is None:
+                        continue
+                    tmod = binding_eids_by_name.get(bspec.target, mod_name_str) if bspec.target else ""
+                    cpp_bindings.append(
+                        CppStructBinding(
+                            name=bspec.name,
+                            target=bspec.target,
+                            nopass=bspec.nopass,
+                            pass_arg=bspec.pass_arg,
+                            generics=list(bspec.generics),
+                            iface=bspec.iface,
+                            deferred=bspec.deferred,
+                            non_overridable=bspec.non_overridable,
+                            target_module=tmod,
+                        )
+                    )
+            else:
+                saw_empty_tbp = False
+
+                def _collect_cpp_bindings(item: object) -> None:
+                    nonlocal saw_empty_tbp
+                    if isinstance(item, SourceChild):
+                        bnode = program.node(item.node_id).syntax.source
+                        bname = source_scalar_str(bnode, "name").strip().lower()
+                        if not bname:
+                            saw_empty_tbp = True
+                            return
+                        btarget = source_scalar_str(bnode, "target").strip().lower() or bname
+                        gens: list[str] = []
+                        for g_item in source_field(bnode, "generics"):
+                            if isinstance(g_item, SourceScalarValue) and g_item.value:
+                                gens.append(str(g_item.value).strip().lower())
+                            elif isinstance(g_item, SourceSequenceValue):
+                                for gs in g_item.items:
+                                    if isinstance(gs, SourceScalarValue) and gs.value:
+                                        gens.append(str(gs.value).strip().lower())
+                        if gens:
+                            btarget = source_scalar_str(bnode, "target").strip().lower()
+                        tmod = binding_eids_by_name.get(btarget, mod_name_str) if btarget else ""
+                        cpp_bindings.append(
+                            CppStructBinding(
+                                name=bname,
+                                target=btarget,
+                                nopass=source_scalar_bool(bnode, "nopass", False),
+                                pass_arg=source_scalar_str(bnode, "pass_arg").strip().lower(),
+                                generics=gens,
+                                iface=source_scalar_str(bnode, "iface").strip().lower(),
+                                deferred=source_scalar_bool(bnode, "deferred", False),
+                                non_overridable=source_scalar_bool(bnode, "non_overridable", False),
+                                target_module=tmod,
+                            )
+                        )
+                    elif isinstance(item, SourceSequenceValue):
+                        for s in item.items:
+                            _collect_cpp_bindings(s)
+                    elif isinstance(item, SourceChoice):
+                        for alt in item.alternatives:
+                            for s in alt.items:
+                                _collect_cpp_bindings(s)
+
+                for b_item in source_field(dt_syntax, "bindings"):
+                    _collect_cpp_bindings(b_item)
+                if saw_empty_tbp or (not cpp_bindings and binding_eids_by_name):
+                    seen_cb = {(cb.name, cb.target) for cb in cpp_bindings}
+                    for b_name_k, b_mod_v in binding_eids_by_name.items():
+                        if (b_name_k, b_name_k) in seen_cb:
+                            continue
+                        seen_cb.add((b_name_k, b_name_k))
+                        cpp_bindings.append(
+                            CppStructBinding(
+                                name=b_name_k,
+                                target=b_name_k,
+                                nopass=False,
+                                pass_arg="",
+                                generics=[],
+                                iface="",
+                                deferred=False,
+                                non_overridable=False,
+                                target_module=b_mod_v,
+                            )
+                        )
+
+            finals_list: list[str] = []
+            scalar_final = ""
+            scalar_final_mod = ""
+            array_finals: list[tuple[str, int]] = []
+            array_finals_mod = ""
+            for f_item in source_field(dt_syntax, "finals"):
+                if isinstance(f_item, SourceScalarValue) and f_item.value:
+                    finals_list.append(str(f_item.value).strip().lower())
+                elif isinstance(f_item, SourceSequenceValue):
+                    for fs in f_item.items:
+                        if isinstance(fs, SourceScalarValue) and fs.value:
+                            finals_list.append(str(fs.value).strip().lower())
+            for fgv in ly.finals:
+                for fc in fgv.cases:
+                    feid = fc.value
+                    fnp = program.single_name_for(feid)
+                    fname = fnp.emitted_name
+                    fmod = fnp.module_name
+                    f_rank = 0
+                    f_elem = False
+                    for _pid, op in program.operations:
+                        from src.hir.semantic_plans import ProcedurePlan
+                        if isinstance(op, ProcedurePlan) and op.procedure == feid:
+                            f_elem = op.is_elemental
+                            if op.formal_slots and op.formal_slots[0].cases:
+                                fd_eid = guarded_case_value(op.formal_slots[0], op.guard).dummy_entity
+                                fd_decls = program.entity(fd_eid).declarations
+                                fd_shape = guarded_case_value_or_none(fd_decls[0].shape, op.guard) if fd_decls else None
+                                if isinstance(fd_shape, ShapeSpec):
+                                    f_rank = len(fd_shape.dimensions)
+                            break
+                    if (f_rank == 0 or f_elem) and not scalar_final:
+                        scalar_final = fname
+                        scalar_final_mod = fmod
+                    elif f_rank > 0:
+                        array_finals.append((fname, f_rank))
+                        if not array_finals_mod:
+                            array_finals_mod = fmod
+
+            struct_defs.append(
+                CppStructDef(
+                    name=s_name,
+                    members=cpp_members,
+                    bindings=cpp_bindings,
+                    finals=finals_list,
+                    scalar_final=scalar_final,
+                    scalar_final_module=scalar_final_mod,
+                    array_finals=array_finals,
+                    array_finals_module=array_finals_mod,
+                    extends=extends_name,
+                    module=mod_name_str,
+                )
+            )
+
+        dependency_ids = {
+            dependency
+            for rid in root_ids
+            for export in program.exports_for_owner_node(rid)
+            for dependency in export.header_dependencies
+        }
+        if is_ext_file:
+            ext_structs[file_id] = struct_defs
+            ext_globals[file_id] = global_vars
+            ext_fwd_decls[file_id] = [emit_fwd_decl(fn, param_void_ptr_name) for fn in functions if not fn.is_program]
+            ext_deps[file_id] = tuple(sorted(dependency_ids, key=lambda item: repr(item.key)))
+            continue
+        tu = CppTranslationUnit(
+            source_path=source_path,
+            header_name=f"{Path(source_path).stem}.h" if (has_module_unit or any(not fn.is_program for fn in functions) or bool(struct_defs)) else "",
+            includes=[],
+            cpp_includes=[],
+            extern_c_blocks=[CppExternBlock(functions=functions)] if functions else [],
+            global_vars=global_vars,
+            common_blocks=tu_common_blocks,
+            forward_decls=[emit_fwd_decl(fn, param_void_ptr_name) for fn in functions if not fn.is_program],
+            constructor_functions=[],
+            struct_defs=struct_defs,
+        )
+        from src.abi.target import DEFAULT_TARGET
+        from src.lowering.bound_call import build_external_contract_fwd_decl
+        visited_ext: set[FileID] = set()
+        ordered_ext_deps: list[FileID] = []
+
+        def _collect_ext_closure(dep_fid: FileID) -> None:
+            if dep_fid in visited_ext:
+                return
+            visited_ext.add(dep_fid)
+            for sub_dep in ext_deps.get(dep_fid, ()):
+                if sub_dep in external_file_set:
+                    _collect_ext_closure(sub_dep)
+            ordered_ext_deps.append(dep_fid)
+
+        for dependency in sorted(dependency_ids, key=lambda item: repr(item.key)):
+            if dependency.key and dependency.key[0] == "intrinsic_module":
+                continue
+            if dependency in external_file_set:
+                _collect_ext_closure(dependency)
+                continue
+            dependency_path = Path(program.source_path(dependency)).resolve()
+            directory = output_dirs.get(dependency_path, "")
+            header = (Path(directory) / f"{dependency_path.stem}.h").as_posix()
+            if header not in tu.cpp_includes:
+                tu.cpp_includes.append(header)
+            if (
+                tu.header_name
+                and (has_module_unit or bool(struct_defs))
+                and dependency not in tu_file_ids
+                and file_has_module_unit.get(dependency, False)
+                and not (tu_file_ids & file_header_deps.get(dependency, set()))
+                and header not in tu.includes
+            ):
+                tu.includes.append(header)
+        if ordered_ext_deps:
+            seen_struct_names = {s.name for s in tu.struct_defs}
+            prepended_structs: list[CppStructDef] = []
+            seen_gv_keys = {(g.module_name, g.name) for g in tu.global_vars if g.name}
+            pending_ext_fwds: list[str] = []
+            for ext_fid in ordered_ext_deps:
+                for sd in ext_structs.get(ext_fid, ()):
+                    if sd.name not in seen_struct_names:
+                        seen_struct_names.add(sd.name)
+                        prepended_structs.append(sd)
+                for gv in ext_globals.get(ext_fid, ()):
+                    key = (gv.module_name, gv.name)
+                    if not gv.name or key not in seen_gv_keys:
+                        if gv.name:
+                            seen_gv_keys.add(key)
+                        tu.global_vars.append(replace(gv, is_ext_module_stub=True))
+                pending_ext_fwds.extend(ext_fwd_decls.get(ext_fid, ()))
+            if prepended_structs:
+                tu.struct_defs = [*prepended_structs, *tu.struct_defs]
+            header_proc_names: set[str] = set()
+            for sd in tu.struct_defs:
+                for b in sd.bindings:
+                    if b.name and b.target and not getattr(b, "deferred", False):
+                        header_proc_names.add(b.target.lower())
+                        header_proc_names.add(
+                            DEFAULT_TARGET.module_symbol(b.target_module or "", b.target)
+                            if (b.target_module or "")
+                            else DEFAULT_TARGET.mangle(b.target)
+                        )
+                if sd.scalar_final:
+                    header_proc_names.add(
+                        DEFAULT_TARGET.module_symbol(sd.scalar_final_module or "", sd.scalar_final)
+                        if (sd.scalar_final_module or "")
+                        else DEFAULT_TARGET.mangle(sd.scalar_final)
+                    )
+                for af_name, _af_rank in sd.array_finals:
+                    if af_name:
+                        header_proc_names.add(
+                            DEFAULT_TARGET.module_symbol(sd.array_finals_module or "", af_name)
+                            if (sd.array_finals_module or "")
+                            else DEFAULT_TARGET.mangle(af_name)
+                        )
+            for fd in pending_ext_fwds:
+                if not fd:
+                    continue
+                if any(sym in fd for sym in header_proc_names):
+                    if fd not in tu.forward_decls:
+                        tu.forward_decls.append(fd)
+                elif fd not in tu.cpp_forward_decls and fd not in tu.forward_decls:
+                    tu.cpp_forward_decls.append(fd)
+        defined_fn_names = {
+            fn.name
+            for blk in tu.extern_c_blocks
+            for fn in blk.functions
+            if isinstance(fn, CppFunction) and not fn.module_name
+        }
+        for operation in call_ops_by_file.get(file_id, ()):
+            declaration = build_external_contract_fwd_decl(program, operation, int_width, real_width)
+            if (
+                declaration
+                and not any(f" {fn_n}(" in declaration or declaration.startswith(f"{fn_n}(") for fn_n in defined_fn_names)
+                and declaration not in tu.cpp_forward_decls
+                and declaration not in tu.forward_decls
+            ):
+                tu.cpp_forward_decls.append(declaration)
+        diags = validate_translation_unit(tu)
+        if diags:
+            raise ValueError("; ".join(d.message for d in diags))
+        units.append(tu)
+    return units

@@ -426,18 +426,17 @@ def _build_module_relations(all_mods: Set[str], module_definers: Dict[str, str],
     return module_relations
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Step 0: Survey Fortran files")
-    parser.add_argument("--work-dir", default=".f2c_work", help="Working directory")
-    parser.add_argument("--paths", nargs="*", default=[], help="Input paths")
-    parser.add_argument("--config", default=None, help="JSON config file path")
-    parser.add_argument("--force", action="store_true", help="Force re-run")
-    args = parser.parse_args()
+def run_survey(
+    work_dir: str,
+    paths: Optional[List[str]] = None,
+    config_path: Optional[str] = None,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """Survey all discovered Fortran files and write survey.json."""
+    del paths, config_path, force
+    setup_logging(work_dir, "step0_survey")
 
-    setup_logging(args.work_dir, "step0_survey")
-
-    # Load manifest from discover step
-    manifest = read_json(args.work_dir, "manifest.json")
+    manifest = read_json(work_dir, "manifest.json")
     if not manifest:
         raise PipelineError("No manifest.json found — no files to survey", step="survey")
 
@@ -446,9 +445,21 @@ def main() -> None:
         raise PipelineError("No files in manifest", step="survey")
 
     survey = build_survey(files)
-    write_json(args.work_dir, "survey.json", survey)
+    write_json(work_dir, "survey.json", survey)
     total_pu = sum(len(f["program_units"]) for f in survey["files"])
     print(f"Surveyed {len(files)} file(s), {total_pu} program unit(s)")
+    return survey
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Step 0: Survey Fortran files")
+    parser.add_argument("--work-dir", default=".f2c_work", help="Working directory")
+    parser.add_argument("--paths", nargs="*", default=[], help="Input paths")
+    parser.add_argument("--config", default=None, help="JSON config file path")
+    parser.add_argument("--force", action="store_true", help="Force re-run")
+    args = parser.parse_args()
+
+    run_survey(args.work_dir, paths=args.paths, config_path=args.config, force=args.force)
 
 
 if __name__ == "__main__":

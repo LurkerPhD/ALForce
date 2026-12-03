@@ -1,0 +1,31 @@
+{
+  "core_upgrade_files": [
+    "src/passes/pipeline_def.py",
+    "src/hir/bound_program.py",
+    "src/hir/semantic_builder.py",
+    "src/lowering/bound_context.py",
+    "src/cpp_ir/emitter.py",
+    "src/runtime/common.h"
+  ],
+  "runtime_family": {
+    "f2c_class_desc.h": "M7_derived_alloc_oop",
+    "f2c_data.h": "M8_storage_common_equiv",
+    "f2c_null.h": "M7_derived_alloc_oop",
+    "f2c_ptr_array.h": "M7_derived_alloc_oop",
+    "f2c_scalar_ptr.h": "M7_derived_alloc_oop",
+    "fortran_descriptor.h": "M6b_call_stmtfunc",
+    "io.h": "M9_io_construct_omp",
+    "namelist.h": "M9_io_construct_omp",
+    "unit_manager.h": "M9_io_construct_omp",
+    "write.h": "M9_io_construct_omp"
+  },
+  "pinned_high_risk": [
+    "open_recl_direct",
+    "common_equivalence_1"
+  ],
+  "high_risk_prefixes": [
+    "gap_branch_rebuild_",
+    "branch_rebuild_",
+    "gap_stop_"
+  ]
+}

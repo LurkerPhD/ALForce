@@ -1,0 +1,6 @@
+[
+  [],
+  ["-DALT_VAL"],
+  ["-DSHADOW_K"],
+  ["-DALT_VAL", "-DSHADOW_K"]
+]

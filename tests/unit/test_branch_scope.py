@@ -1,45 +1,35 @@
-"""The conditional-compilation branch scope: the analysis sees the BUILD's branch.
+"""The conditional-compilation branch scope: Path A preserves every branch with disjoint guards.
 
 A C-preprocessor group is a scope (author's ruling 2026-10-08: one branch ∪ the
 text outside every group; branches never visible to each other), and the emitted
-C++ keeps every branch — the branch cut belongs to the C++ compiler.  What these
-tests pin is the ANALYSIS side of that: `src/hir/branch_scope.compiled_lines`
-must answer "does this file's build compile this source line?" correctly, and
-must answer `None` — never a guess — whenever it cannot be sure, because a
-wrong line set silently drops code the build does compile.
+C++ keeps every branch when the macro universe is open, or folds to the build's
+branch when the external macro candidate universe defines/undefines the macros.
 
-The defect it exists for (016 json-fortran / `json_kinds.F90`): every branch of
-the `IK` chain declares `integer, parameter :: IK = ...`, the build's own
-`#else` says `int32`, and alforce folded the FIRST branch's `int8` (1 byte) —
-so a generic specific's dummy was typed 1 byte against a 4-byte actual and the
-unit produced no `.cpp` (H008).  `test_the_first_branch_does_not_win` is that
-case in miniature.
+The defect it exists for (016 json-fortran / ``json_kinds.F90``): every branch of
+the ``IK`` chain declares ``integer, parameter :: IK = ...``, the build's own
+``#else`` says ``int32``, and alforce used to fold the FIRST branch's ``int8``
+(1 byte) unconditionally.  In Path A, ``SourceEventBundle`` / ``SourceTokenDAG``
+and ``BoundProgram`` evaluate macro states via ``GuardArena`` so the first
+branch never blindly wins.
 """
 
 from __future__ import annotations
 
-import shutil
+from pathlib import Path
 
-import pytest
+from src.hir.guards import GuardArena, Proof
+from src.hir.semantic_values import EntityKind
+from src.hir.source_event_builder import (
+    build_source_event_bundle,
+    source_token_dag_from_data,
+    token_dag_from_source_bundle,
+)
+from src.hir.source_model import SourceChoice, SourceToken
+from src.passes.infrastructure import PassContext
+from src.passes.pipeline_def import create_full_pipeline
+from src.steps.step2_preproc import _build_preproc_file_record
+from src.steps.step3_parse import _parse_file_worker
 
-from src.hir import branch_scope
-from src.steps.step2_preproc import preprocess_file
-
-needs_gfortran = pytest.mark.skipif(
-    shutil.which("gfortran") is None,
-    reason="-E needs the gfortran driver")
-
-
-def _compiled(tmp_path, body: str, name: str = "t.F90"):
-    """`compiled_lines` for *body*, through the real preprocess step."""
-    src = tmp_path / name
-    src.write_text(body, encoding="utf-8")
-    pre = preprocess_file(str(src))
-    return pre["compiled_lines"]
-
-
-# A four-way chain whose FIRST branch is not the one this build takes — the
-# shape of json_kinds' IK, reduced to the two lines that decide it.
 _CHAIN = """\
 module m
   implicit none
@@ -54,109 +44,173 @@ end module m
 """
 
 
-@needs_gfortran
-def test_only_the_builds_branch_is_compiled(tmp_path):
-    """The active branch's line is compiled; the others are not."""
-    lines = _compiled(tmp_path, _CHAIN)
-    assert lines is not None, "the question was answerable — it must be answered"
-    text = (tmp_path / "t.F90").read_text().split("\n")
-    active = [n for n in lines if "IK = 4" in text[n - 1]]
-    dropped = [n for n in lines if "IK = 1" in text[n - 1]
-               or "IK = 2" in text[n - 1]]
-    assert active, "the #else branch is what gfortran compiles"
-    assert not dropped, (
-        "a branch this build does not compile must not be reported compiled: "
-        f"{[text[n - 1] for n in dropped]}")
+def _run_pipeline(
+    tmp_path: Path,
+    body: str,
+    *,
+    name: str = "t.F90",
+    candidate_sets: list[dict] | None = None,
+):
+    src = tmp_path / name
+    src.write_text(body, encoding="utf-8")
+    finfo = {
+        "id": src.stem,
+        "path": str(src),
+        "flags": {},
+        "external_macro_candidate_sets": candidate_sets or [],
+    }
+    pre = _build_preproc_file_record(finfo, [str(tmp_path)], "gfortran")
+    dag = source_token_dag_from_data(pre["source_token_dag"])
+    parsed = _parse_file_worker(pre)
+    assert parsed["status"] == "ok", parsed.get("errors")
+    ctx = PassContext.from_config({
+        "int_width": 4,
+        "real_width": 4,
+        "name_suffix": "_",
+        "fortran_compiler": "gfortran",
+        "saveall": False,
+    })
+    res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
+    return ctx, res, dag
 
 
-@needs_gfortran
-def test_a_macro_that_is_defined_moves_the_compiled_line(tmp_path):
-    """Redefining the macro moves the answer — it is the build's, not the text's.
-
-    The analysis must follow the file's own macro state, which is why the
-    answer is taken from the preprocessor rather than pattern-matched off the
-    conditional directives.
-    """
-    src = tmp_path / "t.F90"
-    src.write_text(_CHAIN, encoding="utf-8")
-    pre = preprocess_file(str(src), defines=["-DB"])
-    lines = pre["compiled_lines"]
-    assert lines is not None
-    text = pre["preprocessed_text"].split("\n")
-    assert any("IK = 2" in text[n - 1] for n in lines)
-    assert not any("IK = 4" in text[n - 1] for n in lines)
+def _ik_cases(ctx: PassContext):
+    bp = ctx.bound_program
+    assert bp is not None
+    for ent in bp.entities:
+        if ent.entity_id.kind is not EntityKind.DATA:
+            continue
+        if any(np.emitted_name.lower() == "ik" for np in bp.names_for(ent.entity_id)):
+            cv = bp.constant_value(ent.entity_id)
+            assert cv is not None
+            return bp, cv
+    raise AssertionError("IK entity not found in BoundProgram")
 
 
-@needs_gfortran
-def test_the_first_branch_does_not_win(tmp_path):
-    """A chain whose first branch differs from the build's: the build's wins.
-
-    This is the defect in miniature (the `IK = int8` vs `int32` fold), stated
-    as the property rather than the mechanism: the compiled set must contain
-    the LAST branch's line and none of the earlier ones.
-    """
-    lines = _compiled(tmp_path, _CHAIN)
-    text = (tmp_path / "t.F90").read_text().split("\n")
-    first = next(n for n, line in enumerate(text, 1) if "IK = 1" in line)
-    last = next(n for n, line in enumerate(text, 1) if "IK = 4" in line)
-    assert first not in lines and last in lines
+def test_only_the_builds_branch_is_active_when_macro_universe_is_complete(tmp_path: Path) -> None:
+    """When -UA and -UB are both defined-off in a complete universe, #else (IK=4) wins."""
+    ctx, res, _dag = _run_pipeline(
+        tmp_path,
+        _CHAIN,
+        candidate_sets=[{"operations": ["-UA", "-UB"], "candidate_universe_complete": True}],
+    )
+    assert res.ok, res.diagnostics.errors()
+    _bp, cv = _ik_cases(ctx)
+    values = [c.value for c in cv.cases]
+    assert values == [4], f"expected #else branch IK=4, got {values}"
 
 
-@needs_gfortran
-def test_a_file_without_a_conditional_has_no_answer(tmp_path):
-    """No group → `None` (nothing to decide), so the guard is a no-op."""
-    body = "module m\n  implicit none\n  integer :: k = 1\nend module m\n"
-    assert _compiled(tmp_path, body) is None
+def test_a_macro_that_is_defined_moves_the_active_branch(tmp_path: Path) -> None:
+    """Defining -UA -DB in a complete macro universe selects the #elif B branch (IK=2)."""
+    ctx, res, _dag = _run_pipeline(
+        tmp_path,
+        _CHAIN,
+        candidate_sets=[{"operations": ["-UA", "-DB"], "candidate_universe_complete": True}],
+    )
+    assert res.ok, res.diagnostics.errors()
+    _bp, cv = _ik_cases(ctx)
+    values = [c.value for c in cv.cases]
+    assert values == [2], f"expected #elif B branch IK=2, got {values}"
 
 
-def test_a_file_without_gfortran_is_never_guessed(tmp_path, monkeypatch):
-    """No driver → `None`, never a fabricated line set.
+def test_the_first_branch_does_not_win_over_disjoint_arms(tmp_path: Path) -> None:
+    """Under an open symbolic macro universe, all 3 arms stay distinct — IK=1 never wins blindly."""
+    ctx, res, _dag = _run_pipeline(tmp_path, _CHAIN, candidate_sets=[])
+    assert res.ok, res.diagnostics.errors()
+    bp, cv = _ik_cases(ctx)
+    arena = GuardArena.from_snapshot(bp.guard_domain)
+    values_by_case = [(c.guard, c.value) for c in cv.cases]
+    assert {v for _g, v in values_by_case} == {1, 2, 4}
+    for i in range(len(values_by_case)):
+        for j in range(i + 1, len(values_by_case)):
+            assert arena.disjoint(values_by_case[i][0], values_by_case[j][0]) is Proof.YES
 
-    `None` is the only safe answer here: a wrong set drops code the build
-    compiles.  Pinned by removing the driver from PATH rather than by trusting
-    the branch.
-    """
-    src = tmp_path / "t.F90"
-    src.write_text(_CHAIN, encoding="utf-8")
-    monkeypatch.setattr(branch_scope.shutil, "which", lambda _name: None)
-    assert branch_scope.compiled_lines(_CHAIN, str(src)) is None
+
+def test_a_file_without_a_conditional_has_single_unconditional_case(tmp_path: Path) -> None:
+    """No preprocessor group produces a single unconditional case under true."""
+    body = "module m\n  implicit none\n  integer, parameter :: IK = 4\nend module m\n"
+    ctx, res, dag = _run_pipeline(tmp_path, body)
+    assert res.ok, res.diagnostics.errors()
+    assert not any(isinstance(item, SourceChoice) for item in dag.items)
+    bp, cv = _ik_cases(ctx)
+    arena = GuardArena.from_snapshot(bp.guard_domain)
+    assert len(cv.cases) == 1
+    assert cv.cases[0].value == 4
+    assert arena.equivalent(cv.cases[0].guard, arena.true()) is Proof.YES
 
 
-@needs_gfortran
-def test_numbering_that_does_not_line_up_is_refused(tmp_path):
-    """An `#include` expansion makes the markers another file's → `None`.
+def test_symbolic_macro_universe_never_drops_unproven_branches(tmp_path: Path) -> None:
+    """Without a complete macro universe, #ifdef/#elif/#else arms all remain satisfiable."""
+    ctx, res, dag = _run_pipeline(tmp_path, _CHAIN, candidate_sets=[])
+    assert res.ok, res.diagnostics.errors()
+    choices = [item for item in dag.items if isinstance(item, SourceChoice)]
+    assert choices, "expected guarded SourceChoice in SourceTokenDAG"
+    arena = GuardArena.from_snapshot(dag.guard_domain)
+    for alt in choices[0].alternatives:
+        assert arena.satisfiable(alt.guard) is Proof.YES
 
-    The line markers describe whichever file the preprocessor last entered, so
-    once an include is expanded the numbers are no longer this text's.  Reading
-    them anyway would delete lines by a foreign numbering — the failure this
-    bail-out exists to prevent.  Called on the authority directly: the
-    preprocess step resolves a resolvable `#include` before this runs, so the
-    construct only reaches here as an unresolvable one.
-    """
+
+def test_numbering_with_include_keeps_per_file_origins(tmp_path: Path) -> None:
+    """An #include expansion keeps its own FileID so parent line numbers never drift."""
     inc = tmp_path / "inc.inc"
-    inc.write_text("  integer :: from_inc\n", encoding="utf-8")
-    body = ("module m\n  implicit none\n#include \"%s\"\n"
-            "#ifdef A\n  integer :: k\n#endif\nend module m\n" % inc)
-    assert branch_scope.compiled_lines(
-        body, str(tmp_path / "t.F90"), is_fixed=False) is None
+    inc.write_text("  integer :: from_inc1\n  integer :: from_inc2\n", encoding="utf-8")
+    body = (
+        "module m\n"
+        "  implicit none\n"
+        '#include "inc.inc"\n'
+        "#ifdef A\n"
+        "  integer :: k\n"
+        "#endif\n"
+        "end module m\n"
+    )
+    main = tmp_path / "t.F90"
+    main.write_text(body, encoding="utf-8")
+    bundle = build_source_event_bundle(
+        body,
+        str(main),
+        lambda name, including: str(Path(including).parent / name)
+        if (Path(including).parent / name).is_file()
+        else None,
+        lambda path: Path(path).read_text(encoding="utf-8")
+        if Path(path).is_file()
+        else None,
+    )
+    dag = token_dag_from_source_bundle(bundle)
+
+    def _collect_tokens(items):
+        for item in items:
+            if isinstance(item, SourceToken):
+                yield item
+            elif isinstance(item, SourceChoice):
+                for alt in item.alternatives:
+                    yield from _collect_tokens(alt.items)
+
+    tokens = list(_collect_tokens(dag.items))
+    inc_tok = next(t for t in tokens if t.spelling == "from_inc2")
+    k_tok = next(t for t in tokens if t.spelling == "k")
+    assert Path(inc_tok.origin.file_id.key[0]).name == "inc.inc"
+    assert inc_tok.origin.source_span.start_line == 2
+    assert Path(k_tok.origin.file_id.key[0]).name == "t.F90"
+    assert k_tok.origin.source_span.start_line == 5
 
 
-def test_is_compiled_is_true_unless_the_answer_says_no():
-    """`None` (nothing to decide) counts as compiled; only `False` excludes."""
-    class _S:
-        compiled = None
-
-    class _No:
-        compiled = False
-
-    class _Yes:
-        compiled = True
-
-    class _Bare:
-        pass
-
-    assert branch_scope.is_compiled(_S())
-    assert not branch_scope.is_compiled(_No())
-    assert branch_scope.is_compiled(_Yes())
-    # A statement a later pass synthesized carries no answer at all.
-    assert branch_scope.is_compiled(_Bare())
+def test_guarded_declarations_stay_isolated_in_bound_program(tmp_path: Path) -> None:
+    """Each conditional arm's declarations carry its own guard in BoundProgram."""
+    ctx, res, _dag = _run_pipeline(tmp_path, _CHAIN, candidate_sets=[])
+    assert res.ok, res.diagnostics.errors()
+    bp = ctx.bound_program
+    assert bp is not None
+    arena = GuardArena.from_snapshot(bp.guard_domain)
+    ik_ent = next(
+        ent
+        for ent in bp.entities
+        if ent.entity_id.kind is EntityKind.DATA
+        and any(np.emitted_name.lower() == "ik" for np in bp.names_for(ent.entity_id))
+    )
+    assert len(ik_ent.declarations) >= 1
+    decls = ik_ent.declarations
+    all_guards = [c.guard for d in decls for c in d.initializer.cases]
+    assert len(all_guards) == 3
+    for i in range(len(all_guards)):
+        for j in range(i + 1, len(all_guards)):
+            assert arena.disjoint(all_guards[i], all_guards[j]) is Proof.YES

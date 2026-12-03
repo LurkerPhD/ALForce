@@ -765,6 +765,10 @@ def _cpp_set_fingerprint(test: str, fc: str, int8: bool) -> str:
     """
     build_dir = _build_dir(fc, int8)
     srcs = find_sources(test)
+    # The e2e macro matrix is test input: changing it must invalidate a cached
+    # PASS even when both the Fortran source and generated C++ are unchanged.
+    srcs += [Path(f'{src}.branch') for src in srcs
+             if Path(f'{src}.branch').is_file()]
     parts = [
         _md5_files(srcs),  # ALL sources — incl. unconverted .f feeding the
                            # Fortran reference (cache-hole regression)

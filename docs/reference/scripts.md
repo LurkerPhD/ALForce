@@ -23,8 +23,20 @@
 
 ### `scripts_v2/test.py`
 子命令 `list` / `run` / `report`。**没有 `update`**（`run` 默认就同步 `todo_v2.yml`）。
-`run` flag：`names…` / `--filter` / `--fc` / `-i {4,8}` / `--kind` / `--mode` /
+`run` flag：`names…` / `--filter` / `--suite <name|path>` / `--affected` /
+`--base REV` / `--mode fast|matrix` / `--fc` / `-i {4,8}` / `--kind` /
 `--cc` / `-v`。详见 [`../testing.md`](../testing.md) §2。
+`--suite core` 读取 `tests/suites/core.txt`；`--suite families/M6a_proc_def`
+读取对应里程碑解锁能力族清单。清单中任何未发现 stem 都会以 `NOT_FOUND` 拒绝运行。
+`--affected` 依据 `tests/cache/impact_index.sqlite`（v2 规范化函数体倒排索引）选择改动函数覆盖到的 stem；
+`--mode fast` 默认 gfortran i4（尊重显式 `--fc`/`-i`），`--mode matrix` 跑配置矩阵。
+
+### `scripts_v2/build_test_suites.py` 与 `scripts_v2/build_impact_index.py`
+前者按固定/自由格式 AST 划分 `tests/suites/families/` 里程碑解锁切片，并以 `--core`
+默认在 `HEAD` 上采集全流水线分支覆盖构造 `core.txt`；`--rev` 指定基线，`--inventory` 指定内建清单，`--matrix` 指定语义矩阵。显式输入缺失或矩阵无候选时报错；默认矩阵不存在时跳过该保底。`tests/suites/impact_policy.json` 可配置核心文件、运行时映射与高风险用例，所列路径必须存在；
+后者通过常驻多进程 in-process `coverage.py` 在基线修订版生成规范化函数体倒排索引，
+仅在 `base` 修订版 `src/` 或测试源/`.branch` 变更时刷新（脏工作树改动不触发全量重建），
+并将 conversion error 保守保留在 affected 集合中。
 
 ### `scripts_v2/test_perf.py`
 对每个 `tests/perf/*.f` 测 Fortran 与 C++ 的**墙钟比 + cycle 比**。

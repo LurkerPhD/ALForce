@@ -1,10 +1,10 @@
-"""Unit tests for parser per-unit state isolation (audit finding 5).
+"""Unit tests for parser per-unit state and unfurled selector syntax.
 
 ``_param_values`` / ``_namelist_groups`` / ``_pending_decls`` are
-parser-internal, unit-scoped state.  They must be reset at every
-top-level unit boundary so unit A's PARAMETER (N=5) cannot leak into
-unit B's CHARACTER*(N), and a multi-block COMMON that is the last
-statement of unit A must not leak into unit B's body.
+parser-internal, unit-scoped state. They must be reset at every top-level
+unit boundary. CHARACTER length selectors remain syntax in the parser and
+are resolved by the later semantic pass; a multi-block COMMON that is the
+last statement of unit A must not leak into unit B's body.
 """
 
 from src.lexer.lexer import tokenize
@@ -30,15 +30,12 @@ def _declarations_of(unit):
     return out
 
 
-def test_param_values_reset_between_units():
-    # unit_a defines PARAMETER N=3; unit_b declares CHARACTER*(N) BEFORE
-    # its own PARAMETER N=8.  If _param_values leaked, unit_b's length
-    # would resolve to 3 (unit_a's stale value).  With the per-unit reset
-    # the name is simply unresolved at that point — carried forward in
-    # ``length_name`` for CharLenResolutionPass, never the old unit's
-    # value and never silently degraded to an assumed-length (-1) marker.
-    # (Fortran itself requires the PARAMETER to precede use, so the
-    # pre-declaration use is only meaningful to the parser.)
+def test_character_length_parameter_names_remain_unfolded_per_unit():
+    # Each unit writes CHARACTER*(N) while its own PARAMETER declaration is
+    # elsewhere in the unit. R1 preserves the selector syntax and leaves the
+    # value unresolved here; the R3 length-resolution consumer must establish
+    # the semantic value. The parser must not use its PARAMETER cache to fold
+    # either occurrence while producing the AST.
     src = """      subroutine unit_a
       parameter (n = 3)
       character*(n) sa
@@ -52,18 +49,16 @@ def test_param_values_reset_between_units():
     assert len(ast) == 2, f"expected 2 units, got {len(ast)}"
     a_decls = _declarations_of(ast[0])
     b_decls = _declarations_of(ast[1])
-    # unit_a resolves N=3 within its own unit.
     a_chars = [ln for vt, ln in a_decls if vt == "CHARACTER"]
-    assert a_chars == [3], f"unit_a CHARACTER length wrong: {a_chars}"
-    # unit_b must NOT see unit_a's N=3 (leak); the length stays unresolved
-    # (0) with the symbol preserved in length_name.
+    assert a_chars == [0], f"unit_a CHARACTER length was folded: {a_chars}"
     b_chars = [ln for vt, ln in b_decls if vt == "CHARACTER"]
-    assert b_chars == [0], f"unit_b CHARACTER length leaked old value: {b_chars}"
-    b_char_decls = [s for s in ast[1].body
-                    if getattr(s, "var_type", "") == "CHARACTER"]
-    assert b_char_decls, "expected unit_b CHARACTER declaration"
-    assert getattr(b_char_decls[0], "length_name", "") == "n", \
-        "unit_b CHARACTER length symbol must be preserved, not dropped"
+    assert b_chars == [0], f"unit_b CHARACTER length was folded: {b_chars}"
+    for unit in ast:
+        char_decls = [s for s in unit.body
+                      if getattr(s, "var_type", "") == "CHARACTER"]
+        assert char_decls, "expected CHARACTER declaration"
+        assert getattr(char_decls[0], "length_name", "") == "n", \
+            "CHARACTER length symbol must be preserved for R3 resolution"
 
 
 def test_pending_common_drained_into_own_unit():

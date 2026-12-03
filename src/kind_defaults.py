@@ -14,7 +14,8 @@ can import — instead of being duplicated in the parser.
 ``type_mapping``'s width logic applies ``-i8``/``-r8`` on top.
 """
 
-from typing import Optional, Tuple
+from fractions import Fraction
+from typing import Dict, Optional, Tuple, Union
 
 KIND_CHARACTER = 1        # default character kind
 KIND_INT1 = 1             # one-byte INTEGER (SELECTED_INT_KIND(1..2))
@@ -207,3 +208,50 @@ def kind_of_literal(lit_type: str, explicit_kind: int = 0) -> Optional[int]:
     if lt == "CHARACTER":
         return KIND_CHARACTER
     return None
+
+
+def _integer_model(width: int) -> Dict[str, Union[int, float]]:
+    """The INTEGER model at *width* bytes: RADIX / DIGITS / RANGE / HUGE."""
+    p = 8 * width - 1
+    r = 0
+    while 10 ** (r + 1) <= 2 ** p - 1:
+        r += 1
+    return {"RADIX": 2, "DIGITS": p, "RANGE": r, "HUGE": (2 ** p) - 1}
+
+
+def _real_model(
+    digits: int,
+    precision: int,
+    range_: int,
+    minexponent: int,
+    maxexponent: int,
+) -> Dict[str, Union[int, float]]:
+    """The REAL model at a width: inquiry properties and derived exact values."""
+    eps = Fraction(1, 2 ** (digits - 1))
+    tiny = Fraction(1, 2 ** (1 - minexponent))
+    huge = (1 - Fraction(1, 2 ** digits)) * (2 ** maxexponent)
+    return {
+        "RADIX": 2,
+        "DIGITS": digits,
+        "PRECISION": precision,
+        "RANGE": range_,
+        "MINEXPONENT": minexponent,
+        "MAXEXPONENT": maxexponent,
+        "EPSILON": float(eps),
+        "TINY": float(tiny),
+        "HUGE": float(huge),
+    }
+
+
+_MODEL_BY_TYPE: Dict[str, Dict[str, Union[int, float]]] = {
+    **{f"f2c_i{w}": _integer_model(w) for w in (1, 2, 4, 8, 16)},
+    "f2c_r4": _real_model(digits=24, precision=6, range_=37,
+                          minexponent=-125, maxexponent=128),
+    "f2c_r8": _real_model(digits=53, precision=15, range_=307,
+                          minexponent=-1021, maxexponent=1024),
+}
+
+_MODEL_INQUIRIES = frozenset(
+    {"RADIX", "DIGITS", "PRECISION", "RANGE", "MINEXPONENT", "MAXEXPONENT",
+     "EPSILON", "TINY", "HUGE"}
+)

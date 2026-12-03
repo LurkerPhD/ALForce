@@ -13,14 +13,25 @@
 #include <cstring>
 #include <cstdlib>
 #include <string>
+#include <vector>
 #include <algorithm>
 #include <cstdio>
 #include <cctype>
 #include <ctime>
 #include <chrono>
+#include <type_traits>
 #include "f2c_null.h"
 
 namespace f2c {
+
+template<typename T, std::enable_if_t<std::is_integral_v<T>, int> = 0>
+inline constexpr size_t _clamp_char_len(T n) {
+    if constexpr (std::is_signed_v<T>) {
+        return n > 0 ? static_cast<size_t>(n) : size_t(0);
+    } else {
+        return static_cast<size_t>(n);
+    }
+}
 
 // ── Fortran space-padded CHARACTER comparison core ──
 // Compares two length-delimited buffers, padding the shorter operand
@@ -163,6 +174,18 @@ public:
         return p ? std::string(p, size()) : std::string();
     }
     operator std::string() const { return str(); }
+
+    substr_proxy operator()(std::initializer_list<int> il) {
+        int lo = 1, hi = -1;
+        auto it = il.begin();
+        if (it != il.end()) lo = *it++;
+        if (it != il.end()) hi = *it++;
+        else hi = lo;
+        size_t abs_lo = (_lo ? _lo : 1) + (lo > 0 ? static_cast<size_t>(lo - 1) : 0);
+        size_t abs_hi = hi < 0 ? _hi : (_lo ? _lo : 1) + (hi > 0 ? static_cast<size_t>(hi - 1) : 0);
+        if (abs_hi > _hi) abs_hi = _hi;
+        return substr_proxy(*_o, abs_lo, abs_hi);
+    }
 
     // ── Assignment (the Fortran substring write) ──
     substr_proxy& operator=(const char* s) {
@@ -935,8 +958,10 @@ inline fstring<N> eoshift_boundary_for(fstring<N>) {
 class fstring_view {
 public:
     fstring_view() : data_(nullptr), len_(0) {}
-    fstring_view(char* data, size_t len) : data_(data), len_(len) {}
-    fstring_view(const char* data, size_t len) : data_(const_cast<char*>(data)), len_(len) {}
+    template<typename T, std::enable_if_t<std::is_integral_v<T>, int> = 0>
+    fstring_view(char* data, T len) : data_(data), len_(_clamp_char_len(len)) {}
+    template<typename T, std::enable_if_t<std::is_integral_v<T>, int> = 0>
+    fstring_view(const char* data, T len) : data_(const_cast<char*>(data)), len_(_clamp_char_len(len)) {}
     // ``p => NULL()`` on a CHARACTER pointer: a disassociated pointer is a
     // null address.  LEN follows from the length type parameter (F2018
     // 7.4.4.2): a DEFERRED one is the target's, and there is no target, so
@@ -960,7 +985,7 @@ public:
     // never a copy.  One overload per CHARACTER container the runtime has,
     // each taking the target's OWN extent, because that is what the standard
     // says the pointer's length parameter becomes.
-    void bind_to(const fstring_view& t) { data_ = t.data_; len_ = t.len_; }
+    void bind_to(const fstring_view& t) { data_ = const_cast<char*>(t.data()); len_ = t.len(); }
     template<size_t M>
     void bind_to(const fstring<M>& t) {
         data_ = const_cast<char*>(t.data()); len_ = M;
@@ -988,6 +1013,7 @@ public:
     // clearing it: this call is emitted for exactly the non-deferred form
     // (see ``len_fixed_``), so it is also the one place the flag is set.
     void set_len(size_t n) { len_ = n; len_fixed_ = true; }
+    static fstring_view fixed(size_t n) { fstring_view v; v.len_ = n; v.len_fixed_ = true; return v; }
 
     // ── Data access ──
     const char* data() const { return data_; }
@@ -1143,6 +1169,9 @@ public:
         assign(rhs.data(), rhs.capacity());
         return *this;
     }
+
+    template<size_t M>
+    fstring_view& operator=(const common_ref<fstring<M>>& rhs);
 
     // Assign from fstring_dyn (a local automatic-length CHARACTER variable
     // ``CHARACTER(LEN=LEN(dummy))`` writing into an assumed-length
@@ -1380,7 +1409,7 @@ public:
     // DECLARATION's attribute, so a type that offers only ``resize`` cannot
     // serve both (`character(len=5), pointer :: c` → "no member named
     // 'resize_ptr'").
-    int resize_ptr();
+    int resize_ptr(size_t n = 0);
     // DEALLOCATE(p): release only what this pointer allocated; an
     // association to somebody else's target is left untouched (a
     // DEALLOCATE of it is not conforming).
@@ -1599,6 +1628,23 @@ public:
     // the end of the shape.
     int rank() const { return _ndim; }
 
+    // Descriptor-backed views retain the caller's byte strides, including
+    // negative strides. Flat buffers and owning views compute contiguous
+    // strides from their current shape and element length.
+    void set_byte_strides(const ptrdiff_t* strides, int count) {
+        for (int k = 0; k < count && k < MAX_RANK; ++k) _byte_strides[k] = strides[k];
+        _has_byte_strides = true;
+    }
+    ptrdiff_t stride_bytes(int dim) const {
+        if (_has_byte_strides) return _byte_strides[dim];
+        ptrdiff_t stride = static_cast<ptrdiff_t>(size());
+        for (int k = 0; k < dim; ++k) stride *= static_cast<ptrdiff_t>(extent(k));
+        return stride;
+    }
+    ptrdiff_t elem_stride(int dim) const {
+        return size() ? stride_bytes(dim) / static_cast<ptrdiff_t>(size()) : 0;
+    }
+
     // The Fortran element JCARD(i) — 1-based, mutable, so ``jcard(i) = word``
     // and ``jcard(i)(1:6)`` both work through the returned view.  The
     // iteration order is Fortran's: the FIRST subscript varies fastest, so
@@ -1609,20 +1655,17 @@ public:
     // the bound the body's subscripts are relative to, whatever the actual's
     // own indexing is).  Using ``i - 1`` here read one element early.
     fstring_view operator()(int i) const {
-        return fstring_view(data() + static_cast<size_t>(i - lbound(0))
-                            * size(), size());
+        return fstring_view(data() + (i - lbound(0)) * stride_bytes(0), size());
     }
     template<typename... I,
              std::enable_if_t<(sizeof...(I) >= 2), int> = 0>
     fstring_view operator()(I... idx) const {
         ptrdiff_t is[] = {static_cast<ptrdiff_t>(idx)...};
         constexpr int n = static_cast<int>(sizeof...(I));
-        size_t off = 0;
-        for (int d = n - 1; d >= 0; --d) {
-            off = off * extent(d)
-                + static_cast<size_t>(is[d] - lbound(d));
-        }
-        return fstring_view(data() + off * size(), size());
+        ptrdiff_t off = 0;
+        for (int d = 0; d < n; ++d)
+            off += (is[d] - lbound(d)) * stride_bytes(d);
+        return fstring_view(data() + off, size());
     }
 
     // The 0-based FLAT element accessor — the interface every array
@@ -1631,7 +1674,15 @@ public:
     // for.  The element COUNT is ``count()``: on this view ``size()`` is the
     // ELEMENT LENGTH (the hidden ABI argument).
     fstring_view flat_elem(int i) const {
-        return fstring_view(data() + static_cast<size_t>(i) * size(), size());
+        ptrdiff_t off = 0;
+        ptrdiff_t remaining = i;
+        for (int d = 0; d < rank(); ++d) {
+            const ptrdiff_t n = static_cast<ptrdiff_t>(extent(d));
+            if (n == 0) break;
+            off += (remaining % n) * stride_bytes(d);
+            remaining /= n;
+        }
+        return fstring_view(data() + off, size());
     }
 
     // A section of elements — the Fortran ``X(1:N) = 'ab'``, which assigns the
@@ -1643,12 +1694,20 @@ public:
     // source did.  A negative upper bound therefore has nothing to resolve
     // against and yields an empty section rather than a guessed walk.
     struct section {
+        static constexpr int _f2c_rank = 1;
         char* _start;
         size_t _elem;
         int _count;
-        section(char* start, size_t elem, int count)
-            : _start(start), _elem(elem), _count(count > 0 ? count : 0) {}
+        ptrdiff_t _step;
+        section(char* start, size_t elem, int count, ptrdiff_t step)
+            : _start(start), _elem(elem), _count(count > 0 ? count : 0), _step(step) {}
         int size() const { return _count; }
+        int extent(int dim) const { return dim == 0 ? _count : 0; }
+        int rank() const { return 1; }
+        char* data() const { return _start; }
+        ptrdiff_t elem_stride(int dim) const {
+            return dim == 0 && _elem ? _step / static_cast<ptrdiff_t>(_elem) : 0;
+        }
         // The element length every element of the section shares — the
         // parent's, which is what LEN of the section answers.
         size_t elem_len() const { return _elem; }
@@ -1657,26 +1716,28 @@ public:
         // walks (``elem_substr``, ``write_substr_all``) reach a section by
         // the same member they reach ``arr`` and the descriptor by.
         fstring_view flat_elem(int i) const {
-            return fstring_view(_start + static_cast<size_t>(i) * _elem, _elem);
+            return fstring_view(_start + static_cast<ptrdiff_t>(i) * _step, _elem);
         }
+        fstring_view operator()(int i) const { return flat_elem(i - 1); }
+        arr<fstring_dyn, 1> to_arr() const;
 
         // Every element gets the same CHARACTER, space-padded to the element
         // length — Fortran's scalar broadcast over a CHARACTER array.
         section& operator=(const char* s) {
             for (int i = 0; i < _count; ++i) {
-                fstring_view(_start + static_cast<size_t>(i) * _elem, _elem) = s;
+                flat_elem(i) = s;
             }
             return *this;
         }
         section& operator=(char c) {
             for (int i = 0; i < _count; ++i) {
-                fstring_view(_start + static_cast<size_t>(i) * _elem, _elem) = c;
+                flat_elem(i) = c;
             }
             return *this;
         }
         section& operator=(const std::string& s) {
             for (int i = 0; i < _count; ++i) {
-                fstring_view(_start + static_cast<size_t>(i) * _elem, _elem) = s;
+                flat_elem(i) = s;
             }
             return *this;
         }
@@ -1687,18 +1748,19 @@ public:
                  std::enable_if_t<is_fstring_like_v<std::decay_t<S>>, int> = 0>
         section& operator=(const S& s) {
             for (int i = 0; i < _count; ++i) {
-                fstring_view(_start + static_cast<size_t>(i) * _elem, _elem) = s;
+                flat_elem(i) = s;
             }
             return *this;
         }
     };
 
     section operator()(std::initializer_list<int> il) const {
-        int lo = 1, hi = 0;
+        int lo = 1, hi = 0, step = 1;
         auto it = il.begin();
         if (it != il.end()) lo = *it++;
-        if (it != il.end()) hi = *it;
+        if (it != il.end()) hi = *it++;
         else hi = lo;
+        if (it != il.end()) step = *it;
         // An ELIDED bound is the runtime's marker, resolved against THIS
         // view's own span — the rule every other array container in this
         // runtime states (``arr::_sec_scan``, ``ptr_array``).  Taken
@@ -1706,10 +1768,47 @@ public:
         // elements), so a whole-array section of an assumed-length CHARACTER
         // dummy was empty (measured: gap_dg_associate_70's
         // ``associate (t => x(1:)(:))``).
-        if (lo == sec_elided) lo = 1;
-        if (hi == sec_elided) hi = static_cast<int>(count());
-        return section(data() + static_cast<size_t>(lo - 1) * size(), size(),
-                       hi - lo + 1);
+        const int lower = static_cast<int>(lbound(0));
+        const int upper = lower + static_cast<int>(extent(0)) - 1;
+        if (lo == sec_elided) lo = step < 0 ? upper : lower;
+        if (hi == sec_elided) hi = step < 0 ? lower : upper;
+        const int count = section_count(lo, hi, step);
+        char* start = count ? data() + (lo - lbound(0)) * stride_bytes(0) : data();
+        return section(start, size(), count, stride_bytes(0) * step);
+    }
+    section operator()(all_bound) const { return (*this)({sec_elided, sec_elided}); }
+    section operator()(upto_bound t) const { return (*this)({sec_elided, t.hi}); }
+    section operator()(from_bound t) const { return (*this)({t.lo, sec_elided}); }
+    fstrs_view operator()(std::initializer_list<int> il0,
+                          std::initializer_list<int> il1) const {
+        auto parse_dim = [&](std::initializer_list<int> il, int d,
+                             int& out_lo, int& out_cnt, int& out_step) {
+            int lo = 1, hi = 0, step = 1;
+            auto it = il.begin();
+            if (it != il.end()) lo = *it++;
+            if (it != il.end()) hi = *it++;
+            else hi = lo;
+            if (it != il.end()) step = *it;
+            if (step == 0) step = 1;
+            const int lower = static_cast<int>(lbound(d));
+            const int upper = lower + static_cast<int>(extent(d)) - 1;
+            if (lo == sec_elided) lo = step < 0 ? upper : lower;
+            if (hi == sec_elided) hi = step < 0 ? lower : upper;
+            out_lo = lo;
+            out_step = step;
+            out_cnt = section_count(lo, hi, step);
+        };
+        int lo0 = 1, c0 = 0, s0 = 1;
+        int lo1 = 1, c1 = 0, s1 = 1;
+        parse_dim(il0, 0, lo0, c0, s0);
+        parse_dim(il1, 1, lo1, c1, s1);
+        char* start = (c0 > 0 && c1 > 0)
+            ? data() + (lo0 - lbound(0)) * stride_bytes(0) + (lo1 - lbound(1)) * stride_bytes(1)
+            : data();
+        fstrs_view res(start, size(), {static_cast<ptrdiff_t>(c0), static_cast<ptrdiff_t>(c1)});
+        ptrdiff_t strides[2] = {stride_bytes(0) * s0, stride_bytes(1) * s1};
+        res.set_byte_strides(strides, 2);
+        return res;
     }
 
     // ── Whole-array surface ──
@@ -1734,14 +1833,20 @@ public:
         const int m = static_cast<int>(v.capacity());
         const int k = n < m ? n : m;
         for (int i = 0; i < k; ++i) {
-            fstring_view e(data() + static_cast<size_t>(i) * size(), size());
+            fstring_view e = flat_elem(i);
             e = v.data()[i];
         }
         return *this;
     }
     template<typename X,
              std::enable_if_t<!_has_to_arr<std::decay_t<X>>::value, int> = 0>
-    fstrs_view& operator=(const X& x) { fstring_view(*this) = x; return *this; }
+    fstrs_view& operator=(const X& x) {
+        const int n = static_cast<int>(count());
+        for (int i = 0; i < n; ++i) {
+            flat_elem(i) = x;
+        }
+        return *this;
+    }
     // Assignment of one CHARACTER ARRAY to another is Fortran's intrinsic
     // assignment (F2018 10.2.1.3): characters, element by element.  Without
     // this declaration the IMPLICITLY-GENERATED copy assignment wins for two
@@ -1789,6 +1894,9 @@ public:
     void own(void* desc, const fstrs_owner_ops* ops) {
         _desc = desc;
         _ops = ops;
+        // An allocatable may be resized after binding; compute its contiguous
+        // strides from the live descriptor instead of the old snapshot.
+        _has_byte_strides = false;
     }
 
     // Fortran ALLOCATE of the dummy: the storage and the shape belong to the
@@ -1864,6 +1972,8 @@ private:
     int _ndim;
     ptrdiff_t _dims[MAX_RANK];
     ptrdiff_t _lbs[MAX_RANK] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    ptrdiff_t _byte_strides[MAX_RANK] = {};
+    bool _has_byte_strides = false;
     // The owning face: the caller's descriptor and its operation table, or
     // null/null for a view over storage this object does not own.
     void* _desc;
@@ -1920,7 +2030,9 @@ inline fstrs_view as_char_array(fortran_array<fstring<0>, Rank>& d,
                                 std::initializer_list<ptrdiff_t> lbs = {}) {
     ptrdiff_t extents[Rank > 0 ? Rank : 1];
     for (int k = 0; k < Rank; ++k) extents[k] = static_cast<ptrdiff_t>(d.extent(k));
-    d.set_elem_len(elem);
+    ptrdiff_t byte_strides[Rank > 0 ? Rank : 1];
+    for (int k = 0; k < Rank; ++k)
+        byte_strides[k] = d._stride_elems(k) * d.elem_len_bytes();
     // The buffer is the descriptor's own base pointer — not ``d.base()[0]``,
     // whose element type carries no width and whose expression is not even
     // well-formed for a wider element.
@@ -1928,8 +2040,10 @@ inline fstrs_view as_char_array(fortran_array<fstring<0>, Rank>& d,
     // 1-based however the actual is indexed, unless the declaration wrote a
     // bound (``a(3:)``), and LBOUND of the dummy reports the declared one
     // (F2018 8.5.3.3).  The actual's own bounds are never consulted.
-    return fstrs_view(reinterpret_cast<char*>(d.base()), elem, extents, Rank,
+    fstrs_view result(reinterpret_cast<char*>(d.base()), elem, extents, Rank,
                       lbs.begin(), static_cast<int>(lbs.size()));
+    result.set_byte_strides(byte_strides, Rank);
+    return result;
 }
 
 // The per-rank operation table ``fstrs_view``'s owning face needs, built over
@@ -1980,12 +2094,13 @@ inline const fstrs_owner_ops fstrs_owner_ops_v = {
 // face (ALLOCATE / DEALLOCATE / ALLOCATED are legal on it by declaration), so
 // the view keeps the descriptor — see ``fstrs_owner_ops`` for why that face
 // cannot live in a separate type.  The descriptor's element length is recorded
-// by ``as_char_array`` (``set_elem_len``), before the view can be resized, so
+// here before the view can be resized, so
 // the ALLOCATE that the callee performs sizes its block off the lengths the
 // caller's array really has.
 template <int Rank>
 inline fstrs_view as_alloc_char_array(fortran_array<fstring<0>, Rank>& d,
                                       size_t elem) {
+    d.set_elem_len(elem);
     fstrs_view v = as_char_array(d, elem);
     v.own(&d, &fstrs_owner_ops_v<Rank>);
     return v;
@@ -2036,11 +2151,29 @@ template <typename T>
 struct has_base_member<T,
                        std::void_t<decltype(std::declval<const T&>().base())>>
     : std::true_type {};
+template <typename T, typename = void>
+struct has_assoc_base_member : std::false_type {};
+template <typename T>
+struct has_assoc_base_member<T,
+                            std::void_t<decltype(std::declval<const T&>().assoc_base())>>
+    : std::true_type {};
+template <typename T, typename = void>
+struct has_first_elem_member : std::false_type {};
+template <typename T>
+struct has_first_elem_member<T,
+                            std::void_t<decltype(std::declval<const T&>().first_elem())>>
+    : std::true_type {};
 }  // namespace detail
 
 template <typename Src>
 inline fstring<0>* char_array_elems(const Src& src) {
-    if constexpr (detail::has_data_member<Src>::value) {
+    if constexpr (detail::has_assoc_base_member<Src>::value) {
+        return reinterpret_cast<fstring<0>*>(
+            const_cast<void*>(static_cast<const volatile void*>(src.assoc_base())));
+    } else if constexpr (detail::has_first_elem_member<Src>::value) {
+        return reinterpret_cast<fstring<0>*>(
+            const_cast<void*>(static_cast<const volatile void*>(src.first_elem())));
+    } else if constexpr (detail::has_data_member<Src>::value) {
         return reinterpret_cast<fstring<0>*>(
             const_cast<void*>(static_cast<const volatile void*>(src.data())));
     } else if constexpr (detail::has_base_member<Src>::value) {
@@ -2077,7 +2210,8 @@ class fstring_dyn {
 public:
     fstring_dyn() = default;
 
-    explicit fstring_dyn(size_t n) { resize(n); }
+    template<typename T, std::enable_if_t<std::is_integral_v<T>, int> = 0>
+    explicit fstring_dyn(T n) { resize(n); }
 
     // A CHARACTER VALUE of its own length — a TRIM/ADJUSTL/REPEAT result or
     // any concatenation, which the runtime spells as std::string.  A
@@ -2092,7 +2226,8 @@ public:
     // ALLOCATE(CHARACTER(LEN=n) :: var) — set the declared length.  The
     // content is undefined after ALLOCATE; space-fill so LEN_TRIM()/TRIM()
     // behave like an empty string (Fortran's space-padding convention).
-    void resize(size_t n) { data_.assign(n, ' '); }
+    template<typename T, std::enable_if_t<std::is_integral_v<T>, int> = 0>
+    void resize(T n) { data_.assign(_clamp_char_len(n), ' '); }
 
     // LEN() — current declared length
     size_t len() const { return data_.size(); }
@@ -2383,16 +2518,23 @@ struct has_elem_len<A, std::void_t<
     decltype(std::declval<const A&>().elem_len())>> : std::true_type {};
 
 inline size_t char_array_elem_len(const fstrs_view& s) { return s.len(); }
+inline size_t char_array_elem_len(const fstrs_view::section& s) { return s.elem_len(); }
 
 template <size_t N>
 inline size_t char_array_elem_len(const fstring<N>&) { return N; }
 
+inline size_t char_array_elem_len(const fstring_view& s) { return s.len(); }
 inline size_t char_array_elem_len(const fstring_dyn& s) { return s.len(); }
+inline size_t char_array_elem_len(const std::string& s) { return s.size(); }
 
 // A CHARACTER array whose elements have a DEFERRED length crosses as its own
 // descriptor; the element length is the size the ALLOCATE recorded in it.
 template <size_t N, int Rank>
 inline size_t char_array_elem_len(const fortran_array<fstring<N>, Rank>& d) {
+    if constexpr (N > 0) {
+        const ptrdiff_t sp = d.elem_len_bytes();
+        return sp > 0 ? static_cast<size_t>(sp) : N;
+    }
     return static_cast<size_t>(d.elem_len_bytes());
 }
 
@@ -2415,6 +2557,19 @@ inline size_t char_array_elem_len(const fortran_array<fstring_dyn, Rank>& d) {
 template <size_t N>
 inline size_t char_array_elem_len_of_type(const fstring<N>*) { return N; }
 inline size_t char_array_elem_len_of_type(const fstring_dyn*) { return 0; }
+inline size_t char_array_elem_len_of_type(const std::string*) { return 0; }
+
+template<typename T, int Rank>
+inline size_t char_array_elem_len(const arrs_section<T, Rank>& a) {
+    return a.size() > 0 ? char_array_elem_len(a.flat_elem(0))
+                        : char_array_elem_len_of_type(static_cast<const T*>(nullptr));
+}
+
+template <typename SV,
+          std::enable_if_t<std::decay_t<SV>::_f2c_is_descriptor_slice, int> = 0>
+inline size_t char_array_elem_len(const SV& s) {
+    return s.char_elem_len();
+}
 
 // A CHARACTER array view of any kind — ``f2c::arr<fstring<N>>`` (owning or
 // non-owning), ``farrs`` inline storage, a slice proxy.  Its element answer
@@ -2431,6 +2586,48 @@ inline size_t char_array_elem_len(const T& a) {
         static_cast<const Elem*>(nullptr));
     return char_array_elem_len(a.data()[0]);
 }
+
+// A character-array ABI actual is a flat byte sequence, not an array of
+// owning fstring_dyn objects.  This call-scoped pack keeps that layout and
+// makes copy-back explicit so INTENT(IN) and parenthesized actuals stay read-only.
+class char_array_pack {
+public:
+    template<typename Src>
+    char_array_pack(const Src& src, std::initializer_list<ptrdiff_t> extents, size_t elem_len)
+        : _extents(extents), _count(1), _elem(elem_len) {
+        for (ptrdiff_t extent : _extents) _count *= static_cast<size_t>(extent > 0 ? extent : 0);
+        _bytes.resize(_count * _elem);
+        for (size_t i = 0; i < _count; ++i) {
+            auto&& element = src.flat_elem(static_cast<int>(i));
+            if (_elem) std::memcpy(_bytes.data() + i * _elem, element.data(), _elem);
+        }
+    }
+    char* data() { return _bytes.data(); }
+    const char* data() const { return _bytes.data(); }
+    int size() const { return static_cast<int>(_count); }
+    fstring_view flat_elem(int i) const {
+        return fstring_view(const_cast<char*>(_bytes.data() + static_cast<size_t>(i) * _elem), _elem);
+    }
+    size_t elem_len() const { return _elem; }
+    int extent(int dim) const {
+        return dim >= 0 && static_cast<size_t>(dim) < _extents.size() ? static_cast<int>(_extents[dim]) : 0;
+    }
+    template<typename Dst>
+    void copy_to(Dst& dst) const {
+        if (!_elem) return;
+        for (size_t i = 0; i < _count; ++i) {
+            auto&& element = dst.flat_elem(static_cast<int>(i));
+            element = fstring_view(const_cast<char*>(_bytes.data() + i * _elem), _elem);
+        }
+    }
+private:
+    std::vector<char> _bytes;
+    std::vector<ptrdiff_t> _extents;
+    size_t _count;
+    size_t _elem;
+};
+
+inline size_t char_array_elem_len(const char_array_pack& a) { return a.elem_len(); }
 
 // A CHARACTER SECTION VALUE — ``cc(1:0)``, a ``slice_view<R>`` over a
 // deferred-length array.  It is not one of the storage-shaped views above
@@ -2450,9 +2647,16 @@ struct _char_has_storage_face<T, std::void_t<
     decltype(std::declval<const T&>().data()),
     decltype(std::declval<const T&>().extent(0))>> : std::true_type {};
 
+template <typename T, typename = void>
+struct _char_is_descriptor_slice : std::false_type {};
+template <typename T>
+struct _char_is_descriptor_slice<
+    T, std::enable_if_t<std::decay_t<T>::_f2c_is_descriptor_slice>> : std::true_type {};
+
 template <typename T, typename = decltype(
     std::declval<const T&>().to_arr()),
-    std::enable_if_t<!_char_has_storage_face<T>::value, int> = 0>
+    std::enable_if_t<!_char_has_storage_face<T>::value
+                     && !_char_is_descriptor_slice<T>::value, int> = 0>
 inline size_t char_array_elem_len(const T& a) {
     auto av = a.to_arr();
     return char_array_elem_len(av);
@@ -2573,12 +2777,22 @@ inline fstring_view& fstring_view::operator=(const fstring_dyn& rhs) {
 inline arr<fstring_dyn, 1> fstrs_view::to_arr() const {
     const int n = static_cast<int>(count());
     const size_t elem = size();
-    char* p = data();
     arr<fstring_dyn, 1> r(std::array<int, 1>{n});
     r.resize_each(elem);
     fstring_dyn* dst = r.data();
     for (int i = 0; i < n; ++i)
-        dst[i] = fstring_view(p + static_cast<size_t>(i) * elem, elem);
+        dst[i] = flat_elem(i);
+    return r;
+}
+
+inline arr<fstring_dyn, 1> fstrs_view::section::to_arr() const {
+    const int n = size();
+    const size_t elem = elem_len();
+    arr<fstring_dyn, 1> r(std::array<int, 1>{n});
+    r.resize_each(elem);
+    fstring_dyn* dst = r.data();
+    for (int i = 0; i < n; ++i)
+        dst[i] = flat_elem(i);
     return r;
 }
 
@@ -2590,7 +2804,7 @@ inline fstrs_view& fstrs_view::operator=(const fstrs_view& x) {
     const int m = static_cast<int>(v.capacity());
     const int k = n < m ? n : m;
     for (int i = 0; i < k; ++i) {
-        fstring_view e(data() + static_cast<size_t>(i) * size(), size());
+        fstring_view e = flat_elem(i);
         e = v.data()[i];
     }
     return *this;
@@ -2853,6 +3067,34 @@ public:
         : len_(0), data_(nullptr) {}
 #endif
 
+    fortran_char(const fortran_char& rhs)
+#ifdef F2C_ABI_IFORT
+        : data_(nullptr), len_(0)
+#else
+        : len_(0), data_(nullptr)
+#endif
+    {
+        if (rhs.data_ != nullptr) {
+            void* mem = std::malloc(rhs.len_ == 0 ? 1 : rhs.len_);
+            if (mem) {
+                if (rhs.len_ > 0) std::memcpy(mem, rhs.data_, rhs.len_);
+                data_ = mem;
+                len_ = rhs.len_;
+            }
+        }
+    }
+
+    fortran_char(fortran_char&& rhs) noexcept
+#ifdef F2C_ABI_IFORT
+        : data_(rhs.data_), len_(rhs.len_)
+#else
+        : len_(rhs.len_), data_(rhs.data_)
+#endif
+    {
+        rhs.data_ = nullptr;
+        rhs.len_ = 0;
+    }
+
     // ALLOCATE(CHARACTER(LEN=n) :: var) — set the declared length.  Content
     // is undefined after ALLOCATE; space-fill so LEN_TRIM()/TRIM() behave
     // like an empty string (Fortran's space-padding convention), matching
@@ -3041,9 +3283,51 @@ public:
     }
 
     fortran_char& operator=(const fortran_char& rhs) {
-        if (this != &rhs) assign(rhs.data(), rhs.len_);
+        if (this != &rhs) {
+            if (rhs.data_ != nullptr) {
+                assign(rhs.data(), rhs.len_);
+            } else {
+                deallocate();
+                len_ = 0;
+            }
+        }
         return *this;
     }
+
+    fortran_char& operator=(fortran_char&& rhs) noexcept {
+        if (this != &rhs) {
+            deallocate();
+            data_ = rhs.data_;
+            len_ = rhs.len_;
+            rhs.data_ = nullptr;
+            rhs.len_ = 0;
+        }
+        return *this;
+    }
+
+    template<typename S>
+    fortran_char& operator=(const substr_proxy<S>& rhs) {
+        assign(rhs.data(), rhs.size());
+        return *this;
+    }
+
+    // ── Pointer association: ``p => target`` (F2018 10.2.2) ──
+    void bind_to(const fstring_view& t) { data_ = const_cast<char*>(t.data()); len_ = t.len(); }
+    template<size_t M>
+    void bind_to(const fstring<M>& t) {
+        data_ = const_cast<char*>(t.data()); len_ = M;
+    }
+    void bind_to(const fstring_dyn& t) {
+        data_ = const_cast<char*>(t.data()); len_ = t.len();
+    }
+    void bind_to(const fortran_char& t) {
+        data_ = const_cast<char*>(t.data()); len_ = t.len_;
+    }
+    void bind_to(const std::string& t) {
+        data_ = t.empty() ? nullptr : const_cast<char*>(&t[0]); len_ = t.size();
+    }
+    template<typename A>
+    void bind_address(const A& t) { data_ = const_cast<char*>(t.data()); }
 
     // ── Substring assignment: s(lo:hi) = src ──
 
@@ -3168,6 +3452,55 @@ public:
                                    rhs.data(), rhs.len()) == 0;
     }
     bool operator!=(const fstring_view& rhs) const { return !(*this == rhs); }
+    friend bool operator==(const fstring_view& lhs, const fortran_char& rhs) { return rhs == lhs; }
+    friend bool operator!=(const fstring_view& lhs, const fortran_char& rhs) { return rhs != lhs; }
+    friend bool operator<(const fstring_view& lhs, const fortran_char& rhs) {
+        return fortran_str_compare(lhs.data(), lhs.len(), rhs.data() ? rhs.data() : "", rhs.len_) < 0;
+    }
+    friend bool operator<=(const fstring_view& lhs, const fortran_char& rhs) {
+        return fortran_str_compare(lhs.data(), lhs.len(), rhs.data() ? rhs.data() : "", rhs.len_) <= 0;
+    }
+    friend bool operator>(const fstring_view& lhs, const fortran_char& rhs) {
+        return fortran_str_compare(lhs.data(), lhs.len(), rhs.data() ? rhs.data() : "", rhs.len_) > 0;
+    }
+    friend bool operator>=(const fstring_view& lhs, const fortran_char& rhs) {
+        return fortran_str_compare(lhs.data(), lhs.len(), rhs.data() ? rhs.data() : "", rhs.len_) >= 0;
+    }
+
+    template<size_t M>
+    friend bool operator==(const fstring<M>& lhs, const fortran_char& rhs) { return rhs == lhs; }
+    template<size_t M>
+    friend bool operator!=(const fstring<M>& lhs, const fortran_char& rhs) { return rhs != lhs; }
+
+    bool operator==(const fstring_dyn& rhs) const {
+        return fortran_str_compare(data() ? data() : "", len_, rhs.data(), rhs.len()) == 0;
+    }
+    bool operator!=(const fstring_dyn& rhs) const { return !(*this == rhs); }
+    friend bool operator==(const fstring_dyn& lhs, const fortran_char& rhs) { return rhs == lhs; }
+    friend bool operator!=(const fstring_dyn& lhs, const fortran_char& rhs) { return rhs != lhs; }
+
+    bool operator==(const std::string& rhs) const {
+        return fortran_str_compare(data() ? data() : "", len_, rhs.data(), rhs.size()) == 0;
+    }
+    bool operator!=(const std::string& rhs) const { return !(*this == rhs); }
+    friend bool operator==(const std::string& lhs, const fortran_char& rhs) { return rhs == lhs; }
+    friend bool operator!=(const std::string& lhs, const fortran_char& rhs) { return rhs != lhs; }
+
+    template<typename S>
+    bool operator==(const substr_proxy<S>& rhs) const {
+        return fortran_str_compare(data() ? data() : "", len_,
+                                   rhs.data(), rhs.size()) == 0;
+    }
+    template<typename S>
+    bool operator!=(const substr_proxy<S>& rhs) const { return !(*this == rhs); }
+    template<typename S>
+    friend bool operator==(const substr_proxy<S>& lhs, const fortran_char& rhs) {
+        return rhs == lhs;
+    }
+    template<typename S>
+    friend bool operator!=(const substr_proxy<S>& lhs, const fortran_char& rhs) {
+        return !(rhs == lhs);
+    }
 
     // ── Concatenation: s1 // s2 ──
     // The std::string operands need explicit overloads.  <string>'s own
@@ -3274,11 +3607,12 @@ inline int fstring_view::resize(size_t n) {
 // ALLOCATE(CHARACTER(LEN*) :: p) where p is a POINTER: the previous target
 // stays allocated (F2018 9.7.1), so unlike ``resize`` above this neither
 // reports the already-allocated condition nor releases the old bytes.
-inline int fstring_view::resize_ptr() {
-    const size_t n = len_ ? len_ : 1;
-    char* fresh = static_cast<char*>(std::malloc(n));
+inline int fstring_view::resize_ptr(size_t n) {
+    if (n > 0) len_ = n;
+    const size_t sz = len_ ? len_ : 1;
+    char* fresh = static_cast<char*>(std::malloc(sz));
     if (!fresh) return 1;
-    std::memset(fresh, ' ', n);
+    std::memset(fresh, ' ', sz);
     data_ = fresh; owned_ = fresh;
     return 0;
 }
@@ -3825,6 +4159,39 @@ template<typename S> inline size_t _slen(const substr_proxy<S>& s) {
 template<typename S> inline const char* _sptr(const substr_proxy<S>& s) {
     return s.data();
 }
+template<typename S> inline size_t _slen(const scalar_ptr<S>& s) {
+    return s.ptr_ ? _slen(*s.ptr_) : 0;
+}
+template<typename S> inline const char* _sptr(const scalar_ptr<S>& s) {
+    return s.ptr_ ? _sptr(*s.ptr_) : "";
+}
+
+// Space-padded CHARACTER relational comparisons for unpadded C++ string expressions
+// (``"a" + f2c::trim(b)``, string literals, ``char_``, ``repeat``).
+template <typename A, typename B>
+inline bool str_rel_eq(const A& a, const B& b) {
+    return _str_eq(_sptr(a), _slen(a), _sptr(b), _slen(b));
+}
+template <typename A, typename B>
+inline bool str_rel_ne(const A& a, const B& b) {
+    return _str_ne(_sptr(a), _slen(a), _sptr(b), _slen(b));
+}
+template <typename A, typename B>
+inline bool str_rel_lt(const A& a, const B& b) {
+    return _str_lt(_sptr(a), _slen(a), _sptr(b), _slen(b));
+}
+template <typename A, typename B>
+inline bool str_rel_le(const A& a, const B& b) {
+    return _str_le(_sptr(a), _slen(a), _sptr(b), _slen(b));
+}
+template <typename A, typename B>
+inline bool str_rel_gt(const A& a, const B& b) {
+    return _str_gt(_sptr(a), _slen(a), _sptr(b), _slen(b));
+}
+template <typename A, typename B>
+inline bool str_rel_ge(const A& a, const B& b) {
+    return _str_ge(_sptr(a), _slen(a), _sptr(b), _slen(b));
+}
 
 // ── ALLOCATE(s, SOURCE=/MOLD=) on a CHARACTER descriptor ──────────────
 // The member the free ``f2c::resize_like`` forwards to (array_v2.h), for the
@@ -4175,6 +4542,14 @@ inline R ichar(const fstring_view& s) {
     return static_cast<R>(static_cast<unsigned char>(s.data()[0]));
 }
 
+// Overload: fstring_dyn (deferred-length / elem_substr result)
+template<typename R = f2c_i4>
+inline R ichar(const fstring_dyn& s) {
+    return s.len() > 0
+        ? static_cast<R>(static_cast<unsigned char>(s.data()[0]))
+        : static_cast<R>(0);
+}
+
 inline fstring<1> fchar(f2c_i4 i) {
     fstring<1> result;
     result(1) = static_cast<char>(i);
@@ -4469,6 +4844,10 @@ template<typename R = f2c_i4, int ND>
 inline R len(const arr<fstring_dyn, ND>& a) {
     return a.size() > 0 ? static_cast<R>(a.flat_elem(0).capacity()) : R(0);
 }
+template<typename R = f2c_i4, int ND>
+inline R len(const arr<std::string, ND>& a) {
+    return a.size() > 0 ? static_cast<R>(a.flat_elem(0).size()) : R(0);
+}
 // The same rule for ANY other container of Fortran strings — a POINTER or
 // ALLOCATABLE array of CHARACTER is a ``ptr_array``/descriptor, not an
 // ``arr``, and LEN of it is still the declared ELEMENT length (F2018
@@ -4570,18 +4949,48 @@ inline void fstring<N>::write_substr(size_t lo, size_t hi, const fstring_view& o
 }
 
 // ── GETENV — Fortran getenv intrinsic ────────────────────────────
-// Gets an environment variable value into a Fortran fstring.
-template<size_t N>
-inline void getenv(const char* name, f2c::fstring<N>& value) {
-    const char* env_val = std::getenv(name);
+// Gets an environment variable value into a Fortran CHARACTER buffer.
+// Trailing blanks in NAME are ignored; VALUE is left-justified and blank-padded.
+inline void getenv(const char* name, fstring_view value) {
+    const size_t cap = value.capacity();
+    if (cap == 0 || value.data() == nullptr) return;
+    std::memset(value.data(), ' ', cap);
+    if (!name) return;
+    size_t nlen = std::strlen(name);
+    while (nlen > 0 && name[nlen - 1] == ' ') --nlen;
+    std::string key(name, nlen);
+    const char* env_val = std::getenv(key.c_str());
     if (env_val) {
         size_t len = std::strlen(env_val);
-        size_t copy = len < N ? len : N;
-        std::memset(value.data(), ' ', N);
+        size_t copy = len < cap ? len : cap;
         std::memcpy(value.data(), env_val, copy);
-    } else {
-        std::memset(value.data(), ' ', N);
     }
+}
+
+template<size_t N>
+inline void getenv(const char* name, f2c::fstring<N>& value) {
+    getenv(name, fstring_view(value.data(), N));
+}
+
+template<size_t NN>
+inline void getenv(const f2c::fstring<NN>& name, fstring_view value) {
+    std::string key(name.data(), NN);
+    getenv(key.c_str(), value);
+}
+
+template<size_t NN, size_t N>
+inline void getenv(const f2c::fstring<NN>& name, f2c::fstring<N>& value) {
+    getenv(name, fstring_view(value.data(), N));
+}
+
+inline void getenv(const fstring_view& name, fstring_view value) {
+    std::string key(name.data(), name.len());
+    getenv(key.c_str(), value);
+}
+
+template<size_t N>
+inline void getenv(const fstring_view& name, f2c::fstring<N>& value) {
+    getenv(name, fstring_view(value.data(), N));
 }
 
 // ── GET_ENVIRONMENT_VARIABLE — Fortran 2003 intrinsic ───────────
@@ -4730,6 +5139,140 @@ inline void get_command_argument(I number, fstring<N>& value) {
     f2c_i4 length = 0;
     f2c_i4 status = 0;
     get_command_argument(number, value, length, status);
+}
+
+// ── Optional-slot helpers for F2003/F2018 intrinsic subroutines ──
+// Keyword calls (e.g. date_and_time(date=d, time=t),
+// get_command_argument(i, length=l, status=s)) and deferred-length
+// allocatable CHARACTER actuals (fortran_char) route through char_out_slot
+// so absent arguments are explicitly represented without positional ambiguity.
+struct char_out_slot {
+    char* data;
+    size_t len;
+    bool present;
+};
+
+inline char_out_slot absent_char_out() {
+    return {nullptr, 0, false};
+}
+
+template<size_t N>
+inline char_out_slot make_char_out_slot(fstring<N>& s) {
+    return {s.data(), N, true};
+}
+
+inline char_out_slot make_char_out_slot(fstring_view s) {
+    return {s.data(), s.capacity(), true};
+}
+
+inline char_out_slot make_char_out_slot(fortran_char& s) {
+    return {s.data(), s.len(), true};
+}
+
+inline char_out_slot make_char_out_slot(fstring_dyn& s) {
+    return {s.data(), s.len(), true};
+}
+
+template<typename S>
+inline char_out_slot make_char_out_slot(substr_proxy<S> p) {
+    return {p.data(), p.size(), true};
+}
+
+inline std::string _char_in_str(const char* s) {
+    return std::string(s ? s : "");
+}
+
+template<size_t N>
+inline std::string _char_in_str(const fstring<N>& s) {
+    return std::string(s.data(), N);
+}
+
+inline std::string _char_in_str(const fstring_view& s) {
+    return std::string(s.data() ? s.data() : "", s.len());
+}
+
+inline std::string _char_in_str(const fortran_char& s) {
+    return std::string(s.data() ? s.data() : "", s.len());
+}
+
+inline std::string _char_in_str(const fstring_dyn& s) {
+    return std::string(s.data() ? s.data() : "", s.len());
+}
+
+inline std::string _char_in_str(const std::string& s) {
+    return s;
+}
+
+template<typename I, typename L = f2c_i4, typename S = f2c_i4>
+inline void get_command_argument(I number, char_out_slot value,
+                                 L* length, S* status,
+                                 char_out_slot errmsg = absent_char_out()) {
+    ensure_command_args();
+    f2c_i4 stat = 0;
+    size_t arglen = 0;
+    const bool valid = number >= 0 && static_cast<int>(number) < _f2c_argc && _f2c_argv != nullptr;
+    if (valid) {
+        arglen = std::strlen(_f2c_argv[static_cast<int>(number)]);
+    } else {
+        stat = 42;
+    }
+    if (value.present) {
+        if (value.data && value.len > 0) {
+            std::memset(value.data, ' ', value.len);
+        }
+        if (valid) {
+            const size_t cap = value.data ? value.len : 0;
+            const size_t copy = arglen < cap ? arglen : cap;
+            if (copy > 0) {
+                std::memcpy(value.data, _f2c_argv[static_cast<int>(number)], copy);
+            }
+            if (arglen > cap) {
+                stat = -1;
+            }
+        }
+    }
+    if (length != nullptr) *length = static_cast<L>(arglen);
+    if (status != nullptr) *status = static_cast<S>(stat);
+    if (errmsg.present && errmsg.data && errmsg.len > 0 && stat != 0) {
+        f2c::fstring_view(errmsg.data, errmsg.len) =
+            (stat == -1) ? "Argument truncated" : "Invalid command argument";
+    }
+}
+
+template<typename N, typename L = f2c_i4, typename S = f2c_i4, typename TN = f2c_l4>
+inline void get_environment_variable(const N& name, char_out_slot value,
+                                     L* length, S* status,
+                                     const TN* trim_name = nullptr,
+                                     char_out_slot errmsg = absent_char_out()) {
+    std::string key = _char_in_str(name);
+    if (trim_name == nullptr || static_cast<bool>(*trim_name)) {
+        while (!key.empty() && key.back() == ' ') key.pop_back();
+    }
+    const char* env_val = std::getenv(key.c_str());
+    if (env_val != nullptr) {
+        const size_t l = std::strlen(env_val);
+        f2c_i4 stat = 0;
+        if (value.present) {
+            if (value.data && value.len > 0) {
+                std::memset(value.data, ' ', value.len);
+            }
+            const size_t cap = value.data ? value.len : 0;
+            const size_t copy = l < cap ? l : cap;
+            if (copy > 0) std::memcpy(value.data, env_val, copy);
+            if (l > cap) stat = -1;
+        }
+        if (length != nullptr) *length = static_cast<L>(l);
+        if (status != nullptr) *status = static_cast<S>(stat);
+    } else {
+        if (value.present && value.data && value.len > 0) {
+            std::memset(value.data, ' ', value.len);
+        }
+        if (length != nullptr) *length = static_cast<L>(0);
+        if (status != nullptr) *status = static_cast<S>(1);
+        if (errmsg.present && errmsg.data && errmsg.len > 0) {
+            f2c::fstring_view(errmsg.data, errmsg.len) = "Environment variable not set";
+        }
+    }
 }
 
 // ── SYSTEM — Fortran SYSTEM intrinsic ────────────────────────────
@@ -5080,6 +5623,42 @@ inline void date_and_time(f2c::fstring<ND>& date, f2c::fstring<NT>& time,
     date_and_time(dv, tv, zv, values);
 }
 
+template<typename V = f2c_i4>
+inline void date_and_time(char_out_slot date, char_out_slot time,
+                          char_out_slot zone, V* values) {
+    auto now = std::chrono::system_clock::now();
+    std::time_t t = std::chrono::system_clock::to_time_t(now);
+    std::tm* tm = std::localtime(&t);
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        now - std::chrono::system_clock::from_time_t(t)).count();
+    char buf[16];
+    if (date.present && date.data && date.len > 0) {
+        std::strftime(buf, sizeof(buf), "%Y%m%d", tm);
+        f2c::fstring_view(date.data, date.len) = buf;
+    }
+    if (time.present && time.data && time.len > 0) {
+        std::strftime(buf, sizeof(buf), "%H%M%S", tm);
+        std::snprintf(buf + 6, sizeof(buf) - 6, ".%03d", static_cast<int>(ms));
+        f2c::fstring_view(time.data, time.len) = buf;
+    }
+    int tz_min = static_cast<int>(tm->tm_gmtoff / 60);
+    if (zone.present && zone.data && zone.len > 0) {
+        int abs_min = std::abs(tz_min);
+        std::snprintf(buf, sizeof(buf), "%+03d%02d", tz_min / 60, abs_min % 60);
+        f2c::fstring_view(zone.data, zone.len) = buf;
+    }
+    if (values != nullptr) {
+        values[0] = static_cast<V>(tm->tm_year + 1900);
+        values[1] = static_cast<V>(tm->tm_mon + 1);
+        values[2] = static_cast<V>(tm->tm_mday);
+        values[3] = static_cast<V>(tz_min);
+        values[4] = static_cast<V>(tm->tm_hour);
+        values[5] = static_cast<V>(tm->tm_min);
+        values[6] = static_cast<V>(tm->tm_sec);
+        values[7] = static_cast<V>(ms);
+    }
+}
+
 // IDATE — g77 extension, returns day/month/year as INTEGER(3)
 // CALL IDATE(m)  →  m = [day, month, year]
 // Year semantics differ by compiler: gfortran fills the FULL year
@@ -5234,7 +5813,8 @@ template<typename X>
 struct _is_strish<X, std::void_t<decltype(std::string(std::declval<const X&>()))>>
     : std::true_type {};
 template<typename X>
-inline constexpr bool _is_strish_v = _is_strish<std::decay_t<X>>::value;
+inline constexpr bool _is_strish_v =
+    _is_strish<std::decay_t<X>>::value || is_fstring_like_v<std::decay_t<X>>;
 
 // A fixed-length CHARACTER buffer: it knows its own element pointer and its
 // declared length (fstring<N>, fstring_view, fortran_char, ...).
@@ -5267,6 +5847,8 @@ inline std::string _concat_operand(const X& x) {
         return std::string(1, x);
     } else if constexpr (_is_substr_proxy_v<X>) {
         return x.str();
+    } else if constexpr (is_scalar_ptr<std::decay_t<X>>::value) {
+        return x.ptr_ ? _concat_operand(*x.ptr_) : std::string();
     } else if constexpr (_has_data_and_size<std::decay_t<X>>::value) {
         return std::string(x.data(), x.size());
     } else {
@@ -5618,6 +6200,8 @@ inline arr<fstring_dyn, R> elem_substr_from_ranked(const Arr& a, int lo) {
 // statement's effect, so a temporary copy would discard it.
 template <typename Sec>
 struct elem_substr_view {
+    static constexpr bool _f2c_is_array_section = true;
+    static constexpr int _f2c_rank = 1;
     Sec _sec;
     int _lo;
     int _hi;
@@ -5630,22 +6214,60 @@ struct elem_substr_view {
         char* data() { return _p; }
         const char* data() const { return _p; }
         size_t capacity() const { return _cap; }
+        size_t len() const { return _cap; }
+        fstring_view trim() const {
+            size_t i = _cap;
+            while (i > 0 && _p[i - 1] == ' ') --i;
+            return fstring_view(_p, i);
+        }
     };
 
     int size() const { return static_cast<int>(_sec.size()); }
+    int rank() const { return 1; }
+    int extent(int d) const { return d == 0 ? size() : 0; }
+    size_t elem_len() const { return size() > 0 ? flat_elem(0).capacity() : 0; }
     // ``flat_elem`` is the interface the I/O runtime walks (the same one
     // every container here states).  Const, because the runtime's read side
     // takes the target by const reference; the elements it names are the
     // caller's, so the window is writable either way.
     window flat_elem(int i) const {
-        auto& el = _sec.flat_elem(i);
+        decltype(auto) el = _sec.flat_elem(i);
         const int end = _hi < 0 ? static_cast<int>(el.len()) : _hi;
         const int lo = _lo > 0 ? _lo : 1;
         const size_t count = end >= lo ? static_cast<size_t>(end - lo + 1) : 0;
         return window{const_cast<char*>(el.data()) + (static_cast<size_t>(lo) - 1),
                       count};
     }
+    fstring_view operator()(int i) const {
+        auto w = flat_elem(i - 1);
+        return fstring_view(w.data(), w.capacity());
+    }
+    arr<fstring_dyn, 1> to_arr() const {
+        const int n = size();
+        arr<fstring_dyn, 1> r(std::array<int, 1>{n});
+        fstring_dyn* dst = r.data();
+        for (int i = 0; i < n; ++i) {
+            auto w = flat_elem(i);
+            dst[i] = fstring_dyn(std::string(w.data(), w.capacity()));
+        }
+        return r;
+    }
+    template <typename Val>
+    elem_substr_view& operator=(const Val& rhs) {
+        elem_substr_write(_sec, _lo, _hi, rhs);
+        return *this;
+    }
 };
+
+template <typename R = f2c_i4, typename Sec>
+inline R len(const elem_substr_view<Sec>& v) {
+    return static_cast<R>(v.elem_len());
+}
+
+template <typename Sec>
+inline size_t char_array_elem_len(const elem_substr_view<Sec>& v) {
+    return v.elem_len();
+}
 
 // The WRITE half of that same designator: ``s(:)(i:j) = v``.  The range
 // applies to every selected element of the SECTION (a writable section
@@ -5653,18 +6275,66 @@ struct elem_substr_view {
 // space-padding/truncating to the element's own width, the runtime's one
 // rule (``write_substr``).  ``hi < 0`` is the elided upper bound, resolved
 // per element exactly as in the read form.
+template <typename T, typename = void>
+struct _f2c_has_flat_elem : std::false_type {};
+template <typename T>
+struct _f2c_has_flat_elem<T, std::void_t<decltype(std::declval<const T&>().flat_elem(0))>>
+    : std::true_type {};
+
+template <typename T, typename = void>
+struct _f2c_has_data_len : std::false_type {};
+template <typename T>
+struct _f2c_has_data_len<
+    T, std::void_t<decltype(std::declval<const T&>().data()),
+                   decltype(std::declval<const T&>().len())>>
+    : std::true_type {};
+
+template <typename T, typename = void>
+struct _f2c_has_data_size : std::false_type {};
+template <typename T>
+struct _f2c_has_data_size<
+    T, std::void_t<decltype(std::declval<const T&>().data()),
+                   decltype(std::declval<const T&>().size())>>
+    : std::true_type {};
+
 template <typename Sec, typename Val>
 inline void elem_substr_write(Sec&& sec, int lo, int hi, const Val& vals) {
     const int n = static_cast<int>(sec.size());
-    for (int i = 0; i < n; ++i) {
-        auto& elem = sec.flat_elem(i);
-        const int end = hi < 0 ? static_cast<int>(elem.len()) : hi;
-        const int vi = i < static_cast<int>(vals.size()) ? i : -1;
-        if (vi < 0) break;
-        const auto& v = vals.flat_elem(vi);
-        elem.write_substr(static_cast<std::size_t>(lo),
-                          static_cast<std::size_t>(end),
-                          v.data(), static_cast<std::size_t>(v.len()));
+    if constexpr (_f2c_has_flat_elem<Val>::value) {
+        // Snapshot before writing so aliased RHS sections (e.g. c(:)(1:2) = c(:)(2:3))
+        // see pre-assignment values per Fortran whole-statement semantics.
+        const int nv = std::min(n, static_cast<int>(vals.size()));
+        std::vector<std::string> snap;
+        snap.reserve(nv > 0 ? static_cast<std::size_t>(nv) : 0);
+        for (int i = 0; i < nv; ++i) {
+            decltype(auto) v = vals.flat_elem(i);
+            snap.emplace_back(v.data(), static_cast<std::size_t>(v.len()));
+        }
+        for (int i = 0; i < nv; ++i) {
+            decltype(auto) elem = sec.flat_elem(i);
+            const int end = hi < 0 ? static_cast<int>(elem.len()) : hi;
+            elem.write_substr(static_cast<std::size_t>(lo),
+                              static_cast<std::size_t>(end),
+                              snap[i].data(), snap[i].size());
+        }
+    } else {
+        std::string rhs;
+        if constexpr (_f2c_has_data_len<Val>::value) {
+            rhs.assign(vals.data(), static_cast<std::size_t>(vals.len()));
+        } else if constexpr (_f2c_has_data_size<Val>::value) {
+            rhs.assign(vals.data(), static_cast<std::size_t>(vals.size()));
+        } else if constexpr (std::is_same_v<std::decay_t<Val>, char>) {
+            rhs.assign(1, vals);
+        } else {
+            rhs = vals ? vals : "";
+        }
+        for (int i = 0; i < n; ++i) {
+            decltype(auto) elem = sec.flat_elem(i);
+            const int end = hi < 0 ? static_cast<int>(elem.len()) : hi;
+            elem.write_substr(static_cast<std::size_t>(lo),
+                              static_cast<std::size_t>(end),
+                              rhs.data(), rhs.size());
+        }
     }
 }
 

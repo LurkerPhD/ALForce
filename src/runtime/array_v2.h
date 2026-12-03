@@ -14,6 +14,8 @@
 #include <memory>
 #include <algorithm>
 #include <cstring>
+#include <cstdlib>
+#include <new>
 #include <cstdint>
 #include <type_traits>
 #include <cassert>
@@ -219,7 +221,7 @@ inline int section_count(int lo, int hi, int st) {
 // arr::operator= for the walk and the measured cost.
 template<typename T, int N, int R, typename E, typename S, int SOp, bool SRev, int Op>
 struct arr_accum_section {
-    T* _dst;                 // destination storage, already view-resolved
+    const T* _dst;           // left operand storage, already view-resolved
     const int* _dim;         // destination extents (N of them)
     int _cap;
     // R is the SECTION's rank, deliberately independent of the destination's
@@ -233,6 +235,10 @@ struct arr_accum_section {
     const int* _step_ptr() const { return _rhs._step_ptr(); }
     const int* _cnt_ptr() const { return _rhs._cnt_ptr(); }
     const int* _off_ptr() const { return _rhs._off_ptr(); }
+    // Materialize into an owning arr<T, N> when the expression is consumed
+    // as a value (e.g. section assignment or chained arithmetic) rather than
+    // assigned directly to an arr<T, N>.
+    arr<T, N> to_arr() const;
 };
 
 // ── Traits: unified array-operand detection for assignment ────
@@ -249,6 +255,30 @@ struct _has_to_arr<V, std::void_t<decltype(std::declval<const V&>().to_arr())>>
 
 template <typename V> struct _is_arr_type : std::false_type {};
 template <typename T, int N> struct _is_arr_type<arr<T, N>> : std::true_type {};
+
+// A LAZY element-wise section expression (the ``_ew_*`` family defined at the
+// end of this header): ``c1*sec1 + c2*sec2 + ...`` stays a small value tree
+// that the destination walks ONCE, instead of allocating one temporary per
+// operator.  Detected by a member tag so the assignment operators of ``arr``
+// and ``arrs_section`` (defined long before the nodes) can ask the question.
+template <typename V, typename = void> struct _is_ew_expr : std::false_type {};
+template <typename V>
+struct _is_ew_expr<V, std::void_t<typename V::_f2c_ew_tag>> : std::true_type {};
+// Which operand pairs build such a tree (defined with the nodes).
+// Which operand pairs build such a tree (defined with the nodes).
+template<typename A, typename B> struct _ew_pair_ok;
+// How an operand takes part in such a tree (specialized with the nodes):
+//   1 = a tree node   2 = a section-times-scalar chain   3 = a bare section
+//   4 = anything exposing ``_ew_leaf()`` (a descriptor section)   0 = not ours
+template<typename X, typename = void> struct _ew_kind { static constexpr int value = 0; };
+template<typename X>
+struct _ew_kind<X, std::void_t<decltype(std::declval<const X&>()._ew_leaf())>> {
+    static constexpr int value = 4;
+};
+// An operand the scalar / unary operators below build a tree from.
+template<typename X>
+inline constexpr bool _ew_operand_v =
+    _is_ew_expr<std::decay_t<X>>::value || _ew_kind<std::decay_t<X>>::value == 4;
 
 // ── Trait: element types the whole-array operators are defined for ──────
 // These are the types `arr` may back with a numeric kernel: the intrinsic
@@ -499,9 +529,119 @@ private:
     std::size_t _n = 0;
 };
 
+// Backing storage with an INLINE buffer for the small arrays that dominate
+// element-level numerics (3-vectors, 3x3 / 6x6 blocks, short temporaries).
+// A heap allocation per array temporary was the dominant cost of those
+// expressions: ``x_r + s * x_d`` on 3-element arrays spent its time in
+// malloc/free, not arithmetic.  Same contract as the vector it replaces
+// (contiguous, uninitialized growth, ``capacity() == 0`` until first sized)
+// and only for trivially copyable element types, so every copy is a memcpy.
+//
+// The inline buffer lives INSIDE the object, so moving an arr relocates a
+// small array's storage (a big one keeps its heap block, as before).
+template<typename T, std::size_t K>
+class _small_buffer {
+public:
+    using value_type = T;
+    _small_buffer() = default;
+    _small_buffer(const _small_buffer& o) { _assign(o); }
+    _small_buffer(_small_buffer&& o) noexcept { _steal(o); }
+    _small_buffer& operator=(const _small_buffer& o) {
+        if (this != &o) { _release(); _assign(o); }
+        return *this;
+    }
+    _small_buffer& operator=(_small_buffer&& o) noexcept {
+        if (this != &o) { _release(); _steal(o); }
+        return *this;
+    }
+    ~_small_buffer() { _release(); }
+
+    void resize(std::size_t n) {
+        if (n == 0) { _sz = 0; return; }
+        if (_ptr == nullptr) {
+            if (n <= K) {
+                _ptr = _inline_ptr();
+                std::memset(_inline_raw, 0, n * sizeof(T));
+                _sz = n;
+                _cap = K;
+                return;
+            }
+            T* p = static_cast<T*>(std::malloc(n * sizeof(T)));
+            if (!p) throw std::bad_alloc();
+            _ptr = p; _sz = n; _cap = n;
+            return;
+        }
+        if (n <= _cap) {
+            _sz = n;
+            return;
+        }
+        T* p = static_cast<T*>(std::malloc(n * sizeof(T)));
+        if (!p) throw std::bad_alloc();
+        if (_sz > 0) std::memcpy(p, _ptr, _sz * sizeof(T));
+        if (_ptr != _inline_ptr()) std::free(_ptr);
+        _ptr = p; _sz = n; _cap = n;
+    }
+    void resize(std::size_t n, const T& v) {
+        const std::size_t old = _sz;
+        resize(n);
+        for (std::size_t i = old; i < n; ++i) _ptr[i] = v;
+    }
+    void clear() noexcept { _sz = 0; }
+    T* data() noexcept { return _ptr; }
+    const T* data() const noexcept { return _ptr; }
+    std::size_t size() const noexcept { return _sz; }
+    std::size_t capacity() const noexcept { return _cap; }
+    bool empty() const noexcept { return _sz == 0; }
+    T* begin() noexcept { return _ptr; }
+    T* end() noexcept { return _ptr ? _ptr + _sz : nullptr; }
+    const T* begin() const noexcept { return _ptr; }
+    const T* end() const noexcept { return _ptr ? _ptr + _sz : nullptr; }
+
+private:
+    T* _inline_ptr() noexcept { return reinterpret_cast<T*>(_inline_raw); }
+    const T* _inline_ptr() const noexcept { return reinterpret_cast<const T*>(_inline_raw); }
+    void _release() noexcept {
+        if (_ptr && _ptr != _inline_ptr()) std::free(_ptr);
+        _ptr = nullptr; _sz = 0; _cap = 0;
+    }
+    void _assign(const _small_buffer& o) {
+        if (o._sz == 0) { _ptr = nullptr; _sz = 0; _cap = 0; return; }
+        if (o._sz <= K) {
+            _ptr = _inline_ptr();
+            std::memcpy(_inline_raw, o._ptr, o._sz * sizeof(T));
+            _sz = o._sz; _cap = K;
+        } else {
+            T* p = static_cast<T*>(std::malloc(o._sz * sizeof(T)));
+            if (!p) throw std::bad_alloc();
+            std::memcpy(p, o._ptr, o._sz * sizeof(T));
+            _ptr = p; _sz = o._sz; _cap = o._sz;
+        }
+    }
+    void _steal(_small_buffer& o) noexcept {
+        if (o._ptr == nullptr) {
+            _ptr = nullptr; _sz = 0; _cap = 0;
+        } else if (o._ptr == o._inline_ptr()) {
+            _ptr = _inline_ptr();
+            if (o._sz) std::memcpy(_inline_raw, o._inline_raw, o._sz * sizeof(T));
+            _sz = o._sz; _cap = K;
+        } else {
+            _ptr = o._ptr; _sz = o._sz; _cap = o._cap;
+        }
+        o._ptr = nullptr; o._sz = 0; o._cap = 0;
+    }
+    T* _ptr = nullptr;
+    std::size_t _sz = 0;
+    std::size_t _cap = 0;       // 0 = never sized; K or heap capacity otherwise
+    alignas(T) unsigned char _inline_raw[K * sizeof(T)];
+};
+
 template<typename T>
 struct _arr_storage_of {
-    using type = std::vector<T, _no_init_allocator<T>>;
+    using type = std::conditional_t<
+        _is_array_elem_v<T> && !std::is_same_v<T, bool>
+            && std::is_trivially_copyable_v<T>,
+        _small_buffer<T, (sizeof(T) <= 4 ? 16 : (sizeof(T) <= 8 ? 16 : 8))>,
+        std::vector<T, _no_init_allocator<T>>>;
 };
 
 template<>
@@ -594,7 +734,7 @@ struct arr {
     // instructions, `operator new` +0.45e9, together ~55% of the delta).
     // A bulk copy for a trivially copyable T costs nothing to promise.
     arr(const arr& o) : _view_ptr(o._view_ptr), _owns(o._owns),
-                        _dims(o._dims), _lb(o._lb) {
+                        _dims(o._dims), _lb(o._lb), _step(o._step) {
         if (_is_view()) {
             _p = _view_ptr;
         } else {
@@ -605,10 +745,10 @@ struct arr {
         }
     }
     arr(arr&& o) noexcept : _data(std::move(o._data)), _view_ptr(o._view_ptr),
-                            _owns(o._owns), _dims(o._dims), _lb(o._lb) {
+                            _owns(o._owns), _dims(o._dims), _lb(o._lb), _step(o._step) {
         _p = _is_view() ? _view_ptr : _data.data();
         // o's storage moved away; make o a safe empty owning (no dangling _p).
-        o._view_ptr = nullptr; o._p = o._data.data(); o._owns = true;
+        o._view_ptr = nullptr; o._p = o._data.data(); o._owns = true; o._step = 1;
     }
 
     // Initialize a container from an ARRAY VALUE of a DIFFERENT element type
@@ -664,6 +804,26 @@ struct arr {
                               && AV::_f2c_rank == N, int> = 0>
     arr(const V& other) : _view_ptr(nullptr), _owns(true) {
         AV av = other.to_arr();
+        _dims = av._dims;
+        _lb = av._lb;
+        const int n = av.capacity();
+        _data.resize(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i) _data.data()[i] = static_cast<T>(av.data()[i]);
+        _p = _data.data();
+    }
+
+    template<typename V,
+             typename AV = std::decay_t<
+                 decltype(std::declval<const V&>().template to_arr_ranked<N>())>,
+             typename AV1 = std::decay_t<
+                 decltype(std::declval<const V&>().to_arr())>,
+             std::enable_if_t<(N > 1)
+                              && !_is_arr_type<std::decay_t<V>>::value
+                              && _is_arr_type<AV>::value
+                              && AV::_f2c_rank == N
+                              && AV1::_f2c_rank != N, int> = 0>
+    arr(const V& other) : _view_ptr(nullptr), _owns(true) {
+        AV av = other.template to_arr_ranked<N>();
         _dims = av._dims;
         _lb = av._lb;
         const int n = av.capacity();
@@ -945,7 +1105,7 @@ struct arr {
 
     // Move from storage (owning)
     arr(Storage&& data, std::array<int, N> dims)
-        : _data(std::move(data)), _dims(dims) { _lb.fill(1); }
+        : _data(std::move(data)), _dims(dims) { _lb.fill(1); _p = _data.data(); }
 
     // ── Ownership query ──
     bool _is_view() const { return _view_ptr != nullptr; }
@@ -970,6 +1130,11 @@ struct arr {
     // instead — the two facts are read by different rules and must not
     // collapse into one.
     int elem_step() const { return _step; }
+    ptrdiff_t elem_stride(int dim) const {
+        ptrdiff_t step = _step;
+        for (int d = 0; d < dim; ++d) step *= _dims[d];
+        return step;
+    }
 
     // Is this object ALLOCATED (the state ALLOCATE's already-allocated error
     // condition is about)?  An owning ``arr`` holds storage exactly when its
@@ -1047,6 +1212,28 @@ struct arr {
         }
         return _p[_idx * _step];
     }
+    template<typename I,
+             std::enable_if_t<std::is_integral_v<I> && !std::is_same_v<I, bool>
+                              && (sizeof(I) > sizeof(int)), int> = 0>
+    T& operator()(I i) {
+        std::ptrdiff_t _idx = static_cast<std::ptrdiff_t>(i) - _lb[0];
+        if (__builtin_expect(_owns, 0)) {
+            if (__builtin_expect(_idx < 0 || _p == nullptr, 0)) { static T _sink{}; return _sink; }
+            return _p[_idx];
+        }
+        return _p[_idx * static_cast<std::ptrdiff_t>(_step)];
+    }
+    template<typename I,
+             std::enable_if_t<std::is_integral_v<I> && !std::is_same_v<I, bool>
+                              && (sizeof(I) > sizeof(int)), int> = 0>
+    const T& operator()(I i) const {
+        std::ptrdiff_t _idx = static_cast<std::ptrdiff_t>(i) - _lb[0];
+        if (__builtin_expect(_owns, 0)) {
+            if (__builtin_expect(_idx < 0 || _p == nullptr, 0)) { static T _sink{}; return _sink; }
+            return _p[_idx];
+        }
+        return _p[_idx * static_cast<std::ptrdiff_t>(_step)];
+    }
 
     // Fortran-style N-dimensional access: one variadic template replaces
     // what would otherwise be a hand-written overload per rank (Fortran
@@ -1061,8 +1248,9 @@ struct arr {
              std::enable_if_t<(sizeof...(I) >= 2) && (sizeof...(I) == N)
                  && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
     T& operator()(I... idx) {
-        int is[] = {static_cast<int>(idx)...};
-        int _idx = 0, _stride = 1;
+        using Idx = std::conditional_t<((sizeof(std::decay_t<I>) > sizeof(int)) || ...), std::ptrdiff_t, int>;
+        Idx is[] = {static_cast<Idx>(idx)...};
+        Idx _idx = 0, _stride = 1;
         for (int d = 0; d < (int)sizeof...(I); ++d) {
             _idx += (is[d] - _lb[d]) * _stride;
             _stride *= _dims[d];
@@ -1076,8 +1264,9 @@ struct arr {
              std::enable_if_t<(sizeof...(I) >= 2) && (sizeof...(I) == N)
                  && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
     const T& operator()(I... idx) const {
-        int is[] = {static_cast<int>(idx)...};
-        int _idx = 0, _stride = 1;
+        using Idx = std::conditional_t<((sizeof(std::decay_t<I>) > sizeof(int)) || ...), std::ptrdiff_t, int>;
+        Idx is[] = {static_cast<Idx>(idx)...};
+        Idx _idx = 0, _stride = 1;
         for (int d = 0; d < (int)sizeof...(I); ++d) {
             _idx += (is[d] - _lb[d]) * _stride;
             _stride *= _dims[d];
@@ -1511,6 +1700,63 @@ struct arr {
         int _o[N], _s[N], _c[N], _e[N];
         _sec_scan<N>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3), _as_range(x4), _as_range(x5));
         return arrs_section<T, N>(_p, _o, _s, _c, _e); }
+
+    // ── const section overloads (PARAMETER / INTENT(IN) arrays) ──
+    template<typename A1, std::enable_if_t<_is_open_tag<std::decay_t<A1>>::value, int> = 0>
+    auto operator()(A1 x1) const { return const_cast<arr*>(this)->operator()(x1); }
+    template<typename... A,
+             std::enable_if_t<(sizeof...(A) == N)
+                 && (_is_sec_slot<std::decay_t<A>>::value && ...)
+                 && (_is_open_tag<std::decay_t<A>>::value || ...), int> = 0>
+    auto operator()(A... a) const { return const_cast<arr*>(this)->operator()(a...); }
+    auto operator()(F2C_SEC_B x1) const { return const_cast<arr*>(this)->operator()(x1); }
+    auto operator()(F2C_SEC_B x1, F2C_SEC_B x2) const { return const_cast<arr*>(this)->operator()(x1, x2); }
+    template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
+    auto operator()(F2C_SEC_B x1, A2 x2) const { return const_cast<arr*>(this)->operator()(x1, x2); }
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_SEC_B x2) const { return const_cast<arr*>(this)->operator()(x1, x2); }
+    auto operator()(F2C_SEC_B x1, F2C_SEC_B x2, F2C_SEC_B x3) const { return const_cast<arr*>(this)->operator()(x1, x2, x3); }
+    template<typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(F2C_SEC_B x1, F2C_SEC_B x2, A3 x3) const { return const_cast<arr*>(this)->operator()(x1, x2, x3); }
+    template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
+    auto operator()(F2C_SEC_B x1, A2 x2, F2C_SEC_B x3) const { return const_cast<arr*>(this)->operator()(x1, x2, x3); }
+    template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0, typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(F2C_SEC_B x1, A2 x2, A3 x3) const { return const_cast<arr*>(this)->operator()(x1, x2, x3); }
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_SEC_B x2, F2C_SEC_B x3) const { return const_cast<arr*>(this)->operator()(x1, x2, x3); }
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0, typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_SEC_B x2, A3 x3) const { return const_cast<arr*>(this)->operator()(x1, x2, x3); }
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0, typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
+    auto operator()(A1 x1, A2 x2, F2C_SEC_B x3) const { return const_cast<arr*>(this)->operator()(x1, x2, x3); }
+    auto operator()(F2C_SEC_B x1, F2C_SEC_B x2, F2C_SEC_B x3, F2C_SEC_B x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A4, std::enable_if_t<_is_sec_slot<std::decay_t<A4>>::value, int> = 0>
+    auto operator()(F2C_SEC_B x1, F2C_SEC_B x2, F2C_SEC_B x3, A4 x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(F2C_SEC_B x1, F2C_SEC_B x2, A3 x3, F2C_SEC_B x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0, typename A4, std::enable_if_t<_is_sec_slot<std::decay_t<A4>>::value, int> = 0>
+    auto operator()(F2C_SEC_B x1, F2C_SEC_B x2, A3 x3, A4 x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
+    auto operator()(F2C_SEC_B x1, A2 x2, F2C_SEC_B x3, F2C_SEC_B x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0, typename A4, std::enable_if_t<_is_sec_slot<std::decay_t<A4>>::value, int> = 0>
+    auto operator()(F2C_SEC_B x1, A2 x2, F2C_SEC_B x3, A4 x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0, typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(F2C_SEC_B x1, A2 x2, A3 x3, F2C_SEC_B x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0, typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0, typename A4, std::enable_if_t<_is_sec_slot<std::decay_t<A4>>::value, int> = 0>
+    auto operator()(F2C_SEC_B x1, A2 x2, A3 x3, A4 x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_SEC_B x2, F2C_SEC_B x3, F2C_SEC_B x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0, typename A4, std::enable_if_t<_is_sec_slot<std::decay_t<A4>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_SEC_B x2, F2C_SEC_B x3, A4 x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0, typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_SEC_B x2, A3 x3, F2C_SEC_B x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0, typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0, typename A4, std::enable_if_t<_is_sec_slot<std::decay_t<A4>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_SEC_B x2, A3 x3, A4 x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0, typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
+    auto operator()(A1 x1, A2 x2, F2C_SEC_B x3, F2C_SEC_B x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0, typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0, typename A4, std::enable_if_t<_is_sec_slot<std::decay_t<A4>>::value, int> = 0>
+    auto operator()(A1 x1, A2 x2, F2C_SEC_B x3, A4 x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0, typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0, typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(A1 x1, A2 x2, A3 x3, F2C_SEC_B x4) const { return const_cast<arr*>(this)->operator()(x1, x2, x3, x4); }
     template<typename... A,
              std::enable_if_t<(sizeof...(A) >= 4) && (sizeof...(A) <= N)
                  && ((std::is_same_v<std::decay_t<A>, F2C_SEC_R> ||
@@ -1601,11 +1847,39 @@ struct arr {
     // in column-major order; the operand converts through to_arr() to a
     // 1-based arr and element-copies (min-capacity, like the cross-type
     // operator= above).
+    // Fused store of a lazy element-wise expression (``_ew_*``): one pass over
+    // the destination, no temporaries.  Declines (returns false) whenever the
+    // plain materialize-then-copy path is the only safe one — an unallocated
+    // target that must adopt the expression's shape, or any operand whose
+    // storage overlaps the destination other than element-for-element.
+    template<typename V>
+    __attribute__((always_inline)) bool _assign_ew(const V& e0) {
+        const int cap = capacity();
+        if (cap <= 0) return false;
+        // A LOCAL copy: its fields stay in registers across the stores below
+        // (the destination pointer cannot alias a local whose address never
+        // escapes), where reading them through ``e0`` would reload them every
+        // iteration under -fno-strict-aliasing.
+        const V e = e0;
+        const int m = cap < e._n() ? cap : e._n();
+        T* d = _is_view() ? _view_ptr : _data.data();
+        if (e._clash(reinterpret_cast<std::uintptr_t>(d),
+                     reinterpret_cast<std::uintptr_t>(d + (m > 0 ? m - 1 : 0)),
+                     reinterpret_cast<std::uintptr_t>(d), 1))
+            return false;
+        if (e._lin()) { for (int i = 0; i < m; ++i) d[i] = static_cast<T>(e._at(i)); }
+        else          { for (int i = 0; i < m; ++i) d[i] = static_cast<T>(e._atg(i)); }
+        return true;
+    }
+
     template <typename V, typename AV = decltype(std::declval<const V&>().to_arr()),
               std::enable_if_t<_has_to_arr<V>::value
                   && !_is_arr_type<std::decay_t<V>>::value
                   && _is_arr_type<std::decay_t<AV>>::value, int> = 0>
     arr& operator=(const V& other) {
+        if constexpr (_is_ew_expr<V>::value) {
+            if (_assign_ew(other)) return *this;
+        }
         auto av = other.to_arr();
         // An UNALLOCATED (deferred-shape) target takes the source's shape:
         // intrinsic assignment allocates an allocatable variable with the
@@ -1724,12 +1998,36 @@ struct arr {
     // is the order the section leaf reports its elements in and the order the
     // eager form produced (``to_arr()`` is read back linearly).  The pairing
     // is therefore identical to the materialized path.
-    template<typename E, typename S, int Op, bool Rev>
-    arr& operator=(const arrs_section_scalar_op<T, N, E, S, Op, Rev>& e) {
+    template<int R, typename E, typename S, int Op, bool Rev>
+    __attribute__((always_inline))
+    arr& operator=(const arrs_section_scalar_op<T, R, E, S, Op, Rev>& e) {
+        if (capacity() == 0) { *this = e.to_arr(); return *this; }
         T* dst = _is_view() ? _view_ptr : _data.data();
-        _sec_odo<N> w = _storage_odo();
-        _sec_odo<N> ew(e._off_ptr(), e._step_ptr(), e._cnt_ptr());
         const int m = capacity() < e._count() ? capacity() : e._count();
+        if (m <= 0) return *this;
+        {
+            // One arithmetic run on the section side, disjoint from the
+            // destination (or the same run): a counter walk with the chain
+            // held by value.
+            int ss = 0, sstep = 1;
+            const arrs_section<T, R>& lf = e._leaf();
+            if (lf._linear(ss, sstep)) {
+                const T* sp = lf._base() + ss;
+                const std::uintptr_t d0 = reinterpret_cast<std::uintptr_t>(dst);
+                const std::uintptr_t d1 = reinterpret_cast<std::uintptr_t>(dst + (m - 1));
+                const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(sp);
+                const std::uintptr_t b = reinterpret_cast<std::uintptr_t>(sp + static_cast<std::ptrdiff_t>(m - 1) * sstep);
+                const std::uintptr_t slo = a < b ? a : b, shi = a < b ? b : a;
+                if (d1 < slo || shi < d0 || (sp == dst && sstep == 1)) {
+                    const auto ev = e;
+                    if (sstep == 1) { for (int i = 0; i < m; ++i) dst[i] = ev._apply(sp[i]); }
+                    else { for (int i = 0; i < m; ++i) dst[i] = ev._apply(sp[static_cast<std::ptrdiff_t>(i) * sstep]); }
+                    return *this;
+                }
+            }
+        }
+        _sec_odo<N> w = _storage_odo();
+        _sec_odo<R> ew(e._off_ptr(), e._step_ptr(), e._cnt_ptr());
         int b = w.first(), r = ew.first();
         for (int i = 0; i < m; ++i) {
             dst[b] = e._read(r);
@@ -1740,19 +2038,18 @@ struct arr {
     }
     // Accumulating form: ``arr +/- node`` is held lazily by
     // ``arr_accum_section`` so the assignment below fuses it.
-    // NON-const on purpose: this form is only ever a WRITE destination
-    // (``b = b + sec*s``), and the fused walk writes through the pointer it
-    // hands out.  A const ``arr`` cannot supply a mutable data pointer, so
-    // ``b + sec*s`` on a const array correctly fails to compile.
+    // Lvalue-only (&) and non-const: only a living non-const arr can back
+    // the raw pointers in arr_accum_section; const arr or rvalue
+    // temporaries fall through to the free _has_to_arr operators.
     template<typename E, typename S, int SOp, bool SRev, int R>
     arr_accum_section<T, N, R, E, S, SOp, SRev, 0>
-    operator+(const arrs_section_scalar_op<T, R, E, S, SOp, SRev>& b) {
+    operator+(const arrs_section_scalar_op<T, R, E, S, SOp, SRev>& b) & {
         return {_is_view() ? _view_ptr : _data.data(), _dims.data(),
                 capacity(), b};
     }
     template<typename E, typename S, int SOp, bool SRev, int R>
     arr_accum_section<T, N, R, E, S, SOp, SRev, 1>
-    operator-(const arrs_section_scalar_op<T, R, E, S, SOp, SRev>& b) {
+    operator-(const arrs_section_scalar_op<T, R, E, S, SOp, SRev>& b) & {
         return {_is_view() ? _view_ptr : _data.data(), _dims.data(),
                 capacity(), b};
     }
@@ -1784,13 +2081,30 @@ struct arr {
         int expect = 1, start = 0;
         for (int d = 0; d < R; ++d) {
             start += eo[d];
-            if (es[d] != expect) contig = false;
+            if (ec[d] > 1 && es[d] != expect) contig = false;
             expect *= ec[d];
         }
         if (contig) {
             // Element i of the section sits at storage offset start + i.
+            if (m <= 0) return *this;
+            const T* src = x._rhs._leaf()._base() + start;
+            const auto op = x._rhs;
+            const std::uintptr_t d0 = reinterpret_cast<std::uintptr_t>(dst);
+            const std::uintptr_t d1 = reinterpret_cast<std::uintptr_t>(dst + m);
+            const std::uintptr_t s0 = reinterpret_cast<std::uintptr_t>(src);
+            const std::uintptr_t s1 = reinterpret_cast<std::uintptr_t>(src + m);
+            if (dst == acc && (s1 <= d0 || d1 <= s0)) {
+                // The accumulator IS the destination and the section is
+                // disjoint from it: the pointers cannot alias.
+                T* __restrict__ d = dst;
+                const T* __restrict__ sp = src;
+                for (int i = 0; i < m; ++i)
+                    d[i] = Op == 0 ? static_cast<T>(d[i] + op._apply(sp[i]))
+                                   : static_cast<T>(d[i] - op._apply(sp[i]));
+                return *this;
+            }
             for (int i = 0; i < m; ++i) {
-                const T v = x._read(start + i);
+                const T v = op._apply(src[i]);
                 dst[i] = Op == 0 ? static_cast<T>(acc[i] + v)
                                  : static_cast<T>(acc[i] - v);
             }
@@ -2307,6 +2621,7 @@ struct arr {
 
     // ── Slice proxy for range assignment ──
     struct slice_proxy {
+        static constexpr bool _f2c_is_array_section = true;
         // The element type, stated as every array-shaped operand in this
         // runtime states it.  A section is an ARRAY VALUE (F2018 9.5.3.2),
         // so a consumer that must name its element — the implied-DO's
@@ -2441,6 +2756,7 @@ struct arr {
         // array-shaped operand — without these a section had no candidate
         // for ``SIZE(a(1:3))`` (measured: gap_dg_char_length_5).
         int extent(int d) const { return d == 0 ? _count : 0; }
+        int elem_stride(int d) const { return d == 0 ? _stride : 0; }
         int lbound(int) const { return 1; }
         static constexpr int _f2c_rank = 1;
         T* data() { return _start; }
@@ -2456,31 +2772,51 @@ struct arr {
         }
         T& flat_elem(int i) { return _at(i); }
         const T& flat_elem(int i) const { return _at(i); }
+        template<typename I, std::enable_if_t<std::is_integral_v<std::decay_t<I>>, int> = 0>
+        T& operator()(I i) const { return _at(static_cast<int>(i) - 1); }
+        slice_proxy operator()(all_bound) const { return *this; }
+        slice_proxy operator()(std::initializer_list<int> il) const {
+            int lo = 1, hi = 0, step = 1;
+            auto it = il.begin();
+            if (it != il.end()) lo = *it++;
+            if (it != il.end()) hi = *it++;
+            else hi = lo;
+            if (it != il.end()) step = *it;
+            if (lo == sec_elided) lo = step < 0 ? _count : 1;
+            if (hi == sec_elided) hi = step < 0 ? 1 : _count;
+            int cnt = 0;
+            if (step > 0 && hi >= lo) cnt = (hi - lo) / step + 1;
+            else if (step < 0 && lo >= hi) cnt = (lo - hi) / (-step) + 1;
+            if (cnt < 0) cnt = 0;
+            if (lo < 1) lo = 1;
+            T* start = cnt > 0 ? (_start + (lo - 1) * _stride) : _start;
+            return slice_proxy(start, cnt, _stride * step);
+        }
     };
 
     // ── slice_proxy arithmetic operators (return arr<T,1>) ──
     friend arr<T, 1> operator-(const slice_proxy& a, const slice_proxy& b) {
         int n = std::min(a._count, b._count);
         arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data[i] = a._at(i) - b._at(i);
+        for (int i = 0; i < n; i++) result._data.data()[i] = a._at(i) - b._at(i);
         return result;
     }
     friend arr<T, 1> operator+(const slice_proxy& a, const slice_proxy& b) {
         int n = std::min(a._count, b._count);
         arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data[i] = a._at(i) + b._at(i);
+        for (int i = 0; i < n; i++) result._data.data()[i] = a._at(i) + b._at(i);
         return result;
     }
     friend arr<T, 1> operator*(const slice_proxy& a, const slice_proxy& b) {
         int n = std::min(a._count, b._count);
         arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data[i] = a._at(i) * b._at(i);
+        for (int i = 0; i < n; i++) result._data.data()[i] = a._at(i) * b._at(i);
         return result;
     }
     friend arr<T, 1> operator/(const slice_proxy& a, const slice_proxy& b) {
         int n = std::min(a._count, b._count);
         arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data[i] = a._at(i) / b._at(i);
+        for (int i = 0; i < n; i++) result._data.data()[i] = a._at(i) / b._at(i);
         return result;
     }
 
@@ -2497,85 +2833,141 @@ struct arr {
     friend arr<T, 1> operator+(const slice_proxy& a, const arr<T, 1>& b) {
         int n = std::min(a._count, b.capacity());
         arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data[i] = a._at(i) + b.data()[i];
+        for (int i = 0; i < n; i++) result._data.data()[i] = a._at(i) + b.data()[i];
         return result;
     }
     friend arr<T, 1> operator-(const slice_proxy& a, const arr<T, 1>& b) {
         int n = std::min(a._count, b.capacity());
         arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data[i] = a._at(i) - b.data()[i];
+        for (int i = 0; i < n; i++) result._data.data()[i] = a._at(i) - b.data()[i];
         return result;
     }
     friend arr<T, 1> operator*(const slice_proxy& a, const arr<T, 1>& b) {
         int n = std::min(a._count, b.capacity());
         arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data[i] = a._at(i) * b.data()[i];
+        for (int i = 0; i < n; i++) result._data.data()[i] = a._at(i) * b.data()[i];
         return result;
     }
     friend arr<T, 1> operator/(const slice_proxy& a, const arr<T, 1>& b) {
         int n = std::min(a._count, b.capacity());
         arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data[i] = a._at(i) / b.data()[i];
+        for (int i = 0; i < n; i++) result._data.data()[i] = a._at(i) / b.data()[i];
         return result;
     }
     // ── arr<T,1> ∘ slice ──
     friend arr<T, 1> operator+(const arr<T, 1>& a, const slice_proxy& b) {
         int n = std::min(a.capacity(), b._count);
         arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data[i] = a.data()[i] + b._at(i);
+        for (int i = 0; i < n; i++) result._data.data()[i] = a.data()[i] + b._at(i);
         return result;
     }
     friend arr<T, 1> operator-(const arr<T, 1>& a, const slice_proxy& b) {
         int n = std::min(a.capacity(), b._count);
         arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data[i] = a.data()[i] - b._at(i);
+        for (int i = 0; i < n; i++) result._data.data()[i] = a.data()[i] - b._at(i);
         return result;
     }
     friend arr<T, 1> operator*(const arr<T, 1>& a, const slice_proxy& b) {
         int n = std::min(a.capacity(), b._count);
         arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data[i] = a.data()[i] * b._at(i);
+        for (int i = 0; i < n; i++) result._data.data()[i] = a.data()[i] * b._at(i);
         return result;
     }
     friend arr<T, 1> operator/(const arr<T, 1>& a, const slice_proxy& b) {
         int n = std::min(a.capacity(), b._count);
         arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data[i] = a.data()[i] / b._at(i);
+        for (int i = 0; i < n; i++) result._data.data()[i] = a.data()[i] / b._at(i);
         return result;
     }
     // ── slice ∘ scalar / scalar ∘ slice (broadcast) ──
-    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    friend arr<T, 1> operator+(const slice_proxy& a, S s) {
-        arr<T, 1> result(a._count);
-        for (int i = 0; i < a._count; i++) result._data[i] = a._at(i) + static_cast<T>(s);
+    template<typename S, std::enable_if_t<
+        std::is_arithmetic_v<std::decay_t<S>>
+        || std::is_same_v<std::decay_t<S>, f2c_c8>
+        || std::is_same_v<std::decay_t<S>, f2c_c16>, int> = 0>
+    friend auto operator+(const slice_proxy& a, S s)
+        -> arr<std::decay_t<decltype(std::declval<T>() + s)>, 1> {
+        using R = std::decay_t<decltype(std::declval<T>() + s)>;
+        arr<R, 1> result(a._count);
+        for (int i = 0; i < a._count; i++) result.data()[i] = a._at(i) + s;
         return result;
     }
-    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    friend arr<T, 1> operator-(const slice_proxy& a, S s) {
-        arr<T, 1> result(a._count);
-        for (int i = 0; i < a._count; i++) result._data[i] = a._at(i) - static_cast<T>(s);
+    template<typename S, std::enable_if_t<
+        std::is_arithmetic_v<std::decay_t<S>>
+        || std::is_same_v<std::decay_t<S>, f2c_c8>
+        || std::is_same_v<std::decay_t<S>, f2c_c16>, int> = 0>
+    friend auto operator-(const slice_proxy& a, S s)
+        -> arr<std::decay_t<decltype(std::declval<T>() - s)>, 1> {
+        using R = std::decay_t<decltype(std::declval<T>() - s)>;
+        arr<R, 1> result(a._count);
+        for (int i = 0; i < a._count; i++) result.data()[i] = a._at(i) - s;
         return result;
     }
-    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    friend arr<T, 1> operator*(const slice_proxy& a, S s) {
-        arr<T, 1> result(a._count);
-        for (int i = 0; i < a._count; i++) result._data[i] = a._at(i) * static_cast<T>(s);
+    template<typename S, std::enable_if_t<
+        std::is_arithmetic_v<std::decay_t<S>>
+        || std::is_same_v<std::decay_t<S>, f2c_c8>
+        || std::is_same_v<std::decay_t<S>, f2c_c16>, int> = 0>
+    friend auto operator*(const slice_proxy& a, S s)
+        -> arr<std::decay_t<decltype(std::declval<T>() * s)>, 1> {
+        using R = std::decay_t<decltype(std::declval<T>() * s)>;
+        arr<R, 1> result(a._count);
+        for (int i = 0; i < a._count; i++) result.data()[i] = a._at(i) * s;
         return result;
     }
-    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    friend arr<T, 1> operator/(const slice_proxy& a, S s) {
-        arr<T, 1> result(a._count);
-        for (int i = 0; i < a._count; i++) result._data[i] = a._at(i) / static_cast<T>(s);
+    template<typename S, std::enable_if_t<
+        std::is_arithmetic_v<std::decay_t<S>>
+        || std::is_same_v<std::decay_t<S>, f2c_c8>
+        || std::is_same_v<std::decay_t<S>, f2c_c16>, int> = 0>
+    friend auto operator/(const slice_proxy& a, S s)
+        -> arr<std::decay_t<decltype(std::declval<T>() / s)>, 1> {
+        using R = std::decay_t<decltype(std::declval<T>() / s)>;
+        arr<R, 1> result(a._count);
+        for (int i = 0; i < a._count; i++) result.data()[i] = a._at(i) / s;
         return result;
     }
-    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    friend arr<T, 1> operator+(S s, const slice_proxy& a) { return a + static_cast<T>(s); }
-    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    friend arr<T, 1> operator-(S s, const slice_proxy& a) { return a - static_cast<T>(s); }
-    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    friend arr<T, 1> operator*(S s, const slice_proxy& a) { return a * static_cast<T>(s); }
-    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    friend arr<T, 1> operator/(S s, const slice_proxy& a) { return a / static_cast<T>(s); }
+    template<typename S, std::enable_if_t<
+        std::is_arithmetic_v<std::decay_t<S>>
+        || std::is_same_v<std::decay_t<S>, f2c_c8>
+        || std::is_same_v<std::decay_t<S>, f2c_c16>, int> = 0>
+    friend auto operator+(S s, const slice_proxy& a)
+        -> arr<std::decay_t<decltype(s + std::declval<T>())>, 1> {
+        using R = std::decay_t<decltype(s + std::declval<T>())>;
+        arr<R, 1> result(a._count);
+        for (int i = 0; i < a._count; i++) result.data()[i] = s + a._at(i);
+        return result;
+    }
+    template<typename S, std::enable_if_t<
+        std::is_arithmetic_v<std::decay_t<S>>
+        || std::is_same_v<std::decay_t<S>, f2c_c8>
+        || std::is_same_v<std::decay_t<S>, f2c_c16>, int> = 0>
+    friend auto operator-(S s, const slice_proxy& a)
+        -> arr<std::decay_t<decltype(s - std::declval<T>())>, 1> {
+        using R = std::decay_t<decltype(s - std::declval<T>())>;
+        arr<R, 1> result(a._count);
+        for (int i = 0; i < a._count; i++) result.data()[i] = s - a._at(i);
+        return result;
+    }
+    template<typename S, std::enable_if_t<
+        std::is_arithmetic_v<std::decay_t<S>>
+        || std::is_same_v<std::decay_t<S>, f2c_c8>
+        || std::is_same_v<std::decay_t<S>, f2c_c16>, int> = 0>
+    friend auto operator*(S s, const slice_proxy& a)
+        -> arr<std::decay_t<decltype(s * std::declval<T>())>, 1> {
+        using R = std::decay_t<decltype(s * std::declval<T>())>;
+        arr<R, 1> result(a._count);
+        for (int i = 0; i < a._count; i++) result.data()[i] = s * a._at(i);
+        return result;
+    }
+    template<typename S, std::enable_if_t<
+        std::is_arithmetic_v<std::decay_t<S>>
+        || std::is_same_v<std::decay_t<S>, f2c_c8>
+        || std::is_same_v<std::decay_t<S>, f2c_c16>, int> = 0>
+    friend auto operator/(S s, const slice_proxy& a)
+        -> arr<std::decay_t<decltype(s / std::declval<T>())>, 1> {
+        using R = std::decay_t<decltype(s / std::declval<T>())>;
+        arr<R, 1> result(a._count);
+        for (int i = 0; i < a._count; i++) result.data()[i] = s / a._at(i);
+        return result;
+    }
 
     // ── slice range resolution ──
     // A 0 bound is the full-range marker (start==0 → lbound, end==0 →
@@ -3027,8 +3419,8 @@ class farrs {
     // Extents first, then lower bounds — the same order farrs_view takes,
     // so one spec string spells both types.
     static constexpr int _spec[sizeof...(Spec)] = {Spec...};
-    template<int D>
-    static constexpr int _off(const int* is) {
+    template<int D, typename Idx>
+    static constexpr Idx _off(const Idx* is) {
         if constexpr (D == R - 1) return is[D] - _spec[R + D];
         else return (is[D] - _spec[R + D]) + _spec[D] * _off<D + 1>(is);
     }
@@ -3078,7 +3470,8 @@ public:
                                && ...), int> = 0>
     __attribute__((always_inline)) T& operator()(I... idx) {
         static_assert(sizeof...(I) == R, "farrs: one subscript per dimension");
-        int is[R] = {static_cast<int>(idx)...};
+        using Idx = std::conditional_t<((sizeof(std::decay_t<I>) > sizeof(int)) || ...), std::ptrdiff_t, int>;
+        Idx is[R] = {static_cast<Idx>(idx)...};
         return _buf[_off<0>(is)];
     }
     template<typename... I,
@@ -3086,7 +3479,8 @@ public:
                                && ...), int> = 0>
     __attribute__((always_inline)) const T& operator()(I... idx) const {
         static_assert(sizeof...(I) == R, "farrs: one subscript per dimension");
-        int is[R] = {static_cast<int>(idx)...};
+        using Idx = std::conditional_t<((sizeof(std::decay_t<I>) > sizeof(int)) || ...), std::ptrdiff_t, int>;
+        Idx is[R] = {static_cast<Idx>(idx)...};
         return _buf[_off<0>(is)];
     }
 
@@ -3203,37 +3597,71 @@ public:
 // bounds instead of every step-th one (measured: gap_dg_dependency_22's
 // `uda(1)%ia(9:1:-1)`, which also made the assignment read the destination it
 // was writing).
-#define F2C_FARRS_SEC_OP1(T1)                                              \
-    auto operator()(T1 x1) {                                               \
-        range _r = _as_range(x1);                                          \
-        return _r.step == 1 ? _as_arr().slice(_r)                          \
+    auto operator()(F2C_SEC_R x1) {
+        range _r = _as_range(x1);
+        return _r.step == 1 ? _as_arr().slice(_r)
                             : _as_arr().slice_stride(_r); }
-#define F2C_FARRS_SEC_OP2(T1, T2)                                          \
-    auto operator()(T1 x1, T2 x2) {                                        \
-        int _o[R], _s[R], _c[R], _e[R];                                    \
-        _sec_scan<R>(_shape_of(), _o, _s, _c, _e,                          \
-                     _as_range(x1), _as_range(x2));                        \
+
+    auto operator()(F2C_SEC_R x1, F2C_SEC_R x2) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2));
         return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
-#define F2C_FARRS_SEC_OP3(T1, T2, T3)                                      \
-    auto operator()(T1 x1, T2 x2, T3 x3) {                                 \
-        int _o[R], _s[R], _c[R], _e[R];                                    \
-        _sec_scan<R>(_shape_of(), _o, _s, _c, _e,                          \
-                     _as_range(x1), _as_range(x2), _as_range(x3));         \
+
+    template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
+    auto operator()(F2C_SEC_R x1, A2 x2) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2));
         return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
-    F2C_FARRS_SEC_OP1(F2C_SEC_R)
-    F2C_FARRS_SEC_OP2(F2C_SEC_R, F2C_SEC_R)
-    F2C_FARRS_SEC_OP2(F2C_SEC_R, F2C_SEC_I)
-    F2C_FARRS_SEC_OP2(F2C_SEC_I, F2C_SEC_R)
-    F2C_FARRS_SEC_OP3(F2C_SEC_R, F2C_SEC_R, F2C_SEC_R)
-    F2C_FARRS_SEC_OP3(F2C_SEC_I, F2C_SEC_R, F2C_SEC_R)
-    F2C_FARRS_SEC_OP3(F2C_SEC_R, F2C_SEC_I, F2C_SEC_R)
-    F2C_FARRS_SEC_OP3(F2C_SEC_R, F2C_SEC_R, F2C_SEC_I)
-    F2C_FARRS_SEC_OP3(F2C_SEC_R, F2C_SEC_I, F2C_SEC_I)
-    F2C_FARRS_SEC_OP3(F2C_SEC_I, F2C_SEC_R, F2C_SEC_I)
-    F2C_FARRS_SEC_OP3(F2C_SEC_I, F2C_SEC_I, F2C_SEC_R)
-#undef F2C_FARRS_SEC_OP1
-#undef F2C_FARRS_SEC_OP2
-#undef F2C_FARRS_SEC_OP3
+
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_SEC_R x2) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2));
+        return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+
+    auto operator()(F2C_SEC_R x1, F2C_SEC_R x2, F2C_SEC_R x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
+        return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+
+    template<typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(F2C_SEC_R x1, F2C_SEC_R x2, A3 x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
+        return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+
+    template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
+    auto operator()(F2C_SEC_R x1, A2 x2, F2C_SEC_R x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
+        return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+
+    template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0,
+             typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(F2C_SEC_R x1, A2 x2, A3 x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
+        return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_SEC_R x2, F2C_SEC_R x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
+        return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0,
+             typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_SEC_R x2, A3 x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
+        return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+
+    template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0,
+             typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
+    auto operator()(A1 x1, A2 x2, F2C_SEC_R x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
+        return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
 
     // A section whose dims are all BARE — no braced bound anywhere, at least
     // one open-bound tag (``a(:)`` → ``a(f2c::sec::all)``, ``a(:, 2)``).
@@ -3281,8 +3709,8 @@ public:
     // representation shares.
     static constexpr int _f2c_rank = R;
     static constexpr int _spec[sizeof...(Spec)] = {Spec...};
-    template<int D>
-    static constexpr int _off(const int* is) {
+    template<int D, typename Idx>
+    static constexpr Idx _off(const Idx* is) {
         if constexpr (D == R - 1) return is[D] - _spec[R + D];
         else return (is[D] - _spec[R + D]) + _spec[D] * _off<D + 1>(is);
     }
@@ -3297,16 +3725,22 @@ public:
     farrs_view() : _p(nullptr) {}
     explicit farrs_view(T* src) : _p(src) {}
 
-    template<typename... I>
+    template<typename... I,
+             std::enable_if_t<(std::is_convertible_v<std::decay_t<I>, int>
+                               && ...), int> = 0>
     __attribute__((always_inline)) T& operator()(I... idx) {
         static_assert(sizeof...(I) == R, "farrs_view: one subscript per dimension");
-        int is[R] = {static_cast<int>(idx)...};
+        using Idx = std::conditional_t<((sizeof(std::decay_t<I>) > sizeof(int)) || ...), std::ptrdiff_t, int>;
+        Idx is[R] = {static_cast<Idx>(idx)...};
         return _p[_off<0>(is)];
     }
-    template<typename... I>
+    template<typename... I,
+             std::enable_if_t<(std::is_convertible_v<std::decay_t<I>, int>
+                               && ...), int> = 0>
     __attribute__((always_inline)) const T& operator()(I... idx) const {
         static_assert(sizeof...(I) == R, "farrs_view: one subscript per dimension");
-        int is[R] = {static_cast<int>(idx)...};
+        using Idx = std::conditional_t<((sizeof(std::decay_t<I>) > sizeof(int)) || ...), std::ptrdiff_t, int>;
+        Idx is[R] = {static_cast<Idx>(idx)...};
         return _p[_off<0>(is)];
     }
 
@@ -3418,6 +3852,9 @@ public:
 #define F2C_VIEW_SEC_R std::initializer_list<int>
 #define F2C_VIEW_SEC_I int
     static range _sec_arg(int v) { return range(v, v, 1, true); }
+    static all_bound  _sec_arg(all_bound t)  { return t; }
+    static upto_bound _sec_arg(upto_bound t) { return t; }
+    static from_bound _sec_arg(from_bound t) { return t; }
     static range _sec_arg(F2C_VIEW_SEC_R il) {
         auto it = il.begin();
         switch (il.size()) {
@@ -3429,19 +3866,9 @@ public:
     }
 #define F2C_VIEW_SEC_OP1(T1)                                                    \
     template<int _R = R, std::enable_if_t<_R == 1, int> = 0>                    \
-    auto operator()(T1 x1) { return _as_arr().slice(_sec_arg(x1)); }
-#define F2C_VIEW_SEC_OP2(T1, T2)                                        \
-    template<int _R = R, std::enable_if_t<_R == 2, int> = 0>          \
-    auto operator()(T1 x1, T2 x2) {                                   \
-        int _o[R], _s[R], _c[R], _e[R];                                      \
-        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2));\
-        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
-#define F2C_VIEW_SEC_OP3(T1, T2, T3)                                    \
-    template<int _R = R, std::enable_if_t<_R == 3, int> = 0>          \
-    auto operator()(T1 x1, T2 x2, T3 x3) {                            \
-        int _o[R], _s[R], _c[R], _e[R];                                      \
-        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2), _sec_arg(x3));\
-        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
+    auto operator()(T1 x1) {                                                    \
+        range _r = _sec_arg(x1);                                                \
+        return _r.step == 1 ? _as_arr().slice(_r) : _as_arr().slice_stride(_r); }
 #define F2C_VIEW_SEC_OP4(T1, T2, T3, T4)                                \
     template<int _R = R, std::enable_if_t<_R == 4, int> = 0>          \
     auto operator()(T1 x1, T2 x2, T3 x3, T4 x4) {                     \
@@ -3455,16 +3882,77 @@ public:
         _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2), _sec_arg(x3), _sec_arg(x4), _sec_arg(x5));\
         return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
     F2C_VIEW_SEC_OP1(F2C_VIEW_SEC_R)
-    F2C_VIEW_SEC_OP2(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R)
-    F2C_VIEW_SEC_OP2(F2C_VIEW_SEC_R, F2C_VIEW_SEC_I)
-    F2C_VIEW_SEC_OP2(F2C_VIEW_SEC_I, F2C_VIEW_SEC_R)
-    F2C_VIEW_SEC_OP3(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R)
-    F2C_VIEW_SEC_OP3(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I)
-    F2C_VIEW_SEC_OP3(F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R)
-    F2C_VIEW_SEC_OP3(F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I)
-    F2C_VIEW_SEC_OP3(F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R)
-    F2C_VIEW_SEC_OP3(F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I)
-    F2C_VIEW_SEC_OP3(F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R)
+
+    template<int _R = R, std::enable_if_t<_R == 2, int> = 0>
+    auto operator()(F2C_VIEW_SEC_R x1, F2C_VIEW_SEC_R x2) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2));
+        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
+
+    template<int _R = R, std::enable_if_t<_R == 2, int> = 0,
+             typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
+    auto operator()(F2C_VIEW_SEC_R x1, A2 x2) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2));
+        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
+
+    template<int _R = R, std::enable_if_t<_R == 2, int> = 0,
+             typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_VIEW_SEC_R x2) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2));
+        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
+
+    template<int _R = R, std::enable_if_t<_R == 3, int> = 0>
+    auto operator()(F2C_VIEW_SEC_R x1, F2C_VIEW_SEC_R x2, F2C_VIEW_SEC_R x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2), _sec_arg(x3));
+        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
+
+    template<int _R = R, std::enable_if_t<_R == 3, int> = 0,
+             typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(F2C_VIEW_SEC_R x1, F2C_VIEW_SEC_R x2, A3 x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2), _sec_arg(x3));
+        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
+
+    template<int _R = R, std::enable_if_t<_R == 3, int> = 0,
+             typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
+    auto operator()(F2C_VIEW_SEC_R x1, A2 x2, F2C_VIEW_SEC_R x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2), _sec_arg(x3));
+        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
+
+    template<int _R = R, std::enable_if_t<_R == 3, int> = 0,
+             typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0,
+             typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(F2C_VIEW_SEC_R x1, A2 x2, A3 x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2), _sec_arg(x3));
+        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
+
+    template<int _R = R, std::enable_if_t<_R == 3, int> = 0,
+             typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_VIEW_SEC_R x2, F2C_VIEW_SEC_R x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2), _sec_arg(x3));
+        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
+
+    template<int _R = R, std::enable_if_t<_R == 3, int> = 0,
+             typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0,
+             typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
+    auto operator()(A1 x1, F2C_VIEW_SEC_R x2, A3 x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2), _sec_arg(x3));
+        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
+
+    template<int _R = R, std::enable_if_t<_R == 3, int> = 0,
+             typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0,
+             typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
+    auto operator()(A1 x1, A2 x2, F2C_VIEW_SEC_R x3) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2), _sec_arg(x3));
+        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
     F2C_VIEW_SEC_OP4(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R)
     F2C_VIEW_SEC_OP4(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I)
     F2C_VIEW_SEC_OP4(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R)
@@ -3511,6 +3999,20 @@ public:
     F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R)
     F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I)
     F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R)
+#undef F2C_VIEW_SEC_R
+#undef F2C_VIEW_SEC_I
+#undef F2C_VIEW_SEC_OP1
+#undef F2C_VIEW_SEC_OP4
+#undef F2C_VIEW_SEC_OP5
+
+    template<typename... A,
+             std::enable_if_t<(sizeof...(A) == R)
+                 && (_is_sec_slot<std::decay_t<A>>::value && ...)
+                 && (_is_open_tag<std::decay_t<A>>::value || ...), int> = 0>
+    auto operator()(A... a) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(a)...);
+        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
 
     template<typename... A,
              std::enable_if_t<(sizeof...(A) >= 2) && (sizeof...(A) < R)
@@ -3592,16 +4094,20 @@ constexpr int _cmp_common_rank() {
 // farrs_view without them: a dummy bound as a view could be read
 // element-wise but not multiplied.
 template<typename A, typename B,
-         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value, int> = 0>
+         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value
+                          && !_ew_pair_ok<A, B>::value, int> = 0>
 inline auto operator+(const A& a, const B& b) { return _arr_ew_add(a.to_arr(), b.to_arr()); }
 template<typename A, typename B,
-         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value, int> = 0>
+         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value
+                          && !_ew_pair_ok<A, B>::value, int> = 0>
 inline auto operator-(const A& a, const B& b) { return _arr_ew_sub(a.to_arr(), b.to_arr()); }
 template<typename A, typename B,
-         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value, int> = 0>
+         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value
+                          && !_ew_pair_ok<A, B>::value, int> = 0>
 inline auto operator*(const A& a, const B& b) { return _arr_ew_mul(a.to_arr(), b.to_arr()); }
 template<typename A, typename B,
-         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value, int> = 0>
+         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value
+                          && !_ew_pair_ok<A, B>::value, int> = 0>
 inline auto operator/(const A& a, const B& b) { return _arr_ew_div(a.to_arr(), b.to_arr()); }
 
 // Element-wise COMPARISON over any array operand — the same to_arr() rule.
@@ -3683,7 +4189,7 @@ inline auto operator>=(const A& a, const B& b) {
 // scalar by value, needing no conversion) and the eager path is taken
 // anyway — which is exactly what it did until this trait was added.
 template<typename V>
-inline constexpr bool _is_arrs_section_v = false;
+inline constexpr bool _is_arrs_section_v = _ew_operand_v<V>;
 template<typename T, int R>
 inline constexpr bool _is_arrs_section_v<arrs_section<T, R>> = true;
 template<typename T, int R, typename E, typename S, int SOp, bool SRev>
@@ -3900,6 +4406,54 @@ F2C_ARR_EW_MIXED_BINOP(_arr_ew_sub, -)
 F2C_ARR_EW_MIXED_BINOP(_arr_ew_mul, *)
 F2C_ARR_EW_MIXED_BINOP(_arr_ew_div, /)
 #undef F2C_ARR_EW_MIXED_BINOP
+
+template<typename T, typename U, int N, int M,
+         std::enable_if_t<(!_is_array_elem_v<T> || !_is_array_elem_v<U>)
+                          && std::is_convertible_v<
+                                 decltype(std::declval<const T&>() + std::declval<const U&>()),
+                                 std::string>,
+                          int> = 0>
+inline arr<std::string, N> _arr_ew_add(const arr<T, N>& a, const arr<U, M>& b) {
+    arr<std::string, N> r(a.dims());
+    const int n = a.capacity();
+    const T* __restrict ap = a.data();
+    const U* __restrict bp = b.data();
+    std::string* __restrict rp = r.data();
+    for (int i = 0; i < n; ++i) rp[i] = std::string(ap[i] + bp[i]);
+    return r;
+}
+
+template<typename T, int N, typename S,
+         std::enable_if_t<!_is_array_elem_v<T>
+                          && !_has_to_arr<std::decay_t<S>>::value
+                          && std::is_convertible_v<
+                                 decltype(std::declval<const T&>() + std::declval<const S&>()),
+                                 std::string>,
+                          int> = 0>
+inline arr<std::string, N> operator+(const arr<T, N>& a, const S& s) {
+    arr<std::string, N> r(a.dims());
+    const int n = a.capacity();
+    const T* __restrict ap = a.data();
+    std::string* __restrict rp = r.data();
+    for (int i = 0; i < n; ++i) rp[i] = std::string(ap[i] + s);
+    return r;
+}
+
+template<typename S, typename T, int N,
+         std::enable_if_t<!_is_array_elem_v<T>
+                          && !_has_to_arr<std::decay_t<S>>::value
+                          && std::is_convertible_v<
+                                 decltype(std::declval<const S&>() + std::declval<const T&>()),
+                                 std::string>,
+                          int> = 0>
+inline arr<std::string, N> operator+(const S& s, const arr<T, N>& a) {
+    arr<std::string, N> r(a.dims());
+    const int n = a.capacity();
+    const T* __restrict ap = a.data();
+    std::string* __restrict rp = r.data();
+    for (int i = 0; i < n; ++i) rp[i] = std::string(s + ap[i]);
+    return r;
+}
 
 template<typename T, int N, std::enable_if_t<_is_array_elem_v<T>, int> = 0>
 inline arr<T,N> _arr_ew_neg(const arr<T,N>& a) {
@@ -5542,13 +6096,27 @@ public:
         return _p + o;
     }
 
-    template<typename... I>
+    template<typename... I,
+             std::enable_if_t<(sizeof...(I) >= 1) && (sizeof...(I) <= R)
+                 && (std::is_integral_v<std::decay_t<I>> && ...), int> = 0>
     T& operator()(I... idx) const {
-        static_assert(sizeof...(I) == R, "section: one subscript per dimension");
-        int is[R] = {static_cast<int>(idx)...};
-        int o = 0;
-        for (int d = 0; d < R; ++d) o += _off[d] + (is[d] - 1) * _step[d];
-        return _p[o];
+        if constexpr (sizeof...(I) == R) {
+            int is[R] = {static_cast<int>(idx)...};
+            int o = 0;
+            for (int d = 0; d < R; ++d) o += _off[d] + (is[d] - 1) * _step[d];
+            return _p[o];
+        } else {
+            int is[sizeof...(I)] = {static_cast<int>(idx)...};
+            int o = 0;
+            int k = 0;
+            for (int d = 0; d < R; ++d) {
+                o += _off[d];
+                if (_step[d] != 0 && k < static_cast<int>(sizeof...(I))) {
+                    o += (is[k++] - 1) * _step[d];
+                }
+            }
+            return _p[o];
+        }
     }
     T& flat_elem(int i) const { return _p[_flat(i)]; }
 
@@ -5599,7 +6167,7 @@ public:
     // ``_read(o)`` takes a FLAT storage offset — the thing an odometer
     // yields — not a logical element index, which is why the destination
     // can use it without paying _flat()'s per-element %-chain.
-    int _count() const {
+    __attribute__((always_inline)) int _count() const {
         int n = 1;
         for (int d = 0; d < R; ++d) n *= _cnt[d];
         return n;
@@ -5635,14 +6203,45 @@ public:
     // (gap_dg_char_length_8).
     template<typename V,
              std::enable_if_t<!std::is_same_v<std::decay_t<V>, arrs_section>, int> = 0>
+    __attribute__((always_inline))
     arrs_section& operator=(const V& v) {
+        if constexpr (_is_ew_expr<V>::value) {
+            if (_assign_ew(v)) return *this;
+        }
         if constexpr (_has_to_arr<std::decay_t<V>>::value) {
-            auto av = v.to_arr();
+            // An arr operand is read in place; anything else materializes.
+            decltype(auto) av = [&]() -> decltype(auto) {
+                if constexpr (_is_arr_type<std::decay_t<V>>::value) return (v);
+                else return v.to_arr();
+            }();
             int n = _count();
+            int ds = 0, dstep = 1;
+            const int m = n < av.size() ? n : av.size();
+            if (m > 0 && _linear(ds, dstep)) {
+                T* d = _p + ds;
+                const auto* sp = av.data();
+                const std::uintptr_t d0 = reinterpret_cast<std::uintptr_t>(d);
+                const std::uintptr_t d1 = reinterpret_cast<std::uintptr_t>(d + static_cast<std::ptrdiff_t>(m - 1) * dstep);
+                const std::uintptr_t s0 = reinterpret_cast<std::uintptr_t>(sp);
+                const std::uintptr_t s1 = reinterpret_cast<std::uintptr_t>(sp + (m - 1));
+                const std::uintptr_t dlo = d0 < d1 ? d0 : d1, dhi = d0 < d1 ? d1 : d0;
+                if (dhi < s0 || s1 < dlo) {
+                    if (dstep == 1) { for (int i = 0; i < m; ++i) d[i] = sp[i]; }
+                    else { for (int i = 0; i < m; ++i) d[static_cast<std::ptrdiff_t>(i) * dstep] = sp[i]; }
+                    return *this;
+                }
+            }
             for (int i = 0; i < n && i < av.size(); ++i) _p[_flat(i)] = av(i + 1);
         } else {
             int n = _count();
-            for (int i = 0; i < n; ++i) _p[_flat(i)] = v;
+            int ds = 0, dstep = 1;
+            if (_linear(ds, dstep)) {
+                T* d = _p + ds;
+                if (dstep == 1) { for (int i = 0; i < n; ++i) d[i] = v; }
+                else { for (int i = 0; i < n; ++i) d[static_cast<std::ptrdiff_t>(i) * dstep] = v; }
+            } else {
+                for (int i = 0; i < n; ++i) _p[_flat(i)] = v;
+            }
         }
         return *this;
     }
@@ -5665,6 +6264,7 @@ public:
         }
         return *this;
     }
+    __attribute__((always_inline))
     arrs_section& operator=(const arrs_section& s) {
         if (this == &s) return *this;
         int n = _count() < s._count() ? _count() : s._count();
@@ -5676,6 +6276,17 @@ public:
             std::vector<T> tmp((size_t)n);
             for (int i = 0; i < n; ++i) tmp[(size_t)i] = s._p[s._flat(i)];
             for (int i = 0; i < n; ++i) _p[_flat(i)] = tmp[(size_t)i];
+            return *this;
+        }
+        int ds = 0, dstep = 1, ss = 0, sstep = 1;
+        if (_linear(ds, dstep) && s._linear(ss, sstep)) {
+            T* d = _p + ds;
+            const T* sp = s._p + ss;
+            if (dstep == 1 && sstep == 1) { for (int i = 0; i < n; ++i) d[i] = sp[i]; }
+            else {
+                for (int i = 0; i < n; ++i)
+                    d[static_cast<std::ptrdiff_t>(i) * dstep] = sp[static_cast<std::ptrdiff_t>(i) * sstep];
+            }
             return *this;
         }
         for (int i = 0; i < n; ++i) _p[_flat(i)] = s._p[s._flat(i)];
@@ -5721,6 +6332,38 @@ public:
         //
         // (_flat(i), the original, was worse than either: an R-deep %// per
         // element, twice per element.)
+        {
+            // One arithmetic run on each side, disjoint or the SAME run
+            // (``sec = sec / 2``): a counter walk with the chain held by
+            // value, which g++ vectorizes.
+            int ds = 0, dstep = 1, ss = 0, sstep = 1;
+            const arrs_section<T, R>& lf = e._leaf();
+            if (_linear(ds, dstep) && lf._linear(ss, sstep)) {
+                const int n = _count() < e._count() ? _count() : e._count();
+                if (n <= 0) return *this;
+                T* d = _p + ds;
+                const T* sp = lf._p + ss;
+                const std::ptrdiff_t dl = static_cast<std::ptrdiff_t>(n - 1) * dstep;
+                const std::ptrdiff_t sl = static_cast<std::ptrdiff_t>(n - 1) * sstep;
+                const std::uintptr_t d0 = reinterpret_cast<std::uintptr_t>(d);
+                const std::uintptr_t d1 = reinterpret_cast<std::uintptr_t>(d + dl);
+                const std::uintptr_t s0 = reinterpret_cast<std::uintptr_t>(sp);
+                const std::uintptr_t s1 = reinterpret_cast<std::uintptr_t>(sp + sl);
+                const std::uintptr_t dlo = d0 < d1 ? d0 : d1, dhi = d0 < d1 ? d1 : d0;
+                const std::uintptr_t slo = s0 < s1 ? s0 : s1, shi = s0 < s1 ? s1 : s0;
+                if (dhi < slo || shi < dlo || (d0 == s0 && dstep == sstep)) {
+                    const auto ev = e;
+                    if (dstep == 1 && sstep == 1) {
+                        for (int i = 0; i < n; ++i) d[i] = ev._apply(sp[i]);
+                    } else {
+                        for (int i = 0; i < n; ++i)
+                            d[static_cast<std::ptrdiff_t>(i) * dstep] =
+                                ev._apply(sp[static_cast<std::ptrdiff_t>(i) * sstep]);
+                    }
+                    return *this;
+                }
+            }
+        }
         const int* lstep = _step; const int* lcnt = _cnt;
         const int* rstep = e._step_ptr(); const int* rcnt = e._cnt_ptr();
         int lo = 0, ro = 0;
@@ -5753,7 +6396,41 @@ public:
     // section leaves, so it needs two odometers.  See
     // arrs_section_scalar_op2.
     template<typename E, typename S, int SOp, bool SRev, int Op>
+    __attribute__((always_inline))
     arrs_section& operator=(const arrs_section_scalar_op2<T, R, E, S, SOp, SRev, Op>& e) {
+        {
+            // Three arithmetic runs, none overlapping the destination other
+            // than element-for-element: one counter walk.
+            int ds = 0, dstep = 1, as = 0, astp = 1, bs = 0, bstep = 1;
+            const arrs_section<T, R>& la = e._a;
+            const arrs_section<T, R>& lb = e._b._leaf();
+            if (_linear(ds, dstep) && la._linear(as, astp) && lb._linear(bs, bstep)) {
+                const int n = [&] { int m = _count(); int q = e._count(); return m < q ? m : q; }();
+                if (n <= 0) return *this;
+                T* d = _p + ds;
+                const T* ap = la._p + as;
+                const T* bp = lb._p + bs;
+                auto range = [n](const T* b0, int st, std::uintptr_t& lo, std::uintptr_t& hi) {
+                    const std::uintptr_t x = reinterpret_cast<std::uintptr_t>(b0);
+                    const std::uintptr_t y = reinterpret_cast<std::uintptr_t>(b0 + static_cast<std::ptrdiff_t>(n - 1) * st);
+                    lo = x < y ? x : y; hi = x < y ? y : x;
+                };
+                std::uintptr_t dlo, dhi, alo, ahi, blo, bhi;
+                range(d, dstep, dlo, dhi); range(ap, astp, alo, ahi); range(bp, bstep, blo, bhi);
+                const bool a_ok = ahi < dlo || alo > dhi || (ap == d && astp == dstep);
+                const bool b_ok = bhi < dlo || blo > dhi || (bp == d && bstep == dstep);
+                if (a_ok && b_ok) {
+                    const auto bo = e._b;
+                    for (int i = 0; i < n; ++i) {
+                        const T av = ap[static_cast<std::ptrdiff_t>(i) * astp];
+                        const T bv = bo._apply(bp[static_cast<std::ptrdiff_t>(i) * bstep]);
+                        d[static_cast<std::ptrdiff_t>(i) * dstep] =
+                            Op == 0 ? static_cast<T>(av + bv) : static_cast<T>(av - bv);
+                    }
+                    return *this;
+                }
+            }
+        }
         // Same two-walk dispatch as the single-leaf form, three ways.
         const int* lstep = _step; const int* lcnt = _cnt;
         const int* astep = e._a._step_ptr(); const int* acnt = e._a._cnt_ptr();
@@ -5827,7 +6504,7 @@ public:
         int so = 0;
         for (int d = 0; d < R; ++d) so += _off[d];
         _sec_walk2<R - 1>(_step, _cnt, so, dstep, _cnt, 0,
-                          [&](int so2, int do2) { r._data[do2] = _p[so2]; });
+                          [&](int so2, int do2) { r._data.data()[do2] = _p[so2]; });
         return r;
     }
     operator arr<T, 1>() const { return to_arr(); }
@@ -5890,7 +6567,7 @@ public:
         int so = 0;
         for (int d = 0; d < R; ++d) so += _off[d];
         _sec_walk2<R - 1>(_step, _cnt, so, dstep, _cnt, 0,
-                          [&](int so2, int do2) { r._data[do2] = _p[so2]; });
+                          [&](int so2, int do2) { r._data.data()[do2] = _p[so2]; });
         return r;
     }
 
@@ -5938,6 +6615,77 @@ public:
     template<typename E, typename S, int SOp, bool SRev>
     arrs_section_scalar_op2<T, R, E, S, SOp, SRev, 1>
     operator-(const arrs_section_scalar_op<T, R, E, S, SOp, SRev>& b) const { return {*this, b}; }
+
+    // ── Support for the lazy element-wise expressions (``_ew_*``) ──────
+    // The section as the leaf of such a tree: itself, the address the walk
+    // starts at, and — when the section is ONE arithmetic run of storage —
+    // the (start, stride) pair a single counter can walk.  A section is such
+    // a run when at most one dimension is longer than one element (``a(1,:)``,
+    // ``a(:,j)``), or when every kept dimension's step is the running product
+    // of the counts before it (a dense block).  Anything else answers false
+    // and is walked through ``_flat``.
+    const arrs_section& _leaf() const { return *this; }
+    T _apply(T v) const { return v; }
+    const T* _base() const { return _p; }
+    int _flat_at(int i) const { return _flat(i); }
+    __attribute__((always_inline)) bool _linear(int& start, int& stride) const {
+        start = 0; stride = 1;
+        int active = 0, sdim = 0;
+        long long run = 1;
+        bool dense = true;
+        for (int d = 0; d < R; ++d) {
+            start += _off[d];
+            if (_cnt[d] == 0) return true;      // empty: nothing is walked
+            if (_cnt[d] > 1) {
+                ++active; sdim = d;
+                if (_step[d] != run) dense = false;
+                run *= _cnt[d];
+            }
+        }
+        if (active == 0) return true;
+        if (active == 1) { stride = _step[sdim]; return true; }
+        return dense;
+    }
+    // Lowest and highest element ADDRESS the section touches (inclusive);
+    // lo > hi for an empty section.  Used to decide whether two operands of a
+    // fused store can overlap at all.
+    void _mem_range(std::uintptr_t& lo, std::uintptr_t& hi) const {
+        long long base = 0, mn = 0, mx = 0;
+        for (int d = 0; d < R; ++d) {
+            base += _off[d];
+            if (_cnt[d] == 0) { lo = 1; hi = 0; return; }
+            const long long span = static_cast<long long>(_cnt[d] - 1) * _step[d];
+            if (span < 0) mn += span; else mx += span;
+        }
+        lo = reinterpret_cast<std::uintptr_t>(_p + base + mn);
+        hi = reinterpret_cast<std::uintptr_t>(_p + base + mx);
+    }
+    // Fused store of a lazy element-wise expression: one pass, no temporary.
+    // Declines (false) when the destination is not one arithmetic run, or when
+    // an operand's storage overlaps it other than element-for-element — the
+    // caller then materializes the right-hand side first, which is always
+    // correct.
+    template<typename V>
+    __attribute__((always_inline)) bool _assign_ew(const V& e0) {
+        int ds = 0, dstep = 1;
+        if (!_linear(ds, dstep)) return false;
+        const int n = _count();
+        const V e = e0;
+        const int m = n < e._n() ? n : e._n();
+        if (m <= 0) return true;
+        T* d = _p + ds;
+        const std::uintptr_t first = reinterpret_cast<std::uintptr_t>(d);
+        const std::uintptr_t last = reinterpret_cast<std::uintptr_t>(d + static_cast<long long>(m - 1) * dstep);
+        if (e._clash(first < last ? first : last, first < last ? last : first, first, dstep))
+            return false;
+        if (e._lin()) {
+            if (dstep == 1) { for (int i = 0; i < m; ++i) d[i] = static_cast<T>(e._at(i)); }
+            else            { for (int i = 0; i < m; ++i) d[static_cast<long long>(i) * dstep] = static_cast<T>(e._at(i)); }
+        } else {
+            for (int i = 0; i < m; ++i) d[static_cast<long long>(i) * dstep] = static_cast<T>(e._atg(i));
+        }
+        return true;
+    }
 
 private:
     int _flat_stride(int d) const {
@@ -6003,9 +6751,14 @@ struct arrs_section_scalar_op {
     // offset of the single leaf, and that leaf's flat walk.
     int _count() const { return _e._count(); }
     T _read(int o) const { return _op(_e._read(o)); }
+    // The chain applied to an already-read element (what a fused walk that
+    // owns the element address calls).
+    T _apply(T v) const { return _op(_e._apply(v)); }
     const int* _step_ptr() const { return _e._step_ptr(); }
     const int* _cnt_ptr() const { return _e._cnt_ptr(); }
     const int* _off_ptr() const { return _e._off_ptr(); }
+    // The ONE section this chain reads (a chain always has exactly one leaf).
+    const arrs_section<T, R>& _leaf() const { return _e._leaf(); }
 
     // The materialized value, for the contexts that are NOT a direct
     // assignment to a same-shaped section — ``b = b + sec*h[k]``, an
@@ -6035,7 +6788,7 @@ struct arrs_section_scalar_op {
         int so = 0;
         for (int d = 0; d < R; ++d) so += off[d];
         _sec_walk2<R - 1>(_step_ptr(), cnt, so, dstep, cnt, 0,
-                          [&](int so2, int do2) { r._data[do2] = _read(so2); });
+                          [&](int so2, int do2) { r._data.data()[do2] = _read(so2); });
         return r;
     }
 
@@ -6100,10 +6853,285 @@ struct arrs_section_scalar_op2 {
         arr<T, 1> rb = _b.to_arr();
         int n = ra.size();
         if (rb.size() < n) n = rb.size();
-        for (int i = 0; i < n; ++i) ra._data[i] = _op(ra._data[i], rb._data[i]);
+        for (int i = 0; i < n; ++i) ra._data.data()[i] = _op(ra._data.data()[i], rb._data.data()[i]);
         return ra;
     }
 };
+
+// ═══════════════════════════════════════════════════════════════
+//  Lazy element-wise section expressions  (the ``_ew_*`` family)
+//
+//  ``bm(1,:) = c1*bm_a(1,:) + c2*bm_b(1,:) + c3*bm_c(2,:) + ...`` is ONE
+//  Fortran statement and must be ONE loop.  Each ``section * scalar`` is
+//  already a lazy ``arrs_section_scalar_op``; what used to happen next is that
+//  the ``+`` between two such nodes fell to the eager array operators, which
+//  materialize BOTH operands and the sum into fresh heap arrays — three
+//  allocations per ``+``, measured at 17x gfortran on
+//  tests/perf/perf_arr_slice_expr.f.
+//
+//  These nodes keep the whole tree as a small by-value object instead.  The
+//  generated C++ is unchanged (the Fortran expression, spelled with the same
+//  operators); only what the operators RETURN differs, and the destination's
+//  operator= walks the tree once, element by element, in registers.
+//
+//  Node protocol (all const):
+//    value_type           the element type of the expression
+//    _n()                 element count (INT_MAX for a scalar leaf)
+//    _lin()               every section leaf is ONE arithmetic run of storage,
+//                         so ``_at(i)`` (a counter walk) is valid
+//    _at(i) / _atg(i)     element i by counter / by the general ``_flat``
+//    _clash(lo,hi,b,s)    could a leaf's storage overlap [lo,hi] other than
+//                         element-for-element with a destination (b, stride s)?
+//    to_arr()             one-pass materialization, for every consumer that
+//                         reads the value rather than storing it
+// ═══════════════════════════════════════════════════════════════
+template<typename T, int R>
+struct _ew_sec {
+    using _f2c_ew_tag = void;
+    using value_type = T;
+    // The leaf is a BARE section: the scalar chains (``sec * k + c``) are
+    // decomposed into ``_ew_bin`` nodes holding each scalar BY VALUE, so a
+    // scalar sits in a register for the whole walk instead of being reloaded
+    // through a pointer on every store (-fno-strict-aliasing).  Only the
+    // start address, stride and count are copied; the section itself is
+    // pointed at (alive until the end of the full expression) and consulted
+    // only on the non-linear path.
+    const arrs_section<T, R>* _lf;
+    const T* _p0 = nullptr;     // first element of the arithmetic run
+    int _stride = 1, _cnt = 0;
+    bool _ln = false;
+    __attribute__((always_inline)) explicit _ew_sec(const arrs_section<T, R>& s) : _lf(&s) {
+        _cnt = s._count();
+        int start = 0;
+        _ln = s._linear(start, _stride);
+        _p0 = s._base() + start;
+    }
+    __attribute__((always_inline)) bool _lin() const { return _ln; }
+    __attribute__((always_inline)) int _n() const { return _cnt; }
+    __attribute__((always_inline)) T _at(int i) const { return _p0[static_cast<std::ptrdiff_t>(i) * _stride]; }
+    T _atg(int i) const { return _lf->_base()[_lf->_flat_at(i)]; }
+    __attribute__((always_inline)) bool _clash(std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
+                std::ptrdiff_t stride) const {
+        if (_cnt <= 0) return false;
+        std::uintptr_t l = 0, h = 0;
+        if (_ln) {
+            const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(_p0);
+            const std::uintptr_t b = reinterpret_cast<std::uintptr_t>(
+                _p0 + static_cast<std::ptrdiff_t>(_cnt - 1) * _stride);
+            l = a < b ? a : b;
+            h = a < b ? b : a;
+        } else {
+            _lf->_mem_range(l, h);
+        }
+        if (l > h || h < lo || l > hi) return false;           // disjoint
+        // Overlapping storage is harmless only when this leaf IS the
+        // destination, element for element: each element is read before the
+        // same element is written.
+        if (_ln && reinterpret_cast<std::uintptr_t>(_p0) == base && _stride == stride)
+            return false;
+        return true;
+    }
+    arr<T, 1> to_arr() const {
+        arr<T, 1> r(_cnt);
+        T* o = r.data();
+        if (_ln) { for (int i = 0; i < _cnt; ++i) o[i] = _at(i); }
+        else     { for (int i = 0; i < _cnt; ++i) o[i] = _atg(i); }
+        return r;
+    }
+    operator arr<T, 1>() const { return to_arr(); }
+};
+
+template<typename S>
+struct _ew_scl {
+    using _f2c_ew_tag = void;
+    using value_type = S;
+    S _v;
+    __attribute__((always_inline)) bool _lin() const { return true; }
+    __attribute__((always_inline)) int _n() const { return __INT_MAX__; }
+    __attribute__((always_inline)) S _at(int) const { return _v; }
+    S _atg(int) const { return _v; }
+    __attribute__((always_inline)) bool _clash(std::uintptr_t, std::uintptr_t, std::uintptr_t, std::ptrdiff_t) const { return false; }
+};
+
+template<int Op, typename A, typename B>
+__attribute__((always_inline)) inline auto _ew_apply(const A& a, const B& b) {
+    if constexpr (Op == 0) return a + b;
+    else if constexpr (Op == 1) return a - b;
+    else if constexpr (Op == 2) return a * b;
+    else return a / b;
+}
+
+template<typename L, typename Rt, int Op>
+struct _ew_bin {
+    using _f2c_ew_tag = void;
+    using value_type = decltype(_ew_apply<Op>(std::declval<typename L::value_type>(),
+                                              std::declval<typename Rt::value_type>()));
+    L _l;
+    Rt _r;
+    __attribute__((always_inline)) bool _lin() const { return _l._lin() && _r._lin(); }
+    __attribute__((always_inline)) int _n() const { return _l._n() < _r._n() ? _l._n() : _r._n(); }
+    __attribute__((always_inline)) value_type _at(int i) const { return _ew_apply<Op>(_l._at(i), _r._at(i)); }
+    value_type _atg(int i) const { return _ew_apply<Op>(_l._atg(i), _r._atg(i)); }
+    __attribute__((always_inline)) bool _clash(std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
+                std::ptrdiff_t stride) const {
+        return _l._clash(lo, hi, base, stride) || _r._clash(lo, hi, base, stride);
+    }
+    arr<value_type, 1> to_arr() const {
+        const int n = _n();
+        arr<value_type, 1> r(n);
+        value_type* o = r.data();
+        if (_lin()) { for (int i = 0; i < n; ++i) o[i] = _at(i); }
+        else        { for (int i = 0; i < n; ++i) o[i] = _atg(i); }
+        return r;
+    }
+    operator arr<value_type, 1>() const { return to_arr(); }
+};
+
+template<typename E>
+struct _ew_neg {
+    using _f2c_ew_tag = void;
+    using value_type = decltype(-std::declval<typename E::value_type>());
+    E _e;
+    __attribute__((always_inline)) bool _lin() const { return _e._lin(); }
+    __attribute__((always_inline)) int _n() const { return _e._n(); }
+    __attribute__((always_inline)) value_type _at(int i) const { return -_e._at(i); }
+    value_type _atg(int i) const { return -_e._atg(i); }
+    __attribute__((always_inline)) bool _clash(std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
+                std::ptrdiff_t stride) const {
+        return _e._clash(lo, hi, base, stride);
+    }
+    arr<value_type, 1> to_arr() const {
+        const int n = _n();
+        arr<value_type, 1> r(n);
+        value_type* o = r.data();
+        if (_lin()) { for (int i = 0; i < n; ++i) o[i] = _at(i); }
+        else        { for (int i = 0; i < n; ++i) o[i] = _atg(i); }
+        return r;
+    }
+    operator arr<value_type, 1>() const { return to_arr(); }
+};
+
+// Which operands build a tree.  Only arithmetic element types: COMPLEX and
+// LOGICAL sections keep the eager operators, whose element rules differ.
+//   1 = a tree node        2 = a section-times-scalar chain (one or two leaves)
+//   3 = a bare section     0 = not ours
+template<typename T, int R>
+struct _ew_kind<arrs_section<T, R>> { static constexpr int value = std::is_arithmetic_v<T> ? 3 : 0; };
+template<typename T, int R, typename E, typename S, int Op, bool Rev>
+struct _ew_kind<arrs_section_scalar_op<T, R, E, S, Op, Rev>> {
+    static constexpr int value = std::is_arithmetic_v<T> ? 2 : 0;
+};
+template<typename T, int R, typename E, typename S, int SOp, bool SRev, int Op>
+struct _ew_kind<arrs_section_scalar_op2<T, R, E, S, SOp, SRev, Op>> {
+    static constexpr int value = std::is_arithmetic_v<T> ? 2 : 0;
+};
+template<typename T, int R> struct _ew_kind<_ew_sec<T, R>> { static constexpr int value = 1; };
+template<typename S> struct _ew_kind<_ew_scl<S>> { static constexpr int value = 1; };
+template<typename L, typename Rt, int Op> struct _ew_kind<_ew_bin<L, Rt, Op>> { static constexpr int value = 1; };
+template<typename E> struct _ew_kind<_ew_neg<E>> { static constexpr int value = 1; };
+
+template<typename A, typename B>
+struct _ew_pair_ok {
+    static constexpr int a = _ew_kind<std::decay_t<A>>::value;
+    static constexpr int b = _ew_kind<std::decay_t<B>>::value;
+    static constexpr bool value = (a == 1 && b >= 1) || (b == 1 && a >= 2) || (a == 2 && b == 2)
+                                  || (a == 3 && b == 3) || (a == 2 && b == 3)
+                                  || (a == 4 && b >= 1) || (b == 4 && a >= 1);
+};
+
+template<typename X, std::enable_if_t<_ew_kind<std::decay_t<X>>::value == 4, int> = 0>
+__attribute__((always_inline)) inline auto _ew_wrap_sec(const X& x) {
+    return x._ew_leaf();
+}
+template<typename T, int R>
+inline _ew_sec<T, R> _ew_wrap_sec(const arrs_section<T, R>& x) {
+    return _ew_sec<T, R>(x);
+}
+// ``sec OP k`` / ``k OP sec`` chains: each scalar becomes a by-value leaf.
+template<typename T, int R, typename E, typename S, int Op, bool Rev>
+inline auto _ew_wrap_sec(const arrs_section_scalar_op<T, R, E, S, Op, Rev>& x) {
+    auto w = _ew_wrap_sec(x._e);
+    using W = decltype(w);
+    if constexpr (Rev) return _ew_bin<_ew_scl<S>, W, Op>{_ew_scl<S>{x._k}, w};
+    else               return _ew_bin<W, _ew_scl<S>, Op>{w, _ew_scl<S>{x._k}};
+}
+template<typename T, int R, typename E, typename S, int SOp, bool SRev, int Op>
+inline auto _ew_wrap_sec(const arrs_section_scalar_op2<T, R, E, S, SOp, SRev, Op>& x) {
+    auto wa = _ew_wrap_sec(x._a);
+    auto wb = _ew_wrap_sec(x._b);
+    return _ew_bin<decltype(wa), decltype(wb), Op>{wa, wb};
+}
+template<typename X>
+inline auto _ew_wrap(const X& x) {
+    if constexpr (std::is_arithmetic_v<X>) return _ew_scl<X>{x};
+    else if constexpr (_is_ew_expr<X>::value) return x;
+    else return _ew_wrap_sec(x);
+}
+template<int Op, typename A, typename B>
+__attribute__((always_inline)) inline auto _ew_make(const A& a, const B& b) {
+    auto wa = _ew_wrap(a);
+    auto wb = _ew_wrap(b);
+    return _ew_bin<decltype(wa), decltype(wb), Op>{wa, wb};
+}
+
+#define F2C_EW_OPERATOR(SYM, OPN)                                                \
+    template<typename A, typename B,                                             \
+             std::enable_if_t<_ew_pair_ok<A, B>::value, int> = 0>                \
+    __attribute__((always_inline)) inline auto operator SYM(const A& a, const B& b) { \
+        return _ew_make<OPN>(a, b);                                              \
+    }                                                                            \
+    template<typename A, typename S,                                             \
+             std::enable_if_t<_ew_operand_v<A> && std::is_arithmetic_v<S>, int> = 0> \
+    __attribute__((always_inline)) inline auto operator SYM(const A& a, S s) {   \
+        return _ew_make<OPN>(a, s);                                              \
+    }                                                                            \
+    template<typename S, typename B,                                             \
+             std::enable_if_t<_ew_operand_v<B> && std::is_arithmetic_v<S>, int> = 0> \
+    __attribute__((always_inline)) inline auto operator SYM(S s, const B& b) {   \
+        return _ew_make<OPN>(s, b);                                              \
+    }
+F2C_EW_OPERATOR(+, 0)
+F2C_EW_OPERATOR(-, 1)
+F2C_EW_OPERATOR(*, 2)
+F2C_EW_OPERATOR(/, 3)
+#undef F2C_EW_OPERATOR
+
+template<typename A, std::enable_if_t<_ew_operand_v<A>, int> = 0>
+__attribute__((always_inline)) inline auto operator-(const A& a) {
+    auto w = _ew_wrap(a);
+    return _ew_neg<decltype(w)>{w};
+}
+
+// ── Materializing a lazy array expression at a call site ──────────────
+// ``f2c::value_of(expr)`` is what generated code wraps an array EXPRESSION
+// actual in: the callee needs an address, and a lazy tree owns no storage.
+// More specialized than common.h's generic copy, so these win; an owning
+// ``arr`` prvalue is moved, not copied.
+template<typename T, int N>
+inline arr<T, N> value_of(arr<T, N>&& v) { return std::move(v); }
+template<typename L, typename Rt, int Op>
+inline auto value_of(const _ew_bin<L, Rt, Op>& v) { return v.to_arr(); }
+template<typename E>
+inline auto value_of(const _ew_neg<E>& v) { return v.to_arr(); }
+template<typename T, int R>
+inline auto value_of(const _ew_sec<T, R>& v) { return v.to_arr(); }
+template<typename T, int R>
+inline auto value_of(const arrs_section<T, R>& v) { return v.to_arr(); }
+template<typename T, int R, typename E, typename S, int Op, bool Rev>
+inline auto value_of(const arrs_section_scalar_op<T, R, E, S, Op, Rev>& v) { return v.to_arr(); }
+template<typename T, int R, typename E, typename S, int SOp, bool SRev, int Op>
+inline auto value_of(const arrs_section_scalar_op2<T, R, E, S, SOp, SRev, Op>& v) { return v.to_arr(); }
+template<typename T, int N, int R, typename E, typename S, int SOp, bool SRev, int Op>
+inline auto value_of(const arr_accum_section<T, N, R, E, S, SOp, SRev, Op>& v) { return v.to_arr(); }
+
+template<typename T, int N, int R, typename E, typename S, int SOp, bool SRev, int Op>
+inline arr<T, N> arr_accum_section<T, N, R, E, S, SOp, SRev, Op>::to_arr() const {
+    std::array<int, N> dims;
+    for (int d = 0; d < N; ++d) dims[d] = _dim[d];
+    arr<T, N> res(dims);
+    res = *this;
+    return res;
+}
 
 // Turn section arguments into (offset, step, count) per dimension, in FLAT
 // elements.  ``shape`` supplies this array's extent/lbound per dimension
@@ -6432,6 +7460,12 @@ inline void ptr_array_bind_sec_designator(ptr_array<T>& p,
         p.steps_[k] = target.section_step(k + 1);
 }
 
+template<typename T, int N>
+inline void ptr_array_bind_section(ptr_array<T>& p,
+                                   const arrs_section<T, N>& target) {
+    ptr_array_bind_sec_designator(p, target);
+}
+
 // The same association written as a BRACE SECTION: ``p => a(lo:hi)`` lowers
 // its target to ``a({lo, hi})``, whose type is the container's own
 // ``slice_proxy`` — not an ``arr``, so the overload above is not a candidate
@@ -6642,6 +7676,53 @@ template<typename T>
 template<typename A1, typename A2>
 inline arrs_section<T, 3> ptr_array<T>::operator()(
         A1 x1, A2 x2, std::initializer_list<int> x3) const {
+    return _ptr_array_sec<T, 3>(*this, x1, x2, x3);
+}
+template<typename T>
+template<typename A1, typename A2,
+         std::enable_if_t<
+             (std::is_integral_v<std::decay_t<A1>>
+              || std::is_same_v<std::decay_t<A1>, all_bound>
+              || std::is_same_v<std::decay_t<A1>, upto_bound>
+              || std::is_same_v<std::decay_t<A1>, from_bound>)
+             && (std::is_integral_v<std::decay_t<A2>>
+                 || std::is_same_v<std::decay_t<A2>, all_bound>
+                 || std::is_same_v<std::decay_t<A2>, upto_bound>
+                 || std::is_same_v<std::decay_t<A2>, from_bound>)
+             && (std::is_same_v<std::decay_t<A1>, all_bound>
+                 || std::is_same_v<std::decay_t<A1>, upto_bound>
+                 || std::is_same_v<std::decay_t<A1>, from_bound>
+                 || std::is_same_v<std::decay_t<A2>, all_bound>
+                 || std::is_same_v<std::decay_t<A2>, upto_bound>
+                 || std::is_same_v<std::decay_t<A2>, from_bound>), int>>
+inline arrs_section<T, 2> ptr_array<T>::operator()(A1 x1, A2 x2) const {
+    return _ptr_array_sec<T, 2>(*this, x1, x2);
+}
+template<typename T>
+template<typename A1, typename A2, typename A3,
+         std::enable_if_t<
+             (std::is_integral_v<std::decay_t<A1>>
+              || std::is_same_v<std::decay_t<A1>, all_bound>
+              || std::is_same_v<std::decay_t<A1>, upto_bound>
+              || std::is_same_v<std::decay_t<A1>, from_bound>)
+             && (std::is_integral_v<std::decay_t<A2>>
+                 || std::is_same_v<std::decay_t<A2>, all_bound>
+                 || std::is_same_v<std::decay_t<A2>, upto_bound>
+                 || std::is_same_v<std::decay_t<A2>, from_bound>)
+             && (std::is_integral_v<std::decay_t<A3>>
+                 || std::is_same_v<std::decay_t<A3>, all_bound>
+                 || std::is_same_v<std::decay_t<A3>, upto_bound>
+                 || std::is_same_v<std::decay_t<A3>, from_bound>)
+             && (std::is_same_v<std::decay_t<A1>, all_bound>
+                 || std::is_same_v<std::decay_t<A1>, upto_bound>
+                 || std::is_same_v<std::decay_t<A1>, from_bound>
+                 || std::is_same_v<std::decay_t<A2>, all_bound>
+                 || std::is_same_v<std::decay_t<A2>, upto_bound>
+                 || std::is_same_v<std::decay_t<A2>, from_bound>
+                 || std::is_same_v<std::decay_t<A3>, all_bound>
+                 || std::is_same_v<std::decay_t<A3>, upto_bound>
+                 || std::is_same_v<std::decay_t<A3>, from_bound>), int>>
+inline arrs_section<T, 3> ptr_array<T>::operator()(A1 x1, A2 x2, A3 x3) const {
     return _ptr_array_sec<T, 3>(*this, x1, x2, x3);
 }
 
@@ -6894,5 +7975,16 @@ private:
 
 template<typename P>
 inline section_arg<P> arg_section(const P& p) { return section_arg<P>(p); }
+
+// Materialize an array expression into independent storage while retaining
+// its actual rank.  An arr copy can preserve a non-owning view, so a
+// parenthesized Fortran actual must not rely on its copy constructor.
+template<int Rank, typename Src>
+inline auto copy_array_value(const Src& src, const std::array<int, Rank>& extents) {
+    using Elem = std::decay_t<decltype(src.flat_elem(0))>;
+    arr<Elem, Rank> result(extents);
+    for (int i = 0; i < result.capacity(); ++i) result.flat_elem(i) = src.flat_elem(i);
+    return result;
+}
 
 } // namespace f2c

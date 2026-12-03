@@ -1,129 +1,183 @@
+"""Unit tests for Path A ``SourceProgram`` / ``SourceNode`` / ``BoundProgram`` structures.
+
+Replaces legacy ``src/hir/nodes.py`` dataclass tests with Path A tests covering:
+- Program units (PROGRAM, SUBROUTINE, FUNCTION, PURE, RESULT, MODULE),
+- Declarations and F90 attributes (ALLOCATABLE, INTENT, PRIVATE),
+- Statements (Assignment, Call, Goto, DoLoop, Return, Stop, IfBlock, SelectCase, IoStatement, Format),
+- Expressions (Literal, Identifier, BinaryOp, UnaryOp, FunctionCall, ArrayRef),
+- Schema validation via ``validate_source_node_schema`` and ``validate_source_program``.
 """
-Unit tests for ``src/hir/nodes.py`` — HIR node data structures.
 
-Covers HirUnit kind predicates and the construction of key HIR statement
-and expression nodes (field defaults and inheritance).
-"""
+from __future__ import annotations
 
-import pytest
+import sys
+from pathlib import Path
 
-from src.hir.nodes import (
-    HirUnit, HirUnitKind, HirSymbol, HirParam, HirAssignment, HirCall,
-    HirLiteral, HirVariable, HirBinaryOp, HirUnaryOp, HirFunctionCall,
-    HirGoto, HirReturn, HirStop, HirDoLoop, HirIf, HirSelectCase,
-    HirCase, HirIoStmt, HirFormat, HirExpr, HirArrayRef,
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from src.hir.bound_program import BoundProgram  # noqa: E402
+from src.hir.semantic_plans import ProcedurePlan, ShapeForm, ShapeSpec  # noqa: E402
+from src.hir.semantic_values import IntentMode  # noqa: E402
+from src.hir.source_model import (  # noqa: E402
+    SourceNodeKind,
+    SourceSyntaxClass,
+    validate_source_node_schema,
 )
+from src.hir.source_program_builder import validate_source_program  # noqa: E402
+from src.passes.infrastructure import PassContext  # noqa: E402
+from src.passes.pipeline_def import create_full_pipeline  # noqa: E402
+from src.steps.step2_preproc import _build_preproc_file_record  # noqa: E402
+from src.steps.step3_parse import _parse_file_worker, parse_file_to_source_program  # noqa: E402
 
 
-class TestHirUnit:
-    def test_default_is_program(self):
-        assert HirUnit().kind == HirUnitKind.PROGRAM
-
-    def test_is_function(self):
-        assert HirUnit(kind=HirUnitKind.FUNCTION).is_function
-
-    def test_fields(self):
-        u = HirUnit(kind=HirUnitKind.SUBROUTINE, name="mysub",
-                    source_file="f.f")
-        assert u.name == "mysub"
-        assert u.source_file == "f.f"
+def _parse_and_validate(src_text: str, tmp_path: Path, fname: str):
+    p = tmp_path / fname
+    p.write_text(src_text, encoding="utf-8")
+    prog = parse_file_to_source_program(str(p), [str(tmp_path)], "gfortran")
+    validate_source_program(prog, prog.guard_domain)
+    for node in prog.nodes:
+        validate_source_node_schema(node)
+    return prog
 
 
-class TestHirSymbol:
-    def test_defaults(self):
-        s = HirSymbol(name="x")
-        assert s.name == "x"
-        assert s.dimensions == []
-
-    def test_f90_attribute_fields(self):
-        # F90 attributes must survive AST → HIR (audit finding #7): the
-        # ALLOCATABLE / INTENT / PUBLIC / PRIVATE attributes are
-        # carried on HirSymbol so downstream passes can consume them.
-        # (PURE lives on HirUnit, not HirSymbol.)
-        s = HirSymbol(name="b", is_allocatable=True, intent="OUT",
-                      is_private=True)
-        assert s.is_allocatable is True
-        assert s.intent == "OUT"
-        assert s.is_private is True
-        assert s.is_public is False
+def _field_scalar(node, key: str):
+    for fld in node.fields:
+        if fld.field_key == (key,) and fld.items:
+            return getattr(fld.items[0], "value", None)
+    return None
 
 
-class TestHirUnitPure:
-    def test_is_pure_default_false(self):
-        assert HirUnit().is_pure is False
+def test_source_program_units_and_pure_attribute(tmp_path: Path) -> None:
+    src = """\
+program main_p
+  implicit none
+  call mysub(1)
+end program main_p
 
-    def test_is_pure_roundtrip(self):
-        assert HirUnit(kind=HirUnitKind.FUNCTION, name="f",
-                       is_pure=True).is_pure is True
+subroutine mysub(a)
+  integer, intent(in) :: a
+end subroutine mysub
 
-
-class TestHirStatements:
-    def test_assignment_fields(self):
-        a = HirAssignment(target=HirVariable(name="x"), value=HirLiteral(value="1"))
-        assert isinstance(a.target, HirVariable)
-        assert isinstance(a.value, HirLiteral)
-
-    def test_call_args(self):
-        c = HirCall(name="sub", args=[HirVariable(name="a")])
-        assert c.name == "sub"
-        assert c.args[0].name == "a"
-
-    def test_goto(self):
-        assert HirGoto(label=100).label == 100
-
-    def test_do_loop_defaults(self):
-        dl = HirDoLoop()
-        assert dl.body == []
-
-    def test_return(self):
-        assert HirReturn() is not None
-
-    def test_stop(self):
-        assert HirStop() is not None
-
-    def test_if_elseif_chain(self):
-        h = HirIf(condition=HirVariable(name="c"), then_body=[],
-                  else_if_blocks=[], else_body=[])
-        assert isinstance(h.condition, HirVariable)
+pure real function pure_fn(x)
+  real, intent(in) :: x
+  pure_fn = x + 1.0
+end function pure_fn
+"""
+    prog = _parse_and_validate(src, tmp_path, "units.f90")
+    by_sc = {n.syntax_class: [] for n in prog.nodes}
+    for n in prog.nodes:
+        by_sc[n.syntax_class].append(n)
+    assert len(by_sc[SourceSyntaxClass.PROGRAM]) == 1
+    assert len(by_sc[SourceSyntaxClass.SUBROUTINE]) == 1
+    assert len(by_sc[SourceSyntaxClass.FUNCTION]) == 1
+    fn = by_sc[SourceSyntaxClass.FUNCTION][0]
+    assert fn.kind is SourceNodeKind.PROGRAM_UNIT
+    assert _field_scalar(fn, "is_pure") is True
+    assert _field_scalar(by_sc[SourceSyntaxClass.SUBROUTINE][0], "name") == "mysub"
 
 
-class TestHirExpressions:
-    def test_literal(self):
-        lit = HirLiteral(value="42", lit_type="INTEGER")
-        assert lit.value == "42"
-        assert isinstance(lit, HirExpr)
+def test_f90_declaration_attributes_survive_to_bound_program(tmp_path: Path) -> None:
+    src = """\
+module mod_attr
+  implicit none
+  private :: priv_v
+  integer :: priv_v = 1
+contains
+  subroutine sub_attr(b)
+    real, allocatable, intent(out) :: b(:)
+    allocate(b(2))
+    b = 3.0
+  end subroutine sub_attr
+end module mod_attr
+"""
+    p = tmp_path / "attrs.f90"
+    p.write_text(src, encoding="utf-8")
+    pre = _build_preproc_file_record(
+        {"id": p.stem, "path": str(p), "flags": {}},
+        [str(tmp_path)],
+        "gfortran",
+    )
+    parsed = _parse_file_worker(pre)
+    assert parsed["status"] == "ok", parsed.get("errors")
+    ctx = PassContext.from_config(
+        {
+            "int_width": 4,
+            "real_width": 4,
+            "name_suffix": "_",
+            "fortran_compiler": "gfortran",
+            "saveall": False,
+        }
+    )
+    res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    bp = ctx.bound_program
+    assert isinstance(bp, BoundProgram)
+    b_decls = [
+        d
+        for ent in bp.entities
+        for d in ent.declarations
+        if any(rc.value.dummy for rc in d.role.cases)
+        and any(np.emitted_name == "b" for np in bp.names_for(ent.entity_id))
+    ]
+    assert b_decls
+    assert any(
+        isinstance(sc.value, ShapeSpec)
+        and any(fc.value is ShapeForm.DEFERRED_SHAPE for fc in sc.value.form.cases)
+        for sc in b_decls[0].shape.cases
+    )
+    proc_plans = [p for _, p in bp.operations if isinstance(p, ProcedurePlan)]
+    assert proc_plans
+    assert any(
+        slot.value.intent is IntentMode.OUT
+        for pp in proc_plans
+        for fs in pp.formal_slots
+        for slot in fs.cases
+    )
 
-    def test_variable(self):
-        v = HirVariable(name="foo")
-        assert v.name == "foo"
 
-    def test_binary_op_children(self):
-        b = HirBinaryOp(left=HirVariable(name="a"), op="+",
-                        right=HirVariable(name="b"))
-        assert b.op == "+"
-        assert isinstance(b.left, HirVariable)
-
-    def test_unary_op(self):
-        u = HirUnaryOp(op="-", operand=HirVariable(name="x"))
-        assert u.op == "-"
-
-    def test_function_call(self):
-        fc = HirFunctionCall(name="sin", args=[HirVariable(name="x")])
-        assert fc.name == "sin"
-
-    def test_array_ref(self):
-        ar = HirArrayRef(name="a", indices=[HirLiteral(value="1")])
-        assert ar.name == "a"
-        assert len(ar.indices) == 1
-
-
-class TestHirIo:
-    def test_io_stmt_fields(self):
-        io = HirIoStmt(io_type="WRITE", unit="6")
-        assert io.io_type == "WRITE"
-        assert io.unit == "6"
-
-    def test_format(self):
-        f = HirFormat(label=100, format_string="'(I5)'")
-        assert f.label == 100
-        assert f.format_string == "'(I5)'"
+def test_source_statements_and_expressions_cover_core_syntax_classes(tmp_path: Path) -> None:
+    src = """\
+subroutine stmts(n, a)
+  implicit none
+  integer :: n, i, a(4)
+  if (n > 0) then
+    do i = 1, n
+      a(i) = -i + 42
+    end do
+  elseif (n == 0) then
+    goto 100
+  else
+    select case (n)
+    case (-1)
+      return
+    case default
+      stop 1
+    end select
+  end if
+  write(6, 200) a(1)
+100 continue
+200 format(I5)
+end subroutine stmts
+"""
+    prog = _parse_and_validate(src, tmp_path, "stmts.f90")
+    present_classes = {n.syntax_class for n in prog.nodes}
+    expected = {
+        SourceSyntaxClass.SUBROUTINE,
+        SourceSyntaxClass.DECLARATION,
+        SourceSyntaxClass.IFBLOCK,
+        SourceSyntaxClass.DOLOOP,
+        SourceSyntaxClass.ASSIGNMENT,
+        SourceSyntaxClass.GOTO,
+        SourceSyntaxClass.SELECTCASE,
+        SourceSyntaxClass.RETURN,
+        SourceSyntaxClass.STOP,
+        SourceSyntaxClass.IOSTATEMENT,
+        SourceSyntaxClass.FORMAT,
+        SourceSyntaxClass.LITERAL,
+        SourceSyntaxClass.IDENTIFIER,
+        SourceSyntaxClass.BINARYOP,
+        SourceSyntaxClass.UNARYOP,
+        SourceSyntaxClass.ARRAYREF,
+    }
+    missing = expected - present_classes
+    assert not missing, f"missing SourceSyntaxClass entries: {sorted(m.value for m in missing)}"

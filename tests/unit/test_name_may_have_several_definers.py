@@ -1,93 +1,117 @@
-"""`func_def_file` 对同名多定义必须**保留全部**，不能压成一个。
+"""Same-named procedures across files (top-level external vs module child) must remain distinct.
 
-``func_def_file`` 原先把"这个名字定义在哪些文件"压成**一个**答案
-（``{name: file_id}``，后写覆盖先写）。它自己的注释就写着这一点：
-
-    ``func_def_file`` answers "which file defines this name" with ONE file
-    (first wins), so it cannot express "two files define it".
-
-压成一个是**不必要的**，而且是本轮 69% 语料错误的根源 —— 四个族、约 537 条，
-全都是同一个压缩造成的：
-
-* **R26（280 条）** ``SRC/disnan.f`` 定义了**顶层外部** ``DISNAN``，
-  ``SRC/la_xisnan.F90`` 的 ``MODULE LA_XISNAN`` 里有一个**模块子程序**
-  ``DISNAN``。``dgebal.f`` 写 ``EXTERNAL DISNAN``（**没有** USE）→ 要的是
-  ``disnan_``，但 include 解析到了 ``la_xisnan.h``（只声明
-  ``__la_xisnan_MOD_disnan``）。调用的符号与声明的符号是两个名字。
-* **R27（184 条）** 9 个文件各定义 ``SUBROUTINE ALAERH_64``（假定长度哑元）。
-* **R28（57 条）** ``ILAENV2STAGE`` / ``IPARMQ`` 在 ``SRC/`` 与 ``TESTING/``
-  **各自都有顶层定义**，属于**不同 CMake 目标**。
-* **R34（2 条）** ``stgsyl.f`` 的 ``INTEGER LDE`` 哑元，被 ``dblat3.f`` 的
-  ``LOGICAL FUNCTION LDE`` 顶替。
-
-**为什么"顶层优先"不够**：它对 R26 有效（顶层 vs 模块子程序，有天然优先序），
-但对 **R28 无效** —— 那里两个候选**都是顶层**，任选一个都是错的。所以表示必须
-能容纳"多个定义"，让消费方按**自己的判据**选。
-
-**留 unit（2026-10-11 迁移）**: R26 的形状那条（``EXTERNAL DISNAN`` 的调用方
-include 到 ``disnan.h`` 而非 ``la_xisnan.h``，并且那个 TU 编得过）已迁
-``tests/e2e_multi/external_disnan_reaches_the_top_level_proc`` —— 三个文件
-（顶层 disnan.f + 模块 la_xisnan.F90 + 只写 EXTERNAL 的 caller）+ 一个驱动，
-convert+build+run 与 gfortran 对拍；其文本判据在
-``tests/codegen_check_multi/external_name_gets_the_external_header``。
-
-留在这里的是**表示本身**：``ctx.func_def_file`` 的 Python 对象断言 ——
-"同名多定义保留全部、并且区分谁是模块子程序"是生成文本表达不了的。
+When ``disnan.f`` defines top-level ``LOGICAL FUNCTION DISNAN`` and
+``la_xisnan.F90`` defines ``MODULE LA_XISNAN`` containing ``LOGICAL FUNCTION DISNAN``,
+Path A must retain both ``ProcedurePlan`` records (keeping top-level ``disnan_``
+separate from module procedure ``disnan`` in ``la_xisnan``), and a caller using
+``EXTERNAL DISNAN`` (without ``USE LA_XISNAN``) must bind to the top-level
+``disnan_`` and include ``disnan.h`` rather than ``la_xisnan.h``.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 
-import sys
-
-ROOT = Path(__file__).resolve().parents[2]
-
-
-def test_func_def_file_keeps_every_defining_file():
-    """表示本身：同名多定义必须**全部保留**，不能压成一个。
-
-    这是根因 —— 压缩成一个是"两个文件定义它"无法表达的原因。消费方各有判据
-    （反查 include 的排除本文件、前向声明只看存在性），所以集合是它们的共同
-    前提；压成一个之后，任何消费方都没得选。
-
-    每个定义点还要带上"它是不是模块 CONTAINS 子程序"：模块子程序的连接名是
-    `__la_xisnan_MOD_disnan`，与 `EXTERNAL DISNAN` 要的 `disnan_` 是**两个
-    符号**，消费方靠这一位把张冠李戴排除掉。
-    """
-    sys.path.insert(0, str(ROOT))
-    from src.hir.nodes import HirUnit, HirUnitKind
-    from src.passes.cross_file_map import CrossFileMapPass
-    from src.passes.infrastructure import PassContext
-
-    def unit(name, fid, src_file, kind=HirUnitKind.FUNCTION, contains=()):
-        return HirUnit(kind=kind, name=name, file_id=fid,
-                       source_file=src_file, body=[], contains=list(contains))
-
-    root = "/p"
-    # 顶层外部
-    ext = unit("disnan", "disnan.f", f"{root}/SRC/disnan.f")
-    # 模块 + 它的同名模块子程序
-    child = unit("disnan", "la_xisnan.F90", f"{root}/SRC/la_xisnan.F90")
-    mod = unit("la_xisnan", "la_xisnan.F90", f"{root}/SRC/la_xisnan.F90",
-               kind=HirUnitKind.MODULE, contains=[child])
-
-    ctx = PassContext()
-    ctx.hir_units = [ext, mod]
-    ctx.tree_roots = [root]
-    CrossFileMapPass().run(ctx, {})
-
-    sites = ctx.func_def_file["disnan"]
-    got = {(d.file_id, d.module_child) for d in sites}
-    assert got == {("disnan.f", False), ("la_xisnan.F90", True)}, (
-        "`disnan` 由两个文件定义（顶层外部 + 模块子程序），两个都必须保留，"
-        "并且必须区分谁是模块子程序 —— 消费方要按自己的判据选"
-        "（dgebal 的 EXTERNAL 要前者）。"
-        f"实际: {sorted(got)!r}")
-    assert len({d.file_id for d in sites}) == 2, (
-        "两个不同的文件都要在集合里，不能被同一个 file_id 覆盖掉")
+from src.hir.semantic_plans import BoundProcedureTarget, CallPlan, ProcedurePlan
+from src.hir.semantic_values import FileID
+from src.passes.infrastructure import PassContext
+from src.passes.pipeline_def import create_full_pipeline
+from src.steps.step2_preproc import _build_preproc_file_record
+from src.steps.step3_parse import _parse_file_worker
 
 
-if __name__ == "__main__":
-    import pytest
-    raise SystemExit(pytest.main([__file__, "-q"]))
+def test_several_definers_keep_top_level_and_module_child_distinct(tmp_path: Path) -> None:
+    disnan_f = tmp_path / "disnan.f"
+    disnan_f.write_text(
+        "      logical function disnan(x)\n"
+        "      real x\n"
+        "      disnan = x .ne. x\n"
+        "      end\n",
+        encoding="utf-8",
+    )
+    la_xisnan_f90 = tmp_path / "la_xisnan.F90"
+    la_xisnan_f90.write_text(
+        "module la_xisnan\n"
+        "contains\n"
+        "  logical function disnan(x)\n"
+        "    real, intent(in) :: x\n"
+        "    disnan = x .ne. x\n"
+        "  end function disnan\n"
+        "end module la_xisnan\n",
+        encoding="utf-8",
+    )
+    caller_f = tmp_path / "caller.f"
+    caller_f.write_text(
+        "      subroutine caller(y)\n"
+        "      real y\n"
+        "      logical disnan\n"
+        "      external disnan\n"
+        "      if (disnan(y)) y = 0.0\n"
+        "      end\n",
+        encoding="utf-8",
+    )
+
+    files = []
+    for path in (disnan_f, la_xisnan_f90, caller_f):
+        preproc = _build_preproc_file_record(
+            {"id": path.stem, "path": str(path), "flags": {}},
+            [str(tmp_path)],
+            "gfortran",
+        )
+        parsed = _parse_file_worker(preproc)
+        assert parsed["status"] == "ok", parsed.get("errors")
+        files.append(parsed)
+
+    ctx = PassContext.from_config({
+        "int_width": 4,
+        "real_width": 4,
+        "name_suffix": "_",
+        "fortran_compiler": "gfortran",
+        "saveall": False,
+    })
+    res = create_full_pipeline().run(ctx, {"step": "parse", "files": files}, fail_fast=False)
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    bp = ctx.bound_program
+    assert bp is not None
+
+    disnan_plans = [
+        plan
+        for _, plan in bp.operations
+        if isinstance(plan, ProcedurePlan)
+        and plan.procedure.scope.file_id in {FileID((str(disnan_f),)), FileID((str(la_xisnan_f90),))}
+        and any(np.emitted_name in ("disnan_", "disnan") for np in bp.names_for(plan.procedure))
+    ]
+    defs = {(plan.procedure.scope.file_id.key[0], plan.module_name) for plan in disnan_plans}
+    assert defs == {
+        (str(disnan_f), ""),
+        (str(la_xisnan_f90), "la_xisnan"),
+    }
+
+    caller_fid = FileID((str(caller_f),))
+    caller_calls = [
+        plan
+        for _, plan in bp.operations
+        if isinstance(plan, CallPlan)
+        and any(
+            isinstance(c.value.target, BoundProcedureTarget)
+            and any(
+                "disnan" in np.emitted_name.lower()
+                for np in bp.names_for(c.value.target.entity)
+            )
+            for c in plan.variant.cases
+        )
+    ]
+    assert len(caller_calls) == 1
+    target = caller_calls[0].variant.cases[0].value.target
+    assert isinstance(target, BoundProcedureTarget)
+    assert target.entity.scope.file_id == FileID((str(disnan_f),))
+
+    caller_export = next(exp for _, exp in bp.exports if exp.owner.file_id == caller_fid)
+    assert FileID((str(disnan_f),)) in caller_export.header_dependencies
+    assert FileID((str(la_xisnan_f90),)) not in caller_export.header_dependencies
+
+    caller_cpp = ctx._emitted[str(caller_f)]["cpp"]
+    assert '#include "disnan.h"' in caller_cpp
+    assert '#include "la_xisnan.h"' not in caller_cpp
+    assert "F2C_ABI_PROC(disnan)(" in caller_cpp
+    assert "__la_xisnan_MOD_disnan" not in caller_cpp

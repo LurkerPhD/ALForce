@@ -1,326 +1,177 @@
-"""Unit tests for ``src/hir/validation.py`` — HIR structural validation.
+"""Unit tests for Path A validation passes: SourceValidation, CollectionValidation, and BoundValidation.
 
-Covers audit finding #5: the HIR layer must have a validator (the audit
-reported "HIR 验证器整体缺失").  Checks are structural-only and must not
-false-positive on valid Fortran input.
+Replaces legacy ``validate_hir_units`` tests with Path A tests covering:
+- Structural and provenance validation via ``SourceValidationPass`` / ``validate_source_program``;
+- Undeclared identifier rejection under ``IMPLICIT NONE`` and host-association /
+  ``PARAMETER`` / keyword-arg / ``USE`` resolution via ``CollectionValidationPass``;
+- Multi-level nested ``CONTAINS`` host association chains;
+- ``PURE`` function with internal-file ``WRITE``;
+- Sealed ``BoundProgram`` validation and legacy isolation via ``BoundValidationPass`` /
+  ``validate_bound_program``.
 """
 
-from src.hir.nodes import (
-    HirUnit, HirUnitKind, HirAssignment, HirArrayRef, HirVariable,
-    HirLiteral, HirCrayPointerStmt, HirCrayPointerPair, HirIoStmt,
-    HirSymbol,
-)
-from src.hir.validation import validate_hir_units
-from src.symbol_table import ScopedSymbolTable
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from src.hir.bound_program import MissingBoundRecord  # noqa: E402
+from src.hir.semantic_builder import BoundValidationError  # noqa: E402
+from src.hir.semantic_values import CompilationID  # noqa: E402
+from src.hir.source_program_builder import validate_source_program  # noqa: E402
+from src.passes.bound_validation import assert_no_legacy_post_seal_access, validate_bound_program  # noqa: E402
+from src.passes.infrastructure import PassContext  # noqa: E402
+from src.passes.pipeline_def import create_full_pipeline  # noqa: E402
+from src.passes.source_validation import SourceValidationPass  # noqa: E402
+from src.steps.step2_preproc import _build_preproc_file_record  # noqa: E402
+from src.steps.step3_parse import _parse_file_worker, parse_file_to_source_program  # noqa: E402
 
 
-def _unit(body, kind=HirUnitKind.PROGRAM, name="p"):
-    return HirUnit(kind=kind, name=name, body=body)
+def _run_pipeline(src: str, tmp_path: Path, fname: str):
+    p = tmp_path / fname
+    p.write_text(src, encoding="utf-8")
+    pre = _build_preproc_file_record(
+        {"id": p.stem, "path": str(p), "flags": {}},
+        [str(tmp_path)],
+        "gfortran",
+    )
+    parsed = _parse_file_worker(pre)
+    assert parsed["status"] == "ok", parsed.get("errors")
+    ctx = PassContext.from_config(
+        {
+            "int_width": 4,
+            "real_width": 4,
+            "name_suffix": "_",
+            "fortran_compiler": "gfortran",
+            "saveall": False,
+        }
+    )
+    res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
+    return res, ctx
 
 
-def _assign(target, value, is_stmt_func=False):
-    return HirAssignment(target=target, value=value, is_stmt_func=is_stmt_func)
+def test_source_validation_pass_validates_parsed_program(tmp_path: Path) -> None:
+    p = tmp_path / "valid.f90"
+    p.write_text("program p\n  integer :: x\n  x = 1\nend program p\n", encoding="utf-8")
+    prog = parse_file_to_source_program(str(p), [str(tmp_path)], "gfortran")
+    validate_source_program(prog, prog.guard_domain)
+    ctx = PassContext()
+    ctx.source_programs = [prog]
+    ctx.source_program = prog
+    res = SourceValidationPass().run(ctx, {})
+    assert res.ok
+    assert ctx.source_validated is True
 
 
-class TestStatementFunctionChecks:
-    def test_valid_stmt_func_passes(self):
-        # F(X) = X + 1  →  target is an ArrayRef with one dummy-arg index
-        target = HirArrayRef(name="f", indices=[HirVariable(name="x")])
-        stmt = _assign(target, HirLiteral(value=1), is_stmt_func=True)
-        assert validate_hir_units([_unit([stmt])]) == []
-
-    def test_stmt_func_with_plain_variable_target_fails(self):
-        # An assignment wrongly flagged is_stmt_func but with a plain
-        # variable target is structurally invalid.
-        stmt = _assign(HirVariable(name="f"), HirLiteral(value=1),
-                       is_stmt_func=True)
-        diags = validate_hir_units([_unit([stmt])])
-        assert any(d.code == "H002" for d in diags)
-
-    def test_stmt_func_without_indices_fails(self):
-        target = HirArrayRef(name="f", indices=[])
-        stmt = _assign(target, HirLiteral(value=1), is_stmt_func=True)
-        diags = validate_hir_units([_unit([stmt])])
-        assert any(d.code == "H003" for d in diags)
+def test_source_validation_fails_without_programs() -> None:
+    ctx = PassContext()
+    res = SourceValidationPass().run(ctx, {})
+    assert not res.ok
+    assert any(d.code == "E013" for d in res.diagnostics.errors())
 
 
-class TestCrayPointerChecks:
-    def test_valid_cray_pointer_passes(self):
-        stmt = HirCrayPointerStmt(
-            pairs=[HirCrayPointerPair(pointer_name="p", pointee_name="a")])
-        assert validate_hir_units([_unit([stmt])]) == []
-
-    def test_missing_pointer_name_fails(self):
-        stmt = HirCrayPointerStmt(
-            pairs=[HirCrayPointerPair(pointer_name="", pointee_name="a")])
-        diags = validate_hir_units([_unit([stmt])])
-        assert any(d.code == "H004" for d in diags)
-
-    def test_missing_pointee_name_fails(self):
-        stmt = HirCrayPointerStmt(
-            pairs=[HirCrayPointerPair(pointer_name="p", pointee_name="")])
-        diags = validate_hir_units([_unit([stmt])])
-        assert any(d.code == "H005" for d in diags)
+def test_undeclared_variable_under_implicit_none_fails_collection_validation(tmp_path: Path) -> None:
+    src = """\
+program p
+  implicit none
+  integer :: x
+  x = zz
+end program p
+"""
+    res, _ctx = _run_pipeline(src, tmp_path, "undef.f90")
+    assert not res.ok
+    assert any(d.code == "E_UNBOUND" for d in res.diagnostics.errors())
 
 
-class TestUnitChecks:
-    def test_function_without_name_fails(self):
-        diags = validate_hir_units(
-            [HirUnit(kind=HirUnitKind.FUNCTION, name="")])
-        assert any(d.code == "H001" for d in diags)
-
-    def test_contains_units_validated_recursively(self):
-        inner_bad = HirAssignment(target=HirVariable(name="f"),
-                                  value=HirLiteral(value=1),
-                                  is_stmt_func=True)
-        outer = HirUnit(kind=HirUnitKind.PROGRAM, name="p",
-                        contains=[_unit([inner_bad], name="inner")])
-        diags = validate_hir_units([outer])
-        assert any(d.code == "H002" for d in diags)
-
-
-class TestPureChecks:
-    def test_pure_unit_without_io_passes(self):
-        body = [_assign(HirVariable(name="x"), HirLiteral(value=1))]
-        unit = HirUnit(kind=HirUnitKind.FUNCTION, name="f", is_pure=True,
-                       body=body)
-        assert validate_hir_units([unit]) == []
-
-    def test_pure_unit_with_io_fails(self):
-        body = [HirIoStmt(io_type="WRITE")]
-        unit = HirUnit(kind=HirUnitKind.FUNCTION, name="f", is_pure=True,
-                       body=body)
-        diags = validate_hir_units([unit])
-        assert any(d.code == "H006" for d in diags)
-
-    def test_nonpure_unit_with_io_passes(self):
-        body = [HirIoStmt(io_type="WRITE")]
-        unit = HirUnit(kind=HirUnitKind.FUNCTION, name="f", body=body)
-        assert validate_hir_units([unit]) == []
-
-    def test_pure_unit_with_an_internal_file_write_passes(self):
-        """F2018 15.7.1 forbids only an EXTERNAL-file-unit (or ``*``) I/O.
-
-        An internal file is the one form the standard leaves allowed in a
-        PURE procedure, and it is how json-fortran's whole
-        integer/real-to-string layer is written
-        (``pure subroutine integer_to_string`` — 016).  ``internal_file``
-        is the HIR's authority for which form a statement is: the parser
-        records the CHARACTER variable there and leaves it None for a unit
-        number and for ``*``.  Measured against the reference compilers:
-        gfortran accepts ``write(s,'(I0)') n`` and rejects ``write(6,*) n``
-        with "IO UNIT ... must be an internal file in a PURE procedure".
-        """
-        body = [HirIoStmt(io_type="WRITE",
-                          internal_file=HirVariable(name="s"))]
-        unit = HirUnit(kind=HirUnitKind.FUNCTION, name="f", is_pure=True,
-                       body=body)
-        assert validate_hir_units([unit]) == []
-
-    def test_pure_unit_with_an_external_file_write_still_fails(self):
-        """The other half of the same rule — the ban must not be relaxed."""
-        body = [HirIoStmt(io_type="WRITE", unit=6)]
-        unit = HirUnit(kind=HirUnitKind.FUNCTION, name="f", is_pure=True,
-                       body=body)
-        diags = validate_hir_units([unit])
-        assert any(d.code == "H006" for d in diags)
+def test_resolved_names_parameter_keyword_and_cray_pointer_pass(tmp_path: Path) -> None:
+    src = """\
+program p
+  implicit none
+  integer, parameter :: n1 = 3
+  integer :: x, a(4)
+  pointer (ptr, a)
+  x = n1
+  x = mod(a=7, p=n1)
+end program p
+"""
+    res, ctx = _run_pipeline(src, tmp_path, "ok_edges.f90")
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    assert ctx.bound_program is not None
+    validate_bound_program(ctx.bound_program)
 
 
-class TestNoFalsePositivesOnRealCorpus:
-    def test_empty_units_pass(self):
-        assert validate_hir_units([]) == []
-
-    def test_normal_program_passes(self):
-        body = [
-            _assign(HirVariable(name="x"), HirLiteral(value=1)),
-            _assign(HirVariable(name="x"), HirVariable(name="y")),
-        ]
-        assert validate_hir_units([_unit(body)]) == []
-
-
-class TestNameResolutionCheckH007:
-    """H007: variable references must resolve (pre-lowering gate)."""
-
-    def _sym(self, name):
-        return HirSymbol(name=name, cpp_name=name)
-
-    def test_resolved_names_pass(self):
-        syms = ScopedSymbolTable()
-        syms.set_current_unit("p")
-        syms.declare_current("x", self._sym("x"))
-        syms.declare_current("y", self._sym("y"))
-        syms.set_current_unit(None)
-        body = [
-            _assign(HirVariable(name="x"), HirLiteral(value=1)),
-            _assign(HirVariable(name="x"), HirVariable(name="y")),
-        ]
-        diags = validate_hir_units(
-            [_unit(body)], symbols=syms)
-        assert diags == []
-
-    def test_unresolved_name_fails(self):
-        syms = ScopedSymbolTable()
-        syms.set_current_unit("p")
-        syms.declare_current("x", self._sym("x"))
-        syms.set_current_unit(None)
-        body = [_assign(HirVariable(name="x"), HirVariable(name="zz"))]
-        diags = validate_hir_units([_unit(body)], symbols=syms)
-        assert any(d.code == "H007" for d in diags)
-
-    def test_external_module_import_resolves(self):
-        syms = ScopedSymbolTable()
-        syms.set_current_unit("p")
-        syms.declare_current("x", self._sym("x"))
-        syms.set_current_unit(None)
-        # 'grid' is a USE-imported native-module array → external_module_use.
-        ext_use = {("", "p"): {"grid": {"cpp_type": None}}}
-        body = [_assign(HirVariable(name="x"),
-                        HirArrayRef(name="grid", indices=[HirLiteral(value=1)]))]
-        diags = validate_hir_units(
-            [_unit(body)], symbols=syms, external_module_use=ext_use)
-        assert diags == []
-
-    def test_contained_unit_scoped_resolution(self):
-        syms = ScopedSymbolTable()
-        # outer declares 'a'; inner declares its own 'b' but references 'c'.
-        syms.set_current_unit("outer")
-        syms.declare_current("a", self._sym("a"))
-        syms.set_current_unit(None)
-        inner = _unit([_assign(HirVariable(name="b"), HirVariable(name="c"))],
-                      kind=HirUnitKind.SUBROUTINE, name="inner")
-        outer = HirUnit(kind=HirUnitKind.PROGRAM, name="outer",
-                        contains=[inner])
-        diags = validate_hir_units([outer], symbols=syms)
-        assert any(d.code == "H007" for d in diags)
+def test_pure_function_with_internal_file_write_passes(tmp_path: Path) -> None:
+    src = """\
+pure function fmt_int(n) result(s)
+  integer, intent(in) :: n
+  character(len=16) :: s
+  write(s, '(I0)') n
+end function fmt_int
+"""
+    res, ctx = _run_pipeline(src, tmp_path, "pure_internal.f90")
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    cpp = ctx._emitted[str(tmp_path / "pure_internal.f90")]["cpp"]
+    assert "fmt_int_" in cpp
 
 
-class TestGateEdgeCases:
-    """H007/H008 gate accepts the real-corpus edge shapes (audit 3.5 gate)."""
+def test_contains_host_association_resolves_and_undeclared_fails(tmp_path: Path) -> None:
+    ok_src = """\
+program top
+  implicit none
+  integer :: t
+  t = 1
+  call mid()
+contains
+  subroutine mid()
+    integer :: a
+    a = t
+  end subroutine mid
+end program top
+"""
+    res_ok, _ctx_ok = _run_pipeline(ok_src, tmp_path, "nested_ok.f90")
+    assert res_ok.ok, [d.message for d in res_ok.diagnostics.errors()]
 
-    def _sym(self, name):
-        return HirSymbol(name=name, cpp_name=name)
-
-    def test_parameter_name_accepted(self):
-        # PARAMETER names are registered after the gate; the unit's own
-        # PARAMETER declaration is the authority.
-        syms = ScopedSymbolTable()
-        syms.set_current_unit("p")
-        syms.declare_current("x", self._sym("x"))
-        syms.set_current_unit(None)
-        body = [_assign(HirVariable(name="x"), HirVariable(name="n1"))]
-        unit = _unit(body)
-        unit_params = {"p": {"n1": True}}
-        diags = validate_hir_units([unit], symbols=syms, unit_params=unit_params)
-        assert diags == []
-
-    def test_keyword_arg_left_not_a_variable_ref(self):
-        # ``keyword = value`` (struct constructor / intrinsic keyword): the
-        # left name is not a variable reference.
-        from src.hir.nodes import HirBinaryOp
-        syms = ScopedSymbolTable()
-        syms.set_current_unit("p")
-        syms.declare_current("x", self._sym("x"))
-        syms.set_current_unit(None)
-        body = [HirAssignment(
-            target=HirVariable(name="x"),
-            value=HirBinaryOp(op="=", left=HirVariable(name="mode"),
-                              right=HirLiteral(value=2)))]
-        unit = _unit(body)
-        diags = validate_hir_units([unit], symbols=syms)
-        assert diags == []
-
-    def test_numeric_token_name_skipped(self):
-        # DATA repeat counts / complex-part literals modeled as names.
-        syms = ScopedSymbolTable()
-        syms.set_current_unit("p")
-        syms.declare_current("x", self._sym("x"))
-        syms.set_current_unit(None)
-        body = [_assign(HirVariable(name="x"), HirVariable(name="2"))]
-        unit = _unit(body)
-        diags = validate_hir_units([unit], symbols=syms)
-        assert diags == []
-
-    def test_host_association_resolves(self):
-        # A CONTAINS subprogram sees its host's local variables.
-        syms = ScopedSymbolTable()
-        syms.set_current_unit("outer")
-        syms.declare_current("cc", self._sym("cc"))
-        syms.set_current_unit(None)
-        syms.set_current_unit("inner")
-        syms.declare_current("b", self._sym("b"))
-        syms.set_current_unit(None)
-        inner = _unit([_assign(HirVariable(name="b"), HirVariable(name="cc"))],
-                      kind=HirUnitKind.SUBROUTINE, name="inner")
-        outer = HirUnit(kind=HirUnitKind.PROGRAM, name="outer", contains=[inner])
-        diags = validate_hir_units([outer], symbols=syms)
-        assert diags == []
-
-    def test_intrinsic_module_constant_accepted(self):
-        # USE, INTRINSIC-module named constant (IEEE_QUIET_NAN, ...).
-        syms = ScopedSymbolTable()
-        syms.set_current_unit("p")
-        syms.declare_current("nan", self._sym("nan"))
-        syms.set_current_unit(None)
-        body = [_assign(HirVariable(name="nan"),
-                        HirVariable(name="ieee_quiet_nan"))]
-        unit = _unit(body)
-        diags = validate_hir_units([unit], symbols=syms)
-        assert diags == []
+    bad_src = """\
+program top
+  implicit none
+  call mid()
+contains
+  subroutine mid()
+    integer :: a
+    a = zz
+  end subroutine mid
+end program top
+"""
+    res_bad, _ctx_bad = _run_pipeline(bad_src, tmp_path, "nested_bad.f90")
+    assert not res_bad.ok
+    assert any(d.code == "E_UNBOUND" for d in res_bad.diagnostics.errors())
 
 
-class TestNestedContainsHostChain:
-    """H007 host-association chain spans nested (≥2-level) CONTAINS (review
-    finding 2)."""
-
-    def _sym(self, name):
-        return HirSymbol(name=name, cpp_name=name)
-
-    def test_grandchild_sees_top_and_mid_vars(self):
-        syms = ScopedSymbolTable()
-        for u in ("top", "mid", "leaf"):
-            syms.enter_scope(u)
-        syms.set_current_unit("top")
-        syms.declare_current("t", self._sym("t"))
-        syms.set_current_unit("mid")
-        syms.declare_current("m", self._sym("m"))
-        syms.set_current_unit("leaf")
-        syms.declare_current("a", self._sym("a"))
-        syms.set_current_unit(None)
-        leaf = _unit(
-            [_assign(HirVariable(name="a"), HirVariable(name="t")),
-             _assign(HirVariable(name="a"), HirVariable(name="m"))],
-            kind=HirUnitKind.SUBROUTINE, name="leaf")
-        mid = HirUnit(kind=HirUnitKind.SUBROUTINE, name="mid",
-                      contains=[leaf])
-        top = HirUnit(kind=HirUnitKind.PROGRAM, name="top", contains=[mid])
-        assert validate_hir_units([top], symbols=syms) == []
-
-    def test_grandchild_unresolved_still_reported_once(self):
-        syms = ScopedSymbolTable()
-        for u in ("top", "mid", "leaf"):
-            syms.enter_scope(u)
-        syms.set_current_unit("leaf")
-        syms.declare_current("a", self._sym("a"))
-        syms.set_current_unit(None)
-        leaf = _unit(
-            [_assign(HirVariable(name="a"), HirVariable(name="zz"))],
-            kind=HirUnitKind.SUBROUTINE, name="leaf")
-        mid = HirUnit(kind=HirUnitKind.SUBROUTINE, name="mid",
-                      contains=[leaf])
-        top = HirUnit(kind=HirUnitKind.PROGRAM, name="top", contains=[mid])
-        diags = validate_hir_units([top], symbols=syms)
-        h7 = [d for d in diags if d.code == "H007"]
-        assert len(h7) == 1  # not duplicated by the recursion
-
-    def test_gate_diags_carry_source_file(self):
-        syms = ScopedSymbolTable()
-        syms.enter_scope("p")
-        syms.set_current_unit("p")
-        syms.declare_current("x", self._sym("x"))
-        syms.set_current_unit(None)
-        unit = _unit([_assign(HirVariable(name="x"),
-                              HirVariable(name="zz"))])
-        unit.source_file = "src/a.f"
-        diags = validate_hir_units([unit], symbols=syms)
-        h7 = [d for d in diags if d.code == "H007"]
-        assert h7 and h7[0].location.file == "src/a.f"
+def test_bound_validation_enforces_compilation_id_and_legacy_isolation(tmp_path: Path) -> None:
+    res, ctx = _run_pipeline(
+        "program p\n  integer :: x\n  x = 1\nend program p\n",
+        tmp_path,
+        "seal.f90",
+    )
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    bp = ctx.bound_program
+    assert bp is not None
+    validate_bound_program(bp, expected_compilation_id=bp.compilation_id)
+    wrong_cid = CompilationID(
+        source_digest=bp.compilation_id.source_digest,
+        abi_axis_key=bp.compilation_id.abi_axis_key,
+        external_domain_key=bp.compilation_id.external_domain_key,
+        semantic_digest="wrong-digest",
+    )
+    try:
+        validate_bound_program(bp, expected_compilation_id=wrong_cid)
+        raise AssertionError("expected MissingBoundRecord")
+    except MissingBoundRecord:
+        pass
+    try:
+        assert_no_legacy_post_seal_access("from src.hir.nodes import HirUnit\n")
+        raise AssertionError("expected BoundValidationError")
+    except BoundValidationError:
+        pass

@@ -389,10 +389,17 @@ inline f2c_r4    abs_complex(const f2c_c8& z) {
     // matrix) and the unscale left 0*INF = NaN, so every test comparing W
     // against the diagonal of H failed.  gfortran prints 1.01412048E+31
     // for the same input.  std::hypot does the scaling internally.
-    return static_cast<f2c_r4>(std::hypot(static_cast<double>(z.r),
-                                          static_cast<double>(z.i)));
+    const double dr = static_cast<double>(z.r);
+    const double di = static_cast<double>(z.i);
+    const double s = dr * dr + di * di;
+    if (__builtin_expect(std::isfinite(s), 1))
+        return static_cast<f2c_r4>(std::sqrt(s));
+    return static_cast<f2c_r4>(std::hypot(dr, di));
 }
 inline f2c_r8  abs_dcomplex(const f2c_c16& z) {
+    const double s = z.r * z.r + z.i * z.i;
+    if (__builtin_expect((s >= 1e-290 && s <= 1e290) || (z.r == 0.0 && z.i == 0.0), 1))
+        return std::sqrt(s);
     return std::hypot(z.r, z.i);
 }
 
@@ -563,6 +570,14 @@ inline f2c_c8  cmplx_float(const f2c_c8& z)  { return z; }
 inline f2c_c8  cmplx_float(const f2c_c16& z) {
     return {static_cast<f2c_r4>(z.r), static_cast<f2c_r4>(z.i)};
 }
+inline f2c_c16 cmplx_double(const f2c_c8& z) {
+    return {static_cast<f2c_r8>(z.r), static_cast<f2c_r8>(z.i)};
+}
+inline f2c_c16 cmplx_double(const f2c_c16& z) { return z; }
+inline f2c_c16 dcmplx(const f2c_c8& z) {
+    return {static_cast<f2c_r8>(z.r), static_cast<f2c_r8>(z.i)};
+}
+inline f2c_c16 dcmplx(const f2c_c16& z) { return z; }
 
 // ── CONJG — complex conjugate ──────────────────────────────────
 
@@ -588,6 +603,8 @@ inline f2c_r4    real(f2c_i4 a)          { return static_cast<f2c_r4>(a); }
 inline f2c_r8 real(f2c_i8 a)            { return static_cast<f2c_r8>(a); }
 inline f2c_r4   real(const f2c_c8& z)    { return z.r; }
 inline f2c_r8 real(const f2c_c16& z)   { return z.r; }
+template<typename T, std::enable_if_t<is_scalar_ptr<T>::value, int> = 0>
+inline auto real(const T& p) -> decltype(real(*p.ptr_)) { return real(*p.ptr_); }
 
 // REAL(A, KIND) — the two-argument form selects the result KIND
 // (F2018 16.9.163).  The KIND value is a compile-time selector, not a
@@ -2279,6 +2296,7 @@ inline f2c_i4 _selected_char_kind_name(const char* s, std::size_t len) {
     while (!n.empty() && n.back() == ' ') n.pop_back();
     for (char& c : n) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     if (n == "ascii" || n == "default") return 1;
+    if (n == "iso_10646") return 4;
     return -1;
 }
 template<typename R = f2c_i4, typename S, typename = std::enable_if_t<

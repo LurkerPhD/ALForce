@@ -46,6 +46,7 @@ from src.lowering.bound_guards import (
     expr_type_in_domain,
     guarded_case_value,
     guarded_case_value_or_none,
+    guarded_comp_type_or_none,
     shape_state_rank,
 )
 from src.hir.semantic_builder import (
@@ -448,6 +449,107 @@ def local_mod_param_array_eids(program: BoundProgram) -> frozenset[EntityID]:
     return result
 
 
+def _guarded_int_widths(
+    program: BoundProgram,
+    node_id: NodeID,
+    int_width: int,
+    arena: GuardArena,
+    depth: int = 0,
+) -> list[tuple[GuardID, int | None]]:
+    """Collect active (guard, int_kind_width) pairs, recovering multi-arm ReferenceID types."""
+    bnode = program.node(node_id)
+    if depth < 4:
+        sn = bnode.syntax.source
+        st = sn.node_id.structural_path
+        tag = str(st[1]) if len(st) > 1 else ""
+        if tag == "UnaryOp":
+            op = source_scalar_str(sn, "op").strip().upper()
+            ch = source_single_field(sn, "operand")
+            if op in ("+", "-") and isinstance(ch, SourceChild):
+                return _guarded_int_widths(program, ch.node_id, int_width, arena, depth + 1)
+        elif tag == "BinaryOp":
+            op = source_scalar_str(sn, "op").strip().upper()
+            lc = source_single_field(sn, "left")
+            rc = source_single_field(sn, "right")
+            if op in ("+", "-", "*", "/") and isinstance(lc, SourceChild) and isinstance(rc, SourceChild):
+                lw = _guarded_int_widths(program, lc.node_id, int_width, arena, depth + 1)
+                rw = _guarded_int_widths(program, rc.node_id, int_width, arena, depth + 1)
+                if len(lw) > 1 or len(rw) > 1:
+                    combined: list[tuple[GuardID, int | None]] = []
+                    for g1, w1 in lw:
+                        for g2, w2 in rw:
+                            ag = arena.and_(g1, g2)
+                            if arena.satisfiable(ag) is Proof.NO:
+                                continue
+                            w = max(w1, w2) if (w1 is not None and w2 is not None) else None
+                            combined.append((ag, w))
+                    if combined:
+                        return combined
+
+    gv = program.expr_guarded_type(node_id)
+    cases = [c for c in gv.cases if arena.satisfiable(c.guard) is not Proof.NO] if gv is not None else []
+    if isinstance(bnode.records, tuple):
+        for rec_id in bnode.records:
+            if isinstance(rec_id, ReferenceID):
+                ref_gv = program.reference(rec_id).value_type
+                ref_live = [c for c in ref_gv.cases if arena.satisfiable(c.guard) is not Proof.NO]
+                if len(ref_live) > len(cases):
+                    cases = ref_live
+                break
+    return [
+        (
+            c.guard,
+            (explicit_kind_width(c.value) or int_width)
+            if isinstance(c.value, IntrinsicTypeExpr) and c.value.category is IntrinsicCategory.INTEGER
+            else None,
+        )
+        for c in cases
+    ]
+
+
+def _maybe_narrow_int_result(
+    program: BoundProgram,
+    node_id: NodeID,
+    expr: CppExpression,
+    int_width: int,
+    arena: GuardArena,
+) -> CppExpression:
+    """Narrow integer unary/binary op results when active cases have width 1 or 2."""
+    gv = program.expr_guarded_type(node_id)
+    if gv is None or not gv.cases:
+        return expr
+    cases = _guarded_int_widths(program, node_id, int_width, arena)
+    if not cases:
+        return expr
+    kws = [kw for _, kw in cases]
+    if not any(kw in (1, 2) for kw in kws):
+        return expr
+    if len(set(kws)) == 1:
+        kw0 = kws[0]
+        assert kw0 is not None
+        return CppStaticCast(target_type=default_int_type_name(kw0), inner=expr)
+    from src.cpp_ir.expressions import CppIifeExpr
+    from src.cpp_ir.nodes import CppReturn, CppStatement
+    from src.lowering.bound_guards import guarded_statements
+
+    arms: list[tuple[GuardID, list[CppStatement]]] = [
+        (
+            g,
+            [
+                CppReturn(
+                    value_expr=(
+                        CppStaticCast(target_type=default_int_type_name(kw), inner=expr)
+                        if kw in (1, 2)
+                        else expr
+                    )
+                )
+            ],
+        )
+        for g, kw in cases
+    ]
+    return CppIifeExpr(stmts=guarded_statements(program, arena, gv.domain, arms))
+
+
 def lower_bound_expr(
     program: BoundProgram,
     node_id: NodeID,
@@ -497,6 +599,39 @@ def lower_bound_expr(
         )
 
     if tag == "ArrayConstructor":
+        et_gv_ac = program.expr_guarded_type(node_id)
+        if et_gv_ac is not None and len(et_gv_ac.cases) > 1:
+            arena_ac = _get_arena()
+            live_ac = [c for c in et_gv_ac.cases if arena_ac.satisfiable(c.guard) is not Proof.NO]
+            if len(live_ac) > 1:
+                from src.cpp_ir.expressions import CppIifeExpr
+                from src.cpp_ir.nodes import CppReturn
+                from src.lowering.bound_guards import guarded_statements
+
+                arm_ac_exprs = [
+                    lower_array_constructor(
+                        program,
+                        node_id,
+                        syntax,
+                        int_width,
+                        real_width,
+                        lambda p, nid, iw, rw, lv: lower_bound_expr(
+                            p, nid, iw, rw, lv, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows
+                        ),
+                        local_vars,
+                        elem_type_override=c.value,
+                    )
+                    for c in live_ac
+                ]
+                if any(ae != arm_ac_exprs[0] for ae in arm_ac_exprs[1:]):
+                    body_ac = guarded_statements(
+                        program,
+                        arena_ac,
+                        et_gv_ac.domain,
+                        [(c.guard, [CppReturn(value_expr=ae)]) for c, ae in zip(live_ac, arm_ac_exprs)],
+                    )
+                    return CppIifeExpr(stmts=body_ac)
+                return arm_ac_exprs[0]
         return lower_array_constructor(
             program,
             node_id,
@@ -648,22 +783,21 @@ def lower_bound_expr(
 
     if tag == "Literal":
         lit_type = source_scalar_str(syntax, "lit_type").strip().upper()
-        solved_t = expr_type_in_domain(program, node_id)
-        kw = _explicit_kind_width(solved_t)
-        if lit_type in ("COMPLEX", "DOUBLE_COMPLEX"):
-            comp_nodes = [
-                it.node_id for it in source_field(syntax, "value") if isinstance(it, SourceChild)
-            ]
-            assert len(comp_nodes) == 2
-            r_expr = lower_bound_expr(program, comp_nodes[0], int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows)
-            i_expr = lower_bound_expr(program, comp_nodes[1], int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows)
-            w = kw if kw is not None else (8 if lit_type == "DOUBLE_COMPLEX" else real_width)
-            expr: CppExpression = CppFunctionCall(
-                name=complex_ctor_for_kind(w),
-                args=[r_expr, i_expr],
-                is_intrinsic=True,
-            )
-        else:
+        def _lower_lit_with_type(solved_t: TypeExpr | None) -> CppExpression:
+            kw = _explicit_kind_width(solved_t)
+            if lit_type in ("COMPLEX", "DOUBLE_COMPLEX"):
+                comp_nodes = [
+                    it.node_id for it in source_field(syntax, "value") if isinstance(it, SourceChild)
+                ]
+                assert len(comp_nodes) == 2
+                r_expr = lower_bound_expr(program, comp_nodes[0], int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows)
+                i_expr = lower_bound_expr(program, comp_nodes[1], int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows)
+                w = kw if kw is not None else (8 if lit_type == "DOUBLE_COMPLEX" else real_width)
+                return CppFunctionCall(
+                    name=complex_ctor_for_kind(w),
+                    args=[r_expr, i_expr],
+                    is_intrinsic=True,
+                )
             if kw is None:
                 kind_syn = source_single_field(syntax, "kind_syntax")
                 if (
@@ -674,7 +808,33 @@ def lower_bound_expr(
                     kw = int(kind_syn.spelling[1:])
             val_item = source_single_field(syntax, "value")
             raw_val = val_item.value if isinstance(val_item, SourceScalarValue) else 0
-            expr = _lower_literal_node(raw_val, lit_type, kw, real_width)
+            return _lower_literal_node(raw_val, lit_type, kw, real_width)
+
+        et_gv_lit = program.expr_guarded_type(node_id)
+        expr: CppExpression
+        if et_gv_lit is not None and len(et_gv_lit.cases) > 1:
+            arena_lit = _get_arena()
+            live_lit = [c for c in et_gv_lit.cases if arena_lit.satisfiable(c.guard) is not Proof.NO]
+            if len(live_lit) > 1:
+                arm_lit_exprs = [_lower_lit_with_type(c.value) for c in live_lit]
+                if any(le != arm_lit_exprs[0] for le in arm_lit_exprs[1:]):
+                    from src.cpp_ir.expressions import CppIifeExpr
+                    from src.cpp_ir.nodes import CppReturn
+                    from src.lowering.bound_guards import guarded_statements
+
+                    body_lit = guarded_statements(
+                        program,
+                        arena_lit,
+                        et_gv_lit.domain,
+                        [(c.guard, [CppReturn(value_expr=le)]) for c, le in zip(live_lit, arm_lit_exprs)],
+                    )
+                    expr = CppIifeExpr(stmts=body_lit)
+                else:
+                    expr = arm_lit_exprs[0]
+            else:
+                expr = _lower_lit_with_type(live_lit[0].value if live_lit else expr_type_in_domain(program, node_id))
+        else:
+            expr = _lower_lit_with_type(expr_type_in_domain(program, node_id))
         if source_scalar_bool(syntax, "parenthesized", False):
             return CppParenExpr(inner=expr)
         return expr
@@ -695,11 +855,7 @@ def lower_bound_expr(
             return CppParenExpr(inner=inner) if source_scalar_bool(syntax, "parenthesized", False) else inner
         res: CppExpression = CppUnaryOp(op=cpp_op, operand=inner)
         if op in ("+", "-") and expr_rank_in_domain(program, node_id) == 0:
-            res_u_t = expr_type_in_domain(program, node_id)
-            if isinstance(res_u_t, IntrinsicTypeExpr) and res_u_t.category is IntrinsicCategory.INTEGER:
-                u_kw = explicit_kind_width(res_u_t) or int_width
-                if u_kw in (1, 2):
-                    res = CppStaticCast(target_type=default_int_type_name(u_kw), inner=res)
+            res = _maybe_narrow_int_result(program, node_id, res, int_width, _get_arena())
         if source_scalar_bool(syntax, "parenthesized", False):
             return CppParenExpr(inner=res)
         return res
@@ -870,11 +1026,7 @@ def lower_bound_expr(
                     right = _as_bool_sc(right)
                 res_b = CppBinaryOp(left=left, op=_BINARY_OP_MAP[op], right=right)
         if op in ("+", "-", "*", "/") and expr_rank_in_domain(program, node_id) == 0:
-            res_b_t = expr_type_in_domain(program, node_id)
-            if isinstance(res_b_t, IntrinsicTypeExpr) and res_b_t.category is IntrinsicCategory.INTEGER:
-                b_kw = explicit_kind_width(res_b_t) or int_width
-                if b_kw in (1, 2):
-                    res_b = CppStaticCast(target_type=default_int_type_name(b_kw), inner=res_b)
+            res_b = _maybe_narrow_int_result(program, node_id, res_b, int_width, _get_arena())
         if source_scalar_bool(syntax, "parenthesized", False):
             return CppParenExpr(inner=res_b)
         return res_b
@@ -1119,7 +1271,7 @@ def lower_bound_expr(
         has_slice = False
         is_scalar_char_comp = False
         if comp is not None and comp.type.cases:
-            _comp_te = guarded_case_value(comp.type, bound_node.source_guard)
+            _comp_te = guarded_comp_type_or_none(comp.type, bound_node.source_guard, program.guard_arena())
             _comp_decls = program.entity(comp.entity).declarations
             _comp_sh = (
                 guarded_case_value_or_none(_comp_decls[0].shape, bound_node.source_guard)
@@ -1356,6 +1508,10 @@ def lower_bound_expr(
                 )
                 ic_branches.append((vc.guard, [CppReturn(value_expr=branch)]))
             if ic_branches:
+                if len(ic_branches) == 1 or all(b[1] == ic_branches[0][1] for b in ic_branches[1:]):
+                    first_ic_ret = ic_branches[0][1][0]
+                    if isinstance(first_ic_ret, CppReturn) and first_ic_ret.value_expr is not None:
+                        return first_ic_ret.value_expr
                 return CppIifeExpr(
                     stmts=guarded_statements(program, _ic_arena, bound_node.source_guard, ic_branches),
                     return_type=CppNamedType("decltype(auto)") if is_lhs else None,
@@ -1432,6 +1588,10 @@ def lower_bound_expr(
                                 _result_rank_override=selected_rank, _argument_type_overrides=arg_types_map,
                                 _argument_rank_overrides=arg_ranks_map, arena=_act_arena)
                             branches.append((active, [CppReturn(value_expr=branch)]))
+            if branches and (len(branches) == 1 or all(b[1] == branches[0][1] for b in branches[1:])):
+                first_ret = branches[0][1][0]
+                if isinstance(first_ret, CppReturn) and first_ret.value_expr is not None:
+                    return first_ret.value_expr
             return CppIifeExpr(stmts=guarded_statements(program, _act_arena, bound_node.source_guard, branches),
                                return_type=CppNamedType("decltype(auto)") if is_lhs else None)
         def _is_intrinsic_proc_entity(eid_chk: EntityID) -> bool:
@@ -1596,7 +1756,7 @@ def lower_bound_expr(
                     cname = source_scalar_str(
                         program.node(comp.entity.declaration_node).syntax.source, "name"
                     ).strip().lower()
-                    comp_t = guarded_case_value_or_none(comp.type, bound_node.source_guard)
+                    comp_t = guarded_comp_type_or_none(comp.type, bound_node.source_guard, program.guard_arena())
                     kw_entry = ctor_kw_map.get(cname)
                     val_e: CppExpression | None = None
                     val_t: TypeExpr | None = None
@@ -1945,7 +2105,7 @@ def lower_bound_expr(
                             if eid_l is not None and program.has_entity(eid_l) and program.entity(eid_l).declarations:
                                 decl_l = program.entity(eid_l).declarations[0]
                                 role_l = guarded_case_value_or_none(decl_l.role, bn_l.source_guard)
-                                typ_l = guarded_case_value_or_none(decl_l.type, bn_l.source_guard)
+                                typ_l = guarded_comp_type_or_none(decl_l.type, bn_l.source_guard, program.guard_arena())
                                 shp_l = guarded_case_value_or_none(decl_l.shape, bn_l.source_guard)
                                 is_ch_l = isinstance(typ_l, IntrinsicTypeExpr) and typ_l.category is IntrinsicCategory.CHARACTER
                                 is_poly_l = isinstance(typ_l, UnlimitedPolymorphicTypeExpr) or (
@@ -2018,7 +2178,7 @@ def lower_bound_expr(
                         if eid_l is not None and program.has_entity(eid_l) and program.entity(eid_l).declarations:
                             decl_l = program.entity(eid_l).declarations[0]
                             role_l = guarded_case_value_or_none(decl_l.role, bn_l.source_guard)
-                            typ_l = guarded_case_value_or_none(decl_l.type, bn_l.source_guard)
+                            typ_l = guarded_comp_type_or_none(decl_l.type, bn_l.source_guard, program.guard_arena())
                             shp_l = guarded_case_value_or_none(decl_l.shape, bn_l.source_guard)
                             is_ch_l = isinstance(typ_l, IntrinsicTypeExpr) and typ_l.category is IntrinsicCategory.CHARACTER
                             is_poly_l = isinstance(typ_l, UnlimitedPolymorphicTypeExpr) or (
@@ -2209,13 +2369,16 @@ def lower_bound_expr(
                     if isinstance(_rec, PlanID) and _rec.family is PlanFamily.INTRINSIC_CALL:
                         _ic_plan = program.operation(_rec)
                         if isinstance(_ic_plan, IntrinsicCallPlan):
-                            _ic_var = guarded_case_value_or_none(
-                                _ic_plan.variant,
-                                bound_node.source_guard,
-                                _expr_arena,
-                            )
-                            if _ic_var is not None and _ic_var.runtime_target and "::" not in _ic_var.runtime_target:
-                                synth_cname = _ic_var.runtime_target
+                            _active_vars = [
+                                c.value for c in _ic_plan.variant.cases
+                                if _expr_arena.satisfiable(_expr_arena.and_(c.guard, bound_node.source_guard)) is not Proof.NO
+                            ]
+                            _synth_targets = {
+                                v.runtime_target for v in _active_vars
+                                if v.runtime_target and "::" not in v.runtime_target
+                            }
+                            if len(_synth_targets) == 1:
+                                synth_cname = next(iter(_synth_targets))
                                 break
                     elif isinstance(_rec, ReferenceID):
                         _eid = guarded_case_value_or_none(

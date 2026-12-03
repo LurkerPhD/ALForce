@@ -31,7 +31,7 @@ from src.cpp_ir.validation import validate_translation_unit
 from src.hir.bound_program import BoundProgram
 from src.hir.guards import GuardArena, GuardID, Proof
 from src.hir.semantic_builder import is_assignment_shaped_data_stmt, source_scalar_str, source_single_field
-from src.hir.semantic_values import DerivedTypeExpr, EntityID, EntityKind, FileID, IntrinsicCategory, IntrinsicTypeExpr, NodeID, OperationID, ReferenceID, Role, ScalarConstValue, ScopeID, ScopeKind, StorageKind
+from src.hir.semantic_values import DerivedTypeExpr, EntityID, EntityKind, FileID, IntrinsicCategory, IntrinsicTypeExpr, NodeID, OperationID, ReferenceID, Role, ScalarConstValue, ScopeID, ScopeKind, StorageKind, TypeExpr
 from src.hir.semantic_plans import CallPlan, Initializer, LinkageKind, NoShape, ShapeSpec, StaticByteExtent, StorageLifetime, StoragePlan, TypeLayout
 from src.hir.source_model import (
     SourceChild,
@@ -42,7 +42,12 @@ from src.hir.source_model import (
 from src.lowering.bound_array import decl_cpp_type, type_expr_to_cpp
 from src.lowering.bound_context import EmissionContext
 from src.lowering.bound_expr import lower_bound_expr, lower_scalar_const_value
-from src.lowering.bound_guards import expr_const_in_domain, guarded_case_value, guarded_case_value_or_none
+from src.lowering.bound_guards import (
+    expr_const_in_domain,
+    guarded_case_value,
+    guarded_case_value_or_none,
+    guarded_struct_members,
+)
 from src.lowering.bound_proc import lower_bound_internal_lambdas, lower_bound_procedure
 from src.lowering.bound_stmt import (
     BoundLoweringState,
@@ -1052,24 +1057,15 @@ def lower_bound_program(
                 mod_name_str = source_scalar_str(owner_node.syntax.source, "name", "").lower()
             eff_ly_guard = ly.size.domain
             cpp_members: list[CppStructMember] = []
-            for m_gv in ly.members:
-                if not any(
-                    arena.satisfiable(arena.and_(mc.guard, eff_ly_guard)) is not Proof.NO
-                    for mc in m_gv.cases
-                ):
-                    continue
-                comp = guarded_case_value_or_none(m_gv, eff_ly_guard)
-                if comp is None:
-                    continue
+            def _build_cpp_member_for_case(
+                comp: Any, comp_t: TypeExpr, case_guard: GuardID,
+            ) -> CppStructMember:
                 comp_name = source_scalar_str(
                     program.node(comp.entity.declaration_node).syntax.source, "name"
                 ).strip().lower()
-                comp_t = guarded_case_value_or_none(comp.type, eff_ly_guard)
-                if comp_t is None:
-                    continue
                 comp_decls = program.entity(comp.entity).declarations
-                comp_role = guarded_case_value_or_none(comp_decls[0].role, eff_ly_guard) if comp_decls else None
-                comp_shape = guarded_case_value_or_none(comp.shape, eff_ly_guard) or NoShape()
+                comp_role = guarded_case_value_or_none(comp_decls[0].role, case_guard, arena) if comp_decls else None
+                comp_shape = guarded_case_value_or_none(comp.shape, case_guard, arena) or NoShape()
                 m_cpp_type = decl_cpp_type(
                     comp_t, comp_shape, comp_role, int_width, real_width, program=program
                 )
@@ -1080,7 +1076,7 @@ def lower_bound_program(
                 is_comp_proc_ptr = bool(is_comp_ptr and comp_role and comp_role.entity_kind is EntityKind.PROCEDURE)
                 if is_comp_proc_ptr:
                     if comp_decls and comp_decls[0].initializer.cases:
-                        init_val = guarded_case_value_or_none(comp_decls[0].initializer, eff_ly_guard)
+                        init_val = guarded_case_value_or_none(comp_decls[0].initializer, case_guard, arena)
                         if isinstance(init_val, Initializer) and init_val.source_nodes:
                             from src.lowering.bound_stmt import lower_proc_target_expr
                             init_expr = lower_proc_target_expr(
@@ -1095,7 +1091,7 @@ def lower_bound_program(
                     and comp_decls
                     and comp_decls[0].initializer.cases
                 ):
-                    p_init_val = guarded_case_value_or_none(comp_decls[0].initializer, eff_ly_guard)
+                    p_init_val = guarded_case_value_or_none(comp_decls[0].initializer, case_guard, arena)
                     if isinstance(p_init_val, Initializer) and p_init_val.source_nodes:
                         ptgt_nid = p_init_val.source_nodes[0]
                         ptgt_bnode = program.node(ptgt_nid)
@@ -1105,7 +1101,7 @@ def lower_bound_program(
                             else None
                         )
                         ptgt_eid = (
-                            guarded_case_value_or_none(program.reference(ptgt_ref).targets, eff_ly_guard)
+                            guarded_case_value_or_none(program.reference(ptgt_ref).targets, case_guard, arena)
                             if ptgt_ref is not None
                             else None
                         )
@@ -1147,7 +1143,7 @@ def lower_bound_program(
                     and comp_decls
                     and comp_decls[0].initializer.cases
                 ):
-                    init_val = guarded_case_value_or_none(comp_decls[0].initializer, ly.guard)
+                    init_val = guarded_case_value_or_none(comp_decls[0].initializer, case_guard, arena)
                     if isinstance(init_val, Initializer) and init_val.source_nodes:
                         init_nid = init_val.source_nodes[0]
                         seen_init_nids: set[object] = set()
@@ -1161,14 +1157,14 @@ def lower_bound_program(
                             in_ref = next((r for r in in_bnode.records if isinstance(r, ReferenceID)), None)
                             if in_ref is None:
                                 break
-                            p_eid = guarded_case_value_or_none(program.reference(in_ref).targets, ly.guard)
+                            p_eid = guarded_case_value_or_none(program.reference(in_ref).targets, case_guard, arena)
                             if p_eid is None or p_eid.scope.kind is ScopeKind.MODULE or not program.has_entity(p_eid):
                                 break
                             p_decls = program.entity(p_eid).declarations
                             if not p_decls:
                                 break
-                            p_role = guarded_case_value_or_none(p_decls[0].role, ly.guard)
-                            p_init = guarded_case_value_or_none(p_decls[0].initializer, ly.guard) if p_decls[0].initializer.cases else None
+                            p_role = guarded_case_value_or_none(p_decls[0].role, case_guard, arena)
+                            p_init = guarded_case_value_or_none(p_decls[0].initializer, case_guard, arena) if p_decls[0].initializer.cases else None
                             if p_role is None or not p_role.parameter or not isinstance(p_init, Initializer) or not p_init.source_nodes:
                                 break
                             init_nid = p_init.source_nodes[0]
@@ -1183,8 +1179,8 @@ def lower_bound_program(
                                 dim_cnt = 1
                                 static_ok = True
                                 for c_dim in comp_shape.dimensions:
-                                    c_lo = guarded_case_value_or_none(c_dim.lower_value, ly.guard)
-                                    c_hi = guarded_case_value_or_none(c_dim.upper_value, ly.guard)
+                                    c_lo = guarded_case_value_or_none(c_dim.lower_value, case_guard, arena)
+                                    c_hi = guarded_case_value_or_none(c_dim.upper_value, case_guard, arena)
                                     if isinstance(c_lo, int) and isinstance(c_hi, int):
                                         dim_cnt *= max(0, c_hi - c_lo + 1)
                                     else:
@@ -1218,15 +1214,34 @@ def lower_bound_program(
                                     init_expr = lower_bound_expr(
                                         program, init_nid, int_width, real_width
                                     )
-                cpp_members.append(
-                    CppStructMember(
-                        name=comp_name,
-                        type=m_cpp_type,
-                        init=init_str,
-                        init_expr=init_expr,
-                        is_allocatable=is_comp_alloc,
-                    )
+                return CppStructMember(
+                    name=comp_name,
+                    type=m_cpp_type,
+                    init=init_str,
+                    init_expr=init_expr,
+                    is_allocatable=is_comp_alloc,
                 )
+
+            for m_gv in ly.members:
+                active_mc = [
+                    (arena.and_(mc.guard, eff_ly_guard), mc.value)
+                    for mc in m_gv.cases
+                    if arena.satisfiable(arena.and_(mc.guard, eff_ly_guard)) is not Proof.NO
+                ]
+                if not active_mc:
+                    continue
+                if len(active_mc) == 1 and len(active_mc[0][1].type.cases) == 1:
+                    comp_g, comp = active_mc[0]
+                    cpp_members.append(_build_cpp_member_for_case(comp, next(iter(comp.type.cases)).value, eff_ly_guard))
+                else:
+                    m_cases: list[tuple[GuardID, list[CppStructMember]]] = []
+                    for comp_g, comp in active_mc:
+                        for tc in comp.type.cases:
+                            cg = arena.and_(comp_g, tc.guard)
+                            if arena.satisfiable(cg) is not Proof.NO:
+                                m_cases.append((cg, [_build_cpp_member_for_case(comp, tc.value, cg)]))
+                    if m_cases:
+                        cpp_members.extend(guarded_struct_members(program, arena, eff_ly_guard, m_cases))
             extends_name = ""
             if ly.parent_types and ly.parent_types[0].cases:
                 p_tid = guarded_case_value(ly.parent_types[0], ly.guard)

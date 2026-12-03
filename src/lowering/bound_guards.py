@@ -8,7 +8,7 @@ from typing import TypeVar
 from src.cpp_ir.cpp_types import CppFundamentalType
 from src.cpp_ir.expressions import CppExpression, CppPreprocessorArgArm, CppPreprocessorArgChoice
 from src.cpp_ir.nodes import (CppFunction, CppParam, CppPreprocessorArm, CppPreprocessorChoice,
-                              CppPreprocessorFunctionArm, CppPreprocessorParamArm, CppStatement)
+                              CppPreprocessorFunctionArm, CppPreprocessorParamArm, CppStatement, CppStructMember)
 from src.hir.bound_program import BoundProgram
 from src.hir.guards import GuardArena, Proof, select_guarded_case
 from src.hir.semantic_plans import NoShape, ShapeSpec, ShapeState
@@ -229,3 +229,47 @@ def guarded_case_value_or_none(
     if not gv.cases:
         return None
     return guarded_case_value(gv, guard, arena)
+
+
+def guarded_comp_type_or_none(
+    gv: GuardedValue[TypeExpr],
+    guard: GuardID | None = None,
+    arena: GuardArena | None = None,
+) -> TypeExpr | None:
+    """Return the active TypeExpr for a component, tolerating multi-kind variants."""
+    if not gv.cases:
+        return None
+    if guard is not None and arena is not None:
+        active = [
+            c.value for c in gv.cases
+            if arena.satisfiable(arena.and_(c.guard, guard)) is not Proof.NO
+        ]
+        return active[0] if active else None
+    return next(iter(gv.cases)).value
+
+
+def guarded_struct_members(
+    program: BoundProgram,
+    arena: GuardArena,
+    domain: GuardID,
+    cases: Sequence[tuple[GuardID, list[CppStructMember]]],
+    visited: frozenset[OriginID] = frozenset(),
+) -> list[CppStructMember]:
+    uniform, value = _uniform(arena, domain, cases)
+    if uniform:
+        return value or []
+    if not _active_cases(arena, domain, cases):
+        return []
+    origin, arms = _split(program, arena, domain, cases, visited)
+    arm_pairs = [
+        (
+            directive,
+            guarded_struct_members(program, arena, branch, cases, visited | {origin})
+            if arena.satisfiable(branch) is not Proof.NO
+            else [],
+        )
+        for directive, branch in arms
+    ]
+    if all(not body for _, body in arm_pairs):
+        return []
+    return [CppStructMember(guarded_arms=arm_pairs)]

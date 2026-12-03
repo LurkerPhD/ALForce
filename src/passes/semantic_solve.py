@@ -50,6 +50,7 @@ from src.hir.semantic_plans import (
     NoBoundExpression,
     NoInitializer,
     NoShape,
+    NoTypeExpr,
     NoStorage,
     ShapeForm,
     ShapeSpec,
@@ -1220,6 +1221,38 @@ class SemanticSolvePass(Pass):
                                 )
                                 return
                             cases.append(GuardedCase(guard=ig, value=coerced, provenance=(*fprov, *sc.provenance, *tp)))
+            if len(cases) > 1:
+                grouped: dict[tuple[type, Any], list[GuardedCase[CONST_VALUE]]] = {}
+                unhashable: list[GuardedCase[CONST_VALUE]] = []
+                for c in cases:
+                    try:
+                        vkey = (type(c.value), c.value)
+                        hash(vkey)
+                    except TypeError:
+                        unhashable.append(c)
+                        continue
+                    grouped.setdefault(vkey, []).append(c)
+                if len(grouped) < len(cases) - len(unhashable):
+                    merged_cases: list[GuardedCase[CONST_VALUE]] = []
+                    for group in grouped.values():
+                        if len(group) == 1:
+                            merged_cases.append(group[0])
+                        else:
+                            mg = arena.or_(*(g.guard for g in group))
+                            if arena.implies(arena.true(), mg) is Proof.YES:
+                                mg = arena.true()
+                            prov_seen: list[OriginID] = []
+                            prov_set: set[OriginID] = set()
+                            for g in group:
+                                for p in g.provenance:
+                                    if p not in prov_set:
+                                        prov_set.add(p)
+                                        prov_seen.append(p)
+                            merged_cases.append(
+                                GuardedCase(guard=mg, value=group[0].value, provenance=tuple(prov_seen))
+                            )
+                    merged_cases.extend(unhashable)
+                    cases = merged_cases
             domain = arena.or_(*(c.guard for c in cases)) if cases else arena.false()
             gv = make_guarded_value(
                 arena,
@@ -1249,13 +1282,21 @@ class SemanticSolvePass(Pass):
         for im_spec in builder.intrinsic_module_entities():
             if (
                 im_spec.const_value is not None
-                and not im_spec.is_width_only
+                and (not im_spec.is_width_only or im_spec.entity_name.upper() == "C_LONG_DOUBLE")
                 and builder.param_value(im_spec.entity_id) is None
             ):
+                im_val = im_spec.const_value
+                if im_spec.entity_name.upper() == "C_LONG_DOUBLE":
+                    compilers = {
+                        builder.compiler_for_file(sf.file_id).lower()
+                        for prog in builder._source_programs
+                        for sf in prog.files
+                    }
+                    im_val = 16 if compilers & {"ifort", "ifx"} else 10
                 im_gv = make_guarded_value(
                     arena,
                     arena.true(),
-                    (GuardedCase(arena.true(), im_spec.const_value, ()),),
+                    (GuardedCase(arena.true(), im_val, ()),),
                     kind=CoverageEvidenceKind.SCOPE_RESOLUTION,
                     input_ids=(im_spec.entity_id,),
                 )
@@ -2159,7 +2200,7 @@ class SemanticSolvePass(Pass):
                 if type_gv is None:
                     spec = builder.intrinsic_module_entity(eid)
                     if spec is not None:
-                        if spec.is_width_only:
+                        if spec.is_width_only and spec.entity_name.upper() != "C_LONG_DOUBLE":
                             _emit_unsup(
                                 CellKey(ref.node_id, "R3", "width_only_intrinsic_const"),
                                 "R3",
@@ -2464,18 +2505,17 @@ class SemanticSolvePass(Pass):
                 else:
                     ent_rank = _entity_rank_under_guard(eid, guard)
                     t_gv = entity_type_gvs.get(eid)
-                    ent_type = (
-                        next(
-                            (
-                                tc.value for tc in t_gv.cases
-                                if isinstance(tc.value, (IntrinsicTypeExpr, DerivedTypeExpr, UnlimitedPolymorphicTypeExpr, AssumedTypeExpr))
-                                and arena.satisfiable(arena.and_(guard, tc.guard)) is not Proof.NO
-                            ),
-                            None,
-                        )
+                    ent_type_cases = (
+                        [
+                            GuardedCase(arena.and_(guard, tc.guard), tc.value, (node.origin,))
+                            for tc in t_gv.cases
+                            if isinstance(tc.value, (IntrinsicTypeExpr, DerivedTypeExpr, UnlimitedPolymorphicTypeExpr, AssumedTypeExpr))
+                            and arena.satisfiable(arena.and_(guard, tc.guard)) is not Proof.NO
+                        ]
                         if t_gv is not None
-                        else None
+                        else []
                     )
+                    ent_type = ent_type_cases[0].value if ent_type_cases else None
             if ent_type is None:
                 return None
             if ent_rank == 0:
@@ -2537,10 +2577,14 @@ class SemanticSolvePass(Pass):
                         )
                         return None
                     res_rank += ef[1]
+            sub_t_cases: list[GuardedCase[Any]] = list(ent_type_cases) if (lt_entry is None and ent_type_cases) else [GuardedCase(guard, ent_type, (node.origin,))]
+            rem_sub_g = arena.and_(guard, arena.not_(arena.or_(*(c.guard for c in sub_t_cases))))
+            if arena.satisfiable(rem_sub_g) is not Proof.NO:
+                sub_t_cases.append(GuardedCase(rem_sub_g, ent_type, (node.origin,)))
             guarded_sub_t = make_guarded_value(
                 arena,
                 guard,
-                (GuardedCase(guard, ent_type, (node.origin,)),),
+                tuple(sub_t_cases),
                 input_ids=(node_id,),
             )
             guarded_sub_r = make_guarded_value(
@@ -3988,20 +4032,36 @@ class SemanticSolvePass(Pass):
             *,
             receiver_type_id: TypeID | None = None,
             expected_pass_idx: int | None = None,
+            arg_nodes: Sequence[NodeID | None] | None = None,
         ) -> tuple[CollectedTypeBindingRecord, CollectedDerivedTypeRecord, CollectedUnitRecord | None, CollectedInterfaceProcedure | None] | None:
             lookup_tid = receiver_type_id or dt_rec.type_id
             if binding.generics:
-                elem_tb_fallback: tuple[
-                    CollectedTypeBindingRecord,
-                    CollectedDerivedTypeRecord,
-                    CollectedUnitRecord | None,
-                    CollectedInterfaceProcedure | None,
+                def _guard_default_true(gid: GuardID) -> bool:
+                    ek = gid.expression_key
+                    if ek[0] == "bool":
+                        return bool(ek[1])
+                    if ek[0] == "atom":
+                        return False
+                    if ek[0] == "not":
+                        return isinstance(ek[1], tuple) and not _guard_default_true(GuardID(ek[1]))
+                    if ek[0] == "and":
+                        return all(isinstance(x, tuple) and _guard_default_true(GuardID(x)) for x in ek[1:])
+                    if ek[0] == "or":
+                        return any(isinstance(x, tuple) and _guard_default_true(GuardID(x)) for x in ek[1:])
+                    return True
+
+                best_tbp: tuple[
+                    tuple[int, int, int],
+                    tuple[CollectedTypeBindingRecord, CollectedDerivedTypeRecord, CollectedUnitRecord | None, CollectedInterfaceProcedure | None],
                 ] | None = None
                 for spec_name in binding.generics:
                     spec_res = builder.resolve_type_binding(lookup_tid, spec_name, guard)
                     if spec_res is None:
                         continue
                     spec_b, spec_dt = spec_res
+                    spec_guard = arena.and_(guard, spec_b.guard)
+                    if arena.satisfiable(spec_guard) is Proof.NO:
+                        continue
                     spec_lookup_name = (
                         spec_b.iface
                         if spec_b.deferred and spec_b.iface
@@ -4021,15 +4081,28 @@ class SemanticSolvePass(Pass):
                     if len(non_passed_dummies) < len(arg_facts):
                         continue
                     bound_slots: dict[int, tuple[Any, int]] = {}
+                    bound_gvs: dict[int, Any] = {}
                     pos_idx = 0
                     saw_kw = False
                     match_ok = True
-                    for kw, at, ar in arg_facts:
+                    for arg_i, (kw, at, ar) in enumerate(arg_facts):
+                        arg_nid_i = arg_nodes[arg_i] if arg_nodes is not None and arg_i < len(arg_nodes) else None
+                        arg_se_i = builder.solved_expr(arg_nid_i) if arg_nid_i is not None else None
+                        arg_gv_i = arg_se_i.guarded_type if arg_se_i is not None else None
+                        if arg_gv_i is None and arg_nid_i is not None and not isinstance(at, ProcedureActualType):
+                            arg_ref_i = builder.ref_id_for_node(arg_nid_i)
+                            arg_bref_i = resolved_refs.get(arg_ref_i) if arg_ref_i is not None else None
+                            if arg_bref_i is not None and any(
+                                not isinstance(tc.value, NoTypeExpr) for tc in arg_bref_i.value_type.cases
+                            ):
+                                arg_gv_i = arg_bref_i.value_type
                         if kw is None:
                             if saw_kw or pos_idx >= len(non_passed_dummies):
                                 match_ok = False
                                 break
                             bound_slots[pos_idx] = (at, ar)
+                            if arg_gv_i is not None:
+                                bound_gvs[pos_idx] = arg_gv_i
                             pos_idx += 1
                         else:
                             saw_kw = True
@@ -4043,9 +4116,13 @@ class SemanticSolvePass(Pass):
                                 match_ok = False
                                 break
                             bound_slots[k_i] = (at, ar)
+                            if arg_gv_i is not None:
+                                bound_gvs[k_i] = arg_gv_i
                     if not match_ok:
                         continue
                     ok = True
+                    spec_full_cov = True
+                    spec_default_cov = _guard_default_true(spec_guard)
                     for s_i, dn in enumerate(non_passed_dummies):
                         if u is not None:
                             darms = decls_by_key.get((u.unit_scope, dn), ())
@@ -4059,8 +4136,12 @@ class SemanticSolvePass(Pass):
                                 continue
                             at, ar = bound_slots[s_i]
                             dt_gv = entity_type_gvs.get(darms[0].entity_id)
-                            dt_candidates = (
-                                [c.value for c in dt_gv.cases if arena.satisfiable(arena.and_(guard, c.guard)) is not Proof.NO]
+                            dt_candidates: list[tuple[GuardID, Any]] = (
+                                [
+                                    (c.guard, c.value)
+                                    for c in dt_gv.cases
+                                    if arena.satisfiable(arena.and_(spec_guard, c.guard)) is not Proof.NO
+                                ]
                                 if dt_gv is not None
                                 else []
                             )
@@ -4085,37 +4166,61 @@ class SemanticSolvePass(Pass):
                                 scope_id=ip.scope_id,
                                 guard=guard,
                             )
-                            dt_candidates = [dt_v] if dt_v is not None else []
+                            dt_candidates = [(spec_guard, dt_v)] if dt_v is not None else []
                             dum_is_proc = (
                                 "EXTERNAL" in ip.param_attrs.get(dn, ())
                                 or any(pa.upper().startswith("PROCEDURE") for pa in ip.param_attrs.get(dn, ()))
                             )
                             dr = ip.param_ranks.get(dn, 0)
                             dummy_fid = ip.scope_id.file_id
-                        if (not dt_candidates and not dum_is_proc) or not (
-                            any(
-                                _types_match_dummy(
-                                    guard,
-                                    at,
-                                    ar,
-                                    dt_v,
-                                    dr,
-                                    dum_is_proc,
-                                    actual_file_id=scope_id.file_id,
-                                    dummy_file_id=dummy_fid,
-                                    allow_elemental=spec_is_elem,
-                                )
-                                for dt_v in (dt_candidates or (None,))
+                        at_gv_s = bound_gvs.get(s_i)
+                        at_candidates: list[tuple[GuardID, Any]] = (
+                            [
+                                (c.guard, c.value)
+                                for c in at_gv_s.cases
+                                if not isinstance(c.value, NoTypeExpr)
+                                and arena.satisfiable(arena.and_(spec_guard, c.guard)) is not Proof.NO
+                            ]
+                            if at_gv_s is not None and at_gv_s.cases
+                            else [(spec_guard, at)]
+                        )
+                        if not at_candidates:
+                            at_candidates = [(spec_guard, at)]
+                        matched_guards = [
+                            arena.and_(spec_guard, at_g, dt_g)
+                            for at_g, at_v in at_candidates
+                            for dt_g, dt_v in (dt_candidates or ((spec_guard, None),))
+                            if arena.satisfiable(arena.and_(spec_guard, at_g, dt_g)) is not Proof.NO
+                            and _types_match_dummy(
+                                arena.and_(spec_guard, at_g, dt_g),
+                                at_v,
+                                ar,
+                                dt_v,
+                                dr,
+                                dum_is_proc,
+                                actual_file_id=scope_id.file_id,
+                                dummy_file_id=dummy_fid,
+                                allow_elemental=spec_is_elem,
                             )
-                        ):
+                        ]
+                        if (not dt_candidates and not dum_is_proc) or not matched_guards:
                             ok = False
                             break
+                        if arena.satisfiable(arena.and_(spec_guard, arena.not_(arena.or_(*matched_guards)))) is not Proof.NO:
+                            spec_full_cov = False
+                        if not any(_guard_default_true(mg) for mg in matched_guards):
+                            spec_default_cov = False
                     if ok:
-                        if not spec_is_elem:
+                        score = (
+                            0 if not spec_is_elem else 1,
+                            0 if spec_default_cov else 1,
+                            0 if spec_full_cov else 1,
+                        )
+                        if score == (0, 0, 0):
                             return spec_b, spec_dt, u, ip
-                        if elem_tb_fallback is None:
-                            elem_tb_fallback = (spec_b, spec_dt, u, ip)
-                return elem_tb_fallback
+                        if best_tbp is None or score < best_tbp[0]:
+                            best_tbp = (score, (spec_b, spec_dt, u, ip))
+                return best_tbp[1] if best_tbp is not None else None
             proc_lookup_name = (
                 binding.iface
                 if binding.deferred and binding.iface
@@ -4318,10 +4423,12 @@ class SemanticSolvePass(Pass):
             if tag == "ArrayConstructor":
                 ts = source_single_field(node, "type_spec")
                 ts_type: TypeExpr | None = None
+                ts_cases_ac: list[tuple[GuardID, TypeExpr]] = []
                 if isinstance(ts, SourceChild):
                     ts_cases = evaluator.resolve_type_spec_under_guard(ts.node_id, scope_id, guard)
                     if ts_cases:
                         ts_type = ts_cases[0][1]
+                        ts_cases_ac = [(arena.and_(guard, tg), tv) for tg, tv, _ in ts_cases if arena.satisfiable(arena.and_(guard, tg)) is not Proof.NO]
                     elif builder.has_source_node(ts.node_id):
                         ts_node = builder.source_node(ts.node_id)
                         dname = source_scalar_str(ts_node, "derived_name").strip().lower()
@@ -4334,13 +4441,22 @@ class SemanticSolvePass(Pass):
                             if dt_res is not None:
                                 ts_type = DerivedTypeExpr(type_id=dt_res.type_id, polymorphic=False, parameters=())
                 elem_types: list[TypeExpr] = []
+                elem_type_case_lists: list[list[tuple[GuardID, TypeExpr]]] = []
                 for val_item in source_field(node, "values"):
                     if isinstance(val_item, SourceChild):
                         vf = solve_expr_fact(val_item.node_id, scope_id, local_types)
                         if vf is None:
                             return None
                         elem_types.append(vf[0])
+                        v_se = builder.solved_expr(val_item.node_id)
+                        if v_se is not None and v_se.guarded_type is not None and len(v_se.guarded_type.cases) > 1:
+                            elem_type_case_lists.append(
+                                [(arena.and_(guard, vc.guard), vc.value) for vc in v_se.guarded_type.cases if arena.satisfiable(arena.and_(guard, vc.guard)) is not Proof.NO]
+                            )
+                        else:
+                            elem_type_case_lists.append([(guard, vf[0])])
                 res_ac_t = ts_type
+                ac_fopts = builder.file_compile_options(scope_id.file_id)
                 if res_ac_t is None and elem_types:
                     cur_t = elem_types[0]
                     for nt in elem_types[1:]:
@@ -4350,14 +4466,52 @@ class SemanticSolvePass(Pass):
                             and is_numeric(cur_t.category)
                             and is_numeric(nt.category)
                         ):
-                            ac_fopts = builder.file_compile_options(scope_id.file_id)
                             pt = promote_numeric(cur_t, nt, ac_fopts.int_width, ac_fopts.real_width)
                             if pt is not None:
                                 cur_t = pt
                     res_ac_t = cur_t
                 if res_ac_t is None:
                     return None
-                builder.set_solved_expr(SolvedExprFact(node_id, guard, res_ac_t, None, rank=1))
+                ac_guarded_t = None
+                if len(ts_cases_ac) > 1:
+                    ac_gc = [GuardedCase(tg, tv, (node.origin,)) for tg, tv in ts_cases_ac]
+                    rem_ac = arena.and_(guard, arena.not_(arena.or_(*(c.guard for c in ac_gc))))
+                    if arena.satisfiable(rem_ac) is not Proof.NO:
+                        ac_gc.append(GuardedCase(rem_ac, res_ac_t, (node.origin,)))
+                    ac_guarded_t = make_guarded_value(arena, guard, tuple(ac_gc), input_ids=(node_id,))
+                elif ts_type is None and any(len(cl) > 1 for cl in elem_type_case_lists):
+                    cur_cases = elem_type_case_lists[0]
+                    for next_cases in elem_type_case_lists[1:]:
+                        if len(next_cases) == 1 and next_cases[0][0] == guard:
+                            nt0 = next_cases[0][1]
+                            new_cases: list[tuple[GuardID, TypeExpr]] = []
+                            for cg, ct in cur_cases:
+                                if isinstance(ct, IntrinsicTypeExpr) and isinstance(nt0, IntrinsicTypeExpr) and is_numeric(ct.category) and is_numeric(nt0.category):
+                                    pt = promote_numeric(ct, nt0, ac_fopts.int_width, ac_fopts.real_width)
+                                    new_cases.append((cg, pt if pt is not None else ct))
+                                else:
+                                    new_cases.append((cg, ct))
+                            cur_cases = new_cases
+                        else:
+                            new_cases_ac: list[tuple[GuardID, TypeExpr]] = []
+                            for ac_cg1, ac_ct1 in cur_cases:
+                                for ac_cg2, ac_ct2 in next_cases:
+                                    ig = arena.and_(ac_cg1, ac_cg2)
+                                    if arena.satisfiable(ig) is Proof.NO:
+                                        continue
+                                    if isinstance(ac_ct1, IntrinsicTypeExpr) and isinstance(ac_ct2, IntrinsicTypeExpr) and is_numeric(ac_ct1.category) and is_numeric(ac_ct2.category):
+                                        pt = promote_numeric(ac_ct1, ac_ct2, ac_fopts.int_width, ac_fopts.real_width)
+                                        new_cases_ac.append((ig, pt if pt is not None else ac_ct1))
+                                    else:
+                                        new_cases_ac.append((ig, ac_ct1))
+                            cur_cases = new_cases_ac
+                    if len(cur_cases) > 1:
+                        ac_gc = [GuardedCase(cg, ct, (node.origin,)) for cg, ct in cur_cases]
+                        rem_ac = arena.and_(guard, arena.not_(arena.or_(*(c.guard for c in ac_gc))))
+                        if arena.satisfiable(rem_ac) is not Proof.NO:
+                            ac_gc.append(GuardedCase(rem_ac, res_ac_t, (node.origin,)))
+                        ac_guarded_t = make_guarded_value(arena, guard, tuple(ac_gc), input_ids=(node_id,))
+                builder.set_solved_expr(SolvedExprFact(node_id, guard, res_ac_t, None, rank=1, guarded_type=ac_guarded_t))
                 return res_ac_t, 1  # type: ignore[return-value]
             if tag == "ImpliedDo":
                 ido_all = source_implied_do_all_parts(node)
@@ -5003,6 +5157,7 @@ class SemanticSolvePass(Pass):
                                 resolved_tb = _resolve_tbp_target(
                                     scope_id, guard, tb_dt, tb_b, arg_facts_tb,
                                     receiver_type_id=tgt_type.type_id,
+                                    arg_nodes=tuple(arg_nids),
                                 )
                                 if resolved_tb is not None:
                                     sp_b, sp_dt, u, ip = resolved_tb
@@ -5517,6 +5672,7 @@ class SemanticSolvePass(Pass):
                             resolved_tb = _resolve_tbp_target(
                                 scope_id, c_guard, tb_dt, tb_b, act_facts_tb,
                                 receiver_type_id=via_f[0].type_id,
+                                arg_nodes=tuple(aid for _kw, aid in call_acts),
                             )
                             if resolved_tb is not None:
                                 sp_b, sp_dt, u, ip = resolved_tb

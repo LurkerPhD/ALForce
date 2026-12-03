@@ -2921,6 +2921,8 @@ def _actual_keyword(prefix: tuple[SourceToken, ...]) -> ActualKeywordToken | Non
           and significant[-1][1].spelling.strip() == "("
           and significant[-2][1].spelling.strip().casefold() == "%val"):
         significant = significant[:-2]
+    while significant and significant[-1][1].spelling.strip() == "(":
+        significant.pop()
     # The exact enclosing call's argument list is checked by the caller when
     # this prefix does not end at the keyword separator.
     if not significant or significant[-1][1].spelling.strip() != "=":
@@ -3014,9 +3016,30 @@ def _actual_keyword_from_call(
                          and token.spelling.strip().casefold() == "call"]
         for index in call_keywords:
             designator = _call_designator_index(tokens, index)
-            if (designator is not None
-                    and tokens[designator].spelling.strip().casefold()
-                    == call_name.casefold()):
+            if designator is None:
+                continue
+            if "%" in call_name:
+                parts = [part.strip().casefold() for part in call_name.split("%")]
+                pos = designator
+                matched_end: int | None = None
+                for p_idx, part in enumerate(parts):
+                    while pos < len(tokens) and not tokens[pos].spelling.strip():
+                        pos += 1
+                    if pos >= len(tokens) or tokens[pos].spelling.strip().casefold() != part:
+                        matched_end = None
+                        break
+                    matched_end = pos
+                    pos += 1
+                    if p_idx + 1 < len(parts):
+                        while pos < len(tokens) and not tokens[pos].spelling.strip():
+                            pos += 1
+                        if pos >= len(tokens) or tokens[pos].spelling.strip() != "%":
+                            matched_end = None
+                            break
+                        pos += 1
+                if matched_end is not None:
+                    starts.append(matched_end)
+            elif tokens[designator].spelling.strip().casefold() == call_name.casefold():
                 starts.append(designator)
     if len(starts) != 1:
         return None

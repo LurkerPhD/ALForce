@@ -587,6 +587,10 @@ class GuardConstEvaluator:
         low = kname.strip().lower()
         out_nk: list[tuple[GuardID, int, tuple[OriginID, ...]]] = []
         for c_guard, dep_eid in self._resolve_param_eids(scope_id, low, active_guard):
+            spec = self.builder.intrinsic_module_entity(dep_eid)
+            if spec is not None and spec.is_width_only and isinstance(spec.const_value, int) and not isinstance(spec.const_value, bool):
+                out_nk.append((c_guard, spec.const_value, ()))
+                continue
             pv = self.builder.param_value(dep_eid)
             if pv is not None:
                 for case in pv.cases:
@@ -1601,9 +1605,11 @@ class GuardConstEvaluator:
                         return out_rep
                 return [(active_guard, make_intrinsic_type(IntrinsicCategory.CHARACTER, None), (origin,))]
             if "string" in bound:
-                return self.infer_expr_type_under_guard(
+                t_adj = self.infer_expr_type_under_guard(
                     bound["string"], scope_id, active_guard, local_types=local_types
                 )
+                if t_adj:
+                    return t_adj
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.CHARACTER, None), (origin,))]
         if fn_name in ("DBLE", "DPROD"):
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.REAL, KIND_DOUBLE), (origin,))]
@@ -3611,10 +3617,17 @@ class GuardConstEvaluator:
                             out.append((inter, case.value, (*case.provenance, node.origin)))
                     continue
                 spec = self.builder.intrinsic_module_entity(dep_eid)
-                if spec is not None and not spec.is_width_only and isinstance(
+                if spec is not None and (
+                    not spec.is_width_only or spec.entity_name.upper() == "C_LONG_DOUBLE"
+                ) and isinstance(
                     spec.const_value, (int, float, bool, str, ConstArrayValue)
                 ):
-                    out.append((c_guard, spec.const_value, (node.origin,)))
+                    im_val = (
+                        (16 if self.builder.compiler_for_file(node.origin.file_id).lower() in ("ifort", "ifx") else 10)
+                        if spec.entity_name.upper() == "C_LONG_DOUBLE"
+                        else spec.const_value
+                    )
+                    out.append((c_guard, im_val, (node.origin,)))
             return out
         if tag == "UnaryOp":
             op = source_scalar_str(node, "op").strip().upper()

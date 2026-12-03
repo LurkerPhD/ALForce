@@ -4178,19 +4178,27 @@ class UnitKernel:
             if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in (",", "(", ")"):
                 return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value in ("::", ":"):
-                return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.BINDING_TARGET))
+                return ContinueProductionEffect(frame.evolve(
+                    phase=TypeDeclPhase.BINDING_TARGET,
+                    cur_pass_arg="" if frame.cur_pass_arg == "*" else frame.cur_pass_arg,
+                ))
             if obs is not None and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER):
                 wu = obs.value.upper()
                 if wu in ("PUBLIC", "PRIVATE"):
                     return ReadTokenEffect(consume=True)
+                if wu == "PASS" and not frame.cur_pass_arg:
+                    return ContinueProductionEffect(frame.evolve(cur_pass_arg="*"))
                 if wu == "NOPASS" and not frame.cur_nopass:
                     return ContinueProductionEffect(frame.evolve(cur_nopass=True))
                 if wu == "DEFERRED" and not frame.cur_deferred:
                     return ContinueProductionEffect(frame.evolve(cur_deferred=True))
                 if wu == "NON_OVERRIDABLE" and not frame.cur_non_overridable:
                     return ContinueProductionEffect(frame.evolve(cur_non_overridable=True))
-                if item.last_token is not None and item.last_token.value == "(" and not frame.cur_iface and not frame.cur_pass_arg:
-                    return ContinueProductionEffect(frame.evolve(cur_iface=obs.value.lower()))
+                if item.last_token is not None and item.last_token.value == "(":
+                    if frame.cur_pass_arg == "*":
+                        return ContinueProductionEffect(frame.evolve(cur_pass_arg=obs.value.lower()))
+                    if not frame.cur_iface and not frame.cur_pass_arg:
+                        return ContinueProductionEffect(frame.evolve(cur_iface=obs.value.lower()))
                 return ReadTokenEffect(consume=True)
             return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.BINDING_TARGET))
 
@@ -4216,6 +4224,25 @@ class UnitKernel:
             if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value in ("=", ">"):
                 return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ",":
+                if not frame.cur_is_generic and frame.cur_bind_name:
+                    bnode = _node(
+                        SourceSyntaxClass.TYPEBOUNDPROCEDURE,
+                        (
+                            SyntaxField("name", SyntaxScalar(frame.cur_bind_name)),
+                            SyntaxField("target", SyntaxScalar(frame.cur_bind_target or frame.cur_bind_name)),
+                            SyntaxField("nopass", SyntaxScalar(frame.cur_nopass)),
+                            SyntaxField("pass_arg", SyntaxScalar(frame.cur_pass_arg)),
+                            SyntaxField("generics", SyntaxSequence(())),
+                            SyntaxField("deferred", SyntaxScalar(frame.cur_deferred)),
+                            SyntaxField("non_overridable", SyntaxScalar(frame.cur_non_overridable)),
+                            SyntaxField("iface", SyntaxScalar(frame.cur_iface)),
+                        ),
+                    )
+                    return ContinueProductionEffect(frame.evolve(
+                        bindings=(*frame.bindings, bnode),
+                        cur_bind_name="",
+                        cur_bind_target="",
+                    ))
                 return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 if not frame.cur_bind_name:

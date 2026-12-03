@@ -1127,6 +1127,7 @@ class OperationPlanPass(Pass):
                 "random_seed",
                 "cpu_time",
                 "abort",
+                "tracebackqq",
                 "exit",
                 "getarg",
                 "itime",
@@ -2291,53 +2292,193 @@ class OperationPlanPass(Pass):
                         if arena.satisfiable(arena.and_(ov_guard, rc.guard)) is not Proof.NO
                     )
                 )
+                ov_iface_is_opt = "OPTIONAL" in ov_iface_attrs_r
+                ov_opt_src_default: EntityID | NoOptionalSource = (
+                    a_eid
+                    if (
+                        a_eid is not None
+                        and a_role is not None
+                        and a_role.optional
+                        and a_tag_ov == "Identifier"
+                        and not a_par_ov
+                        and ((formal_s is not None and formal_s.optional) or ov_iface_is_opt)
+                    )
+                    else NoOptionalSource()
+                )
                 ov_bind = ActualBinding(
                     act_nid if act_nid is not None else AbsentActual(),
                     d_ent,
                     pos,
+                    a_par_ov,
                     False,
-                    False,
-                    NoOptionalSource(),
-                    formal_s.value_mode if formal_s is not None else False,
+                    ov_opt_src_default,
+                    bool(a_role and a_role.value),
                 )
                 ov_bindings.append(ov_bind)
-                ov_arg_plan = ArgumentPlan(
-                    actual_binding=ov_bind,
-                    representation=d_rep,
-                    conversion=ConversionKind.NONE,
-                    adaptation_steps=(),
-                    prefix_actions=(),
-                    expression_access=a_bref.access_plan_id if a_bref is not None else NoPlan(PlanFamily.ACCESS),
-                    suffix_copyback=(),
-                    temporary_lifetime=TemporaryLifetime.CALL,
-                    presence=PresenceRule.ABSENT_ACTUAL if act_nid is None else PresenceRule.REQUIRED,
-                    dummy_type=d_type,
-                    actual_type=a_type,
-                    dummy_rank=d_rank,
-                    actual_rank=a_rank,
-                    dummy_intent=d_intent,
-                    actual_is_definable=a_definable_ov,
-                    actual_is_noncontiguous=False,
-                    actual_is_descriptor=a_is_desc,
-                    actual_is_char_array=bool(
-                        isinstance(a_type, IntrinsicTypeExpr)
-                        and a_type.category is IntrinsicCategory.CHARACTER
-                        and a_rank > 0
-                    ),
-                    actual_is_substring=False,
-                    hidden_presence_needed=bool(formal_s and formal_s.optional and formal_s.value_mode),
-                    hidden_char_len_needed=bool(
-                        isinstance(d_type, IntrinsicTypeExpr)
-                        and d_type.category is IntrinsicCategory.CHARACTER
-                    ),
-                    needs_char_pad_temp=False,
-                    actual_is_section=False,
-                    dummy_is_alloc_or_ptr=ov_dummy_alloc_or_ptr,
-                    procedure_actual=_classify_procedure_actual(act_nid, ov_guard),
+                ov_dummy_cases: list[tuple[GuardID, Any, TypeExpr | NoTypeExpr]] = []
+                if pos < len(ov_formal_groups) and ov_formal_groups[pos].cases:
+                    for fc in ov_formal_groups[pos].cases:
+                        if arena.satisfiable(arena.and_(ov_guard, fc.guard)) is Proof.NO:
+                            continue
+                        if fc.value.type.cases:
+                            for tc in fc.value.type.cases:
+                                fg = arena.and_(fc.guard, tc.guard)
+                                if arena.satisfiable(arena.and_(ov_guard, fg)) is not Proof.NO:
+                                    ov_dummy_cases.append((fg, fc.value, tc.value))
+                        else:
+                            ov_dummy_cases.append((fc.guard, fc.value, NoTypeExpr()))
+                if not ov_dummy_cases:
+                    ov_dummy_cases = [(ov_guard, formal_s, d_type)]
+                ov_actual_type_cases: list[tuple[GuardID, TypeExpr | NoTypeExpr]] = (
+                    [(ac.guard, ac.value) for ac in a_fact.guarded_type.cases]
+                    if a_fact is not None and a_fact.guarded_type is not None and a_fact.guarded_type.cases
+                    else [(ac.guard, ac.value) for ad in a_decls for ac in ad.type.cases]
+                    if a_decls
+                    else [(ov_guard, a_type)]
                 )
+                ov_arg_cases: list[GuardedCase[ArgumentPlan]] = []
+                ov_proc_actual = _classify_procedure_actual(act_nid, ov_guard)
+                for dt_g, fc_slot, dt_val in ov_dummy_cases:
+                    eff_dt_val = dt_val
+                    if (
+                        isinstance(eff_dt_val, DerivedTypeExpr)
+                        and not eff_dt_val.polymorphic
+                        and any(
+                            rc.value.polymorphic
+                            for dd in d_decls
+                            for rc in dd.role.cases
+                            if arena.satisfiable(arena.and_(ov_guard, dt_g, rc.guard)) is not Proof.NO
+                        )
+                    ):
+                        eff_dt_val = replace(eff_dt_val, polymorphic=True)
+                    eff_d_rep = fc_slot.representation if fc_slot is not None else d_rep
+                    eff_d_intent = fc_slot.intent if fc_slot is not None else d_intent
+                    eff_fc_opt = (fc_slot is not None and fc_slot.optional) or ov_iface_is_opt
+                    eff_hidden_pres = bool(fc_slot and fc_slot.optional and fc_slot.value_mode)
+                    eff_opt_src: EntityID | NoOptionalSource = (
+                        a_eid
+                        if (
+                            a_eid is not None
+                            and a_role is not None
+                            and a_role.optional
+                            and a_tag_ov == "Identifier"
+                            and not a_par_ov
+                            and eff_fc_opt
+                        )
+                        else NoOptionalSource()
+                    )
+                    eff_bind = (
+                        ov_bind
+                        if eff_opt_src == ov_bind.optional_source_entity
+                        else replace(ov_bind, optional_source_entity=eff_opt_src)
+                    )
+                    eff_presence = (
+                        PresenceRule.ABSENT_ACTUAL
+                        if act_nid is None
+                        else PresenceRule.OPTIONAL_FORWARD
+                        if isinstance(eff_opt_src, EntityID)
+                        else PresenceRule.OPTIONAL_PRESENCE
+                        if eff_fc_opt
+                        else PresenceRule.REQUIRED
+                    )
+                    for at_g, at_val in ov_actual_type_cases:
+                        cg = arena.and_(ov_guard, arena.and_(dt_g, at_g))
+                        if arena.satisfiable(cg) is Proof.NO:
+                            continue
+                        ov_arg_plan = ArgumentPlan(
+                            actual_binding=eff_bind,
+                            representation=eff_d_rep,
+                            conversion=ConversionKind.NONE,
+                            adaptation_steps=(),
+                            prefix_actions=(),
+                            expression_access=a_bref.access_plan_id if a_bref is not None else NoPlan(PlanFamily.ACCESS),
+                            suffix_copyback=(),
+                            temporary_lifetime=TemporaryLifetime.CALL,
+                            presence=eff_presence,
+                            dummy_type=eff_dt_val,
+                            actual_type=at_val,
+                            dummy_rank=d_rank,
+                            actual_rank=a_rank,
+                            dummy_intent=eff_d_intent,
+                            actual_is_definable=a_definable_ov,
+                            actual_is_noncontiguous=False,
+                            actual_is_descriptor=a_is_desc,
+                            actual_is_char_array=bool(
+                                isinstance(at_val, IntrinsicTypeExpr)
+                                and at_val.category is IntrinsicCategory.CHARACTER
+                                and a_rank > 0
+                            ),
+                            actual_is_substring=False,
+                            hidden_presence_needed=eff_hidden_pres,
+                            hidden_char_len_needed=bool(
+                                isinstance(eff_dt_val, IntrinsicTypeExpr)
+                                and eff_dt_val.category is IntrinsicCategory.CHARACTER
+                            ),
+                            needs_char_pad_temp=False,
+                            actual_is_section=False,
+                            dummy_is_alloc_or_ptr=ov_dummy_alloc_or_ptr,
+                            procedure_actual=ov_proc_actual,
+                        )
+                        ov_arg_cases.append(GuardedCase(cg, ov_arg_plan, (ov_node.origin,)))
+                rem_guard = (
+                    ov_guard
+                    if not ov_arg_cases
+                    else arena.and_(ov_guard, arena.not_(arena.or_(*(c.guard for c in ov_arg_cases))))
+                )
+                if arena.satisfiable(rem_guard) is not Proof.NO:
+                    rem_fc_opt = (formal_s is not None and formal_s.optional) or ov_iface_is_opt
+                    rem_presence = (
+                        PresenceRule.ABSENT_ACTUAL
+                        if act_nid is None
+                        else PresenceRule.OPTIONAL_FORWARD
+                        if isinstance(ov_opt_src_default, EntityID)
+                        else PresenceRule.OPTIONAL_PRESENCE
+                        if rem_fc_opt
+                        else PresenceRule.REQUIRED
+                    )
+                    ov_arg_cases.append(
+                        GuardedCase(
+                            rem_guard,
+                            ArgumentPlan(
+                                actual_binding=ov_bind,
+                                representation=d_rep,
+                                conversion=ConversionKind.NONE,
+                                adaptation_steps=(),
+                                prefix_actions=(),
+                                expression_access=a_bref.access_plan_id if a_bref is not None else NoPlan(PlanFamily.ACCESS),
+                                suffix_copyback=(),
+                                temporary_lifetime=TemporaryLifetime.CALL,
+                                presence=rem_presence,
+                                dummy_type=d_type,
+                                actual_type=a_type,
+                                dummy_rank=d_rank,
+                                actual_rank=a_rank,
+                                dummy_intent=d_intent,
+                                actual_is_definable=a_definable_ov,
+                                actual_is_noncontiguous=False,
+                                actual_is_descriptor=a_is_desc,
+                                actual_is_char_array=bool(
+                                    isinstance(a_type, IntrinsicTypeExpr)
+                                    and a_type.category is IntrinsicCategory.CHARACTER
+                                    and a_rank > 0
+                                ),
+                                actual_is_substring=False,
+                                hidden_presence_needed=bool(formal_s and formal_s.optional and formal_s.value_mode),
+                                hidden_char_len_needed=bool(
+                                    isinstance(d_type, IntrinsicTypeExpr)
+                                    and d_type.category is IntrinsicCategory.CHARACTER
+                                ),
+                                needs_char_pad_temp=False,
+                                actual_is_section=False,
+                                dummy_is_alloc_or_ptr=ov_dummy_alloc_or_ptr,
+                                procedure_actual=ov_proc_actual,
+                            ),
+                            (ov_node.origin,),
+                        )
+                    )
                 ov_slots.append(
                     make_guarded_value(
-                        arena, ov_guard, (GuardedCase(ov_guard, ov_arg_plan, (ov_node.origin,)),),
+                        arena, ov_guard, tuple(ov_arg_cases),
                         kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(ov_call_id,),
                     )
                 )

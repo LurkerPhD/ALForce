@@ -192,6 +192,9 @@ class CppStructMember:
     # component reads each dummy's attributes — descriptor vs target, and
     # whether a hidden CHARACTER length follows — from this interface.
     proc_iface: str = ""
+    # Optional preprocessor-guarded variants for a component whose type/shape
+    # depends on compile-time CPP conditions (e.g. ``real(RK)``).
+    guarded_arms: Optional[List[Tuple[str, List['CppStructMember']]]] = None
 
 
 @dataclass

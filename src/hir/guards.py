@@ -102,7 +102,7 @@ class GuardArena:
     budget returns UNKNOWN; it never chooses a build's macro configuration.
     """
 
-    def __init__(self, max_atoms: int = 14) -> None:
+    def __init__(self, max_atoms: int = 64) -> None:
         if max_atoms < 0:
             raise ValueError("max_atoms must be non-negative")
         self.max_atoms = max_atoms
@@ -112,6 +112,7 @@ class GuardArena:
         self._unknowns: set[str] = set()
         self._sat_cache: dict[GuardID, Proof] = {}
         self._sat_cache_n: int = 0
+        self._constraints_sat: Proof | None = None
 
     @classmethod
     def from_snapshot(cls, snapshot: GuardDomainSnapshot) -> GuardArena:
@@ -608,6 +609,136 @@ class GuardArena:
             return any(self._evaluate(_nested_guard(x), assignment) for x in key[1:])
         raise ValueError(f"unknown guard expression tag: {key[0]!r}")
 
+    def _dpll_satisfiable(self, guard: GuardID, atoms: list[str], *, max_branches: int = 8192) -> Proof:
+        atom_var = {atom: idx + 1 for idx, atom in enumerate(atoms)}
+        next_var = len(atoms) + 2  # 1..len(atoms) are atoms; len(atoms)+1 is TRUE const
+        true_lit = len(atoms) + 1
+        clauses: list[list[int]] = [[true_lit]]
+        memo: dict[tuple[Any, ...], int] = {}
+
+        def encode(key: tuple[Any, ...]) -> int:
+            nonlocal next_var
+            cached_lit = memo.get(key)
+            if cached_lit is not None:
+                return cached_lit
+            tag = key[0]
+            if tag == "bool":
+                lit = true_lit if key[1] else -true_lit
+            elif tag == "atom":
+                lit = atom_var[str(key[1])]
+            elif tag == "not":
+                lit = -encode(key[1])
+            elif tag == "and":
+                subs = [encode(sub) for sub in key[1:]]
+                if not subs:
+                    lit = true_lit
+                elif len(subs) == 1:
+                    lit = subs[0]
+                else:
+                    lit = next_var
+                    next_var += 1
+                    for c in subs:
+                        clauses.append([-lit, c])
+                    clauses.append([lit, *(-c for c in subs)])
+            elif tag == "or":
+                subs = [encode(sub) for sub in key[1:]]
+                if not subs:
+                    lit = -true_lit
+                elif len(subs) == 1:
+                    lit = subs[0]
+                else:
+                    lit = next_var
+                    next_var += 1
+                    for c in subs:
+                        clauses.append([lit, -c])
+                    clauses.append([-lit, *subs])
+            else:
+                raise ValueError(f"unknown guard expression tag: {tag!r}")
+            memo[key] = lit
+            return lit
+
+        root_lit = encode(guard.expression_key)
+        clauses.append([root_lit])
+
+        n_vars = next_var - 1
+        budget = [max_branches]
+
+        class _BudgetExceeded(Exception):
+            pass
+
+        def solve(assign: list[int | None]) -> bool:
+            trail: list[int] = []
+            try:
+                while True:
+                    propagated = False
+                    all_sat = True
+                    best_clause: list[int] | None = None
+                    for cl in clauses:
+                        sat = False
+                        unassigned: list[int] = []
+                        for lit in cl:
+                            val = assign[abs(lit)]
+                            if val is None:
+                                unassigned.append(lit)
+                            elif (val == 1 and lit > 0) or (val == 0 and lit < 0):
+                                sat = True
+                                break
+                        if sat:
+                            continue
+                        if not unassigned:
+                            return False
+                        all_sat = False
+                        if len(unassigned) == 1:
+                            ulit = unassigned[0]
+                            assign[abs(ulit)] = 1 if ulit > 0 else 0
+                            trail.append(abs(ulit))
+                            propagated = True
+                            break
+                        if best_clause is None or len(unassigned) < len(best_clause):
+                            best_clause = unassigned
+                    if all_sat:
+                        return True
+                    if not propagated:
+                        break
+                # Branch on an unassigned variable from the shortest unsatisfied clause
+                assert best_clause is not None
+                var = abs(best_clause[0])
+                if budget[0] <= 0:
+                    raise _BudgetExceeded()
+                budget[0] -= 1
+                for val in (1, 0):
+                    assign[var] = val
+                    if solve(assign):
+                        return True
+                assign[var] = None
+                return False
+            finally:
+                for v in trail:
+                    assign[v] = None
+
+        try:
+            init_assign: list[int | None] = [None] * (n_vars + 1)
+            return Proof.YES if solve(init_assign) else Proof.NO
+        except _BudgetExceeded:
+            return Proof.UNKNOWN
+
+    def _solve_formula(self, formula: GuardID) -> Proof:
+        if formula == _TRUE:
+            return Proof.YES
+        if formula == _FALSE:
+            return Proof.NO
+        if self._contains_unknown(formula):
+            return Proof.UNKNOWN
+        atoms = sorted(self._atoms_in(formula))
+        if len(atoms) > self.max_atoms:
+            return Proof.UNKNOWN
+        if len(atoms) <= 8:
+            for values in itertools.product((False, True), repeat=len(atoms)):
+                if self._evaluate(formula, dict(zip(atoms, values))):
+                    return Proof.YES
+            return Proof.NO
+        return self._dpll_satisfiable(formula, atoms)
+
     def satisfiable(self, guard: GuardID) -> Proof:
         if guard is _FALSE or guard == _FALSE:
             return Proof.NO
@@ -617,26 +748,64 @@ class GuardArena:
         if n_constraints != self._sat_cache_n:
             self._sat_cache.clear()
             self._sat_cache_n = n_constraints
+            self._constraints_sat = None
         cached = self._sat_cache.get(guard)
         if cached is not None:
             return cached
-        constrained = guard if n_constraints == 0 else self.and_(guard, *self._constraints)
-        if constrained == _TRUE:
-            res = Proof.YES
-        elif constrained == _FALSE:
-            res = Proof.NO
-        elif self._contains_unknown(constrained):
-            res = Proof.UNKNOWN
+        if n_constraints > 0 and self._constraints_sat is None:
+            # Check each connected component of constraints independently
+            comp_sat = Proof.YES
+            remaining = list(self._constraints)
+            while remaining:
+                seed = remaining.pop()
+                comp_atoms = set(self._atoms_in(seed))
+                comp_list = [seed]
+                changed = True
+                while changed:
+                    changed = False
+                    nxt_rem = []
+                    for c in remaining:
+                        c_atoms = self._atoms_in(c)
+                        if c_atoms & comp_atoms:
+                            comp_atoms |= c_atoms
+                            comp_list.append(c)
+                            changed = True
+                        else:
+                            nxt_rem.append(c)
+                    remaining = nxt_rem
+                c_res = self._solve_formula(self.and_(*comp_list))
+                if c_res is Proof.NO:
+                    comp_sat = Proof.NO
+                    break
+                if c_res is Proof.UNKNOWN:
+                    comp_sat = Proof.UNKNOWN
+            self._constraints_sat = comp_sat
+        if n_constraints > 0 and self._constraints_sat is Proof.NO:
+            self._sat_cache[guard] = Proof.NO
+            return Proof.NO
+        if n_constraints == 0:
+            res = self._solve_formula(guard)
         else:
-            atoms = sorted(self._atoms_in(constrained))
-            if len(atoms) > self.max_atoms:
+            relevant_atoms = set(self._atoms_in(guard))
+            relevant_constraints: list[GuardID] = []
+            remaining = list(self._constraints)
+            changed = True
+            while changed:
+                changed = False
+                nxt_rem = []
+                for c in remaining:
+                    c_atoms = self._atoms_in(c)
+                    if not c_atoms or (c_atoms & relevant_atoms):
+                        relevant_atoms |= c_atoms
+                        relevant_constraints.append(c)
+                        changed = True
+                    else:
+                        nxt_rem.append(c)
+                remaining = nxt_rem
+            constrained = self.and_(guard, *relevant_constraints) if relevant_constraints else guard
+            res = self._solve_formula(constrained)
+            if res is Proof.YES and self._constraints_sat is Proof.UNKNOWN:
                 res = Proof.UNKNOWN
-            else:
-                res = Proof.NO
-                for values in itertools.product((False, True), repeat=len(atoms)):
-                    if self._evaluate(constrained, dict(zip(atoms, values))):
-                        res = Proof.YES
-                        break
         self._sat_cache[guard] = res
         return res
 

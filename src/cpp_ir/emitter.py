@@ -15,7 +15,7 @@ from src.cpp_ir.cpp_types import (
     CppFundamentalType,
     CppNamedType,
     CppPointerType,
-    CppTemplateType, KIND_CLASS_DESC, KIND_POLY,
+    CppTemplateType, KIND_CLASS_DESC, KIND_POLY, KIND_SCALAR_PTR,
     CppStringType, is_void_cpp_type,
     is_auto_cpp_type,
     is_scalar_descriptor_type,
@@ -2446,6 +2446,8 @@ def _structure_ctor_members(sd: CppStructDef,
     params: List[Tuple[CppStructMember, CppType]] = []
     array_member = False
     for m in sd.members:
+        if m.guarded_arms is not None:
+            return None
         if m.array_extents:
             return None
         t = m.type
@@ -2601,32 +2603,15 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
             lines.append(f"    operator ::{_p}&() {{ return {_p}; }}")
             lines.append(f"    operator const ::{_p}&() const {{ return {_p}; }}")
             _declared_members.append(_p)
-        for m in sd.members:
-            # The FIELD name is a C++ identifier, and a Fortran component name
-            # is not (F2018 6.3.2 reserves nothing): ``integer :: int`` is
-            # legal Fortran and an unparsable field.  The escape is the ONE
-            # mangler that spells every other Fortran name in generated C++
-            # (compiler invariant 4) — ``AbiTarget.safe_ident`` via
-            # ``abi.mangle``, the same call that spells a local, a module
-            # variable, a COMMON member and a dummy.  The member ACCESS path
-            # (``lowering.expr_hir._lower_member_access``) escapes through the
-            # same function, so a declaration and its uses cannot disagree.
-            # ``CppStructMember.name`` itself stays the lower-case Fortran
-            # component name because that IS the key the derived-type
-            # metadata tables use (``ctx.struct_members``,
-            # ``ctx.struct_proc_components``, ``struct_ctor``'s component
-            # binding) — this is the C++-spelling boundary, not a rename.
+        def _emit_one_member(m: CppStructMember) -> None:
+            if m.guarded_arms is not None:
+                for idx_arm, (directive, arm_members) in enumerate(m.guarded_arms):
+                    lines.append(directive if directive.lstrip().startswith("#") else f"#if {directive}")
+                    for am in arm_members:
+                        _emit_one_member(am)
+                lines.append("#endif")
+                return
             mname = safe_ident(m.name)
-            # A member ARRAY whose shape is a compile-time fact is declared as
-            # the same inline-storage type every other statically-shaped array
-            # gets (``farrs`` — spelled through ``farrs_type_name``, never by
-            # inference here).  ``emit_type`` alone would print the bare
-            # ``f2c::array<T, N>``, i.e. the RUNTIME-extent container, whose
-            # storage is empty until ``resize`` — so ``o%items(1)%value = 1.0``
-            # wrote out of bounds and every read came back wrong (measured:
-            # four e2e cases, all silently 0.0).  A deferred/unknown shape
-            # keeps that runtime form, which is what the ALLOCATABLE branch of
-            # ``derived_type_member_to_cpp_member`` intends.
             cpp_arr = m.type if isinstance(m.type, CppArrayType) else None
             if (cpp_arr is not None and cpp_arr.extents
                     and not m.array_extents
@@ -2644,18 +2629,8 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
                     mname, tuple(_declared_members))
                 lines.append(f"    {_ftype} {mname}{init};")
                 _declared_members.append(mname)
-                continue
+                return
             mtype = emit_type(m.type)
-            # A member whose declaration names a type that a member of this
-            # same class would HIDE — its own spelling (``type(t) :: t``
-            # component, gap_dg_subref_array_pointer_2's ``ptr_array<t> t``)
-            # or an earlier component's (the EXTENDS parent, whose inserted
-            # member carries the parent type's name,
-            # gap_dg_allocate_with_source_25).  Both are [basic.scope.class]
-            # violations: within the class scope the MEMBER wins, so the
-            # type spelling finds a data member.  The declaration is the C++
-            # syntax boundary, so the QUALIFICATION is applied here: ``::t``
-            # names the enclosing namespace's type, never the member.
             mtype = _qualify_self_named_type(mtype, mname,
                                              tuple(_declared_members))
             init = _member_init_text(m, emit_type)
@@ -2665,6 +2640,9 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
             else:
                 lines.append(f"    {mtype} {mname}{init};")
             _declared_members.append(mname)
+
+        for m in sd.members:
+            _emit_one_member(m)
         _emit_component_copy_assign(sd, lines)
         _emit_structure_ctor(sd, lines)
         lines.append("};")
@@ -2912,29 +2890,64 @@ def _emit_component_copy_assign(sd: CppStructDef, lines: List[str]) -> None:
     is the descriptor's component entry point; every other member keeps the
     ordinary assignment the compiler would have generated.
     """
-    desc_members = [m for m in sd.members
+    def _iter_members(members: List[CppStructMember]) -> List[CppStructMember]:
+        flat: List[CppStructMember] = []
+        for mem in members:
+            if mem.guarded_arms is not None:
+                for _d, arm_mems in mem.guarded_arms:
+                    flat.extend(_iter_members(arm_mems))
+            else:
+                flat.append(mem)
+        return flat
+
+    all_members = _iter_members(sd.members)
+    desc_members = [m for m in all_members
                     if isinstance(m.type, CppArrayType)
                     and m.type.owning_descriptor and not m.array_extents]
-    if not desc_members:
+    ptr_members = [m for m in all_members
+                   if not m.is_allocatable
+                   and isinstance(m.type, CppTemplateType)
+                   and m.type.kind == KIND_SCALAR_PTR
+                   and not m.array_extents]
+    if not desc_members and not ptr_members:
         return
     parent = safe_ident(sd.extends) if sd.extends else ""
+    if ptr_members and not any(m.array_extents for m in all_members):
+        if _structure_ctor_members(sd) is None:
+            lines.append(f"    {sd.name}() = default;")
+        lines.append(f"    {sd.name}(const {sd.name}& _f2c_rhs) {{ *this = _f2c_rhs; }}")
     lines.append(f"    {sd.name}& operator=(const {sd.name}& _f2c_rhs) {{")
+    lines.append("        if (this == &_f2c_rhs) return *this;")
     if parent:
         lines.append(f"        {parent} = _f2c_rhs.{parent};")
     desc_names = {m.name for m in desc_members}
-    for m in sd.members:
+    ptr_names = {m.name for m in ptr_members}
+
+    def _emit_assign_member(m: CppStructMember) -> None:
+        if m.guarded_arms is not None:
+            for directive, arm_mems in m.guarded_arms:
+                lines.append(directive if directive.lstrip().startswith("#") else f"#if {directive}")
+                for am in arm_mems:
+                    _emit_assign_member(am)
+            lines.append("#endif")
+            return
         mname = safe_ident(m.name)
         if m.name in desc_names:
             lines.append(
                 f"        {mname}.assign_component(_f2c_rhs.{mname});")
+        elif m.name in ptr_names:
+            lines.append(f"        {mname}.bind_ptr(_f2c_rhs.{mname});")
         elif m.array_extents:
             # An explicit-shape member array is a C array: no assignment
             # operator exists for it, and a Fortran type with one cannot be
             # assigned as a whole either — reached only if a program does,
             # which the compiler-generated copy would have refused too.
-            continue
+            return
         else:
             lines.append(f"        {mname} = _f2c_rhs.{mname};")
+
+    for m in sd.members:
+        _emit_assign_member(m)
     lines.append("        return *this;")
     lines.append("    }")
 

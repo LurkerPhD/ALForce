@@ -332,6 +332,7 @@ struct open_builder {
     // NEWUNIT= target: assigned in exec() only when the connection succeeded.
     f2c::detail::int_sink newunit_ptr_;
     bool use_newunit_ = false;
+    bool has_file_ = false;
     bool _executed = false;
     bool _ok = true;
 
@@ -362,6 +363,7 @@ struct open_builder {
 
     // Store filename with automatic trim (Fortran space-padded strings)
     open_builder& file(const char* f) {
+        has_file_ = true;
         if (f) {
             filename_ = f;
             trim_filename(filename_);
@@ -378,6 +380,7 @@ struct open_builder {
     // constructed from a `std::string` implicitly.  Same gap, same fix, as
     // the COMMON-CHARACTER `trim` forwarder in common.h.
     open_builder& file(const std::string& s) {
+        has_file_ = true;
         filename_ = s;
         trim_filename(filename_);
         return *this;
@@ -386,6 +389,7 @@ struct open_builder {
     // Overload for fstring<N> — handles non-null-terminated space-padded strings
     template<size_t N>
     open_builder& file(const fstring<N>& s) {
+        has_file_ = true;
         filename_.assign(s.data(), s.capacity());
         trim_filename(filename_);
         return *this;
@@ -397,6 +401,7 @@ struct open_builder {
     // as the fstring<N> overload above; null view → empty filename
     // (mirrors the close_builder / inquire_file_builder overloads).
     open_builder& file(const fstring_view& s) {
+        has_file_ = true;
         if (s.data()) filename_.assign(s.data(), s.capacity());
         trim_filename(filename_);
         return *this;
@@ -496,6 +501,15 @@ struct open_builder {
         // Resolve Fortran default for FORM:
         //   - ACCESS='DIRECT' → default 'UNFORMATTED'
         //   - Otherwise → default 'FORMATTED'
+        if (has_file_ && filename_.empty()) {
+            std::string _s = status_;
+            for (auto& _c : _s) _c = toupper((unsigned char)_c);
+            if (_s != "SCRATCH") {
+                _ok = false;
+                if (iostat_ptr_.is_bound()) iostat_ptr_.assign(5001);
+                return false;
+            }
+        }
         const char* _form = !form_.empty() ? form_.c_str()
                            : (strcasecmp(access_.c_str(), "DIRECT") == 0
                                   ? "UNFORMATTED" : "FORMATTED");

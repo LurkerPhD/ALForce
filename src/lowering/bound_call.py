@@ -14,9 +14,9 @@ from src.cpp_ir.emitter import emit_abi_func_name
 from src.cpp_ir.expressions import CppExpression, CppStaticCast
 from src.cpp_ir.nodes import CppFunction, CppLambda, CppParam, CppReturn, CppStatement
 from src.hir.bound_program import BoundProgram
-from src.hir.guards import GuardArena
-from src.hir.semantic_plans import StatementFunctionPlan
-from src.hir.semantic_values import EntityID, EntityKind, IntentMode, IntrinsicTypeExpr, NodeID, TypeExpr
+from src.hir.guards import GuardArena, GuardID, Proof
+from src.hir.semantic_plans import ArgumentPlan, StatementFunctionPlan
+from src.hir.semantic_values import EntityID, EntityKind, GuardedValue, IntentMode, IntrinsicTypeExpr, NodeID, TypeExpr
 from src.lowering.bound_array import type_expr_to_cpp
 from src.lowering.bound_context import OptionalBindings
 
@@ -27,6 +27,20 @@ def reset_retbuf_counter() -> None:
     """Reset the per-procedure character result buffer index."""
     global _retbuf_counter
     _retbuf_counter = 0
+
+
+def _first_live_arg_plan(
+    group: GuardedValue[ArgumentPlan],
+    domain: GuardID,
+    arena: GuardArena,
+) -> ArgumentPlan:
+    """Return the first active ArgumentPlan case under *domain*, falling back to guarded_case_value."""
+    from src.lowering.bound_guards import guarded_case_value
+
+    for case in group.cases:
+        if arena.satisfiable(arena.and_(domain, case.guard)) is not Proof.NO:
+            return case.value
+    return guarded_case_value(group, domain, arena)
 
 
 def _next_retbuf_idx() -> int:
@@ -130,7 +144,8 @@ def _length(
                 if eid is not None and program.entity(eid).declarations:
                     decl = program.entity(eid).declarations[0]
                     role = guarded_case_value_or_none(decl.role, bnode.source_guard)
-                    typ = guarded_case_value_or_none(decl.type, bnode.source_guard)
+                    from src.lowering.bound_guards import guarded_comp_type_or_none
+                    typ = guarded_comp_type_or_none(decl.type, bnode.source_guard, program.guard_arena())
                     nps = program.names_for(eid)
                     dname = nps[0].emitted_name if nps else source_scalar_str(syn, "name")
                     if (
@@ -938,7 +953,18 @@ def _slot_parts(
                           and not is_hollerith_nonchar)
         inline_scalar_value: CppExpression | None = None
         if is_char_scalar:
-            if inline_value and isinstance(expr, (CppStringLiteral, CppVariableRef)) and not binding.parenthesized:
+            from src.hir.semantic_values import DeferredCharacterLength as _DCL_sp
+
+            is_non_desc_char_ref = (
+                isinstance(expr, CppVariableRef)
+                and not actual_body_is_descriptor
+                and isinstance(arg.actual_type, IntrinsicTypeExpr)
+                and not isinstance(arg.actual_type.character_length, _DCL_sp)
+            )
+            if (
+                (inline_value and isinstance(expr, (CppStringLiteral, CppVariableRef)))
+                or is_non_desc_char_ref
+            ) and not binding.parenthesized:
                 inline_scalar_value = expr
             else:
                 before.append(CppVarDecl(name=name, type=CppNamedType(name=fstring_dyn_type_name()),
@@ -2098,7 +2124,7 @@ def _build_dynamic_binding_fn_ptr(
     )
     obj_nid: NodeID | None = None
     for grp in plan.argument_slots:
-        c0 = guarded_case_value(grp, domain, arena)
+        c0 = _first_live_arg_plan(grp, domain, arena)
         if isinstance(c0.actual_binding.actual, NodeID) and (
             isinstance(c0.actual_type, UnlimitedPolymorphicTypeExpr)
             or (isinstance(c0.actual_type, DerivedTypeExpr) and c0.actual_type.polymorphic)
@@ -2116,7 +2142,7 @@ def _build_dynamic_binding_fn_ptr(
             if isinstance(cv_node, NodeID):
                 obj_nid = cv_node
     if obj_nid is None and plan.argument_slots:
-        slot0 = guarded_case_value(plan.argument_slots[0], domain, arena)
+        slot0 = _first_live_arg_plan(plan.argument_slots[0], domain, arena)
         if isinstance(slot0.actual_binding.actual, NodeID):
             obj_nid = slot0.actual_binding.actual
     assert obj_nid is not None
@@ -2142,7 +2168,7 @@ def _build_dynamic_binding_fn_ptr(
         elif variant.result.kind is ResultKind.ARRAY_BUFFER:
             p_types.append("void*")
     for grp in plan.argument_slots:
-        c0 = guarded_case_value(grp, domain, arena)
+        c0 = _first_live_arg_plan(grp, domain, arena)
         if c0.representation is PassingKind.BY_VALUE:
             p_types.append(emit_type(_cpp_type(c0.dummy_type, int_width, real_width, program=program)))
         else:
@@ -2151,7 +2177,9 @@ def _build_dynamic_binding_fn_ptr(
     p_types.extend(f2c_len_type_name() for _ in range(len_count))
     ret_str = "void"
     if isinstance(variant.result, ResultProtocol) and variant.result.kind is ResultKind.VALUE and variant.result.type.cases:
-        res_te = guarded_case_value(variant.result.type, domain, arena)
+        from src.lowering.bound_guards import guarded_comp_type_or_none as _gct_dyn
+        res_te = _gct_dyn(variant.result.type, domain, arena)
+        assert res_te is not None
         res_cpp_t = _cpp_type(res_te, int_width, real_width, program=program)
         res_eid = variant.result.entity
         from src.hir.semantic_plans import NoShape as _NoShape_res
@@ -2331,6 +2359,40 @@ def _call_parts(
             ResultProtocol,
         )
         if variant.dispatch is DispatchKind.DYNAMIC:
+            if (
+                isinstance(variant.result, ResultProtocol)
+                and variant.result.kind is ResultKind.VALUE
+                and len(variant.result.type.cases) > 1
+            ):
+                _active_dyn_res = [
+                    (arena.and_(domain, rc.guard), rc.value)
+                    for rc in variant.result.type.cases
+                    if arena.satisfiable(arena.and_(domain, rc.guard)) is not Proof.NO
+                ]
+                from src.cpp_ir.emitter import emit_type as _et_dyn
+                if len(_active_dyn_res) > 1 and len({
+                    _et_dyn(_cpp_type(rt, int_width, real_width, program=program))
+                    for _, rt in _active_dyn_res
+                }) > 1:
+                    from src.lowering.bound_guards import guarded_argument as _ga_dyn
+
+                    _dyn_expr_cases = [
+                        (
+                            cg,
+                            CppFunctionCall(
+                                name=_build_dynamic_binding_fn_ptr(
+                                    program, arena, plan, variant, cg, int_width, real_width,
+                                    local_vars, optional, non_ptr_shadows, len(flags), len(lengths),
+                                    passed_obj_nid_cv=passed_obj_nid_cv,
+                                ),
+                                args=[*args, *flags, *lengths],
+                            ),
+                        )
+                        for cg, _ in _active_dyn_res
+                    ]
+                    _dyn_ge = _ga_dyn(program, arena, domain, _dyn_expr_cases)
+                    assert _dyn_ge is not None
+                    return before, _dyn_ge, after
             dyn_fn_expr = _build_dynamic_binding_fn_ptr(
                 program, arena, plan, variant, domain, int_width, real_width,
                 local_vars, optional, non_ptr_shadows, len(flags), len(lengths),
@@ -2471,7 +2533,7 @@ def _call_parts(
                     elif variant.result.kind is ResultKind.ARRAY_BUFFER:
                         p_types_pp.append("void*")
                 for grp in plan.argument_slots:
-                    c0 = guarded_case_value(grp, domain, arena)
+                    c0 = _first_live_arg_plan(grp, domain, arena)
                     if c0.representation is PassingKind.BY_VALUE:
                         p_types_pp.append(_et_pp(_cpp_type(c0.dummy_type, int_width, real_width, program=program)))
                     else:
@@ -2487,7 +2549,9 @@ def _call_parts(
                         UnlimitedPolymorphicTypeExpr as _UPTE_pp,
                     )
                     from src.lowering.bound_array import decl_cpp_type as _dct_pp, deferred_shape_spec as _dss_pp
-                    res_te_pp = guarded_case_value(variant.result.type, domain, arena)
+                    from src.lowering.bound_guards import guarded_comp_type_or_none as _gct_pp
+                    res_te_pp = _gct_pp(variant.result.type, domain, arena)
+                    assert res_te_pp is not None
                     res_eid_pp = variant.result.entity
                     res_decls_pp = program.entity(res_eid_pp).declarations if (isinstance(res_eid_pp, EntityID) and program.has_entity(res_eid_pp)) else ()
                     res_role_pp = _gcv_pp(res_decls_pp[0].role, domain, arena) if res_decls_pp and res_decls_pp[0].role.cases else None
@@ -2535,7 +2599,7 @@ def _call_parts(
                 from src.hir.semantic_plans import NoTypeExpr as _NTE_clib
                 p_clib = [
                     "void*"
-                    if guarded_case_value(grp, domain, arena).representation is not PassingKind.BY_VALUE
+                    if c0_c.representation is not PassingKind.BY_VALUE
                     else _et_clib(
                         _cpp_type(
                             c0_c.dummy_type if not isinstance(c0_c.dummy_type, _NTE_clib) else c0_c.actual_type,
@@ -2545,14 +2609,17 @@ def _call_parts(
                         )
                     )
                     for grp in plan.argument_slots
-                    for c0_c in (guarded_case_value(grp, domain, arena),)
+                    for c0_c in (_first_live_arg_plan(grp, domain, arena),)
                 ]
                 ret_clib = "void"
                 if isinstance(variant.result, ResultProtocol) and variant.result.kind is ResultKind.VALUE and variant.result.type.cases:
-                    ret_clib = _et_clib(_cpp_type(guarded_case_value(variant.result.type, domain, arena), int_width, real_width, program=program))
+                    from src.lowering.bound_guards import guarded_comp_type_or_none as _gct_clib
+                    _rt_clib = _gct_clib(variant.result.type, domain, arena)
+                    assert _rt_clib is not None
+                    ret_clib = _et_clib(_cpp_type(_rt_clib, int_width, real_width, program=program))
                 clib_call_args = [
                     a
-                    if guarded_case_value(grp, domain, arena).representation is PassingKind.BY_VALUE
+                    if _first_live_arg_plan(grp, domain, arena).representation is PassingKind.BY_VALUE
                     else CppFunctionCall(
                         name="const_cast<void*>",
                         args=[CppStaticCast(target_type="const void*", inner=a)],
@@ -2702,10 +2769,11 @@ def _lower_elemental_loop_call(
     has_writable_arr = (
         not is_function
         and any(
-            guarded_case_value(g, domain, arena).actual_rank > 0
-            and guarded_case_value(g, domain, arena).dummy_intent is not IntentMode.IN
-            and guarded_case_value(g, domain, arena).representation is not PassingKind.BY_VALUE
+            ap.actual_rank > 0
+            and ap.dummy_intent is not IntentMode.IN
+            and ap.representation is not PassingKind.BY_VALUE
             for g in plan.argument_slots
+            for ap in (_first_live_arg_plan(g, domain, arena),)
         )
     )
     lead_rank = 1
@@ -2715,7 +2783,7 @@ def _lower_elemental_loop_call(
         tuple[ArgumentPlan, str, bool, bool, CppExpression | None, CppExpression | None, CppExpression | None, bool]
     ] = []
     for number, group in enumerate(plan.argument_slots):
-        active = guarded_case_value(group, domain, arena)
+        active = _first_live_arg_plan(group, domain, arena)
         binding = active.actual_binding
         act = binding.actual
         source = binding.optional_source_entity
@@ -2954,7 +3022,8 @@ def _lower_elemental_loop_call(
     char_res_len_expr: CppExpression | None = None
     char_res_elem_t_str: str | None = None
     if is_function and isinstance(variant.result, ResultProtocol) and variant.result.kind is ResultKind.CHARACTER_BUFFER:
-        sel_res_type = guarded_case_value(variant.result.type, domain, arena)
+        from src.lowering.bound_guards import guarded_comp_type_or_none as _gct_cbuf
+        sel_res_type = _gct_cbuf(variant.result.type, domain, arena)
         char_len = getattr(sel_res_type, "character_length", None)
         if isinstance(char_len, ExplicitCharacterLength) and isinstance(char_len.expression, IntegerLiteral):
             char_res_elem_t_str = fstring_type_name(char_len.expression.value)
@@ -3231,7 +3300,8 @@ def _lower_elemental_loop_call(
             and variant.result.kind is ResultKind.VALUE
         ):
             from src.hir.semantic_values import SpecificationCharacterLength as _SCL_el_val
-            sel_val_t = guarded_case_value(variant.result.type, domain, arena)
+            from src.lowering.bound_guards import guarded_comp_type_or_none as _gct_el_val
+            sel_val_t = _gct_el_val(variant.result.type, domain, arena)
             if (
                 isinstance(sel_val_t, IntrinsicTypeExpr)
                 and sel_val_t.category is IntrinsicCategory.CHARACTER
@@ -3554,7 +3624,27 @@ def lower_bound_user_func_call(
         if isinstance(inner, (CppLiteral, CppVariableRef)) and not isinstance(inner, CppStringLiteral):
             return inner.render()
         if is_char and isinstance(inner, CppStringLiteral):
-            n_chars = len(inner.interior())
+            raw_lit = inner.interior()
+            n_chars = 0
+            idx_lit = 0
+            while idx_lit < len(raw_lit):
+                if raw_lit[idx_lit] == "\\" and idx_lit + 1 < len(raw_lit):
+                    nxt_lit = raw_lit[idx_lit + 1]
+                    if nxt_lit in "01234567":
+                        end_oct = idx_lit + 2
+                        while end_oct < min(len(raw_lit), idx_lit + 4) and raw_lit[end_oct] in "01234567":
+                            end_oct += 1
+                        idx_lit = end_oct
+                    elif nxt_lit == "x" and idx_lit + 2 < len(raw_lit):
+                        end_hex = idx_lit + 2
+                        while end_hex < len(raw_lit) and raw_lit[end_hex] in "0123456789abcdefABCDEF":
+                            end_hex += 1
+                        idx_lit = end_hex
+                    else:
+                        idx_lit += 2
+                else:
+                    idx_lit += 1
+                n_chars += 1
             spec_n = f"_f2c_spec_{idx_slot}"
             before.append(
                 CppVarDecl(
@@ -3936,7 +4026,11 @@ def lower_bound_user_func_call(
                         ):
                             _fg0, _, _fm0 = entry_s[0]
                             _fd0 = program.entity(_fm0.dummy_entity).declarations
-                            _ft0 = guarded_case_value_or_none(_fm0.type, _fg0, arena)
+                            _active_ft0 = [
+                                c.value for c in _fm0.type.cases
+                                if arena.satisfiable(arena.and_(c.guard, _fg0)) is not Proof.NO
+                            ]
+                            _ft0 = _active_ft0[0] if len(_active_ft0) == 1 else None
                             _fsh0 = (
                                 guarded_case_value_or_none(_fd0[0].shape, _fg0, arena)
                                 if _fd0 and _fd0[0].shape.cases
@@ -4487,7 +4581,7 @@ def lower_bound_user_func_call(
                     continue
                 if not any(re.search(rf"\b{re.escape(p_l)}\b", ds.lower()) for ds in variant.target.iface_result_dims):
                     continue
-                arg_p = guarded_case_value(plan.argument_slots[idx_p], domain, arena)
+                arg_p = _first_live_arg_plan(plan.argument_slots[idx_p], domain, arena)
                 alias_p = f"_f2c_iface_arg_{idx_p}"
                 p_texpr = arg_p.dummy_type if not isinstance(arg_p.dummy_type, NoTypeExpr) else arg_p.actual_type
                 if arg_p.actual_rank > 0:

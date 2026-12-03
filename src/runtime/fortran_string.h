@@ -5440,6 +5440,18 @@ inline std::string operator+(const fortran_char& a, const fortran_char& b) {
     return result;
 }
 
+inline std::string operator+(const fstring_dyn& d, const fortran_char& a) {
+    std::string result(d.data(), d.len());
+    result.append(a.data() ? a.data() : "", a.size());
+    return result;
+}
+
+inline std::string operator+(const fortran_char& a, const fstring_dyn& d) {
+    std::string result(a.data() ? a.data() : "", a.size());
+    result.append(d.data(), d.len());
+    return result;
+}
+
 // ── Free comparison operators: const char* <cmp> fstring<N> ─────
 template<size_t N>
 inline bool operator==(const char* s, const fstring<N>& fs) { return fs == s; }
@@ -5891,7 +5903,7 @@ inline std::string _concat_operand(const X& x) {
     } else if constexpr (is_scalar_ptr<std::decay_t<X>>::value) {
         return x.ptr_ ? _concat_operand(*x.ptr_) : std::string();
     } else if constexpr (_has_data_and_size<std::decay_t<X>>::value) {
-        return std::string(x.data(), x.size());
+        return x.data() ? std::string(x.data(), x.size()) : std::string();
     } else {
         return std::string(x);
     }

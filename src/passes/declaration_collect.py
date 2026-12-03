@@ -282,8 +282,6 @@ def _collect_derived_type(
                         m_clen_deferred = True
                     elif _slice_has_tok(ls_fld.source_slices, "*"):
                         m_clen_assumed = True
-            if m_vtype == "CHARACTER" and source_scalar_bool(mnode, "is_allocatable", False) and m_clen <= 0 and m_clen_expr_node is None and not m_clen_name and not m_clen_inq and not m_clen_assumed:
-                m_clen_deferred = True
             cl_expr_fld = source_single_field(mnode, "length_expr")
             if m_clen_expr_node is None and isinstance(cl_expr_fld, SourceChild):
                 m_clen_expr_node = cl_expr_fld.node_id

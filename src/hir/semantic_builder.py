@@ -1906,6 +1906,7 @@ class SemanticBuilder:
     _source_nodes: dict[NodeID, tuple[int, SourceNode, GuardID]] = field(default_factory=dict)
     _file_paths: dict[FileID, str] = field(default_factory=dict)
     _file_source_forms: dict[FileID, SourceForm] = field(default_factory=dict)
+    _file_compilers: dict[FileID, str] = field(default_factory=dict)
     _arm_directives: dict[ArmID, str] = field(default_factory=dict)
     _end_directives: dict[OriginID, str] = field(default_factory=dict)
     _conditional_groups: dict[OriginID, list[tuple[ArmID, GuardID]]] = field(default_factory=dict)
@@ -1997,6 +1998,10 @@ class SemanticBuilder:
     def source_form_for_file(self, file_id: FileID) -> SourceForm:
         self._require_open_read()
         return self._file_source_forms.get(file_id, SourceForm.FREE)
+
+    def compiler_for_file(self, file_id: FileID) -> str:
+        self._require_open_read()
+        return self._file_compilers.get(file_id, "gfortran")
 
     def all_file_compile_options(self) -> tuple[tuple[FileID, FileCompileOptions], ...]:
         self._require_open_read()
@@ -2600,6 +2605,7 @@ class SemanticBuilder:
             line_guards: dict[tuple[FileID, int], GuardID] = {}
             for sf in program.files:
                 self._file_source_forms[sf.file_id] = program.normalization.form
+                self._file_compilers[sf.file_id] = program.normalization.fc
                 if sf.file_id not in self._file_paths:
                     self._file_paths[sf.file_id] = (
                         str(sf.file_id.key[0]) if sf.file_id.key else ""
@@ -3072,19 +3078,45 @@ class SemanticBuilder:
         """Resolve a type-bound procedure or generic binding on *type_id* or its EXTENDS ancestors."""
         self._require_open_read()
         low = binding_name.strip().lower()
+        arena = self.guard_arena()
+        first_generic: CollectedTypeBindingRecord | None = None
+        first_generic_dt: CollectedDerivedTypeRecord | None = None
+        merged_generics: list[str] = []
+        seen_generics: set[str] = set()
+
+        def _collect_from(
+            rec_dt: CollectedDerivedTypeRecord, eff_guard: GuardID
+        ) -> tuple[CollectedTypeBindingRecord, CollectedDerivedTypeRecord] | None:
+            nonlocal first_generic, first_generic_dt
+            for b in rec_dt.bindings:
+                if b.name != low:
+                    continue
+                if arena.satisfiable(arena.and_(eff_guard, b.guard)) is Proof.NO:
+                    continue
+                if not b.generics:
+                    if first_generic is None:
+                        return b, rec_dt
+                    continue
+                if first_generic is None:
+                    first_generic = b
+                    first_generic_dt = rec_dt
+                for spec in b.generics:
+                    if spec not in seen_generics:
+                        seen_generics.add(spec)
+                        merged_generics.append(spec)
+            return None
+
         dt = self._derived_types_by_id.get(type_id)
         if dt is not None:
-            for b in dt.bindings:
-                if b.name == low and self.guard_arena().satisfiable(
-                    self.guard_arena().and_(guard, b.guard)
-                ) is not Proof.NO:
-                    return b, dt
+            direct = _collect_from(dt, guard)
+            if direct is not None:
+                return direct
         for anc_guard, anc_dt in self.derived_type_ancestors(type_id, guard):
-            for b in anc_dt.bindings:
-                if b.name == low and self.guard_arena().satisfiable(
-                    self.guard_arena().and_(anc_guard, b.guard)
-                ) is not Proof.NO:
-                    return b, anc_dt
+            direct = _collect_from(anc_dt, anc_guard)
+            if direct is not None:
+                return direct
+        if first_generic is not None and first_generic_dt is not None:
+            return replace(first_generic, generics=tuple(merged_generics)), first_generic_dt
         return None
 
     def visible_generics_in_scope(

@@ -315,11 +315,18 @@ def _build_source_models(
             return None
 
     is_fixed = fixed_format if fixed_format is not None else _is_fixed_format(filepath)
+    compiler_predefines: Tuple[str, ...] = ()
+    if operation_sets:
+        if fc == "gfortran":
+            compiler_predefines = ("__GFORTRAN__",)
+        elif fc in ("ifort", "ifx"):
+            compiler_predefines = ("__INTEL_COMPILER",)
     bundle = build_source_event_bundle(
         raw_text, filepath, resolve_include, load_source,
         external_macro_candidates=candidates, guard_arena=arena,
         external_macro_candidate_universe_complete=complete,
         fixed_form=is_fixed,
+        compiler_predefines=compiler_predefines,
     )
     dag = token_dag_from_source_bundle(
         bundle, fixed_form=fixed_format, fc=fc, fpp=_detect_fpp(raw_text))

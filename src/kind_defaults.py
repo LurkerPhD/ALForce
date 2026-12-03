@@ -230,7 +230,7 @@ def _real_model(
     eps = Fraction(1, 2 ** (digits - 1))
     tiny = Fraction(1, 2 ** (1 - minexponent))
     huge = (1 - Fraction(1, 2 ** digits)) * (2 ** maxexponent)
-    return {
+    model: Dict[str, Union[int, float]] = {
         "RADIX": 2,
         "DIGITS": digits,
         "PRECISION": precision,
@@ -238,9 +238,11 @@ def _real_model(
         "MINEXPONENT": minexponent,
         "MAXEXPONENT": maxexponent,
         "EPSILON": float(eps),
-        "TINY": float(tiny),
-        "HUGE": float(huge),
     }
+    if maxexponent <= 1024:
+        model["TINY"] = float(tiny)
+        model["HUGE"] = float(huge)
+    return model
 
 
 _MODEL_BY_TYPE: Dict[str, Dict[str, Union[int, float]]] = {
@@ -249,6 +251,8 @@ _MODEL_BY_TYPE: Dict[str, Dict[str, Union[int, float]]] = {
                           minexponent=-125, maxexponent=128),
     "f2c_r8": _real_model(digits=53, precision=15, range_=307,
                           minexponent=-1021, maxexponent=1024),
+    "f2c_r16": _real_model(digits=113, precision=33, range_=4931,
+                           minexponent=-16381, maxexponent=16384),
 }
 
 _MODEL_INQUIRIES = frozenset(

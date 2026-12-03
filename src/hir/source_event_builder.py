@@ -82,6 +82,8 @@ _C_CODE_LINE = re.compile(
 _SOURCE_FORM_DIRECTIVE = re.compile(r"^\s*!\s*dir\$\s*(fixed|free)\s*$", re.I)
 _DEFINE = re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)(\(([^)]*)\))?(.*)$")
 _UNDEF = re.compile(r"^\s*#\s*undef\s+([A-Za-z_]\w*)\b")
+_PRAGMA_PUSH_MACRO = re.compile(r'^\s*#\s*pragma\s+push_macro\s*\(\s*"([A-Za-z_]\w*)"\s*\)')
+_PRAGMA_POP_MACRO = re.compile(r'^\s*#\s*pragma\s+pop_macro\s*\(\s*"([A-Za-z_]\w*)"\s*\)')
 _CONDITIONAL = re.compile(r"^\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)$", re.I)
 
 
@@ -449,6 +451,19 @@ def build_source_event_file(
             epoch_ids.append(epoch)
             continue
 
+        push_match = _PRAGMA_PUSH_MACRO.match(body)
+        pop_match = _PRAGMA_POP_MACRO.match(body)
+        if push_match:
+            append_source_text(line, line_number, active_guard())
+            continue
+        if pop_match:
+            payload = SourceMacroDefineEvent(pop_match.group(1), MacroForm.OBJECT, (), ())
+            events.append(SourceEvent(origin, active_guard(), epoch, payload))
+            append_source_text(line, line_number, active_guard())
+            epoch = MacroEpochID(origin, epoch.anchor)
+            epoch_ids.append(epoch)
+            continue
+
         include_name: str | None = None
         include_kind: SourceIncludeKind | None = None
         if body.lstrip().startswith("#"):
@@ -566,6 +581,7 @@ class _RecursiveEventScan:
         candidate_sets: tuple[ExternalMacroCandidateSet, ...],
         arena: GuardArena,
         fixed_form: bool | None = None,
+        compiler_predefines: tuple[str, ...] = (),
     ) -> None:
         self.include_resolver = include_resolver
         self.source_loader = source_loader
@@ -574,10 +590,12 @@ class _RecursiveEventScan:
         self.candidate_sets = candidate_sets
         self.arena = arena
         self.fixed_form = fixed_form
+        self.compiler_predefines = compiler_predefines
         self.epoch: MacroEpochID | None = None
         self.environment_origin: OriginID | None = None
         self.macro_slots: dict[str, tuple[GuardedMacroBinding, ...]] = {}
         self.macro_epochs: list[MacroEpochSnapshot] = []
+        self._macro_push_stack: dict[str, list[tuple[GuardedMacroBinding, ...] | None]] = {}
         self.frames: list[_ConditionalFrame] = []
         self.files: dict[FileID, _MutableSourceFile] = {}
         self.file_order: list[FileID] = []
@@ -621,6 +639,25 @@ class _RecursiveEventScan:
             raise ValueError("included source was scanned before the root macro epoch")
 
         record.expansion_entries.append(SourceExpansionEntry(expansion, self.epoch))
+        if root:
+            for idx, predef in enumerate(self.compiler_predefines):
+                if predef in self.macro_slots:
+                    continue
+                predef_origin = _origin(file_id, expansion, 0, idx + 1, idx + 1)
+                record.origins.append(predef_origin)
+                repl_tok = (SourceToken("1", predef_origin, self.epoch),)
+                record.events.append(SourceEvent(
+                    predef_origin, self.arena.true(), self.epoch,
+                    SourceMacroDefineEvent(predef, MacroForm.OBJECT, (), repl_tok),
+                ))
+                record.events.append(SourceEvent(
+                    predef_origin, self.arena.true(), self.epoch,
+                    SourceTextEvent(()),
+                ))
+                self._advance_macro(
+                    predef_origin, predef, self.arena.true(),
+                    SourceMacroDefinitionValue(
+                        predef_origin, MacroForm.OBJECT, (), repl_tok))
 
         # An included file has its own directive-stack boundary. It may be
         # expanded while the including file is inside a conditional, but its
@@ -770,6 +807,42 @@ class _RecursiveEventScan:
                     UndefinedMacroValue(origin))
                 continue
 
+            push_match = _PRAGMA_PUSH_MACRO.match(body)
+            if push_match:
+                name = push_match.group(1)
+                self._macro_push_stack.setdefault(name, []).append(
+                    self.macro_slots.get(name)
+                )
+                append_text(line, line_number, origin)
+                continue
+
+            pop_match = _PRAGMA_POP_MACRO.match(body)
+            if pop_match:
+                name = pop_match.group(1)
+                stack = self._macro_push_stack.get(name)
+                if stack:
+                    saved = stack.pop()
+                    guard = active_guard()
+                    assert self.epoch is not None
+                    repl_toks: tuple[SourceToken, ...] = ()
+                    if saved:
+                        for b in saved:
+                            if isinstance(b.value, SourceMacroDefinitionValue):
+                                repl_toks = b.value.replacement
+                                break
+                    record.events.append(SourceEvent(
+                        origin, guard, self.epoch,
+                        SourceMacroDefineEvent(name, MacroForm.OBJECT, (), repl_toks),
+                    ))
+                    append_text(line, line_number, origin)
+                    self._advance_macro(
+                        origin, name, guard,
+                        SourceMacroDefinitionValue(origin, MacroForm.OBJECT, (), repl_toks),
+                    )
+                else:
+                    append_text(line, line_number, origin)
+                continue
+
             include_name: str | None = None
             include_kind: SourceIncludeKind | None = None
             if body.lstrip().startswith("#"):
@@ -897,7 +970,57 @@ class _RecursiveEventScan:
 
     def _condition_guard(self, tokens: tuple[str, ...],
                          origin: OriginID) -> GuardID:
-        text = "".join(tokens).strip()
+        start = 0
+        end = len(tokens)
+        while start < end and tokens[start].isspace():
+            start += 1
+        while end > start and tokens[end - 1].isspace():
+            end -= 1
+        trimmed = tokens[start:end]
+        while len(trimmed) >= 2 and trimmed[0] == "(" and trimmed[-1] == ")":
+            depth = 0
+            matched_outer = True
+            for idx, tok in enumerate(trimmed):
+                if tok == "(":
+                    depth += 1
+                elif tok == ")":
+                    depth -= 1
+                    if depth == 0 and idx < len(trimmed) - 1:
+                        matched_outer = False
+                        break
+            if not matched_outer or depth != 0:
+                break
+            trimmed = trimmed[1:-1]
+            s2 = 0
+            e2 = len(trimmed)
+            while s2 < e2 and trimmed[s2].isspace():
+                s2 += 1
+            while e2 > s2 and trimmed[e2 - 1].isspace():
+                e2 -= 1
+            trimmed = trimmed[s2:e2]
+        for op, combinator in (("||", self.arena.or_), ("&&", self.arena.and_)):
+            parts: list[tuple[str, ...]] = []
+            cur: list[str] = []
+            depth = 0
+            found_op = False
+            for tok in trimmed:
+                if tok == "(":
+                    depth += 1
+                elif tok == ")":
+                    depth -= 1
+                if depth == 0 and tok == op:
+                    found_op = True
+                    parts.append(tuple(cur))
+                    cur = []
+                else:
+                    cur.append(tok)
+            if found_op:
+                parts.append(tuple(cur))
+                if all(any(not t.isspace() for t in part) for part in parts):
+                    return combinator(*(self._condition_guard(part, origin) for part in parts))
+        if trimmed and trimmed[0] == "!" and len(trimmed) > 1:
+            return self.arena.not_(self._condition_guard(trimmed[1:], origin))
+        text = "".join(trimmed).strip()
         defined = re.fullmatch(
             r"defined\s*(?:\(\s*([A-Za-z_]\w*)\s*\)|([A-Za-z_]\w*))",
             text)
@@ -918,11 +1041,11 @@ class _RecursiveEventScan:
             return truth if comparison.group(1) == "!=" else self.arena.not_(truth)
         if not re.search(r"\b[A-Za-z_]\w*\b", text):
             return self.arena.condition(
-                _identity_key(origin), self._environment_key(), tokens, {})
+                _identity_key(origin), self._environment_key(), trimmed, {})
         # Expand source/external macro definitions against the current guarded
         # epoch. Residual identifiers remain symbolic macro values in the
         # arena, so `#define F FEATURE; #if F` is equivalent to `#if FEATURE`.
-        return self._expanded_condition(tokens, origin, (), 0)
+        return self._expanded_condition(trimmed, origin, (), 0)
 
     @staticmethod
     def _next_nonspace(tokens: tuple[str, ...], start: int) -> int:
@@ -1061,6 +1184,7 @@ def build_source_event_bundle(
     external_macro_candidate_universe_complete: bool = False,
     external_macro_candidate_sets: tuple[ExternalMacroCandidateSet, ...] = (),
     fixed_form: bool | None = None,
+    compiler_predefines: tuple[str, ...] = (),
 ) -> SourceEventBundle:
     arena = guard_arena or GuardArena()
     root_file_id = _file_id(source_path)
@@ -1070,7 +1194,8 @@ def build_source_event_bundle(
     state = _RecursiveEventScan(
         include_resolver, source_loader, external_macro_candidates,
         external_macro_candidate_universe_complete,
-        candidate_sets, arena, fixed_form=fixed_form)
+        candidate_sets, arena, fixed_form=fixed_form,
+        compiler_predefines=compiler_predefines)
     root_expansion = ExpansionID(None, ("root", *root_file_id.key), 0)
     state.scan(source_text, source_path, root_expansion, root=True)
     if state.frames:
@@ -2225,6 +2350,10 @@ def _normalize_expanded_source_items(
                 ):
                     branch_state, arm_flushed = _flush_complete_fixed(branch_state)
                     branch_items = (*branch_items, *arm_flushed)
+                if (arena.implies(entry_state.guard, item.source_guard) is not Proof.YES
+                        and can_factor_choice_boundary(branch_state)):
+                    branch_state, arm_boundary = factor_choice_boundary(branch_state)
+                    branch_items = (*branch_items, *arm_boundary)
                 alternatives.append(SourceAlternative(
                     alternative.arm_id, branch_guard, branch_items))
                 branches.append(_NormalizationBranch(
@@ -2664,6 +2793,26 @@ def _substitute_function_macro(
     invocation: SourceToken,
 ) -> tuple[SourceToken, ...]:
     """Apply # and ## before the ordinary recursive macro rescan."""
+    # Normalize traditional C /**/ token pasting (e.g. gfortran cpp -traditional
+    # `wrap_/**/PROCEDURE` in json_macros.inc) into `##`.
+    normalized_repl: list[SourceToken] = []
+    ri = 0
+    while ri < len(replacement):
+        if (
+            ri + 3 < len(replacement)
+            and replacement[ri].spelling == "/"
+            and replacement[ri + 1].spelling == "*"
+            and replacement[ri + 2].spelling == "*"
+            and replacement[ri + 3].spelling == "/"
+        ):
+            normalized_repl.append(SourceToken(
+                "##", replacement[ri].origin, invocation.macro_epoch))
+            ri += 4
+            continue
+        normalized_repl.append(replacement[ri])
+        ri += 1
+    replacement = tuple(normalized_repl)
+
     placemarker = "\x00macro-placemarker"
     substituted: list[SourceToken] = []
     index = 0

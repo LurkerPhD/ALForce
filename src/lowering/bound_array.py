@@ -88,6 +88,7 @@ from src.hir.semantic_values import (
     IntegerLiteral,
     IntrinsicCategory,
     IntrinsicTypeExpr,
+    NoCharacterLength,
     NodeID,
     ReferenceID,
     Role,
@@ -300,7 +301,7 @@ def decl_cpp_type(
         if isinstance(clen, DeferredCharacterLength) or (
             (bool(role and (role.allocatable or role.pointer)))
             and not is_const_len
-            and not isinstance(clen, (DefaultCharacterLength, AssumedCharacterLength))
+            and not isinstance(clen, (DefaultCharacterLength, AssumedCharacterLength, NoCharacterLength))
         ):
             char_k = explicit_kind_width(type_expr) or 0
             elem_cpp = CppStringType(length=0, deferred=True, char_kind=char_k)
@@ -1046,7 +1047,8 @@ def lower_array_ref_or_call(
         _pa_decls = program.entity(arr_eid).declarations
         _pa_shp = guarded_case_value_or_none(_pa_decls[0].shape, program.node(node_id).source_guard) if _pa_decls else None
         _pa_role = guarded_case_value_or_none(_pa_decls[0].role, program.node(node_id).source_guard) if _pa_decls else None
-        _pa_type = guarded_case_value_or_none(_pa_decls[0].type, program.node(node_id).source_guard) if _pa_decls else None
+        from src.lowering.bound_guards import guarded_comp_type_or_none as _gct_pa
+        _pa_type = _gct_pa(_pa_decls[0].type, program.node(node_id).source_guard, program.guard_arena()) if _pa_decls else None
         _pa_is_poly = isinstance(_pa_type, DerivedTypeExpr) and _pa_type.polymorphic
         if (
             _pa_role is not None
@@ -1273,14 +1275,12 @@ def lower_array_constructor(
     elem_type_override: TypeExpr | None = None,
 ) -> CppExpression:
     """Lower ArrayConstructor into typed f2c::array<T, 1> or f2c::ac_values<T>."""
-    elem_t = expr_type_in_domain(program, node_id)
+    elem_t = elem_type_override if elem_type_override is not None else expr_type_in_domain(program, node_id)
     val_nodes = [
         it.node_id for it in source_field(syntax, "values") if isinstance(it, SourceChild)
     ]
     if elem_t is None and val_nodes:
         elem_t = expr_type_in_domain(program, val_nodes[0])
-    if elem_t is None and elem_type_override is not None:
-        elem_t = elem_type_override
     elem_cpp_t = (
         type_expr_to_cpp(elem_t, int_width, real_width, program=program)
         if elem_t is not None

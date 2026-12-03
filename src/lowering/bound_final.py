@@ -68,6 +68,7 @@ from src.lowering.bound_array import type_expr_to_cpp
 from src.lowering.bound_guards import (
     guarded_case_value,
     guarded_case_value_or_none,
+    guarded_comp_type_or_none,
     guarded_statements,
 )
 from src.type_mapping import fortran_descriptor_type_name
@@ -219,19 +220,19 @@ def is_finalizable_type(
     if layout.finals:
         return True
     for mgv in layout.members:
-        comp = guarded_case_value_or_none(mgv, layout.guard)
-        if comp is None:
-            continue
-        crole = _role_in(program, comp.entity, layout.guard)
-        if crole is not None and (crole.pointer or crole.allocatable):
-            continue
-        ct = guarded_case_value_or_none(comp.type, layout.guard)
-        if isinstance(ct, DerivedTypeExpr) and not ct.polymorphic and is_finalizable_type(program, ct.type_id, seen_next):
-            return True
+        for mcase in mgv.cases:
+            comp = mcase.value
+            crole = _role_in(program, comp.entity, mcase.guard)
+            if crole is not None and (crole.pointer or crole.allocatable):
+                continue
+            for ct_case in comp.type.cases:
+                ct = ct_case.value
+                if isinstance(ct, DerivedTypeExpr) and not ct.polymorphic and is_finalizable_type(program, ct.type_id, seen_next):
+                    return True
     for pgv in layout.parent_types:
-        ptid = guarded_case_value_or_none(pgv, layout.guard)
-        if ptid is not None and is_finalizable_type(program, ptid, seen_next):
-            return True
+        for pcase in pgv.cases:
+            if is_finalizable_type(program, pcase.value, seen_next):
+                return True
     return False
 
 
@@ -249,21 +250,21 @@ def has_alloc_or_finalizable_subcomp(
     except Exception:
         return False
     for mgv in layout.members:
-        comp = guarded_case_value_or_none(mgv, layout.guard)
-        if comp is None:
-            continue
-        crole = _role_in(program, comp.entity, layout.guard)
-        if crole is not None and crole.pointer:
-            continue
-        if crole is not None and crole.allocatable:
-            return True
-        ct = guarded_case_value_or_none(comp.type, layout.guard)
-        if isinstance(ct, DerivedTypeExpr) and has_alloc_or_finalizable_subcomp(program, ct.type_id, seen_next):
-            return True
+        for mcase in mgv.cases:
+            comp = mcase.value
+            crole = _role_in(program, comp.entity, mcase.guard)
+            if crole is not None and crole.pointer:
+                continue
+            if crole is not None and crole.allocatable:
+                return True
+            for ct_case in comp.type.cases:
+                ct = ct_case.value
+                if isinstance(ct, DerivedTypeExpr) and has_alloc_or_finalizable_subcomp(program, ct.type_id, seen_next):
+                    return True
     for pgv in layout.parent_types:
-        ptid = guarded_case_value_or_none(pgv, layout.guard)
-        if ptid is not None and has_alloc_or_finalizable_subcomp(program, ptid, seen_next):
-            return True
+        for pcase in pgv.cases:
+            if has_alloc_or_finalizable_subcomp(program, pcase.value, seen_next):
+                return True
     return False
 
 
@@ -281,25 +282,25 @@ def has_finalizable_subcomp(
     except Exception:
         return False
     for mgv in layout.members:
-        comp = guarded_case_value_or_none(mgv, layout.guard)
-        if comp is None:
-            continue
-        crole = _role_in(program, comp.entity, layout.guard)
-        if crole is not None and crole.pointer:
-            continue
-        ct = guarded_case_value_or_none(comp.type, layout.guard)
-        if isinstance(ct, UnlimitedPolymorphicTypeExpr) or (isinstance(ct, DerivedTypeExpr) and ct.polymorphic):
-            if crole is not None and crole.allocatable:
-                return True
-        elif isinstance(ct, DerivedTypeExpr):
-            if crole is not None and crole.allocatable and is_finalizable_type(program, ct.type_id):
-                return True
-            if has_finalizable_subcomp(program, ct.type_id, seen_next):
-                return True
+        for mcase in mgv.cases:
+            comp = mcase.value
+            crole = _role_in(program, comp.entity, mcase.guard)
+            if crole is not None and crole.pointer:
+                continue
+            for ct_case in comp.type.cases:
+                ct = ct_case.value
+                if isinstance(ct, UnlimitedPolymorphicTypeExpr) or (isinstance(ct, DerivedTypeExpr) and ct.polymorphic):
+                    if crole is not None and crole.allocatable:
+                        return True
+                elif isinstance(ct, DerivedTypeExpr):
+                    if crole is not None and crole.allocatable and is_finalizable_type(program, ct.type_id):
+                        return True
+                    if has_finalizable_subcomp(program, ct.type_id, seen_next):
+                        return True
     for pgv in layout.parent_types:
-        ptid = guarded_case_value_or_none(pgv, layout.guard)
-        if ptid is not None and has_finalizable_subcomp(program, ptid, seen_next):
-            return True
+        for pcase in pgv.cases:
+            if has_finalizable_subcomp(program, pcase.value, seen_next):
+                return True
     return False
 
 
@@ -624,7 +625,7 @@ def emit_finalize_object(
             crole = _role_in(program, comp.entity, g)
             if crole is not None and (crole.pointer or crole.allocatable):
                 continue
-            ct = guarded_case_value_or_none(comp.type, g)
+            ct = guarded_comp_type_or_none(comp.type, g, program.guard_arena())
             if not isinstance(ct, DerivedTypeExpr) or not is_finalizable_type(program, ct.type_id):
                 continue
             mname = DEFAULT_TARGET.safe_ident(
@@ -682,7 +683,7 @@ def emit_finalize_object(
         has_comp_fin = any(
             (comp := guarded_case_value_or_none(mgv, g)) is not None
             and not ((crole := _role_in(program, comp.entity, g)) is not None and (crole.pointer or crole.allocatable))
-            and isinstance((ct := guarded_case_value_or_none(comp.type, g)), DerivedTypeExpr)
+            and isinstance((ct := guarded_comp_type_or_none(comp.type, g, program.guard_arena())), DerivedTypeExpr)
             and is_finalizable_type(program, ct.type_id)
             for mgv in layout.members
         )
@@ -754,7 +755,7 @@ def emit_finalize_and_dealloc_subcomponents(
             crole = _role_in(program, comp.entity, g)
             if crole is not None and crole.pointer:
                 continue
-            ct = guarded_case_value_or_none(comp.type, g)
+            ct = guarded_comp_type_or_none(comp.type, g, program.guard_arena())
             mname = DEFAULT_TARGET.safe_ident(
                 source_scalar_str(program.node(comp.entity.declaration_node).syntax.source, "name").strip().lower()
             )
@@ -847,7 +848,7 @@ def _has_default_init_component(
             continue
         comp_decl = decls[0]
         c_role = guarded_case_value_or_none(comp_decl.role, guard)
-        c_type = guarded_case_value_or_none(comp_decl.type, guard)
+        c_type = guarded_comp_type_or_none(comp_decl.type, guard, program.guard_arena())
         c_init = guarded_case_value_or_none(comp_decl.initializer, guard)
         if c_init is not None and not isinstance(c_init, type(None)):
             from src.hir.semantic_plans import Initializer

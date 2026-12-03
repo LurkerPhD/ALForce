@@ -16,6 +16,8 @@ inline arr<T, N> abs(const arr<T, N>& a) {
     for (int i = 0; i < n; i++) r._data.data()[i] = std::abs(a.data()[i]);
     return r;
 }
+template<typename V, std::enable_if_t<_is_ew_expr<std::decay_t<V>>::value, int> = 0>
+inline auto abs(const V& e) { return abs(e.to_arr()); }
 
 // ── MASKL / MASKR ────────────────────────────────────────────────
 // Both are ELEMENTAL (F2018 16.9.126/16.9.127), so an array argument gives an
@@ -1300,33 +1302,34 @@ inline R minloc(const A& a, int dim, M m, B back) {
     return static_cast<R>(idx + 1);
 }
 
-// The DIM + BACK spelling without a MASK: ``maxloc(a, dim=1, back=b)``.
-template<typename R = f2c_i4, typename A, typename B,
+// The DIM + scalar MASK spelling without BACK: ``maxloc(a, dim=1, mask=m)``.
+template<typename R = f2c_i4, typename A, typename M,
          typename = array_like_rank1<A>,
-         typename std::enable_if_t<is_scalar_mask<B>::value, int> = 0>
-inline R maxloc(const A& a, int dim, B back) {
-    (void)dim;
-    if (a.capacity() <= 0) return R(0);
-    int idx = 0;
-    for (int i = 1; i < (int)a.capacity(); ++i)
-        if (back ? !reduce_gt(a.data()[idx], a.data()[i])
-                 : reduce_gt(a.data()[i], a.data()[idx]))
-            idx = i;
-    return static_cast<R>(idx + 1);
+         std::enable_if_t<is_scalar_mask<M>::value
+                          && !_is_arr_type<std::decay_t<A>>::value, int> = 0>
+inline R maxloc(const A& a, int dim, M m) {
+    return maxloc<R>(a, dim, m, false);
 }
 
-template<typename R = f2c_i4, typename A, typename B,
+template<typename R = f2c_i4, typename A, typename M,
          typename = array_like_rank1<A>,
-         typename std::enable_if_t<is_scalar_mask<B>::value, int> = 0>
-inline R minloc(const A& a, int dim, B back) {
-    (void)dim;
-    if (a.capacity() <= 0) return R(0);
-    int idx = 0;
-    for (int i = 1; i < (int)a.capacity(); ++i)
-        if (back ? !reduce_lt(a.data()[idx], a.data()[i])
-                 : reduce_lt(a.data()[i], a.data()[idx]))
-            idx = i;
-    return static_cast<R>(idx + 1);
+         std::enable_if_t<is_scalar_mask<M>::value
+                          && !_is_arr_type<std::decay_t<A>>::value, int> = 0>
+inline R minloc(const A& a, int dim, M m) {
+    return minloc<R>(a, dim, m, false);
+}
+
+template<typename R = f2c_i4, typename A, typename M,
+         typename = array_like_rank1<A>, typename = mask_like<M>,
+         std::enable_if_t<!_is_arr_type<std::decay_t<A>>::value, int> = 0>
+inline R maxloc(const A& a, int dim, const M& m) {
+    return maxloc<R>(a, dim, m, false);
+}
+template<typename R = f2c_i4, typename A, typename M,
+         typename = array_like_rank1<A>, typename = mask_like<M>,
+         std::enable_if_t<!_is_arr_type<std::decay_t<A>>::value, int> = 0>
+inline R minloc(const A& a, int dim, const M& m) {
+    return minloc<R>(a, dim, m, false);
 }
 
 // ── MAXLOC / MINLOC with DIM ABSENT: the SUBSCRIPT VECTOR ═══════

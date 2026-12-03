@@ -217,7 +217,14 @@ inline constexpr bool is_ac_array_value_v =
 // array_intrinsics_v2.h is always visible at instantiation (common.h
 // includes fortran_descriptor.h before array_intrinsics.h, and generated
 // code includes common.h).
-template <typename T, int N> arr<T, N> abs(const arr<T, N>&);
+#ifndef F2C_ABS_RESULT_DEFINED
+#define F2C_ABS_RESULT_DEFINED
+template<typename T> struct _abs_result { using type = T; };
+template<> struct _abs_result<f2c_c8> { using type = f2c_r4; };
+template<> struct _abs_result<f2c_c16> { using type = f2c_r8; };
+#endif
+
+template <typename T, int N> arr<typename _abs_result<T>::type, N> abs(const arr<T, N>&);
 // Same forward, for the MASKL/MASKR mirrors below (identical reason).
 template <typename T, int N> arr<T, N> maskl(const arr<T, N>&);
 template <typename T, int N> arr<T, N> maskr(const arr<T, N>&);
@@ -773,6 +780,11 @@ public:
 #endif
         return d;
     }
+    static fortran_array from_strides(const T* elems, const ptrdiff_t (&extents)[Rank],
+                                      const ptrdiff_t (&lbs)[Rank],
+                                      const ptrdiff_t (&steps)[Rank]) {
+        return from_strides(const_cast<T*>(elems), extents, lbs, steps);
+    }
 
     // A runtime-length CHARACTER marker needs its byte span and strides
     // derived from the same element length, including for strided views.
@@ -786,6 +798,11 @@ public:
             d.dim[k].stride_bytes = steps[k] * static_cast<ptrdiff_t>(elem_len);
 #endif
         return d;
+    }
+    static fortran_array from_strides(const T* elems, const ptrdiff_t (&extents)[Rank],
+                                      const ptrdiff_t (&lbs)[Rank],
+                                      const ptrdiff_t (&steps)[Rank], size_t elem_len) {
+        return from_strides(const_cast<T*>(elems), extents, lbs, steps, elem_len);
     }
 
     // a CHARACTER array, whose element length is not a compile-time property
@@ -2247,6 +2264,11 @@ public:
         range rs[1] = {r};
         return slice_view<1>(this, rs);
     }
+    template <int M = Rank, std::enable_if_t<M == 1 || M == 0, int> = 0>
+    slice_view<1> slice(range r) const {
+        range rs[1] = {r};
+        return slice_view<1>(const_cast<fortran_array*>(this), rs);
+    }
 
     // The STEPPED spelling of the same section — ``a(2:1:-1)``.  The
     // lowering picks between the two by ``is_one_literal(step)``: a unit step
@@ -2272,6 +2294,13 @@ public:
     slice_view<sizeof...(R)> slice(R... rs) {
         range rs_arr[sizeof...(R)] = {rs...};
         return slice_view<sizeof...(R)>(this, rs_arr);
+    }
+    template<typename... R,
+             std::enable_if_t<(sizeof...(R) >= 1) && (Rank == 0 || sizeof...(R) <= Rank)
+                 && (std::is_same_v<std::decay_t<R>, range> && ...), int> = 0>
+    slice_view<sizeof...(R)> slice(R... rs) const {
+        range rs_arr[sizeof...(R)] = {rs...};
+        return slice_view<sizeof...(R)>(const_cast<fortran_array*>(this), rs_arr);
     }
 
     // ── Mixed scalar+range slice (rank reduction): one variadic template ──
@@ -2307,12 +2336,22 @@ public:
 
     template<typename... Args,
              std::enable_if_t<(sizeof...(Args) >= 2) && (Rank == 0 || sizeof...(Args) == Rank)
-                 && ((std::is_same_v<std::decay_t<Args>, range>
+                 && ((is_section_tag_v<std::decay_t<Args>>
                       || std::is_convertible_v<std::decay_t<Args>, int>) && ...)
-                 && (std::is_same_v<std::decay_t<Args>, range> || ...)
+                 && (is_section_tag_v<std::decay_t<Args>> || ...)
                  && (!std::is_same_v<std::decay_t<Args>, range> || ...), int> = 0>
     auto slice(Args... args) -> slice_view<_slice_range_count<Args...>> {
         return _slice_desc_impl(std::index_sequence_for<Args...>{}, args...);
+    }
+    template<typename... Args,
+             std::enable_if_t<(sizeof...(Args) >= 2) && (Rank == 0 || sizeof...(Args) == Rank)
+                 && ((is_section_tag_v<std::decay_t<Args>>
+                      || std::is_convertible_v<std::decay_t<Args>, int>) && ...)
+                 && (is_section_tag_v<std::decay_t<Args>> || ...)
+                 && (!std::is_same_v<std::decay_t<Args>, range> || ...), int> = 0>
+    auto slice(Args... args) const -> slice_view<_slice_range_count<Args...>> {
+        return const_cast<fortran_array*>(this)->_slice_desc_impl(
+            std::index_sequence_for<Args...>{}, args...);
     }
 
     // ── Fortran section notation on the descriptor too ───────────────
@@ -2397,28 +2436,51 @@ public:
     template<int _R = Rank, std::enable_if_t<_R == 1 || _R == 0, int> = 0>   \
     auto operator()(T1 x1) {\
         return this->slice(_sec_arg(0, x1));                              \
+    }                                                                        \
+    template<int _R = Rank, std::enable_if_t<_R == 1 || _R == 0, int> = 0>   \
+    auto operator()(T1 x1) const {\
+        return const_cast<fortran_array*>(this)->slice(_sec_arg(0, x1));  \
     }
 #define F2C_DESC_SEC_OP2(T1, T2)                                            \
     template<int _R = Rank, std::enable_if_t<_R == 2 || _R == 0, int> = 0>   \
     auto operator()(T1 x1, T2 x2) {\
         return this->slice(_sec_arg(0, x1), _sec_arg(1, x2));             \
+    }                                                                        \
+    template<int _R = Rank, std::enable_if_t<_R == 2 || _R == 0, int> = 0>   \
+    auto operator()(T1 x1, T2 x2) const {\
+        return const_cast<fortran_array*>(this)->slice(_sec_arg(0, x1), _sec_arg(1, x2)); \
     }
 #define F2C_DESC_SEC_OP2_RU(T1)                                             \
     template<typename U2, int _R = Rank,                                    \
              std::enable_if_t<(_R == 2 || _R == 0) && _is_desc_sec_nb_v<U2>, int> = 0> \
     auto operator()(T1 x1, U2 x2) {\
         return this->slice(_sec_arg(0, x1), _sec_arg(1, x2));             \
+    }                                                                        \
+    template<typename U2, int _R = Rank,                                    \
+             std::enable_if_t<(_R == 2 || _R == 0) && _is_desc_sec_nb_v<U2>, int> = 0> \
+    auto operator()(T1 x1, U2 x2) const {\
+        return const_cast<fortran_array*>(this)->slice(_sec_arg(0, x1), _sec_arg(1, x2)); \
     }
 #define F2C_DESC_SEC_OP2_UR(T2)                                             \
     template<typename U1, int _R = Rank,                                    \
              std::enable_if_t<(_R == 2 || _R == 0) && _is_desc_sec_nb_v<U1>, int> = 0> \
     auto operator()(U1 x1, T2 x2) {\
         return this->slice(_sec_arg(0, x1), _sec_arg(1, x2));             \
+    }                                                                        \
+    template<typename U1, int _R = Rank,                                    \
+             std::enable_if_t<(_R == 2 || _R == 0) && _is_desc_sec_nb_v<U1>, int> = 0> \
+    auto operator()(U1 x1, T2 x2) const {\
+        return const_cast<fortran_array*>(this)->slice(_sec_arg(0, x1), _sec_arg(1, x2)); \
     }
 #define F2C_DESC_SEC_OP3(T1, T2, T3)                                        \
     template<int _R = Rank, std::enable_if_t<_R == 3 || _R == 0, int> = 0>   \
     auto operator()(T1 x1, T2 x2, T3 x3) {\
         return this->slice(_sec_arg(0, x1), _sec_arg(1, x2),              \
+                           _sec_arg(2, x3));                              \
+    }                                                                        \
+    template<int _R = Rank, std::enable_if_t<_R == 3 || _R == 0, int> = 0>   \
+    auto operator()(T1 x1, T2 x2, T3 x3) const {\
+        return const_cast<fortran_array*>(this)->slice(_sec_arg(0, x1), _sec_arg(1, x2), \
                            _sec_arg(2, x3));                              \
     }
 #define F2C_DESC_SEC_OP3_RRU(T1, T2)                                        \
@@ -2426,41 +2488,76 @@ public:
              std::enable_if_t<(_R == 3 || _R == 0) && _is_desc_sec_nb_v<U3>, int> = 0> \
     auto operator()(T1 x1, T2 x2, U3 x3) {\
         return this->slice(_sec_arg(0, x1), _sec_arg(1, x2), _sec_arg(2, x3)); \
+    }                                                                        \
+    template<typename U3, int _R = Rank,                                    \
+             std::enable_if_t<(_R == 3 || _R == 0) && _is_desc_sec_nb_v<U3>, int> = 0> \
+    auto operator()(T1 x1, T2 x2, U3 x3) const {\
+        return const_cast<fortran_array*>(this)->slice(_sec_arg(0, x1), _sec_arg(1, x2), _sec_arg(2, x3)); \
     }
 #define F2C_DESC_SEC_OP3_RUR(T1, T3)                                        \
     template<typename U2, int _R = Rank,                                    \
              std::enable_if_t<(_R == 3 || _R == 0) && _is_desc_sec_nb_v<U2>, int> = 0> \
     auto operator()(T1 x1, U2 x2, T3 x3) {\
         return this->slice(_sec_arg(0, x1), _sec_arg(1, x2), _sec_arg(2, x3)); \
+    }                                                                        \
+    template<typename U2, int _R = Rank,                                    \
+             std::enable_if_t<(_R == 3 || _R == 0) && _is_desc_sec_nb_v<U2>, int> = 0> \
+    auto operator()(T1 x1, U2 x2, T3 x3) const {\
+        return const_cast<fortran_array*>(this)->slice(_sec_arg(0, x1), _sec_arg(1, x2), _sec_arg(2, x3)); \
     }
 #define F2C_DESC_SEC_OP3_URR(T2, T3)                                        \
     template<typename U1, int _R = Rank,                                    \
              std::enable_if_t<(_R == 3 || _R == 0) && _is_desc_sec_nb_v<U1>, int> = 0> \
     auto operator()(U1 x1, T2 x2, T3 x3) {\
         return this->slice(_sec_arg(0, x1), _sec_arg(1, x2), _sec_arg(2, x3)); \
+    }                                                                        \
+    template<typename U1, int _R = Rank,                                    \
+             std::enable_if_t<(_R == 3 || _R == 0) && _is_desc_sec_nb_v<U1>, int> = 0> \
+    auto operator()(U1 x1, T2 x2, T3 x3) const {\
+        return const_cast<fortran_array*>(this)->slice(_sec_arg(0, x1), _sec_arg(1, x2), _sec_arg(2, x3)); \
     }
 #define F2C_DESC_SEC_OP3_RUU(T1)                                            \
     template<typename U2, typename U3, int _R = Rank,                       \
              std::enable_if_t<(_R == 3 || _R == 0) && _is_desc_sec_nb_v<U2> && _is_desc_sec_nb_v<U3>, int> = 0> \
     auto operator()(T1 x1, U2 x2, U3 x3) {\
         return this->slice(_sec_arg(0, x1), _sec_arg(1, x2), _sec_arg(2, x3)); \
+    }                                                                        \
+    template<typename U2, typename U3, int _R = Rank,                       \
+             std::enable_if_t<(_R == 3 || _R == 0) && _is_desc_sec_nb_v<U2> && _is_desc_sec_nb_v<U3>, int> = 0> \
+    auto operator()(T1 x1, U2 x2, U3 x3) const {\
+        return const_cast<fortran_array*>(this)->slice(_sec_arg(0, x1), _sec_arg(1, x2), _sec_arg(2, x3)); \
     }
 #define F2C_DESC_SEC_OP3_URU(T2)                                            \
     template<typename U1, typename U3, int _R = Rank,                       \
              std::enable_if_t<(_R == 3 || _R == 0) && _is_desc_sec_nb_v<U1> && _is_desc_sec_nb_v<U3>, int> = 0> \
     auto operator()(U1 x1, T2 x2, U3 x3) {\
         return this->slice(_sec_arg(0, x1), _sec_arg(1, x2), _sec_arg(2, x3)); \
+    }                                                                        \
+    template<typename U1, typename U3, int _R = Rank,                       \
+             std::enable_if_t<(_R == 3 || _R == 0) && _is_desc_sec_nb_v<U1> && _is_desc_sec_nb_v<U3>, int> = 0> \
+    auto operator()(U1 x1, T2 x2, U3 x3) const {\
+        return const_cast<fortran_array*>(this)->slice(_sec_arg(0, x1), _sec_arg(1, x2), _sec_arg(2, x3)); \
     }
 #define F2C_DESC_SEC_OP3_UUR(T3)                                            \
     template<typename U1, typename U2, int _R = Rank,                       \
              std::enable_if_t<(_R == 3 || _R == 0) && _is_desc_sec_nb_v<U1> && _is_desc_sec_nb_v<U2>, int> = 0> \
     auto operator()(U1 x1, U2 x2, T3 x3) {\
         return this->slice(_sec_arg(0, x1), _sec_arg(1, x2), _sec_arg(2, x3)); \
+    }                                                                        \
+    template<typename U1, typename U2, int _R = Rank,                       \
+             std::enable_if_t<(_R == 3 || _R == 0) && _is_desc_sec_nb_v<U1> && _is_desc_sec_nb_v<U2>, int> = 0> \
+    auto operator()(U1 x1, U2 x2, T3 x3) const {\
+        return const_cast<fortran_array*>(this)->slice(_sec_arg(0, x1), _sec_arg(1, x2), _sec_arg(2, x3)); \
     }
 #define F2C_DESC_SEC_OP4(T1, T2, T3, T4)                                    \
     template<int _R = Rank, std::enable_if_t<_R == 4 || _R == 0, int> = 0>   \
     auto operator()(T1 x1, T2 x2, T3 x3, T4 x4) {\
         return this->slice(_sec_arg(0, x1), _sec_arg(1, x2),              \
+                           _sec_arg(2, x3), _sec_arg(3, x4));             \
+    }                                                                        \
+    template<int _R = Rank, std::enable_if_t<_R == 4 || _R == 0, int> = 0>   \
+    auto operator()(T1 x1, T2 x2, T3 x3, T4 x4) const {\
+        return const_cast<fortran_array*>(this)->slice(_sec_arg(0, x1), _sec_arg(1, x2), \
                            _sec_arg(2, x3), _sec_arg(3, x4));             \
     }
 #define F2C_DESC_SEC_OP4_3R(T1, T2, T3, T4)                                 \
@@ -2469,12 +2566,24 @@ public:
     auto operator()(T1 x1, T2 x2, T3 x3, T4 x4) {\
         return this->slice(_sec_arg(0, x1), _sec_arg(1, x2),              \
                            _sec_arg(2, x3), _sec_arg(3, x4));             \
+    }                                                                        \
+    template<typename U, int _R = Rank,                                     \
+             std::enable_if_t<(_R == 4 || _R == 0) && _is_desc_sec_nb_v<U>, int> = 0> \
+    auto operator()(T1 x1, T2 x2, T3 x3, T4 x4) const {\
+        return const_cast<fortran_array*>(this)->slice(_sec_arg(0, x1), _sec_arg(1, x2), \
+                           _sec_arg(2, x3), _sec_arg(3, x4));             \
     }
 #define F2C_DESC_SEC_OP4_2R(T1, T2, T3, T4)                                 \
     template<typename U1, typename U2, int _R = Rank,                       \
              std::enable_if_t<(_R == 4 || _R == 0) && _is_desc_sec_nb_v<U1> && _is_desc_sec_nb_v<U2>, int> = 0> \
     auto operator()(T1 x1, T2 x2, T3 x3, T4 x4) {\
         return this->slice(_sec_arg(0, x1), _sec_arg(1, x2),              \
+                           _sec_arg(2, x3), _sec_arg(3, x4));             \
+    }                                                                        \
+    template<typename U1, typename U2, int _R = Rank,                       \
+             std::enable_if_t<(_R == 4 || _R == 0) && _is_desc_sec_nb_v<U1> && _is_desc_sec_nb_v<U2>, int> = 0> \
+    auto operator()(T1 x1, T2 x2, T3 x3, T4 x4) const {\
+        return const_cast<fortran_array*>(this)->slice(_sec_arg(0, x1), _sec_arg(1, x2), \
                            _sec_arg(2, x3), _sec_arg(3, x4));             \
     }
 #define F2C_DESC_SEC_OP4_1R(T1, T2, T3, T4)                                 \
@@ -2483,11 +2592,23 @@ public:
     auto operator()(T1 x1, T2 x2, T3 x3, T4 x4) {\
         return this->slice(_sec_arg(0, x1), _sec_arg(1, x2),              \
                            _sec_arg(2, x3), _sec_arg(3, x4));             \
+    }                                                                        \
+    template<typename U1, typename U2, typename U3, int _R = Rank,          \
+             std::enable_if_t<(_R == 4 || _R == 0) && _is_desc_sec_nb_v<U1> && _is_desc_sec_nb_v<U2> && _is_desc_sec_nb_v<U3>, int> = 0> \
+    auto operator()(T1 x1, T2 x2, T3 x3, T4 x4) const {\
+        return const_cast<fortran_array*>(this)->slice(_sec_arg(0, x1), _sec_arg(1, x2), \
+                           _sec_arg(2, x3), _sec_arg(3, x4));             \
     }
 #define F2C_DESC_SEC_OP5(T1, T2, T3, T4, T5)                                \
     template<int _R = Rank, std::enable_if_t<_R == 5 || _R == 0, int> = 0>   \
     auto operator()(T1 x1, T2 x2, T3 x3, T4 x4, T5 x5) {\
         return this->slice(_sec_arg(0, x1), _sec_arg(1, x2),              \
+                           _sec_arg(2, x3), _sec_arg(3, x4),              \
+                           _sec_arg(4, x5));                              \
+    }                                                                        \
+    template<int _R = Rank, std::enable_if_t<_R == 5 || _R == 0, int> = 0>   \
+    auto operator()(T1 x1, T2 x2, T3 x3, T4 x4, T5 x5) const {\
+        return const_cast<fortran_array*>(this)->slice(_sec_arg(0, x1), _sec_arg(1, x2), \
                            _sec_arg(2, x3), _sec_arg(3, x4),              \
                            _sec_arg(4, x5));                              \
     }
@@ -2497,12 +2618,24 @@ public:
     auto operator()(T1 x1, T2 x2, T3 x3, T4 x4, T5 x5) {\
         return this->slice(_sec_arg(0, x1), _sec_arg(1, x2),              \
                            _sec_arg(2, x3), _sec_arg(3, x4), _sec_arg(4, x5)); \
+    }                                                                        \
+    template<typename U, int _R = Rank,                                     \
+             std::enable_if_t<(_R == 5 || _R == 0) && _is_desc_sec_nb_v<U>, int> = 0> \
+    auto operator()(T1 x1, T2 x2, T3 x3, T4 x4, T5 x5) const {\
+        return const_cast<fortran_array*>(this)->slice(_sec_arg(0, x1), _sec_arg(1, x2), \
+                           _sec_arg(2, x3), _sec_arg(3, x4), _sec_arg(4, x5)); \
     }
 #define F2C_DESC_SEC_OP5_3R(T1, T2, T3, T4, T5)                             \
     template<typename U1, typename U2, int _R = Rank,                       \
              std::enable_if_t<(_R == 5 || _R == 0) && _is_desc_sec_nb_v<U1> && _is_desc_sec_nb_v<U2>, int> = 0> \
     auto operator()(T1 x1, T2 x2, T3 x3, T4 x4, T5 x5) {\
         return this->slice(_sec_arg(0, x1), _sec_arg(1, x2),              \
+                           _sec_arg(2, x3), _sec_arg(3, x4), _sec_arg(4, x5)); \
+    }                                                                        \
+    template<typename U1, typename U2, int _R = Rank,                       \
+             std::enable_if_t<(_R == 5 || _R == 0) && _is_desc_sec_nb_v<U1> && _is_desc_sec_nb_v<U2>, int> = 0> \
+    auto operator()(T1 x1, T2 x2, T3 x3, T4 x4, T5 x5) const {\
+        return const_cast<fortran_array*>(this)->slice(_sec_arg(0, x1), _sec_arg(1, x2), \
                            _sec_arg(2, x3), _sec_arg(3, x4), _sec_arg(4, x5)); \
     }
 #define F2C_DESC_SEC_OP5_2R(T1, T2, T3, T4, T5)                             \
@@ -2511,12 +2644,24 @@ public:
     auto operator()(T1 x1, T2 x2, T3 x3, T4 x4, T5 x5) {\
         return this->slice(_sec_arg(0, x1), _sec_arg(1, x2),              \
                            _sec_arg(2, x3), _sec_arg(3, x4), _sec_arg(4, x5)); \
+    }                                                                        \
+    template<typename U1, typename U2, typename U3, int _R = Rank,          \
+             std::enable_if_t<(_R == 5 || _R == 0) && _is_desc_sec_nb_v<U1> && _is_desc_sec_nb_v<U2> && _is_desc_sec_nb_v<U3>, int> = 0> \
+    auto operator()(T1 x1, T2 x2, T3 x3, T4 x4, T5 x5) const {\
+        return const_cast<fortran_array*>(this)->slice(_sec_arg(0, x1), _sec_arg(1, x2), \
+                           _sec_arg(2, x3), _sec_arg(3, x4), _sec_arg(4, x5)); \
     }
 #define F2C_DESC_SEC_OP5_1R(T1, T2, T3, T4, T5)                             \
     template<typename U1, typename U2, typename U3, typename U4, int _R = Rank, \
              std::enable_if_t<(_R == 5 || _R == 0) && _is_desc_sec_nb_v<U1> && _is_desc_sec_nb_v<U2> && _is_desc_sec_nb_v<U3> && _is_desc_sec_nb_v<U4>, int> = 0> \
     auto operator()(T1 x1, T2 x2, T3 x3, T4 x4, T5 x5) {\
         return this->slice(_sec_arg(0, x1), _sec_arg(1, x2),              \
+                           _sec_arg(2, x3), _sec_arg(3, x4), _sec_arg(4, x5)); \
+    }                                                                        \
+    template<typename U1, typename U2, typename U3, typename U4, int _R = Rank, \
+             std::enable_if_t<(_R == 5 || _R == 0) && _is_desc_sec_nb_v<U1> && _is_desc_sec_nb_v<U2> && _is_desc_sec_nb_v<U3> && _is_desc_sec_nb_v<U4>, int> = 0> \
+    auto operator()(T1 x1, T2 x2, T3 x3, T4 x4, T5 x5) const {\
+        return const_cast<fortran_array*>(this)->slice(_sec_arg(0, x1), _sec_arg(1, x2), \
                            _sec_arg(2, x3), _sec_arg(3, x4), _sec_arg(4, x5)); \
     }
 
@@ -2601,6 +2746,17 @@ public:
                                 && (is_section_tag_v<std::decay_t<Ts>> || ...),
                             slice_view<_slice_range_count<Ts...>>> {
         return _slice_desc_impl(std::index_sequence_for<Ts...>{}, args...);
+    }
+    template<typename... Ts>
+    auto operator()(Ts... args) const
+        -> std::enable_if_t<(Rank == 0 || static_cast<int>(sizeof...(Ts)) == Rank)
+                                && ((std::is_convertible_v<std::decay_t<Ts>, int>
+                                     || is_section_tag_v<std::decay_t<Ts>>)
+                                    && ...)
+                                && (is_section_tag_v<std::decay_t<Ts>> || ...),
+                            slice_view<_slice_range_count<Ts...>>> {
+        return const_cast<fortran_array*>(this)->_slice_desc_impl(
+            std::index_sequence_for<Ts...>{}, args...);
     }
 
     template<typename... Args, size_t... Is>
@@ -3612,6 +3768,10 @@ inline void ptr_array_bind_section(ptr_array<typename SV::value_type>& p,
 // the element-wise products: identical Fortran semantics.  SFINAE-bound to
 // types exposing value_type + to_arr() (i.e. slice_view), so the arr overload
 // stays unambiguous.
+inline f2c_c8 _desc_dot_lhs(f2c_c8 v) { return {v.r, -v.i}; }
+inline f2c_c16 _desc_dot_lhs(f2c_c16 v) { return {v.r, -v.i}; }
+template <typename T> inline T _desc_dot_lhs(T v) { return v; }
+
 template <typename SV>
 inline typename SV::value_type dot_product(const SV& a, const SV& b) {
     using T = typename SV::value_type;
@@ -3630,7 +3790,7 @@ inline typename SV::value_type dot_product(const SV& a, const SV& b) {
         return T(0);
     } else {
         T s = 0;
-        for (int i = 0; i < n; ++i) s += av.data()[i] * bv.data()[i];
+        for (int i = 0; i < n; ++i) s += _desc_dot_lhs(av.data()[i]) * bv.data()[i];
         return s;
     }
 }
@@ -3800,9 +3960,16 @@ inline T dot_product(const fortran_array<T, Rank>& a,
     const T* x = a.base();
     const T* y = b.base();
     const ptrdiff_t n = a.size() < b.size() ? a.size() : b.size();
-    T s = T(0);
-    for (ptrdiff_t i = 0; i < n; ++i) s += x[i] * y[i];
-    return s;
+    if constexpr (is_logical_elem<T>::value) {
+        for (ptrdiff_t i = 0; i < n; ++i)
+            if (static_cast<bool>(x[i]) && static_cast<bool>(y[i]))
+                return T(F2C_LOGICAL_TRUE_4);
+        return T(0);
+    } else {
+        T s = T(0);
+        for (ptrdiff_t i = 0; i < n; ++i) s += _desc_dot_lhs(x[i]) * y[i];
+        return s;
+    }
 }
 
 // ── An implied-DO as an ARRAY VALUE ─────────────────────────────
@@ -4148,7 +4315,7 @@ inline arr<T, Rank> operator-(const fortran_array<T, Rank>& a) {
 // with the dependent ``to_arr()`` result, resolved at instantiation when
 // array_intrinsics_v2.h (included later by common.h) is fully visible.
 template<typename T, int Rank>
-inline arr<T, Rank> abs(const fortran_array<T, Rank>& a) {
+inline auto abs(const fortran_array<T, Rank>& a) {
     return f2c::abs(a.to_arr());
 }
 

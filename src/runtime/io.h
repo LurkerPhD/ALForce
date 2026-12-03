@@ -403,6 +403,7 @@ struct open_builder {
     }
 
     open_builder& status(const char* s) { status_ = s ? s : "";   return *this; }
+    open_builder& status(const std::string& s) { status_ = s; return *this; }
 
     // Overload for fstring<N> — Fortran space-padded strings are not
     // NUL-terminated; STATUS= values are compared with trailing blanks
@@ -1804,6 +1805,7 @@ struct read_builder {
     // destroyed std::string.
     std::string _owned_src;
     bool _src_owned = false;
+    char* _fmem_buf = nullptr;
     // A pending ``r*c`` / ``r*`` repeat from the list-directed input
     // (F2018 13.10.3.2).  It lives on the READER rather than on one item's
     // parse because the count spans ITEMS: ``read(u,*) a, b`` over
@@ -2109,12 +2111,13 @@ struct read_builder {
             // token scanner, which reads from a STREAM — and `_src` is a
             // buffer.  Falling into the `_src` mode left `fp` null and the
             // scanner dereferenced it (measured: gap_dg_arrayio_10's
-            // `read(arraydata,*) tmp` SIGSEGV).  A memory stream over the
-            // SAME owned buffer is the same object the formatted path reads,
-            // with a FILE* the scanner can consume; `_owned_src` keeps it
-            // alive for the builder's lifetime.
-            fp = fmemopen(const_cast<char*>(_owned_src.data()),
-                          _owned_src.size(), "r");
+            // `read(arraydata,*) tmp` SIGSEGV).  Allocate a heap buffer for
+            // fmemopen so moving read_builder never invalidates an SSO buffer.
+            size_t n = _owned_src.size();
+            _fmem_buf = new char[n > 0 ? n : 1];
+            if (n > 0) std::memcpy(_fmem_buf, _owned_src.data(), n);
+            else _fmem_buf[0] = '\0';
+            fp = fmemopen(_fmem_buf, n, "r");
             owns_fp = fp != nullptr;
             return;
         }
@@ -2172,7 +2175,9 @@ struct read_builder {
           _cached_rfmt(other._cached_rfmt),
           _src(other._src), _src_len(other._src_len), _src_pos(other._src_pos),
           _owned_src(std::move(other._owned_src)),
-          _src_owned(other._src_owned) {
+          _src_owned(other._src_owned),
+          _fmem_buf(other._fmem_buf) {
+        other._fmem_buf = nullptr;
         if (_src_owned) { _src = _owned_src.data(); _src_len = _owned_src.size(); }
         std::memcpy(_record_buf, other._record_buf, sizeof(_record_buf));
         r_specs = std::move(other.r_specs);
@@ -2199,6 +2204,7 @@ struct read_builder {
     read_builder& operator=(read_builder&& other) noexcept {
         if (this != &other) {
             if (owns_fp && fp) fclose(fp);
+            if (_fmem_buf) { delete[] _fmem_buf; _fmem_buf = nullptr; }
             fp = other.fp; owns_fp = other.owns_fp; fmt = other.fmt;
             is_unformatted = other.is_unformatted;
             end_label = other.end_label; err_label = other.err_label;
@@ -2245,6 +2251,8 @@ struct read_builder {
             other._cached_rfmt = nullptr;
             _owned_src = std::move(other._owned_src);
             _src_owned = other._src_owned;
+            _fmem_buf = other._fmem_buf;
+            other._fmem_buf = nullptr;
             if (_src_owned) { _src = _owned_src.data(); _src_len = _owned_src.size(); }
             std::memcpy(_record_buf, other._record_buf, sizeof(_record_buf));
             r_specs = std::move(other.r_specs);
@@ -2997,13 +3005,15 @@ struct read_builder {
             units().set_adopted_read_offset(unit_num, _pread_base);
         } else {
             long _cur = ftell(fp);
-            if (_cur >= 0 && _unformatted_rec_data_size > 0) {
-                long _consumed = _cur - _unformatted_rec_start_pos;
-                if (_consumed < _unformatted_rec_data_size) {
-                    // Under-consumed: skip remaining bytes of the record
-                    fseeko(fp, _unformatted_rec_start_pos + _unformatted_rec_data_size, SEEK_SET);
+            if (_cur >= 0 && _unformatted_rec_data_size >= 0 && !end_of_file) {
+                if (_unformatted_rec_data_size > 0) {
+                    long _consumed = _cur - _unformatted_rec_start_pos;
+                    if (_consumed < _unformatted_rec_data_size) {
+                        // Under-consumed: skip remaining bytes of the record
+                        fseeko(fp, _unformatted_rec_start_pos + _unformatted_rec_data_size, SEEK_SET);
+                    }
                 }
-                // Read and verify end marker
+                // Read and verify end marker (even for 0-byte records)
                 int32_t _end_marker = 0;
                 auto _ = fread(&_end_marker, sizeof(int32_t), 1, fp);
                 // _end_marker should equal _unformatted_rec_data_size; ignore mismatch silently
@@ -4435,6 +4445,7 @@ struct read_builder {
     ~read_builder() {
         _finish_nonadv();
         _finish_body();
+        if (_fmem_buf) { delete[] _fmem_buf; _fmem_buf = nullptr; }
     }
 
     void _finish_body() {
@@ -4788,7 +4799,8 @@ struct read_builder {
                 // _gfortran_flush_i4 discards read-ahead).
                 if (_read_end >= 0) units().sync_read_position_to_fortran(unit_num, _read_end);
             }
-            if (owns_fp) fclose(fp);
+            if (owns_fp) { fclose(fp); fp = nullptr; }
+            if (_fmem_buf) { delete[] _fmem_buf; _fmem_buf = nullptr; }
         } else {
             // Unopened unit: use compiler-specific iostat codes
             // ifort: 37 (direct access) / 29 (sequential);
@@ -5078,11 +5090,18 @@ inline read_builder sscanf_array(const Target& buf, const fstring_view& fmt) {
 // Read from internal file - std::string overload (for substrings)
 inline read_builder sscanf(const std::string& buf, const char* fmt = nullptr) {
     if (fmt) {
-        // Fast path: formatted internal read straight from the source buffer.
-        return read_builder(buf.data(), buf.size(), fmt);
+        // Owning path: `buf` may be a temporary std::string (e.g. substring)
+        // destroyed before the read_builder executes its items.
+        return read_builder(std::string(buf), fmt);
     }
-    FILE* fp = fmemopen((void*)buf.data(), buf.size(), "r");
-    read_builder r(fp); r.owns_fp = true;
+    size_t n = buf.size();
+    char* copy = new char[n > 0 ? n : 1];
+    if (n > 0) std::memcpy(copy, buf.data(), n);
+    else copy[0] = '\0';
+    FILE* fp = fmemopen(copy, n, "r");
+    read_builder r(fp);
+    r.owns_fp = (fp != nullptr);
+    r._fmem_buf = copy;
     return r;
 }
 
@@ -5767,6 +5786,9 @@ struct inquire_file_builder {
 
 inline inquire_file_builder inquire_file(const char* filename) {
     return inquire_file_builder(filename);
+}
+inline inquire_file_builder inquire_file(const std::string& filename) {
+    return inquire_file_builder(filename.c_str());
 }
 
 inline inquire_file_builder inquire_file(const fstring_view& filename) {

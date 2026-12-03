@@ -29,7 +29,7 @@ from src.cpp_ir.nodes import (
 )
 from src.cpp_ir.validation import validate_translation_unit
 from src.hir.bound_program import BoundProgram
-from src.hir.guards import GuardArena, GuardID
+from src.hir.guards import GuardArena, GuardID, Proof
 from src.hir.semantic_builder import is_assignment_shaped_data_stmt, source_scalar_str, source_single_field
 from src.hir.semantic_values import DerivedTypeExpr, EntityID, EntityKind, FileID, IntrinsicCategory, IntrinsicTypeExpr, NodeID, OperationID, ReferenceID, Role, ScalarConstValue, ScopeID, ScopeKind, StorageKind
 from src.hir.semantic_plans import CallPlan, Initializer, LinkageKind, NoShape, ShapeSpec, StaticByteExtent, StorageLifetime, StoragePlan, TypeLayout
@@ -1050,20 +1050,26 @@ def lower_bound_program(
             if def_eid.scope.kind is ScopeKind.MODULE:
                 owner_node = program.node(def_eid.scope.owner_node)
                 mod_name_str = source_scalar_str(owner_node.syntax.source, "name", "").lower()
+            eff_ly_guard = ly.size.domain
             cpp_members: list[CppStructMember] = []
             for m_gv in ly.members:
-                comp = guarded_case_value_or_none(m_gv, ly.guard)
+                if not any(
+                    arena.satisfiable(arena.and_(mc.guard, eff_ly_guard)) is not Proof.NO
+                    for mc in m_gv.cases
+                ):
+                    continue
+                comp = guarded_case_value_or_none(m_gv, eff_ly_guard)
                 if comp is None:
                     continue
                 comp_name = source_scalar_str(
                     program.node(comp.entity.declaration_node).syntax.source, "name"
                 ).strip().lower()
-                comp_t = guarded_case_value_or_none(comp.type, ly.guard)
+                comp_t = guarded_case_value_or_none(comp.type, eff_ly_guard)
                 if comp_t is None:
                     continue
                 comp_decls = program.entity(comp.entity).declarations
-                comp_role = guarded_case_value_or_none(comp_decls[0].role, ly.guard) if comp_decls else None
-                comp_shape = guarded_case_value_or_none(comp.shape, ly.guard) or NoShape()
+                comp_role = guarded_case_value_or_none(comp_decls[0].role, eff_ly_guard) if comp_decls else None
+                comp_shape = guarded_case_value_or_none(comp.shape, eff_ly_guard) or NoShape()
                 m_cpp_type = decl_cpp_type(
                     comp_t, comp_shape, comp_role, int_width, real_width, program=program
                 )
@@ -1074,7 +1080,7 @@ def lower_bound_program(
                 is_comp_proc_ptr = bool(is_comp_ptr and comp_role and comp_role.entity_kind is EntityKind.PROCEDURE)
                 if is_comp_proc_ptr:
                     if comp_decls and comp_decls[0].initializer.cases:
-                        init_val = guarded_case_value_or_none(comp_decls[0].initializer, ly.guard)
+                        init_val = guarded_case_value_or_none(comp_decls[0].initializer, eff_ly_guard)
                         if isinstance(init_val, Initializer) and init_val.source_nodes:
                             from src.lowering.bound_stmt import lower_proc_target_expr
                             init_expr = lower_proc_target_expr(
@@ -1089,7 +1095,7 @@ def lower_bound_program(
                     and comp_decls
                     and comp_decls[0].initializer.cases
                 ):
-                    p_init_val = guarded_case_value_or_none(comp_decls[0].initializer, ly.guard)
+                    p_init_val = guarded_case_value_or_none(comp_decls[0].initializer, eff_ly_guard)
                     if isinstance(p_init_val, Initializer) and p_init_val.source_nodes:
                         ptgt_nid = p_init_val.source_nodes[0]
                         ptgt_bnode = program.node(ptgt_nid)
@@ -1099,7 +1105,7 @@ def lower_bound_program(
                             else None
                         )
                         ptgt_eid = (
-                            guarded_case_value_or_none(program.reference(ptgt_ref).targets, ly.guard)
+                            guarded_case_value_or_none(program.reference(ptgt_ref).targets, eff_ly_guard)
                             if ptgt_ref is not None
                             else None
                         )
@@ -1502,14 +1508,41 @@ def lower_bound_program(
             for fn in blk.functions
             if isinstance(fn, CppFunction) and not fn.module_name
         }
+        not_file_im_g = arena.true()
+        unknown_file_im: set[GuardID] = set()
+        if program.invalid_subdomains:
+            from src.lowering.bound_stmt import _file_input_missing_info
+
+            not_file_im_g, unknown_file_im, _ = _file_input_missing_info(
+                program, arena, file_id
+            )
+
+        def _c_decl_symbol(decl_str: str) -> str:
+            if "F2C_ABI_PROC(" in decl_str:
+                after = decl_str.split("F2C_ABI_PROC(", 1)[1]
+                return "F2C_ABI_PROC:" + after.split(")", 1)[0].strip()
+            head = decl_str.split("(", 1)[0].strip()
+            return head.rsplit(None, 1)[-1] if head else decl_str
+
+        seen_cpp_fwd_syms = {_c_decl_symbol(d) for d in tu.cpp_forward_decls}
         for operation in call_ops_by_file.get(file_id, ()):
+            op_guard = operation.guard
+            if op_guard in unknown_file_im or (
+                not_file_im_g != arena.true()
+                and arena.satisfiable(arena.and_(op_guard, not_file_im_g)) is Proof.NO
+            ):
+                continue
             declaration = build_external_contract_fwd_decl(program, operation, int_width, real_width)
+            if not declaration:
+                continue
+            sym_key = _c_decl_symbol(declaration)
             if (
-                declaration
-                and not any(f" {fn_n}(" in declaration or declaration.startswith(f"{fn_n}(") for fn_n in defined_fn_names)
+                not any(f" {fn_n}(" in declaration or declaration.startswith(f"{fn_n}(") for fn_n in defined_fn_names)
+                and sym_key not in seen_cpp_fwd_syms
                 and declaration not in tu.cpp_forward_decls
                 and declaration not in tu.forward_decls
             ):
+                seen_cpp_fwd_syms.add(sym_key)
                 tu.cpp_forward_decls.append(declaration)
         diags = validate_translation_unit(tu)
         if diags:

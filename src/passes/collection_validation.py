@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import SemanticBuilder, StageToken
-from src.hir.semantic_values import ConfigDomainStatus, InvalidSubdomainRecord
+from src.hir.semantic_values import ConfigDomainStatus, InvalidSubdomainRecord, ScopeID
 from src.passes.infrastructure import (
     DiagnosticCollector,
     Pass,
@@ -46,6 +46,20 @@ class CollectionValidationPass(Pass):
             if uc.node_id is not None
         }
         arena: GuardArena = builder.guard_arena()
+        input_missing_scopes = {
+            rec.scope_id
+            for rec in builder.invalid_subdomains()
+            if rec.status is ConfigDomainStatus.INPUT_MISSING
+        }
+
+        def _scope_has_guarded_missing_use(sc: ScopeID) -> bool:
+            cur: ScopeID | None = sc
+            while cur is not None:
+                if cur in input_missing_scopes:
+                    return True
+                cur = builder.parent_scope_of(cur) or cur.parent
+            return False
+
         for ref in builder.ref_records():
             res = builder.resolve_name_in_scope(ref.scope_id, ref.name, ref.guard)
             if arena.satisfiable(res.ambiguous_guard) is not Proof.NO:
@@ -68,7 +82,22 @@ class CollectionValidationPass(Pass):
                     )
                     is Proof.NO
                 )
-                if unresolved_sat is Proof.UNKNOWN:
+                if (
+                    ref.guard != arena.true()
+                    and _scope_has_guarded_missing_use(ref.scope_id)
+                    and arena.satisfiable(arena.not_(res.unresolved_guard)) is not Proof.NO
+                ):
+                    builder.add_invalid_subdomain(
+                        InvalidSubdomainRecord(
+                            guard=res.unresolved_guard,
+                            node_id=ref.node_id,
+                            scope_id=ref.scope_id,
+                            status=ConfigDomainStatus.INPUT_MISSING,
+                            reason=f"unbound reference '{ref.name}' under guarded missing USE provider",
+                            candidate_entities=tuple(c.entity_id for c in res.cases),
+                        )
+                    )
+                elif unresolved_sat is Proof.UNKNOWN:
                     msg = (
                         f"[{ConfigDomainStatus.PROOF_UNKNOWN.value}] "
                         f"unbound reference '{ref.name}': guard not covered "

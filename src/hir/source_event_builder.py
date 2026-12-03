@@ -798,9 +798,10 @@ class _RecursiveEventScan:
                 ))
                 append_text(line, line_number, origin)
                 if resolved is None:
-                    self.diagnostics.append(SourceEventDiagnostic(
-                        origin, "SOURCE_INCLUDE_NOT_FOUND",
-                        f"include file not found: {include_name}"))
+                    if active_guard() == self.arena.true():
+                        self.diagnostics.append(SourceEventDiagnostic(
+                            origin, "SOURCE_INCLUDE_NOT_FOUND",
+                            f"include file not found: {include_name}"))
                     continue
                 child_text = self.source_loader(resolved)
                 if child_text is None:

@@ -9,11 +9,25 @@
 namespace f2c {
 
 // ── ABS ─────────────────────────────────────────────────────────
+#ifndef F2C_ABS_RESULT_DEFINED
+#define F2C_ABS_RESULT_DEFINED
+template<typename T> struct _abs_result { using type = T; };
+template<> struct _abs_result<f2c_c8> { using type = f2c_r4; };
+template<> struct _abs_result<f2c_c16> { using type = f2c_r8; };
+#endif
+
 template<typename T, int N>
-inline arr<T, N> abs(const arr<T, N>& a) {
-    arr<T, N> r; int n = a.capacity();
+inline arr<typename _abs_result<T>::type, N> abs(const arr<T, N>& a) {
+    using R = typename _abs_result<T>::type;
+    arr<R, N> r; int n = a.capacity();
     r._data.resize(n); r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data();
-    for (int i = 0; i < n; i++) r._data.data()[i] = std::abs(a.data()[i]);
+    for (int i = 0; i < n; i++) {
+        if constexpr (std::is_same_v<T, f2c_c8> || std::is_same_v<T, f2c_c16>) {
+            r._data.data()[i] = std::hypot(a.data()[i].r, a.data()[i].i);
+        } else {
+            r._data.data()[i] = std::abs(a.data()[i]);
+        }
+    }
     return r;
 }
 template<typename V, std::enable_if_t<_is_ew_expr<std::decay_t<V>>::value, int> = 0>
@@ -103,6 +117,11 @@ aimag(const arr<T, N>& a) {
     r._data.resize(n); r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data();
     for (int i = 0; i < n; i++) r._data.data()[i] = aimag(a.data()[i]);
     return r;
+}
+template<typename A,
+         std::enable_if_t<_has_to_arr<A>::value && !_is_arr_type<std::decay_t<A>>::value, int> = 0>
+inline auto aimag(const A& a) {
+    return aimag(a.to_arr());
 }
 template<typename T, int N>
 inline arr<std::remove_cv_t<decltype(dimag(std::declval<T>()))>, N>
@@ -2014,6 +2033,17 @@ inline auto minval(const A& a) {
     }
     T m = a.data()[0]; for (int i = 1; i < (int)a.capacity(); i++) if (reduce_lt(a.data()[i], m)) m = a.data()[i]; return m;
 }
+template<typename A,
+         std::enable_if_t<_has_to_arr<A>::value
+                          && !is_array_like<std::decay_t<A>>::value
+                          && !is_abi_descriptor<std::decay_t<A>>::value, int> = 0>
+inline auto maxval(const A& a) { return maxval(a.to_arr()); }
+
+template<typename A,
+         std::enable_if_t<_has_to_arr<A>::value
+                          && !is_array_like<std::decay_t<A>>::value
+                          && !is_abi_descriptor<std::decay_t<A>>::value, int> = 0>
+inline auto minval(const A& a) { return minval(a.to_arr()); }
 
 // ── MAXVAL / MINVAL of a PACKED CHARACTER array ──────────────────
 //
@@ -2594,21 +2624,42 @@ inline typename reduce_shape<T, Rank>::type norm2(
 }
 
 // ── DOT_PRODUCT ─────────────────────────────────────────────────
+inline f2c_c8 _dot_lhs(f2c_c8 v) { return {v.r, -v.i}; }
+inline f2c_c16 _dot_lhs(f2c_c16 v) { return {v.r, -v.i}; }
+template<typename T> inline T _dot_lhs(T v) { return v; }
+
 template<typename A, typename B, typename = array_like_rank1<A>,
          typename = array_like_rank1<B>>
 inline auto dot_product(const A& a, const B& b) {
-    using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
-    if constexpr (is_logical_elem<T>::value) {
+    using TA = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
+    using TB = std::remove_cv_t<std::remove_pointer_t<decltype(b.data())>>;
+    if constexpr (is_logical_elem<TA>::value) {
         // F2018 16.9.68: LOGICAL operands reduce with .OR. of .AND. — the
         // arithmetic kernel below has no multiply for a LOGICAL.
         for (int i = 0; i < (int)a.capacity(); i++)
             if (static_cast<bool>(a.data()[i])
                     && static_cast<bool>(b.data()[i]))
-                return T(F2C_LOGICAL_TRUE_4);
-        return T(0);
+                return TA(F2C_LOGICAL_TRUE_4);
+        return TA(0);
     } else {
-        T s = T(0); for (int i = 0; i < (int)a.capacity(); i++) s += a.data()[i] * b.data()[i]; return s;
+        using T = decltype(TA(0) * TB(0));
+        T s = T(0); for (int i = 0; i < (int)a.capacity(); i++) s += _dot_lhs(a.data()[i]) * b.data()[i]; return s;
     }
+}
+
+template<typename A, typename B,
+         std::enable_if_t<
+             (!is_array_like<std::decay_t<A>>::value || !is_array_like<std::decay_t<B>>::value)
+             && (is_array_like<std::decay_t<A>>::value || _has_to_arr<A>::value)
+             && (is_array_like<std::decay_t<B>>::value || _has_to_arr<B>::value),
+             int> = 0>
+inline auto dot_product(const A& a, const B& b) {
+    if constexpr (is_array_like<std::decay_t<A>>::value)
+        return dot_product(a, b.to_arr());
+    else if constexpr (is_array_like<std::decay_t<B>>::value)
+        return dot_product(a.to_arr(), b);
+    else
+        return dot_product(a.to_arr(), b.to_arr());
 }
 
 // ── MATMUL ──────────────────────────────────────────────────────
@@ -4841,6 +4892,14 @@ inline arr<T, R> pow(const fortran_array<T, R>& a, f2c_r8 y) {
                 static_cast<f2c_r8>(a.flat_elem(i)), y));
     }
     return r;
+}
+
+template<typename A, typename S,
+         std::enable_if_t<_has_to_arr<A>::value
+                          && !_is_arr_type<std::decay_t<A>>::value
+                          && !is_abi_descriptor<std::decay_t<A>>::value, int> = 0>
+inline auto pow(const A& a, S y) {
+    return f2c::pow(a.to_arr(), y);
 }
 
 // ── RESHAPE ────────────────────────────────────────────────────

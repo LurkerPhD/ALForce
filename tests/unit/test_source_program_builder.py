@@ -2349,6 +2349,7 @@ def test_registered_parser_dynamic_syntax_fields_are_preserved():
     assert set(SOURCE_AST_DYNAMIC_FIELD_REGISTRY) == {
         SourceSyntaxClass.ASTNODE, SourceSyntaxClass.IOSTATEMENT,
         SourceSyntaxClass.LITERAL, SourceSyntaxClass.BINARYOP,
+        SourceSyntaxClass.MEMBERACCESS,
     }
 
 

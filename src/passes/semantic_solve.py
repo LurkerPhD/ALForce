@@ -239,6 +239,81 @@ class SemanticSolvePass(Pass):
         int_w = int(ctx.int_width)
         real_w = int(ctx.real_width)
 
+        input_missing_by_scope: dict[ScopeID, list[GuardID]] = {}
+        for _im_rec in builder.invalid_subdomains():
+            if _im_rec.status is ConfigDomainStatus.INPUT_MISSING:
+                input_missing_by_scope.setdefault(_im_rec.scope_id, []).append(_im_rec.guard)
+
+        def _scope_invalid_guard(sc: ScopeID) -> GuardID:
+            guards_inv: list[GuardID] = []
+            for rec in builder.invalid_subdomains():
+                cur: ScopeID | None = sc
+                while cur is not None:
+                    if cur == rec.scope_id:
+                        guards_inv.append(rec.guard)
+                        break
+                    cur = builder.parent_scope_of(cur) or cur.parent
+            return arena.or_(*guards_inv) if guards_inv else arena.false()
+
+        def _guard_in_input_missing_subdomain(sc: ScopeID, g: GuardID) -> bool:
+            if g == arena.true() or not input_missing_by_scope:
+                return False
+            guards_im: list[GuardID] = []
+            cur: ScopeID | None = sc
+            while cur is not None:
+                guards_im.extend(input_missing_by_scope.get(cur, ()))
+                cur = builder.parent_scope_of(cur) or cur.parent
+            if not guards_im:
+                return False
+            return arena.implies(g, arena.or_(*guards_im)) is Proof.YES
+
+        def _narrow_conflict_to_valid_domain(
+            gv: Any,
+            domain: GuardID,
+            eid: EntityID,
+            label: str,
+            var_name: str,
+        ) -> tuple[Any, bool]:
+            if gv.conflict == arena.false():
+                return gv, True
+            if label == "type":
+                file_im_guards = [
+                    g_im
+                    for sc_im, gs_im in input_missing_by_scope.items()
+                    if sc_im.file_id == eid.scope.file_id
+                    for g_im in gs_im
+                ]
+                if not file_im_guards or arena.implies(gv.conflict, arena.or_(*file_im_guards)) is not Proof.YES:
+                    return gv, False
+            valid_domain = arena.and_(domain, arena.not_(gv.conflict))
+            if arena.satisfiable(valid_domain) is not Proof.YES:
+                return gv, False
+            narrowed_cases = []
+            for c in gv.cases:
+                ng = arena.and_(c.guard, arena.not_(gv.conflict))
+                if arena.satisfiable(ng) is not Proof.NO:
+                    narrowed_cases.append(GuardedCase(ng, c.value, c.provenance))
+            if not narrowed_cases:
+                return gv, False
+            builder.add_invalid_subdomain(
+                InvalidSubdomainRecord(
+                    guard=gv.conflict,
+                    node_id=eid.declaration_node,
+                    scope_id=eid.scope,
+                    status=ConfigDomainStatus.SOURCE_INVALID,
+                    reason=f"conflicting {label} declarations for '{var_name}' across overlapping guards",
+                    candidate_entities=(eid,),
+                )
+            )
+            narrowed_gv = make_guarded_value(
+                arena,
+                valid_domain,
+                tuple(narrowed_cases),
+                kind=CoverageEvidenceKind.SCOPE_RESOLUTION,
+                input_ids=(eid,),
+            )
+            return narrowed_gv, True
+
         raw_decls_by_key = builder.scope_decls_by_key()
         for (scope_id, name), raw_arms in raw_decls_by_key.items():
             param_arms = [a for a in raw_arms if a.var_type == "PARAMETER"]
@@ -808,6 +883,8 @@ class SemanticSolvePass(Pass):
                     if (is_dummy or arm.scope_id.kind in (ScopeKind.PROCEDURE, ScopeKind.BLOCK)) and tcases:
                         remaining = arena.and_(active_g, arena.not_(cov))
                         return [*int_vals, (remaining, None, (arm.origin,))]
+                    if _guard_in_input_missing_subdomain(arm.scope_id, active_g):
+                        return []
                     _emit_unsup(
                         CellKey(bnode, "R3", "dim_bound"),
                         "R3",
@@ -1062,7 +1139,8 @@ class SemanticSolvePass(Pass):
                     continue
                 folded = evaluator.eval_const_under_guard(arm.initializer_node, arm.scope_id, arm.guard)
                 covered_arm = arena.or_(*(g for g, _v, _p in folded)) if folded else arena.false()
-                if arena.implies(arm.guard, covered_arm) is not Proof.YES:
+                eff_covered_arm = arena.or_(covered_arm, _scope_invalid_guard(arm.scope_id))
+                if arena.implies(arm.guard, eff_covered_arm) is not Proof.YES:
                     _emit_unsup(
                         key,
                         "R2",
@@ -1151,14 +1229,18 @@ class SemanticSolvePass(Pass):
                 input_ids=(eid,),
             )
             if gv.conflict != arena.false():
-                _emit_conf(
-                    key,
-                    "E_CONFLICT",
-                    f"conflicting PARAMETER values for '{arms[0].var_name}' across overlapping guards",
-                    subject=eid,
-                    guard=gv.conflict,
+                gv, ok_narrow = _narrow_conflict_to_valid_domain(
+                    gv, domain, eid, "PARAMETER", arms[0].var_name
                 )
-                return
+                if not ok_narrow:
+                    _emit_conf(
+                        key,
+                        "E_CONFLICT",
+                        f"conflicting PARAMETER values for '{arms[0].var_name}' across overlapping guards",
+                        subject=eid,
+                        guard=gv.conflict,
+                    )
+                    return
             builder.set_param_value(eid, gv)
             builder.solve_cell(key, gv, domain="values")
 
@@ -1245,6 +1327,8 @@ class SemanticSolvePass(Pass):
                         polymorphic=is_poly,
                         parameters=(),
                     )
+            if _guard_in_input_missing_subdomain(scope_id, guard):
+                return None
             _emit_conf(
                 CellKey(node_id, "R2", "derived_type"),
                 "E_UNBOUND",
@@ -1339,7 +1423,8 @@ class SemanticSolvePass(Pass):
                     local_types=block_assoc_types.get(scope_id),
                 )
                 covered_k = arena.or_(*(kg for kg, _kv, _kp in kvals)) if kvals else arena.false()
-                if arena.implies(arm.guard, covered_k) is not Proof.YES:
+                eff_covered_k = arena.or_(covered_k, _scope_invalid_guard(scope_id))
+                if arena.implies(arm.guard, eff_covered_k) is not Proof.YES:
                     msg = f"kind selector for '{var_name}' is not covered/constant across guard"
                     builder.record_unbound_reference(
                         ReferenceID(scope_id, arm.kind_selector_node, ("kind_selector",)),
@@ -1953,16 +2038,26 @@ class SemanticSolvePass(Pass):
                         input_ids=(eid,),
                     )
 
+            narrowed_gvs: dict[str, Any] = {}
             for label, gv in (("type", type_gv), ("role", role_gv), ("init", init_gv)):
                 if gv.conflict != arena.false():
-                    _emit_conf(
-                        CellKey(eid, "R2", label),
-                        "E_CONFLICT",
-                        f"conflicting {label} declarations for '{var_name}' across overlapping guards",
-                        subject=eid,
-                        guard=gv.conflict,
-                        node_id=eid.declaration_node,
+                    ngv, ok_narrow = _narrow_conflict_to_valid_domain(
+                        gv, domain, eid, label, var_name
                     )
+                    if ok_narrow:
+                        narrowed_gvs[label] = ngv
+                    else:
+                        _emit_conf(
+                            CellKey(eid, "R2", label),
+                            "E_CONFLICT",
+                            f"conflicting {label} declarations for '{var_name}' across overlapping guards",
+                            subject=eid,
+                            guard=gv.conflict,
+                            node_id=eid.declaration_node,
+                        )
+            type_gv = narrowed_gvs.get("type", type_gv)
+            role_gv = narrowed_gvs.get("role", role_gv)
+            init_gv = narrowed_gvs.get("init", init_gv)
             for tc in type_gv.cases:
                 if (
                     isinstance(tc.value, IntrinsicTypeExpr)
@@ -4726,7 +4821,22 @@ class SemanticSolvePass(Pass):
                 elif isinstance(tgt_type, DerivedTypeExpr):
                     dt_rec = builder.derived_type_for_id(tgt_type.type_id)
                     if dt_rec is not None:
-                        matched_m = next((m for m in dt_rec.members if m.name == member_name), None)
+                        def _pick_member(members: Any) -> Any:
+                            cands = [
+                                m for m in members
+                                if m.name == member_name
+                                and arena.satisfiable(arena.and_(guard, m.guard)) is not Proof.NO
+                            ]
+                            for m in cands:
+                                tgv = entity_type_gvs.get(m.entity_id)
+                                if tgv is not None and any(
+                                    arena.satisfiable(arena.and_(guard, c.guard)) is not Proof.NO
+                                    for c in tgv.cases
+                                ):
+                                    return m
+                            return cands[0] if cands else None
+
+                        matched_m = _pick_member(dt_rec.members)
                         if matched_m is None:
                             for _anc_g, anc_dt in builder.derived_type_ancestors(tgt_type.type_id, guard):
                                 if anc_dt.name == member_name:
@@ -4737,7 +4847,7 @@ class SemanticSolvePass(Pass):
                                     )
                                     res_rank = tgt_rank
                                     break
-                                matched_m = next((m for m in anc_dt.members if m.name == member_name), None)
+                                matched_m = _pick_member(anc_dt.members)
                                 if matched_m is not None:
                                     break
                         if matched_m is not None:
@@ -4915,6 +5025,20 @@ class SemanticSolvePass(Pass):
                                             )
                                         )
                 if comp_type is None:
+                    if _guard_in_input_missing_subdomain(scope_id, guard):
+                        return None
+                    if guard != arena.true() and arena.satisfiable(arena.not_(guard)) is Proof.YES:
+                        builder.add_invalid_subdomain(
+                            InvalidSubdomainRecord(
+                                guard=guard,
+                                node_id=node_id,
+                                scope_id=scope_id,
+                                status=ConfigDomainStatus.SOURCE_INVALID,
+                                reason=f"unknown member '{member_name}' in derived-type access",
+                                candidate_entities=(),
+                            )
+                        )
+                        return None
                     _emit_conf(
                         CellKey(node_id, "R2", "member_access"),
                         "E_UNBOUND",

@@ -368,6 +368,7 @@ SOURCE_AST_DYNAMIC_FIELD_REGISTRY = MappingProxyType({
     SourceSyntaxClass.IOSTATEMENT: ("dynamic_specifiers",),
     SourceSyntaxClass.LITERAL: ("parenthesized",),
     SourceSyntaxClass.BINARYOP: ("parenthesized",),
+    SourceSyntaxClass.MEMBERACCESS: ("parenthesized",),
 })
 
 # SourceProgram is a syntax projection of the parser AST, not a second copy of
@@ -1689,8 +1690,16 @@ def validate_source_node_schema(node: SourceNode) -> None:
                     raise ValueError(
                         "MemberAccess member requires exact SourceNameSyntax or a closed AST name")
                 return
-            if actual == tuple(SOURCE_AST_FIELD_REGISTRY[node.syntax_class]):
+            legacy_member = tuple(SOURCE_AST_FIELD_REGISTRY[node.syntax_class])
+            if actual == legacy_member:
                 return
+            if actual == (*legacy_member, "parenthesized"):
+                marker = node.fields[-1].items
+                if (len(marker) == 1
+                        and isinstance(marker[0], SourceScalarValue)
+                        and marker[0].value is True):
+                    return
+                raise ValueError("legacy parenthesized expression marker must be true")
             raise ValueError("native MemberAccess fields differ from its source schema")
         if node.syntax_class is SourceSyntaxClass.IDENTIFIER:
             if (len(node.fields) != 1 or len(node.fields[0].items) != 1

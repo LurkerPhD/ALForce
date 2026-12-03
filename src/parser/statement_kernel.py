@@ -1932,7 +1932,14 @@ class StatementKernel:
                                 found_end_type = False
                                 while True:
                                     st = sc_c.peek()
-                                    if st is None or isinstance(st, CanonicalTokenChoice) or st.kind is TokenKind.EOF:
+                                    if st is None:
+                                        break
+                                    if isinstance(st, CanonicalTokenChoice):
+                                        if not st.alternatives:
+                                            break
+                                        sc_c = sc_c.select(st.alternatives[0])
+                                        continue
+                                    if st.kind is TokenKind.EOF:
                                         break
                                     if st.kind is TokenKind.KEYWORD:
                                         su = st.value.upper()

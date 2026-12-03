@@ -705,6 +705,50 @@ struct ptr_array {
                      || std::is_same_v<std::decay_t<A3>, upto_bound>
                      || std::is_same_v<std::decay_t<A3>, from_bound>), int> = 0>
     f2c::arrs_section<T, 3> operator()(A1 x1, A2 x2, A3 x3) const;
+    f2c::arrs_section<T, 4> operator()(std::initializer_list<int> x1,
+                                       std::initializer_list<int> x2,
+                                       std::initializer_list<int> x3,
+                                       std::initializer_list<int> x4) const;
+    template<typename A3, typename A4>
+    f2c::arrs_section<T, 4> operator()(std::initializer_list<int> x1,
+                                       std::initializer_list<int> x2,
+                                       A3 x3, A4 x4) const;
+    template<typename A4>
+    f2c::arrs_section<T, 4> operator()(std::initializer_list<int> x1,
+                                       std::initializer_list<int> x2,
+                                       std::initializer_list<int> x3,
+                                       A4 x4) const;
+    template<typename A1, typename A2, typename A3, typename A4,
+             std::enable_if_t<
+                 (std::is_integral_v<std::decay_t<A1>>
+                  || std::is_same_v<std::decay_t<A1>, all_bound>
+                  || std::is_same_v<std::decay_t<A1>, upto_bound>
+                  || std::is_same_v<std::decay_t<A1>, from_bound>)
+                 && (std::is_integral_v<std::decay_t<A2>>
+                     || std::is_same_v<std::decay_t<A2>, all_bound>
+                     || std::is_same_v<std::decay_t<A2>, upto_bound>
+                     || std::is_same_v<std::decay_t<A2>, from_bound>)
+                 && (std::is_integral_v<std::decay_t<A3>>
+                     || std::is_same_v<std::decay_t<A3>, all_bound>
+                     || std::is_same_v<std::decay_t<A3>, upto_bound>
+                     || std::is_same_v<std::decay_t<A3>, from_bound>)
+                 && (std::is_integral_v<std::decay_t<A4>>
+                     || std::is_same_v<std::decay_t<A4>, all_bound>
+                     || std::is_same_v<std::decay_t<A4>, upto_bound>
+                     || std::is_same_v<std::decay_t<A4>, from_bound>)
+                 && (std::is_same_v<std::decay_t<A1>, all_bound>
+                     || std::is_same_v<std::decay_t<A1>, upto_bound>
+                     || std::is_same_v<std::decay_t<A1>, from_bound>
+                     || std::is_same_v<std::decay_t<A2>, all_bound>
+                     || std::is_same_v<std::decay_t<A2>, upto_bound>
+                     || std::is_same_v<std::decay_t<A2>, from_bound>
+                     || std::is_same_v<std::decay_t<A3>, all_bound>
+                     || std::is_same_v<std::decay_t<A3>, upto_bound>
+                     || std::is_same_v<std::decay_t<A3>, from_bound>
+                     || std::is_same_v<std::decay_t<A4>, all_bound>
+                     || std::is_same_v<std::decay_t<A4>, upto_bound>
+                     || std::is_same_v<std::decay_t<A4>, from_bound>), int> = 0>
+    f2c::arrs_section<T, 4> operator()(A1 x1, A2 x2, A3 x3, A4 x4) const;
 
     // Iteration over ELEMENTS.  For a compiled-width element the pointer
     // arithmetic is the storage's own; a runtime-length association packs its
@@ -1216,7 +1260,6 @@ struct ptr_array {
         using _Ae = std::decay_t<decltype(std::declval<Arr&>().base()[0])>;
         int _e[7] = {0, 0, 0, 0, 0, 0, 0};
         const int _r = _rank_of<_At>();
-        size_ = static_cast<std::size_t>(target.extent(0));
         assoc_ = true;
         owns_ = false;
         stride_ = 1;
@@ -1230,10 +1273,13 @@ struct ptr_array {
         } else {
             data_ = _ptr_bind_base<T>(target.base());
         }
+        std::size_t total = (_r > 0) ? 1 : 0;
         for (int k = 0; k < _r && k < 7; ++k) {
             _e[k] = target.extent(k);
             lbs_[k] = target.lbound(k);
+            total *= static_cast<std::size_t>(_e[k] > 0 ? _e[k] : 0);
         }
+        size_ = total;
         if (_r > 0) lb_ = lbs_[0];
         set_shape(_r, _e);
     }

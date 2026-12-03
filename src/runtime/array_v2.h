@@ -7060,6 +7060,28 @@ __attribute__((always_inline)) inline auto operator-(const A& a) {
     return _ew_neg<decltype(w)>{w};
 }
 
+// ── Materializing a lazy array expression at a call site ──────────────
+// ``f2c::value_of(expr)`` is what generated code wraps an array EXPRESSION
+// actual in: the callee needs an address, and a lazy tree owns no storage.
+// More specialized than common.h's generic copy, so these win; an owning
+// ``arr`` prvalue is moved, not copied.
+template<typename T, int N>
+inline arr<T, N> value_of(arr<T, N>&& v) { return std::move(v); }
+template<typename L, typename Rt, int Op>
+inline auto value_of(const _ew_bin<L, Rt, Op>& v) { return v.to_arr(); }
+template<typename E>
+inline auto value_of(const _ew_neg<E>& v) { return v.to_arr(); }
+template<typename T, int R>
+inline auto value_of(const _ew_sec<T, R>& v) { return v.to_arr(); }
+template<typename T, int R>
+inline auto value_of(const arrs_section<T, R>& v) { return v.to_arr(); }
+template<typename T, int R, typename E, typename S, int Op, bool Rev>
+inline auto value_of(const arrs_section_scalar_op<T, R, E, S, Op, Rev>& v) { return v.to_arr(); }
+template<typename T, int R, typename E, typename S, int SOp, bool SRev, int Op>
+inline auto value_of(const arrs_section_scalar_op2<T, R, E, S, SOp, SRev, Op>& v) { return v.to_arr(); }
+template<typename T, int N, int R, typename E, typename S, int SOp, bool SRev, int Op>
+inline auto value_of(const arr_accum_section<T, N, R, E, S, SOp, SRev, Op>& v) { return v.to_arr(); }
+
 template<typename T, int N, int R, typename E, typename S, int SOp, bool SRev, int Op>
 inline arr<T, N> arr_accum_section<T, N, R, E, S, SOp, SRev, Op>::to_arr() const {
     std::array<int, N> dims;

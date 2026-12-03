@@ -331,6 +331,7 @@ struct open_builder {
     iostat_var iostat_ptr_;
     // NEWUNIT= target: assigned in exec() only when the connection succeeded.
     f2c::detail::int_sink newunit_ptr_;
+    bool use_newunit_ = false;
     bool _executed = false;
     bool _ok = true;
 
@@ -355,14 +356,7 @@ struct open_builder {
     template<typename V>
     open_builder& newunit(V& v) {
         newunit_ptr_.bind(v);
-        for (int u = 10; u < 1000; u++) {
-            if (!f2c::units().is_connected(u)) {
-                unit = u;
-                return *this;
-            }
-        }
-        // Fallback — should not normally reach here
-        unit = 0;
+        use_newunit_ = true;
         return *this;
     }
 
@@ -504,16 +498,29 @@ struct open_builder {
         const char* _form = !form_.empty() ? form_.c_str()
                            : (strcasecmp(access_.c_str(), "DIRECT") == 0
                                   ? "UNFORMATTED" : "FORMATTED");
-        _ok = units().open_unit(unit, filename_.empty() ? "" : filename_.c_str(),
-                                access_.c_str(), _form, status_.c_str(),
-                                action_.empty() ? nullptr : action_.c_str(),
-                                blank_.empty() ? nullptr : blank_.c_str(),
-                                position_.empty() ? nullptr : position_.c_str(),
-                                recl_,
-                                delim_.empty() ? nullptr : delim_.c_str(),
-                                pad_.empty() ? nullptr : pad_.c_str(),
-                                sign_.empty() ? nullptr : sign_.c_str(),
-                                decimal_.empty() ? nullptr : decimal_.c_str());
+        if (use_newunit_) {
+            _ok = units().open_newunit(unit, filename_.empty() ? "" : filename_.c_str(),
+                                       access_.c_str(), _form, status_.c_str(),
+                                       action_.empty() ? nullptr : action_.c_str(),
+                                       blank_.empty() ? nullptr : blank_.c_str(),
+                                       position_.empty() ? nullptr : position_.c_str(),
+                                       recl_,
+                                       delim_.empty() ? nullptr : delim_.c_str(),
+                                       pad_.empty() ? nullptr : pad_.c_str(),
+                                       sign_.empty() ? nullptr : sign_.c_str(),
+                                       decimal_.empty() ? nullptr : decimal_.c_str());
+        } else {
+            _ok = units().open_unit(unit, filename_.empty() ? "" : filename_.c_str(),
+                                    access_.c_str(), _form, status_.c_str(),
+                                    action_.empty() ? nullptr : action_.c_str(),
+                                    blank_.empty() ? nullptr : blank_.c_str(),
+                                    position_.empty() ? nullptr : position_.c_str(),
+                                    recl_,
+                                    delim_.empty() ? nullptr : delim_.c_str(),
+                                    pad_.empty() ? nullptr : pad_.c_str(),
+                                    sign_.empty() ? nullptr : sign_.c_str(),
+                                    decimal_.empty() ? nullptr : decimal_.c_str());
+        }
         if (_ok && newunit_ptr_.bound()) newunit_ptr_.assign(unit);
         if (iostat_ptr_.is_bound()) {
             if (!_ok) {

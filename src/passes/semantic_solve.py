@@ -3796,11 +3796,13 @@ class SemanticSolvePass(Pass):
         def _passed_dummy_index(
             binding: CollectedTypeBindingRecord,
             u: CollectedUnitRecord | None,
+            ip: CollectedInterfaceProcedure | None = None,
         ) -> int | None:
             if binding.nopass:
                 return None
-            if binding.pass_arg and u is not None:
-                for idx_d, dname in enumerate(u.dummy_names):
+            if binding.pass_arg:
+                dnames = u.dummy_names if u is not None else (ip.param_names if ip is not None else ())
+                for idx_d, dname in enumerate(dnames):
                     if dname == binding.pass_arg:
                         return idx_d
             return 0
@@ -3905,14 +3907,21 @@ class SemanticSolvePass(Pass):
                     if spec_res is None:
                         continue
                     spec_b, spec_dt = spec_res
-                    u, ip = _resolve_proc_in_dt_scope(scope_id, spec_dt, spec_b.target or spec_b.name)
-                    if u is None:
+                    spec_lookup_name = (
+                        spec_b.iface
+                        if spec_b.deferred and spec_b.iface
+                        else (spec_b.target or spec_b.name)
+                    )
+                    u, ip = _resolve_proc_in_dt_scope(scope_id, spec_dt, spec_lookup_name)
+                    if u is None and ip is None:
                         continue
-                    pidx = _passed_dummy_index(spec_b, u)
+                    pidx = _passed_dummy_index(spec_b, u, ip)
                     if expected_pass_idx is not None and (spec_b.nopass or pidx != expected_pass_idx):
                         continue
+                    all_dummies = u.dummy_names if u is not None else ip.param_names  # type: ignore[union-attr]
+                    spec_is_elem = u.is_elemental if u is not None else ip.is_elemental  # type: ignore[union-attr]
                     non_passed_dummies = [
-                        dn for di, dn in enumerate(u.dummy_names) if pidx is None or di != pidx
+                        dn for di, dn in enumerate(all_dummies) if pidx is None or di != pidx
                     ]
                     if len(non_passed_dummies) < len(arg_facts):
                         continue
@@ -3943,27 +3952,51 @@ class SemanticSolvePass(Pass):
                         continue
                     ok = True
                     for s_i, dn in enumerate(non_passed_dummies):
-                        darms = decls_by_key.get((u.unit_scope, dn), ())
-                        if not darms:
-                            ok = False
-                            break
-                        if s_i not in bound_slots:
-                            if not any(a.is_optional for a in darms):
+                        if u is not None:
+                            darms = decls_by_key.get((u.unit_scope, dn), ())
+                            if not darms:
                                 ok = False
                                 break
-                            continue
-                        at, ar = bound_slots[s_i]
-                        dt_gv = entity_type_gvs.get(darms[0].entity_id)
-                        dt_candidates = (
-                            [c.value for c in dt_gv.cases if arena.satisfiable(arena.and_(guard, c.guard)) is not Proof.NO]
-                            if dt_gv is not None
-                            else []
-                        )
-                        dum_is_proc = (
-                            darms[0].entity_id.kind is EntityKind.PROCEDURE
-                            or any(a.is_procedure or a.is_external for a in darms)
-                        )
-                        dr = _entity_rank_under_guard(darms[0].entity_id, guard)
+                            if s_i not in bound_slots:
+                                if not any(a.is_optional for a in darms):
+                                    ok = False
+                                    break
+                                continue
+                            at, ar = bound_slots[s_i]
+                            dt_gv = entity_type_gvs.get(darms[0].entity_id)
+                            dt_candidates = (
+                                [c.value for c in dt_gv.cases if arena.satisfiable(arena.and_(guard, c.guard)) is not Proof.NO]
+                                if dt_gv is not None
+                                else []
+                            )
+                            dum_is_proc = (
+                                darms[0].entity_id.kind is EntityKind.PROCEDURE
+                                or any(a.is_procedure or a.is_external for a in darms)
+                            )
+                            dr = _entity_rank_under_guard(darms[0].entity_id, guard)
+                            dummy_fid = darms[0].entity_id.scope.file_id
+                        else:
+                            assert ip is not None
+                            if s_i not in bound_slots:
+                                if "OPTIONAL" not in ip.param_attrs.get(dn, ()):
+                                    ok = False
+                                    break
+                                continue
+                            at, ar = bound_slots[s_i]
+                            dt_v = interface_type_str_to_expr(
+                                ip.param_types.get(dn, ""),
+                                ip.param_lengths.get(dn, 0),
+                                builder=builder,
+                                scope_id=ip.scope_id,
+                                guard=guard,
+                            )
+                            dt_candidates = [dt_v] if dt_v is not None else []
+                            dum_is_proc = (
+                                "EXTERNAL" in ip.param_attrs.get(dn, ())
+                                or any(pa.upper().startswith("PROCEDURE") for pa in ip.param_attrs.get(dn, ()))
+                            )
+                            dr = ip.param_ranks.get(dn, 0)
+                            dummy_fid = ip.scope_id.file_id
                         if (not dt_candidates and not dum_is_proc) or not (
                             any(
                                 _types_match_dummy(
@@ -3974,8 +4007,8 @@ class SemanticSolvePass(Pass):
                                     dr,
                                     dum_is_proc,
                                     actual_file_id=scope_id.file_id,
-                                    dummy_file_id=darms[0].entity_id.scope.file_id,
-                                    allow_elemental=u.is_elemental,
+                                    dummy_file_id=dummy_fid,
+                                    allow_elemental=spec_is_elem,
                                 )
                                 for dt_v in (dt_candidates or (None,))
                             )
@@ -3983,7 +4016,7 @@ class SemanticSolvePass(Pass):
                             ok = False
                             break
                     if ok:
-                        if not u.is_elemental:
+                        if not spec_is_elem:
                             return spec_b, spec_dt, u, ip
                         if elem_tb_fallback is None:
                             elem_tb_fallback = (spec_b, spec_dt, u, ip)
@@ -4157,7 +4190,7 @@ class SemanticSolvePass(Pass):
                     return texpr, 0
 
                 val, _lt = eval_literal_value(node)
-                clen_lit: int | None = len(val) if lit_type in ("CHARACTER", "STRING", "HOLLERITH") and isinstance(val, str) else None
+                clen_lit: int | None = len(val.encode("utf-8")) if lit_type in ("CHARACTER", "STRING", "HOLLERITH") and isinstance(val, str) else None
                 if lit_type == "LOGICAL":
                     texpr = make_intrinsic_type(IntrinsicCategory.LOGICAL, kw)
                 elif lit_type in ("DOUBLE", "DOUBLE PRECISION"):

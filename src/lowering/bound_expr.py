@@ -288,7 +288,7 @@ def _lower_literal_node(
         if "\x00" in payload:
             return CppFunctionCall(
                 name="std::string",
-                args=[CppStringLiteral(value=cpp_value), CppLiteral(value=str(len(payload)))],
+                args=[CppStringLiteral(value=cpp_value), CppLiteral(value=str(len(payload.encode("utf-8"))))],
                 is_intrinsic=True,
             )
         return CppStringLiteral(value=cpp_value)

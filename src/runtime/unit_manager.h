@@ -1229,7 +1229,17 @@ public:
         // from this false (gap_dg_pr119502).
         std::lock_guard<std::recursive_mutex> _lk(mu_);
         if (unit < 0) return false;
+        const bool _is_scratch = status && strcasecmp(status, "SCRATCH") == 0;
         if (units_.count(unit) && units_[unit].is_open) {
+            if (!_is_scratch && (!filename || !*filename || units_[unit].filename == filename)) {
+                UnitInfo& existing = units_[unit];
+                if (blank) existing.blank = blank;
+                if (delim) existing.delim = delim;
+                if (pad) existing.pad = pad;
+                if (sign) existing.sign = sign;
+                if (decimal) existing.decimal = decimal;
+                return true;
+            }
             close_unit(unit);
         }
 
@@ -1256,7 +1266,6 @@ public:
         // bytes and tripped the test's own assertion (STOP 1).  gfortran
         // answers the same program with a private ``/tmp/gfortrantmp*``
         // opened O_EXCL and unlinked at once (traced), never ``fort.10``.
-        const bool _is_scratch = status && strcasecmp(status, "SCRATCH") == 0;
         if (_is_scratch) {
             // The name is chosen HERE, before the mode selection below, and not
             // inside its STATUS branch.  F2018 12.5.6.10: with STATUS='SCRATCH'

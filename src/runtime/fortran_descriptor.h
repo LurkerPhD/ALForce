@@ -1171,6 +1171,13 @@ public:
     // ``fortran_array`` itself is handled by the copy assignment above, which
     // is more specialized and therefore preferred; this template covers every
     // OTHER array-shaped operand.
+    template <typename S, typename = void>
+    struct _has_extent_lbound : std::false_type {};
+    template <typename S>
+    struct _has_extent_lbound<S, std::void_t<
+        decltype(std::declval<const S&>().extent(0)),
+        decltype(std::declval<const S&>().lbound(0))>> : std::true_type {};
+
     template <typename A,
               typename std::enable_if_t<_has_to_arr<std::decay_t<A>>::value
                   && !std::is_same_v<std::decay_t<A>, fortran_array>, int> = 0>
@@ -1186,7 +1193,11 @@ public:
         // member 1-based bounds where gfortran keeps ``-1:2`` (measured:
         // gap_dg_alloc_comp_bounds_1's STOP 10).
         auto av = other.to_arr();
-        _assign_arr_like(other, av);
+        if constexpr (_has_extent_lbound<std::decay_t<A>>::value) {
+            _assign_arr_like(other, av);
+        } else {
+            _assign_arr_like(av, av);
+        }
         return *this;
     }
 
@@ -2103,6 +2114,9 @@ public:
         friend arr<_value_elem_t, R> operator+(const slice_view& a,
                                                const slice_view& b) {
             return a.to_arr() + b.to_arr();
+        }
+        friend auto operator!(const slice_view& a) {
+            return !a.to_arr();
         }
         template <typename U = T, std::enable_if_t<!(R == 1 && std::is_arithmetic_v<U> && !std::is_same_v<U, bool> && !_is_char_marker), int> = 0>
         friend arr<_value_elem_t, R> operator-(const slice_view& a,

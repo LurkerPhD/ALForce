@@ -2284,11 +2284,13 @@ def emit_header(tu: CppTranslationUnit) -> str:
 
 def _emit_header_guard(tu: CppTranslationUnit, lines: List[str]) -> str:
     """Emit the include guard and runtime includes; returns the guard name."""
-    guard = re.sub(r"[^A-Za-z0-9_]", "_", tu.header_name.upper()) \
-        if tu.header_name else "HEADER_H"
+    guard_src = tu.header_guard_path or tu.header_name
+    guard = re.sub(r"[^A-Za-z0-9_]", "_", guard_src.upper()) \
+        if guard_src else "HEADER_H"
     if guard and guard[0].isdigit():
         guard = "F2C_" + guard
     lines.append(f"// Header for: {tu.source_path}")
+    lines.append("#pragma once")
     lines.append(f"#ifndef {guard}")
     lines.append(f"#define {guard}")
     lines.append("")
@@ -2994,7 +2996,7 @@ def _emit_structure_ctor(sd: CppStructDef, lines: List[str]) -> None:
         # parent MEMBER carries the parent type's name inside this class scope
         # (``struct t t;``), so a bare ``t`` as a type would find the member.
         args.insert(0, f"struct {safe_ident(sd.extends)} _f2c_parent")
-    lines.append(f"    {sd.name}(" + ", ".join(args) + ") {")
+    lines.append(f"    explicit {sd.name}(" + ", ".join(args) + ") {")
     if parent:
         lines.append(f"        {safe_ident(sd.extends)} = _f2c_parent;")
     for i, (m, _mval_i) in enumerate(params):

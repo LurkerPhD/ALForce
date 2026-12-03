@@ -217,11 +217,14 @@ def own_sources(proto: 'Protocol', sources: list[Any], *,
     by_file: dict[str, str] = {}
     by_stem: dict[str, Any] = {}
     providers_by_mod: dict[str, list[str]] = {}
+    users_by_mod: dict[str, list[str]] = {}
     for e in proto.compilation:
         if e.stem:
             by_stem.setdefault(e.stem, e)
             for mod in getattr(e, 'provides', ()) or ():
                 providers_by_mod.setdefault(mod.lower(), []).append(e.stem)
+            for mod in getattr(e, 'uses', ()) or ():
+                users_by_mod.setdefault(mod.lower(), []).append(e.stem)
         if not e.file or not e.stem:
             continue
         resolved = _expand(e.file)
@@ -247,6 +250,11 @@ def own_sources(proto: 'Protocol', sources: list[Any], *,
                 if provider not in closure:
                     closure.add(provider)
                     worklist.append(provider)
+        for mod in getattr(entry, 'provides', ()) or ():
+            for user in users_by_mod.get(mod.lower(), ()):
+                if user not in closure:
+                    closure.add(user)
+                    worklist.append(user)
 
     kept = [s for s in sources if _stem(s) in closure]
     if not kept:

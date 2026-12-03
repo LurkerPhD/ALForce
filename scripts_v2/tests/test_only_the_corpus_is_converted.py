@@ -258,8 +258,9 @@ def test_vendored_module_used_by_own_code_is_included_in_closure(tmp_path):
     own = cap / 'src' / 'own_mod.f90'
     td = cap / 'vendored' / 'testdrive.f90'
     td_ver = cap / 'vendored' / 'testdrive_version.f90'
+    td_consumer = cap / 'vendored' / 'td_consumer.f90'
     td_main = cap / 'vendored' / 'testdrive_main.f90'
-    for f in (own, td, td_ver, td_main):
+    for f in (own, td, td_ver, td_consumer, td_main):
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text('module m\nend module\n')
 
@@ -281,6 +282,7 @@ def test_vendored_module_used_by_own_code_is_included_in_closure(tmp_path):
             entry(own, uses=('TestDrive',)),
             entry(td, provides=('testdrive',), uses=('testdrive_ver',)),
             entry(td_ver, provides=('testdrive_ver',)),
+            entry(td_consumer, uses=('testdrive',)),
             entry(td_main),
         ],
         own_roots=('src',),
@@ -290,5 +292,8 @@ def test_vendored_module_used_by_own_code_is_included_in_closure(tmp_path):
     proto.save(proto_path)
 
     kept = _run(proto_path)
-    assert kept == {'own_mod.f90', 'testdrive.f90', 'testdrive_version.f90'}
+    assert kept == {
+        'own_mod.f90', 'testdrive.f90', 'testdrive_version.f90',
+        'td_consumer.f90',
+    }
     assert 'testdrive_main.f90' not in kept

@@ -2352,6 +2352,10 @@ public:
         write_substr(lo, hi, s.data(), s.size());
     }
 
+    void write_substr(size_t lo, size_t hi, const fstring_view& other) {
+        write_substr(lo, hi, other.data(), other.len());
+    }
+
     // ── Fortran lexical comparison (space-padded) ──
     // Full operator family, mirroring fstring_view: without the const char*
     // / char / fstring_view / fstring<M> overloads, `s != "Y"` would bind
@@ -3350,6 +3354,10 @@ public:
 
     void write_substr(size_t lo, size_t hi, const std::string& s) {
         write_substr(lo, hi, s.data(), s.size());
+    }
+
+    void write_substr(size_t lo, size_t hi, const fstring_view& other) {
+        write_substr(lo, hi, other.data(), other.len());
     }
 
     // ── Fortran lexical comparison (space-padded) ──

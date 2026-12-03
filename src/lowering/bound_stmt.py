@@ -2395,8 +2395,86 @@ def _lower_select_case(
         for low_id, high_id in sels
     )
 
+    def _eval_case_const(bound_nid: NodeID) -> int | bool | None:
+        cv = expr_const_in_domain(program, bound_nid)
+        if isinstance(cv, (bool, int)):
+            return cv
+        bn = program.node(bound_nid)
+        syn = bn.syntax.source
+        sp = syn.node_id.structural_path
+        t_tag = str(sp[1]) if len(sp) > 1 else ""
+        if t_tag == "Literal":
+            lt = source_scalar_str(syn, "lit_type").strip().upper()
+            raw_v = source_scalar_str(syn, "value").strip()
+            if lt == "INTEGER":
+                try:
+                    return int(raw_v.split("_", 1)[0])
+                except ValueError:
+                    return None
+            if lt == "LOGICAL":
+                low_v = raw_v.lower()
+                if low_v in (".true.", "true"):
+                    return True
+                if low_v in (".false.", "false"):
+                    return False
+        elif t_tag == "Identifier":
+            ref_id = (
+                next((r for r in bn.records if isinstance(r, ReferenceID)), None)
+                if isinstance(bn.records, tuple)
+                else None
+            )
+            if ref_id is not None:
+                eid = guarded_case_value_or_none(program.reference(ref_id).targets, bn.source_guard, arena)
+                if eid is not None and program.has_entity(eid):
+                    ent = program.entity(eid)
+                    if ent.declarations:
+                        d_role = guarded_case_value_or_none(ent.declarations[0].role, bn.source_guard, arena)
+                        d_cv_gv = program.constant_value(eid)
+                        d_cv = (
+                            guarded_case_value_or_none(d_cv_gv, bn.source_guard, arena)
+                            if d_cv_gv is not None and d_cv_gv.cases
+                            else None
+                        )
+                        if d_role is not None and d_role.parameter and isinstance(d_cv, (bool, int)):
+                            return d_cv
+        elif t_tag == "UnaryOp":
+            op_s = source_scalar_str(syn, "op").strip()
+            op_fld = source_single_field(syn, "operand")
+            if isinstance(op_fld, SourceChild):
+                sub_v = _eval_case_const(op_fld.node_id)
+                if type(sub_v) is int:
+                    if op_s == "-":
+                        return -sub_v
+                    if op_s == "+":
+                        return sub_v
+        elif t_tag == "BinaryOp":
+            op_s = source_scalar_str(syn, "op").strip()
+            lf = source_single_field(syn, "left")
+            rf = source_single_field(syn, "right")
+            if isinstance(lf, SourceChild) and isinstance(rf, SourceChild):
+                lv = _eval_case_const(lf.node_id)
+                rv = _eval_case_const(rf.node_id)
+                if type(lv) is int and type(rv) is int:
+                    if op_s == "+":
+                        return lv + rv
+                    if op_s == "-":
+                        return lv - rv
+                    if op_s == "*":
+                        return lv * rv
+                    if op_s == "/" and rv != 0:
+                        return int(lv / rv)
+        return None
+
+    has_nonconst_case = any(
+        _eval_case_const(b) is None
+        for sels, _ in case_pairs
+        for low_id, high_id in sels
+        for b in (low_id, high_id)
+        if b is not None
+    )
+
     result: list[CppStatement]
-    if has_open or is_char:
+    if has_open or is_char or has_nonconst_case:
         state.select_counter += 1
         temp_name = f"_f2c_sw_val_{state.select_counter}"
         temp_type = (
@@ -2472,75 +2550,6 @@ def _lower_select_case(
                 program, arena, body_items, int_width, real_width, emitted_entities, state
             )
             body_stmts.append(CppBreak())
-            def _eval_case_const(bound_nid: NodeID) -> int | bool | None:
-                cv = expr_const_in_domain(program, bound_nid)
-                if isinstance(cv, (bool, int)):
-                    return cv
-                bn = program.node(bound_nid)
-                syn = bn.syntax.source
-                sp = syn.node_id.structural_path
-                t_tag = str(sp[1]) if len(sp) > 1 else ""
-                if t_tag == "Literal":
-                    lt = source_scalar_str(syn, "lit_type").strip().upper()
-                    raw_v = source_scalar_str(syn, "value").strip()
-                    if lt == "INTEGER":
-                        try:
-                            return int(raw_v.split("_", 1)[0])
-                        except ValueError:
-                            return None
-                    if lt == "LOGICAL":
-                        low_v = raw_v.lower()
-                        if low_v in (".true.", "true"):
-                            return True
-                        if low_v in (".false.", "false"):
-                            return False
-                elif t_tag == "Identifier":
-                    ref_id = (
-                        next((r for r in bn.records if isinstance(r, ReferenceID)), None)
-                        if isinstance(bn.records, tuple)
-                        else None
-                    )
-                    if ref_id is not None:
-                        eid = guarded_case_value_or_none(program.reference(ref_id).targets, bn.source_guard, arena)
-                        if eid is not None and program.has_entity(eid):
-                            ent = program.entity(eid)
-                            if ent.declarations:
-                                d_role = guarded_case_value_or_none(ent.declarations[0].role, bn.source_guard, arena)
-                                d_cv_gv = program.constant_value(eid)
-                                d_cv = (
-                                    guarded_case_value_or_none(d_cv_gv, bn.source_guard, arena)
-                                    if d_cv_gv is not None and d_cv_gv.cases
-                                    else None
-                                )
-                                if d_role is not None and d_role.parameter and isinstance(d_cv, (bool, int)):
-                                    return d_cv
-                elif t_tag == "UnaryOp":
-                    op_s = source_scalar_str(syn, "op").strip()
-                    op_fld = source_single_field(syn, "operand")
-                    if isinstance(op_fld, SourceChild):
-                        sub_v = _eval_case_const(op_fld.node_id)
-                        if type(sub_v) is int:
-                            if op_s == "-":
-                                return -sub_v
-                            if op_s == "+":
-                                return sub_v
-                elif t_tag == "BinaryOp":
-                    op_s = source_scalar_str(syn, "op").strip()
-                    lf = source_single_field(syn, "left")
-                    rf = source_single_field(syn, "right")
-                    if isinstance(lf, SourceChild) and isinstance(rf, SourceChild):
-                        lv = _eval_case_const(lf.node_id)
-                        rv = _eval_case_const(rf.node_id)
-                        if type(lv) is int and type(rv) is int:
-                            if op_s == "+":
-                                return lv + rv
-                            if op_s == "-":
-                                return lv - rv
-                            if op_s == "*":
-                                return lv * rv
-                            if op_s == "/" and rv != 0:
-                                return int(lv / rv)
-                return None
 
             def _case_bound_text(bound_nid: NodeID) -> str:
                 cv = _eval_case_const(bound_nid)
@@ -4496,7 +4505,11 @@ def _lower_pointer_assignment(
         ]
 
     rhs_is_ptr_obj = False
-    if val_tag == "Identifier" and isinstance(val_node.records, tuple):
+    if (
+        val_tag == "Identifier"
+        and isinstance(val_node.records, tuple)
+        and source_scalar_str(val_syn, "name").strip().lower() not in state.non_ptr_shadows
+    ):
         ref_id = next((r for r in val_node.records if isinstance(r, ReferenceID)), None)
         if ref_id is not None:
             r_eid = guarded_case_value(program.reference(ref_id).targets, val_node.source_guard)
@@ -7158,7 +7171,7 @@ def _lower_bound_stmt_body(
         prelude: list[CppStatement] = [
             CppVarDecl(
                 name=sel_tmp,
-                type=CppFundamentalType("auto", 0),
+                type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0), is_rvalue=True),
                 init_expr=sel_expr,
             )
         ]

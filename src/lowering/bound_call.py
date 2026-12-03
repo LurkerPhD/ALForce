@@ -178,7 +178,7 @@ def _length(
         clen_sl = getattr(arg.actual_type, "character_length", None)
         if isinstance(clen_sl, ExplicitCharacterLength) and isinstance(clen_sl.expression, IntegerLiteral):
             return CppStaticCast(target_type=f2c_len_type_name(), inner=CppLiteral(value=str(clen_sl.expression.value)))
-        return CppStaticCast(target_type=f2c_len_type_name(), inner=CppLiteral(value=str(len(expr.interior()))))
+        return CppStaticCast(target_type=f2c_len_type_name(), inner=CppLiteral(value=str(len(expr.interior().encode("utf-8")))))
     get_length = char_array_elem_len_fn_name() if arg.actual_is_char_array else runtime_name("LEN")
     return CppStaticCast(target_type=f2c_len_type_name(), inner=CppFunctionCall(name=get_length, args=[expr]))
 
@@ -3109,6 +3109,8 @@ def _lower_elemental_loop_call(
                 raw_el = _CUO_el(op="*", operand=CppMethodCall(target=raw_el, method="ptr", args=[]))
         else:
             raw_el = CppVariableRef(name=vtext)
+            if is_poly_el_act and not is_poly_el_dum and not is_scalar_desc_to_non_desc:
+                raw_el = _CUO_el(op="*", operand=CppMethodCall(target=raw_el, method="ptr", args=[]))
         if is_poly_el_dum:
             from src.abi.call_lowering import class_descriptor_arg, poly_descriptor_arg
             from src.cpp_ir.cpp_types import CppTemplateType as _CTT_el, KIND_CLASS_DESC as _KCD_el

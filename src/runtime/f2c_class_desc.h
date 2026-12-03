@@ -321,7 +321,13 @@ inline void* poly_clone_scalar(const void* p, size_t n) {
         return d;
     } else {
         (void)n;
-        return new E(*static_cast<const E*>(p));
+        if constexpr (std::is_default_constructible_v<E> && std::is_copy_assignable_v<E>) {
+            E* d = new E();
+            *d = *static_cast<const E*>(p);
+            return d;
+        } else {
+            return new E(*static_cast<const E*>(p));
+        }
     }
 }
 
@@ -679,6 +685,32 @@ struct class_desc {
         return *this;
     }
 
+    template<typename U, std::enable_if_t<
+        !std::is_same_v<U, T>
+        && (std::is_base_of_v<T, U>
+            || std::is_same_v<typename poly_parent<U>::type, T>), int> = 0>
+    class_desc& operator=(const class_desc<U>& rhs) {
+        if (rhs.data == nullptr) {
+            deallocate();
+            return *this;
+        }
+        if (data != nullptr && type_info != nullptr) {
+            type_info->destroy(data, 1);
+        } else {
+            delete data;
+        }
+        data = nullptr;
+        const poly_type* tag = rhs.type_info ? rhs.type_info : poly_tag_derived<U>();
+        if (tag != nullptr && tag->clone != nullptr) {
+            data = static_cast<T*>(tag->clone(rhs.data, 1));
+            type_info = tag;
+        } else {
+            data = reinterpret_cast<T*>(new U(*rhs.data));
+            type_info = poly_tag_derived<U>();
+        }
+        return *this;
+    }
+
     void assign_from(const class_desc& rhs) {
         if (rhs.data == nullptr) {
             deallocate();
@@ -980,6 +1012,18 @@ struct poly {
         data = nullptr;
         type = nullptr;
         len = 0;
+        return *this;
+    }
+
+    template<typename U>
+    poly& operator=(const class_desc<U>& rhs) {
+        if (rhs.data && rhs.type_info) {
+            assign_tagged(rhs.data, rhs.type_info, 1);
+        } else if (rhs.data) {
+            assign_tagged(rhs.data, poly_tag_derived<U>(), 1);
+        } else {
+            deallocate();
+        }
         return *this;
     }
 
@@ -2869,6 +2913,8 @@ template<int N, typename T>
 inline void poly_finalize(poly_array<N, T>& a) {
     a.finalize_elements();
 }
+
+inline void poly_finalize(fortran_char&) {}
 
 inline void poly_reset_default(poly& p) {
     if (p.data == nullptr || p.type == nullptr) return;

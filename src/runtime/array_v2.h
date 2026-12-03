@@ -557,21 +557,28 @@ public:
     ~_small_buffer() { _release(); }
 
     void resize(std::size_t n) {
-        const std::size_t cap = _ptr == _inline ? K : _cap;
-        if (n <= cap) {
-            // First sizing of the inline buffer: zero the elements handed
-            // out, like the fresh heap pages the vector used to give.
-            if (_ptr == _inline && n > 0 && _cap == 0) {
-                std::memset(static_cast<void*>(_inline), 0, n * sizeof(T));
-                _cap = K;                              // "has been sized"
+        if (n == 0) { _sz = 0; return; }
+        if (_ptr == nullptr) {
+            if (n <= K) {
+                _ptr = _inline_ptr();
+                std::memset(_inline_raw, 0, n * sizeof(T));
+                _sz = n;
+                _cap = K;
+                return;
             }
+            T* p = static_cast<T*>(std::malloc(n * sizeof(T)));
+            if (!p) throw std::bad_alloc();
+            _ptr = p; _sz = n; _cap = n;
+            return;
+        }
+        if (n <= _cap) {
             _sz = n;
             return;
         }
         T* p = static_cast<T*>(std::malloc(n * sizeof(T)));
         if (!p) throw std::bad_alloc();
         if (_sz > 0) std::memcpy(p, _ptr, _sz * sizeof(T));
-        if (_ptr != _inline) std::free(_ptr);
+        if (_ptr != _inline_ptr()) std::free(_ptr);
         _ptr = p; _sz = n; _cap = n;
     }
     void resize(std::size_t n, const T& v) {
@@ -580,26 +587,29 @@ public:
         for (std::size_t i = old; i < n; ++i) _ptr[i] = v;
     }
     void clear() noexcept { _sz = 0; }
-    T* data() noexcept { return _cap ? _ptr : nullptr; }
-    const T* data() const noexcept { return _cap ? _ptr : nullptr; }
+    T* data() noexcept { return _ptr; }
+    const T* data() const noexcept { return _ptr; }
     std::size_t size() const noexcept { return _sz; }
     std::size_t capacity() const noexcept { return _cap; }
     bool empty() const noexcept { return _sz == 0; }
     T* begin() noexcept { return _ptr; }
-    T* end() noexcept { return _ptr + _sz; }
+    T* end() noexcept { return _ptr ? _ptr + _sz : nullptr; }
     const T* begin() const noexcept { return _ptr; }
-    const T* end() const noexcept { return _ptr + _sz; }
+    const T* end() const noexcept { return _ptr ? _ptr + _sz : nullptr; }
 
 private:
+    T* _inline_ptr() noexcept { return reinterpret_cast<T*>(_inline_raw); }
+    const T* _inline_ptr() const noexcept { return reinterpret_cast<const T*>(_inline_raw); }
     void _release() noexcept {
-        if (_ptr != _inline) std::free(_ptr);
-        _ptr = _inline; _sz = 0; _cap = 0;
+        if (_ptr && _ptr != _inline_ptr()) std::free(_ptr);
+        _ptr = nullptr; _sz = 0; _cap = 0;
     }
     void _assign(const _small_buffer& o) {
-        // Precondition: this is released (inline, empty).
+        if (o._sz == 0) { _ptr = nullptr; _sz = 0; _cap = 0; return; }
         if (o._sz <= K) {
-            if (o._sz) std::memcpy(_inline, o._ptr, o._sz * sizeof(T));
-            _sz = o._sz; _cap = o._sz ? K : 0;
+            _ptr = _inline_ptr();
+            std::memcpy(_inline_raw, o._ptr, o._sz * sizeof(T));
+            _sz = o._sz; _cap = K;
         } else {
             T* p = static_cast<T*>(std::malloc(o._sz * sizeof(T)));
             if (!p) throw std::bad_alloc();
@@ -608,19 +618,21 @@ private:
         }
     }
     void _steal(_small_buffer& o) noexcept {
-        // Precondition: this is released (inline, empty).
-        if (o._ptr == o._inline) {
-            if (o._sz) std::memcpy(_inline, o._inline, o._sz * sizeof(T));
-            _sz = o._sz; _cap = o._cap;
+        if (o._ptr == nullptr) {
+            _ptr = nullptr; _sz = 0; _cap = 0;
+        } else if (o._ptr == o._inline_ptr()) {
+            _ptr = _inline_ptr();
+            if (o._sz) std::memcpy(_inline_raw, o._inline_raw, o._sz * sizeof(T));
+            _sz = o._sz; _cap = K;
         } else {
             _ptr = o._ptr; _sz = o._sz; _cap = o._cap;
         }
-        o._ptr = o._inline; o._sz = 0; o._cap = 0;
+        o._ptr = nullptr; o._sz = 0; o._cap = 0;
     }
-    T* _ptr = _inline;
+    T* _ptr = nullptr;
     std::size_t _sz = 0;
     std::size_t _cap = 0;       // 0 = never sized; K or heap capacity otherwise
-    alignas(T) T _inline[K];
+    alignas(T) unsigned char _inline_raw[K * sizeof(T)];
 };
 
 template<typename T>
@@ -6163,6 +6175,7 @@ public:
     // (gap_dg_char_length_8).
     template<typename V,
              std::enable_if_t<!std::is_same_v<std::decay_t<V>, arrs_section>, int> = 0>
+    __attribute__((always_inline))
     arrs_section& operator=(const V& v) {
         if constexpr (_is_ew_expr<V>::value) {
             if (_assign_ew(v)) return *this;
@@ -6223,6 +6236,7 @@ public:
         }
         return *this;
     }
+    __attribute__((always_inline))
     arrs_section& operator=(const arrs_section& s) {
         if (this == &s) return *this;
         int n = _count() < s._count() ? _count() : s._count();

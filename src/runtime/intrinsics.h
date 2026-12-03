@@ -389,10 +389,17 @@ inline f2c_r4    abs_complex(const f2c_c8& z) {
     // matrix) and the unscale left 0*INF = NaN, so every test comparing W
     // against the diagonal of H failed.  gfortran prints 1.01412048E+31
     // for the same input.  std::hypot does the scaling internally.
-    return static_cast<f2c_r4>(std::hypot(static_cast<double>(z.r),
-                                          static_cast<double>(z.i)));
+    const double dr = static_cast<double>(z.r);
+    const double di = static_cast<double>(z.i);
+    const double s = dr * dr + di * di;
+    if (__builtin_expect(std::isfinite(s), 1))
+        return static_cast<f2c_r4>(std::sqrt(s));
+    return static_cast<f2c_r4>(std::hypot(dr, di));
 }
 inline f2c_r8  abs_dcomplex(const f2c_c16& z) {
+    const double s = z.r * z.r + z.i * z.i;
+    if (__builtin_expect((s >= 1e-290 && s <= 1e290) || (z.r == 0.0 && z.i == 0.0), 1))
+        return std::sqrt(s);
     return std::hypot(z.r, z.i);
 }
 

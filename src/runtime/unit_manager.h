@@ -16,6 +16,7 @@
 #include <unordered_set>
 #include <string>
 #include <vector>
+#include <mutex>
 #ifdef _WIN32
 #include <io.h>
 #else
@@ -794,6 +795,7 @@ public:
     }
 
     void init_defaults() {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         // Unit 5 = stdin (Fortran default).  Aggregate-init then derive the
         // connection flags via the setters (the flags are the per-statement
         // fast path; the strings answer INQUIRE).
@@ -925,6 +927,7 @@ public:
     // semantics — the Fortran line overwrote BOF but the C++ tail
     // survived, while pure Fortran truncates it).
     void sync_fortran_runtime_connection(int unit, int64_t pos = -1) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         if (!_gfortran_st_close || !_gfortran_st_open) return;  // pure-C++ / ifort
         auto it = units_.find(unit);
         if (it == units_.end() || !it->second.is_open) return;
@@ -957,6 +960,7 @@ public:
     // BACKSPACE/ENDFILE/CLOSE) and when the pull detects the runtime
     // moved the file.  No-op for non-registered / already-touched units.
     void _land_optimistic_sync(int unit) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         auto it = units_.find(unit);
         if (it == units_.end() || !it->second.is_open) return;
         if (it->second.fortran_touched) return;
@@ -992,6 +996,7 @@ public:
     //     runtime owns the file and its size cache; reopening would break
     //     the shared descriptor (mirror of the read-side pread tracking).
     void sync_position_to_fortran(int unit, int64_t pos) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         auto it = units_.find(unit);
         if (it == units_.end() || !it->second.is_open) return;
         FILE* fp = it->second.fp;
@@ -1054,6 +1059,7 @@ public:
     // writes diverge (fortran_touched), while the read push must NEVER
     // reopen — pure reads keep the connection for the whole run.
     void sync_read_position_to_fortran(int unit, int64_t pos) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         auto it = units_.find(unit);
         if (it == units_.end() || !it->second.is_open) return;
         FILE* fp = it->second.fp;
@@ -1096,6 +1102,7 @@ public:
     //     descriptor to its logical position (verified via strace), so
     //     the runtime fd's kernel offset becomes the logical position.
     void sync_position_from_fortran(int unit) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         auto it = units_.find(unit);
         if (it == units_.end() || !it->second.is_open) return;
         if (!it->second.registered_with_fortran) return;  // adopted / pure-C++
@@ -1220,6 +1227,7 @@ public:
         // a connection: refuse it instead of creating ``fort.-1``.  gfortran
         // reports IOSTAT 5002 for it, which ``open_builder::exec`` derives
         // from this false (gap_dg_pr119502).
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         if (unit < 0) return false;
         if (units_.count(unit) && units_[unit].is_open) {
             close_unit(unit);
@@ -1417,7 +1425,35 @@ public:
     }
 
     // ── CLOSE ──
+    bool open_newunit(int& out_unit, const char* filename,
+                      const char* access = "SEQUENTIAL",
+                      const char* form = "FORMATTED",
+                      const char* status = "UNKNOWN",
+                      const char* action = nullptr,
+                      const char* blank = nullptr,
+                      const char* position = nullptr,
+                      int64_t recl = 0,
+                      const char* delim = nullptr,
+                      const char* pad = nullptr,
+                      const char* sign = nullptr,
+                      const char* decimal = nullptr) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
+        for (int u = 10; u < 10000; ++u) {
+            auto it = units_.find(u);
+            if (it == units_.end() || !it->second.is_open) {
+                if (open_unit(u, filename, access, form, status, action,
+                              blank, position, recl, delim, pad, sign, decimal)) {
+                    out_unit = u;
+                    return true;
+                }
+                return false;
+            }
+        }
+        return false;
+    }
+
     void close_unit(int unit, const char* del_status = nullptr) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         // Land the optimistic FSEEK state BEFORE the connection is torn
         // down: the runtime's size cache has to be current for any
         // INQUIRE/READ the Fortran side does through the (about-to-be-
@@ -1549,6 +1585,7 @@ public:
     // READ or formatted WRITE on the same unit — calls this so no record
     // is stranded in user memory.
     void flush_unf_buf(int unit) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         UnitInfo* _inf = _find_info_ptr(unit);
         if (!_inf || !_inf->is_open) return;
         UnitInfo& info = *_inf;
@@ -1587,6 +1624,7 @@ public:
     // without an explicit CLOSE are silently lost.  Idempotent — a second
     // pass finds every buffer empty.
     void flush_all_unf_bufs() {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         for (auto& kv : units_) {
             if (kv.second.is_open) flush_unf_buf(kv.first);
         }
@@ -1594,6 +1632,7 @@ public:
 
     // ── Get FILE* ──
     FILE* get_fp(int unit) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         UnitInfo* _inf = _find_info_ptr(unit);
         if (_inf && _inf->is_open) {
             // Special handling: Fortran may have redirected standard units
@@ -1648,6 +1687,7 @@ public:
     // error into a no-op on a freshly created empty file.  Only a transfer
     // makes the connection, which is exactly what the standard says.
     FILE* get_transfer_fp(int unit, bool for_read = false) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         // The DEFINED-I/O internal unit has no connection in this registry:
         // its stream belongs to the active thread-local frame (see the
         // internal_io_frame block above), and a transfer to it must reach
@@ -1722,6 +1762,7 @@ public:
     // read").  Sharing the Fortran runtime's own descriptor (dup + fdopen,
     // unbuffered) keeps one kernel file offset for both sides.
     void _sync_fortran_stdin() {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         std::string nm;
         if (_gfortran_st_inquire) {  // gfortran-only: resolve the filename
             char name_buf[512];
@@ -1844,6 +1885,7 @@ public:
     // (gap_unf_read_after_fortran_rewind: Fortran READs the STIME record,
     // converted C++ must read the next data record).
     void _sync_fortran_unit(int unit) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         if (_sync_attempted_units.count(unit)) return;  // adopted / scan settled
         std::string nm;
         std::string position;  // current position state (REWIND/APPEND/ASIS)
@@ -2069,6 +2111,7 @@ public:
     void _record_adopted_unit(int unit, FILE* fp, const std::string& name,
                               int64_t read_off, bool settle,
                               const std::string& form = "FORMATTED") {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         _mru_clear();
         UnitInfo u;
         u.fp = fp; u.filename = name;
@@ -2122,6 +2165,7 @@ public:
     // connected unit claims it), so the nameless connection stays the
     // one remaining candidate and is adopted.
     int _scan_fortran_runtime_fd(int target_unit = -1) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         int candidate = -1;
         for (int fd = 3; fd < 1024; ++fd) {
             struct stat fst;
@@ -2142,6 +2186,7 @@ public:
     // runtime is the authority on unit→file ownership.  A SCRATCH fd
     // (open-time-unlinked temp) matches no unit and stays a candidate.
     bool _fd_is_other_named_unit(int fd, int target_unit) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         if (!_gfortran_st_inquire) return false;  // ifort: no such query
         std::string path = _fd_path(fd);
         if (path.empty()) return false;
@@ -2174,6 +2219,7 @@ public:
     // True when `fd` belongs to a file the C++ UnitManager already opened
     // (any unit), matched by st_dev/st_ino like _adopt_fortran_fd.
     bool _fd_owned_by_us(int fd) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         struct stat st;
         if (fstat(fd, &st) != 0) return false;
         for (const auto& kv : units_) {
@@ -2247,6 +2293,7 @@ public:
     // _find_runtime_fd: the runtime's SECOND connection on the same file
     // has a DIFFERENT fd number, so it is never excluded here.
     bool _fd_is_our_stream(int fd) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         for (const auto& kv : units_) {
             if (!kv.second.is_open || kv.second.fp == nullptr) continue;
             if (fileno(kv.second.fp) == fd) return true;
@@ -2301,6 +2348,7 @@ public:
     // Fortran REWIND: position to beginning of file.
     // Returns true on success, false on error.
     bool rewind_unit(int unit) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         // REWIND is an explicit cross-side position operation: a Fortran
         // overwrite from BOF depends on the runtime's size cache (the
         // truncate-after-overwrite semantics of
@@ -2356,6 +2404,7 @@ public:
     // re-reads it from its header marker.
     // Returns true on success, false on error.
     bool backspace_unit(int unit) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         _land_optimistic_sync(unit);  // explicit position op → size cache
         flush_unf_buf(unit);  // buffered records must be on disk to re-walk
         FILE* fp = get_fp(unit);
@@ -2419,6 +2468,7 @@ public:
     // is preserved; data after is discarded (truncation).
     // After ENDFILE, a REWIND or BACKSPACE must precede any READ.
     void endfile_unit(int unit) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         _land_optimistic_sync(unit);  // explicit position op → size cache
         // Land buffered records first: the truncate below would otherwise
         // discard data still sitting in the user-space record buffer.
@@ -2458,6 +2508,7 @@ public:
     // of total CPU on the MYSTRAN suite with the MRU branch hitting every
     // time.  Same object either way, so the semantics are unchanged.
     UnitInfo& get_info(int unit) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         if (unit == _mru_unit && _mru_ptr) return *_mru_ptr;
         auto it = units_.find(unit);
         if (it == units_.end()) return _empty_info;
@@ -2474,6 +2525,7 @@ public:
     // map is never mutated without _mru_clear() first, so _mru_ptr stays
     // valid between calls.
     UnitInfo* _find_info_ptr(int unit) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         if (unit == _mru_unit && _mru_ptr) return _mru_ptr;
         auto it = units_.find(unit);
         if (it == units_.end()) return nullptr;
@@ -2483,18 +2535,22 @@ public:
     }
 
     bool is_adopted_unit(int unit) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         return get_info(unit).is_adopted;
     }
 
     bool registered_with_fortran(int unit) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         return get_info(unit).registered_with_fortran;
     }
 
     int64_t adopted_read_offset(int unit) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         return get_info(unit).read_offset;
     }
 
     void set_adopted_read_offset(int unit, int64_t off) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         get_info(unit).read_offset = off;
     }
 
@@ -2502,11 +2558,13 @@ public:
     // transfer has followed: INQUIRE(POS=) on a sequential connection then
     // answers 1 rather than the 0-based byte offset (round-26 audit O3).
     bool at_rewind_pos(int unit) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         auto it = units_.find(unit);
         return it != units_.end() && it->second.bof_after_rewind;
     }
 
     void clear_rewind_pos(int unit) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         auto it = units_.find(unit);
         if (it != units_.end()) it->second.bof_after_rewind = false;
     }
@@ -2530,6 +2588,7 @@ public:
     //     ftell() answers it.
     // Pure-C++ programs (no Fortran runtime) keep the tracked offset.
     int64_t resync_adopted_read_offset(int unit) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         auto& info = get_info(unit);
         if (!info.is_adopted) return info.read_offset;
 #ifndef _WIN32
@@ -2548,6 +2607,7 @@ public:
 
     // ── Is unit connected? ──
     bool is_connected(int unit) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         auto it = units_.find(unit);
         return it != units_.end() && it->second.is_open;
     }
@@ -2557,6 +2617,7 @@ public:
     // can_write calls on the same unit share one unit lookup with the rest
     // of the write path, instead of each doing its own unordered_map find.
     bool can_write(int unit) {
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
         UnitInfo& inf = get_info(unit);
         if (!inf.is_open) return false;  // unknown / closed unit
         const std::string& act = inf.action;
@@ -2834,6 +2895,7 @@ private:
     // MRU (unit + pointer into units_) hits on consecutive same-unit queries.
     // Invalidated on any units_ mutation (open_unit / close_unit / adopt),
     // where rehash could move the UnitInfo object the pointer names.
+    mutable std::recursive_mutex mu_;
     int _mru_unit = -1;
     UnitInfo* _mru_ptr = nullptr;
     void _mru_clear() { _mru_unit = -1; _mru_ptr = nullptr; }

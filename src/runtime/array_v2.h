@@ -1212,6 +1212,28 @@ struct arr {
         }
         return _p[_idx * _step];
     }
+    template<typename I,
+             std::enable_if_t<std::is_integral_v<I> && !std::is_same_v<I, bool>
+                              && (sizeof(I) > sizeof(int)), int> = 0>
+    T& operator()(I i) {
+        std::ptrdiff_t _idx = static_cast<std::ptrdiff_t>(i) - _lb[0];
+        if (__builtin_expect(_owns, 0)) {
+            if (__builtin_expect(_idx < 0 || _p == nullptr, 0)) { static T _sink{}; return _sink; }
+            return _p[_idx];
+        }
+        return _p[_idx * static_cast<std::ptrdiff_t>(_step)];
+    }
+    template<typename I,
+             std::enable_if_t<std::is_integral_v<I> && !std::is_same_v<I, bool>
+                              && (sizeof(I) > sizeof(int)), int> = 0>
+    const T& operator()(I i) const {
+        std::ptrdiff_t _idx = static_cast<std::ptrdiff_t>(i) - _lb[0];
+        if (__builtin_expect(_owns, 0)) {
+            if (__builtin_expect(_idx < 0 || _p == nullptr, 0)) { static T _sink{}; return _sink; }
+            return _p[_idx];
+        }
+        return _p[_idx * static_cast<std::ptrdiff_t>(_step)];
+    }
 
     // Fortran-style N-dimensional access: one variadic template replaces
     // what would otherwise be a hand-written overload per rank (Fortran
@@ -1226,8 +1248,9 @@ struct arr {
              std::enable_if_t<(sizeof...(I) >= 2) && (sizeof...(I) == N)
                  && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
     T& operator()(I... idx) {
-        int is[] = {static_cast<int>(idx)...};
-        int _idx = 0, _stride = 1;
+        using Idx = std::conditional_t<((sizeof(std::decay_t<I>) > sizeof(int)) || ...), std::ptrdiff_t, int>;
+        Idx is[] = {static_cast<Idx>(idx)...};
+        Idx _idx = 0, _stride = 1;
         for (int d = 0; d < (int)sizeof...(I); ++d) {
             _idx += (is[d] - _lb[d]) * _stride;
             _stride *= _dims[d];
@@ -1241,8 +1264,9 @@ struct arr {
              std::enable_if_t<(sizeof...(I) >= 2) && (sizeof...(I) == N)
                  && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
     const T& operator()(I... idx) const {
-        int is[] = {static_cast<int>(idx)...};
-        int _idx = 0, _stride = 1;
+        using Idx = std::conditional_t<((sizeof(std::decay_t<I>) > sizeof(int)) || ...), std::ptrdiff_t, int>;
+        Idx is[] = {static_cast<Idx>(idx)...};
+        Idx _idx = 0, _stride = 1;
         for (int d = 0; d < (int)sizeof...(I); ++d) {
             _idx += (is[d] - _lb[d]) * _stride;
             _stride *= _dims[d];
@@ -3395,8 +3419,8 @@ class farrs {
     // Extents first, then lower bounds — the same order farrs_view takes,
     // so one spec string spells both types.
     static constexpr int _spec[sizeof...(Spec)] = {Spec...};
-    template<int D>
-    static constexpr int _off(const int* is) {
+    template<int D, typename Idx>
+    static constexpr Idx _off(const Idx* is) {
         if constexpr (D == R - 1) return is[D] - _spec[R + D];
         else return (is[D] - _spec[R + D]) + _spec[D] * _off<D + 1>(is);
     }
@@ -3446,7 +3470,8 @@ public:
                                && ...), int> = 0>
     __attribute__((always_inline)) T& operator()(I... idx) {
         static_assert(sizeof...(I) == R, "farrs: one subscript per dimension");
-        int is[R] = {static_cast<int>(idx)...};
+        using Idx = std::conditional_t<((sizeof(std::decay_t<I>) > sizeof(int)) || ...), std::ptrdiff_t, int>;
+        Idx is[R] = {static_cast<Idx>(idx)...};
         return _buf[_off<0>(is)];
     }
     template<typename... I,
@@ -3454,7 +3479,8 @@ public:
                                && ...), int> = 0>
     __attribute__((always_inline)) const T& operator()(I... idx) const {
         static_assert(sizeof...(I) == R, "farrs: one subscript per dimension");
-        int is[R] = {static_cast<int>(idx)...};
+        using Idx = std::conditional_t<((sizeof(std::decay_t<I>) > sizeof(int)) || ...), std::ptrdiff_t, int>;
+        Idx is[R] = {static_cast<Idx>(idx)...};
         return _buf[_off<0>(is)];
     }
 
@@ -3683,8 +3709,8 @@ public:
     // representation shares.
     static constexpr int _f2c_rank = R;
     static constexpr int _spec[sizeof...(Spec)] = {Spec...};
-    template<int D>
-    static constexpr int _off(const int* is) {
+    template<int D, typename Idx>
+    static constexpr Idx _off(const Idx* is) {
         if constexpr (D == R - 1) return is[D] - _spec[R + D];
         else return (is[D] - _spec[R + D]) + _spec[D] * _off<D + 1>(is);
     }
@@ -3704,7 +3730,8 @@ public:
                                && ...), int> = 0>
     __attribute__((always_inline)) T& operator()(I... idx) {
         static_assert(sizeof...(I) == R, "farrs_view: one subscript per dimension");
-        int is[R] = {static_cast<int>(idx)...};
+        using Idx = std::conditional_t<((sizeof(std::decay_t<I>) > sizeof(int)) || ...), std::ptrdiff_t, int>;
+        Idx is[R] = {static_cast<Idx>(idx)...};
         return _p[_off<0>(is)];
     }
     template<typename... I,
@@ -3712,7 +3739,8 @@ public:
                                && ...), int> = 0>
     __attribute__((always_inline)) const T& operator()(I... idx) const {
         static_assert(sizeof...(I) == R, "farrs_view: one subscript per dimension");
-        int is[R] = {static_cast<int>(idx)...};
+        using Idx = std::conditional_t<((sizeof(std::decay_t<I>) > sizeof(int)) || ...), std::ptrdiff_t, int>;
+        Idx is[R] = {static_cast<Idx>(idx)...};
         return _p[_off<0>(is)];
     }
 
@@ -6139,7 +6167,7 @@ public:
     // ``_read(o)`` takes a FLAT storage offset — the thing an odometer
     // yields — not a logical element index, which is why the destination
     // can use it without paying _flat()'s per-element %-chain.
-    int _count() const {
+    __attribute__((always_inline)) int _count() const {
         int n = 1;
         for (int d = 0; d < R; ++d) n *= _cnt[d];
         return n;
@@ -6600,7 +6628,7 @@ public:
     T _apply(T v) const { return v; }
     const T* _base() const { return _p; }
     int _flat_at(int i) const { return _flat(i); }
-    bool _linear(int& start, int& stride) const {
+    __attribute__((always_inline)) bool _linear(int& start, int& stride) const {
         start = 0; stride = 1;
         int active = 0, sdim = 0;
         long long run = 1;
@@ -6872,17 +6900,17 @@ struct _ew_sec {
     const T* _p0 = nullptr;     // first element of the arithmetic run
     int _stride = 1, _cnt = 0;
     bool _ln = false;
-    explicit _ew_sec(const arrs_section<T, R>& s) : _lf(&s) {
+    __attribute__((always_inline)) explicit _ew_sec(const arrs_section<T, R>& s) : _lf(&s) {
         _cnt = s._count();
         int start = 0;
         _ln = s._linear(start, _stride);
         _p0 = s._base() + start;
     }
-    bool _lin() const { return _ln; }
-    int _n() const { return _cnt; }
-    T _at(int i) const { return _p0[static_cast<std::ptrdiff_t>(i) * _stride]; }
+    __attribute__((always_inline)) bool _lin() const { return _ln; }
+    __attribute__((always_inline)) int _n() const { return _cnt; }
+    __attribute__((always_inline)) T _at(int i) const { return _p0[static_cast<std::ptrdiff_t>(i) * _stride]; }
     T _atg(int i) const { return _lf->_base()[_lf->_flat_at(i)]; }
-    bool _clash(std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
+    __attribute__((always_inline)) bool _clash(std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
                 std::ptrdiff_t stride) const {
         if (_cnt <= 0) return false;
         std::uintptr_t l = 0, h = 0;
@@ -6918,11 +6946,11 @@ struct _ew_scl {
     using _f2c_ew_tag = void;
     using value_type = S;
     S _v;
-    bool _lin() const { return true; }
-    int _n() const { return __INT_MAX__; }
-    S _at(int) const { return _v; }
+    __attribute__((always_inline)) bool _lin() const { return true; }
+    __attribute__((always_inline)) int _n() const { return __INT_MAX__; }
+    __attribute__((always_inline)) S _at(int) const { return _v; }
     S _atg(int) const { return _v; }
-    bool _clash(std::uintptr_t, std::uintptr_t, std::uintptr_t, std::ptrdiff_t) const { return false; }
+    __attribute__((always_inline)) bool _clash(std::uintptr_t, std::uintptr_t, std::uintptr_t, std::ptrdiff_t) const { return false; }
 };
 
 template<int Op, typename A, typename B>
@@ -6940,11 +6968,11 @@ struct _ew_bin {
                                               std::declval<typename Rt::value_type>()));
     L _l;
     Rt _r;
-    bool _lin() const { return _l._lin() && _r._lin(); }
-    int _n() const { return _l._n() < _r._n() ? _l._n() : _r._n(); }
-    value_type _at(int i) const { return _ew_apply<Op>(_l._at(i), _r._at(i)); }
+    __attribute__((always_inline)) bool _lin() const { return _l._lin() && _r._lin(); }
+    __attribute__((always_inline)) int _n() const { return _l._n() < _r._n() ? _l._n() : _r._n(); }
+    __attribute__((always_inline)) value_type _at(int i) const { return _ew_apply<Op>(_l._at(i), _r._at(i)); }
     value_type _atg(int i) const { return _ew_apply<Op>(_l._atg(i), _r._atg(i)); }
-    bool _clash(std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
+    __attribute__((always_inline)) bool _clash(std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
                 std::ptrdiff_t stride) const {
         return _l._clash(lo, hi, base, stride) || _r._clash(lo, hi, base, stride);
     }
@@ -6964,11 +6992,11 @@ struct _ew_neg {
     using _f2c_ew_tag = void;
     using value_type = decltype(-std::declval<typename E::value_type>());
     E _e;
-    bool _lin() const { return _e._lin(); }
-    int _n() const { return _e._n(); }
-    value_type _at(int i) const { return -_e._at(i); }
+    __attribute__((always_inline)) bool _lin() const { return _e._lin(); }
+    __attribute__((always_inline)) int _n() const { return _e._n(); }
+    __attribute__((always_inline)) value_type _at(int i) const { return -_e._at(i); }
     value_type _atg(int i) const { return -_e._atg(i); }
-    bool _clash(std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
+    __attribute__((always_inline)) bool _clash(std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
                 std::ptrdiff_t stride) const {
         return _e._clash(lo, hi, base, stride);
     }

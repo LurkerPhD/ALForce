@@ -251,6 +251,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                           entry_name: str = '',
                           hoisted_save_entities: Mapping[EntityID, str] | None = None,
                           hoisted_equiv_buffers: Mapping[object, str] | None = None,
+                          hoisted_assign_vars: Mapping[str, str] | None = None,
                           skip_body: bool = False,
                           parent_optional: OptionalBindings | None = None,
                           finit_local_zero: bool = False) -> CppFunction:
@@ -1394,11 +1395,20 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
         []
         if program.fortran_compiler == "ifort" and int_width == 8
         else [
-            CppVarDecl(
-                name=f"_f2c_assign_{vname}",
-                type=CppFundamentalType(default_int_type_name(int_width), int_width),
-                init_expr=CppLiteral(value="0", lit_type="INTEGER"),
-                is_static=(vname in saved_assign_vars),
+            (
+                CppVarDecl(
+                    name=f"_f2c_assign_{vname}",
+                    type=CppReferenceType(pointee_type=CppFundamentalType(default_int_type_name(int_width), int_width)),
+                    init_expr=CppVariableRef(name=hoisted_assign_vars[vname]),
+                    is_static=False,
+                )
+                if hoisted_assign_vars and vname in hoisted_assign_vars
+                else CppVarDecl(
+                    name=f"_f2c_assign_{vname}",
+                    type=CppFundamentalType(default_int_type_name(int_width), int_width),
+                    init_expr=CppLiteral(value="0", lit_type="INTEGER"),
+                    is_static=(vname in saved_assign_vars),
+                )
             )
             for vname in sorted(state.assign_labels)
         ]

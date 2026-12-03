@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace as _dc_replace
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -32,6 +33,7 @@ from src.cpp_ir.expressions import (
     CppSliceRange,
     CppStaticCast,
     CppStringLiteral,
+    CppSubstringRef,
     CppUnaryOp,
     CppVariableRef,
 )
@@ -808,14 +810,50 @@ def lower_bound_expr(
                 and lt_b.category is IntrinsicCategory.CHARACTER
                 and isinstance(rt_b, IntrinsicTypeExpr)
                 and rt_b.category is IntrinsicCategory.CHARACTER
-                and _is_unpadded_cpp_str_expr(left)
-                and _is_unpadded_cpp_str_expr(right)
             ):
-                res_b = CppFunctionCall(
-                    name=runtime_name(f"STR_REL_{rel_suf.upper()}"),
-                    args=[left, right],
-                    is_intrinsic=True,
-                )
+                def _single_char_substr(e: CppExpression) -> CppExpression | None:
+                    if (
+                        isinstance(e, CppSubstringRef)
+                        and not e.is_char_array
+                        and not e.address_mode
+                        and e.step is None
+                        and e.lo is not None
+                        and e.hi is not None
+                        and not e.single_char
+                        and e.lo.render() == e.hi.render()
+                    ):
+                        return _dc_replace(e, single_char=True)
+                    return None
+
+                def _as_char_lit(e: CppExpression) -> CppExpression | None:
+                    if not isinstance(e, CppStringLiteral):
+                        return None
+                    interior = e.interior()
+                    if len(interior) == 1 and interior != "\\":
+                        body = "\\'" if interior == "'" else interior
+                        return CppLiteral(value=f"'{body}'", lit_type="CHARACTER")
+                    if interior in ("\\\\", "\\'", '\\"', "\\n", "\\t", "\\r", "\\0"):
+                        return CppLiteral(value=f"'{interior}'", lit_type="CHARACTER")
+                    return None
+
+                lsc = _single_char_substr(left)
+                rsc = _single_char_substr(right)
+                lcl = _as_char_lit(left)
+                rcl = _as_char_lit(right)
+                if lsc is not None and rsc is not None:
+                    res_b = CppBinaryOp(left=lsc, op=_BINARY_OP_MAP[op], right=rsc)
+                elif lsc is not None and rcl is not None:
+                    res_b = CppBinaryOp(left=lsc, op=_BINARY_OP_MAP[op], right=rcl)
+                elif lcl is not None and rsc is not None:
+                    res_b = CppBinaryOp(left=lcl, op=_BINARY_OP_MAP[op], right=rsc)
+                elif _is_unpadded_cpp_str_expr(left) and _is_unpadded_cpp_str_expr(right):
+                    res_b = CppFunctionCall(
+                        name=runtime_name(f"STR_REL_{rel_suf.upper()}"),
+                        args=[left, right],
+                        is_intrinsic=True,
+                    )
+                else:
+                    res_b = CppBinaryOp(left=left, op=_BINARY_OP_MAP[op], right=right)
             else:
                 if (
                     op in (".AND.", ".OR.")

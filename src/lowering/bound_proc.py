@@ -826,15 +826,9 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                             for c in shape.form.cases
                         )
                         desc_rank = 0 if is_assumed_rank else rank
-                        from src.lowering.bound_stmt import _entity_used_as_whole_array
-
                         view_spec = (
                             _static_dummy_view_spec(shape, guard, arena)
-                            if (
-                                not desc
-                                and isinstance(cpp_type, CppFundamentalType)
-                                and not _entity_used_as_whole_array(program, slot.dummy_entity, rank)
-                            )
+                            if not desc and isinstance(cpp_type, CppFundamentalType)
                             else None
                         )
                         extents, lbs = (

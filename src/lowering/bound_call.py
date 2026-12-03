@@ -938,7 +938,7 @@ def _slot_parts(
                           and not is_hollerith_nonchar)
         inline_scalar_value: CppExpression | None = None
         if is_char_scalar:
-            if inline_value and isinstance(expr, CppStringLiteral) and not binding.parenthesized:
+            if inline_value and isinstance(expr, (CppStringLiteral, CppVariableRef)) and not binding.parenthesized:
                 inline_scalar_value = expr
             else:
                 before.append(CppVarDecl(name=name, type=CppNamedType(name=fstring_dyn_type_name()),

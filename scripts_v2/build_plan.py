@@ -185,6 +185,12 @@ def own_sources(proto: 'Protocol', sources: list[Any], *,
     to match, which is a second answer that can drift.  A unit that matches
     no root is refused rather than dropped, because a protocol whose roots
     exclude everything is a protocol describing some other tree.
+
+    Any vendored unit whose Fortran ``MODULE`` is transitively ``USE``d by an
+    own unit (via ``uses`` -> ``provides``) is included in the closure:
+    generated C++ units cannot link against Fortran-compiled F90+ module
+    ``.o`` files, whereas F77 external libraries such as MYSTRAN's
+    ``submodules/lapack`` have no ``USE`` edges and remain excluded.
     """
     roots = tuple(getattr(proto, 'own_roots', ()) or ())
     if not roots:
@@ -209,7 +215,13 @@ def own_sources(proto: 'Protocol', sources: list[Any], *,
     # the raw spelling left every unit unmatched and refused all 3104 of
     # MYSTRAN's with "the roots hold none of them".
     by_file: dict[str, str] = {}
+    by_stem: dict[str, Any] = {}
+    providers_by_mod: dict[str, list[str]] = {}
     for e in proto.compilation:
+        if e.stem:
+            by_stem.setdefault(e.stem, e)
+            for mod in getattr(e, 'provides', ()) or ():
+                providers_by_mod.setdefault(mod.lower(), []).append(e.stem)
         if not e.file or not e.stem:
             continue
         resolved = _expand(e.file)
@@ -220,9 +232,23 @@ def own_sources(proto: 'Protocol', sources: list[Any], *,
         text = str(path)
         return by_file.get(text) or by_file.get(str(Path(text).resolve()), '')
 
-    kept = [s for s in sources
-            if any(_stem(s) == r or _stem(s).startswith(r + '/')
-                   for r in roots)]
+    closure: set[str] = {
+        stem for stem in by_stem
+        if any(stem == r or stem.startswith(r + '/') for r in roots)
+    }
+    worklist = list(closure)
+    while worklist:
+        cur = worklist.pop()
+        entry = by_stem.get(cur)
+        if entry is None:
+            continue
+        for mod in getattr(entry, 'uses', ()) or ():
+            for provider in providers_by_mod.get(mod.lower(), ()):
+                if provider not in closure:
+                    closure.add(provider)
+                    worklist.append(provider)
+
+    kept = [s for s in sources if _stem(s) in closure]
     if not kept:
         raise ValueError(
             f"the protocol's own_roots {roots!r} hold none of the "

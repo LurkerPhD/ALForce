@@ -250,3 +250,45 @@ def test_resolve_keeps_the_corpus_and_its_build_keeps_the_libraries(tmp_path):
     still_built = json.loads(Path(proto).read_text())
     assert len(still_built['compile_commands']) == 8
     assert {p['kind'] for p in still_built['products']} == {'archive', 'exe'}
+
+
+def test_vendored_module_used_by_own_code_is_included_in_closure(tmp_path):
+    """Transitive ``USE`` providers from vendored F90 modules join own_sources."""
+    cap = tmp_path / 'tree'
+    own = cap / 'src' / 'own_mod.f90'
+    td = cap / 'vendored' / 'testdrive.f90'
+    td_ver = cap / 'vendored' / 'testdrive_version.f90'
+    td_main = cap / 'vendored' / 'testdrive_main.f90'
+    for f in (own, td, td_ver, td_main):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text('module m\nend module\n')
+
+    def entry(f: Path, *, provides=(), uses=()) -> CompileEntry:
+        rel = f.relative_to(cap).with_suffix('')
+        return CompileEntry(
+            directory=str(f.parent),
+            command=f'gfortran -c {f} -o {f.stem}.o',
+            file=str(f),
+            output=f'{TREE}/{rel}.o',
+            stem=str(rel),
+            language='fortran',
+            provides=tuple(provides),
+            uses=tuple(uses),
+        )
+
+    proto = Protocol(
+        compilation=[
+            entry(own, uses=('TestDrive',)),
+            entry(td, provides=('testdrive',), uses=('testdrive_ver',)),
+            entry(td_ver, provides=('testdrive_ver',)),
+            entry(td_main),
+        ],
+        own_roots=('src',),
+        comment='vendored F90 module closure',
+    )
+    proto_path = tmp_path / 'protocol.json'
+    proto.save(proto_path)
+
+    kept = _run(proto_path)
+    assert kept == {'own_mod.f90', 'testdrive.f90', 'testdrive_version.f90'}
+    assert 'testdrive_main.f90' not in kept

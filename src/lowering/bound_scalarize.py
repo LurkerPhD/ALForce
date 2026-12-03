@@ -137,6 +137,13 @@ def _is_contiguous_array_entity(
     return form not in (ShapeForm.ASSUMED_SHAPE, ShapeForm.ASSUMED_RANK)
 
 
+def _maybe_paren_lit(s: str) -> CppExpression:
+    stripped = s.strip()
+    if stripped.isidentifier() or stripped.lstrip("-").isdigit():
+        return CppLiteral(value=s, lit_type="INTEGER")
+    return CppParenExpr(inner=CppLiteral(value=s, lit_type="INTEGER"))
+
+
 def _dim_bound_expr(
     program: BoundProgram,
     arena: GuardArena,
@@ -151,7 +158,7 @@ def _dim_bound_expr(
     real_width: int,
 ) -> CppExpression:
     if explicit_str:
-        return CppLiteral(value=explicit_str, lit_type="INTEGER")
+        return _maybe_paren_lit(explicit_str)
     ent = program.entity(eid)
     if ent.declarations:
         shp = guarded_case_value_or_none(ent.declarations[0].shape, domain, arena)
@@ -241,7 +248,7 @@ def try_lower_scalarized_array_assign(
         k_idx = 0
         for d, sr in enumerate(lhs_expr.slices):
             if sr.kind == "index":
-                lhs_raw_indices.append(CppLiteral(value=sr.lo, lit_type="INTEGER"))
+                lhs_raw_indices.append(_maybe_paren_lit(sr.lo))
                 lhs_fixed_indices.append(sr.lo)
             elif sr.kind == "range":
                 if sr.step is not None:
@@ -356,7 +363,12 @@ def try_lower_scalarized_array_assign(
             elif stride_val == 1:
                 terms.append(off_e)
             else:
-                terms.append(CppBinaryOp(left=off_e, op=" * ", right=stride_expr))
+                mul_left = (
+                    off_e
+                    if isinstance(off_e, (CppLiteral, CppVariableRef, CppParenExpr))
+                    else CppParenExpr(inner=off_e)
+                )
+                terms.append(CppBinaryOp(left=mul_left, op=" * ", right=stride_expr))
             if d + 1 < len(indices):
                 ext_val, ext_e = _dim_ext(d)
                 if stride_val is not None and ext_val is not None:
@@ -483,7 +495,19 @@ def try_lower_scalarized_array_assign(
                 return lv_ref
             op_s = " + " if delta > 0 else " - "
             return CppBinaryOp(left=lv_ref, op=op_s, right=CppLiteral(value=str(abs(delta)), lit_type="INTEGER"))
-        diff_e = CppBinaryOp(left=rhs_lo, op=" - ", right=lhs_lo)
+        diff_e = CppBinaryOp(
+            left=(
+                rhs_lo
+                if isinstance(rhs_lo, (CppLiteral, CppVariableRef, CppParenExpr))
+                else CppParenExpr(inner=rhs_lo)
+            ),
+            op=" - ",
+            right=(
+                lhs_lo
+                if isinstance(lhs_lo, (CppLiteral, CppVariableRef, CppParenExpr))
+                else CppParenExpr(inner=lhs_lo)
+            ),
+        )
         key = diff_e.render()
         if key not in off_cache:
             oname = f"_f2c_off_{len(hoisted_offs)}"
@@ -590,7 +614,7 @@ def try_lower_scalarized_array_assign(
             k_rhs = 0
             for d, sr in enumerate(arr_e.slices):
                 if sr.kind == "index":
-                    new_indices.append(CppLiteral(value=sr.lo, lit_type="INTEGER"))
+                    new_indices.append(_maybe_paren_lit(sr.lo))
                     rhs_fixed.append(sr.lo)
                 elif sr.kind == "range":
                     if sr.step is not None:

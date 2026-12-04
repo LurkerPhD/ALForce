@@ -2700,6 +2700,8 @@ def _call_parts(
                             expr_c.inner,
                             (CppStringLiteral, CppVariableRef, CppMemberAccess, CppArrayRef, CppFortranArrayRef),
                         ):
+                            if isinstance(expr_c.inner, CppVariableRef) and expr_c.inner.name.endswith("_descriptor"):
+                                return None
                             return expr_c.inner
                         if (
                             isinstance(expr_c, CppMethodCall)

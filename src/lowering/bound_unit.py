@@ -123,13 +123,39 @@ def lower_bound_program(
     int_width: int,
     real_width: int,
     output_dirs: Mapping[Path, str],
+    f2cmod_headers: Mapping[FileID, str] | None = None,
+    allow_local_mpa: bool = True,
 ) -> list[CppTranslationUnit]:
     """Lower all root PROGRAM units in a sealed BoundProgram into CppTranslationUnits."""
+    from src.lowering.bound_expr import _LOCAL_MPA_ENABLED
+
+    mpa_token = _LOCAL_MPA_ENABLED.set(allow_local_mpa)
+    try:
+        return _lower_bound_program_impl(
+            emit_ctx,
+            int_width=int_width,
+            real_width=real_width,
+            output_dirs=output_dirs,
+            f2cmod_headers=f2cmod_headers,
+        )
+    finally:
+        _LOCAL_MPA_ENABLED.reset(mpa_token)
+
+
+def _lower_bound_program_impl(
+    emit_ctx: EmissionContext,
+    *,
+    int_width: int,
+    real_width: int,
+    output_dirs: Mapping[Path, str],
+    f2cmod_headers: Mapping[FileID, str] | None = None,
+) -> list[CppTranslationUnit]:
     default_int_width = int_width
     default_real_width = real_width
     program = emit_ctx.bound_program
     arena = program.guard_arena()
     external_file_set = frozenset(program.external_file_ids)
+    f2cmod_headers_map = f2cmod_headers or {}
     by_path: dict[str, tuple[FileID, set[FileID], list[NodeID]]] = {}
     ext_by_file: dict[FileID, list[NodeID]] = {}
     file_has_module_unit = {}
@@ -193,6 +219,8 @@ def lower_bound_program(
         (fid, {fid}, rids) for fid, rids in ext_by_file.items()
     ] + list(by_path.values())
     for file_id, tu_file_ids, root_ids in ordered_files:
+        if file_id in f2cmod_headers_map:
+            continue
         is_ext_file = file_id in external_file_set
         fopts = program.compile_options_or_none(file_id)
         if fopts is not None:
@@ -612,6 +640,32 @@ def lower_bound_program(
             if proc is not None:
                 if proc.linkage is LinkageKind.INTERNAL:
                     continue
+                def _collect_entry_items() -> list[SourceChild]:
+                    from src.hir.semantic_builder import (
+                        source_field as _sf,
+                        source_scalar_bool as _ssb,
+                        source_single_field as _ssf,
+                    )
+
+                    items = [
+                        e_item for e_item in _sf(bnode.syntax.source, "entries")
+                        if isinstance(e_item, SourceChild)
+                    ]
+                    if not items:
+                        ub = _ssf(bnode.syntax.source, "unit_body")
+                        if isinstance(ub, SourceUnitBodySyntax):
+                            items = [
+                                bi.child for bi in ub.source_order
+                                if bi.phase is SourceUnitBodyPhase.CONTAINED_UNIT
+                                and isinstance(bi.child, SourceChild)
+                                and program.node(bi.child.node_id).syntax.source.syntax_class in (
+                                    SourceSyntaxClass.SUBROUTINE,
+                                    SourceSyntaxClass.FUNCTION,
+                                )
+                                and _ssb(program.node(bi.child.node_id).syntax.source, "is_entry", False)
+                            ]
+                    return items
+
                 if is_ext_file:
                     functions.append(
                         lower_bound_procedure(
@@ -625,6 +679,28 @@ def lower_bound_program(
                             skip_body=True,
                         )
                     )
+                    if proc.entry_entities:
+                        for e_idx, e_item in enumerate(_collect_entry_items()):
+                            ep = program.procedure_plan_for_node(e_item.node_id)
+                            if ep is None:
+                                continue
+                            enode = program.node(e_item.node_id).syntax.source
+                            ename = source_scalar_str(enode, "name").strip().lower()
+                            functions.append(
+                                lower_bound_procedure(
+                                    program,
+                                    arena,
+                                    root_id,
+                                    proc,
+                                    int_width,
+                                    real_width,
+                                    source_path,
+                                    entry_plan=ep,
+                                    entry_index=e_idx,
+                                    entry_name=ename,
+                                    skip_body=True,
+                                )
+                            )
                     continue
                 hoisted_map: dict[EntityID, str] = {}
                 hoisted_equiv_map: dict[object, str] = {}
@@ -801,23 +877,7 @@ def lower_bound_program(
                     )
                 )
                 if proc.entry_entities:
-                    from src.hir.semantic_builder import source_field as _sf, source_scalar_bool as _ssb
-                    entry_items = [
-                        e_item for e_item in _sf(bnode.syntax.source, "entries")
-                        if isinstance(e_item, SourceChild)
-                    ]
-                    if not entry_items:
-                        from src.hir.semantic_builder import source_single_field as _ssf
-                        ub = _ssf(bnode.syntax.source, "unit_body")
-                        if isinstance(ub, SourceUnitBodySyntax):
-                            entry_items = [
-                                bi.child for bi in ub.source_order
-                                if bi.phase is SourceUnitBodyPhase.CONTAINED_UNIT
-                                and isinstance(bi.child, SourceChild)
-                                and program.node(bi.child.node_id).syntax.source.syntax_class is SourceSyntaxClass.SUBROUTINE
-                                and _ssb(program.node(bi.child.node_id).syntax.source, "is_entry", False)
-                            ]
-                    for e_idx, e_item in enumerate(entry_items):
+                    for e_idx, e_item in enumerate(_collect_entry_items()):
                         ep = program.procedure_plan_for_node(e_item.node_id)
                         if ep is None:
                             continue
@@ -1450,6 +1510,24 @@ def lower_bound_program(
         for dependency in sorted(dependency_ids, key=lambda item: repr(item.key)):
             if dependency.key and dependency.key[0] == "intrinsic_module":
                 continue
+            if dependency in f2cmod_headers_map:
+                header = f2cmod_headers_map[dependency]
+                if not header:
+                    dependency_path = Path(program.source_path(dependency)).resolve()
+                    directory = output_dirs.get(dependency_path, "")
+                    header = (Path(directory) / f"{dependency_path.stem}.h").as_posix()
+                if header not in tu.cpp_includes:
+                    tu.cpp_includes.append(header)
+                if (
+                    tu.header_name
+                    and (has_module_unit or bool(struct_defs))
+                    and dependency not in tu_file_ids
+                    and file_has_module_unit.get(dependency, False)
+                    and not (tu_file_ids & file_header_deps.get(dependency, set()))
+                    and header not in tu.includes
+                ):
+                    tu.includes.append(header)
+                continue
             if dependency in external_file_set:
                 _collect_ext_closure(dependency)
                 continue
@@ -1535,7 +1613,7 @@ def lower_bound_program(
         def _c_decl_symbol(decl_str: str) -> str:
             if "F2C_ABI_PROC(" in decl_str:
                 after = decl_str.split("F2C_ABI_PROC(", 1)[1]
-                return "F2C_ABI_PROC:" + after.split(")", 1)[0].strip()
+                return DEFAULT_TARGET.mangle(after.split(")", 1)[0].strip())
             head = decl_str.split("(", 1)[0].strip()
             return head.rsplit(None, 1)[-1] if head else decl_str
 
@@ -1559,6 +1637,24 @@ def lower_bound_program(
             ):
                 seen_cpp_fwd_syms.add(sym_key)
                 tu.cpp_forward_decls.append(declaration)
+
+        from src.hir.semantic_plans import ProcedureActualInfo
+
+        for operation in call_ops_by_file.get(file_id, ()):
+            op_guard = operation.guard
+            if op_guard in unknown_file_im or (
+                not_file_im_g != arena.true()
+                and arena.satisfiable(arena.and_(op_guard, not_file_im_g)) is Proof.NO
+            ):
+                continue
+            for slot in operation.argument_slots:
+                for acase in slot.cases:
+                    pinfo = acase.value.procedure_actual
+                    if isinstance(pinfo, ProcedureActualInfo) and pinfo.needs_forward_decl:
+                        p_sym = pinfo.fixed_abi_name
+                        if p_sym not in defined_fn_names and p_sym not in seen_cpp_fwd_syms:
+                            seen_cpp_fwd_syms.add(p_sym)
+                            tu.cpp_forward_decls.append(f"void {p_sym}();")
         diags = validate_translation_unit(tu)
         if diags:
             raise ValueError("; ".join(d.message for d in diags))

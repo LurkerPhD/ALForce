@@ -1249,6 +1249,8 @@ class CollectedInterfaceProcedure:
     result_dims: tuple[str, ...] = ()
     result_attrs: tuple[str, ...] = ()
     is_elemental: bool = False
+    return_length: int = 0
+    result_char_len_expr: str = ""
 
 
 @dataclass(frozen=True, slots=True)

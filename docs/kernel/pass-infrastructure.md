@@ -8,13 +8,11 @@
 >
 > | 文件 | 内容 |
 > |---|---|
-> | `src/passes/infrastructure.py` | `Pass` / `PassContext` / `PassResult` / `PassPipeline` / `PassDependencyError` / `DefSite` / `flags_for_file` |
-> | `src/passes/pipeline_def.py` | 42 个 pass 的 Phase 列表与实例化（唯一权威） |
-> | `src/passes/hir_utils.py` | HIR 遍历的公共纯函数 |
+> | `src/passes/infrastructure.py` | `Pass` / `PassContext` / `PassResult` / `PassPipeline` / `PassDependencyError` / `flags_for_file` |
+> | `src/passes/pipeline_def.py` | 16 个 pass 的 Phase 列表（`_PHASE1_PASS_CLASSES` / `_PHASE2_PASS_CLASSES`）与实例化（唯一权威） |
 > | `src/passes/__init__.py` | 包的公开导出面 |
 > | `src/diagnostics.py` | `Diagnostic` / `DiagnosticCollector` / 错误码注册表 |
 > | `src/compile_commands.py` | `FileCompileFlags`（`PassContext.file_flags` 的值类型） |
-> | `src/symbol_table.py` | `ScopedSymbolTable`（`PassContext.global_symbols` 的类型） |
 
 ---
 
@@ -26,12 +24,12 @@
 `requires` / `produces` 两张字符串集合在运行前后校验。
 
 ```
-dict AST ──pass0──▶ ctx.hir_units ──pass1..41──▶ ctx._cpp_units ──emit──▶ ctx._emitted
-                        │
-                        └── 所有 pass 读写同一个 ctx（LLVM AnalysisManager 角色）
+parse_result / SourceProgram ──pass 0..7──▶ SemanticBuilder ──pass 8..13──▶ BoundProgram ──pass 14──▶ ctx._cpp_units ──pass 15──▶ ctx._emitted
+                                                  │
+                                                  └── 所有 pass 读写同一个 ctx（LLVM AnalysisManager 角色）
 ```
 
-- `run()` 的主循环只把 `data`（返回值）作为**位置参数**传给下一个 pass（`infrastructure.py:552,564`）。
+- `run()` 的主循环只把 `data`（返回值）作为**位置参数**传给下一个 pass（`infrastructure.py:252`）。
 - ctx 是**引用传递**：`p.run(ctx, data)` 里 pass 直接修改 `ctx` 的字段。
 - 因此"谁产出了 `X`"由 `produces` 声明，而不是由返回值决定。
 
@@ -41,27 +39,24 @@ dict AST ──pass0──▶ ctx.hir_units ──pass1..41──▶ ctx._cpp_un
 
 | 类型 | 定义位置 | 作用 |
 |---|---|---|
-| `Pass`（ABC） | `src/passes/infrastructure.py:394-434` | 所有 pass 的基类；声明元数据 + 抽象 `run()` |
-| `PassContext`（`@dataclass`） | `src/passes/infrastructure.py:161-353` | 所有 pass 共享的状态容器 |
-| `PassResult`（`@dataclass`） | `src/passes/infrastructure.py:123-144` | 一次 `run()` 的结果：`ok` / `output` / `diagnostics` |
-| `PassPipeline`（`@dataclass`） | `src/passes/infrastructure.py:441-725` | 顺序执行 + 依赖校验 + 执行控制 |
+| `Pass`（ABC） | `src/passes/infrastructure.py:159-177` | 所有 pass 的基类；声明元数据 + 抽象 `run()` |
+| `PassContext`（`@dataclass`） | `src/passes/infrastructure.py:50-130` | 所有 pass 共享的状态容器 |
+| `PassResult`（`@dataclass`） | `src/passes/infrastructure.py:27-42` | 一次 `run()` 的结果：`ok` / `output` / `diagnostics` |
+| `PassPipeline`（`@dataclass`） | `src/passes/infrastructure.py:200-411` | 顺序执行 + 依赖校验 + 执行控制 |
 
 辅助类型：
 
 | 类型 | 定义位置 | 作用 |
 |---|---|---|
-| `PassDependencyError(Exception)` | `src/passes/infrastructure.py:147-153` | 非可选 pass 的 `requires` 未满足时抛出 |
-| `DefSite`（`@dataclass(frozen=True)`） | `src/passes/infrastructure.py:42-65` | "一个名字被定义的一处"：`file_id` / `module_child` / `owner_module` |
-| `flags_for_file(ctx, file_id)` | `src/passes/infrastructure.py:356-387` | 模块级纯函数：把 per-file flags 与全局 flags 合并 |
-| `FileCompileFlags`（`@dataclass`） | `src/compile_commands.py:23-55` | `ctx.file_flags` 的值类型 |
-| `ScopedSymbolTable` | `src/symbol_table.py:23` | `ctx.global_symbols` 的类型；按 (file_id, unit_name) 分作用域 |
+| `PassDependencyError(Exception)` | `src/passes/infrastructure.py:45-46` | 非可选 pass 的 `requires` 未满足时抛出 |
+| `flags_for_file(ctx, file_id, source_path)` | `src/passes/infrastructure.py:133-156` | 模块级纯函数：把 per-file flags 与全局 flags 合并 |
+| `FileCompileFlags`（`@dataclass`） | `src/compile_commands.py` | `ctx.file_flags` 的值类型 |
 
-模块私有：`_hir_unit_to_dict`（`:68-91`）、`_absorb`（`:94-107`）。二者都以下划线开头，
-不在任何 `__all__` 中。
+模块私有：`_absorb`（`:14-23`）、`_peak_rss_mb`（`:180-183`）、`_current_rss_mb`（`:186-196`）。
 
 ---
 
-## 2. `Pass` ABC（`infrastructure.py:394-434`）
+## 2. `Pass` ABC（`infrastructure.py:159-177`）
 
 ```python
 class Pass(ABC):

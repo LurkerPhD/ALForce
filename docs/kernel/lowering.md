@@ -1,90 +1,52 @@
-# Lowering 层：HIR → CppIR 的逐域翻译
+# Lowering 层：`BoundProgram` → CppIR 的逐域翻译
 
-> 本文档面向完全不熟悉本项目的读者。所有结论均以代码本身为依据，逐条附
-> `相对路径:行号`。仓库中的 docstring / 注释若与代码不一致，本文标注
-> **「注释云云，代码未证实」** 并给出代码实际行为。无法从代码确定的写 `待确认`。
->
-> 调研基线：`git rev-parse --short HEAD` = `d55c9607`（分支 `corpus-agnostic-onboarding`）。
+> **架构已更新**：当前主线已合入 branch-aware lowering（`src/lowering/bound_*.py`，由 `BoundLoweringPass` 编排）。
+> 下文 §0–§1 反映当前 `src/lowering/` 的实际模块布局与入口；§1.1 起的部分旧 `*_hir.py` 逐域细节为合入前的历史参考。
 
 ---
 
 ## 0. 定位：lowering 在流水线中的位置
 
-ALForce 是 Fortran → C++ 的转译器，采用 LLVM 风格的 Pass 流水线。三层中间表示
-（`AGENTS.md` "IR Layer Separation"）：
+ALForce 是 Fortran → C++ 的转译器，采用 LLVM 风格的 Pass 流水线：
 
 ```
-dict AST ──[analysis]──→ HIR ──[lowering]──→ CppIR ──[emit]──→ C++ 文本
+SourceProgram ──[Phase 1-2: collect/solve/plan/seal]──▶ BoundProgram ──[BoundLoweringPass]──▶ CppIR ──[EmitPass]──▶ C++ 文本
 ```
 
-**lowering 层负责第二段**：把 Fortran 语义明确的 HIR 节点逐构造翻译成 C++ 语义的
-CppIR 节点。它**不做**分析（调用图、类型推断由 Phase 1–3 的分析 pass 完成），
+**lowering 层负责将已密封的 `BoundProgram` 翻译成 CppIR**：它只通过 `EmissionContext`
+读取不可变的 `BoundProgram` 及其计划（`AccessPlan` / `CallPlan` / `StoragePlan` / `ExportPlan` 等），
+**不做**名称解析或类型推断（由 Phase 1–2 密封前完成），
 **不做** C++ 语法文本生成（由 `src/cpp_ir/emitter.py` 完成）。
 
-`src/lowering/` 共 10 个文件、19 504 行（`src/lowering/*.py` 与 `src/cpp_ir/{nodes,expressions,cpp_types}.py`
-行数实测）。模块与职责对照 `src/lowering/__init__.py:1-10` 的 docstring：
+`src/lowering/` 当前模块布局（`src/lowering/__init__.py:1-12`）：
 
-| 文件 | 行数 | 职责 |
-|---|---|---|
-| `src/lowering/expr_hir.py` | 4680 | HIR 表达式 → `CppExpression` |
-| `src/lowering/stmt_hir.py` | 4953 | HIR 语句 → `CppStatement` |
-| `src/lowering/call_hir.py` | 863 | HIR 调用 + ABI 实参包装 |
-| `src/lowering/decl_hir.py` | 204 | 隐式声明生成 |
-| `src/lowering/common_hir.py` | 358 | COMMON 绑定 |
-| `src/lowering/io_hir.py` | 1035 | I/O 语句 lowering |
-| `src/lowering/equiv_hir.py` | 3270 | EQUIVALENCE 别名 |
-| `src/lowering/entry_hir.py` | 1238 | ENTRY 点函数拆分 |
-| `src/lowering/unit_hir.py` | 299 | 单元签名 / 形参组装 |
-| `src/lowering/__init__.py` | 10 | 仅包 docstring，无代码 |
-
-参照的 CppIR 类型定义（本文只引用类型名，不展开内部）：
-
-| 文件 | 行数 | 内容 |
-|---|---|---|
-| `src/cpp_ir/nodes.py` | 793 | 语句/声明/单元节点（`CppStatement` 家族） |
-| `src/cpp_ir/expressions.py` | 1358 | 表达式节点（`CppExpression` 家族） |
-| `src/cpp_ir/cpp_types.py` | 443 | C++ 类型节点（`CppType` 家族） |
+| 文件 | 职责 |
+|---|---|
+| `src/lowering/bound_unit.py` | 翻译单元 header/module/subprogram 降级总入口（`lower_bound_program`） |
+| `src/lowering/bound_proc.py` | 过程签名与形参（dummy parameter）降级 |
+| `src/lowering/bound_stmt.py` | 语句、控制流构造、声明与 I/O 降级 |
+| `src/lowering/bound_expr.py` | 基于密封 `BoundProgram` 事实的表达式降级 |
+| `src/lowering/bound_call.py` | 基于密封 `CallPlan` 的过程调用与语句函数降级 |
+| `src/lowering/bound_array.py` | 数组形状、描述符、切片、构造器与数组内建函数降级 |
+| `src/lowering/bound_guards.py` | 基于源条件域（guard domain）的独立分支发射辅助 |
+| `src/lowering/bound_final.py` | F2018 finalization 与 `INTENT(OUT)` 重置生命周期降级 |
+| `src/lowering/bound_omp.py` | OpenMP sentinel 指令降级与循环附着 |
+| `src/lowering/bound_context.py` | 不可变发射上下文容器（`EmissionContext`、`TemporaryAllocator`） |
+| `src/lowering/__init__.py` | 包 docstring |
 
 ### 0.1 层间依赖方向（硬约束）
 
-`AGENTS.md` 规则 6 要求「lowering 只依赖 cpp_ir 与 abi，绝不反向」。代码证实：
-
-- `src/lowering/expr_hir.py:24-56` 只 import `src.cpp_ir.*`、`src.abi.*`、`src.type_mapping`、
-  `src.symbol_table`、`src.hir.*`、`src.intrinsics`、`src.pipeline_utils` —— **不 import 任何 `src/passes/*`**。
-- `src/lowering/entry_hir.py:32-33` 对 `passes.infrastructure.PassContext` 用 `TYPE_CHECKING` 守卫，
-  运行时不 import `passes`。
-- `src/lowering/entry_hir.py:144-146` 显式注释：「`lowering` must not import `passes`（layer contract）」，
-  因此 `_hir_scan_goto_targets` 从 `src.hir.nodes` 取 `CONSTRUCT_BODY_ATTRS` 而非从 `src.passes.hir_utils`。
-
-反向依赖只有一处且是**有意的、参数化的**：`entry_hir` 的函数接收 `pass_inst`（Pass 实例）为
-第一个参数（`src/lowering/entry_hir.py:7-11` docstring 自述这是「transitional pattern」），
-以便复用 Pass 的 lowering 方法。`lower_entry` 通过 `pass_inst._lower_hir_stmt(...)` /
-`pass_inst._build_lower_ctx()` 回调（`src/lowering/entry_hir.py:331, 1017, 1051`）。
-这是**运行期回调**，不是 import 依赖。
+`src/lowering/` 只依赖 `src.hir.bound_program` / `semantic_plans` / `semantic_values`、`src.cpp_ir.*`、`src.abi.*`、
+`src.type_mapping`、`src.intrinsics` 等，**绝不 import `src.passes.*`**（由 `pyproject.toml [tool.importlinter]` 与 `tests/unit/test_layer_imports.py` 强制）。
+在 `src/passes/` 中，只有编排者 `src/passes/bound_lowering.py` 允许 import `src.lowering.bound_context` 与 `src.lowering.bound_unit`。
 
 ---
 
 ## 1. 公共入口与调度
 
-lowering 没有单一的总入口；Pass 层（`src/passes/lower_to_cppir.py`）按域调用各模块的
-公共函数。Pass 的 import 清单即公共 API 面（`src/passes/lower_to_cppir.py:44-58`）：
-
-```python
-from src.lowering.expr_hir import lower_expr, LowerContext, expr_to_str          # :44
-from src.lowering.stmt_hir import lower_stmt as _lower_stmt                      # :45
-from src.lowering.stmt_hir import _is_deferred_char_object                       # :46
-from src.lowering.call_hir import lower_call as _lower_call                       # :47
-from src.lowering.decl_hir import build_implicit_decls as _build_implicit_decls   # :48
-from src.lowering.common_hir import build_common_bindings as _build_common_bindings  # :49
-from src.lowering.common_hir import collect_unit_common_order as _collect_unit_common_order  # :50
-from src.lowering.unit_hir import (is_assumed_char_return, build_unit_params,
-                                   hidden_ret_params, unit_signature,
-                                   unit_trailing_return, finalize_params)         # :51-58
-```
-
-另外 `src/passes/lower_to_cppir.py:2431-2433` 延迟 import `emit_equiv_aliases`、
-`src/passes/lower_to_cppir.py:4089` 延迟 import `lower_entry`、`stmt_hir` 在
-`src/lowering/stmt_hir.py:4521` 延迟 import `io_hir.lower_io`。
+`BoundLoweringPass`（`src/passes/bound_lowering.py:20-97`）构造 `EmissionContext` 并调用
+`src.lowering.bound_unit.lower_bound_program(emit_ctx, int_width=..., real_width=..., output_dirs=...)`，
+将返回的 `List[CppTranslationUnit]` 写入 `ctx._cpp_units` 与 `ctx.cpp_program`，同时提取共享 COMMON 块文本到 `ctx._shared_headers`。
 
 ### 1.1 五个域入口的签名与分派方式
 

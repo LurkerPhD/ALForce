@@ -11,7 +11,7 @@
 > 定位，**不作为事实依据**；只能靠注释支撑的结论显式标注
 > 「注释云云，代码未证实」。凡无法从代码确定处标注 `待确认`。
 >
-> 编译内核（`.f → .cpp` 的 42-pass 管线，`src/`）不在本文范围；本仓其它章：
+> 编译内核（`.f → .cpp` 的 16-pass branch-aware 管线，`src/`）不在本文范围；本仓其它章：
 > [`edd-loop.md`](edd-loop.md)（循环引擎与状态机）、[`tools.md`](tools.md)
 > （工具脚本）、[`../pdd/admission.md`](../pdd/admission.md)（语料准入/协议生成）。
 

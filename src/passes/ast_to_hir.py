@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 from collections import deque
+import hashlib
 import os
 from pathlib import Path
 import re
 import tempfile
 from typing import Any, Dict, List, Sequence, Set
 
+from src.compile_commands import FileCompileFlags
 from src.diagnostics import DiagnosticCollector
-from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.hir.f2cmod import (
+    build_f2cmod_artifact,
+    read_f2cmod,
+    read_f2cmod_index,
+    write_f2cmod,
+)
+from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 
 
 class FortranASTToHIRPass(Pass):
@@ -30,6 +38,7 @@ class FortranASTToHIRPass(Pass):
         "abi_target",
         "mixed_build",
         "external_module_file_ids",
+        "f2cmod_file_headers",
     }
 
     def __init__(self) -> None:
@@ -40,8 +49,10 @@ class FortranASTToHIRPass(Pass):
         decoded_programs: Sequence[Any],
         source_file_paths: Dict[Any, str],
         ctx: PassContext,
+        ext_flag_ids_out: Dict[Any, str] | None = None,
+        f2cmod_headers_out: Dict[Any, str] | None = None,
     ) -> tuple[list[Any], dict[Any, str], set[Any]]:
-        """Discover and parse unconverted native Fortran modules referenced via USE."""
+        """Discover and load external modules via ``.f2cmod`` or raw Fortran scan."""
         _INTRINSIC_MODS = frozenset({
             "iso_c_binding",
             "iso_fortran_env",
@@ -89,74 +100,150 @@ class FortranASTToHIRPass(Pass):
         for prog in decoded_programs:
             _collect_from_program(prog)
 
-        unresolved = [m for m in sorted(used_mods) if m not in defined_mods and m not in _INTRINSIC_MODS]
-        if not unresolved:
-            return [], {}, set()
-
         converted_abs = {os.path.abspath(p) for p in source_file_paths.values() if p}
-        tier1_dirs = sorted({
-            os.path.dirname(p)
-            for p in converted_abs
-            if os.path.isdir(os.path.dirname(p))
-            and os.path.basename(os.path.dirname(p)) not in _TEST_ROOT_BASENAMES
-        })
-        if not tier1_dirs:
-            return [], {}, set()
-
-        mod_index: dict[str, str] = {}
-
-        def _scan_roots(roots: Sequence[str]) -> None:
-            for root_dir in roots:
-                for dirpath, dirnames, filenames in os.walk(root_dir):
-                    dirnames[:] = sorted(
-                        d for d in dirnames
-                        if not d.startswith(".") and not d.startswith("build") and d not in _SKIP_DIRS
-                    )
-                    for fname in sorted(filenames):
-                        if Path(fname).suffix not in _FORTRAN_EXTS:
-                            continue
-                        fpath = os.path.abspath(os.path.join(dirpath, fname))
-                        if fpath in converted_abs:
-                            continue
-                        try:
-                            text = Path(fpath).read_text(encoding="utf-8", errors="replace")
-                        except OSError:
-                            continue
-                        for m in _MOD_DEF_RE.finditer(text):
-                            mname = m.group(1).lower()
-                            if mname != "procedure" and mname not in mod_index:
-                                mod_index[mname] = fpath
-
-        _scan_roots(tier1_dirs)
-        if any(m not in mod_index for m in unresolved):
-            home_dir = os.path.expanduser("~")
-            tmp_dir = os.path.abspath(tempfile.gettempdir())
-            tier2_dirs: list[str] = []
-            for d in tier1_dirs:
-                parent = os.path.dirname(d)
-                if (
-                    parent
-                    and parent not in ("/", tmp_dir, home_dir)
-                    and os.path.basename(parent) not in _TEST_ROOT_BASENAMES
-                    and not os.path.exists(os.path.join(parent, ".git"))
-                    and os.path.isdir(parent)
-                ):
-                    tier2_dirs.append(parent)
-            if tier2_dirs:
-                _scan_roots(sorted(set(tier2_dirs)))
-
-        queue: deque[str] = deque(unresolved)
-        parsed_files: set[str] = set()
+        loaded_ext_abs: set[str] = set()
         ext_programs: list[Any] = []
         ext_paths: dict[Any, str] = {}
         ext_fids: set[Any] = set()
+
+        def _register_f2cmod(f2cmod_path: Path) -> bool:
+            try:
+                art = read_f2cmod(f2cmod_path)
+            except (OSError, ValueError) as exc:
+                self._dc.note("N004", f"Skipped .f2cmod {f2cmod_path}: {exc}")
+                return False
+            art_abs = (
+                os.path.abspath(art.source_path)
+                if art.source_path
+                else str(f2cmod_path.resolve())
+            )
+            if art_abs in converted_abs or art_abs in loaded_ext_abs:
+                return False
+            loaded_ext_abs.add(art_abs)
+            ext_programs.append(art.program)
+            flag_id = f"__f2cmod__:{art_abs}"
+            if art.flags:
+                ctx.file_flags[flag_id] = FileCompileFlags.from_dict(art.flags)
+            for sf in art.program.files:
+                ext_fids.add(sf.file_id)
+                ext_paths[sf.file_id] = art.source_path or str(f2cmod_path)
+                if ext_flag_ids_out is not None and art.flags:
+                    ext_flag_ids_out.setdefault(sf.file_id, flag_id)
+                if f2cmod_headers_out is not None:
+                    f2cmod_headers_out[sf.file_id] = art.header_rel_path
+            _collect_from_program(art.program)
+            return True
+
+        for pre_path in getattr(ctx, "preloaded_f2cmod_paths", ()) or ():
+            if pre_path:
+                _register_f2cmod(Path(pre_path))
+
+        unresolved = [m for m in sorted(used_mods) if m not in defined_mods and m not in _INTRINSIC_MODS]
+        if not unresolved:
+            return ext_programs, ext_paths, ext_fids
+
+        mod_dirs = [Path(d) for d in (getattr(ctx, "mod_dirs", ()) or ()) if d]
+        f2cmod_index: dict[str, Path] = {}
+        for mdir in mod_dirs:
+            idx_path = mdir / "f2cmod_index.json"
+            if idx_path.is_file():
+                try:
+                    idx = read_f2cmod_index(mdir)
+                except (OSError, ValueError) as exc:
+                    self._dc.note("N004", f"Skipped f2cmod_index {idx_path}: {exc}")
+                    continue
+                for mname, rel in idx.modules.items():
+                    cand = Path(rel)
+                    if not cand.is_absolute():
+                        cand = mdir / cand
+                    f2cmod_index.setdefault(mname.lower(), cand)
+
+        def _find_f2cmod_for_module(mname: str) -> Path | None:
+            cand = f2cmod_index.get(mname)
+            if cand is not None and cand.is_file():
+                return cand
+            for mdir in mod_dirs:
+                direct = mdir / f"{mname}.f2cmod"
+                if direct.is_file():
+                    return direct
+            return None
+
+        mod_index: dict[str, str] | None = None
+
+        def _ensure_source_mod_index() -> dict[str, str]:
+            nonlocal mod_index
+            if mod_index is not None:
+                return mod_index
+            mod_index = {}
+            tier1_dirs = sorted({
+                os.path.dirname(p)
+                for p in converted_abs
+                if os.path.isdir(os.path.dirname(p))
+                and os.path.basename(os.path.dirname(p)) not in _TEST_ROOT_BASENAMES
+            })
+            if not tier1_dirs:
+                return mod_index
+
+            def _scan_roots(roots: Sequence[str]) -> None:
+                assert mod_index is not None
+                for root_dir in roots:
+                    for dirpath, dirnames, filenames in os.walk(root_dir):
+                        dirnames[:] = sorted(
+                            d for d in dirnames
+                            if not d.startswith(".") and not d.startswith("build") and d not in _SKIP_DIRS
+                        )
+                        for fname in sorted(filenames):
+                            if Path(fname).suffix not in _FORTRAN_EXTS:
+                                continue
+                            fpath = os.path.abspath(os.path.join(dirpath, fname))
+                            if fpath in converted_abs:
+                                continue
+                            try:
+                                text = Path(fpath).read_text(encoding="utf-8", errors="replace")
+                            except OSError:
+                                continue
+                            for m in _MOD_DEF_RE.finditer(text):
+                                mname = m.group(1).lower()
+                                if mname != "procedure" and mname not in mod_index:
+                                    mod_index[mname] = fpath
+
+            _scan_roots(tier1_dirs)
+            if any(m not in mod_index for m in unresolved):
+                home_dir = os.path.expanduser("~")
+                tmp_dir = os.path.abspath(tempfile.gettempdir())
+                tier2_dirs: list[str] = []
+                for d in tier1_dirs:
+                    parent = os.path.dirname(d)
+                    if (
+                        parent
+                        and parent not in ("/", tmp_dir, home_dir)
+                        and os.path.basename(parent) not in _TEST_ROOT_BASENAMES
+                        and not os.path.exists(os.path.join(parent, ".git"))
+                        and os.path.isdir(parent)
+                    ):
+                        tier2_dirs.append(parent)
+                if tier2_dirs:
+                    _scan_roots(sorted(set(tier2_dirs)))
+            return mod_index
+
+        queue: deque[str] = deque(unresolved)
+        parsed_files: set[str] = set()
 
         while queue:
             mname = queue.popleft()
             if mname in defined_mods or mname in _INTRINSIC_MODS:
                 continue
-            fpath = mod_index.get(mname)
-            if not fpath or fpath in parsed_files:
+            f2cmod_cand = _find_f2cmod_for_module(mname)
+            if f2cmod_cand is not None:
+                before_used = set(used_mods)
+                if _register_f2cmod(f2cmod_cand):
+                    for new_u in sorted(used_mods - before_used):
+                        if new_u not in defined_mods and new_u not in _INTRINSIC_MODS:
+                            queue.append(new_u)
+                continue
+
+            fpath = _ensure_source_mod_index().get(mname)
+            if not fpath or fpath in parsed_files or os.path.abspath(fpath) in loaded_ext_abs:
                 continue
             parsed_files.add(fpath)
             from src.parser.parser import ParseError
@@ -174,6 +261,7 @@ class FortranASTToHIRPass(Pass):
             if ext_prog is None:
                 continue
             ext_programs.append(ext_prog)
+            loaded_ext_abs.add(os.path.abspath(fpath))
             for sf in ext_prog.files:
                 ext_fids.add(sf.file_id)
                 ext_paths[sf.file_id] = fpath
@@ -195,6 +283,7 @@ class FortranASTToHIRPass(Pass):
         file_flag_ids: Dict[Any, str] = {}
         flag_ids_by_path: Dict[str, str] = {}
 
+        decoded_meta: List[tuple[Any, str, str]] = []
         files = input_data.get("files", [])
         for finfo in files:
             if finfo.get("status") != "ok":
@@ -216,6 +305,7 @@ class FortranASTToHIRPass(Pass):
                 continue
             ctx._prevalidated_source_programs.add(id(program))
             decoded_programs.append(program)
+            decoded_meta.append((program, source_path, fid_str))
             for sf in program.files:
                 source_file_paths[sf.file_id] = source_path or (
                     str(sf.file_id.key[0]) if sf.file_id.key else ""
@@ -223,15 +313,52 @@ class FortranASTToHIRPass(Pass):
                 if fid_str:
                     file_flag_ids.setdefault(sf.file_id, fid_str)
 
+        if ctx.mod_out_dir and decoded_meta:
+            mod_out = Path(ctx.mod_out_dir)
+            mod_out.mkdir(parents=True, exist_ok=True)
+            for program, source_path, fid_str in decoded_meta:
+                sha = ""
+                if source_path and os.path.isfile(source_path):
+                    try:
+                        sha = hashlib.sha256(Path(source_path).read_bytes()).hexdigest()
+                    except OSError:
+                        sha = ""
+                rel_dir = (
+                    (ctx.generated_output_dirs or {}).get(Path(source_path).resolve(), "")
+                    if source_path
+                    else ""
+                )
+                header_rel = (
+                    (Path(rel_dir) / f"{Path(source_path).stem}.h").as_posix()
+                    if source_path
+                    else ""
+                )
+                art = build_f2cmod_artifact(
+                    source_path=source_path,
+                    source_sha256=sha,
+                    flags=flags_for_file(ctx, fid_str, source_path).as_dict(),
+                    program=program,
+                    header_rel_path=header_rel,
+                )
+                for mname in art.defines_modules:
+                    write_f2cmod(mod_out / f"{mname}.f2cmod", art)
+
+        ext_f2cmod_headers: Dict[Any, str] = {}
         if decoded_programs:
+            ext_flag_ids: Dict[Any, str] = {}
             ext_progs, ext_paths, ext_fids = self._discover_external_module_programs(
-                decoded_programs, source_file_paths, ctx
+                decoded_programs,
+                source_file_paths,
+                ctx,
+                ext_flag_ids_out=ext_flag_ids,
+                f2cmod_headers_out=ext_f2cmod_headers,
             )
             if ext_progs:
                 for ep in ext_progs:
                     ctx._prevalidated_source_programs.add(id(ep))
                 decoded_programs = [*ext_progs, *decoded_programs]
                 source_file_paths.update(ext_paths)
+                file_flag_ids.update(ext_flag_ids)
                 ctx.external_module_file_ids = frozenset(ext_fids)
             else:
                 ctx.external_module_file_ids = frozenset()
@@ -244,6 +371,7 @@ class FortranASTToHIRPass(Pass):
         ctx.source_file_paths = source_file_paths
         ctx.source_file_flag_ids = file_flag_ids
         ctx.source_flag_ids_by_path = flag_ids_by_path
+        ctx.f2cmod_file_headers = ext_f2cmod_headers
         ctx.abi_target = AbiTarget(name_suffix=ctx.name_suffix)
         ctx.mixed_build = False
         if decoded_programs:

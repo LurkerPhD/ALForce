@@ -35,7 +35,7 @@ pypy3 scripts_v2/run_pipeline.py path/to/source.f
 discover → survey → preproc → parse → fallback → transpile → package
 ```
 
-真正的 42-pass 编译器管线在 **transpile** 这一步内部（见
+真正的 16-pass 编译器管线在 **transpile** 这一步内部（见
 [`architecture/pipeline.md`](architecture/pipeline.md)）。
 
 ### 常用 step 控制

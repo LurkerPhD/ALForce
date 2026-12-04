@@ -160,6 +160,32 @@ from src.hir.bound_program import BoundDeclaration
 from src.passes.scope_collect import iter_unit_body_nodes
 
 
+def _resolve_iface_result_char_len(
+    iface_proc: CollectedInterfaceProcedure | None,
+    builder: SemanticBuilder,
+    guard: GuardID,
+) -> tuple[int, str]:
+    """Resolve an explicit interface procedure's effective (char_len, char_len_expr)."""
+    if iface_proc is None:
+        return 0, ""
+    rlen = iface_proc.return_length
+    rlen_expr = iface_proc.result_char_len_expr
+    if rlen == 0 and rlen_expr and rlen_expr.isidentifier():
+        res_l = builder.resolve_name_in_scope(iface_proc.scope_id, rlen_expr.lower(), guard)
+        for rc in res_l.cases:
+            pv = builder.param_value(rc.entity_id)
+            if pv is None:
+                continue
+            for pc in pv.cases:
+                if (
+                    builder.guard_arena().satisfiable(builder.guard_arena().and_(guard, pc.guard)) is not Proof.NO
+                    and isinstance(pc.value, int)
+                    and not isinstance(pc.value, bool)
+                ):
+                    return pc.value, ""
+    return rlen, rlen_expr
+
+
 def _result_protocol_case(
     arena: GuardArena,
     decl: BoundDeclaration,
@@ -1150,7 +1176,7 @@ class OperationPlanPass(Pass):
                 "get_command_argument",
                 "perror",
             })
-            is_intr_sub = call.callee_name.lower() in _INTRINSIC_SUBROUTINES
+            is_intr_sub = call.callee_name.lower() in _INTRINSIC_SUBROUTINES and not labels
             if not is_intr_sub and sf_target is None and procedure is None and iface_proc is None:
                 _res_im_op = builder.resolve_name_in_scope(call.scope_id, call.callee_name, call.guard)
                 _im_match = next(
@@ -1240,7 +1266,8 @@ class OperationPlanPass(Pass):
                 and (
                     is_intr_sub
                     or (
-                        call.callee_name.upper() in FORTRAN_INTRINSIC_TO_C
+                        not call.is_subroutine_call
+                        and call.callee_name.upper() in FORTRAN_INTRINSIC_TO_C
                         and not any(a.is_external or a.is_dummy for a in decls_by_key.get((call.scope_id, call.callee_name), ()))
                     )
                     or builder.resolve_derived_type_in_scope(call.scope_id, call.callee_name, call.guard) is not None
@@ -1767,6 +1794,7 @@ class OperationPlanPass(Pass):
                 return None
 
             indirect_callee_eid = _find_indirect_callee_entity()
+            iface_rlen, iface_rlen_expr = _resolve_iface_result_char_len(iface_proc, builder, call.guard)
             dependencies: tuple[PlanID, ...]
             if sf_target:
                 target: BoundProcedureTarget | ExternalContract | StatementFunctionTarget = StatementFunctionTarget(
@@ -1785,6 +1813,7 @@ class OperationPlanPass(Pass):
                         indirect_callee_eid,
                         iface_param_names=proc_pnames,
                         iface_result_dims=iface_proc.result_dims if iface_proc else (),
+                        iface_result_char_len=iface_rlen_expr,
                     )
                 else:
                     target = BoundProcedureTarget(procedure.procedure, procedure.plan_id)
@@ -1812,6 +1841,7 @@ class OperationPlanPass(Pass):
                         dummy_target_eid,
                         iface_param_names=iface_pnames,
                         iface_result_dims=iface_rdims,
+                        iface_result_char_len=iface_rlen_expr,
                     )
                 else:
                     is_iface_bind_c = bool(
@@ -1831,6 +1861,7 @@ class OperationPlanPass(Pass):
                         NoKnownProcedure(),
                         iface_param_names=iface_pnames,
                         iface_result_dims=iface_rdims,
+                        iface_result_char_len=iface_rlen_expr,
                     )
                 result = NoResult()
                 if not call.is_subroutine_call:
@@ -1838,7 +1869,49 @@ class OperationPlanPass(Pass):
                     has_iface_alloc = bool(iface_proc is not None and "ALLOCATABLE" in iface_proc.result_attrs)
                     has_iface_ptr = bool(iface_proc is not None and "POINTER" in iface_proc.result_attrs)
                     caller_arms = decls_by_key.get((call.scope_id, call.callee_name), ())
-                    if caller_arms and builder.bound_declarations(caller_arms[0].entity_id):
+                    iface_ret_t = (
+                        interface_type_str_to_expr(
+                            iface_proc.return_type,
+                            char_len=iface_rlen,
+                            builder=builder,
+                            scope_id=iface_proc.scope_id,
+                            guard=call.guard,
+                        )
+                        if iface_proc is not None and iface_proc.return_type
+                        else None
+                    )
+                    if iface_ret_t is not None:
+                        assert iface_proc is not None
+                        ret_eid = caller_arms[0].entity_id if caller_arms else EntityID(
+                            EntityKind.PROCEDURE, call.scope_id, call.node_id, 0
+                        )
+                        ret_gv = make_guarded_value(
+                            arena,
+                            call.guard,
+                            (GuardedCase(call.guard, iface_ret_t, (source.origin,)),),
+                            kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                            input_ids=(call_id,),
+                        )
+                        result_kind = (
+                            ResultKind.VALUE
+                            if (has_iface_alloc or has_iface_ptr)
+                            else ResultKind.ARRAY_BUFFER
+                            if has_iface_array_res
+                            else ResultKind.CHARACTER_BUFFER
+                            if isinstance(iface_ret_t, IntrinsicTypeExpr)
+                            and iface_ret_t.category is IntrinsicCategory.CHARACTER
+                            else ResultKind.VALUE
+                        )
+                        res_attrs_up = {a.upper() for a in iface_proc.result_attrs}
+                        result = ResultProtocol(
+                            result_kind,
+                            ret_eid,
+                            ret_gv,
+                            (),
+                            is_allocatable="ALLOCATABLE" in res_attrs_up,
+                            is_pointer="POINTER" in res_attrs_up,
+                        )
+                    elif caller_arms and builder.bound_declarations(caller_arms[0].entity_id):
                         decl = builder.bound_declarations(caller_arms[0].entity_id)[0]
                         c_res_alloc = has_iface_alloc or any(
                             rc.value.allocatable and (rc.value.result or rc.value.entity_kind is not EntityKind.PROCEDURE)
@@ -1868,41 +1941,6 @@ class OperationPlanPass(Pass):
                             is_allocatable=c_res_alloc,
                             is_pointer=c_res_ptr,
                         )
-                    elif iface_proc is not None and iface_proc.return_type:
-                        iface_ret_t = interface_type_str_to_expr(
-                            iface_proc.return_type,
-                            builder=builder,
-                            scope_id=iface_proc.scope_id,
-                            guard=call.guard,
-                        )
-                        if iface_ret_t is not None:
-                            ret_eid = caller_arms[0].entity_id if caller_arms else EntityID(
-                                EntityKind.PROCEDURE, call.scope_id, call.node_id, 0
-                            )
-                            ret_gv = make_guarded_value(
-                                arena,
-                                call.guard,
-                                (GuardedCase(call.guard, iface_ret_t, (source.origin,)),),
-                                kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                                input_ids=(call_id,),
-                            )
-                            result_kind = (
-                                ResultKind.ARRAY_BUFFER
-                                if has_iface_array_res
-                                else ResultKind.CHARACTER_BUFFER
-                                if isinstance(iface_ret_t, IntrinsicTypeExpr)
-                                and iface_ret_t.category is IntrinsicCategory.CHARACTER
-                                else ResultKind.VALUE
-                            )
-                            res_attrs_up = {a.upper() for a in iface_proc.result_attrs}
-                            result = ResultProtocol(
-                                result_kind,
-                                ret_eid,
-                                ret_gv,
-                                (),
-                                is_allocatable="ALLOCATABLE" in res_attrs_up,
-                                is_pointer="POINTER" in res_attrs_up,
-                            )
                 dependencies = ()
             result_alternatives: list[tuple[GuardID, ProcedureResult]] = [(call.guard, result)]
             if procedure is not None:
@@ -2485,12 +2523,14 @@ class OperationPlanPass(Pass):
             ov_target: BoundProcedureTarget | ExternalContract
             ov_deps: tuple[PlanID, ...]
             if ov.ppc_member is not None:
+                ov_rlen, ov_rlen_expr = _resolve_iface_result_char_len(ov.iface_proc, builder, ov_guard)
                 ov_target = ExternalContract(
                     LinkageKind.INTERNAL,
                     ov.ppc_member.name,
                     ov.ppc_member.entity_id,
                     iface_param_names=tuple(ov_formal_names),
                     iface_result_dims=ov.iface_proc.result_dims if ov.iface_proc is not None else (),
+                    iface_result_char_len=ov_rlen_expr,
                 )
                 if ov_proc is not None and ov.target_unit is not None:
                     ov_result = next(
@@ -2504,6 +2544,7 @@ class OperationPlanPass(Pass):
                 elif ov.iface_proc is not None and ov.iface_proc.return_type:
                     ip_rt = interface_type_str_to_expr(
                         ov.iface_proc.return_type,
+                        char_len=ov_rlen,
                         builder=builder,
                         scope_id=ov.iface_proc.scope_id,
                         guard=ov_guard,

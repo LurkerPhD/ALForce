@@ -233,19 +233,20 @@ def extract_unit_bind_c_from_source(
     return is_bc, bc_name
 
 
-def _normalize_iface_type_tokens(type_toks: list[str]) -> tuple[str, int]:
-    """Normalize Fortran type-spec tokens into ('TYPE_STR', char_len)."""
+def _normalize_iface_type_tokens(type_toks: list[str]) -> tuple[str, int, str]:
+    """Normalize Fortran type-spec tokens into ('TYPE_STR', char_len, char_len_expr)."""
     if not type_toks:
-        return "", 0
+        return "", 0, ""
     up = [t.upper() for t in type_toks]
     base = up[0]
     if base == "DOUBLE" and len(up) > 1 and up[1] in ("PRECISION", "COMPLEX"):
-        return f"DOUBLE {up[1]}", 0
+        return f"DOUBLE {up[1]}", 0, ""
     if base in ("TYPE", "CLASS") and len(type_toks) >= 4 and type_toks[1] == "(":
         inner = "".join(type_toks[2:-1]).strip().upper()
-        return f"{base}({inner})", 0
+        return f"{base}({inner})", 0, ""
     if base in ("INTEGER", "REAL", "LOGICAL", "COMPLEX", "CHARACTER", "BYTE"):
         char_len = 0
+        char_len_expr = ""
         kind_part = ""
         if len(type_toks) >= 2 and type_toks[1] == "*":
             star_toks = type_toks[2:]
@@ -257,6 +258,8 @@ def _normalize_iface_type_tokens(type_toks: list[str]) -> tuple[str, int]:
                     char_len = -1
                 elif star_s.isdigit():
                     char_len = int(star_s)
+                elif star_s:
+                    char_len_expr = star_s
             elif star_s.isdigit():
                 kind_part = star_s
         elif len(type_toks) >= 4 and type_toks[1] == "(" and type_toks[-1] == ")":
@@ -283,17 +286,19 @@ def _normalize_iface_type_tokens(type_toks: list[str]) -> tuple[str, int]:
                         char_len = -1
                     elif lv.isdigit():
                         char_len = int(lv)
+                    elif lv:
+                        char_len_expr = lv
                 elif base == "CHARACTER" and idx_p == 0:
                     if p_up == "*":
                         char_len = -1
                     elif p_up.isdigit():
                         char_len = int(p_up)
-                    else:
-                        kind_part = p_up
+                    elif p_up:
+                        char_len_expr = p_up
                 else:
                     kind_part = p_up
-        return (f"{base}({kind_part})" if kind_part else base), char_len
-    return "", 0
+        return (f"{base}({kind_part})" if kind_part else base), char_len, char_len_expr
+    return "", 0, ""
 
 
 def extract_interface_procs_from_source(
@@ -317,9 +322,11 @@ def extract_interface_procs_from_source(
     cur_res_name = ""
     cur_ret_type = ""
     cur_ret_len = 0
+    cur_ret_len_expr = ""
     cur_param_names: list[str] = []
     cur_param_types: dict[str, str] = {}
     cur_param_lengths: dict[str, int] = {}
+    cur_param_len_exprs: dict[str, str] = {}
     cur_param_attrs: dict[str, list[str]] = {}
     cur_param_dims: dict[str, tuple[str, ...]] = {}
     cur_is_bind_c = False
@@ -345,7 +352,7 @@ def extract_interface_procs_from_source(
                 parts[-1].append(tok)
         return parts
 
-    def _parse_decl_stmt(st_toks: list[str]) -> tuple[str, int, list[str], tuple[str, ...], list[list[str]]]:
+    def _parse_decl_stmt(st_toks: list[str]) -> tuple[str, int, str, list[str], tuple[str, ...], list[list[str]]]:
         u0_d = st_toks[0].upper()
         pd_d = 0
         cc_idx_d = -1
@@ -391,9 +398,9 @@ def extract_interface_procs_from_source(
             lhs_d = st_toks[:pos_d]
             rhs_d = st_toks[pos_d:]
         if not rhs_d:
-            return "", 0, [], (), []
+            return "", 0, "", [], (), []
         lhs_parts = _split_top_commas(lhs_d)
-        type_str_d, clen_d = _normalize_iface_type_tokens(lhs_parts[0])
+        type_str_d, clen_d, clen_expr_d = _normalize_iface_type_tokens(lhs_parts[0])
         attrs_d: list[str] = []
         attr_dims_d: tuple[str, ...] = ()
         attr_start_d = 1 if type_str_d else 0
@@ -408,7 +415,7 @@ def extract_interface_procs_from_source(
                 attr_dims_d = tuple(
                     "".join(dp).strip() for dp in _split_top_commas(p_d[lp_i + 1 : -1]) if dp
                 )
-        return type_str_d, clen_d, attrs_d, attr_dims_d, _split_top_commas(rhs_d)
+        return type_str_d, clen_d, clen_expr_d, attrs_d, attr_dims_d, _split_top_commas(rhs_d)
 
     def _flush_nested_proc() -> None:
         nonlocal nested_proc
@@ -432,10 +439,12 @@ def extract_interface_procs_from_source(
             eff_res = cur_res_name or cur_proc
             ret_t = cur_ret_type
             ret_l = cur_ret_len
+            ret_l_expr = cur_ret_len_expr
             if cur_is_func and eff_res in cur_param_types:
                 if not ret_t or "(" not in ret_t:
                     ret_t = cur_param_types[eff_res]
                     ret_l = cur_param_lengths.get(eff_res, ret_l)
+                    ret_l_expr = cur_param_len_exprs.get(eff_res, ret_l_expr)
             res_dims = cur_param_dims.get(eff_res, ()) if cur_is_func else ()
             out[cur_proc] = {
                 "is_bind_c": cur_is_bind_c,
@@ -444,6 +453,7 @@ def extract_interface_procs_from_source(
                 "result_name": cur_res_name,
                 "return_type": ret_t,
                 "return_length": ret_l,
+                "result_char_len_expr": ret_l_expr,
                 "param_names": tuple(cur_param_names),
                 "param_types": cur_param_types,
                 "param_lengths": cur_param_lengths,
@@ -489,7 +499,7 @@ def extract_interface_procs_from_source(
                 nested_proc = st[kind_idx + 1].strip().lower()
                 nested_is_func = is_fn
                 prefix_toks = [t for t in st[:kind_idx] if t.upper() not in _QUALIFIERS]
-                nested_ret_type, _ = _normalize_iface_type_tokens(prefix_toks) if is_fn else ("", 0)
+                nested_ret_type, _, _ = _normalize_iface_type_tokens(prefix_toks) if is_fn else ("", 0, "")
                 _nbc, _nbcn, nested_res_name = _parse_bind_c_suffix(st[kind_idx + 2 :], nested_proc)
                 nested_param_types = {}
                 continue
@@ -498,7 +508,7 @@ def extract_interface_procs_from_source(
                 continue
             if u0 in ("USE", "IMPORT", "IMPLICIT"):
                 continue
-            ntype_str, _nclen, _nattrs, _ndims, nrhs_items = _parse_decl_stmt(st)
+            ntype_str, _nclen, _nclen_expr, _nattrs, _ndims, nrhs_items = _parse_decl_stmt(st)
             if ntype_str:
                 for nitem in nrhs_items:
                     if not nitem:
@@ -529,7 +539,7 @@ def extract_interface_procs_from_source(
             cur_is_mod_proc = any(t.upper() == "MODULE" for t in st[:kind_idx])
             cur_is_elem = any(t.upper() == "ELEMENTAL" for t in st[:kind_idx])
             prefix_toks = [t for t in st[:kind_idx] if t.upper() not in _QUALIFIERS]
-            ret_t, ret_l = _normalize_iface_type_tokens(prefix_toks) if is_fn else ("", 0)
+            ret_t, ret_l, ret_l_expr = _normalize_iface_type_tokens(prefix_toks) if is_fn else ("", 0, "")
             after_name = st[kind_idx + 2 :]
             hdr_pnames: list[str] = []
             if after_name and after_name[0] == "(":
@@ -555,9 +565,11 @@ def extract_interface_procs_from_source(
             cur_res_name = res_name
             cur_ret_type = ret_t
             cur_ret_len = ret_l
+            cur_ret_len_expr = ret_l_expr
             cur_param_names = hdr_pnames
             cur_param_types = {}
             cur_param_lengths = {}
+            cur_param_len_exprs = {}
             cur_param_attrs = {}
             cur_param_dims = {}
             cur_is_bind_c = is_bc
@@ -571,7 +583,7 @@ def extract_interface_procs_from_source(
             if u0 == "INTERFACE":
                 depth += 1
             continue
-        type_str, clen, attrs, attr_dims, rhs_items = _parse_decl_stmt(st)
+        type_str, clen, clen_expr, attrs, attr_dims, rhs_items = _parse_decl_stmt(st)
         for item in rhs_items:
             if not item:
                 continue
@@ -589,6 +601,8 @@ def extract_interface_procs_from_source(
                 cur_param_types[vname] = type_str
             if clen != 0:
                 cur_param_lengths[vname] = clen
+            if clen_expr:
+                cur_param_len_exprs[vname] = clen_expr
             if attrs:
                 existing = cur_param_attrs.setdefault(vname, [])
                 for a in attrs:
@@ -1155,7 +1169,10 @@ class ScopeCollectPass(Pass):
                                     dc.error("E_CONFLICT", str(cerr))
                             seen_modules.setdefault(rec.name, []).append(rec)
 
-        ctx.mixed_build = not any(u.unit_kind == "Program" for u in builder.units())
+        if ctx.session_has_program_override is not None:
+            ctx.mixed_build = not ctx.session_has_program_override
+        else:
+            ctx.mixed_build = not any(u.unit_kind == "Program" for u in builder.units())
         ctx.scopes_collected = StageToken("scope-collect", self.name, ())
         if dc.has_errors:
             return PassResult.failure(dc, partial_output=input_data)

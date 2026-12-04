@@ -1,15 +1,21 @@
 # 架构 — 一个完整例子：`victim.f` 从文本到 C++
 
-> **这是概念章的配套实例。** [`pipeline.md`](pipeline.md) 讲 42 个 pass 各自「该做什么」，
-> 本文用一个真实的最小复现案例把**同一条链走一遍**：
+> **历史注记**：本文第 3–9 节的逐站快照采集自合入 branch-aware 之前的旧 42-pass 管线（`HirUnit` / `global_symbols` / `lower-to-cppir`）。
+> 当前主线已切换为 **16-pass branch-aware 管线**（[`pipeline.md`](pipeline.md)）：
 >
 > ```
-> Fortran 文本 ─lex/parse─▶ dict AST ─pass 0─▶ HIR
->              ─passes 1-40（填 ctx）─▶ CppIR ─pass 41─▶ C++ 文本
+> Fortran 文本 ─lex/parse─▶ SourceProgram ─pass 0..7 (Phase 1 收集)─▶ SemanticBuilder
+>              ─pass 8..12 (求解/规划/密封)─▶ BoundProgram ─pass 14 (bound-lowering)─▶ CppIR ─pass 15 (emit)─▶ C++ 文本
 > ```
 >
-> 每一站的数据都是**在真实文件上跑出来的地面真值**，不是示意。每个信息都标了
-> **它由哪个 pass（或哪个步骤）产出**。
+> 在当前 16-pass 管线中，`victim.f` 的隐式类型与声明降级对应关系为：
+> - pass 0 `ast-to-hir`：解码 `SourceProgram`
+> - pass 2 `scope-collect`：创建 `SemanticBuilder` 与程序单元作用域
+> - pass 5 `implicit-entity`：为未声明的 `i`/`j` 合成隐式标量实体
+> - pass 8 `semantic-solve`：求解其整数类型
+> - pass 10–12 `storage-lifecycle-plan` / `name-export-plan` / `semantic-seal`：规划存储、ABI 名字并密封为 `BoundProgram`
+> - pass 14 `bound-lowering`：通过 `src/lowering/bound_*.py` 降级为 `CppTranslationUnit`
+> - pass 15 `emit`：输出 `.cpp` / `.h`
 >
 > 选例：`tests/e2e_multi/gap_implicit_common_pollution/victim.f` —— 它会触发
 > **隐式类型**这条最基础的语义路径（`i`/`j` 从没声明过）。
@@ -449,8 +455,8 @@ pass 41 ：CppVarDecl → "f2c_i4 i = {0};"      （文本）
 
 ---
 
-相关：[`pipeline.md`](pipeline.md)（42 个 pass 的职责）、
-[`ir-layers.md`](ir-layers.md)（三层 IR 边界）、
+相关：[`pipeline.md`](pipeline.md)（16 个 pass 的职责）、
+[`ir-layers.md`](ir-layers.md)（IR 分层边界）、
 [`pass-context.md`](pass-context.md)（`requires`/`produces` 与 AST purge）、
 [`../reference/passes.md`](../reference/passes.md)（pass 速查表）、
 [`../kernel/passes-phase1.md`](../kernel/passes-phase1.md)（Phase 1 逐行）。

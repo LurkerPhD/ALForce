@@ -10,16 +10,16 @@
 ## 1. 三层是什么
 
 ```
-dict AST ──[analysis]──▶ HIR ──[lowering]──▶ CppIR ──[emit]──▶ C++ text
-   │                      │                    │
-   │ Fortran 语法         │ Fortran 语义       │ C++ 语义
-   │ (parser 输出)        │ 被显式化            │ (typed nodes)
+SourceProgram ──[Phase 1: collect]──▶ SemanticBuilder ──[Phase 2: solve/plan/seal]──▶ BoundProgram ──[lowering]──▶ CppIR ──[emit]──▶ C++ text
+   │                                         │                                            │                           │
+   │ 冻结源码语法 + 条件事件                  │ 唯一语义工作区                                │ 不可变、按 ID 寻址          │ C++ 语义
+   │ (parser / source_program_builder)       │ (SCC 求解与计划构建)                          │ 的已绑定语义 IR             │ (typed nodes)
 ```
 
 | 层 | 代码位置 | 代表节点 |
 |---|---|---|
-| dict AST | `src/lexer/` `src/parser/` | `parse.json`，带 `__type__` 判别器 |
-| **HIR** | `src/hir/` | `HirUnit` / `HirStmt` / `HirExpr` / `HirSymbol` |
+| 源码 / AST | `src/lexer/` `src/parser/` | `parse.json` / guarded parser 输出 |
+| **HIR (`SourceProgram` → `BoundProgram`)** | `src/hir/` | `SourceProgram`、`GuardArena`、`SemanticBuilder`、`BoundProgram`、`BoundNode` |
 | **CppIR** | `src/cpp_ir/` | `CppTranslationUnit` / `CppFunction` / `CppBinaryOp` / … |
 | 文本 | `src/cpp_ir/emitter.py` | `.cpp` / `.h` |
 
@@ -34,13 +34,13 @@ dict AST ──[analysis]──▶ HIR ──[lowering]──▶ CppIR ──[em
 
 | 层 | 能做 | 绝不能 |
 |---|---|---|
-| `src/passes/` | 分析 AST/HIR，填充 `ctx.*`，编排 lowering | 拼 C++ 语法字符串；直接构造 CppIR 节点 |
-| `src/lowering/` | 逐个节点把 HIR→CppIR（一个 Fortran 构造 → 一个 CppIR 构造） | 做分析（call graph、类型推断）；做 CppIR 级优化 |
+| `src/passes/` | 分析 `SourceProgram` / `SemanticBuilder`，填充 `ctx.*`，执行 `SemanticSealPass` 并编排 lowering | 拼 C++ 语法字符串；直接构造 CppIR 节点 |
+| `src/lowering/` | 通过 `BoundContext` 只读消费不可变 `BoundProgram`，逐个计划/节点降级为 CppIR | 持有 `SemanticBuilder` 或重新做名称解析/类型推断；做 CppIR 级优化 |
 | `src/cpp_ir/` | 表达 C++ 语义（节点/类型/表达式），发射成文本，分析 CppIR 树 | 含 Fortran 知识；引用 HIR 节点 |
 
 **用一句话记住反向禁止**：
-- `cpp_ir` 里**不许出现 `Hir*`**；
-- `lowering` 里**不许出现 `ctx.global_symbols` 之外的 HIR 重算**（不代表它可以跳过符号表）；
+- `cpp_ir` 里**不许出现 HIR 节点或 Fortran 名称查找**；
+- `lowering`（`src/lowering/bound_*.py`）**只能通过 `BoundProgram` 与 `BoundContext` 读取已密封计划**，不许回查 `SemanticBuilder`；
 - `passes` 里**不许出现 `f"f2c::{name}"` 这种拼串**。
 
 ---
@@ -64,48 +64,32 @@ src/passes/  ──▶  src/lowering/  ──▶  src/cpp_ir/
 
 `AGENTS.md` "Rules for Any Modification #8" 是本项目最容易违反、也最伤人的一条：
 
-> **唯一的语义权威**是**作用域符号表**（`ctx.global_symbols`，name→attribute，按单元作用域）
-> 和 **HIR 本身**。
+> **唯一的语义权威**是 `SemanticBuilder`（分析与规划期）及其密封后的不可变产物
+> **`BoundProgram`**（lowering 期），全部实体、类型、访问计划、调用计划、存储与导出计划
+> 都按结构 ID 索引。
 
-**禁止**再建一套集合去重新推导符号表已经能回答的事，例如：
+**禁止**在 lowering 中绕过 `BoundProgram` 重新推导语义事实，例如：
 
-- "这个名字在项目里是不是一个 procedure？"（`is_procedure`）
-- "这个名字在这个单元里怎么用？"（单元作用域符号上的 `used_as_function` / `used_as_variable`）
-- 各种 `_collect_*_var_names` 的二次扫描
-
-这些"侧写集合"是**换了个名字的作用域污染补丁**。lowering 必须从符号表读，
-不许从 HIR 重算。
-
-**例外**：真正**关系型/跨单元**的结构（call graph、EQUIVALENCE 组、COMMON 布局、
-module-use 映射）属于 `ctx.*`，由专门的 pass 产出，**不放进符号表**。
+- 重建名称查找表或重新推导隐式类型/外部过程归属；
+- 在 lowering 阶段修改或修补上游语义事实（一旦发现上游事实有误，应在对应 pass 修复，参见 [`branch-aware-hir.md`](branch-aware-hir.md)）。
 
 **强制**：每个 pass 读的 `ctx` 字段必须写进它的 `requires`/`produces`。
 `tests/unit/test_pass_dependencies.py` 扫描 `ctx.X`、`ctx_pass.X`、`self._ctx.X`
 三种拼写，全量回归里每次跑。
 
-**共享遍历要放 `src/hir/`**：当一个事实要被多个 pass 消费，把它**唯一的遍历**放进
-`src/hir/`（例：pre-lowering gate 的单元 PARAMETER 权威是 `src/hir/params.py`），
-所有消费者 import 它 —— **绝不在每个 pass 里各写一遍**。
+**共享语义契约放 `src/hir/`**：如 `GuardArena`（`src/hir/guards.py`）、
+`SemanticValues`（`src/hir/semantic_values.py`）、`SemanticPlans`（`src/hir/semantic_plans.py`）与
+`BoundProgram`（`src/hir/bound_program.py`），分析与 lowering 共同消费同一份不可变计划，
+**绝不在多个 pass 或 lowering 里各写一套**。
 
 ---
 
-## 5. 一个具体例子：为什么不能"顺手重算"
+## 5. 层间数据怎么传
 
-设想你要在 lowering 里判断某个名字是否是 MODULE 里的 procedure。
-**错误的做法**：遍历所有 `HirUnit`、收集 `module_proc_map` 之外的名字集合。
-**正确的做法**：读 `ctx.module_proc_map` / 符号表 —— 那是 `ModuleUsePass` 已经产出的权威。
-
-错的做法今天可能恰好对（因为这个 case 只有一个 module），
-但下一个语料就崩 —— 这正是 `AGENTS.md` §5 反复强调的
-"proxy fix passes today and breaks on the next variant"。
-
----
-
-## 6. 层间数据怎么传
-
-- Phase 1–3 的 pass 之间通过 **`ctx.*`**（见 [`pass-context.md`](pass-context.md)）。
-- Phase 4 的 `LowerToCppIRPass` 把 HIR 消费成 **`ctx._cpp_units`**（`List[CppTranslationUnit]`）。
-- Phase 6 的 `EmitPass` 把它变成 **`ctx._emitted`**（`{path: {...}}`）。
+- Phase 1 与 Phase 2 密封前的 pass 之间通过 **`ctx.*`**（`semantic_builder`、`guard_domain`、`solved_program`、`planned_program` 等，见 [`pass-context.md`](pass-context.md)）。
+- `SemanticSealPass`（#12）产出不可变的 **`ctx.bound_program`**（`BoundProgram`），`BoundValidationPass`（#13）门控校验。
+- `BoundLoweringPass`（#14）通过 `BoundContext` 调用 `src/lowering/bound_*.py` 产出 **`ctx._cpp_units`**（`List[CppTranslationUnit]`）。
+- `EmitPass`（#15）把 `ctx._cpp_units` 变成 **`ctx._emitted`**（`{path: {...}}`）。
 - **CppIR 节点携带 `SourceSpan`**（原始 Fortran 位置），诊断报 Fortran 行号，
   不是生成的 C++ 行号（不变量 7，见 [`invariants.md`](invariants.md)）。
 

@@ -18,7 +18,7 @@
 | 5 | 隐式类型确定性 | 首字母规则；同 scope 同名同型 |
 | 6 | 副作用可见性 | SAVE/static 提到静态存储，绝不栈上 |
 | 7 | 源码往返 | CppIR 节点带 `SourceSpan` |
-| 8 | 类型与符号一致 | Phase 1 类型化 HIR gate + H007/H008 |
+| 8 | 类型与符号一致 | 密封前求解 + `CollectionValidationPass` / `BoundValidationPass` 门控 |
 
 ---
 
@@ -30,8 +30,8 @@
 见 [`ir-layers.md`](ir-layers.md) §4）。
 
 **强制**：`create_full_pipeline()` 设 `purge_ast_after_n_passes = 8`
-（`src/passes/pipeline_def.py:88`）；purge 后 data 变 `None`
-（`src/passes/infrastructure.py:621-627`）；`test_only_ast_to_hir_reads_input_data`
+（`src/passes/pipeline_def.py:31`）；purge 后 `data` 变 `None`
+（`src/passes/infrastructure.py:320-325`）；`test_only_ast_to_hir_reads_input_data`
 扫源码不许别的 pass 读 `input_data`。
 
 ---
@@ -81,9 +81,8 @@
 **同一个名字在一个作用域里解析到同一个类型**。
 **绝不**让隐式类型比该规则更"上下文相关"。
 
-**强制**：`ImplicitResolverPass`（Phase 1，pass 6）产出 `ctx.implicit_types`。
-注意它的顺序约束（必须在 `StatementFunctionPass` 之后）见
-[`pipeline.md`](pipeline.md) §2。
+**强制**：`ImplicitEntityPass`（Phase 1，index 5）在非 `IMPLICIT NONE` 的 guard 域上合成隐式标量实体。
+它必须在 `AssociationClosurePass`（index 4）和 `DeclarationCollectPass`（index 3）之后运行。
 
 ---
 
@@ -110,13 +109,13 @@
 
 ## 8. 类型与符号一致（Type & symbol consistency）
 
-**内容**：每个表达式在被消费前都有**良定义类型**（Phase 1 typed HIR gate）；
-每个被引用的名字都解析到**恰好一个**符号条目。
-**绝不**为未解析的引用加静默默认值。
+**内容**：每个表达式、引用和计划在被 lowering 消费前都已在 `SemanticBuilder` 中求解并密封为 `BoundProgram`；
+每个被引用的名字都绑定到唯一实体或明确诊断。
+**绝不**为未解析的引用加静默默认值，也不得在 lowering 中绕过 `BoundProgram` 重做解析。
 
-**强制**：`HIRPreLoweringValidationPass`（`src/passes/hir_validation.py:37-67`）在
-lowering 前强制 **H007**（每个变量引用都能解析）与 **H008**（每个表达式都带 `cpp_type`）。
-H008 的豁免在 `src/hir/validation.py:106` 显式列出（"Documented H008 exemptions"）。
+**强制**：`CollectionValidationPass`（index 7）门控 Phase 1 收集完整性，
+`BoundValidationPass`（`src/passes/bound_validation.py`，index 13）在 `BoundLoweringPass` 前
+校验已密封的 `BoundProgram` 与密封后隔离约束。
 
 ---
 
@@ -132,8 +131,7 @@ H008 的豁免在 `src/hir/validation.py:106` 显式列出（"Documented H008 ex
 2. **每表示一个访问器**（如 `AbiTarget` 是名字的唯一入口）；
 3. **运行期对已销毁/陈旧状态失败**（pass 回归了要 loud fail，不是静默读旧数据）。
 
-**诊断错误是致命的**：`Validated between stages`（`AGENTS.md` #5）——
-`src/cpp_ir/validation.py` 的校验返回诊断列表；调用方（`LowerToCppIRPass`）
+**诊断错误是致命的**：`src/cpp_ir/validation.py` 的校验返回诊断列表；调用方（`BoundLoweringPass`）
 决定是否把这一步标记为失败，**非法 IR 停止管线**，不是警告。
 
 ---

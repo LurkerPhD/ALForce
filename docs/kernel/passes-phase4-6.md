@@ -1,48 +1,25 @@
-# ALForce 管线 Phase 4 / 5 / 6 — 逐行开发设计文档
+# ALForce 管线降级与发射 — `BoundLowering` & `Emit`（2 个 Pass）
 
-> 覆盖范围：`src/passes/pipeline_def.py` 中 `_PHASE4_PASSES`（6 个）、
-> `_PHASE5_PASSES`（3 个）、`_PHASE6_PASSES`（1 个）共 10 个 Pass 文件，
-> 以及它们委派到的 `src/cpp_ir/transform.py`、`src/cpp_ir/blockdata.py` 中的被调函数。
->
-> **纪律声明**：本文结论只来自代码本身（类定义、`requires`/`produces` 声明、函数体分支、
-> 常量表、字段赋值）。docstring / 注释仅用于定位，不作为事实依据；只能由注释支撑的结论
-> 显式标注「注释云云，代码未证实」。每条论断附 `相对路径:行号`，代码与注释矛盾时以代码为准。
-> 无法从代码确定处写 `待确认`。
->
-> 阅读对象：**完全不了解本项目的 agent**。读完应能说清每个 pass 的输入、输出、逐步流程、
-> 写出的 ctx 字段精确形态与消费方。
->
-> 本文件只写 `LowerToCppIRPass` **这个 pass 本身**的骨架；每个 lowering 域
-> （`src/lowering/*.py` 的语法细节）由另一名作者在 `kernel/lowering.md` 展开，本文不重复。
+> **架构已更新**：当前主线已合入 branch-aware 16-pass 管线（`src/passes/pipeline_def.py`）。
+> 下文 §0 反映当前 `_PHASE2_PASS_CLASSES` 末尾的降级与发射阶段（index 14–15）；§1 起的旧 42-pass Phase 4/5/6 细节保留作历史参考。
+> lowering 各域（`src/lowering/bound_*.py`）的实现细节见 [`lowering.md`](lowering.md)。
 
 ---
 
-## 0. Phase 4/5/6 在管线中的位置
+## 0. 降级与发射在管线中的位置
 
-### 0.1 六阶段划分
+### 0.1 阶段边界
 
-`src/passes/pipeline_def.py:164-183` 定义：
+`src/passes/pipeline_def.py:55-56` 定义了管线最后两个 pass：
 
-```python
-_PHASE4_PASSES = [                       # 存储 & lowering（6）
-    SaveParamPass(),               # 33 SAVE/PARAMETER symtab registration
-    ParamCollectPass(),            # 34 PARAMETER constant collection
-    BlockDataGenPass(),            # 35 BlockData constructor generation
-    CharToHollerithPass(),         # 36 CHARACTER→INTEGER → Hollerith
-    HollerithResolvePass(),        # 37 HOLLERITH→CHARACTER for CHARACTER targets
-    LowerToCppIRPass(),            # 38 Fortran → CppIR lowering
-]
-_PHASE5_PASSES = [                       # post-lowering 修补（3）
-    CrayPointerFixupPass(),        # 39 Cray pointer fixup (post-lowering)
-    CommonDataInitPass(),          # 40 COMMON data initialization
-    WriteFuncHoistPass(),          # 41 hoist func calls from single-item WRITE
-]
-_PHASE6_PASSES = [                       # 发射（1）
-    EmitPass(),                    # 42 CppIR → .cpp/.h source text
-]
-```
+| index | pass class (`name`) | 文件 | `requires` | `produces` |
+|---|---|---|---|---|
+| 14 | `BoundLoweringPass` (`bound-lowering`) | `src/passes/bound_lowering.py` | `abi_target`, `bound_program`, `bound_validated` | `_common_blocks`, `_cpp_units`, `_shared_headers`, `cpp_program` |
+| 15 | `EmitPass` (`emit`) | `src/passes/emit_pass.py` | `_cpp_units`, `mixed_build` | `_emitted` |
 
-`src/passes/pipeline_def.py:185-186` 把六段串成 `_PIPELINE_PASSES`，Phase 3 结束于
+`BoundLoweringPass` 构造 `EmissionContext` 并调用 `src.lowering.bound_unit.lower_bound_program(...)`，
+将不可变的 `BoundProgram` 降级为 `CppTranslationUnit` 列表（`ctx._cpp_units`）及共享 COMMON 头/源文件（`ctx._shared_headers`）。
+`EmitPass` 驱动无状态的 `CppEmitter`（`src/cpp_ir/emitter.py`）将 `ctx._cpp_units` 发射为 `.cpp`/`.h` 文本写入 `ctx._emitted`。
 `HIRPreLoweringValidationPass`（`src/passes/pipeline_def.py:160`，编号 32）。Phase 4 因此是
 **HIR → CppIR** 的分水岭：前 32 个 pass 只分析 / 标注 HIR，Phase 4 开始产生 CppIR 节点，
 Phase 5 就地改写 CppIR 树，Phase 6 把 CppIR 渲染成文本。

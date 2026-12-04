@@ -157,7 +157,7 @@ Fortran 项目做增量转译。手动建好构建协议与验证协议（只需
 | [`flows.md`](flows.md)                                         | **全景流程图**：语料转译验证闭环（PDD→EDD→TDD）；drawio 可编辑源 + 纯 Python 生成的 SVG（Markdown 直接渲染） |
 | [`01-getting-started.md`](01-getting-started.md)               | 环境、最小转换、最小回归、常用命令                                                                                            |
 | [`architecture/README.md`](architecture/README.md)             | 架构章索引 +`src/` 目录地图                                                                                                 |
-| [`architecture/pipeline.md`](architecture/pipeline.md)         | 6 Phase / 42 pass 的完整管线                                                                                                  |
+| [`architecture/pipeline.md`](architecture/pipeline.md)         | 2 Phase / 16 pass 的完整管线                                                                                                  |
 | [`architecture/ir-layers.md`](architecture/ir-layers.md)       | dict AST / HIR / CppIR 三层职责与禁止事项                                                                                     |
 | [`architecture/pass-context.md`](architecture/pass-context.md) | `PassContext` 契约、`requires`/`produces`、依赖门                                                                       |
 | [`architecture/walkthrough.md`](architecture/walkthrough.md)   | **完整实例**：`victim.f` 文本→tokens→AST→HIR→ctx→CppIR→C++，逐站标出来源 pass                                          |
@@ -170,7 +170,7 @@ Fortran 项目做增量转译。手动建好构建协议与验证协议（只需
 | [`performance.md`](performance.md)                             | `all_pass` 滚动基线、A/B 方法、`-falign-functions=64`                                                                     |
 | [`contributing.md`](contributing.md)                           | 从哪开始、加 pass、加语料、提交纪律                                                                                           |
 | [`troubleshooting.md`](troubleshooting.md)                     | 常见失败模式与真实案例                                                                                                        |
-| [`reference/passes.md`](reference/passes.md)                   | 42 个 pass 的名字与`requires`/`produces` 表                                                                               |
+| [`reference/passes.md`](reference/passes.md)                   | 16 个 pass 的名字与 `requires`/`produces` 表                                                                                  |
 | [`reference/scripts.md`](reference/scripts.md)                 | 每个脚本的 flag / 用法                                                                                                        |
 | [`reference/runtime-and-abi.md`](reference/runtime-and-abi.md) | 运行时头文件与 Fortran→C++ ABI 类型表                                                                                        |
 | [`reference/glossary.md`](reference/glossary.md)               | 术语表（stem / flip / allcpp / protocol …）                                                                                  |

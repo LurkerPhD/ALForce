@@ -467,6 +467,7 @@ class ExternalContract:
     fallback_budget: GuardedValue[FallbackSlotBudget] | NoFallbackBudget = NoFallbackBudget()
     iface_param_names: tuple[str, ...] = ()
     iface_result_dims: tuple[str, ...] = ()
+    iface_result_char_len: str = ""
 
 
 @dataclass(frozen=True, slots=True)

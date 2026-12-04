@@ -24,8 +24,8 @@ class BoundLoweringPass(Pass):
     description = "Lower sealed BoundProgram into CppTranslationUnits"
     input_type = dict
     output_type = dict
-    requires = {"bound_program", "bound_validated", "abi_target"}
-    produces = {"cpp_program", "_cpp_units", "_shared_headers"}
+    requires = {"bound_program", "bound_validated", "abi_target", "f2cmod_file_headers"}
+    produces = {"cpp_program", "_cpp_units", "_shared_headers", "_common_blocks"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         dc = DiagnosticCollector()
@@ -46,18 +46,37 @@ class BoundLoweringPass(Pass):
             temporary_allocator=TemporaryAllocator(),
             emitted_nodes=set(),
         )
-        output_dirs = ctx.generated_output_dirs
-        if output_dirs is None:
+        if ctx.generated_output_dirs is None:
             output_dirs = assign_dirs(
-                (Path(path) for file_id, path in program.file_paths
-                 if path and file_id not in program.external_file_ids),
+                (Path(path) for _, path in program.file_paths if path),
                 ctx.tree_roots,
             )
+        else:
+            output_dirs = dict(ctx.generated_output_dirs)
+            missing_paths = [
+                Path(path)
+                for _, path in program.file_paths
+                if path and Path(path).resolve() not in output_dirs
+            ]
+            if missing_paths:
+                if ctx.tree_roots:
+                    extra = assign_dirs(missing_paths, ctx.tree_roots)
+                else:
+                    extra = assign_dirs(
+                        (Path(path) for _, path in program.file_paths if path),
+                        None,
+                    )
+                for k, v in extra.items():
+                    output_dirs.setdefault(k, v)
         units = lower_bound_program(
             emit_ctx,
             int_width=int(ctx.int_width),
             real_width=int(ctx.real_width),
             output_dirs=output_dirs,
+            f2cmod_headers=ctx.f2cmod_file_headers,
+            allow_local_mpa=not (
+                bool(ctx.mod_out_dir) or ctx.session_has_program_override is not None
+            ),
         )
         from src.cpp_ir.emitter import CppEmitter
 
@@ -76,6 +95,7 @@ class BoundLoweringPass(Pass):
             }
         else:
             ctx._shared_headers = {}
+        ctx._common_blocks = unique_cbs
         ctx._cpp_units = units
         ctx.cpp_program = units
         return PassResult.success(input_data, diagnostics=dc)

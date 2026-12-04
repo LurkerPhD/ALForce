@@ -1,8 +1,7 @@
-# Kernel — Phase 1：dict AST → typed HIR（8 个 pass）
+# Kernel — Phase 1：源码解码与语义收集（8 个 pass）
 
-> 读者假设：完全不了解本项目。本文**只依据代码本身**下结论；每条论断附 `相对路径:行号`。
-> docstring/注释可能 stale —— 凡仅靠注释支撑的结论都标注「**注释云云（代码未证实）**」。
-> 权威定义：`src/passes/pipeline_def.py`。本文只覆盖 Phase 1，即 `_PHASE1_PASSES`（`src/passes/pipeline_def.py:93-111`）。
+> **架构已更新**：当前主线已合入 branch-aware 16-pass 管线（`src/passes/pipeline_def.py`）。
+> 下文 §0 反映当前 `_PHASE1_PASS_CLASSES`（8 个 pass）；§1 起的旧 42-pass Phase 1 逐行细节保留作历史参考。
 > 其他 Phase 的概览见 [`../architecture/pipeline.md`](../architecture/pipeline.md)。
 
 ---
@@ -11,36 +10,26 @@
 
 ### 0.1 位置与数量
 
-`_PHASE1_PASSES`（`src/passes/pipeline_def.py:93-111`）是 `_PIPELINE_PASSES` 的头部 8 项（`:185-186`）：
+`_PHASE1_PASS_CLASSES`（`src/passes/pipeline_def.py:36-45`）是 16-pass 管线的前 8 项：
 
-| index | pass class | 文件 | 备注 |
+| index | pass class (`name`) | 文件 | 职责 |
 |---|---|---|---|
-| 0 | `FortranASTToHIRPass` | `src/passes/ast_to_hir.py` | **唯一允许读 `input_data` 的 pass** |
-| 1 | `HIRValidationPass` | `src/passes/hir_validation.py` | 结构校验 H001–H006 |
-| 2 | `SymbolCollectorPass` | `src/passes/symbol_collector.py` | 符号表 + `_cray_pointer_map` |
-| 3 | `ModuleUsePass` | `src/passes/module_use_pass.py` | module 变量 / USE 映射 / `mixed_build` |
-| 4 | `CrayPointerResolverPass` | `src/passes/cray_pointer_resolver.py` | Cray pointee → `HirSymbol` 字段 |
-| 5 | `StatementFunctionPass` | `src/passes/stmt_func_detect.py` | 语句函数检测（**必须早于 6**） |
-| 6 | `ImplicitResolverPass` | `src/passes/implicit_resolver.py` | 隐式类型解析 |
-| 7 | `EntryExpanderPass` | `src/passes/entry_expander.py` | ENTRY 点 → `ctx.entry_info` |
+| 0 | `FortranASTToHIRPass` (`ast-to-hir`) | `src/passes/ast_to_hir.py` | 解码 `SourceProgram` 载荷（**唯一允许读 `parse_result` 的 pass**） |
+| 1 | `SourceValidationPass` (`source-validation`) | `src/passes/source_validation.py` | 校验已解码 `SourceProgram` 的结构与宏/源码溯源契约 |
+| 2 | `ScopeCollectPass` (`scope-collect`) | `src/passes/scope_collect.py` | 合并源条件域（`GuardArena`），收集程序单元作用域，创建 `SemanticBuilder` |
+| 3 | `DeclarationCollectPass` (`declaration-collect`) | `src/passes/declaration_collect.py` | 收集显式声明与属性 |
+| 4 | `AssociationClosurePass` (`association-closure`) | `src/passes/association_closure.py` | 计算模块 DAG、可见性、USE/host/COMMON 关联闭包 |
+| 5 | `ImplicitEntityPass` (`implicit-entity`) | `src/passes/implicit_entity.py` | 在非 `IMPLICIT NONE` 的 guard 域上合成隐式标量实体 |
+| 6 | `ReferenceInventoryPass` (`reference-inventory`) | `src/passes/reference_inventory.py` | 盘点声明与执行树中的所有标识符引用 |
+| 7 | `CollectionValidationPass` (`collection-validation`) | `src/passes/collection_validation.py` | AST purge 前门控校验 Phase 1 收集完整性 |
 
-（pass 序号在 `_PHASE1_PASSES` 的尾部注释里从 0 编到 7；`pipeline_def.py` 的 docstring 也写 "passes 0-7 = AST→HIR (8 analysis passes)"，`:67-73`。列表顺序是权威。）
+### 0.2 `SourceProgram` 生命周期：Phase 1 结束即销毁
 
-### 0.2 AST 生命周期：Phase 1 结束即销毁
-
-`create_full_pipeline()` 设 `pipeline.purge_ast_after_n_passes = 8`（`src/passes/pipeline_def.py:88`）。
-`PassPipeline._maybe_purge_ast`（`src/passes/infrastructure.py:621-627`）在 `i == purge_ast_after_n_passes - 1`（即 index 7，`EntryExpanderPass` 之后）把 pipeline 的 `data` 换成 `None`：
-
-```python
-if self.purge_ast_after_n_passes and i == self.purge_ast_after_n_passes - 1:
-    ctx._purge_ast_after_hir_conversion()
-    return None   # AST consumed; Phase 2+ passes MUST use ctx.hir_units
-```
-
-`ctx._purge_ast_after_hir_conversion()` 是一个空方法（`src/passes/infrastructure.py:319-340`），**purge 的真正机制是返回 `None` 替换 `data`**：
-方法本身只承载解释性 docstring（那段解释是**注释**；机制是 `_maybe_purge_ast` 的返回 `None`）。
-
-因此：**Phase 1 的 8 个 pass 中，只有 index 0 拿得到原始 dict AST**；index 1–7 拿到的 `input_data` 都还是同一个 dict（因为 purge 只在 index 7 后触发），但它们的实现全部只读 `ctx.hir_units`（见各 pass 的 `run`），不读 `input_data` 的结构（除 `HIRValidationPass`/`HIRPreLoweringValidationPass` 把 `input_data` 原样透传）。
+`create_full_pipeline()` 设 `pipeline.purge_ast_after_n_passes = 8`（`src/passes/pipeline_def.py:31`）。
+`PassPipeline._maybe_purge_ast`（`src/passes/infrastructure.py:320-325`）在 `i == purge_ast_after_n_passes - 1`
+（即 index 7，`CollectionValidationPass` 之后）调用 `ctx._purge_ast_after_hir_conversion()`
+（`src/passes/infrastructure.py:112-117`，清空 `source_program`、`source_programs`、`_live_source_programs`、`_prevalidated_source_programs`）
+并将 pipeline 的 `data` 置为 `None`。
 
 ### 0.3 依赖门（`requires` / `produces`）
 

@@ -1,6 +1,8 @@
-# Branch-aware HIR：重建设计规格
+# Branch-aware HIR：架构设计规格
 
-本文规定 branch-aware 的目标行为、权威数据结构、分析算法、生成接口与退出条件。它是实现约束，不是完成声明。源码是否已实现、审计、命令结果和排程均放在 `docs/ignore/`。实现不得以旧分支历史上的“部分完成”替代本文的退出条件。
+> **状态**：**已合入并作为主线唯一管线运行**（`SourceProgram` → `SemanticBuilder` → `SolvedProgram` → `PlannedProgram` → `BoundProgram` → `CppIR`，见 `src/passes/pipeline_def.py`）。
+
+本文规定 branch-aware HIR 管线的目标行为、权威数据结构、分析算法、生成接口与架构约束。审计、历史排程与重构证据归档于 `docs/ignore/`。
 
 ## 1. 产品契约与输入边界
 

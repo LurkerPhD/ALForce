@@ -17,7 +17,7 @@
 | `src/steps/step2_preproc.py` | 856 | S3 预处理 |
 | `src/steps/step3_parse.py` | 225 | S4 词法/语法分析 |
 | `src/steps/step_fallback.py` | 243 | S5 不可解析文件的回退头 |
-| `src/steps/step6_transpile.py` | 383 | S6 转译（跑 42-pass 流水线） |
+| `src/steps/step6_transpile.py` | 463 | S6 转译（跑 16-pass branch-aware 流水线） |
 | `src/steps/step7_package.py` | 50 | S7 打包/报告 |
 | `src/compile_commands.py` | 218 | `compile_commands.json` / protocol 的权威解析 |
 | `src/output_layout.py` | 180 | 输出目录布局唯一规则 |
@@ -33,9 +33,9 @@
 项目里有**两种**流水线，本文只讲**第一种**（S1–S7 步骤级）：
 
 1. **步骤级管线**（`src/steps/*.py`）：把"一个 Fortran 项目"变成"一批 .cpp/.h"的 7 个可断点续跑阶段。由 `src/pipeline.py` 调度。
-2. **Pass 级管线**（`src/passes/*.py`）：S6 内部跑的 42 个 IR pass，`dict AST → HIR → CppIR → C++ 文本`。由 `src/passes/pipeline_def.py:64` 的 `create_full_pipeline()` 构造。
+2. **Pass 级管线**（`src/passes/*.py`）：S6 内部跑的 16 个 IR pass（2 个 Phase），`SourceProgram → SemanticBuilder → BoundProgram → CppIR → C++ 文本`。由 `src/passes/pipeline_def.py:28` 的 `create_full_pipeline()` 构造。
 
-`AGENTS.md` 说的 "42 Passes" 指第二种；`step6_transpile.py:2` 的顶注写 "full 40-pass pipeline"（注释云云，与 `pipeline_def.py:65` 的 docstring "canonical 42-pass" 互相矛盾；代码事实是 `create_full_pipeline()` 里 `len(_PIPELINE_PASSES) == 42`）。
+`step6_transpile.py:2` 的顶注仍保留历史注释 `"full 40-pass pipeline"`，实际代码 `create_full_pipeline()` 构造的是 16 个 pass（Phase 1: 8 个，Phase 2: 8 个）。
 
 ### 0.2 调度模型：in-process vs subprocess
 
@@ -549,7 +549,7 @@ STEP_ORDER = ["discover","survey","preproc","parse","fallback","transpile","pack
 
 `_bundle_runtime(output_dir)`（`:20-49`）：把 `src/runtime` 软链到 `<output_dir>/runtime`，失败则 `copytree`（忽略 `.gch/.d/.o/.a/__pycache__`）。使生成代码可仅凭 `-I <output_dir>` 编译。
 
-> **注释云云，代码未证实**：顶注（`:2`）称跑 "full 40-pass pipeline"。代码事实是 `create_full_pipeline()` 构造 42 个 pass（`pipeline_def.py:64-90`，`_PIPELINE_PASSES` 长度 42）。
+> 注：`step6_transpile.py:2` 顶注仍写 `"full 40-pass pipeline"`，实际代码调用 `create_full_pipeline()`（`src/passes/pipeline_def.py:28-32`）构造 16 个 pass。
 
 ### 8.2 跑 pass 级流水线（`_run_pipeline_and_report`，`:157-226`）
 
@@ -779,4 +779,4 @@ u.f            -> ""           （树根处，扁平）
 5. `generate.json` 的 `files[].file/header` 只存 basename，下游如何获得子目录（§8.5）。
 6. `f2c_report.json` 的 `summary.failed` 恒 0 是否被消费者当作判据（§9.3）。
 7. `parse_compile_commands` 消费含 `${TREE}` 协议所需的 `tree_root` 在 discover 路径上由谁提供（§10.5）。
-8. `step6_transpile.py:2` docstring "40-pass" 与代码 42 pass 的措辞不一致（§0.1）。
+8. `step6_transpile.py:2` docstring "40-pass" 与代码 16 pass 的措辞不一致（§0.1）。

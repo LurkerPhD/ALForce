@@ -855,21 +855,52 @@ def _run_batched_pipeline(
             rev_deps[d].append(i)
     in_deg = {i: len(deps_of[i]) for i in module_indices}
 
-    levels: List[Tuple[bool, List[Dict[str, Any]]]] = []
+    raw_mod_levels: List[List[int]] = []
     while remaining:
         ready = sorted(i for i in remaining if in_deg[i] == 0)
         if not ready:
             min_d = min(in_deg[i] for i in remaining)
             ready = sorted(i for i in remaining if in_deg[i] == min_d)
-        levels.append((True, [all_entries[i] for i in ready]))
+        raw_mod_levels.append(ready)
         for i in ready:
             remaining.remove(i)
             for dep_child in rev_deps.get(i, ()):
                 if dep_child in remaining:
                     in_deg[dep_child] = max(0, in_deg[dep_child] - 1)
 
+    levels: List[Tuple[bool, List[Dict[str, Any]]]] = []
+    if raw_mod_levels:
+        coalesced: List[List[int]] = [list(raw_mod_levels[0])]
+        for nxt in raw_mod_levels[1:]:
+            if len(coalesced[-1]) + len(nxt) <= batch_size:
+                coalesced[-1].extend(nxt)
+            else:
+                coalesced.append(list(nxt))
+        for grp in coalesced:
+            levels.append((True, [all_entries[i] for i in grp]))
+
     if non_module_indices:
         levels.append((False, [all_entries[i] for i in non_module_indices]))
+
+    def _split_balanced(
+        items: List[Dict[str, Any]],
+        bsize: int,
+        jobs: int,
+    ) -> List[List[Dict[str, Any]]]:
+        if len(items) <= bsize:
+            return [items]
+        n_batches = (len(items) + bsize - 1) // bsize
+        if n_batches < jobs:
+            n_batches = min(jobs, max(n_batches, len(items) // 64))
+        q, r = divmod(len(items), n_batches)
+        chunks: List[List[Dict[str, Any]]] = []
+        pos = 0
+        for idx_c in range(n_batches):
+            sz = q + (1 if idx_c < r else 0)
+            if sz > 0:
+                chunks.append(items[pos:pos + sz])
+                pos += sz
+        return chunks
 
     def _run_pool(worker_fn: Callable[..., None], tasks: List[tuple[str, tuple[Any, ...]]]) -> None:
         active: List[tuple[str, Any]] = []
@@ -916,10 +947,7 @@ def _run_batched_pipeline(
     batch_counter = 0
 
     for lvl_idx, (emit_f2cmod, lvl_entries) in enumerate(levels):
-        lvl_chunks = [
-            lvl_entries[i:i + batch_size]
-            for i in range(0, len(lvl_entries), batch_size)
-        ]
+        lvl_chunks = _split_balanced(lvl_entries, batch_size, max_jobs)
         lvl_tasks: List[tuple[str, tuple[Any, ...]]] = []
         cb_paths: List[str] = []
         if not shard_args.quiet:

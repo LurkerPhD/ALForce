@@ -14,6 +14,7 @@ from dataclasses import dataclass, fields, is_dataclass, replace
 import json
 import os
 from pathlib import Path
+import pickle  # nosec B403
 from typing import Any
 import zlib
 
@@ -29,14 +30,15 @@ from src.hir.source_model import (
     SourceRootItem,
     SourceScalarValue,
     SourceSequenceValue,
+    SourceTextEvent,
     SourceToken,
     SourceUnitBodyItem,
     SourceUnitBodyPhase,
     SourceUnitBodySyntax,
 )
-from src.hir.source_program_builder import source_program_from_data, source_program_to_data
 
-F2CMOD_VERSION = 1
+F2CMOD_VERSION = 2
+_F2CMOD_MAGIC = b"F2CM\x00\x02"
 
 _INTRINSIC_MODULES = frozenset({
     "iso_fortran_env",
@@ -212,7 +214,39 @@ def strip_source_program_for_f2cmod(program: SourceProgram) -> SourceProgram:
     stripped_by_id = {n.node_id: n for n in stripped_nodes}
     reachable = _collect_reachable_node_ids(program, stripped_by_id)
     pruned_nodes = tuple(n for n in stripped_nodes if n.node_id in reachable)
-    return replace(program, nodes=pruned_nodes)
+
+    dropped_ids = set(orig_by_id) - reachable
+    kept_lines: dict[Any, set[int]] = {}
+    for n in pruned_nodes:
+        span = n.origin.source_span
+        kept_lines.setdefault(n.origin.file_id, set()).update(range(span.start_line, span.end_line + 1))
+    dropped_lines: dict[Any, set[int]] = {}
+    for nid in dropped_ids:
+        n = orig_by_id[nid]
+        span = n.origin.source_span
+        dropped_lines.setdefault(n.origin.file_id, set()).update(range(span.start_line, span.end_line + 1))
+    for fid, dl in dropped_lines.items():
+        kl = kept_lines.get(fid)
+        if kl:
+            dl -= kl
+
+    new_files = []
+    for sf in program.files:
+        dl_sf = dropped_lines.get(sf.file_id)
+        if not dl_sf:
+            new_files.append(sf)
+            continue
+        kept_evs = []
+        for ev in sf.events:
+            if isinstance(ev, SourceTextEvent) or isinstance(getattr(ev, "payload", None), SourceTextEvent):
+                sp_ev = ev.origin.source_span
+                if sp_ev.start_line <= sp_ev.end_line and all(
+                    ln in dl_sf for ln in range(sp_ev.start_line, sp_ev.end_line + 1)
+                ):
+                    continue
+            kept_evs.append(ev)
+        new_files.append(replace(sf, events=tuple(kept_evs)))
+    return replace(program, files=tuple(new_files), nodes=pruned_nodes)
 
 
 def _walk_root_items(
@@ -383,6 +417,7 @@ class F2cModArtifact:
     program: SourceProgram
     referenced_procs: tuple[str, ...] = ()
     header_rel_path: str = ""
+    version: int = F2CMOD_VERSION
 
 
 def build_f2cmod_artifact(
@@ -413,49 +448,23 @@ def build_f2cmod_artifact(
 
 def write_f2cmod(path: Path, artifact: F2cModArtifact) -> None:
     """Serialize and zlib-compress *artifact* to *path*."""
-    payload = {
-        "f2cmod_version": F2CMOD_VERSION,
-        "source_path": artifact.source_path,
-        "source_sha256": artifact.source_sha256,
-        "flags": artifact.flags,
-        "defines_modules": list(artifact.defines_modules),
-        "uses_modules": list(artifact.uses_modules),
-        "defines_procs": list(artifact.defines_procs),
-        "defines_commons": list(artifact.defines_commons),
-        "referenced_procs": list(artifact.referenced_procs),
-        "header_rel_path": artifact.header_rel_path,
-        "is_block_data": artifact.is_block_data,
-        "has_program": artifact.has_program,
-        "program": source_program_to_data(artifact.program),
-    }
-    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8", errors="surrogateescape")
+    raw = _F2CMOD_MAGIC + zlib.compress(pickle.dumps(artifact, protocol=pickle.HIGHEST_PROTOCOL), level=1)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    tmp_path.write_bytes(zlib.compress(raw, level=6))
+    tmp_path.write_bytes(raw)
     os.replace(tmp_path, path)
 
 
 def read_f2cmod(path: Path) -> F2cModArtifact:
     """Read and decompress an ``F2cModArtifact`` from *path*."""
-    raw = zlib.decompress(path.read_bytes()).decode("utf-8", errors="surrogateescape")
-    payload = json.loads(raw)
-    ver = payload.get("f2cmod_version")
-    if ver != F2CMOD_VERSION:
-        raise ValueError(f"Unsupported .f2cmod version {ver!r} in {path} (expected {F2CMOD_VERSION})")
-    return F2cModArtifact(
-        source_path=str(payload["source_path"]),
-        source_sha256=str(payload["source_sha256"]),
-        flags=dict(payload.get("flags", {})),
-        defines_modules=tuple(payload.get("defines_modules", ())),
-        uses_modules=tuple(payload.get("uses_modules", ())),
-        defines_procs=tuple(payload.get("defines_procs", ())),
-        defines_commons=tuple(payload.get("defines_commons", ())),
-        is_block_data=bool(payload.get("is_block_data", False)),
-        has_program=bool(payload.get("has_program", False)),
-        program=source_program_from_data(payload["program"]),
-        referenced_procs=tuple(payload.get("referenced_procs", ())),
-        header_rel_path=str(payload.get("header_rel_path", "")),
-    )
+    raw = path.read_bytes()
+    if not raw.startswith(_F2CMOD_MAGIC):
+        raise ValueError(f"Unsupported .f2cmod header in {path} (expected version {F2CMOD_VERSION})")
+    data = zlib.decompress(raw[len(_F2CMOD_MAGIC):])
+    artifact = pickle.loads(data)  # nosec B301
+    if not isinstance(artifact, F2cModArtifact) or artifact.version != F2CMOD_VERSION:
+        raise ValueError(f"Unsupported .f2cmod payload in {path} (expected version {F2CMOD_VERSION})")
+    return artifact
 
 
 @dataclass(frozen=True, slots=True)

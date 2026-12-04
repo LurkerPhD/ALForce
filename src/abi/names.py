@@ -902,3 +902,18 @@ def make_char_out_slot_fn_name() -> str:
 def absent_char_out_fn_name() -> str:
     """Return the C++ helper representing an absent CHARACTER output actual for intrinsic subroutines."""
     return "f2c::absent_char_out"
+
+
+def do_trip_fn_name() -> str:
+    """Return the C++ helper computing overflow-safe Fortran DO trip counts."""
+    return "f2c::do_trip"
+
+
+def do_add_fn_name() -> str:
+    """Return the C++ helper advancing an integer Fortran DO loop index safely."""
+    return "f2c::do_add"
+
+
+def ext_fn_name() -> str:
+    """Return the C++ helper clamping dynamic array bounds to [0, INT32_MAX]."""
+    return "f2c::clamp_ext"

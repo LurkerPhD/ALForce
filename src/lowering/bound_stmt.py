@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 import re
 
 from src.abi.call_lowering import class_descriptor_arg, descriptor_value_expr
@@ -12,6 +12,8 @@ from src.abi.names import (
     absent_char_out_fn_name,
     default_int_type_name,
     default_logical_type_name,
+    do_add_fn_name,
+    do_trip_fn_name,
     make_char_out_slot_fn_name,
     module_namespace_name,
     raw_byte_buffer_type_name,
@@ -143,6 +145,7 @@ from src.hir.semantic_values import (
     EntityID,
     FileID,
     GuardID,
+    IntentMode,
     IntrinsicCategory,
     IntrinsicTypeExpr,
     NodeID,
@@ -2101,6 +2104,113 @@ def _parse_toks_to_cpp(
     return _parse_expr(0)
 
 
+def _cpp_node_refs_var(node: object, var_name: str) -> bool:
+    """Return True if *node* references variable *var_name*."""
+    stack: list[object] = [node]
+    while stack:
+        cur = stack.pop()
+        if cur is None or isinstance(cur, (str, int, float, bool, bytes)):
+            continue
+        if isinstance(cur, CppVariableRef):
+            if cur.name == var_name:
+                return True
+            continue
+        if isinstance(cur, CppLiteral):
+            if re.search(rf"\b{re.escape(var_name)}\b", cur.value):
+                return True
+            continue
+        if isinstance(cur, (tuple, list)):
+            stack.extend(cur)
+        elif is_dataclass(cur):
+            for f in fields(cur):
+                stack.append(getattr(cur, f.name))
+    return False
+
+
+def _cpp_expr_or_stmts_may_modify(stmts: Sequence[CppStatement], var_name: str) -> bool:
+    """Conservatively return True if any lowered statement/expression in *stmts* may modify *var_name*."""
+    var_pat = re.compile(rf"\b{re.escape(var_name)}\b")
+    stack: list[object] = list(stmts)
+    while stack:
+        cur = stack.pop()
+        if cur is None or isinstance(cur, (str, int, float, bool, bytes)):
+            continue
+        if isinstance(cur, (CppReadStmt, CppInquireStmt, CppOpenStmt, CppCloseStmt, CppIolengthStmt)):
+            return True
+        if isinstance(cur, CppFor):
+            if (cur.init and var_pat.search(cur.init)) or (cur.incr and var_pat.search(cur.incr)):
+                return True
+        elif isinstance(cur, CppBinaryOp):
+            if cur.op.strip() in ("=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="):
+                if _cpp_node_refs_var(cur.left, var_name):
+                    return True
+        elif isinstance(cur, CppUnaryOp):
+            if cur.op.strip() in ("++", "--", "&"):
+                if _cpp_node_refs_var(cur.operand, var_name):
+                    return True
+        elif isinstance(cur, (CppF2CArg, CppF2CAbiCall)):
+            if _cpp_node_refs_var(cur, var_name):
+                return True
+        elif isinstance(cur, CppFunctionCall) and not cur.is_intrinsic:
+            if _cpp_node_refs_var(cur.args, var_name):
+                return True
+        elif isinstance(cur, CppLiteral):
+            if var_pat.search(cur.value):
+                return True
+        if isinstance(cur, (tuple, list)):
+            stack.extend(cur)
+        elif is_dataclass(cur):
+            for f in fields(cur):
+                stack.append(getattr(cur, f.name))
+    return False
+
+
+def _is_loop_invariant_end(
+    program: BoundProgram,
+    arena: GuardArena,
+    end_fld: object,
+    end_expr: CppExpression,
+    body: Sequence[CppStatement],
+    var_cpp: str,
+) -> bool:
+    """Return True if *end_expr* is a scalar variable guaranteed invariant across *body*."""
+    if not isinstance(end_expr, CppVariableRef) or end_expr.name == var_cpp:
+        return False
+    if not isinstance(end_fld, SourceChild):
+        return False
+    bnode = program.node(end_fld.node_id)
+    if not isinstance(bnode.records, tuple):
+        return False
+    ref_id = next((rec for rec in bnode.records if isinstance(rec, ReferenceID)), None)
+    if ref_id is None:
+        return False
+    bref = program.reference(ref_id)
+    if len(bref.targets.cases) != 1:
+        return False
+    target_eid = guarded_case_value(bref.targets)
+    if not program.has_entity(target_eid):
+        return False
+    decls = program.entity(target_eid).declarations
+    if len(decls) != 1:
+        return False
+    role = guarded_case_value_or_none(decls[0].role, arena.true(), arena)
+    if role is None:
+        return False
+    if role.parameter:
+        return True
+    if role.pointer or role.target or role.allocatable or role.volatile:
+        return False
+    if role.dummy:
+        return role.intent is IntentMode.IN and not role.optional
+    if role.entity_kind is not EntityKind.DATA or target_eid.scope.kind is not ScopeKind.PROCEDURE:
+        return False
+    if role.save:
+        return False
+    if any(m.entity == target_eid for sp in program.storage_for_scope(target_eid.scope) for m in sp.members):
+        return False
+    return not _cpp_expr_or_stmts_may_modify(body, end_expr.name)
+
+
 def _lower_do_loop(
     program: BoundProgram,
     arena: GuardArena,
@@ -2306,10 +2416,8 @@ def _lower_do_loop(
             count_t = CppFundamentalType(name="std::uint64_t", size=8)
             var_c_t = emit_type(loop_cpp_type) if isinstance(loop_cpp_type, CppFundamentalType) else default_int_type_name(eff_int_w)
             trip_src = (
-                f"({step_n} > 0 ? (static_cast<{var_c_t}>({end_s}) >= static_cast<{var_c_t}>({start_s}) ? "
-                f"(static_cast<std::uint64_t>(static_cast<{var_c_t}>({end_s})) - static_cast<std::uint64_t>(static_cast<{var_c_t}>({start_s}))) / static_cast<std::uint64_t>({step_n}) + 1ULL : 0ULL) : "
-                f"({step_n} < 0 ? (static_cast<{var_c_t}>({start_s}) >= static_cast<{var_c_t}>({end_s}) ? "
-                f"(static_cast<std::uint64_t>(static_cast<{var_c_t}>({start_s})) - static_cast<std::uint64_t>(static_cast<{var_c_t}>({end_s}))) / (0ULL - static_cast<std::uint64_t>({step_n})) + 1ULL : 0ULL) : 0ULL))"
+                f"{do_trip_fn_name()}(static_cast<{var_c_t}>({start_s}), "
+                f"static_cast<{var_c_t}>({end_s}), {step_n})"
             )
             pre = [
                 CppVarDecl(name=it_n, type=count_t),
@@ -2330,7 +2438,7 @@ def _lower_do_loop(
                     )
                 ),
             ]
-            incr_s = f"++{it_n}, {var_cpp} = static_cast<{var_c_t}>(static_cast<std::uint64_t>({var_cpp}) + static_cast<std::uint64_t>({step_n}))"
+            incr_s = f"++{it_n}, {var_cpp} = {do_add_fn_name()}({var_cpp}, {step_n})"
         loop = CppFor(
             init=f"{var_cpp} = {start_s}, {it_n} = 0",
             cond_obj=CppBinaryOp(
@@ -2347,7 +2455,9 @@ def _lower_do_loop(
     incr = f"{var_cpp} += {step_s}" if step_s is not None else f"++{var_cpp}"
     pre_fast: list[CppStatement] = []
     bound_ref: CppExpression = end_expr
-    if not _is_compile_time_constant_str(end_s):
+    if not _is_compile_time_constant_str(end_s) and not _is_loop_invariant_end(
+        program, arena, end_fld, end_expr, body, var_cpp
+    ):
         state.do_trip_counter += 1
         end_n = f"_do_end_{state.do_trip_counter}"
         pre_fast = [

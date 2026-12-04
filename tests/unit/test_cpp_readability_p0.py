@@ -90,3 +90,84 @@ end module m
     assert "F2C_FALSE4" in cpp
     assert "as_logical(true)" not in cpp
     assert "as_logical(false)" not in cpp
+
+
+def test_p0_2_invariant_do_end_eliminated_and_modified_inited_inline(tmp_path: Path) -> None:
+    cpp = _transpile_f90(
+        tmp_path,
+        "do_inv",
+        """\
+subroutine s(n, a)
+  integer, intent(in) :: n
+  integer, intent(out) :: a(n)
+  integer :: i, lim
+  do i = 1, n
+    a(i) = i
+  end do
+  lim = n
+  do i = 1, lim
+    lim = lim + 1
+  end do
+end subroutine s
+""",
+    )
+    assert "for (i = 1; i <= n; ++i)" in cpp
+    assert "_do_end_1 = lim;" in cpp
+    assert "_do_end_2" not in cpp
+
+
+def test_p0_2_stepped_do_uses_do_trip_and_do_add_matches_gfortran(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    src = """\
+program p
+  implicit none
+  integer :: i, acc, m, n, st
+  m = 10
+  n = 2
+  st = -3
+  acc = 0
+  do i = m, n, st
+    acc = acc * 100 + i
+  end do
+  st = 2
+  do i = 1, min(m, 5), st
+    acc = acc + i
+  end do
+  print *, acc
+end program p
+"""
+    cpp = _transpile_f90(tmp_path, "step_do", src)
+    assert "f2c::do_trip(" in cpp
+    assert "f2c::do_add(" in cpp
+    assert "0ULL - static_cast<std::uint64_t>" not in cpp
+
+    gxx = shutil.which("g++")
+    gfortran = shutil.which("gfortran")
+    if gxx and gfortran:
+        repo_root = Path(__file__).resolve().parents[2]
+        cpp_file = tmp_path / "step_do.cpp"
+        h_file = tmp_path / "step_do.h"
+        cpp_file.write_text(cpp, encoding="utf-8")
+        h_file.write_text("#pragma once\n", encoding="utf-8")
+        cpp_bin = tmp_path / "step_do_cpp.exe"
+        gf_bin = tmp_path / "step_do_gf.exe"
+        res_gxx = subprocess.run(
+            [gxx, "-std=c++17", "-I", str(repo_root / "src"), "-I", str(tmp_path), str(cpp_file), "-o", str(cpp_bin)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_gxx.returncode == 0, res_gxx.stderr + res_gxx.stdout
+        res_gf = subprocess.run(
+            [gfortran, str(tmp_path / "step_do.f90"), "-o", str(gf_bin)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_gf.returncode == 0, res_gf.stderr + res_gf.stdout
+        assert (
+            subprocess.run([str(cpp_bin)], capture_output=True, text=True, check=True).stdout.split()
+            == subprocess.run([str(gf_bin)], capture_output=True, text=True, check=True).stdout.split()
+        )

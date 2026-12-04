@@ -346,7 +346,7 @@ end program wave1_main
     assert "f2c::retbuf(" in cpp
     assert "int_str(f2c_arg(static_cast<f2c_i4>(4)))" in cpp
     assert "int_arr(f2c_arg(static_cast<f2c_i4>(3)))" in cpp
-    assert "static_cast<f2c_l4>(f2c::as_logical(false))" in cpp
+    assert "F2C_FALSE4" in cpp
 
 
 def test_wave2_local_farrs_finit_local_zero_direct_fstrs_and_ido(tmp_path: Path) -> None:

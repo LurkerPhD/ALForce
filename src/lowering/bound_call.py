@@ -1006,7 +1006,24 @@ def _slot_parts(
                 and arg.actual_type.category is not IntrinsicCategory.CHARACTER
             ):
                 target_t_str = emit_type(value_type) if value_type != CppFundamentalType("auto", 0) else ""
-                if target_t_str and not (
+                if (
+                    arg.actual_type.category is IntrinsicCategory.LOGICAL
+                    and isinstance(expr, CppLiteral)
+                    and expr.value in ("true", "false")
+                ):
+                    from src.abi.names import default_logical_type_name
+
+                    l4_name = default_logical_type_name(4)
+                    l8_name = default_logical_type_name(8)
+                    if target_t_str == l4_name:
+                        inline_scalar_value = CppLiteral(value="F2C_TRUE4" if expr.value == "true" else "F2C_FALSE4")
+                    elif target_t_str == l8_name:
+                        inline_scalar_value = CppLiteral(value="F2C_TRUE8" if expr.value == "true" else "F2C_FALSE8")
+                    elif target_t_str:
+                        inline_scalar_value = CppStaticCast(target_type=target_t_str, inner=init_scalar_val)
+                    else:
+                        inline_scalar_value = init_scalar_val
+                elif target_t_str and not (
                     isinstance(init_scalar_val, CppVariableRef)
                     or (isinstance(init_scalar_val, CppFunctionCall) and init_scalar_val.name == target_t_str)
                     or (isinstance(init_scalar_val, CppStaticCast) and init_scalar_val.target_type == target_t_str)

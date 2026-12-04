@@ -857,8 +857,35 @@ def lower_bound_expr(
         inner = lower_bound_expr(program, op_child.node_id, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows)
         if op == "+" and expr_rank_in_domain(program, op_child.node_id) > 0:
             return CppParenExpr(inner=inner) if source_scalar_bool(syntax, "parenthesized", False) else inner
-        res: CppExpression = CppUnaryOp(op=cpp_op, operand=inner)
-        if op in ("+", "-") and expr_rank_in_domain(program, node_id) == 0:
+        res: CppExpression
+        folded_narrowed = False
+        if op == "-" and expr_rank_in_domain(program, node_id) == 0:
+            if isinstance(inner, CppLiteral) and inner.lit_type == "INTEGER" and inner.value.isdigit() and int(inner.value) <= 2147483647:
+                res = CppLiteral(value=f"-{inner.value}", lit_type="INTEGER")
+            elif (
+                isinstance(inner, CppLiteral)
+                and inner.lit_type == "INTEGER"
+                and inner.explicit_type
+            ):
+                for fn, limit in (("f2c_i1", 127), ("f2c_i2", 32767), ("f2c_i4", 2147483647)):
+                    prefix = f"{fn}("
+                    if inner.value.startswith(prefix) and inner.value.endswith(")"):
+                        arg_s = inner.value[len(prefix):-1]
+                        if arg_s.isdigit() and int(arg_s) <= limit:
+                            res = CppLiteral(
+                                value=f"{fn}(-{arg_s})",
+                                lit_type="INTEGER",
+                                explicit_type=True,
+                            )
+                            folded_narrowed = True
+                        break
+                if not folded_narrowed:
+                    res = CppUnaryOp(op=cpp_op, operand=inner)
+            else:
+                res = CppUnaryOp(op=cpp_op, operand=inner)
+        else:
+            res = CppUnaryOp(op=cpp_op, operand=inner)
+        if op in ("+", "-") and not folded_narrowed and expr_rank_in_domain(program, node_id) == 0:
             res = _maybe_narrow_int_result(program, node_id, res, int_width, _get_arena())
         if source_scalar_bool(syntax, "parenthesized", False):
             return CppParenExpr(inner=res)
@@ -1020,11 +1047,65 @@ def lower_bound_expr(
                     and expr_rank_in_domain(program, node_id) == 0
                     and program.fortran_compiler != "ifort"
                 ):
+                    _BOOL_CALL_NAMES = frozenset({
+                        "bool",
+                        "present_",
+                        *(
+                            runtime_name(k)
+                            for k in (
+                                "ALLOCATED",
+                                "ASSOCIATED",
+                                "PRESENT",
+                                "ANY",
+                                "ALL",
+                                "ISNAN",
+                                "IS_CONTIGUOUS",
+                                "SAME_TYPE_AS",
+                                "EXTENDS_TYPE_OF",
+                                "STR_REL_EQ",
+                                "STR_REL_NE",
+                                "STR_REL_LT",
+                                "STR_REL_LE",
+                                "STR_REL_GT",
+                                "STR_REL_GE",
+                            )
+                        ),
+                    })
+
+                    def _is_cpp_bool_expr(e: CppExpression) -> bool:
+                        cur: CppExpression | None = e
+                        while isinstance(cur, CppParenExpr):
+                            cur = cur.inner
+                        if cur is None:
+                            return False
+                        if isinstance(cur, CppLiteral):
+                            return cur.value in ("true", "false")
+                        if isinstance(cur, CppBinaryOp):
+                            return cur.op.strip() in ("==", "!=", "<", "<=", ">", ">=", "&&", "||")
+                        if isinstance(cur, CppUnaryOp):
+                            return cur.op.strip() == "!"
+                        if isinstance(cur, CppStaticCast):
+                            return cur.target_type == "bool"
+                        if isinstance(cur, CppFunctionCall):
+                            return cur.name in _BOOL_CALL_NAMES
+                        return False
+
                     def _as_bool_sc(e: CppExpression) -> CppExpression:
-                        if isinstance(e, CppLiteral) and e.value in ("true", "false"):
-                            return e
-                        if isinstance(e, CppBinaryOp) and e.op.strip() in ("==", "!=", "<", "<=", ">", ">=", "&&", "||"):
-                            return e
+                        if _is_cpp_bool_expr(e):
+                            cur = e
+                            while isinstance(cur, CppParenExpr):
+                                inner_e = cur.inner
+                                if inner_e is None:
+                                    break
+                                if isinstance(inner_e, CppLiteral) and inner_e.value in ("true", "false"):
+                                    cur = inner_e
+                                elif isinstance(inner_e, CppUnaryOp) and inner_e.op.strip() == "!":
+                                    cur = inner_e
+                                elif isinstance(inner_e, CppBinaryOp) and inner_e.op.strip() in ("==", "!=", "<", "<=", ">", ">="):
+                                    cur = inner_e
+                                else:
+                                    break
+                            return cur
                         return CppStaticCast(target_type="bool", inner=e)
                     left = _as_bool_sc(left)
                     right = _as_bool_sc(right)

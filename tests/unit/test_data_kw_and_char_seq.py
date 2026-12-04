@@ -101,4 +101,5 @@ def test_entry_shares_assigned_goto_label_var(tmp_path: Path) -> None:
 """
     cpp = _transpile_f77(tmp_path, "entry_assign.f", src, saveall=True)
     assert "_f2c_save_sgino_test___assign_tra" in cpp
-    assert cpp.count("f2c_i4& _f2c_assign_tra = _f2c_save_sgino_test___assign_tra;") >= 2
+    assert "_f2c_impl_sgino_test" in cpp
+    assert cpp.count("f2c_i4& _f2c_assign_tra = _f2c_save_sgino_test___assign_tra;") == 1

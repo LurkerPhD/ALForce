@@ -11,7 +11,7 @@ from src.abi.calling import param_void_ptr_name
 from src.abi.names import default_int_type_name, raw_byte_buffer_type_name
 from src.cpp_ir.emitter import emit_fwd_decl
 from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType, CppNamedType, CppReferenceType, CppStringType, CppTemplateType
-from src.cpp_ir.expressions import CppBinaryOp, CppFunctionCall, CppIifeExpr, CppLiteral, CppMethodCall, CppUnaryOp, CppVariableRef
+from src.cpp_ir.expressions import CppBinaryOp, CppExpression, CppFunctionCall, CppIifeExpr, CppLiteral, CppMethodCall, CppUnaryOp, CppVariableRef
 from src.cpp_ir.nodes import (
     CppCommonBlock,
     CppExprStmt,
@@ -32,7 +32,7 @@ from src.hir.bound_program import BoundProgram
 from src.hir.guards import GuardArena, GuardID, Proof
 from src.hir.semantic_builder import is_assignment_shaped_data_stmt, source_scalar_str, source_single_field
 from src.hir.semantic_values import DerivedTypeExpr, EntityID, EntityKind, FileID, IntrinsicCategory, IntrinsicTypeExpr, NodeID, OperationID, ReferenceID, Role, ScalarConstValue, ScopeID, ScopeKind, StorageKind, TypeExpr
-from src.hir.semantic_plans import CallPlan, Initializer, LinkageKind, NoShape, ShapeSpec, StaticByteExtent, StorageLifetime, StoragePlan, TypeLayout
+from src.hir.semantic_plans import CallPlan, Initializer, LinkageKind, NoShape, ProcedurePlan, ShapeSpec, StaticByteExtent, StorageLifetime, StoragePlan, TypeLayout
 from src.hir.source_model import (
     SourceChild,
     SourceSyntaxClass,
@@ -115,6 +115,204 @@ def _prune_and_collapse_global_vars(items: list[CppGlobalVar]) -> list[CppGlobal
             for sub in arm_items:
                 _emit_to_current(sub)
     return root
+
+
+def _try_lower_entry_impl_and_stubs(
+    program: BoundProgram,
+    arena: GuardArena,
+    root_id: NodeID,
+    proc: ProcedurePlan,
+    entry_items: list[SourceChild],
+    int_width: int,
+    real_width: int,
+    source_path: str,
+    hoisted_map: Mapping[EntityID, str],
+    hoisted_equiv_map: Mapping[object, str],
+    hoisted_assign_map: Mapping[str, str],
+    finit_local_zero: bool,
+) -> list[CppFunction] | None:
+    """Lower an eligible ENTRY subroutine to one static ``_impl`` plus 1-line stubs."""
+    from dataclasses import replace as _dc_replace
+
+    from src.abi.calling import param_void_ptr_name
+    from src.cpp_ir.cpp_types import (
+        is_poly_cpp_type,
+        is_ptr_array_descriptor_type,
+        is_scalar_descriptor_type,
+        is_void_cpp_type,
+    )
+    from src.cpp_ir.emitter import emit_type
+    from src.cpp_ir.expressions import CppFunctionCall
+    from src.cpp_ir.nodes import CppParam
+    from src.hir.semantic_plans import ResultProtocol
+
+    if any(isinstance(rc.value, ResultProtocol) for rc in proc.result.cases):
+        return None
+    entry_plans: list[tuple[int, str, ProcedurePlan]] = []
+    for e_idx, e_item in enumerate(entry_items):
+        ep = program.procedure_plan_for_node(e_item.node_id)
+        if ep is None or any(isinstance(rc.value, ResultProtocol) for rc in ep.result.cases):
+            return None
+        enode = program.node(e_item.node_id).syntax.source
+        ename = source_scalar_str(enode, "name").strip().lower()
+        entry_plans.append((e_idx, ename, ep))
+    if not entry_plans:
+        return None
+
+    prim_sig = lower_bound_procedure(
+        program, arena, root_id, proc, int_width, real_width, source_path, skip_body=True
+    )
+    if prim_sig.guard_arms or prim_sig.guarded_return_type is not None or prim_sig.is_bind_c:
+        return None
+    prim_ret_s = emit_type(prim_sig.return_type)
+
+    entry_sigs: list[tuple[int, CppFunction]] = []
+    for ei, ename, ep in entry_plans:
+        esig = lower_bound_procedure(
+            program,
+            arena,
+            root_id,
+            proc,
+            int_width,
+            real_width,
+            source_path,
+            entry_plan=ep,
+            entry_index=ei,
+            entry_name=ename,
+            skip_body=True,
+        )
+        if (
+            esig.guard_arms
+            or esig.guarded_return_type is not None
+            or esig.is_bind_c
+            or emit_type(esig.return_type) != prim_ret_s
+        ):
+            return None
+        entry_sigs.append((ei, esig))
+
+    all_sigs: list[tuple[int, CppFunction]] = [(-1, prim_sig), *entry_sigs]
+    union_keys: list[tuple[bool, str]] = []
+    union_by_key: dict[tuple[bool, str], CppParam] = {}
+    key_counts: dict[tuple[bool, str], int] = {}
+    sig_key_sets: list[set[tuple[bool, str]]] = []
+
+    for _, sig in all_sigs:
+        skeys: set[tuple[bool, str]] = set()
+        for p in sig.params:
+            if (
+                p.guard_arms
+                or p.is_optional
+                or p.is_bind_c_byaddr
+                or p.is_proc_pointer
+                or p.is_value
+                or p.resets_default_init
+                or p.is_intent_out
+                or p.is_allocatable
+                or is_scalar_descriptor_type(p.type)
+                or is_ptr_array_descriptor_type(p.type)
+                or is_poly_cpp_type(p.type)
+            ):
+                return None
+            k = (p.is_void_ptr, param_void_ptr_name(p) if p.is_void_ptr else (p.cpp_name or p.name))
+            if k in skeys:
+                return None
+            skeys.add(k)
+            if k not in union_by_key:
+                union_keys.append(k)
+                union_by_key[k] = p
+                key_counts[k] = 1
+            else:
+                prev = union_by_key[k]
+                if (
+                    emit_type(prev.type) != emit_type(p.type)
+                    or prev.is_value_copy != p.is_value_copy
+                    or prev.is_const != p.is_const
+                ):
+                    return None
+                key_counts[k] += 1
+        sig_key_sets.append(skeys)
+
+    total_entries = len(all_sigs)
+    seen_dummy_eids: set[EntityID] = set()
+    dummy_eid_counts: dict[EntityID, int] = {}
+    extra_slot_groups: list[object] = []
+
+    for sg in proc.formal_slots:
+        if len(sg.cases) != 1:
+            return None
+        (sc,) = sg.cases
+        deid = sc.value.dummy_entity
+        seen_dummy_eids.add(deid)
+        dummy_eid_counts[deid] = dummy_eid_counts.get(deid, 0) + 1
+
+    for _, _, ep in entry_plans:
+        for sg in ep.formal_slots:
+            if len(sg.cases) != 1:
+                return None
+            (sc,) = sg.cases
+            deid = sc.value.dummy_entity
+            dummy_eid_counts[deid] = dummy_eid_counts.get(deid, 0) + 1
+            if deid not in seen_dummy_eids:
+                seen_dummy_eids.add(deid)
+                extra_slot_groups.append(sg)
+
+    nullable_dummy_eids = {
+        eid for eid, cnt in dummy_eid_counts.items() if cnt < total_entries
+    }
+
+    proc_lname = program.single_name_for(proc.procedure).emitted_name
+    impl_name = f"_f2c_impl_{proc_lname}"
+    impl_fn = lower_bound_procedure(
+        program,
+        arena,
+        root_id,
+        proc,
+        int_width,
+        real_width,
+        source_path,
+        hoisted_save_entities=hoisted_map,
+        hoisted_equiv_buffers=hoisted_equiv_map,
+        hoisted_assign_vars=hoisted_assign_map,
+        finit_local_zero=finit_local_zero,
+        entry_impl_name=impl_name,
+        entry_extra_slot_groups=extra_slot_groups,
+        entry_nullable_dummy_eids=nullable_dummy_eids,
+        entry_dispatch_indices=[ei for ei, _, _ in entry_plans],
+    )
+
+    out_fns: list[CppFunction] = [impl_fn]
+    for (ei, sig), skeys in zip(all_sigs, sig_key_sets):
+        call_args: list[CppExpression] = [CppLiteral(value=str(ei), lit_type="INTEGER")]
+        for up in impl_fn.params[1:]:
+            k = (up.is_void_ptr, param_void_ptr_name(up) if up.is_void_ptr else (up.cpp_name or up.name))
+            if k in skeys:
+                call_args.append(CppVariableRef(name=k[1]))
+            elif up.is_void_ptr:
+                call_args.append(CppLiteral(value="nullptr", lit_type="OTHER"))
+            else:
+                call_args.append(CppLiteral(value="0", lit_type="INTEGER"))
+        call_expr = CppFunctionCall(name=impl_name, args=call_args)
+        stub_stmt: CppStatement = (
+            CppExprStmt(expr_obj=call_expr)
+            if is_void_cpp_type(sig.return_type)
+            else CppReturn(value_expr=call_expr)
+        )
+        out_fns.append(
+            CppFunction(
+                name=sig.name,
+                module_name=sig.module_name,
+                return_type=sig.return_type,
+                params=sig.params,
+                body=[stub_stmt],
+                early_decls=[],
+                is_program=False,
+                is_bind_c=False,
+                skip_void_deref=True,
+                source_file=source_path,
+                source_unit=sig.source_unit,
+            )
+        )
+    return out_fns
 
 
 def lower_bound_program(
@@ -846,6 +1044,25 @@ def _lower_bound_program_impl(
                                         init="0",
                                     )
                                 )
+                if proc.entry_entities:
+                    entry_items = _collect_entry_items()
+                    grouped = _try_lower_entry_impl_and_stubs(
+                        program,
+                        arena,
+                        root_id,
+                        proc,
+                        entry_items,
+                        int_width,
+                        real_width,
+                        source_path,
+                        hoisted_map,
+                        hoisted_equiv_map,
+                        hoisted_assign_map,
+                        finit_local_zero,
+                    )
+                    if grouped is not None:
+                        functions.extend(grouped)
+                        continue
                 functions.append(
                     lower_bound_procedure(
                         program,
@@ -862,7 +1079,7 @@ def _lower_bound_program_impl(
                     )
                 )
                 if proc.entry_entities:
-                    for e_idx, e_item in enumerate(_collect_entry_items()):
+                    for e_idx, e_item in enumerate(entry_items):
                         ep = program.procedure_plan_for_node(e_item.node_id)
                         if ep is None:
                             continue

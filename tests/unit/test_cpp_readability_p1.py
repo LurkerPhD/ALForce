@@ -99,3 +99,34 @@ end subroutine sub
     assert "f2c_i4& i1 = f2c::alias<f2c_i4>(_f2c_equiv_sub_i1);" in cpp
     assert "f2c_i4& i2 = f2c::alias<f2c_i4>(i1);" in cpp
     assert "f2c_r8& r2 = f2c::alias<f2c_r8>(i1);" in cpp
+
+
+def test_p1_2_entry_subroutine_single_impl_and_stubs(tmp_path: Path) -> None:
+    """Multi-ENTRY subroutine emits one static _impl + thin extern C stubs."""
+    cpp = _transpile_src(
+        tmp_path,
+        "p1_entry_sub.f90",
+        """\
+subroutine psub(a, b)
+  integer :: a, b, c
+  save :: c
+  c = a + b
+  return
+  entry esub1(a)
+  c = a + 10
+  return
+  entry esub2(b, d)
+  integer :: d
+  d = b + c
+  return
+end subroutine psub
+""",
+    )
+    assert "static void _f2c_impl_psub_(int _f2c_entry_idx," in cpp
+    assert "switch (_f2c_entry_idx)" in cpp
+    assert "_f2c_absent_a" in cpp
+    assert "_f2c_absent_b" in cpp
+    assert "_f2c_absent_d" in cpp
+    assert cpp.count("_f2c_impl_psub_(") >= 4
+    assert cpp.count("goto _f2c_entry_0;") == 1
+    assert cpp.count("goto _f2c_entry_1;") == 1

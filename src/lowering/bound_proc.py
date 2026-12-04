@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import re
+from typing import Any
 
 from src.abi.calling import (ARRAY_RESULT_PARAM_NAME, hidden_len_param_name,
                              hidden_present_param_name, param_void_ptr_name,
@@ -281,7 +282,11 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                           hoisted_assign_vars: Mapping[str, str] | None = None,
                           skip_body: bool = False,
                           parent_optional: OptionalBindings | None = None,
-                          finit_local_zero: bool = False) -> CppFunction:
+                          finit_local_zero: bool = False,
+                          entry_impl_name: str = '',
+                          entry_extra_slot_groups: list[Any] | None = None,
+                          entry_nullable_dummy_eids: set[EntityID] | None = None,
+                          entry_dispatch_indices: list[int] | None = None) -> CppFunction:
     """Lower one external procedure (or ENTRY point) from its sealed semantic plans."""
     from src.lowering.bound_call import reset_retbuf_counter
     reset_retbuf_counter()
@@ -640,8 +645,12 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
 
     proc_res_tmp_counter: list[int] = [0]
 
+    all_formal_slots = [*active_plan.formal_slots, *(entry_extra_slot_groups or ())]
+    _nullable_entry_eids = entry_nullable_dummy_eids or set()
+
     def lower_formal(slot: FormalSlot, formal_guard: GuardID,
                      type_choice: TypeExpr | None) -> tuple[CppParam, list[CppStatement], bool]:
+        is_entry_null = slot.dummy_entity in _nullable_entry_eids
         name = program.name_for(slot.dummy_entity, formal_guard, arena).emitted_name
         declaration = program.entity(slot.dummy_entity).declarations[0]
         slot_bindings: list[CppStatement] = []
@@ -793,7 +802,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                             )
                             dummy_idx_by_eid = {
                                 sc_cl.value.dummy_entity: sg_i
-                                for sg_i, sg_cl in enumerate(active_plan.formal_slots)
+                                for sg_i, sg_cl in enumerate(all_formal_slots)
                                 for sc_cl in sg_cl.cases
                             }
                             cur_d_idx = dummy_idx_by_eid.get(slot.dummy_entity, -1)
@@ -834,7 +843,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                     ],
                                     is_intrinsic=True,
                                 )
-                        if slot.optional:
+                        if slot.optional or is_entry_null:
                             addr = CppConditional(condition=CppVariableRef(name=ptr), when_true=addr,
                                                   when_false=CppLiteral(value='nullptr'))
                             length = CppConditional(condition=CppVariableRef(name=ptr), when_true=length,
@@ -867,7 +876,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                         if isinstance(cpp_type, CppStringType):
                             view = fstrs_view_type_name()
                             length = _char_length(case.value, name)
-                            if slot.optional:
+                            if slot.optional or is_entry_null:
                                 length = CppConditional(condition=CppVariableRef(name=ptr),
                                                         when_true=length, when_false=CppLiteral(value='0'))
                             if desc:
@@ -1020,7 +1029,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                             deref = CppPtrDeref(ptr_name=ptr, target_type=emit_type(cpp_type))
                             loc_entities, target_entities = _formal_op_entity_sets(program)
                             guard_loc_dummy = (not slot.optional) and (slot.dummy_entity in loc_entities)
-                            if slot.optional or guard_loc_dummy:
+                            if slot.optional or guard_loc_dummy or is_entry_null:
                                 absent = f'_f2c_absent_{name}'
                                 absent_entries.append((guard, cpp_type, CppInitializerList(elements=[]), False))
                                 init = CppConditional(condition=CppVariableRef(name=ptr), when_true=deref,
@@ -1045,6 +1054,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                 if slot.intent is IntentMode.IN
                                 and not slot.optional
                                 and not guard_loc_dummy
+                                and not is_entry_null
                                 and not is_target_passed_dummy
                                 and not (slot_role is not None and slot_role.target)
                                 else CppReferenceType(pointee_type=cpp_type)
@@ -1111,7 +1121,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             program, arena, unit.node_id.origin.file_id
         )
 
-    for slot_group in active_plan.formal_slots:
+    for slot_group in all_formal_slots:
         signature_cases: list[tuple[GuardID, CppParam | None]] = []
         body_cases: list[tuple[GuardID, list[CppStatement]]] = []
         is_array = False
@@ -1259,7 +1269,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             if parameter is not None:
                 params.append(parameter)
 
-        for slot_group in active_plan.formal_slots:
+        for slot_group in all_formal_slots:
             length_cases: list[tuple[GuardID, CppParam | None]] = []
             for formal_case in slot_group.cases:
                 slot = formal_case.value
@@ -1398,7 +1408,19 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
         for _, e_indices in sorted(entry_start_map.items()):
             for e_idx in e_indices:
                 execution.append(CppLabel(name=f'_f2c_entry_{e_idx}'))
-        if entry_index >= 0:
+        if entry_impl_name and entry_dispatch_indices:
+            from src.cpp_ir.nodes import CppCase, CppSwitch
+            execution.insert(
+                0,
+                CppSwitch(
+                    expr_obj=CppVariableRef(name='_f2c_entry_idx'),
+                    cases=[
+                        CppCase(value=str(ei), body=[CppGoto(name=f'_f2c_entry_{ei}')])
+                        for ei in entry_dispatch_indices
+                    ],
+                ),
+            )
+        elif entry_index >= 0:
             execution.insert(0, CppGoto(name=f'_f2c_entry_{entry_index}'))
         from src.lowering.bound_omp import reattach_pending_omp_directives
         execution = reattach_pending_omp_directives(execution)
@@ -1490,6 +1512,30 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
         static_spec = []
         non_static_spec = list(spec)
     ordered_array_bindings = _order_dependent_bindings(array_bindings)
+    if entry_impl_name:
+        impl_params = [
+            CppParam(
+                name='_f2c_entry_idx',
+                cpp_name='_f2c_entry_idx',
+                type=CppFundamentalType('int', 4),
+                is_void_ptr=False,
+            ),
+            *params,
+        ]
+        return CppFunction(
+            name=entry_impl_name,
+            return_type=return_type,
+            guarded_return_type=guarded_return_type,
+            params=impl_params,
+            body=[*assign_decls, *scalar_bindings, *ordered_array_bindings, *result_bindings,
+                  *static_spec, *result_post_slot_stmts, *non_static_spec, *implicit, *proc_data_stmts, *stmt_funcs, *execution],
+            early_decls=early,
+            is_program=False,
+            is_bind_c=False,
+            is_static_helper=True,
+            source_file=source_path,
+            source_unit=unit_name,
+        )
     return CppFunction(name=active_plan.fixed_abi_name if is_bind_c else unit_name,
                        module_name=active_plan.module_name,
                        return_type=return_type, guarded_return_type=guarded_return_type, params=params,

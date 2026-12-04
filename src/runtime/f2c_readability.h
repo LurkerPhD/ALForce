@@ -113,4 +113,8 @@ inline T& alias(Base&& base, std::ptrdiff_t byte_off = 0) noexcept {
 #define F2C_COMMON_STORAGE(sym, size) \
     extern "C" { alignas(16) F2C_ATTR_COMMON_BA char sym[size]; }
 
+#define F2C_OPT_REF(T, name, ptr) \
+    T _f2c_absent_##name = {}; \
+    T& name = ((ptr) ? *static_cast<T*>(ptr) : _f2c_absent_##name)
+
 #endif

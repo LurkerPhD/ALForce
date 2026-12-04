@@ -2103,7 +2103,8 @@ def _emit_function(func: CppFunction, lines: List[str], indent: int) -> None:
     params_str = _emit_function_params(func)
     fn = _emit_function_name(func)
     prefix = "" if func.guarded_return_type is not None else "    " * indent
-    lines.append(prefix + f"{ret} {fn}({params_str})" + " {")
+    static_kw = "static " if func.is_static_helper else ""
+    lines.append(prefix + f"{static_kw}{ret} {fn}({params_str})" + " {")
     i = indent + 1
 
     # Early decls (PARAMETER constants + COMMON bindings) before the void*
@@ -2115,11 +2116,12 @@ def _emit_function(func: CppFunction, lines: List[str], indent: int) -> None:
 
     # Void* dereference block — the ABI entry: restore typed references
     # from the raw void* parameters after the early declarations.
-    deref_lines, _ = expand_void_params(func.params)
-    if deref_lines:
-        for dl in deref_lines:
-            lines.append("    " * i + dl)
-        lines.append("")
+    if not func.skip_void_deref:
+        deref_lines, _ = expand_void_params(func.params)
+        if deref_lines:
+            for dl in deref_lines:
+                lines.append("    " * i + dl)
+            lines.append("")
 
     # Body
     body_stmts = func.body
@@ -2273,6 +2275,8 @@ def _emit_function_name(func: CppFunction) -> str:
     and the lowering-side resolution, so the definition and its declaration
     can never disagree on the spelling.
     """
+    if func.is_static_helper:
+        return func.name
     return DEFAULT_TARGET.declared_symbol(
         func.name, func.module_name, func.is_bind_c, func.is_program)
 
@@ -3911,6 +3915,8 @@ def _emit_fwd_decls_for_funcs(cblock_funcs: List[CppFunction],
     from src.abi.calling import param_void_ptr_name as _pvn
     lines: List[str] = []
     for func in cblock_funcs:
+        if func.is_static_helper:
+            continue
         fwd_text = emit_fwd_decl(func, _pvn)
         if fwd_text not in fwd_seen:
             lines.append(fwd_text)
@@ -3958,15 +3964,34 @@ def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
             fwd_seen.add(decl)
     extern_c_lines.extend(_emit_fwd_decls_for_funcs(cblock_funcs, fwd_seen))
 
-    if extern_c_lines or cblock_funcs:
-        lines.append('extern "C" {')
-        for ecl in extern_c_lines:
-            lines.append(ecl)
-        if extern_c_lines and cblock_funcs:
+    static_helpers = [f for f in cblock_funcs if f.is_static_helper]
+    extern_funcs = [f for f in cblock_funcs if not f.is_static_helper]
+
+    if not static_helpers:
+        if extern_c_lines or extern_funcs:
+            lines.append('extern "C" {')
+            for ecl in extern_c_lines:
+                lines.append(ecl)
+            if extern_c_lines and extern_funcs:
+                lines.append("")
+            for func in extern_funcs:
+                _emit_function(func, lines, 0)
+            lines.append("} // extern \"C\"")
+    else:
+        if extern_c_lines:
+            lines.append('extern "C" {')
+            for ecl in extern_c_lines:
+                lines.append(ecl)
+            lines.append("} // extern \"C\"")
             lines.append("")
-        for func in cblock_funcs:
+        for func in static_helpers:
             _emit_function(func, lines, 0)
-        lines.append("} // extern \"C\"")
+            lines.append("")
+        if extern_funcs:
+            lines.append('extern "C" {')
+            for func in extern_funcs:
+                _emit_function(func, lines, 0)
+            lines.append("} // extern \"C\"")
 
     # The PROGRAM entry is defined as `extern "C" void MAIN__()` — MAIN__ is
     # the Fortran ABI entry symbol (native runtimes call it from their

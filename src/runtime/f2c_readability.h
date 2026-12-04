@@ -117,4 +117,9 @@ inline T& alias(Base&& base, std::ptrdiff_t byte_off = 0) noexcept {
     T _f2c_absent_##name = {}; \
     T& name = ((ptr) ? *static_cast<T*>(ptr) : _f2c_absent_##name)
 
+#ifndef F2C_STRUCT_CTOR_OMITTED_T
+#define F2C_STRUCT_CTOR_OMITTED_T
+struct _f2c_struct_ctor_omitted_t {};
+#endif
+
 #endif

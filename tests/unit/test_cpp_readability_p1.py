@@ -161,3 +161,52 @@ end subroutine caller
     assert "goto label_10;" in cpp
     assert "else {" in cpp
     assert "_f2c_ai_val_" not in cpp
+
+
+def test_p1_4_omits_empty_poly_specializations_and_omitted_tag_guard(tmp_path: Path) -> None:
+    """P1-4 omits empty poly_bindings/poly_final specializations and F2C_STRUCT_CTOR_OMITTED_T."""
+    f_path = tmp_path / "p1_poly_mod.f90"
+    f_path.write_text(
+        """\
+module p1_poly_mod
+  implicit none
+  type :: plain_t
+    integer :: x = 0
+    integer, allocatable :: arr(:)
+  end type plain_t
+  type :: fin_t
+    integer :: v = 0
+  contains
+    final :: fin_destroy
+  end type fin_t
+contains
+  subroutine fin_destroy(self)
+    type(fin_t), intent(inout) :: self
+    self%v = 0
+  end subroutine fin_destroy
+end module p1_poly_mod
+""",
+        encoding="utf-8",
+    )
+    pre = _build_preproc_file_record(
+        {"id": "p1_poly_mod", "path": str(f_path), "flags": {}},
+        [str(tmp_path)],
+        "gfortran",
+    )
+    parsed = _parse_file_worker(pre)
+    assert parsed["status"] == "ok", parsed.get("errors")
+    ctx = PassContext.from_config({
+        "int_width": 4,
+        "real_width": 8,
+        "name_suffix": "_",
+        "fortran_compiler": "gfortran",
+        "saveall": True,
+    })
+    ctx.output_dir = str(tmp_path / "out")
+    res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
+    assert res.ok, [(d.code, d.message) for d in res.diagnostics.errors()]
+    hdr = (ctx._emitted.get(str(f_path), {}) if ctx._emitted else {}).get("h", "")
+    assert "F2C_STRUCT_CTOR_OMITTED_T" not in hdr
+    assert "poly_bindings<::plain_t>" not in hdr
+    assert "poly_final<::plain_t>" not in hdr
+    assert "poly_final<::fin_t>" in hdr

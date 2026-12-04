@@ -2546,33 +2546,7 @@ def _structure_ctor_members(sd: CppStructDef,
     return params if array_member else None
 
 
-def _structure_ctor_needs(sd: CppStructDef) -> bool:
-    """Whether a struct needs a structure constructor at all."""
-    return _structure_ctor_members(sd) is not None
-
-
-# The tag a constructor's UNSUPPLIED parameters default to, so the body can
-# tell "this component was omitted from the braced list" from "this component
-# was given an empty value".  The distinction is semantic in Fortran: an
-# ALLOCATABLE component the constructor omitted is UNALLOCATED, while one given
-# an empty value is allocated with size 0 — so assigning an empty value to an
-# omitted component would turn ``allocated(c)`` from .FALSE. into .TRUE.
-# (measured: ``type(A) :: Me = A(X=1)`` — gfortran.dg/alloc_comp_constructor_7 —
-# started reporting ``Me%z`` allocated).  The name is spelled once, in the
-# generated header, behind a guard: several generated headers can meet in one
-# translation unit, and a repeated identical class definition would otherwise
-# be a redefinition.
 _OMITTED_TAG = "_f2c_struct_ctor_omitted_t"
-_OMITTED_GUARD = "F2C_STRUCT_CTOR_OMITTED_T"
-
-
-def _emit_omitted_tag(lines: List[str]) -> None:
-    """Declare the omitted-parameter tag, once per header."""
-    lines.append(f"#ifndef {_OMITTED_GUARD}")
-    lines.append(f"#define {_OMITTED_GUARD}")
-    lines.append(f"struct {_OMITTED_TAG} {{}};")
-    lines.append("#endif")
-    lines.append("")
 
 
 def _qualify_self_named_type(type_text: str, member: str,
@@ -2609,8 +2583,6 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
     """Emit struct definitions into the header lines."""
     if not tu.struct_defs:
         return
-    if any(_structure_ctor_needs(sd) for sd in tu.struct_defs):
-        _emit_omitted_tag(lines)
     # A derived type's components may name a type this file DEFINES LATER:
     # a POINTER / ALLOCATABLE component is a ``scalar_ptr<T>``, whose
     # template argument only has to be declared, and Fortran's own rule
@@ -2730,24 +2702,15 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
     """
     by_name: Dict[str, CppStructDef] = {
         _sd.name.lower(): _sd for _sd in tu.struct_defs}
+    emitted_any_poly = False
     for sd in tu.struct_defs:
         flat: List[str] = []
         for b in sd.bindings:
             if not b.name or not b.target or getattr(b, 'deferred', False):
                 continue
-            # The mangled ABI symbol of the procedure the binding names, and
-            # its FORTRAN module — the two facts ``procedure_address`` reads
-            # for every other code address this build emits.
             addr = None
             try:
                 from src.abi.call_lowering import named_procedure_address
-                # The module the binding's TARGET lives at, decided in the
-                # pass that built the struct (``module_proc_owner`` there) —
-                # NOT ``sd.module``, the module that declares the TYPE.  F2018
-                # C774 lets a binding name an external procedure with an
-                # explicit interface, and for that one the declaring module
-                # owns no symbol: mangling it with ``sd.module`` referenced a
-                # module procedure the module never defines.
                 addr = named_procedure_address(
                     b.target, getattr(b, 'target_module', '') or '')
             except Exception:
@@ -2756,53 +2719,35 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
                 continue
             flat.append('{"%s", %s}' % (b.name.lower(),
                                         addr.render(emit_type)))
-        entries = ""
-        arms = "        " if flat else ""
         if flat:
             entries = (
                 "        static const f2c::poly_binding _t[] = {\n"
                 + "".join(f"            {e},\n" for e in flat)
                 + "        };\n")
-            body = "n = sizeof(_t) / sizeof(_t[0]); return _t;"
-        else:
-            body = "n = 0; return nullptr;"
-        # The type's name is spelled ``::``-qualified because both
-        # specializations live INSIDE ``namespace f2c``, where an unqualified
-        # name resolves to the namespace's own members first.  A Fortran type
-        # named ``ext`` is the ordinary case of that collision: ``f2c::ext``
-        # is the inline-storage shape marker, so ``poly_bindings<ext>`` was a
-        # type/value mismatch ("expected a type, got 'ext'"; measured:
-        # gap_dg_typebound_operator_15).  ``::name`` is the same spelling the
-        # member-declaration site uses for the identical reason (see
-        # ``_qualify_self_named_type``).
-        lines.append(
-            f"namespace f2c {{ template<> struct poly_bindings<::{sd.name}> {{ "
-            f"static const poly_binding* table(size_t& n) {{\n"
-            f"{entries}{arms}{body} }} }}; }}")
-        # The type's SCALAR final subroutine, for a finalization whose
-        # sequence the DYNAMIC type decides (F2018 7.5.6.2(1)).  Emitted
-        # beside the struct like every other declaration fact, so no call site
-        # guesses which final a type has.
-        #
-        # Only a SCALAR (or elemental — the same thing per element, F2018
-        # 7.5.3.2) final is recorded: the runtime walks a dynamic array
-        # ELEMENT BY ELEMENT, and a rank-N final wants a whole-array
-        # descriptor a per-element walk cannot build.  A type whose only
-        # finals are rank-N states ``has = false``, and its call sites keep
-        # the declared-type sequence they have always emitted.
-        lines.append(
-            f"namespace f2c {{ template<> struct poly_final<::{sd.name}> {{ "
-            f"static void scalar(void* p) "
-            f"{{ {_poly_final_body(sd, by_name)} }} "
-            f"static constexpr bool has = "
-            f"{'true' if _poly_final_has(sd, by_name) else 'false'}; "
-            f"{_poly_final_array_member(sd, by_name)} }}; }}")
+            lines.append(
+                f"namespace f2c {{ template<> struct poly_bindings<::{sd.name}> {{ "
+                f"static const poly_binding* table(size_t& n) {{\n"
+                f"{entries}        n = sizeof(_t) / sizeof(_t[0]); return _t; }} }}; }}")
+            emitted_any_poly = True
+        has_scalar_fin = _poly_final_has(sd, by_name)
+        has_array_fin = _poly_final_array_has(sd, by_name)
+        if has_scalar_fin or has_array_fin:
+            lines.append(
+                f"namespace f2c {{ template<> struct poly_final<::{sd.name}> {{ "
+                f"static void scalar(void* p) "
+                f"{{ {_poly_final_body(sd, by_name)} }} "
+                f"static constexpr bool has = "
+                f"{'true' if has_scalar_fin else 'false'}; "
+                f"{_poly_final_array_member(sd, by_name)} }}; }}")
+            emitted_any_poly = True
         if not sd.extends:
             continue
         lines.append(
             f"namespace f2c {{ template<> struct poly_parent<::{sd.name}> "
             f"{{ using type = ::{sd.extends}; }}; }}")
-    lines.append("")
+        emitted_any_poly = True
+    if emitted_any_poly:
+        lines.append("")
 
 
 def _poly_final_body(sd: CppStructDef, by_name: Dict[str, "CppStructDef"]

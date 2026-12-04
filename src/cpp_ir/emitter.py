@@ -2912,10 +2912,6 @@ def _emit_component_copy_assign(sd: CppStructDef, lines: List[str]) -> None:
     if not desc_members and not ptr_members:
         return
     parent = safe_ident(sd.extends) if sd.extends else ""
-    if ptr_members and not any(m.array_extents for m in all_members):
-        if _structure_ctor_members(sd) is None:
-            lines.append(f"    {sd.name}() = default;")
-        lines.append(f"    {sd.name}(const {sd.name}& _f2c_rhs) {{ *this = _f2c_rhs; }}")
     lines.append(f"    {sd.name}& operator=(const {sd.name}& _f2c_rhs) {{")
     lines.append("        if (this == &_f2c_rhs) return *this;")
     if parent:

@@ -1238,6 +1238,18 @@ public:
                 if (pad) existing.pad = pad;
                 if (sign) existing.sign = sign;
                 if (decimal) existing.decimal = decimal;
+                if (position) {
+                    existing.position = position;
+                    if (strcasecmp(position, "REWIND") == 0) {
+                        rewind_unit(unit);
+                    } else if (strcasecmp(position, "APPEND") == 0 && existing.fp) {
+                        flush_unf_buf(unit);
+                        clearerr(existing.fp);
+                        fseek(existing.fp, 0, SEEK_END);
+                        existing.eof_read_pending = false;
+                        existing.bof_after_rewind = false;
+                    }
+                }
                 return true;
             }
             close_unit(unit);

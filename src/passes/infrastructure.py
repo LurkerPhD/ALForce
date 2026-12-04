@@ -102,6 +102,7 @@ class PassContext:
     _shared_headers: Dict[str, str] = field(default_factory=dict)
     _emitted: Dict[str, Dict] = field(default_factory=dict)
     _lower_errors: List[tuple] = field(default_factory=list)
+    _bound_stats: tuple[int, int, int] = (0, 0, 0)
 
     def _purge_ast_after_hir_conversion(self) -> None:
         """Release Phase 1 SourceProgram inputs at the Phase 1 -> Phase 2 gate."""
@@ -171,6 +172,25 @@ class Pass(ABC):
         return f"Pass({self.name})"
 
 
+def _peak_rss_mb() -> float:
+    import resource
+
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+
+
+def _current_rss_mb() -> float:
+    import os
+
+    try:
+        with open("/proc/self/statm", encoding="utf-8") as fh:
+            parts = fh.read().split()
+        if len(parts) >= 2:
+            return int(parts[1]) * os.sysconf("SC_PAGE_SIZE") / (1024 * 1024)
+    except OSError:
+        return _peak_rss_mb()
+    return _peak_rss_mb()
+
+
 @dataclass
 class PassPipeline:
     """A linear sequence of passes with dependency validation."""
@@ -184,6 +204,7 @@ class PassPipeline:
     bisect_limit: Optional[int] = None
     purge_ast_after_n_passes: int = 0
     time_passes: bool = False
+    release_intermediate_ir: bool = False
     _pass_times: list = field(default_factory=list, repr=False)
     _completed: set = field(default_factory=set, repr=False)
     _produced: set = field(default_factory=set, repr=False)
@@ -226,9 +247,14 @@ class PassPipeline:
             result = p.run(ctx, data)
             if self.time_passes:
                 dt = time.perf_counter() - t0
-                self._pass_times.append((p.name, dt))
-                print(f"  [pass] {p.name} {dt:.2f}s", file=sys.stderr,
-                      flush=True)
+                rss_mb = _current_rss_mb()
+                peak_mb = _peak_rss_mb()
+                self._pass_times.append((p.name, dt, rss_mb))
+                print(
+                    f"  [pass] {p.name} {dt:.2f}s rss={rss_mb:.0f}MB peak={peak_mb:.0f}MB",
+                    file=sys.stderr,
+                    flush=True,
+                )
             if result.diagnostics is not None:
                 _absorb(agg_dc, result.diagnostics)
             if not result.ok and fail_fast:
@@ -236,6 +262,17 @@ class PassPipeline:
             self._completed.add(p.name)
             self._produced.update(p.produces)
             data = self._maybe_purge_ast(i, ctx, result.output)
+            if self.release_intermediate_ir:
+                import gc
+
+                if ctx.bound_validated and ctx.semantic_builder is not None:
+                    ctx.semantic_builder = None
+                    gc.collect()
+                if ctx.cpp_program is not None and ctx.bound_program is not None:
+                    bp = ctx.bound_program
+                    ctx._bound_stats = (len(bp.entities), len(bp.nodes), len(bp.storage))
+                    ctx.bound_program = None
+                    gc.collect()
             ran += 1
             if self.stop_after and p.name == self.stop_after:
                 break
@@ -249,12 +286,12 @@ class PassPipeline:
 
     def _report_pass_times(self) -> None:
         import sys
-        total = sum(dt for _n, dt in self._pass_times)
+        total = sum(dt for _n, dt, _rss in self._pass_times)
         denom = total if total > 0 else 1.0
         print(f"\n  [pass-times] {len(self._pass_times)} passes, "
-              f"{total * 1000:.1f} ms total", file=sys.stderr)
-        for name, dt in sorted(self._pass_times, key=lambda t: -t[1])[:12]:
-            print(f"      {dt * 1000:9.2f} ms  {100 * dt / denom:5.1f}%  {name}",
+              f"{total * 1000:.1f} ms total (peak={_peak_rss_mb():.0f}MB)", file=sys.stderr)
+        for name, dt, rss_mb in sorted(self._pass_times, key=lambda t: -t[1])[:12]:
+            print(f"      {dt * 1000:9.2f} ms  {100 * dt / denom:5.1f}%  rss={rss_mb:7.0f}MB  {name}",
                   file=sys.stderr)
         sys.stderr.flush()
 

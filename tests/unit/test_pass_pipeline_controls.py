@@ -115,3 +115,65 @@ class TestDebugDump:
         assert last_data["bound_program"]["entities"] >= 1
         assert last_data["bound_program"]["nodes"] >= 1
         assert last_data["cpp_ir"][0]["__type__"] == "CppTranslationUnit"
+
+
+def test_split_paths_by_abi_group_splits_mixed_widths(tmp_path):
+    import argparse
+    from src.pipeline import STEP_INDEX, STEPS, _split_paths_by_abi_group
+
+    cc_path = tmp_path / "compile_commands.json"
+    f32 = tmp_path / "a.f"
+    f64 = tmp_path / "b_64.f"
+    f32.write_text("      subroutine a()\n      end\n", encoding="utf-8")
+    f64.write_text("      subroutine b()\n      end\n", encoding="utf-8")
+    cc_path.write_text(
+        json.dumps([
+            {"directory": str(tmp_path), "file": str(f32), "command": f"gfortran -c {f32}"},
+            {"directory": str(tmp_path), "file": str(f64), "command": f"gfortran -fdefault-integer-8 -c {f64}"},
+        ]),
+        encoding="utf-8",
+    )
+    ns = argparse.Namespace(
+        compile_commands=str(cc_path),
+        compile_commands_tree_root=None,
+        compile_commands_corpus_root=None,
+        int8=False,
+        real8=False,
+        step=None,
+    )
+    groups = _split_paths_by_abi_group(ns, [str(f32), str(f64)], 0, len(STEPS) - 1)
+    assert groups == [((4, 4), [str(f32)]), ((8, 4), [str(f64)])]
+
+    groups_transpile = _split_paths_by_abi_group(ns, [str(f32), str(f64)], 0, STEP_INDEX["transpile"])
+    assert groups_transpile == [((4, 4), [str(f32)]), ((8, 4), [str(f64)])]
+
+    uniform = _split_paths_by_abi_group(ns, [str(f32)], 0, len(STEPS) - 1)
+    assert uniform == [((4, 4), [str(f32)])]
+
+
+def test_split_paths_by_abi_group_pulls_cross_shard_use_providers(tmp_path):
+    import argparse
+    from src.pipeline import STEP_INDEX, _split_paths_by_abi_group
+
+    cc_path = tmp_path / "compile_commands.json"
+    mod_f = tmp_path / "la_constants.f90"
+    user_f = tmp_path / "dgemm_64.f90"
+    mod_f.write_text("module la_constants\n  integer, parameter :: wp = 8\nend module\n", encoding="utf-8")
+    user_f.write_text("subroutine dgemm_64()\n  use la_constants\nend subroutine\n", encoding="utf-8")
+    cc_path.write_text(
+        json.dumps([
+            {"directory": str(tmp_path), "file": str(mod_f), "command": f"gfortran -c {mod_f}"},
+            {"directory": str(tmp_path), "file": str(user_f), "command": f"gfortran -fdefault-integer-8 -c {user_f}"},
+        ]),
+        encoding="utf-8",
+    )
+    ns = argparse.Namespace(
+        compile_commands=str(cc_path),
+        compile_commands_tree_root=None,
+        compile_commands_corpus_root=None,
+        int8=False,
+        real8=False,
+        step=None,
+    )
+    groups = _split_paths_by_abi_group(ns, [str(mod_f), str(user_f)], 0, STEP_INDEX["transpile"])
+    assert groups == [((4, 4), [str(mod_f)]), ((8, 4), [str(user_f), str(mod_f)])]

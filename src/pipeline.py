@@ -504,6 +504,100 @@ def _run_pipeline_steps(args: argparse.Namespace, paths: List[str],
         print()
         print("Pipeline complete.")
 
+def _split_paths_by_abi_group(
+    args: argparse.Namespace,
+    paths: List[str],
+    start_idx: int,
+    end_idx: int,
+) -> List[tuple[tuple[int, int], List[str]]]:
+    """Split *paths* into independent ``(int_width, real_width)`` ABI sessions."""
+    default_abi = (8 if args.int8 else 4, 8 if args.real8 else 4)
+    if (
+        not getattr(args, "compile_commands", None)
+        or start_idx != 0
+        or end_idx < STEP_INDEX["transpile"]
+        or getattr(args, "step", None)
+        or len(paths) <= 1
+    ):
+        return [(default_abi, paths)]
+
+    from pathlib import Path
+    from src.compile_commands import parse_compile_commands
+
+    entries = parse_compile_commands(
+        Path(args.compile_commands),
+        tree_root=args.compile_commands_tree_root,
+        corpus_root=args.compile_commands_corpus_root,
+    )
+    by_path = {
+        os.path.normpath(str(c.file)): (c.flags.int_width, c.flags.real_width)
+        for c in entries
+    }
+    groups: dict[tuple[int, int], List[str]] = {}
+    for p in paths:
+        abi = by_path.get(os.path.normpath(p), default_abi)
+        groups.setdefault(abi, []).append(p)
+    if len(groups) <= 1:
+        return [(default_abi, paths)]
+
+    import re
+
+    mod_def_re = re.compile(
+        r"^\s*module\s+(?!procedure\b)([a-zA-Z_]\w*)\b",
+        re.IGNORECASE | re.MULTILINE,
+    )
+    use_re = re.compile(
+        r"^\s*use(?:\s*,\s*(?:non_)?intrinsic)?\s*(?:::\s*)?([a-zA-Z_]\w*)\b",
+        re.IGNORECASE | re.MULTILINE,
+    )
+    mod_to_file: dict[str, str] = {}
+    file_defs: dict[str, set[str]] = {}
+    file_uses: dict[str, set[str]] = {}
+    for p in paths:
+        try:
+            text = Path(p).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            file_defs[p] = set()
+            file_uses[p] = set()
+            continue
+        defs = {m.lower() for m in mod_def_re.findall(text)}
+        uses = {m.lower() for m in use_re.findall(text)}
+        file_defs[p] = defs
+        file_uses[p] = uses
+        for m in defs:
+            mod_to_file.setdefault(m, p)
+
+    for group_paths in groups.values():
+        present_files = set(group_paths)
+        local_mods: set[str] = set()
+        for gp in group_paths:
+            local_mods.update(file_defs.get(gp, ()))
+        worklist = list(group_paths)
+        while worklist:
+            cur = worklist.pop()
+            for mod in file_uses.get(cur, ()):
+                if mod in local_mods:
+                    continue
+                prov = mod_to_file.get(mod)
+                if prov is not None and prov not in present_files:
+                    present_files.add(prov)
+                    group_paths.append(prov)
+                    local_mods.update(file_defs.get(prov, ()))
+                    worklist.append(prov)
+
+    return list(groups.items())
+
+
+def _run_abi_shard_entry(
+    shard_args: argparse.Namespace,
+    group_paths: List[str],
+    start_idx: int,
+    end_idx: int,
+) -> None:
+    """Run one ABI shard inside an isolated subprocess so OS exit reclaims all heap."""
+    _run_pipeline_steps(shard_args, group_paths, start_idx, end_idx)
+
+
 def main() -> None:
     parser = _build_arg_parser()
     args = parser.parse_args()
@@ -552,8 +646,32 @@ def main() -> None:
             print("Dry run \u2014 no files will be modified.")
         return
 
-    # Run steps
-    _run_pipeline_steps(args, paths, start_idx, end_idx)
+    # Run steps (sharding by incompatible ABI width groups when present)
+    abi_groups = _split_paths_by_abi_group(args, paths, start_idx, end_idx)
+    if len(abi_groups) <= 1:
+        _run_pipeline_steps(args, paths, start_idx, end_idx)
+    else:
+        import copy
+        import multiprocessing
+
+        mp_ctx = multiprocessing.get_context("spawn")
+        for (iw, rw), group_paths in abi_groups:
+            if not args.quiet:
+                print(f"[ABI-SHARD] i{iw}_r{rw}: {len(group_paths)} file(s)", flush=True)
+            shard_args = copy.copy(args)
+            shard_args.work_dir = os.path.join(args.work_dir, f"_abi_i{iw}_r{rw}")
+            os.makedirs(shard_args.work_dir, exist_ok=True)
+            proc = mp_ctx.Process(
+                target=_run_abi_shard_entry,
+                args=(shard_args, group_paths, start_idx, end_idx),
+            )
+            proc.start()
+            proc.join()
+            if proc.exitcode != 0:
+                raise PipelineError(
+                    f"ABI shard i{iw}_r{rw} failed with exit code {proc.exitcode}",
+                    code=proc.exitcode or 1,
+                )
 
 
 if __name__ == "__main__":

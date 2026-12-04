@@ -192,6 +192,9 @@ def _run_pipeline_and_report(work_dir: str, output_dir: str, parse_result: dict,
     # (the e2e and edd paths) build this pipeline deep inside their own
     # machinery and have no argument to pass.  ``F2C_TIME_PASSES=1``.
     pipeline.time_passes = os.environ.get('F2C_TIME_PASSES', '') not in ('', '0')
+    pipeline.release_intermediate_ir = not (
+        debug_pipeline or stop_after or pass_filter or bisect_limit is not None
+    )
     if debug_pipeline:
         pipeline.debug = True
         pipeline.debug_dir = os.path.join(output_dir, "pass_dumps")
@@ -217,9 +220,10 @@ def _run_pipeline_and_report(work_dir: str, output_dir: str, parse_result: dict,
         print(dc.report(source=sm), file=sys.stderr)
 
     bp = ctx.bound_program
-    n_entities = len(bp.entities) if bp is not None else 0
-    n_nodes = len(bp.nodes) if bp is not None else 0
-    n_storage = len(bp.storage) if bp is not None else 0
+    if bp is not None:
+        n_entities, n_nodes, n_storage = len(bp.entities), len(bp.nodes), len(bp.storage)
+    else:
+        n_entities, n_nodes, n_storage = getattr(ctx, "_bound_stats", (0, 0, 0))
     print(f"  [HIR] {n_entities} entities, {n_nodes} nodes, {n_storage} storage plans")
     return ctx, dc
 

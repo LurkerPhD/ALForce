@@ -51,11 +51,19 @@ def _split(program: BoundProgram, arena: GuardArena, domain: GuardID,
         if arena.satisfiable(remainder) is Proof.NO:
             continue
         active_arms = [(program.arm_directive(arm), arena.and_(domain, guard)) for arm, guard in arms]
+        if any(d.strip().startswith("#else") for d, _ in active_arms):
+            continue
         active_arms.append(("#else", remainder))
         signatures = [tuple(index for index, (guard, _) in enumerate(cases)
                             if arena.satisfiable(arena.and_(active, guard)) is not Proof.NO)
                       for _, active in active_arms if arena.satisfiable(active) is not Proof.NO]
         if len(set(signatures)) > 1:
+            return origin, active_arms
+    for origin, arms in program.conditional_groups:
+        if origin in visited or arena.implies(domain, arena.or_(*(guard for _, guard in arms))) is not Proof.YES:
+            continue
+        active_arms = [(program.arm_directive(arm), arena.and_(domain, guard)) for arm, guard in arms]
+        if sum(1 for _, active in active_arms if arena.satisfiable(active) is not Proof.NO) > 1:
             return origin, active_arms
     raise ValueError("guarded CppIR cases cannot be represented by source conditional groups")
 

@@ -4390,7 +4390,7 @@ class SemanticSolvePass(Pass):
                     return texpr, 0
 
                 val, _lt = eval_literal_value(node)
-                clen_lit: int | None = len(val.encode("utf-8")) if lit_type in ("CHARACTER", "STRING", "HOLLERITH") and isinstance(val, str) else None
+                clen_lit: int | None = len(val.encode("utf-8", errors="surrogateescape")) if lit_type in ("CHARACTER", "STRING", "HOLLERITH") and isinstance(val, str) else None
                 if lit_type == "LOGICAL":
                     texpr = make_intrinsic_type(IntrinsicCategory.LOGICAL, kw)
                 elif lit_type in ("DOUBLE", "DOUBLE PRECISION"):

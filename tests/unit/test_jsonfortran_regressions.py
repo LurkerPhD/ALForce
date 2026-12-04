@@ -168,5 +168,5 @@ module m_ptr_comp
 end module m_ptr_comp
 """
     _, hdr = _transpile_f90(tmp_path, "m_ptr_comp", src)
-    assert "node_t(const node_t& _f2c_rhs)" in hdr
+    assert "operator=(const node_t& _f2c_rhs)" in hdr
     assert "next.bind_ptr(_f2c_rhs.next)" in hdr

@@ -7712,24 +7712,12 @@ def _lower_bound_stmt_body(
         neg_label = source_scalar_int(syntax, "neg_label", 0)
         zero_label = source_scalar_int(syntax, "zero_label", 0)
         pos_label = source_scalar_int(syntax, "pos_label", 0)
-        pre: list[CppStatement] = []
         is_simple_diff = (
             isinstance(cond_expr, CppBinaryOp)
             and cond_expr.op == " - "
             and isinstance(cond_expr.left, (CppVariableRef, CppLiteral))
             and isinstance(cond_expr.right, (CppVariableRef, CppLiteral))
         )
-        if not isinstance(cond_expr, (CppVariableRef, CppLiteral)) and not is_simple_diff:
-            active_state.select_counter += 1
-            temp = f"_f2c_ai_val_{active_state.select_counter}"
-            pre.append(
-                CppVarDecl(
-                    name=temp,
-                    type=CppFundamentalType(name="auto", size=0),
-                    init_expr=cond_expr,
-                )
-            )
-            cond_expr = CppVariableRef(name=temp)
 
         def _arith_cmp(op: str, fn: str, lbl: int) -> CppIf:
             if (
@@ -7751,12 +7739,95 @@ def _lower_bound_stmt_body(
                 then_body=[CppGoto(label=lbl)],
             )
 
-        branches: list[CppStatement] = [
-            _arith_cmp(" < ", "ARITH_IF_NEG", neg_label),
-            _arith_cmp(" == ", "ARITH_IF_ZERO", zero_label),
-            CppGoto(label=pos_label),
-        ]
-        stmts = [CppCompound(stmts=[*pre, *branches])] if pre else branches
+        if neg_label == zero_label == pos_label:
+            if isinstance(cond_expr, (CppVariableRef, CppLiteral)):
+                stmts = [CppGoto(label=pos_label)]
+            else:
+                stmts = [
+                    CppExprStmt(expr_obj=CppStaticCast(target_type="void", inner=cond_expr)),
+                    CppGoto(label=pos_label),
+                ]
+        elif neg_label == zero_label:
+            if (
+                is_simple_diff
+                and isinstance(cond_expr, CppBinaryOp)
+                and cond_expr.left is not None
+                and cond_expr.right is not None
+            ):
+                nz_cond: CppExpression = CppBinaryOp(
+                    left=CppFunctionCall(
+                        name=runtime_name("ARITH_IF_NEG"), args=[cond_expr.left, cond_expr.right]
+                    ),
+                    op=" || ",
+                    right=CppFunctionCall(
+                        name=runtime_name("ARITH_IF_ZERO"), args=[cond_expr.left, cond_expr.right]
+                    ),
+                )
+            else:
+                nz_cond = CppBinaryOp(left=cond_expr, op=" <= ", right=CppLiteral(value="0"))
+            stmts = [
+                CppIf(
+                    cond_obj=nz_cond,
+                    then_body=[CppGoto(label=neg_label)],
+                    else_body=[CppGoto(label=pos_label)],
+                )
+            ]
+        elif zero_label == pos_label:
+            if (
+                is_simple_diff
+                and isinstance(cond_expr, CppBinaryOp)
+                and cond_expr.left is not None
+                and cond_expr.right is not None
+            ):
+                zp_cond: CppExpression = CppFunctionCall(
+                    name=runtime_name("ARITH_IF_NEG"), args=[cond_expr.left, cond_expr.right]
+                )
+            else:
+                zp_cond = CppBinaryOp(left=cond_expr, op=" < ", right=CppLiteral(value="0"))
+            stmts = [
+                CppIf(
+                    cond_obj=zp_cond,
+                    then_body=[CppGoto(label=neg_label)],
+                    else_body=[CppGoto(label=pos_label)],
+                )
+            ]
+        elif neg_label == pos_label:
+            if (
+                is_simple_diff
+                and isinstance(cond_expr, CppBinaryOp)
+                and cond_expr.left is not None
+                and cond_expr.right is not None
+            ):
+                np_cond: CppExpression = CppFunctionCall(
+                    name=runtime_name("ARITH_IF_ZERO"), args=[cond_expr.left, cond_expr.right]
+                )
+            else:
+                np_cond = CppBinaryOp(left=cond_expr, op=" == ", right=CppLiteral(value="0"))
+            stmts = [
+                CppIf(
+                    cond_obj=np_cond,
+                    then_body=[CppGoto(label=zero_label)],
+                    else_body=[CppGoto(label=pos_label)],
+                )
+            ]
+        else:
+            pre: list[CppStatement] = []
+            if not isinstance(cond_expr, (CppVariableRef, CppLiteral)) and not is_simple_diff:
+                active_state.select_counter += 1
+                temp = f"_f2c_ai_val_{active_state.select_counter}"
+                pre.append(
+                    CppVarDecl(
+                        name=temp,
+                        type=CppFundamentalType(name="auto", size=0),
+                        init_expr=cond_expr,
+                    )
+                )
+                cond_expr = CppVariableRef(name=temp)
+            neg_if = _arith_cmp(" < ", "ARITH_IF_NEG", neg_label)
+            zero_if = _arith_cmp(" == ", "ARITH_IF_ZERO", zero_label)
+            zero_if.else_body = [CppGoto(label=pos_label)]
+            neg_if.else_body = [zero_if]
+            stmts = [CppCompound(stmts=[*pre, neg_if])] if pre else [neg_if]
 
     elif tag == "ASTNode":
         nt = source_scalar_int(syntax, "node_type", -1)

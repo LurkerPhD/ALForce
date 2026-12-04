@@ -130,3 +130,34 @@ end subroutine psub
     assert cpp.count("_f2c_impl_psub_(") >= 4
     assert cpp.count("goto _f2c_entry_0;") == 1
     assert cpp.count("goto _f2c_entry_1;") == 1
+
+
+def test_p1_3_prologue_alt_return_and_arith_if(tmp_path: Path) -> None:
+    """P1-3 drops void* prologue comment and simplifies alt-return and 2-target arithmetic IF."""
+    cpp = _transpile_src(
+        tmp_path,
+        "p1_ctrl_flow.f90",
+        """\
+subroutine callee(k, *)
+  integer :: k
+  if (k == 1) return 1
+end subroutine callee
+
+subroutine caller(n)
+  integer :: n
+  call callee(n, *10)
+  if (n - 1) 10, 20, 20
+10 continue
+  n = n + 1
+20 continue
+  if (n) 10, 20, 30
+30 continue
+end subroutine caller
+""",
+    )
+    assert "// Restore typed references from void*" not in cpp
+    assert "_f2c_alt_return" not in cpp
+    assert "== 1)" in cpp
+    assert "goto label_10;" in cpp
+    assert "else {" in cpp
+    assert "_f2c_ai_val_" not in cpp

@@ -345,7 +345,7 @@ def expand_void_params(params: Iterable[CppParam]) -> Tuple[List[str], List[str]
     if not void_params and not assumed_char_params:
         return [], decl_lines
 
-    deref_lines = ["// Restore typed references from void*"]
+    deref_lines: List[str] = []
     used_void_names: Set[str] = set()
     _emit_proc_pointer_bindings(void_params, used_void_names, deref_lines)
     _emit_scalar_derefs(void_params, used_void_names, deref_lines)

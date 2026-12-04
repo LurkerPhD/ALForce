@@ -3449,8 +3449,8 @@ def lower_bound_call_stmt(
 ) -> list[CppStatement]:
     from src.abi.names import default_int_type_name, default_real_type_name
     from src.cpp_ir.cpp_types import CppFundamentalType
-    from src.cpp_ir.expressions import CppVariableRef
-    from src.cpp_ir.nodes import CppBreak, CppCase, CppCompound, CppExprStmt, CppGoto, CppSwitch, CppVarDecl
+    from src.cpp_ir.expressions import CppBinaryOp, CppLiteral, CppVariableRef
+    from src.cpp_ir.nodes import CppCase, CppCompound, CppExprStmt, CppGoto, CppIf, CppSwitch, CppVarDecl
     from src.hir.semantic_plans import AlternateReturnContinuation, CallPlan, ResultKind, ResultProtocol
     from src.hir.semantic_values import GuardID
     from src.cpp_ir.emitter import emit_type
@@ -3483,14 +3483,62 @@ def lower_bound_call_stmt(
             state.local_vars or None, state.optional_bindings, selected_variant=case.value, selected_guard=case.guard,
             non_ptr_shadows=state.non_ptr_shadows, is_subroutine_call=True)
         continuation = case.value.continuation
+        body: list[CppStatement]
         if isinstance(continuation, AlternateReturnContinuation):
-            name = "_f2c_alt_return"
-            call = CppVarDecl(name=name, type=CppFundamentalType(default_int_type_name(4), 4),
-                              init_expr=invocation)
-            switch = CppSwitch(expr_obj=CppVariableRef(name=name), cases=[
-                CppCase(value=str(index), body=[CppGoto(label=label), CppBreak()])
-                for index, label in enumerate(continuation.labels, 1)])
-            body: list[CppStatement] = [CppCompound(stmts=[*before, call, *after, switch])]
+            if len(continuation.labels) == 1:
+                lbl = continuation.labels[0]
+                if not before and not after:
+                    body = [
+                        CppIf(
+                            cond_obj=CppBinaryOp(
+                                left=invocation,
+                                op=" == ",
+                                right=CppLiteral(value="1", lit_type="INTEGER"),
+                            ),
+                            then_body=[CppGoto(label=lbl)],
+                        )
+                    ]
+                else:
+                    name = "_f2c_alt_return"
+                    call = CppVarDecl(
+                        name=name,
+                        type=CppFundamentalType(default_int_type_name(4), 4),
+                        init_expr=invocation,
+                    )
+                    dispatch = CppIf(
+                        cond_obj=CppBinaryOp(
+                            left=CppVariableRef(name=name),
+                            op=" == ",
+                            right=CppLiteral(value="1", lit_type="INTEGER"),
+                        ),
+                        then_body=[CppGoto(label=lbl)],
+                    )
+                    body = [CppCompound(stmts=[*before, call, *after, dispatch])]
+            elif not before and not after:
+                body = [
+                    CppSwitch(
+                        expr_obj=invocation,
+                        cases=[
+                            CppCase(value=str(index), body=[CppGoto(label=label)])
+                            for index, label in enumerate(continuation.labels, 1)
+                        ],
+                    )
+                ]
+            else:
+                name = "_f2c_alt_return"
+                call = CppVarDecl(
+                    name=name,
+                    type=CppFundamentalType(default_int_type_name(4), 4),
+                    init_expr=invocation,
+                )
+                switch = CppSwitch(
+                    expr_obj=CppVariableRef(name=name),
+                    cases=[
+                        CppCase(value=str(index), body=[CppGoto(label=label)])
+                        for index, label in enumerate(continuation.labels, 1)
+                    ],
+                )
+                body = [CppCompound(stmts=[*before, call, *after, switch])]
         elif not before and not after:
             body = [CppExprStmt(expr_obj=invocation)]
         else:

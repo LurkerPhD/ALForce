@@ -25,7 +25,7 @@
 !      include (定义它的 la_xisnan.cpp + 调用它的 slassq.cpp)。若 include
 !      决策选了同名的顶层 sisnan.h (sisnan_ 是**另一个符号**), 计数变 1。
 ! CHECK: NOT la_isnan(
-! CHECK: HAS F2C_ABI_MODULE(la_xisnan, sisnan)(f2c_arg(scale_))
+! CHECK: HAS f2c::abi_call(F2C_ABI_MODULE(la_xisnan, sisnan), scale_)
 ! CHECK: COUNT 2 #include "la_xisnan.h"
 subroutine slassq( n, x, incx, scale, sumsq )
    use LA_XISNAN, only: LA_ISNAN

@@ -250,7 +250,7 @@ end module spec_m
     assert ok, errs
     cpp = cpps["spec_len.f90"]
     assert "f2c::retbuf(" in cpp
-    assert "f2c::len<f2c_i4>(_f2c_arg_0_value)" in cpp
+    assert "f2c::abi_call(F2C_ABI_MODULE(spec_m, sink), _f2c_arg_0_value)" in cpp
     assert "static_cast<f2c::fstring<0>*>(nullptr)" in cpp
 
 

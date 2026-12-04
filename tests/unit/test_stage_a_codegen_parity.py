@@ -68,8 +68,7 @@ end subroutine caller
     assert "static f2c_l4 first = true;" in cpp
     assert "[&]()" not in cpp
     assert "&x" in cpp
-    assert "f2c_arg(cin)" in cpp
-    assert "tag.data()" in cpp
+    assert "f2c::abi_call(F2C_ABI_PROC(callee), &x, cin, tag)" in cpp
 
 
 def test_stage_a_i8_cmplx_and_dummy_extents_match_i4_forms(tmp_path: Path) -> None:

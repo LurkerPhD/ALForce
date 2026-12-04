@@ -67,7 +67,7 @@ def test_char_array_element_passed_to_wider_dummy_uses_storage_sequence(tmp_path
       END
 """
     cpp = _transpile_f77(tmp_path, "char_seq.f", src)
-    assert "f2c_arg(tmp(2))" in cpp
+    assert "tmp(2))" in cpp
     assert "_char(" not in cpp
 
 

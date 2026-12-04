@@ -282,7 +282,7 @@ def test_cross_file_subroutine_called_as_function(tmp_path: Path) -> None:
     )
     assert ok, errs
     caller_cpp = cpps["caller_fn.f"]
-    assert "F2C_ABI_PROC(facsf_s)(" in caller_cpp
+    assert "F2C_ABI_PROC(facsf_s)" in caller_cpp
     assert "return static_cast<" in caller_cpp
     assert "(0);" in caller_cpp
 

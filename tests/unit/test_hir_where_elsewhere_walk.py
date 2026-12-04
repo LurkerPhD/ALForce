@@ -122,8 +122,7 @@ def test_call_in_elsewhere_body_is_counted_and_classified(tmp_path: Path) -> Non
     plans = _ff_plans(bp)
     assert len(plans) == 1
     _assert_char_slot_classified(plans[0])
-    assert "F2C_ABI_PROC(ff)(" in cpp
-    assert "4)" in cpp or "len<f2c_i4>" in cpp
+    assert "f2c::abi_call(F2C_ABI_PROC(ff), c)" in cpp
 
 
 def test_where_body_and_elsewhere_agree_on_slot_count(tmp_path: Path) -> None:
@@ -136,7 +135,7 @@ def test_where_body_and_elsewhere_agree_on_slot_count(tmp_path: Path) -> None:
     assert len(plans) == 2
     for plan in plans:
         _assert_char_slot_classified(plan)
-    assert cpp.count("F2C_ABI_PROC(ff)(") >= 2
+    assert cpp.count("F2C_ABI_PROC(ff)") >= 2
 
 
 def test_call_in_select_case_default_body_is_counted_and_classified(tmp_path: Path) -> None:

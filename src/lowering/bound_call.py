@@ -2250,7 +2250,7 @@ def _call_parts(
     is_subroutine_call: bool = False,
 ) -> tuple[list[CppStatement], CppExpression, list[CppStatement]]:
     from src.cpp_ir.cpp_types import CppFundamentalType
-    from src.cpp_ir.expressions import CppF2CAbiCall, CppFunctionCall, CppLiteral, CppVariableRef
+    from src.cpp_ir.expressions import CppF2CAbiCall, CppF2CArg, CppFunctionCall, CppLiteral, CppVariableRef
     from src.cpp_ir.nodes import CppVarDecl
     from src.hir.guards import Proof
     from src.hir.semantic_plans import BoundProcedureTarget, CallPlan, CallVariant, ExternalContract, LinkageKind, ProcedurePlan, StatementFunctionTarget
@@ -2668,6 +2668,7 @@ def _call_parts(
                         ):
                             formal_len_count += 1
                     call_lengths = call_lengths[:formal_len_count]
+            used_fallback_budget = False
             if (
                 isinstance(variant.target, ExternalContract)
                 and isinstance(variant.target.known_procedure, NoKnownProcedure)
@@ -2675,13 +2676,87 @@ def _call_parts(
             ):
                 budget = guarded_case_value(variant.target.fallback_budget, domain, arena)
                 if isinstance(budget, FallbackSlotBudget):
+                    if len(call_args) < budget.max_visible_slots or len(call_lengths) < budget.max_hidden_char_len_slots:
+                        used_fallback_budget = True
                     while len(call_args) < budget.max_visible_slots:
                         call_args.append(CppLiteral(value="nullptr", lit_type="OTHER"))
                     while len(call_lengths) < budget.max_hidden_char_len_slots:
                         call_lengths.append(CppLiteral(value="0", lit_type="INTEGER"))
             from src.abi.target import DEFAULT_TARGET as _ABI_T_call
-            expr = CppF2CAbiCall(name="", symbol=_ABI_T_call.source_symbol(abi_symbol),
-                                 args=[*call_args, *flags, *call_lengths])
+            abi_fn_sym = _ABI_T_call.source_symbol(abi_symbol)
+            can_abi_call = (
+                not flags
+                and not used_fallback_budget
+                and (not isinstance(variant.result, ResultProtocol) or variant.result.kind is ResultKind.VALUE)
+                and any(isinstance(a, CppF2CArg) for a in call_args)
+            )
+            if can_abi_call and call_lengths:
+                can_abi_call = False
+                if len(call_args) == len(plan.argument_slots):
+                    from src.cpp_ir.expressions import CppArrayRef, CppFortranArrayRef, CppMemberAccess, CppMethodCall, CppStringLiteral
+
+                    def _unwrap_char_arg(expr_c: CppExpression) -> CppExpression | None:
+                        if isinstance(expr_c, CppF2CArg) and isinstance(
+                            expr_c.inner,
+                            (CppStringLiteral, CppVariableRef, CppMemberAccess, CppArrayRef, CppFortranArrayRef),
+                        ):
+                            return expr_c.inner
+                        if (
+                            isinstance(expr_c, CppMethodCall)
+                            and expr_c.method == "data"
+                            and not expr_c.args
+                            and isinstance(
+                                expr_c.target,
+                                (CppVariableRef, CppMemberAccess, CppArrayRef, CppFortranArrayRef),
+                            )
+                        ):
+                            return expr_c.target
+                        return None
+
+                    char_slot_indices = [
+                        idx_s
+                        for idx_s, grp_s in enumerate(plan.argument_slots)
+                        for ap_s in (_first_live_arg_plan(grp_s, domain, arena),)
+                        if ap_s.representation is not PassingKind.BY_VALUE
+                        and isinstance(ap_s.actual_type, IntrinsicTypeExpr)
+                        and ap_s.actual_type.category is IntrinsicCategory.CHARACTER
+                    ]
+                    char_unwrapped: dict[int, CppExpression] = {}
+                    if len(char_slot_indices) == len(call_lengths):
+                        for ci in char_slot_indices:
+                            uw = _unwrap_char_arg(call_args[ci])
+                            if uw is None:
+                                break
+                            char_unwrapped[ci] = uw
+                        else:
+                            can_abi_call = True
+            elif can_abi_call:
+                char_unwrapped = {}
+                from src.cpp_ir.expressions import CppStringLiteral
+                if any(isinstance(a, CppF2CArg) and isinstance(a.inner, CppStringLiteral) for a in call_args):
+                    can_abi_call = False
+                elif len(call_args) == len(plan.argument_slots) and any(
+                    isinstance(_first_live_arg_plan(grp_s, domain, arena).actual_type, IntrinsicTypeExpr)
+                    and _first_live_arg_plan(grp_s, domain, arena).actual_type.category is IntrinsicCategory.CHARACTER  # type: ignore[union-attr]
+                    for grp_s in plan.argument_slots
+                ):
+                    can_abi_call = False
+            if can_abi_call:
+                from src.abi.names import abi_call_fn_name
+
+                unwrapped_args = [
+                    char_unwrapped[idx_a]
+                    if idx_a in char_unwrapped
+                    else (a.inner if (isinstance(a, CppF2CArg) and a.inner is not None) else a)
+                    for idx_a, a in enumerate(call_args)
+                ]
+                expr = CppFunctionCall(
+                    name=abi_call_fn_name(),
+                    args=[CppLiteral(value=abi_fn_sym, lit_type="OTHER"), *unwrapped_args],
+                )
+            else:
+                expr = CppF2CAbiCall(name="", symbol=abi_fn_sym,
+                                     args=[*call_args, *flags, *call_lengths])
     return before, expr, after
 
 

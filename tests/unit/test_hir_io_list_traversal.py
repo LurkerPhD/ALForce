@@ -128,7 +128,7 @@ def test_an_io_list_call_and_an_assignment_call_agree(tmp_path: Path) -> None:
     assert len(plans) == 2
     for plan in plans:
         _assert_single_char_arg_budget(plan)
-    assert cpp.count("F2C_ABI_PROC(ff)(") >= 2
+    assert cpp.count("F2C_ABI_PROC(ff)") >= 2
 
 
 def test_existing_contexts_are_unaffected(tmp_path: Path) -> None:

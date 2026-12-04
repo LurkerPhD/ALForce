@@ -81,3 +81,25 @@ end program main
     assert "f2c::call_char_ret(static_cast<f2c_i4>(" in cpp
     assert "f2c::call_arr_ret<f2c_r8, 2>({" in cpp
     assert "[&]() ->" not in cpp
+
+
+def test_p2_2_abi_call_removes_f2c_arg_and_char_lengths(tmp_path: Path) -> None:
+    """P2-2 wraps eligible ABI calls in f2c::abi_call without f2c_arg or trailing lengths."""
+    cpp = _transpile_src(
+        tmp_path,
+        "p2_abi_call.f90",
+        """\
+program main
+  implicit none
+  external :: mysub
+  integer :: n, m
+  character(len=8) :: tag
+  n = 3
+  m = 4
+  tag = 'OK'
+  call mysub('Left', tag, n, m + 1)
+end program main
+""",
+    )
+    assert 'f2c::abi_call(F2C_ABI_PROC(mysub), "Left", tag, &n, static_cast<f2c_i4>(m + 1))' in cpp
+    assert "f2c_arg(" not in cpp

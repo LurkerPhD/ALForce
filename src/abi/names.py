@@ -937,3 +937,8 @@ def call_char_ret_fn_name() -> str:
 def call_arr_ret_fn_name() -> str:
     """Return the C++ helper invoking ARRAY-buffer-returning Fortran ABI functions."""
     return "f2c::call_arr_ret"
+
+
+def abi_call_fn_name() -> str:
+    """Return the C++ variadic ABI call adapter forwarding arguments and char lengths."""
+    return "f2c::abi_call"

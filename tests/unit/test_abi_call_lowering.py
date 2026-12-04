@@ -248,8 +248,8 @@ class TestPathACallLowering:
         ctx, res, src = _run_path_a(tmp_path, "call_abi.f90", code)
         assert res.ok, [d.message for d in res.diagnostics.errors()]
         cpp = ctx._emitted[str(src)]["cpp"]
-        assert "F2C_ABI_PROC(callee)(" in cpp
-        assert "f2c_arg(" in cpp
+        assert "F2C_ABI_PROC(callee)" in cpp
+        assert "f2c::abi_call(" in cpp
         assert "reinterpret_cast<void*>(&myfunc_)" in cpp
-        assert "f2c::len<f2c_i4>(txt)" in cpp
-        assert 'f2c_arg("world")' in cpp
+        assert "txt" in cpp
+        assert '"world"' in cpp

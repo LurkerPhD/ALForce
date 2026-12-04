@@ -18,7 +18,7 @@ C `--multi` 把所有 .cpp/.h 拼成一份文本, 所以「某个 TU 的 include
 C 没有 la_xisnan.h」这种 NOT 会**命中模块自己**(它本来就 include 自己)。
 C CHECK: COUNT 2 #include "disnan.h"
 C CHECK: COUNT 1 #include "la_xisnan.h"
-C CHECK: HAS t = F2C_ABI_PROC(disnan)(f2c_arg(a(1)));
+C CHECK: HAS t = f2c::abi_call(F2C_ABI_PROC(disnan), a(1));
       SUBROUTINE CALLER( N, A )
       INTEGER            N
       DOUBLE PRECISION   A( N )

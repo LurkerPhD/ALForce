@@ -1,47 +1,26 @@
-# Phase 2 — 跨单元分析（Cross-unit analysis，15 个 pass）
+# Phase 2 前半 — 语义求解与规划（4 个 pass）
 
-> 本文是 **Phase 2 的逐行级开发设计文档**。读者被假定完全不了解本项目。
->
-> **事实来源纪律**：本文所有结论只依据代码本身。每条论断都附 `相对路径:行号`。
-> docstring / 注释只用于**定位**，不作为事实依据；凡只能靠注释支撑的结论一律标注
-> 「注释云云，代码未证实」。凡代码行为不能确定处标注 `待确认`。
->
-> 权威顺序：以 `src/passes/pipeline_def.py` 的 `_PHASE2_PASSES` **顺序**为准；
-> `docs/reference/passes.md` 的表格用于加速定位，但**事实以代码为准**。
+> **架构已更新**：当前主线已合入 branch-aware 16-pass 管线（`src/passes/pipeline_def.py`）。
+> 下文 §0 反映当前 `_PHASE2_PASS_CLASSES` 中密封前的 4 个求解与规划 pass；§1 起的旧 42-pass Phase 2 细节保留作历史参考。
+> 完整的 `requires`/`produces` 表见 [`../reference/passes.md`](../reference/passes.md)。
 
 ---
 
 ## 0. 定位与阅读指引
 
-### 0.1 Phase 2 在整条流水线中的位置
+### 0.1 语义求解与规划在 16-pass 管线中的位置
 
-`src/passes/pipeline_def.py:185-186` 定义：
+`src/passes/pipeline_def.py:48-57` 定义 `_PHASE2_PASS_CLASSES`，其中前 4 个 pass（index 8–11）在 `SemanticBuilder` 上完成求解与各类不可变计划构建：
 
-```
-_PIPELINE_PASSES = _PHASE1_PASSES + _PHASE2_PASSES + _PHASE3_PASSES
-                 + _PHASE4_PASSES + _PHASE5_PASSES + _PHASE6_PASSES
-```
+| index | pass class (`name`) | 文件 | 职责 |
+|---|---|---|---|
+| 8 | `SemanticSolvePass` (`semantic-solve`) | `src/passes/semantic_solve.py` | 求解 `PARAMETER` SCC、guarded 类型、常量折叠（`solve_const.py` / `solve_array_const.py`）与引用绑定 |
+| 9 | `OperationPlanPass` (`operation-plan`) | `src/passes/operation_plan.py` | 构造 `AccessPlan`、`CallPlan` 与 `IOPlan` 记录 |
+| 10 | `StorageLifecyclePlanPass` (`storage-lifecycle-plan`) | `src/passes/storage_lifecycle_plan.py` | 计算 `TypeLayout`、`StoragePlan`、DATA 展开（`solve_data.py`）与 `LifecyclePlan` |
+| 11 | `NameExportPlanPass` (`name-export-plan`) | `src/passes/name_export_plan.py` | 分配导出 ABI C++ 名字、`ExportPlan` 并完成 `BoundNode` |
 
-Phase 1（`src/passes/pipeline_def.py:88-113`）把 dict AST 桥接成 typed HIR：
-
-| index | pass |
-|---|---|
-| 0 | `FortranASTToHIRPass` |
-| 1 | `HIRValidationPass` |
-| 2 | `SymbolCollectorPass` |
-| 3 | `ModuleUsePass` |
-| 4 | `CrayPointerResolverPass` |
-| 5 | `StatementFunctionPass` |
-| 6 | `ImplicitResolverPass` |
-| 7 | `EntryExpanderPass` |
-
-**关键不变式**：`PassPipeline.purge_ast_after_n_passes = 8`
-（`src/passes/pipeline_def.py:85`，`src/passes/infrastructure.py:476-477`）。
-`_maybe_purge_ast`（`src/passes/infrastructure.py:617-623`）在第 8 个 pass 跑完后
-（`i == purge_ast_after_n_passes - 1`）把 `data` 置为 `None`。因此 **Phase 2 的任何
-pass 都不可能读到 `input_data`**——它只从 `ctx` 读 HIR。这正是
-`test_only_ast_to_hir_reads_input_data()` 所强制的
-（`AGENTS.md` Phase 1 invariant）。
+Phase 1（index 0–7）结束后，`PassPipeline._maybe_purge_ast` 将 `data` 置为 `None` 并清空 `SourceProgram` 引用；
+因此本组 pass 仅读写 `ctx.semantic_builder` 与相关 `ctx` 索引字段。
 
 ### 0.2 Phase 2 的 15 个 pass（权威顺序）
 

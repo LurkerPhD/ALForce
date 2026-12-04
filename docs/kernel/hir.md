@@ -11,78 +11,57 @@
 
 ---
 
-## 0. HIR 在编译器中的位置
+## 0. Branch-aware HIR 在编译器中的位置
 
-ALForce 采用 LLVM 风格的分层 IR（见 `AGENTS.md`）。HIR 是三层中的**中间层**：
+> **架构已更新**：当前主线已合入 branch-aware HIR 架构（`src/hir/` + `src/passes/pipeline_def.py` 的 16-pass 管线）。
+> 下文 §0–§1 反映当前 `src/hir/` 的实际模块布局与管线阶段；§2 起的 `HirUnit`/`HirSymbol` 逐字段表为合入前的历史参考。
 
 ```
-dict AST ──[analysis]──→ HIR ──[lowering]──→ CppIR ──[emit]──→ C++ text
-  │                       │                    │
-  │ Fortran 语法          │ Fortran 语义已被显式化  │ C++ 语义（typed nodes）
+parse.json / guarded parser
+  ──▶ SourceProgram (src/hir/source_model.py)
+  ──[Phase 1: collect]──▶ SemanticBuilder (src/hir/semantic_builder.py)
+  ──[Phase 2: solve/plan/seal]──▶ BoundProgram (src/hir/bound_program.py)
+  ──[BoundLoweringPass]──▶ CppIR ──[EmitPass]──▶ C++ text
 ```
-
-- **输入**：`parse.json` 的 dict AST（`src/hir/nodes.py:1-16` 注释云云）。
-- **HIR 职责**：把 Fortran 语义**显式解析**——IMPLICIT 类型、COMMON 布局、
-  EQUIVALENCE 别名、ENTRY 展开、FORMAT 降级、以及每个表达式的 C++ 类型标注。
-- **输出**：`ctx.hir_units`（`List[HirUnit]`，「每个源文件可产生多个 HirUnit」，
-  `src/hir/nodes.py:38-45`）。
-
-HIR 节点全部是 `@dataclass`，**没有 dict fallback**（`src/hir/nodes.py:15`）。
-这与 `AGENTS.md` 的「IR 层分离」一致：HIR 表达 Fortran 语义，不含 C++ 语法。
 
 ### 0.1 pipeline 中的相位
 
-规范 pipeline 在 `src/passes/pipeline_def.py:64-89`（`create_full_pipeline`），
-由 `_PIPELINE_PASSES`（`pipeline_def.py:185-186`）拼接六个相位，**共 42 个 pass**：
+规范 pipeline 在 `src/passes/pipeline_def.py:28-57`（`create_full_pipeline`），
+由 `_PHASE1_PASS_CLASSES` 与 `_PHASE2_PASS_CLASSES` 拼接两个相位，**共 16 个 pass**：
 
 | 相位 | 索引（0-based） | pass 数 | 内容 |
 |---|---|---|---|
-| Phase 1 AST→HIR | 0–7 | 8 | dict AST → typed HIR |
-| Phase 2 跨单元分析 | 8–22 | 15 | COMMON/EQUIVALENCE/类型 |
-| Phase 3 Flow & ABI | 23–31 | 9 | 表达式类型、调用 ABI、pre-lowering 门 |
-| Phase 4 Storage & Lowering | 32–37 | 6 | SAVE/PARAM、Hollerith、lowering |
-| Phase 5 Post-lowering fixups | 38–40 | 3 | |
-| Phase 6 Emission | 41 | 1 | CppIR → 文本 |
+| Phase 1 源码解码与语义收集 | 0–7 | 8 | `SourceProgram` 解码、校验、作用域/声明/关联/隐式/引用收集、收集门控 |
+| Phase 2 语义求解、规划、密封与降级发射 | 8–15 | 8 | `SemanticSolve` → `OperationPlan` → `StorageLifecyclePlan` → `NameExportPlan` → `SemanticSeal` → `BoundValidation` → `BoundLowering` → `Emit` |
 
-> **不一致点**：`pipeline_def.py:9` 的文件级 docstring 写「40 passes」，
-> `pipeline_def.py:65` 写「42-pass」；实际列表为 42。另外 `_PHASE2_PASSES`
-> 头部注释写「16 passes」（`pipeline_def.py:113`）但实际列出 15 个
-> （`pipeline_def.py:114-130`）。因此 `pipeline_def.py` 内部的行尾注释编号
-> 从 Phase 3 起比**真实的 0-based 索引多 1**（例：注释给
-> `ExprTypeResolutionPass` 标 `# 28`，真实索引是 27）。**本文所有索引一律用
-> 按列表顺序计算的真实 0-based 值，以代码列表为准。**
+### 0.2 SourceProgram 释放不变量（Phase 1 invariant）
 
-### 0.2 AST 拆除不变量（Phase 1 invariant）
-
-`pipeline.purge_ast_after_n_passes = 8`（`pipeline_def.py:88`）：Phase 1 跑完
-（索引 7）后 raw dict AST 被销毁。此后任何 pass 读 `input_data` 会拿到 `None`
-并失败。唯一允许读 raw AST 的 pass 是 `FortranASTToHIRPass`，它在
-`src/passes/ast_to_hir.py:270` 读 `input_data.get("files", [])`。
-enforcement：`tests/unit/test_pass_diagnostics.py:87`
-（`test_only_ast_to_hir_reads_input_data`）。
+`pipeline.purge_ast_after_n_passes = 8`（`pipeline_def.py:31`）：Phase 1 跑完
+（索引 7，`CollectionValidationPass`）后，`ctx._purge_ast_after_hir_conversion()`
+清空 `source_program` / `source_programs` / `_live_source_programs` 并将 `data` 置为 `None`。
+此后任何 Phase 2 pass 读 `input_data` 会拿到 `None` 并失败。唯一允许消费 `parse_result` 的 pass 是
+`FortranASTToHIRPass`（`src/passes/ast_to_hir.py`）。
 
 ---
 
-## 1. 文件地图
+## 1. 当前 `src/hir/` 文件地图
 
-| 文件 | 行数 | 职责 |
-|---|---|---|
-| `src/hir/nodes.py` | 1078 | **全部** HIR 节点 dataclass + 子表达式/子语句体权威表 |
-| `src/hir/__init__.py` | 46 | 仅从 `nodes` 重导出节点名（辅助模块**不**在此导出） |
-| `src/hir/params.py` | 41 | 单元 PARAMETER 声明的唯一遍历 |
-| `src/hir/entries.py` | 19 | 单元 ENTRY 名的唯一遍历 |
-| `src/hir/implicit.py` | 122 | Fortran 默认隐式类型规则唯一权威 |
-| `src/hir/dim_expr.py` | 407 | 维度界表达式 → C++ 串；`HirDim`→`CppArrayType` 布局 |
-| `src/hir/const_expr.py` | 123 | KIND/length 类型参数的常量表达式求值 |
-| `src/hir/array_use.py` | 171 | 「局部数组是否被整体使用」的 allow-list 遍历 |
-| `src/hir/call_counts.py` | 131 | 每个被调者的最大 ABI 实参槽数 |
-| `src/hir/validation.py` | 312 | HIR 结构 + 名字解析 + 表达式类型校验（H001–H008） |
-
-`src/hir/__init__.py:13-31` 只导入 `nodes` 中的名字；辅助模块（params/entries/
-implicit/dim_expr/const_expr/array_use/call_counts/validation）均由消费者
-**直接 import 子模块**（例：`src/passes/hir_validation.py:15` 导入
-`src.hir.params.collect_unit_param_decls`）。消费统计：`from src.hir.nodes import`
-的调用者共 97 个文件，其中 `src/` 55 个、`tests/` 42 个、`scripts_v2/` 0 个。
+| 文件 | 职责 |
+|---|---|
+| `src/hir/__init__.py` | 导出 `BoundNode`、`BoundProgram`、`GuardArena`、`MissingBoundRecord`、`Proof`、`SemanticBuilder`、`SourceNode`、`SourceProgram` |
+| `src/hir/source_model.py` | 冻结的源码语法模型（`SourceProgram`、`SourceNode` 等） |
+| `src/hir/source_program_builder.py` | 从 guarded parser 输出构建类型化 `SourceProgram` 图 |
+| `src/hir/source_event_builder.py` | 无损类型化源事件切片构建 |
+| `src/hir/source_normalization.py` | fixed/free 源码规范化与 origin 映射 |
+| `src/hir/source_epochs.py` | 源宏 epoch 增量与 guarded 宏查找 |
+| `src/hir/source_macro_provenance.py` | 宏调用与源事件/epoch 绑定的溯源校验 |
+| `src/hir/source_checkpoint.py` | `SourceProgram` 检查点编解码 |
+| `src/hir/guards.py` | 结构化布尔条件域（`GuardArena`、`Proof`） |
+| `src/hir/associations.py` | 密封前关联数据模型与内建模块实体注册表 |
+| `src/hir/semantic_values.py` | 不可变结构 ID 与 `GuardedValue` 契约 |
+| `src/hir/semantic_plans.py` | lowering 消费的类型化不可变语义与输出计划（`AccessPlan`、`CallPlan`、`StoragePlan` 等） |
+| `src/hir/semantic_builder.py` | 带相位锁与 SCC 调度的语义分析工作区（`SemanticBuilder`） |
+| `src/hir/bound_program.py` | 密封后不可变、按 ID 寻址的语义程序模型（`BoundProgram`、`BoundNode`） |
 
 ---
 

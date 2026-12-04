@@ -1,45 +1,23 @@
-# 管线 Phase 3 — 流分析 & ABI 分类 + pre-lowering gate（9 个 Pass）
+# Phase 2 密封与校验 — `SemanticSeal` & `BoundValidation`（2 个 Pass）
 
-> 读者假定完全不了解本项目。本文只依据 `src/` 代码下结论；注释与 docstring 仅用于定位，
-> 凡只能由注释支撑的结论都显式标注「注释云云，代码未证实」。每条论断附 `相对路径:行号`。
-> 文档描述的是 `/home/lurker/deepf2c` 当前工作树（分支 `corpus-agnostic-onboarding`）。
+> **架构已更新**：当前主线已合入 branch-aware 16-pass 管线（`src/passes/pipeline_def.py`）。
+> 下文 §0 反映当前 `_PHASE2_PASS_CLASSES` 中的密封与校验门（index 12–13）；§1 起的旧 42-pass Phase 3 细节保留作历史参考。
 
 ---
 
-## 0. 本阶段的位置、契约与阅读方式
+## 0. 本阶段的位置与契约
 
 ### 0.1 阶段边界
 
-管线共 6 个 Phase，本阶段是 **Phase 3：Flow & ABI**（`src/passes/pipeline_def.py:133-161`）：
+在 `src/passes/pipeline_def.py:53-54` 中，index 12 与 index 13 负责将可变 `SemanticBuilder` 密封为不可变 `BoundProgram` 并执行密封后校验：
 
-```
-_PHASE3_PASSES = [
-    OperatorOverloadResolvePass(),   # 24
-    FlowAnalysisPass(),              # 25
-    GenericInterfaceResolvePass(),   # 26
-    CrossFileIncludePass(),          # 27
-    ExprTypeResolutionPass(),        # 28
-    CallABIClassifierPass(),         # 29
-    CallArgCountPass(),              # 30
-    ForwardDeclPass(),               # 31
-    HIRPreLoweringValidationPass(),  # 32
-]
-```
+| index | pass class (`name`) | 文件 | `requires` | `produces` |
+|---|---|---|---|---|
+| 12 | `SemanticSealPass` (`semantic-seal`) | `src/passes/semantic_seal.py` | `export_ready`, `semantic_builder` | `bound_program` |
+| 13 | `BoundValidationPass` (`bound-validation`) | `src/passes/bound_validation.py` | `bound_program`, `guard_domain`, `semantic_builder` | `bound_validated` |
 
-（`src/passes/pipeline_def.py:133-161`；序号 0-23 属于 Phase 1/2，0-8 见
-`pipeline_def.py:93-111`，Phase 2 见随后注释 16 个 pass。）
-
-Phase 3 的输入是 **已经过 Phase 1/2 分析、类型化并交叉引用过的 HIR**（`ctx.hir_units`）、
-**作用域符号表**（`ctx.global_symbols`）、以及 Phase 2 产出的各种跨单元映射。Phase 3 的
-输出分成两类：
-
-1. **原地改写 HIR**（`hir_units` 被标为 `produces`）：把泛型/重载调用改写成具体过程名；
-   给每个 HIR 表达式填 `cpp_type`；给每个调用实参填 `arg_abi` / `char_len`。
-2. **新增 ctx 侧表**：`flow_info`、`file_includes`、`call_arg_counts` 三兄弟、
-   `_external_fwd_decls`。
-
-Phase 4（`_PHASE4_PASSES`，`pipeline_def.py:163` 起）才做实际 lowering；Phase 3 的产物就是
-lowering 可以「直接读、无需再推导」的前提，最后一个 pass 正是把这一点变成硬门禁。
+`SemanticSealPass` 调用 `SemanticBuilder` 的密封入口产出按 ID 寻址、不可变的 `BoundProgram`；
+`BoundValidationPass` 校验 `BoundProgram` 的完备性与密封后隔离约束，是进入 `BoundLoweringPass` 前的硬门禁。
 
 ### 0.2 通用 Pass 契约（`src/passes/infrastructure.py`）
 

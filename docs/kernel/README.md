@@ -12,9 +12,9 @@
 ```
 .f/.f90
   │ ① lexer        词法：token 流
-  │ ② parser       语法：dict AST (parse.json)
-  │ ③ passes 1..42 分析+变换+lowering+发射（6 个 Phase）
-  │ ④ lowering     HIR → CppIR（pass 38 的逐域实现）
+  │ ② parser       语法：guarded parser / SourceProgram (parse.json)
+  │ ③ passes 0..15 分析+规划+密封+降级+发射（2 个 Phase，16 个 pass）
+  │ ④ lowering     BoundProgram → CppIR（src/lowering/bound_*.py）
   │ ⑤ cpp_ir/emitter  CppIR → C++ 文本
   ▼
 .cpp/.h  ──#include──▶ runtime/ 头文件（header-only C++ 运行时）
@@ -26,14 +26,14 @@
 |---|---|---|
 | [`lexer.md`](lexer.md) | ① | fixed/free 两格式、`Token`/`TokenKind`、字面量、Hollerith/BOZ、续行、三张硬编码表 |
 | [`parser.md`](parser.md) | ② | 公共入口、`NodeType` 全 54 值、全部 AST dataclass 逐字段、优先级表、分派表、语句解析算法 |
-| [`hir.md`](hir.md) | ③ | 全部 57 个 HIR 类逐字段、`HirSymbol`、`cpp_type` 填充机制、H001–H008、遍历模式 |
-| [`symbols-and-types.md`](symbols-and-types.md) | ③ | 符号表结构、类型映射全表、kind 默认、ABI 名字修饰规则、`intrinsics.py` 表、`param_expr` |
+| [`hir.md`](hir.md) | ③ | Branch-aware HIR：`SourceProgram`、`GuardArena`、`SemanticBuilder`、`BoundProgram` 与计划模型 |
+| [`symbols-and-types.md`](symbols-and-types.md) | ③ | 符号/实体模型、类型映射全表、kind 默认、ABI 名字修饰规则、`intrinsics.py` 表 |
 | [`pass-infrastructure.md`](pass-infrastructure.md) | ③ | `Pass`/`PassContext`/`PassResult`/`PassPipeline` 逐字段、依赖校验与拓扑序、AST purge |
-| [`passes-phase1.md`](passes-phase1.md) | ③ | Phase 1（8 pass，AST→HIR）：`ast_to_hir`、符号收集、module、隐式类型、ENTRY |
-| [`passes-phase2.md`](passes-phase2.md) | ③ | Phase 2（15 pass）：COMMON 布局、EQUIVALENCE、派生类型、声明解析、签名 |
-| [`passes-phase3.md`](passes-phase3.md) | ③ | Phase 3（9 pass）：表达式类型、调用 ABI、槽位计数、前向声明、pre-lowering gate |
-| [`passes-phase4-6.md`](passes-phase4-6.md) | ③ | Phase 4/5/6（10 pass）：SAVE/PARAM、Hollerith、lowering 骨架、post-lowering、发射 |
-| [`lowering.md`](lowering.md) | ④ | lowering 逐域（expr/stmt/call/decl/common/io/equiv/entry/unit）的 HIR→CppIR 映射与算法 |
+| [`passes-phase1.md`](passes-phase1.md) | ③ | Phase 1（8 pass，源码解码与语义收集）：`ast-to-hir` 到 `collection-validation` |
+| [`passes-phase2.md`](passes-phase2.md) | ③ | Phase 2 前半（4 pass，语义求解与规划）：`semantic-solve` 到 `name-export-plan` |
+| [`passes-phase3.md`](passes-phase3.md) | ③ | Phase 2 密封与校验（2 pass）：`semantic-seal` 与 `bound-validation` |
+| [`passes-phase4-6.md`](passes-phase4-6.md) | ③ | Phase 2 降级与发射（2 pass）：`bound-lowering` 与 `emit` |
+| [`lowering.md`](lowering.md) | ④ | lowering 逐域（`bound_unit`/`bound_proc`/`bound_stmt`/`bound_expr`/`bound_call`/`bound_array`/`bound_guards`/`bound_final`/`bound_omp`） |
 | [`cpp-ir.md`](cpp-ir.md) | ⑤ | CppIR 全部节点类、类型系统、`emitter` 逐函数、`transform`、`validation` |
 | [`abi.md`](abi.md) | ⑤ | `AbiTarget`、调用约定、参数包装、名字修饰（Python 侧 + C++ 侧对照） |
 | [`runtime.md`](runtime.md) | runtime | header-only 运行时的类型别名、`fortran_string`/数组家族/`intrinsics`/I/O 栈的 API 清单 |
@@ -43,10 +43,10 @@
 
 | 想要 | 权威代码 |
 |---|---|
-| pass 顺序与 Phase 分组 | `src/passes/pipeline_def.py`（`_PIPELINE_PASSES`） |
-| PassContext 的 ctx 字段 | `src/passes/infrastructure.py`（`PassContext.__init__`） |
+| pass 顺序与 Phase 分组 | `src/passes/pipeline_def.py`（`_PHASE1_PASS_CLASSES` / `_PHASE2_PASS_CLASSES`） |
+| PassContext 的 ctx 字段 | `src/passes/infrastructure.py`（`PassContext`） |
 | AST 节点与 NodeType | `src/ast_nodes.py` + `src/parser/parser.py` |
-| HIR 节点 | `src/hir/nodes.py` |
+| HIR 节点与语义/绑定模型 | `src/hir/source_model.py` + `src/hir/semantic_builder.py` + `src/hir/bound_program.py` |
 | 类型映射 | `src/type_mapping.py` |
 | Fortran→C++ 内建映射 | `src/intrinsics.py`（`FORTRAN_INTRINSIC_TO_C`） |
 | 名字修饰 | `src/abi/target.py`（`AbiTarget.mangle`） + `src/runtime/abi_mangle.h` |

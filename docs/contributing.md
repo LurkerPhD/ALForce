@@ -44,23 +44,19 @@
    ```python
    class MyPass(Pass):
        name = "my-pass"
-       requires: Set[str] = {"hir_units", "global_symbols"}   # 读的 ctx 字段
-       produces: Set[str] = {"my_result"}                     # 写的 ctx 字段(含就地修改)
+       requires: Set[str] = {"semantic_builder", "abi_target"}   # 读的 ctx 字段
+       produces: Set[str] = {"solved_program"}                   # 写的 ctx 字段(含就地修改)
    ```
    **`produces` 要写全**：赋值 (`ctx.X = …`) 与就地修改 (`ctx.X[k] = v`) 都算写。
-3. 在 `src/passes/pipeline_def.py` 的**对应 Phase** 列表里**只加一次**
-   （"Add it ONCE here and all consumers pick it up"）。**放对 Phase**：
-   - 读原始 AST 的 → Phase 1（且只有它读 `input_data`）；
-   - 跨单元分析 → Phase 2/3；
-   - HIR→CppIR → Phase 4；
-   - 改 CppIR → Phase 5；
-   - 发射 → Phase 6。
+3. 在 `src/passes/pipeline_def.py` 的**对应 Phase** 列表（`_PHASE1_PASS_CLASSES` 或 `_PHASE2_PASS_CLASSES`）里**只加一次**
+   （`"SINGLE SOURCE OF TRUTH"`）。**放对 Phase**：
+   - 消费原始 `parse_result` / `SourceProgram`、做作用域/声明/关联/隐式/引用收集的 → Phase 1（且只有 `ast-to-hir` 读 `parse_result`）；
+   - 语义求解、规划、密封（`SemanticSealPass`）、密封后校验（`BoundValidationPass`）、降级（`BoundLoweringPass`）与发射（`EmitPass`）→ Phase 2。
 4. **顺序约束**：如果你的 pass 的答案被另一个 pass 用来"决定它自己怎么跑"，
-   你要排在**它之前**（见 Phase 1 的 `StatementFunctionPass`→`ImplicitResolverPass`
-   与 Phase 3 的三处，`architecture/pipeline.md`）。跑 `_validate_deps` 会帮你发现
+   你要排在**它之前**（见 [`architecture/pipeline.md`](architecture/pipeline.md)）。跑 `_validate_deps` 会帮你发现
    "有孤儿 require 或 producer 在后"。
-5. **单一权威（§8）**：先问"这个事实是不是已经被 `ctx.global_symbols` 或某个 `ctx.*`
-   回答了"。若要先遍历 HIR，把**那一次遍历**放进 `src/hir/`（如 `src/hir/params.py`），
+5. **单一权威**：先问"这个事实是不是已经被 `ctx.semantic_builder` / `ctx.bound_program` 或某个 `ctx.*`
+   回答了"。共享契约放进 `src/hir/`（如 `semantic_values.py` / `semantic_plans.py`），
    **别在 pass 里各写一份**。
 6. 跑守门测试：
    ```bash
@@ -148,7 +144,6 @@ lint/type 工具（`pyproject.toml`）：ruff（E4/E7/E9/F，忽略 E501/F401）
 vulture（`src`，置信度 ≥80）、bandit（排除 tests/benchmarks/build_*）、import-linter。
 
 **注释的用途**：本项目大量注释在**记录为什么**（一次事故、一个顺序约束、一个不变量）。
-`src/passes/pipeline_def.py:99-108`、`src/passes/infrastructure.py:319-340` 是范例
 —— 写修复时**照这个风格**留注释，别只留"做了什么"。
 
 ---

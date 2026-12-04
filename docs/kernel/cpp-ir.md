@@ -14,35 +14,33 @@ ALForce 是 Fortran → C++ 转译器。它的编译流水线在 `dict AST → H
 **CppIR（C++ Intermediate Representation）** 层：
 
 ```
-Fortran .f → Lex → Parse → dict AST
-    → [Phase 1] AST→HIR（typed HIR）
-    → [Phase 2/3] 跨单元分析、流与 ABI 分析
-    → [Phase 4] LowerToCppIRPass：HIR → CppIR 节点（lowering/）
-    → [Phase 5] CppIR→CppIR 改写（src/cpp_ir/transform.py）
-    → [Phase 6] EmitPass：CppIR → .cpp/.h 文本（src/cpp_ir/emitter.py）
+Fortran .f → Lex → Parse → SourceProgram
+    → [Phase 1] 源码解码与语义收集（SourceProgram → SemanticBuilder）
+    → [Phase 2] 语义求解、规划、密封（SemanticBuilder → BoundProgram）
+    → [BoundLoweringPass] BoundProgram → CppIR 节点（src/lowering/bound_*.py）
+    → [EmitPass] CppIR → .cpp/.h 文本（src/cpp_ir/emitter.py）
 ```
 
-CppIR 的职责边界（`AGENTS.md` 之「IR Layer Separation」表）：
+CppIR 的职责边界：
 
 | 层 | 可以 | 不可以 |
 |---|---|---|
-| `src/passes/` | 分析 AST/HIR、填充 `ctx.*`、调度 lowering | 发 C++ 语法串、直接构造 CppIR 节点 |
-| `src/lowering/` | 逐节点翻译 HIR→CppIR（一个 Fortran 构造 → 一个 CppIR 构造） | 做分析、做 CppIR 级优化 |
-| `src/cpp_ir/` | 表达 C++ 语义、发射文本、分析 CppIR 树 | 含 Fortran 知识、引用 HIR 节点 |
+| `src/passes/` | 分析 `SourceProgram`/`SemanticBuilder`、填充 `ctx.*`、密封与调度 lowering | 发 C++ 语法串、直接构造 CppIR 节点 |
+| `src/lowering/` | 只读消费 `BoundProgram` 降级为 CppIR 节点 | 做名称解析/类型推断、做 CppIR 级优化 |
+| `src/cpp_ir/` | 表达 C++ 语义、发射文本、分析/校验/变换 CppIR 树 | 含 Fortran 知识、引用 HIR 节点 |
 
-本文覆盖 `src/cpp_ir/` 包的全部 9 个文件。文件与规模（`wc -l` 实测）：
+当前 `src/cpp_ir/` 包包含 8 个文件（`src/cpp_ir/blockdata.py` 已在 branch-aware 重构后移除）：
 
-| 文件 | 行数 | 角色 |
-|---|---|---|
-| `src/cpp_ir/__init__.py` | 66 | 包门面（部分再导出） |
-| `src/cpp_ir/cpp_types.py` | 443 | C++ 类型 IR 节点 |
-| `src/cpp_ir/nodes.py` | 793 | 语句 / 单元 / 声明节点 + 序列化 + body 字段权威 |
-| `src/cpp_ir/expressions.py` | 1358 | 表达式节点（每个带 `render()`） |
-| `src/cpp_ir/emitter.py` | 2053 | CppIR → C++ 文本 |
-| `src/cpp_ir/transform.py` | 1333 | CppIR→CppIR 改写 |
-| `src/cpp_ir/analysis.py` | 125 | CppIR 上的分析（goto 目标、变量名收集） |
-| `src/cpp_ir/validation.py` | 182 | CppIR 校验（返回 Diagnostic，不抛） |
-| `src/cpp_ir/blockdata.py` | 453 | BLOCK DATA → 构造语句 |
+| 文件 | 角色 |
+|---|---|
+| `src/cpp_ir/__init__.py` | 包门面（重导出类型与节点） |
+| `src/cpp_ir/cpp_types.py` | C++ 类型 IR 节点 |
+| `src/cpp_ir/nodes.py` | 语句 / 单元 / 声明节点 + 序列化 + body 字段权威 |
+| `src/cpp_ir/expressions.py` | 表达式节点（每个带 `render()`） |
+| `src/cpp_ir/emitter.py` | CppIR → C++ 文本 |
+| `src/cpp_ir/transform.py` | CppIR→CppIR 改写 |
+| `src/cpp_ir/analysis.py` | CppIR 上的分析（goto 目标、变量名收集） |
+| `src/cpp_ir/validation.py` | CppIR 校验（返回 Diagnostic，不抛） |
 
 CppIR 层**自身不产生 C++ 文本的地方只有一处例外**：表达式节点把 `render()` 方法内建在自己身上
 （`expressions.py:68`），而这个 `render()` 需要外部传入一个「类型→文本」函数 `emit_type`

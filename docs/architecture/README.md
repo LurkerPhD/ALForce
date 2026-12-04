@@ -10,12 +10,12 @@
 
 | 文件 | 内容 |
 |---|---|
-| [`pipeline.md`](pipeline.md) | 6 个 Phase、42 个 pass、它们各自的唯一职责 |
-| [`ir-layers.md`](ir-layers.md) | 三层 IR（dict AST / HIR / CppIR）的职责边界与**禁止事项** |
+| [`pipeline.md`](pipeline.md) | 2 个 Phase、16 个 pass、它们各自的唯一职责 |
+| [`ir-layers.md`](ir-layers.md) | 分层 IR（`SourceProgram` / `SemanticBuilder` / `BoundProgram` / `CppIR`）的职责边界与**禁止事项** |
 | [`pass-context.md`](pass-context.md) | `PassContext` 契约、`requires`/`produces`、依赖门与 AST purge |
-| [`walkthrough.md`](walkthrough.md) | **一个真实案例走完整条链**：`victim.f` 的 文本→tokens→AST→HIR→ctx→CppIR→C++，每步标出来源 pass |
+| [`walkthrough.md`](walkthrough.md) | **一个真实案例走完整条链**：`victim.f` 的 文本→tokens→AST→SourceProgram→BoundProgram→CppIR→C++，每步标出来源 pass |
 | [`invariants.md`](invariants.md) | 8 条编译器不变量，以及每条由什么**强制**（不是靠约定） |
-| [`branch-aware-hir.md`](branch-aware-hir.md) | Branch-aware 重建的目标规格：源条件、批量语义求解、BoundProgram、ABI 与生产硬边界；不代表已实现 |
+| [`branch-aware-hir.md`](branch-aware-hir.md) | Branch-aware HIR 架构规格（已合入主线）：源条件、批量语义求解、`BoundProgram`、ABI 与生产硬边界 |
 
 ### 逐行参考章 — [`../kernel/`](../kernel/)
 
@@ -27,13 +27,13 @@
 |---|---|
 | [`../kernel/lexer.md`](../kernel/lexer.md) | 词法层：fixed/free 两格式、Token/TokenKind、字面量、续行、关键字表 |
 | [`../kernel/parser.md`](../kernel/parser.md) | 语法层：NodeType 全表、全部 AST dataclass、优先级表、分派表 |
-| [`../kernel/hir.md`](../kernel/hir.md) | HIR：全部节点类、`HirSymbol` 字段、`cpp_type` 填充机制、H001–H008 |
+| [`../kernel/hir.md`](../kernel/hir.md) | Branch-aware HIR：`SourceProgram`、`GuardArena`、`SemanticBuilder`、`BoundProgram` 与各类 Plan |
 | [`../kernel/symbols-and-types.md`](../kernel/symbols-and-types.md) | 符号表、类型映射表、kind 默认、ABI 修饰、`intrinsics.py` 表 |
 | [`../kernel/pass-infrastructure.md`](../kernel/pass-infrastructure.md) | `Pass`/`PassContext`/`PassResult`/`PassPipeline` 逐字段、依赖校验 |
-| [`../kernel/passes-phase1.md`](../kernel/passes-phase1.md) | Phase 1 的 8 个 pass（AST→HIR） |
-| [`../kernel/passes-phase2.md`](../kernel/passes-phase2.md) | Phase 2 的 15 个 pass（跨单元分析） |
-| [`../kernel/passes-phase3.md`](../kernel/passes-phase3.md) | Phase 3 的 9 个 pass（流 & ABI + pre-lowering gate） |
-| [`../kernel/passes-phase4-6.md`](../kernel/passes-phase4-6.md) | Phase 4/5/6 的 10 个 pass（存储、lowering、修补、发射） |
+| [`../kernel/passes-phase1.md`](../kernel/passes-phase1.md) | Phase 1 的 8 个 pass（源码解码与语义收集：`SourceProgram` → `collection_ready`） |
+| [`../kernel/passes-phase2.md`](../kernel/passes-phase2.md) | Phase 2 前半的 4 个 pass（语义求解与规划：`SemanticSolve` → `NameExportPlan`） |
+| [`../kernel/passes-phase3.md`](../kernel/passes-phase3.md) | Phase 2 密封与校验（`SemanticSeal` + `BoundValidation`） |
+| [`../kernel/passes-phase4-6.md`](../kernel/passes-phase4-6.md) | Phase 2 降级与发射（`BoundLowering` + `Emit`） |
 | [`../kernel/lowering.md`](../kernel/lowering.md) | lowering 逐域：HIR→CppIR 的映射表与算法 |
 | [`../kernel/cpp-ir.md`](../kernel/cpp-ir.md) | CppIR 全部节点类、类型系统、emitter、transform |
 | [`../kernel/abi.md`](../kernel/abi.md) | ABI 层：调用约定、名字修饰、参数包装 |
@@ -73,16 +73,12 @@
 ## 内核一句话
 
 ```
-.f/.f90 ──lex+parse──▶ parse.json (dict AST)
-        ──[42 passes, 6 phases]──▶ .cpp/.h
+.f/.f90 ──lex+parse──▶ parse.json (guarded parser / SourceProgram)
+        ──[16 passes, 2 phases]──▶ .cpp/.h
 ```
 
-- **Phase 1**（8 pass）：dict AST → **typed HIR**，此后原始 AST 被销毁。
-- **Phase 2**（15 pass）：跨单元分析（COMMON 布局、EQUIVALENCE、module、签名……）。
-- **Phase 3**（9 pass）：流 & ABI 分析 + lowering 前的 HIR gate。
-- **Phase 4**（6 pass）：存储与 lowering —— HIR → **CppIR**。
-- **Phase 5**（3 pass）：lowering 后的修补。
-- **Phase 6**（1 pass）：CppIR → C++ 文本。
+- **Phase 1**（8 pass）：源码解码与语义收集（`SourceProgram` → `SemanticBuilder`），pass 8（index 7）后原始 `SourceProgram` 被销毁（`purge_ast_after_n_passes = 8`）。
+- **Phase 2**（8 pass）：语义求解、规划、密封与降级发射（`SemanticSolvePass` → `OperationPlanPass` → `StorageLifecyclePlanPass` → `NameExportPlanPass` → `SemanticSealPass` → `BoundValidationPass` → `BoundLoweringPass` → `EmitPass`）。
 
 细节见 [`pipeline.md`](pipeline.md)。
 

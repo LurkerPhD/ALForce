@@ -66,6 +66,10 @@ class PassContext:
     output_dir: str = ".f2c_output"
     tree_roots: List[str] = field(default_factory=list)
     generated_output_dirs: dict[Path, str] | None = None
+    mod_dirs: Tuple[str, ...] = ()
+    mod_out_dir: Optional[str] = None
+    preloaded_f2cmod_paths: Tuple[str, ...] = ()
+    session_has_program_override: Optional[bool] = None
 
     # ── Branch-aware M2 bound pipeline artifacts ──
     source_program: Any = None
@@ -74,6 +78,7 @@ class PassContext:
     source_file_flag_ids: Dict[Any, str] = field(default_factory=dict)
     source_flag_ids_by_path: Dict[str, str] = field(default_factory=dict)
     external_module_file_ids: frozenset[Any] = frozenset()
+    f2cmod_file_headers: Dict[Any, str] = field(default_factory=dict)
     source_validated: Any = None
     guard_domain: Any = None
     abi_target: Any = None
@@ -100,6 +105,7 @@ class PassContext:
     _prevalidated_source_programs: Set[int] = field(default_factory=set)
     _cpp_units: List[Any] = field(default_factory=list)
     _shared_headers: Dict[str, str] = field(default_factory=dict)
+    _common_blocks: List[Any] = field(default_factory=list)
     _emitted: Dict[str, Dict] = field(default_factory=dict)
     _lower_errors: List[tuple] = field(default_factory=list)
     _bound_stats: tuple[int, int, int] = (0, 0, 0)

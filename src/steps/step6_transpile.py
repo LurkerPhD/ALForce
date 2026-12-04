@@ -157,6 +157,10 @@ def _run_pipeline_and_report(work_dir: str, output_dir: str, parse_result: dict,
                              source_map: bool = False, dump_ir: bool = False,
                              tree_roots: Optional[List[str]] = None,
                              live_source_programs: Optional[Dict[str, Any]] = None,
+                             mod_dirs: Optional[List[str]] = None,
+                             mod_out_dir: Optional[str] = None,
+                             preloaded_f2cmod_paths: Optional[List[str]] = None,
+                             session_has_program_override: Optional[bool] = None,
                              ) -> Tuple[PassContext, DiagnosticCollector]:
     """Run the full pass pipeline and report diagnostics; returns (ctx, dc)."""
     from src.passes.infrastructure import PassContext
@@ -173,6 +177,10 @@ def _run_pipeline_and_report(work_dir: str, output_dir: str, parse_result: dict,
     ctx.work_dir = work_dir
     ctx.output_dir = output_dir
     ctx.tree_roots = [str(r) for r in (tree_roots or [])]
+    ctx.mod_dirs = tuple(str(d) for d in (mod_dirs or ()) if d)
+    ctx.mod_out_dir = mod_out_dir
+    ctx.preloaded_f2cmod_paths = tuple(str(p) for p in (preloaded_f2cmod_paths or ()) if p)
+    ctx.session_has_program_override = session_has_program_override
     # Native modules supply interfaces but do not own generated output paths.
     ctx.generated_output_dirs = assign_dirs(map(Path, source_paths), ctx.tree_roots)
     if live_source_programs:
@@ -275,7 +283,12 @@ def run_transpile(work_dir: str, output_dir: str,
                  debug_pipeline: bool = False,
                  source_map: bool = False, dump_ir: bool = False,
                  tree_roots: Optional[List[str]] = None,
-                 live_source_programs: Optional[Dict[str, Any]] = None) -> dict:
+                 live_source_programs: Optional[Dict[str, Any]] = None,
+                 mod_dirs: Optional[List[str]] = None,
+                 mod_out_dir: Optional[str] = None,
+                 preloaded_f2cmod_paths: Optional[List[str]] = None,
+                 session_has_program_override: Optional[bool] = None,
+                 write_shared_headers: bool = True) -> dict:
     global _RUN_TRANSPILE_LOG_SETUP
     if not _RUN_TRANSPILE_LOG_SETUP:
         setup_logging(work_dir, "step6_transpile")
@@ -322,7 +335,10 @@ def run_transpile(work_dir: str, output_dir: str,
         finit_local_zero=finit_local_zero,
         bisect_limit=bisect_limit, debug_pipeline=debug_pipeline,
         source_map=source_map, dump_ir=dump_ir, tree_roots=tree_roots,
-        live_source_programs=live_source_programs)
+        live_source_programs=live_source_programs,
+        mod_dirs=mod_dirs, mod_out_dir=mod_out_dir,
+        preloaded_f2cmod_paths=preloaded_f2cmod_paths,
+        session_has_program_override=session_has_program_override)
 
     # ── Emitted source text (already produced by EmitPass in pipeline) ──
     emitted, shared, errors = _collect_emitted_and_errors(
@@ -390,11 +406,20 @@ def run_transpile(work_dir: str, output_dir: str,
     _write_fallback_headers(errors, output_dir, outputs, tree_roots)
 
     # ── Shared headers ──
-    _write_shared_headers(shared, output_dir, outputs)
+    if write_shared_headers:
+        _write_shared_headers(shared, output_dir, outputs)
 
 
-    result = {"files": result_files, "shared": shared,
-              "diagnostics": dc.to_json()}
+    common_blocks_meta = [
+        {"name": cb.name, "cpp_name": cb.cpp_name, "size": cb.size}
+        for cb in (getattr(ctx, "_common_blocks", None) or ())
+    ]
+    result = {
+        "files": result_files,
+        "shared": shared,
+        "common_blocks": common_blocks_meta,
+        "diagnostics": dc.to_json(),
+    }
     write_json(work_dir, "generate.json", result)
     n_ok = len(result_files)
     n_err = len(errors)
@@ -419,13 +444,21 @@ def main() -> None:
     p.add_argument("--tree-root", action="append", default=[],
                    help="Root of a source tree; each generated file keeps its "
                         "path below the root that contains it (repeatable)")
+    p.add_argument("--mod-dir", action="append", default=[],
+                   help="Directory to search for .f2cmod interface files (repeatable)")
+    p.add_argument("--mod-out-dir", default=None,
+                   help="Directory where emitted .f2cmod interface files are written")
     args = p.parse_args()
+    mod_dirs = args.mod_dir or None
+    mod_out_dir = args.mod_out_dir or (mod_dirs[0] if mod_dirs else None)
     run_transpile(work_dir=args.work_dir, output_dir=args.output_dir,
         int8=args.int8, real8=args.real8,
         fno_automatic=args.fno_automatic, finit_local_zero=args.finit_local_zero,
         fc=args.fc, inplace=args.inplace,
         source_map=args.source_map,
-        tree_roots=args.tree_root or None)
+        tree_roots=args.tree_root or None,
+        mod_dirs=mod_dirs,
+        mod_out_dir=mod_out_dir)
 
 
 if __name__ == "__main__":

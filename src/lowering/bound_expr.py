@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import replace as _dc_replace
 from typing import TYPE_CHECKING
 
@@ -418,10 +419,13 @@ def _bind_call_args(
 
 _LAST_MPA_CID: object = None
 _LAST_MPA_EIDS: frozenset[EntityID] = frozenset()
+_LOCAL_MPA_ENABLED: ContextVar[bool] = ContextVar("_LOCAL_MPA_ENABLED", default=True)
 
 
 def local_mod_param_array_eids(program: BoundProgram) -> frozenset[EntityID]:
     """Return module PARAMETER array EntityIDs never referenced from another file."""
+    if not _LOCAL_MPA_ENABLED.get():
+        return frozenset()
     global _LAST_MPA_CID, _LAST_MPA_EIDS
     if _LAST_MPA_CID == program.compilation_id:
         return _LAST_MPA_EIDS

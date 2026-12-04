@@ -6,7 +6,7 @@ plans; this module only materializes those decisions.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 
 from src.cpp_ir.cpp_types import CppType
@@ -378,8 +378,6 @@ def _slot_parts(
             if intr_addr is not None:
                 return before, intr_addr, None, None, after
         p_sym = pinfo.fixed_abi_name
-        if pinfo.needs_forward_decl:
-            before.append(CppVarDecl(name=f"{p_sym}()", type=CppFundamentalType("void", 0)))
         return before, CppLiteral(value=f"reinterpret_cast<void*>(&{p_sym})"), None, None, after
     from src.abi.names import default_int_type_name
     from src.hir.semantic_builder import source_scalar_str, source_single_field
@@ -4513,15 +4511,145 @@ def lower_bound_user_func_call(
                 for it_s in fld_s.items:
                     _walk_s(it_s)
 
+    def _bind_iface_spec_tx(spec_exprs: Sequence[str]) -> Callable[[str], str]:
+        import re
+        from src.hir.semantic_plans import NoTypeExpr
+        from src.intrinsics import runtime_name
+
+        assert isinstance(variant.target, ExternalContract)
+        iface_alias_map: dict[str, str] = {}
+        for idx_p, pname in enumerate(variant.target.iface_param_names):
+            p_l = pname.lower()
+            if not p_l or idx_p >= len(plan.argument_slots):
+                continue
+            if not any(re.search(rf"\b{re.escape(p_l)}\b", ds.lower()) for ds in spec_exprs):
+                continue
+            arg_p = _first_live_arg_plan(plan.argument_slots[idx_p], domain, arena)
+            alias_p = f"_f2c_iface_arg_{idx_p}"
+            p_texpr = arg_p.dummy_type if not isinstance(arg_p.dummy_type, NoTypeExpr) else arg_p.actual_type
+            if arg_p.actual_rank > 0:
+                if arg_p.representation is PassingKind.DESCRIPTOR:
+                    from src.cpp_ir.cpp_types import CppReferenceType, CppStringType
+                    from src.hir.semantic_plans import NoShape as _NS_ip
+                    from src.lowering.bound_array import decl_cpp_type as _dct_ip
+                    from src.type_mapping import fortran_descriptor_type_name
+
+                    sl_p = _materialize_ptr_slot_var(idx_p)
+                    p_cpp = _cpp_type(p_texpr, int_width, real_width, program=program)
+                    elem_p = fstring_type_name(0) if isinstance(p_cpp, CppStringType) else emit_type(p_cpp)
+                    desc_p = fortran_descriptor_type_name(elem_p, arg_p.actual_rank)
+                    dummy_e_ip = arg_p.actual_binding.dummy_entity
+                    if (
+                        not isinstance(p_texpr, NoTypeExpr)
+                        and isinstance(dummy_e_ip, EntityID)
+                        and program.has_entity(dummy_e_ip)
+                    ):
+                        decls_ip = program.entity(dummy_e_ip).declarations
+                        role_ip = next(
+                            (
+                                rc.value
+                                for di in decls_ip
+                                for rc in di.role.cases
+                                if arena.satisfiable(arena.and_(domain, rc.guard)) is not Proof.NO
+                            ),
+                            None,
+                        )
+                        shape_ip = next(
+                            (
+                                sc.value
+                                for di in decls_ip
+                                for sc in di.shape.cases
+                                if isinstance(sc.value, ShapeSpec)
+                                and arena.satisfiable(arena.and_(domain, sc.guard)) is not Proof.NO
+                            ),
+                            _NS_ip(),
+                        )
+                        if role_ip and (role_ip.allocatable or role_ip.pointer or role_ip.polymorphic):
+                            desc_p = emit_type(
+                                _dct_ip(p_texpr, shape_ip, role_ip, int_width, real_width, program=program)
+                            )
+                    before.append(
+                        CppVarDecl(
+                            name=alias_p,
+                            type=CppReferenceType(pointee_type=CppNamedType(name=desc_p)),
+                            init_expr=CppPtrDeref(ptr_name=sl_p, target_type=desc_p),
+                        )
+                    )
+                elif isinstance(arg_p.actual_binding.actual, NodeID):
+                    arr_e = lower_bound_expr(
+                        program,
+                        arg_p.actual_binding.actual,
+                        int_width,
+                        real_width,
+                        local_vars,
+                        optional_bindings=optional,
+                    )
+                    before.append(CppVarDecl(name=alias_p, type=CppFundamentalType("auto", 0), init_expr=arr_e))
+                else:
+                    continue
+            else:
+                p_cpp = _cpp_type(p_texpr, int_width, real_width, program=program)
+                inline_if_alias = _try_bind_scalar_spec_alias(
+                    idx_p,
+                    p_cpp,
+                    is_by_value=arg_p.representation is PassingKind.BY_VALUE,
+                    is_char=isinstance(p_texpr, IntrinsicTypeExpr) and p_texpr.category is IntrinsicCategory.CHARACTER,
+                )
+                if inline_if_alias is not None:
+                    iface_alias_map[p_l] = inline_if_alias
+                    continue
+                sl_p = _materialize_ptr_slot_var(idx_p)
+                init_p: CppExpression = (
+                    CppVariableRef(name=sl_p)
+                    if arg_p.representation is PassingKind.BY_VALUE
+                    else CppPtrDeref(ptr_name=sl_p, target_type=emit_type(p_cpp))
+                )
+                before.append(CppVarDecl(name=alias_p, type=p_cpp, init_expr=init_p))
+            iface_alias_map[p_l] = alias_p
+
+        def _tx_iface_spec(s_expr: str) -> str:
+            def _repl(m: re.Match[str]) -> str:
+                tok_l = m.group(1).lower()
+                tail = s_expr[m.end():].lstrip()
+                if tail.startswith("("):
+                    if tok_l == "size":
+                        return runtime_name("SIZE")
+                    if tok_l == "len":
+                        return runtime_name("LEN")
+                    if tok_l == "len_trim":
+                        return runtime_name("LEN_TRIM")
+                    if tok_l == "max":
+                        return "std::max"
+                    if tok_l == "min":
+                        return "std::min"
+                if tok_l in iface_alias_map:
+                    return iface_alias_map[tok_l]
+                if local_vars and tok_l in local_vars:
+                    return local_vars[tok_l]
+                return tok_l
+
+            return re.sub(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\b", _repl, s_expr)
+
+        return _tx_iface_spec
+
     if result.kind is ResultKind.CHARACTER_BUFFER:
         if not isinstance(invocation, (CppF2CAbiCall, CppFunctionCall)):
             raise ValueError("character result requires a Fortran ABI call")
         result_type_expr = selected_result_type
         char_length = getattr(result_type_expr, "character_length", None)
+        is_iface_char_len = False
         if isinstance(char_length, ExplicitCharacterLength) and isinstance(char_length.expression, IntegerLiteral):
             length: CppExpression = CppLiteral(value=str(char_length.expression.value))
             buffer_type = fstring_type_name(char_length.expression.value)
             buffer_init: CppExpression | None = None
+        elif isinstance(variant.target, ExternalContract) and variant.target.iface_result_char_len:
+            from src.abi.names import retbuf_name
+
+            is_iface_char_len = True
+            tx_iface_len = _bind_iface_spec_tx((variant.target.iface_result_char_len,))
+            len_expr: CppExpression = CppLiteral(value=tx_iface_len(variant.target.iface_result_char_len))
+            buffer_type = fstring_dyn_type_name()
+            buffer_init = CppFunctionCall(name=retbuf_name(), args=[len_expr])
         elif isinstance(char_length, DefaultCharacterLength):
             length = CppLiteral(value="1")
             buffer_type = fstring_type_name(1)
@@ -4537,7 +4665,7 @@ def lower_bound_user_func_call(
             buffer_init = CppFunctionCall(name=retbuf_name(), args=[len_expr])
         else:
             raise ValueError("character function result has no sealed explicit length")
-        if isinstance(char_length, SpecificationCharacterLength):
+        if is_iface_char_len or isinstance(char_length, SpecificationCharacterLength):
             from src.abi.mangle import safe_ident
             if isinstance(variant.target, BoundProcedureTarget):
                 callee_base = program.name_for(variant.target.entity, domain, arena).emitted_name
@@ -4566,124 +4694,14 @@ def lower_bound_user_func_call(
         is_spec_char_array_res = (
             isinstance(selected_result_type, IntrinsicTypeExpr)
             and selected_result_type.category is IntrinsicCategory.CHARACTER
-            and isinstance(selected_result_type.character_length, SpecificationCharacterLength)
+            and (
+                isinstance(selected_result_type.character_length, SpecificationCharacterLength)
+                or (isinstance(variant.target, ExternalContract) and bool(variant.target.iface_result_char_len))
+            )
         )
         if not shapes and isinstance(variant.target, ExternalContract) and variant.target.iface_result_dims:
-            import re
-            from src.hir.semantic_plans import NoTypeExpr
-            from src.intrinsics import runtime_name
-
             rank = len(variant.target.iface_result_dims)
-            iface_alias_map: dict[str, str] = {}
-            for idx_p, pname in enumerate(variant.target.iface_param_names):
-                p_l = pname.lower()
-                if not p_l or idx_p >= len(plan.argument_slots):
-                    continue
-                if not any(re.search(rf"\b{re.escape(p_l)}\b", ds.lower()) for ds in variant.target.iface_result_dims):
-                    continue
-                arg_p = _first_live_arg_plan(plan.argument_slots[idx_p], domain, arena)
-                alias_p = f"_f2c_iface_arg_{idx_p}"
-                p_texpr = arg_p.dummy_type if not isinstance(arg_p.dummy_type, NoTypeExpr) else arg_p.actual_type
-                if arg_p.actual_rank > 0:
-                    if arg_p.representation is PassingKind.DESCRIPTOR:
-                        from src.cpp_ir.cpp_types import CppReferenceType, CppStringType
-                        from src.hir.semantic_plans import NoShape as _NS_ip
-                        from src.lowering.bound_array import decl_cpp_type as _dct_ip
-                        from src.type_mapping import fortran_descriptor_type_name
-
-                        sl_p = _materialize_ptr_slot_var(idx_p)
-                        p_cpp = _cpp_type(p_texpr, int_width, real_width, program=program)
-                        elem_p = fstring_type_name(0) if isinstance(p_cpp, CppStringType) else emit_type(p_cpp)
-                        desc_p = fortran_descriptor_type_name(elem_p, arg_p.actual_rank)
-                        dummy_e_ip = arg_p.actual_binding.dummy_entity
-                        if (
-                            not isinstance(p_texpr, NoTypeExpr)
-                            and isinstance(dummy_e_ip, EntityID)
-                            and program.has_entity(dummy_e_ip)
-                        ):
-                            decls_ip = program.entity(dummy_e_ip).declarations
-                            role_ip = next(
-                                (
-                                    rc.value
-                                    for di in decls_ip
-                                    for rc in di.role.cases
-                                    if arena.satisfiable(arena.and_(domain, rc.guard)) is not Proof.NO
-                                ),
-                                None,
-                            )
-                            shape_ip = next(
-                                (
-                                    sc.value
-                                    for di in decls_ip
-                                    for sc in di.shape.cases
-                                    if isinstance(sc.value, ShapeSpec)
-                                    and arena.satisfiable(arena.and_(domain, sc.guard)) is not Proof.NO
-                                ),
-                                _NS_ip(),
-                            )
-                            if role_ip and (role_ip.allocatable or role_ip.pointer or role_ip.polymorphic):
-                                desc_p = emit_type(
-                                    _dct_ip(p_texpr, shape_ip, role_ip, int_width, real_width, program=program)
-                                )
-                        before.append(
-                            CppVarDecl(
-                                name=alias_p,
-                                type=CppReferenceType(pointee_type=CppNamedType(name=desc_p)),
-                                init_expr=CppPtrDeref(ptr_name=sl_p, target_type=desc_p),
-                            )
-                        )
-                    elif isinstance(arg_p.actual_binding.actual, NodeID):
-                        arr_e = lower_bound_expr(
-                            program,
-                            arg_p.actual_binding.actual,
-                            int_width,
-                            real_width,
-                            local_vars,
-                            optional_bindings=optional,
-                        )
-                        before.append(CppVarDecl(name=alias_p, type=CppFundamentalType("auto", 0), init_expr=arr_e))
-                    else:
-                        continue
-                else:
-                    p_cpp = _cpp_type(p_texpr, int_width, real_width, program=program)
-                    inline_if_alias = _try_bind_scalar_spec_alias(
-                        idx_p,
-                        p_cpp,
-                        is_by_value=arg_p.representation is PassingKind.BY_VALUE,
-                        is_char=isinstance(p_texpr, IntrinsicTypeExpr) and p_texpr.category is IntrinsicCategory.CHARACTER,
-                    )
-                    if inline_if_alias is not None:
-                        iface_alias_map[p_l] = inline_if_alias
-                        continue
-                    sl_p = _materialize_ptr_slot_var(idx_p)
-                    init_p: CppExpression = (
-                        CppVariableRef(name=sl_p)
-                        if arg_p.representation is PassingKind.BY_VALUE
-                        else CppPtrDeref(ptr_name=sl_p, target_type=emit_type(p_cpp))
-                    )
-                    before.append(CppVarDecl(name=alias_p, type=p_cpp, init_expr=init_p))
-                iface_alias_map[p_l] = alias_p
-
-            def _tx_iface_dim(s_expr: str) -> str:
-                def _repl(m: re.Match[str]) -> str:
-                    tok_l = m.group(1).lower()
-                    tail = s_expr[m.end():].lstrip()
-                    if tail.startswith("("):
-                        if tok_l == "size":
-                            return runtime_name("SIZE")
-                        if tok_l == "len":
-                            return runtime_name("LEN")
-                        if tok_l == "max":
-                            return "std::max"
-                        if tok_l == "min":
-                            return "std::min"
-                    if tok_l in iface_alias_map:
-                        return iface_alias_map[tok_l]
-                    if local_vars and tok_l in local_vars:
-                        return local_vars[tok_l]
-                    return tok_l
-
-                return re.sub(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\b", _repl, s_expr)
+            _tx_iface_dim = _bind_iface_spec_tx(variant.target.iface_result_dims)
 
             def _split_top_colon(ds: str) -> tuple[str, str]:
                 pdepth = 0

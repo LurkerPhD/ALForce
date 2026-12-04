@@ -1032,6 +1032,8 @@ def _collect_interface_block(
         rdims_t = tuple(str(x) for x in raw_rdims) if isinstance(raw_rdims, (tuple, list)) else ()
         raw_rattrs = tp.get("result_attrs")
         rattrs_t = tuple(str(x) for x in raw_rattrs) if isinstance(raw_rattrs, tuple) else ()
+        raw_rlen = tp.get("return_length")
+        rlen_t = raw_rlen if isinstance(raw_rlen, int) and not isinstance(raw_rlen, bool) else 0
         entries.append(
             CollectedInterfaceProcedure(
                 scope_id=target_scope,
@@ -1054,6 +1056,8 @@ def _collect_interface_block(
                 result_dims=rdims_t,
                 result_attrs=rattrs_t,
                 is_elemental=bool(tp.get("is_elemental")),
+                return_length=rlen_t,
+                result_char_len_expr=str(tp.get("result_char_len_expr") or ""),
             )
         )
 

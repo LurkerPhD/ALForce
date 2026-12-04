@@ -8815,6 +8815,73 @@ def module_var_ref_expr(program: BoundProgram, eid: EntityID, np: object) -> Cpp
     return CppVariableRef(name=np.emitted_name, module_name=np.module_name)
 
 
+def _lower_alias_scalar_ref(
+    name: str,
+    cpp_t: CppType,
+    t_str: str,
+    base: str | CppExpression,
+    byte_off: int = 0,
+) -> CppVarDecl:
+    from src.abi.names import alias_fn_name
+
+    base_expr: CppExpression = CppVariableRef(name=base) if isinstance(base, str) else base
+    args: list[CppExpression] = [base_expr]
+    if byte_off != 0:
+        args.append(CppLiteral(value=str(byte_off), lit_type="INTEGER"))
+    return CppVarDecl(
+        name=name,
+        type=CppReferenceType(pointee_type=cpp_t),
+        init_expr=CppTemplateInstantiation(
+            template_name=alias_fn_name(),
+            template_args=[t_str],
+            ctor_args=args,
+        ),
+    )
+
+
+def _lower_alias_arr_view(
+    program: BoundProgram,
+    name: str,
+    texpr: TypeExpr,
+    shape: ShapeSpec,
+    base: str | CppExpression,
+    byte_off: int,
+    int_width: int,
+    real_width: int,
+) -> CppVarDecl:
+    from src.abi.names import alias_arr_fn_name
+    from src.cpp_ir.emitter import emit_type
+    from src.lowering.bound_array import type_expr_to_cpp
+
+    elem_cpp = emit_type(type_expr_to_cpp(texpr, int_width, real_width, program=program))
+    extents: list[int] = []
+    lbs: list[int] = []
+    for dim in shape.dimensions:
+        lo_v = guarded_case_value_or_none(dim.lower_value)
+        hi_v = guarded_case_value_or_none(dim.upper_value)
+        lo = int(lo_v) if lo_v is not None else 1
+        hi = int(hi_v) if hi_v is not None else 1
+        extents.append(max(0, hi - lo + 1))
+        lbs.append(lo)
+    rank = len(extents)
+    base_expr: CppExpression = CppVariableRef(name=base) if isinstance(base, str) else base
+    args: list[CppExpression] = [base_expr]
+    if byte_off != 0:
+        args.append(CppLiteral(value=str(byte_off), lit_type="INTEGER"))
+    args.append(CppInitializerList(elements=[CppLiteral(value=str(e), lit_type="INTEGER") for e in extents]))
+    if any(lb != 1 for lb in lbs):
+        args.append(CppInitializerList(elements=[CppLiteral(value=str(lb), lit_type="INTEGER") for lb in lbs]))
+    return CppVarDecl(
+        name=name,
+        type=CppNamedType(name="auto"),
+        init_expr=CppTemplateInstantiation(
+            template_name=alias_arr_fn_name(),
+            template_args=[elem_cpp, str(rank)],
+            ctor_args=args,
+        ),
+    )
+
+
 def _lower_uncond_scalar_ref(
     name: str,
     cpp_t: CppType,
@@ -8991,7 +9058,7 @@ def lower_scope_storage_bindings(
                             )
                         )
                     )
-                    for al_obj, a_off, h_name, h_off, h_is_arr in aliases:
+                    for al_obj, a_off, h_name, h_off, _h_is_arr in aliases:
                         emitted.add(al_obj.entity)
                         aname = program.single_name_for(al_obj.entity).emitted_name
                         texpr = guarded_case_value(al_obj.type, splan.guard, arena)
@@ -8999,31 +9066,15 @@ def lower_scope_storage_bindings(
                         shape = shape_v if shape_v is not None else NoShape()
                         cpp_t = type_expr_to_cpp(texpr, int_width, real_width, program=program)
                         t_str = emit_type(cpp_t)
-                        host_ptr_e: CppExpression = (
-                            CppMethodCall(target=CppVariableRef(name=h_name), method="data", args=[])
-                            if h_is_arr
-                            else CppUnaryOp(op="&", operand=CppVariableRef(name=h_name))
-                        )
                         delta = a_off - h_off
-                        if delta == 0:
-                            addr_e: CppExpression = host_ptr_e
-                        else:
-                            addr_e = CppBinaryOp(
-                                left=CppReinterpretCast(
-                                    target_type="char*",
-                                    inner=host_ptr_e,
-                                ),
-                                op=" + ",
-                                right=CppLiteral(value=str(delta), lit_type="INTEGER"),
-                            )
                         if isinstance(shape, ShapeSpec):
                             stmts.append(
-                                _lower_uncond_arr_view(
-                                    program, al_obj, aname, texpr, shape, addr_e, int_width, real_width
+                                _lower_alias_arr_view(
+                                    program, aname, texpr, shape, h_name, delta, int_width, real_width
                                 )
                             )
                         else:
-                            stmts.append(_lower_uncond_scalar_ref(aname, cpp_t, t_str, addr_e))
+                            stmts.append(_lower_alias_scalar_ref(aname, cpp_t, t_str, h_name, delta))
                     continue
 
             for mem in splan.members:
@@ -9192,17 +9243,18 @@ def lower_scope_storage_bindings(
                         )
                     else:
                         if moff == 0 and offset0_primary is None:
-                            sc_addr: CppExpression = buf_base_expr
+                            eq_base_expr: CppExpression = buf_base_expr
+                            eq_off = 0
                             offset0_primary = mname
                         elif moff == 0 and offset0_primary is not None:
-                            sc_addr = CppUnaryOp(op="&", operand=CppVariableRef(name=offset0_primary))
+                            eq_base_expr = CppVariableRef(name=offset0_primary)
+                            eq_off = 0
                         else:
-                            sc_addr = CppBinaryOp(
-                                left=CppReinterpretCast(target_type="char*", inner=buf_base_expr),
-                                op=" + ",
-                                right=CppLiteral(value=str(moff), lit_type="INTEGER"),
-                            )
-                        stmts.append(_lower_uncond_scalar_ref(mname, cpp_t_eq, t_str_eq, sc_addr))
+                            eq_base_expr = buf_base_expr
+                            eq_off = moff
+                        stmts.append(
+                            _lower_alias_scalar_ref(mname, cpp_t_eq, t_str_eq, eq_base_expr, eq_off)
+                        )
                 else:
                     stmts.append(
                         lower_storage_member_binding(

@@ -917,3 +917,13 @@ def do_add_fn_name() -> str:
 def ext_fn_name() -> str:
     """Return the C++ helper clamping dynamic array bounds to [0, INT32_MAX]."""
     return "f2c::clamp_ext"
+
+
+def alias_fn_name() -> str:
+    """Return the C++ helper reinterpreting storage-associated memory as T&."""
+    return "f2c::alias"
+
+
+def alias_arr_fn_name() -> str:
+    """Return the C++ helper reinterpreting storage-associated memory as f2c::array<T, R>."""
+    return "f2c::alias_arr"

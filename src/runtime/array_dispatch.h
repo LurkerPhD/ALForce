@@ -118,4 +118,26 @@ static_assert(std::is_same_v<array<double, 3, ext<6, 48, 4, 1, 1, 1>, own>,
 static_assert(sizeof(array<double, 2>) == sizeof(arr<double, 2>),
               "f2c::array must not add storage");
 
+// Reinterpret a storage-associated base as a rank-R array<T, R> view at optional byte_off.
+template<typename T, int R, typename Base>
+inline array<T, R> alias_arr(Base&& base, std::array<int, R> dims) noexcept {
+    return array<T, R>(reinterpret_cast<T*>(detail::alias_ptr_impl(base, 0)), dims);
+}
+
+template<typename T, int R, typename Base>
+inline array<T, R> alias_arr(Base&& base, std::array<int, R> dims, std::array<int, R> lbs) noexcept {
+    return array<T, R>(reinterpret_cast<T*>(detail::alias_ptr_impl(base, 0)), dims, lbs);
+}
+
+template<typename T, int R, typename Base>
+inline array<T, R> alias_arr(Base&& base, std::ptrdiff_t byte_off, std::array<int, R> dims) noexcept {
+    return array<T, R>(reinterpret_cast<T*>(detail::alias_ptr_impl(base, 0) + byte_off), dims);
+}
+
+template<typename T, int R, typename Base>
+inline array<T, R> alias_arr(Base&& base, std::ptrdiff_t byte_off, std::array<int, R> dims,
+                             std::array<int, R> lbs) noexcept {
+    return array<T, R>(reinterpret_cast<T*>(detail::alias_ptr_impl(base, 0) + byte_off), dims, lbs);
+}
+
 }  // namespace f2c

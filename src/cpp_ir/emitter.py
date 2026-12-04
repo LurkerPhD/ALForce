@@ -15,7 +15,7 @@ from src.cpp_ir.cpp_types import (
     CppFundamentalType,
     CppNamedType,
     CppPointerType,
-    CppTemplateType, KIND_CLASS_DESC, KIND_POLY, KIND_SCALAR_PTR,
+    CppTemplateType, KIND_CLASS_DESC, KIND_COMMON_REF, KIND_POLY, KIND_SCALAR_PTR,
     CppStringType, is_void_cpp_type,
     is_auto_cpp_type,
     is_scalar_descriptor_type,
@@ -2110,8 +2110,7 @@ def _emit_function(func: CppFunction, lines: List[str], indent: int) -> None:
     # dereference block: array-parameter views may reference COMMON variables
     # in their extents, so the COMMON bindings must already be in scope.
     if func.early_decls:
-        for s in func.early_decls:
-            _emit_statement(s, lines, i)
+        _emit_stmt_seq(func.early_decls, lines, i)
         lines.append("")
 
     # Void* dereference block — the ABI entry: restore typed references
@@ -2132,12 +2131,59 @@ def _emit_function(func: CppFunction, lines: List[str], indent: int) -> None:
         and body_stmts[-2].value_expr is None
     ):
         body_stmts = body_stmts[:-1]
-    for s in body_stmts:
-        _emit_statement(s, lines, i)
+    _emit_stmt_seq(body_stmts, lines, i)
 
     _emit_trailing_return(func, lines, i)
 
     lines.append("    " * indent + "}")
+
+
+def _emit_stmt_seq(stmts: List[CppStatement], lines: List[str], indent: int) -> None:
+    """Emit a statement list, grouping consecutive plain ``common_ref<T>`` declarations."""
+    idx = 0
+    pad = "    " * indent
+    while idx < len(stmts):
+        s = stmts[idx]
+        cref_type = _groupable_common_ref_type(s)
+        if cref_type is None:
+            _emit_statement(s, lines, indent)
+            idx += 1
+            continue
+        run_end = idx + 1
+        while (
+            run_end < len(stmts)
+            and run_end - idx < 8
+            and _groupable_common_ref_type(stmts[run_end]) == cref_type
+        ):
+            run_end += 1
+        if run_end - idx == 1:
+            _emit_statement(s, lines, indent)
+        else:
+            names = [
+                d.name
+                for k in range(idx, run_end)
+                for d in (stmts[k],)
+                if isinstance(d, CppVarDecl)
+            ]
+            lines.append(f"{pad}{cref_type} {', '.join(names)};")
+        idx = run_end
+
+
+def _groupable_common_ref_type(stmt: CppStatement) -> Optional[str]:
+    """Return rendered ``f2c::common_ref<T>`` type when *stmt* is a plain decl."""
+    if (
+        isinstance(stmt, CppVarDecl)
+        and isinstance(stmt.type, CppTemplateType)
+        and stmt.type.kind == KIND_COMMON_REF
+        and stmt.init_expr is None
+        and not stmt.is_static
+        and not stmt.is_const
+        and not stmt.alignas
+        and not stmt.comment
+        and not stmt.lead_comment
+    ):
+        return stmt.type.name
+    return None
 
 
 def _emit_constructor_body(func: CppFunction, lines: List[str],

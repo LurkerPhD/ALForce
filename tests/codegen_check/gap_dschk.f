@@ -1,6 +1,6 @@
 C CODEGEN_CHECK
-C CHECK: NOT (&count)
-C CHECK: HAS (&count_)
+C CHECK: NOT (count)
+C CHECK: HAS (count_)
 C
 C gap_dschk — EQUIVALENCE of a COMMON member named COUNT (intrinsic-name
 C collision) emits a reference to an undeclared identifier

@@ -1,0 +1,101 @@
+"""Unit tests for P1 readability refactorings (COMMON grouping, f2c::alias, etc.)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from src.passes.infrastructure import PassContext
+from src.passes.pipeline_def import create_full_pipeline
+from src.steps.step2_preproc import _build_preproc_file_record
+from src.steps.step3_parse import _parse_file_worker
+
+
+def _transpile_src(tmp_path: Path, name: str, source: str) -> str:
+    stem = Path(name).stem
+    f_path = tmp_path / name
+    f_path.write_text(source, encoding="utf-8")
+    pre = _build_preproc_file_record(
+        {"id": stem, "path": str(f_path), "flags": {}},
+        [str(tmp_path)],
+        "gfortran",
+    )
+    parsed = _parse_file_worker(pre)
+    assert parsed["status"] == "ok", parsed.get("errors")
+    ctx = PassContext.from_config({
+        "int_width": 4,
+        "real_width": 8,
+        "name_suffix": "_",
+        "fortran_compiler": "gfortran",
+        "saveall": True,
+    })
+    ctx.output_dir = str(tmp_path / "out")
+    res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
+    assert res.ok, [(d.code, d.message) for d in res.diagnostics.errors()]
+    em = ctx._emitted.get(str(f_path), {}) if ctx._emitted else {}
+    return em.get("cpp", "")
+
+
+def test_p1_1_grouped_common_ref_decls_and_aliases(tmp_path: Path) -> None:
+    """Consecutive same-type common_ref decls are grouped; COMMON aliases use f2c::alias/alias_arr."""
+    cpp = _transpile_src(
+        tmp_path,
+        "p1_common_group.f90",
+        """\
+subroutine sub()
+  common /blk/ a, b, c, d, x, y
+  integer :: a, b, c, d
+  real :: x, y
+  integer :: eq1, eq2
+  equivalence (a, eq1), (b, eq2)
+  a = 1
+  b = 2
+  eq1 = eq1 + eq2
+  x = 1.0
+  y = 2.0
+end subroutine sub
+""",
+    )
+    assert "f2c::common_ref<f2c_i4> a, b, c, d;" in cpp
+    assert "f2c::common_ref<f2c_r8> x, y;" in cpp
+    assert "F2C_COMMON(blk), a, b, c, d, x, y;" in cpp
+
+
+def test_p1_1_common_scalar_and_array_alias_helpers(tmp_path: Path) -> None:
+    """EQUIVALENCE-in-COMMON scalar and array aliases emit f2c::alias and f2c::alias_arr."""
+    cpp = _transpile_src(
+        tmp_path,
+        "p1_common_alias.f90",
+        """\
+subroutine sub()
+  common /zzzzzz/ z(10)
+  real :: z
+  integer :: iz(10), k
+  equivalence (z(1), iz(1)), (z(3), k)
+  iz(1) = 42
+  k = 7
+end subroutine sub
+""",
+    )
+    assert "f2c::alias_arr<f2c_i4, 1>(z, {10})" in cpp
+    assert "f2c::alias<f2c_i4>(z, 16)" in cpp
+
+
+def test_p1_1_equivalence_scalar_alias_uses_f2c_alias(tmp_path: Path) -> None:
+    """Procedure-local EQUIVALENCE scalar members use f2c::alias instead of raw reinterpret_cast."""
+    cpp = _transpile_src(
+        tmp_path,
+        "p1_equiv_alias.f90",
+        """\
+subroutine sub()
+  integer :: i1, i2
+  real :: r2
+  equivalence (i1, i2, r2)
+  i1 = 1
+  i2 = 2
+  r2 = 3.0
+end subroutine sub
+""",
+    )
+    assert "f2c_i4& i1 = f2c::alias<f2c_i4>(_f2c_equiv_sub_i1);" in cpp
+    assert "f2c_i4& i2 = f2c::alias<f2c_i4>(i1);" in cpp
+    assert "f2c_r8& r2 = f2c::alias<f2c_r8>(i1);" in cpp

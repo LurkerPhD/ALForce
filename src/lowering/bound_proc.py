@@ -100,19 +100,9 @@ def _array_dimensions(
                 else:
                     extent = CppStaticCast(target_type='int', inner=upper)
             else:
-                extent = CppFunctionCall(
-                    name='std::max<long long>',
-                    args=[
-                        CppLiteral(value='0LL'),
-                        CppFunctionCall(
-                            name='std::min<long long>',
-                            args=[
-                                CppLiteral(value='2147483647LL'),
-                                CppStaticCast(target_type='long long', inner=upper),
-                            ],
-                        ),
-                    ],
-                )
+                from src.abi.names import ext_fn_name
+
+                extent = CppFunctionCall(name=ext_fn_name(), args=[upper], is_intrinsic=True)
         elif isinstance(upper, CppLiteral) and isinstance(lower, CppLiteral):
             extent = CppLiteral(value=str(min(2147483647, max(0, int(upper.value) - int(lower.value) + 1))))
         elif for_dummy_view:
@@ -122,26 +112,12 @@ def _array_dimensions(
                 right=CppLiteral(value='1'),
             )
         else:
-            raw_extent = CppBinaryOp(
-                left=CppBinaryOp(
-                    left=CppStaticCast(target_type='long long', inner=upper),
-                    op=' - ',
-                    right=CppStaticCast(target_type='long long', inner=lower),
-                ),
-                op=' + ',
-                right=CppLiteral(value='1LL'),
-            )
-            extent = CppFunctionCall(
-                name='std::max<long long>',
-                args=[
-                    CppLiteral(value='0LL'),
-                    CppFunctionCall(
-                        name='std::min<long long>',
-                        args=[CppLiteral(value='2147483647LL'), raw_extent],
-                    ),
-                ],
-            )
-        if for_dummy_view and isinstance(extent, CppLiteral) and extent.value.isdigit():
+            from src.abi.names import ext_fn_name
+
+            extent = CppFunctionCall(name=ext_fn_name(), args=[lower, upper], is_intrinsic=True)
+        if isinstance(extent, CppFunctionCall) and extent.name.endswith("::clamp_ext"):
+            extents.append(extent)
+        elif for_dummy_view and isinstance(extent, CppLiteral) and extent.value.isdigit():
             extents.append(extent)
         elif for_dummy_view and isinstance(extent, (CppVariableRef, CppStaticCast)):
             extents.append(extent)

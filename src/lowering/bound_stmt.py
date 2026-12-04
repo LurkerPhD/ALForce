@@ -14,6 +14,7 @@ from src.abi.names import (
     default_logical_type_name,
     do_add_fn_name,
     do_trip_fn_name,
+    ext_fn_name,
     make_char_out_slot_fn_name,
     module_namespace_name,
     raw_byte_buffer_type_name,
@@ -1335,6 +1336,10 @@ def _lower_declaration(
                                     ).render()
                                 else:
                                     lo_s = "1"
+                                lo_is_one = (
+                                    (bool(dim.lower_value.cases) and int(guarded_case_value(dim.lower_value)) == 1)
+                                    or (not dim.lower_value.cases and not isinstance(dim.lower_expression, BoundExpression))
+                                )
                                 if dim.lower_value.cases and dim.upper_value.cases:
                                     hi_v = int(guarded_case_value(dim.upper_value))
                                     ext_s = str(min(2147483647, max(0, hi_v - int(lo_s) + 1)))
@@ -1354,8 +1359,9 @@ def _lower_declaration(
                                     else:
                                         hi_s = "0"
                                     ext_s = (
-                                        f"static_cast<int>(std::max<long long>(0LL, std::min<long long>(2147483647LL, "
-                                        f"static_cast<long long>({hi_s}) - static_cast<long long>({lo_s}) + 1LL)))"
+                                        f"{ext_fn_name()}({hi_s})"
+                                        if lo_is_one
+                                        else f"{ext_fn_name()}({lo_s}, {hi_s})"
                                     )
                                 dyn_exts.append(ext_s)
                                 dyn_lbs.append(lo_s)

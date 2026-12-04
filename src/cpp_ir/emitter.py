@@ -2123,7 +2123,16 @@ def _emit_function(func: CppFunction, lines: List[str], indent: int) -> None:
         lines.append("")
 
     # Body
-    for s in func.body:
+    body_stmts = func.body
+    if (
+        len(body_stmts) >= 2
+        and isinstance(body_stmts[-1], CppReturn)
+        and body_stmts[-1].value_expr is None
+        and isinstance(body_stmts[-2], CppReturn)
+        and body_stmts[-2].value_expr is None
+    ):
+        body_stmts = body_stmts[:-1]
+    for s in body_stmts:
         _emit_statement(s, lines, i)
 
     _emit_trailing_return(func, lines, i)

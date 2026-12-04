@@ -277,21 +277,6 @@ def _lower_bound_program_impl(
                     sym = common_abi_symbol(splan.common_block_name)
                     if sym not in proc_abi_syms:
                         tu_commons.setdefault(sym, splan.common_block_name)
-            if tu_commons:
-                global_vars.append(
-                    CppGlobalVar(
-                        preproc_directive=(
-                            "#ifndef F2C_ATTR_COMMON_BA\n"
-                            "#if defined(__GNUC__) || defined(__clang__)\n"
-                            "#define F2C_ATTR_COMMON_BA __attribute__((common))\n"
-                            "#else\n"
-                            "#define F2C_ATTR_COMMON_BA\n"
-                            "#endif\n"
-                            "#endif"
-                        ),
-                        is_extern=False,
-                    )
-                )
             for sym, bname in sorted(tu_commons.items()):
                 cb_sz = max_common_bytes.get(bname, 1)
                 tu_common_blocks.append(CppCommonBlock(name=bname, cpp_name=sym, size=cb_sz))

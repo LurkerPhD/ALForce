@@ -171,3 +171,29 @@ end program p
             subprocess.run([str(cpp_bin)], capture_output=True, text=True, check=True).stdout.split()
             == subprocess.run([str(gf_bin)], capture_output=True, text=True, check=True).stdout.split()
         )
+
+
+def test_p0_3_common_attr_moved_to_runtime_and_clamp_ext_and_dedup_return(tmp_path: Path) -> None:
+    cpp = _transpile_f90(
+        tmp_path,
+        "p0_3_all",
+        """\
+subroutine s(n)
+  integer, intent(in) :: n
+  integer :: a, b, c
+  integer :: work(n)
+  common /myblk/ x, y
+  real :: x, y
+  a = 1
+  b = 2
+  c = 3
+  work(1) = a + b + c
+  return
+end subroutine s
+""",
+    )
+    assert "F2C_COMMON_DEF_myblk_" in cpp
+    assert "#ifndef F2C_ATTR_COMMON_BA" not in cpp
+    assert "f2c::clamp_ext(n)" in cpp
+    assert "2147483647LL" not in cpp
+    assert cpp.count("return;") == 1

@@ -44,4 +44,16 @@ inline constexpr int clamp_ext(long long lo, long long hi) noexcept {
 }
 
 }  // namespace f2c
+
+#ifndef F2C_ATTR_COMMON_BA
+#if defined(__GNUC__) || defined(__clang__)
+#define F2C_ATTR_COMMON_BA __attribute__((common))
+#else
+#define F2C_ATTR_COMMON_BA
+#endif
+#endif
+
+#define F2C_COMMON_STORAGE(sym, size) \
+    extern "C" { alignas(16) F2C_ATTR_COMMON_BA char sym[size]; }
+
 #endif

@@ -4734,32 +4734,17 @@ def lower_bound_user_func_call(
             extents: list[CppExpression] = []
             lower_bounds: list[CppExpression] = []
             for ds in variant.target.iface_result_dims:
+                from src.abi.names import ext_fn_name
+
                 lo_s, hi_s = _split_top_colon(ds)
                 lo: CppExpression = CppLiteral(value=_tx_iface_dim(lo_s))
                 hi: CppExpression = CppLiteral(value=_tx_iface_dim(hi_s))
                 lower_bounds.append(CppStaticCast(target_type="int", inner=lo))
-                extent_raw_if = CppBinaryOp(
-                    left=CppBinaryOp(
-                        left=CppStaticCast(target_type="long long", inner=hi),
-                        op=" - ",
-                        right=CppStaticCast(target_type="long long", inner=lo),
-                    ),
-                    op=" + ",
-                    right=CppLiteral(value="1LL"),
-                )
                 extents.append(
-                    CppStaticCast(
-                        target_type="int",
-                        inner=CppFunctionCall(
-                            name="std::max<long long>",
-                            args=[
-                                CppLiteral(value="0LL"),
-                                CppFunctionCall(
-                                    name="std::min<long long>",
-                                    args=[CppLiteral(value="2147483647LL"), extent_raw_if],
-                                ),
-                            ],
-                        ),
+                    CppFunctionCall(
+                        name=ext_fn_name(),
+                        args=[hi] if lo_s.strip() == "1" else [lo, hi],
+                        is_intrinsic=True,
                     )
                 )
             extent_array = CppTemplateInstantiation(
@@ -4842,28 +4827,13 @@ def lower_bound_user_func_call(
                         )
                     )
                 else:
-                    extent_raw = CppBinaryOp(
-                        left=CppBinaryOp(
-                            left=CppStaticCast(target_type="long long", inner=hi),
-                            op=" - ",
-                            right=CppStaticCast(target_type="long long", inner=lo),
-                        ),
-                        op=" + ",
-                        right=CppLiteral(value="1LL"),
-                    )
+                    from src.abi.names import ext_fn_name
+
                     extents.append(
-                        CppStaticCast(
-                            target_type="int",
-                            inner=CppFunctionCall(
-                                name="std::max<long long>",
-                                args=[
-                                    CppLiteral(value="0LL"),
-                                    CppFunctionCall(
-                                        name="std::min<long long>",
-                                        args=[CppLiteral(value="2147483647LL"), extent_raw],
-                                    ),
-                                ],
-                            ),
+                        CppFunctionCall(
+                            name=ext_fn_name(),
+                            args=[hi] if isinstance(lo, CppLiteral) and lo.value == "1" else [lo, hi],
+                            is_intrinsic=True,
                         )
                     )
             extent_array = CppTemplateInstantiation(template_name="std::array", template_args=["int", str(rank)],

@@ -927,3 +927,13 @@ def alias_fn_name() -> str:
 def alias_arr_fn_name() -> str:
     """Return the C++ helper reinterpreting storage-associated memory as f2c::array<T, R>."""
     return "f2c::alias_arr"
+
+
+def call_char_ret_fn_name() -> str:
+    """Return the C++ helper invoking CHARACTER-buffer-returning Fortran ABI functions."""
+    return "f2c::call_char_ret"
+
+
+def call_arr_ret_fn_name() -> str:
+    """Return the C++ helper invoking ARRAY-buffer-returning Fortran ABI functions."""
+    return "f2c::call_arr_ret"

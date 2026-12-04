@@ -4730,6 +4730,31 @@ def lower_bound_user_func_call(
             buffer_init = CppFunctionCall(name=retbuf_name(), args=[len_expr])
         else:
             raise ValueError("character function result has no sealed explicit length")
+        if not before and not after and isinstance(invocation, CppF2CAbiCall):
+            from src.abi.names import call_char_ret_fn_name
+            from src.abi.target import DEFAULT_TARGET as _ABI_T_char
+
+            fn_sym = invocation.symbol or _ABI_T_char.call_symbol(invocation.name, invocation.mod_name)
+            if not is_iface_char_len and not isinstance(char_length, SpecificationCharacterLength):
+                if (
+                    isinstance(length, CppLiteral)
+                    and str(length.value).isdigit()
+                    and int(str(length.value)) > 0
+                ):
+                    return CppTemplateInstantiation(
+                        template_name=call_char_ret_fn_name(),
+                        template_args=[str(length.value)],
+                        ctor_args=[CppLiteral(value=fn_sym, lit_type="OTHER"), *invocation.args],
+                    )
+            else:
+                return CppFunctionCall(
+                    name=call_char_ret_fn_name(),
+                    args=[
+                        CppStaticCast(target_type=f2c_len_type_name(), inner=len_expr),
+                        CppLiteral(value=fn_sym, lit_type="OTHER"),
+                        *invocation.args,
+                    ],
+                )
         if is_iface_char_len or isinstance(char_length, SpecificationCharacterLength):
             from src.abi.mangle import safe_ident
             if isinstance(variant.target, BoundProcedureTarget):
@@ -4891,23 +4916,45 @@ def lower_bound_user_func_call(
         else:
             element_type = emit_type(_cpp_type(selected_result_type, int_width, real_width, program=program))
         buffer_type = arr_type_name(element_type, rank)
-        buffer = "_f2c_call_result"
-        before.append(CppVarDecl(name=buffer, type=CppNamedType(name=buffer_type),
-                                 init_expr=CppFunctionCall(name=buffer_type, args=[extent_array])))
-        from src.abi.names import result_slot_name
-
         all_one_lbs = all(
             isinstance(lb_e, CppStaticCast) and isinstance(lb_e.inner, CppLiteral) and lb_e.inner.value == "1"
             for lb_e in lower_bounds
         )
-        rs_args: list[CppExpression] = [CppVariableRef(name=buffer)]
-        if not all_one_lbs:
-            rs_args.append(CppInitializerList(elements=lower_bounds))
-        result_slot = CppFunctionCall(name=result_slot_name(element_type, rank), args=rs_args)
-        invocation.args.insert(0, CppMethodCall(target=result_slot, method="abi_arg"))
-        arr_call_expr = CppIifeExpr(stmts=[*before, CppExprStmt(expr_obj=invocation), *after,
-                                  CppReturn(value_expr=CppVariableRef(name=buffer))],
-                           return_type=CppNamedType(name=buffer_type))
+        if (
+            not before
+            and not after
+            and not is_spec_char_array_res
+            and isinstance(invocation, CppF2CAbiCall)
+            and all_one_lbs
+        ):
+            from src.abi.names import call_arr_ret_fn_name
+            from src.abi.target import DEFAULT_TARGET as _ABI_T_arr
+
+            fn_sym = invocation.symbol or _ABI_T_arr.call_symbol(invocation.name, invocation.mod_name)
+            dims_arg: CppExpression = (
+                CppInitializerList(elements=list(extent_array.ctor_args))
+                if isinstance(extent_array, CppTemplateInstantiation) and extent_array.template_name == "std::array"
+                else extent_array
+            )
+            arr_call_expr: CppExpression = CppTemplateInstantiation(
+                template_name=call_arr_ret_fn_name(),
+                template_args=[element_type, str(rank)],
+                ctor_args=[dims_arg, CppLiteral(value=fn_sym, lit_type="OTHER"), *invocation.args],
+            )
+        else:
+            buffer = "_f2c_call_result"
+            before.append(CppVarDecl(name=buffer, type=CppNamedType(name=buffer_type),
+                                     init_expr=CppFunctionCall(name=buffer_type, args=[extent_array])))
+            from src.abi.names import result_slot_name
+
+            rs_args: list[CppExpression] = [CppVariableRef(name=buffer)]
+            if not all_one_lbs:
+                rs_args.append(CppInitializerList(elements=lower_bounds))
+            result_slot = CppFunctionCall(name=result_slot_name(element_type, rank), args=rs_args)
+            invocation.args.insert(0, CppMethodCall(target=result_slot, method="abi_arg"))
+            arr_call_expr = CppIifeExpr(stmts=[*before, CppExprStmt(expr_obj=invocation), *after,
+                                      CppReturn(value_expr=CppVariableRef(name=buffer))],
+                               return_type=CppNamedType(name=buffer_type))
         from src.lowering.bound_final import capture_finalizable_result_temp
         return capture_finalizable_result_temp(
             program, arr_call_expr, selected_result_type, rank,

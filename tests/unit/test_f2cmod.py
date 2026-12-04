@@ -712,8 +712,8 @@ end program app_char
         assert res.returncode == 0, res.stderr + res.stdout
 
     app_cpp = (out_app / "app_char.cpp").read_text(encoding="utf-8")
-    assert "f2c::fstring<8>" in app_cpp
-    assert "_f2c_retbuf_" in app_cpp
+    assert "f2c::call_char_ret<8>(" in app_cpp
+    assert "f2c::call_char_ret(" in app_cpp
 
     gxx = shutil.which("g++")
     gfortran = shutil.which("gfortran")

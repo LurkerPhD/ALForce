@@ -7,12 +7,14 @@ default-width facts (audit 3.9 — drift prevention): a future ``-i2``/``-r16``
 change must update both, and this test fails loudly if they disagree.
 """
 
+import pytest
+
 from src.kind_defaults import (
     KIND_CHARACTER, KIND_DEFAULT_INT, KIND_SINGLE_REAL, KIND_DOUBLE,
     KIND_DEFAULT, kind_of_literal,
     INT_KIND_4_MAX_RANGE, INT_KIND_8_MAX_RANGE,
     REAL_KIND_4_MAX_PREC, REAL_KIND_8_MAX_PREC,
-    KIND_TO_BYTE_SIZE,
+    KIND_TO_BYTE_SIZE, select_char_kind, select_kind_from_precision,
 )
 from src.type_mapping import _SIZE_MAP
 
@@ -99,3 +101,31 @@ def test_type_mapping_reads_the_sentinel_as_the_flag_default():
         # And an explicit kind is NOT dragged along by the flags.
         explicit = FortranType.from_decl("REAL", 4, 0)
         assert fortran_to_cpp_type(explicit, flags).name == "f2c_r4"
+
+
+@pytest.mark.parametrize(("requested_range", "expected"), [
+    (2, 1), (3, 2), (4, 2), (5, 4), (9, 4), (10, 8), (18, 8), (19, 8),
+])
+def test_integer_kind_selects_the_narrowest_supported_range(requested_range, expected):
+    assert select_kind_from_precision("selected_int_kind", requested_range) == expected
+
+
+@pytest.mark.parametrize(("precision", "exponent_range", "expected"), [
+    (6, None, 4), (7, None, 8), (6, 37, 4), (6, 38, 8), (15, 307, 8), (16, 308, 8),
+])
+def test_real_kind_considers_precision_and_range(precision, exponent_range, expected):
+    assert select_kind_from_precision("selected_real_kind", precision, exponent_range) == expected
+
+
+def test_precision_selection_defers_unknown_inquiry():
+    assert select_kind_from_precision("kind", 4) is None
+
+
+@pytest.mark.parametrize(("request_text", "expected"), [
+    ("DEFAULT", 1), ("'ascii   '", 1), (' "iso_10646" ', 4),
+    ("unknown", -1), ("'ASCII\"", -1), ("x", -1), ("''", None), (None, None),
+])
+def test_character_kind_normalizes_literals_and_distinguishes_empty_from_unrecognized(
+    request_text, expected,
+):
+    assert select_char_kind(request_text) == expected

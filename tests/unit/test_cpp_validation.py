@@ -10,9 +10,12 @@ from src.cpp_ir.nodes import (
     CppTranslationUnit, CppExternBlock, CppFunction, CppCompound,
     CppVarDecl, CppGoto, CppLabel, CppFor, CppIf, CppSwitch, CppCase,
     CppWhile,
-    CppParam, CppGlobalVar,
+    CppParam, CppGlobalVar, CppLambda, CppForallStmt, CppWhereStmt,
+    CppPreprocessorArm, CppPreprocessorChoice, CppPreprocessorFunctionArm,
+    CppPreprocessorParamArm,
 )
 from src.cpp_ir.cpp_types import CppFundamentalType
+from src.diagnostics import SourceLocation
 from src.cpp_ir.validation import (
     validate_translation_unit, _validate_labels, _validate_types,
     _validate_stmt_types, _validate_function_names,
@@ -202,3 +205,99 @@ class TestLabelTraversalCoversEveryContainer:
         stmt = CppWhile(body=[CppGoto(label=7), CppLabel(label=7)])
         assert "V001" not in validate_translation_unit(
             _tu(_func(body=[stmt]))) and True
+
+
+def test_guarded_function_checks_only_present_type_alternatives():
+    return_choice = CppParam(guard_arms=[
+        CppPreprocessorParamArm(directive="#if ENABLED", param=CppParam(type=None)),
+        CppPreprocessorParamArm(directive="#else"),
+    ])
+    present = CppFunction(name="work", guarded_return_type=return_choice)
+    choices = CppFunction(name="work", guard_arms=[
+        CppPreprocessorFunctionArm(directive="#if PRODUCTION", function=present),
+        CppPreprocessorFunctionArm(directive="#else"),
+    ])
+
+    (error,) = validate_translation_unit(_tu(choices))
+    assert error.code == "V003"
+    assert "Function work" in error.message
+    assert error.location == SourceLocation(file="t.f")
+
+
+def test_constructor_names_use_raw_symbols_even_with_a_module():
+    constructor = CppFunction(name="initialize", is_constructor=True, module_name="mod")
+    ordinary = CppFunction(name="initialize")
+
+    (error,) = validate_translation_unit(_tu(constructor, ordinary))
+    assert error.code == "V005"
+    assert error.message == "Duplicate function name: initialize"
+
+
+def test_distinct_modules_may_define_the_same_local_name():
+    left = CppFunction(name="evaluate", module_name="left")
+    right = CppFunction(name="evaluate", module_name="right")
+    assert validate_translation_unit(_tu(left, right)) == []
+
+    duplicate = CppFunction(name="evaluate", module_name="LEFT")
+    (error,) = validate_translation_unit(_tu(left, duplicate))
+    assert error.code == "V005"
+
+
+def test_programs_with_different_names_still_share_one_entry_symbol():
+    first = CppFunction(name="first", is_program=True)
+    second = CppFunction(name="second", is_program=True)
+    (error,) = validate_translation_unit(_tu(first, second))
+    assert error.code == "V005"
+    assert error.message == "Duplicate function name: MAIN__"
+
+
+def test_bind_c_definition_uses_its_explicit_symbol():
+    bind_c = CppFunction(name="callback", is_bind_c=True)
+    fortran = CppFunction(name="callback_")
+    assert validate_translation_unit(_tu(bind_c, fortran)) == []
+
+    duplicate = CppFunction(name="callback", is_bind_c=True)
+    (error,) = validate_translation_unit(_tu(bind_c, duplicate))
+    assert error.code == "V005"
+    assert error.message == "Duplicate function name: callback"
+
+
+def test_recursive_lambda_declaration_and_assignment_pair_in_the_same_scope():
+    declaration = CppLambda(name="child", is_recursive=True, declare_only=True)
+    definition = CppLambda(name="child", is_recursive=True)
+    assert validate_translation_unit(_tu(_func(body=[declaration, definition]))) == []
+
+
+def test_recursive_lambda_reports_missing_assignment_and_missing_declaration_at_their_sites():
+    declared_at = SourceLocation("t.f", 2, 4)
+    assigned_at = SourceLocation("t.f", 7, 3)
+    declaration = CppLambda(name="child", is_recursive=True, declare_only=True)
+    declaration.source_loc = declared_at
+    definition = CppLambda(name="child", is_recursive=True)
+    definition.source_loc = assigned_at
+    body = [declaration, CppCompound(stmts=[definition])]
+
+    assert [(error.code, error.message, error.location)
+            for error in validate_translation_unit(_tu(_func(body=body)))] == [
+        ("V006", "recursive procedure child is assigned without its declaration", assigned_at),
+        ("V006", "recursive procedure child is declared but never assigned", declared_at),
+    ]
+
+
+@pytest.mark.parametrize("wrap", [
+    lambda body: CppWhereStmt(body=body),
+    lambda body: CppForallStmt(body=body),
+    lambda body: CppLambda(body=body),
+    lambda body: CppPreprocessorChoice(arms=[
+        CppPreprocessorArm(directive="#if ENABLED"),
+        CppPreprocessorArm(directive="#else", body=body),
+    ]),
+], ids=["where", "forall", "lambda", "preprocessor"])
+def test_label_validation_visits_additional_statement_bodies(wrap):
+    site = SourceLocation("t.f", 3, 5)
+    jump = CppGoto(label=23)
+    jump.source_loc = site
+    stmt = wrap([jump])
+    (error,) = validate_translation_unit(_tu(_func(body=[stmt])))
+    assert error.code == "V001"
+    assert error.location == site

@@ -83,6 +83,23 @@ class TestDiagnosticNotes:
         d.add_note("see below")
         assert "note[N1]: see below" in str(d)
 
+    def test_render_keeps_the_hint_attached_to_the_secondary_location(self):
+        diagnostic = Diagnostic.error(
+            "E1", "invalid reference", SourceLocation("main.f", 7, 4),
+            hint="check the reference",
+        )
+        diagnostic.notes.append(Diagnostic.note(
+            "N1", "declared here", SourceLocation("defs.f", 2, 1),
+            hint="check the declaration",
+        ))
+
+        assert str(diagnostic).splitlines() == [
+            "main.f:7:4: error[E1]: invalid reference",
+            "  hint: check the reference",
+            "defs.f:2:1: note[N1]: declared here",
+            "  hint: check the declaration",
+        ]
+
 
 # ── Implicit entities and parser diagnostics carry source lines ──
 

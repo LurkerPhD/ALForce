@@ -10,6 +10,8 @@ fields, and auxiliary dataclasses (CppCase, CppElsewhere, CppForallIndex)
 are all rebuilt as typed objects, not plain dicts.
 """
 
+from dataclasses import dataclass
+
 import pytest
 
 from src.cpp_ir.nodes import (
@@ -72,6 +74,33 @@ class TestAutoConversion:
 def _roundtrip(node):
     """Round-trip a CppStatement through to_dict/from_dict."""
     return CppStatement.from_dict(node.to_dict())
+
+
+def test_statement_serializer_recurses_through_mapping_payloads():
+    @dataclass
+    class MappedStatement(CppStatement):
+        payload: dict
+
+    class LocationReference:
+        def to_dict(self):
+            return {"file": "unit.f90", "line": 4}
+
+    statement = MappedStatement(payload={
+        "optimized": [CppContinue()], "site": LocationReference(), "fallback": None,
+    })
+    assert statement.to_dict() == {
+        "__type__": "MappedStatement",
+        "payload": {
+            "optimized": [{"__type__": "CppContinue"}],
+            "site": {"file": "unit.f90", "line": 4},
+            "fallback": None,
+        },
+    }
+
+
+def test_lambda_declaration_only_requires_a_recursive_binding():
+    with pytest.raises(ValueError, match=r"CppLambda\.declare_only requires is_recursive"):
+        CppLambda(name="action", declare_only=True)
 
 
 class TestSerialization:

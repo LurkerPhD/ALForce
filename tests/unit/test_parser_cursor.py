@@ -1,6 +1,10 @@
 """Shared token cursor contracts used by the recursive parser surface."""
 
-from src.lexer.lexer import FortranLexer
+from dataclasses import replace
+
+import pytest
+
+from src.lexer.lexer import FortranLexer, TokenKind
 from src.parser.parser import FortranParser
 from src.parser.production_cursor import (
     BranchCursor,
@@ -19,7 +23,9 @@ from src.hir.source_event_builder import (
     build_source_event_file,
     token_dag_from_source_file,
 )
+from src.hir.semantic_values import SourceID
 from src.hir.source_model import SourceToken
+from src.parser.source_cursor_adapter import build_canonical_source_input
 
 
 def test_ast_only_cursor_reads_without_canonical_provenance() -> None:
@@ -210,3 +216,144 @@ def test_branch_cursor_unwinds_deep_return_chain_iteratively() -> None:
 
     assert normalized.returns is None
     assert normalized.current == cursor
+
+
+def _canonical_input(text, path):
+    dag = token_dag_from_source_file(build_source_event_file(text, path))
+    return build_canonical_source_input(dag, path, dag.normalization)
+
+
+@pytest.mark.parametrize(
+    "field,bad_value,message",
+    [
+        ("kind", "IDENTIFIER", "requires a registered TokenKind"),
+        ("value", 7, "text and path must be strings"),
+        ("col", True, "location must use integer coordinates"),
+    ],
+)
+def test_canonical_lexer_records_reject_incorrect_field_types(field, bad_value, message):
+    token = CanonicalLexicalToken(TokenKind.IDENTIFIER, "x", 1, 2, "input.f90")
+    with pytest.raises(TypeError, match=message):
+        replace(token, **{field: bad_value})
+
+
+def test_read_token_validates_source_text_for_one_slice_and_concatenated_slices():
+    source = _canonical_input("variable = 7\n", "/src/input.f90")
+    original = ProductionCursor(source).peek()
+    assert original.lexeme == "variable"
+    whole, = original.source_slices
+    first = SourceTokenSlice(whole.token, 0, 3)
+    second = SourceTokenSlice(whole.token, 3, len(whole.spelling))
+    joined = replace(original, source_slices=(first, second))
+    assert joined.value == original.value and joined.lexeme == original.lexeme
+
+    with pytest.raises(ValueError, match="canonical token requires exact source slices"):
+        replace(original, source_slices=())
+
+    for slices in ((first,), (second, first)):
+        with pytest.raises(ValueError, match="canonical source slices do not spell the lexer lexeme"):
+            replace(original, source_slices=slices)
+
+    with pytest.raises(TypeError, match="immutable slice tuple"):
+        replace(original, source_slices=[whole])
+    with pytest.raises(TypeError, match="lexeme must be a string"):
+        replace(original, lexeme=7)
+    with pytest.raises(TypeError, match="requires a SourceID"):
+        replace(original, source_id="foreign")
+    with pytest.raises(TypeError, match="requires the original lexer Token"):
+        replace(original, source_id=None)
+
+    mutable = FortranLexer("variable", free_format=True).tokenize()[0]
+    with pytest.raises(TypeError, match="requires a frozen lexical token"):
+        replace(original, token=mutable)
+    with pytest.raises(ValueError, match="AST-only token cannot carry canonical source slices"):
+        ReadToken(mutable, "variable", (whole,))
+
+
+def test_canonical_cursor_checks_the_provenance_of_even_equal_token_spellings():
+    source = _canonical_input("value = 7\n", "/src/left.f90")
+    other = _canonical_input("value = 7\n", "/src/right.f90")
+    left = ProductionCursor(source).peek()
+    right = ProductionCursor(other).peek()
+    assert left.lexeme == right.lexeme == "value"
+
+    with pytest.raises(ValueError, match="different SourceID"):
+        replace(source, items=(replace(left, source_id=SourceID(("foreign",))),))
+
+    with pytest.raises(ValueError, match="slice is not owned by this source DAG"):
+        replace(source, items=(replace(left, source_slices=right.source_slices),))
+
+    with pytest.raises(ValueError, match="outside its inherited source path"):
+        replace(source, source_items=other.source_items)
+
+
+def test_branch_cursor_cannot_advance_an_unselected_choice_or_switch_return_scope():
+    source = _canonical_input("#if A\nx=1\n#else\nx=2\n#endif\n", "/src/choice.F90")
+    branch = BranchCursor(ProductionCursor(source))
+    assert isinstance(branch.peek(), CanonicalTokenChoice)
+
+    with pytest.raises(ValueError, match="must be selected before advancing"):
+        branch.advance()
+
+    finish = ProductionCursor(source, len(source.items))
+    at_finish = BranchCursor(finish, CursorReturn(branch.current))
+    with pytest.raises(ValueError, match="must be selected before advancing"):
+        at_finish.advance()
+
+    other = ProductionCursor(AstOnlyTokenInput((), "/src/other.f90"))
+    with pytest.raises(ValueError, match="branch return points must remain source-local"):
+        BranchCursor(other, CursorReturn(finish))
+    with pytest.raises(ValueError, match="cursor return chain crosses source scopes"):
+        CursorReturn(finish, CursorReturn(other))
+
+    exhausted = BranchCursor(finish)
+    assert exhausted.advance() == (None, exhausted)
+
+
+def test_canonical_choice_keeps_source_arm_order_and_identity():
+    source = _canonical_input("#if A\nx=1\n#else\nx=2\n#endif\n", "/src/choice.F90")
+    choice = ProductionCursor(source).peek()
+    first, second = choice.alternatives
+    assert first.arm_id != second.arm_id
+    assert first.guard != second.guard
+
+    with pytest.raises(ValueError, match="choice differs from its source arms"):
+        replace(choice, alternatives=(second, first))
+
+    with pytest.raises(TypeError, match="alternative requires a registered arm identity"):
+        replace(first, arm_id="arm")
+
+    with pytest.raises(TypeError, match="alternative requires a GuardID"):
+        replace(first, guard=True)
+
+    with pytest.raises(TypeError, match="alternative requires a canonical input fragment"):
+        replace(first, input=source.items)
+
+    with pytest.raises(TypeError, match="choice alternatives must be immutable records"):
+        replace(choice, alternatives=[first, second])
+
+
+def test_canonical_choice_rejects_transplanted_arms_even_with_the_same_source_id():
+    path = "/src/choice.F90"
+    text = "#if A\nx=1\n#else\nx=2\n#endif\n"
+    source = _canonical_input(text, path)
+    original = ProductionCursor(source).peek()
+    first, second = original.alternatives
+    duplicate = _canonical_input(text, path)
+    duplicate_first = ProductionCursor(duplicate).peek().alternatives[0]
+    assert duplicate.owner is not source.owner
+    assert duplicate.source_id == source.source_id
+    assert duplicate_first.arm_id == first.arm_id
+
+    wrong_owner = replace(original, alternatives=(duplicate_first, second))
+    with pytest.raises(ValueError, match="choice arm changed its DAG owner"):
+        replace(source, items=(wrong_owner,))
+
+    wrong_fragment = replace(original, alternatives=(replace(first, input=second.input), second))
+    with pytest.raises(ValueError, match="choice arm changed its source fragment"):
+        replace(source, items=(wrong_fragment,))
+
+    foreign = _canonical_input(text, "/src/foreign.F90")
+    foreign_choice = ProductionCursor(foreign).peek()
+    with pytest.raises(ValueError, match="choice is not present in this source fragment"):
+        replace(source, items=(foreign_choice,))

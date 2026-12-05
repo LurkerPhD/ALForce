@@ -4,10 +4,14 @@ Unit tests for ``src/cpp_ir/analysis.py`` — CppIR tree analysis helpers.
 
 import pytest
 
-from src.cpp_ir.analysis import body_has_goto_to
+from src.cpp_ir.analysis import body_defines_label, body_has_goto_to, collect_cpp_var_names
+from src.cpp_ir.expressions import (
+    CppArrayRef, CppFunctionCall, CppSubstringRef, CppVariableRef, CppVoidPtrRef,
+)
 from src.cpp_ir.nodes import (
     CppCompound, CppFor, CppWhile, CppIf, CppGoto, CppLabel,
-    CppSwitch, CppCase,
+    CppSwitch, CppCase, CppReadStmt, CppWriteStmt, CppVarDecl,
+    CppPreprocessorArm, CppPreprocessorChoice,
 )
 
 
@@ -44,3 +48,41 @@ class TestBodyHasGotoTo:
 
     def test_empty(self):
         assert not body_has_goto_to([], 1)
+
+
+def test_preprocessor_arms_keep_goto_targets_and_definitions_visible():
+    tree = [CppCompound(stmts=[CppPreprocessorChoice(arms=[
+        CppPreprocessorArm(directive="#if A", body=[CppGoto(label=30)]),
+        CppPreprocessorArm(directive="#else", body=[CppLabel(label=40)]),
+    ])])]
+
+    assert body_has_goto_to(tree, 30)
+    assert not body_has_goto_to(tree, 40)
+    assert body_defines_label(tree, 40)
+    assert not body_defines_label(tree, 30)
+
+
+def test_collect_variable_names_walks_expression_operands_and_io_destinations():
+    body = [
+        CppVarDecl(name="unused_declaration"),
+        CppIf(
+            cond_obj=CppVariableRef(name="enabled"),
+            then_body=[CppReadStmt(
+                unit="input_unit",
+                items=[CppArrayRef(name="grid", indices=[CppVariableRef(name="row")])],
+            )],
+            else_body=[CppWriteStmt(
+                unit="6", internal_file="record(1)", iostat_var="error_code",
+                items=[CppFunctionCall(name="render_value", args=[
+                    CppSubstringRef(name="label"),
+                    CppVoidPtrRef(name="payload"),
+                    CppVariableRef(name=""),
+                ])],
+            )],
+        ),
+    ]
+
+    assert collect_cpp_var_names(body) == {
+        "enabled", "input_unit", "grid", "row", "record", "error_code", "label", "payload",
+    }
+    assert collect_cpp_var_names([]) == set()

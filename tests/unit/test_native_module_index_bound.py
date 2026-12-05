@@ -22,7 +22,7 @@ from src.steps.step2_preproc import _build_preproc_file_record
 from src.steps.step3_parse import _parse_file_worker
 
 
-def _decode_unit(path: Path) -> tuple[object, dict[object, str]]:
+def _parse_unit(path: Path) -> dict:
     pre = _build_preproc_file_record(
         {"id": path.stem, "path": str(path), "flags": {}},
         [str(path.parent)],
@@ -30,6 +30,11 @@ def _decode_unit(path: Path) -> tuple[object, dict[object, str]]:
     )
     parsed = _parse_file_worker(pre)
     assert parsed["status"] == "ok", parsed.get("errors")
+    return parsed
+
+
+def _decode_unit(path: Path) -> tuple[object, dict[object, str]]:
+    parsed = _parse_unit(path)
     prog = source_program_from_data(parsed["source_program"])
     paths = {sf.file_id: str(path) for sf in prog.files}
     return prog, paths
@@ -136,3 +141,120 @@ def test_small_project_sibling_module_is_discovered(tmp_path: Path) -> None:
     )
     assert len(ext_progs) == 1
     assert set(ext_paths.values()) == {str(mod_file)}
+
+
+def test_native_module_pass_rejects_success_record_without_authoritative_source():
+    ctx = PassContext()
+    payload = {
+        "files": [
+            {"status": "failed", "source_path": "bad.f90"},
+            {"status": "ok", "source_path": "missing.f90", "id": "missing"},
+        ],
+    }
+
+    result = FortranASTToHIRPass().run(ctx, payload)
+
+    assert not result.ok
+    assert result.output is payload
+    error, = result.diagnostics.errors()
+    assert error.code == "E013"
+    assert error.message == "missing.f90: parser output is missing required SourceProgram payload"
+    assert ctx.source_program is None
+    assert ctx.source_programs == []
+    assert ctx.external_module_file_ids == frozenset()
+    assert ctx.source_flag_ids_by_path == {"missing.f90": "missing"}
+
+
+def test_native_module_pass_keeps_discovering_after_unavailable_files(tmp_path, monkeypatch):
+    from src.steps import step3_parse
+
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / ".git").mkdir()
+    caller = root / "caller.f90"
+    caller.write_text(
+        "program p\n  use bad_parse\n  use empty_parse\n"
+        "  use unreadable\n  use first\n  use duplicate\nend program p\n",
+        encoding="utf-8",
+    )
+    bad_parse = root / "bad_parse.f90"
+    empty_parse = root / "empty_parse.f90"
+    unreadable = root / "unreadable.f90"
+    for candidate in (bad_parse, empty_parse, unreadable):
+        candidate.write_text(f"module {candidate.stem}\nend module\n", encoding="utf-8")
+    first = root / "first.f90"
+    first.write_text(
+        "module first\n  use support\n  use iso_fortran_env, only: int32\nend module\n"
+        "module duplicate\nend module\n",
+        encoding="utf-8",
+    )
+    support = root / "support.f90"
+    support.write_text("module support\n  integer :: payload\nend module\n", encoding="utf-8")
+    ctx = PassContext()
+    entry = _parse_unit(caller)
+    read_text = Path.read_text
+    parse_module = step3_parse.parse_file_to_source_program
+    attempts = []
+
+    def read_if_available(path, *args, **kwargs):
+        if path == unreadable:
+            raise PermissionError("cannot read module source")
+        return read_text(path, *args, **kwargs)
+
+    def parse_if_available(path, includes, compiler):
+        candidate = Path(path)
+        attempts.append(candidate)
+        if candidate == bad_parse:
+            raise ValueError("invalid native module source")
+        if candidate == empty_parse:
+            return None
+        return parse_module(path, includes, compiler)
+
+    monkeypatch.setattr(Path, "read_text", read_if_available)
+    monkeypatch.setattr(step3_parse, "parse_file_to_source_program", parse_if_available)
+
+    result = FortranASTToHIRPass().run(ctx, {"files": [entry]})
+
+    assert result.ok
+    assert attempts == [bad_parse, first, empty_parse, support]
+    assert {ctx.source_file_paths[file_id] for file_id in ctx.external_module_file_ids} == {
+        str(first), str(support),
+    }
+    assert len(ctx.source_programs) == 3
+    note, = (item for item in result.diagnostics.diagnostics if item.code == "N004")
+    assert note.message == f"Skipped external module {bad_parse}: invalid native module source"
+
+
+def test_native_module_pass_refuses_to_scan_from_excluded_root(tmp_path, monkeypatch):
+    excluded = tmp_path / "tests"
+    excluded.mkdir()
+    caller = excluded / "caller.f90"
+    caller.write_text("program p\n  use missing_module\nend program p\n", encoding="utf-8")
+    entry = _parse_unit(caller)
+    ctx = PassContext()
+
+    def forbid_walk(*args, **kwargs):
+        raise AssertionError("native module discovery started in an excluded directory")
+
+    monkeypatch.setattr(os, "walk", forbid_walk)
+    result = FortranASTToHIRPass().run(ctx, {"files": [entry]})
+
+    assert result.ok
+    assert ctx.source_programs == [ctx.source_program]
+    assert set(ctx.source_file_paths.values()) == {str(caller)}
+    assert ctx.external_module_file_ids == frozenset()
+
+
+def test_native_module_pass_reads_source_path_from_serialized_source_identity(tmp_path):
+    caller = tmp_path / "caller.f90"
+    caller.write_text("program p\nend program p\n", encoding="utf-8")
+    entry = _parse_unit(caller)
+    ctx = PassContext()
+    payload = {"files": [{"status": "ok", "source_program": entry["source_program"]}]}
+
+    result = FortranASTToHIRPass().run(ctx, payload)
+
+    assert result.ok
+    assert len(ctx.source_programs) == 1
+    assert {path for path in ctx.source_file_paths.values()} == {str(caller)}
+    assert ctx.source_file_flag_ids == ctx.source_flag_ids_by_path == {}

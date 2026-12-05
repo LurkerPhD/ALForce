@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+import pytest
 
 from src.cpp_ir.emitter import emit_translation_unit
 from src.cpp_ir.expressions import CppBinaryOp, CppLiteral, CppVariableRef
 from src.cpp_ir.nodes import (
+    CppCompound,
+    CppPreprocDirective,
     CppExprStmt,
     CppFor,
     CppFunction,
@@ -18,7 +21,7 @@ from src.cpp_ir.nodes import (
     CppExternBlock,
 )
 from src.cpp_ir.cpp_types import CppFundamentalType
-from src.lowering.bound_omp import reattach_pending_omp_directives
+from src.lowering.bound_omp import lower_omp_directive, omp_payload_to_c, reattach_pending_omp_directives
 from tests.unit.test_bound_pipeline_gate import _run_bound_pipeline
 
 
@@ -163,3 +166,101 @@ end module nest_mod
     assert lines[par_idx + 1].strip() == "{"
     crit_idx = next(i for i, ln in enumerate(lines) if ln.startswith("#pragma omp critical"))
     assert lines[crit_idx + 1].strip() == "{"
+
+
+def test_matching_openmp_choices_merge_each_arm_before_the_last_nested_loop():
+    first = CppPreprocessorChoice(
+        arms=[
+            CppPreprocessorArm("#ifdef USE_ACCEL", [CppOmpDirective(payload="target")]),
+            CppPreprocessorArm("#else", [CppOmpDirective(payload="parallel")]),
+        ],
+        end_directive="#endif",
+    )
+    second = CppPreprocessorChoice(
+        arms=[
+            CppPreprocessorArm("#ifdef USE_ACCEL", [CppOmpDirective(payload="teams distribute")]),
+            CppPreprocessorArm("#else", [CppOmpDirective(payload="for")]),
+        ],
+        end_directive="#endif",
+    )
+    earlier = CppFor(init="j = 0", incr="++j")
+    selected = CppFor(init="i = 0", incr="++i")
+    trailing = CppExprStmt(expr_obj=CppVariableRef(name="after_loop"))
+    inner = CppCompound(stmts=[selected, trailing])
+    compound = CppCompound(stmts=[earlier, inner])
+    marker = CppPreprocDirective(text="#define ENABLE_LOOP 1")
+
+    reattached = reattach_pending_omp_directives([first, marker, second, compound])
+
+    assert reattached == [marker, compound]
+    assert compound.stmts == [earlier, inner]
+    choice, loop, retained = inner.stmts
+    assert loop is selected and retained is trailing
+    assert [(arm.directive, [stmt.payload for stmt in arm.body]) for arm in choice.arms] == [
+        ("#ifdef USE_ACCEL", ["target", "teams distribute"]),
+        ("#else", ["parallel", "for"]),
+    ]
+
+
+def test_guarded_openmp_choices_unwrap_only_when_the_other_arm_is_empty():
+    parallel = CppOmpDirective(payload="parallel")
+    serial = CppOmpDirective(payload="single")
+    openmp = CppPreprocessorChoice(arms=[
+        CppPreprocessorArm("#if defined _OPENMP", [parallel]),
+        CppPreprocessorArm("#else", []),
+    ])
+    both = CppPreprocessorChoice(arms=[
+        CppPreprocessorArm("#ifdef _OPENMP", [parallel]),
+        CppPreprocessorArm("#else", [serial]),
+    ])
+    empty = CppPreprocessorChoice(arms=[CppPreprocessorArm("#ifdef EMPTY", [])])
+    loop = CppFor(init="i = 0", incr="++i")
+    assert reattach_pending_omp_directives([empty, openmp, loop]) == [parallel, loop]
+    assert reattach_pending_omp_directives([both, loop]) == [both, loop]
+
+
+def test_openmp_stays_before_a_nonloop_statement_and_before_a_compound_without_loops():
+    directive = CppOmpDirective(payload="flush")
+    update = CppExprStmt(expr_obj=CppBinaryOp(
+        left=CppVariableRef(name="user_variable"), op=" = ", right=CppLiteral(value="1"),
+    ))
+    loop = CppFor(init="i = 0", incr="++i")
+    assert reattach_pending_omp_directives([directive, update, loop]) == [directive, update, loop]
+    compound = CppCompound(stmts=[update])
+    assert reattach_pending_omp_directives([directive, compound]) == [directive, compound]
+    assert compound.stmts == [update]
+
+
+@pytest.mark.parametrize(("source", "expected", "mapped"), [
+    ("", None, True),
+    ("  END PARALLEL DO  ", None, True),
+    ("PARALLEL  DO PRIVATE(class) SCHEDULE(STATIC)", "parallel for private(class_) schedule(static)", True),
+    ("WORKSHARE", "workshare", False),
+    ("TEAMS DISTRIBUTE SIMD COLLAPSE(2)", "teams distribute simd collapse(2)", True),
+    ("UNSUPPORTED", "unsupported", False),
+])
+def test_omp_payload_normalizes_directive_but_preserves_clause_roles(source, expected, mapped):
+    assert omp_payload_to_c(source) == (expected, mapped)
+    lowered = lower_omp_directive(source)
+    if expected is None:
+        assert lowered == []
+    else:
+        directive, = lowered
+        assert (directive.payload, directive.mapped) == (expected, mapped)
+
+
+def test_openmp_reattachment_recurses_into_choices_with_ordinary_statements():
+    directive = CppOmpDirective(payload="for")
+    hoisted = CppVarDecl(name="_do_end")
+    loop = CppFor(init="i = 0", incr="++i")
+    otherwise = CppExprStmt(expr_obj=CppLiteral(value="0"))
+    choice = CppPreprocessorChoice(arms=[
+        CppPreprocessorArm("#ifdef FAST", [directive, hoisted, loop]),
+        CppPreprocessorArm("#else", [otherwise]),
+    ])
+    result, = reattach_pending_omp_directives([choice])
+
+    assert result.end_directive == choice.end_directive
+    assert [arm.directive for arm in result.arms] == ["#ifdef FAST", "#else"]
+    assert result.arms[0].body == [hoisted, directive, loop]
+    assert result.arms[1].body == [otherwise]

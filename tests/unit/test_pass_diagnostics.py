@@ -219,3 +219,37 @@ def test_pipeline_runs_emit_deterministic_cppir(tmp_path):
     assert first == second, (
         "Two runs of the shared M2 pipeline must emit byte-identical CppIR "
         "and C++")
+
+
+def test_emit_uses_legacy_file_ids_only_for_paths_without_an_explicit_mapping():
+    from types import SimpleNamespace
+
+    from src.compile_commands import FileCompileFlags
+    from src.cpp_ir.nodes import CppTranslationUnit
+    from src.passes.emit_pass import EmitPass
+
+    ctx = PassContext(
+        file_flags={
+            "authoritative": FileCompileFlags(compiler="gfortran"),
+            "legacy": FileCompileFlags(compiler="ifort"),
+        },
+        source_flag_ids_by_path={"mapped.f90": "authoritative"},
+    )
+    ctx.hir_units = [
+        SimpleNamespace(source_file="mapped.f90", file_id="legacy"),
+        SimpleNamespace(source_file="fallback.f90", file_id="legacy"),
+        SimpleNamespace(source_file="", file_id="legacy"),
+    ]
+    ctx._cpp_units = [
+        CppTranslationUnit(source_path="mapped.f90", header_name="mapped.h"),
+        CppTranslationUnit(source_path="fallback.f90", header_name="fallback.h"),
+    ]
+
+    payload = {"files": []}
+    result = EmitPass().run(ctx, payload)
+
+    assert result.ok and result.output is payload
+    assert set(ctx._emitted) == {"mapped.f90", "fallback.f90"}
+    assert "#define F2C_COMPILER_GFORTRAN" in ctx._emitted["mapped.f90"]["cpp"]
+    assert "#define F2C_COMPILER_IFORT" in ctx._emitted["fallback.f90"]["cpp"]
+    assert ctx.source_flag_ids_by_path == {"mapped.f90": "authoritative"}

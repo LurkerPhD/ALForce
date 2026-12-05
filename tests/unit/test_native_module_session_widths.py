@@ -8,9 +8,7 @@ import pytest
 from src.hir.semantic_values import DefaultKind, ExplicitKind, IntegerLiteral, IntrinsicCategory, IntrinsicTypeExpr
 from src.passes.infrastructure import PassContext
 from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
+from tests.unit._helpers import parse_file_entry
 _MOD_SOURCE = """\
 module m_w
   implicit none
@@ -48,12 +46,11 @@ _EXPECTED = {
 def _run_pipeline(paths: list[Path], int_width: int, real_width: int) -> PassContext:
     parsed_files = []
     for p in paths:
-        pre = _build_preproc_file_record(
+        parsed = parse_file_entry(
             {"id": p.stem, "path": str(p), "flags": {"int_width": int_width, "real_width": real_width}},
             [str(p.parent)],
             "gfortran",
         )
-        parsed = _parse_file_worker(pre)
         assert parsed["status"] == "ok", parsed.get("errors")
         parsed_files.append(parsed)
     ctx = PassContext.from_config({

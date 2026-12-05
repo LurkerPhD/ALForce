@@ -28,10 +28,7 @@ from src.lexer.lexer import TokenKind, omp_directive_payload, tokenize
 from src.lowering.bound_omp import lower_omp_directive, omp_payload_to_c
 from src.passes.infrastructure import PassContext
 from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
-
+from tests.unit._helpers import parse_file_entry
 def _omp_payloads(src: str, *, free: bool) -> list:
     """The payloads of every OMP_DIRECTIVE token in *src*."""
     return [t.value for t in tokenize(src, free_format=free)
@@ -237,8 +234,7 @@ end subroutine sum_arr
 """,
             encoding="utf-8",
         )
-        pre = _build_preproc_file_record({"id": "omp_loop", "path": str(src), "flags": {}}, [str(tmp_path)], "gfortran")
-        parsed = _parse_file_worker(pre)
+        parsed = parse_file_entry({"id": "omp_loop", "path": str(src), "flags": {}}, [str(tmp_path)], "gfortran")
         assert parsed["status"] == "ok", parsed.get("errors")
         ctx = PassContext.from_config({
             "int_width": 4,

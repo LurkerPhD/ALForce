@@ -183,9 +183,7 @@ def test_pipeline_runs_emit_deterministic_cppir(tmp_path):
     """
     from src.passes.pipeline_def import create_full_pipeline
     from src.passes.infrastructure import PassContext
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
-
+    from tests.unit._helpers import parse_file_entry
     source = tmp_path / "repeat.f90"
     source.write_text(
         "program repeat\n"
@@ -195,10 +193,9 @@ def test_pipeline_runs_emit_deterministic_cppir(tmp_path):
         "  print *, value\n"
         "end program repeat\n"
     )
-    preproc = _build_preproc_file_record(
+    parsed = parse_file_entry(
         {"id": "repeat", "path": str(source), "flags": {}},
         [str(tmp_path)], "gfortran")
-    parsed = _parse_file_worker(preproc)
     assert parsed["status"] == "ok", parsed.get("errors")
     assert "source_program" in parsed
     parse_result = {"step": "parse", "files": [parsed]}

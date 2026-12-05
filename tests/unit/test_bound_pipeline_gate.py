@@ -26,10 +26,7 @@ from src.hir.semantic_values import (
     StorageKind,
 )
 from src.passes.infrastructure import PassContext, PassResult
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
-
+from tests.unit._helpers import parse_file_entry
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -45,12 +42,11 @@ def _run_bound_pipeline(
 
     files = []
     for path in (source_path, *extra_sources):
-        preproc = _build_preproc_file_record(
+        parsed = parse_file_entry(
             {"id": path.stem, "path": str(path), "flags": {}},
             [str(path.parent)],
             "gfortran",
         )
-        parsed = _parse_file_worker(preproc)
         assert parsed["status"] == "ok", parsed.get("errors")
         files.append(parsed)
     parse_result = {"step": "parse", "files": files}

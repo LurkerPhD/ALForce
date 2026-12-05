@@ -17,9 +17,7 @@ from src.hir.semantic_plans import HiddenSlotKind, ProcedurePlan
 from src.hir.semantic_values import AssumedCharacterLength, IntrinsicCategory, IntrinsicTypeExpr
 from src.passes.infrastructure import PassContext
 from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
+from tests.unit._helpers import parse_file_entry
 _ALAERH_SOURCE = """\
       SUBROUTINE ALAERH_64(PATH, SUBNAM, OPTS)
       CHARACTER*3 PATH
@@ -35,12 +33,11 @@ def _run_same_named_units(tmp_path: Path, tags: str) -> tuple[PassContext, list[
     for tag in tags:
         p = tmp_path / f"xlintst{tag}_64.f"
         p.write_text(_ALAERH_SOURCE, encoding="utf-8")
-        pre = _build_preproc_file_record(
+        parsed = parse_file_entry(
             {"id": p.stem, "path": str(p), "flags": {}},
             [str(tmp_path)],
             "gfortran",
         )
-        parsed = _parse_file_worker(pre)
         assert parsed["status"] == "ok", parsed.get("errors")
         files.append(parsed)
         paths.append(p)

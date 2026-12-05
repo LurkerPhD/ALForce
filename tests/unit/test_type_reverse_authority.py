@@ -8,8 +8,7 @@ import pytest
 from src.cpp_ir.cpp_types import CppFundamentalType, is_integer_cpp_type
 from src.passes.infrastructure import PassContext
 from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
+from tests.unit._helpers import parse_file_entry
 from src.type_mapping import (
     _BASE_MAP,
     TypeMappingFlags,
@@ -45,12 +44,11 @@ _VOCAB = [
 def _run_code(tmp_path: Path, code: str, int_width: int = 4, real_width: int = 4) -> PassContext:
     src = tmp_path / "rev.f90"
     src.write_text(code, encoding="utf-8")
-    pre = _build_preproc_file_record(
+    parsed = parse_file_entry(
         {"id": "rev", "path": str(src), "flags": {"int_width": int_width, "real_width": real_width}},
         [str(tmp_path)],
         "gfortran",
     )
-    parsed = _parse_file_worker(pre)
     assert parsed["status"] == "ok", parsed.get("errors")
     ctx = PassContext.from_config({
         "int_width": int_width,

@@ -6,18 +6,14 @@ from pathlib import Path
 
 from src.passes.infrastructure import PassContext
 from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
-
+from tests.unit._helpers import parse_file_entry
 def _convert(
     tmp_path: Path, name: str, source: str, *, fixed: bool = False, saveall: bool = False
 ) -> tuple[bool, list[tuple[str, str]], str, str]:
     src = tmp_path / name
     src.write_text(source, encoding="utf-8")
     flags = {"fixed": True} if fixed else {}
-    pre = _build_preproc_file_record({"id": src.stem, "path": str(src), "flags": flags}, [str(tmp_path)], "gfortran")
-    parsed = _parse_file_worker(pre)
+    parsed = parse_file_entry({"id": src.stem, "path": str(src), "flags": flags}, [str(tmp_path)], "gfortran")
     assert parsed["status"] == "ok", parsed.get("errors")
     ctx = PassContext.from_config(
         {

@@ -53,10 +53,7 @@ from src.passes.infrastructure import PassContext
 from src.passes.pipeline_def import create_full_pipeline
 from src.passes.solve_array_const import _elem_byte_size
 from src.passes.storage_lifecycle_plan import _elem_byte_size_from_decl
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
-
+from tests.unit._helpers import parse_file_entry
 def _dummy_bdecl(texpr) -> BoundDeclaration:
     arena = GuardArena()
     g = arena.true()
@@ -185,8 +182,7 @@ end program p
 """,
         encoding="utf-8",
     )
-    pre = _build_preproc_file_record({"id": "eq_bytes", "path": str(src), "flags": {}}, [str(tmp_path)], "gfortran")
-    parsed = _parse_file_worker(pre)
+    parsed = parse_file_entry({"id": "eq_bytes", "path": str(src), "flags": {}}, [str(tmp_path)], "gfortran")
     assert parsed["status"] == "ok", parsed.get("errors")
     ctx = PassContext.from_config({
         "int_width": 4,

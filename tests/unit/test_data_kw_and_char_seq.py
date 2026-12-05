@@ -12,19 +12,15 @@ from pathlib import Path
 
 from src.passes.infrastructure import PassContext
 from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
-
+from tests.unit._helpers import parse_file_entry
 def _transpile_f77(tmp_path: Path, name: str, source: str, *, saveall: bool = False) -> str:
     p = tmp_path / name
     p.write_text(source, encoding="utf-8")
-    pre = _build_preproc_file_record(
+    parsed = parse_file_entry(
         {"id": p.stem, "path": str(p), "flags": {}},
         [str(tmp_path)],
         "gfortran",
     )
-    parsed = _parse_file_worker(pre)
     assert parsed["status"] == "ok", parsed.get("errors")
     ctx = PassContext.from_config({
         "int_width": 4,

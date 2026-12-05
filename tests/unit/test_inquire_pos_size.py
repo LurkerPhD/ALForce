@@ -11,10 +11,7 @@ from src.cpp_ir.nodes import CppInquireStmt
 from src.hir.source_model import SOURCE_AST_FIELD_REGISTRY, SourceSyntaxClass
 from src.passes.infrastructure import PassContext
 from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
-
+from tests.unit._helpers import parse_file_entry
 def _emit_inquire(iq: CppInquireStmt) -> str:
     lines: list[str] = []
     _emit_inquire_stmt(iq, lines, 1)
@@ -24,12 +21,11 @@ def _emit_inquire(iq: CppInquireStmt) -> str:
 def _convert(tmp_path: Path, code: str) -> str:
     src = tmp_path / "inq.f90"
     src.write_text(code, encoding="utf-8")
-    pre = _build_preproc_file_record(
+    parsed = parse_file_entry(
         {"id": "inq", "path": str(src), "flags": {}},
         [str(tmp_path)],
         "gfortran",
     )
-    parsed = _parse_file_worker(pre)
     assert parsed["status"] == "ok", parsed.get("errors")
     ctx = PassContext.from_config({
         "int_width": 4,

@@ -16,10 +16,7 @@ from src.hir.semantic_plans import BoundProcedureTarget, CallPlan, ProcedurePlan
 from src.hir.semantic_values import FileID
 from src.passes.infrastructure import PassContext
 from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
-
+from tests.unit._helpers import parse_file_entry
 def test_several_definers_keep_top_level_and_module_child_distinct(tmp_path: Path) -> None:
     disnan_f = tmp_path / "disnan.f"
     disnan_f.write_text(
@@ -53,12 +50,11 @@ def test_several_definers_keep_top_level_and_module_child_distinct(tmp_path: Pat
 
     files = []
     for path in (disnan_f, la_xisnan_f90, caller_f):
-        preproc = _build_preproc_file_record(
+        parsed = parse_file_entry(
             {"id": path.stem, "path": str(path), "flags": {}},
             [str(tmp_path)],
             "gfortran",
         )
-        parsed = _parse_file_worker(preproc)
         assert parsed["status"] == "ok", parsed.get("errors")
         files.append(parsed)
 

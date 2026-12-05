@@ -20,19 +20,15 @@ from src.hir.f2cmod import (
 from src.hir.source_program_builder import source_program_from_data
 from src.passes.infrastructure import PassContext
 from src.passes.source_validation import SourceValidationPass
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
-
+from tests.unit._helpers import parse_file_entry
 def _parse_f90(tmp_path: Path, stem: str, src: str):
     p = tmp_path / f"{stem}.F90"
     p.write_text(src, encoding="utf-8")
-    pre = _build_preproc_file_record(
+    parsed = parse_file_entry(
         {"id": stem, "path": str(p), "flags": {}},
         [str(tmp_path)],
         "gfortran",
     )
-    parsed = _parse_file_worker(pre)
     assert parsed["status"] == "ok", parsed.get("errors")
     return str(p), source_program_from_data(parsed["source_program"])
 

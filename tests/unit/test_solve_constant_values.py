@@ -22,10 +22,7 @@ from src.passes.solve_array_const import (
 from src.passes.solve_const import (
     GuardConstEvaluator, apply_binary_const, apply_unary_const, make_intrinsic_type,
 )
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
-
+from tests.unit._helpers import parse_file_entry
 @pytest.mark.parametrize(("operator", "operand", "expected"), [
     ("+", -5, -5), ("+", True, None), ("-", 2.5, -2.5), ("-", 1 + 3j, -1 - 3j),
     ("-", "word", None), (".NOT.", True, False), (".NOT.", False, True),
@@ -133,10 +130,9 @@ def _solve_parameter_declarations(tmp_path, declarations, *, preprocess=False, i
     source.write_text("\n".join([
         "program example", *imports, "implicit none", dedent(declarations), "end program", "",
     ]), encoding="utf-8")
-    preproc = _build_preproc_file_record(
+    parsed = parse_file_entry(
         {"id": "parameters", "path": str(source), "flags": {}}, [str(tmp_path)], "gfortran",
     )
-    parsed = _parse_file_worker(preproc)
     assert parsed["status"] == "ok", parsed.get("errors")
     ctx = PassContext.from_config({"int_width": 4, "real_width": 4, "fortran_compiler": "gfortran"})
     pipeline = create_full_pipeline()

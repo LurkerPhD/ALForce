@@ -9,21 +9,17 @@ from pathlib import Path
 from src.output_layout import assign_dirs
 from src.passes.infrastructure import PassContext
 from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
-
+from tests.unit._helpers import parse_file_entry
 def _run_multi(files: list[tuple[Path, str]]) -> tuple[PassContext, object]:
     parsed_files = []
     for path, body in files:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(body, encoding="utf-8")
-        pre = _build_preproc_file_record(
+        parsed = parse_file_entry(
             {"id": path.stem, "path": str(path), "flags": {}},
             [str(path.parent)],
             "gfortran",
         )
-        parsed = _parse_file_worker(pre)
         assert parsed["status"] == "ok", parsed.get("errors")
         parsed_files.append(parsed)
     ctx = PassContext.from_config({

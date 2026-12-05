@@ -23,9 +23,7 @@ from src.hir.guards import GuardArena
 from src.hir.semantic_builder import SemanticBuilder
 from src.passes.infrastructure import PassContext
 from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
+from tests.unit._helpers import parse_file_entry
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 _BOUND_LOWERING_FILES = sorted((ROOT / "src" / "lowering").glob("bound_*.py")) + [
     ROOT / "src" / "passes" / "bound_lowering.py",
@@ -79,12 +77,11 @@ def _parse_files(n: int, tmp_path: pathlib.Path) -> dict:
             f"end program p{i}\n",
             encoding="utf-8",
         )
-        preproc = _build_preproc_file_record(
+        parsed = parse_file_entry(
             {"id": path.stem, "path": str(path), "flags": {}},
             [str(tmp_path)],
             "gfortran",
         )
-        parsed = _parse_file_worker(preproc)
         assert parsed["status"] == "ok", parsed.get("errors")
         assert "source_program" in parsed
         files.append(parsed)

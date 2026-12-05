@@ -175,9 +175,7 @@ class TestAllocateCharacterSpecGate:
         import tempfile
         from src.passes.infrastructure import PassContext
         from src.passes.pipeline_def import create_full_pipeline
-        from src.steps.step2_preproc import _build_preproc_file_record
-        from src.steps.step3_parse import _parse_file_worker
-
+        from tests.unit._helpers import parse_file_entry
         src = (
             "program p\n"
             "  implicit none\n"
@@ -195,12 +193,11 @@ class TestAllocateCharacterSpecGate:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "t.f90"
             p.write_text(src, encoding="utf-8")
-            preproc = _build_preproc_file_record(
+            parsed = parse_file_entry(
                 {"id": "f001", "path": str(p), "flags": {}},
                 [str(p.parent)],
                 "gfortran",
             )
-            parsed = _parse_file_worker(preproc)
             assert parsed["status"] == "ok", parsed.get("errors")
             ctx = PassContext.from_config(
                 {"int_width": 4, "real_width": 4, "name_suffix": "_",

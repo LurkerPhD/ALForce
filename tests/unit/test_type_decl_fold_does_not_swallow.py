@@ -8,10 +8,7 @@ import pytest
 from src.passes import solve_const
 from src.passes.infrastructure import PassContext
 from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
-
+from tests.unit._helpers import parse_file_entry
 class _Boom(RuntimeError):
     """Stands in for a fold bug that must never be hidden."""
 
@@ -23,12 +20,11 @@ def _boom(*_args, **_kw):
 def _parse_code(tmp_path: Path, name: str, code: str) -> dict:
     src = tmp_path / name
     src.write_text(code, encoding="utf-8")
-    pre = _build_preproc_file_record(
+    parsed = parse_file_entry(
         {"id": src.stem, "path": str(src), "flags": {}},
         [str(tmp_path)],
         "gfortran",
     )
-    parsed = _parse_file_worker(pre)
     assert parsed["status"] == "ok", parsed.get("errors")
     return parsed
 

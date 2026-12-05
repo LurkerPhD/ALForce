@@ -13,10 +13,7 @@ from pathlib import Path
 from src.intrinsics import runtime_name
 from src.passes.infrastructure import PassContext
 from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
-
+from tests.unit._helpers import parse_file_entry
 def test_runtime_name_resolves_width_placeholder_once():
     assert runtime_name("NOT", int_width=4) == "f2c::bit_not<f2c_i4>"
     assert runtime_name("NOT", int_width=8) == "f2c::bit_not<f2c_i8>"
@@ -41,12 +38,11 @@ def test_path_a_not_and_ishft_emit_clean_widths_without_placeholders(tmp_path: P
         encoding="utf-8",
     )
     for width in (4, 8):
-        preproc = _build_preproc_file_record(
+        parsed = parse_file_entry(
             {"id": src.stem, "path": str(src), "flags": {}},
             [str(tmp_path)],
             "gfortran",
         )
-        parsed = _parse_file_worker(preproc)
         assert parsed["status"] == "ok", parsed.get("errors")
         ctx = PassContext.from_config({
             "int_width": width,
@@ -68,12 +64,11 @@ def test_path_a_not_and_ishft_emit_clean_widths_without_placeholders(tmp_path: P
 def _compile_unit(tmp_path: Path, name: str, code: str, width: int) -> str:
     src = tmp_path / name
     src.write_text(code, encoding="utf-8")
-    preproc = _build_preproc_file_record(
+    parsed = parse_file_entry(
         {"id": src.stem, "path": str(src), "flags": {}},
         [str(tmp_path)],
         "gfortran",
     )
-    parsed = _parse_file_worker(preproc)
     assert parsed["status"] == "ok", parsed.get("errors")
     ctx = PassContext.from_config({
         "int_width": width,

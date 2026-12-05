@@ -7,9 +7,7 @@ from pathlib import Path
 
 from src.passes.infrastructure import PassContext
 from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
+from tests.unit._helpers import parse_file_entry
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -43,12 +41,11 @@ def test_keyword_intrinsic_subroutines_lower_and_compile(tmp_path: Path) -> None
         "end module intr_kw\n",
         encoding="utf-8",
     )
-    pre = _build_preproc_file_record(
+    parsed = parse_file_entry(
         {"id": "intr_kw", "path": str(src), "flags": {}},
         [str(tmp_path)],
         "gfortran",
     )
-    parsed = _parse_file_worker(pre)
     assert parsed["status"] == "ok", parsed.get("errors")
     ctx = PassContext.from_config({
         "int_width": 4,

@@ -83,7 +83,7 @@ class TestPathACallArgClassification:
         assert arg.actual_is_char_array is True
         assert arg.hidden_char_len_needed is True
         assert arg.representation is PassingKind.BY_REFERENCE
-        assert "f2c_arg(" in cpp
+        assert "f2c::abi_call(F2C_ABI_PROC(ext_sub), char_array)" in cpp
         assert "char_array.data()" not in cpp
 
     def test_int_var_is_non_char_scalar(self, tmp_path: Path):
@@ -102,7 +102,7 @@ class TestPathACallArgClassification:
         assert arg.actual_rank == 0
         assert arg.actual_is_char_array is False
         assert arg.hidden_char_len_needed is False
-        assert "f2c_arg(" in cpp
+        assert "f2c::abi_call(F2C_ABI_PROC(ext_sub), static_cast<f2c_i4>(1))" in cpp
 
     def test_char_array_element_is_scalar_char(self, tmp_path: Path):
         arg, _cpp = _compile_call_case(tmp_path, "char_array(1)")

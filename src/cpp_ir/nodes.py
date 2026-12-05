@@ -254,6 +254,8 @@ class CppFunction:
     guarded_return_type: Optional['CppParam'] = None
     guard_arms: List[CppPreprocessorFunctionArm] = field(default_factory=list)
     guard_end_directive: str = "#endif"
+    is_static_helper: bool = False       # file-scope static helper (e.g. ENTRY _impl)
+    skip_void_deref: bool = False        # thin forwarding stub: skip expand_void_params()
 
 
 def cpp_function_leaves(func: CppFunction) -> Iterator[CppFunction]:
@@ -337,6 +339,7 @@ class CppParam:
     # the caller's pointer, as F2018 15.5.2.4 requires.  See
     # ``abi.calling._emit_proc_pointer_binding``.
     is_proc_pointer: bool = False
+    is_entry_nullable: bool = False      # ENTRY union param: may be nullptr when absent from entry
     guard_arms: List[CppPreprocessorParamArm] = field(default_factory=list)
     guard_end_directive: str = "#endif"
 

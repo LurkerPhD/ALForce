@@ -103,7 +103,7 @@ end subroutine s
     assert ok, errs
     assert "F2C_COMMON(cblk), a, b;" in cpp
     assert "alignas(16) char _f2c_equiv_s_eq1[4] = {};" in cpp
-    assert "f2c_i4& eq1 = *reinterpret_cast<f2c_i4*>(_f2c_equiv_s_eq1);" in cpp
+    assert "f2c_i4& eq1 = f2c::alias<f2c_i4>(_f2c_equiv_s_eq1);" in cpp
     assert "[&]() ->" not in cpp
 
 

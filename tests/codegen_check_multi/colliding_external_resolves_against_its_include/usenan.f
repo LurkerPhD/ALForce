@@ -28,8 +28,8 @@ C module spelling is asserted ABSENT only in its caller form; the module's
 C own declaration `F2C_ABI_MODULE(la_xisnan, sisnan)(void* _p_x)` legitimately
 C remains in the merged text.
 C
-C CHECK: HAS F2C_ABI_PROC(sisnan)(f2c_arg(temp))
-C CHECK: NOT F2C_ABI_MODULE(la_xisnan, sisnan)(f2c_arg(temp))
+C CHECK: HAS f2c::abi_call(F2C_ABI_PROC(sisnan), temp)
+C CHECK: NOT f2c::abi_call(F2C_ABI_MODULE(la_xisnan, sisnan), temp)
       LOGICAL FUNCTION USENAN( TEMP )
       IMPLICIT NONE
       REAL, INTENT(IN) :: TEMP

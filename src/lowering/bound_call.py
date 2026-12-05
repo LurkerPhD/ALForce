@@ -1006,7 +1006,24 @@ def _slot_parts(
                 and arg.actual_type.category is not IntrinsicCategory.CHARACTER
             ):
                 target_t_str = emit_type(value_type) if value_type != CppFundamentalType("auto", 0) else ""
-                if target_t_str and not (
+                if (
+                    arg.actual_type.category is IntrinsicCategory.LOGICAL
+                    and isinstance(expr, CppLiteral)
+                    and expr.value in ("true", "false")
+                ):
+                    from src.abi.names import default_logical_type_name
+
+                    l4_name = default_logical_type_name(4)
+                    l8_name = default_logical_type_name(8)
+                    if target_t_str == l4_name:
+                        inline_scalar_value = CppLiteral(value="F2C_TRUE4" if expr.value == "true" else "F2C_FALSE4")
+                    elif target_t_str == l8_name:
+                        inline_scalar_value = CppLiteral(value="F2C_TRUE8" if expr.value == "true" else "F2C_FALSE8")
+                    elif target_t_str:
+                        inline_scalar_value = CppStaticCast(target_type=target_t_str, inner=init_scalar_val)
+                    else:
+                        inline_scalar_value = init_scalar_val
+                elif target_t_str and not (
                     isinstance(init_scalar_val, CppVariableRef)
                     or (isinstance(init_scalar_val, CppFunctionCall) and init_scalar_val.name == target_t_str)
                     or (isinstance(init_scalar_val, CppStaticCast) and init_scalar_val.target_type == target_t_str)
@@ -2233,7 +2250,7 @@ def _call_parts(
     is_subroutine_call: bool = False,
 ) -> tuple[list[CppStatement], CppExpression, list[CppStatement]]:
     from src.cpp_ir.cpp_types import CppFundamentalType
-    from src.cpp_ir.expressions import CppF2CAbiCall, CppFunctionCall, CppLiteral, CppVariableRef
+    from src.cpp_ir.expressions import CppF2CAbiCall, CppF2CArg, CppFunctionCall, CppLiteral, CppVariableRef
     from src.cpp_ir.nodes import CppVarDecl
     from src.hir.guards import Proof
     from src.hir.semantic_plans import BoundProcedureTarget, CallPlan, CallVariant, ExternalContract, LinkageKind, ProcedurePlan, StatementFunctionTarget
@@ -2651,6 +2668,7 @@ def _call_parts(
                         ):
                             formal_len_count += 1
                     call_lengths = call_lengths[:formal_len_count]
+            used_fallback_budget = False
             if (
                 isinstance(variant.target, ExternalContract)
                 and isinstance(variant.target.known_procedure, NoKnownProcedure)
@@ -2658,13 +2676,89 @@ def _call_parts(
             ):
                 budget = guarded_case_value(variant.target.fallback_budget, domain, arena)
                 if isinstance(budget, FallbackSlotBudget):
+                    if len(call_args) < budget.max_visible_slots or len(call_lengths) < budget.max_hidden_char_len_slots:
+                        used_fallback_budget = True
                     while len(call_args) < budget.max_visible_slots:
                         call_args.append(CppLiteral(value="nullptr", lit_type="OTHER"))
                     while len(call_lengths) < budget.max_hidden_char_len_slots:
                         call_lengths.append(CppLiteral(value="0", lit_type="INTEGER"))
             from src.abi.target import DEFAULT_TARGET as _ABI_T_call
-            expr = CppF2CAbiCall(name="", symbol=_ABI_T_call.source_symbol(abi_symbol),
-                                 args=[*call_args, *flags, *call_lengths])
+            abi_fn_sym = _ABI_T_call.source_symbol(abi_symbol)
+            can_abi_call = (
+                not flags
+                and not used_fallback_budget
+                and (not isinstance(variant.result, ResultProtocol) or variant.result.kind is ResultKind.VALUE)
+                and any(isinstance(a, CppF2CArg) for a in call_args)
+            )
+            if can_abi_call and call_lengths:
+                can_abi_call = False
+                if len(call_args) == len(plan.argument_slots):
+                    from src.cpp_ir.expressions import CppArrayRef, CppFortranArrayRef, CppMemberAccess, CppMethodCall, CppStringLiteral
+
+                    def _unwrap_char_arg(expr_c: CppExpression) -> CppExpression | None:
+                        if isinstance(expr_c, CppF2CArg) and isinstance(
+                            expr_c.inner,
+                            (CppStringLiteral, CppVariableRef, CppMemberAccess, CppArrayRef, CppFortranArrayRef),
+                        ):
+                            if isinstance(expr_c.inner, CppVariableRef) and expr_c.inner.name.endswith("_descriptor"):
+                                return None
+                            return expr_c.inner
+                        if (
+                            isinstance(expr_c, CppMethodCall)
+                            and expr_c.method == "data"
+                            and not expr_c.args
+                            and isinstance(
+                                expr_c.target,
+                                (CppVariableRef, CppMemberAccess, CppArrayRef, CppFortranArrayRef),
+                            )
+                        ):
+                            return expr_c.target
+                        return None
+
+                    char_slot_indices = [
+                        idx_s
+                        for idx_s, grp_s in enumerate(plan.argument_slots)
+                        for ap_s in (_first_live_arg_plan(grp_s, domain, arena),)
+                        if ap_s.representation is not PassingKind.BY_VALUE
+                        and isinstance(ap_s.actual_type, IntrinsicTypeExpr)
+                        and ap_s.actual_type.category is IntrinsicCategory.CHARACTER
+                    ]
+                    char_unwrapped: dict[int, CppExpression] = {}
+                    if len(char_slot_indices) == len(call_lengths):
+                        for ci in char_slot_indices:
+                            uw = _unwrap_char_arg(call_args[ci])
+                            if uw is None:
+                                break
+                            char_unwrapped[ci] = uw
+                        else:
+                            can_abi_call = True
+            elif can_abi_call:
+                char_unwrapped = {}
+                from src.cpp_ir.expressions import CppStringLiteral
+                if any(isinstance(a, CppF2CArg) and isinstance(a.inner, CppStringLiteral) for a in call_args):
+                    can_abi_call = False
+                elif len(call_args) == len(plan.argument_slots) and any(
+                    isinstance(_first_live_arg_plan(grp_s, domain, arena).actual_type, IntrinsicTypeExpr)
+                    and _first_live_arg_plan(grp_s, domain, arena).actual_type.category is IntrinsicCategory.CHARACTER  # type: ignore[union-attr]
+                    for grp_s in plan.argument_slots
+                ):
+                    can_abi_call = False
+            if can_abi_call:
+                from src.abi.names import abi_call_fn_name
+
+                unwrapped_args = [
+                    char_unwrapped[idx_a]
+                    if idx_a in char_unwrapped
+                    else (a.inner if (isinstance(a, CppF2CArg) and a.inner is not None) else a)
+                    for idx_a, a in enumerate(call_args)
+                ]
+                expr = CppFunctionCall(
+                    name=abi_call_fn_name(),
+                    args=[CppLiteral(value=abi_fn_sym, lit_type="OTHER"), *unwrapped_args],
+                )
+            else:
+                expr = CppF2CAbiCall(name="", symbol=abi_fn_sym,
+                                     args=[*call_args, *flags, *call_lengths])
     return before, expr, after
 
 
@@ -3432,8 +3526,8 @@ def lower_bound_call_stmt(
 ) -> list[CppStatement]:
     from src.abi.names import default_int_type_name, default_real_type_name
     from src.cpp_ir.cpp_types import CppFundamentalType
-    from src.cpp_ir.expressions import CppVariableRef
-    from src.cpp_ir.nodes import CppBreak, CppCase, CppCompound, CppExprStmt, CppGoto, CppSwitch, CppVarDecl
+    from src.cpp_ir.expressions import CppBinaryOp, CppLiteral, CppVariableRef
+    from src.cpp_ir.nodes import CppCase, CppCompound, CppExprStmt, CppGoto, CppIf, CppSwitch, CppVarDecl
     from src.hir.semantic_plans import AlternateReturnContinuation, CallPlan, ResultKind, ResultProtocol
     from src.hir.semantic_values import GuardID
     from src.cpp_ir.emitter import emit_type
@@ -3466,14 +3560,62 @@ def lower_bound_call_stmt(
             state.local_vars or None, state.optional_bindings, selected_variant=case.value, selected_guard=case.guard,
             non_ptr_shadows=state.non_ptr_shadows, is_subroutine_call=True)
         continuation = case.value.continuation
+        body: list[CppStatement]
         if isinstance(continuation, AlternateReturnContinuation):
-            name = "_f2c_alt_return"
-            call = CppVarDecl(name=name, type=CppFundamentalType(default_int_type_name(4), 4),
-                              init_expr=invocation)
-            switch = CppSwitch(expr_obj=CppVariableRef(name=name), cases=[
-                CppCase(value=str(index), body=[CppGoto(label=label), CppBreak()])
-                for index, label in enumerate(continuation.labels, 1)])
-            body: list[CppStatement] = [CppCompound(stmts=[*before, call, *after, switch])]
+            if len(continuation.labels) == 1:
+                lbl = continuation.labels[0]
+                if not before and not after:
+                    body = [
+                        CppIf(
+                            cond_obj=CppBinaryOp(
+                                left=invocation,
+                                op=" == ",
+                                right=CppLiteral(value="1", lit_type="INTEGER"),
+                            ),
+                            then_body=[CppGoto(label=lbl)],
+                        )
+                    ]
+                else:
+                    name = "_f2c_alt_return"
+                    call = CppVarDecl(
+                        name=name,
+                        type=CppFundamentalType(default_int_type_name(4), 4),
+                        init_expr=invocation,
+                    )
+                    dispatch = CppIf(
+                        cond_obj=CppBinaryOp(
+                            left=CppVariableRef(name=name),
+                            op=" == ",
+                            right=CppLiteral(value="1", lit_type="INTEGER"),
+                        ),
+                        then_body=[CppGoto(label=lbl)],
+                    )
+                    body = [CppCompound(stmts=[*before, call, *after, dispatch])]
+            elif not before and not after:
+                body = [
+                    CppSwitch(
+                        expr_obj=invocation,
+                        cases=[
+                            CppCase(value=str(index), body=[CppGoto(label=label)])
+                            for index, label in enumerate(continuation.labels, 1)
+                        ],
+                    )
+                ]
+            else:
+                name = "_f2c_alt_return"
+                call = CppVarDecl(
+                    name=name,
+                    type=CppFundamentalType(default_int_type_name(4), 4),
+                    init_expr=invocation,
+                )
+                switch = CppSwitch(
+                    expr_obj=CppVariableRef(name=name),
+                    cases=[
+                        CppCase(value=str(index), body=[CppGoto(label=label)])
+                        for index, label in enumerate(continuation.labels, 1)
+                    ],
+                )
+                body = [CppCompound(stmts=[*before, call, *after, switch])]
         elif not before and not after:
             body = [CppExprStmt(expr_obj=invocation)]
         else:
@@ -4665,6 +4807,31 @@ def lower_bound_user_func_call(
             buffer_init = CppFunctionCall(name=retbuf_name(), args=[len_expr])
         else:
             raise ValueError("character function result has no sealed explicit length")
+        if not before and not after and isinstance(invocation, CppF2CAbiCall):
+            from src.abi.names import call_char_ret_fn_name
+            from src.abi.target import DEFAULT_TARGET as _ABI_T_char
+
+            fn_sym = invocation.symbol or _ABI_T_char.call_symbol(invocation.name, invocation.mod_name)
+            if not is_iface_char_len and not isinstance(char_length, SpecificationCharacterLength):
+                if (
+                    isinstance(length, CppLiteral)
+                    and str(length.value).isdigit()
+                    and int(str(length.value)) > 0
+                ):
+                    return CppTemplateInstantiation(
+                        template_name=call_char_ret_fn_name(),
+                        template_args=[str(length.value)],
+                        ctor_args=[CppLiteral(value=fn_sym, lit_type="OTHER"), *invocation.args],
+                    )
+            else:
+                return CppFunctionCall(
+                    name=call_char_ret_fn_name(),
+                    args=[
+                        CppStaticCast(target_type=f2c_len_type_name(), inner=len_expr),
+                        CppLiteral(value=fn_sym, lit_type="OTHER"),
+                        *invocation.args,
+                    ],
+                )
         if is_iface_char_len or isinstance(char_length, SpecificationCharacterLength):
             from src.abi.mangle import safe_ident
             if isinstance(variant.target, BoundProcedureTarget):
@@ -4717,32 +4884,17 @@ def lower_bound_user_func_call(
             extents: list[CppExpression] = []
             lower_bounds: list[CppExpression] = []
             for ds in variant.target.iface_result_dims:
+                from src.abi.names import ext_fn_name
+
                 lo_s, hi_s = _split_top_colon(ds)
                 lo: CppExpression = CppLiteral(value=_tx_iface_dim(lo_s))
                 hi: CppExpression = CppLiteral(value=_tx_iface_dim(hi_s))
                 lower_bounds.append(CppStaticCast(target_type="int", inner=lo))
-                extent_raw_if = CppBinaryOp(
-                    left=CppBinaryOp(
-                        left=CppStaticCast(target_type="long long", inner=hi),
-                        op=" - ",
-                        right=CppStaticCast(target_type="long long", inner=lo),
-                    ),
-                    op=" + ",
-                    right=CppLiteral(value="1LL"),
-                )
                 extents.append(
-                    CppStaticCast(
-                        target_type="int",
-                        inner=CppFunctionCall(
-                            name="std::max<long long>",
-                            args=[
-                                CppLiteral(value="0LL"),
-                                CppFunctionCall(
-                                    name="std::min<long long>",
-                                    args=[CppLiteral(value="2147483647LL"), extent_raw_if],
-                                ),
-                            ],
-                        ),
+                    CppFunctionCall(
+                        name=ext_fn_name(),
+                        args=[hi] if lo_s.strip() == "1" else [lo, hi],
+                        is_intrinsic=True,
                     )
                 )
             extent_array = CppTemplateInstantiation(
@@ -4825,28 +4977,13 @@ def lower_bound_user_func_call(
                         )
                     )
                 else:
-                    extent_raw = CppBinaryOp(
-                        left=CppBinaryOp(
-                            left=CppStaticCast(target_type="long long", inner=hi),
-                            op=" - ",
-                            right=CppStaticCast(target_type="long long", inner=lo),
-                        ),
-                        op=" + ",
-                        right=CppLiteral(value="1LL"),
-                    )
+                    from src.abi.names import ext_fn_name
+
                     extents.append(
-                        CppStaticCast(
-                            target_type="int",
-                            inner=CppFunctionCall(
-                                name="std::max<long long>",
-                                args=[
-                                    CppLiteral(value="0LL"),
-                                    CppFunctionCall(
-                                        name="std::min<long long>",
-                                        args=[CppLiteral(value="2147483647LL"), extent_raw],
-                                    ),
-                                ],
-                            ),
+                        CppFunctionCall(
+                            name=ext_fn_name(),
+                            args=[hi] if isinstance(lo, CppLiteral) and lo.value == "1" else [lo, hi],
+                            is_intrinsic=True,
                         )
                     )
             extent_array = CppTemplateInstantiation(template_name="std::array", template_args=["int", str(rank)],
@@ -4856,23 +4993,45 @@ def lower_bound_user_func_call(
         else:
             element_type = emit_type(_cpp_type(selected_result_type, int_width, real_width, program=program))
         buffer_type = arr_type_name(element_type, rank)
-        buffer = "_f2c_call_result"
-        before.append(CppVarDecl(name=buffer, type=CppNamedType(name=buffer_type),
-                                 init_expr=CppFunctionCall(name=buffer_type, args=[extent_array])))
-        from src.abi.names import result_slot_name
-
         all_one_lbs = all(
             isinstance(lb_e, CppStaticCast) and isinstance(lb_e.inner, CppLiteral) and lb_e.inner.value == "1"
             for lb_e in lower_bounds
         )
-        rs_args: list[CppExpression] = [CppVariableRef(name=buffer)]
-        if not all_one_lbs:
-            rs_args.append(CppInitializerList(elements=lower_bounds))
-        result_slot = CppFunctionCall(name=result_slot_name(element_type, rank), args=rs_args)
-        invocation.args.insert(0, CppMethodCall(target=result_slot, method="abi_arg"))
-        arr_call_expr = CppIifeExpr(stmts=[*before, CppExprStmt(expr_obj=invocation), *after,
-                                  CppReturn(value_expr=CppVariableRef(name=buffer))],
-                           return_type=CppNamedType(name=buffer_type))
+        if (
+            not before
+            and not after
+            and not is_spec_char_array_res
+            and isinstance(invocation, CppF2CAbiCall)
+            and all_one_lbs
+        ):
+            from src.abi.names import call_arr_ret_fn_name
+            from src.abi.target import DEFAULT_TARGET as _ABI_T_arr
+
+            fn_sym = invocation.symbol or _ABI_T_arr.call_symbol(invocation.name, invocation.mod_name)
+            dims_arg: CppExpression = (
+                CppInitializerList(elements=list(extent_array.ctor_args))
+                if isinstance(extent_array, CppTemplateInstantiation) and extent_array.template_name == "std::array"
+                else extent_array
+            )
+            arr_call_expr: CppExpression = CppTemplateInstantiation(
+                template_name=call_arr_ret_fn_name(),
+                template_args=[element_type, str(rank)],
+                ctor_args=[dims_arg, CppLiteral(value=fn_sym, lit_type="OTHER"), *invocation.args],
+            )
+        else:
+            buffer = "_f2c_call_result"
+            before.append(CppVarDecl(name=buffer, type=CppNamedType(name=buffer_type),
+                                     init_expr=CppFunctionCall(name=buffer_type, args=[extent_array])))
+            from src.abi.names import result_slot_name
+
+            rs_args: list[CppExpression] = [CppVariableRef(name=buffer)]
+            if not all_one_lbs:
+                rs_args.append(CppInitializerList(elements=lower_bounds))
+            result_slot = CppFunctionCall(name=result_slot_name(element_type, rank), args=rs_args)
+            invocation.args.insert(0, CppMethodCall(target=result_slot, method="abi_arg"))
+            arr_call_expr = CppIifeExpr(stmts=[*before, CppExprStmt(expr_obj=invocation), *after,
+                                      CppReturn(value_expr=CppVariableRef(name=buffer))],
+                               return_type=CppNamedType(name=buffer_type))
         from src.lowering.bound_final import capture_finalizable_result_temp
         return capture_finalizable_result_temp(
             program, arr_call_expr, selected_result_type, rank,

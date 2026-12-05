@@ -101,7 +101,7 @@ contains
 end module m_esc_len
 """
     cpp, _ = _transpile_f90(tmp_path, "m_esc_len", src)
-    assert 'f2c::fstring<1> _f2c_spec_0 = "\\012";' in cpp or "static_cast<f2c_i4>(1)" in cpp
+    assert 'f2c::abi_call(F2C_ABI_MODULE(m_esc_len, sink), "\\012")' in cpp or "static_cast<f2c_i4>(1)" in cpp
     assert "f2c::fstring<4>" not in cpp
 
 

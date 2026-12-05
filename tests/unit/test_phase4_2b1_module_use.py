@@ -250,7 +250,7 @@ end module spec_m
     assert ok, errs
     cpp = cpps["spec_len.f90"]
     assert "f2c::retbuf(" in cpp
-    assert "f2c::len<f2c_i4>(_f2c_arg_0_value)" in cpp
+    assert "f2c::abi_call(F2C_ABI_MODULE(spec_m, sink), _f2c_arg_0_value)" in cpp
     assert "static_cast<f2c::fstring<0>*>(nullptr)" in cpp
 
 
@@ -346,7 +346,7 @@ end program wave1_main
     assert "f2c::retbuf(" in cpp
     assert "int_str(f2c_arg(static_cast<f2c_i4>(4)))" in cpp
     assert "int_arr(f2c_arg(static_cast<f2c_i4>(3)))" in cpp
-    assert "static_cast<f2c_l4>(f2c::as_logical(false))" in cpp
+    assert "F2C_FALSE4" in cpp
 
 
 def test_wave2_local_farrs_finit_local_zero_direct_fstrs_and_ido(tmp_path: Path) -> None:

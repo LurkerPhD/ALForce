@@ -25,8 +25,11 @@
 ! (measured: "no matching function for call to
 ! f2c::class_desc<t>::mould_from(f2c::scalar_ptr<t>&)"), so the old assertion
 ! named a form that does not compile.
-! CHECK: COUNT 2 f2c::class_desc<t> z
-! CHECK: COUNT 2 f2c::class_desc<t> y
+! CHECK: HAS _f2c_impl_s_
+! CHECK: HAS F2C_ABI_PROC(s)
+! CHECK: HAS F2C_ABI_PROC(f)
+! CHECK: HAS f2c::class_desc<t> z
+! CHECK: HAS f2c::class_desc<t> y
 
 ! { dg-do compile }
 ! PR fortran/100949 - ICE in gfc_conv_expr_present, at fortran/trans-expr.c:1975

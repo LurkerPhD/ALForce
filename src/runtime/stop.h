@@ -151,3 +151,5 @@ inline void fortran_pause(int code) {
 }
 
 } // namespace f2c
+
+#include "f2c_call_helpers.h"

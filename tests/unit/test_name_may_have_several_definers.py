@@ -113,5 +113,5 @@ def test_several_definers_keep_top_level_and_module_child_distinct(tmp_path: Pat
     caller_cpp = ctx._emitted[str(caller_f)]["cpp"]
     assert '#include "disnan.h"' in caller_cpp
     assert '#include "la_xisnan.h"' not in caller_cpp
-    assert "F2C_ABI_PROC(disnan)(" in caller_cpp
+    assert "F2C_ABI_PROC(disnan)" in caller_cpp
     assert "__la_xisnan_MOD_disnan" not in caller_cpp

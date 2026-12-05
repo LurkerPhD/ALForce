@@ -21,9 +21,9 @@ C 两个 panel 合在一个目录里, 但实参名不同(caller 用 V, user 用 
 C 断言在 --multi 的合并文本里都唯一:
 C   * caller 说 EXTERNAL  -> 裸的顶层过程 (F2C_ABI_PROC), 不得是模块 mangled 名;
 C   * user USE 了模块     -> 仍是模块 mangled 名 (修复不得顺手吞掉这一半)。
-C CHECK: HAS F2C_ABI_PROC(sisnanx)(f2c_arg(v))
-C CHECK: NOT F2C_ABI_MODULE(la_xisnanx, sisnanx)(f2c_arg(v))
-C CHECK: HAS F2C_ABI_MODULE(la_xisnanx, sisnanx)(f2c_arg(w))
+C CHECK: HAS f2c::abi_call(F2C_ABI_PROC(sisnanx), v)
+C CHECK: NOT f2c::abi_call(F2C_ABI_MODULE(la_xisnanx, sisnanx), v)
+C CHECK: HAS f2c::abi_call(F2C_ABI_MODULE(la_xisnanx, sisnanx), w)
       PROGRAM PCALLER
       LOGICAL SISNANX, R
       EXTERNAL SISNANX

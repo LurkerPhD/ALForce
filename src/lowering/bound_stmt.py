@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 import re
 
 from src.abi.call_lowering import class_descriptor_arg, descriptor_value_expr
@@ -12,6 +12,9 @@ from src.abi.names import (
     absent_char_out_fn_name,
     default_int_type_name,
     default_logical_type_name,
+    do_add_fn_name,
+    do_trip_fn_name,
+    ext_fn_name,
     make_char_out_slot_fn_name,
     module_namespace_name,
     raw_byte_buffer_type_name,
@@ -143,6 +146,7 @@ from src.hir.semantic_values import (
     EntityID,
     FileID,
     GuardID,
+    IntentMode,
     IntrinsicCategory,
     IntrinsicTypeExpr,
     NodeID,
@@ -1332,6 +1336,10 @@ def _lower_declaration(
                                     ).render()
                                 else:
                                     lo_s = "1"
+                                lo_is_one = (
+                                    (bool(dim.lower_value.cases) and int(guarded_case_value(dim.lower_value)) == 1)
+                                    or (not dim.lower_value.cases and not isinstance(dim.lower_expression, BoundExpression))
+                                )
                                 if dim.lower_value.cases and dim.upper_value.cases:
                                     hi_v = int(guarded_case_value(dim.upper_value))
                                     ext_s = str(min(2147483647, max(0, hi_v - int(lo_s) + 1)))
@@ -1351,8 +1359,9 @@ def _lower_declaration(
                                     else:
                                         hi_s = "0"
                                     ext_s = (
-                                        f"static_cast<int>(std::max<long long>(0LL, std::min<long long>(2147483647LL, "
-                                        f"static_cast<long long>({hi_s}) - static_cast<long long>({lo_s}) + 1LL)))"
+                                        f"{ext_fn_name()}({hi_s})"
+                                        if lo_is_one
+                                        else f"{ext_fn_name()}({lo_s}, {hi_s})"
                                     )
                                 dyn_exts.append(ext_s)
                                 dyn_lbs.append(lo_s)
@@ -2101,6 +2110,113 @@ def _parse_toks_to_cpp(
     return _parse_expr(0)
 
 
+def _cpp_node_refs_var(node: object, var_name: str) -> bool:
+    """Return True if *node* references variable *var_name*."""
+    stack: list[object] = [node]
+    while stack:
+        cur = stack.pop()
+        if cur is None or isinstance(cur, (str, int, float, bool, bytes)):
+            continue
+        if isinstance(cur, CppVariableRef):
+            if cur.name == var_name:
+                return True
+            continue
+        if isinstance(cur, CppLiteral):
+            if re.search(rf"\b{re.escape(var_name)}\b", cur.value):
+                return True
+            continue
+        if isinstance(cur, (tuple, list)):
+            stack.extend(cur)
+        elif is_dataclass(cur):
+            for f in fields(cur):
+                stack.append(getattr(cur, f.name))
+    return False
+
+
+def _cpp_expr_or_stmts_may_modify(stmts: Sequence[CppStatement], var_name: str) -> bool:
+    """Conservatively return True if any lowered statement/expression in *stmts* may modify *var_name*."""
+    var_pat = re.compile(rf"\b{re.escape(var_name)}\b")
+    stack: list[object] = list(stmts)
+    while stack:
+        cur = stack.pop()
+        if cur is None or isinstance(cur, (str, int, float, bool, bytes)):
+            continue
+        if isinstance(cur, (CppReadStmt, CppInquireStmt, CppOpenStmt, CppCloseStmt, CppIolengthStmt)):
+            return True
+        if isinstance(cur, CppFor):
+            if (cur.init and var_pat.search(cur.init)) or (cur.incr and var_pat.search(cur.incr)):
+                return True
+        elif isinstance(cur, CppBinaryOp):
+            if cur.op.strip() in ("=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="):
+                if _cpp_node_refs_var(cur.left, var_name):
+                    return True
+        elif isinstance(cur, CppUnaryOp):
+            if cur.op.strip() in ("++", "--", "&"):
+                if _cpp_node_refs_var(cur.operand, var_name):
+                    return True
+        elif isinstance(cur, (CppF2CArg, CppF2CAbiCall)):
+            if _cpp_node_refs_var(cur, var_name):
+                return True
+        elif isinstance(cur, CppFunctionCall) and not cur.is_intrinsic:
+            if _cpp_node_refs_var(cur.args, var_name):
+                return True
+        elif isinstance(cur, CppLiteral):
+            if var_pat.search(cur.value):
+                return True
+        if isinstance(cur, (tuple, list)):
+            stack.extend(cur)
+        elif is_dataclass(cur):
+            for f in fields(cur):
+                stack.append(getattr(cur, f.name))
+    return False
+
+
+def _is_loop_invariant_end(
+    program: BoundProgram,
+    arena: GuardArena,
+    end_fld: object,
+    end_expr: CppExpression,
+    body: Sequence[CppStatement],
+    var_cpp: str,
+) -> bool:
+    """Return True if *end_expr* is a scalar variable guaranteed invariant across *body*."""
+    if not isinstance(end_expr, CppVariableRef) or end_expr.name == var_cpp:
+        return False
+    if not isinstance(end_fld, SourceChild):
+        return False
+    bnode = program.node(end_fld.node_id)
+    if not isinstance(bnode.records, tuple):
+        return False
+    ref_id = next((rec for rec in bnode.records if isinstance(rec, ReferenceID)), None)
+    if ref_id is None:
+        return False
+    bref = program.reference(ref_id)
+    if len(bref.targets.cases) != 1:
+        return False
+    target_eid = guarded_case_value(bref.targets)
+    if not program.has_entity(target_eid):
+        return False
+    decls = program.entity(target_eid).declarations
+    if len(decls) != 1:
+        return False
+    role = guarded_case_value_or_none(decls[0].role, arena.true(), arena)
+    if role is None:
+        return False
+    if role.parameter:
+        return True
+    if role.pointer or role.target or role.allocatable or role.volatile:
+        return False
+    if role.dummy:
+        return role.intent is IntentMode.IN and not role.optional
+    if role.entity_kind is not EntityKind.DATA or target_eid.scope.kind is not ScopeKind.PROCEDURE:
+        return False
+    if role.save:
+        return False
+    if any(m.entity == target_eid for sp in program.storage_for_scope(target_eid.scope) for m in sp.members):
+        return False
+    return not _cpp_expr_or_stmts_may_modify(body, end_expr.name)
+
+
 def _lower_do_loop(
     program: BoundProgram,
     arena: GuardArena,
@@ -2306,10 +2422,8 @@ def _lower_do_loop(
             count_t = CppFundamentalType(name="std::uint64_t", size=8)
             var_c_t = emit_type(loop_cpp_type) if isinstance(loop_cpp_type, CppFundamentalType) else default_int_type_name(eff_int_w)
             trip_src = (
-                f"({step_n} > 0 ? (static_cast<{var_c_t}>({end_s}) >= static_cast<{var_c_t}>({start_s}) ? "
-                f"(static_cast<std::uint64_t>(static_cast<{var_c_t}>({end_s})) - static_cast<std::uint64_t>(static_cast<{var_c_t}>({start_s}))) / static_cast<std::uint64_t>({step_n}) + 1ULL : 0ULL) : "
-                f"({step_n} < 0 ? (static_cast<{var_c_t}>({start_s}) >= static_cast<{var_c_t}>({end_s}) ? "
-                f"(static_cast<std::uint64_t>(static_cast<{var_c_t}>({start_s})) - static_cast<std::uint64_t>(static_cast<{var_c_t}>({end_s}))) / (0ULL - static_cast<std::uint64_t>({step_n})) + 1ULL : 0ULL) : 0ULL))"
+                f"{do_trip_fn_name()}(static_cast<{var_c_t}>({start_s}), "
+                f"static_cast<{var_c_t}>({end_s}), {step_n})"
             )
             pre = [
                 CppVarDecl(name=it_n, type=count_t),
@@ -2330,7 +2444,7 @@ def _lower_do_loop(
                     )
                 ),
             ]
-            incr_s = f"++{it_n}, {var_cpp} = static_cast<{var_c_t}>(static_cast<std::uint64_t>({var_cpp}) + static_cast<std::uint64_t>({step_n}))"
+            incr_s = f"++{it_n}, {var_cpp} = {do_add_fn_name()}({var_cpp}, {step_n})"
         loop = CppFor(
             init=f"{var_cpp} = {start_s}, {it_n} = 0",
             cond_obj=CppBinaryOp(
@@ -2347,7 +2461,9 @@ def _lower_do_loop(
     incr = f"{var_cpp} += {step_s}" if step_s is not None else f"++{var_cpp}"
     pre_fast: list[CppStatement] = []
     bound_ref: CppExpression = end_expr
-    if not _is_compile_time_constant_str(end_s):
+    if not _is_compile_time_constant_str(end_s) and not _is_loop_invariant_end(
+        program, arena, end_fld, end_expr, body, var_cpp
+    ):
         state.do_trip_counter += 1
         end_n = f"_do_end_{state.do_trip_counter}"
         pre_fast = [
@@ -7596,24 +7712,12 @@ def _lower_bound_stmt_body(
         neg_label = source_scalar_int(syntax, "neg_label", 0)
         zero_label = source_scalar_int(syntax, "zero_label", 0)
         pos_label = source_scalar_int(syntax, "pos_label", 0)
-        pre: list[CppStatement] = []
         is_simple_diff = (
             isinstance(cond_expr, CppBinaryOp)
             and cond_expr.op == " - "
             and isinstance(cond_expr.left, (CppVariableRef, CppLiteral))
             and isinstance(cond_expr.right, (CppVariableRef, CppLiteral))
         )
-        if not isinstance(cond_expr, (CppVariableRef, CppLiteral)) and not is_simple_diff:
-            active_state.select_counter += 1
-            temp = f"_f2c_ai_val_{active_state.select_counter}"
-            pre.append(
-                CppVarDecl(
-                    name=temp,
-                    type=CppFundamentalType(name="auto", size=0),
-                    init_expr=cond_expr,
-                )
-            )
-            cond_expr = CppVariableRef(name=temp)
 
         def _arith_cmp(op: str, fn: str, lbl: int) -> CppIf:
             if (
@@ -7635,12 +7739,95 @@ def _lower_bound_stmt_body(
                 then_body=[CppGoto(label=lbl)],
             )
 
-        branches: list[CppStatement] = [
-            _arith_cmp(" < ", "ARITH_IF_NEG", neg_label),
-            _arith_cmp(" == ", "ARITH_IF_ZERO", zero_label),
-            CppGoto(label=pos_label),
-        ]
-        stmts = [CppCompound(stmts=[*pre, *branches])] if pre else branches
+        if neg_label == zero_label == pos_label:
+            if isinstance(cond_expr, (CppVariableRef, CppLiteral)):
+                stmts = [CppGoto(label=pos_label)]
+            else:
+                stmts = [
+                    CppExprStmt(expr_obj=CppStaticCast(target_type="void", inner=cond_expr)),
+                    CppGoto(label=pos_label),
+                ]
+        elif neg_label == zero_label:
+            if (
+                is_simple_diff
+                and isinstance(cond_expr, CppBinaryOp)
+                and cond_expr.left is not None
+                and cond_expr.right is not None
+            ):
+                nz_cond: CppExpression = CppBinaryOp(
+                    left=CppFunctionCall(
+                        name=runtime_name("ARITH_IF_NEG"), args=[cond_expr.left, cond_expr.right]
+                    ),
+                    op=" || ",
+                    right=CppFunctionCall(
+                        name=runtime_name("ARITH_IF_ZERO"), args=[cond_expr.left, cond_expr.right]
+                    ),
+                )
+            else:
+                nz_cond = CppBinaryOp(left=cond_expr, op=" <= ", right=CppLiteral(value="0"))
+            stmts = [
+                CppIf(
+                    cond_obj=nz_cond,
+                    then_body=[CppGoto(label=neg_label)],
+                    else_body=[CppGoto(label=pos_label)],
+                )
+            ]
+        elif zero_label == pos_label:
+            if (
+                is_simple_diff
+                and isinstance(cond_expr, CppBinaryOp)
+                and cond_expr.left is not None
+                and cond_expr.right is not None
+            ):
+                zp_cond: CppExpression = CppFunctionCall(
+                    name=runtime_name("ARITH_IF_NEG"), args=[cond_expr.left, cond_expr.right]
+                )
+            else:
+                zp_cond = CppBinaryOp(left=cond_expr, op=" < ", right=CppLiteral(value="0"))
+            stmts = [
+                CppIf(
+                    cond_obj=zp_cond,
+                    then_body=[CppGoto(label=neg_label)],
+                    else_body=[CppGoto(label=pos_label)],
+                )
+            ]
+        elif neg_label == pos_label:
+            if (
+                is_simple_diff
+                and isinstance(cond_expr, CppBinaryOp)
+                and cond_expr.left is not None
+                and cond_expr.right is not None
+            ):
+                np_cond: CppExpression = CppFunctionCall(
+                    name=runtime_name("ARITH_IF_ZERO"), args=[cond_expr.left, cond_expr.right]
+                )
+            else:
+                np_cond = CppBinaryOp(left=cond_expr, op=" == ", right=CppLiteral(value="0"))
+            stmts = [
+                CppIf(
+                    cond_obj=np_cond,
+                    then_body=[CppGoto(label=zero_label)],
+                    else_body=[CppGoto(label=pos_label)],
+                )
+            ]
+        else:
+            pre: list[CppStatement] = []
+            if not isinstance(cond_expr, (CppVariableRef, CppLiteral)) and not is_simple_diff:
+                active_state.select_counter += 1
+                temp = f"_f2c_ai_val_{active_state.select_counter}"
+                pre.append(
+                    CppVarDecl(
+                        name=temp,
+                        type=CppFundamentalType(name="auto", size=0),
+                        init_expr=cond_expr,
+                    )
+                )
+                cond_expr = CppVariableRef(name=temp)
+            neg_if = _arith_cmp(" < ", "ARITH_IF_NEG", neg_label)
+            zero_if = _arith_cmp(" == ", "ARITH_IF_ZERO", zero_label)
+            zero_if.else_body = [CppGoto(label=pos_label)]
+            neg_if.else_body = [zero_if]
+            stmts = [CppCompound(stmts=[*pre, neg_if])] if pre else [neg_if]
 
     elif tag == "ASTNode":
         nt = source_scalar_int(syntax, "node_type", -1)
@@ -8699,6 +8886,73 @@ def module_var_ref_expr(program: BoundProgram, eid: EntityID, np: object) -> Cpp
     return CppVariableRef(name=np.emitted_name, module_name=np.module_name)
 
 
+def _lower_alias_scalar_ref(
+    name: str,
+    cpp_t: CppType,
+    t_str: str,
+    base: str | CppExpression,
+    byte_off: int = 0,
+) -> CppVarDecl:
+    from src.abi.names import alias_fn_name
+
+    base_expr: CppExpression = CppVariableRef(name=base) if isinstance(base, str) else base
+    args: list[CppExpression] = [base_expr]
+    if byte_off != 0:
+        args.append(CppLiteral(value=str(byte_off), lit_type="INTEGER"))
+    return CppVarDecl(
+        name=name,
+        type=CppReferenceType(pointee_type=cpp_t),
+        init_expr=CppTemplateInstantiation(
+            template_name=alias_fn_name(),
+            template_args=[t_str],
+            ctor_args=args,
+        ),
+    )
+
+
+def _lower_alias_arr_view(
+    program: BoundProgram,
+    name: str,
+    texpr: TypeExpr,
+    shape: ShapeSpec,
+    base: str | CppExpression,
+    byte_off: int,
+    int_width: int,
+    real_width: int,
+) -> CppVarDecl:
+    from src.abi.names import alias_arr_fn_name
+    from src.cpp_ir.emitter import emit_type
+    from src.lowering.bound_array import type_expr_to_cpp
+
+    elem_cpp = emit_type(type_expr_to_cpp(texpr, int_width, real_width, program=program))
+    extents: list[int] = []
+    lbs: list[int] = []
+    for dim in shape.dimensions:
+        lo_v = guarded_case_value_or_none(dim.lower_value)
+        hi_v = guarded_case_value_or_none(dim.upper_value)
+        lo = int(lo_v) if lo_v is not None else 1
+        hi = int(hi_v) if hi_v is not None else 1
+        extents.append(max(0, hi - lo + 1))
+        lbs.append(lo)
+    rank = len(extents)
+    base_expr: CppExpression = CppVariableRef(name=base) if isinstance(base, str) else base
+    args: list[CppExpression] = [base_expr]
+    if byte_off != 0:
+        args.append(CppLiteral(value=str(byte_off), lit_type="INTEGER"))
+    args.append(CppInitializerList(elements=[CppLiteral(value=str(e), lit_type="INTEGER") for e in extents]))
+    if any(lb != 1 for lb in lbs):
+        args.append(CppInitializerList(elements=[CppLiteral(value=str(lb), lit_type="INTEGER") for lb in lbs]))
+    return CppVarDecl(
+        name=name,
+        type=CppNamedType(name="auto"),
+        init_expr=CppTemplateInstantiation(
+            template_name=alias_arr_fn_name(),
+            template_args=[elem_cpp, str(rank)],
+            ctor_args=args,
+        ),
+    )
+
+
 def _lower_uncond_scalar_ref(
     name: str,
     cpp_t: CppType,
@@ -8875,7 +9129,7 @@ def lower_scope_storage_bindings(
                             )
                         )
                     )
-                    for al_obj, a_off, h_name, h_off, h_is_arr in aliases:
+                    for al_obj, a_off, h_name, h_off, _h_is_arr in aliases:
                         emitted.add(al_obj.entity)
                         aname = program.single_name_for(al_obj.entity).emitted_name
                         texpr = guarded_case_value(al_obj.type, splan.guard, arena)
@@ -8883,31 +9137,15 @@ def lower_scope_storage_bindings(
                         shape = shape_v if shape_v is not None else NoShape()
                         cpp_t = type_expr_to_cpp(texpr, int_width, real_width, program=program)
                         t_str = emit_type(cpp_t)
-                        host_ptr_e: CppExpression = (
-                            CppMethodCall(target=CppVariableRef(name=h_name), method="data", args=[])
-                            if h_is_arr
-                            else CppUnaryOp(op="&", operand=CppVariableRef(name=h_name))
-                        )
                         delta = a_off - h_off
-                        if delta == 0:
-                            addr_e: CppExpression = host_ptr_e
-                        else:
-                            addr_e = CppBinaryOp(
-                                left=CppReinterpretCast(
-                                    target_type="char*",
-                                    inner=host_ptr_e,
-                                ),
-                                op=" + ",
-                                right=CppLiteral(value=str(delta), lit_type="INTEGER"),
-                            )
                         if isinstance(shape, ShapeSpec):
                             stmts.append(
-                                _lower_uncond_arr_view(
-                                    program, al_obj, aname, texpr, shape, addr_e, int_width, real_width
+                                _lower_alias_arr_view(
+                                    program, aname, texpr, shape, h_name, delta, int_width, real_width
                                 )
                             )
                         else:
-                            stmts.append(_lower_uncond_scalar_ref(aname, cpp_t, t_str, addr_e))
+                            stmts.append(_lower_alias_scalar_ref(aname, cpp_t, t_str, h_name, delta))
                     continue
 
             for mem in splan.members:
@@ -9076,17 +9314,18 @@ def lower_scope_storage_bindings(
                         )
                     else:
                         if moff == 0 and offset0_primary is None:
-                            sc_addr: CppExpression = buf_base_expr
+                            eq_base_expr: CppExpression = buf_base_expr
+                            eq_off = 0
                             offset0_primary = mname
                         elif moff == 0 and offset0_primary is not None:
-                            sc_addr = CppUnaryOp(op="&", operand=CppVariableRef(name=offset0_primary))
+                            eq_base_expr = CppVariableRef(name=offset0_primary)
+                            eq_off = 0
                         else:
-                            sc_addr = CppBinaryOp(
-                                left=CppReinterpretCast(target_type="char*", inner=buf_base_expr),
-                                op=" + ",
-                                right=CppLiteral(value=str(moff), lit_type="INTEGER"),
-                            )
-                        stmts.append(_lower_uncond_scalar_ref(mname, cpp_t_eq, t_str_eq, sc_addr))
+                            eq_base_expr = buf_base_expr
+                            eq_off = moff
+                        stmts.append(
+                            _lower_alias_scalar_ref(mname, cpp_t_eq, t_str_eq, eq_base_expr, eq_off)
+                        )
                 else:
                     stmts.append(
                         lower_storage_member_binding(

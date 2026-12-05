@@ -345,7 +345,7 @@ def expand_void_params(params: Iterable[CppParam]) -> Tuple[List[str], List[str]
     if not void_params and not assumed_char_params:
         return [], decl_lines
 
-    deref_lines = ["// Restore typed references from void*"]
+    deref_lines: List[str] = []
     used_void_names: Set[str] = set()
     _emit_proc_pointer_bindings(void_params, used_void_names, deref_lines)
     _emit_scalar_derefs(void_params, used_void_names, deref_lines)
@@ -599,7 +599,18 @@ def _emit_scalar_derefs(void_params: Iterable[CppParam],
         # predicate — ``is_scalar_descriptor_type`` — decides both this and
         # the OPTIONAL skip above, so the two cannot disagree about which
         # dummies are descriptors.
-        if p.is_value_copy and not _is_descriptor:
+        if p.is_entry_nullable and not _is_descriptor:
+            if p.is_value_copy:
+                deref_lines.append(
+                    f"{cpp_type_name} {safe_pname} "
+                    f"= {vname} ? *static_cast<{cpp_type_name}*>({vname}) : {cpp_type_name}{{}};")
+            elif p.is_const:
+                deref_lines.append(
+                    f"const {cpp_type_name} {safe_pname} "
+                    f"= {vname} ? *static_cast<{cpp_type_name}*>({vname}) : {cpp_type_name}{{}};")
+            else:
+                deref_lines.append(f"F2C_OPT_REF({cpp_type_name}, {safe_pname}, {vname});")
+        elif p.is_value_copy and not _is_descriptor:
             # Fortran VALUE on a non-BIND(C) dummy (F2018 8.5.9): the dummy
             # is a COPY, so a definition in the body is not visible to the
             # caller.  The ABI slot is still ``void*`` (a native caller passes

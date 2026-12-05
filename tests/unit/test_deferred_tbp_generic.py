@@ -235,4 +235,4 @@ end module utf8_lit_m
     res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
     assert res.ok, [(d.code, d.message) for d in res.diagnostics.errors()]
     cpp = ctx._emitted[str(p)]["cpp"]
-    assert "static_cast<f2c_i4>(2)" in cpp
+    assert 'f2c::abi_call(F2C_ABI_MODULE(utf8_lit_m, sink), "δ")' in cpp

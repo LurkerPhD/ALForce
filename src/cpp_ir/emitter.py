@@ -15,7 +15,7 @@ from src.cpp_ir.cpp_types import (
     CppFundamentalType,
     CppNamedType,
     CppPointerType,
-    CppTemplateType, KIND_CLASS_DESC, KIND_POLY, KIND_SCALAR_PTR,
+    CppTemplateType, KIND_CLASS_DESC, KIND_COMMON_REF, KIND_POLY, KIND_SCALAR_PTR,
     CppStringType, is_void_cpp_type,
     is_auto_cpp_type,
     is_scalar_descriptor_type,
@@ -2103,32 +2103,89 @@ def _emit_function(func: CppFunction, lines: List[str], indent: int) -> None:
     params_str = _emit_function_params(func)
     fn = _emit_function_name(func)
     prefix = "" if func.guarded_return_type is not None else "    " * indent
-    lines.append(prefix + f"{ret} {fn}({params_str})" + " {")
+    static_kw = "static " if func.is_static_helper else ""
+    lines.append(prefix + f"{static_kw}{ret} {fn}({params_str})" + " {")
     i = indent + 1
 
     # Early decls (PARAMETER constants + COMMON bindings) before the void*
     # dereference block: array-parameter views may reference COMMON variables
     # in their extents, so the COMMON bindings must already be in scope.
     if func.early_decls:
-        for s in func.early_decls:
-            _emit_statement(s, lines, i)
+        _emit_stmt_seq(func.early_decls, lines, i)
         lines.append("")
 
     # Void* dereference block — the ABI entry: restore typed references
     # from the raw void* parameters after the early declarations.
-    deref_lines, _ = expand_void_params(func.params)
-    if deref_lines:
-        for dl in deref_lines:
-            lines.append("    " * i + dl)
-        lines.append("")
+    if not func.skip_void_deref:
+        deref_lines, _ = expand_void_params(func.params)
+        if deref_lines:
+            for dl in deref_lines:
+                lines.append("    " * i + dl)
+            lines.append("")
 
     # Body
-    for s in func.body:
-        _emit_statement(s, lines, i)
+    body_stmts = func.body
+    if (
+        len(body_stmts) >= 2
+        and isinstance(body_stmts[-1], CppReturn)
+        and body_stmts[-1].value_expr is None
+        and isinstance(body_stmts[-2], CppReturn)
+        and body_stmts[-2].value_expr is None
+    ):
+        body_stmts = body_stmts[:-1]
+    _emit_stmt_seq(body_stmts, lines, i)
 
     _emit_trailing_return(func, lines, i)
 
     lines.append("    " * indent + "}")
+
+
+def _emit_stmt_seq(stmts: List[CppStatement], lines: List[str], indent: int) -> None:
+    """Emit a statement list, grouping consecutive plain ``common_ref<T>`` declarations."""
+    idx = 0
+    pad = "    " * indent
+    while idx < len(stmts):
+        s = stmts[idx]
+        cref_type = _groupable_common_ref_type(s)
+        if cref_type is None:
+            _emit_statement(s, lines, indent)
+            idx += 1
+            continue
+        run_end = idx + 1
+        while (
+            run_end < len(stmts)
+            and run_end - idx < 8
+            and _groupable_common_ref_type(stmts[run_end]) == cref_type
+        ):
+            run_end += 1
+        if run_end - idx == 1:
+            _emit_statement(s, lines, indent)
+        else:
+            names = [
+                d.name
+                for k in range(idx, run_end)
+                for d in (stmts[k],)
+                if isinstance(d, CppVarDecl)
+            ]
+            lines.append(f"{pad}{cref_type} {', '.join(names)};")
+        idx = run_end
+
+
+def _groupable_common_ref_type(stmt: CppStatement) -> Optional[str]:
+    """Return rendered ``f2c::common_ref<T>`` type when *stmt* is a plain decl."""
+    if (
+        isinstance(stmt, CppVarDecl)
+        and isinstance(stmt.type, CppTemplateType)
+        and stmt.type.kind == KIND_COMMON_REF
+        and stmt.init_expr is None
+        and not stmt.is_static
+        and not stmt.is_const
+        and not stmt.alignas
+        and not stmt.comment
+        and not stmt.lead_comment
+    ):
+        return stmt.type.name
+    return None
 
 
 def _emit_constructor_body(func: CppFunction, lines: List[str],
@@ -2218,6 +2275,8 @@ def _emit_function_name(func: CppFunction) -> str:
     and the lowering-side resolution, so the definition and its declaration
     can never disagree on the spelling.
     """
+    if func.is_static_helper:
+        return func.name
     return DEFAULT_TARGET.declared_symbol(
         func.name, func.module_name, func.is_bind_c, func.is_program)
 
@@ -2487,33 +2546,7 @@ def _structure_ctor_members(sd: CppStructDef,
     return params if array_member else None
 
 
-def _structure_ctor_needs(sd: CppStructDef) -> bool:
-    """Whether a struct needs a structure constructor at all."""
-    return _structure_ctor_members(sd) is not None
-
-
-# The tag a constructor's UNSUPPLIED parameters default to, so the body can
-# tell "this component was omitted from the braced list" from "this component
-# was given an empty value".  The distinction is semantic in Fortran: an
-# ALLOCATABLE component the constructor omitted is UNALLOCATED, while one given
-# an empty value is allocated with size 0 — so assigning an empty value to an
-# omitted component would turn ``allocated(c)`` from .FALSE. into .TRUE.
-# (measured: ``type(A) :: Me = A(X=1)`` — gfortran.dg/alloc_comp_constructor_7 —
-# started reporting ``Me%z`` allocated).  The name is spelled once, in the
-# generated header, behind a guard: several generated headers can meet in one
-# translation unit, and a repeated identical class definition would otherwise
-# be a redefinition.
 _OMITTED_TAG = "_f2c_struct_ctor_omitted_t"
-_OMITTED_GUARD = "F2C_STRUCT_CTOR_OMITTED_T"
-
-
-def _emit_omitted_tag(lines: List[str]) -> None:
-    """Declare the omitted-parameter tag, once per header."""
-    lines.append(f"#ifndef {_OMITTED_GUARD}")
-    lines.append(f"#define {_OMITTED_GUARD}")
-    lines.append(f"struct {_OMITTED_TAG} {{}};")
-    lines.append("#endif")
-    lines.append("")
 
 
 def _qualify_self_named_type(type_text: str, member: str,
@@ -2550,8 +2583,6 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
     """Emit struct definitions into the header lines."""
     if not tu.struct_defs:
         return
-    if any(_structure_ctor_needs(sd) for sd in tu.struct_defs):
-        _emit_omitted_tag(lines)
     # A derived type's components may name a type this file DEFINES LATER:
     # a POINTER / ALLOCATABLE component is a ``scalar_ptr<T>``, whose
     # template argument only has to be declared, and Fortran's own rule
@@ -2671,24 +2702,15 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
     """
     by_name: Dict[str, CppStructDef] = {
         _sd.name.lower(): _sd for _sd in tu.struct_defs}
+    emitted_any_poly = False
     for sd in tu.struct_defs:
         flat: List[str] = []
         for b in sd.bindings:
             if not b.name or not b.target or getattr(b, 'deferred', False):
                 continue
-            # The mangled ABI symbol of the procedure the binding names, and
-            # its FORTRAN module — the two facts ``procedure_address`` reads
-            # for every other code address this build emits.
             addr = None
             try:
                 from src.abi.call_lowering import named_procedure_address
-                # The module the binding's TARGET lives at, decided in the
-                # pass that built the struct (``module_proc_owner`` there) —
-                # NOT ``sd.module``, the module that declares the TYPE.  F2018
-                # C774 lets a binding name an external procedure with an
-                # explicit interface, and for that one the declaring module
-                # owns no symbol: mangling it with ``sd.module`` referenced a
-                # module procedure the module never defines.
                 addr = named_procedure_address(
                     b.target, getattr(b, 'target_module', '') or '')
             except Exception:
@@ -2697,53 +2719,35 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
                 continue
             flat.append('{"%s", %s}' % (b.name.lower(),
                                         addr.render(emit_type)))
-        entries = ""
-        arms = "        " if flat else ""
         if flat:
             entries = (
                 "        static const f2c::poly_binding _t[] = {\n"
                 + "".join(f"            {e},\n" for e in flat)
                 + "        };\n")
-            body = "n = sizeof(_t) / sizeof(_t[0]); return _t;"
-        else:
-            body = "n = 0; return nullptr;"
-        # The type's name is spelled ``::``-qualified because both
-        # specializations live INSIDE ``namespace f2c``, where an unqualified
-        # name resolves to the namespace's own members first.  A Fortran type
-        # named ``ext`` is the ordinary case of that collision: ``f2c::ext``
-        # is the inline-storage shape marker, so ``poly_bindings<ext>`` was a
-        # type/value mismatch ("expected a type, got 'ext'"; measured:
-        # gap_dg_typebound_operator_15).  ``::name`` is the same spelling the
-        # member-declaration site uses for the identical reason (see
-        # ``_qualify_self_named_type``).
-        lines.append(
-            f"namespace f2c {{ template<> struct poly_bindings<::{sd.name}> {{ "
-            f"static const poly_binding* table(size_t& n) {{\n"
-            f"{entries}{arms}{body} }} }}; }}")
-        # The type's SCALAR final subroutine, for a finalization whose
-        # sequence the DYNAMIC type decides (F2018 7.5.6.2(1)).  Emitted
-        # beside the struct like every other declaration fact, so no call site
-        # guesses which final a type has.
-        #
-        # Only a SCALAR (or elemental — the same thing per element, F2018
-        # 7.5.3.2) final is recorded: the runtime walks a dynamic array
-        # ELEMENT BY ELEMENT, and a rank-N final wants a whole-array
-        # descriptor a per-element walk cannot build.  A type whose only
-        # finals are rank-N states ``has = false``, and its call sites keep
-        # the declared-type sequence they have always emitted.
-        lines.append(
-            f"namespace f2c {{ template<> struct poly_final<::{sd.name}> {{ "
-            f"static void scalar(void* p) "
-            f"{{ {_poly_final_body(sd, by_name)} }} "
-            f"static constexpr bool has = "
-            f"{'true' if _poly_final_has(sd, by_name) else 'false'}; "
-            f"{_poly_final_array_member(sd, by_name)} }}; }}")
+            lines.append(
+                f"namespace f2c {{ template<> struct poly_bindings<::{sd.name}> {{ "
+                f"static const poly_binding* table(size_t& n) {{\n"
+                f"{entries}        n = sizeof(_t) / sizeof(_t[0]); return _t; }} }}; }}")
+            emitted_any_poly = True
+        has_scalar_fin = _poly_final_has(sd, by_name)
+        has_array_fin = _poly_final_array_has(sd, by_name)
+        if has_scalar_fin or has_array_fin:
+            lines.append(
+                f"namespace f2c {{ template<> struct poly_final<::{sd.name}> {{ "
+                f"static void scalar(void* p) "
+                f"{{ {_poly_final_body(sd, by_name)} }} "
+                f"static constexpr bool has = "
+                f"{'true' if has_scalar_fin else 'false'}; "
+                f"{_poly_final_array_member(sd, by_name)} }}; }}")
+            emitted_any_poly = True
         if not sd.extends:
             continue
         lines.append(
             f"namespace f2c {{ template<> struct poly_parent<::{sd.name}> "
             f"{{ using type = ::{sd.extends}; }}; }}")
-    lines.append("")
+        emitted_any_poly = True
+    if emitted_any_poly:
+        lines.append("")
 
 
 def _poly_final_body(sd: CppStructDef, by_name: Dict[str, "CppStructDef"]
@@ -3856,6 +3860,8 @@ def _emit_fwd_decls_for_funcs(cblock_funcs: List[CppFunction],
     from src.abi.calling import param_void_ptr_name as _pvn
     lines: List[str] = []
     for func in cblock_funcs:
+        if func.is_static_helper:
+            continue
         fwd_text = emit_fwd_decl(func, _pvn)
         if fwd_text not in fwd_seen:
             lines.append(fwd_text)
@@ -3903,15 +3909,34 @@ def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
             fwd_seen.add(decl)
     extern_c_lines.extend(_emit_fwd_decls_for_funcs(cblock_funcs, fwd_seen))
 
-    if extern_c_lines or cblock_funcs:
-        lines.append('extern "C" {')
-        for ecl in extern_c_lines:
-            lines.append(ecl)
-        if extern_c_lines and cblock_funcs:
+    static_helpers = [f for f in cblock_funcs if f.is_static_helper]
+    extern_funcs = [f for f in cblock_funcs if not f.is_static_helper]
+
+    if not static_helpers:
+        if extern_c_lines or extern_funcs:
+            lines.append('extern "C" {')
+            for ecl in extern_c_lines:
+                lines.append(ecl)
+            if extern_c_lines and extern_funcs:
+                lines.append("")
+            for func in extern_funcs:
+                _emit_function(func, lines, 0)
+            lines.append("} // extern \"C\"")
+    else:
+        if extern_c_lines:
+            lines.append('extern "C" {')
+            for ecl in extern_c_lines:
+                lines.append(ecl)
+            lines.append("} // extern \"C\"")
             lines.append("")
-        for func in cblock_funcs:
+        for func in static_helpers:
             _emit_function(func, lines, 0)
-        lines.append("} // extern \"C\"")
+            lines.append("")
+        if extern_funcs:
+            lines.append('extern "C" {')
+            for func in extern_funcs:
+                _emit_function(func, lines, 0)
+            lines.append("} // extern \"C\"")
 
     # The PROGRAM entry is defined as `extern "C" void MAIN__()` — MAIN__ is
     # the Fortran ABI entry symbol (native runtimes call it from their

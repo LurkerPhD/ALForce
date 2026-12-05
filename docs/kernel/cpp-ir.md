@@ -29,6 +29,8 @@ CppIR 的职责边界：
 | `src/lowering/` | 只读消费 `BoundProgram` 降级为 CppIR 节点 | 做名称解析/类型推断、做 CppIR 级优化 |
 | `src/cpp_ir/` | 表达 C++ 语义、发射文本、分析/校验/变换 CppIR 树 | 含 Fortran 知识、引用 HIR 节点 |
 
+> **现行补充**：`BoundLoweringPass`（`src/passes/bound_lowering.py` + `src/lowering/bound_*.py`）在建树前调用 `validate_translation_unit(tu)` 校验 CppIR；`src/cpp_ir/emitter.py` 当前还支持 `f2c::abi_call`、连续 `f2c::common_ref<T>` 成组声明（最多 8 个/行）、跳过空 `poly_bindings`/`poly_final` 特化等可读性优化。
+
 当前 `src/cpp_ir/` 包包含 8 个文件（`src/cpp_ir/blockdata.py` 已在 branch-aware 重构后移除）：
 
 | 文件 | 角色 |
@@ -578,7 +580,7 @@ CppElsewhere:'body'  CppSwitch:('cases',)  CppCase:'body'
 
 ### 6.2 是否致命（用代码验证）
 
-AGENTS.md 说「Validation errors are fatal (not warnings)」。代码事实（`src/passes/lower_to_cppir.py`）：
+AGENTS.md 说「Validation errors are fatal (not warnings)」。原旧管线（历史参考 `src/passes/lower_to_cppir.py`）与现行 `BoundLoweringPass` 均将 `validate_translation_unit(tu)` 校验失败视为致命错误。代码事实（旧管线对照）：
 
 1. `_validate_and_build_tu` 调用 `validate_translation_unit(tu)`（`lower_to_cppir.py:1746`）。
 2. 有诊断时，**每条** `self._dc.emit(d)` 并 `errors.append((source_path, f"IR validation {d.code}: {d.message}"))`

@@ -1,4 +1,17 @@
-# HIR 层（typed HIR）开发设计文档
+# HIR 层（Branch-aware IR）开发设计文档
+
+> **架构已更新**：当前主线已全面切换为 **Branch-aware IR（`SourceProgram` → `SemanticBuilder` → `BoundProgram`）**，见 [`../architecture/branch-aware-hir.md`](../architecture/branch-aware-hir.md) 与 `src/hir/{source_model.py,guards.py,semantic_builder.py,semantic_values.py,semantic_plans.py,bound_program.py}`。
+> 下文保留旧 typed-HIR（`HirUnit` / `HirNode`）时代的字段与辅助模块逐行分析作为历史参考。
+
+---
+
+## 0. 当前架构概览（Branch-aware IR）
+
+- `SourceProgram`（`src/hir/source_model.py`）：统一解析器 `ProductionMachine(UnitKernel)` 的只读输出，按 `GuardArena`（`src/hir/guards.py`）保留全部 `#if`/`#ifdef`/`#elif`/`#else` 预处理分支。
+- `SemanticBuilder`（`src/hir/semantic_builder.py`）：Phase 1–2（pass 0..11）的可变语义工作台，完成作用域收集、声明收集、常量/数组求值与调用/存储规划。
+- `BoundProgram`（`src/hir/bound_program.py`）：`SemanticSealPass`（pass 12）之后封存的不可变语义真值模型，由 `BoundValidationPass`（pass 13）校验并交 `src/lowering/bound_*.py` 只读降级为 `CppIR`。
+
+---
 
 本文档描述 ALForce 的 **HIR（High-level IR）层**：它的数据模型、语义职责、
 生产/消费关系，以及围绕它的辅助模块与校验。目标是让一个完全不了解本项目的

@@ -14,6 +14,7 @@ from tests.unit.test_bound_pipeline_gate import _run_bound_pipeline
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+@pytest.mark.compiler_integration
 def test_subroutine_actual_in_generic_function_array_constructor_and_c_funloc(tmp_path: Path) -> None:
     gxx = shutil.which("g++")
     if gxx is None:

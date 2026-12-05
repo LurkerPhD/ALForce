@@ -10,8 +10,7 @@ from src.hir.semantic_values import EntityKind
 from src.kind_defaults import _MODEL_BY_TYPE, _MODEL_INQUIRIES
 from src.passes.infrastructure import PassContext
 from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
+from tests.unit._helpers import parse_file_entry
 from tests.unit.test_bound_pipeline_gate import _run_bound_pipeline
 
 MODULE = """\
@@ -100,12 +99,11 @@ def _fixture(tmp_path: Path) -> Path:
 def _eval_single_file_params(tmp_path: Path, code: str) -> tuple[object, dict[str, object]]:
     src = tmp_path / "model_inq.f90"
     src.write_text(code, encoding="utf-8")
-    pre = _build_preproc_file_record(
+    parsed = parse_file_entry(
         {"id": "model_inq", "path": str(src), "flags": {}},
         [str(tmp_path)],
         "gfortran",
     )
-    parsed = _parse_file_worker(pre)
     assert parsed["status"] == "ok", parsed.get("errors")
     ctx = PassContext.from_config({
         "int_width": 4,

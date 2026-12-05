@@ -37,6 +37,7 @@ def test_config_domain_status_and_invalid_subdomain_record_contracts() -> None:
         assert type(None) not in args, f"InvalidSubdomainRecord.{field_name} must not allow None"
 
 
+@pytest.mark.compiler_integration
 def test_sparse_valid_domain_multiconfig_runtime_parity(tmp_path: Path) -> None:
     gfortran = shutil.which("gfortran")
     gxx = shutil.which("g++")
@@ -152,6 +153,7 @@ def test_missing_use_provider_not_misclassified_as_source_invalid(tmp_path: Path
         assert not ctx.semantic_builder.invalid_subdomains()
 
 
+@pytest.mark.compiler_integration
 def test_sparse_invalid_function_call_under_implicit_none(tmp_path: Path) -> None:
     gfortran = shutil.which("gfortran")
     gxx = shutil.which("g++")
@@ -209,6 +211,7 @@ def test_sparse_invalid_function_call_under_implicit_none(tmp_path: Path) -> Non
     assert "no_such_fn" in bad_c.stderr.lower()
 
 
+@pytest.mark.compiler_integration
 def test_m10_header_guard_sanitized_and_multiheader_idempotent(tmp_path: Path) -> None:
     gxx = shutil.which("g++")
     if gxx is None:
@@ -240,17 +243,14 @@ end module mod_beta
 
     from src.passes.infrastructure import PassContext
     from src.passes.pipeline_def import create_full_pipeline
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
-
+    from tests.unit._helpers import parse_file_entry
     parsed_files = []
     for fpath in (mod_a, mod_b):
-        pre = _build_preproc_file_record(
+        parsed = parse_file_entry(
             {"id": fpath.stem, "path": str(fpath), "flags": {}},
             [str(tmp_path)],
             "gfortran",
         )
-        parsed = _parse_file_worker(pre)
         assert parsed["status"] == "ok", parsed.get("errors")
         parsed_files.append(parsed)
 

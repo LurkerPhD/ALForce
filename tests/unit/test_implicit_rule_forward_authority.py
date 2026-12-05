@@ -23,8 +23,7 @@ from src.hir.semantic_values import (
 from src.passes.infrastructure import PassContext
 from src.passes.pipeline_def import create_full_pipeline
 from src.pipeline_utils import PipelineError
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
+from tests.unit._helpers import parse_file_entry
 from src.type_mapping import (
     TypeMappingFlags,
     fortran_rule_to_cpp_type,
@@ -70,12 +69,11 @@ _PATH_A_RULES = [
 def _run_fortran(tmp_path: Path, code: str, flags: TypeMappingFlags) -> PassContext:
     src = tmp_path / "t.f90"
     src.write_text(code, encoding="utf-8")
-    pre = _build_preproc_file_record(
+    parsed = parse_file_entry(
         {"id": "t", "path": str(src), "flags": {"int_width": flags.int_width, "real_width": flags.real_width}},
         [str(tmp_path)],
         "gfortran",
     )
-    parsed = _parse_file_worker(pre)
     assert parsed["status"] == "ok", parsed.get("errors")
     ctx = PassContext.from_config({
         "int_width": flags.int_width,

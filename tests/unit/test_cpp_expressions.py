@@ -413,4 +413,4 @@ class TestMemberAccess:
 
     def test_nested(self):
         inner = CppMemberAccess(target=CppVariableRef(name="a"), member="b")
-        CppMemberAccess(target=inner, member="c")
+        assert CppMemberAccess(target=inner, member="c").render() == "a.b.c"

@@ -10,10 +10,7 @@ import pytest
 
 from src.passes.infrastructure import PassContext
 from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
-
+from tests.unit._helpers import parse_file_entry
 def _transpile_files(
     files: list[Path],
     *,
@@ -22,12 +19,11 @@ def _transpile_files(
 ):
     parsed_files = []
     for path in files:
-        pre = _build_preproc_file_record(
+        parsed = parse_file_entry(
             {"id": path.stem, "path": str(path), "flags": {}},
             [str(path.parent)],
             "gfortran",
         )
-        parsed = _parse_file_worker(pre)
         assert parsed["status"] == "ok", parsed.get("errors")
         parsed_files.append(parsed)
     ctx = PassContext.from_config({
@@ -170,6 +166,7 @@ end subroutine comm_sub
     assert "using namespace f2c_mod::m_comm;" in cpp
 
 
+@pytest.mark.compiler_integration
 def test_bidirectional_fortran_cpp_abi_roundtrip(tmp_path: Path) -> None:
     """Fortran producer/consumer + C++ producer/consumer link and share exact module storage."""
     if not (shutil.which("gfortran") and shutil.which("g++")):
@@ -298,6 +295,7 @@ end program main
     assert "PASS" in run.stdout
 
 
+@pytest.mark.compiler_integration
 def test_external_module_included_via_two_consumer_headers_compiles(tmp_path: Path) -> None:
     """Two consumers of an external module can both be included in one TU without redefinition."""
     if not shutil.which("g++"):
@@ -366,6 +364,7 @@ end subroutine use_gap
     assert "F2C_ABI_MODULE(m_gap, s1)" not in cpp
 
 
+@pytest.mark.compiler_integration
 def test_module_common_scalar_data_init_compiles_and_runs(tmp_path: Path) -> None:
     """Module COMMON scalar initialized by DATA uses ``f2c_mod::`` and runs cleanly."""
     if not shutil.which("g++"):
@@ -412,6 +411,7 @@ end program main
     assert "PASS" in run.stdout
 
 
+@pytest.mark.compiler_integration
 def test_module_common_bidirectional_fortran_cpp_and_clean_elf(tmp_path: Path) -> None:
     """Converted module with COMMON /blk/ links with native Fortran and emits zero extra ELF symbols."""
     if not (shutil.which("gfortran") and shutil.which("g++")):
@@ -534,6 +534,7 @@ end subroutine read_nml
     assert "using namespace f2c_mod::m_nml;" in ctx._emitted[str(src)]["cpp"]
 
 
+@pytest.mark.compiler_integration
 def test_module_common_decl_initializer_preserved_and_runs(tmp_path: Path) -> None:
     """Module COMMON scalar declaration initializers (e.g. ``integer :: logfil = 2``) run at startup."""
     if not shutil.which("g++"):

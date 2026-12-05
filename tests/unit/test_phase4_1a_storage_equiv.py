@@ -6,10 +6,7 @@ from pathlib import Path
 
 from src.passes.infrastructure import PassContext
 from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
-
+from tests.unit._helpers import parse_file_entry
 def _convert_source(
     tmp_path: Path,
     filename: str,
@@ -20,12 +17,11 @@ def _convert_source(
 ) -> tuple[bool, list[tuple[str, str]], str]:
     src = tmp_path / filename
     src.write_text(source, encoding="utf-8")
-    pre = _build_preproc_file_record(
+    parsed = parse_file_entry(
         {"id": src.stem, "path": str(src), "flags": {}},
         [str(tmp_path)],
         "gfortran",
     )
-    parsed = _parse_file_worker(pre)
     assert parsed["status"] == "ok", parsed.get("errors")
     ctx = PassContext.from_config(
         {

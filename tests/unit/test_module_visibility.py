@@ -6,19 +6,15 @@ from pathlib import Path
 
 from src.passes.infrastructure import PassContext
 from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
-
+from tests.unit._helpers import parse_file_entry
 def _run_fortran(tmp_path: Path, code: str):
     p = tmp_path / "t.f90"
     p.write_text(code, encoding="utf-8")
-    pre = _build_preproc_file_record(
+    parsed = parse_file_entry(
         {"id": "t", "path": str(p), "flags": {}},
         [str(tmp_path)],
         "gfortran",
     )
-    parsed = _parse_file_worker(pre)
     assert parsed["status"] == "ok", parsed.get("errors")
     ctx = PassContext.from_config({
         "int_width": 4,
@@ -168,12 +164,11 @@ class TestPipelineWiring:
         )
         p = tmp_path / "t.f90"
         p.write_text(src, encoding="utf-8")
-        preproc = _build_preproc_file_record(
+        parsed = parse_file_entry(
             {"id": "t", "path": str(p), "flags": {}},
             [str(tmp_path)],
             "gfortran",
         )
-        parsed = _parse_file_worker(preproc)
         assert parsed["status"] == "ok", parsed.get("errors")
         ctx = PassContext()
         res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
@@ -184,11 +179,10 @@ class TestPipelineWiring:
             src.replace("  integer :: x\n  x = pub", "  implicit none\n  integer :: x\n  x = secret"),
             encoding="utf-8",
         )
-        bad_pre = _build_preproc_file_record(
+        bad_parsed = parse_file_entry(
             {"id": "t_bad", "path": str(bad), "flags": {}},
             [str(tmp_path)],
             "gfortran",
         )
-        bad_parsed = _parse_file_worker(bad_pre)
         bad_res = create_full_pipeline().run(PassContext(), {"step": "parse", "files": [bad_parsed]}, fail_fast=False)
         assert not bad_res.ok

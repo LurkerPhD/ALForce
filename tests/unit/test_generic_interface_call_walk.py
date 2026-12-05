@@ -18,10 +18,7 @@ from pathlib import Path
 from src.hir.semantic_plans import BoundProcedureTarget, CallPlan, ExternalContract
 from src.passes.infrastructure import PassContext
 from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
-
+from tests.unit._helpers import parse_file_entry
 _MODULE_CODE = (
     "module gm\n"
     "  implicit none\n"
@@ -55,12 +52,11 @@ def _run_caller(tmp_path: Path, caller_body: str) -> tuple[PassContext, str]:
     )
     files = []
     for path in (mod_path, caller_path):
-        preproc = _build_preproc_file_record(
+        parsed = parse_file_entry(
             {"id": path.stem, "path": str(path), "flags": {}},
             [str(tmp_path)],
             "gfortran",
         )
-        parsed = _parse_file_worker(preproc)
         assert parsed["status"] == "ok", parsed.get("errors")
         files.append(parsed)
     ctx = PassContext.from_config({

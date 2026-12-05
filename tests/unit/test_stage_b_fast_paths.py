@@ -12,15 +12,11 @@ from src.hir.semantic_builder import source_field
 from src.passes.bound_validation import BoundValidationError, validate_bound_program
 from src.passes.infrastructure import PassContext
 from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
-
+from tests.unit._helpers import parse_file_entry
 def _run_to_bound(tmp_path: Path, name: str, source: str) -> tuple[BoundProgram, str]:
     f = tmp_path / name
     f.write_text(source, encoding="utf-8")
-    pre = _build_preproc_file_record({"id": f.stem, "path": str(f), "flags": {}}, [str(tmp_path)], "gfortran")
-    parsed = _parse_file_worker(pre)
+    parsed = parse_file_entry({"id": f.stem, "path": str(f), "flags": {}}, [str(tmp_path)], "gfortran")
     assert parsed["status"] == "ok", parsed.get("errors")
     ctx = PassContext.from_config(
         {"int_width": 4, "real_width": 4, "name_suffix": "_", "fortran_compiler": "gfortran", "saveall": False}

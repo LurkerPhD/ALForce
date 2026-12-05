@@ -13,10 +13,7 @@ from pathlib import Path
 from src.hir.semantic_values import EntityKind, FileID, GuardID
 from src.passes.infrastructure import PassContext
 from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
-
+from tests.unit._helpers import parse_file_entry
 def _run_three_files(tmp_path: Path) -> tuple[PassContext, dict[str, Path]]:
     caller = tmp_path / "caller.f"
     caller.write_text(
@@ -44,12 +41,11 @@ def _run_three_files(tmp_path: Path) -> tuple[PassContext, dict[str, Path]]:
     )
     files = []
     for path in (caller, lde_def, xerbla):
-        preproc = _build_preproc_file_record(
+        parsed = parse_file_entry(
             {"id": path.stem, "path": str(path), "flags": {}},
             [str(tmp_path)],
             "gfortran",
         )
-        parsed = _parse_file_worker(preproc)
         assert parsed["status"] == "ok", parsed.get("errors")
         files.append(parsed)
     ctx = PassContext.from_config({
@@ -112,12 +108,11 @@ def test_semantic_builder_scope_lookup_separates_dummy_from_other_unit_procedure
 
     files = []
     for path in (caller, lde_def, other):
-        preproc = _build_preproc_file_record(
+        parsed = parse_file_entry(
             {"id": path.stem, "path": str(path), "flags": {}},
             [str(tmp_path)],
             "gfortran",
         )
-        parsed = _parse_file_worker(preproc)
         assert parsed["status"] == "ok", parsed.get("errors")
         files.append(parsed)
 

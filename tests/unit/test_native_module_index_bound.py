@@ -18,17 +18,13 @@ import tempfile
 from src.hir.source_program_builder import source_program_from_data
 from src.passes.ast_to_hir import FortranASTToHIRPass
 from src.passes.infrastructure import PassContext
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
-
+from tests.unit._helpers import parse_file_entry
 def _parse_unit(path: Path) -> dict:
-    pre = _build_preproc_file_record(
+    parsed = parse_file_entry(
         {"id": path.stem, "path": str(path), "flags": {}},
         [str(path.parent)],
         "gfortran",
     )
-    parsed = _parse_file_worker(pre)
     assert parsed["status"] == "ok", parsed.get("errors")
     return parsed
 

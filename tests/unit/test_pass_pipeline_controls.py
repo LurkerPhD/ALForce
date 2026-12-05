@@ -84,17 +84,14 @@ class TestDebugDump:
 
     def test_dump_ir_writes_bound_program_summary_and_full_cppir_json(self, tmp_path):
         from src.passes.pipeline_def import create_full_pipeline
-        from src.steps.step2_preproc import _build_preproc_file_record
-        from src.steps.step3_parse import _parse_file_worker
-
+        from tests.unit._helpers import parse_file_entry
         src = tmp_path / "p.f90"
         src.write_text("program p\n  integer :: x\n  x = 1\nend program p\n", encoding="utf-8")
-        preproc = _build_preproc_file_record(
+        parsed = parse_file_entry(
             {"id": "p", "path": str(src), "flags": {}},
             [str(tmp_path)],
             "gfortran",
         )
-        parsed = _parse_file_worker(preproc)
         assert parsed["status"] == "ok", parsed.get("errors")
 
         dump_dir = tmp_path / "dumps"

@@ -154,9 +154,7 @@ def test_write_output_files_falls_back_to_root_for_unmapped_source(tmp_path):
 def test_create_full_pipeline_honors_ctx_tree_roots(tmp_path):
     from src.passes.infrastructure import PassContext
     from src.passes.pipeline_def import create_full_pipeline
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
-
+    from tests.unit._helpers import parse_file_entry
     root = tmp_path / 'corpus'
     library = root / 'Source' / 'library' / 'values.f90'
     consumer = root / 'Source' / 'client' / 'consumer.f90'
@@ -169,12 +167,11 @@ def test_create_full_pipeline_honors_ctx_tree_roots(tmp_path):
 
     files = []
     for path in (library, consumer):
-        rec = _build_preproc_file_record(
+        parsed = parse_file_entry(
             {'id': path.stem, 'path': str(path), 'flags': {}},
             [str(root)],
             'gfortran',
         )
-        parsed = _parse_file_worker(rec)
         assert parsed['status'] == 'ok', parsed.get('errors')
         files.append(parsed)
 

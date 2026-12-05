@@ -21,10 +21,7 @@ from src.hir.semantic_plans import (
 from src.hir.semantic_values import FileID
 from src.passes.infrastructure import PassContext, PassResult
 from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
-
+from tests.unit._helpers import parse_file_entry
 def _run_sources(
     tmp_path: Path,
     sources: list[tuple[str, str]],
@@ -37,12 +34,11 @@ def _run_sources(
         fpath = tmp_path / fname
         fpath.write_text(code, encoding="utf-8")
         path_map[fname] = fpath
-        preproc = _build_preproc_file_record(
+        parsed = parse_file_entry(
             {"id": fpath.stem, "path": str(fpath), "flags": {}},
             [str(tmp_path)],
             "gfortran",
         )
-        parsed = _parse_file_worker(preproc)
         assert parsed["status"] == "ok", parsed.get("errors")
         parsed_files.append(parsed)
     ctx = PassContext.from_config({
@@ -215,12 +211,11 @@ class TestFormatLabelIsolation:
             fpath = tmp_path / fname
             fpath.write_text(code, encoding="utf-8")
             path_map[fname] = fpath
-            preproc = _build_preproc_file_record(
+            parsed = parse_file_entry(
                 {"id": fpath.stem, "path": str(fpath), "flags": {}},
                 [str(tmp_path)],
                 "gfortran",
             )
-            parsed = _parse_file_worker(preproc)
             assert parsed["status"] == "ok", parsed.get("errors")
             parsed_files.append(parsed)
         ctx = PassContext.from_config({

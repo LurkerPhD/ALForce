@@ -20,21 +20,17 @@ from src.passes.infrastructure import PassContext, PassPipeline
 from src.passes.pipeline_def import create_full_pipeline
 from src.passes.scope_collect import ScopeCollectPass
 from src.passes.source_validation import SourceValidationPass
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
-
+from tests.unit._helpers import parse_file_entry
 def _run_collection(tmp_path: Path, files_code: list[tuple[str, str]]) -> PassContext:
     parsed_files = []
     for fname, code in files_code:
         fpath = tmp_path / fname
         fpath.write_text(code, encoding="utf-8")
-        preproc = _build_preproc_file_record(
+        parsed = parse_file_entry(
             {"id": fpath.stem, "path": str(fpath), "flags": {}},
             [str(tmp_path)],
             "gfortran",
         )
-        parsed = _parse_file_worker(preproc)
         assert parsed["status"] == "ok", parsed.get("errors")
         parsed_files.append(parsed)
     ctx = PassContext.from_config({
@@ -57,12 +53,11 @@ def _run_full(tmp_path: Path, files_code: list[tuple[str, str]]) -> PassContext:
     for fname, code in files_code:
         fpath = tmp_path / fname
         fpath.write_text(code, encoding="utf-8")
-        preproc = _build_preproc_file_record(
+        parsed = parse_file_entry(
             {"id": fpath.stem, "path": str(fpath), "flags": {}},
             [str(tmp_path)],
             "gfortran",
         )
-        parsed = _parse_file_worker(preproc)
         assert parsed["status"] == "ok", parsed.get("errors")
         parsed_files.append(parsed)
     ctx = PassContext.from_config({

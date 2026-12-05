@@ -26,10 +26,7 @@ from src.cpp_ir.expressions import (
 from src.cpp_ir.nodes import CppVarDecl
 from src.passes.infrastructure import PassContext, PassResult
 from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
-
+from tests.unit._helpers import parse_file_entry
 def _var(name: str) -> SimpleNamespace:
     return SimpleNamespace(name=name)
 
@@ -45,12 +42,11 @@ def _cv(name: str) -> CppVariableRef:
 def _run_path_a(tmp_path: Path, name: str, code: str) -> tuple[PassContext, PassResult, Path]:
     src = tmp_path / name
     src.write_text(code, encoding="utf-8")
-    preproc = _build_preproc_file_record(
+    parsed = parse_file_entry(
         {"id": src.stem, "path": str(src), "flags": {}},
         [str(tmp_path)],
         "gfortran",
     )
-    parsed = _parse_file_worker(preproc)
     assert parsed["status"] == "ok", parsed.get("errors")
     ctx = PassContext.from_config({
         "int_width": 4,

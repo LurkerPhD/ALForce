@@ -83,16 +83,13 @@ class TestEndToEndFill:
         sys.path.insert(0, ".")
         from src.passes.infrastructure import PassContext
         from src.passes.pipeline_def import create_full_pipeline
-        from src.steps.step2_preproc import _build_preproc_file_record
-        from src.steps.step3_parse import _parse_file_worker
-
+        from tests.unit._helpers import parse_file_entry
         p = Path(path)
-        preproc = _build_preproc_file_record(
+        parsed = parse_file_entry(
             {"id": "f001", "path": str(p), "flags": {}},
             [str(p.parent)],
             "gfortran",
         )
-        parsed = _parse_file_worker(preproc)
         assert parsed["status"] == "ok", parsed.get("errors")
         ctx = PassContext.from_config(
             {"int_width": 4, "real_width": 4, "name_suffix": "_",
@@ -137,16 +134,13 @@ class TestEndToEndFill:
         from src.hir.semantic_plans import CallPlan, StatementFunctionPlan
         from src.passes.infrastructure import PassContext, PassPipeline
         from src.passes.pipeline_def import create_full_pipeline
-        from src.steps.step2_preproc import _build_preproc_file_record
-        from src.steps.step3_parse import _parse_file_worker
-
+        from tests.unit._helpers import parse_file_entry
         src = deck_path("call_grids3_para.f")
-        preproc = _build_preproc_file_record(
+        parsed = parse_file_entry(
             {"id": src.stem, "path": str(src), "flags": {}},
             [str(src.parent)],
             "gfortran",
         )
-        parsed = _parse_file_worker(preproc)
         assert parsed["status"] == "ok", parsed.get("errors")
         ctx = PassContext.from_config(
             {"int_width": 4, "real_width": 4, "name_suffix": "_",
@@ -212,14 +206,11 @@ class TestEndToEndFill:
         from src.hir.semantic_values import ExplicitKind, IntegerLiteral, IntrinsicCategory
         from src.passes.infrastructure import PassContext
         from src.passes.pipeline_def import create_full_pipeline
-        from src.steps.step2_preproc import _build_preproc_file_record
-        from src.steps.step3_parse import _parse_file_worker
-
+        from tests.unit._helpers import parse_file_entry
         path = tmp_path / "imp.f"
         path.write_text("      FUNCTION IG() RESULT(RES)\n      RES = 2.5\n      END\n")
-        preproc = _build_preproc_file_record(
+        parsed = parse_file_entry(
             {"id": "f001", "path": str(path), "flags": {}}, [str(tmp_path)], "gfortran")
-        parsed = _parse_file_worker(preproc)
         assert parsed["status"] == "ok", parsed.get("errors")
         ctx = PassContext.from_config({"int_width": 4, "real_width": 4,
                                        "name_suffix": "_", "fortran_compiler": "gfortran",

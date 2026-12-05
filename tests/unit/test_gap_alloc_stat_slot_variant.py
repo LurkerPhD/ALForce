@@ -11,10 +11,7 @@ from src.cpp_ir.expressions import CppBinaryOp
 from src.cpp_ir.nodes import CppExprStmt, CppIf
 from src.passes.infrastructure import PassContext
 from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
-
+from tests.unit._helpers import parse_file_entry
 def _render(expr) -> str:
     try:
         return expr.render()
@@ -36,12 +33,11 @@ end subroutine gapallocstatvariant
 """,
             encoding="utf-8",
         )
-        pre = _build_preproc_file_record(
+        parsed = parse_file_entry(
             {"id": "gapallocstatvariant", "path": str(src), "flags": {}},
             [str(tmp_path)],
             "gfortran",
         )
-        parsed = _parse_file_worker(pre)
         assert parsed["status"] == "ok", parsed.get("errors")
         ctx = PassContext.from_config({
             "int_width": 4,

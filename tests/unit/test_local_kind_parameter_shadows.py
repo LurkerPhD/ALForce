@@ -7,9 +7,7 @@ import pytest
 
 from src.passes.infrastructure import PassContext
 from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-
+from tests.unit._helpers import parse_file_entry
 _SIBLING_TEMPLATE = """\
       PROGRAM DMD_TEST
       use iso_fortran_env, only: {kind}
@@ -37,12 +35,11 @@ def test_same_named_units_keep_their_own_kind(tmp_path: Path) -> None:
     for tag, k in want.items():
         p = tmp_path / f"{tag}chkdmd.f90"
         p.write_text(_SIBLING_TEMPLATE.format(kind=k), encoding="utf-8")
-        pre = _build_preproc_file_record(
+        parsed = parse_file_entry(
             {"id": p.stem, "path": str(p), "flags": {}},
             [str(tmp_path)],
             "gfortran",
         )
-        parsed = _parse_file_worker(pre)
         assert parsed["status"] == "ok", parsed.get("errors")
         parsed_files.append(parsed)
         paths[tag] = p

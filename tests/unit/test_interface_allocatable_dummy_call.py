@@ -13,6 +13,7 @@ from tests.unit.test_bound_pipeline_gate import _run_bound_pipeline
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+@pytest.mark.compiler_integration
 def test_procedure_dummy_allocatable_array_not_repacked(tmp_path: Path) -> None:
     """Passing an allocatable array to a dummy procedure with allocatable intent(out)
     must pass the descriptor directly rather than wrapping it in a temporary."""

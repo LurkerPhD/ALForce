@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import pytest
 from pathlib import Path
 import shutil
 import subprocess
@@ -168,6 +169,7 @@ def test_f2cmod_index_transitive_use_common_and_proc_resolution(tmp_path: Path) 
     assert deps_excluding_a == []
 
 
+@pytest.mark.compiler_integration
 def test_separate_compilation_via_mod_dir_matches_gfortran(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[2]
 
@@ -321,6 +323,7 @@ end program consumer
         assert run_cpp.stdout.split() == run_gf.stdout.split()
 
 
+@pytest.mark.compiler_integration
 def test_preloaded_f2cmod_and_session_has_program_override(tmp_path: Path) -> None:
     from src.passes.ast_to_hir import FortranASTToHIRPass
     from src.passes.scope_collect import ScopeCollectPass
@@ -379,6 +382,7 @@ end subroutine driver
     assert ctx.mixed_build is False
 
 
+@pytest.mark.compiler_integration
 def test_batched_transpilation_modules_common_external_matches_gfortran(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[2]
     src_dir = tmp_path / "src"
@@ -528,6 +532,7 @@ end program main_prog
         assert run_cpp.stdout.split() == run_gf.stdout.split()
 
 
+@pytest.mark.compiler_integration
 def test_batched_transpilation_external_entry_prototype_links(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[2]
     src_dir = tmp_path / "src"
@@ -624,6 +629,7 @@ def test_batched_transpilation_external_entry_prototype_links(tmp_path: Path) ->
         )
 
 
+@pytest.mark.compiler_integration
 def test_f2cmod_interface_char_return_lengths(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[2]
     iface_src = tmp_path / "iface_char_mod.f90"

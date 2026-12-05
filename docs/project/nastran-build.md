@@ -15,7 +15,7 @@ Outputs `bin/nastran` — all Fortran, zero C++ contamination.
 ### Mixed Fortran/C++ (EDD Loop)
 
 ```bash
-pypy3 scripts_v2/edd_loop.py resume -c f2c_nastran95.json -a edd
+python3 scripts_v2/edd_loop.py resume -c f2c_nastran95.json -a edd
 ```
 
 Incrementally replaces `.f` with `.cpp` files, one at a time.
@@ -37,7 +37,7 @@ State tracked in `f2c_state.json`.
 ### Single-File C++ Test
 
 ```bash
-pypy3 scripts_v2/edd/generic_builder.py -c f2c_nastran95.json --f2c-state f2c_state.json
+python3 scripts_v2/edd/generic_builder.py -c f2c_nastran95.json --f2c-state f2c_state.json
 ```
 
 ## Benchmark

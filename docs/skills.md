@@ -122,7 +122,7 @@ EDD 在项目上转换并隔离错误 →(最小复现)→ TDD 从案例开发 `
 | 名称 | `edd-loop`（`.github/skills/edd-loop/SKILL.md:2`） |
 | 一句话职责 | 在真实项目上 1-by-1 把 Fortran 换成 C++，每个替换跑 build+benchmark 验证后才前进（`SKILL.md:19-21`） |
 | 层 | EDD（外层/生产驱动） |
-| 被谁调用 | **人工**：`pypy3 scripts_v2/edd_loop.py resume -c <cfg> -a edd`（`SKILL.md:52-58`）。引擎本身是 `scripts_v2/edd_loop.py`（`SKILL.md:20-21`） |
+| 被谁调用 | **人工**：`python3 scripts_v2/edd_loop.py resume -c <cfg> -a edd`（`SKILL.md:52-58`）。引擎本身是 `scripts_v2/edd_loop.py`（`SKILL.md:20-21`） |
 | 驱动脚本 | `scripts_v2/edd_loop.py`（118 行）+ `scripts_v2/edd/` 包 |
 
 ### 1.1 CLI（`scripts_v2/edd_loop.py:42-76`）

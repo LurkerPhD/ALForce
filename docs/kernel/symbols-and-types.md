@@ -1,5 +1,7 @@
 # ALForce 内核设计文档 — 符号表 / 类型系统 / 名字修饰 / 内建映射
 
+> **架构已更新**：当前主线已移除旧 `src/symbol_table.py`（`ScopedSymbolTable`）与 `src/param_expr.py`，符号表、声明、隐式类型与常量求值由 branch-aware 管线的 `SemanticBuilder` / `BoundProgram`（`src/hir/semantic_builder.py`、`src/passes/scope_collect.py`、`src/passes/declaration_collect.py`、`src/passes/implicit_entity.py`、`src/passes/solve_const.py`、`src/passes/solve_array_const.py`）承担；`src/type_mapping.py` 与 `src/kind_defaults.py` 仍为现行权威模块。下文 §1 / §7 的旧模块行号仅作历史参考。
+
 > 读者假定：**完全不了解本项目**。
 > 纪律：本文所有事实来自**代码本身**（类型定义、函数体、分支、常量表、字面量表）。
 > docstring / 注释仅用于定位，不作为事实依据；凡只能靠注释支撑的结论标注「注释云云，代码未证实」；

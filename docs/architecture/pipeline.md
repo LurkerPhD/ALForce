@@ -123,7 +123,7 @@ parse.json / live SourceProgram
 时间分布：
 
 ```bash
-F2C_TIME_PASSES=1 pypy3 scripts_v2/run_pipeline.py <input>
+F2C_TIME_PASSES=1 python3 scripts_v2/run_pipeline.py <input>
 ```
 
-或 `--time-passes`。整条管线是对共享 `PassContext` 的一次顺序遍历，这也是它不能像 `step3_parse` 那样按文件并行的原因。
+或 `--time-passes`。单次转译任务内部是对共享 `PassContext` 的顺序遍历；在多文件/大语料场景下，`src/pipeline.py` 会按 `MODULE` 生产者/消费者关系做拓扑分层（Kahn 分层）+ 多进程均衡分批并行转译，并通过 `.f2cmod`（`src/abi/f2cmod.py`）跨层传递模块接口与类型元数据。

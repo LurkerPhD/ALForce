@@ -8,7 +8,7 @@
 
 `README.md:35-42`：
 
-- **Python 3.8+**。入口脚本建议用 `pypy3`（更快）；没有就换 `python3`。
+- **Python 3.12+**，使用 `python3`（或仓库 `.venv/bin/python`）运行入口脚本。
 - C++ 编译器：`g++ 8+`（编译生成的 C++）。默认 `g++`（`README.md:35`）。
 - Fortran 编译器：`gfortran` 或 `ifort`（跑参考侧验证）。
 - CMake 3.16+。
@@ -21,7 +21,7 @@ vulture、bandit、import-linter。仓库根有 `.venv/`。
 ## 2. 第一次转换：单文件
 
 ```bash
-pypy3 scripts_v2/run_pipeline.py path/to/source.f
+python3 scripts_v2/run_pipeline.py path/to/source.f
 ```
 
 生成的 C++ 落在 `.f2c_output/`（可用 `--output-dir/-o` 改）。
@@ -42,13 +42,13 @@ discover → survey → preproc → parse → fallback → transpile → package
 
 ```bash
 # 只解析,不生成
-pypy3 scripts_v2/run_pipeline.py src/ --to-step parse
+python3 scripts_v2/run_pipeline.py src/ --to-step parse
 
-# 从某步恢复
-pypy3 scripts_v2/run_pipeline.py --from-step transpile
+# 仅跑单个步骤（注意：preproc → parse → transpile 默认内存直传，跨进程 --from-step transpile 会被拒绝）
+python3 scripts_v2/run_pipeline.py src/ --step parse
 
-# 只跑某一步
-pypy3 scripts_v2/run_pipeline.py src/ --step parse
+# 跨文件模块独立编译（生成/消费 .f2cmod）与分层并行转译
+python3 scripts_v2/run_pipeline.py src/ --mod-dir build/mods
 
 # 看状态 / 清中间产物
 python3 scripts_v2/run_pipeline.py --status
@@ -75,16 +75,16 @@ python3 scripts_v2/run_pipeline.py --clean
 
 ```bash
 # 跑到指定 pass 就停
-pypy3 scripts_v2/run_pipeline.py src/ --stop-after lower-to-cppir
+python3 scripts_v2/run_pipeline.py src/ --stop-after bound-lowering
 
 # 只跑名字里含某子串的 pass
-pypy3 scripts_v2/run_pipeline.py src/ --pass-filter common
+python3 scripts_v2/run_pipeline.py src/ --pass-filter common
 
 # 类似 LLVM opt 的 --opt-bisect-limit
-pypy3 scripts_v2/run_pipeline.py src/ --bisect-limit 20
+python3 scripts_v2/run_pipeline.py src/ --bisect-limit 20
 
 # 每个 pass 写一份 JSON 快照;加 --dump-ir 写全量 HIR/CppIR 树
-pypy3 scripts_v2/run_pipeline.py src/ --debug-pipeline --dump-ir
+python3 scripts_v2/run_pipeline.py src/ --debug-pipeline --dump-ir
 ```
 
 这些开关定义在 `src/pipeline.py:284-297`，实现见

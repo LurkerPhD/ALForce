@@ -1,5 +1,7 @@
 # ALForce Pass 基础设施 —— 逐行级开发设计文档
 
+> **架构已更新**：当前 `create_full_pipeline()`（`src/passes/pipeline_def.py`）运行 **16 个 branch-aware pass**，`PassContext` 核心传递 `SourceProgram` / `SemanticBuilder` / `BoundProgram`；下文 §8 与 §9.4 中涉及的 `hir_units`、`global_symbols`（`ScopedSymbolTable`）、`hir_utils.py` 及 42-pass 表为旧管线历史参考。
+
 > 读者假设：**完全不了解本项目**。本文只依据代码下结论。
 > 每条论断给出 `相对路径:行号`。注释/docstring 只用于*定位*，不作为事实依据；
 > 只能靠注释支撑的结论会显式标注 **「注释云云，代码未证实」**。

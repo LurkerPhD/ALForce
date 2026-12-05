@@ -28,7 +28,7 @@
 
 **原因**：Phase 1 之后原始 dict AST 被**销毁**了（`purge_ast_after_n_passes = 8`）。
 任何 Phase 2+ 的 pass 读 `input_data` 都会拿到 `None`。**这是设计如此，不是 bug。**
-修法是把这个 pass 迁到读 `ctx.hir_units`，**不是**恢复 AST
+修法是把这个 pass 迁到读 `ctx.bound_program`（或 `ctx.semantic_builder`），**不是**恢复 AST
 （见 [`architecture/invariants.md`](architecture/invariants.md) §1）。
 守门测试 `tests/unit/test_pass_diagnostics.py::test_only_ast_to_hir_reads_input_data`。
 
@@ -42,7 +42,7 @@
 ### 单测 `test_requires_covers_ctx_reads` 失败
 
 **原因**：某 pass 读了 `ctx.X` / `ctx_pass.X` / `self._ctx.X` 但没在 `requires` 声明。
-历史案例：`module_rename_map` 悄悄漏进 `expr_type_resolution`
+历史案例：旧管线中 `module_rename_map` 曾漏进 `expr_type_resolution`（对应现行 `semantic_solve` 阶段）。
 （`tests/unit/test_pass_dependencies.py:52-56`）。
 修法：把字段加进 `requires`（或若它是配置字段，加进白名单）。
 

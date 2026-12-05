@@ -40,7 +40,7 @@ whatever configuration it is part of and the runtime needs no width macros.
 | `LOGICAL` | `f2c_l4` | `f2c_l8` |
 | `INTEGER*8`, `REAL*4`, `LOGICAL*1`, ... | `f2c_i8`, `f2c_r4`, `f2c_l1`, ... (flag-independent) | same |
 | `CHARACTER*1` | `char` | `char` |
-| `CHARACTER*N` (N>1) | `f2c_string<N>` | `f2c_string<N>` |
+| `CHARACTER*N` (N>1) | `f2c::fstring<N>` | `f2c::fstring<N>` |
 
 Hidden CHARACTER length parameters are `f2c_i4` — the value must agree
 between a declaration and its references within one generated file, and a
@@ -339,3 +339,12 @@ Hollerith: `6Hhello` → `f2c::hollerith("hello")`.
 4. **`_safe_ident()`** for all user identifiers (C++ keyword escape)
 5. **COMMON offsets sorted** — within each block, ascending offset order
 6. **No hardcoded special cases** — generic logic only
+
+## 12. Readability & Boilerplate-Reduction Conventions
+
+To keep emitted C++17 clean without sacrificing ABI equivalence or performance, codegen lowers common Fortran patterns through [`src/runtime/f2c_readability.h`](../../src/runtime/f2c_readability.h) and [`src/runtime/f2c_call_helpers.h`](../../src/runtime/f2c_call_helpers.h):
+
+- **Clean ABI call sites**: eligible calls emit `f2c::abi_call(callee, args...)` instead of explicit `f2c_arg(...)` casts and trailing hidden character lengths (`f2c::call_char_ret` / `f2c::call_arr_ret` replace `[&]()` IIFE buffers for character/array-returning calls).
+- **Grouped `COMMON` & alias bindings**: consecutive plain `f2c::common_ref<T>` declarations group up to 8 per line; `COMMON` / `EQUIVALENCE` scalar/array aliases use `f2c::alias<T>` and `f2c::alias_arr<T, R>`.
+- **Compact DO loops & expressions**: loop trips and updates use `f2c::do_trip` / `f2c::do_add`, dynamic extents clamp via `f2c::clamp_ext`, invariant `_do_end_*` snapshots are omitted, and logical literals emit `F2C_TRUE4` / `F2C_FALSE4`.
+- **Multi-`ENTRY` consolidation**: eligible multi-`ENTRY` subroutines lower into one `static _f2c_impl_<proc>` with `switch (_f2c_entry_idx)` and 1-line `extern "C"` forwarding stubs.

@@ -76,7 +76,7 @@ Return 0 = normal, 1 = first label, 2 = second label, etc.
 | `LOGICAL` | `f2c_l4` | Affected by `F2C_INTEGER_IS_I8` |
 | `LOGICAL*1` | `f2c_l1` | |
 | `CHARACTER*1` | `char` | |
-| `CHARACTER*N` | `f2c_string<N>` | Fixed-length string |
+| `CHARACTER*N` | `f2c::fstring<N>` | Fixed-length string |
 
 > `f2c_c8` ALWAYS uses `f2c_r4` components even under `REAL8`.
 > Use `static_cast<f2c_r4>` in intrinsics to suppress narrowing warnings.

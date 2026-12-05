@@ -11,7 +11,7 @@
 
 ### `scripts_v2/run_pipeline.py`
 入口，把仓库根插进 `sys.path` 后调 `src.pipeline.main`。
-`pypy3 scripts_v2/run_pipeline.py <paths…> [options]`。
+`python3 scripts_v2/run_pipeline.py <paths…> [options]`。
 完整 flag 见 [`../01-getting-started.md`](../01-getting-started.md) §2。
 关键：`--to-step/--from-step/--step`、`--int8/--real8/--fno-automatic`、
 `--stop-after/--pass-filter/--bisect-limit/--debug-pipeline`、`--compile-commands`、

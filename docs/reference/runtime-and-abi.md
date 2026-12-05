@@ -89,7 +89,7 @@ COMMON：`/foo/` → `foo_`；blank COMMON → `__BLNK__` / `_BLNK__`。
 | `LOGICAL` | `f2c_l4` | `f2c_l8` |
 | `INTEGER*8`, `REAL*4`, … | 显式宽度（flag 无关） |
 | `CHARACTER*1` | `char` | `char` |
-| `CHARACTER*N`（N>1） | `f2c_string<N>` | 同 |
+| `CHARACTER*N`（N>1） | `f2c::fstring<N>` | 同 |
 
 ### `common.h` 里的别名（`src/runtime/common.h:58-75,171-241`）
 
@@ -126,7 +126,7 @@ f2c_ptr_int              intptr_t(Cray pointer / LOC())
 |---|---|
 | `common.h` | 类型别名（`f2c_i4`…）、平台宏（`F2C_API`）、COMMON binder、格式化宏 |
 | `abi_mangle.h` | `F2C_ABI_PROC` / `F2C_ABI_MODULE` / `F2C_ABI_CHAR_LEN_SYM` 的按目标展开 |
-| `fortran_string.h` | 定长 `f2c_string<N>`、空格填充、1-based 切片 |
+| `fortran_string.h` | 定长 `f2c::fstring<N>`、`fstring_view`、空格填充、1-based 切片 |
 | `intrinsics.h` | `SIGN`/`DIM`/`MOD`/`MODULO`/`NINT`/`AINT`/… |
 | `array.h` / `array_v2.h` / `array_dispatch.h` | 多维数组（列主序、1-based）；`f2c::array` 是 `arr`（`static_assert` 钉死） |
 | `array_intrinsics.h` / `array_intrinsics_v2.h` | `SIZE`/`SHAPE`/`LBOUND`/… 以及 **`MATMUL`/`TRANSPOSE`** |
@@ -134,6 +134,7 @@ f2c_ptr_int              intptr_t(Cray pointer / LOC())
 | `unit_manager.h` | I/O unit 管理 |
 | `write.h` / `io.h` / `stop.h` / `namelist.h` | I/O 语句实现 |
 | `f2c_data.h` / `f2c_implied_do.h` | DATA / implied-DO 支持 |
+| `f2c_readability.h` / `f2c_call_helpers.h` | `f2c::do_trip` / `do_add` / `alias` / `clamp_ext`、`f2c::abi_call` / `call_char_ret` / `call_arr_ret` |
 | `f2c_scalar_ptr.h` / `f2c_ptr_array.h` / `fortran_descriptor.h` | 指针/描述符 |
 | `abi_mangle.h` | 见上 |
 
@@ -209,3 +210,9 @@ DIFF 的一个原因已定位为 **FMA**（`PRESCOTT`(SSE2) → PASS，`HASWELL`
   保持 e2e C++ 与 NASTRAN release 同 flag。
 - 语料 config 的 `policy_flags` **排在强制 flag 之前**（last-wins），
   所以语料**无法**覆盖生成码必需的东西（`src/../scripts_v2/protocol_variant.py:327-332`）。
+
+---
+
+## 11. 跨文件模块元数据（`.f2cmod`）
+
+`src/abi/f2cmod.py` 在转译阶段写出并消费 `.f2cmod` 模块接口摘要（通过 `--mod-dir` 指定或自动管理），使消费模块在分离编译或按依赖层并行转译时无需重复加载完整上游源码/IR 即可解析过程签名、接口与派生类型布局。

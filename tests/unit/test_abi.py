@@ -7,8 +7,9 @@ suffixes), C++ reserved-keyword escaping, and compiler header macros.
 
 import pytest
 
+from src.abi import names
 from src.abi.target import AbiTarget, DEFAULT_TARGET, CXX_KEYWORDS
-from src.abi.mangle import safe_ident, compiler_header_macros
+from src.abi.mangle import safe_ident, compiler_header_macros, unique_suffix
 
 
 # ── AbiTarget name mangling ─────────────────────────────────────
@@ -34,6 +35,15 @@ class TestMangle:
 
     def test_default_target_case(self):
         assert DEFAULT_TARGET.name_case == "lower"
+
+    def test_source_symbol_keeps_an_explicit_linker_name(self):
+        assert AbiTarget().source_symbol("c_callback") == "c_callback"
+
+    def test_derived_type_escapes_c_library_struct_tag(self):
+        assert AbiTarget().derived_type_name("timeval") == "timeval_"
+
+    def test_unique_suffix_skips_occupied_names(self):
+        assert unique_suffix("counter", {"counter", "counter_", "counter__"}) == "counter___"
 
 
 # ── safe_ident / keyword escaping ───────────────────────────────
@@ -100,3 +110,56 @@ class TestHeaderMacros:
         lines = compiler_header_macros("ifort", 8, 8)
         assert lines.index("#define F2C_COMPILER_IFORT") < \
             lines.index("#define F2C_ABI_IFORT")
+
+
+@pytest.mark.parametrize(("helper", "symbol"), [
+    (names.write_substr_all_fn_name, "f2c::write_substr_all"),
+    (names.as_alloc_char_array_fn_name, "f2c::as_alloc_char_array"),
+    (names.char_array_desc_fn_name, "f2c::char_array_desc"),
+    (names.value_of_fn_name, "f2c::value_of"),
+    (names.null_descriptor_slot_fn_name, "f2c::null_descriptor_slot"),
+    (names.poly_bind_ptr_section_fn_name, "f2c::poly_bind_ptr_section"),
+    (names.range_type_name, "f2c::range"),
+    (names.class_move_alloc_fn_name, "f2c::class_move_alloc"),
+    (names.class_descriptor_mould_from_poly_fn_name, "f2c::class_desc_mould_from_poly"),
+    (names.poly_class_is_fn_name, "f2c::poly_class_is"),
+    (names.poly_rank0_sync_fn_name, "f2c::poly_rank0_sync"),
+    (names.poly_move_alloc_fn_name, "f2c::poly_move_alloc"),
+    (names.poly_array_shaped_fn_name, "f2c::poly_array_shaped"),
+    (names.poly_reset_default_fn_name, "f2c::poly_reset_default"),
+], ids=lambda value: value.__name__ if callable(value) else None)
+def test_runtime_symbols_match_the_cpp_abi(helper, symbol):
+    assert helper() == symbol
+
+
+@pytest.mark.parametrize(("width", "cast", "true", "false"), [
+    (4, "static_cast<f2c_i4>", "F2C_TRUE4", "F2C_FALSE4"),
+    (8, "static_cast<f2c_i8>", "F2C_TRUE8", "F2C_FALSE8"),
+])
+def test_integer_casts_and_logical_literals_follow_abi_width(width, cast, true, false):
+    assert names.int_cast_type_name(width) == cast
+    assert names.logical_literal_name(width, True) == true
+    assert names.logical_literal_name(width, False) == false
+
+
+@pytest.mark.parametrize(("lower", "upper", "expected"), [
+    (None, None, "f2c::sec::all"),
+    (None, "limit", "f2c::sec::upto(limit)"),
+    ("0", None, "f2c::sec::from(0)"),
+    ("-2", "limit", "{-2, limit}"),
+])
+def test_section_argument_distinguishes_explicit_zero_and_omitted_bounds(lower, upper, expected):
+    assert names.open_section_arg(lower, upper) == expected
+
+
+@pytest.mark.parametrize(("size", "expected"), [
+    (0, "std::array<char, 1>"),
+    (12, "std::array<char, 12>"),
+])
+def test_raw_byte_buffer_reserves_at_least_one_byte(size, expected):
+    assert names.raw_byte_buffer_type_name(size) == expected
+
+
+def test_hoisted_parameter_name_keeps_matching_names_in_distinct_scopes():
+    assert names.hoisted_param_name("first_measure", "length") == "_f2c_pconst_first_measure_length"
+    assert names.hoisted_param_name("second_measure", "length") == "_f2c_pconst_second_measure_length"

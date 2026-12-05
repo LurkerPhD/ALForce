@@ -7,10 +7,12 @@ used by the emitter and expression layer.
 
 import pytest
 
-from src.abi.types import type_to_string, emit_type
+from src.abi.types import (
+    descriptor_element_name, emit_type, module_var_type_to_string, type_to_string,
+)
 from src.cpp_ir.cpp_types import (
     CppFundamentalType, CppArrayType, CppStringType, CppPointerType,
-    CppNamedType,
+    CppNamedType, CppReferenceType, CppTemplateType, KIND_CLASS_DESC, KIND_POLY,
 )
 
 
@@ -105,3 +107,71 @@ class TestNamed:
 class TestAlias:
     def test_emit_type_alias(self):
         assert emit_type(CppFundamentalType("f2c_real", 4)) == "f2c_real"
+
+
+@pytest.mark.parametrize(("extents", "assumed_rank", "rank"), [
+    (["0", "0"], False, 2), ([], True, 0),
+])
+def test_assumed_shape_and_rank_use_native_descriptors(extents, assumed_rank, rank):
+    array = CppArrayType(
+        element_type=CppFundamentalType("float", 4), extents=extents,
+        is_assumed_shape=True, is_assumed_rank=assumed_rank,
+    )
+    assert type_to_string(array) == f"f2c::array<float, {rank}, f2c::abi>"
+
+
+def test_descriptor_arrays_pack_deferred_character_elements():
+    element = CppStringType(deferred=True)
+    array = CppArrayType(element_type=element, extents=["0"], owning_descriptor=True)
+
+    assert type_to_string(element) == "f2c::fstring_dyn"
+    assert descriptor_element_name(array) == "f2c::fstring<0>"
+    assert type_to_string(array) == "f2c::array<f2c::fstring<0>, 1, f2c::abi>"
+
+
+@pytest.mark.parametrize(("element", "expected"), [
+    (CppTemplateType(kind=KIND_POLY, name="f2c::poly"), "f2c::poly_array<2>"),
+    (CppTemplateType(kind=KIND_CLASS_DESC, name="f2c::class_desc<Point>",
+                     element_type=CppNamedType(name="Point")), "f2c::poly_array<2, Point>"),
+    (CppTemplateType(kind=KIND_CLASS_DESC, name="f2c::class_desc<Point>"), "f2c::poly_array<2>"),
+])
+def test_polymorphic_array_spelling_preserves_known_declared_type(element, expected):
+    array = CppArrayType(element_type=element, extents=["0", "0"])
+    assert type_to_string(array) == expected
+
+
+@pytest.mark.parametrize(("bounds", "expected_bounds"), [
+    ([" 0 ", "-1"], "0, -1"), ([], "1, 1"),
+])
+def test_module_fixed_shape_uses_inline_storage_and_preserves_bounds(bounds, expected_bounds):
+    array = CppArrayType(
+        element_type=CppFundamentalType("int", 4), extents=[" 3 ", "5"], lower_bounds=bounds,
+    )
+    assert module_var_type_to_string(array) == f"f2c::array<int, 2, f2c::ext<3, 5, {expected_bounds}>, f2c::own>"
+
+
+def test_module_symbol_with_runtime_shape_keeps_the_generic_array_type():
+    element = CppFundamentalType("int", 4)
+    array = CppArrayType(element_type=element, extents=["length"])
+    assert module_var_type_to_string(array) == "f2c::array<int>"
+    assert module_var_type_to_string(element) == "int"
+    assert descriptor_element_name(array) == descriptor_element_name(element) == "int"
+
+
+def test_non_character_descriptors_and_reference_category_preserve_their_types():
+    element = CppNamedType(name="Point")
+    array = CppArrayType(element_type=element, extents=["0"], owning_descriptor=True)
+    assert type_to_string(array) == "f2c::array<Point, 1, f2c::abi>"
+    assert type_to_string(CppReferenceType(pointee_type=element)) == "Point&"
+    assert type_to_string(CppReferenceType(pointee_type=element, is_rvalue=True)) == "Point&&"
+
+
+def test_character_pointer_uses_a_non_owning_string_view():
+    pointer = CppStringType(deferred=True, pointer_view=True)
+    assert type_to_string(pointer) == "f2c::fstring_view"
+
+
+def test_scalar_template_preserves_its_rendered_name():
+    scalar = CppTemplateType(kind=KIND_CLASS_DESC, name="f2c::class_desc<Point>",
+                             element_type=CppNamedType(name="Point"))
+    assert type_to_string(scalar) == "f2c::class_desc<Point>"

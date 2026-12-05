@@ -1,7 +1,7 @@
 """Macro field-choice proofs must survive checkpoint mutation independently."""
 
 from copy import deepcopy
-from dataclasses import fields
+from dataclasses import fields, replace
 import json
 
 import pytest
@@ -13,8 +13,12 @@ from src.hir.source_event_builder import (
     source_token_dag_from_data, source_token_dag_to_data, token_dag_from_source_bundle,
 )
 from src.hir.source_model import (
-    MacroExpansionArmID, SourceFieldValueChoice, SourceMacroInvocationRoot,
-    SourceSyntaxClass, source_field_value_choice_path, source_dummy_argument_path,
+    MacroEpochID, MacroEpochSnapshot, MacroExpansionArmID, SourceFieldValueChoice,
+    SourceMacroInvocation, SourceMacroInvocationRoot, SourceIncludeEvent, SourceSyntaxClass, SourceTextEvent,
+    SourceTokenProducerKind, source_field_value_choice_path, source_dummy_argument_path,
+)
+from src.hir.source_macro_provenance import (
+    canonical_normalized_dag, origin_matches_epoch, validate_macro_invocations,
 )
 from src.hir.source_program_builder import (
     build_source_program, source_program_from_data, source_program_to_data,
@@ -331,3 +335,208 @@ def test_source_actual_expression_guard_is_checked_in_its_trusted_arm_context():
     expression["source_guard"]["expression_key"] = _thaw(narrowed.expression_key)
     with pytest.raises(ValueError):
         source_program_from_data(data)
+
+
+def test_external_macro_set_identity_attests_owner_and_operations():
+    program, _dag = _build(
+        "subroutine worker(D)\nend subroutine worker\n",
+        operation_sets=(("-DD=left",),),
+    )
+    environment = program.files[0].events[0].payload
+    candidate, = environment.candidates
+    candidate_set, = environment.candidate_sets
+    assert candidate.candidate_set_id == candidate_set.candidate_set_id
+    assert candidate_set.operations == ("-DD=left",)
+
+    foreign = SourceID(("other-translation",))
+    with pytest.raises(ValueError, match="candidate-set identity has a different SourceID"):
+        replace(candidate_set, source_id=foreign)
+    with pytest.raises(ValueError, match="identity does not match its operations"):
+        replace(candidate_set, operations=("-DD=right",))
+    with pytest.raises(ValueError, match="candidate and candidate set have different SourceID"):
+        replace(candidate, candidate_id=replace(candidate.candidate_id, source_id=foreign))
+    with pytest.raises(ValueError, match="macro candidate operations differ from its set identity"):
+        replace(candidate, candidate_set_operations=("-DD=right",))
+
+
+def test_external_macro_environment_rejects_inconsistent_candidate_sets():
+    program, _dag = _build(
+        "subroutine worker(D)\nend subroutine worker\n",
+        operation_sets=(("-DD=left",),),
+    )
+    environment = program.files[0].events[0].payload
+    candidate, = environment.candidates
+    candidate_set, = environment.candidate_sets
+
+    with pytest.raises(ValueError, match="duplicate external macro candidate-set identity"):
+        replace(environment, candidate_sets=(candidate_set, candidate_set))
+    with pytest.raises(ValueError, match="completeness disagrees with its environment"):
+        replace(environment, candidate_universe_complete=True)
+    with pytest.raises(ValueError, match="has no candidate-set record"):
+        replace(environment, candidate_sets=())
+    with pytest.raises(ValueError, match="macro candidate disagrees with its candidate-set record"):
+        replace(environment, candidates=(replace(candidate, source_digest="foreign-digest"),))
+
+
+@pytest.mark.parametrize(
+    "change,message",
+    [
+        ("fpp", "invalid effective configuration"),
+        ("producer", "direct-file source normalization requires exactly one file"),
+        ("owner", "replay differs from its independent owner"),
+    ],
+)
+def test_normalization_replay_requires_matching_configuration_and_owner(change, message):
+    _, dag = _build(
+        'program p\n#include "defs.inc"\nend program p\n',
+        includes={"defs.inc": "integer :: value\n"},
+    )
+    bundle, normalization = dag.source_bundle, dag.normalization
+    if change == "fpp":
+        normalization = replace(normalization, fpp=1)
+    elif change == "producer":
+        normalization = replace(normalization, producer=SourceTokenProducerKind.DIRECT_FILE)
+    else:
+        bundle = replace(bundle, files=(bundle.files[0],), source_id=SourceID(("foreign",)))
+        normalization = replace(normalization, producer=SourceTokenProducerKind.DIRECT_FILE)
+
+    with pytest.raises(ValueError, match=message):
+        canonical_normalized_dag(bundle, normalization)
+
+
+@pytest.mark.parametrize(
+    "mutation,message",
+    [
+        ("drop_parent", "no independent source evidence"),
+        ("foreign_root", "no source text event"),
+        ("invalid_context", "invalid source context"),
+    ],
+)
+def test_macro_provenance_rejects_invalid_context_at_the_validation_boundary(mutation, message):
+    _, dag = _build("#define OUT INNER\n#define INNER 5\nprogram p\nprint *, OUT\nend program p\n")
+    bundle = dag.source_bundle
+    first, nested = dag.macro_invocations
+    if mutation == "drop_parent":
+        invocations = (nested,)
+    elif mutation == "foreign_root":
+        origin = bundle.files[0].events[0].origin
+        invocations = (replace(first, context=SourceMacroInvocationRoot(origin)),)
+    else:
+        invocations = (replace(first, context="unregistered"),)
+    arena = GuardArena.from_snapshot(bundle.guard_domain)
+
+    with pytest.raises(ValueError, match=message):
+        validate_macro_invocations(bundle.files, bundle.macro_epochs, invocations, arena)
+
+
+@pytest.mark.parametrize(
+    "token_name,message",
+    [
+        ("worker", "no canonical epoch binding"),
+        ("FUNC", "no applicable canonical binding"),
+    ],
+)
+def test_macro_provenance_requires_a_binding_that_really_expands(token_name, message):
+    _, dag = _build("#define FUNC(x) x\nsubroutine worker(FUNC)\nend subroutine worker\n")
+    bundle = dag.source_bundle
+    event = next(event for event in bundle.files[0].events
+                 if isinstance(event.payload, SourceTextEvent)
+                 and {"worker", "FUNC"} <= {token.spelling for token in event.payload.tokens})
+    offset, token = next((index, token) for index, token in enumerate(event.payload.tokens)
+                         if token.spelling == token_name)
+    spurious = SourceMacroInvocation(token.origin, token.spelling, SourceMacroInvocationRoot(event.origin), offset)
+    arena = GuardArena.from_snapshot(bundle.guard_domain)
+
+    with pytest.raises(ValueError, match=message):
+        validate_macro_invocations(bundle.files, bundle.macro_epochs, (spurious,), arena)
+
+
+@pytest.mark.parametrize(
+    "mutation,message",
+    [
+        ("source_file", "repeats a source file"),
+        ("environment", "repeats its environment"),
+        ("epoch", "epoch inventory differs from ordered source events"),
+    ],
+)
+def test_macro_provenance_checks_physical_file_and_epoch_inventories(mutation, message):
+    _, dag = _build("program p\nend program p\n")
+    bundle = dag.source_bundle
+    file, = bundle.files
+    epochs = bundle.macro_epochs
+    files = bundle.files
+    if mutation == "source_file":
+        files = (file, file)
+    elif mutation == "environment":
+        files = (replace(file, events=(*file.events, file.events[0])),)
+    else:
+        extra = MacroEpochID(file.events[-1].origin, epochs[-1].epoch_id.anchor)
+        epochs = (*epochs, MacroEpochSnapshot(extra, ()))
+    arena = GuardArena.from_snapshot(bundle.guard_domain)
+
+    with pytest.raises(ValueError, match=message):
+        validate_macro_invocations(files, epochs, (), arena)
+
+
+def test_macro_provenance_keeps_only_bindings_visible_under_use_guard():
+    program, dag = _build(
+        "#define D old\n#if FEATURE\n#define D new\n"
+        "subroutine worker(D)\nend subroutine worker\n#endif\n",
+    )
+    bundle = dag.source_bundle
+    arena = GuardArena.from_snapshot(bundle.guard_domain)
+    inv, = dag.macro_invocations
+    context_event = next(event for event in bundle.files[0].events
+                         if event.origin == inv.context.event_origin)
+
+    proven = validate_macro_invocations(bundle.files, bundle.macro_epochs, (inv,), arena)
+
+    alternatives, = proven.values()
+    (arm, active_guard), = alternatives.items()
+    assert arm.macro_name == "D" and arm.alternative_ordinal == 1
+    assert arena.equivalent(active_guard, context_event.guard) is Proof.YES
+    dummy, = _params(program)
+    assert [token.spelling for token in dummy.source_tokens] == ["new"]
+
+
+def test_comment_subspan_has_the_epoch_of_its_coalesced_source_token():
+    _, dag = _build("#define D 1\nprogram p\n! label kept verbatim\nend program p\n")
+    bundle = dag.source_bundle
+    arena = GuardArena.from_snapshot(bundle.guard_domain)
+    current, initial = bundle.macro_epochs[-1].epoch_id, bundle.macro_epochs[0].epoch_id
+    comment = next(token for event in bundle.files[0].events
+                   if isinstance(event.payload, SourceTextEvent)
+                   for token in event.payload.tokens if token.spelling == "label")
+    token_epochs = {}
+    spans = {}
+    validate_macro_invocations(bundle.files, bundle.macro_epochs, (), arena, token_epochs, spans)
+    span = comment.origin.source_span
+    subspan = replace(comment.origin, source_span=replace(span, start_column=4, end_column=7))
+    crosses_line = replace(subspan, source_span=replace(subspan.source_span, end_line=span.start_line + 1))
+
+    assert token_epochs[comment.origin] == current
+    assert origin_matches_epoch(subspan, current, token_epochs, spans)
+    assert not origin_matches_epoch(subspan, initial, token_epochs, spans)
+    assert not origin_matches_epoch(crosses_line, current, token_epochs, spans)
+    assert not origin_matches_epoch(subspan, current, token_epochs)
+
+
+def test_macro_provenance_rejects_include_that_reenters_its_active_expansion():
+    _, dag = _build(
+        'program p\n#include "defs.inc"\nend program p\n',
+        includes={"defs.inc": '#include "item.inc"\n', "item.inc": "integer :: value\n"},
+    )
+    bundle = dag.source_bundle
+    root, child, leaf = bundle.files
+    include = next(event for event in child.events if isinstance(event.payload, SourceIncludeEvent))
+    reentry = replace(
+        include.payload, included_file=child.file_id, expansion_id=include.origin.expansion_id,
+    )
+    rewritten_child = replace(child, events=tuple(
+        replace(event, payload=reentry) if event is include else event
+        for event in child.events
+    ))
+    arena = GuardArena.from_snapshot(bundle.guard_domain)
+
+    with pytest.raises(ValueError, match="macro source evidence contains an include cycle"):
+        validate_macro_invocations((root, rewritten_child, leaf), bundle.macro_epochs, (), arena)

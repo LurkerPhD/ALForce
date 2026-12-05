@@ -1043,3 +1043,30 @@ def test_branch_aware_pipeline_has_no_hot_loop_quadratic_or_snapshot_antipattern
                 assert forbidden not in iter_src, (
                     f"step3_parse.py: collect_visible_slot_paths must use id-indexed lookup, not {forbidden}"
                 )
+
+
+def test_emission_contexts_isolate_temporary_numbers_and_node_tracking_by_output():
+    from src.abi.target import AbiTarget
+    from src.hir.bound_program import BoundProgram
+    from src.hir.semantic_values import CompilationID, ExpansionID, FileID, NodeID, OriginID, SourceSpan
+    from src.lowering.bound_context import EmissionContext
+
+    program = BoundProgram(
+        compilation_id=CompilationID("source-digest", (), (), "semantic-digest"),
+        nodes=(), root_node_ids=(), entities=(), references=(),
+        operations=(), layouts=(), storage=(), names=(), exports=(),
+    )
+    target = AbiTarget()
+    first = EmissionContext(program, target, "first.cpp", None)
+    second = EmissionContext(program, target, "second.cpp", None)
+    origin = OriginID(FileID(("file",)), SourceSpan(1, 1, 1, 2), ExpansionID(None, (), 0))
+    node = NodeID(origin, ("statement", 0))
+
+    assert first.temporary_allocator.allocate() == 0
+    assert first.temporary_allocator.allocate() == 1
+    first.emitted_nodes.add(node)
+
+    assert second.temporary_allocator.allocate() == 0
+    assert first.temporary_allocator.allocate() == 2
+    assert first.emitted_nodes == {node}
+    assert second.emitted_nodes == set()

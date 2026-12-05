@@ -1,6 +1,7 @@
 """Contract tests for the unified iterative UnitKernel (M3.c.1)."""
 
 from __future__ import annotations
+import pytest
 
 from src.ast_nodes import (
     BlockData,
@@ -434,3 +435,386 @@ end program m4a_test
     assert cray["pairs"][0]["pointer"] == "p"
     assert cray["pairs"][0]["pointee"] == "tar"
     assert len(cray["pairs"][0]["dims"]) == 1
+
+
+def _parse_declaration(text):
+    machine, cursor, scope = _ast_machine(text + "\n")
+    (item,) = UnitKernel().parse_declaration(machine, cursor, scope, machine.guards.true())
+    return machine.project_completed_result(item)
+
+
+@pytest.mark.parametrize(("statement", "attribute"), [
+    ("intent (in) :: argument", "INTENT(IN)"),
+    ("intent (out) :: argument", "INTENT(OUT)"),
+    ("intent (inout) :: argument", "INTENT(INOUT)"),
+    ("intent (in out) argument", "INTENT(INOUT)"),
+    ("optional :: argument", "OPTIONAL"),
+    ("contiguous :: argument", "CONTIGUOUS"),
+    ("volatile :: argument", "VOLATILE"),
+    ("asynchronous :: argument", "ASYNCHRONOUS"),
+])
+def test_standalone_specification_preserves_attribute_and_entity(statement, attribute):
+    decl = _parse_declaration(statement)
+
+    assert isinstance(decl, Declaration)
+    assert decl.attributes == [attribute]
+    variable, = decl.variables
+    assert variable.name == "argument"
+    assert variable.initial_value is None
+
+
+def test_declaration_keeps_each_bound_and_the_deferred_character_selector():
+    decl = _parse_declaration("integer :: a(2:), b(:, :), c(1:*)")
+    assert [v.name for v in decl.variables] == ["a", "b", "c"]
+    assert [
+        [[getattr(bound, "value", bound) for bound in dim] for dim in v.dimension]
+        for v in decl.variables
+    ] == [[[2, ":"]], [[":"], [":"]], [[1, "*"]]]
+    assert all(var.fortran_type.is_array for var in decl.variables)
+
+    char = _parse_declaration("character(len=:), allocatable :: text")
+    assert char.var_type == "CHARACTER" and char.length_deferred
+    assert char.attributes == ["ALLOCATABLE"]
+    assert char.variables[0].fortran_type.deferred
+
+
+def test_declaration_retains_inquiry_and_procedure_interface_and_null_target():
+    inquiry = _parse_declaration("integer(kind=kind(seed)) :: copy")
+    assert inquiry.var_type == "INTEGER"
+    assert inquiry.kind_inquiry == "KIND" and inquiry.kind_name == "seed"
+    assert inquiry.variables[0].name == "copy"
+
+    procedure = _parse_declaration("procedure(iface), pointer, optional :: fn")
+    assert procedure.var_type == "PROCEDURE"
+    assert procedure.attributes == ["PROCEDURE(iface)", "POINTER", "OPTIONAL"]
+    assert procedure.variables[0].name == "fn"
+
+    pointer = _parse_declaration("integer, pointer :: ptr => null()")
+    assert pointer.attributes == ["POINTER"]
+    initialization = pointer.variables[0].initial_value
+    assert initialization.name == "null" and initialization.args == []
+
+
+def test_equivalence_distinguishes_subscript_lists_from_open_substrings():
+    decl = _parse_declaration(
+        "equivalence (arr(-1,1+2), peer(4)), (text(2+1:), other(:5))",
+    )
+    assert decl["__type__"] == "Equivalence"
+    array_group, string_group = decl["groups"]
+    arr, peer = array_group
+    neg, plus = arr["indices"]
+    assert arr["name"] == "arr" and peer["name"] == "peer"
+    assert neg.op == "-" and neg.operand.value == 1
+    assert plus.op == "+" and (plus.left.value, plus.right.value) == (1, 2)
+    assert [i.value for i in peer["indices"]] == [4]
+    text, other = string_group
+    assert text["name"] == "text" and other["name"] == "other"
+    assert text["indices"] == other["indices"] == []
+    lower = text["substr_start"]
+    assert lower.op == "+" and (lower.left.value, lower.right.value) == (2, 1)
+    assert text["substr_end"] is None and other["substr_start"] is None
+    assert other["substr_end"].value == 5
+
+
+@pytest.mark.parametrize(("statement", "message"), [
+    ("equivalence (a(1 [), b)", "unexpected token in EQUIVALENCE subscript list"),
+    ("equivalence (+, b)", "unexpected token in EQUIVALENCE group"),
+    ("real, intent(something) :: r", "expected INTENT specification"),
+])
+def test_malformed_declaration_reports_its_syntax_context(statement, message):
+    with pytest.raises(ValueError, match=message):
+        _parse_declaration(statement)
+
+
+def test_data_keeps_named_repeat_for_semantic_resolution_and_expands_numeric_repeat():
+    from src.ast_nodes import DataStmt
+
+    data = _parse_declaration("data a /repeats*9/, b /2*5/")
+    assert isinstance(data, DataStmt)
+    assert [target.name for target in data.targets] == ["a", "b"]
+    assert data.target_groups == [1, 1] and data.value_groups == [1, 2]
+    repeated, *numeric = data.values
+    assert repeated["__type__"] == "DataRepeatCount" and repeated["count_name"] == "repeats"
+    assert repeated["value"].value == 9
+    assert [value.value for value in numeric] == [5, 5]
+
+
+def test_enum_auto_values_follow_the_preceding_explicit_value():
+    machine, cursor, scope = _ast_machine(
+        "module enum_mod\n"
+        "  enum, bind(c)\n"
+        "    enumerator :: first=-4, second\n"
+        "    enumerator :: third=7, fourth\n"
+        "  end enum\n"
+        "end module\n",
+    )
+    (item,) = UnitKernel().parse_program_file(machine, cursor, scope, machine.guards.true())
+    (module,) = machine.project_completed_result(item)
+    (decl,) = module.body
+    assert decl.var_type == "INTEGER" and decl.attributes == ["PARAMETER"]
+    assert [v.name for v in decl.variables] == ["first", "second", "third", "fourth"]
+    first, *rest = [v.initial_value for v in decl.variables]
+    assert first.op == "-" and first.operand.value == 4
+    assert [int(value.value) for value in rest] == [-3, 7, 8]
+
+
+@pytest.mark.parametrize(("statement", "module", "nature", "only", "renames"), [
+    ("use, intrinsic :: iso_c_binding, only: external_int=>c_int",
+     "ISO_C_BINDING", "INTRINSIC", True, [("external_int", "c_int")]),
+    ("use, non_intrinsic :: tools, local=>remote",
+     "TOOLS", "NON_INTRINSIC", False, [("local", "remote")]),
+    ("use tools, only:", "TOOLS", "", True, []),
+])
+def test_use_preserves_module_nature_empty_only_and_rename_direction(statement, module, nature, only, renames):
+    use = _parse_declaration(statement)
+    assert isinstance(use, UseStmt)
+    assert (use.module_name, use.module_nature, use.only_flag, use.rename_pairs) == (
+        module, nature, only, renames,
+    )
+
+
+def test_implicit_letter_ranges_keep_their_kind_and_include_both_endpoints():
+    none = _parse_declaration("implicit none")
+    assert none.var_type == "IMPLICIT" and none.implicit_rules == {}
+
+    rules = _parse_declaration("implicit real*8 (a-h,o-z), complex (i-n)")
+    assert rules.var_type == "IMPLICIT"
+    assert rules.implicit_rules == {
+        char: ["COMPLEX", 0] if "i" <= char <= "n" else ["REAL", 8]
+        for char in "abcdefghijklmnopqrstuvwxyz"
+    }
+
+
+@pytest.mark.parametrize(("statement", "category", "variable"), [
+    ("double precision :: v(2)", "DOUBLE PRECISION", "v"),
+    ("double precision v", "DOUBLE PRECISION", "v"),
+    ("double complex :: w", "DOUBLE COMPLEX", "w"),
+    ("type(cell) :: data", "TYPE(cell)", "data"),
+])
+def test_legacy_and_explicit_declarations_preserve_complete_type_and_variable_names(statement, category, variable):
+    decl = _parse_declaration(statement)
+    assert decl.var_type == category
+    only, = decl.variables
+    assert only.name == variable and only.fortran_type.base == category
+    if "(2)" in statement:
+        assert only.dimension[0][0].value == 2
+
+
+@pytest.mark.parametrize("double_colon", [":: ", ""])
+def test_character_entity_length_overrides_header_length_for_only_that_entity(double_colon):
+    decl = _parse_declaration(f"character*3 {double_colon}s*7, t")
+    assert decl.var_type == "CHARACTER" and decl.length_specified and decl.length == 3
+    assert [(var.name, var.char_len, var.fortran_type.length) for var in decl.variables] == [
+        ("s", 7, 7), ("t", 3, 3),
+    ]
+
+
+def test_len_inquiry_spaced_intent_and_language_binding_survive_declaration_projection():
+    length = _parse_declaration("character(len=len(seed)) :: copy")
+    assert length.length_inquiry and length.length_name == "seed"
+    assert length.variables[0].name == "copy"
+
+    intent = _parse_declaration("real, intent (in out) :: r")
+    assert intent.var_type == "REAL" and intent.attributes == ["INTENT(INOUT)"]
+    assert intent.variables[0].name == "r"
+
+    bound = _parse_declaration("integer, bind(c) :: global")
+    assert bound.var_type == "INTEGER" and bound.attributes == ["BIND(C)"]
+    assert bound.variables[0].name == "global"
+
+
+@pytest.mark.parametrize(("statement", "message"), [
+    ("type(+) :: data", "unexpected token in derived type spec"),
+    ("real, intent :: r", "expected '\\(' after INTENT"),
+    ("real, intent(in ] :: r", "expected '\\)' after INTENT specification"),
+])
+def test_declaration_reports_malformed_type_and_attribute_delimiters(statement, message):
+    with pytest.raises(ValueError, match=message):
+        _parse_declaration(statement)
+
+
+def test_parse_unit_leaves_the_next_unit_header_for_its_caller():
+    machine, cursor, scope = _ast_machine(
+        "subroutine first(n)\n"
+        "  return\n"
+        "end subroutine first\n"
+        "subroutine second()\n"
+        "end subroutine second\n",
+    )
+    kernel = UnitKernel()
+    (first_item,) = kernel.parse_unit(machine, cursor, scope, machine.guards.true())
+    first = machine.project_completed_result(first_item)
+    assert isinstance(first, Subroutine) and first.name == "first"
+    assert first.params == [{"type": "variable", "name": "N"}]
+    assert first.body[0].node_type.name == "RETURN"
+
+    (second_item,) = kernel.parse_unit(machine, first_item.cursor, scope, machine.guards.true())
+    second = machine.project_completed_result(second_item)
+    assert isinstance(second, Subroutine) and second.name == "second"
+    assert second.params == []
+
+
+def _parse_unit_file(text):
+    machine, cursor, scope = _ast_machine(text)
+    (item,) = UnitKernel().parse_program_file(machine, cursor, scope, machine.guards.true())
+    return machine.project_completed_result(item)
+
+
+def test_derived_type_components_and_procedure_bindings_keep_distinct_ownership():
+    (module,) = _parse_unit_file(
+        """module records
+type, abstract :: base
+  private
+  integer, dimension(0:2) :: groups = 3
+  character*3 :: tag
+  double complex :: phasor
+contains
+  procedure(worker), deferred :: work
+  procedure, non_overridable :: clear => reset
+  procedure :: add
+  generic, public :: operator(+) => add
+  final :: finish, finish_array
+end type base
+type, abstract, extends(base) :: derived
+  class(base), allocatable :: child(:)
+  procedure(worker), pointer, nopass :: callback => null()
+end type derived
+end module records
+"""
+    )
+    base, derived = module.body
+    assert (base.name, derived.name, derived.extends) == ("base", "derived", "base")
+    groups, tag, phasor = base.members
+    assert (groups.name, groups.var_type) == ("groups", "INTEGER")
+    assert [[bound.value for bound in dimension] for dimension in groups.dimension] == [[0, 2]]
+    assert groups.initial_value.value == 3
+    assert (tag.name, tag.var_type, tag.char_len) == ("tag", "CHARACTER", 3)
+    assert (phasor.name, phasor.var_type) == ("phasor", "DOUBLE COMPLEX")
+
+    work, clear, add, operation = base.bindings
+    assert (work.name, work.iface, work.deferred) == ("work", "worker", True)
+    assert (clear.name, clear.target, clear.non_overridable) == ("clear", "reset", True)
+    assert (add.name, add.target) == ("add", "add")
+    assert (operation.name, operation.generics) == ("operator(+)", ["add"])
+    assert base.finals == ["finish", "finish_array"]
+
+    child, callback = derived.members
+    assert child.name == "child" and child.var_type == "TYPE(base)"
+    assert child.is_polymorphic and child.is_allocatable and not child.is_pointer
+    assert child.dimension == [[":"]]
+    assert callback.name == "callback" and callback.var_type == "PROCEDURE(worker)"
+    assert callback.is_pointer and callback.nopass and not callback.is_allocatable
+    assert callback.initial_value.name == "null" and callback.initial_value.args == []
+
+
+def test_legacy_structure_member_kind_and_record_reference_share_the_declared_tag():
+    from src.ast_nodes import StructureDeclaration
+
+    (unit,) = _parse_unit_file(
+        """subroutine legacy()
+  structure /header/
+    integer*2 count
+  end structure
+  record /header/ row
+end subroutine
+"""
+    )
+    structure, record = unit.body
+    assert isinstance(structure, StructureDeclaration) and structure.name == "header"
+    (count,) = structure.members
+    assert (count.name, count.var_type, count.kind) == ("count", "INTEGER", 2)
+    assert record.var_type == "TYPE(header)"
+    assert [v.name for v in record.variables] == ["row"]
+
+
+@pytest.mark.parametrize(("body", "message"), [
+    ("type :: bad\n integer :: +\nend type\nend module\n", "unexpected token in TYPE member list"),
+    ("type :: short\ncontains\n procedure :: tick\n", "unclosed TYPE CONTAINS short at EOF"),
+])
+def test_derived_type_errors_identify_the_incomplete_production(body, message):
+    with pytest.raises(ValueError, match=message):
+        _parse_unit_file("module records\n" + body)
+
+
+def _dimension_cursor(text):
+    from src.lexer.lexer import TokenKind
+
+    tokens = tuple(token for token in FortranLexer(text, free_format=True).tokenize()
+                   if token.kind not in (TokenKind.EOL, TokenKind.EOF))
+    return ProductionCursor(AstOnlyTokenInput(tokens, "dimension-fragment.f90"))
+
+
+@pytest.mark.parametrize(
+    "dimensions,expected",
+    [
+        ("2,3)", [2, 3]),
+        ("0:3,1:2)", [[0, 3], [1, 2]]),
+        (":,:)", [":", ":"]),
+        ("0:,2:)", [[0, ":"], [2, ":"]]),
+        ("2,*)", [2, "*"]),
+        ("2,0:*)", [2, [0, "*"]]),
+    ],
+)
+def test_simple_dimension_scan_keeps_bound_forms_and_following_token(dimensions, expected):
+    from src.parser.syntax_projection import project_syntax
+    from src.parser.unit_kernel import _try_read_simple_dims
+
+    cursor = BranchCursor(_dimension_cursor(dimensions + " next"))
+
+    results, following = _try_read_simple_dims(cursor)
+    projected = [project_syntax(dimension) for dimension in results]
+
+    def plain(value):
+        if isinstance(value, list):
+            return [plain(bound) for bound in value]
+        return getattr(value, "value", value)
+
+    assert [plain(value) for value in projected] == expected
+    assert following.peek().value == "next"
+    assert cursor.current.position == 0
+
+
+@pytest.mark.parametrize(
+    "branch,suffix,expected",
+    [(":", ",:) next", [":", ":"]), ("*", ") next", ["*"]), (":", "*) next", [[1, "*"]])],
+)
+def test_dimension_scan_preserves_suffix_across_a_return_edge(branch, suffix, expected):
+    from src.parser.production_cursor import CursorReturn
+    from src.parser.syntax_projection import project_syntax
+    from src.parser.unit_kernel import _try_read_simple_dims
+
+    cursor = BranchCursor(_dimension_cursor(branch), CursorReturn(_dimension_cursor(suffix)))
+    dimensions, following = _try_read_simple_dims(cursor)
+
+    assert [project_syntax(value) for value in dimensions] == expected
+    assert following.returns is None
+    assert following.peek().value == "next"
+    assert cursor.peek().value == branch
+
+
+@pytest.mark.parametrize("fragment", ["", "* invalid", ":(", "2:(", "3 x", "3,"])
+def test_dimension_lookahead_leaves_unrecognized_fragment_for_full_parser(fragment):
+    from src.parser.production_cursor import CursorReturn
+    from src.parser.unit_kernel import _try_read_simple_dims
+
+    source = _dimension_cursor(fragment)
+    for cursor in (BranchCursor(source), BranchCursor(source, CursorReturn(_dimension_cursor("")))):
+        initial = cursor.peek()
+        assert _try_read_simple_dims(cursor) is None
+        assert cursor.peek() == initial
+        assert cursor.current.position == 0
+
+
+@pytest.mark.parametrize("blank_delimiter", ["//", "/ /"])
+def test_common_declaration_keeps_named_and_blank_blocks_distinct(blank_delimiter):
+    named, blank = _parse_declaration(f"common /part/ left(0:3,-1:2), right {blank_delimiter} centre")
+
+    assert named.var_type == blank.var_type == "COMMON"
+    assert (named.common_name, blank.common_name) == ("part", "")
+    left, right = named.variables
+    centre, = blank.variables
+    assert (left.name, right.name, centre.name) == ("left", "right", "centre")
+    first, second = left.dimension
+    assert [limit.value for limit in first] == [0, 3]
+    assert (second[0].op, second[0].operand.value, second[1].value) == ("-", 1, 2)
+    assert right.dimension == centre.dimension == []

@@ -10,6 +10,7 @@ from src.hir.source_event_builder import (
 )
 from src.hir.source_model import ArmID, SourceChoice, SourceSyntaxClass, SourceToken
 from src.lexer.lexer import FortranLexer, TokenKind
+from src.parser.expression_kernel import ExpressionKernel
 from src.parser.production_machine import (
     ActivationAnchor,
     CallSiteID,
@@ -34,6 +35,7 @@ from src.parser.production_machine import (
     NeedLookaheadResult,
     NeedPresence,
     NeedScalarPredicate,
+    NeedSequenceShape,
     NeedSyntaxTag,
     NeedTokenKind,
     NeedTokenSpelling,
@@ -44,6 +46,7 @@ from src.parser.production_machine import (
     ProductionID,
     ProductionResume,
     ReadTokenEffect,
+    RecoverEffect,
     ReturnValueEffect,
     ScanLookaheadEffect,
     ReturnPortID,
@@ -74,6 +77,7 @@ from src.parser.production_values import (
     SyntaxChoice,
     SyntaxField,
     SyntaxNode,
+    SyntaxSequence,
 )
 
 
@@ -946,3 +950,207 @@ def test_deep_syntax_node_hash_is_non_recursive_and_cursor_caches_ast_read_token
     cursor = ProductionCursor(AstOnlyTokenInput(tokens, "cache.f90"))
     assert cursor.peek() is cursor.peek()
 
+
+@pytest.mark.parametrize(
+    "predicate,value,operands,expected",
+    [
+        (ScalarPredicateID.LESS_THAN, 2, (3,), True),
+        (ScalarPredicateID.LESS_THAN, 3, (3,), False),
+        (ScalarPredicateID.LESS_THAN, "a", ("b",), True),
+        (ScalarPredicateID.LESS_THAN, True, (2,), False),
+        (ScalarPredicateID.LESS_THAN, 2.0, (3,), False),
+        (ScalarPredicateID.LESS_THAN, 2, (), False),
+        (ScalarPredicateID.EQUAL, True, (1,), False),
+        (ScalarPredicateID.MEMBER_OF, 1, (True, 1), True),
+        (ScalarPredicateID.MEMBER_OF, 1, (True,), False),
+        (ScalarPredicateID.HAS_PREFIX, "name_", ("na",), True),
+        (ScalarPredicateID.HAS_PREFIX, "name_", ("NA",), False),
+        (ScalarPredicateID.HAS_SUFFIX, "name_", ("_",), True),
+        (ScalarPredicateID.HAS_SUFFIX, "name", ("_",), False),
+        (ScalarPredicateID.HAS_SUFFIX, "name", (1,), False),
+        (ScalarPredicateID.HAS_PREFIX, 123, ("1",), False),
+        (ScalarPredicateID.CHARACTER_CLASS, "A_", (CharacterClassID.ASCII_ALNUM_UNDERSCORE,), True),
+        (ScalarPredicateID.CHARACTER_CLASS, "Å", (CharacterClassID.ASCII_ALPHA,), False),
+        (ScalarPredicateID.CHARACTER_CLASS, "٣", (CharacterClassID.ASCII_DIGITS,), False),
+        (ScalarPredicateID.CHARACTER_CLASS, "fF09", (CharacterClassID.HEX_DIGITS,), True),
+        (ScalarPredicateID.CHARACTER_CLASS, "78", (CharacterClassID.OCTAL_DIGITS,), False),
+        (ScalarPredicateID.CHARACTER_CLASS, "101", (CharacterClassID.BINARY_DIGITS,), True),
+        (ScalarPredicateID.CHARACTER_CLASS, "", (CharacterClassID.BINARY_DIGITS,), False),
+    ],
+)
+def test_scalar_control_predicates_apply_registered_types(predicate, value, operands, expected):
+    arena = GuardArena()
+    guard = arena.true()
+
+    result = ControlDemandResolver(arena).resolve(
+        NeedScalarPredicate(SyntaxScalar(value), predicate, operands), guard)
+
+    answer, = result.groups
+    assert answer.answer is expected
+    assert answer.guard == guard
+    provenance, = answer.provenance
+    assert provenance.steps == ()
+
+
+@pytest.mark.parametrize(
+    "demand,expected",
+    [
+        (NeedSequenceShape(SyntaxAbsent(), 0), False),
+        (NeedSequenceShape(SyntaxSequence(()), 1), False),
+        (NeedSequenceShape(SyntaxSequence(()), 0, 0), True),
+        (NeedSequenceShape(SyntaxSequence((SyntaxScalar(2),)), 1), True),
+        (NeedSequenceShape(SyntaxSequence((SyntaxScalar(2),)), 0, 0), False),
+        (NeedSyntaxTag(SyntaxScalar(1), (SourceSyntaxClass.LITERAL,)), False),
+        (NeedSyntaxTag(SyntaxNode(SourceSyntaxClass.LITERAL, (SyntaxField("value", SyntaxScalar(1)),)),
+                       (SourceSyntaxClass.LITERAL,)), True),
+        (NeedScalarPredicate(SyntaxAbsent(), ScalarPredicateID.EQUAL, (1,)), False),
+    ],
+)
+def test_structural_control_distinguishes_absence_scalar_node_and_sequence(demand, expected):
+    arena = GuardArena()
+    resolver = ControlDemandResolver(arena)
+
+    answer, = resolver.resolve(demand, arena.true()).groups
+
+    assert answer.answer is expected
+    assert answer.guard == arena.true()
+    assert resolver.resolve(demand, arena.false()).groups == ()
+
+
+@pytest.mark.parametrize(
+    "minimum,maximum,message",
+    [
+        (-1, None, "minimum sequence size must be non-negative"),
+        (True, None, "minimum sequence size must be non-negative"),
+        (2, 1, "maximum sequence size must be at least its minimum"),
+        (0, True, "maximum sequence size must be at least its minimum"),
+    ],
+)
+def test_sequence_shape_rejects_invalid_size_limits(minimum, maximum, message):
+    with pytest.raises(ValueError, match=message):
+        NeedSequenceShape(SyntaxSequence(()), minimum, maximum)
+
+
+@pytest.fixture
+def literal_machine():
+    path = "literal-production.f90"
+    scope = MachineScopeRef(None, path, 0)
+    lexical_scope = ParserScopeTable(scope).intern(
+        None, ParserScopeKind.FILE, ActivationAnchor(None, ("file", path)))
+    frames = FrameTable(scope)
+    machine = ProductionMachine(frames, MachineStackTable(scope, frames), GuardArena())
+    return machine, lexical_scope
+
+
+def _literal_cursor(text, path="literal-production.f90"):
+    tokens = tuple(FortranLexer(text, path, free_format=True).tokenize())
+    return BranchCursor(ProductionCursor(AstOnlyTokenInput(tokens, path)))
+
+
+@pytest.mark.parametrize(
+    "source,expected",
+    [
+        ("3_8", ("INTEGER", 3, 8, "", None)),
+        ("1.25d0", ("DOUBLE", "1.25e0", 0, "", None)),
+        (".true.", ("LOGICAL", True, 0, "", None)),
+        ("z'Ff'", ("INTEGER", 255, 0, "", "0xFf")),
+        ("o'17'", ("INTEGER", 15, 0, "", "0o17")),
+        ("b'10'", ("INTEGER", 2, 0, "", "0b10")),
+        ("name_'hi'", ("CHARACTER", "'hi'", 0, "name", "")),
+        ("4_'hi'", ("CHARACTER", "'hi'", 4, "", "")),
+        ("'it''s'", ("CHARACTER", "'it''s'", 0, "", None)),
+    ],
+)
+def test_literal_production_retains_kind_and_representation(literal_machine, source, expected):
+    machine, scope = literal_machine
+    cursor = _literal_cursor(source + "*7")
+
+    completed, = ExpressionKernel().parse_literal(machine, cursor, scope, machine.guards.true())
+    literal = machine.project_completed_result(completed)
+
+    assert (literal.lit_type, literal.value, literal.kind, literal.kind_name, literal.raw) == expected
+    assert completed.cursor.peek().value == "*"
+
+
+@pytest.mark.parametrize(
+    "source,message",
+    [
+        ("+1", "operator is not a logical literal"),
+        ("counter", "identifier is not a character-kind prefix"),
+        ("(", "token is outside the literal lexical category"),
+    ],
+)
+def test_literal_root_rejects_other_primary_tokens(literal_machine, source, message):
+    machine, scope = literal_machine
+    cursor = _literal_cursor(source)
+
+    with pytest.raises(ValueError, match=message):
+        machine.start_literal(cursor, scope, machine.guards.true())
+
+    assert cursor.peek().value == ("+" if source == "+1" else source)
+    assert len(machine.stack_table) == 0
+
+
+def test_literal_root_rejects_cursor_from_another_source(literal_machine):
+    machine, scope = literal_machine
+    cursor = _literal_cursor("1", path="other-source.f90")
+
+    with pytest.raises(ValueError, match="AST-only input path differs from its machine scope"):
+        machine.start_literal(cursor, scope, machine.guards.true())
+
+    assert len(machine.stack_table) == 0
+
+
+def test_recovery_stops_at_each_live_arm_and_retains_the_shared_suffix():
+    path = "/src/recovery.F90"
+    bundle = build_source_event_bundle(
+        "#if A\nbad tokens\n#else\nmore tokens\n#endif\nafter=4\n",
+        path, lambda *_: None, lambda *_: None,
+    )
+    dag = token_dag_from_source_bundle(bundle)
+    source = build_canonical_source_input(dag, path, dag.normalization)
+    cursor = BranchCursor(ProductionCursor(source))
+    choice = cursor.peek()
+    assert isinstance(choice, CanonicalTokenChoice)
+    scope = MachineScopeRef(dag.source_id, path, 0)
+    lexical_scope = ParserScopeTable(scope).intern(
+        None, ParserScopeKind.FILE, ActivationAnchor(dag.source_id, ("file", path)))
+    frames = FrameTable(scope)
+    guards = GuardArena.from_snapshot(dag.guard_domain)
+    machine = ProductionMachine(frames, MachineStackTable(scope, frames), guards)
+    recovery = RecoverEffect((TokenKind.EOL,))
+    root = machine.start_expression(cursor, lexical_scope, guards.true())
+
+    branches = machine.apply(root, recovery).work_items
+
+    assert len(branches) == 2
+    for branch, arm, line in zip(branches, choice.alternatives, (2, 4), strict=True):
+        token, following_cursor = branch.cursor.advance()
+        assert token == branch.last_token
+        assert token.kind is TokenKind.EOL
+        assert token.token.line == line
+        assert following_cursor.peek().value == "after"
+        assert branch.active_guard == arm.guard
+        assert branch.source_paths == ((SourceArmPathEntry(arm.arm_id, arm.guard),),)
+        assert branch.stack == root.stack
+    assert root.cursor.peek() is choice
+
+    first_arm = choice.alternatives[0]
+    restricted = machine.start_expression(cursor, lexical_scope, first_arm.guard)
+    only_first, = machine.apply(restricted, recovery).work_items
+    assert only_first.last_token == branches[0].last_token
+    assert only_first.source_paths == branches[0].source_paths
+
+
+def test_recovery_exhausts_input_when_no_synchronization_token_exists(literal_machine):
+    machine, scope = literal_machine
+    cursor = _literal_cursor("1+2")
+    root = machine.start_expression(cursor, scope, machine.guards.true())
+
+    found, = machine.apply(root, RecoverEffect((TokenKind.STRING_LIT,))).work_items
+
+    assert found.cursor.peek() is None
+    assert found.last_token is None
+    assert found.stack == root.stack
+    assert found.active_guard == root.active_guard
+    assert root.cursor.peek().value == "1"

@@ -24,7 +24,7 @@ from src.hir.source_model import GuardDomainSnapshot, SourceChoice, SourceTokenD
 from src.hir.source_event_builder import build_source_event_bundle, token_dag_from_source_bundle
 from src.lexer.lexer import FortranLexer, Token, TokenKind
 from src.parser.expression_kernel import ExpressionKernel
-from src.parser._expr_mixin import _ExprMixin
+from src.parser._expr_mixin import _ExprHost, _ExprMixin
 from src.parser.parser import FortranParser
 from src.parser.guarded import parse_token_dag
 from src.steps.step3_parse import parse_file
@@ -1269,6 +1269,27 @@ def test_array_constructor_type_spec_projects_character_and_kind_selectors() -> 
     assert pos_kind.kind_expr is None
 
 
+@pytest.mark.parametrize(
+    ("method_name", "args"),
+    [
+        ("peek", ()),
+        ("advance", ()),
+        ("expect", (TokenKind.IDENTIFIER,)),
+        ("match", (TokenKind.IDENTIFIER,)),
+        ("_peek_next_kind", ()),
+        ("_try_parse_implied_do", ()),
+        ("_make_member_array_ref", (Identifier(name="record"), "field", [])),
+        ("_parse_type_kind", ("INTEGER",)),
+        ("_parse_character_length", ("CHARACTER",)),
+    ],
+)
+def test_expression_host_rejects_unimplemented_operations(method_name, args) -> None:
+    operation = getattr(_ExprHost(), method_name)
+
+    with pytest.raises(NotImplementedError):
+        operation(*args)
+
+
 def test_closed_expression_component_has_no_legacy_grammar_helpers() -> None:
     legacy_helpers = (
         (FortranParser, (
@@ -1538,3 +1559,63 @@ def test_ordinary_scanner_lookahead_follows_active_branch_return() -> None:
     assert parser._peek_next_kind() is TokenKind.DELIMITER
     assert parser._peek_next_value() == "("
     assert parser._spec_has_paren()
+
+
+def test_member_section_retains_omitted_bounds_and_a_negative_stride():
+    result = _parse_expression("obj%values(i:, :hi:-2)")
+    assert result["__type__"] == "MemberArrayRef"
+    assert result["target"].name == "obj" and result["member"] == "values"
+    first, second = result["indices"]
+    assert first[0].name == "i" and first[1] is None
+    lower, upper, stride = second
+    assert lower is None and upper.name == "hi"
+    assert stride.op == "-" and stride.operand.value == 2
+
+
+@pytest.mark.parametrize(("selector", "lower", "upper"), [
+    (":last", None, "last"),
+    ("first:", "first", None),
+])
+def test_substring_of_member_element_preserves_each_omitted_endpoint(selector, lower, upper):
+    result = _parse_expression(f"obj%text(i)({selector})")
+    assert isinstance(result, SubstringRef)
+    member = result.target
+    assert member["target"].name == "obj" and member["member"] == "text"
+    assert [i.name for i in member["indices"]] == ["i"]
+    assert (getattr(result.start, "name", None), getattr(result.end, "name", None)) == (lower, upper)
+
+
+def test_defined_binary_operator_binds_outside_intrinsic_addition():
+    result = _parse_expression("2 .combine. 3 + 4")
+    assert isinstance(result, BinaryOp) and result.op == ".COMBINE."
+    assert result.left.value == 2
+    assert result.right.op == "+" and (result.right.left.value, result.right.right.value) == (3, 4)
+
+
+def test_logical_operator_precedence_from_unary_operand_through_equivalence():
+    result = _parse_expression(".not. a .and. b .or. c .eqv. d")
+    assert result.op == ".EQV." and result.right.name == "d"
+    disjunction = result.left
+    assert disjunction.op == ".OR." and disjunction.right.name == "c"
+    conjunction = disjunction.left
+    assert conjunction.op == ".AND." and conjunction.right.name == "b"
+    assert conjunction.left.op == ".NOT." and conjunction.left.operand.name == "a"
+
+
+@pytest.mark.parametrize(("text", "value", "raw"), [
+    ("B'001'", 1, "0b001"),
+    ("O'17'", 15, "0o17"),
+    ("z'00Af'", 175, "0x00Af"),
+])
+def test_boz_literal_projection_preserves_base_and_written_digits(text, value, raw):
+    literal = _parse_expression(text)
+    assert isinstance(literal, Literal) and literal.lit_type == "INTEGER"
+    assert (literal.value, literal.raw) == (value, raw)
+
+
+def test_empty_typed_array_constructor_preserves_element_type():
+    constructor = _parse_expression("[integer ::]")
+    assert isinstance(constructor, ArrayConstructor)
+    assert constructor.values == []
+    assert constructor.type_spec.var_type == "INTEGER"
+    assert not constructor.type_spec.variables

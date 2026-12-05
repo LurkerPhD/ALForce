@@ -1,7 +1,7 @@
 """Canonical source checkpoint graphs preserve source/epoch authority."""
 
 from copy import deepcopy
-from dataclasses import fields, is_dataclass, replace
+from dataclasses import is_dataclass, replace
 import json
 
 import pytest
@@ -631,3 +631,172 @@ def test_step3_nested_guarded_compatibility_shell_uses_canonical_choice_key(tmp_
     assert not any(value.get("record") in ("SourceToken", "MacroEpochID", "SourceChoice")
                    for value in _walk(result["units"]))
     source_program_from_data(result["source_program"])
+
+
+@pytest.fixture
+def source_token_for_syntax_records():
+    file = build_source_event_file("name\n", "/src/record.F90")
+    return next(
+        token for event in file.events if isinstance(event.payload, SourceTextEvent)
+        for token in event.payload.tokens if token.spelling == "name"
+    )
+
+
+@pytest.mark.parametrize(("token_override", "start", "end", "message"), [
+    ("name", 0, 4, "requires an original SourceToken"),
+    (None, False, 4, "offsets must be integers"),
+    (None, 0, 4.0, "offsets must be integers"),
+])
+def test_source_token_slice_rejects_untyped_tokens_and_offsets(
+    source_token_for_syntax_records, token_override, start, end, message,
+):
+    token = source_token_for_syntax_records if token_override is None else token_override
+    with pytest.raises(TypeError, match=message):
+        SourceTokenSlice(token, start, end)
+
+
+def test_source_name_requires_its_exact_spelling_and_immutable_slices(source_token_for_syntax_records):
+    first = SourceTokenSlice(source_token_for_syntax_records, 0, 2)
+    last = SourceTokenSlice(source_token_for_syntax_records, 2, 4)
+    name = SourceNameSyntax("name", (first, last))
+    assert [part.spelling for part in name.source_slices] == ["na", "me"]
+    with pytest.raises(ValueError, match="non-empty string"):
+        SourceNameSyntax("", (first, last))
+    with pytest.raises(TypeError, match="immutable exact token slices"):
+        SourceNameSyntax("name", [first, last])
+    with pytest.raises(TypeError, match="immutable exact token slices"):
+        SourceNameSyntax("name", ())
+    with pytest.raises(TypeError, match="immutable exact token slices"):
+        SourceNameSyntax("name", (source_token_for_syntax_records,))
+    with pytest.raises(ValueError, match="do not spell the retained name"):
+        SourceNameSyntax("name", (last, first))
+
+
+@pytest.mark.parametrize(("fields", "exc", "message"), [
+    ({"site": "none"}, TypeError, "site must be registered"),
+    ({"form": "none"}, TypeError, "form must be registered"),
+    ({"spelling": 8}, TypeError, "spelling must be a string"),
+    ({"source_slices": []}, TypeError, "immutable exact token slices"),
+    ({"source_guard": "guard"}, TypeError, "inherited source guard"),
+    ({"spelling": "_8"}, ValueError, "absent literal kind cannot retain"),
+    ({"site": SourceLiteralKindSite.CHARACTER_PREFIX, "spelling": "name"},
+     ValueError, "prefix must include its trailing underscore"),
+    ({"site": SourceLiteralKindSite.SUFFIX, "spelling": "_8"},
+     ValueError, "slices do not spell the written component"),
+])
+def test_literal_kind_rejects_bad_record_fields(fields, exc, message):
+    from src.hir.guards import GuardArena
+
+    absent = SourceLiteralKindSyntax(
+        SourceLiteralKindSite.NONE, SourceLiteralKindForm.NONE, "", (),
+        NoSourceValue(), GuardArena().true(),
+    )
+    with pytest.raises(exc, match=message):
+        replace(absent, **fields)
+
+
+def test_literal_kind_requires_a_written_form_and_a_typed_name():
+    from src.hir.guards import GuardArena
+
+    file = build_source_event_file("x = 2_wp\n", "/src/record.F90")
+    token = next(
+        token for event in file.events if isinstance(event.payload, SourceTextEvent)
+        for token in event.payload.tokens if token.spelling.endswith("_wp")
+    )
+    start = len(token.spelling) - 3
+    slices = (SourceTokenSlice(token, start, start + 3),)
+    guard = GuardArena().true()
+    with pytest.raises(ValueError, match="written literal kind must be numeric or named"):
+        SourceLiteralKindSyntax(
+            SourceLiteralKindSite.SUFFIX, SourceLiteralKindForm.NONE, "_wp",
+            slices, NoSourceValue(), guard,
+        )
+    with pytest.raises(TypeError, match="named literal kind requires source name syntax"):
+        SourceLiteralKindSyntax(
+            SourceLiteralKindSite.SUFFIX, SourceLiteralKindForm.NAMED, "_wp",
+            slices, NoSourceValue(), guard,
+        )
+
+
+@pytest.mark.parametrize(("fields", "message"), [
+    ({"selector": "type_kind"}, "kind must be registered"),
+    ({"source_slices": ()}, "exact immutable source token slices"),
+    ({"source_guard": False}, "inherited source guard"),
+    ({"syntax": {"value": "name"}}, "syntax is not a registered source value"),
+    ({"expression": {"value": "name"}}, "expression is not a registered source value"),
+])
+def test_type_selector_requires_typed_and_source_anchored_values(
+    source_token_for_syntax_records, fields, message,
+):
+    from src.hir.guards import GuardArena
+
+    slices = (SourceTokenSlice(source_token_for_syntax_records, 0, 4),)
+    name = SourceNameSyntax("name", slices)
+    selector = SourceTypeSelectorSyntax(
+        SourceTypeSelectorKind.TYPE_KIND, slices, name, name, GuardArena().true(),
+    )
+    with pytest.raises(TypeError, match=message):
+        replace(selector, **fields)
+
+
+def test_interface_type_selector_requires_the_procedure_name_token(source_token_for_syntax_records):
+    from src.hir.guards import GuardArena
+    from src.hir.source_model import SourceTypeSelectorSiteSyntax
+
+    slices = (SourceTokenSlice(source_token_for_syntax_records, 0, 4),)
+    name = SourceNameSyntax("name", slices)
+    selector = SourceTypeSelectorSyntax(
+        SourceTypeSelectorKind.TYPE_KIND, slices, name, name, GuardArena().true(),
+    )
+    assert SourceTypeSelectorSiteSyntax(name, selector).site_anchor is name
+    with pytest.raises(TypeError, match="exact source name syntax"):
+        SourceTypeSelectorSiteSyntax("name", selector)
+    with pytest.raises(TypeError, match="typed selector syntax"):
+        SourceTypeSelectorSiteSyntax(name, name)
+
+
+def test_type_parameter_keeps_exact_keyword_marker_and_diagnostic_source():
+    from src.hir.guards import GuardArena
+    from src.hir.semantic_values import NodeID
+    from src.hir.source_model import (
+        NoSourceDiagnostic,
+        SourceSyntaxDiagnostic,
+        SourceTypeParameterKeywordSyntax,
+        SourceTypeParameterMarkerSyntax,
+        SourceTypeParameterSyntax,
+    )
+
+    file = build_source_event_file("character(len=*)\n", "/src/record.F90")
+    tokens = {
+        token.spelling: SourceTokenSlice(token, 0, len(token.spelling))
+        for event in file.events if isinstance(event.payload, SourceTextEvent)
+        for token in event.payload.tokens if token.spelling in {"len", "=", "*"}
+    }
+    name = SourceNameSyntax("len", (tokens["len"],))
+    equals = tokens["="]
+    star = tokens["*"]
+    diagnostic = SourceSyntaxDiagnostic(star.token.origin, "asterisk is invalid here")
+    marker = SourceTypeParameterMarkerSyntax(star, diagnostic)
+    keyword = SourceTypeParameterKeywordSyntax(name, equals)
+    node = NodeID(star.token.origin, ("type-parameter", 0))
+    guard = GuardArena().true()
+    parameter = SourceTypeParameterSyntax(node, keyword, marker, guard)
+    assert parameter.keyword_clause.name.spelling == "len"
+    assert parameter.value.diagnostic.origin == star.token.origin
+
+    with pytest.raises(TypeError, match="keyword requires source name syntax"):
+        replace(keyword, name="len")
+    with pytest.raises(ValueError, match="requires its source equals token"):
+        replace(keyword, equals=star)
+    with pytest.raises(ValueError, match="retain an asterisk or colon token"):
+        replace(marker, token=equals)
+    with pytest.raises(ValueError, match="diagnostic must identify its source token"):
+        replace(marker, diagnostic=NoSourceDiagnostic())
+    with pytest.raises(ValueError, match="diagnostic must identify its source token"):
+        replace(marker, diagnostic=replace(diagnostic, origin=equals.token.origin))
+    with pytest.raises(TypeError, match="requires source-scoped identity and guard"):
+        replace(parameter, node_id=("type-parameter", 0))
+    with pytest.raises(TypeError, match="keyword clause must retain source syntax"):
+        replace(parameter, keyword_clause="len")
+    with pytest.raises(TypeError, match="value must retain its source syntax"):
+        replace(parameter, value="*")

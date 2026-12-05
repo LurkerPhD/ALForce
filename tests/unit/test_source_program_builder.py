@@ -1,7 +1,7 @@
 """SourceProgram construction and closed AST registry checks."""
 
 from copy import deepcopy
-from dataclasses import fields, is_dataclass
+from dataclasses import fields, is_dataclass, replace
 
 import pytest
 
@@ -391,7 +391,7 @@ def test_source_defined_cpp_macro_preserves_proven_impossible_arm_provenance():
 
 
 def test_step3_choice_reference_accepts_parser_pruned_dead_arm(tmp_path):
-    from dataclasses import fields, is_dataclass
+    from dataclasses import fields, is_dataclass, replace
 
     from src.steps.step2_preproc import _build_preproc_file_record
     from src.steps.step3_parse import _parse_file_worker
@@ -4499,3 +4499,127 @@ def test_unit_body_syntax_projects_guarded_contained_procedure_phase():
         SourceUnitBodyPhase.EXECUTION,
         SourceUnitBodyPhase.CONTAINED_UNIT,
     )
+
+
+def test_type_parameter_sequence_validates_each_guarded_fragment_and_delimiter():
+    from src.hir.source_model import SourceFieldValueAlternative, validate_source_node_schema
+
+    program = _parse_source(
+        "program p\n"
+        "type t(k,n)\ninteger, kind :: k\ninteger, len :: n=1\n"
+        "integer(kind=k) :: x(n)\nend type\n"
+        "type(t(4,2)) :: a\n"
+        "print *, [t(4,n= &\n#if FLAG\n1+1 &\n#else\n2 &\n#endif\n"
+        ")::a]\nend program\n",
+        "/src/parameter-sequence.F90",
+    )
+    spec = next(node for node in program.nodes
+                if node.kind is SourceNodeKind.TYPE_SPECIFICATION
+                and node.node_id.structural_path[-1:] == ("type_spec",))
+    field_index = next(index for index, field in enumerate(spec.fields)
+                       if field.field_key == ("type_parameters",))
+    field = spec.fields[field_index]
+    (sequence,) = field.items
+    left, first, comma, second, right = sequence.items
+
+    def with_parameters(*items):
+        updated = replace(field, items=(SourceSequenceValue(items),))
+        return replace(spec, fields=(*spec.fields[:field_index], updated))
+
+    validate_source_node_schema(spec)
+    with pytest.raises(ValueError, match="punctuation is missing or out of order"):
+        validate_source_node_schema(with_parameters(left, first, comma, right))
+    with pytest.raises(ValueError, match="item is missing or out of order"):
+        validate_source_node_schema(with_parameters(left, first, second, right))
+    with pytest.raises(ValueError, match="type parameter list is incomplete"):
+        validate_source_node_schema(with_parameters(left, first))
+
+    arm_a, arm_b = second.value.alternatives
+    origin = second.node_id.origin
+    branch = SourceFieldValueChoice(second.node_id, origin, ("parameters",), spec.source_guard, (
+        SourceFieldValueAlternative(arm_a.arm_id, arm_a.guard, origin, (),
+                                    SourceSequenceValue((comma, second))),
+        SourceFieldValueAlternative(arm_b.arm_id, arm_b.guard, origin, (),
+                                    SourceSequenceValue(())),
+    ))
+    validate_source_node_schema(with_parameters(left, first, branch, right))
+
+    first_arm, second_arm = branch.alternatives
+    malformed = replace(branch, alternatives=(first_arm, replace(
+        second_arm, value=SourceScalarValue("invalid fragment"),
+    )))
+    with pytest.raises(ValueError, match="choice must contain sequence fragments"):
+        validate_source_node_schema(with_parameters(left, first, malformed, right))
+
+
+def test_array_constructor_type_spec_rejects_inconsistent_scalar_and_selector_fields():
+    from src.hir.source_model import validate_source_node_schema
+
+    program = _parse_source(
+        "program p\nprint *, [character(len=2) :: 'a']\nend program\n",
+        "/src/selector-record.F90",
+    )
+    spec = next(node for node in program.nodes
+                if node.kind is SourceNodeKind.TYPE_SPECIFICATION
+                and node.node_id.structural_path[-1:] == ("type_spec",))
+    category, kind, name, selector = spec.fields
+    (length,) = selector.items
+    assert length.selector is SourceTypeSelectorKind.CHARACTER_LENGTH
+    validate_source_node_schema(spec)
+
+    malformed = [
+        ((category, kind, name, replace(selector, field_key=("unexpected",))),
+         "invalid selector fields"),
+        ((category, replace(kind, items=(SourceScalarValue(True),)), name, selector),
+         "requires exact scalar fields"),
+        ((replace(category, items=(SourceScalarValue("INTEGER"),)), kind, name, selector),
+         "selector disagrees with its type category"),
+        ((category, kind, name, replace(selector, items=(replace(
+            length, source_guard=GuardArena().false(),
+        ),))), "selector has invalid type or guard"),
+        ((category, kind, kind, selector), "schema contains duplicate fields"),
+    ]
+    for bad_fields, message in malformed:
+        with pytest.raises(ValueError, match=message):
+            validate_source_node_schema(replace(spec, fields=bad_fields))
+
+
+def test_native_literal_schema_rejects_invalid_kind_and_parenthesis_markers():
+    from src.hir.source_model import validate_source_node_schema
+
+    program = _parse_source(
+        "program p\nprint *, 1_4, (2_4), 4_'a', (value)\nend program\n",
+        "/src/parenthesized-record.F90",
+    )
+    nodes = [node for node in program.nodes if node.syntax_class is SourceSyntaxClass.LITERAL]
+    plain = next(node for node in nodes if node.fields[-1].field_key == ("kind_syntax",))
+    paren = next(node for node in nodes if node.fields[-1].field_key == ("parenthesized",))
+    character = next(node for node in nodes
+                     if node.fields[-1].field_key == ("character_kind_prefix",))
+    identifier = next(
+        node for node in program.nodes
+        if node.syntax_class is SourceSyntaxClass.IDENTIFIER
+        and node.fields[-1].field_key == ("parenthesized",)
+    )
+    kind = plain.fields[-1]
+    prefixed = character.fields[-1]
+
+    malformed = [
+        (plain, (*plain.fields[:-1], replace(kind, items=())),
+         "missing its typed source kind record"),
+        (plain, (*plain.fields[:-1], replace(kind, items=prefixed.items)),
+         "kind record is attached to the wrong field"),
+        (paren, (*paren.fields[:-1], replace(paren.fields[-1], items=(SourceScalarValue(False),))),
+         "parenthesized literal marker must be true"),
+        (paren, (*paren.fields[:-2], replace(paren.fields[-2], items=()), paren.fields[-1]),
+         "missing its typed source kind record"),
+        (paren, (*paren.fields[:-2], replace(paren.fields[-2], items=prefixed.items), paren.fields[-1]),
+         "kind record is attached to the wrong field"),
+        (identifier, (*identifier.fields[:-1], replace(
+            identifier.fields[-1], items=(SourceScalarValue(False),),
+        )), "parenthesized expression marker must be true"),
+    ]
+    for node, bad_fields, message in malformed:
+        validate_source_node_schema(node)
+        with pytest.raises(ValueError, match=message):
+            validate_source_node_schema(replace(node, fields=bad_fields))

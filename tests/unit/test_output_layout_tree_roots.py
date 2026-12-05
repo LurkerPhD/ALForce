@@ -28,7 +28,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
 from src.output_layout import (  # noqa: E402
-    assign_dirs, final_dirs, roots_from_compile_commands, stem_key,
+    assign_dirs, final_dirs, find_repo_root, roots_from_compile_commands, stem_key,
 )
 from scripts_v2.build_plan import roots_from_config  # noqa: E402
 
@@ -247,6 +247,64 @@ def test_a_source_under_no_root_keeps_its_parent_name(tmp_path):
     root = tmp_path / 'src'
     root.mkdir()
     assert assign_dirs([outside], [root]) == {outside.resolve(): 'deep'}
+
+
+def test_nested_roots_keep_the_most_specific_owner_in_either_order(tmp_path):
+    broad = tmp_path / 'corpus'
+    narrow = broad / 'generated'
+    source = narrow / 'library' / 'unit.f90'
+    for roots in ([broad, narrow], [narrow, broad]):
+        assert assign_dirs([source], roots) == {source.resolve(): 'library'}
+
+
+def test_stem_key_prefers_a_legacy_mapping_over_the_parent(tmp_path):
+    source = tmp_path / 'library' / 'unit.f90'
+    assert stem_key(source, {'unit': 'legacy/output'}) == 'legacy/output/unit.f90'
+    assert stem_key(source, {}) == 'library/unit.f90'
+
+
+def test_repo_root_recognizes_a_worktree_marker_and_an_export(tmp_path):
+    worktree = tmp_path / 'worktree'
+    (worktree / 'src' / 'nested').mkdir(parents=True)
+    (worktree / '.git').write_text('gitdir: /some/repository/worktrees/worktree\n')
+    assert find_repo_root(worktree / 'src' / 'nested') == worktree
+
+    export = tmp_path / 'export'
+    (export / '.github').mkdir(parents=True)
+    assert find_repo_root(export) == export
+
+
+def test_repo_root_is_absent_for_an_unmarked_tree(tmp_path, monkeypatch):
+    ancestors = set(tmp_path.resolve().parents)
+    exists = Path.exists
+    is_dir = Path.is_dir
+
+    # The test's temporary directory may itself live below a checkout.
+    def exists_without_ancestor_git(path):
+        return (path.name != '.git' or path.parent not in ancestors) and exists(path)
+
+    def is_dir_without_ancestor_github(path):
+        return (path.name != '.github' or path.parent not in ancestors) and is_dir(path)
+
+    monkeypatch.setattr(Path, 'exists', exists_without_ancestor_git)
+    monkeypatch.setattr(Path, 'is_dir', is_dir_without_ancestor_github)
+    assert find_repo_root(tmp_path / 'unmarked') is None
+
+
+def test_empty_compile_database_implies_no_roots(tmp_path):
+    cc = tmp_path / 'compile_commands.json'
+    cc.write_text('[]')
+    assert roots_from_compile_commands(cc) == []
+
+
+def test_build_only_compile_database_implies_only_the_build_root(tmp_path):
+    build = tmp_path / 'build'
+    source = build / 'generated' / 'unit.f90'
+    cc = tmp_path / 'compile_commands.json'
+    cc.write_text(json.dumps([
+        {'directory': str(build), 'file': str(source), 'command': 'gfortran -c'},
+    ]))
+    assert roots_from_compile_commands(cc) == [build]
 
 
 # ── where the roots come from: cc is a front-end, and only that ───────────

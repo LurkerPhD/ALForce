@@ -34,10 +34,10 @@ int main() {
     //    readings — it is here so a regression in the permutation maths shows
     //    up as a plain value mismatch rather than as a puzzling 3-D one. ──
     {
-        f2c::array<f2c_i4, 1> s({6}, f2c_i4{0});
+        f2c::array<f2c_i4, 1> s(6, f2c_i4{0});
         for (int i = 1; i <= 6; ++i) s(i) = i;
-        f2c::array<f2c_i4, 1> pad({2}, f2c_i4{0});
-        f2c::array<f2c_i4, 1> ord({2}, f2c_i4{0});
+        f2c::array<f2c_i4, 1> pad(2, f2c_i4{0});
+        f2c::array<f2c_i4, 1> ord(2, f2c_i4{0});
         ord(1) = 2; ord(2) = 1;
 
         auto r = f2c::reshape<2>(s, {2, 4}, pad, ord);
@@ -54,16 +54,16 @@ int main() {
     //    with every pad value equal, the two readings coincide. ──
     {
         const int m = 20;                     // SIZE(SOURCE)
-        f2c::array<f2c_i4, 1> s({m}, f2c_i4{0});
+        f2c::array<f2c_i4, 1> s(m, f2c_i4{0});
         for (int i = 1; i <= m; ++i) s(i) = i;
 
-        f2c::array<f2c_i4, 1> pad({3}, f2c_i4{0});
+        f2c::array<f2c_i4, 1> pad(3, f2c_i4{0});
         pad(1) = 101; pad(2) = 102; pad(3) = 103;
 
-        f2c::array<f2c_i4, 1> shape({3}, f2c_i4{0});
+        f2c::array<f2c_i4, 1> shape(3, f2c_i4{0});
         shape(1) = 4; shape(2) = 6; shape(3) = 5;   // 120 elements
 
-        f2c::array<f2c_i4, 1> ord({3}, f2c_i4{0});
+        f2c::array<f2c_i4, 1> ord(3, f2c_i4{0});
         ord(1) = 3; ord(2) = 1; ord(3) = 2;
 
         auto r = f2c::reshape<3>(s, shape, pad, ord);

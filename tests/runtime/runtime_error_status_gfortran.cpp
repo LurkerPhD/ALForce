@@ -22,7 +22,9 @@
 // 拆成两个探针的原因：判据是**编译期**的 `F2C_COMPILER_GFORTRAN`，而 runtime
 // 类的编译 flag 由 CMake 统一管理、不能逐测试加 `-D`。原 pytest 用
 // `-D`/不带 `-D` 编两遍，这里由两个文件各自的 `#define` 承担。
+#ifndef F2C_COMPILER_GFORTRAN
 #define F2C_COMPILER_GFORTRAN
+#endif
 #include "runtime/common.h"
 #include "runtime/stop.h"
 

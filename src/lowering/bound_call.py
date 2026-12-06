@@ -727,6 +727,7 @@ def _slot_parts(
                 sub_base_name = slot + "_sub_base"
                 sub_lo_name = slot + "_sub_lo"
                 sub_hi_name = slot + "_sub_hi"
+                assert base_tid is not None
                 before.append(CppVarDecl(
                     name=sub_base_name,
                     type=CppNamedType(name="decltype(auto)"),

@@ -109,11 +109,16 @@ def _symbolically_equivalent_guards(
         if tag == "unknown":
             return GuardID(("atom", f"opaque:{key[1]}"))
         if tag == "not":
+            assert isinstance(key[1], tuple)
             return symbolic_arena.not_(abstract(GuardID(key[1])))
         if tag == "and":
-            return symbolic_arena.and_(*(abstract(GuardID(item)) for item in key[1:]))
+            return symbolic_arena.and_(*(
+                abstract(GuardID(item)) for item in key[1:] if isinstance(item, tuple)
+            ))
         if tag == "or":
-            return symbolic_arena.or_(*(abstract(GuardID(item)) for item in key[1:]))
+            return symbolic_arena.or_(*(
+                abstract(GuardID(item)) for item in key[1:] if isinstance(item, tuple)
+            ))
         raise ValueError(f"unsupported guard expression tag {tag!r}")
 
     return symbolic_arena.equivalent(abstract(left), abstract(right)) is Proof.YES
@@ -827,8 +832,8 @@ def _native_syntax_values(
                             and tuple(field.key for field in value.fields[:3])
                             == ("var_type", "kind", "kind_name")):
                         node_kind = SourceNodeKind.TYPE_SPECIFICATION
-                    field_plan = []
-                    subtasks = []
+                    field_plan: list[tuple[str, str, Any]] = []
+                    subtasks: list[tuple[Any, ...]] = []
                     for field in value.fields:
                         if (field.key == "args" and value.syntax_class in (
                                 SourceSyntaxClass.CALL, SourceSyntaxClass.FUNCTIONCALL)):
@@ -1021,8 +1026,10 @@ def _native_syntax_values(
                         else:
                             item = consumed[pos]
                             pos += 1
-                        items = (item.items if isinstance(item, SourceSequenceValue)
-                                 and fkey != "type_parameters" else (item,))
+                        field_items: tuple[SourceSyntaxValue, ...] = (
+                            item.items if isinstance(item, SourceSequenceValue)
+                            and fkey != "type_parameters" else (item,)
+                        )
                         field_name = _field_name(fkey)
                         if node_kind is SourceNodeKind.TYPE_SPECIFICATION:
                             field_name = {
@@ -1030,7 +1037,7 @@ def _native_syntax_values(
                                 "kind": SourceFieldName.KIND_VALUE,
                                 "kind_name": SourceFieldName.KIND_NAME,
                             }.get(fkey, field_name)
-                        fields_out.append(SourceField((fkey,), field_name, items))
+                        fields_out.append(SourceField((fkey,), field_name, field_items))
                 node = SourceNode(node_id, node_kind, origin,
                                   guard, tuple(fields_out), syntax_class)
                 if node_id in nodes:
@@ -1203,19 +1210,19 @@ def build_source_program(
     native_slots = tuple(unique_native_slots_by_slot.values())
     native_selector_slots = syntax.native_type_selector_slots
     unique_native_list_slots_by_slot: dict[int, GuardedNativeExpressionListSlot] = {}
-    for candidate in syntax.native_expression_list_slots:
-        slot_id = id(candidate.slot)
+    for list_candidate in syntax.native_expression_list_slots:
+        slot_id = id(list_candidate.slot)
         existing_list = unique_native_list_slots_by_slot.get(slot_id)
         if existing_list is None:
-            unique_native_list_slots_by_slot[slot_id] = candidate
+            unique_native_list_slots_by_slot[slot_id] = list_candidate
             continue
-        if (existing_list.outer_guard != candidate.outer_guard
-                or existing_list.outer_arm_path != candidate.outer_arm_path
-                or existing_list.slot.activation != candidate.slot.activation
-                or existing_list.slot.active_guard != candidate.slot.active_guard
-                or existing_list.slot.source_paths != candidate.slot.source_paths
-                or existing_list.slot.native_result != candidate.slot.native_result
-                or existing_list.slot.projected is not candidate.slot.projected
+        if (existing_list.outer_guard != list_candidate.outer_guard
+                or existing_list.outer_arm_path != list_candidate.outer_arm_path
+                or existing_list.slot.activation != list_candidate.slot.activation
+                or existing_list.slot.active_guard != list_candidate.slot.active_guard
+                or existing_list.slot.source_paths != list_candidate.slot.source_paths
+                or existing_list.slot.native_result != list_candidate.slot.native_result
+                or existing_list.slot.projected is not list_candidate.slot.projected
                 or existing_list.slot.owner is not candidate.slot.owner
                 or existing_list.slot.field_key != candidate.slot.field_key):
             raise ValueError(
@@ -1283,7 +1290,9 @@ def build_source_program(
     ) -> tuple[SourceArmPathEntry, ...]:
         """Compare parser paths using each arm's source-event guard context."""
         return tuple(SourceArmPathEntry(
-            entry.arm_id, source_arm_guards.get(entry.arm_id, entry.guard))
+            entry.arm_id,
+            source_arm_guards.get(entry.arm_id, entry.guard)
+            if isinstance(entry.arm_id, ArmID) else entry.guard)
             for entry in path)
 
     def native_expression_value(
@@ -1459,7 +1468,7 @@ def build_source_program(
             consumed_native_slot_ids.add(id(descendant))
         if (type(value) is dict or isinstance(value, Mapping)) and "__type__" in value \
                 and isinstance(slot.slot.native_result, ExpressionProductionResult):
-            nested_tokens = slot.slot.native_result.expression.source_tokens
+            nested_tokens = getattr(slot.slot.native_result.expression, "source_tokens", ())
             dag_token_indices = dag_index.original_order
             covered_indices = [dag_token_indices[id(token)] for token in nested_tokens
                                if id(token) in dag_token_indices]
@@ -2076,7 +2085,7 @@ def build_source_program(
                     SourceLiteralKindSite.NONE, SourceLiteralKindForm.NONE, "", (),
                     NoSourceValue(), guard),)))
         if selector_syntaxes:
-            selector_order = ("kind_selector", "length_selector")
+            selector_order: tuple[str, ...] = ("kind_selector", "length_selector")
             if syntax_class is SourceSyntaxClass.FUNCTION:
                 selector_order = ("return_kind_selector", "return_length_selector")
             elif syntax_class is SourceSyntaxClass.VARIABLEINFO:
@@ -2126,9 +2135,9 @@ def build_source_program(
     ) -> SourceSyntaxValue:
         if value is None:
             return _NO_SOURCE_VALUE
-        vt = type(value)
-        if (vt is str or vt is int or vt is bool or vt is float) and id(value) not in native_slots_by_projected:
+        if isinstance(value, (str, int, bool, float)) and id(value) not in native_slots_by_projected:
             return SourceScalarValue(value)
+        vt = type(value)
         if id(value) in native_slots_by_projected:
             native_value = native_expression_value(
                 value, guard, structural_path, arm_path)
@@ -2273,6 +2282,7 @@ def build_source_program(
                 ordinal_base += count_base
                 ordinal_terms.extend(count_terms)
                 continue
+            assert not isinstance(source_group, SourceChoice)
             tokens = tuple(token for token in source_group
                            if token.spelling.strip() not in ("", ","))
             if not tokens:
@@ -2362,7 +2372,8 @@ def build_source_program(
                         SourceUnitBodyAlternativePhase(
                             alternative.guard,
                             tuple(_unit_body_phase_for_root(arm_item, nodes)
-                                  for arm_item in alternative.items))
+                                  for arm_item in alternative.items
+                                  if isinstance(arm_item, (SourceChild, SourceChoice))))
                         for alternative in child.alternatives)
                     ordered.append(SourceUnitBodyItem(
                         phase, child, alternatives))
@@ -2580,7 +2591,7 @@ def build_source_program(
             alternatives: list[SourceAlternative] = []
             for source_index, raw_alternative in enumerate(
                     source_choice.alternatives):
-                syntax_index = matched_alternatives.get(source_index)
+                matched_syntax_idx = matched_alternatives.get(source_index)
                 alternative_items: list[SourceRootItem] = []
                 if isinstance(raw_alternative.arm_id, ArmID):
                     arm_guard = source_arm_guards.get(raw_alternative.arm_id)
@@ -2592,14 +2603,14 @@ def build_source_program(
                     # canonical macro binding, not by a conditional event.
                     arm_guard = raw_alternative.guard
                 effective_guard = proof_arena.and_(guard, arm_guard)
-                if syntax_index is not None:
-                    alternative = item.alternatives[syntax_index]
+                if matched_syntax_idx is not None:
+                    alternative = item.alternatives[matched_syntax_idx]
                     nested_arm_path = (*arm_path, SourceArmPathEntry(
                         raw_alternative.arm_id, arm_guard))
                     for child_index, child in enumerate(alternative.items):
                         root_child = item_to_root(
                             child, effective_guard,
-                            (*structural_path, "choice", syntax_index,
+                            (*structural_path, "choice", matched_syntax_idx,
                              child_index), inherited, nested_arm_path)
                         alternative_items.append(root_child)
                     diagnostic = alternative.diagnostic
@@ -3147,7 +3158,7 @@ def _root_item_owner(item: SourceRootItem,
     if not owners or any(owner is None for owner in owners):
         raise ValueError(
             "SourceChoice has an alternative without a source conditional event owner")
-    unique_owners = set(owners)
+    unique_owners = {o for o in owners if o is not None}
     if len(unique_owners) != 1:
         raise ValueError("SourceChoice alternatives have different source-file owners")
     return next(iter(unique_owners))
@@ -3302,8 +3313,7 @@ def validate_source_program(
         pending: list[tuple[SourceSyntaxValue, GuardID]] = [(root_value, root_guard)]
         while pending:
             value, inherited_guard = pending.pop()
-            vt = type(value)
-            if vt is SourceChild:
+            if isinstance(value, SourceChild):
                 key = (value.node_id, inherited_guard)
                 if key in visited_provenance:
                     continue
@@ -3313,49 +3323,51 @@ def validate_source_program(
                     raise ValueError("source node guard differs from its independent syntax context")
                 for field in reversed(node.fields):
                     for item in reversed(field.items):
-                        if type(item) not in (SourceScalarValue, NoSourceValue):
+                        if not isinstance(item, (SourceScalarValue, NoSourceValue)):
                             pending.append((item, inherited_guard))
-            elif vt is SourceFieldValueChoice or vt is SourceChoice:
+            elif isinstance(value, SourceFieldValueChoice):
                 _validate_field_choice_provenance(
                     value, conditional_arms, macro_arms, inherited_guard, arena)
                 for alternative in reversed(value.alternatives):
-                    if vt is SourceFieldValueChoice:
-                        assert isinstance(alternative, SourceFieldValueAlternative)
-                        pending.append((alternative.value, alternative.guard))
-                    else:
-                        assert isinstance(alternative, SourceAlternative)
-                        for item in reversed(alternative.items):
-                            if type(item) in (SourceChild, SourceChoice):
-                                pending.append((item, alternative.guard))
-            elif vt is SourceDummyArgument:
+                    assert isinstance(alternative, SourceFieldValueAlternative)
+                    pending.append((alternative.value, alternative.guard))
+            elif isinstance(value, SourceChoice):
+                _validate_field_choice_provenance(
+                    value, conditional_arms, macro_arms, inherited_guard, arena)
+                for choice_alt in reversed(value.alternatives):
+                    assert isinstance(choice_alt, SourceAlternative)
+                    for item in reversed(choice_alt.items):
+                        if isinstance(item, (SourceChild, SourceChoice)):
+                            pending.append((item, choice_alt.guard))
+            elif isinstance(value, SourceDummyArgument):
                 if not _same_guard(arena, value.source_guard, inherited_guard):
                     raise ValueError(
                         "dummy argument guard differs from its independent syntax context")
                 pending.append((value.value, inherited_guard))
-            elif vt is SourceTypeSelectorSyntax:
+            elif isinstance(value, SourceTypeSelectorSyntax):
                 if not _same_guard(arena, value.source_guard, inherited_guard):
                     raise ValueError(
                         "type selector source guard differs from its owning syntax node")
                 pending.append((value.syntax, inherited_guard))
                 pending.append((value.expression, inherited_guard))
-            elif vt is SourceTypeSelectorSiteSyntax:
+            elif isinstance(value, SourceTypeSelectorSiteSyntax):
                 pending.append((value.selector, inherited_guard))
-            elif vt is SourceTypeParameterSyntax:
+            elif isinstance(value, SourceTypeParameterSyntax):
                 if not _same_guard(arena, value.source_guard, inherited_guard):
                     raise ValueError("type parameter guard differs from its syntax context")
                 pending.append((value.value, inherited_guard))
                 pending.append((value.keyword_clause, inherited_guard))
-            elif vt is SourceSequenceValue:
+            elif isinstance(value, SourceSequenceValue):
                 for item in reversed(value.items):
-                    if type(item) not in (SourceScalarValue, NoSourceValue):
+                    if not isinstance(item, (SourceScalarValue, NoSourceValue)):
                         pending.append((item, inherited_guard))
-            elif vt is SourceMappingValue:
+            elif isinstance(value, SourceMappingValue):
                 for entry in reversed(value.entries):
                     pending.append((entry.value, inherited_guard))
-            elif vt is SourceUnitBodySyntax:
+            elif isinstance(value, SourceUnitBodySyntax):
                 for ordered in reversed(value.source_order):
                     pending.append((ordered.child, inherited_guard))
-            elif vt is SourceActual:
+            elif isinstance(value, SourceActual):
                 if isinstance(value.value, GuardedExpressionActual):
                     pending.append((value.value.choice, inherited_guard))
                 else:
@@ -3534,7 +3546,9 @@ def _validate_field_choice_provenance(
 ) -> None:
     arm_ids = tuple(arm.arm_id for arm in choice.alternatives)
     if arm_ids and all(isinstance(arm_id, ArmID) for arm_id in arm_ids):
-        owner = arm_ids[0].conditional_origin
+        first_arm = arm_ids[0]
+        assert isinstance(first_arm, ArmID)
+        owner = first_arm.conditional_origin
         if (isinstance(choice, SourceFieldValueChoice) and choice.origin != owner) or any(
                 arm_id.conditional_origin != owner
                 for arm_id in arm_ids if isinstance(arm_id, ArmID)):
@@ -3737,11 +3751,11 @@ def _type_parameter_initial_origin(
                     if isinstance(item, (SourceChild, SourceChoice)):
                         pending.append(item)
         elif isinstance(current, SourceFieldValueChoice):
-            for alternative in reversed(current.alternatives):
-                if (isinstance(alternative.diagnostic, SourceSyntaxDiagnostic)
-                        and alternative.source_tokens):
-                    return alternative.diagnostic.origin
-                pending.append(alternative.value)
+            for fv_alt in reversed(current.alternatives):
+                if (isinstance(fv_alt.diagnostic, SourceSyntaxDiagnostic)
+                        and fv_alt.source_tokens):
+                    return fv_alt.diagnostic.origin
+                pending.append(fv_alt.value)
         elif isinstance(current, SourceSequenceValue):
             pending.extend(reversed(current.items))
     return None
@@ -3788,13 +3802,13 @@ def _validate_type_parameter_source_order(
                             pending.append((child, branch_guard))
                             break
             elif isinstance(current, SourceFieldValueChoice):
-                for alternative in reversed(current.alternatives):
-                    branch_guard = arena.and_(active_guard, alternative.guard)
+                for fv_alt in reversed(current.alternatives):
+                    branch_guard = arena.and_(active_guard, fv_alt.guard)
                     if arena.satisfiable(branch_guard) is not Proof.NO:
-                        pending.append((alternative.value, branch_guard))
+                        pending.append((fv_alt.value, branch_guard))
             elif isinstance(current, SourceSequenceValue):
-                for child in reversed(current.items):
-                    pending.append((child, active_guard))
+                for seq_child in reversed(current.items):
+                    pending.append((seq_child, active_guard))
 
     def owned_positions(value: object, current_guard: GuardID,
                         visited: set[tuple[NodeID, GuardID]]) -> Iterable[tuple[tuple[int, int], GuardID]]:
@@ -3841,11 +3855,11 @@ def _validate_type_parameter_source_order(
                     if arena.satisfiable(arm_guard) is not Proof.NO:
                         pending.append((alternative.items, arm_guard))
             elif isinstance(current, SourceFieldValueChoice):
-                for alternative in reversed(current.alternatives):
-                    arm_guard = arena.and_(active_guard, alternative.guard)
+                for fv_alt in reversed(current.alternatives):
+                    arm_guard = arena.and_(active_guard, fv_alt.guard)
                     if arena.satisfiable(arm_guard) is not Proof.NO:
-                        pending.append((alternative.value, arm_guard))
-                        pending.append((alternative.source_tokens, arm_guard))
+                        pending.append((fv_alt.value, arm_guard))
+                        pending.append((fv_alt.source_tokens, arm_guard))
             elif isinstance(current, (tuple, list)):
                 for child in reversed(current):
                     pending.append((child, active_guard))
@@ -3862,13 +3876,13 @@ def _validate_type_parameter_source_order(
             if isinstance(current, SourceTypeParameterKeywordSyntax):
                 yield current, active_guard
             elif isinstance(current, SourceFieldValueChoice):
-                for alternative in reversed(current.alternatives):
-                    branch_guard = arena.and_(active_guard, alternative.guard)
+                for fv_alt in reversed(current.alternatives):
+                    branch_guard = arena.and_(active_guard, fv_alt.guard)
                     if arena.satisfiable(branch_guard) is not Proof.NO:
-                        pending.append((alternative.value, branch_guard))
+                        pending.append((fv_alt.value, branch_guard))
             elif isinstance(current, SourceSequenceValue):
-                for child in reversed(current.items):
-                    pending.append((child, active_guard))
+                for seq_child in reversed(current.items):
+                    pending.append((seq_child, active_guard))
 
     def following_delimiters(items: tuple[SourceSyntaxValue, ...], current_guard: GuardID
                              ) -> Iterable[tuple[SourceTokenSlice, GuardID]]:
@@ -3985,19 +3999,18 @@ def _validate_syntax_value(root_value: SourceSyntaxValue,
     pending: list[tuple[SourceSyntaxValue, GuardID | None]] = [(root_value, root_guard)]
     while pending:
         value, inherited_guard = pending.pop()
-        vtype = type(value)
-        if vtype is SourceScalarValue or vtype is NoSourceValue:
+        if isinstance(value, (SourceScalarValue, NoSourceValue)):
             continue
-        if vtype is SourceChild:
+        if isinstance(value, SourceChild):
             if value.node_id not in node_map:
                 raise ValueError("SourceField references a missing node")
-        elif vtype is SourceTokenSlice:
+        elif isinstance(value, SourceTokenSlice):
             if value.end > len(value.token.spelling):
                 raise ValueError("SourceTokenSlice exceeds its source token")
-        elif vtype is SourceNameSyntax:
+        elif isinstance(value, SourceNameSyntax):
             if not value.source_slices or "".join(part.spelling for part in value.source_slices) != value.spelling:
                 raise ValueError("SourceNameSyntax does not match its exact source slices")
-        elif vtype is SourceSequenceValue:
+        elif isinstance(value, SourceSequenceValue):
             pending.extend((sequence_item, inherited_guard)
                            for sequence_item in reversed(value.items))
         elif isinstance(value, SourceChild):
@@ -4130,26 +4143,27 @@ def _validate_syntax_value(root_value: SourceSyntaxValue,
                 for arm_id in arm_ids)
             if any(origin != arm_origins[0] for origin in arm_origins):
                 raise ValueError("SourceFieldValueChoice arms have mixed source owners")
-            for alternative in value.alternatives:
-                if (alternative.source_tokens
-                        and alternative.origin != alternative.source_tokens[0].origin
-                        and alternative.origin not in
-                        _leading_field_choice_origins(alternative.value)):
+            for fv_alt in value.alternatives:
+                assert isinstance(fv_alt, SourceFieldValueAlternative)
+                if (fv_alt.source_tokens
+                        and fv_alt.origin != fv_alt.source_tokens[0].origin
+                        and fv_alt.origin not in
+                        _leading_field_choice_origins(fv_alt.value)):
                     raise ValueError("field-value arm origin differs from its first token")
-                if arena.satisfiable(alternative.guard) is Proof.NO:
+                if arena.satisfiable(fv_alt.guard) is Proof.NO:
                     raise ValueError("SourceFieldValueChoice contains an impossible guard")
-                if isinstance(alternative.diagnostic, SourceSyntaxDiagnostic):
-                    if not isinstance(alternative.value, NoSourceValue):
+                if isinstance(fv_alt.diagnostic, SourceSyntaxDiagnostic):
+                    if not isinstance(fv_alt.value, NoSourceValue):
                         raise ValueError(
                             "diagnostic field-choice arm must have NoSourceValue payload")
-                elif isinstance(alternative.diagnostic, NoSourceDiagnostic):
-                    if isinstance(alternative.value, NoSourceValue):
+                elif isinstance(fv_alt.diagnostic, NoSourceDiagnostic):
+                    if isinstance(fv_alt.value, NoSourceValue):
                         raise ValueError(
                             "NoSourceDiagnostic field-choice arm must have parsed payload")
                 else:
                     raise ValueError("field-choice arm has an invalid diagnostic tag")
-            pending.extend((alternative.value, alternative.guard)
-                           for alternative in reversed(value.alternatives))
+            pending.extend((fv_alt.value, fv_alt.guard)
+                           for fv_alt in reversed(value.alternatives))
         elif isinstance(value, SourceGuardedOrdinal):
             if value.base < 1:
                 raise ValueError("SourceGuardedOrdinal base must be positive")
@@ -4272,20 +4286,19 @@ def _collect_item_actual_ids(value: SourceSyntaxValue, out: list[NodeID]) -> Non
     pending: list[SourceSyntaxValue] = [value]
     while pending:
         current = pending.pop()
-        ct = type(current)
-        if ct is SourceActual:
+        if isinstance(current, SourceActual):
             out.append(current.actual_id)
-        elif ct is SourceSequenceValue:
+        elif isinstance(current, SourceSequenceValue):
             pending.extend(reversed(current.items))
-        elif ct is SourceMappingValue:
+        elif isinstance(current, SourceMappingValue):
             for entry in reversed(current.entries):
                 pending.append(entry.value)
-        elif ct is SourceDummyArgument:
+        elif isinstance(current, SourceDummyArgument):
             pending.append(current.value)
-        elif ct is SourceFieldValueChoice:
+        elif isinstance(current, SourceFieldValueChoice):
             for alternative in reversed(current.alternatives):
                 pending.append(alternative.value)
-        elif ct is SourceUnitBodySyntax:
+        elif isinstance(current, SourceUnitBodySyntax):
             for ordered in reversed(current.source_order):
                 pending.append(ordered.child)
 

@@ -1315,11 +1315,11 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
     exit_cleanup_computed = False
     entry_start_map: dict[int, list[int]] = {}
     has_explicit_entries = False
-    for e_idx, e_item in enumerate(source_field(unit, 'entries')):
-        if not isinstance(e_item, SourceChild):
+    for e_idx, entry_item in enumerate(source_field(unit, 'entries')):
+        if not isinstance(entry_item, SourceChild):
             continue
         has_explicit_entries = True
-        enode = program.node(e_item.node_id).syntax.source
+        enode = program.node(entry_item.node_id).syntax.source
         bpos = source_scalar_int(enode, 'body_pos', -1)
         corrected = max(0, bpos - e_idx) if bpos >= 0 else 0
         entry_start_map.setdefault(corrected, []).append(e_idx)

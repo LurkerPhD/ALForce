@@ -349,8 +349,8 @@ def _resolve_int_operand(
     builder: SemanticBuilder,
     val: int | NodeID,
 ) -> int | None:
-    if isinstance(val, int) and not isinstance(val, bool):
-        return val
+    if isinstance(val, int):
+        return None if isinstance(val, bool) else val
     fact = builder.solved_expr(val)
     if fact is not None:
         if isinstance(fact.const_value, IntegerLiteral):
@@ -643,7 +643,7 @@ class StorageLifecyclePlanPass(Pass):
                         mem.guard,
                         (GuardedCase(mem.guard, comp, (mem.origin or dt.origin,)),),
                         kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                        input_ids=(type_id, mem.entity_id),
+                        input_ids=(type_id, mem.entity_id),  # type: ignore[arg-type]
                     )
                 )
                 next_cells = []
@@ -704,14 +704,14 @@ class StorageLifecyclePlanPass(Pass):
                 dt_eff_guard,
                 size_cases,
                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                input_ids=(dt.entity_id, type_id),
+                input_ids=(dt.entity_id, type_id),  # type: ignore[arg-type]
             )
             dt_align_gv = make_guarded_value(
                 arena,
                 dt_eff_guard,
                 align_cases,
                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                input_ids=(dt.entity_id, type_id),
+                input_ids=(dt.entity_id, type_id),  # type: ignore[arg-type]
             )
             for gv_chk in (dt_size_gv, dt_align_gv):
                 if (
@@ -729,7 +729,7 @@ class StorageLifecyclePlanPass(Pass):
                     anc_g,
                     (GuardedCase(anc_g, anc_dt.type_id, (anc_dt.origin,)),),
                     kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                    input_ids=(type_id, anc_dt.type_id),
+                    input_ids=(type_id, anc_dt.type_id),  # type: ignore[arg-type]
                 )
                 for anc_g, anc_dt in builder.derived_type_ancestors(type_id, dt.guard)
             )
@@ -759,7 +759,7 @@ class StorageLifecyclePlanPass(Pass):
                             ),
                         ),
                         kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                        input_ids=(type_id,),
+                        input_ids=(type_id,),  # type: ignore[arg-type]
                     )
                 )
                 if b.generics:
@@ -772,7 +772,7 @@ class StorageLifecyclePlanPass(Pass):
                                     b.guard,
                                     (GuardedCase(b.guard, u_g.proc_entity_id, (b.origin,)),),
                                     kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                                    input_ids=(type_id, u_g.proc_entity_id),
+                                    input_ids=(type_id, u_g.proc_entity_id),  # type: ignore[arg-type]
                                 )
                             )
                 elif b.target:
@@ -784,7 +784,7 @@ class StorageLifecyclePlanPass(Pass):
                                 b.guard,
                                 (GuardedCase(b.guard, u_b.proc_entity_id, (b.origin,)),),
                                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                                input_ids=(type_id, u_b.proc_entity_id),
+                                input_ids=(type_id, u_b.proc_entity_id),  # type: ignore[arg-type]
                             )
                         )
             final_gvs: list[GuardedValue[EntityID]] = []
@@ -797,7 +797,7 @@ class StorageLifecyclePlanPass(Pass):
                             dt.guard,
                             (GuardedCase(dt.guard, u_f.proc_entity_id, (dt.origin,)),),
                             kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                            input_ids=(type_id, u_f.proc_entity_id),
+                            input_ids=(type_id, u_f.proc_entity_id),  # type: ignore[arg-type]
                         )
                     )
             for fname, fguard, forigin in dt.guarded_finals:
@@ -812,7 +812,7 @@ class StorageLifecyclePlanPass(Pass):
                             eff_fguard,
                             (GuardedCase(eff_fguard, u_f.proc_entity_id, (forigin,)),),
                             kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                            input_ids=(type_id, u_f.proc_entity_id),
+                            input_ids=(type_id, u_f.proc_entity_id),  # type: ignore[arg-type]
                         )
                     )
             dt_layout = TypeLayout(
@@ -917,20 +917,20 @@ class StorageLifecyclePlanPass(Pass):
                 ent_eff_guard,
                 tuple(ent_size_cases),
                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                input_ids=(eid, type_id),
+                input_ids=(eid, type_id),  # type: ignore[arg-type]
             )
             align_gv = make_guarded_value(
                 arena,
                 ent_eff_guard,
                 tuple(ent_align_cases),
                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                input_ids=(eid, type_id),
+                input_ids=(eid, type_id),  # type: ignore[arg-type]
             )
-            for gv_chk in (size_gv, align_gv):
+            for chk_gv in (size_gv, align_gv):
                 if (
-                    not gv_chk.cases
-                    or arena.satisfiable(gv_chk.missing) is not Proof.NO
-                    or arena.satisfiable(gv_chk.conflict) is not Proof.NO
+                    not chk_gv.cases
+                    or arena.satisfiable(chk_gv.missing) is not Proof.NO
+                    or arena.satisfiable(chk_gv.conflict) is not Proof.NO
                 ):
                     dc.error(
                         "E_STORAGE_LAYOUT",
@@ -1110,7 +1110,7 @@ class StorageLifecyclePlanPass(Pass):
                         m_dom,
                         tuple(cb_member_offset_cases[meid]),
                         kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                        input_ids=(meid, cb_storage_id),
+                        input_ids=(meid, cb_storage_id),  # type: ignore[arg-type]
                     )
                     cb_members.append(
                         StorageMember(
@@ -1177,7 +1177,7 @@ class StorageLifecyclePlanPass(Pass):
                             bdecl_e.guard,
                             (GuardedCase(bdecl_e.guard, eq_off, ()),),
                             kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                            input_ids=(eq_eid, cb_storage_id),
+                            input_ids=(eq_eid, cb_storage_id),  # type: ignore[arg-type]
                         )
                         cb_members.append(
                             StorageMember(
@@ -1205,14 +1205,14 @@ class StorageLifecyclePlanPass(Pass):
                     cb_guard,
                     tuple(cb_size_cases) if all_disjoint else (GuardedCase(cb_guard, StaticByteExtent(total_size), ()),),
                     kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                    input_ids=(cb_storage_id,),
+                    input_ids=(cb_storage_id,),  # type: ignore[arg-type]
                 )
                 cb_align_gv = make_guarded_value(
                     arena,
                     cb_guard,
                     (GuardedCase(cb_guard, max_align, ()),),
                     kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                    input_ids=(cb_storage_id,),
+                    input_ids=(cb_storage_id,),  # type: ignore[arg-type]
                 )
                 builder.add_storage(
                     StoragePlan(
@@ -1276,7 +1276,7 @@ class StorageLifecyclePlanPass(Pass):
                         bdecl_e.guard,
                         (GuardedCase(bdecl_e.guard, e_off, ()),),
                         kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                        input_ids=(e_mem, eq_storage_id),
+                        input_ids=(e_mem, eq_storage_id),  # type: ignore[arg-type]
                     )
                     eq_members.append(
                         StorageMember(
@@ -1318,14 +1318,14 @@ class StorageLifecyclePlanPass(Pass):
                             eq_guard,
                             (GuardedCase(eq_guard, StaticByteExtent(total_size), ()),),
                             kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                            input_ids=(eq_storage_id,),
+                            input_ids=(eq_storage_id,),  # type: ignore[arg-type]
                         ),
                         alignment=make_guarded_value(
                             arena,
                             eq_guard,
                             (GuardedCase(eq_guard, max_align, ()),),
                             kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                            input_ids=(eq_storage_id,),
+                            input_ids=(eq_storage_id,),  # type: ignore[arg-type]
                         ),
                         initialization=tuple(eq_inits),
                     )
@@ -1360,7 +1360,7 @@ class StorageLifecyclePlanPass(Pass):
                             bdecl_r.guard,
                             (GuardedCase(bdecl_r.guard, 0, ()),),
                             kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                            input_ids=(reid, res_storage_id),
+                            input_ids=(reid, res_storage_id),  # type: ignore[arg-type]
                         )
                         res_members.append(
                             StorageMember(
@@ -1387,14 +1387,14 @@ class StorageLifecyclePlanPass(Pass):
                                 res_guard,
                                 (GuardedCase(res_guard, StaticByteExtent(res_total), ()),),
                                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                                input_ids=(res_storage_id,),
+                                input_ids=(res_storage_id,),  # type: ignore[arg-type]
                             ),
                             alignment=make_guarded_value(
                                 arena,
                                 res_guard,
                                 (GuardedCase(res_guard, res_align, ()),),
                                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                                input_ids=(res_storage_id,),
+                                input_ids=(res_storage_id,),  # type: ignore[arg-type]
                             ),
                             initialization=(),
                         )
@@ -1420,21 +1420,21 @@ class StorageLifecyclePlanPass(Pass):
                                 bdecl_p.guard,
                                 (GuardedCase(bdecl_p.guard, StaticByteExtent(0), ()),),
                                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                                input_ids=(proc_ptee, cp_storage_id),
+                                input_ids=(proc_ptee, cp_storage_id),  # type: ignore[arg-type]
                             )
                             al_gv_p = make_guarded_value(
                                 arena,
                                 bdecl_p.guard,
                                 (GuardedCase(bdecl_p.guard, 1, ()),),
                                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                                input_ids=(proc_ptee, cp_storage_id),
+                                input_ids=(proc_ptee, cp_storage_id),  # type: ignore[arg-type]
                             )
                             off_gv_p = make_guarded_value(
                                 arena,
                                 bdecl_p.guard,
                                 (GuardedCase(bdecl_p.guard, 0, ()),),
                                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                                input_ids=(proc_ptee, cp_storage_id),
+                                input_ids=(proc_ptee, cp_storage_id),  # type: ignore[arg-type]
                             )
                             cp_member = StorageMember(
                                 entity=proc_ptee,
@@ -1462,34 +1462,34 @@ class StorageLifecyclePlanPass(Pass):
                     continue
                 if ptee_eid not in ent_layout_info or ptee_eid in handled_entities:
                     continue
-                bdecl_p, sz_gv_p, al_gv_p = ent_layout_info[ptee_eid]
+                bdecl_cp, sz_gv_cp, al_gv_cp = ent_layout_info[ptee_eid]
                 cp_storage_id = StorageID(scope_id, StorageKind.CRAY_POINTEE, ptee_eid.declaration_node)
                 off_gv_p = make_guarded_value(
                     arena,
-                    bdecl_p.guard,
-                    (GuardedCase(bdecl_p.guard, 0, ()),),
+                    bdecl_cp.guard,
+                    (GuardedCase(bdecl_cp.guard, 0, ()),),
                     kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                    input_ids=(ptee_eid, cp_storage_id),
+                    input_ids=(ptee_eid, cp_storage_id),  # type: ignore[arg-type]
                 )
                 cp_member = StorageMember(
                     entity=ptee_eid,
-                    guard=bdecl_p.guard,
-                    type=bdecl_p.type,
-                    shape=bdecl_p.shape,
-                    byte_size=sz_gv_p,
+                    guard=bdecl_cp.guard,
+                    type=bdecl_cp.type,
+                    shape=bdecl_cp.shape,
+                    byte_size=sz_gv_cp,
                     byte_offset=off_gv_p,
-                    alignment=al_gv_p,
+                    alignment=al_gv_cp,
                     alias_anchor=ptr_eid,
                 )
                 builder.add_storage(
                     StoragePlan(
                         storage_id=cp_storage_id,
                         owner=scope_id,
-                        guard=bdecl_p.guard,
+                        guard=bdecl_cp.guard,
                         members=(cp_member,),
                         lifetime=StorageLifetime.AUTOMATIC,
-                        byte_size=sz_gv_p,
-                        alignment=al_gv_p,
+                        byte_size=sz_gv_cp,
+                        alignment=al_gv_cp,
                         initialization=(),
                     )
                 )
@@ -1545,7 +1545,7 @@ class StorageLifecyclePlanPass(Pass):
                 bdecl.guard,
                 tuple(lifetime_cases),
                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                input_ids=(eid, storage_id),
+                input_ids=(eid, storage_id),  # type: ignore[arg-type]
             )
             summary_lt = (
                 StorageLifetime.MODULE

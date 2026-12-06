@@ -701,7 +701,7 @@ class CoverageEvidence:
     result: CoverageState
 
 
-T = TypeVar("T")
+T = TypeVar("T", covariant=True)
 
 
 @dataclass(frozen=True, slots=True)

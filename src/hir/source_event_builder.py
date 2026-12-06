@@ -1540,14 +1540,14 @@ def _normalize_expanded_source_items(
 
     def state_signature(state: _NormalizationCursor) -> tuple[object, ...]:
         if isinstance(state.normalizer, FixedFormNormalizerState):
-            normalizer = state.normalizer
-            return ("fixed", state.physical_line, normalizer.fc, normalizer.fpp,
-                    normalizer.pending_lines, normalizer.completed_lines,
-                    normalizer.continuation_prefix_emitted,
+            fixed_normalizer = state.normalizer
+            return ("fixed", state.physical_line, fixed_normalizer.fc, fixed_normalizer.fpp,
+                    fixed_normalizer.pending_lines, fixed_normalizer.completed_lines,
+                    fixed_normalizer.continuation_prefix_emitted,
                     state.include_stack, state.pending_prefix, state.physical_fragment)
-        normalizer = state.normalizer
-        return ("free", state.physical_line, normalizer.pending_text,
-                normalizer.pending_sources, normalizer.completed_lines,
+        free_normalizer = state.normalizer
+        return ("free", state.physical_line, free_normalizer.pending_text,
+                free_normalizer.pending_sources, free_normalizer.completed_lines,
                 state.include_stack, state.pending_prefix, state.physical_fragment)
 
     def collapse(
@@ -1620,7 +1620,7 @@ def _normalize_expanded_source_items(
 
     def drain(cursor: _NormalizationCursor
               ) -> tuple[_NormalizationCursor, tuple[SourceItem, ...]]:
-        def render(lines: tuple[MappedFreeLogicalLine, ...]
+        def render(lines: tuple[MappedFixedLogicalLine | MappedFreeLogicalLine, ...]
                    ) -> tuple[MappedFreeLogicalLine | None, tuple[SourceItem, ...]]:
             prefix = cursor.pending_prefix
             rendered: list[SourceItem] = []
@@ -1635,14 +1635,12 @@ def _normalize_expanded_source_items(
 
         if isinstance(cursor.normalizer, FixedFormNormalizerState):
             state = cursor.normalizer
-            lines = state.completed_lines
-            prefix, items = render(lines)
+            prefix, items = render(state.completed_lines)
             return replace(
                 cursor, normalizer=replace(state, completed_lines=()),
                 pending_prefix=prefix), items
         free_state = cursor.normalizer
-        lines = free_state.completed_lines
-        prefix, items = render(lines)
+        prefix, items = render(free_state.completed_lines)
         return replace(
             cursor, normalizer=replace(free_state, completed_lines=()),
             pending_prefix=prefix), items
@@ -1854,7 +1852,7 @@ def _normalize_expanded_source_items(
                 or fixed and not cursor.physical_fragment and raw.startswith(("C", "c", "*"))
                 or _strip_inline_comment(raw) != raw):
             return ()
-        if fixed and not cursor.physical_fragment:
+        if isinstance(normalizer, FixedFormNormalizerState) and not cursor.physical_fragment:
             columns = len(_expand_fixed_form_tabs(raw, normalizer.fc))
             if columns + remaining_width > 72:
                 return ()
@@ -1862,6 +1860,7 @@ def _normalize_expanded_source_items(
         if cursor.physical_fragment and fixed:
             anchor = physical[0]
             physical = (SourceToken("      ", anchor.origin, anchor.macro_epoch), *physical)
+        lines: tuple[MappedFixedLogicalLine | MappedFreeLogicalLine, ...]
         if isinstance(normalizer, FixedFormNormalizerState):
             lines = normalizer.feed(physical)._flush_pending()
         else:
@@ -1910,6 +1909,7 @@ def _normalize_expanded_source_items(
         prefix = MappedFreeLogicalLine(last.text[:-1], last.character_sources[:-1])
         emitted = tuple(item for line in (*lines[:-1], prefix) for item in line_items(line))
         normalizer = state.normalizer
+        reset: FixedFormNormalizerState | FreeFormNormalizerState
         if isinstance(normalizer, FixedFormNormalizerState):
             reset = replace(normalizer, pending_lines=(), completed_lines=(),
                             continuation_prefix_emitted=True)
@@ -1949,9 +1949,9 @@ def _normalize_expanded_source_items(
                 sources = suffix.character_sources[:-1]
             else:
                 completed = ()
-                suffix = logical_lines[0] if logical_lines else None
-                text = prefix_text + (suffix.text[:-1] if suffix is not None else "")
-                sources = (*prefix_sources, *(suffix.character_sources[:-1] if suffix is not None else ()))
+                maybe_suffix = logical_lines[0] if logical_lines else None
+                text = prefix_text + (maybe_suffix.text[:-1] if maybe_suffix is not None else "")
+                sources = (*prefix_sources, *(maybe_suffix.character_sources[:-1] if maybe_suffix is not None else ()))
             free_format = False
         if not text:
             return None
@@ -2014,6 +2014,7 @@ def _normalize_expanded_source_items(
         # This is a token-boundary cut, not a physical/logical line ending.
         # Keep the unfinished list open so the parser can continue it with
         # the selected arm and the following shared suffix.
+        reset: FixedFormNormalizerState | FreeFormNormalizerState
         if isinstance(normalizer, FreeFormNormalizerState):
             reset = replace(normalizer, pending_text=remaining.text,
                             pending_sources=remaining.character_sources,
@@ -2564,6 +2565,7 @@ def macro_binding_replacement(
                   if re.fullmatch(r"[A-Za-z_]\w*", parameter.spelling))
             if isinstance(value, SourceMacroDefinitionValue)
             else value.parameter_names)
+        replacement: tuple[SourceToken, ...]
         if len(parameters) != len(actuals):
             replacement = (token,)
             diagnostic = ("SOURCE_MACRO_ARGUMENT_MISMATCH",

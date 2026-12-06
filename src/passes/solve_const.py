@@ -1202,7 +1202,7 @@ class GuardConstEvaluator:
                         for case in solved.guarded_type.cases
                         if isinstance(case.value, IntrinsicTypeExpr)
                         and self.arena.satisfiable(self.arena.and_(active_guard, case.guard)) is not Proof.NO]
-            if solved is not None and solved.type_expr is not None:
+            if solved is not None and isinstance(solved.type_expr, IntrinsicTypeExpr):
                 return [(active_guard, solved.type_expr, (node.origin,))]
             raw_fn = (
                 source_scalar_str(node, "name") or source_scalar_str(node, "base_name")

@@ -779,3 +779,40 @@ def test_read_f2cmod_rejects_decompression_bomb(tmp_path: Path, monkeypatch: pyt
     bomb_path.write_bytes(f2cmod_mod._F2CMOD_MAGIC + zlib.compress(b"x" * 4096))
     with pytest.raises(ValueError, match="exceeds"):
         read_f2cmod(bomb_path)
+
+
+def test_strip_fixed_form_multiline_string_continuation_roundtrip(tmp_path: Path) -> None:
+    src = (
+        "      MODULE m_cont\n"
+        "      CONTAINS\n"
+        "      SUBROUTINE sub_fmt()\n"
+        "      WRITE(*, 100)\n"
+        " 100  FORMAT('hello\n"
+        "     & world')\n"
+        "      END SUBROUTINE sub_fmt\n"
+        "      SUBROUTINE sub_after(x)\n"
+        "      INTEGER :: x\n"
+        "      x = x + 1\n"
+        "      END SUBROUTINE sub_after\n"
+        "      END MODULE m_cont\n"
+    )
+    p = tmp_path / "m_cont.f"
+    p.write_text(src, encoding="utf-8")
+    parsed = parse_file_entry({"id": "m_cont", "path": str(p), "flags": {}}, [str(tmp_path)], "gfortran")
+    assert parsed["status"] == "ok", parsed.get("errors")
+    prog = source_program_from_data(parsed["source_program"])
+
+    stripped = strip_source_program_for_f2cmod(prog)
+    assert len(stripped.nodes) < len(prog.nodes)
+
+    ctx = PassContext.from_config({"int_width": 4, "real_width": 4})
+    ctx.source_programs = [stripped]
+    ctx.source_program = stripped
+    res = SourceValidationPass().run(ctx, {"step": "parse", "files": []})
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+
+    art = build_f2cmod_artifact(str(p), "sha_cont", {"int_width": 4}, prog)
+    mod_file = tmp_path / "m_cont.f2cmod"
+    write_f2cmod(mod_file, art)
+    loaded = read_f2cmod(mod_file)
+    assert loaded.program == stripped

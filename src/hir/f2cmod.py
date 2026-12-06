@@ -22,7 +22,6 @@ import zlib
 from src.hir.semantic_builder import source_scalar_bool, source_scalar_str
 from src.hir.semantic_values import NodeID
 from src.hir.source_checkpoint import source_checkpoint_from_data, source_checkpoint_to_data
-from src.hir.source_epochs import source_identity_from_files
 from src.hir.source_model import (
     SourceAlternative,
     SourceChild,
@@ -33,7 +32,6 @@ from src.hir.source_model import (
     SourceRootItem,
     SourceScalarValue,
     SourceSequenceValue,
-    SourceTextEvent,
     SourceToken,
     SourceUnitBodyItem,
     SourceUnitBodyPhase,
@@ -219,44 +217,10 @@ def strip_source_program_for_f2cmod(program: SourceProgram) -> SourceProgram:
     reachable = _collect_reachable_node_ids(program, stripped_by_id)
     pruned_nodes = tuple(n for n in stripped_nodes if n.node_id in reachable)
 
-    dropped_ids = set(orig_by_id) - reachable
-    kept_lines: dict[Any, set[int]] = {}
-    for n in pruned_nodes:
-        span = n.origin.source_span
-        kept_lines.setdefault(n.origin.file_id, set()).update(range(span.start_line, span.end_line + 1))
-    dropped_lines: dict[Any, set[int]] = {}
-    for nid in dropped_ids:
-        n = orig_by_id[nid]
-        span = n.origin.source_span
-        dropped_lines.setdefault(n.origin.file_id, set()).update(range(span.start_line, span.end_line + 1))
-    for fid, dl in dropped_lines.items():
-        kl = kept_lines.get(fid)
-        if kl:
-            dl -= kl
-
-    new_files = []
-    for sf in program.files:
-        dl_sf = dropped_lines.get(sf.file_id)
-        if not dl_sf:
-            new_files.append(sf)
-            continue
-        kept_evs = []
-        for ev in sf.events:
-            if isinstance(ev, SourceTextEvent) or isinstance(getattr(ev, "payload", None), SourceTextEvent):
-                sp_ev = ev.origin.source_span
-                if sp_ev.start_line <= sp_ev.end_line and all(
-                    ln in dl_sf for ln in range(sp_ev.start_line, sp_ev.end_line + 1)
-                ):
-                    continue
-            kept_evs.append(ev)
-        new_files.append(replace(sf, events=tuple(kept_evs)))
-    files_tuple = tuple(new_files)
-    new_source_id = source_identity_from_files(
-        files_tuple,
-        bool(program.source_id.key and program.source_id.key[0] == "source-file"),
-    )
-    files_tuple = tuple(replace(sf, source_id=new_source_id) for sf in files_tuple)
-    return replace(program, source_id=new_source_id, files=files_tuple, nodes=pruned_nodes)
+    # Keep program.files (and program.source_id) intact: deleting individual
+    # physical SourceTextEvent lines breaks multi-line continuations and
+    # split string literals during canonical_normalized_dag validation.
+    return replace(program, nodes=pruned_nodes)
 
 
 def _walk_root_items(

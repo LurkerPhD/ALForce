@@ -14,7 +14,6 @@ import subprocess
 import tempfile
 import shutil
 import argparse
-import re
 from pathlib import Path
 
 TEST_DIR = Path(__file__).resolve().parent

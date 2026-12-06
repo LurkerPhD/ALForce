@@ -5,7 +5,6 @@ Covers the FortranType hierarchy (to_dict/from_dict/from_decl dispatch)
 and the Fortran type hierarchy.
 """
 
-import pytest
 
 from src.ast_nodes import (
     FortranType, ScalarType, CharacterType, ArrayType,

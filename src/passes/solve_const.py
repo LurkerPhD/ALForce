@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from itertools import product
 import math
 import struct
 
@@ -32,7 +31,6 @@ from src.hir.semantic_values import (
     DefaultCharacterLength,
     DefaultKind,
     DeferredCharacterLength,
-    DerivedTypeExpr,
     EntityID,
     ExplicitCharacterLength,
     ExplicitKind,
@@ -50,7 +48,6 @@ from src.hir.semantic_values import (
 )
 from src.hir.source_model import (
     ActualKeywordToken,
-    NoSourceValue,
     SourceActual,
     SourceChild,
     SourceChoice,
@@ -82,7 +79,6 @@ from src.passes.solve_array_const import (
     MAX_CONST_ARRAY_ELEMENTS,
     _col_major_strides,
     _elem_byte_size,
-    _pack_scalar_bytes,
     _prod,
     _unpack_scalar_bytes,
     apply_binary_semantic_const,
@@ -1206,7 +1202,7 @@ class GuardConstEvaluator:
                         for case in solved.guarded_type.cases
                         if isinstance(case.value, IntrinsicTypeExpr)
                         and self.arena.satisfiable(self.arena.and_(active_guard, case.guard)) is not Proof.NO]
-            if solved is not None and solved.type_expr is not None:
+            if solved is not None and isinstance(solved.type_expr, IntrinsicTypeExpr):
                 return [(active_guard, solved.type_expr, (node.origin,))]
             raw_fn = (
                 source_scalar_str(node, "name") or source_scalar_str(node, "base_name")

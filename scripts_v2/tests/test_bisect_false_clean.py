@@ -9,10 +9,8 @@ the overlay state and the produced .cpp.o, and ``bisect_batch_classify``
 aborts instead of recording an unverified clean.
 """
 import sys
-import json
 from pathlib import Path
 
-import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 

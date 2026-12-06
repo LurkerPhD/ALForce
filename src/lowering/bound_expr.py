@@ -31,7 +31,6 @@ from src.cpp_ir.expressions import (
     CppMethodCall,
     CppParenExpr,
     CppReinterpretCast,
-    CppSliceRange,
     CppStaticCast,
     CppStringLiteral,
     CppSubstringRef,

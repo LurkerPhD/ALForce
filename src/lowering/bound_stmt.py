@@ -2778,7 +2778,7 @@ def _collect_expr_ident_names(program: BoundProgram, nid: NodeID, out: set[str])
     tag = str(sp[1]) if len(sp) > 1 else ""
     if tag == "ArrayRef":
         arr_parts = source_array_subscripts(syn)
-        if arr_parts is not None and arr_parts[0].strip():
+        if arr_parts is not None and arr_parts[0] and arr_parts[0].strip():
             out.add(arr_parts[0].strip().lower())
     elif tag == "SubstringRef":
         from src.hir.semantic_builder import source_substring_parts
@@ -3242,6 +3242,7 @@ def _try_lower_elem_substr_write(
     if sp_parts is None or sp_parts[1] is None or expr_rank_in_domain(program, sp_parts[1]) <= 0:
         return None
     _bn, base_tid, lo_nid, hi_nid = sp_parts
+    assert base_tid is not None
     sec_e = lower_bound_expr(
         program,
         base_tid,
@@ -3438,7 +3439,7 @@ def _is_associate_lvalue_target(program: BoundProgram, anode: SourceNode, tgt_id
         return True
     if ttag == "ArrayRef":
         arr_parts = source_array_subscripts(tsyn)
-        if arr_parts is not None and any(sub.is_range or sub.is_vector for sub in arr_parts[1]):
+        if arr_parts is not None and any(sub.is_range or getattr(sub, "is_vector", False) for sub in arr_parts[1]):
             return False
         tgt_t_ar = expr_type_in_domain(program, tgt_id)
         if isinstance(tgt_t_ar, UnlimitedPolymorphicTypeExpr) or (
@@ -4406,7 +4407,7 @@ def _member_component_entity(
     def _walk(tid: TypeID) -> EntityID | None:
         try:
             ly = program.type_layout(tid)
-        except Exception:
+        except (KeyError, ValueError, TypeError, AttributeError):
             return None
         for mgv in ly.members:
             mc = guarded_case_value_or_none(mgv, guard)
@@ -8572,7 +8573,7 @@ def emit_use_module_var_aliases(
 ) -> list[CppStatement]:
     """Emit block-scoped ``using`` or alias bindings at procedure head for USE-imported variables."""
     from src.abi.mangle import safe_ident
-    from src.hir.semantic_values import ScopeKind, StorageKind
+    from src.hir.semantic_values import ScopeKind
 
     u_sp = unit_node_id.structural_path
     u_owner_path = u_sp[2:]
@@ -9031,7 +9032,7 @@ def lower_scope_storage_bindings(
     from src.cpp_ir.cpp_types import KIND_COMMON_REF
     from src.cpp_ir.emitter import emit_type
     from src.cpp_ir.expressions import CppF2CCommonBind
-    from src.hir.semantic_plans import NoShape, ShapeSpec, StaticByteExtent, StorageLifetime, StorageMember
+    from src.hir.semantic_plans import NoShape, ShapeSpec, StaticByteExtent, StorageLifetime
     from src.hir.semantic_values import StorageKind
     from src.lowering.bound_array import type_expr_to_cpp
     from src.type_mapping import common_ref_type_name

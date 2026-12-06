@@ -50,14 +50,11 @@ select = [
 ]
 ignore = [
     "E501",             # line length — the transpiler emits wide generated text
-    "F401",             # unused imports — lazy imports are intentional in this
-                        # codebase (breaking import cycles / avoiding startup cost)
 ]
 
 [tool.mypy]
 python_version = "3.12"
 ignore_missing_imports = true
-follow_imports = "skip"
 check_untyped_defs = false
 disallow_untyped_defs = true
 exclude = [

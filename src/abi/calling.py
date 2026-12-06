@@ -451,8 +451,7 @@ def _emit_intent_out_deallocs(params: Iterable[CppParam],
     statement writes.  A non-conforming declaration reaches here as a plain
     assumed-length ``fstring_view``, which has no allocation state to clear.
     """
-    from src.cpp_ir.cpp_types import (CppArrayType, CppStringType,
-                                      is_poly_cpp_type)
+    from src.cpp_ir.cpp_types import (CppArrayType, CppStringType)
     for p in params:
         if not (p.is_void_ptr and p.is_allocatable and p.is_intent_out):
             continue

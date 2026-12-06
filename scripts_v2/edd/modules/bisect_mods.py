@@ -17,10 +17,8 @@ the bisect progresses.
 
 
 import json
-import os
 import re
 import shutil
-import time
 from pathlib import Path
 
 
@@ -33,7 +31,6 @@ from .. import reconcile
 from .. import state as st
 from alcorpora.verify import log
 from .. import webprogress
-from alcorpora.verify.log import C
 from alcorpora.verify.log import Action
 from ..mod import NEXT, ABORT, register, run_flow
 

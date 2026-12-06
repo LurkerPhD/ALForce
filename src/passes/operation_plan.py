@@ -43,7 +43,6 @@ from src.hir.semantic_values import (
     IntrinsicTypeExpr,
     EntityID,
     ScopeID,
-    SourceSpan,
     EntityKind,
     AssumedCharacterLength,
     ExplicitCharacterLength,
@@ -60,7 +59,6 @@ from src.hir.semantic_values import (
     OriginID,
     PlanFamily,
     PlanID,
-    Role,
     TypeExpr,
     TypeID,
     UnlimitedPolymorphicTypeExpr,
@@ -91,7 +89,6 @@ from src.hir.semantic_plans import (
     NoDataConstValue,
     NoDtioProcedure,
     NoDummyEntity,
-    NoFallbackBudget,
     NoHiddenSource,
     NoIOEntity,
     NoKnownProcedure,
@@ -539,10 +536,10 @@ class OperationPlanPass(Pass):
         }
         escaping_internal_eids: set[EntityID] = set()
         if internal_proc_eids:
-            for _rid, ref in builder.references():
-                for tc in ref.targets.cases:
+            for _rid, bref in builder.references():
+                for tc in bref.targets.cases:
                     if tc.value in internal_proc_eids:
-                        src_r = builder.source_node(ref.reference_id.node_id)
+                        src_r = builder.source_node(bref.reference_id.node_id)
                         sp_r = src_r.node_id.structural_path
                         if len(sp_r) > 1 and str(sp_r[1]) == "Identifier":
                             escaping_internal_eids.add(tc.value)
@@ -716,7 +713,7 @@ class OperationPlanPass(Pass):
                     edecl = edecls[0]
                     e_slot_cases = []
                     e_opt_cases = []
-                    e_char_cases = []
+                    e_char_cases: list[GuardedCase[HiddenSlot]] = []
                     for rc in edecl.role.cases:
                         for sc in edecl.shape.cases:
                             act = arena.and_(rc.guard, sc.guard, ent_guard)
@@ -736,11 +733,11 @@ class OperationPlanPass(Pass):
                                     HiddenSlotKind.OPTIONAL_PRESENCE, pos, edecl.type,
                                     ent.dummy_node_ids[pos]), (origin,)))
                             if not unit.is_bind_c:
-                                for tc in edecl.type.cases:
-                                    cg = arena.and_(act, tc.guard)
+                                for type_case in edecl.type.cases:
+                                    cg = arena.and_(act, type_case.guard)
                                     if (arena.satisfiable(cg) is not Proof.NO
-                                            and isinstance(tc.value, IntrinsicTypeExpr)
-                                            and tc.value.category is IntrinsicCategory.CHARACTER):
+                                            and isinstance(type_case.value, IntrinsicTypeExpr)
+                                            and type_case.value.category is IntrinsicCategory.CHARACTER):
                                         e_char_cases.append(GuardedCase(cg, HiddenSlot(
                                             HiddenSlotKind.CHARACTER_LENGTH, pos, edecl.type,
                                             ent.dummy_node_ids[pos]), (origin,)))
@@ -760,9 +757,9 @@ class OperationPlanPass(Pass):
                     if rarms and builder.bound_declarations(rarms[0].entity_id):
                         reid = rarms[0].entity_id
                         rdecl = builder.bound_declarations(reid)[0]
-                        for tc in rdecl.type.cases:
+                        for type_case in rdecl.type.cases:
                             for sc in rdecl.shape.cases:
-                                rg = arena.and_(tc.guard, sc.guard, ent_guard)
+                                rg = arena.and_(type_case.guard, sc.guard, ent_guard)
                                 if arena.satisfiable(rg) is Proof.NO:
                                     continue
                                 rcase, rhslot = _result_protocol_case(arena, rdecl, reid, rg, origin)
@@ -1268,7 +1265,7 @@ class OperationPlanPass(Pass):
                     or (
                         not call.is_subroutine_call
                         and call.callee_name.upper() in FORTRAN_INTRINSIC_TO_C
-                        and not any(a.is_external or a.is_dummy for a in decls_by_key.get((call.scope_id, call.callee_name), ()))
+                        and not any(a.is_external or getattr(a, "is_dummy", False) for a in decls_by_key.get((call.scope_id, call.callee_name), ()))
                     )
                     or builder.resolve_derived_type_in_scope(call.scope_id, call.callee_name, call.guard) is not None
                 )
@@ -2359,10 +2356,10 @@ class OperationPlanPass(Pass):
                         if arena.satisfiable(arena.and_(ov_guard, fc.guard)) is Proof.NO:
                             continue
                         if fc.value.type.cases:
-                            for tc in fc.value.type.cases:
-                                fg = arena.and_(fc.guard, tc.guard)
+                            for type_case in fc.value.type.cases:
+                                fg = arena.and_(fc.guard, type_case.guard)
                                 if arena.satisfiable(arena.and_(ov_guard, fg)) is not Proof.NO:
-                                    ov_dummy_cases.append((fg, fc.value, tc.value))
+                                    ov_dummy_cases.append((fg, fc.value, type_case.value))
                         else:
                             ov_dummy_cases.append((fc.guard, fc.value, NoTypeExpr()))
                 if not ov_dummy_cases:
@@ -2372,7 +2369,7 @@ class OperationPlanPass(Pass):
                     if a_fact is not None and a_fact.guarded_type is not None and a_fact.guarded_type.cases
                     else [(ac.guard, ac.value) for ad in a_decls for ac in ad.type.cases]
                     if a_decls
-                    else [(ov_guard, a_type)]
+                    else [(ov_guard, a_type if a_type is not None else NoTypeExpr())]
                 )
                 ov_arg_cases: list[GuardedCase[ArgumentPlan]] = []
                 ov_proc_actual = _classify_procedure_actual(act_nid, ov_guard)
@@ -2488,7 +2485,7 @@ class OperationPlanPass(Pass):
                                 temporary_lifetime=TemporaryLifetime.CALL,
                                 presence=rem_presence,
                                 dummy_type=d_type,
-                                actual_type=a_type,
+                                actual_type=a_type if a_type is not None else NoTypeExpr(),
                                 dummy_rank=d_rank,
                                 actual_rank=a_rank,
                                 dummy_intent=d_intent,

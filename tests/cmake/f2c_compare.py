@@ -8,7 +8,6 @@ import argparse
 import subprocess
 import sys
 import re
-import os
 
 def run_exe(path: str, timeout: int = 60) -> tuple[bool, str]:
     try:

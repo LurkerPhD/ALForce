@@ -2,17 +2,11 @@
 
 from __future__ import annotations
 
-import dataclasses
 from pathlib import Path
 
 import pytest
 
-from src.hir.semantic_values import (
-    CompilationID, EntityID, EntityKind, ExpansionID, FileID, NodeID,
-    OriginID, PlanFamily, PlanID, ReferenceID, ScopeID, ScopeKind,
-    SourceSpan, StorageID, StorageKind,
-)
-from src.passes.infrastructure import PassContext, PassResult
+from src.passes.infrastructure import PassContext
 from src.steps.step2_preproc import _build_preproc_file_record
 from src.steps.step3_parse import _parse_file_worker
 from tests.unit.test_bound_pipeline_gate import REPO_ROOT, _run_bound_pipeline

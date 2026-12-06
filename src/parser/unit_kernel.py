@@ -73,7 +73,7 @@ from src.parser.production_values import (
 )
 from src.parser.statement_kernel import (
     _STMT_DISPATCH,
-    StatementKernel, _consume_trailing_eols, _consume_trailing_eols_pos, _node_stmt,
+    StatementKernel, _consume_trailing_eols_pos, _node_stmt,
     _stamp_node_loc, _stmt_result, _try_parse_body_stmt_fast_at,
 )
 from src.parser.syntax_projection import (

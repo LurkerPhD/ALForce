@@ -29,7 +29,6 @@ they must be plain and relative, and they must stay where they are.
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
 
 from alcorpora.verify import log

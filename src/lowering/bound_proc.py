@@ -951,7 +951,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                 False,
                             ))
                         elif slot.dummy_entity.kind is EntityKind.PROCEDURE or any(rc.value.external for rc in declaration.role.cases):
-                            from src.hir.semantic_plans import BoundProcedureTarget, CallPlan, ExternalContract
+                            from src.hir.semantic_plans import BoundProcedureTarget, ExternalContract
 
                             has_alt_ret_dummy = False
                             is_sub_dummy = False
@@ -1315,11 +1315,11 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
     exit_cleanup_computed = False
     entry_start_map: dict[int, list[int]] = {}
     has_explicit_entries = False
-    for e_idx, e_item in enumerate(source_field(unit, 'entries')):
-        if not isinstance(e_item, SourceChild):
+    for e_idx, entry_item in enumerate(source_field(unit, 'entries')):
+        if not isinstance(entry_item, SourceChild):
             continue
         has_explicit_entries = True
-        enode = program.node(e_item.node_id).syntax.source
+        enode = program.node(entry_item.node_id).syntax.source
         bpos = source_scalar_int(enode, 'body_pos', -1)
         corrected = max(0, bpos - e_idx) if bpos >= 0 else 0
         entry_start_map.setdefault(corrected, []).append(e_idx)
@@ -1587,7 +1587,6 @@ def lower_bound_internal_lambdas(
         CallPlan,
         ProcedureActualInfo,
         ProcedureActualKind,
-        ProcedurePlan,
     )
     from src.hir.semantic_values import PlanID
     from src.hir.source_model import SourceChild, SourceChoice
@@ -1616,7 +1615,7 @@ def lower_bound_internal_lambdas(
                 if isinstance(rec, PlanID):
                     try:
                         op = program.operation(rec)
-                    except Exception:
+                    except (KeyError, ValueError, TypeError, AttributeError):
                         op = None
                     if isinstance(op, CallPlan):
                         for vcase in op.variant.cases:

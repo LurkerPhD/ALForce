@@ -15,7 +15,6 @@ gzipped form in place so every reader's path is unchanged.
 from __future__ import annotations
 
 import gzip
-from pathlib import Path
 
 from alcorpora.private_protocol import Protocol
 

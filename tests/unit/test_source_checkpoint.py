@@ -1,7 +1,7 @@
 """Canonical source checkpoint graphs preserve source/epoch authority."""
 
 from copy import deepcopy
-from dataclasses import is_dataclass, replace
+from dataclasses import replace
 import json
 
 import pytest
@@ -16,24 +16,20 @@ from src.hir.source_event_builder import (
 from src.hir.source_epochs import SourceMacroEnvironmentIndex
 from src.hir.semantic_values import GuardID
 from src.hir.source_model import (
-    MacroEpochID,
     MacroEpochAnchor,
     NoSourceValue,
     SourceFile,
-    SourceField,
     SourceLiteralKindForm,
     SourceLiteralKindSite,
     SourceLiteralKindSyntax,
     SourceTypeSelectorKind,
     SourceTypeSelectorSyntax,
     SourceNameSyntax,
-    SourceNode,
     SourceChoice,
     SourceSyntaxClass,
     SourceTextEvent,
     SourceToken,
     SourceTokenSlice,
-    SourceScalarValue,
 )
 from src.hir.source_program_builder import build_source_program, source_program_from_data, source_program_to_data
 from src.parser.guarded import parse_token_dag

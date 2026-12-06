@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from src.abi.target import AbiTarget, DEFAULT_TARGET
-from src.hir.bound_program import BoundEntity
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import SemanticBuilder, StageToken, make_guarded_value
 from src.hir.semantic_plans import (BoundProcedureTarget, CallPlan, ExportPlan, LinkageKind,
@@ -276,7 +275,7 @@ class NameExportPlanPass(Pass):
 
         for unit in builder.units():
             unit_guard = builder.node_guard(unit.unit_node_id)
-            proc = procedures.get(unit.proc_entity_id)
+            proc = procedures.get(unit.proc_entity_id) if unit.proc_entity_id is not None else None
             exp_plan_id = PlanID(
                 OperationID(unit.unit_node_id, OperationKind.LIFECYCLE, 0),
                 PlanFamily.EXPORT,
@@ -299,9 +298,9 @@ class NameExportPlanPass(Pass):
             header_deps.discard(unit.file_id)
             for ent_id in unit_decls.get(unit.unit_scope, ()):
                 for bdecl in builder.bound_declarations(ent_id):
-                    for tc in bdecl.type.cases:
-                        if isinstance(tc.value, DerivedTypeExpr):
-                            def_file = tc.value.type_id.defining_entity.scope.file_id
+                    for type_case in bdecl.type.cases:
+                        if isinstance(type_case.value, DerivedTypeExpr):
+                            def_file = type_case.value.type_id.defining_entity.scope.file_id
                             if def_file != unit.file_id:
                                 header_deps.add(def_file)
             if unit.unit_kind in ("Module", "Submodule"):
@@ -319,8 +318,8 @@ class NameExportPlanPass(Pass):
                 guard_keys: list[str] = [repr(unit_guard.expression_key)]
                 for ent_id in unit_decls.get(unit.unit_scope, ()):
                     for bdecl in builder.bound_declarations(ent_id):
-                        for tc in bdecl.type.cases:
-                            guard_keys.append(repr(tc.guard.expression_key))
+                        for type_case in bdecl.type.cases:
+                            guard_keys.append(repr(type_case.guard.expression_key))
                 for pid in prototypes:
                     pp = proc_by_plan_id.get(pid)
                     if pp is not None:

@@ -2572,21 +2572,21 @@ class SemanticBuilder:
                 for item in alt.items:
                     self._scan_choice_guards(item, prog_idx)
         elif isinstance(val, SourceFieldValueChoice):
-            for alt in val.alternatives:
-                if isinstance(alt.arm_id, ArmID):
+            for fv_alt in val.alternatives:
+                if isinstance(fv_alt.arm_id, ArmID):
                     self._record_group_arm(
-                        alt.arm_id.conditional_origin,
-                        alt.arm_id,
-                        self.remap_guard(alt.guard, prog_idx),
+                        fv_alt.arm_id.conditional_origin,
+                        fv_alt.arm_id,
+                        self.remap_guard(fv_alt.guard, prog_idx),
                     )
         elif isinstance(val, SourceUnitBodySyntax):
-            for item in val.source_order:
-                self._scan_choice_guards(item.child, prog_idx)
+            for body_item in val.source_order:
+                self._scan_choice_guards(body_item.child, prog_idx)
         elif isinstance(val, SourceActual) and isinstance(val.value, GuardedExpressionActual):
             self._scan_choice_guards(val.value.choice, prog_idx)
         elif isinstance(val, SourceSequenceValue):
-            for item in val.items:
-                self._scan_choice_guards(item, prog_idx)
+            for seq_item in val.items:
+                self._scan_choice_guards(seq_item, prog_idx)
         elif isinstance(val, SourceMappingValue):
             for entry in val.entries:
                 self._scan_choice_guards(entry.value, prog_idx)
@@ -3171,7 +3171,7 @@ class SemanticBuilder:
         candidates: list[
             tuple[str, CollectedUnitRecord | None, CollectedInterfaceProcedure | None, CollectedEntryRecord | None]
         ] = []
-        seen_names: set[str] = set()
+        seen_names: set[tuple[ScopeID, str]] = set()
         for irec, ig in generics:
             if self._arena.satisfiable(self._arena.and_(guard, ig)) is Proof.NO:
                 continue

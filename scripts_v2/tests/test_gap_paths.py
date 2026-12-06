@@ -27,7 +27,6 @@ def test_is_gap_unit_py():
 
 
 def test_is_gap_bare_dir(tmp_path, monkeypatch):
-    from edd.config import PROJECT_ROOT as real_root
     monkeypatch.setattr(gap, 'PROJECT_ROOT', tmp_path)
     d = tmp_path / 'tests' / 'e2e_multi' / 'gap_abc'
     d.mkdir(parents=True)
@@ -77,7 +76,6 @@ def test_classify_non_test_path():
 
 
 def test_cleanup_invalid_tests(tmp_path, monkeypatch):
-    from edd.config import PROJECT_ROOT as real_root
     monkeypatch.setattr(gap, 'PROJECT_ROOT', tmp_path)
     (tmp_path / 'tests').mkdir()
     bad = tmp_path / 'tests' / 'gap_bad.f'

@@ -2166,7 +2166,6 @@ inline R minloc(const A& a, int dim) {
     template<typename R = f2c_i4, typename A, typename Am,                     \
              typename = array_like_rank1<A>, typename = mask_like<Am>> \
     inline arr<R, 1> NAME(const A& a, const Am& m) {                           \
-        using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>; \
         auto* d = a.data(); int idx = 0;                   \
         for (int i = 0; i < (int)a.capacity(); i++)                            \
             if (mask_at(m, i) && (idx == 0 || GT(d[i], d[idx - 1])))  \
@@ -2178,7 +2177,6 @@ inline R minloc(const A& a, int dim) {
              typename = array_like_rank1<A>,                                   \
              typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>     \
     inline arr<R, 1> NAME(const A& a, M m) {                                   \
-        using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;\
         if (!static_cast<bool>(m))                                             \
             return _index_vector<R>(R(0));   /* nothing selected */            \
         /* A zero-size ARRAY selects nothing either — 0, not position 1. */  \

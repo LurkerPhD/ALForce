@@ -8,7 +8,6 @@ Usage:
     python3 setup_mystran.py
 """
 
-import subprocess
 import sys
 import shutil
 import urllib.request

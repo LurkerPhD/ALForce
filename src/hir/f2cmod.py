@@ -30,7 +30,6 @@ from src.hir.source_model import (
     SourceNode,
     SourceProgram,
     SourceRootItem,
-    SourceScalarValue,
     SourceSequenceValue,
     SourceToken,
     SourceUnitBodyItem,

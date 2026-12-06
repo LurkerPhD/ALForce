@@ -8,7 +8,6 @@ et_verify_tdd (which looks up ctx.et_entry_id) then finds nothing — the
 "todo entry gap_blockdata_multi_common_2 not marked done after tdd"
 incident.
 """
-import subprocess
 import sys
 from pathlib import Path
 
@@ -23,7 +22,6 @@ def _run_et_commit(tmp_project, monkeypatch):
     """Execute et_commit with git/archive mocked; returns ctx."""
     monkeypatch.setattr(et, 'PROJECT_ROOT', tmp_project)
     monkeypatch.setattr(et, 'git_config_user_name', lambda *a: 'tester')
-    from git_utils import git_commit
     monkeypatch.setattr(sys.modules['git_utils'], 'git_commit',
                         lambda *a, **k: (0, 'ok'))
     monkeypatch.setattr(et.gap_mod, 'archive_et_reports',

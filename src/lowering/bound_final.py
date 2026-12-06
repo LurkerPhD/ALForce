@@ -18,7 +18,6 @@ from src.abi.target import DEFAULT_TARGET
 from src.cpp_ir.cpp_types import CppFundamentalType, CppPointerType, CppReferenceType
 from src.cpp_ir.emitter import emit_type
 from src.cpp_ir.expressions import (
-    CppArrayRef,
     CppBinaryOp,
     CppConditional,
     CppExpression,
@@ -215,7 +214,7 @@ def is_finalizable_type(
     seen_next = _seen | {type_id}
     try:
         layout = program.type_layout(type_id)
-    except Exception:
+    except (KeyError, ValueError, TypeError, AttributeError):
         return False
     if layout.finals:
         return True
@@ -247,7 +246,7 @@ def has_alloc_or_finalizable_subcomp(
     seen_next = _seen | {type_id}
     try:
         layout = program.type_layout(type_id)
-    except Exception:
+    except (KeyError, ValueError, TypeError, AttributeError):
         return False
     for mgv in layout.members:
         for mcase in mgv.cases:
@@ -279,7 +278,7 @@ def has_finalizable_subcomp(
     seen_next = _seen | {type_id}
     try:
         layout = program.type_layout(type_id)
-    except Exception:
+    except (KeyError, ValueError, TypeError, AttributeError):
         return False
     for mgv in layout.members:
         for mcase in mgv.cases:
@@ -542,7 +541,7 @@ def emit_finalize_object(
         return []
     try:
         layout = program.type_layout(type_expr.type_id)
-    except Exception:
+    except (KeyError, ValueError, TypeError, AttributeError):
         return []
     g = guard if guard is not None else layout.guard
     stmts: list[CppStatement] = []
@@ -740,7 +739,7 @@ def emit_finalize_and_dealloc_subcomponents(
     ctr = counter if counter is not None else [0]
     try:
         layout = program.type_layout(type_id)
-    except Exception:
+    except (KeyError, ValueError, TypeError, AttributeError):
         return []
     if not has_alloc_or_finalizable_subcomp(program, type_id):
         return []

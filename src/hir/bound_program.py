@@ -198,7 +198,7 @@ BOUND_SYNTAX_KINDS: Mapping[type[BoundSyntax], SourceNodeKind] = MappingProxyTyp
 })
 
 
-BoundRecordID: TypeAlias = EntityID | ReferenceID | PlanID | TypeID | StorageID
+BoundRecordID: TypeAlias = EntityID | ReferenceID | PlanID | TypeID | StorageID | ScopeID
 
 
 @dataclass(frozen=True, slots=True)

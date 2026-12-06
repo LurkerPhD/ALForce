@@ -2,7 +2,6 @@
 Unit tests for ``src/cpp_ir/analysis.py`` — CppIR tree analysis helpers.
 """
 
-import pytest
 
 from src.cpp_ir.analysis import body_defines_label, body_has_goto_to, collect_cpp_var_names
 from src.cpp_ir.expressions import (

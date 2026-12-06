@@ -633,17 +633,17 @@ class SemanticSolvePass(Pass):
                                 and arena.satisfiable(arena.and_(first.guard, second.guard)) is not Proof.NO):
                             dc.error("E_CONFLICT", f"duplicate result type declaration for '{unit.result_name}'")
         for (_scope_id, _name), check_arms in decls_by_key.items():
-            unit = units_by_scope.get(_scope_id)
-            is_dummy = unit is not None and (
-                _name in unit.dummy_names
-                or any(_name in e.dummy_names for e in unit.entries)
+            decl_unit = units_by_scope.get(_scope_id)
+            is_dummy = decl_unit is not None and (
+                _name in decl_unit.dummy_names
+                or any(_name in e.dummy_names for e in decl_unit.entries)
             )
             is_result = (
-                unit is not None
-                and unit.unit_kind == "Function"
+                decl_unit is not None
+                and decl_unit.unit_kind == "Function"
                 and (
-                    _name == unit.result_name
-                    or any(_name == e.result_name for e in unit.entries)
+                    _name == decl_unit.result_name
+                    or any(_name == e.result_name for e in decl_unit.entries)
                 )
             )
             for check_arm in check_arms:
@@ -1596,7 +1596,7 @@ class SemanticSolvePass(Pass):
                 m_ks_tok = mem.kind_selector_token
                 m_clen_v = mem.char_len_value
                 m_clen_n = mem.char_len_name
-                m_clen_inq = mem.char_len_inquiry
+                m_clen_inq: str | bool = mem.char_len_inquiry
                 m_clen_en = mem.char_len_expr_node
                 m_clen_as = mem.char_len_assumed
                 m_clen_df = mem.char_len_deferred
@@ -1735,9 +1735,7 @@ class SemanticSolvePass(Pass):
                 builder.add_entity(BoundEntity(entity_id=mem.entity_id, declarations=builder.bound_declarations(mem.entity_id)))
                 builder.solve_cell(CellKey(mem.entity_id, "R2", "type"), m_type_gv, domain="types")
 
-        from pathlib import Path
         from src.hir.semantic_plans import SaveEvidenceKind
-        from src.passes.infrastructure import flags_for_file
         from src.passes.solve_data import collect_data_target_base_names, solve_scope_data_statements
 
         save_stmt_var_guards: dict[tuple[ScopeID, str], list[GuardID]] = {}
@@ -1805,7 +1803,7 @@ class SemanticSolvePass(Pass):
         entry_res_anchor_by_scope: dict[ScopeID, NodeID] = {}
         for u in builder.units():
             if u.unit_kind == "Function" and u.entries:
-                res_arms = decls_by_key.get((u.unit_scope, u.result_name))
+                res_arms = decls_by_key.get((u.unit_scope, u.result_name), ())
                 if res_arms:
                     entry_res_anchor_by_scope[u.unit_scope] = res_arms[0].entity_id.declaration_node
 
@@ -1829,20 +1827,20 @@ class SemanticSolvePass(Pass):
             if not arms:
                 continue
             eid = arms[0].entity_id
-            unit = units_by_scope.get(scope_id)
+            decl_unit = units_by_scope.get(scope_id)
             is_dummy = (
-                unit is not None
+                decl_unit is not None
                 and (
-                    var_name in unit.dummy_names
-                    or any(var_name in e.dummy_names for e in unit.entries)
+                    var_name in decl_unit.dummy_names
+                    or any(var_name in e.dummy_names for e in decl_unit.entries)
                 )
             ) or eid in stmt_func_dummies
             is_result = (
-                unit is not None
-                and unit.unit_kind == "Function"
+                decl_unit is not None
+                and decl_unit.unit_kind == "Function"
                 and (
-                    var_name == unit.result_name
-                    or any(var_name == e.result_name for e in unit.entries)
+                    var_name == decl_unit.result_name
+                    or any(var_name == e.result_name for e in decl_unit.entries)
                 )
             )
             type_cases: list[GuardedCase[TypeExpr]] = []
@@ -1854,7 +1852,7 @@ class SemanticSolvePass(Pass):
 
             shape_gv = evaluator.entity_shapes.get(eid)
             if shape_gv is None:
-                shape_gv = _solve_entity_shape(eid, var_name, arms)
+                shape_gv = _solve_entity_shape(eid, var_name, list(arms))
                 evaluator.entity_shapes[eid] = shape_gv
 
             has_auto_shape = any(
@@ -2164,11 +2162,11 @@ class SemanticSolvePass(Pass):
                     if rc.edge.kind is AssociationStepKind.HOST_ASSOCIATION:
                         builder.record_host_capture(ref.scope_id, eid, rc.guard)
                 target_cases.append(GuardedCase(rc.guard, eid, (ref.origin,)))
-                arms = arms_by_entity.get(eid, ())
-                if ref.is_write and any(arm.is_parameter for arm in arms):
+                ent_arms = arms_by_entity.get(eid, ())
+                if ref.is_write and any(arm.is_parameter for arm in ent_arms):
                     inter_p = arena.and_(
                         rc.guard,
-                        arena.or_(*(arm.guard for arm in arms if arm.is_parameter)),
+                        arena.or_(*(arm.guard for arm in ent_arms if arm.is_parameter)),
                     )
                     if arena.satisfiable(inter_p) is not Proof.NO:
                         _emit_conf(
@@ -2182,7 +2180,7 @@ class SemanticSolvePass(Pass):
                 if ref.is_write:
                     in_guards = [
                         arm.guard
-                        for arm in arms
+                        for arm in ent_arms
                         if arm.intent.upper() == "IN" and not arm.is_pointer
                     ]
                     if in_guards:
@@ -2196,8 +2194,8 @@ class SemanticSolvePass(Pass):
                                 guard=overlap,
                                 node_id=ref.node_id,
                             )
-                type_gv = entity_type_gvs.get(eid)
-                if type_gv is None:
+                ent_type_gv = entity_type_gvs.get(eid)
+                if ent_type_gv is None:
                     spec = builder.intrinsic_module_entity(eid)
                     if spec is not None:
                         if spec.is_width_only and spec.entity_name.upper() != "C_LONG_DOUBLE":
@@ -2209,7 +2207,7 @@ class SemanticSolvePass(Pass):
                             )
                         ref_type_cases.append(GuardedCase(rc.guard, spec.fortran_type, (ref.origin,)))
                 else:
-                    for c in type_gv.cases:
+                    for c in ent_type_gv.cases:
                         inter_t = arena.and_(rc.guard, c.guard)
                         if arena.satisfiable(inter_t) is not Proof.NO:
                             ref_type_cases.append(GuardedCase(inter_t, c.value, c.provenance))
@@ -2834,7 +2832,7 @@ class SemanticSolvePass(Pass):
                                     res_ca = builder.resolve_name_in_scope(scope_id, low_fn, guard)
                                     for rc in res_ca.cases:
                                         if rc.entity_id in arms_by_entity:
-                                            cand_arms_fn = arms_by_entity[rc.entity_id]
+                                            cand_arms_fn = tuple(arms_by_entity[rc.entity_id])
                                             break
                                 for ca in cand_arms_fn:
                                     if ca.is_procedure and ca.procedure_interface:
@@ -2904,7 +2902,7 @@ class SemanticSolvePass(Pass):
                     res_fn_arms = builder.resolve_name_in_scope(scope_id, low_fn, guard)
                     for rc in res_fn_arms.cases:
                         if rc.entity_id in arms_by_entity:
-                            result_arms = arms_by_entity[rc.entity_id]
+                            result_arms = tuple(arms_by_entity[rc.entity_id])
                             break
                 if target is None and iface_proc is not None and iface_proc.return_type:
                     iface_res_t = interface_type_str_to_expr(
@@ -3076,16 +3074,16 @@ class SemanticSolvePass(Pass):
                                                                   (*result_case.provenance, *caller_case.provenance)))
                         else:
                             type_cases.append(GuardedCase(active, result_case.value, result_case.provenance))
-                    rank_cases = ([GuardedCase(arena.and_(guard, case.guard),
+                    res_rank_cases: list[GuardedCase[int]] = ([GuardedCase(arena.and_(guard, case.guard),
                         len(case.value.dimensions) if isinstance(case.value, ShapeSpec) else 0, case.provenance)
                         for case in shape.cases if arena.satisfiable(arena.and_(guard, case.guard)) is not Proof.NO]
                         if shape else [GuardedCase(guard, 0, (node.origin,))])
                     if target is not None and target.is_elemental:
                         elem_rank = max((gf[2] for gf in actual_facts_gen), default=0)
                         if elem_rank > 0:
-                            rank_cases = [GuardedCase(guard, elem_rank, (node.origin,))]
+                            res_rank_cases = [GuardedCase(guard, elem_rank, (node.origin,))]
                     guarded_type = make_guarded_value(arena, guard, tuple(type_cases), input_ids=(node_id,))
-                    guarded_rank = make_guarded_value(arena, guard, tuple(rank_cases), input_ids=(node_id,))
+                    guarded_rank = make_guarded_value(arena, guard, tuple(res_rank_cases), input_ids=(node_id,))
                     if (arena.satisfiable(guarded_type.missing) is not Proof.NO
                             or arena.satisfiable(guarded_type.conflict) is not Proof.NO
                             or arena.satisfiable(guarded_rank.missing) is not Proof.NO
@@ -3093,7 +3091,7 @@ class SemanticSolvePass(Pass):
                         _emit_conf(CellKey(node_id, "R4", "call_result_coverage"), "E_UNBOUND",
                                    f"function '{raw_fn}' has incomplete or conflicting result facts", node_id=node_id)
                         return None
-                    result_rank = rank_cases[0].value
+                    result_rank = res_rank_cases[0].value
                     builder.set_solved_expr(SolvedExprFact(node_id, guard, result_type, None, rank=result_rank,
                                                            guarded_type=guarded_type, guarded_rank=guarded_rank))
                     return result_type, result_rank  # type: ignore[return-value]
@@ -3249,7 +3247,7 @@ class SemanticSolvePass(Pass):
                     fact = builder.solved_expr(argument_id)
                     if fact is not None and fact.guarded_type is not None:
                         type_options = [(case.guard, case.value) for case in fact.guarded_type.cases]
-                    elif fact is not None and not isinstance(fact.type_expr, IntrinsicTypeExpr):
+                    elif fact is not None and fact.type_expr is not None and not isinstance(fact.type_expr, IntrinsicTypeExpr):
                         type_options = [(fact.guard, fact.type_expr)]
                     else:
                         inferred = evaluator.infer_expr_type_under_guard(
@@ -4277,7 +4275,7 @@ class SemanticSolvePass(Pass):
                     dummy = stmt_func_dummy_by_scope_name.get((ref_id.owner, raw)) if ref_id is not None else None
                     dummy_types = entity_type_gvs.get(dummy) if dummy is not None else None
                     guarded_type: GuardedValue[TypeExpr] | None = None
-                    if dummy_types is not None:
+                    if dummy is not None and dummy_types is not None:
                         guarded_type = make_guarded_value(arena, guard, tuple(
                             GuardedCase(arena.and_(guard, case.guard), case.value, case.provenance)
                             for case in dummy_types.cases
@@ -4298,7 +4296,7 @@ class SemanticSolvePass(Pass):
                     return lt_info
             existing_fact = builder.solved_expr(node_id)
             if existing_fact is not None and existing_fact.type_expr is not None:
-                return existing_fact.type_expr, existing_fact.rank
+                return existing_fact.type_expr, existing_fact.rank  # type: ignore[return-value]
             if tag == "Literal":
                 lit_type = source_scalar_str(node, "lit_type").strip().upper()
                 cat = intrinsic_category(lit_type)
@@ -4751,7 +4749,7 @@ class SemanticSolvePass(Pass):
                         fact = builder.solved_expr(operand)
                         if fact is not None and fact.guarded_type is not None:
                             return list(fact.guarded_type.cases)
-                        if fact is not None and not isinstance(fact.type_expr, IntrinsicTypeExpr):
+                        if fact is not None and fact.type_expr is not None and not isinstance(fact.type_expr, IntrinsicTypeExpr):
                             return [GuardedCase(fact.guard, fact.type_expr, (node.origin,))]
                         inferred = evaluator.infer_expr_type_under_guard(
                             operand, scope_id, guard, local_types=local_type_map)
@@ -5806,7 +5804,7 @@ class SemanticSolvePass(Pass):
                                 fact = builder.solved_expr(node_id)
                                 if fact is not None and fact.guarded_type is not None:
                                     return [(case.guard, case.value) for case in fact.guarded_type.cases]
-                                if fact is not None and not isinstance(fact.type_expr, IntrinsicTypeExpr):
+                                if fact is not None and fact.type_expr is not None and not isinstance(fact.type_expr, IntrinsicTypeExpr):
                                     return [(fact.guard, fact.type_expr)]
                                 inferred = evaluator.infer_expr_type_under_guard(node_id, scope_id, stmt_guard)
                                 return ([(case_guard, typ) for case_guard, typ, _ in inferred]
@@ -6370,10 +6368,10 @@ class SemanticSolvePass(Pass):
 
         for arms in decls_by_key.values():
             for arm in arms:
-                unit = units_by_scope.get(arm.scope_id)
-                if unit is not None and arm.var_name in unit.dummy_names:
-                    for dim in arm.dim_specs:
-                        for bound in (dim.lower_node, dim.upper_node):
+                arm_unit = units_by_scope.get(arm.scope_id)
+                if arm_unit is not None and arm.var_name in arm_unit.dummy_names:
+                    for dim_spec in arm.dim_specs:
+                        for bound in (dim_spec.lower_node, dim_spec.upper_node):
                             if bound is None:
                                 continue
                             fact = solve_expr_fact(bound, arm.scope_id)

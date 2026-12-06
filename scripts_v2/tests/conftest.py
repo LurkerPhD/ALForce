@@ -4,7 +4,6 @@ Fixture data that must not be committed lives under fixtures/ (gitignored);
 most tests build their data in tmp_path instead and only borrow small
 static samples from fixtures/.
 """
-import json
 import subprocess
 import sys
 from pathlib import Path

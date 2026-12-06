@@ -15,7 +15,6 @@ from pathlib import Path
 
 from conftest import equiv_ref_names
 
-from src.cpp_ir.cpp_types import CppTemplateType
 from src.cpp_ir.nodes import CppVarDecl
 from src.hir.semantic_plans import StaticByteExtent
 from src.hir.semantic_values import StorageKind

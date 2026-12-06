@@ -795,13 +795,13 @@ def _collect_designators_in_node(
                     _walk_data_tgt(item.node_id, local_vars)
             for item in source_field(node, "values"):
                 if isinstance(item, SourceChild):
-                    vn = builder.source_node(item.node_id)
-                    vtag = str(vn.node_id.structural_path[1]) if len(vn.node_id.structural_path) > 1 else ""
+                    val_node = builder.source_node(item.node_id)
+                    vtag = str(val_node.node_id.structural_path[1]) if len(val_node.node_id.structural_path) > 1 else ""
                     if vtag == "DataRepeatCount":
-                        cname = source_scalar_str(vn, "count_name").strip()
+                        cname = source_scalar_str(val_node, "count_name").strip()
                         if cname and cname.lower() not in local_vars:
                             out.append((item.node_id, cname))
-                        for vf in source_field(vn, "value"):
+                        for vf in source_field(val_node, "value"):
                             if isinstance(vf, SourceChild):
                                 _collect_designators_in_node(
                                     builder, vf.node_id, dc, out, seen,
@@ -1034,7 +1034,7 @@ class ImplicitEntityPass(Pass):
         )
         for unit in ordered_units:
             unit_node = builder.source_node(unit.unit_node_id)
-            existing = builder.decl_arms_for_scope(unit.unit_scope)
+            existing = dict(builder.decl_arms_for_scope(unit.unit_scope))
             known_names = frozenset(existing.keys())
             designators: list[tuple[NodeID, str]] = []
             seen_nodes: set[NodeID] = set()

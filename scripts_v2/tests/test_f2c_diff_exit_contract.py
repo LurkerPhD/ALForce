@@ -22,7 +22,6 @@ Two things are pinned here, and both were wrong in opposite directions.
    resemble each other.  stdout is the record.
 """
 
-import os
 import stat
 import sys
 from pathlib import Path

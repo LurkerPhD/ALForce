@@ -391,7 +391,7 @@ def test_source_defined_cpp_macro_preserves_proven_impossible_arm_provenance():
 
 
 def test_step3_choice_reference_accepts_parser_pruned_dead_arm(tmp_path):
-    from dataclasses import fields, is_dataclass, replace
+    from dataclasses import fields, is_dataclass
 
     from src.steps.step2_preproc import _build_preproc_file_record
     from src.steps.step3_parse import _parse_file_worker
@@ -870,11 +870,9 @@ def test_type_parameter_rejects_swapped_binary_operand_sources():
 
 def test_deep_type_parameter_source_order_validation_is_iterative():
     from dataclasses import replace
-    from src.hir.semantic_values import NodeID
     from src.hir.source_model import (
         SourceField,
         SourceFieldName,
-        SourceNode,
     )
     from src.hir.source_program_builder import (
         _tokens,

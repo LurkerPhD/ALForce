@@ -6,7 +6,6 @@ labels, comments, Hollerith constants, numeric literal forms, strings,
 and the dotted-operator vs identifier ambiguity.
 """
 
-import pytest
 
 from src.lexer.lexer import tokenize, FortranLexer, TokenKind, FORTRAN_KEYWORDS
 

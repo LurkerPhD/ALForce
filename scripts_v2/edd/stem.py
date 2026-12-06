@@ -17,7 +17,7 @@ from pathlib import Path
 from alcorpora.verify import log
 
 from . import state as st
-from alcorpora.verify.log import Action, C, ts
+from alcorpora.verify.log import Action, ts
 
 
 def _print_result(ctx, status: str, bench_elapsed: float, log_path: Path,

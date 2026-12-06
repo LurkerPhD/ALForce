@@ -13,13 +13,11 @@ from typing import TYPE_CHECKING, Any, List, Optional, cast
 from src.lexer.lexer import TokenKind, is_defined_operator
 from src.parser.production_cursor import ProductionCursor
 from src.ast_nodes import (
-    BinaryOp, UnaryOp, Literal, Identifier, ArrayRef, FunctionCall,
-    SubstringRef, ArrayConstructor, MemberAccess,
+    Literal, ArrayRef, FunctionCall,
     ASTNode, VariableInfo, TypeMember,
 )
 from src.parser.production_values import (
     SelectorProductionResult, SyntaxActualArgumentSequence, SyntaxNameSyntax,
-    SyntaxTokenValue,
 )
 
 if TYPE_CHECKING:

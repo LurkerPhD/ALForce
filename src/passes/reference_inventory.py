@@ -9,7 +9,6 @@ from src.hir.semantic_builder import (
     CollectedDeclArm,
     CollectedRefRecord,
     SemanticBuilder,
-    StageToken,
     is_assignment_shaped_data_stmt,
     source_array_subscripts,
     source_decl_dimensions,
@@ -713,7 +712,7 @@ def _collect_refs_recursive(
         for fld in node.fields:
             if skip_fmt_expr_nml and fld.items:
                 fmt_expr_v = source_single_field(node, "fmt_expr")
-                if any(isinstance(it, SourceChild) and it.node_id == fmt_expr_v.node_id for it in fld.items):  # type: ignore[attr-defined]
+                if isinstance(fmt_expr_v, SourceChild) and any(isinstance(it, SourceChild) and it.node_id == fmt_expr_v.node_id for it in fld.items):
                     continue
             for item in fld.items:
                 if isinstance(item, SourceChild):

@@ -10,7 +10,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 
 from src.cpp_ir.cpp_types import CppType
-from src.cpp_ir.emitter import emit_abi_func_name
 from src.cpp_ir.expressions import CppExpression, CppStaticCast
 from src.cpp_ir.nodes import CppFunction, CppLambda, CppParam, CppReturn, CppStatement
 from src.hir.bound_program import BoundProgram
@@ -62,7 +61,6 @@ def lower_bound_stmt_func_decl(
     from src.cpp_ir.emitter import emit_type
     from src.lowering.bound_expr import lower_bound_expr
     from src.lowering.bound_guards import guarded_parameter, guarded_statements
-    from src.type_mapping import f2c_len_type_name
 
     params: list[CppParam] = []
     names: dict[str, str] = {}
@@ -78,7 +76,6 @@ def lower_bound_stmt_func_decl(
         params.append(parameter)
     result = lower_bound_expr(program, plan.body_node_id, int_width, real_width, names,
                               optional_bindings=optional_bindings)
-    from src.hir.semantic_values import GuardID
     returns: list[tuple[GuardID, list[CppStatement]]] = []
     for case in plan.return_type.cases:
         result_type = type_expr_to_cpp(case.value, int_width, real_width, program=program)
@@ -259,7 +256,7 @@ def _actual_is_alloc_or_ptr(program: BoundProgram, binding: object, arg: object)
                 def _find_alloc_or_ptr(tid: TypeID) -> bool:
                     try:
                         ly = program.type_layout(tid)
-                    except Exception:
+                    except (KeyError, ValueError, TypeError, AttributeError):
                         return False
                     for mgv in ly.members:
                         mc = guarded_case_value_or_none(mgv)
@@ -327,7 +324,6 @@ def _slot_parts(
         IntegerLiteral,
         IntrinsicCategory,
         NodeID,
-        SpecificationCharacterLength,
     )
     from src.lowering.bound_expr import lower_bound_expr
     from src.type_mapping import f2c_len_type_name, fortran_descriptor_type_name, fstring_dyn_type_name, fstring_type_name
@@ -658,7 +654,7 @@ def _slot_parts(
         if not isinstance(expr, CppSubstringRef):
             raise ValueError("substring argument has no substring expression")
         from src.abi.call_lowering import substring_arg_parts
-        from src.abi.names import default_int_type_name, default_real_type_name
+        from src.abi.names import default_int_type_name
         from src.intrinsics import runtime_name
 
         def _is_pure_expr(e_p: CppExpression | None) -> bool:
@@ -731,6 +727,7 @@ def _slot_parts(
                 sub_base_name = slot + "_sub_base"
                 sub_lo_name = slot + "_sub_lo"
                 sub_hi_name = slot + "_sub_hi"
+                assert base_tid is not None
                 before.append(CppVarDecl(
                     name=sub_base_name,
                     type=CppNamedType(name="decltype(auto)"),
@@ -844,7 +841,7 @@ def _slot_parts(
                     def _find_ptr_member(tid_p: _TID_pa) -> bool:
                         try:
                             ly_p = program.type_layout(tid_p)
-                        except Exception:
+                        except (KeyError, ValueError, TypeError, AttributeError):
                             return False
                         for mgv_p in ly_p.members:
                             mc_p = _gcv_pa(mgv_p)
@@ -1865,7 +1862,7 @@ def _lower_subscript_tokens(
                     decl_nid = np.entity.declaration_node
                     try:
                         raw_n = source_scalar_str(program.node(decl_nid).syntax.source, "name").strip().lower()
-                    except Exception:
+                    except (KeyError, ValueError, TypeError, AttributeError):
                         raw_n = np.emitted_name.lower()
                     if raw_n == low or np.emitted_name.lower() == low:
                         return CppVariableRef(name=np.emitted_name, module_name=np.module_name)
@@ -2511,7 +2508,7 @@ def _call_parts(
                                 def _find_ppc_chain(tid_pc: _TID_pp) -> list[str] | None:
                                     try:
                                         ly_pc = program.type_layout(tid_pc)
-                                    except Exception:
+                                    except (KeyError, ValueError, TypeError, AttributeError):
                                         return None
                                     for mgv_pc in ly_pc.members:
                                         mc_pc = _gcv_pp(mgv_pc, domain, arena)
@@ -2801,10 +2798,8 @@ def _lower_elemental_loop_call(
         CppVariableRef,
     )
     from src.cpp_ir.nodes import CppExprStmt, CppFor, CppVarDecl
-    from src.hir.guards import Proof
     from src.hir.semantic_plans import (
         AbsentActual,
-        ArgumentPlan,
         BoundProcedureTarget,
         CallPlan,
         CallVariant,
@@ -2844,7 +2839,6 @@ def _lower_elemental_loop_call(
     assert isinstance(plan, CallPlan) and isinstance(variant, CallVariant)
     assert isinstance(domain, GuardID)
     from src.cpp_ir.emitter import emit_type
-    from src.lowering.bound_guards import guarded_case_value, guarded_statements
 
     target_is_bind_c = False
     target_proc_plan: ProcedurePlan | None = None
@@ -3524,13 +3518,11 @@ def lower_bound_call_stmt(
     real_width: int,
     state: object,
 ) -> list[CppStatement]:
-    from src.abi.names import default_int_type_name, default_real_type_name
+    from src.abi.names import default_int_type_name
     from src.cpp_ir.cpp_types import CppFundamentalType
     from src.cpp_ir.expressions import CppBinaryOp, CppLiteral, CppVariableRef
     from src.cpp_ir.nodes import CppCase, CppCompound, CppExprStmt, CppGoto, CppIf, CppSwitch, CppVarDecl
     from src.hir.semantic_plans import AlternateReturnContinuation, CallPlan, ResultKind, ResultProtocol
-    from src.hir.semantic_values import GuardID
-    from src.cpp_ir.emitter import emit_type
     from src.lowering.bound_guards import guarded_statements
     from src.lowering.bound_stmt import BoundLoweringState
     assert isinstance(plan, CallPlan) and isinstance(state, BoundLoweringState)
@@ -3642,7 +3634,7 @@ def lower_bound_user_func_call(
 ) -> CppExpression:
     from src.abi.names import char_value_fn_name
     from src.cpp_ir.cpp_types import CppFundamentalType, CppNamedType
-    from src.cpp_ir.expressions import (CppBinaryOp, CppF2CAbiCall, CppF2CArg, CppFunctionCall, CppIifeExpr,
+    from src.cpp_ir.expressions import (CppF2CAbiCall, CppF2CArg, CppFunctionCall, CppIifeExpr,
                                         CppInitializerList, CppLiteral, CppMethodCall, CppPtrDeref, CppStaticCast,
                                         CppStringLiteral, CppTemplateInstantiation, CppVariableRef)
     from src.cpp_ir.nodes import CppExprStmt, CppVarDecl
@@ -5177,7 +5169,7 @@ def _external_contract_fwd_function(
     real_width: int,
 ) -> CppFunction | None:
     from src.abi.calling import hidden_len_param_name, hidden_present_param_name
-    from src.abi.names import default_int_type_name, default_real_type_name
+    from src.abi.names import default_int_type_name
     from src.cpp_ir.cpp_types import CppFundamentalType, CppNamedType
     from src.hir.semantic_plans import (AlternateReturnContinuation, CallPlan, CallVariant, ExternalContract,
                                         FallbackSlotBudget, LinkageKind, NoKnownProcedure, NoTypeExpr, PassingKind,

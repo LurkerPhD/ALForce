@@ -65,7 +65,7 @@ using f2c_i1      = int8_t;      // INTEGER*1 / BYTE (always 1 byte)
 using f2c_i2      = int16_t;     // INTEGER*2
 using f2c_i4      = int32_t;     // INTEGER*4 / INTEGER (default kind, -i4)
 using f2c_i8      = int64_t;     // INTEGER*8 / INTEGER (-i8)
-using f2c_i16     = __int128;    // INTEGER*16 (GNU extension; gfortran-only)
+__extension__ using f2c_i16 = __int128; // INTEGER*16 (GNU extension; gfortran-only)
 
 using f2c_r4      = float;       // REAL*4 / REAL (default kind, -r4)
 using f2c_r8      = double;      // REAL*8 / REAL (-r8), DOUBLE PRECISION
@@ -288,7 +288,7 @@ template<typename T> struct is_f2c_logical : std::false_type {};
 template<> struct is_f2c_logical<f2c_l4> : std::true_type {};
 template<> struct is_f2c_logical<f2c_l8> : std::true_type {};
 
-using f2c_l16     = __int128;    // LOGICAL*16 (GNU extension; gfortran-only)
+__extension__ using f2c_l16 = __int128; // LOGICAL*16 (GNU extension; gfortran-only)
 
 struct f2c_c32;
 

@@ -1,8 +1,7 @@
 """Test: PassResult diagnostics wiring and PassPipeline aggregation."""
-import os
 import pathlib
 from src.passes.infrastructure import PassContext, PassPipeline, Pass, PassResult
-from src.diagnostics import DiagnosticCollector, SourceLocation, DiagnosticSeverity
+from src.diagnostics import DiagnosticCollector, DiagnosticSeverity
 
 
 def _count(dc, sev):

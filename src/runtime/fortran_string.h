@@ -967,6 +967,8 @@ public:
     // 7.4.4.2): a DEFERRED one is the target's, and there is no target, so
     // it is 0; a DECLARED one is the declaration's and no association —
     // absent included — can change it.
+    fstring_view(const fstring_view&) = default;
+    fstring_view(fstring_view&&) = default;
     fstring_view(null_ptr_t) : data_(nullptr), len_(0) {}
     fstring_view& operator=(null_ptr_t) {
         data_ = nullptr;
@@ -1830,6 +1832,9 @@ public:
     // below would hand the whole container to ``fstring_view``'s scalar
     // assignment, which has no such operand (measured:
     // ``x = foostring(:)(5:4+len(x))`` in gap_dg_actual_array_substr_2).
+    fstrs_view(const fstrs_view&) = default;
+    fstrs_view(fstrs_view&&) = default;
+
     template<typename X,
              std::enable_if_t<_has_to_arr<std::decay_t<X>>::value, int> = 0>
     fstrs_view& operator=(const X& x) {

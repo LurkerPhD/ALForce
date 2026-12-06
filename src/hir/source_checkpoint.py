@@ -10,7 +10,6 @@ from typing import Any, Union, get_args, get_origin, get_type_hints
 
 from src.hir import semantic_values as identities
 from src.hir import source_model as source
-from src.hir.source_epochs import SourceMacroEnvironmentIndex
 
 
 _RECORD_NAMES = (

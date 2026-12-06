@@ -24,11 +24,9 @@ from src.type_mapping import (
 from src.ast_nodes import FortranType, ArrayType
 from src.pipeline_utils import PipelineError
 from src.cpp_ir.cpp_types import (
-    CppFundamentalType,
     CppStringType,
     CppArrayType,
     CppNamedType,
-    CppPointerType,
 )
 
 

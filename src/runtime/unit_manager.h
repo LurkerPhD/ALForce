@@ -1577,11 +1577,9 @@ public:
             uint32_t litpack[2] = {1, 0};  // terminator
             alignas(8) int64_t params[8] = {0};
             alignas(8) int64_t zone[2] = {0, 0};
-            int lit_len = 1;
             if (del_status && *del_status) {
                 litpack[0] = 0xc0438;  // status
                 litpack[1] = 1;        // terminator
-                lit_len = 2;
                 zone[0] = (int64_t)strlen(del_status);
                 zone[1] = (int64_t)(intptr_t)del_status;
             }
@@ -1708,6 +1706,7 @@ public:
     // error into a no-op on a freshly created empty file.  Only a transfer
     // makes the connection, which is exactly what the standard says.
     FILE* get_transfer_fp(int unit, bool for_read = false) {
+        (void)for_read;
         std::lock_guard<std::recursive_mutex> _lk(mu_);
         // The DEFINED-I/O internal unit has no connection in this registry:
         // its stream belongs to the active thread-local frame (see the

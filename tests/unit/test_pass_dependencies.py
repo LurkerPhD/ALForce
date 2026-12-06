@@ -11,7 +11,7 @@ import ast
 import pathlib
 
 from src.passes.infrastructure import (
-    Pass, PassContext, PassPipeline, PassResult, PassDependencyError,
+    Pass, PassContext, PassPipeline, PassResult,
 )
 
 

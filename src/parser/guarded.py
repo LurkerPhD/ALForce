@@ -11,8 +11,7 @@ from src.hir.semantic_values import GuardID, NodeID, OriginID, SourceID
 from src.hir.source_model import (
     ArmID, GuardDomainSnapshot, MacroExpansionArmID, NoSourceDiagnostic,
     NoSourceValue, SourceAlternativeID, SourceChoice, SourceDummyArgument,
-    SourceFieldValueAlternative, SourceFieldValueChoice, SourceForm,
-    SourceMappingEntry, SourceMappingValue, SourceScalarValue, SourceSequenceValue,
+    SourceFieldValueAlternative, SourceFieldValueChoice, SourceMappingEntry, SourceMappingValue, SourceScalarValue, SourceSequenceValue,
     SourceSyntaxDiagnostic, SourceSyntaxValue,
     SourceToken, SourceTokenDAG,
     source_dummy_argument_path, source_field_value_choice_path,
@@ -20,8 +19,8 @@ from src.hir.source_model import (
 from src.lexer.lexer import FortranLexer, Token, TokenKind
 from src.parser.parser import FortranParser, ParseError
 from src.parser.production_cursor import (
-    BranchCursor, CanonicalLexicalToken, CanonicalTokenChoice,
-    ProductionCursor, ReadToken, SourceArmPathEntry,
+    BranchCursor, CanonicalTokenChoice,
+    ProductionCursor, SourceArmPathEntry,
 )
 from src.parser.production_machine import (
     ActivationAnchor, FrameTable, MachineScopeRef, MachineStackTable,
@@ -34,7 +33,7 @@ from src.parser.source_cursor_adapter import _adapt_fragment
 from src.parser._expr_mixin import (
     NativeExpressionListSlot, NativeExpressionSlot, NativeTypeSelectorSlot,
 )
-from src.parser.production_values import ExpressionProductionResult, SyntaxChoice
+from src.parser.production_values import ExpressionProductionResult
 
 
 @dataclass(frozen=True, slots=True)

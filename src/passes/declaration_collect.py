@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
-from dataclasses import replace
 import re
 from typing import Any
 
@@ -2284,10 +2283,11 @@ class DeclarationCollectPass(Pass):
                         (
                             vi,
                             source_scalar_str(builder.source_node(vi.node_id), "name").strip()
-                            if isinstance(vi, SourceChild) and builder.has_source_node(vi.node_id)
+                            if builder.has_source_node(vi.node_id)
                             else "",
                         )
                         for vi in var_items
+                        if isinstance(vi, SourceChild)
                     ]
 
                 for pos, (var_item, merged_raw_name) in enumerate(merged_items):

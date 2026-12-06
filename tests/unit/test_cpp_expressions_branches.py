@@ -6,13 +6,12 @@ did not touch: f2c_arg width-widening edge cases, binary-op child fallback,
 substring/write slice variants, and nil-child renders.
 """
 
-import pytest
 
 from src.cpp_ir.expressions import (
     CppF2CArg, CppLiteral, CppUnaryOp, CppBinaryOp, CppParenExpr,
     CppVariableRef, CppSubstringRef, CppSubstringWrite, CppSliceRef,
     CppSliceRange, CppRowRef, CppColRef, CppReinterpretCast, CppFortranArrayRef,
-    CppF2CCommonBind, CppStringLen, FLAT, OP_CALL,
+    CppF2CCommonBind, CppStringLen, FLAT,
 )
 from src.cpp_ir.cpp_types import CppArrayType, CppStringType
 from src.type_mapping import local_array_is_farrs, module_array_is_farrs

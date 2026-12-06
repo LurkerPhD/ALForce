@@ -13,7 +13,7 @@ from typing import Any, List, Optional, Set
 from src.cpp_ir.nodes import (
     CppTranslationUnit, CppCompound, CppParam, CppPreprocessorChoice, CppVarDecl,
     CppFor, CppForallStmt, CppIf, CppGoto, CppLabel, CppLambda, CppSwitch,
-    CppStatement, CppWhereStmt, CppWhile, cpp_function_leaves,
+    CppWhereStmt, CppWhile, cpp_function_leaves,
 )
 from src.diagnostics import Diagnostic, SourceLocation
 

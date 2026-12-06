@@ -624,6 +624,8 @@ inline f2c_l4 operator!=(f2c_c8 a, f2c_r4 s) { return f2c_l4(a.r != static_cast<
 // making operator==(f2c_c8, double) ambiguous without this overload.
 inline f2c_l4 operator==(f2c_c8 a, double s) { return f2c_l4(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? F2C_LOGICAL_TRUE_4 : 0); }
 inline f2c_l4 operator!=(f2c_c8 a, double s) { return f2c_l4(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator==(f2c_c16 a, f2c_r4 s) { return f2c_l4(a.r == static_cast<f2c_r8>(s) && a.i == f2c_r8{0} ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator!=(f2c_c16 a, f2c_r4 s) { return f2c_l4(a.r != static_cast<f2c_r8>(s) || a.i != f2c_r8{0} ? F2C_LOGICAL_TRUE_4 : 0); }
 inline f2c_l4 operator==(f2c_c16 a, f2c_r8 s) { return f2c_l4(a.r == s && a.i == f2c_r8{0} ? F2C_LOGICAL_TRUE_4 : 0); }
 inline f2c_l4 operator!=(f2c_c16 a, f2c_r8 s) { return f2c_l4(a.r != s || a.i != f2c_r8{0} ? F2C_LOGICAL_TRUE_4 : 0); }
 inline f2c_l4 operator==(f2c_c8 a, int s) { return f2c_l4(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? F2C_LOGICAL_TRUE_4 : 0); }

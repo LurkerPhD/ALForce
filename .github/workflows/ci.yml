@@ -115,11 +115,19 @@ jobs:
           submodules: recursive
       - name: Install g++ and clang++
         run: sudo apt-get update && sudo apt-get install -y g++ clang
-      - name: Syntax-check runtime/common.h
+      - name: Syntax-check runtime/common.h and tests/runtime/*.cpp (-Werror)
         run: |
           for cc in g++ clang++; do
             for abi in F2C_ABI_GFORTRAN F2C_ABI_IFORT; do
               echo "Checking $cc with -D$abi"
-              echo '#include "runtime/common.h"' | "$cc" -std=c++17 -fsyntax-only -I src -I src/runtime "-D$abi" -x c++ -
+              echo '#include "runtime/common.h"' | "$cc" -std=c++17 -Wall -Wextra -Wpedantic -Werror -fsyntax-only -I src -I src/runtime "-D$abi" -x c++ -
+            done
+            for rt_cpp in tests/runtime/*.cpp; do
+              rt_defs="-DF2C_COMPILER_GFORTRAN -DF2C_FC_GFORTRAN"
+              case "$rt_cpp" in
+                *ifort*) ;;
+                *) rt_defs="$rt_defs -DF2C_ABI_GFORTRAN" ;;
+              esac
+              "$cc" -std=c++17 -Wall -Wextra -Wpedantic -Werror -fsyntax-only -I src $rt_defs "$rt_cpp"
             done
           done

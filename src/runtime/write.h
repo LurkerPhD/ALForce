@@ -2437,7 +2437,8 @@ inline std::string fortran_g_marker_field(int w, const T& val) {
         s.assign(1, val);
     } else if constexpr (std::is_same_v<std::decay_t<T>, const char*> ||
                          std::is_same_v<std::decay_t<T>, char*>) {
-        if (val) s = val;
+        const char* _cstr = val;
+        if (_cstr) s = _cstr;
     } else if constexpr (std::is_same_v<std::decay_t<T>, std::string>) {
         s = val;
     } else if constexpr (is_fstring<std::decay_t<T>>::value ||

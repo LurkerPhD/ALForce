@@ -132,6 +132,40 @@ if [ -n "$src_changed" ]; then
     rm -rf "$index_tmpdir"
 fi
 
+# ── C++ runtime zero-warning gate (only when src/runtime/ or tests/runtime/ changed) ──
+if echo "$staged" | grep -qE '^(src/runtime/|tests/runtime/)'; then
+    echo "[pre-commit] C++ runtime changed — checking -Wall -Wextra -Wpedantic -Werror..."
+    rt_cpp_staged=$(echo "$staged" | grep -E '^tests/runtime/.*\.cpp$' || true)
+    for cc in g++ clang++; do
+        if ! command -v "$cc" >/dev/null 2>&1; then
+            continue
+        fi
+        for abi in F2C_ABI_GFORTRAN F2C_ABI_IFORT; do
+            if ! echo '#include "runtime/common.h"' | "$cc" -std=c++17 -Wall -Wextra -Wpedantic -Werror -fsyntax-only -I src -I src/runtime "-D$abi" -x c++ -; then
+                echo "[pre-commit] FAILED: C++ runtime headers must compile with zero warnings ($cc -D$abi)."
+                echo "[pre-commit] (override with: git commit --no-verify)"
+                exit 1
+            fi
+        done
+        for rt_cpp in $rt_cpp_staged; do
+            if [ ! -f "$rt_cpp" ]; then
+                continue
+            fi
+            rt_defs="-DF2C_COMPILER_GFORTRAN -DF2C_FC_GFORTRAN"
+            case "$rt_cpp" in
+                *ifort*) ;;
+                *) rt_defs="$rt_defs -DF2C_ABI_GFORTRAN" ;;
+            esac
+            if ! "$cc" -std=c++17 -Wall -Wextra -Wpedantic -Werror -fsyntax-only -I src $rt_defs "$rt_cpp"; then
+                echo "[pre-commit] FAILED: $rt_cpp must compile with zero warnings ($cc)."
+                echo "[pre-commit] (override with: git commit --no-verify)"
+                exit 1
+            fi
+        done
+    done
+    echo "[pre-commit] C++ runtime -Werror gate OK."
+fi
+
 # ── scripts_v2 test suite (only when scripts_v2/ changed) ──
 if echo "$staged" | grep -q '^scripts_v2/'; then
     # One collection, not two.  This used to run test_flow_e2e.py on its own

@@ -647,6 +647,7 @@ function(flow_add_runtime NAME SRC)
     target_include_directories(f2c_${NAME}_cpp PRIVATE ${PROJ}/src)
     target_link_libraries(f2c_${NAME}_cpp PRIVATE m ${F2C_BLAS_LINK_FLAGS})
     target_compile_definitions(f2c_${NAME}_cpp PRIVATE ${F2C_BLAS_DEFS})
+    target_compile_options(f2c_${NAME}_cpp PRIVATE -Wall -Wextra -Wpedantic -Werror)
     add_custom_command(
         OUTPUT ${G}/verdict.txt
         COMMAND ${Python3_EXECUTABLE} ${HELPERS}/make_verdict.py

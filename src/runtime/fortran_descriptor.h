@@ -299,10 +299,10 @@ struct fortran_array {
     using _value_elem_t = std::conditional_t<_is_char_marker, fstring_dyn, T>;
 #ifdef F2C_ABI_IFORT
     // ── Intel ifort/ifx descriptor ──────────────────────────────
-    void*      base_addr;
-    size_t     elem_len;
-    ptrdiff_t  _reserved0;
-    ptrdiff_t  _flags;
+    void*      base_addr = nullptr;
+    size_t     elem_len = 0;
+    ptrdiff_t  _reserved0 = 0;
+    ptrdiff_t  _flags = 0;
     // The rank field STATES the template parameter for a fixed-rank form,
     // and it must do so from CONSTRUCTION: a caller's own descriptor for
     // ``allocatable :: a(:)`` is value-initialized at its declaration, long
@@ -313,21 +313,21 @@ struct fortran_array {
     // Rank is a property of the DECLARATION (F2018 8.5.8.5), so it is not
     // allocation state and DEALLOCATE does not clear it either.
     ptrdiff_t  _rank = Rank;
-    ptrdiff_t  _type;
-    struct dim_t { ptrdiff_t extent, stride_bytes, lower_bound; } dim[Rank > 0 ? Rank : 1];
+    ptrdiff_t  _type = 0;
+    struct dim_t { ptrdiff_t extent = 0, stride_bytes = 0, lower_bound = 0; } dim[Rank > 0 ? Rank : 1];
 #else
     // ── gfortran descriptor ─────────────────────────────────────
-    void*      data;
-    ptrdiff_t  offset;
+    void*      data = nullptr;
+    ptrdiff_t  offset = 0;
     struct dtype_t {
-        size_t elem_len;
-        int version;
+        size_t elem_len = 0;
+        int version = 0;
         signed char rank = static_cast<signed char>(Rank);  // see _rank above
-        signed char type;
-        signed short attribute;
+        signed char type = 0;
+        signed short attribute = 0;
     } dtype;
-    ptrdiff_t  span;
-    struct dim_t { ptrdiff_t stride, lbound, ubound; } dim[Rank > 0 ? Rank : 1];
+    ptrdiff_t  span = 0;
+    struct dim_t { ptrdiff_t stride = 0, lbound = 0, ubound = 0; } dim[Rank > 0 ? Rank : 1];
 #endif
 
     // ── The dim entries as a base pointer ────────────────────────

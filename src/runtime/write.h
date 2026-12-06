@@ -2277,14 +2277,6 @@ template<typename U, int N> struct is_common_arr<f2c::arr<U, N>> : std::true_typ
 // own copy, which is a redefinition whenever both are visible in one
 // translation unit (common.h includes this one).
 
-namespace detail {
-// Unwrap common_ref<T> to T, otherwise identity.
-template<typename T, bool = is_common_ref<T>::value>
-struct unwrap_common_ref { using type = T; };
-template<typename T>
-struct unwrap_common_ref<T, true> { using type = typename T::value_type; };
-} // namespace detail
-
 // ── Trait: detect fstring<N> types ──────────────────────────
 template<typename T> struct is_fstring : std::false_type {};
 template<size_t N> struct is_fstring<fstring<N>> : std::true_type {};

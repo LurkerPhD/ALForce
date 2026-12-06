@@ -1615,7 +1615,7 @@ def lower_bound_internal_lambdas(
                 if isinstance(rec, PlanID):
                     try:
                         op = program.operation(rec)
-                    except Exception:
+                    except (KeyError, ValueError, TypeError, AttributeError):
                         op = None
                     if isinstance(op, CallPlan):
                         for vcase in op.variant.cases:

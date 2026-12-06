@@ -12,6 +12,7 @@ BUILD_FAIL/NOT_FOUND → non-zero.
 import hashlib
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -455,10 +456,10 @@ def load_blacklist() -> dict[str, set[str]]:
 def intel_env() -> dict:
     """Environment with Intel oneAPI loaded (ifort runtime), if available."""
     env = {**os.environ}
-    ivar = '/opt/intel/oneapi/setvars.sh'
+    ivar = os.environ.get('ONEAPI_SETVARS', '/opt/intel/oneapi/setvars.sh')
     if os.path.isfile(ivar):
-        out = subprocess.run(f"bash -c 'source {ivar} 2>/dev/null && env'",
-                             shell=True, capture_output=True, text=True)
+        out = subprocess.run(['bash', '-c', f'source {shlex.quote(ivar)} 2>/dev/null && env'],
+                             capture_output=True, text=True)
         for line in out.stdout.splitlines():
             if '=' in line:
                 k, v = line.split('=', 1)

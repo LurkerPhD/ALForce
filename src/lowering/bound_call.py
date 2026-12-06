@@ -256,7 +256,7 @@ def _actual_is_alloc_or_ptr(program: BoundProgram, binding: object, arg: object)
                 def _find_alloc_or_ptr(tid: TypeID) -> bool:
                     try:
                         ly = program.type_layout(tid)
-                    except Exception:
+                    except (KeyError, ValueError, TypeError, AttributeError):
                         return False
                     for mgv in ly.members:
                         mc = guarded_case_value_or_none(mgv)
@@ -840,7 +840,7 @@ def _slot_parts(
                     def _find_ptr_member(tid_p: _TID_pa) -> bool:
                         try:
                             ly_p = program.type_layout(tid_p)
-                        except Exception:
+                        except (KeyError, ValueError, TypeError, AttributeError):
                             return False
                         for mgv_p in ly_p.members:
                             mc_p = _gcv_pa(mgv_p)
@@ -1861,7 +1861,7 @@ def _lower_subscript_tokens(
                     decl_nid = np.entity.declaration_node
                     try:
                         raw_n = source_scalar_str(program.node(decl_nid).syntax.source, "name").strip().lower()
-                    except Exception:
+                    except (KeyError, ValueError, TypeError, AttributeError):
                         raw_n = np.emitted_name.lower()
                     if raw_n == low or np.emitted_name.lower() == low:
                         return CppVariableRef(name=np.emitted_name, module_name=np.module_name)
@@ -2507,7 +2507,7 @@ def _call_parts(
                                 def _find_ppc_chain(tid_pc: _TID_pp) -> list[str] | None:
                                     try:
                                         ly_pc = program.type_layout(tid_pc)
-                                    except Exception:
+                                    except (KeyError, ValueError, TypeError, AttributeError):
                                         return None
                                     for mgv_pc in ly_pc.members:
                                         mc_pc = _gcv_pp(mgv_pc, domain, arena)

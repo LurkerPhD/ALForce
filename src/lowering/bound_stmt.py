@@ -4406,7 +4406,7 @@ def _member_component_entity(
     def _walk(tid: TypeID) -> EntityID | None:
         try:
             ly = program.type_layout(tid)
-        except Exception:
+        except (KeyError, ValueError, TypeError, AttributeError):
             return None
         for mgv in ly.members:
             mc = guarded_case_value_or_none(mgv, guard)

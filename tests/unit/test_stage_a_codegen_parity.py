@@ -86,7 +86,7 @@ end subroutine s
         real_width=8,
     )
     assert ok, errs
-    assert "std::array<int, 2>{6, n}" in cpp
+    assert "auto b = f2c::view<f2c_r8>(_p_b, 6, n);" in cpp
     assert "f2c::cmplx_float(rw(1), zi)" in cpp
 
 

@@ -1,7 +1,7 @@
 ! CODEGEN_CHECK
 ! CHECK: HAS f2c::ext<6, 48, 4, 1, 1, 1>
 ! CHECK: HAS b(1, col, point)
-! CHECK: HAS f2c::array<f2c_r8, 2> b(static_cast<f2c_r8*>(_p_b), std::array<int, 2>{6, n});
+! CHECK: HAS auto b = f2c::view<f2c_r8>(_p_b, 6, n);
 ! CHECK: HAS b(i, j)
 ! CHECK: HAS f2c::ext<6, 8, 1, 1>
 ! CHECK: HAS da(i, j)

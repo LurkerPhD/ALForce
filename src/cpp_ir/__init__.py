@@ -61,6 +61,9 @@ from src.cpp_ir.expressions import (
     CppAsLogical,
     CppCommaExpr,
     CppFunctionPtrCall,
+    CppIndirectCall,
+    CppConstCast,
+    CppSubscript,
     CppTemplateInstantiation,
 )
 
@@ -116,6 +119,9 @@ __all__ = [
     "CppAsLogical",
     "CppCommaExpr",
     "CppFunctionPtrCall",
+    "CppIndirectCall",
+    "CppConstCast",
+    "CppSubscript",
     "CppTemplateInstantiation",
     "CppEmitter",
 ]

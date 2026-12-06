@@ -1,3 +1,33 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "alforce"
+version = "0.1.0"
+description = "Fortran to C++17 transpiler with bidirectional ABI compatibility"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12"
+dependencies = ["PyYAML>=6.0"]
+
+[project.scripts]
+alforce = "src.pipeline:cli_main"
+
+[project.optional-dependencies]
+test = ["pytest>=9.0"]
+dev = [
+    "pytest>=9.0",
+    "ruff>=0.16",
+    "mypy>=2.4",
+    "vulture>=2.16",
+    "bandit>=1.9",
+    "import-linter>=2.15",
+]
+
+[tool.setuptools.packages.find]
+include = ["src*"]
+
 [tool.ruff]
 target-version = "py312"
 line-length = 100
@@ -13,6 +43,7 @@ extend-exclude = [
 # I (isort) and UP (pyupgrade) are intentionally NOT enabled — the codebase
 # predates them and enabling them would produce thousands of mechanical
 # edits unrelated to correctness.
+[tool.ruff.lint]
 select = [
     "E4", "E7", "E9",   # pycodestyle: line length / statement-level
     "F",                # pyflakes: undefined names, unused imports, etc.

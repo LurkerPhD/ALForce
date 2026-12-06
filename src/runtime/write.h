@@ -4570,8 +4570,8 @@ struct write_builder {
             // the packed "(r,i)" text — NOT a right-justified field.  ifort's
             // own output for this case (measured, i8_ifort golden of
             // complex_called) is
-            //   print *, "主程序中初始复数: ", test
-            //   → " 主程序中初始复数:  (2.00000000000000,3.00000000000000)"
+            //   print *, "Initial complex in main: ", test
+            //   -> " Initial complex in main:  (2.00000000000000,3.00000000000000)"
             // i.e. the item's leading run is ONE space, whatever the
             // components' fields are.
             //

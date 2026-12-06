@@ -46,7 +46,7 @@ class Tuning:
     @classmethod
     def load(cls) -> 'Tuning':
         try:
-            root_cfg = json.loads((PROJECT_ROOT / 'config.json').read_text())
+            root_cfg = json.loads(root_config_path().read_text())
         except (OSError, json.JSONDecodeError):
             return cls()
         t = cls()
@@ -65,6 +65,33 @@ class Tuning:
             if isinstance(v, int) and not isinstance(v, bool) and v > 0:
                 setattr(t, attr, v)
         return t
+
+
+def root_config_path(root: Path = PROJECT_ROOT) -> Path:
+    """Locate ``config.json`` at *root* or ``<root>/configs/config.json``."""
+    direct = root / 'config.json'
+    if direct.is_file():
+        return direct
+    return root / 'configs' / 'config.json'
+
+
+def resolve_corpus_config_path(config_arg: str | Path, root: Path = PROJECT_ROOT) -> Path:
+    """Resolve a corpus config path (explicit path, cwd, or ``<root>/configs/``)."""
+    p = Path(config_arg)
+    if p.exists() or p.is_absolute():
+        return p
+    in_configs = root / 'configs' / p
+    if in_configs.exists():
+        return in_configs
+    return p
+
+
+def _config_base_dir(config_path: Path) -> Path:
+    """Base directory for relative paths in *config_path* (handles ``configs/``)."""
+    parent = config_path.resolve().parent
+    if parent == PROJECT_ROOT / 'configs':
+        return PROJECT_ROOT
+    return parent
 
 
 # ── Config loading ────────────────────────────────────────────
@@ -92,7 +119,7 @@ def load_config(config_path: Path, *,
         log.action(f"config {config_path} is not valid JSON: {e}",
                    action=Action.ERROR)
         sys.exit(1)
-    cfg['_config_dir'] = config_path.resolve().parent
+    cfg['_config_dir'] = _config_base_dir(config_path)
 
     if 'target_dir' in cfg:
         cfg['target_dir'] = Path(cfg['target_dir']).resolve()
@@ -188,15 +215,24 @@ def discover_configs(root: Path | None = None) -> list[dict]:
     validator.
     """
     base = root or PROJECT_ROOT
+    candidates: list[Path] = []
+    seen_names: set[str] = set()
+    for scan_dir in (base, base / 'configs'):
+        if not scan_dir.is_dir():
+            continue
+        for p in sorted(scan_dir.glob('f2c_*.json')):
+            if p.name not in seen_names:
+                seen_names.add(p.name)
+                candidates.append(p)
     out = []
-    for path in sorted(base.glob('f2c_*.json')):
+    for path in sorted(candidates, key=lambda p: p.name):
         try:
             cfg = json.loads(path.read_text())
         except (OSError, json.JSONDecodeError):
             continue
         if not isinstance(cfg, dict) or 'tree_root' not in cfg:
             continue
-        cdir = path.resolve().parent
+        cdir = _config_base_dir(path)
         tree_root = Path(cfg['tree_root'])
         proto = cfg.get('protocol')
         out.append({

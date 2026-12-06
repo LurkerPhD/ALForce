@@ -1,6 +1,5 @@
-# alforce — Claude Code 项目指令
+# alforce — Claude Code Project Instructions
 
-本文件是 Claude Code 的入口。项目自身的规则在 `AGENTS.md`,此处导入,
-不再复述:
+This file is the entry point for Claude Code. Repository rules live in `AGENTS.md` and are imported here without duplication:
 
 @AGENTS.md

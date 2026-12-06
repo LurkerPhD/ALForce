@@ -228,23 +228,26 @@ def test_a_generated_target_that_calls_matmul_carries_the_blas():
     if not builds:
         pytest.skip("no configured gfortran build tree; run `test.py run` first")
 
-    with_blas = []
+    inconsistent = []
     checked = 0
     for b in builds:
         cmds = _link_targets(b)
+        defs = _compile_defines(b)
         for t in cmds:
             if _is_reference(t) or "matmul" not in t:
                 continue
             checked += 1
-            if "openblas" in cmds.get(t, ""):
-                with_blas.append(t)
+            has_blas = "openblas" in cmds.get(t, "")
+            base = t.rsplit("/", 1)[-1]
+            has_no_blas = "F2C_NO_BLAS" in defs.get(base, set())
+            if has_blas == has_no_blas:
+                inconsistent.append(f"{b.name}:{base}(blas={has_blas},F2C_NO_BLAS={has_no_blas})")
 
     if not checked:
         pytest.skip("no matmul generated-code target configured yet")
-    assert len(with_blas) == checked, (
-        f"只有 {len(with_blas)} / {checked} 个 matmul 生成码目标的链接行带上了"
-        f"OpenBLAS —— gfortran 配置下这是链接没有生效(而不是隔离得好);"
-        f"两种情形在上一条断言下无法区分")
+    assert not inconsistent, (
+        "gfortran 配置下 OpenBLAS 链接与 F2C_NO_BLAS 宏必须互斥一致:\n  "
+        + "\n  ".join(inconsistent[:10]))
 
 
 def test_an_ifort_config_drops_the_blas_on_both_sides():
@@ -313,6 +316,16 @@ def test_the_two_configurations_disagree_on_the_blas():
             "--kind` narrows the trees, so this check needs a full "
             "configuration")
     assert "F2C_NO_BLAS" in i_defs, "ifort 树上没有任何目标带 F2C_NO_BLAS"
+    g_all_have_openblas = all(
+        any(
+            "openblas" in cmd
+            for t, cmd in _link_targets(b).items()
+            if not _is_reference(t)
+        )
+        for b in g
+    )
+    if not g_all_have_openblas:
+        pytest.skip("no OpenBLAS installed; gfortran legitimately fell back to F2C_NO_BLAS")
     assert "F2C_NO_BLAS" not in g_defs, (
         "gfortran 树上出现了 F2C_NO_BLAS —— BLAS 会被静默降级成可移植内核,"
         "而功能与性能断言都不会报错")

@@ -14,7 +14,7 @@ from git_utils import git_config_user_name, git_head, git_commit
 
 from . import report as report_mod
 from . import todo_v2
-from .config import PROJECT_ROOT
+from .config import PROJECT_ROOT, root_config_path
 from .gitguard import git_status_all
 from alcorpora.verify import log
 from alcorpora.verify.log import Action
@@ -23,7 +23,7 @@ from alcorpora.verify.log import Action
 # ── Task book template (fixed; the agent follows it step by step) ──
 def _load_prompt(key: str, root: Path) -> list[str]:
     """Load a prompt template from config.json (user-owned)."""
-    cfg = json.loads((root / 'config.json').read_text(encoding='utf-8'))
+    cfg = json.loads(root_config_path(root).read_text(encoding='utf-8'))
     lines = cfg['prompt'][key]
     return lines if isinstance(lines, list) else [lines]
 

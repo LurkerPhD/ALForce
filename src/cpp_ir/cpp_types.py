@@ -618,7 +618,7 @@ class CppTemplateType(CppType):
     exists because a consumer that needs to follow a member chain
     (``error%stat`` through a descriptor's pointee, ``ep(1)%elem_val``
     through an array member) must not recover the element by parsing the
-    rendered text (铁律 6c/6d — no judgment on ``.render()``/``name`` output).
+    rendered text (Invariant 6c/6d — no judgment on ``.render()``/``name`` output).
     ``None`` means the element is not modelled here, and every consumer
     treats that as "unknown" rather than guessing.
     """

@@ -15,7 +15,7 @@ the test's guard, not a defect of the transpiler.
 This directory is the **reference** half of a split. The other half — cases
 whose only directive is a plain `dg-do run` and which therefore assert
 behaviour unconditionally — is the **golden** half, staged outside the repo at
-`/home/lurker/dg_golden/golden/`.
+`<dg_golden>/golden/`.
 
 ## 2. Why each file is here
 
@@ -90,8 +90,8 @@ verification run only warns.
 | upstream | `https://github.com/gcc-mirror/gcc` |
 | branch | `releases/gcc-15` |
 | path | `gcc/testsuite/gfortran.dg` |
-| local clone | `/home/lurker/.claude/jobs/c7c0bdd2/tmp/gcc15_dg` (sparse checkout of that path) |
-| staged subset | `/home/lurker/dg_golden/files/` (2078 files, md5-verified against the clone) |
+| local clone | `<tmp>/gcc15_dg` (sparse checkout of that path) |
+| staged subset | `<dg_golden>/files/` (2078 files, md5-verified against the clone) |
 | this directory | the 102 of those 2078 that declare a guard, copied byte-identically |
 
 Files are copied with their upstream names unchanged and their contents

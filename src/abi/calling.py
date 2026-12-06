@@ -230,7 +230,7 @@ def is_hidden_len_param(p: CppParam) -> bool:
 
     The generated slot is named ``_f2c_len_<name>`` (this module owns the
     convention — see the module docstring).  Consumers must call this
-    helper instead of prefix-matching the name (铁律 6d): the spelling is a
+    helper instead of prefix-matching the name (Invariant 6d): the spelling is a
     single authority here, not re-encoded at every ENTRY/unit-hir site.
     """
     return bool(getattr(p, "name", "").startswith("_f2c_len_"))
@@ -245,7 +245,7 @@ def hidden_len_param_name(visible_safe_name: str) -> str:
     the slot name from the SAME C++-safe dummy identifier, or an escaped
     dummy name (e.g. ``access`` → ``access_``, a POSIX <unistd.h>
     function) makes the deref block reference a slot the signature never
-    declared.  This is the SINGLE authority for the slot spelling (铁律 6d
+    declared.  This is the SINGLE authority for the slot spelling (Invariant 6d
     — consumers must not re-concatenate the ``_f2c_len_`` prefix).
     """
     return f"_f2c_len_{visible_safe_name}"
@@ -259,7 +259,7 @@ def hidden_len_safe_name(visible_safe_name: str) -> str:
     the runtime fills for an unknown/assumed CHARACTER callee.  Derived
     from ``hidden_len_param_name`` so the base slot name and the
     resolved-local name always agree.  The spelling is owned here;
-    consumers must not re-concatenate it (铁律 6d).
+    consumers must not re-concatenate it (Invariant 6d).
     """
     return f"{hidden_len_param_name(visible_safe_name)}_safe"
 

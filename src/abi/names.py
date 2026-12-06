@@ -58,7 +58,7 @@ def int_cast_type_name(width: int) -> str:
 
     ``INT(x, 8)`` → ``static_cast<f2c_i8>``.  The kind-suffixed ABI integer
     type name (``f2c_i<width>``) is owned here; lowering builds the cast
-    call name from this single authority (铁律 6c — never re-spell the
+    call name from this single authority (Invariant 6c — never re-spell the
     f2c_i width naming in lowering).
     """
     return f"static_cast<f2c_i{width}>"
@@ -70,7 +70,7 @@ def real_cast_type_name(width: int) -> str:
     ``FLOAT(x, 8)`` / ``REAL(x, 8)`` → ``static_cast<f2c_r8>``.  The
     kind-suffixed ABI real type names (``f2c_r<width>`` — ``f2c_r4`` /
     ``f2c_r8`` in the runtime) are owned here; lowering builds the cast
-    call name from this single authority (铁律 6c — never re-spell the
+    call name from this single authority (Invariant 6c — never re-spell the
     f2c_r width naming in lowering).
     """
     return f"static_cast<f2c_r{width}>"
@@ -174,7 +174,7 @@ def char_array_elems_fn_name() -> str:
     the buffer IS the element array, and this is where that identity is
     spelled.  Used by the caller building the assumed-shape descriptor for
     such a dummy (``call_lowering.descriptor_arg_parts``), so the runtime
-    helper's name is owned here rather than hand-concatenated (铁律 2).
+    helper's name is owned here rather than hand-concatenated (Invariant 2).
     """
     return "f2c::char_array_elems"
 
@@ -185,7 +185,7 @@ def write_substr_all_fn_name() -> str:
 
     The Fortran reference is a section of the array whose elements are then
     substring-designated; its C++ carrier is one runtime call over the
-    container rather than a per-element loop in the generated code (铁律 2:
+    container rather than a per-element loop in the generated code (Invariant 2:
     the name is owned here, not concatenated at the lowering site).
     """
     return "f2c::write_substr_all"
@@ -197,7 +197,7 @@ def concat_arrays_fn_name() -> str:
     ``//`` is elemental (F2018 10.1.5): when an operand is an array the
     result is an array of that shape whose elements are the concatenations,
     a scalar operand being expanded.  Owned here, not concatenated at the
-    lowering site (铁律 2).
+    lowering site (Invariant 2).
     """
     return "f2c::concat_arrays"
 
@@ -209,7 +209,7 @@ def char_array_flat_fn_name() -> str:
     A ``fstring_dyn`` element is a ``std::string`` apiece, so such an array is
     not a flat buffer the way ``fstring<N>`` elements are; the ABI's copy-in
     temporary is produced by this helper.  Owned here so lowering never
-    hand-concatenates the runtime helper's name (铁律 2).
+    hand-concatenates the runtime helper's name (Invariant 2).
     """
     return "f2c::char_array_flat"
 
@@ -231,7 +231,7 @@ def as_char_array_fn_name() -> str:
     The callee side of the pairing whose caller side is
     ``char_array_elems_fn_name``: one binds the descriptor from the buffer,
     the other binds the view from the descriptor.  Owned here so the ABI
-    layer never hand-concatenates the runtime helper's name (铁律 2).
+    layer never hand-concatenates the runtime helper's name (Invariant 2).
     """
     return "f2c::as_char_array"
 
@@ -246,7 +246,7 @@ def as_alloc_char_array_fn_name() -> str:
     the descriptor, because the ALLOCATABLE attribute makes ALLOCATE /
     DEALLOCATE / ALLOCATED legal on that dummy and they must land on the
     CALLER's array (see ``fstrs_owner_ops``).  Owned here so the ABI layer
-    never hand-concatenates the runtime helper's name (铁律 2).
+    never hand-concatenates the runtime helper's name (Invariant 2).
     """
     return "f2c::as_alloc_char_array"
 
@@ -262,7 +262,7 @@ def char_array_desc_fn_name() -> str:
     of rebuilding one from the buffer (a rebuilt one would be a temporary,
     and the callee's ALLOCATE would land on the temporary rather than on the
     array).  Owned here so lowering never hand-concatenates the runtime
-    helper's name (铁律 2).
+    helper's name (Invariant 2).
     """
     return "f2c::char_array_desc"
 
@@ -285,7 +285,7 @@ def char_value_fn_name() -> str:
     CHARACTER spellings (a literal, ``fstring<N>``, a view, a substring)
     must share ONE C++ type, e.g. the ``std::pair`` terms of the
     ``MIN``/``MAX`` optional-argument reduction.  Owned here so lowering
-    never hand-concatenates the runtime helper's name (铁律 2).
+    never hand-concatenates the runtime helper's name (Invariant 2).
     """
     return "f2c::char_value"
 
@@ -298,7 +298,7 @@ def result_slot_name(elem_name: str, rank: int) -> str:
     element type and rank are spelled by the caller rather than deduced, so no
     third place has to recognize array types by name (see
     fortran_descriptor.h's result_slot).  Owned here so lowering never
-    hand-concatenates the spelling (铁律 2).
+    hand-concatenates the spelling (Invariant 2).
     """
     return f"f2c::result_slot<{elem_name}, {rank}>"
 
@@ -310,7 +310,7 @@ def hollerith_format_text_fn_name() -> str:
     An ``nH`` format may be carried by an integer/real item, and for an ARRAY
     ELEMENT its text runs from that element to the END of the array — the
     extent gfortran's own lowering computes.  Owned here so the emitter never
-    hand-concatenates the spelling (铁律 2).
+    hand-concatenates the spelling (Invariant 2).
     """
     return "f2c::hollerith_format_text"
 
@@ -322,7 +322,7 @@ def retbuf_name() -> str:
     is the caller-side buffer a CHARACTER-valued function's hidden FIRST
     argument points at, when the result length is a run-time value (the result
     declaration inherits it from an assumed-length dummy — ``CHARACTER(LEN(s))``).
-    Owned here so lowering never hand-concatenates the spelling (铁律 2).
+    Owned here so lowering never hand-concatenates the spelling (Invariant 2).
     """
     return "f2c::retbuf"
 
@@ -335,7 +335,7 @@ def char_length_fn_name() -> str:
     answers LEN == 0 for ``character(-huge(1)) :: c`` (gap_dg_pr85520), while
     the computed value is negative and would reach the runtime's resize as a
     huge size_t.  The lowering states the normalisation for every run-time
-    length it materializes, through this one name (铁律 2).
+    length it materializes, through this one name (Invariant 2).
     """
     return "f2c::char_length"
 
@@ -349,7 +349,7 @@ def resize_like_fn_name() -> str:
     has no expression lowering could spell, so the resize goes through the
     runtime — ``f2c::resize_like``, the ALLOCATE-side counterpart of the
     whole-array assignment.  Owned here so lowering never hand-concatenates
-    the runtime function's name (铁律 2).
+    the runtime function's name (Invariant 2).
     """
     return "f2c::resize_like"
 
@@ -366,7 +366,7 @@ def alloc_stat_scope_fn_name() -> str:
     it once per allocation call, as the temporary ``(f2c::alloc_stat_scope(
     true), <resize>)``, and the entry point reads it while that call runs
     (runtime/array_v2.h).  Owned here so lowering never spells the runtime
-    name by hand (铁律 2).
+    name by hand (Invariant 2).
     """
     return "f2c::alloc_stat_scope"
 
@@ -380,7 +380,7 @@ def alloc_stat_msg_fn_name() -> str:
     VALUE is the runtime's (each container entry point returns it), so the
     text that goes with it is the runtime's too.  Lowering states only WHICH
     variable receives the message.  Owned here so lowering never spells the
-    runtime name by hand (铁律 2).
+    runtime name by hand (Invariant 2).
     """
     return "f2c::alloc_stat_message"
 
@@ -395,7 +395,7 @@ def target_object_fn_name() -> str:
     the descriptor, EVERY other dummy (an implicit interface included)
     associates with the target.  This is the second answer;
     ``descriptor_object_fn_name`` is the first.  Owned here so lowering
-    never hand-concatenates the runtime spelling (铁律 2).
+    never hand-concatenates the runtime spelling (Invariant 2).
     """
     return "f2c::target_object"
 
@@ -428,7 +428,7 @@ def elem_stride_of_fn_name(dim: Optional[int] = None) -> str:
     ``2 * extent(0)``, not ``extent(0)`` (F2018 9.7.1 R927, 15.5.2.4).  A
     dense object answers the running product for either form, so both spell
     the same helper family.  Owned here so no lowering site spells it by hand
-    (铁律 2).
+    (Invariant 2).
     """
     return "f2c::elem_stride_of"
 

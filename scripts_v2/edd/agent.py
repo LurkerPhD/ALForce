@@ -13,7 +13,7 @@ from pathlib import Path
 from agent_runner import load_agent_config, run_agent  # noqa: F401
 
 from alcorpora.verify import log
-from .config import PROJECT_ROOT
+from .config import PROJECT_ROOT, root_config_path
 from alcorpora.verify.log import Action
 
 
@@ -23,7 +23,7 @@ def _agent_timeout_min() -> int:
     0 / missing → no timeout (unbounded, old behavior).  Defaults to 120.
     """
     try:
-        cfg = json.loads((PROJECT_ROOT / 'config.json').read_text('utf-8'))
+        cfg = json.loads(root_config_path(PROJECT_ROOT).read_text('utf-8'))
         v = (cfg.get('edd') or {}).get('agent_timeout_min', 120)
         return int(v) if v else 0
     except (OSError, json.JSONDecodeError, ValueError):

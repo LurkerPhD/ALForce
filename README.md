@@ -97,9 +97,9 @@ Performance evaluation methodology is documented in [docs/performance.md](docs/p
 ### Prerequisites
 
 - **Python** 3.12+
-- **C++ compiler**: `g++` 8+ (C++17)
+- **C++ compiler**: `g++` 8+ or `clang++` (C++17). Compile generated C++ with `-fno-strict-aliasing`, `-DF2C_ABI_GFORTRAN` or `-DF2C_ABI_IFORT` (automatically deriving `F2C_FC_*`), and `-DF2C_NO_BLAS` if OpenBLAS is not linked.
 - **Fortran compiler**: `gfortran` or `ifort` (for verification)
-- **CMake** 3.14+
+- **CMake** 3.16+ and **Ninja** (for `scripts_v2/test.py`)
 
 ### Transpiling Code
 
@@ -171,7 +171,7 @@ Fortran (.f/.f90) -> ProductionMachine(UnitKernel) -> SourceProgram -> [16-pass 
 | [`src/lowering/`](src/lowering/) | `BoundProgram` -> `CppIR` lowering (expressions, statements, calls, I/O, `COMMON`/`EQUIVALENCE`, `ENTRY`) |
 | [`src/cpp_ir/`](src/cpp_ir/) | `CppIR` nodes, types, transforms, and C++17 emitter |
 | [`src/abi/`](src/abi/) | Calling conventions, `.f2cmod` serialization, name mangling, and type mapping |
-| [`src/runtime/`](src/runtime/) | 25 header-only C++17 runtime headers |
+| [`src/runtime/`](src/runtime/) | 24 header-only C++17 runtime headers |
 | [`tests/`](tests/) | Dual-compilation e2e suites, `codegen_check`, `runtime`, and unit tests |
 | [`scripts_v2/`](scripts_v2/) | CLI wrappers, test runner, and PDD/EDD/TDD automation workflows |
 | `ALCorpora/` | Submodule normalizing real-world Fortran corpora into build and verification protocols |
@@ -206,8 +206,8 @@ Details: [`docs/flows.md`](docs/flows.md), [`docs/testing.md`](docs/testing.md),
 
 - `tests/e2e_single/`: **3,009** single-file cases (including `gap_*` regression guards)
 - `tests/e2e_multi/`: **319** multi-file project cases (`CMakeLists.txt` + `f2c_convert.txt`)
-- `tests/codegen_check/` (**64** cases) and `tests/runtime/` (**50** cases)
-- `tests/unit/` (**2,133** unit tests) and `scripts_v2/tests/` (**918** harness tests)
+- `tests/codegen_check/` (**64** cases) and `tests/runtime/` (**49** cases)
+- `tests/unit/` (**3,591** unit tests) and `scripts_v2/tests/` (**922** harness tests)
 - `scripts_v2/test_perf.py`: **18** ABAB CPU-cycle / wall-clock parity benchmarks
 
 Known exclusions are recorded in [`tests/blacklist.json`](tests/blacklist.json) under `gfortran`, `ifort`, `i8`, `i4`, and `common`.

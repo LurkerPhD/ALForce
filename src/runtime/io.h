@@ -997,22 +997,27 @@ struct ParsedReadFmt {
     int scale_factor = 0;
 };
 namespace read_fmt_detail {
-    inline std::mutex& rfm_cache_mutex() { static std::mutex m; return m; }
     inline std::unordered_map<std::string, ParsedReadFmt>& rfm_cache() {
-        static std::unordered_map<std::string, ParsedReadFmt> c; return c;
+        thread_local std::unordered_map<std::string, ParsedReadFmt> c;
+        return c;
     }
     inline const ParsedReadFmt* rfm_find(const char* fmt) {
         if (!fmt) return nullptr;
-        std::lock_guard<std::mutex> lg(rfm_cache_mutex());
-        auto it = rfm_cache().find(fmt);
-        if (it == rfm_cache().end()) return nullptr;
-        return &it->second;
+        thread_local std::string last_fmt;
+        thread_local const ParsedReadFmt* last_val = nullptr;
+        if (last_val && last_fmt == fmt) return last_val;
+        auto& c = rfm_cache();
+        auto it = c.find(fmt);
+        if (it == c.end()) return nullptr;
+        last_fmt.assign(fmt);
+        last_val = &it->second;
+        return last_val;
     }
     inline void rfm_store(const char* fmt, ParsedReadFmt&& in) {
         if (!fmt) return;
-        std::lock_guard<std::mutex> lg(rfm_cache_mutex());
-        if (rfm_cache().size() < 4096)
-            rfm_cache().emplace(fmt, std::move(in));
+        auto& c = rfm_cache();
+        if (c.size() < 4096)
+            c.emplace(fmt, std::move(in));
     }
     // Cheap "does this format contain any data edit descriptor?" predicate.
     // The destructor's record-boundary fixup needs this per READ statement to
@@ -1022,14 +1027,24 @@ namespace read_fmt_detail {
     // translation every statement (a top cost on format-heavy decks), so it
     // is memoized here alongside the parse cache.
     inline std::unordered_map<std::string, bool>& rfm_dataless() {
-        static std::unordered_map<std::string, bool> c; return c;
+        thread_local std::unordered_map<std::string, bool> c;
+        return c;
     }
     inline bool fmt_is_dataless(const char* fmt) {
         if (!fmt) return true;
+        thread_local std::string last_fmt;
+        thread_local bool has_last = false;
+        thread_local bool last_ans = false;
+        if (has_last && last_fmt == fmt) return last_ans;
         {
-            std::lock_guard<std::mutex> lg(rfm_cache_mutex());
-            auto it = rfm_dataless().find(fmt);
-            if (it != rfm_dataless().end()) return it->second;
+            auto& d = rfm_dataless();
+            auto it = d.find(fmt);
+            if (it != d.end()) {
+                last_fmt.assign(fmt);
+                has_last = true;
+                last_ans = it->second;
+                return it->second;
+            }
         }
         // Scan the Fortran format for a data edit descriptor — the exact set
         // fortran_format_to_scanf emits specs for (I/F/E/D/A/L/G/B/O/Z).
@@ -1076,9 +1091,9 @@ namespace read_fmt_detail {
             p++;  // X/H/T/P/unknown — not data, continue
         }
         {
-            std::lock_guard<std::mutex> lg(rfm_cache_mutex());
-            if (rfm_dataless().size() < 4096)
-                rfm_dataless().emplace(fmt, !has_data);
+            auto& d = rfm_dataless();
+            if (d.size() < 4096)
+                d.emplace(fmt, !has_data);
         }
         return !has_data;
     }
@@ -1088,17 +1103,10 @@ namespace read_fmt_detail {
 // node-stable entry (never deep-copy its vectors) — see the _cached_rfmt
 // accessors in read_builder.
 inline const ParsedReadFmt* read_fmt_cache_find(const char* fmt) {
-    if (!fmt) return nullptr;
-    std::lock_guard<std::mutex> lg(read_fmt_detail::rfm_cache_mutex());
-    auto it = read_fmt_detail::rfm_cache().find(fmt);
-    if (it == read_fmt_detail::rfm_cache().end()) return nullptr;
-    return &it->second;
+    return read_fmt_detail::rfm_find(fmt);
 }
 inline void read_fmt_cache_store(const char* fmt, ParsedReadFmt&& in) {
-    if (!fmt) return;
-    std::lock_guard<std::mutex> lg(read_fmt_detail::rfm_cache_mutex());
-    if (read_fmt_detail::rfm_cache().size() < 4096)
-        read_fmt_detail::rfm_cache().emplace(fmt, std::move(in));
+    read_fmt_detail::rfm_store(fmt, std::move(in));
 }
 
 // ═══════════════════════════════════════════════════════════════

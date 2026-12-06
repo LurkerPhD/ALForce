@@ -151,7 +151,8 @@ def _mystran_verify():
     root = Path(__file__).resolve().parents[2]
     sys.path.insert(0, str(root))
     from edd.builder_seam import builder_for
-    cfg = json.loads((root / 'f2c_mystran.json').read_text(encoding='utf-8'))
+    from edd.config import resolve_corpus_config_path
+    cfg = json.loads(resolve_corpus_config_path('f2c_mystran.json', root).read_text(encoding='utf-8'))
     cfg['_config_dir'] = str(root)
     return builder_for(cfg, target_dir=root / 'build_mystran')._stem_compiled_as_cpp
 

@@ -23,7 +23,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-CONFIGS = sorted(glob.glob(str(ROOT / 'f2c_*.json')))
+CONFIGS = sorted(glob.glob(str(ROOT / 'configs' / 'f2c_*.json'))) or sorted(glob.glob(str(ROOT / 'f2c_*.json')))
 
 
 def _configs():

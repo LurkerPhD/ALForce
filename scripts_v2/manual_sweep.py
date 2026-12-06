@@ -35,7 +35,7 @@ def main() -> int:
                     help='Wall-clock budget for the whole benchmark suite')
     args = ap.parse_args()
 
-    cfg = config.load_config(Path(args.config))
+    cfg = config.load_config(config.resolve_corpus_config_path(args.config))
     # All logical cores, always: parallelism is a policy with no override
     # (see runner._resolve_jobs).  The old flag defaulted to 16, silently
     # leaving a third of a 24-core box idle even when nobody passed it.

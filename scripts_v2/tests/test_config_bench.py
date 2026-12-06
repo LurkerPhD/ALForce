@@ -284,7 +284,7 @@ def test_every_shipped_corpus_builds_from_its_protocol():
     from edd import config as cfg_mod
     from edd.builder_seam import builder_for
     root = Path(__file__).resolve().parents[2]
-    configs = sorted(root.glob('f2c_*.json'))
+    configs = sorted((root / 'configs').glob('f2c_*.json')) or sorted(root.glob('f2c_*.json'))
     assert len(configs) >= 3, (
         f"found only {len(configs)} corpus configs — the discovery is broken")
     problems = []

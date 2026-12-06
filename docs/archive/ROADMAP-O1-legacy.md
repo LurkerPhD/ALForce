@@ -1,3 +1,5 @@
+> **[ARCHIVED LEGACY DRAFT]** This document describes an early `-O1` pipeline draft from before the 16-pass branch-aware HIR/CppIR architecture and is kept for historical reference only.
+
 # ROADMAP.md — alforce 优化管线开发路线图
 
 ## 概览

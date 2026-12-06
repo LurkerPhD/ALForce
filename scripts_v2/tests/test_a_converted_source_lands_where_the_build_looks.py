@@ -180,11 +180,14 @@ def test_the_roots_come_from_the_protocol_not_the_config(tmp_path):
 
 # ── the contract, against the real corpora ───────────────────────────────
 
-CORPORA = sorted(REPO.glob('f2c_*.json'))
+CORPORA = sorted((REPO / 'configs').glob('f2c_*.json')) or sorted(REPO.glob('f2c_*.json'))
 
 
 def _config(name: str) -> dict:
-    cfg = json.loads((REPO / name).read_text(encoding='utf-8'))
+    p = REPO / 'configs' / name
+    if not p.is_file():
+        p = REPO / name
+    cfg = json.loads(p.read_text(encoding='utf-8'))
     if cfg.get('protocol'):
         cfg['protocol'] = str(REPO / cfg['protocol'])
     cfg['_config_dir'] = REPO

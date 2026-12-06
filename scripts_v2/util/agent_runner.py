@@ -33,7 +33,8 @@ from typing import Optional, Union
 
 # ── Per-agent environment loaded from .vscode/agent.json ──────────
 _AGENT_CONFIG_PATH = Path(__file__).resolve().parents[1] / '.vscode' / 'agent.json'
-_CONFIG_PATH = Path(__file__).resolve().parents[2] / 'config.json'
+_ROOT = Path(__file__).resolve().parents[2]
+_CONFIG_PATH = _ROOT / 'config.json' if (_ROOT / 'config.json').is_file() else _ROOT / 'configs' / 'config.json'
 
 
 def load_agent_config(name: Optional[str] = None,

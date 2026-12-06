@@ -531,6 +531,7 @@ public:
     // std::vector does: ``arr`` hands out views and ``_p`` into this buffer,
     // and moving the storage out from under a live pointer is heap
     // corruption, not a reallocation.
+    void resize_uninit(std::size_t n) { resize(n); }
     void resize(std::size_t n) {
         if (n == _n) return;
         std::unique_ptr<bool[]> q(n ? new bool[n] : nullptr);
@@ -585,6 +586,32 @@ public:
     }
     ~_small_buffer() { _release(); }
 
+    void resize_uninit(std::size_t n) {
+        if (n == 0) { _sz = 0; return; }
+        if (n > (std::numeric_limits<std::size_t>::max)() / sizeof(T))
+            throw std::bad_alloc();
+        if (_ptr == nullptr) {
+            if (n <= K) {
+                _ptr = _inline_ptr();
+                _sz = n;
+                _cap = K;
+                return;
+            }
+            T* p = static_cast<T*>(std::malloc(n * sizeof(T)));
+            if (!p) throw std::bad_alloc();
+            _ptr = p; _sz = n; _cap = n;
+            return;
+        }
+        if (n <= _cap) {
+            _sz = n;
+            return;
+        }
+        T* p = static_cast<T*>(std::malloc(n * sizeof(T)));
+        if (!p) throw std::bad_alloc();
+        if (_sz > 0) std::memcpy(static_cast<void*>(p), static_cast<const void*>(_ptr), _sz * sizeof(T));
+        if (_ptr != _inline_ptr()) std::free(_ptr);
+        _ptr = p; _sz = n; _cap = n;
+    }
     void resize(std::size_t n) {
         if (n == 0) { _sz = 0; return; }
         if (n > (std::numeric_limits<std::size_t>::max)() / sizeof(T))
@@ -927,6 +954,22 @@ struct arr {
     // own zero-fill.  Measured: the unconditional zero-fill (g++ lowered
     // setZero to calloc) cost 1.23B instructions/deck vs the Fortran
     // reference's 0.18B at identical allocation counts.
+    struct _uninit_tag {};
+    void _resize_data_uninit(std::size_t n) {
+        if constexpr (_is_array_elem_v<T> && !std::is_same_v<T, bool>
+                      && std::is_trivially_copyable_v<T>) {
+            _data.resize_uninit(n);
+        } else {
+            _data.resize(n);
+        }
+    }
+    arr(_uninit_tag, std::array<int, N> dims) : _dims(dims) {
+        _normalize_dims();
+        _resize_data_uninit(static_cast<std::size_t>(_extent_count(_dims)));
+        _p = _data.data();
+        _lb.fill(1);
+    }
+
     explicit arr(std::array<int, N> dims) : _dims(dims) {
         _normalize_dims();
         _data.resize(_extent_count(_dims));
@@ -4342,7 +4385,7 @@ inline auto operator+(S s, const A& a) { return a.to_arr() + s; }
                               && (std::is_arithmetic_v<S> || std::is_same_v<std::decay_t<S>, T>), int> = 0> \
     inline arr<std::common_type_t<T, S>, N> NAME(S s, const arr<T, N>& a) {   \
         using R = std::common_type_t<T, S>;                                   \
-        arr<R, N> r(a.dims());                                                \
+        arr<R, N> r(typename arr<R, N>::_uninit_tag{}, a.dims());             \
         const int n = a.capacity();                                           \
         const T* __restrict ap = a.data();                                    \
         R* __restrict rp = r.data();                                          \
@@ -4452,7 +4495,7 @@ F2C_ARR_EW_EQ_CMP_SCALAR(!=)
     template<typename T, int N, int M,                                       \
              std::enable_if_t<_is_array_elem_v<T>, int> = 0>                  \
     inline arr<T,N> NAME(const arr<T,N>& a, const arr<T,M>& b) {              \
-        arr<T,N> r(a.dims());                                                 \
+        arr<T,N> r(typename arr<T,N>::_uninit_tag{}, a.dims());               \
         const int n = a.capacity();                                           \
         const T* __restrict ap = a.data();                                    \
         const T* __restrict bp = b.data();                                    \
@@ -4482,7 +4525,7 @@ F2C_ARR_EW_BINOP(_arr_ew_div, /)
     inline arr<std::common_type_t<T, U>, N> NAME(const arr<T,N>& a,           \
                                                  const arr<U,M>& b) {         \
         using R = std::common_type_t<T, U>;                                   \
-        arr<R,N> r(a.dims());                                                 \
+        arr<R,N> r(typename arr<R,N>::_uninit_tag{}, a.dims());               \
         const int n = a.capacity();                                           \
         const T* __restrict ap = a.data();                                    \
         const U* __restrict bp = b.data();                                    \
@@ -4546,7 +4589,7 @@ inline arr<std::string, N> operator+(const S& s, const arr<T, N>& a) {
 
 template<typename T, int N, std::enable_if_t<_is_array_elem_v<T>, int> = 0>
 inline arr<T,N> _arr_ew_neg(const arr<T,N>& a) {
-    arr<T,N> r(a.dims());
+    arr<T,N> r(typename arr<T,N>::_uninit_tag{}, a.dims());
     const int n = a.capacity();
     const T* __restrict ap = a.data();
     T* __restrict rp = r.data();
@@ -4573,7 +4616,7 @@ inline arr<T,N> _arr_ew_neg(const arr<T,N>& a) {
                          && !std::is_arithmetic_v<T>)),                       \
                  int> = 0>                                                    \
     inline arr<T,N> operator OP(const arr<T,N>& a, S s) {                     \
-        arr<T,N> r(a.dims());                                                 \
+        arr<T,N> r(typename arr<T,N>::_uninit_tag{}, a.dims());               \
         const T sv = static_cast<T>(s);                                       \
         const int n = a.capacity();                                           \
         const T* __restrict ap = a.data();                                    \
@@ -4587,7 +4630,7 @@ inline arr<T,N> _arr_ew_neg(const arr<T,N>& a) {
                  && !std::is_same_v<T, S>, int> = 0>                          \
     inline arr<std::common_type_t<T, S>, N> operator OP(const arr<T,N>& a, S s) { \
         using R = std::common_type_t<T, S>;                                   \
-        arr<R,N> r(a.dims());                                                 \
+        arr<R,N> r(typename arr<R,N>::_uninit_tag{}, a.dims());               \
         const int n = a.capacity();                                           \
         const T* __restrict ap = a.data();                                    \
         R* __restrict rp = r.data();                                          \

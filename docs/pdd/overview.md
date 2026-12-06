@@ -1,11 +1,11 @@
 # PDD 层 `alcorpora` 包 — 逐行级开发设计文档
 
 本文的读者是**完全不了解本项目**的 agent。它描述 ALForce 的 PDD（Project-Driven
-Development）层核心包 `/home/lurker/deepf2c/ALCorpora/alcorpora/`：一个纯 Python、
+Development）层核心包 `<repo>/ALCorpora/alcorpora/`：一个纯 Python、
 不依赖 Fortran/C++ 工具链的库，职责是**把一个真实工程变成两份可重放的数据**
 （build protocol + verification protocol），并**执行**后者给出裁决。
 
-下文所有路径以**仓库根** `/home/lurker/deepf2c/` 为起点（例如
+下文所有路径以**仓库根** `<repo>/` 为起点（例如
 `ALCorpora/alcorpora/tree_anchor.py`）。所有论断附 `相对路径:行号`。
 
 > **调研纪律声明**：本文只依据代码本身。docstring / 注释可能 stale——它们被用来

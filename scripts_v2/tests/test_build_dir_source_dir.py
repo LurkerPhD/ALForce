@@ -41,5 +41,5 @@ def test_dir_from_this_source_is_not_foreign(tmp_path):
 
 def test_dir_from_a_moved_source_is_foreign(tmp_path):
     """The regression: a dir built from flow_v2 must be reported as foreign."""
-    bd = _cache(tmp_path / 'b3', '/home/lurker/deepf2c/scripts_v2/flow_v2')
-    assert fr._foreign_source(bd) == '/home/lurker/deepf2c/scripts_v2/flow_v2'
+    bd = _cache(tmp_path / 'b3', '/path/to/alforce/scripts_v2/flow_v2')
+    assert fr._foreign_source(bd) == '/path/to/alforce/scripts_v2/flow_v2'

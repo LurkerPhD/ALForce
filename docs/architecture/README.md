@@ -45,7 +45,7 @@
 ## 两个仓库，一个内核
 
 ```
-/home/lurker/deepf2c/            主仓：编译器内核 + EDD/TDD 引擎
+<repo>/            主仓：编译器内核 + EDD/TDD 引擎
 ├── src/                         编译器内核（本目录的主角）
 │   ├── lexer/   parser/         .f → dict AST
 │   ├── hir/     passes/         dict AST → HIR → CppIR

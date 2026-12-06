@@ -1281,7 +1281,7 @@ class CppAggregateInit(CppExpression):
 def is_zero_init(expr: Optional[CppExpression]) -> bool:
     """True for a trivial empty/zero initializer.
 
-    Structured replacement for render-output text judgments (铁律 6): the
+    Structured replacement for render-output text judgments (Invariant 6): the
     original check treated only the empty render (None / empty literal) and
     the single-zero brace-init ``{0}`` as zero.  A plain ``0`` literal
     renders ``"0"`` and is a REAL initializer value (F90
@@ -1304,7 +1304,7 @@ def is_zero_init(expr: Optional[CppExpression]) -> bool:
 def is_one_literal(expr: Optional[CppExpression]) -> bool:
     """True when *expr* is structurally the literal ``1``.
 
-    Structured replacement for render-output text judgments (铁律 6): the
+    Structured replacement for render-output text judgments (Invariant 6): the
     original check compared ``expr.render() != "1"`` to decide whether an
     implied-DO step is the default unity.  Match the shape directly so a
     change to literal rendering (whitespace, type suffix) cannot silently

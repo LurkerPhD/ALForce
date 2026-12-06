@@ -98,7 +98,7 @@ Fortran 源,`-j 24` 报 `162.62s`、`-j 8` 报 `113.58s`(1.43×)——**换宽�
 **唯一合法命令(指标 A,两侧同款):**
 
 ```bash
-cd /home/lurker/alforce
+cd <repo>
 S=$CLAUDE_JOB_DIR/tmp/lapack_base.sh
 bash $S mine_fortran build_lapack/origin_release        5
 bash $S mine_cpp     build_lapack/curr/build            5

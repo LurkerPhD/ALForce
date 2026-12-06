@@ -1,5 +1,4 @@
 # alforce: Fortran to C++ transpiler with ABI compatibility
-# See docs/需求文档.md for full specification
 """ALForce's layer 1 — the transpiler.
 
 The `${TREE}` concept, and the protocol reader that resolves it, live in PDD

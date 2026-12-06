@@ -276,7 +276,7 @@ edd-loop(遇 FAIL) → f2c-error-to-test(隔离最小案例) → alforce-tdd(修
 | 格式 | 位置 | 验证方式 |
 |---|---|---|
 | `unit` | `tests/unit/test_gap_<cause>.py` | pytest 必须 FAIL（`verify.verify_unit_test_fails`，`scripts_v2/edd/verify.py:75-91`） |
-| `codegen_check` | `tests/e2e_codegen_check/gap_<cause>.f` | test.py FAIL（无 Fortran exe） |
+| `codegen_check` | `tests/codegen_check/gap_<cause>.f` | test.py FAIL（无 Fortran exe） |
 | `e2e_single` | `tests/e2e_single/gap_<cause>.f` | test.py FAIL + Fortran 二进制存在 |
 | `e2e_multi` | `tests/e2e_multi/gap_<cause>/`（含 `CMakeLists.txt`+`f2c_convert.txt`） | 同上 + 目录结构检查 |
 

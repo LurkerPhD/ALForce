@@ -1,7 +1,7 @@
 ! ------------------------------------------------------------------------
 ! Source: gcc-15 gfortran.dg / transpose_5.f90
 ! Red: CPP_BUILD_FAIL -- cluster name-declaration-mismatch
-! Root cause (triage): g++ compile rc=1 (/home/lurker/.cache/dg_triage/full2
+! Root cause (triage): g++ compile rc=1 (<triage>/full2
 ! /e2e/work/transpose_5.f90.r0/conv/transpose_5.cpp:20:22: error: expected
 ! ‘]’ before ‘,’ token)
 ! ------------------------------------------------------------------------

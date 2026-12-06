@@ -275,7 +275,7 @@ def poly_descriptor_arg(arg_expr: CppExpression,
             # The trailing ``true`` selects the EXTENT-ONLY overload, which
             # keeps the runtime's element-length sentinel on ITS side — the
             # full form's order is (lbs, elen, extents), and a lowering site
-            # may not spell a runtime constant (铁律 2).
+            # may not spell a runtime constant (Invariant 2).
             _tail.append(CppLiteral(value="true"))
         if isinstance(actual_cpp_type, CppArrayType) or _is_whole_array_designator(arg_expr):
             # A WHOLE array: a NON-OWNING descriptor over the actual's own

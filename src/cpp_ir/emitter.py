@@ -513,7 +513,7 @@ def _emit_scalar_var_decl(stmt: CppVarDecl, prefix: str, cpp_type_str: str,
         return
     if stmt.init_expr is not None:
         from src.cpp_ir.expressions import CppFunctionCall
-        # Structural 铁律 6: the ``{0}`` brace-zero form renders from a
+        # Structural Invariant 6: the ``{0}`` brace-zero form renders from a
         # CppLiteral whose value is ``"{0}"`` (raw ``init="{0}"`` strings
         # auto-convert to CppLiteral in __post_init__).  Test the value
         # directly, never the rendered text.

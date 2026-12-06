@@ -45,7 +45,7 @@ MYSTRAN_FORT_BASELINE = 41.393 s
 **唯一合法命令(只跑纯 Fortran 侧 —— 标杆只由它定义):**
 
 ```bash
-cd /home/lurker/alforce
+cd <repo>
 T=$CLAUDE_JOB_DIR/tmp/baseline
 run() { timeout 900 .venv/bin/python \
   -m scripts_v2.edd.bench_cli build_mystran -x "$1" 2>&1 \

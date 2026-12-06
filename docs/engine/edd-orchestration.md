@@ -205,7 +205,7 @@ stream 的 reference build 跑完后才出现的文件），所以 front end 先
 
 ### 1.6 根 `config.json` 的全部键
 
-根 `config.json`（`/home/lurker/deepf2c/config.json`）有三个顶层键：`prompt`、`edd`、
+根 `config.json`（`<repo>/configs/config.json`）有三个顶层键：`prompt`、`edd`、
 `agent`。
 
 #### `prompt` — agent 提示模板（键 → list[str]）

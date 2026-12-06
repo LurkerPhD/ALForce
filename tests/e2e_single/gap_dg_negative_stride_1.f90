@@ -2,7 +2,7 @@
 ! Source: gcc-15 gfortran.dg / negative_stride_1.f90
 ! Red: CRASH -- cluster crash
 ! Root cause (triage): killed by signal 6: negative_stride_1.exe:
-! /home/lurker/.cache/dg_triage/full/e2e/work/negative_stride_1.f90.r0/conv/runtime/array_v2.h:4036:
+! <triage>/e2e/work/negative_stride_1.f90.r0/conv/runtime/array_v2.h:4036:
 ! T* f2c::arrs_secti
 ! ------------------------------------------------------------------------
 

@@ -429,7 +429,7 @@ stem_keep_wip        # stem 保持 WIP 供下轮再验证; fix_outcome = done
 
 ```text
 unit         tests/unit/test_gap_<cause>.py     pytest 必须 FAIL
-codegen_check tests/e2e_codegen_check/<name>.f    test.py FAIL(无 Fortran 可执行)
+codegen_check tests/codegen_check/<name>.f        test.py FAIL(无 Fortran 可执行)
 e2e_single   tests/e2e_single/<name>.f          test.py FAIL + Fortran 二进制
 e2e_multi    tests/e2e_multi/<name>/…           test.py FAIL + Fortran 二进制
                                                + CMakeLists/f2c_convert.txt

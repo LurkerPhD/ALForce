@@ -13,7 +13,7 @@ from typing import Any, Dict, Optional, Tuple
 # semantic fact the whole-array-assignment lowering consults to decide
 # whether an intrinsic-call RHS must be copied element-wise into the
 # target instead of broadcast per-element.  Keys are UPPER CASE Fortran
-# intrinsic names (铁律 6c: key on the Fortran name, never on the resolved
+# intrinsic names (Invariant 6c: key on the Fortran name, never on the resolved
 # C++ runtime name).  These are the runtime f2c::arr-returning intrinsics
 # of FORTRAN_INTRINSIC_TO_C; a scalar-returning intrinsic (DOT_PRODUCT,
 # SUM, ...) must never be listed here.
@@ -64,7 +64,7 @@ ARRAY_VALUED_INTRINSICS = frozenset({
 #     which is what H008's exemption for an intrinsic call is for — never a
 #     guessed rank, whose identity is what a generic matcher compares.
 #
-# Keys are UPPER CASE Fortran names (铁律 6c) — never the resolved C++
+# Keys are UPPER CASE Fortran names (Invariant 6c) — never the resolved C++
 # runtime name.
 ARRAY_SCALAR_INQUIRY_INTRINSICS = frozenset({
     "SIZE",    # SIZE(ARRAY[,DIM][,KIND])  -> INTEGER scalar (default kind)
@@ -137,7 +137,7 @@ ARRAY_REDUCTION_INTRINSICS = {
 # POSITIONS of the operand's values, so they read the elements and keep the
 # materialization).
 #
-# Keys are UPPER CASE Fortran names (铁律 6c) — never the resolved C++
+# Keys are UPPER CASE Fortran names (Invariant 6c) — never the resolved C++
 # runtime name.
 OPERAND_AS_WRITTEN_INTRINSICS = frozenset({
     "SHAPE",          # SHAPE(ARRAY[,KIND])       -> ARRAY's extents
@@ -402,7 +402,7 @@ ARRAY_INQUIRY_ARRAY_INTRINSICS = {
 # declaration for the inquiry, and the ONE place the two names are told
 # apart.  Spelled here rather than compared at the consumer, because the
 # consumer is a pass/lowering site where branching on an intrinsic's NAME is
-# 铁律 1 (enforced by tests/unit/test_arch_guards.py).
+# Invariant 1 (enforced by tests/unit/test_arch_guards.py).
 BOUND_INQUIRY_SIDE = {
     "LBOUND": "lower",
     "UBOUND": "upper",
@@ -535,9 +535,9 @@ INTEGER_KIND_RESULT_INTRINSICS = frozenset({
 #     BOTH array types") — array args keep the direct array call.
 #   - IMPLIED_DO group: scalar overloads only (mapped to std:: on purpose),
 #     so lowering expands array args element-wise through the f2c::ido
-#     implied-DO construct (铁律 0: elemental semantics are the authority,
+#     implied-DO construct (Invariant 0: elemental semantics are the authority,
 #     not a per-intrinsic array overload; INDEX is the existing precedent).
-# Keys are UPPER CASE Fortran intrinsic names (铁律 6c), never the resolved
+# Keys are UPPER CASE Fortran intrinsic names (Invariant 6c), never the resolved
 # C++ runtime name.
 ELEMENTAL_ARRAY_DIRECT = frozenset({
     "ABS",   # f2c::abs
@@ -571,7 +571,7 @@ ELEMENTAL_ARRAY_DIRECT = frozenset({
 # ELEMENT type instead, which keeps the answer with the one helper that
 # defines it.
 #
-# Keys are UPPER CASE Fortran names (铁律 6c).
+# Keys are UPPER CASE Fortran names (Invariant 6c).
 TYPE_ONLY_INQUIRY_INTRINSICS = frozenset({
     "HUGE", "TINY", "EPSILON",
     "RADIX", "DIGITS", "PRECISION", "RANGE",
@@ -583,7 +583,7 @@ TYPE_ONLY_INQUIRY_INTRINSICS = frozenset({
 # expression needs to know whether a call is an integer: the alternative is
 # to let overload resolution pick `pow(r8, r8)` and evaluate a REAL power
 # (LAPACK's `2.0**max(minexponent(0)-1, ...)` then overflowed to 0/inf
-# instead of 1.17e-38/1.70e+38).  Names are the FORTRAN spelling (铁律 6c).
+# instead of 1.17e-38/1.70e+38).  Names are the FORTRAN spelling (Invariant 6c).
 INTEGER_RETURNING_INTRINSICS = frozenset({
     "RADIX", "DIGITS", "PRECISION", "RANGE",
     "MINEXPONENT", "MAXEXPONENT",
@@ -608,7 +608,7 @@ INTEGER_RETURNING_INTRINSICS = frozenset({
 # achar(8,kind=json_CK))``, where the ACHAR actual is what tells
 # ``json_value_add_string`` from ``_add_real``).
 #
-# Keys are UPPER CASE Fortran names (铁律 6c) — never the resolved C++
+# Keys are UPPER CASE Fortran names (Invariant 6c) — never the resolved C++
 # runtime name, which this table is the authority FOR and which may change.
 #
 # The value is the LEN, and the CLASS is the table itself: everything named
@@ -2091,7 +2091,7 @@ def type_key_of_cpp_type(cpp_type: Any) -> str | None:
 
     Integer widths share one helper, so they key as "int"; a real keys on its
     exact type name, which is what lets the TABLE decide which widths share a
-    helper instead of every caller comparing type names (铁律 1).  A complex
+    helper instead of every caller comparing type names (Invariant 1).  A complex
     keys on its own runtime name (``f2c_c8``/``f2c_c16``/``f2c_c32``), which is
     what lets SQRT pick the complex square root; the table decides which
     intrinsics actually have a complex entry.
@@ -2126,7 +2126,7 @@ def type_key_of_cpp_type(cpp_type: Any) -> str | None:
 # DOMINANT operand's, and which operand dominates is a fact about the TYPES —
 # not about how their runtime names happen to be spelled.  Ranking here, next
 # to the table it feeds, is what keeps every caller from comparing type names
-# itself (铁律 1); the callers did, and one of them ranked COMPLEX below REAL
+# itself (Invariant 1); the callers did, and one of them ranked COMPLEX below REAL
 # because it ordered the keys as strings.
 #
 # The order is the Fortran numeric-class order, and it is load-bearing for

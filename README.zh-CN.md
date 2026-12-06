@@ -97,9 +97,9 @@ ALForce 已在以下 8 个真实 Fortran 项目上完成 100% 全量 C++ 转译�
 ### 环境要求
 
 - **Python** 3.12+
-- **C++ 编译器**：`g++` 8+（支持 C++17）
+- **C++ 编译器**：`g++` 8+ 或 `clang++`（支持 C++17）。编译生成 C++ 时需传入 `-fno-strict-aliasing`、`-DF2C_ABI_GFORTRAN` 或 `-DF2C_ABI_IFORT`（自动推导 `F2C_FC_*`），若未链接 OpenBLAS 则传入 `-DF2C_NO_BLAS`。
 - **Fortran 编译器**：`gfortran` 或 `ifort`（用于双侧验证）
-- **CMake** 3.14+
+- **CMake** 3.16+ 与 **Ninja**（用于 `scripts_v2/test.py`）
 
 ### 转译代码
 
@@ -171,7 +171,7 @@ Fortran (.f/.f90) -> ProductionMachine(UnitKernel) -> SourceProgram -> [16-pass 
 | [`src/lowering/`](src/lowering/)                          | `BoundProgram` -> `CppIR` 降级（表达式、语句、调用、I/O、`COMMON`/`EQUIVALENCE`、`ENTRY`） |
 | [`src/cpp_ir/`](src/cpp_ir/)                              | `CppIR` 节点、类型、变换与 C++17 发射器                                                            |
 | [`src/abi/`](src/abi/)                                    | 调用约定、`.f2cmod` 序列化、名称修饰与类型映射                                                     |
-| [`src/runtime/`](src/runtime/)                            | 25 个头文件式 C++17 运行时库                                                                         |
+| [`src/runtime/`](src/runtime/)                            | 24 个头文件式 C++17 运行时库                                                                         |
 | [`tests/`](tests/)                                        | 双编译端到端测试、`codegen_check`、`runtime` 与单元测试                                          |
 | [`scripts_v2/`](scripts_v2/)                              | CLI 入口、测试运行器及 PDD/EDD/TDD 自动化流程引擎                                                    |
 | `ALCorpora/`                                             | 将真实 Fortran 语料归一化为构建协议与验证协议的子模块                                                |
@@ -206,8 +206,8 @@ ALForce 采用三层闭环验证流程保证语义等价：
 
 - `tests/e2e_single/`：**3,009** 个单文件用例（含 `gap_*` 防回归护栏）
 - `tests/e2e_multi/`：**319** 个多文件工程用例（`CMakeLists.txt` + `f2c_convert.txt`）
-- `tests/codegen_check/`（**64** 个）与 `tests/runtime/`（**50** 个）
-- `tests/unit/`（**2,133** 条单测）与 `scripts_v2/tests/`（**918** 条流程单测）
+- `tests/codegen_check/`（**64** 个）与 `tests/runtime/`（**49** 个）
+- `tests/unit/`（**3,591** 条单测）与 `scripts_v2/tests/`（**922** 条流程单测）
 - `scripts_v2/test_perf.py`：**18** 项 ABAB CPU 周期 / 钟墙性能门禁
 
 已知排除项记录于 [`tests/blacklist.json`](tests/blacklist.json) 的 `gfortran`、`ifort`、`i8`、`i4` 与 `common` 五个分组。

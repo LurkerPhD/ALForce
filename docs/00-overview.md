@@ -18,8 +18,8 @@ ALForce 是一个 **Fortran → C++ 转译器**，生成的 C++ 与原 Fortran
 
 | 仓库                                         | 角色                       | 关键内容                                                                                            |
 | -------------------------------------------- | -------------------------- | --------------------------------------------------------------------------------------------------- |
-| `/home/lurker/deepf2c`（主仓）             | 编译器内核 + EDD/TDD 引擎  | `src/`（16-pass branch-aware 管线）、`scripts_v2/`（EDD 引擎）、`tests/`（case 集）        |
-| `/home/lurker/deepf2c/ALCorpora`（子模块） | **PDD 层**，语言无关 | `alcorpora/`（协议抽取消）、`benchmark/<NNN>-<name>/`（语料 + 协议）、`admit.py`/`bench.py` |
+| `<repo>`（主仓）             | 编译器内核 + EDD/TDD 引擎  | `src/`（16-pass branch-aware 管线）、`scripts_v2/`（EDD 引擎）、`tests/`（case 集）        |
+| `<repo>/ALCorpora`（子模块） | **PDD 层**，语言无关 | `alcorpora/`（协议抽取消）、`benchmark/<NNN>-<name>/`（语料 + 协议）、`admit.py`/`bench.py` |
 
 子模块声明在 `.gitmodules:1-4`。主仓**直接 import** 子模块代码 ——
 `src/compile_commands.py:17` 写着 `from alcorpora.tree_anchor import TREE, expand_tree`。

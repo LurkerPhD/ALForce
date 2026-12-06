@@ -121,8 +121,7 @@
 
 - `f2c_state.json`（系统状态，只 `edd_loop.py` 写）；
 - 生成码（`cpp_candidates/*.cpp`、`.f2c_output/`）；
-- `tests/blacklist.json`（用户独控）；
-- `docs/`（本手册，用户要求不提交）。
+- `tests/blacklist.json`（用户独控，除经明确批准的清理）。
 
 **只在被要求时提交**（本会话用户规则）。
 

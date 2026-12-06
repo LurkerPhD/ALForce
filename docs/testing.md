@@ -773,8 +773,8 @@ python3 scripts_v2/test_perf.py --pin 3 perf_section_arith
 python3 -m pytest tests/unit -q
 # 对齐最小复现
 tests/perf/repro_code_alignment/run.sh --fixed
-# 完整门禁
-./regression_test.sh
+# 完整门禁（单元测试 + 流程测试 + 双侧测试 + 语料 allcpp）
+pytest tests/unit -q && pytest scripts_v2/tests -q && python3 scripts_v2/test.py run
 ```
 
 ---

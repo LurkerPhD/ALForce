@@ -39,11 +39,13 @@ from src.cpp_ir.expressions import (
     CppAsLogical,
     CppBinaryOp,
     CppConditional,
+    CppConstCast,
     CppExpression,
     CppF2CAbiCall,
     CppF2CArg,
     CppFortranArrayRef,
     CppFunctionCall,
+    CppIndirectCall,
     CppInitializerList,
     CppIifeExpr,
     CppLiteral,
@@ -3206,10 +3208,9 @@ def _lower_where_construct(
 
     loop_bound = ""
     if not nested and size_owner is not None:
-        loop_bound = CppFunctionCall(
-            name="static_cast<int>",
-            args=[CppMethodCall(target=size_owner, method="size")],
-            is_intrinsic=True,
+        loop_bound = CppStaticCast(
+            target_type="int",
+            inner=CppMethodCall(target=size_owner, method="size"),
         ).render()
 
     return [
@@ -4753,7 +4754,7 @@ def _lower_pointer_assignment(
                 raw_ch: CppExpression = CppMethodCall(target=rhs, method="data", args=[])
                 if rhs_is_ptr_obj:
                     raw_ch = CppMethodCall(target=raw_ch, method="data", args=[])
-                addr_ch = CppFunctionCall(name="const_cast<char*>", args=[raw_ch])
+                addr_ch = CppConstCast(target_type="char*", inner=raw_ch)
                 len_ch = CppFunctionCall(name=runtime_name("LEN", int_width, real_width), args=[rhs], is_intrinsic=True)
                 return [CppExprStmt(expr_obj=CppMethodCall(target=lhs, method="bind_ptr", args=[addr_ch, tag_lit, len_ch]))]
             addr_p: CppExpression = (
@@ -5373,14 +5374,17 @@ def _lower_bound_stmt_body(
                     cv_tag in ("MemberAccess", "MemberArrayRef")
                     and source_scalar_str(cv_src, "member").strip().lower() == member_name
                 ):
-                    fn_acc = recv_expr.render()
+                    fn_acc: CppExpression = recv_expr
                 else:
-                    fn_acc = CppMemberAccess(target=recv_expr, member=member_name, via_pointer=via_ptr).render()
+                    fn_acc = CppMemberAccess(target=recv_expr, member=member_name, via_pointer=via_ptr)
                 sig_args = ", ".join(["void*"] * len(call_args_via))
                 stmts = [
                     CppExprStmt(
-                        expr_obj=CppFunctionCall(
-                            name=f"reinterpret_cast<void(*)({sig_args})>({fn_acc})",
+                        expr_obj=CppIndirectCall(
+                            callee=CppReinterpretCast(
+                                target_type=f"void(*)({sig_args})",
+                                inner=fn_acc,
+                            ),
                             args=[CppF2CArg(inner=a, int_width=int_width, real_width=real_width) for a in call_args_via],
                         )
                     )
@@ -5444,7 +5448,10 @@ def _lower_bound_stmt_body(
                 ) -> CppExpression:
                     eff_null_type = null_cpp_type or default_int_type_name(int_width)
                     if nid is None:
-                        return CppLiteral(value=f"static_cast<{eff_null_type}*>(nullptr)")
+                        return CppStaticCast(
+                            target_type=f"{eff_null_type}*",
+                            inner=CppLiteral(value="nullptr"),
+                        )
                     expr = lower_bound_expr(
                         program,
                         nid,
@@ -5489,7 +5496,10 @@ def _lower_bound_stmt_body(
                             else CppUnaryOp(op="&", operand=v_expr)
                         )
                     else:
-                        values_arg = CppLiteral(value=f"static_cast<{default_int_type_name(int_width)}*>(nullptr)")
+                        values_arg = CppStaticCast(
+                            target_type=f"{default_int_type_name(int_width)}*",
+                            inner=CppLiteral(value="nullptr"),
+                        )
                     stmts = [
                         CppExprStmt(
                             expr_obj=CppFunctionCall(
@@ -5782,10 +5792,9 @@ def _lower_bound_stmt_body(
                     hi_w = (
                         lhs.hi
                         if lhs.hi is not None
-                        else CppFunctionCall(
-                            name="static_cast<int>",
-                            args=[CppMethodCall(target=len_target, method="len")],
-                            is_intrinsic=True,
+                        else CppStaticCast(
+                            target_type="int",
+                            inner=CppMethodCall(target=len_target, method="len"),
                         )
                     )
                     stmts = [
@@ -5815,10 +5824,9 @@ def _lower_bound_stmt_body(
                     hi_w = (
                         lhs.args[1]
                         if lhs.method == "substr" and len(lhs.args) >= 2
-                        else CppFunctionCall(
-                            name="static_cast<int>",
-                            args=[CppMethodCall(target=lhs.target, method="len")],
-                            is_intrinsic=True,
+                        else CppStaticCast(
+                            target_type="int",
+                            inner=CppMethodCall(target=lhs.target, method="len"),
                         )
                     )
                     stmts = [
@@ -5845,10 +5853,9 @@ def _lower_bound_stmt_body(
                         lhs.args[2]
                         if lhs.name == runtime_name("SUBSTRING_VALUE", int_width, real_width)
                         and len(lhs.args) >= 3
-                        else CppFunctionCall(
-                            name="static_cast<int>",
-                            args=[CppMethodCall(target=sub_target, method="len")],
-                            is_intrinsic=True,
+                        else CppStaticCast(
+                            target_type="int",
+                            inner=CppMethodCall(target=sub_target, method="len"),
                         )
                     )
                     stmts = [
@@ -6482,18 +6489,12 @@ def _lower_bound_stmt_body(
                     )
                     for it_e in iol_items
                 ]
-                iol_len_expr: CppExpression = (
-                    iol_terms[0] if len(iol_terms) == 1 else
-                    CppLiteral(value="0", lit_type="INTEGER") if not iol_terms else
-                    CppBinaryOp(
-                        left=iol_terms[0],
-                        op=" + ",
-                        right=CppLiteral(
-                            value=" + ".join(t.render() for t in iol_terms[1:]),
-                            lit_type="OTHER",
-                        ),
-                    )
-                )
+                if not iol_terms:
+                    iol_len_expr: CppExpression = CppLiteral(value="0", lit_type="INTEGER")
+                else:
+                    iol_len_expr = iol_terms[0]
+                    for _iol_t in iol_terms[1:]:
+                        iol_len_expr = CppBinaryOp(left=iol_len_expr, op=" + ", right=_iol_t)
                 stmts = [CppIolengthStmt(target=iol_target_str, length=iol_len_expr, int_width=int_width)]
             else:
                 inq_file_s, inq_file_e = _io_char_spec("file")
@@ -7388,7 +7389,7 @@ def _lower_bound_stmt_body(
                 assoc_name = source_scalar_str(sel_src, "name").strip().lower()
         from src.abi.names import poly_class_is_fn_name, poly_type_is_fn_name
         from src.abi.types import type_to_string
-        from src.cpp_ir.expressions import CppDeref, CppReinterpretCast
+        from src.cpp_ir.expressions import CppDeref
         from src.type_mapping import poly_tag_for_cpp_type
 
         active_state.select_counter += 1
@@ -8160,8 +8161,8 @@ def _lower_data_designator_expr(
 
     for step in desig.steps:
         if isinstance(step, DataSubscriptStep):
-            expr = CppFunctionCall(
-                name=expr.render(),
+            expr = CppIndirectCall(
+                callee=expr,
                 args=[CppLiteral(value=str(idx), lit_type="INTEGER") for idx in step.indices],
             )
         elif isinstance(step, DataComponentStep):

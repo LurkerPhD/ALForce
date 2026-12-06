@@ -33,6 +33,7 @@ from src.cpp_ir.expressions import (
     CppReinterpretCast,
     CppStaticCast,
     CppStringLiteral,
+    CppSubscript,
     CppSubstringRef,
     CppUnaryOp,
     CppVariableRef,
@@ -305,10 +306,15 @@ def _lower_literal_node(
             explicit_type=True,
         )
     if isinstance(raw_value, int) and not isinstance(raw_value, bool) and (raw_value > 0x7FFFFFFF or raw_value < -0x80000000):
-        return CppLiteral(
-            value=f"{default_int_type_name(8)}({raw_value}LL)" if raw_value <= 0x7FFFFFFFFFFFFFFF else f"static_cast<{default_int_type_name(8)}>({raw_value}ULL)",
-            lit_type="INTEGER",
-            explicit_type=True,
+        if raw_value <= 0x7FFFFFFFFFFFFFFF:
+            return CppLiteral(
+                value=f"{default_int_type_name(8)}({raw_value}LL)",
+                lit_type="INTEGER",
+                explicit_type=True,
+            )
+        return CppStaticCast(
+            target_type=default_int_type_name(8),
+            inner=CppLiteral(value=f"{raw_value}ULL", lit_type="INTEGER", explicit_type=True),
         )
     return CppLiteral(value=str(raw_value), lit_type="INTEGER")
 
@@ -1149,16 +1155,13 @@ def lower_bound_expr(
                         kw = int_width
                 return CppLiteral(value=str(kw), lit_type="INTEGER")
             if member_name == "len":
-                return CppFunctionCall(
-                    name="static_cast<int>",
-                    args=[
-                        CppFunctionCall(
-                            name=runtime_name("LEN", int_width, real_width),
-                            args=[tgt_expr],
-                            is_intrinsic=True,
-                        )
-                    ],
-                    is_intrinsic=True,
+                return CppStaticCast(
+                    target_type="int",
+                    inner=CppFunctionCall(
+                        name=runtime_name("LEN", int_width, real_width),
+                        args=[tgt_expr],
+                        is_intrinsic=True,
+                    ),
                 )
             if member_name in ("re", "im") and tgt_type.category is IntrinsicCategory.COMPLEX:
                 rw = _explicit_kind_width(tgt_type) or real_width
@@ -1172,7 +1175,13 @@ def lower_bound_expr(
                     )
                     return CppFunctionCall(name=runtime_name("PART_REF"), args=[tgt_expr, CppLiteral(value=acc)], is_intrinsic=True)
                 if is_lhs:
-                    return CppLiteral(value=f"reinterpret_cast<{real_t}*>(&({tgt_expr.render()}))[{idx_slot}]")
+                    return CppSubscript(
+                        target=CppReinterpretCast(
+                            target_type=f"{real_t}*",
+                            inner=CppUnaryOp(op="&", operand=CppParenExpr(inner=tgt_expr)),
+                        ),
+                        index=CppLiteral(value=str(idx_slot), lit_type="INTEGER"),
+                    )
                 return CppFunctionCall(
                     name=runtime_name("REAL" if member_name == "re" else "AIMAG"),
                     args=[tgt_expr],

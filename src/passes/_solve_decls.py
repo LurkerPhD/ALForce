@@ -1598,10 +1598,10 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                 )
 
     fno_auto_scopes: set[ScopeID] = set()
-    for unit in builder.units():
-        if unit.unit_kind in ("Subroutine", "Function") and not unit.is_recursive:
-            if builder.file_compile_options(unit.unit_scope.file_id).fno_automatic:
-                fno_auto_scopes.add(unit.unit_scope)
+    for fno_unit in builder.units():
+        if fno_unit.unit_kind in ("Subroutine", "Function") and not fno_unit.is_recursive:
+            if builder.file_compile_options(fno_unit.unit_scope.file_id).fno_automatic:
+                fno_auto_scopes.add(fno_unit.unit_scope)
 
     for (scope_id, var_name), arms in decls_by_key.items():
         if not arms:
@@ -1790,8 +1790,8 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
             ):
                 storage_val = StorageID(scope_id, StorageKind.ENTRY_SHARED, entry_res_anchor_by_scope[scope_id])
             elif (
-                unit is not None
-                and bool(unit.entries)
+                decl_unit is not None
+                and bool(decl_unit.entries)
                 and arena.satisfiable(saved_guard) is not Proof.NO
             ):
                 storage_val = StorageID(scope_id, StorageKind.ENTRY_SHARED, eid.declaration_node)

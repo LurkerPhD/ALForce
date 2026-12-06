@@ -31,6 +31,10 @@ _DISPATCH_FILE = "src/abi/call_lowering.py"
 _PASSING_KIND_PRODUCER = "src/passes/operation_plan.py"
 _PASSING_KIND_CONSUMERS = (
     "src/lowering/bound_call.py",
+    "src/lowering/_call_slot.py",
+    "src/lowering/_call_elemental.py",
+    "src/lowering/_call_fwd.py",
+    "src/lowering/_call_user_func.py",
     "src/lowering/bound_proc.py",
 )
 

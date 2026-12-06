@@ -54,3 +54,10 @@ def test_read_subroutine_keeps_io_and_write(tmp_path: Path) -> None:
     assert "#define F2C_NO_NAMELIST" in cpp
     assert "#define F2C_NO_IO" not in cpp
     assert "#define F2C_NO_WRITE" not in cpp
+
+
+def test_elem_ptr_and_extent_keep_class_desc_header() -> None:
+    from src.abi.names import runtime_opt_out_macros
+
+    assert "F2C_NO_POLY" not in runtime_opt_out_macros("f2c::elem_ptr_of(x)", False)
+    assert "F2C_NO_POLY" not in runtime_opt_out_macros("f2c::elem_extent_of(x, 0)", False)

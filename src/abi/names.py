@@ -702,7 +702,7 @@ _POLY_RUNTIME_TOKENS = (
     "poly_assign", "poly_move_alloc", "poly_bind_ptr_section", "poly_type_is",
     "poly_cast", "poly_scalar", "poly_copy", "poly_final", "f2c::poly",
     "same_type_as", "extends_type_of", "dynamic_type_token",
-    "target_object", "make_class_desc",
+    "target_object", "make_class_desc", "elem_ptr_of", "elem_extent_of",
 )
 _NAMELIST_RUNTIME_TOKENS = (
     "namelist", "Namelist", "f2c::nml", "read_namelist", "write_namelist",

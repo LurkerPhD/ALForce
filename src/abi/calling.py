@@ -6,10 +6,14 @@ This module provides parameter name mangling and the void* dereference
 block expansion used in every generated function body.
 """
 
-from typing import Any, Iterable, List, Optional, Set, Tuple
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Set, Tuple
 
 from src.abi.mangle import DEFAULT_TARGET
-from src.cpp_ir.nodes import CppParam
+
+if TYPE_CHECKING:
+    from src.cpp_ir.nodes import CppParam
 
 
 def value_copy_flag(param: Any, is_bind_c: bool) -> bool:

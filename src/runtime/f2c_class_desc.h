@@ -3620,4 +3620,14 @@ inline f2c_l4 extends_type_of(const class_desc<T>& a, const U& b) {
 //: single ``T`` from two DIFFERENT ``class_desc`` arguments and fails, so
 //: neither candidate is more specialized.  Measured on a four-line probe.)
 
+// A FINITE polymorphic (``class(t)``) entity's designated object — the same
+// question ``target_object`` answers for a ``scalar_ptr``, and the same
+// answer: a dummy that is not itself a descriptor associates with the
+// TARGET, so the descriptor hands over word 0.
+template<typename T>
+inline void* target_object(const class_desc<T>& p) {
+    return const_cast<void*>(static_cast<const volatile void*>(
+        static_cast<const void*>(p.data)));
+}
+
 } // namespace f2c

@@ -1122,6 +1122,14 @@ inline T epsilon(common_ref<T> x) { return f2c::epsilon(static_cast<T>(x)); }
 template<typename T> struct is_common_ref : std::false_type {};
 template<typename T> struct is_common_ref<common_ref<T>> : std::true_type {};
 
+namespace detail {
+// Unwrap common_ref<T> to T, otherwise identity.
+template<typename T, bool = is_common_ref<T>::value>
+struct unwrap_common_ref { using type = T; };
+template<typename T>
+struct unwrap_common_ref<T, true> { using type = typename T::value_type; };
+} // namespace detail
+
 // The operand that is NOT a common_ref is constrained by SFINAE so these can
 // never compete with the built-in operators: two wrapped values still compare
 // through `operator T&()` exactly as before, and wrapping does not change how
@@ -2394,24 +2402,21 @@ inline R c_associated(const void* c, const void* t) {
 // The polymorphic descriptors are declared after fortran_string.h and
 // array.h because their array form is written against ``fstrs_view`` /
 // ``arr<T,N>`` (the typed views a SELECT TYPE branch binds).
+#ifndef F2C_NO_POLY
 #include "f2c_class_desc.h"
+#endif
+#if !defined(F2C_NO_WRITE) || !defined(F2C_NO_IO) || !defined(F2C_NO_NAMELIST)
 #include "write.h"
+#endif
+#if !defined(F2C_NO_IO) || !defined(F2C_NO_NAMELIST)
 #include "io.h"
+#endif
+#ifndef F2C_NO_NAMELIST
 #include "namelist.h"
+#endif
 #include "stop.h"
 
 namespace f2c {
-
-// A FINITE polymorphic (``class(t)``) entity's designated object — the same
-// question ``target_object`` answers for a ``scalar_ptr``, and the same
-// answer: a dummy that is not itself a descriptor associates with the
-// TARGET, so the descriptor hands over word 0.  Defined here because
-// ``class_desc`` is complete only after f2c_class_desc.h.
-template<typename T>
-inline void* target_object(const class_desc<T>& p) {
-    return const_cast<void*>(static_cast<const volatile void*>(
-        static_cast<const void*>(p.data)));
-}
 
 
 // Out-of-line definition of the assignment fstring declares (see
@@ -2708,6 +2713,7 @@ inline std::string transfer_bits(const fstrs_view& v) {
     return out;
 }
 
+#ifndef F2C_NO_POLY
 // An UNLIMITED-POLYMORPHIC value: the bytes of its DYNAMIC value, which only
 // its tag knows (the descriptor holds a pointer, a tag and a length, never
 // the value itself).
@@ -2723,6 +2729,7 @@ inline std::string transfer_bits(const poly_array<N>& v) {
     return std::string(static_cast<const char*>(v.data()),
                        v.capacity() * v.stride());
 }
+#endif
 
 // An ARRAY VALUE of any spelling: its ELEMENTS' bytes, in element order.
 // A CHARACTER element contributes its CHARACTERS, so a CHARACTER array

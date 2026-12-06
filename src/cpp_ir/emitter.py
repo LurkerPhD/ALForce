@@ -3966,7 +3966,22 @@ def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
             _emit_function(cf, lines, 0)
         lines.append("} // extern \"C\"")
 
+    _inject_runtime_opt_outs(lines, tu)
     return "\n".join(lines)
+
+
+def _inject_runtime_opt_outs(lines: List[str], tu: CppTranslationUnit) -> None:
+    """Insert F2C_NO_* guards before ``#include "runtime/common.h"`` when unused."""
+    from src.abi.names import runtime_opt_out_macros
+    try:
+        inc_idx = lines.index('#include "runtime/common.h"')
+    except ValueError:
+        return
+    scan_text = "\n".join(lines[inc_idx + 1:]) + "\n" + emit_header(tu)
+    has_ext_inc = any(not inc.startswith("!") for inc in tu.cpp_includes)
+    opt_outs = [f"#define {m}" for m in runtime_opt_out_macros(scan_text, has_ext_inc)]
+    if opt_outs:
+        lines[inc_idx:inc_idx] = opt_outs
 
 
 # ── Backward-compatible class wrapper ───────────────────────────

@@ -697,6 +697,47 @@ def poly_type_is_fn_name() -> str:
     return "f2c::poly_type_is"
 
 
+_POLY_RUNTIME_TOKENS = (
+    "class_desc", "poly_array", "poly_type", "poly_alloc", "poly_dealloc",
+    "poly_assign", "poly_move_alloc", "poly_bind_ptr_section", "poly_type_is",
+    "poly_cast", "poly_scalar", "poly_copy", "poly_final", "f2c::poly",
+    "same_type_as", "extends_type_of", "dynamic_type_token",
+    "target_object", "make_class_desc",
+)
+_NAMELIST_RUNTIME_TOKENS = (
+    "namelist", "Namelist", "f2c::nml", "read_namelist", "write_namelist",
+)
+_IO_RUNTIME_TOKENS = (
+    "f2c::read", "read_builder", "f2c::sscanf", "sscanf_builder",
+    "f2c::open", "f2c::close", "f2c::inquire", "f2c::rewind",
+    "f2c::backspace", "f2c::endfile", "f2c::flush", "f2c::wait",
+    "f2c::get_unit", "f2c::io_", "f2c::set_io", "f2c::find_unit",
+    "f2c::is_iostat", "f2c::internal_read",
+)
+_WRITE_RUNTIME_TOKENS = (
+    "f2c::write", "write_builder", "f2c::sprintf", "sprintf_builder",
+    "f2c::print", "f2c::fmt_", "f2c::format_", "f2c::write_logical",
+    "f2c::logical_arg", "f2c::as_logical",
+)
+
+
+def runtime_opt_out_macros(scan_text: str, has_ext_inc: bool) -> list[str]:
+    """Return ``F2C_NO_*`` macro names safe to define before ``runtime/common.h``."""
+    opt_outs: list[str] = []
+    if not has_ext_inc and not any(tok in scan_text for tok in _POLY_RUNTIME_TOKENS):
+        opt_outs.append("F2C_NO_POLY")
+    no_nml = not any(tok in scan_text for tok in _NAMELIST_RUNTIME_TOKENS)
+    if no_nml:
+        opt_outs.append("F2C_NO_NAMELIST")
+    no_io = no_nml and not any(tok in scan_text for tok in _IO_RUNTIME_TOKENS)
+    if no_io:
+        opt_outs.append("F2C_NO_IO")
+    no_write = no_io and not any(tok in scan_text for tok in _WRITE_RUNTIME_TOKENS)
+    if no_write:
+        opt_outs.append("F2C_NO_WRITE")
+    return opt_outs
+
+
 def poly_class_is_fn_name() -> str:
     """C++ runtime predicate answering a ``CLASS IS`` guard (F2018 11.1.3.3).
 

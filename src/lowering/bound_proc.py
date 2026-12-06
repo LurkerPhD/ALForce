@@ -947,11 +947,22 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                     template_args=template_args, ctor_args=ctor_args)
                             entries.append((guard, CppNamedType(name=array_type), init, False))
                         else:
-                            all_one_lbs = all(isinstance(lb, CppLiteral) and lb.value == "1" for lb in lbs)
+                            def _plain_dim(expr: CppExpression) -> CppExpression:
+                                if (
+                                    isinstance(expr, CppStaticCast)
+                                    and expr.target_type == "int"
+                                    and expr.inner is not None
+                                ):
+                                    return expr.inner
+                                return expr
+
+                            plain_extents = [_plain_dim(e) for e in extents]
+                            plain_lbs = [_plain_dim(lb) for lb in lbs]
+                            all_one_lbs = all(isinstance(lb, CppLiteral) and lb.value == "1" for lb in plain_lbs)
                             if all_one_lbs:
                                 init = CppFunctionCall(
                                     name=array_view_func_name(elem),
-                                    args=[CppVariableRef(name=ptr), *extents],
+                                    args=[CppVariableRef(name=ptr), *plain_extents],
                                 )
                             else:
                                 dims_fn = array_dims_func_name()
@@ -959,8 +970,8 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                     name=array_view_lb_func_name(elem),
                                     args=[
                                         CppVariableRef(name=ptr),
-                                        CppFunctionCall(name=dims_fn, args=extents),
-                                        CppFunctionCall(name=dims_fn, args=lbs),
+                                        CppFunctionCall(name=dims_fn, args=plain_extents),
+                                        CppFunctionCall(name=dims_fn, args=plain_lbs),
                                     ],
                                 )
                             entries.append((guard, CppNamedType(name="auto"), init, False))

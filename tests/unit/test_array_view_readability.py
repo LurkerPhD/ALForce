@@ -88,7 +88,8 @@ end subroutine
         assert "auto x = f2c::view<f2c_r8>(_p_x, n);" in cpp
         assert "auto a = f2c::view<f2c_r8>(_p_a, m, n);" in cpp
         assert "f2c::view_lb<f2c_r8>(_p_b, f2c::dims(" in cpp
-        assert "f2c::dims(static_cast<int>(0))" in cpp
+        assert "f2c::dims(0))" in cpp
+        assert "f2c::dims(static_cast<int>(" not in cpp
         # Compile-time-shaped dummy keeps farrs_view (f2c::ext<...>) fast path.
         assert "f2c::ext<3, 4, 1, 1>" in cpp
 

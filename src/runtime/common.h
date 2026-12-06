@@ -1004,6 +1004,7 @@ struct common_ref {
     // common_ref-to-common_ref assignment copies the VALUE, not the pointer.
     // Without this, the implicit copy-assignment operator copies _ptr (pointer
     // aliasing), breaking COMMON blocks that have separate common_ref instances.
+    common_ref(const common_ref&) = default;
     common_ref& operator=(const common_ref& other) {
         *_ptr = *other._ptr;
         return *this;

@@ -603,14 +603,14 @@ public:
             return;
         }
         if (n <= _cap) {
-            if (n > _sz) std::memset(_ptr + _sz, 0, (n - _sz) * sizeof(T));
+            if (n > _sz) std::memset(static_cast<void*>(_ptr + _sz), 0, (n - _sz) * sizeof(T));
             _sz = n;
             return;
         }
         T* p = static_cast<T*>(std::malloc(n * sizeof(T)));
         if (!p) throw std::bad_alloc();
-        if (_sz > 0) std::memcpy(p, _ptr, _sz * sizeof(T));
-        std::memset(p + _sz, 0, (n - _sz) * sizeof(T));
+        if (_sz > 0) std::memcpy(static_cast<void*>(p), static_cast<const void*>(_ptr), _sz * sizeof(T));
+        std::memset(static_cast<void*>(p + _sz), 0, (n - _sz) * sizeof(T));
         if (_ptr != _inline_ptr()) std::free(_ptr);
         _ptr = p; _sz = n; _cap = n;
     }
@@ -1131,7 +1131,7 @@ struct arr {
     // ``_step``).  Used by a polymorphic descriptor's typed view over a
     // stepped association.
     arr(T* src, std::array<int, N> dims, std::array<int, N> lb, int step)
-        : _view_ptr(src), _dims(dims), _lb(lb), _step(step ? step : 1) {
+        : _view_ptr(src), _step(step ? step : 1), _dims(dims), _lb(lb) {
         _normalize_dims();
         _p = _view_ptr; _owns = false;
     }
@@ -3014,7 +3014,7 @@ struct arr {
     // is false -- REAL*8 Z(-5:5) has lbound -5, and then Z(-5:0) is a legal
     // 6-element section whose upper bound the sentinel swallowed (it read
     // 11 elements).  A tag cannot collide with any subscript.
-    void _bound_of(const range& r, int dim, int& lo, int& hi) const {
+    void _bound_of(const range& r, int /*dim*/, int& lo, int& hi) const {
         lo = r.start; hi = r.end;
     }
     void _bound_of(all_bound, int dim, int& lo, int& hi) const {
@@ -3918,6 +3918,7 @@ public:
     // ``dst = src`` between two assumed-size dummies copied nothing, so the
     // caller's array kept its old values (STOP 2).  The element loop is
     // ``arr``'s own (``to_arr()`` on each side), so no second walk exists.
+    farrs_view(const farrs_view&) = default;
     farrs_view& operator=(const farrs_view& v) {
         // ``&`` is overloaded to yield the DATA pointer (see above), so the
         // self test compares the raw view addresses.
@@ -6396,6 +6397,7 @@ public:
         }
         return *this;
     }
+    arrs_section(const arrs_section&) = default;
     __attribute__((always_inline))
     arrs_section& operator=(const arrs_section& s) {
         if (this == &s) return *this;
@@ -7277,7 +7279,7 @@ inline arr<T, N> arr_accum_section<T, N, R, E, S, SOp, SRev, Op>::to_arr() const
 // A brace is a range (0 in lo/hi means "the array's own bound"); a fixed
 // subscript contributes one element and folds into the offset.
 template<int R, typename Shape>
-inline void _sec_scan(const Shape& shape, int* off, int* step, int* cnt, int* ext) {
+inline void _sec_scan(const Shape& shape, int* /*off*/, int* /*step*/, int* /*cnt*/, int* ext) {
     for (int d = 0; d < R; ++d) ext[d] = shape.ext(d);
 }
 
@@ -7452,7 +7454,7 @@ inline void ptr_array_bind_ptr_section(ptr_array<T>& p,
     if (hi == sec_elided) hi = lb + static_cast<int>(t.size()) - 1;
     if (st == 0) st = 1;
     const int n = section_count(lo, hi, st);
-    assert(n == 0 || (lo >= lb && hi <= lb + static_cast<int>(t.size()) - 1)
+    assert((n == 0 || (lo >= lb && hi <= lb + static_cast<int>(t.size()) - 1))
            && "pointer-array section out of bounds");
     // The section's own bounds default to 1 (F2018 9.7.1.1), and its
     // elements are a run of ``n`` pointers apart by the composed step.  A

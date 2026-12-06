@@ -991,7 +991,7 @@ struct ptr_array {
     }
 
     // Alias count elements (compatibility with codegen fallback)
-    void assign(std::size_t count, const T& val) {
+    void assign(std::size_t count, const T& /*val*/) {
         data_ = nullptr;
         size_ = count;
         assoc_ = false;

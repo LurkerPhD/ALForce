@@ -1872,7 +1872,7 @@ inline arr<R, 1> ubound(const arrs_section<T, N>& a) {
 // extent.  They are more specialized than the ``array_like_bounds`` pair
 // below, which would otherwise answer the PARENT's dim-th bound.
 template<typename R = f2c_i4, typename T, int N>
-inline R lbound(const arrs_section<T, N>& a, int dim) {
+inline R lbound(const arrs_section<T, N>& /*a*/, int /*dim*/) {
     return static_cast<R>(1);
 }
 
@@ -5386,14 +5386,12 @@ inline arr<T, 2> reshape(const arr<T, 1>& source, std::initializer_list<int> sha
         int nr = *sit++, nc = *sit++;
         arr<T, 2> r; r._dims = {nr, nc}; r._data.resize(nr * nc); r._p = r._data.data();
         auto oit = arg3.begin();
-        int o1 = *oit++;
-        int o2 = *oit;
+        int o1 = *oit;
         int m = source.capacity();
         int idx = 0;
         for (int c = 0; c < nc; c++)
             for (int rw = 0; rw < nr; rw++) {
                 int fi = (o1 == 1 ? rw : c) + (o1 == 1 ? c : rw) * (o1 == 1 ? nr : nc);
-                int cm = (o2 == 1 ? rw : c) + (o2 == 1 ? c : rw) * (o2 == 1 ? nr : nc);
                 r._data.data()[idx++] = (fi < m) ? source.data()[fi] : T(0);
             }
         return r;

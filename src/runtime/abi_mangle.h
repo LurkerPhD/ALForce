@@ -28,21 +28,13 @@
 // ── gfortran (GCC Fortran) ──────────────────────────────────────────
 //   subroutine foo       → symbol "foo_"       (lowercase + underscore)
 //   module bar's subroutine foo → symbol "__bar_MOD_foo"
-#ifdef F2C_ABI_GFORTRAN
-  #define F2C_ABI_PROC(name)         name ## _
-  #define F2C_ABI_MODULE(mod, name)  __ ## mod ## _MOD_ ## name
-#endif
-
-// ── ifort / ifx (Intel Fortran) ─────────────────────────────────────
-//   subroutine foo             → symbol "foo_" or "FOO"
-//   module bar's subroutine foo → symbol "bar_mp_foo_"
 #ifdef F2C_ABI_IFORT
   #define F2C_ABI_PROC(name)         name ## _
   #define F2C_ABI_MODULE(mod, name)  mod ## _mp_ ## name ## _
-#endif
-
-// ── Default: gfortran convention ────────────────────────────────────
-#ifndef F2C_ABI_PROC
+#elif defined(F2C_ABI_GFORTRAN)
+  #define F2C_ABI_PROC(name)         name ## _
+  #define F2C_ABI_MODULE(mod, name)  __ ## mod ## _MOD_ ## name
+#else
   #define F2C_ABI_PROC(name)         name ## _
   #define F2C_ABI_MODULE(mod, name)  __ ## mod ## _MOD_ ## name
 #endif

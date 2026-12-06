@@ -752,3 +752,30 @@ end program app_char
             subprocess.run([str(cpp_bin)], capture_output=True, text=True, check=True).stdout.split()
             == subprocess.run([str(gf_bin)], capture_output=True, text=True, check=True).stdout.split()
         )
+
+
+def test_read_f2cmod_rejects_legacy_pickle_payload(tmp_path: Path) -> None:
+    import pickle
+    import zlib
+    from src.hir.f2cmod import _F2CMOD_MAGIC
+
+    legacy_path = tmp_path / "legacy.f2cmod"
+    legacy_path.write_bytes(b"F2CM\x00\x02" + zlib.compress(pickle.dumps({"bad": True})))
+    with pytest.raises(ValueError, match="Unsupported .f2cmod header"):
+        read_f2cmod(legacy_path)
+
+    forged_path = tmp_path / "forged.f2cmod"
+    forged_path.write_bytes(_F2CMOD_MAGIC + zlib.compress(pickle.dumps({"bad": True})))
+    with pytest.raises(ValueError):
+        read_f2cmod(forged_path)
+
+
+def test_read_f2cmod_rejects_decompression_bomb(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import zlib
+    import src.hir.f2cmod as f2cmod_mod
+
+    monkeypatch.setattr(f2cmod_mod, "_MAX_F2CMOD_UNCOMPRESSED_BYTES", 1024)
+    bomb_path = tmp_path / "bomb.f2cmod"
+    bomb_path.write_bytes(f2cmod_mod._F2CMOD_MAGIC + zlib.compress(b"x" * 4096))
+    with pytest.raises(ValueError, match="exceeds"):
+        read_f2cmod(bomb_path)

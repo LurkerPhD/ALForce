@@ -9,17 +9,20 @@ symbol/dependency metadata, compressed with ``zlib`` over the existing
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, fields, is_dataclass, replace
 import json
 import os
 from pathlib import Path
-import pickle  # nosec B403
+import tempfile
 from typing import Any
 import zlib
 
 from src.hir.semantic_builder import source_scalar_bool, source_scalar_str
 from src.hir.semantic_values import NodeID
+from src.hir.source_checkpoint import source_checkpoint_from_data, source_checkpoint_to_data
+from src.hir.source_epochs import source_identity_from_files
 from src.hir.source_model import (
     SourceAlternative,
     SourceChild,
@@ -37,8 +40,9 @@ from src.hir.source_model import (
     SourceUnitBodySyntax,
 )
 
-F2CMOD_VERSION = 2
-_F2CMOD_MAGIC = b"F2CM\x00\x02"
+F2CMOD_VERSION = 3
+_F2CMOD_MAGIC = b"F2CM\x00\x03"
+_MAX_F2CMOD_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
 
 _INTRINSIC_MODULES = frozenset({
     "iso_fortran_env",
@@ -246,7 +250,13 @@ def strip_source_program_for_f2cmod(program: SourceProgram) -> SourceProgram:
                     continue
             kept_evs.append(ev)
         new_files.append(replace(sf, events=tuple(kept_evs)))
-    return replace(program, files=tuple(new_files), nodes=pruned_nodes)
+    files_tuple = tuple(new_files)
+    new_source_id = source_identity_from_files(
+        files_tuple,
+        bool(program.source_id.key and program.source_id.key[0] == "source-file"),
+    )
+    files_tuple = tuple(replace(sf, source_id=new_source_id) for sf in files_tuple)
+    return replace(program, source_id=new_source_id, files=files_tuple, nodes=pruned_nodes)
 
 
 def _walk_root_items(
@@ -447,12 +457,41 @@ def build_f2cmod_artifact(
 
 
 def write_f2cmod(path: Path, artifact: F2cModArtifact) -> None:
-    """Serialize and zlib-compress *artifact* to *path*."""
-    raw = _F2CMOD_MAGIC + zlib.compress(pickle.dumps(artifact, protocol=pickle.HIGHEST_PROTOCOL), level=1)
+    """Serialize and zlib-compress *artifact* to *path* using bounded JSON."""
+    payload = {
+        "version": artifact.version,
+        "source_path": artifact.source_path,
+        "source_sha256": artifact.source_sha256,
+        "flags": artifact.flags,
+        "defines_modules": list(artifact.defines_modules),
+        "uses_modules": list(artifact.uses_modules),
+        "defines_procs": list(artifact.defines_procs),
+        "defines_commons": list(artifact.defines_commons),
+        "referenced_procs": list(artifact.referenced_procs),
+        "is_block_data": artifact.is_block_data,
+        "has_program": artifact.has_program,
+        "header_rel_path": artifact.header_rel_path,
+        "program": source_checkpoint_to_data(artifact.program),
+    }
+    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    raw = _F2CMOD_MAGIC + zlib.compress(encoded, level=1)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    tmp_path.write_bytes(raw)
-    os.replace(tmp_path, path)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(raw)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def read_f2cmod(path: Path) -> F2cModArtifact:
@@ -460,11 +499,35 @@ def read_f2cmod(path: Path) -> F2cModArtifact:
     raw = path.read_bytes()
     if not raw.startswith(_F2CMOD_MAGIC):
         raise ValueError(f"Unsupported .f2cmod header in {path} (expected version {F2CMOD_VERSION})")
-    data = zlib.decompress(raw[len(_F2CMOD_MAGIC):])
-    artifact = pickle.loads(data)  # nosec B301
-    if not isinstance(artifact, F2cModArtifact) or artifact.version != F2CMOD_VERSION:
+    decomp = zlib.decompressobj()
+    data = decomp.decompress(raw[len(_F2CMOD_MAGIC):], _MAX_F2CMOD_UNCOMPRESSED_BYTES)
+    if decomp.unconsumed_tail:
+        raise ValueError(f".f2cmod payload exceeds {_MAX_F2CMOD_UNCOMPRESSED_BYTES} bytes limit in {path}")
+    data += decomp.flush()
+    if len(data) > _MAX_F2CMOD_UNCOMPRESSED_BYTES:
+        raise ValueError(f".f2cmod payload exceeds {_MAX_F2CMOD_UNCOMPRESSED_BYTES} bytes limit in {path}")
+    payload = json.loads(data.decode("utf-8"))
+    if not isinstance(payload, dict) or payload.get("version") != F2CMOD_VERSION:
         raise ValueError(f"Unsupported .f2cmod payload in {path} (expected version {F2CMOD_VERSION})")
-    return artifact
+    prog_data = payload.get("program")
+    if not isinstance(prog_data, dict):
+        raise ValueError(f"Malformed .f2cmod program payload in {path}")
+    program = source_checkpoint_from_data(prog_data, SourceProgram)
+    return F2cModArtifact(
+        source_path=str(payload["source_path"]),
+        source_sha256=str(payload["source_sha256"]),
+        flags=dict(payload.get("flags", {})),
+        defines_modules=tuple(str(x) for x in payload.get("defines_modules", ())),
+        uses_modules=tuple(str(x) for x in payload.get("uses_modules", ())),
+        defines_procs=tuple(str(x) for x in payload.get("defines_procs", ())),
+        defines_commons=tuple(str(x) for x in payload.get("defines_commons", ())),
+        is_block_data=bool(payload.get("is_block_data", False)),
+        has_program=bool(payload.get("has_program", False)),
+        program=program,
+        referenced_procs=tuple(str(x) for x in payload.get("referenced_procs", ())),
+        header_rel_path=str(payload.get("header_rel_path", "")),
+        version=F2CMOD_VERSION,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -488,7 +551,7 @@ class F2cModIndex:
         needed: list[str] = []
         seen: set[str] = set()
         norm_excludes = {str(Path(p)) for p in exclude_paths}
-        queue: list[str] = []
+        queue: deque[str] = deque()
 
         def _enqueue(rel: str) -> None:
             if rel in seen:
@@ -510,7 +573,7 @@ class F2cModIndex:
                 _enqueue(rel)
 
         while queue:
-            cur_rel = queue.pop(0)
+            cur_rel = queue.popleft()
             meta = self.files.get(cur_rel, {})
             for dep_mod in meta.get("uses_modules", ()):
                 dep_rel = self.modules.get(dep_mod.lower())

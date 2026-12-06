@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from src.abi.target import AbiTarget, DEFAULT_TARGET
-from src.hir.bound_program import BoundEntity
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import SemanticBuilder, StageToken, make_guarded_value
 from src.hir.semantic_plans import (BoundProcedureTarget, CallPlan, ExportPlan, LinkageKind,

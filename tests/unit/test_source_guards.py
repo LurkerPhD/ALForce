@@ -1,5 +1,4 @@
 from src.hir.guards import GuardArena, Proof
-from src.hir.semantic_values import GuardID
 
 
 def test_conditional_arms_are_disjoint_and_else_closes_the_source_group():

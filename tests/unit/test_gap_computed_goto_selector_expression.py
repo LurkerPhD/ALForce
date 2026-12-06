@@ -30,7 +30,6 @@ These tests judge the parsed SELECTOR — the root — so they fail on the real
 defect rather than on a downstream symptom.
 """
 
-import pytest
 
 from src.lexer.lexer import FortranLexer
 from src.parser.parser import FortranParser

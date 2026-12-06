@@ -16,7 +16,6 @@ Layer rules (enforced by import grep):
 
 import ast
 import pathlib
-import sys
 
 SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
 

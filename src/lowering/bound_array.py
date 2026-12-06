@@ -32,7 +32,6 @@ from src.cpp_ir.cpp_types import (
     CppTemplateType,
     CppType,
     KIND_CLASS_DESC,
-    KIND_POLY,
     KIND_PTR_ARRAY,
     KIND_SCALAR_PTR,
     is_aliased_logical_cpp_type,

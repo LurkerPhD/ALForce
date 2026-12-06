@@ -16,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from edd import runner, todo_v2, verify  # noqa: E402
+from edd import runner, todo_v2  # noqa: E402
 
 
 def _result(test, status, fc='gfortran', int8=False):

@@ -6,14 +6,12 @@ COMMON blocks, global variables, I/O statements, control flow chains,
 ABI naming, and compiler macros.
 """
 
-import pytest
 
 from src.cpp_ir.nodes import (
     CppTranslationUnit, CppExternBlock, CppFunction, CppParam,
-    CppVarDecl, CppExprStmt, CppReturn, CppCompound, CppIf, CppFor,
+    CppVarDecl, CppExprStmt, CppReturn, CppIf, CppFor,
     CppWhile, CppGoto, CppLabel, CppSwitch, CppCase, CppBreak,
-    CppContinue, CppGlobalVar, CppCommonBlock, CppCommonMember,
-    CppWriteStmt, CppReadStmt, CppOpenStmt, CppCloseStmt,
+    CppContinue, CppGlobalVar, CppCommonBlock, CppWriteStmt, CppReadStmt, CppOpenStmt,
 )
 from src.cpp_ir.expressions import (
     CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall,

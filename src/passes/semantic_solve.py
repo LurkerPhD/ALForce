@@ -1735,9 +1735,7 @@ class SemanticSolvePass(Pass):
                 builder.add_entity(BoundEntity(entity_id=mem.entity_id, declarations=builder.bound_declarations(mem.entity_id)))
                 builder.solve_cell(CellKey(mem.entity_id, "R2", "type"), m_type_gv, domain="types")
 
-        from pathlib import Path
         from src.hir.semantic_plans import SaveEvidenceKind
-        from src.passes.infrastructure import flags_for_file
         from src.passes.solve_data import collect_data_target_base_names, solve_scope_data_statements
 
         save_stmt_var_guards: dict[tuple[ScopeID, str], list[GuardID]] = {}

@@ -15,7 +15,7 @@ from edd import agent as agent_mod  # noqa: E402
 from edd import report as report_mod  # noqa: E402
 from edd import todo_v2  # noqa: E402
 from edd import verify  # noqa: E402
-from edd.mod import ABORT, EXIT, NEXT, RETRY, FlowCtx, run_flow  # noqa: E402
+from edd.mod import ABORT, EXIT, NEXT, FlowCtx, run_flow  # noqa: E402
 from edd.modules import tdd_mods  # noqa: E402
 
 

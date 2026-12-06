@@ -6,7 +6,6 @@ that ``runtime_name()`` is case-insensitive, and that the table has no
 duplicate keys or obvious inconsistencies.
 """
 
-import pytest
 
 from src.intrinsics import (
     FORTRAN_INTRINSIC_TO_C,

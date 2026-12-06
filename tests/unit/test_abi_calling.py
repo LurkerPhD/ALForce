@@ -6,12 +6,11 @@ Covers ``param_void_ptr_name`` (mangling with uniqueness) and
 assumed-shape, assumed-size, and assumed-character params).
 """
 
-import pytest
 
 from src.abi.calling import param_void_ptr_name, expand_void_params
 from src.cpp_ir.nodes import CppParam
 from src.cpp_ir.cpp_types import (
-    CppFundamentalType, CppArrayType, CppStringType,
+    CppFundamentalType, CppArrayType,
 )
 
 

@@ -8,7 +8,7 @@ import os
 
 import argparse
 from dataclasses import dataclass, fields, is_dataclass
-from typing import Any, Dict
+from typing import Any
 from src.pipeline_utils import (
     PipelineError, read_json, write_json, setup_logging,
     pop_live_preproc, stash_live_parse,
@@ -19,7 +19,7 @@ from src.hir.source_event_builder import (
     source_event_bundle_from_data,
     source_token_dag_from_data,
 )
-from src.parser.guarded import GuardedSyntaxChoice, GuardedSyntaxProgram, parse_token_dag
+from src.parser.guarded import GuardedSyntaxChoice, parse_token_dag
 from src.hir.source_program_builder import (
     build_source_program, source_program_to_data,
 )

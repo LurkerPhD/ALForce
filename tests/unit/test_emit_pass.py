@@ -4,7 +4,6 @@ Verifies that the final pipeline stage correctly renders
 CppTranslationUnit nodes into valid C++ source text.
 """
 
-import pytest
 from src.cpp_ir.nodes import (
     CppTranslationUnit, CppExternBlock, CppFunction, CppParam,
     CppVarDecl, CppExprStmt, CppReturn, CppCompound,

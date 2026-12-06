@@ -834,8 +834,7 @@ class FortranParser(_ExprMixin):
     def _parse_type_kind(self, var_type: str) -> Tuple[int, str, str, Any]:
         """Parse the selector and adapt it to the ordinary parser tuple."""
         from src.parser.production_values import (
-            SelectorProductionResult, SelectorResultKind, SyntaxAbsent,
-            SyntaxTokenValue,
+            SelectorProductionResult, SelectorResultKind, SyntaxTokenValue,
         )
         slots_before = len(getattr(self, "_native_type_selector_slots", ()))
         selector_result = self._parse_type_kind_native(var_type)

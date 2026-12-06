@@ -22,7 +22,6 @@ from src.hir.source_program_builder import (
 )
 from src.lexer.lexer import FortranLexer, TokenKind
 from src.parser.guarded import parse_token_dag
-from src.parser.parser import FortranParser
 
 
 def _instances(value, kind):

@@ -45,7 +45,6 @@ Usage:
 
 import argparse
 import hashlib
-import json
 import shutil
 import sys
 from pathlib import Path
@@ -62,7 +61,7 @@ from edd import config, reconcile, state as st  # noqa: E402
 from alcorpora.verify.log import Action  # noqa: E402
 from edd.context import EddContext  # noqa: E402
 from edd.mod import ABORT, run_flow  # noqa: E402
-from edd.modules import error_to_test_mods  # noqa: E402 (registers fix_flow modules)
+from edd.modules import error_to_test_mods  # noqa: E402, F401 (registers fix_flow modules)
 
 BACKUP_SUFFIX = 'f2c_state.sweep_backup.json'
 

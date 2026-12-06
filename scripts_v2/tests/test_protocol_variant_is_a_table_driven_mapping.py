@@ -158,7 +158,7 @@ def test_the_mappings_are_the_cross_product_of_two_driver_sets():
 
 def test_ifort_maps_to_icpc():
     """The pair the three corpora's second compiler needs."""
-    from scripts_v2.protocol_variant import Deployment, driver_family, to_cpp
+    from scripts_v2.protocol_variant import Deployment, to_cpp
     import tempfile
     proto = Protocol(compilation=[CompileEntry(
         directory=TREE,
@@ -427,7 +427,6 @@ def test_an_all_pass_state_now_reaches_every_stem(fortran_protocol, mapping):
     this whole mapping exists to remove, so it is asserted directly.
     """
     from scripts_v2.edd.flip import select
-    from scripts_v2.protocol_variant import to_cpp
 
     fortran = select(fortran_protocol, {}, default='fortran')
     assert not fortran.missing

@@ -5,7 +5,6 @@ Covers construction, serialization round-trip (dict → object), and the
 predefined fundamental-type singletons.
 """
 
-import pytest
 
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType,

@@ -31,7 +31,7 @@ from __future__ import annotations
 import ast
 import subprocess
 import sys
-from typing import Dict, List, Optional, Set, Tuple
+from typing import List, Optional, Set, Tuple
 
 
 def _is_type_checking(test: ast.AST) -> bool:

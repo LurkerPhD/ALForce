@@ -16,7 +16,6 @@ Three issues, each with a failing test that documents the CORRECT behavior:
    from ``base``.
 """
 
-import pytest
 
 from src.cpp_ir.nodes import (
     CppStatement, CppVarDecl, CppExprStmt, CppReturn, CppIf, CppWhile,

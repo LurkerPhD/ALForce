@@ -14,7 +14,6 @@ changed from ``"_"``.
 
 import ast
 import pathlib
-import re
 
 SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
 

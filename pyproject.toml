@@ -50,8 +50,6 @@ select = [
 ]
 ignore = [
     "E501",             # line length — the transpiler emits wide generated text
-    "F401",             # unused imports — lazy imports are intentional in this
-                        # codebase (breaking import cycles / avoiding startup cost)
 ]
 
 [tool.mypy]

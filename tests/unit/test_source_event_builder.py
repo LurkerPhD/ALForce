@@ -35,9 +35,8 @@ from src.hir.source_model import (
     SOURCE_EVENT_PAYLOAD_REGISTRY,
     validate_source_event_registry,
 )
-from src.hir.semantic_values import GuardID, SourceID
+from src.hir.semantic_values import SourceID
 from src.hir.guards import GuardArena, Proof
-from src.hir.guards import guard_domain_from_data
 from src.hir.source_normalization import _join_fixed_format
 from src.lexer.lexer import FortranLexer
 from src.steps.step3_parse import parse_file

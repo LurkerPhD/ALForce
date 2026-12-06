@@ -6,7 +6,6 @@ calls (callee signature / implicit), member access, substrings, and the
 documented exemptions (intrinsic calls, empty array constructors).
 """
 
-import pytest
 
 from src.hir.semantic_values import DefaultKind, ExplicitKind, IntegerLiteral, IntrinsicCategory
 from src.passes.solve_const import make_intrinsic_type, promote_numeric
@@ -132,7 +131,7 @@ class TestEndToEndFill:
 
     def test_external_function_call_implicit_type(self):
         from src.hir.semantic_plans import CallPlan, StatementFunctionPlan
-        from src.passes.infrastructure import PassContext, PassPipeline
+        from src.passes.infrastructure import PassContext
         from src.passes.pipeline_def import create_full_pipeline
         from tests.unit._helpers import parse_file_entry
         src = deck_path("call_grids3_para.f")

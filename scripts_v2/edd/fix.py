@@ -15,7 +15,6 @@ from pathlib import Path
 
 from .config import PROJECT_ROOT, root_config_path
 from alcorpora.verify import log
-from alcorpora.verify.log import C
 
 
 def _load_prompt(key: str, root: Path) -> list[str]:

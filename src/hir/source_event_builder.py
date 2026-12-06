@@ -5,10 +5,8 @@ from __future__ import annotations
 import os
 import re
 import hashlib
-from dataclasses import dataclass, fields, is_dataclass, replace
-from enum import Enum
-from types import UnionType
-from typing import Callable, Union, cast, get_args, get_origin, get_type_hints
+from dataclasses import dataclass, replace
+from typing import Callable, cast
 
 from src.hir.semantic_values import (
     ExpansionID, FileID, GuardID, OriginID, SourceID, SourceSpan,

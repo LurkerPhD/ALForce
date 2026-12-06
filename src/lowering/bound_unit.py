@@ -10,7 +10,7 @@ from typing import Any
 from src.abi.calling import param_void_ptr_name
 from src.abi.names import default_int_type_name, raw_byte_buffer_type_name
 from src.cpp_ir.emitter import emit_fwd_decl
-from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType, CppNamedType, CppReferenceType, CppStringType, CppTemplateType
+from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType, CppReferenceType, CppStringType, CppTemplateType
 from src.cpp_ir.expressions import CppBinaryOp, CppExpression, CppFunctionCall, CppIifeExpr, CppLiteral, CppMethodCall, CppUnaryOp, CppVariableRef
 from src.cpp_ir.nodes import (
     CppCommonBlock,
@@ -31,7 +31,7 @@ from src.cpp_ir.validation import validate_translation_unit
 from src.hir.bound_program import BoundProgram
 from src.hir.guards import GuardArena, GuardID, Proof
 from src.hir.semantic_builder import is_assignment_shaped_data_stmt, source_scalar_str, source_single_field
-from src.hir.semantic_values import DerivedTypeExpr, EntityID, EntityKind, FileID, IntrinsicCategory, IntrinsicTypeExpr, NodeID, OperationID, ReferenceID, Role, ScalarConstValue, ScopeID, ScopeKind, StorageKind, TypeExpr
+from src.hir.semantic_values import DerivedTypeExpr, EntityID, EntityKind, FileID, IntrinsicCategory, IntrinsicTypeExpr, NodeID, OperationID, ReferenceID, ScalarConstValue, ScopeID, ScopeKind, StorageKind, TypeExpr
 from src.hir.semantic_plans import CallPlan, Initializer, LinkageKind, NoShape, ProcedurePlan, ShapeSpec, StaticByteExtent, StorageLifetime, StoragePlan, TypeLayout
 from src.hir.source_model import (
     SourceChild,
@@ -39,7 +39,7 @@ from src.hir.source_model import (
     SourceUnitBodyPhase,
     SourceUnitBodySyntax,
 )
-from src.lowering.bound_array import decl_cpp_type, type_expr_to_cpp
+from src.lowering.bound_array import decl_cpp_type
 from src.lowering.bound_context import EmissionContext
 from src.lowering.bound_expr import lower_bound_expr, lower_scalar_const_value
 from src.lowering.bound_guards import (
@@ -132,7 +132,6 @@ def _try_lower_entry_impl_and_stubs(
     finit_local_zero: bool,
 ) -> list[CppFunction] | None:
     """Lower an eligible ENTRY subroutine to one static ``_impl`` plus 1-line stubs."""
-    from dataclasses import replace as _dc_replace
 
     from src.abi.calling import param_void_ptr_name
     from src.cpp_ir.cpp_types import (

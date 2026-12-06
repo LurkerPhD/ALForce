@@ -7,7 +7,6 @@ the flow (FIX_FLOW factory) is a composition of these module names.
 from git_utils import (git_config_user_name, git_head, git_is_ancestor,
                        git_log_authors, git_reset_mixed)
 
-from .. import f2c as f2c_mod
 from .. import gap as gap_mod
 from .. import todo_v2
 from .. import verify

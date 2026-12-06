@@ -7,7 +7,7 @@ from enum import Enum
 from typing import Any, Iterable, Mapping, cast
 
 from src.ast_nodes import ArrayRef, ASTNode, Identifier, InterfaceBlock, IoStatement, Literal, Stop, TypeBoundProcedure, TypeMember, UnaryOp, ast_node_to_dict
-from src.hir.semantic_values import FileID, GuardID, NodeID, OriginID, SourceID
+from src.hir.semantic_values import FileID, GuardID, NodeID, OriginID
 from src.hir.guards import GuardArena, Proof
 from src.hir.source_macro_provenance import (
     macro_invocation_key, origin_matches_epoch, validate_macro_invocations,
@@ -36,8 +36,7 @@ from src.hir.source_model import (
     SourceUnitBodyAlternativePhase, SourceUnitBodyItem,
     SourceUnitBodyPhase, SourceUnitBodySyntax,
     SourceSyntaxValue, SourceToken, SourceTokenDAG, SOURCE_AST_FIELD_REGISTRY,
-    SOURCE_AST_DYNAMIC_FIELD_REGISTRY, SOURCE_PROGRAM_NODE_FIELD_REGISTRY,
-    validate_source_node_schema,
+    SOURCE_AST_DYNAMIC_FIELD_REGISTRY, validate_source_node_schema,
 )
 from src.parser.production_values import (
     ActualArgumentProductionResult, ExpressionProductionResult,
@@ -53,8 +52,7 @@ from src.parser.production_values import (
 from src.parser.syntax_projection import _EXPRESSION_SYNTAX_CLASSES
 from src.parser.production_cursor import SourceArmPathEntry
 from src.parser.guarded import (
-    GuardedNativeExpressionListSlot, GuardedNativeExpressionSlot, GuardedSyntaxAlternative,
-    GuardedNativeTypeSelectorSlot, GuardedSyntaxChoice, GuardedSyntaxItem,
+    GuardedNativeExpressionListSlot, GuardedNativeExpressionSlot, GuardedNativeTypeSelectorSlot, GuardedSyntaxChoice, GuardedSyntaxItem,
     GuardedSyntaxProgram,
 )
 

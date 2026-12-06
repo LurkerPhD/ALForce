@@ -32,7 +32,6 @@ from src.hir.source_model import (  # noqa: E402
     SourceFieldName,
     SourceNode,
     SourceNodeKind,
-    SourceScalarValue,
     SourceSyntaxClass,
     _NATIVE_SOURCE_NODE_FIELDS,
     validate_source_node_schema,

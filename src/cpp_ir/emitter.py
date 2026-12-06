@@ -18,7 +18,6 @@ from src.cpp_ir.cpp_types import (
     CppTemplateType, KIND_CLASS_DESC, KIND_COMMON_REF, KIND_POLY, KIND_SCALAR_PTR,
     CppStringType, is_void_cpp_type,
     is_auto_cpp_type,
-    is_scalar_descriptor_type,
     CppReferenceType,
 )
 from src.intrinsics import runtime_name as _RN
@@ -1016,8 +1015,7 @@ def _emit_defined_io_write(stmt: 'CppDefinedIoWriteStmt', lines: List[str],
     # ``src.type_mapping`` imports this package, so a module-level import of
     # it here closes a cycle that breaks whenever type_mapping is imported
     # first (the parser does, lazily, from an I/O specifier path).
-    from src.type_mapping import (fstring_type_name,
-                                  fortran_descriptor_type_name)
+    from src.type_mapping import (fortran_descriptor_type_name)
     abi_array_type_name = fortran_descriptor_type_name  # noqa: F841
     ind = "    " * indent
     itype = default_int_type_name(stmt.int_width)

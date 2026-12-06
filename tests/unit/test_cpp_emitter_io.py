@@ -14,24 +14,22 @@ import pytest
 
 from src.cpp_ir.nodes import (
     CppTranslationUnit, CppExternBlock, CppFunction, CppParam,
-    CppVarDecl, CppExprStmt, CppReturn, CppCompound, CppIf, CppFor,
-    CppWhile, CppGoto, CppLabel, CppSwitch, CppCase, CppBreak,
-    CppContinue, CppGlobalVar, CppCommonBlock, CppCommonMember,
+    CppVarDecl, CppExprStmt, CppReturn, CppIf, CppSwitch, CppCase, CppBreak,
+    CppContinue, CppCommonBlock, CppCommonMember,
     CppWriteStmt, CppReadStmt, CppOpenStmt, CppCloseStmt, CppInquireStmt,
     CppRewindStmt, CppBackspaceStmt, CppEndfileStmt, CppWhereStmt,
     CppElsewhere, CppForallStmt, CppForallIndex, CppStructDef,
     CppStructMember, CppIolengthStmt, CppStatement, CppDefinedIoWriteStmt,
 )
 from src.cpp_ir.expressions import (
-    CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall,
-    CppMemberAccess, CppArrayRef, CppConditional, CppFortranArrayRef,
+    CppBinaryOp, CppVariableRef, CppLiteral, CppMemberAccess, CppArrayRef, CppConditional, CppFortranArrayRef,
 )
 from src.cpp_ir.cpp_types import (
-    CppFundamentalType, CppArrayType, CppStringType, CppNamedType,
+    CppFundamentalType, CppArrayType, CppStringType,
 )
 from src.cpp_ir.emitter import (
     emit_translation_unit, emit_common_blocks_source,
-    emit_common_blocks_header, emit_header, extract_line_map, _render_iostat_arg,
+    emit_header, extract_line_map, _render_iostat_arg,
 )
 
 from src.diagnostics import SourceLocation

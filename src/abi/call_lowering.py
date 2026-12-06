@@ -19,7 +19,7 @@ from src.cpp_ir.expressions import (
     CppReinterpretCast, CppVariableRef, CppLiteral,
     CppFunctionCall, CppMethodCall, CppStringLiteral,
     CppSliceRef, CppSubstringRef, is_one_literal,
-    CppDeref, CppStaticCast,
+    CppStaticCast,
 )
 from src.cpp_ir.nodes import CppStatement, CppVarDecl, CppExprStmt
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppPointerType,
@@ -1672,7 +1672,6 @@ def wrap_proc_pointer_target(name: str, is_param: bool,
     binding exists, so the two cannot disagree about which object the name
     denotes.
     """
-    from src.abi.calling import param_void_ptr_name
     from src.abi.mangle import safe_ident
     from src.cpp_ir.nodes import CppParam
     if is_internal:

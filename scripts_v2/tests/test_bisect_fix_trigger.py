@@ -10,7 +10,6 @@ error-to-test/fix flow on a pure-timing TIMEOUT stem.
 import sys
 from pathlib import Path
 
-import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 

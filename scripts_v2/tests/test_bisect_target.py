@@ -7,7 +7,6 @@ import sys
 import json
 from pathlib import Path
 
-import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -19,7 +18,7 @@ from edd.config import Tuning  # noqa: E402
 
 def _ctx(tmp_path, monkeypatch, states=None, bfs=False,
          resume=False):
-    from edd.modules import edd_mods
+    from edd.modules import edd_mods  # noqa: F401
 
     class Args:
         def __init__(self):
@@ -270,7 +269,6 @@ def test_prepare_records_line_counts_and_orders_layer(tmp_path, monkeypatch):
     dependency layer smallest-first (regression: without the counts the
     layer queue keeps the scan order and large stems are bisected first)."""
     import json
-    import types
     from edd.modules import edd_mods
 
     consumer_a = tmp_path / 'consumer' / 'a.f'

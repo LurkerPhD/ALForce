@@ -1006,7 +1006,6 @@ def is_bare_c_array(cpp_type: Any) -> bool:
     ``flat_elem``/``size``) from a raw array (which has neither) ask this —
     e.g. whether a whole-array part reference can be a view over it.
     """
-    from src.cpp_ir.cpp_types import CppArrayType
     return bool(getattr(cpp_type, 'is_c_array', False)) \
         and _array_shape_is_compile_time(cpp_type)
 

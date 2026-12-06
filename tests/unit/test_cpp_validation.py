@@ -10,7 +10,7 @@ from src.cpp_ir.nodes import (
     CppTranslationUnit, CppExternBlock, CppFunction, CppCompound,
     CppVarDecl, CppGoto, CppLabel, CppFor, CppIf, CppSwitch, CppCase,
     CppWhile,
-    CppParam, CppGlobalVar, CppLambda, CppForallStmt, CppWhereStmt,
+    CppParam, CppLambda, CppForallStmt, CppWhereStmt,
     CppPreprocessorArm, CppPreprocessorChoice, CppPreprocessorFunctionArm,
     CppPreprocessorParamArm,
 )
@@ -18,7 +18,7 @@ from src.cpp_ir.cpp_types import CppFundamentalType
 from src.diagnostics import SourceLocation
 from src.cpp_ir.validation import (
     validate_translation_unit, _validate_labels, _validate_types,
-    _validate_stmt_types, _validate_function_names,
+    _validate_function_names,
 )
 
 

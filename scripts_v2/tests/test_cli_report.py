@@ -5,7 +5,6 @@ import sys
 import re
 from pathlib import Path
 
-import pytest
 
 V2_TEST = Path(__file__).resolve().parents[1] / 'test.py'
 sys.path.insert(0, str(V2_TEST.parent))

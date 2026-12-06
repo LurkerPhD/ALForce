@@ -17,7 +17,7 @@ from src.hir.source_model import (
     SourceToken, UndefinedMacroValue, ExternalMacroUndefinedValue, UnknownMacroValue,
     SourceEvent, SourceIncludeEvent, SourceMacroEnvironmentEvent,
     SourceMacroDefineEvent, SourceMacroUndefEvent, SourceMacroDefinitionValue,
-    ExternalMacroDefinitionValue, GuardedMacroBinding, GuardedMacroSlot,
+    GuardedMacroBinding, GuardedMacroSlot,
     SourceEventBundle, SourceNormalizationConfig, SourceTokenProducerKind,
     SourceForm, SourceTokenDAG,
 )

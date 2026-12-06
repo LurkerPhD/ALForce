@@ -18,7 +18,6 @@ from src.abi.target import DEFAULT_TARGET
 from src.cpp_ir.cpp_types import CppFundamentalType, CppPointerType, CppReferenceType
 from src.cpp_ir.emitter import emit_type
 from src.cpp_ir.expressions import (
-    CppArrayRef,
     CppBinaryOp,
     CppConditional,
     CppExpression,

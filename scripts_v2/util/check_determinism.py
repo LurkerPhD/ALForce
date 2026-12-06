@@ -18,7 +18,6 @@ Exit code 0 = deterministic; 1 = differences found; 2 = error.
 """
 
 import argparse
-import filecmp
 import os
 import shutil
 import subprocess

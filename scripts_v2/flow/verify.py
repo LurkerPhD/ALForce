@@ -20,9 +20,7 @@ capture's failure as the C++ side's DIFF against an absent — or worse, a stale
 
 usage: verify.py <test-name> <cpp-exe> <ref.txt> <verdict-out> <ref-status>
 """
-import os
 import pathlib
-import shutil
 import sys
 
 _here = pathlib.Path(__file__).resolve()

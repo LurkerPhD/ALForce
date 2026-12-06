@@ -951,7 +951,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                 False,
                             ))
                         elif slot.dummy_entity.kind is EntityKind.PROCEDURE or any(rc.value.external for rc in declaration.role.cases):
-                            from src.hir.semantic_plans import BoundProcedureTarget, CallPlan, ExternalContract
+                            from src.hir.semantic_plans import BoundProcedureTarget, ExternalContract
 
                             has_alt_ret_dummy = False
                             is_sub_dummy = False
@@ -1587,7 +1587,6 @@ def lower_bound_internal_lambdas(
         CallPlan,
         ProcedureActualInfo,
         ProcedureActualKind,
-        ProcedurePlan,
     )
     from src.hir.semantic_values import PlanID
     from src.hir.source_model import SourceChild, SourceChoice

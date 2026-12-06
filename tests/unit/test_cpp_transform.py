@@ -5,7 +5,6 @@ Covers string-concat folding, var-decl removal/dedup, insertion position,
 text pattern matchers, DATA init application, and ASSIGN tracking.
 """
 
-import pytest
 
 from src.cpp_ir.transform import (
     constant_fold_string_concat, remove_cpp_var_decls,
@@ -17,10 +16,10 @@ from src.cpp_ir.transform import (
 from src.cpp_ir.expressions import (
     CppStringLiteral, CppBinaryOp, CppVariableRef, CppLiteral,
     CppFunctionCall, CppDataRef, CppReinterpretCast, CppArrayRef,
-    CppFortranArrayRef, CppDeref, CppPtrAdd,
+    CppDeref, CppPtrAdd,
 )
 from src.cpp_ir.nodes import (
-    CppVarDecl, CppExprStmt, CppCompound, CppFor, CppWhile, CppIf,
+    CppVarDecl, CppExprStmt, CppFor, CppIf,
     CppContinue,
 )
 from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType

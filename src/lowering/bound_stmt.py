@@ -8572,7 +8572,7 @@ def emit_use_module_var_aliases(
 ) -> list[CppStatement]:
     """Emit block-scoped ``using`` or alias bindings at procedure head for USE-imported variables."""
     from src.abi.mangle import safe_ident
-    from src.hir.semantic_values import ScopeKind, StorageKind
+    from src.hir.semantic_values import ScopeKind
 
     u_sp = unit_node_id.structural_path
     u_owner_path = u_sp[2:]
@@ -9031,7 +9031,7 @@ def lower_scope_storage_bindings(
     from src.cpp_ir.cpp_types import KIND_COMMON_REF
     from src.cpp_ir.emitter import emit_type
     from src.cpp_ir.expressions import CppF2CCommonBind
-    from src.hir.semantic_plans import NoShape, ShapeSpec, StaticByteExtent, StorageLifetime, StorageMember
+    from src.hir.semantic_plans import NoShape, ShapeSpec, StaticByteExtent, StorageLifetime
     from src.hir.semantic_values import StorageKind
     from src.lowering.bound_array import type_expr_to_cpp
     from src.type_mapping import common_ref_type_name

@@ -557,7 +557,6 @@ def test_mystran_keys_are_root_relative_not_last_component(tmp_path):
     units one to three levels too high — see
     ``test_a_converted_source_lands_where_the_build_looks``.
     """
-    from src.compile_commands import parse_compile_commands
 
     tree = tmp_path / 'build_mystran' / 'origin_release'
     overlay = tree / 'src_overlay'

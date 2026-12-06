@@ -52,7 +52,7 @@ from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
-from alcorpora.private_protocol import (TREE, CompileEntry, Product, Protocol,
+from alcorpora.private_protocol import (TREE, CompileEntry, Protocol,
                                   ProtocolError, canonical_stem, expand_tree)
 
 __all__ = ['OBJECT_RULES', 'Deployment', 'Mapping', 'available_maps',

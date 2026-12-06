@@ -24,7 +24,7 @@ from src.cpp_ir.nodes import (
     CppForallIndex, CppStructDef, CppStructMember, CppTranslationUnit,
     CppExternBlock, CppFunction, CppParam,
 )
-from src.cpp_ir.expressions import CppLiteral, CppVariableRef, CppBinaryOp
+from src.cpp_ir.expressions import CppLiteral, CppVariableRef
 from src.cpp_ir.cpp_types import CppFundamentalType
 
 

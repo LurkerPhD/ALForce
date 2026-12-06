@@ -18,8 +18,7 @@ from src.cpp_ir.expressions import (
     CppColRef, CppVoidPtrRef,
 )
 from src.cpp_ir.nodes import (
-    CppStatement, CppCompound, CppPreprocessorChoice, CppFor, CppWhile, CppIf,
-    CppGoto, CppLabel, CppSwitch, CppWriteStmt, CppReadStmt, CppOpenStmt,
+    CppStatement, CppPreprocessorChoice, CppGoto, CppLabel, CppWriteStmt, CppReadStmt, CppOpenStmt,
     CppCloseStmt, CppInquireStmt, CppRewindStmt, CppBackspaceStmt,
     CppEndfileStmt, cpp_stmt_body_attrs,
 )

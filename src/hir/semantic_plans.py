@@ -13,7 +13,6 @@ from src.hir.semantic_values import (
     IntentMode,
     NodeID,
     NoPlan,
-    OriginID,
     PlanID,
     ReferenceID,
     Role,

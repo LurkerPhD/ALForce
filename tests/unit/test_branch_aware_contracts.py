@@ -235,12 +235,9 @@ def test_public_contracts_use_ids_and_guarded_typed_alternatives():
         ShapeSpec,
     )
     from src.hir.source_model import (
-        SourceEvent,
         SourceField,
-        SourceFile,
         SourceNode,
         SourceNodeKind,
-        SourceProgram,
     )
 
     assert typing.get_type_hints(ArgumentPlan)["actual_binding"].__name__ == "ActualBinding"

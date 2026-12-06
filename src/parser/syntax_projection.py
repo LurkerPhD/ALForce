@@ -61,7 +61,6 @@ from src.ast_nodes import (
     AccessibilityStmt,
 )
 from src.hir.source_model import (
-    NoSourceDiagnostic,
     SOURCE_AST_FIELD_REGISTRY,
     SourceDiagnostic,
     SourceSyntaxClass,

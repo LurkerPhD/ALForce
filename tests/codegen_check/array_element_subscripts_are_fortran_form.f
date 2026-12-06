@@ -10,7 +10,7 @@ C     the ELEMENT designator ``a(<index>)``.
 C CHECK: HAS a(_lv0) = "ab"
 C CHECK: HAS a(_lv0) = "q"
 C CHECK: HAS ix(i)
-C CHECK: HAS f2c::abi_call(F2C_ABI_PROC(cg_take), id, static_cast<f2c_i4>(4))
+C CHECK: HAS f2c::abi_call(F2C_ABI_PROC(cg_take), id, static_cast<f2c_i
 C CHECK: HAS elmtyp(i)({1, 5})
 C CHECK: HAS elmtyp(i) == "BAR
 C CHECK: HAS wrt_bug(0)

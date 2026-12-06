@@ -10,7 +10,14 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 
 from src.cpp_ir.cpp_types import CppType
-from src.cpp_ir.expressions import CppExpression, CppStaticCast
+from src.cpp_ir.expressions import (
+    CppConstCast,
+    CppExpression,
+    CppIndirectCall,
+    CppReinterpretCast,
+    CppStaticCast,
+    CppUnaryOp,
+)
 from src.cpp_ir.nodes import CppFunction, CppLambda, CppParam, CppReturn, CppStatement
 from src.hir.bound_program import BoundProgram
 from src.hir.guards import GuardArena, GuardID, Proof
@@ -374,7 +381,10 @@ def _slot_parts(
             if intr_addr is not None:
                 return before, intr_addr, None, None, after
         p_sym = pinfo.fixed_abi_name
-        return before, CppLiteral(value=f"reinterpret_cast<void*>(&{p_sym})"), None, None, after
+        return before, CppReinterpretCast(
+            target_type="void*",
+            inner=CppUnaryOp(op="&", operand=CppVariableRef(name=p_sym)),
+        ), None, None, after
     from src.abi.names import default_int_type_name
     from src.hir.semantic_builder import source_scalar_str, source_single_field
     from src.hir.source_model import SourceScalarValue
@@ -1097,9 +1107,9 @@ def _slot_parts(
                 expr = CppVariableRef(name=_ptr_rval_name)
                 if arg.hidden_char_len_needed:
                     length = _length(expr, arg)
-            return before, CppFunctionCall(
-                name="const_cast<void*>",
-                args=[CppStaticCast(target_type="const void*", inner=CppUnaryOp(op="&", operand=expr))],
+            return before, CppConstCast(
+                target_type="void*",
+                inner=CppStaticCast(target_type="const void*", inner=CppUnaryOp(op="&", operand=expr)),
             ), flag, length, after
         if formal_is_scalar_ptr:
             sp_name = slot + "_sptr"
@@ -1250,9 +1260,9 @@ def _slot_parts(
                 isinstance(arg.actual_type, IntrinsicTypeExpr)
                 and arg.actual_type.category is IntrinsicCategory.CHARACTER
             ):
-                out_arg = CppFunctionCall(
-                    name="const_cast<char*>",
-                    args=[CppMethodCall(target=expr, method="data", args=[])],
+                out_arg = CppConstCast(
+                    target_type="char*",
+                    inner=CppMethodCall(target=expr, method="data", args=[]),
                 )
             elif (
                 isinstance((_bc_dt_t := (bind_c_formal_type if bind_c_formal_type is not None else eff_dummy_t)), _DTE_c)
@@ -1264,9 +1274,9 @@ def _slot_parts(
                     if bind_c_formal_type is not None
                     else dummy_type
                 )
-                out_arg = CppFunctionCall(
-                    name=f"reinterpret_cast<{emit_type(eff_bindc_cpp)}*>",
-                    args=[CppUnaryOp(op="&", operand=expr)],
+                out_arg = CppReinterpretCast(
+                    target_type=f"{emit_type(eff_bindc_cpp)}*",
+                    inner=CppUnaryOp(op="&", operand=expr),
                 )
             else:
                 out_arg = CppUnaryOp(op="&", operand=expr)
@@ -1495,9 +1505,9 @@ def _slot_parts(
             if is_mutable_desc_var:
                 out_arg = raw_ptr
             else:
-                out_arg = CppFunctionCall(
-                    name="const_cast<void*>",
-                    args=[CppStaticCast(target_type="const void*", inner=raw_ptr)],
+                out_arg = CppConstCast(
+                    target_type="void*",
+                    inner=CppStaticCast(target_type="const void*", inner=raw_ptr),
                 )
         elif (
             arg.actual_is_descriptor
@@ -1542,9 +1552,9 @@ def _slot_parts(
                 expr = CppVariableRef(name=_desc_rval_name)
                 if arg.hidden_char_len_needed:
                     length = _length(expr, arg)
-            out_arg = CppFunctionCall(
-                name="const_cast<void*>",
-                args=[CppStaticCast(target_type="const void*", inner=CppUnaryOp(op="&", operand=expr))],
+            out_arg = CppConstCast(
+                target_type="void*",
+                inner=CppStaticCast(target_type="const void*", inner=CppUnaryOp(op="&", operand=expr)),
             )
         else:
             is_proc_ptr_val = False
@@ -1932,7 +1942,7 @@ def _lower_called_via_expr(
     non_ptr_shadows: frozenset[str] = frozenset(),
 ) -> CppExpression:
     """Lower a ``called_via`` designator chain applying recovered step subscripts."""
-    from src.cpp_ir.expressions import CppFortranArrayRef, CppFunctionCall, CppMemberAccess
+    from src.cpp_ir.expressions import CppFortranArrayRef, CppMemberAccess
     from src.hir.semantic_builder import source_scalar_str, source_single_field
     from src.hir.semantic_values import DerivedTypeExpr, NodeID, ReferenceID
     from src.hir.source_model import SourceChild
@@ -1972,7 +1982,7 @@ def _lower_called_via_expr(
             )
         if isinstance(target_expr, CppMemberAccess) and not target_expr.indices:
             return _dc_replace(target_expr, indices=indices)
-        return CppFunctionCall(name=f"({target_expr.render()})", args=indices)
+        return CppIndirectCall(callee=target_expr, args=indices, parenthesize_callee=True)
 
     root_id = chain[0]
     root_expr = lower_bound_expr(
@@ -2103,7 +2113,7 @@ def _build_dynamic_binding_fn_ptr(
     len_count: int,
     *,
     passed_obj_nid_cv: object | None = None,
-) -> str:
+) -> CppExpression:
     """Build ``reinterpret_cast<Ret(*)(...)>(poly_binding_addr(obj, "name"))`` for DYNAMIC dispatch."""
     from src.cpp_ir.emitter import emit_type
     from src.cpp_ir.expressions import CppFunctionCall, CppLiteral
@@ -2228,7 +2238,10 @@ def _build_dynamic_binding_fn_ptr(
                 )
                 res_cpp_t = decl_cpp_type(res_te, _NoShape_res(), syn_role, int_width, real_width, program=program)
         ret_str = emit_type(res_cpp_t)
-    return f"reinterpret_cast<{ret_str}(*)({', '.join(p_types)})>({fn_ptr.render()})"
+    return CppReinterpretCast(
+        target_type=f"{ret_str}(*)({', '.join(p_types)})",
+        inner=fn_ptr,
+    )
 
 
 def _call_parts(
@@ -2391,8 +2404,8 @@ def _call_parts(
                     _dyn_expr_cases = [
                         (
                             cg,
-                            CppFunctionCall(
-                                name=_build_dynamic_binding_fn_ptr(
+                            CppIndirectCall(
+                                callee=_build_dynamic_binding_fn_ptr(
                                     program, arena, plan, variant, cg, int_width, real_width,
                                     local_vars, optional, non_ptr_shadows, len(flags), len(lengths),
                                     passed_obj_nid_cv=passed_obj_nid_cv,
@@ -2410,8 +2423,8 @@ def _call_parts(
                 local_vars, optional, non_ptr_shadows, len(flags), len(lengths),
                 passed_obj_nid_cv=passed_obj_nid_cv,
             )
-            expr = CppFunctionCall(
-                name=dyn_fn_expr,
+            expr = CppIndirectCall(
+                callee=dyn_fn_expr,
                 args=[*args, *flags, *lengths],
             )
             return before, expr, after
@@ -2453,10 +2466,14 @@ def _call_parts(
                 from src.hir.source_model import SourceChild as _SC_pp
                 from src.lowering.bound_expr import lower_bound_expr as _lbe_pp
                 from src.lowering.bound_guards import guarded_case_value_or_none as _gcv_pp
+                kp_expr: CppExpression | None = None
                 if kp_cray is not None and not kp_is_ptr:
                     cptr_name = program.single_name_for(kp_cray[0]).emitted_name
                     cptr_expr = (local_vars or {}).get(cptr_name, cptr_name)
-                    kp_call = f"reinterpret_cast<void*>({cptr_expr})"
+                    kp_expr = CppReinterpretCast(
+                        target_type="void*",
+                        inner=CppVariableRef(name=cptr_expr),
+                    )
                     kp_role = None
                 else:
                     kp_name = program.name_for(kp_eid, domain, arena).emitted_name
@@ -2469,18 +2486,18 @@ def _call_parts(
                         cv_f = _ssf_pp(c_src, "called_via")
                         if isinstance(cv_f, _SC_pp):
                             if plan.called_via_subscripts:
-                                kp_call = _lower_called_via_expr(
+                                kp_expr = _lower_called_via_expr(
                                     program, cv_f.node_id, plan.called_via_subscripts,
                                     int_width, real_width, local_vars,
                                     optional_bindings=optional, non_ptr_shadows=non_ptr_shadows,
-                                ).render()
+                                )
                             else:
-                                kp_call = _lbe_pp(
+                                kp_expr = _lbe_pp(
                                     program, cv_f.node_id, int_width, real_width, local_vars,
                                     optional_bindings=optional, non_ptr_shadows=non_ptr_shadows,
-                                ).render()
+                                )
                         else:
-                            kp_call = (local_vars or {}).get(kp_name, kp_name)
+                            kp_expr = CppVariableRef(name=(local_vars or {}).get(kp_name, kp_name))
                     else:
                         tgt_f_pp = _ssf_pp(c_src, "target")
                         if isinstance(tgt_f_pp, _SC_pp):
@@ -2530,14 +2547,17 @@ def _call_parts(
                                 kp_acc: CppExpression = recv_e
                                 for ci_p, cm_p in enumerate(_ppc_chain):
                                     kp_acc = _CMA_pp(target=kp_acc, member=cm_p, via_pointer=(via_ptr_pp and ci_p == 0))
-                                kp_call = kp_acc.render()
+                                kp_expr = kp_acc
                             else:
-                                kp_call = _CMA_pp(target=recv_e, member=kp_name, via_pointer=via_ptr_pp).render()
+                                kp_expr = _CMA_pp(target=recv_e, member=kp_name, via_pointer=via_ptr_pp)
                         else:
-                            kp_call = (local_vars or {}).get(kp_name, kp_name)
+                            kp_expr = CppVariableRef(name=(local_vars or {}).get(kp_name, kp_name))
                 elif kp_cray is None:
                     kp_np = program.name_for(kp_eid, domain, arena)
-                    kp_call = (local_vars or {}).get(kp_name, CppVariableRef(name=kp_name, module_name=kp_np.module_name).render())
+                    if local_vars and kp_name in local_vars:
+                        kp_expr = CppVariableRef(name=local_vars[kp_name])
+                    else:
+                        kp_expr = CppVariableRef(name=kp_name, module_name=kp_np.module_name)
                 p_types_pp: list[str] = []
                 if isinstance(variant.result, ResultProtocol):
                     if variant.result.kind is ResultKind.CHARACTER_BUFFER:
@@ -2595,8 +2615,11 @@ def _call_parts(
                         ret_pp = _et_pp(_dct_pp(res_te_pp, res_shape_pp if res_shape_pp is not None else _NoShape_pp(), syn_role_pp, int_width, real_width, program=program))
                     else:
                         ret_pp = _et_pp(_cpp_type(res_te_pp, int_width, real_width, program=program))
-                expr = CppFunctionCall(
-                    name=f"reinterpret_cast<{ret_pp}(*)({', '.join(p_types_pp)})>({kp_call})",
+                expr = CppIndirectCall(
+                    callee=CppReinterpretCast(
+                        target_type=f"{ret_pp}(*)({', '.join(p_types_pp)})",
+                        inner=kp_expr,
+                    ),
                     args=[*args, *flags, *lengths],
                 )
                 return before, expr, after
@@ -2632,14 +2655,20 @@ def _call_parts(
                 clib_call_args = [
                     a
                     if _first_live_arg_plan(grp, domain, arena).representation is PassingKind.BY_VALUE
-                    else CppFunctionCall(
-                        name="const_cast<void*>",
-                        args=[CppStaticCast(target_type="const void*", inner=a)],
+                    else CppConstCast(
+                        target_type="void*",
+                        inner=CppStaticCast(target_type="const void*", inner=a),
                     )
                     for grp, a in zip(plan.argument_slots, args)
                 ]
-                expr = CppFunctionCall(
-                    name=f"reinterpret_cast<{ret_clib}(*)({', '.join(p_clib)})>(reinterpret_cast<void*>(&::{abi_symbol}))",
+                expr = CppIndirectCall(
+                    callee=CppReinterpretCast(
+                        target_type=f"{ret_clib}(*)({', '.join(p_clib)})",
+                        inner=CppReinterpretCast(
+                            target_type="void*",
+                            inner=CppUnaryOp(op="&", operand=CppVariableRef(name=f"::{abi_symbol}")),
+                        ),
+                    ),
                     args=clib_call_args,
                 )
             else:
@@ -3451,7 +3480,7 @@ def _lower_elemental_loop_call(
             CppVarDecl(
                 name="_f2c_el_fn",
                 type=CppFundamentalType("auto", 0),
-                init_expr=CppLiteral(value=dyn_fn_expr),
+                init_expr=dyn_fn_expr,
             )
         )
         inv: CppExpression = CppFunctionCall(name="_f2c_el_fn", args=call_args)

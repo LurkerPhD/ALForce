@@ -109,11 +109,8 @@ skips = ["B404", "B603", "B607", "B101", "B105", "B106", "B107"]
 # file; expressing them here adds TRANSITIVE checking (a violation reached
 # through an intermediate module fails here but not there).
 #
-# NOT encoded: `passes/ → cpp_ir/` is forbidden by the review SKILL but is
-# pervasive by design (40+ sites, dating to the first commit of this
-# architecture — audit round 19 finding 19-8).  A contract forbidding it would
-# be a permanently-red gate, so it is recorded as a known deviation rather
-# than encoded as a rule that cannot hold.
+# Direct `passes -> cpp_ir` imports are forbidden except for the 3 listed edges
+# (indirect imports via `intrinsics`/`type_mapping`/`lowering` are allowed).
 [tool.importlinter]
 root_package = "src"
 
@@ -147,4 +144,16 @@ forbidden_modules = ["src.lowering"]
 ignore_imports = [
     "src.passes.bound_lowering -> src.lowering.bound_context",
     "src.passes.bound_lowering -> src.lowering.bound_unit",
+]
+
+[[tool.importlinter.contracts]]
+name = "passes must not import cpp_ir (except emit_pass, bound_lowering, infrastructure)"
+type = "forbidden"
+source_modules = ["src.passes"]
+forbidden_modules = ["src.cpp_ir"]
+allow_indirect_imports = true
+ignore_imports = [
+    "src.passes.bound_lowering -> src.cpp_ir.emitter",
+    "src.passes.emit_pass -> src.cpp_ir.emitter",
+    "src.passes.infrastructure -> src.cpp_ir.nodes",
 ]

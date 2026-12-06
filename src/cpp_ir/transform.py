@@ -19,17 +19,20 @@ from src.cpp_ir.expressions import (
     CppAddrOf,
     CppArrayRef,
     CppBinaryOp,
+    CppConstCast,
     CppDataRef,
     CppDeref,
     CppExpression,
     CppFortranArrayRef,
     CppFunctionCall,
+    CppIndirectCall,
     CppLiteral,
     CppMemberAccess,
     CppPtrAdd,
     CppReinterpretCast,
     CppStaticCast,
     CppStringLiteral,
+    CppSubscript,
     CppTemplateInstantiation,
     CppUnaryOp,
     CppVariableRef,
@@ -174,9 +177,13 @@ def _expr_children(expr: CppExpression) -> List[CppExpression]:
         return [c for c in (expr.left, expr.right) if c is not None]
     if isinstance(expr, CppUnaryOp):
         return [expr.operand] if expr.operand is not None else []
-    if isinstance(expr, (CppReinterpretCast, CppStaticCast, CppDataRef,
+    if isinstance(expr, (CppReinterpretCast, CppStaticCast, CppConstCast, CppDataRef,
                          CppAddrOf, CppDeref)):
         return [expr.inner] if expr.inner is not None else []
+    if isinstance(expr, CppSubscript):
+        return [c for c in (expr.target, expr.index) if c is not None]
+    if isinstance(expr, CppIndirectCall):
+        return ([expr.callee] if expr.callee is not None else []) + list(expr.args)
     if isinstance(expr, CppFunctionCall):
         return list(expr.args)
     if isinstance(expr, (CppArrayRef, CppFortranArrayRef)):

@@ -425,7 +425,7 @@ class CppUnaryOp(CppExpression):
 
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
         o = self.operand.render(emit_type) if self.operand else ""
-        if self.op == "*" and isinstance(self.operand, (CppStaticCast, CppReinterpretCast)):
+        if self.op == "*" and isinstance(self.operand, (CppStaticCast, CppReinterpretCast, CppConstCast)):
             return f"*{o}"
         if self.op == "&" and isinstance(self.operand, CppVariableRef):
             return f"&{o}"
@@ -1366,6 +1366,43 @@ class CppStaticCast(CppExpression):
         return f"static_cast<{self.target_type}>({inner})"
 
 
+@dataclass
+class CppConstCast(CppExpression):
+    """const_cast<T>(expr)."""
+    target_type: str = "void*"
+    inner: Optional[CppExpression] = None
+
+    def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
+        inner = self.inner.render(emit_type) if self.inner is not None else ""
+        return f"const_cast<{self.target_type}>({inner})"
+
+
+@dataclass
+class CppSubscript(CppExpression):
+    """target[index] (optionally (target)[index])."""
+    target: Optional[CppExpression] = None
+    index: Optional[CppExpression] = None
+    parenthesize_target: bool = False
+
+    def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
+        t = self.target.render(emit_type) if self.target is not None else ""
+        i = self.index.render(emit_type) if self.index is not None else ""
+        return f"({t})[{i}]" if self.parenthesize_target else f"{t}[{i}]"
+
+
+@dataclass
+class CppIndirectCall(CppExpression):
+    """callee(args...) (optionally (callee)(args...))."""
+    callee: Optional[CppExpression] = None
+    args: List[CppExpression] = field(default_factory=list)
+    parenthesize_callee: bool = False
+
+    def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
+        c = self.callee.render(emit_type) if self.callee is not None else ""
+        rendered_args = ", ".join(a.render(emit_type) for a in self.args)
+        return f"({c})({rendered_args})" if self.parenthesize_callee else f"{c}({rendered_args})"
+
+
 
 @dataclass
 class CppStringLen(CppExpression):
@@ -1570,7 +1607,7 @@ def contains_call(expr: Any) -> bool:
     if expr is None:
         return False
     if isinstance(expr, (CppFunctionCall, CppF2CAbiCall, CppMethodCall,
-                         CppFunctionPtrCall, CppTemplateInstantiation,
+                         CppFunctionPtrCall, CppIndirectCall, CppTemplateInstantiation,
                          CppLambdaExpr)):
         return True
     if not isinstance(expr, CppExpression):

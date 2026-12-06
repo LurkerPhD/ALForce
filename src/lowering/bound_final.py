@@ -438,7 +438,13 @@ def _wrap_array_descriptor_for_final(
                     chained_ptr,
                     exts,
                     lbs,
-                    CppLiteral(value=f"static_cast<ptrdiff_t>(sizeof({outer_type_str}))"),
+                    CppStaticCast(
+                        target_type="ptrdiff_t",
+                        inner=CppFunctionCall(
+                            name="sizeof",
+                            args=[CppLiteral(value=outer_type_str)],
+                        ),
+                    ),
                 ],
             ),
         )

@@ -46,6 +46,7 @@ from src.cpp_ir.expressions import (
     CppFortranArrayRef,
     CppFunctionCall,
     CppIifeExpr,
+    CppIndirectCall,
     CppInitializerList,
     CppLambdaExpr,
     CppLiteral,
@@ -56,6 +57,7 @@ from src.cpp_ir.expressions import (
     CppSliceRef,
     CppStaticCast,
     CppStringLiteral,
+    CppSubscript,
     CppSubstringRef,
     CppTemplateInstantiation,
     CppUnaryOp,
@@ -932,11 +934,12 @@ def lower_array_ref_or_call(
                         target_type=f"{elem_cpp}*",
                         inner=CppStaticCast(target_type="uintptr_t", inner=CppVariableRef(name=ptr_name)),
                     )
-                    return CppLiteral(
-                        value=f"({ptr_cast.render()})[{idx_expr.render()}]",
-                        lit_type="OTHER",
+                    return CppSubscript(
+                        target=ptr_cast,
+                        index=idx_expr,
+                        parenthesize_target=True,
                     )
-            return CppFunctionCall(name=cray_view.render(), args=indices, is_intrinsic=True)
+            return CppIndirectCall(callee=cray_view, args=indices)
         return CppFortranArrayRef(
             name=raw_base,
             safe_name=safe_name,
@@ -1968,7 +1971,14 @@ def lower_array_or_elemental_call(
             name=runtime_name("IDO"),
             args=[
                 CppLiteral(value="0", lit_type="INTEGER"),
-                CppLiteral(value=f"static_cast<int>({lead}.capacity()) - 1"),
+                CppBinaryOp(
+                    left=CppStaticCast(
+                        target_type="int",
+                        inner=CppMethodCall(target=CppVariableRef(name=lead), method="capacity"),
+                    ),
+                    op="-",
+                    right=CppLiteral(value="1", lit_type="INTEGER"),
+                ),
                 inner_lam,
             ],
             is_intrinsic=True,

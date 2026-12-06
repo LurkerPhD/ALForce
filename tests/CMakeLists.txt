@@ -45,11 +45,10 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-strict-aliasing")
 # vectorization, which is why it is stated in the emitted code instead.)
 # g++ distributes runtime-bounded zero loops into memset calls; keep the e2e
 # C++ codegen on the same flags as the NASTRAN release build.
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-tree-loop-distribute-patterns")
-# Test-suite warning hygiene: generated C++ intentionally overruns declared
-# array extents (EQUIVALENCE/COMMON overlays) and feeds i8 INTEGER values into
-# the runtime's int extents, so -Wstringop-overflow / -Wnarrowing are noise.
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-narrowing -Wno-stringop-overflow")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-narrowing")
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-tree-loop-distribute-patterns -Wno-stringop-overflow")
+endif()
 
 include(cmake/alforce_test.cmake)
 alforce_setup()

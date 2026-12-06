@@ -2116,7 +2116,8 @@ public:
                 // copied into an owning string of the same width.
                 const size_t w = static_cast<size_t>(_arr->_elem_span());
                 _each([&](T* p) {
-                    fstring_view v(reinterpret_cast<char*>(p), w);
+                    using _fstr_view_t = std::conditional_t<std::is_void_v<T>, void, fstring_view>;
+                    _fstr_view_t v(reinterpret_cast<char*>(p), w);
                     result(n).resize(w);
                     result(n) = v;
                     ++n;

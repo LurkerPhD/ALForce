@@ -372,7 +372,8 @@ inline decltype(auto) array_operand_at(const A& a, int i) {
         // ``fstring_view``'s assignment is Fortran CHARACTER assignment
         // (it writes THROUGH the view) and so cannot be an array's stored
         // element.
-        fstring_dyn d(a.size());
+        using _fstr_dyn_t = std::conditional_t<std::is_void_v<A>, void, fstring_dyn>;
+        _fstr_dyn_t d(a.size());
         d = a.flat_elem(i);
         return d;
     }
@@ -4930,7 +4931,7 @@ template<typename S> struct _reshape_is_substr_proxy<substr_proxy<S>> : std::tru
 template<typename T, typename V>
 inline T _reshape_copy_elem(V&& v) {
     if constexpr (std::is_same_v<T, fstring_dyn> && _reshape_is_substr_proxy<std::decay_t<V>>::value) {
-        fstring_dyn d(v.size());
+        T d(v.size());
         d = v;
         return d;
     } else {

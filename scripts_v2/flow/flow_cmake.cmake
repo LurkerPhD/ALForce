@@ -48,8 +48,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # ALForce's void* ABI type-puns; strict aliasing breaks it.  (Same flags the
 # original tests/CMakeLists.txt carried — the chain must stay byte-identical.)
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-strict-aliasing")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-tree-loop-distribute-patterns")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-narrowing -Wno-stringop-overflow")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-narrowing")
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-tree-loop-distribute-patterns -Wno-stringop-overflow")
+endif()
 
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 

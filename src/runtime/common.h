@@ -2394,7 +2394,6 @@ inline R c_associated(const void* c, const void* t) {
 #include "f2c_class_desc.h"
 #include "write.h"
 #include "io.h"
-#include "common_manager.h"
 #include "namelist.h"
 #include "stop.h"
 

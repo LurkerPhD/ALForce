@@ -1,3 +1,5 @@
+#pragma once
+
 // ── ABI Name Mangling for Fortran/C++ Interoperability ──────────────
 //
 // Fortran compilers mangle procedure names at the linker-symbol level.
@@ -12,6 +14,17 @@
 // Selection: the transpiler (-D flag) or build system selects one set.
 // Default is gfortran.
 //
+#if defined(F2C_ABI_GFORTRAN) && defined(F2C_ABI_IFORT)
+  #error "F2C_ABI_GFORTRAN and F2C_ABI_IFORT cannot both be defined"
+#endif
+
+// Derive F2C_FC_* when callers define only F2C_ABI_*.
+#if defined(F2C_ABI_GFORTRAN) && !defined(F2C_FC_GFORTRAN)
+  #define F2C_FC_GFORTRAN 1
+#elif defined(F2C_ABI_IFORT) && !defined(F2C_FC_IFORT)
+  #define F2C_FC_IFORT 1
+#endif
+
 // ── gfortran (GCC Fortran) ──────────────────────────────────────────
 //   subroutine foo       → symbol "foo_"       (lowercase + underscore)
 //   module bar's subroutine foo → symbol "__bar_MOD_foo"
@@ -168,8 +181,8 @@ constexpr std::size_t PROC_POOL_CAPACITY =
 
 // The binding table outlives every activation; `proc_scope` only rewinds the
 // mark, so the storage is not reallocated per call.
-inline proc_binding proc_pool[PROC_POOL_CAPACITY] = {};
-inline std::size_t proc_pool_mark = 0;
+inline thread_local proc_binding proc_pool[PROC_POOL_CAPACITY] = {};
+inline thread_local std::size_t proc_pool_mark = 0;
 
 // The stub family of one signature: entry<I> is the code address handed out
 // for table slot I, and `thunk<F>` is the type-erased invoker of a closure of

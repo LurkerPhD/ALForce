@@ -751,6 +751,66 @@ def _batched_transpile_worker(
         shutil.rmtree(batch_work, ignore_errors=True)
 
 
+def _default_entry_weight(item: Any) -> int:
+    """Estimate transpile cost from source file size in bytes (1 if unavailable)."""
+    if isinstance(item, dict):
+        sp = item.get("path")
+        if sp:
+            try:
+                return max(1, os.path.getsize(str(sp)))
+            except OSError:
+                return 1
+    return 1
+
+
+def _item_sort_key(item: Any, fallback_idx: int) -> str:
+    if isinstance(item, dict) and "path" in item:
+        return str(item["path"])
+    return str(fallback_idx)
+
+
+def _split_balanced(
+    items: List[Any],
+    bsize: int,
+    jobs: int,
+    *,
+    weight_fn: Optional[Callable[[Any], int]] = None,
+) -> List[List[Any]]:
+    """Partition ``items`` into balanced batches using deterministic LPT bin-packing."""
+    if not items:
+        return []
+    bsize = max(1, bsize)
+    jobs = max(1, jobs)
+    if len(items) <= bsize:
+        return [list(items)]
+    n_batches = (len(items) + bsize - 1) // bsize
+    if n_batches < jobs:
+        n_batches = min(jobs, max(n_batches, len(items) // 64))
+    if n_batches <= 1:
+        return [list(items)]
+
+    wfn = weight_fn or _default_entry_weight
+    scored = [
+        (max(1, int(wfn(it))), _item_sort_key(it, idx), idx, it)
+        for idx, it in enumerate(items)
+    ]
+    # Longest Processing Time first; tie-break deterministically by key then index.
+    scored.sort(key=lambda row: (-row[0], row[1], row[2]))
+
+    bins: List[List[Any]] = [[] for _ in range(n_batches)]
+    bin_weights: List[int] = [0] * n_batches
+
+    for w, _k, _idx, it in scored:
+        best_bin = min(
+            (bi for bi in range(n_batches) if len(bins[bi]) < bsize),
+            key=lambda bi: (bin_weights[bi], len(bins[bi]), bi),
+        )
+        bins[best_bin].append(it)
+        bin_weights[best_bin] += w
+
+    return [b for b in bins if b]
+
+
 def _run_batched_pipeline(
     args: argparse.Namespace,
     paths: List[str],
@@ -882,26 +942,6 @@ def _run_batched_pipeline(
 
     if non_module_indices:
         levels.append((False, [all_entries[i] for i in non_module_indices]))
-
-    def _split_balanced(
-        items: List[Dict[str, Any]],
-        bsize: int,
-        jobs: int,
-    ) -> List[List[Dict[str, Any]]]:
-        if len(items) <= bsize:
-            return [items]
-        n_batches = (len(items) + bsize - 1) // bsize
-        if n_batches < jobs:
-            n_batches = min(jobs, max(n_batches, len(items) // 64))
-        q, r = divmod(len(items), n_batches)
-        chunks: List[List[Dict[str, Any]]] = []
-        pos = 0
-        for idx_c in range(n_batches):
-            sz = q + (1 if idx_c < r else 0)
-            if sz > 0:
-                chunks.append(items[pos:pos + sz])
-                pos += sz
-        return chunks
 
     def _run_pool(worker_fn: Callable[..., None], tasks: List[tuple[str, tuple[Any, ...]]]) -> None:
         active: List[tuple[str, Any]] = []

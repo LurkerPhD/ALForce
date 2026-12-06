@@ -8,8 +8,12 @@
 //
 // 迁自 tests/unit/test_fortran_descriptor.py 的
 // `test_gfortran_offset_negative_total_minus_one`。
+#ifndef F2C_COMPILER_GFORTRAN
 #define F2C_COMPILER_GFORTRAN
+#endif
+#ifndef F2C_ABI_GFORTRAN
 #define F2C_ABI_GFORTRAN
+#endif
 #include "runtime/common.h"
 #include "runtime/fortran_descriptor.h"
 

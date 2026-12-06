@@ -4462,7 +4462,7 @@ struct write_builder {
             // only appear on the first record (e.g., '>' in '>',2(i2,i3,'_')).
             const auto& _pref2 = _prefixes();
             if (!skip_prefix && !_outer_prefix.empty() &&
-                data_spec_start >= 0 && (size_t)data_spec_start < nspec &&
+                data_spec_start >= 0 && data_spec_start < nspec &&
                 _pref2[data_spec_start].find(_outer_prefix) == 0) {
                 std::string intra = _pref2[data_spec_start].substr(_outer_prefix.length());
                 if (!intra.empty()) {
@@ -4705,8 +4705,9 @@ struct write_builder {
                     write_list_chars_wrapped<list_directed_wraps>(
                         fp, val.data(), val.size(), col_pos, line_width, _leading);
                 } else {
+                    const char* _cstr = val;
                     write_list_chars_wrapped<list_directed_wraps>(
-                        fp, val ? val : "", val ? std::strlen(val) : 0,
+                        fp, _cstr ? _cstr : "", _cstr ? std::strlen(_cstr) : 0,
                         col_pos, line_width, _leading);
                 }
                 prev_char = true;

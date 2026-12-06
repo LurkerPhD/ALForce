@@ -1,7 +1,11 @@
 // A native caller may pass a noncontiguous CHARACTER section. The view must
 // follow descriptor strides for reads and writes rather than copying elements.
+#ifndef F2C_COMPILER_GFORTRAN
 #define F2C_COMPILER_GFORTRAN
+#endif
+#ifndef F2C_ABI_GFORTRAN
 #define F2C_ABI_GFORTRAN
+#endif
 #include "runtime/common.h"
 #include "check.h"
 

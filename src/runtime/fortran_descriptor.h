@@ -1254,6 +1254,8 @@ public:
     // unallocated.  (A module ALLOCATABLE array never reached here before:
     // its ``g = h`` lowered to ``.fill(h)``, which had no descriptor overload
     // — a build error.  ``fill`` takes the same route now.)
+    fortran_array() = default;
+    fortran_array(const fortran_array&) = default;
     fortran_array& operator=(const fortran_array& other) {
         if (this == &other) return *this;
         if (!other._data_ptr()) {
@@ -3462,7 +3464,7 @@ private:
         return static_cast<int>(s.rank());
     }
     template <typename S>
-    static auto _src_rank_impl(const S& s, long) -> decltype(static_cast<int>(S::_f2c_rank)) {
+    static auto _src_rank_impl(const S& /*s*/, long) -> decltype(static_cast<int>(S::_f2c_rank)) {
         return static_cast<int>(S::_f2c_rank);
     }
     template <typename S>
@@ -4376,6 +4378,8 @@ struct array_result {
                  const std::array<int, Rank>& lower_bounds) {
 #ifdef F2C_ABI_IFORT
         _data = data;
+        (void)extents;
+        (void)lower_bounds;
 #else
         _desc.data = data;
         _desc.offset = 0;

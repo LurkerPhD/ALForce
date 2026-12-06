@@ -30,6 +30,7 @@ from pathlib import Path
 
 import pytest
 
+pytest.importorskip("alcorpora.private_protocol")
 from alcorpora.private_protocol import TREE, CompileEntry, Product, Protocol
 
 

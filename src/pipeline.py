@@ -10,9 +10,11 @@ import sys
 import os
 
 import argparse
+import inspect
 import subprocess
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from src import __version__
 from src.pipeline_utils import (
     check_step_done, get_completed_steps, get_next_step,
     load_config, scan_project, load_manifest,
@@ -130,16 +132,14 @@ def run_step(step_name: str, script: str, work_dir: str,
             kwargs["force"] = force
             live_preproc: Dict[str, Any] = {}
             kwargs["live_models_out"] = live_preproc
-            if defer_preproc_models and "defer_models" in getattr(
-                    getattr(step_fn, "__code__", None), "co_varnames", ()):
+            if defer_preproc_models and "defer_models" in inspect.signature(step_fn).parameters:
                 kwargs["defer_models"] = True
         elif step_name == "parse":
             pre_res = _IN_PROCESS_RESULTS.pop((work_dir, "preproc"), None)
             pre_models = _IN_PROCESS_MODELS.pop((work_dir, "preproc"), None)
             # External harnesses (e.g. build_impact_index) wrap run_parse with
             # a 3-argument lambda and rely on stash/pop via pipeline_utils.
-            if "live_preproc_models" in getattr(
-                    getattr(step_fn, "__code__", None), "co_varnames", ()):
+            if "live_preproc_models" in inspect.signature(step_fn).parameters:
                 kwargs["preproc_result"] = pre_res
                 kwargs["live_preproc_models"] = pre_models
                 live_parse: Dict[str, Any] = {}
@@ -306,7 +306,7 @@ def cmd_status(work_dir: str, quiet: bool = False) -> None:
     print()
 
 
-def cmd_clean(work_dir: str, quiet: bool = False) -> None:
+def cmd_clean(work_dir: str, output_dir: str = ".f2c_output", quiet: bool = False) -> None:
     """Clean intermediate files."""
     import shutil
     wd = Path(work_dir)
@@ -314,11 +314,11 @@ def cmd_clean(work_dir: str, quiet: bool = False) -> None:
         shutil.rmtree(wd)
         if not quiet:
             print(f"Cleaned {work_dir}/")
-    out = Path(".f2c_output")
-    if out.exists():
+    out = Path(output_dir)
+    if out.exists() and out.resolve() != wd.resolve():
         shutil.rmtree(out)
         if not quiet:
-            print("Cleaned .f2c_output/")
+            print(f"Cleaned {output_dir}/")
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -359,6 +359,7 @@ Examples:
     parser.add_argument("--dry-run", action="store_true", help="Show what would be done")
     parser.add_argument("--status", action="store_true", help="Show pipeline status")
     parser.add_argument("--clean", action="store_true", help="Clean intermediate files")
+    parser.add_argument("--version", "-V", action="version", version=f"alforce {__version__}")
     parser.add_argument("--int8", action="store_true", help="Assume INTEGER is 8 bytes (Fortran -i8)")
     parser.add_argument("--real8", action="store_true", help="Assume REAL is 8 bytes (Fortran -r8)")
     parser.add_argument("--fc", default="gfortran", help="Fortran compiler name (gfortran, ifort, etc.)")
@@ -1045,9 +1046,13 @@ def main() -> None:
     parser = _build_arg_parser()
     args = parser.parse_args()
 
+    # If work-dir not explicitly set, place it under output-dir
+    if args.work_dir is None:
+        args.work_dir = os.path.join(args.output_dir, ".f2c_work")
+
     # Handle meta-commands
     if args.clean:
-        cmd_clean(args.work_dir, quiet=args.quiet)
+        cmd_clean(args.work_dir, output_dir=args.output_dir, quiet=args.quiet)
         return
 
     if args.status:
@@ -1067,10 +1072,6 @@ def main() -> None:
     else:
         start_idx = STEP_INDEX.get(args.from_step, 0)
         end_idx = STEP_INDEX.get(args.to_step, len(STEPS) - 1)
-
-    # If work-dir not explicitly set, place it under output-dir
-    if args.work_dir is None:
-        args.work_dir = os.path.join(args.output_dir, ".f2c_work")
 
     # Create work dir
     os.makedirs(args.work_dir, exist_ok=True)
@@ -1121,9 +1122,22 @@ def main() -> None:
                 )
 
 
-if __name__ == "__main__":
+def cli_main() -> int:
+    """Run main() and translate PipelineError / SystemExit into an exit code."""
     try:
         main()
+        return 0
     except PipelineError as e:
         print(f"[ERROR] {e.message}", file=sys.stderr)
-        sys.exit(e.code)
+        return e.code
+    except SystemExit as exc:
+        if isinstance(exc.code, int):
+            return exc.code
+        if exc.code is not None:
+            print(exc.code, file=sys.stderr)
+            return 1
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(cli_main())

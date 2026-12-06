@@ -394,7 +394,13 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
             log.action(f"cmake configure failed ({label})", action=Action.FAIL)
             log.action(f"[config] {label} — end (configure failed)",
                        action=Action.FAIL)
-            return []
+            return [runner.RunResult(
+                test=f'__infra__:{label}',
+                fc=fc,
+                int8=int8,
+                status=runner.BUILD_FAIL,
+                detail='cmake configure failed',
+            )]
         fp_file.write_text(args_fp)
         tests = _registered(bd)
         reg_file.write_text('\n'.join(tests))
@@ -443,7 +449,13 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
             log.action(f"cmake configure failed ({label})", action=Action.FAIL)
             log.action(f"[config] {label} — end (configure failed)",
                        action=Action.FAIL)
-            return []
+            return [runner.RunResult(
+                test=f'__infra__:{label}',
+                fc=fc,
+                int8=int8,
+                status=runner.BUILD_FAIL,
+                detail='cmake configure failed',
+            )]
         fp_file.write_text(args_fp)
         tests = _registered(bd)
         reg_file.write_text('\n'.join(tests))
@@ -461,7 +473,13 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
             # tests that happened to produce no verdict.
             log.action(f"[config] {label} — end (build failed after a fresh "
                        f"configure; not a test result)", action=Action.FAIL)
-            return []
+            return [runner.RunResult(
+                test=f'__infra__:{label}',
+                fc=fc,
+                int8=int8,
+                status=runner.BUILD_FAIL,
+                detail='ninja build failed without test attribution',
+            )]
     verdicts = _verdicts(bd, tests)
     residue = [t for t in tests if t not in failed and t not in verdicts]
     ctest_st = _ctest_names(bd, residue, env=env)
@@ -537,7 +555,13 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
 
     build_tests = [t for t in tests if runner.classify_test(t) != 'unit']
     int8_modes = [False, True] if int8 is None else ([True] if int8 == 8 else [False])
-    fc_list = ['ifort', 'gfortran'] if fc is None else [fc]
+    if fc is None:
+        env_path = runner.intel_env().get('PATH')
+        fc_list = [c for c in ('ifort', 'gfortran') if shutil.which(c, path=env_path)]
+        if not fc_list:
+            fc_list = ['gfortran']
+    else:
+        fc_list = [fc]
     # Only a PARTIAL selection needs the ONLY list: when everything is wanted
     # the globs already register everything, and an ONLY list of 2000 names
     # would only add a giant command line.
@@ -567,7 +591,10 @@ def main() -> int:
                f"{'' if args.int8 is None else f' i{args.int8}'}", action=Action.INFO)
     results = run_all(args.tests or None, fc=args.fc, int8=args.int8)
     print(count.test_summary(results))
-    verify.sync_todo_v2_from_results(results)
+    if not any(r.test.startswith('__infra__:') for r in results):
+        verify.sync_todo_v2_from_results(results)
+    if not results or any(r.status not in (runner.PASS, runner.SKIP) for r in results):
+        return 1
     return 0
 
 

@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from bisect import bisect_right
+from typing import TYPE_CHECKING
 
 from src.hir.source_model import (
     GuardedMacroBinding, MacroEpochAnchor, MacroEpochID, MacroEpochSnapshot,
 )
+
+if TYPE_CHECKING:
+    from src.hir.semantic_values import SourceID
 
 
 class SourceMacroEnvironmentIndex:
@@ -125,7 +129,7 @@ def validate_file_epoch_order(file: object) -> None:
             position += 1
 
 
-def source_identity_from_files(files: tuple, file_namespace: bool = False) -> object:
+def source_identity_from_files(files: tuple, file_namespace: bool = False) -> SourceID:
     """Recompute the producer's source-content owner from retained physical text."""
     import hashlib
     from src.hir.semantic_values import SourceID

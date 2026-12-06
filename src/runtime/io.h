@@ -2166,31 +2166,34 @@ struct read_builder {
           is_unformatted(other.is_unformatted), end_label(other.end_label),
           err_label(other.err_label), iostat_ptr(other.iostat_ptr), read_error(other.read_error),
           dtio_error(other.dtio_error),
-          end_of_file(other.end_of_file), rec_num(other.rec_num), unit_num(other.unit_num),
-          direct_record_error(other.direct_record_error),
+          end_of_file(other.end_of_file),
+          direct_record_error(other.direct_record_error), rec_num(other.rec_num),
+          unit_num(other.unit_num), _direct_seek_done(other._direct_seek_done),
+          _src(other._src), _src_len(other._src_len), _src_pos(other._src_pos),
+          _owned_src(std::move(other._owned_src)),
+          _src_owned(other._src_owned),
+          _fmem_buf(other._fmem_buf),
           item_index(other.item_index), n_specs(other.n_specs), specs_parsed(other.specs_parsed),
+          _reversion_start(other._reversion_start),
+          _dt_spec(other._dt_spec),
+          _cached_rfmt(other._cached_rfmt),
           _record_offset(other._record_offset), _record_len(other._record_len),
-          _blank_mode(other._blank_mode), _scale_factor(other._scale_factor),
           _record_ended_with_nl(other._record_ended_with_nl),
           _record_consumed(other._record_consumed),
+          _blank_mode(other._blank_mode),
+          _scale_factor(other._scale_factor),
           _unformatted_rec_data_size(other._unformatted_rec_data_size),
           _unformatted_rec_start_pos(other._unformatted_rec_start_pos),
           _unformatted_rec_marker_read(other._unformatted_rec_marker_read),
           _unf_short_record(other._unf_short_record),
           _unf_corrupt(other._unf_corrupt),
+          _adv_no(other._adv_no), eor_label(other.eor_label),
+          size_out(other.size_out),
+          _nonadv_active(other._nonadv_active), _nonadv_base(other._nonadv_base),
+          _eor_cond(other._eor_cond),
           _rejected(other._rejected), _reject_code(other._reject_code),
           _reject_msg(other._reject_msg), iomsg_ptr(other.iomsg_ptr),
-          _direct_seek_done(other._direct_seek_done),
-          _adv_no(other._adv_no), eor_label(other.eor_label),
-          size_out(other.size_out), _nonadv_active(other._nonadv_active),
-          _nonadv_base(other._nonadv_base), _eor_cond(other._eor_cond),
-          _reversion_start(other._reversion_start), _pread_base(other._pread_base),
-          _dt_spec(other._dt_spec),
-          _cached_rfmt(other._cached_rfmt),
-          _src(other._src), _src_len(other._src_len), _src_pos(other._src_pos),
-          _owned_src(std::move(other._owned_src)),
-          _src_owned(other._src_owned),
-          _fmem_buf(other._fmem_buf) {
+          _pread_base(other._pread_base) {
         other._fmem_buf = nullptr;
         if (_src_owned) { _src = _owned_src.data(); _src_len = _owned_src.size(); }
         std::memcpy(_record_buf, other._record_buf, sizeof(_record_buf));
@@ -2331,9 +2334,7 @@ struct read_builder {
                         continue;
                     }
                     // Skip optional sign for P scale factor
-                    int sign = 1;
                     if (*p == '+' || *p == '-') {
-                        if (*p == '-') sign = -1;
                         p++;
                     }
                     // Read repeat count

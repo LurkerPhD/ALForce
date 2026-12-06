@@ -996,6 +996,9 @@ struct poly {
         bind_ptr(target, tag, n);
     }
 
+    poly(const poly&) = default;
+    poly(poly&&) = default;
+
     // Intrinsic assignment from another polymorphic value: a DEEP copy —
     // ``b = a`` copies the value, never the association.
     poly& operator=(const poly& rhs) {
@@ -1892,6 +1895,10 @@ struct poly_array {
         r.assign_poly(*this);
         return r;
     }
+
+    poly_array() = default;
+    poly_array(const poly_array&) = default;
+    poly_array(poly_array&&) = default;
 
     poly_array& operator=(const poly_array& rhs) {
         assign_poly(rhs);

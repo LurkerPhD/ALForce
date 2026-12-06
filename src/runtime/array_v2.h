@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <new>
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 #include <cassert>
 
@@ -564,13 +565,18 @@ private:
 // small array's storage (a big one keeps its heap block, as before).
 template<typename T, std::size_t K>
 class _small_buffer {
+    static_assert(std::is_trivially_copyable_v<T>,
+                  "_small_buffer requires trivially copyable T");
 public:
     using value_type = T;
     _small_buffer() = default;
     _small_buffer(const _small_buffer& o) { _assign(o); }
     _small_buffer(_small_buffer&& o) noexcept { _steal(o); }
     _small_buffer& operator=(const _small_buffer& o) {
-        if (this != &o) { _release(); _assign(o); }
+        if (this != &o) {
+            _small_buffer tmp(o);
+            *this = std::move(tmp);
+        }
         return *this;
     }
     _small_buffer& operator=(_small_buffer&& o) noexcept {
@@ -581,6 +587,8 @@ public:
 
     void resize(std::size_t n) {
         if (n == 0) { _sz = 0; return; }
+        if (n > (std::numeric_limits<std::size_t>::max)() / sizeof(T))
+            throw std::bad_alloc();
         if (_ptr == nullptr) {
             if (n <= K) {
                 _ptr = _inline_ptr();
@@ -589,18 +597,20 @@ public:
                 _cap = K;
                 return;
             }
-            T* p = static_cast<T*>(std::malloc(n * sizeof(T)));
+            T* p = static_cast<T*>(std::calloc(n, sizeof(T)));
             if (!p) throw std::bad_alloc();
             _ptr = p; _sz = n; _cap = n;
             return;
         }
         if (n <= _cap) {
+            if (n > _sz) std::memset(_ptr + _sz, 0, (n - _sz) * sizeof(T));
             _sz = n;
             return;
         }
         T* p = static_cast<T*>(std::malloc(n * sizeof(T)));
         if (!p) throw std::bad_alloc();
         if (_sz > 0) std::memcpy(p, _ptr, _sz * sizeof(T));
+        std::memset(p + _sz, 0, (n - _sz) * sizeof(T));
         if (_ptr != _inline_ptr()) std::free(_ptr);
         _ptr = p; _sz = n; _cap = n;
     }
@@ -756,8 +766,8 @@ struct arr {
     // term in the remaining regression (`_M_default_append` +1.28e9
     // instructions, `operator new` +0.45e9, together ~55% of the delta).
     // A bulk copy for a trivially copyable T costs nothing to promise.
-    arr(const arr& o) : _view_ptr(o._view_ptr), _owns(o._owns),
-                        _dims(o._dims), _lb(o._lb), _step(o._step) {
+    arr(const arr& o) : _view_ptr(o._view_ptr), _step(o._step), _owns(o._owns),
+                        _dims(o._dims), _lb(o._lb) {
         if (_is_view()) {
             _p = _view_ptr;
         } else {
@@ -768,7 +778,7 @@ struct arr {
         }
     }
     arr(arr&& o) noexcept : _data(std::move(o._data)), _view_ptr(o._view_ptr),
-                            _owns(o._owns), _dims(o._dims), _lb(o._lb), _step(o._step) {
+                            _step(o._step), _owns(o._owns), _dims(o._dims), _lb(o._lb) {
         _p = _is_view() ? _view_ptr : _data.data();
         // o's storage moved away; make o a safe empty owning (no dangling _p).
         o._view_ptr = nullptr; o._p = o._data.data(); o._owns = true; o._step = 1;

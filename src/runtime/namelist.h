@@ -526,7 +526,7 @@ struct namelist_write_builder {
 
     namelist_write_builder(FILE* f, const char* gname, char d = '"',
                            bool internal = false, bool unformatted = false)
-        : fp(f), delim(d), bad_form(unformatted), to_internal(internal) {
+        : fp(f), delim(d), to_internal(internal), bad_form(unformatted) {
         if (bad_form) return;
         std::string gn = gname;
         for (auto& c : gn) c = toupper((unsigned char)c);
@@ -648,6 +648,7 @@ struct namelist_write_builder {
     // gfortran's `nml_write_obj` verbatim, down to the second comma it writes
     // when DELIM='NONE' (measured: `i=1,...,5          ,,` under DELIM='NONE').
     void _end_item(bool character, bool more_in_object = true) {
+        (void)more_in_object;
 #ifdef F2C_ABI_IFORT
         // ifort separates namelist values but writes NO trailing separator:
         // ` I       =           0,` / ` J       =           1,` / ` K       =           2`

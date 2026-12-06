@@ -1557,7 +1557,6 @@ inline std::string fortran_format_to_printf(const char* fmt,
     // Recursive helper: parse a format group until ')' or end
     std::function<void(int)> parse_group = [&](int outer_repeat) {
         for (int rep = 0; rep < outer_repeat; rep++) {
-            const char* start = p;
             while (*p && *p != ')') {
                 const char* start_of_iter = p;
                 char c = *p;
@@ -1844,7 +1843,8 @@ inline std::string fortran_format_to_printf(const char* fmt,
                         // given" turned every Fw.0 field into Fw.6.  For the
                         // same reason an explicit width of 0 is the F0.d
                         // UNLIMITED field, not an omitted width.
-                        if (!w_given) w = 12; if (!d_given) d = 6;
+                        if (!w_given) w = 12;
+                        if (!d_given) d = 6;
                         // A kP scale factor multiplies the value by 10^k
                         // under F as well as under E/D, so the field needs
                         // the k alongside w.d — which the printf conversion
@@ -1893,7 +1893,8 @@ inline std::string fortran_format_to_printf(const char* fmt,
                         // An omitted digit count defaults; an EXPLICIT `.0`
                         // is legal (E5.0) and must not become d = 6, exactly
                         // as for the F descriptor above.
-                        if (w == 0) w = 12; if (!d_given) d = 6;
+                        if (w == 0) w = 12;
+                        if (!d_given) d = 6;
                         // Ew.d / Dw.d require the period and a digit after
                         // it: `(E15)`, `(E15.)`, `(D15)`, `(ES15)` are all
                         // malformed (measured on gfortran 15.2).
@@ -1970,7 +1971,8 @@ inline std::string fortran_format_to_printf(const char* fmt,
                         // is legal and must not become d = 10 — the same rule
                         // the F and E descriptors state above.  gfortran:
                         // `(1PD20.0)` of -8.0D0 is "             -8.D+00".
-                        if (w == 0) w = 23; if (!d_given) d = 10;
+                        if (w == 0) w = 23;
+                        if (!d_given) d = 10;
                         // Dw.d requires the period and a digit after it, and
                         // the kP significand must be legal (see the E arm).
                         if (!d_digits) invalid = true;
@@ -3520,7 +3522,7 @@ struct write_builder {
     }
 
     // ── Formatted constructor ──
-    write_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) {
+    write_builder(FILE* f, const char* fm, int u = 0) : fp(f), unit_num(u), fmt(fm) {
         // Check if the format contains a TOP-LEVEL $ (the legacy F77
         // "suppress trailing newline" control).  A $ inside a quoted
         // character literal (e.g. 'AAA $') or inside a Hollerith constant
@@ -6852,7 +6854,7 @@ struct sprintf_builder {
                 // Custom Fortran E/D/G/Z marker: \x01<type><w>.<d>[,<scale>]
                 const char* start = s;
                 s++; // skip \x01
-                char spec_type = *s++; // E, D, S, N, G, or Z
+                (void)*s++; // skip type: E, D, S, N, G, or Z
                 // Read width.digits[,scale[,expdigits]] (see the write path's
                 // marker scanner: the trailing fields are optional)
                 while (*s && (*s == '.' || (*s >= '0' && *s <= '9'))) s++;

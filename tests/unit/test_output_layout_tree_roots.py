@@ -471,8 +471,10 @@ def test_lapack_scans_every_participating_file(tmp_path):
     captured from.  No scan of the corpus can reach the mirror, so a member
     set that contains it cannot have come from a scan.
     """
+    import pytest
     from scripts_v2.build_plan import resolve
     from src.compile_commands import parse_compile_commands
+    pytest.importorskip("alcorpora.private_protocol")
     from alcorpora.private_protocol import TREE
 
     tree = tmp_path / 'origin_release'

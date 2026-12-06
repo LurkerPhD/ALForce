@@ -15,21 +15,13 @@ _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
-from src.pipeline import main  # noqa: E402  (must follow the sys.path setup above)
+from src.pipeline import cli_main  # noqa: E402  (must follow the sys.path setup above)
 
 if __name__ == "__main__":
     import atexit
     import logging
 
-    exit_code = 0
-    try:
-        main()
-    except SystemExit as exc:
-        if isinstance(exc.code, int):
-            exit_code = exc.code
-        elif exc.code is not None:
-            print(exc.code, file=sys.stderr)
-            exit_code = 1
+    exit_code = cli_main()
     atexit._run_exitfuncs()
     logging.shutdown()
     sys.stdout.flush()

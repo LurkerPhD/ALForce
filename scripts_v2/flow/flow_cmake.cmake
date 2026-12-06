@@ -150,9 +150,13 @@ set(CMAKE_Fortran_FLAGS "${F2C_FORT_FLAGS}" CACHE STRING "Fortran compiler flags
 # define is the exact state that produced 10 CPP_BUILD_FAILs per ifort config.
 # Reference executables NEVER link it (they are where the goldens come from).
 set(F2C_BLAS_DIR "${PROJ}/3rd/openblas/lib")
+find_library(F2C_SYSTEM_OPENBLAS NAMES openblas)
 if(EXISTS "${F2C_BLAS_DIR}/libopenblas.so" AND FC_COMPILER MATCHES "gfortran")
     set(F2C_BLAS_LINK_FLAGS
         "${F2C_BLAS_DIR}/libopenblas.so" "-Wl,-rpath,${F2C_BLAS_DIR}")
+    set(F2C_BLAS_DEFS "")
+elseif(F2C_SYSTEM_OPENBLAS AND FC_COMPILER MATCHES "gfortran")
+    set(F2C_BLAS_LINK_FLAGS "${F2C_SYSTEM_OPENBLAS}")
     set(F2C_BLAS_DEFS "")
 else()
     set(F2C_BLAS_LINK_FLAGS "")

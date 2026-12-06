@@ -145,6 +145,21 @@ def farrs_view_type_name(elem_name: str, spec: str) -> str:
     return f"f2c::array<{elem_name}, {rank}, {array_extent_type_name(spec)}>"
 
 
+def array_view_func_name(elem_name: str) -> str:
+    """C++ factory call name for a 1-based non-owning dummy array view."""
+    return f"f2c::view<{elem_name}>"
+
+
+def array_view_lb_func_name(elem_name: str) -> str:
+    """C++ factory call name for a non-1-lower-bound non-owning dummy array view."""
+    return f"f2c::view_lb<{elem_name}>"
+
+
+def array_dims_func_name() -> str:
+    """C++ helper call name that packs array dimensions or lower bounds."""
+    return "f2c::dims"
+
+
 def farrs_type_name(elem_name: str, spec: str) -> str:
     """C++ name for a statically-shaped OWNING array (inline storage).
 

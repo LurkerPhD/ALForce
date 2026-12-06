@@ -70,15 +70,10 @@ def test_assumed_size_view_keeps_rank_and_bounds_the_last_dim():
     _emit_array_derefs([p], set(), lines)
     text = "\n".join(lines)
 
-    assert "f2c::array<f2c_r8, 2>" in text, (
+    assert "f2c::view<f2c_r8>(_p_a, lda, 1)" in text, (
         "秩必须等于 Fortran 秩（源码写 A(i,j)，operator() 要求 "
-        f"sizeof...(I) == N）：\n{text}")
-    # 末维必须是一个有界的占位（1），不能是 0 / 空 / 无界
-    assert "{lda, 1}" in text, (
-        "末维必须是**有界**占位：capacity() = ∏dims 是唯一被末维影响的索引量，"
-        "而它出现在视图的整数组赋值里 —— 占位无界时，即使非法源码也会越界写。"
-        f"实际:\n{text}")
-    assert "{lda, 0}" not in text, (
+        f"sizeof...(I) == N），且末维必须是有界占位 1：\n{text}")
+    assert "f2c::view<f2c_r8>(_p_a, lda, 0)" not in text, (
         "末维填 0 会让 capacity()=0，不是越界但也不再是占位语义；"
         f"占位取 1 才使 capacity() 退化为第一个 slab 的大小：\n{text}")
 

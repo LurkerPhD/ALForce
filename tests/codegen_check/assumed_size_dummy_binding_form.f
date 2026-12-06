@@ -3,10 +3,10 @@ C 假定大小哑元必须由 void* 槽位**构造**成数组视图, 不是由�
 C
 C 两种形态只差一个字符:
 C
-C     f2c::array<f2c_i4, 1> iwork(static_cast<f2c_i4*>(_p_iwork), ...);   <- 视图构造
+C     auto iwork = f2c::view<f2c_i4>(_p_iwork, 1);                      <- 视图构造
 C     f2c_i4* iwork = static_cast<f2c_i4*>(_p_iwork);                     <- 裸指针
 C
-C 所以断言用 "name(static_cast<" / NOT "name = static_cast<" —— 正反成对,
+C 所以断言用 "name = f2c::view<" / NOT "name = static_cast<" —— 正反成对,
 C 且**不含宽度**(f2c_i4 在 i8 构建里是 f2c_i8, 钉它会让本文件只在 i4 下成立)。
 C
 C 为什么必须不是裸指针: 裸指针既没有 .slice() 也没有 operator(), 于是每一个
@@ -23,13 +23,13 @@ C   ISAMAX  sbdsvdx.f:357  整个哑元作实参(表达式形态)
 C   SCALED                 D(1:N) = 0                rank-1 区段写
 C   PASSD                  CALL SCALED(N, D)        整个哑元作实参(语句形态)
 C   CPYH    slaqz2.f:192   H = B(IHI-1:IHI,IHI-2:IHI) rank-2 目标 <- rank-1 视图
-C CHECK: HAS iwork(static_cast<
+C CHECK: HAS iwork = f2c::view<
 C CHECK: NOT iwork = static_cast<
-C CHECK: HAS z(static_cast<
+C CHECK: HAS z = f2c::view<
 C CHECK: NOT z = static_cast<
-C CHECK: HAS d(static_cast<
+C CHECK: HAS d = f2c::view<
 C CHECK: NOT d = static_cast<
-C CHECK: HAS b(static_cast<
+C CHECK: HAS b = f2c::view<
 C CHECK: NOT b = static_cast<
       SUBROUTINE SETIW( IWORK, N )
       INTEGER N

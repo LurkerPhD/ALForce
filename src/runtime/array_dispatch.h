@@ -140,4 +140,28 @@ inline array<T, R> alias_arr(Base&& base, std::ptrdiff_t byte_off, std::array<in
     return array<T, R>(reinterpret_cast<T*>(detail::alias_ptr_impl(base, 0) + byte_off), dims, lbs);
 }
 
+// Dummy-argument array bindings.  ``view`` rebinds the caller's storage (the
+// Fortran ``void*`` slot) as a non-owning rank-sized array: the element type is
+// spelled once and the rank is the number of extents.  Extents may be any
+// integer width (-i8 builds pass f2c_i8); they are narrowed here, once.
+template<typename T, typename... Dims>
+inline array<T, static_cast<int>(sizeof...(Dims))> view(void* p, Dims... dims) {
+    return array<T, static_cast<int>(sizeof...(Dims))>(
+        static_cast<T*>(p),
+        std::array<int, sizeof...(Dims)>{static_cast<int>(dims)...});
+}
+
+// ``dims(a, b, ...)`` builds the std::array<int, N> a bound list needs, with the
+// same narrowing from any integer width.
+template<typename... Ds>
+inline std::array<int, sizeof...(Ds)> dims(Ds... ds) {
+    return std::array<int, sizeof...(Ds)>{static_cast<int>(ds)...};
+}
+
+// The same view over a non-1 lower bound.
+template<typename T, std::size_t N>
+inline array<T, static_cast<int>(N)> view_lb(void* p, std::array<int, N> extents, std::array<int, N> lbs) {
+    return array<T, static_cast<int>(N)>(static_cast<T*>(p), extents, lbs);
+}
+
 }  // namespace f2c

@@ -9,7 +9,8 @@ from typing import Any
 from src.abi.calling import (ARRAY_RESULT_PARAM_NAME, hidden_len_param_name,
                              hidden_present_param_name, param_void_ptr_name,
                              result_var_name)
-from src.abi.names import (array_extent_type_name, as_char_array_fn_name, default_int_type_name,
+from src.abi.names import (array_dims_func_name, array_extent_type_name, array_view_func_name,
+                           array_view_lb_func_name, as_char_array_fn_name, default_int_type_name,
                            farrs_view_type_name, poly_array_shaped_fn_name, poly_array_type_name,
                            proc_scope_type_name)
 from src.cpp_ir.cpp_types import CppFundamentalType, CppNamedType, CppPointerType, CppReferenceType, CppStringType, CppType
@@ -926,22 +927,43 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                     post_case.append(CppIf(cond_obj=CppVariableRef(name=ptr), then_body=rebase))
                                 else:
                                     post_case.extend(rebase)
-                        else:
+                        elif view_spec is not None:
+                            addr = CppStaticCast(target_type=f'{elem}*', inner=CppVariableRef(name=ptr))
+                            template_args = [elem, str(rank), array_extent_type_name(view_spec)]
+                            array_type = farrs_view_type_name(elem, view_spec)
+                            init = CppTemplateInstantiation(template_name=ARR_TEMPLATE,
+                                    template_args=template_args, ctor_args=[addr])
+                            entries.append((guard, CppNamedType(name=array_type), init, False))
+                        elif is_bind_c:
                             addr = CppStaticCast(target_type=f'{elem}*', inner=CppVariableRef(name=ptr))
                             template_args = [elem, str(rank)]
                             ctor_args: list[CppExpression] = [addr]
-                            if view_spec is not None:
-                                array_type = farrs_view_type_name(elem, view_spec)
-                                template_args.append(array_extent_type_name(view_spec))
-                            else:
-                                array_type = arr_type_name(elem, rank)
-                                all_one_lbs = all(isinstance(lb, CppLiteral) and lb.value == "1" for lb in lbs)
-                                ctor_args.append(_array_arg(extents))
-                                if not all_one_lbs:
-                                    ctor_args.append(_array_arg(lbs))
+                            array_type = arr_type_name(elem, rank)
+                            all_one_lbs = all(isinstance(lb, CppLiteral) and lb.value == "1" for lb in lbs)
+                            ctor_args.append(_array_arg(extents))
+                            if not all_one_lbs:
+                                ctor_args.append(_array_arg(lbs))
                             init = CppTemplateInstantiation(template_name=ARR_TEMPLATE,
                                     template_args=template_args, ctor_args=ctor_args)
                             entries.append((guard, CppNamedType(name=array_type), init, False))
+                        else:
+                            all_one_lbs = all(isinstance(lb, CppLiteral) and lb.value == "1" for lb in lbs)
+                            if all_one_lbs:
+                                init = CppFunctionCall(
+                                    name=array_view_func_name(elem),
+                                    args=[CppVariableRef(name=ptr), *extents],
+                                )
+                            else:
+                                dims_fn = array_dims_func_name()
+                                init = CppFunctionCall(
+                                    name=array_view_lb_func_name(elem),
+                                    args=[
+                                        CppVariableRef(name=ptr),
+                                        CppFunctionCall(name=dims_fn, args=extents),
+                                        CppFunctionCall(name=dims_fn, args=lbs),
+                                    ],
+                                )
+                            entries.append((guard, CppNamedType(name="auto"), init, False))
                     else:
                         if is_proc_ptr_dummy:
                             entries.append((

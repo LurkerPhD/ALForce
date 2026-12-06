@@ -143,9 +143,7 @@ class TestArrayDerefs:
         assert "f2c_r4* a = static_cast<f2c_r4*>(_p_a);" not in joined, (
             "an assumed-size dummy must not come back as a raw pointer — that "
             f"is what made every section operation a special case:\n{joined}")
-        assert ("f2c::array<f2c_r4, 1> a"
-                "(static_cast<f2c_r4*>(_p_a), std::array<int, 1>{1});"
-                in joined), (
+        assert "auto a = f2c::view<f2c_r4>(_p_a, 1);" in joined, (
             f"expected a non-owning arr view with the last extent as 1:\n{joined}")
 
     def test_assumed_shape(self):

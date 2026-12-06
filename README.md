@@ -58,8 +58,8 @@ extern "C" {
 void F2C_ABI_PROC(axpy)(void* _p_n, void* _p_a, void* _p_x, void* _p_y) {
     const f2c_i4 n = *static_cast<f2c_i4*>(_p_n);
     const f2c_r8 a = *static_cast<f2c_r8*>(_p_a);
-    f2c::array<f2c_r8, 1> x(static_cast<f2c_r8*>(_p_x), std::array<int, 1>{n});
-    f2c::array<f2c_r8, 1> y(static_cast<f2c_r8*>(_p_y), std::array<int, 1>{n});
+    auto x = f2c::view<f2c_r8>(_p_x, n);
+    auto y = f2c::view<f2c_r8>(_p_y, n);
     f2c_i4 i = {0};
     for (i = 1; i <= n; ++i) {
         y(i) = y(i) + a * x(i);

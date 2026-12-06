@@ -760,6 +760,21 @@ def _arr_view_deref(p: CppParam, safe_pname: str, vname: str,
         return (f"{farrs_view_type_name(elem_type, spec)} {safe_pname}"
                 f"{{{_boundary_cast(p, elem_type, vname)}}};")
 
+    # A plain Fortran ``void*`` slot rebinds through ``f2c::view`` (element type
+    # and rank spelled once).  A BIND(C) by-address parameter is a typed C
+    # pointer, not ``void*``, so it keeps the explicit ``reinterpret_cast`` form.
+    if not p.is_bind_c_byaddr:
+        from src.abi.names import (
+            array_dims_func_name,
+            array_view_func_name,
+            array_view_lb_func_name,
+        )
+        if has_non_std_lb and len(lbs) == n:
+            dims_fn = array_dims_func_name()
+            return (f"auto {safe_pname} = {array_view_lb_func_name(elem_type)}({vname}, "
+                    f"{dims_fn}({extent_args}), {dims_fn}({', '.join(lbs)}));")
+        return f"auto {safe_pname} = {array_view_func_name(elem_type)}({vname}, {extent_args});"
+
     if has_non_std_lb and len(lbs) == n:
         lb_exprs = ", ".join(lbs)
         return (f"{arr_type_name(elem_type, n)} {safe_pname}"

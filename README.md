@@ -2,7 +2,7 @@
 
 An ABI-level Fortran-to-C++17 transpiler providing bidirectional binary compatibility for incremental modernization of Fortran 77–2008 codebases.
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/LurkerPhD/ALForce/blob/master/LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/)
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-blue.svg)](https://isocpp.org/)
 [![Fortran](https://img.shields.io/badge/Fortran-F77%E2%80%93F2008-blue.svg)](https://fortran-lang.org/)
@@ -198,7 +198,7 @@ ALForce is developed through a closed three-layer verification loop:
 - **EDD (`scripts_v2/edd_loop.py`)**: Runs incremental mixed builds and full-C++ sweeps on corpora, isolating failures with `find_bad_apples.py` into minimal reproduction cases.
 - **TDD (`tests/` + `scripts_v2/test.py`)**: Verifies every transpiler change against dual-compilation parity (original Fortran stdout vs. transpiled C++ stdout, character-for-character) alongside static/type gates (`ruff`, `vulture`, `bandit`, `lint-imports`, `mypy src/`).
 
-![ALForce three-layer closed loop: PDD builds protocols -> EDD mixed build -> TDD fixes the transpiler -> full regression -> back to EDD](assets/corpus-pipeline.svg)
+![ALForce three-layer closed loop: PDD builds protocols -> EDD mixed build -> TDD fixes the transpiler -> full regression -> back to EDD](https://raw.githubusercontent.com/LurkerPhD/ALForce/master/assets/corpus-pipeline.svg)
 
 Details: [`docs/flows.md`](docs/flows.md), [`docs/testing.md`](docs/testing.md), [`docs/kernel/`](docs/kernel/), [`docs/engine/`](docs/engine/), [`docs/pdd/`](docs/pdd/).
 

@@ -4,12 +4,33 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "alforce"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Fortran to C++17 transpiler with bidirectional ABI compatibility"
 readme = "README.md"
 license = { file = "LICENSE" }
+authors = [{ name = "LurkerWzc" }]
 requires-python = ">=3.12"
+keywords = ["fortran", "cpp", "c++17", "transpiler", "compiler", "abi"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Fortran",
+    "Programming Language :: C++",
+    "Topic :: Software Development :: Compilers",
+    "Topic :: Software Development :: Code Generators",
+]
 dependencies = ["PyYAML>=6.0"]
+
+[project.urls]
+Homepage = "https://github.com/LurkerPhD/ALForce"
+Repository = "https://github.com/LurkerPhD/ALForce"
+Issues = "https://github.com/LurkerPhD/ALForce/issues"
+Changelog = "https://github.com/LurkerPhD/ALForce/blob/master/CHANGELOG.md"
 
 [project.scripts]
 alforce = "alforce.pipeline:cli_main"
@@ -28,6 +49,9 @@ dev = [
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["alforce*"]
+
+[tool.setuptools.dynamic]
+version = { attr = "alforce.__version__" }
 
 [tool.setuptools.package-data]
 alforce = ["runtime/*.h"]

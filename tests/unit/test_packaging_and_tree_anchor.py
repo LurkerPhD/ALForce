@@ -19,11 +19,25 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 def test_pyproject_uses_alforce_src_layout_and_bundles_runtime_headers():
     data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert data["project"]["dynamic"] == ["version"]
+    assert data["tool"]["setuptools"]["dynamic"]["version"]["attr"] == "alforce.__version__"
+    assert data["project"]["urls"]["Homepage"] == "https://github.com/LurkerPhD/ALForce"
+    assert data["project"]["urls"]["Repository"] == "https://github.com/LurkerPhD/ALForce"
     assert data["project"]["scripts"]["alforce"] == "alforce.pipeline:cli_main"
     find_cfg = data["tool"]["setuptools"]["packages"]["find"]
     assert find_cfg["where"] == ["src"]
     assert find_cfg["include"] == ["alforce*"]
     assert data["tool"]["setuptools"]["package-data"]["alforce"] == ["runtime/*.h"]
+
+
+def test_release_workflow_configures_trusted_publishing():
+    import yaml
+
+    wf = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8"))
+    jobs = wf["jobs"]
+    assert {"build", "publish-testpypi", "publish-pypi"}.issubset(jobs)
+    assert jobs["publish-testpypi"]["permissions"]["id-token"] == "write"
+    assert jobs["publish-pypi"]["permissions"]["id-token"] == "write"
 
 
 def test_package_contains_runtime_common_header():

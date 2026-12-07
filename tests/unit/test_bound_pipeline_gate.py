@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from src.hir.guards import GuardArena, Proof
-from src.hir.semantic_values import (
+from alforce.hir.guards import GuardArena, Proof
+from alforce.hir.semantic_values import (
     CompilationID,
     EntityID,
     EntityKind,
@@ -25,7 +25,7 @@ from src.hir.semantic_values import (
     StorageID,
     StorageKind,
 )
-from src.passes.infrastructure import PassContext, PassResult
+from alforce.passes.infrastructure import PassContext, PassResult
 from tests.unit._helpers import parse_file_entry
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -38,7 +38,7 @@ def _run_bound_pipeline(
     real_width: int = 4,
     extra_sources: tuple[Path, ...] | list[Path] = (),
 ) -> tuple[PassContext, PassResult, dict]:
-    from src.passes.pipeline_def import create_full_pipeline
+    from alforce.passes.pipeline_def import create_full_pipeline
 
     files = []
     for path in (source_path, *extra_sources):
@@ -62,7 +62,7 @@ def _run_bound_pipeline(
     return ctx, result, parse_result
 
 def test_default_pipeline_excludes_legacy_passes_and_keeps_ast_purge_at_8() -> None:
-    from src.passes.pipeline_def import create_full_pipeline
+    from alforce.passes.pipeline_def import create_full_pipeline
 
     pipeline = create_full_pipeline()
     assert pipeline.purge_ast_after_n_passes == 8
@@ -97,7 +97,7 @@ def test_default_pipeline_excludes_legacy_passes_and_keeps_ast_purge_at_8() -> N
 
 
 def test_post_seal_builder_rejects_all_reads_and_writes_while_pipeline_succeeds() -> None:
-    from src.hir.semantic_builder import CellKey, PhaseOrderViolation
+    from alforce.hir.semantic_builder import CellKey, PhaseOrderViolation
 
     scalar_path = REPO_ROOT / "tests" / "e2e_single" / "branch_rebuild_scalar.f90"
     ctx, result, _parse_result = _run_bound_pipeline(scalar_path)
@@ -125,14 +125,14 @@ def test_post_seal_builder_rejects_all_reads_and_writes_while_pipeline_succeeds(
 
 
 def test_injected_legacy_table_read_in_post_seal_consumer_is_rejected() -> None:
-    from src.hir.semantic_builder import BoundValidationError
-    from src.passes.bound_validation import assert_no_legacy_post_seal_access
+    from alforce.hir.semantic_builder import BoundValidationError
+    from alforce.passes.bound_validation import assert_no_legacy_post_seal_access
 
     lowering_files = [
-        REPO_ROOT / "src" / "passes" / "bound_lowering.py",
-        REPO_ROOT / "src" / "lowering" / "bound_unit.py",
-        REPO_ROOT / "src" / "lowering" / "bound_stmt.py",
-        REPO_ROOT / "src" / "lowering" / "bound_expr.py",
+        REPO_ROOT / "src" / "alforce" / "passes" / "bound_lowering.py",
+        REPO_ROOT / "src" / "alforce" / "lowering" / "bound_unit.py",
+        REPO_ROOT / "src" / "alforce" / "lowering" / "bound_stmt.py",
+        REPO_ROOT / "src" / "alforce" / "lowering" / "bound_expr.py",
     ]
     for path in lowering_files:
         assert path.is_file(), f"missing post-seal lowering module {path}"
@@ -140,8 +140,8 @@ def test_injected_legacy_table_read_in_post_seal_consumer_is_rejected() -> None:
 
     for forbidden_snippet in (
         "def bad(ctx):\n    return ctx.global_symbols\n",
-        "from src.symbol_table import ScopedSymbolTable\n",
-        "from src.lowering.expr_hir import LowerContext\n",
+        "from alforce.symbol_table import ScopedSymbolTable\n",
+        "from alforce.lowering.expr_hir import LowerContext\n",
         "def bad(ctx):\n    return ctx.hir_units\n",
     ):
         with pytest.raises(BoundValidationError):
@@ -149,8 +149,8 @@ def test_injected_legacy_table_read_in_post_seal_consumer_is_rejected() -> None:
 
 
 def test_bound_validation_scans_any_new_bound_lowering_module(tmp_path: Path) -> None:
-    from src.hir.semantic_builder import BoundValidationError
-    from src.passes.bound_validation import (
+    from alforce.hir.semantic_builder import BoundValidationError
+    from alforce.passes.bound_validation import (
         assert_no_legacy_post_seal_access,
         iter_post_seal_consumer_paths,
     )
@@ -162,7 +162,7 @@ def test_bound_validation_scans_any_new_bound_lowering_module(tmp_path: Path) ->
     (passes_dir / "bound_lowering.py").write_text("# clean\n", encoding="utf-8")
     (lowering_dir / "bound_unit.py").write_text("# clean\n", encoding="utf-8")
     added = lowering_dir / "bound_array.py"
-    added.write_text("from src.lowering.decl_hir import lower_decl\n", encoding="utf-8")
+    added.write_text("from alforce.lowering.decl_hir import lower_decl\n", encoding="utf-8")
 
     discovered = iter_post_seal_consumer_paths(tmp_path)
     assert added in discovered
@@ -172,8 +172,8 @@ def test_bound_validation_scans_any_new_bound_lowering_module(tmp_path: Path) ->
 
 
 def test_missing_reference_or_plan_id_and_foreign_compilation_id_raise_missing_bound_record() -> None:
-    from src.hir.bound_program import MissingBoundRecord
-    from src.passes.bound_validation import validate_bound_program
+    from alforce.hir.bound_program import MissingBoundRecord
+    from alforce.passes.bound_validation import validate_bound_program
 
     scalar_path = REPO_ROOT / "tests" / "e2e_single" / "branch_rebuild_scalar.f90"
     ctx, result, _parse_result = _run_bound_pipeline(scalar_path)
@@ -244,7 +244,7 @@ def test_mutating_builder_input_containers_does_not_affect_sealed_bound_program(
 
 
 def test_out_of_scope_array_declaration_reports_family_tagged_unsupported(tmp_path: Path) -> None:
-    from src.hir.semantic_builder import UnsupportedConstructError
+    from alforce.hir.semantic_builder import UnsupportedConstructError
 
     err = UnsupportedConstructError("R3", "array declarations are not supported in M2")
     assert err.family == "R3"
@@ -266,8 +266,8 @@ def test_out_of_scope_array_declaration_reports_family_tagged_unsupported(tmp_pa
 
 
 def test_reference_not_covered_by_conditional_declaration_guard_is_rejected(tmp_path: Path) -> None:
-    from src.hir.semantic_builder import UnboundReferenceError
-    from src.hir.semantic_values import ConfigDomainStatus
+    from alforce.hir.semantic_builder import UnboundReferenceError
+    from alforce.hir.semantic_values import ConfigDomainStatus
 
     assert issubclass(UnboundReferenceError, Exception)
 
@@ -676,7 +676,7 @@ def test_m5d_array_semantic_rejections(tmp_path: Path) -> None:
 
 
 def test_m6a_procedure_definitions_publish_procedure_plans_and_headers() -> None:
-    from src.hir.semantic_plans import (
+    from alforce.hir.semantic_plans import (
         HiddenSlotKind,
         LinkageKind,
         NameKind,
@@ -688,7 +688,7 @@ def test_m6a_procedure_definitions_publish_procedure_plans_and_headers() -> None
         ResultProtocol,
         Visibility,
     )
-    from src.hir.semantic_values import IntentMode
+    from alforce.hir.semantic_values import IntentMode
 
     src = REPO_ROOT / "tests" / "e2e_single" / "gap_branch_rebuild_proc_def.F90"
     ctx, result, _ = _run_bound_pipeline(src, fail_fast=False)
@@ -955,7 +955,7 @@ def test_m6b_call_semantic_rejections(tmp_path: Path) -> None:
 
 
 def test_m6b_call_plan_no_cartesian_product(tmp_path: Path) -> None:
-    from src.hir.semantic_plans import CallPlan
+    from alforce.hir.semantic_plans import CallPlan
 
     src = tmp_path / "linear_slots.F90"
     decls: list[str] = []
@@ -994,14 +994,14 @@ def test_m6b_call_plan_no_cartesian_product(tmp_path: Path) -> None:
 
 
 def test_m6b_bound_validation_rejects_legacy_call_passes() -> None:
-    from src.passes.bound_validation import _FORBIDDEN_LEGACY_MODULE_PREFIXES
+    from alforce.passes.bound_validation import _FORBIDDEN_LEGACY_MODULE_PREFIXES
 
     for mod in (
-        "src.passes.callee_signature_pass",
-        "src.passes.call_abi_classifier",
-        "src.passes.call_arg_count",
-        "src.passes.forward_decls",
-        "src.passes.stmt_func_detect",
+        "alforce.passes.callee_signature_pass",
+        "alforce.passes.call_abi_classifier",
+        "alforce.passes.call_arg_count",
+        "alforce.passes.forward_decls",
+        "alforce.passes.stmt_func_detect",
     ):
         assert mod in _FORBIDDEN_LEGACY_MODULE_PREFIXES
 
@@ -1398,7 +1398,7 @@ def test_m8c_cray_pointer_negative_rejections(tmp_path: Path, fortran_src: str) 
 
 def test_m8c_name_plan_deterministic_and_collision_safe(tmp_path: Path) -> None:
     """Verify NamePlan preserves fixed ABI names, escapes C++ keywords, and avoids collisions."""
-    from src.hir.semantic_plans import NameKind
+    from alforce.hir.semantic_plans import NameKind
 
     src = tmp_path / "m8c_names.f90"
     src.write_text(
@@ -1431,12 +1431,12 @@ end subroutine ext_sub
 
 def test_m9b_legacy_isolation() -> None:
     """Verify M9.b legacy passes are banned from post-seal consumers."""
-    from src.passes.bound_validation import BoundValidationError, assert_no_legacy_post_seal_access
+    from alforce.passes.bound_validation import BoundValidationError, assert_no_legacy_post_seal_access
 
     for mod in (
-        "src.passes.flow_analysis",
-        "src.passes.char_to_hollerith",
-        "src.passes.hollerith_resolve_pass",
+        "alforce.passes.flow_analysis",
+        "alforce.passes.char_to_hollerith",
+        "alforce.passes.hollerith_resolve_pass",
     ):
         with pytest.raises(BoundValidationError):
             assert_no_legacy_post_seal_access(f"import {mod}\n")
@@ -1446,11 +1446,11 @@ def test_bound_validation_scans_emit_pass_and_cpp_ir_and_rejects_mutable_state(
     tmp_path: Path,
 ) -> None:
     """Verify hardened Phase 5 validation gates on post-seal consumers and BoundProgram."""
-    from src.hir.bound_program import MissingBoundRecord
-    from src.hir.semantic_builder import BoundValidationError
-    from src.hir.semantic_plans import StatementFunctionPlan
-    from src.hir.semantic_values import SourceSpan
-    from src.passes.bound_validation import (
+    from alforce.hir.bound_program import MissingBoundRecord
+    from alforce.hir.semantic_builder import BoundValidationError
+    from alforce.hir.semantic_plans import StatementFunctionPlan
+    from alforce.hir.semantic_values import SourceSpan
+    from alforce.passes.bound_validation import (
         iter_post_seal_consumer_paths,
         validate_bound_program,
     )
@@ -1468,9 +1468,9 @@ def test_bound_validation_scans_emit_pass_and_cpp_ir_and_rejects_mutable_state(
     assert emit_file in discovered
     assert transform_file in discovered
 
-    real_discovered = iter_post_seal_consumer_paths(REPO_ROOT / "src")
-    assert REPO_ROOT / "src" / "passes" / "emit_pass.py" in real_discovered
-    assert REPO_ROOT / "src" / "cpp_ir" / "transform.py" in real_discovered
+    real_discovered = iter_post_seal_consumer_paths(REPO_ROOT / "src" / "alforce")
+    assert REPO_ROOT / "src" / "alforce" / "passes" / "emit_pass.py" in real_discovered
+    assert REPO_ROOT / "src" / "alforce" / "cpp_ir" / "transform.py" in real_discovered
 
     scalar_path = REPO_ROOT / "tests" / "e2e_single" / "branch_rebuild_scalar.f90"
     ctx, res, _ = _run_bound_pipeline(scalar_path)
@@ -1511,10 +1511,10 @@ def test_bound_validation_accepts_synthetic_format_labels_and_rejects_dangling(
     tmp_path: Path,
 ) -> None:
     """Verify LabelFormat synthetic EntityIDs validate against Format SourceNodes."""
-    from src.hir.bound_program import MissingBoundRecord
-    from src.hir.semantic_plans import IOPlan, LabelFormat
-    from src.hir.semantic_values import GuardedCase, GuardedValue, SourceSpan
-    from src.passes.bound_validation import validate_bound_program
+    from alforce.hir.bound_program import MissingBoundRecord
+    from alforce.hir.semantic_plans import IOPlan, LabelFormat
+    from alforce.hir.semantic_values import GuardedCase, GuardedValue, SourceSpan
+    from alforce.passes.bound_validation import validate_bound_program
 
     fmt_src = tmp_path / "fmt_label.f"
     fmt_src.write_text(

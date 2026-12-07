@@ -30,7 +30,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-WRITE_H = ROOT / "src" / "runtime" / "write.h"
+WRITE_H = ROOT / "src" / "alforce" / "runtime" / "write.h"
 
 # Control-flow and other keywords that can precede a "(...)" and a "{",
 # which a naive "name(...) {" scan would mistake for a function definition.

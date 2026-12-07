@@ -17,7 +17,7 @@ Layer rules (enforced by import grep):
 import ast
 import pathlib
 
-SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
+SRC = pathlib.Path(__file__).resolve().parents[2] / "src" / "alforce"
 
 
 def _get_imports(filepath):
@@ -76,7 +76,7 @@ def test_lowering_never_imports_passes():
     violations = []
     for fpath in sorted(lowering_dir.glob("*.py")):
         for imp in _get_imports(fpath):
-            if imp.startswith("src.passes") or imp == "passes":
+            if imp.startswith("alforce.passes") or imp == "passes":
                 violations.append(f"{fpath.name} -> {imp}")
     assert not violations, (
         f"lowering/ must not import from passes/.  "
@@ -91,7 +91,7 @@ def test_cppir_never_imports_hir():
     violations = []
     for fpath in sorted(cppir_dir.glob("*.py")):
         for imp in _get_imports(fpath):
-            if imp.startswith("src.hir") or imp == "hir":
+            if imp.startswith("alforce.hir") or imp == "hir":
                 violations.append(f"{fpath.name} -> {imp}")
     assert not violations, (
         f"cpp_ir/ must not import from hir/.  "
@@ -106,7 +106,7 @@ def test_cppir_never_imports_passes():
     violations = []
     for fpath in sorted(cppir_dir.glob("*.py")):
         for imp in _get_imports(fpath):
-            if imp.startswith("src.passes") or imp == "passes":
+            if imp.startswith("alforce.passes") or imp == "passes":
                 violations.append(f"{fpath.name} -> {imp}")
     assert not violations, (
         f"cpp_ir/ must not import from passes/.  "
@@ -127,7 +127,7 @@ def test_passes_never_imports_lowering():
         if fpath.name == "bound_lowering.py":
             continue
         for imp in _get_imports(fpath):
-            if imp.startswith("src.lowering") or imp == "lowering":
+            if imp.startswith("alforce.lowering") or imp == "lowering":
                 violations.append(f"{fpath.name} -> {imp}")
     assert not violations, (
         f"passes/ (except bound_lowering.py) must not import from lowering/.  "
@@ -208,7 +208,7 @@ def test_cppir_node_construction_in_transform_py():
         if fpath.name == "bound_lowering.py":
             continue
         text = fpath.read_text()
-        if "from src.cpp_ir.expressions import" in text:
+        if "from alforce.cpp_ir.expressions import" in text:
             expr_violations.append(fpath.name)
     assert not expr_violations, (
         f"Passes must not import CppIR expression construction.  Delegate "
@@ -231,7 +231,7 @@ def test_cppir_node_construction_in_transform_py():
         if fpath.name in STMT_EXEMPT:
             continue
         for line in fpath.read_text().splitlines():
-            if not line.startswith("from src.cpp_ir.nodes import"):
+            if not line.startswith("from alforce.cpp_ir.nodes import"):
                 continue
             imported = set()
             for name in STATEMENT_NODES:
@@ -253,7 +253,7 @@ def test_cpp_translation_unit_no_fortran_fields():
     Fields like ``compiler``, ``int_width``, ``real_width`` are Fortran
     concepts and belong to AbiTarget / PassContext, not in CppIR.
     """
-    from src.cpp_ir.nodes import CppTranslationUnit
+    from alforce.cpp_ir.nodes import CppTranslationUnit
     import dataclasses
     forbidden = {"compiler", "int_width", "real_width", "fortran_compiler"}
     found = {f.name for f in dataclasses.fields(CppTranslationUnit)} & forbidden
@@ -275,7 +275,7 @@ def test_emitter_no_fortran_format_logic():
     """
     emitter_py = SRC / "cpp_ir" / "emitter.py"
     text = emitter_py.read_text()
-    assert "src.lowering" not in text, (
+    assert "alforce.lowering" not in text, (
         "emitter.py must not import from lowering/ — CppIR carries "
         "C++-native format strings; FORMAT conversion belongs in lowering."
     )
@@ -294,7 +294,7 @@ def test_abi_no_fortran_names_in_node_fields():
     Existing legacy fields are exempted in LEGACY_IO_FIELDS — new
     fields must use C++-generic names.
     """
-    from src.cpp_ir import nodes as cpp_nodes
+    from alforce.cpp_ir import nodes as cpp_nodes
     import dataclasses
     # Legacy Fortran-named fields (to be renamed in future refactoring)
     LEGACY_IO_FIELDS = frozenset({
@@ -334,7 +334,7 @@ def test_abi_never_imports_hir():
     violations = []
     for fpath in sorted(abi_dir.glob("*.py")):
         for imp in _get_imports(fpath):
-            if imp.startswith("src.hir") or imp == "hir":
+            if imp.startswith("alforce.hir") or imp == "hir":
                 violations.append(f"{fpath.name} -> {imp}")
     assert not violations, (
         f"abi/ must not import from hir/.  "

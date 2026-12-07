@@ -7,18 +7,18 @@ import tempfile
 
 import pytest
 
-from src.hir.bound_program import BoundProgram
-from src.lowering.bound_stmt import _program_ref_index
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
-from src.passes.bound_validation import (
+from alforce.hir.bound_program import BoundProgram
+from alforce.lowering.bound_stmt import _program_ref_index
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
+from alforce.passes.bound_validation import (
     BoundValidationError,
     assert_no_legacy_post_seal_access,
     iter_post_seal_consumer_paths,
     validate_bound_program,
 )
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker, _parse_file_worker_live, run_parse as run_step3_parse
+from alforce.steps.step2_preproc import _build_preproc_file_record
+from alforce.steps.step3_parse import _parse_file_worker, _parse_file_worker_live, run_parse as run_step3_parse
 
 
 def _seal_from_source(tmp_path: Path, name: str, source: str) -> BoundProgram:
@@ -38,7 +38,7 @@ def _seal_from_source(tmp_path: Path, name: str, source: str) -> BoundProgram:
 
 def test_post_seal_consumer_modules_have_no_legacy_access() -> None:
     """Moved from runtime BoundValidationPass.run: verify post-seal modules obey legacy isolation."""
-    src_root = Path(__file__).resolve().parents[2] / "src"
+    src_root = Path(__file__).resolve().parents[2] / "src" / "alforce"
     paths = [p for p in iter_post_seal_consumer_paths(src_root) if p.is_file()]
     assert paths
     for rel in paths:

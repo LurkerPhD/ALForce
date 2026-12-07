@@ -1,8 +1,8 @@
 """Unit tests for fixed-form blank-insensitive identifier merging with keyword segments."""
 
-from src.hir.source_event_builder import build_source_event_file, token_dag_from_source_file
-from src.lexer.lexer import FortranLexer, TokenKind
-from src.parser.guarded import parse_token_dag
+from alforce.hir.source_event_builder import build_source_event_file, token_dag_from_source_file
+from alforce.lexer.lexer import FortranLexer, TokenKind
+from alforce.parser.guarded import parse_token_dag
 
 
 def test_fixed_form_subroutine_and_entry_names_merge_keyword_segments() -> None:

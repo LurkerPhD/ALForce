@@ -11,12 +11,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.hir.bound_program import BoundProgram
-from src.hir.semantic_plans import NoShape, ShapeSpec
-from src.hir.semantic_values import EntityKind, StorageID, StorageKind
-from src.lowering.bound_array import cray_pointee_info
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.hir.bound_program import BoundProgram
+from alforce.hir.semantic_plans import NoShape, ShapeSpec
+from alforce.hir.semantic_values import EntityKind, StorageID, StorageKind
+from alforce.lowering.bound_array import cray_pointee_info
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 def _compile_unit(tmp_path: Path, stem: str, source: str) -> tuple[BoundProgram, str]:
     src = tmp_path / f"{stem}.f90"

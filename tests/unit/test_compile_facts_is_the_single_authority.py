@@ -32,7 +32,7 @@ from pathlib import Path
 
 import pytest
 
-from src.compile_commands import parse_compile_commands
+from alforce.compile_commands import parse_compile_commands
 from scripts_v2.compile_facts import CompileFacts, build_compile_facts
 
 

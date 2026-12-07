@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from src.compile_commands import (
+from alforce.compile_commands import (
     FileCompileFlags, compile_command_map, compile_command_maps, parse_compile_commands,
 )
 

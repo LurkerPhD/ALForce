@@ -61,7 +61,7 @@ def compile_artifact(output: Path, proj_root: Path) -> None:
         raise RuntimeError(f"missing generated translation unit: {cpp}")
     subprocess.run(
         ["g++", "-std=c++17", "-c", "-I" + str(output),
-         "-I" + str(proj_root / "src"), str(cpp),
+         "-I" + str(proj_root / "src" / "alforce"), str(cpp),
          "-o", str(output / "empty_mod.o")],
         check=True, cwd=output.parent,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

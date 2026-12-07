@@ -1,0 +1,283 @@
+"""Emit independent guarded CppIR choices from sealed source guard domains."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import TypeVar
+
+from alforce.cpp_ir.cpp_types import CppFundamentalType
+from alforce.cpp_ir.expressions import CppExpression, CppPreprocessorArgArm, CppPreprocessorArgChoice
+from alforce.cpp_ir.nodes import (CppFunction, CppParam, CppPreprocessorArm, CppPreprocessorChoice,
+                              CppPreprocessorFunctionArm, CppPreprocessorParamArm, CppStatement, CppStructMember)
+from alforce.hir.bound_program import BoundProgram
+from alforce.hir.guards import GuardArena, Proof, select_guarded_case
+from alforce.hir.semantic_plans import NoShape, ShapeSpec, ShapeState
+from alforce.hir.semantic_values import GuardedValue, GuardID, NodeID, OriginID, SemanticConstValue, TypeExpr
+
+_T = TypeVar("_T")
+
+
+def _active_cases(arena: GuardArena, domain: GuardID, cases: Sequence[tuple[GuardID, _T]]) -> list[tuple[GuardID, _T]]:
+    return [(guard, value) for guard, value in cases if arena.satisfiable(arena.and_(domain, guard)) is not Proof.NO]
+
+
+def _uniform(arena: GuardArena, domain: GuardID, cases: Sequence[tuple[GuardID, _T]]) -> tuple[bool, _T | None]:
+    active = _active_cases(arena, domain, cases)
+    if not active:
+        return False, None
+    first = active[0][1]
+    if all(value == first for _, value in active) and arena.implies(domain, arena.or_(*(guard for guard, _ in active))) is Proof.YES:
+        return True, first
+    return False, None
+
+
+def _split(program: BoundProgram, arena: GuardArena, domain: GuardID,
+           cases: Sequence[tuple[GuardID, _T]], visited: frozenset[OriginID]
+           ) -> tuple[OriginID, list[tuple[str, GuardID]]]:
+    for origin, arms in program.conditional_groups:
+        if origin in visited or arena.implies(domain, arena.or_(*(guard for _, guard in arms))) is not Proof.YES:
+            continue
+        active_arms = [(program.arm_directive(arm), arena.and_(domain, guard)) for arm, guard in arms]
+        signatures = [tuple(index for index, (guard, _) in enumerate(cases)
+                            if arena.satisfiable(arena.and_(active, guard)) is not Proof.NO)
+                      for _, active in active_arms if arena.satisfiable(active) is not Proof.NO]
+        if len(set(signatures)) > 1:
+            return origin, active_arms
+    for origin, arms in program.conditional_groups:
+        if origin in visited:
+            continue
+        covered = arena.or_(*(guard for _, guard in arms))
+        remainder = arena.and_(domain, arena.not_(covered))
+        if arena.satisfiable(remainder) is Proof.NO:
+            continue
+        active_arms = [(program.arm_directive(arm), arena.and_(domain, guard)) for arm, guard in arms]
+        if any(d.strip().startswith("#else") for d, _ in active_arms):
+            continue
+        active_arms.append(("#else", remainder))
+        signatures = [tuple(index for index, (guard, _) in enumerate(cases)
+                            if arena.satisfiable(arena.and_(active, guard)) is not Proof.NO)
+                      for _, active in active_arms if arena.satisfiable(active) is not Proof.NO]
+        if len(set(signatures)) > 1:
+            return origin, active_arms
+    for origin, arms in program.conditional_groups:
+        if origin in visited or arena.implies(domain, arena.or_(*(guard for _, guard in arms))) is not Proof.YES:
+            continue
+        active_arms = [(program.arm_directive(arm), arena.and_(domain, guard)) for arm, guard in arms]
+        if sum(1 for _, active in active_arms if arena.satisfiable(active) is not Proof.NO) > 1:
+            return origin, active_arms
+    raise ValueError("guarded CppIR cases cannot be represented by source conditional groups")
+
+
+def guarded_statements(program: BoundProgram, arena: GuardArena, domain: GuardID,
+                       cases: Sequence[tuple[GuardID, list[CppStatement]]],
+                       visited: frozenset[OriginID] = frozenset()) -> list[CppStatement]:
+    uniform, value = _uniform(arena, domain, cases)
+    if uniform:
+        return value or []
+    if not _active_cases(arena, domain, cases):
+        return []
+    origin, arms = _split(program, arena, domain, cases, visited)
+    result = [CppPreprocessorArm(directive,
+              guarded_statements(program, arena, branch, cases, visited | {origin})
+              if arena.satisfiable(branch) is not Proof.NO else []) for directive, branch in arms]
+    if all(not arm.body for arm in result):
+        return []
+    return [CppPreprocessorChoice(arms=result, end_directive=program.end_directive(origin))]
+
+
+def guarded_parameter(program: BoundProgram, arena: GuardArena, domain: GuardID,
+                      cases: Sequence[tuple[GuardID, CppParam | None]],
+                      visited: frozenset[OriginID] = frozenset()) -> CppParam | None:
+    uniform, value = _uniform(arena, domain, cases)
+    if uniform:
+        return value
+    if not _active_cases(arena, domain, cases):
+        return None
+    origin, arms = _split(program, arena, domain, cases, visited)
+    result = [CppPreprocessorParamArm(directive,
+              guarded_parameter(program, arena, branch, cases, visited | {origin})
+              if arena.satisfiable(branch) is not Proof.NO else None) for directive, branch in arms]
+    return CppParam(type=CppFundamentalType("void", 0), is_void_ptr=False,
+                    guard_arms=result, guard_end_directive=program.end_directive(origin))
+
+
+def guarded_function(program: BoundProgram, arena: GuardArena, domain: GuardID,
+                     cases: Sequence[tuple[GuardID, CppFunction | None]],
+                     visited: frozenset[OriginID] = frozenset()) -> CppFunction | None:
+    uniform, value = _uniform(arena, domain, cases)
+    if uniform:
+        return value
+    active = _active_cases(arena, domain, cases)
+    if not active:
+        return None
+    origin, arms = _split(program, arena, domain, cases, visited)
+    template = next((value for _, value in active if value is not None), None)
+    if template is None:
+        return None
+    return CppFunction(name=template.name, is_program=template.is_program,
+        module_name=template.module_name, is_bind_c=template.is_bind_c,
+        source_file=template.source_file, source_unit=template.source_unit,
+        guard_arms=[CppPreprocessorFunctionArm(directive,
+            guarded_function(program, arena, branch, cases, visited | {origin})
+            if arena.satisfiable(branch) is not Proof.NO else None) for directive, branch in arms],
+        guard_end_directive=program.end_directive(origin))
+
+
+def guarded_argument(program: BoundProgram, arena: GuardArena, domain: GuardID,
+                     cases: Sequence[tuple[GuardID, CppExpression | None]],
+                     visited: frozenset[OriginID] = frozenset()) -> CppExpression | None:
+    uniform, value = _uniform(arena, domain, cases)
+    if uniform:
+        return value
+    if not _active_cases(arena, domain, cases):
+        return None
+    origin, arms = _split(program, arena, domain, cases, visited)
+    result = [CppPreprocessorArgArm(directive,
+              guarded_argument(program, arena, branch, cases, visited | {origin})
+              if arena.satisfiable(branch) is not Proof.NO else None) for directive, branch in arms]
+    if all(arm.expr is None for arm in result):
+        return None
+    return CppPreprocessorArgChoice(arms=result, end_directive=program.end_directive(origin))
+
+
+def shape_state_rank(
+    shape: ShapeState,
+    guard: GuardID | None = None,
+    arena: GuardArena | None = None,
+) -> int:
+    """Return the scalar/array rank for *shape*, resolving guarded ranks when needed."""
+    if isinstance(shape, NoShape):
+        return 0
+    if isinstance(shape, ShapeSpec):
+        if guard is not None and arena is not None:
+            return select_guarded_case(shape.rank, guard, arena)
+        vals = {case.value for case in shape.rank.cases}
+        if len(vals) == 1:
+            return next(iter(vals))
+        raise ValueError("ambiguous guarded ShapeSpec rank without active guard")
+    return 0
+
+
+def expr_type_in_domain(
+    program: BoundProgram,
+    node_id: NodeID,
+    guard: GuardID | None = None,
+    arena: GuardArena | None = None,
+) -> TypeExpr | None:
+    """Read the guarded TypeExpr for *node_id* (exact under *guard* or uniform across arms)."""
+    gv = program.expr_guarded_type(node_id)
+    if gv is None or not gv.cases:
+        return None
+    if guard is not None and arena is not None:
+        return select_guarded_case(gv, guard, arena)
+    vals = {case.value for case in gv.cases}
+    if len(vals) == 1:
+        return next(iter(vals))
+    return None
+
+
+def expr_rank_in_domain(
+    program: BoundProgram,
+    node_id: NodeID,
+    guard: GuardID | None = None,
+    arena: GuardArena | None = None,
+) -> int:
+    """Read the guarded rank for *node_id* from expr_guarded_shapes."""
+    gv = program.expr_guarded_shape(node_id)
+    if gv is None or not gv.cases:
+        return 0
+    if guard is not None and arena is not None:
+        shape = select_guarded_case(gv, guard, arena)
+        return shape_state_rank(shape, guard, arena)
+    ranks = {shape_state_rank(case.value) for case in gv.cases}
+    if len(ranks) == 1:
+        return next(iter(ranks))
+    return 0
+
+
+def expr_const_in_domain(
+    program: BoundProgram,
+    node_id: NodeID,
+    guard: GuardID | None = None,
+    arena: GuardArena | None = None,
+) -> SemanticConstValue | None:
+    """Read the guarded SemanticConstValue for *node_id* from expr_guarded_constants."""
+    gv = program.expr_guarded_constant(node_id)
+    if gv is None or not gv.cases:
+        return None
+    if guard is not None and arena is not None:
+        return select_guarded_case(gv, guard, arena)
+    vals = {case.value for case in gv.cases}
+    if len(vals) == 1:
+        return next(iter(vals))
+    return None
+
+
+def guarded_case_value(
+    gv: GuardedValue[_T],
+    guard: GuardID | None = None,
+    arena: GuardArena | None = None,
+) -> _T:
+    """Return the unique active case value of *gv* (under *guard* or uniform across cases)."""
+    if guard is not None and arena is not None:
+        return select_guarded_case(gv, guard, arena)
+    it = iter(gv.cases)
+    first = next(it).value
+    if all(case.value == first for case in it):
+        return first
+    raise ValueError(f"ambiguous multi-arm GuardedValue with {len(gv.cases)} cases")
+
+
+def guarded_case_value_or_none(
+    gv: GuardedValue[_T],
+    guard: GuardID | None = None,
+    arena: GuardArena | None = None,
+) -> _T | None:
+    """Return the unique active case value of *gv*, or None if *gv* has no cases."""
+    if not gv.cases:
+        return None
+    return guarded_case_value(gv, guard, arena)
+
+
+def guarded_comp_type_or_none(
+    gv: GuardedValue[TypeExpr],
+    guard: GuardID | None = None,
+    arena: GuardArena | None = None,
+) -> TypeExpr | None:
+    """Return the active TypeExpr for a component, tolerating multi-kind variants."""
+    if not gv.cases:
+        return None
+    if guard is not None and arena is not None:
+        active = [
+            c.value for c in gv.cases
+            if arena.satisfiable(arena.and_(c.guard, guard)) is not Proof.NO
+        ]
+        return active[0] if active else None
+    return next(iter(gv.cases)).value
+
+
+def guarded_struct_members(
+    program: BoundProgram,
+    arena: GuardArena,
+    domain: GuardID,
+    cases: Sequence[tuple[GuardID, list[CppStructMember]]],
+    visited: frozenset[OriginID] = frozenset(),
+) -> list[CppStructMember]:
+    uniform, value = _uniform(arena, domain, cases)
+    if uniform:
+        return value or []
+    if not _active_cases(arena, domain, cases):
+        return []
+    origin, arms = _split(program, arena, domain, cases, visited)
+    arm_pairs = [
+        (
+            directive,
+            guarded_struct_members(program, arena, branch, cases, visited | {origin})
+            if arena.satisfiable(branch) is not Proof.NO
+            else [],
+        )
+        for directive, branch in arms
+    ]
+    if all(not body for _, body in arm_pairs):
+        return []
+    return [CppStructMember(guarded_arms=arm_pairs)]

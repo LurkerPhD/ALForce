@@ -12,7 +12,7 @@ requires-python = ">=3.12"
 dependencies = ["PyYAML>=6.0"]
 
 [project.scripts]
-alforce = "src.pipeline:cli_main"
+alforce = "alforce.pipeline:cli_main"
 
 [project.optional-dependencies]
 test = ["pytest>=9.0"]
@@ -26,7 +26,11 @@ dev = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["src*"]
+where = ["src"]
+include = ["alforce*"]
+
+[tool.setuptools.package-data]
+alforce = ["runtime/*.h"]
 
 [tool.ruff]
 target-version = "py312"
@@ -54,6 +58,8 @@ ignore = [
 
 [tool.mypy]
 python_version = "3.12"
+mypy_path = "src"
+explicit_package_bases = true
 ignore_missing_imports = true
 check_untyped_defs = false
 disallow_untyped_defs = true
@@ -112,48 +118,48 @@ skips = ["B404", "B603", "B607", "B101", "B105", "B106", "B107"]
 # Direct `passes -> cpp_ir` imports are forbidden except for the 3 listed edges
 # (indirect imports via `intrinsics`/`type_mapping`/`lowering` are allowed).
 [tool.importlinter]
-root_package = "src"
+root_package = "alforce"
 
 [[tool.importlinter.contracts]]
 name = "lowering must not import passes (use LowerContext)"
 type = "forbidden"
-source_modules = ["src.lowering"]
-forbidden_modules = ["src.passes"]
+source_modules = ["alforce.lowering"]
+forbidden_modules = ["alforce.passes"]
 
 [[tool.importlinter.contracts]]
 name = "cpp_ir must not import hir (no Fortran knowledge in CppIR)"
 type = "forbidden"
-source_modules = ["src.cpp_ir"]
-forbidden_modules = ["src.hir"]
+source_modules = ["alforce.cpp_ir"]
+forbidden_modules = ["alforce.hir"]
 
 [[tool.importlinter.contracts]]
 name = "cpp_ir must not import passes (emitter is stateless)"
 type = "forbidden"
-source_modules = ["src.cpp_ir"]
-forbidden_modules = ["src.passes"]
+source_modules = ["alforce.cpp_ir"]
+forbidden_modules = ["alforce.passes"]
 
-# `src.passes.bound_lowering` is the ORCHESTRATOR: its whole job is to drive
+# `alforce.passes.bound_lowering` is the ORCHESTRATOR: its whole job is to drive
 # the lowering layer, so it is the one pass allowed to import it. `ignore_imports`
 # names the two legal edges; import-linter ERRORS when an ignore pattern
 # matches nothing, which keeps this exemption exact.
 [[tool.importlinter.contracts]]
 name = "passes must not import lowering (except the orchestrator)"
 type = "forbidden"
-source_modules = ["src.passes"]
-forbidden_modules = ["src.lowering"]
+source_modules = ["alforce.passes"]
+forbidden_modules = ["alforce.lowering"]
 ignore_imports = [
-    "src.passes.bound_lowering -> src.lowering.bound_context",
-    "src.passes.bound_lowering -> src.lowering.bound_unit",
+    "alforce.passes.bound_lowering -> alforce.lowering.bound_context",
+    "alforce.passes.bound_lowering -> alforce.lowering.bound_unit",
 ]
 
 [[tool.importlinter.contracts]]
 name = "passes must not import cpp_ir (except emit_pass, bound_lowering, infrastructure)"
 type = "forbidden"
-source_modules = ["src.passes"]
-forbidden_modules = ["src.cpp_ir"]
+source_modules = ["alforce.passes"]
+forbidden_modules = ["alforce.cpp_ir"]
 allow_indirect_imports = true
 ignore_imports = [
-    "src.passes.bound_lowering -> src.cpp_ir.emitter",
-    "src.passes.emit_pass -> src.cpp_ir.emitter",
-    "src.passes.infrastructure -> src.cpp_ir.nodes",
+    "alforce.passes.bound_lowering -> alforce.cpp_ir.emitter",
+    "alforce.passes.emit_pass -> alforce.cpp_ir.emitter",
+    "alforce.passes.infrastructure -> alforce.cpp_ir.nodes",
 ]

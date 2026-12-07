@@ -5,8 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Sequence
 
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
+from alforce.steps.step2_preproc import _build_preproc_file_record
+from alforce.steps.step3_parse import _parse_file_worker
 
 
 def parse_file_entry(

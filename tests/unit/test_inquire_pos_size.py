@@ -5,12 +5,12 @@ from __future__ import annotations
 import dataclasses
 from pathlib import Path
 
-from src.ast_nodes import IoStatement
-from src.cpp_ir.emitter import _emit_inquire as _emit_inquire_stmt
-from src.cpp_ir.nodes import CppInquireStmt
-from src.hir.source_model import SOURCE_AST_FIELD_REGISTRY, SourceSyntaxClass
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.ast_nodes import IoStatement
+from alforce.cpp_ir.emitter import _emit_inquire as _emit_inquire_stmt
+from alforce.cpp_ir.nodes import CppInquireStmt
+from alforce.hir.source_model import SOURCE_AST_FIELD_REGISTRY, SourceSyntaxClass
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 def _emit_inquire(iq: CppInquireStmt) -> str:
     lines: list[str] = []

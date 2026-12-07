@@ -7,7 +7,7 @@ and the dotted-operator vs identifier ambiguity.
 """
 
 
-from src.lexer.lexer import tokenize, FortranLexer, TokenKind, FORTRAN_KEYWORDS
+from alforce.lexer.lexer import tokenize, FortranLexer, TokenKind, FORTRAN_KEYWORDS
 
 from conftest import token_kinds, token_values
 

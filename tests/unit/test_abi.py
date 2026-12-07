@@ -7,9 +7,9 @@ suffixes), C++ reserved-keyword escaping, and compiler header macros.
 
 import pytest
 
-from src.abi import names
-from src.abi.target import AbiTarget, DEFAULT_TARGET, CXX_KEYWORDS
-from src.abi.mangle import safe_ident, compiler_header_macros, unique_suffix
+from alforce.abi import names
+from alforce.abi.target import AbiTarget, DEFAULT_TARGET, CXX_KEYWORDS
+from alforce.abi.mangle import safe_ident, compiler_header_macros, unique_suffix
 
 
 # ── AbiTarget name mangling ─────────────────────────────────────

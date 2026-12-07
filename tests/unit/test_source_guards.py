@@ -1,4 +1,4 @@
-from src.hir.guards import GuardArena, Proof
+from alforce.hir.guards import GuardArena, Proof
 
 
 def test_conditional_arms_are_disjoint_and_else_closes_the_source_group():

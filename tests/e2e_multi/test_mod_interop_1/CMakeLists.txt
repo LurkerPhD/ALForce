@@ -57,7 +57,7 @@ set_target_properties(f2c_test_mod_interop_1_cpp PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
 )
 target_include_directories(f2c_test_mod_interop_1_cpp PRIVATE
-    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src"
+    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src/alforce"
 )
 target_link_libraries(f2c_test_mod_interop_1_cpp PRIVATE m ${F2C_BLAS_LINK_FLAGS})
 

@@ -108,14 +108,14 @@ def test_greedy_cover_chooses_smallest_high_yield_stem_set():
 def test_real_git_affected_selection_survives_dirty_src_and_rejects_base_drift(
         tmp_path, monkeypatch):
     repo = tmp_path / 'repo'
-    (repo / 'src' / 'passes').mkdir(parents=True)
-    (repo / 'src' / 'lowering').mkdir(parents=True)
+    (repo / 'src' / 'alforce' / 'passes').mkdir(parents=True)
+    (repo / 'src' / 'alforce' / 'lowering').mkdir(parents=True)
     (repo / 'tests' / 'e2e_single').mkdir(parents=True)
     (repo / 'tests' / 'suites').mkdir(parents=True)
 
-    feature = repo / 'src' / 'passes' / 'feature.py'
+    feature = repo / 'src' / 'alforce' / 'passes' / 'feature.py'
     feature.write_text('def changed():\n    return 1\n\ndef other():\n    return 2\n')
-    core_ctx = repo / 'src' / 'passes' / 'pipeline_def.py'
+    core_ctx = repo / 'src' / 'alforce' / 'passes' / 'pipeline_def.py'
     core_ctx.write_text('CTX = 1\n')
     (repo / 'tests' / 'e2e_single' / 'affected_case.f90').write_text('end\n')
     (repo / 'tests' / 'e2e_single' / 'unrelated_case.f90').write_text('end\n')
@@ -140,10 +140,10 @@ def test_real_git_affected_selection_survives_dirty_src_and_rejects_base_drift(
         impact_index._initialize(db)
         impact_index._store_case(
             db, 'affected_case', 'h1',
-            ('affected_case', [('src/passes/feature.py', 'changed')], ''))
+            ('affected_case', [('src/alforce/passes/feature.py', 'changed')], ''))
         impact_index._store_case(
             db, 'unrelated_case', 'h2',
-            ('unrelated_case', [('src/passes/feature.py', 'other')], ''))
+            ('unrelated_case', [('src/alforce/passes/feature.py', 'other')], ''))
         db.executemany('INSERT INTO meta VALUES(?,?)', [
             ('schema_version', impact_index.SCHEMA_VERSION),
             ('scope', 'complete'),
@@ -181,7 +181,7 @@ def test_core_framework_change_uses_core_manifest(tmp_path, monkeypatch):
     monkeypatch.setattr(impact_index, 'ROOT', root)
 
     def git_result(args, **_kwargs):
-        output = b'src/passes/pipeline_def.py\0' if args[1:3] == ['diff', '--name-only'] else b''
+        output = b'src/alforce/passes/pipeline_def.py\0' if args[1:3] == ['diff', '--name-only'] else b''
         return subprocess.CompletedProcess(args, 0, stdout=output)
 
     monkeypatch.setattr(impact_index.subprocess, 'run', git_result)
@@ -235,7 +235,7 @@ def test_runtime_without_policy_escalates_without_index(tmp_path, monkeypatch):
     monkeypatch.setattr(impact_index, 'ROOT', tmp_path)
 
     def git_result(args, **_kwargs):
-        output = b'src/runtime/unknown.h\0' if args[1:3] == ['diff', '--name-only'] else b''
+        output = b'src/alforce/runtime/unknown.h\0' if args[1:3] == ['diff', '--name-only'] else b''
         return subprocess.CompletedProcess(args, 0, stdout=output)
 
     monkeypatch.setattr(impact_index.subprocess, 'run', git_result)
@@ -248,7 +248,7 @@ def test_policy_allows_optional_keys_and_validates_family_manifest(tmp_path):
     repo = tmp_path / 'repo'
     suites = repo / 'tests' / 'suites'
     suites.mkdir(parents=True)
-    header = repo / 'src' / 'runtime' / 'io.h'
+    header = repo / 'src' / 'alforce' / 'runtime' / 'io.h'
     header.parent.mkdir(parents=True)
     header.write_text('')
     policy_path = suites / 'impact_policy.json'

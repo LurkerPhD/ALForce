@@ -45,7 +45,7 @@ sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / '.github' / 'skills' / 'convert' / 'scripts'))
 
 from alcorpora.private_protocol import TREE, expand_tree  # noqa: E402
-from src.output_layout import _owning_root, assign_dirs  # noqa: E402
+from alforce.output_layout import _owning_root, assign_dirs  # noqa: E402
 
 
 # ── the shape, synthesised: a layered root + capture-space paths ──────────
@@ -95,7 +95,7 @@ def _deployment(tmp_path: Path, cap: Path, protocol: Path):
     return Deployment(
         tree=tmp_path / 'build',
         cpp_root=f'{TREE}/cpp_candidates',
-        runtime_include=str(REPO / 'src'),
+        runtime_include=str(REPO / 'src' / 'alforce'),
         capture_tree=str(cap),
         protocol_path=str(protocol),
     )
@@ -353,9 +353,9 @@ def test_the_fallback_step_is_told_the_tree_roots(tmp_path):
     the same rule as a converted one.  Without the roots, ``_rel_output_path``
     falls back to the flat answer and the stub lands at the output ROOT.
     """
-    from src.pipeline import _build_step_cmd
+    from alforce.pipeline import _build_step_cmd
 
-    cmd = _build_step_cmd('fallback', 'src/steps/step_fallback.py',
+    cmd = _build_step_cmd('fallback', 'src/alforce/steps/step_fallback.py',
                           work_dir=str(tmp_path / 'work'),
                           paths=None, config_path=None,
                           output_dir=str(tmp_path / 'out'),
@@ -379,7 +379,7 @@ def test_a_failed_sources_stub_lands_below_its_own_tree(tmp_path, monkeypatch):
     """
     import sys
 
-    from src.steps import step_fallback
+    from alforce.steps import step_fallback
 
     tree = tmp_path / 'tree'
     unit = tree / 'test' / 'unit'

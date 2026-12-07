@@ -25,7 +25,7 @@ add_custom_command(
     OUTPUT "${GEN_DIR}/f2c_logical_actual_widens_to_f2c_l4_cpp"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${GEN_DIR}"
     COMMAND ${CMAKE_CXX_COMPILER} -std=c++17 -g -Wno-narrowing -Wno-stringop-overflow
-            -I"${GEN_DIR}" -I"${F2C_PROJ_ROOT}/src"
+            -I"${GEN_DIR}" -I"${F2C_PROJ_ROOT}/src/alforce"
             "${GEN_DIR}/p.cpp" "${GEN_DIR}/tryit.cpp" "${GEN_DIR}/probe.cpp"
             -o "${GEN_DIR}/f2c_logical_actual_widens_to_f2c_l4_cpp" -lm
     DEPENDS "${GEN_DIR}/p.cpp" "${GEN_DIR}/tryit.cpp" "${GEN_DIR}/probe.cpp"

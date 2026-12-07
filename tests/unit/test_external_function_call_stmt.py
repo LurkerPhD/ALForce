@@ -5,8 +5,8 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -60,7 +60,7 @@ def test_call_to_separate_file_external_function_succeeds_and_compiles(tmp_path:
     caller_cpp = tmp_path / "caller.cpp"
     caller_cpp.write_text(ctx._emitted[str(caller_src)]["cpp"], encoding="utf-8")
     proc = subprocess.run(
-        ["g++", "-fsyntax-only", "-std=c++17", f"-I{tmp_path}", f"-I{REPO_ROOT / 'src'}", str(caller_cpp)],
+        ["g++", "-fsyntax-only", "-std=c++17", f"-I{tmp_path}", f"-I{REPO_ROOT / 'src' / 'alforce'}", str(caller_cpp)],
         capture_output=True,
         text=True,
     )

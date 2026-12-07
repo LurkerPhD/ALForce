@@ -215,7 +215,7 @@ def _apply(tmp_path, proto, *, openmp):
     from scripts_v2.edd.generic_builder import CorpusLayout, GenericBuilder
     lay = CorpusLayout(target_dir=tmp_path, config_dir=tmp_path,
                        protocol_fortran='protocol.json',
-                       runtime_include=str(REPO / 'src'),
+                       runtime_include=str(REPO / 'src' / 'alforce'),
                        driver_pair='gfortran->g++', openmp=openmp)
     return GenericBuilder(lay)._with_openmp(proto)
 
@@ -295,7 +295,7 @@ def test_the_derived_cpp_protocol_carries_the_flag(tmp_path):
     from scripts_v2.edd.generic_builder import CorpusLayout, GenericBuilder
     lay = CorpusLayout(target_dir=tmp_path, config_dir=tmp_path,
                        protocol_fortran='protocol.json',
-                       runtime_include=str(REPO / 'src'),
+                       runtime_include=str(REPO / 'src' / 'alforce'),
                        driver_pair='gfortran->g++', openmp=True)
     b = GenericBuilder(lay)
     out = b._with_openmp(b._derive_cpp(tmp_path, _protocol()))

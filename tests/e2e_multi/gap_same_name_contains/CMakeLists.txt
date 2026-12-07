@@ -11,7 +11,7 @@ add_executable(f2c_gap_same_name_contains_cpp main.f ${GENERATED_CPP})
 set_target_properties(f2c_gap_same_name_contains_cpp PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}" LINKER_LANGUAGE Fortran)
 target_include_directories(f2c_gap_same_name_contains_cpp PRIVATE
-    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src")
+    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src/alforce")
 target_link_libraries(f2c_gap_same_name_contains_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
 add_dependencies(all_fortran f2c_gap_same_name_contains_${FC_COMPILER})
 add_dependencies(all_cpp f2c_gap_same_name_contains_cpp)

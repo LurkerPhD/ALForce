@@ -98,7 +98,7 @@ set_target_properties(f2c_gap_select_case_call_missing_include_cpp PROPERTIES
     Fortran_MODULE_DIRECTORY "${GEN_DIR}/mod_cpp"
 )
 target_include_directories(f2c_gap_select_case_call_missing_include_cpp PRIVATE
-    "${GEN_DIR}" "${GEN_DIR}/mod_cpp" "${F2C_PROJ_ROOT}/src"
+    "${GEN_DIR}" "${GEN_DIR}/mod_cpp" "${F2C_PROJ_ROOT}/src/alforce"
 )
 target_link_libraries(f2c_gap_select_case_call_missing_include_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
 

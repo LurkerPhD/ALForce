@@ -11,15 +11,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.hir.semantic_plans import NoShape, ShapeSpec, StoragePlan
-from src.hir.semantic_values import EntityKind, StorageKind
-from src.passes.association_closure import AssociationClosurePass
-from src.passes.ast_to_hir import FortranASTToHIRPass
-from src.passes.declaration_collect import DeclarationCollectPass
-from src.passes.infrastructure import PassContext, PassPipeline
-from src.passes.pipeline_def import create_full_pipeline
-from src.passes.scope_collect import ScopeCollectPass
-from src.passes.source_validation import SourceValidationPass
+from alforce.hir.semantic_plans import NoShape, ShapeSpec, StoragePlan
+from alforce.hir.semantic_values import EntityKind, StorageKind
+from alforce.passes.association_closure import AssociationClosurePass
+from alforce.passes.ast_to_hir import FortranASTToHIRPass
+from alforce.passes.declaration_collect import DeclarationCollectPass
+from alforce.passes.infrastructure import PassContext, PassPipeline
+from alforce.passes.pipeline_def import create_full_pipeline
+from alforce.passes.scope_collect import ScopeCollectPass
+from alforce.passes.source_validation import SourceValidationPass
 from tests.unit._helpers import parse_file_entry
 def _run_collection(tmp_path: Path, files_code: list[tuple[str, str]]) -> PassContext:
     parsed_files = []

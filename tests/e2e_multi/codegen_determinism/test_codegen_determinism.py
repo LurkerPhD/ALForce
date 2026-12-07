@@ -76,7 +76,7 @@ def _convert(deck: str, out: Path, seed: str) -> str:
     """
     out.mkdir(parents=True, exist_ok=True)
     cmd = [
-        sys.executable, "-m", "src.pipeline",
+        sys.executable, "-m", "alforce.pipeline",
         "--single", str(deck_path(deck)),
         "--work-dir", str(out / "w"),
         "--output-dir", str(out / "o"),

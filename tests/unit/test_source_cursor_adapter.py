@@ -4,26 +4,26 @@ from __future__ import annotations
 
 import pytest
 
-from src.hir.guards import GuardArena
-from src.hir.source_event_builder import (
+from alforce.hir.guards import GuardArena
+from alforce.hir.source_event_builder import (
     build_source_event_bundle,
     token_dag_from_source_bundle,
 )
-from src.hir.source_model import (
+from alforce.hir.source_model import (
     ArmID,
     SourceAlternative,
     SourceChoice,
     SourceForm,
     SourceToken,
 )
-from src.lexer.lexer import Token, TokenKind
-from src.parser.production_cursor import (
+from alforce.lexer.lexer import Token, TokenKind
+from alforce.parser.production_cursor import (
     CanonicalSourceInput,
     CanonicalTokenChoice,
     ReadToken,
     SourceArmPathEntry,
 )
-from src.parser.source_cursor_adapter import (
+from alforce.parser.source_cursor_adapter import (
     _reject_choice_boundary_joins,
     build_canonical_source_input,
 )
@@ -308,7 +308,7 @@ def test_adapter_rejects_inconsistent_normalization_and_unmappable_lexer_span():
 
     fake = Token(TokenKind.INTEGER_LIT, "4_8", 1, 1, "/src/fake.f90")
     with pytest.raises(ValueError, match="ambiguous normalized source span"):
-        from src.parser.source_cursor_adapter import _line_starts, _token_character_offsets
+        from alforce.parser.source_cursor_adapter import _line_starts, _token_character_offsets
         _token_character_offsets(fake, "4_9", _line_starts("4_9"))
 
 

@@ -37,7 +37,7 @@ from scripts_v2.protocol_variant import (Deployment,  # noqa: E402
 def _deployment(tmp_path: Path) -> Deployment:
     return Deployment(tree=tmp_path / 'build',
                       cpp_root=f'{TREE}/cpp_candidates',
-                      runtime_include=str(REPO / 'src'),
+                      runtime_include=str(REPO / 'src' / 'alforce'),
                       capture_tree=str(tmp_path / 'cap'))
 
 

@@ -18,7 +18,7 @@ Each test fails if the pattern appears anywhere in src/.
 import ast
 import pathlib
 
-SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
+SRC = pathlib.Path(__file__).resolve().parents[2] / "src" / "alforce"
 
 # Template-kind names that must never be recovered by substring matching.
 _TEMPLATE_KINDS = ("common_ref", "ptr_array", "scalar_ptr", "hollerith")

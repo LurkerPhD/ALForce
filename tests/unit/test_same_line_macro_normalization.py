@@ -4,24 +4,24 @@ from dataclasses import fields, is_dataclass
 
 import pytest
 
-from src.hir.guards import GuardArena, Proof
-from src.hir.semantic_values import ExpansionID, OriginID, SourceSpan
-from src.hir.source_event_builder import (
+from alforce.hir.guards import GuardArena, Proof
+from alforce.hir.semantic_values import ExpansionID, OriginID, SourceSpan
+from alforce.hir.source_event_builder import (
     _file_id, _normalize_expanded_source_items, _tokens,
     build_source_event_bundle, token_dag_from_source_bundle,
 )
-import src.hir.source_event_builder as event_builder
-from src.hir.source_model import (
+import alforce.hir.source_event_builder as event_builder
+from alforce.hir.source_model import (
     ArmID, MacroEpochID, MacroExpansionArmID, SourceAlternative, SourceChoice,
     SourceDummyArgument, SourceFieldValueChoice, SourceGuardedOrdinal,
     SourceScalarValue, SourceSyntaxClass, SourceToken,
 )
-from src.hir.source_normalization import FixedFormNormalizerState, FreeFormNormalizerState
-from src.hir.source_program_builder import (
+from alforce.hir.source_normalization import FixedFormNormalizerState, FreeFormNormalizerState
+from alforce.hir.source_program_builder import (
     build_source_program, source_program_from_data, source_program_to_data,
 )
-from src.lexer.lexer import FortranLexer, TokenKind
-from src.parser.guarded import parse_token_dag
+from alforce.lexer.lexer import FortranLexer, TokenKind
+from alforce.parser.guarded import parse_token_dag
 
 
 def _instances(value, kind):
@@ -75,8 +75,8 @@ def test_same_physical_line_has_exact_independent_choices_and_one_shared_suffix(
     separator = "," if fixed else ", "
     source = definitions + pad + "subroutine worker(" + separator.join(
         f"D{i}" for i in range(count)) + ")\n" + pad + "return\n" + pad + "end subroutine worker\n"
-    from src.parser.statement_kernel import StatementKernel
-    from src.parser.production_machine import SimpleStatementPhase
+    from alforce.parser.statement_kernel import StatementKernel
+    from alforce.parser.production_machine import SimpleStatementPhase
 
     returns = []
     original = StatementKernel._step_simple_statement

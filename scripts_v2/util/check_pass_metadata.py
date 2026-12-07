@@ -44,7 +44,7 @@ import sys
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-PASSES_DIR = PROJECT_ROOT / "src" / "passes"
+PASSES_DIR = PROJECT_ROOT / "src" / "alforce" / "passes"
 
 # ctx fields written directly by PassPipeline infrastructure, not by passes.
 _PIPELINE_OWNED = {"parse_result"}
@@ -66,25 +66,25 @@ def _module_ast(stem: str):
 def _build_import_map(tree) -> dict:
     """Map local names to their cross-pass import target.
 
-    ``from src.passes.kind_resolution import KindResolutionPass``
+    ``from alforce.passes.kind_resolution import KindResolutionPass``
         → ``{"KindResolutionPass": ("symbol", "kind_resolution",
            "KindResolutionPass")}``
-    ``from src.passes import hir_utils``
+    ``from alforce.passes import hir_utils``
         → ``{"hir_utils": ("module", "hir_utils")}``
     """
     imports: dict = {}
     for node in ast.walk(tree):
         if not isinstance(node, ast.ImportFrom) or not node.module:
             continue
-        if node.module != "src.passes" \
-                and not node.module.startswith("src.passes."):
+        if node.module != "alforce.passes" \
+                and not node.module.startswith("alforce.passes."):
             continue
-        if node.module == "src.passes":
+        if node.module == "alforce.passes":
             for alias in node.names:
                 imports[alias.asname or alias.name] = \
                     ("module", alias.name)
         else:
-            stem = node.module[len("src.passes."):]
+            stem = node.module[len("alforce.passes."):]
             for alias in node.names:
                 imports[alias.asname or alias.name] = \
                     ("symbol", stem, alias.name)

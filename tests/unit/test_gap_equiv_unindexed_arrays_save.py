@@ -14,11 +14,11 @@ from pathlib import Path
 
 from conftest import equiv_ref_names
 
-from src.cpp_ir.nodes import CppVarDecl
-from src.hir.semantic_plans import StaticByteExtent, StorageLifetime
-from src.hir.semantic_values import StorageKind
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.cpp_ir.nodes import CppVarDecl
+from alforce.hir.semantic_plans import StaticByteExtent, StorageLifetime
+from alforce.hir.semantic_values import StorageKind
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 def _compile_ofp(tmp_path: Path):
     src = tmp_path / "ofp.f"

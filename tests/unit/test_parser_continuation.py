@@ -1,7 +1,7 @@
-from src.ast_nodes import Program
-from src.diagnostics import DiagnosticCollector
-from src.lexer.lexer import FortranLexer
-from src.parser.parser import FortranParser
+from alforce.ast_nodes import Program
+from alforce.diagnostics import DiagnosticCollector
+from alforce.lexer.lexer import FortranLexer
+from alforce.parser.parser import FortranParser
 
 
 def _tokens(source: str, path: str = "continuation.f90"):

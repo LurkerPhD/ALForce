@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 def _convert_sources(
     tmp_path: Path,
@@ -383,8 +383,8 @@ end module w2_m
 """,
         encoding="utf-8",
     )
-    from src.passes.infrastructure import PassContext
-    from src.passes.pipeline_def import create_full_pipeline
+    from alforce.passes.infrastructure import PassContext
+    from alforce.passes.pipeline_def import create_full_pipeline
     from tests.unit._helpers import parse_file_entry
     parsed = parse_file_entry({"id": "wave2_chk", "path": str(src), "flags": {}}, [str(tmp_path)], "gfortran")
     assert parsed["status"] == "ok"

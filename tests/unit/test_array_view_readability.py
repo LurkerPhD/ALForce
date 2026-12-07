@@ -4,10 +4,10 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from src.abi.calling import expand_void_params
-from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType
-from src.cpp_ir.nodes import CppParam
-from src.pipeline import cli_main
+from alforce.abi.calling import expand_void_params
+from alforce.cpp_ir.cpp_types import CppArrayType, CppFundamentalType
+from alforce.cpp_ir.nodes import CppParam
+from alforce.pipeline import cli_main
 
 
 def _transpile_fortran(src_text: str, *, int_width: int = 4) -> str:

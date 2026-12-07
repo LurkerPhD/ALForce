@@ -5,9 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 import pytest
 
-from src.cpp_ir.emitter import emit_translation_unit
-from src.cpp_ir.expressions import CppBinaryOp, CppLiteral, CppVariableRef
-from src.cpp_ir.nodes import (
+from alforce.cpp_ir.emitter import emit_translation_unit
+from alforce.cpp_ir.expressions import CppBinaryOp, CppLiteral, CppVariableRef
+from alforce.cpp_ir.nodes import (
     CppCompound,
     CppPreprocDirective,
     CppExprStmt,
@@ -20,8 +20,8 @@ from src.cpp_ir.nodes import (
     CppVarDecl,
     CppExternBlock,
 )
-from src.cpp_ir.cpp_types import CppFundamentalType
-from src.lowering.bound_omp import lower_omp_directive, omp_payload_to_c, reattach_pending_omp_directives
+from alforce.cpp_ir.cpp_types import CppFundamentalType
+from alforce.lowering.bound_omp import lower_omp_directive, omp_payload_to_c, reattach_pending_omp_directives
 from tests.unit.test_bound_pipeline_gate import _run_bound_pipeline
 
 

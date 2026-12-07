@@ -10,12 +10,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.hir.semantic_values import EntityKind
-from src.hir.source_normalization import _join_fixed_format
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
+from alforce.hir.semantic_values import EntityKind
+from alforce.hir.source_normalization import _join_fixed_format
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
+from alforce.steps.step2_preproc import _build_preproc_file_record
+from alforce.steps.step3_parse import _parse_file_worker
 
 _DCHKEE_HEAD = "\n".join([
     "      PROGRAM DCHKEE      ",

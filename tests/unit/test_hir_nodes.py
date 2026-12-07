@@ -15,19 +15,19 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from src.hir.bound_program import BoundProgram  # noqa: E402
-from src.hir.semantic_plans import ProcedurePlan, ShapeForm, ShapeSpec  # noqa: E402
-from src.hir.semantic_values import IntentMode  # noqa: E402
-from src.hir.source_model import (  # noqa: E402
+from alforce.hir.bound_program import BoundProgram  # noqa: E402
+from alforce.hir.semantic_plans import ProcedurePlan, ShapeForm, ShapeSpec  # noqa: E402
+from alforce.hir.semantic_values import IntentMode  # noqa: E402
+from alforce.hir.source_model import (  # noqa: E402
     SourceNodeKind,
     SourceSyntaxClass,
     validate_source_node_schema,
 )
-from src.hir.source_program_builder import validate_source_program  # noqa: E402
-from src.passes.infrastructure import PassContext  # noqa: E402
-from src.passes.pipeline_def import create_full_pipeline  # noqa: E402
-from src.steps.step2_preproc import _build_preproc_file_record  # noqa: E402
-from src.steps.step3_parse import _parse_file_worker, parse_file_to_source_program  # noqa: E402
+from alforce.hir.source_program_builder import validate_source_program  # noqa: E402
+from alforce.passes.infrastructure import PassContext  # noqa: E402
+from alforce.passes.pipeline_def import create_full_pipeline  # noqa: E402
+from alforce.steps.step2_preproc import _build_preproc_file_record  # noqa: E402
+from alforce.steps.step3_parse import _parse_file_worker, parse_file_to_source_program  # noqa: E402
 
 
 def _parse_and_validate(src_text: str, tmp_path: Path, fname: str):

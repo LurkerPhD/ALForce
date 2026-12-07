@@ -10,9 +10,9 @@ assumed-shape, assumed-size, and assumed-character params).
 import subprocess
 import sys
 
-from src.abi.calling import param_void_ptr_name, expand_void_params
-from src.cpp_ir.nodes import CppParam
-from src.cpp_ir.cpp_types import (
+from alforce.abi.calling import param_void_ptr_name, expand_void_params
+from alforce.cpp_ir.nodes import CppParam
+from alforce.cpp_ir.cpp_types import (
     CppFundamentalType, CppArrayType,
 )
 
@@ -193,9 +193,15 @@ class TestEmpty:
 
 
 def test_import_abi_calling_standalone():
-    """Importing src.abi.calling first must not trigger a circular import."""
+    """Importing alforce.abi.calling first must not trigger a circular import."""
+    import os
+    from pathlib import Path
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2] / "src")
     proc = subprocess.run(
-        [sys.executable, "-c", "import src.abi.calling"],
+        [sys.executable, "-c", "import alforce.abi.calling"],
+        env=env,
         capture_output=True,
         text=True,
         check=False,

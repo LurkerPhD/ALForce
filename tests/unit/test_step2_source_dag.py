@@ -4,9 +4,9 @@ from pathlib import Path
 
 import pytest
 
-from src import pipeline
-from src.pipeline_utils import PipelineError, pop_live_preproc
-from src.steps import step2_preproc
+from alforce import pipeline
+from alforce.pipeline_utils import PipelineError, pop_live_preproc
+from alforce.steps import step2_preproc
 
 
 def test_default_step2_main_emits_only_raw_source_dag(monkeypatch, tmp_path):
@@ -58,7 +58,7 @@ _SMALL_SOURCE = (
 
 
 def _run_pipeline(monkeypatch, *argv):
-    monkeypatch.setattr(sys, "argv", ["src.pipeline", "--fc", "gfortran", "--quiet", *argv])
+    monkeypatch.setattr(sys, "argv", ["alforce.pipeline", "--fc", "gfortran", "--quiet", *argv])
     pipeline.main()
 
 

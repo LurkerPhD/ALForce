@@ -26,7 +26,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-WRITE_H = ROOT / "src" / "runtime" / "write.h"
+WRITE_H = ROOT / "src" / "alforce" / "runtime" / "write.h"
 
 # Preamble calls that must happen at most once per factory.  These are the
 # per-statement unit-registry touches; each does a hash lookup.

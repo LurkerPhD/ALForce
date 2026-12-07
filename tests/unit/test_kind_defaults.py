@@ -9,14 +9,14 @@ change must update both, and this test fails loudly if they disagree.
 
 import pytest
 
-from src.kind_defaults import (
+from alforce.kind_defaults import (
     KIND_CHARACTER, KIND_DEFAULT_INT, KIND_SINGLE_REAL, KIND_DOUBLE,
     KIND_DEFAULT, kind_of_literal,
     INT_KIND_4_MAX_RANGE, INT_KIND_8_MAX_RANGE,
     REAL_KIND_4_MAX_PREC, REAL_KIND_8_MAX_PREC,
     KIND_TO_BYTE_SIZE, select_char_kind, select_kind_from_precision,
 )
-from src.type_mapping import _SIZE_MAP
+from alforce.type_mapping import _SIZE_MAP
 
 
 def test_default_kind_numbers():
@@ -86,8 +86,8 @@ def test_type_mapping_reads_the_sentinel_as_the_flag_default():
     sentinel would silently become "4 bytes" and the defect would return
     without either function changing its own contract.
     """
-    from src.ast_nodes import FortranType
-    from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
+    from alforce.ast_nodes import FortranType
+    from alforce.type_mapping import fortran_to_cpp_type, TypeMappingFlags
 
     for int_width, real_width, want_i, want_r in (
             (4, 4, "f2c_i4", "f2c_r4"),

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.ast_nodes import (
+from alforce.ast_nodes import (
     ArrayType, CharacterType, DerivedType, FortranType, ImportStmt, NodeType, ScalarType,
     ast_node_to_dict,
 )

@@ -12,10 +12,11 @@ import os
 # realpath resolves symlink invocations (e.g. tests/run_pipeline.py) so the
 # project root is derived from the script's true location, not the symlink path.
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-if _PROJECT_ROOT not in sys.path:
-    sys.path.insert(0, _PROJECT_ROOT)
+for _p in (os.path.join(_PROJECT_ROOT, "src"), _PROJECT_ROOT):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-from src.pipeline import cli_main  # noqa: E402  (must follow the sys.path setup above)
+from alforce.pipeline import cli_main  # noqa: E402  (must follow the sys.path setup above)
 
 if __name__ == "__main__":
     import atexit

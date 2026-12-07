@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from src.cpp_ir import (
+from alforce.cpp_ir import (
     CppConstCast,
     CppIndirectCall,
     CppLiteral,
@@ -10,8 +10,8 @@ from src.cpp_ir import (
     CppUnaryOp,
     CppVariableRef,
 )
-from src.cpp_ir.expressions import CppReinterpretCast, contains_call, rewrite_child_expressions
-from src.cpp_ir.transform import _expr_children
+from alforce.cpp_ir.expressions import CppReinterpretCast, contains_call, rewrite_child_expressions
+from alforce.cpp_ir.transform import _expr_children
 
 
 def test_cpp_const_cast_render_and_children() -> None:

@@ -17,12 +17,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from src.hir.semantic_plans import CallPlan  # noqa: E402
-from src.hir.source_model import SourceSyntaxClass  # noqa: E402
-from src.passes.infrastructure import PassContext  # noqa: E402
-from src.passes.pipeline_def import create_full_pipeline  # noqa: E402
-from src.steps.step2_preproc import _build_preproc_file_record  # noqa: E402
-from src.steps.step3_parse import _parse_file_worker  # noqa: E402
+from alforce.hir.semantic_plans import CallPlan  # noqa: E402
+from alforce.hir.source_model import SourceSyntaxClass  # noqa: E402
+from alforce.passes.infrastructure import PassContext  # noqa: E402
+from alforce.passes.pipeline_def import create_full_pipeline  # noqa: E402
+from alforce.steps.step2_preproc import _build_preproc_file_record  # noqa: E402
+from alforce.steps.step3_parse import _parse_file_worker  # noqa: E402
 
 
 def _run_call_probe(body_fortran: str, tmp_path: Path, fname: str):

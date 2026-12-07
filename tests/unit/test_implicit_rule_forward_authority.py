@@ -11,8 +11,8 @@ from __future__ import annotations
 from pathlib import Path
 import pytest
 
-from src.cpp_ir.cpp_types import CppStringType
-from src.hir.semantic_values import (
+from alforce.cpp_ir.cpp_types import CppStringType
+from alforce.hir.semantic_values import (
     DefaultKind,
     ExplicitCharacterLength,
     ExplicitKind,
@@ -20,11 +20,11 @@ from src.hir.semantic_values import (
     IntrinsicCategory,
     IntrinsicTypeExpr,
 )
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
-from src.pipeline_utils import PipelineError
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
+from alforce.pipeline_utils import PipelineError
 from tests.unit._helpers import parse_file_entry
-from src.type_mapping import (
+from alforce.type_mapping import (
     TypeMappingFlags,
     fortran_rule_to_cpp_type,
     fortran_scalar_cpp_name,

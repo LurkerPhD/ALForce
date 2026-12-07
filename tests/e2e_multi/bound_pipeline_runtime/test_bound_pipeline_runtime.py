@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from src.passes.infrastructure import PassContext
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
+from alforce.passes.infrastructure import PassContext
+from alforce.steps.step2_preproc import _build_preproc_file_record
+from alforce.steps.step3_parse import _parse_file_worker
 from tests.unit.test_bound_pipeline_gate import REPO_ROOT, _run_bound_pipeline
 
 
@@ -232,7 +232,7 @@ def test_m5c_parameter_stmt_pause_substrings_and_char_intrinsics_compile(tmp_pat
 
 
 def test_m5d_explicit_shape_arrays_constructors_sections_and_intrinsics_compile() -> None:
-    from src.hir.semantic_plans import AccessKind, ShapeForm, ShapeSpec
+    from alforce.hir.semantic_plans import AccessKind, ShapeForm, ShapeSpec
 
     src = REPO_ROOT / "tests" / "e2e_single" / "gap_branch_rebuild_arrays.F90"
     ctx, result, _ = _run_bound_pipeline(src, fail_fast=False)
@@ -509,7 +509,7 @@ def test_m6a_procedure_definitions_match_gfortran_abi_at_runtime(tmp_path: Path)
                     "-fno-strict-aliasing",
                     "-DF2C_NO_BLAS",
                     cpp_def,
-                    f"-I{REPO_ROOT / 'src'}",
+                    f"-I{REPO_ROOT / 'src' / 'alforce'}",
                     "-c",
                     str(cpp_file),
                     "-o",
@@ -760,7 +760,7 @@ def test_m6b_calls_match_gfortran_abi_at_runtime(tmp_path: Path) -> None:
                     obj = tmp_path / f"{tag}_{idx}.o"
                     r = subprocess.run(
                         [gxx, "-std=c++17", "-fno-strict-aliasing", "-DF2C_NO_BLAS",
-                         f"-I{tmp_path}", f"-I{REPO_ROOT / 'src'}", "-c", str(cf), "-o", str(obj)],
+                         f"-I{tmp_path}", f"-I{REPO_ROOT / 'src' / 'alforce'}", "-c", str(cf), "-o", str(obj)],
                         capture_output=True, text=True,
                     )
                     assert r.returncode == 0, f"g++ failed ({tag}): {r.stderr}"
@@ -773,7 +773,7 @@ def test_m6b_calls_match_gfortran_abi_at_runtime(tmp_path: Path) -> None:
                 f_obj = tmp_path / f"{tag}_f.o"
                 subprocess.run(
                     [gxx, "-std=c++17", "-fno-strict-aliasing", "-DF2C_NO_BLAS",
-                     f"-I{tmp_path}", f"-I{REPO_ROOT / 'src'}", "-c", str(caller_cpp), "-o", str(c_obj)],
+                     f"-I{tmp_path}", f"-I{REPO_ROOT / 'src' / 'alforce'}", "-c", str(caller_cpp), "-o", str(c_obj)],
                     check=True, capture_output=True, text=True,
                 )
                 subprocess.run(
@@ -790,7 +790,7 @@ def test_m6b_calls_match_gfortran_abi_at_runtime(tmp_path: Path) -> None:
                 f_obj = tmp_path / f"{tag}_f.o"
                 subprocess.run(
                     [gxx, "-std=c++17", "-fno-strict-aliasing", "-DF2C_NO_BLAS",
-                     f"-I{tmp_path}", f"-I{REPO_ROOT / 'src'}", "-c", str(callees_cpp), "-o", str(c_obj)],
+                     f"-I{tmp_path}", f"-I{REPO_ROOT / 'src' / 'alforce'}", "-c", str(callees_cpp), "-o", str(c_obj)],
                     check=True, capture_output=True, text=True,
                 )
                 subprocess.run(
@@ -848,7 +848,7 @@ end program
     for defs, expected in (([], "20"), (["-DSHADOW_K"], "5")):
         exe = tmp_path / f"exe_{len(defs)}"
         r = subprocess.run(
-            [gxx, "-std=c++17", "-I", str(tmp_path), f"-I{REPO_ROOT / 'src'}", *defs, str(cpp), "-o", str(exe)],
+            [gxx, "-std=c++17", "-I", str(tmp_path), f"-I{REPO_ROOT / 'src' / 'alforce'}", *defs, str(cpp), "-o", str(exe)],
             capture_output=True,
             text=True,
         )
@@ -935,7 +935,7 @@ end program p_main
     (tmp_path / "m5e_features.h").write_text(ctx._emitted[str(src)]["h"], encoding="utf-8")
     exe = tmp_path / "m5e_features_exe"
     r = subprocess.run(
-        [gxx, "-std=c++17", "-I", str(tmp_path), f"-I{REPO_ROOT / 'src'}", str(cpp), "-o", str(exe)],
+        [gxx, "-std=c++17", "-I", str(tmp_path), f"-I{REPO_ROOT / 'src' / 'alforce'}", str(cpp), "-o", str(exe)],
         capture_output=True,
         text=True,
     )
@@ -1013,7 +1013,7 @@ end program drv_abi
         c_drv_obj = gf_mod_dir / "drv_abi_cpp.o"
         for src_cpp, dst_obj in ((cpp_mod, c_mod_obj), (cpp_drv, c_drv_obj)):
             subprocess.run(
-                [gxx, "-std=c++17", "-fno-strict-aliasing", "-DF2C_NO_BLAS", f"-I{tmp_path}", f"-I{REPO_ROOT / 'src'}", "-c", str(src_cpp), "-o", str(dst_obj)],
+                [gxx, "-std=c++17", "-fno-strict-aliasing", "-DF2C_NO_BLAS", f"-I{tmp_path}", f"-I{REPO_ROOT / 'src' / 'alforce'}", "-c", str(src_cpp), "-o", str(dst_obj)],
                 check=True,
                 capture_output=True,
                 text=True,
@@ -1179,7 +1179,7 @@ end program m6c_runtime
     h_path.write_text(ctx._emitted[str(src)]["h"], encoding="utf-8")
     dut_exe = tmp_path / "dut"
     subprocess.run(
-        [gxx, "-std=c++17", "-fno-strict-aliasing", "-DF2C_NO_BLAS", f"-I{tmp_path}", f"-I{REPO_ROOT / 'src'}", str(cpp_path), "-lm", "-o", str(dut_exe)],
+        [gxx, "-std=c++17", "-fno-strict-aliasing", "-DF2C_NO_BLAS", f"-I{tmp_path}", f"-I{REPO_ROOT / 'src' / 'alforce'}", str(cpp_path), "-lm", "-o", str(dut_exe)],
         check=True,
         capture_output=True,
         text=True,
@@ -1191,8 +1191,8 @@ end program m6c_runtime
 def test_m7a_derived_type_layout_structure_ctor_vax_and_abi_runtime(tmp_path: Path) -> None:
     import shutil
     import subprocess
-    from src.hir.semantic_plans import TypeLayout
-    from src.hir.semantic_values import DerivedTypeExpr
+    from alforce.hir.semantic_plans import TypeLayout
+    from alforce.hir.semantic_values import DerivedTypeExpr
 
     gfortran = shutil.which("gfortran")
     gxx = shutil.which("g++")
@@ -1249,7 +1249,7 @@ def test_m7a_derived_type_layout_structure_ctor_vax_and_abi_runtime(tmp_path: Pa
             "-fno-strict-aliasing",
             "-DF2C_NO_BLAS",
             f"-I{tmp_path}",
-            f"-I{REPO_ROOT / 'src'}",
+            f"-I{REPO_ROOT / 'src' / 'alforce'}",
             str(cpp_path),
             "-lm",
             "-o",
@@ -1292,7 +1292,7 @@ def test_m7b_allocatable_pointer_dynamic_memory_and_abi_runtime(tmp_path: Path) 
             "-fno-strict-aliasing",
             "-DF2C_NO_BLAS",
             f"-I{tmp_path}",
-            f"-I{REPO_ROOT / 'src'}",
+            f"-I{REPO_ROOT / 'src' / 'alforce'}",
             str(cpp_path),
             "-lm",
             "-o",
@@ -1335,7 +1335,7 @@ def test_m7c_extends_polymorphic_select_type_tbp_operator_final_runtime(tmp_path
             "-fno-strict-aliasing",
             "-DF2C_NO_BLAS",
             f"-I{tmp_path}",
-            f"-I{REPO_ROOT / 'src'}",
+            f"-I{REPO_ROOT / 'src' / 'alforce'}",
             str(cpp_path),
             "-lm",
             "-o",
@@ -1352,8 +1352,8 @@ def test_m7c_extends_polymorphic_select_type_tbp_operator_final_runtime(tmp_path
 def test_m8a_save_static_locals_fno_automatic_and_data_storage_plan(tmp_path: Path) -> None:
     import shutil
     import subprocess
-    from src.hir.semantic_plans import DynamicByteExtent, StaticByteExtent, StorageLifetime
-    from src.passes.pipeline_def import create_full_pipeline
+    from alforce.hir.semantic_plans import DynamicByteExtent, StaticByteExtent, StorageLifetime
+    from alforce.passes.pipeline_def import create_full_pipeline
 
     src = REPO_ROOT / "tests" / "e2e_single" / "gap_branch_rebuild_save_data.F90"
     ctx, result, _ = _run_bound_pipeline(src, fail_fast=False)
@@ -1377,7 +1377,7 @@ def test_m8a_save_static_locals_fno_automatic_and_data_storage_plan(tmp_path: Pa
     assert {"mod_tbl", "arr", "mat", "cs", "pt1", "pt2", "cbox", "ptr", "bare_cnt", "acc"} <= data_init_names
 
     # Verify guarded TypeLayout and StoragePlan intersection for wide_box_t / narrow_box_t / cbox.
-    from src.hir.guards import GuardArena, Proof
+    from alforce.hir.guards import GuardArena, Proof
     assert ctx.guard_domain is not None
     arena = GuardArena.from_snapshot(ctx.guard_domain)
     cond_layouts = [
@@ -1513,7 +1513,7 @@ end program
             "-fno-strict-aliasing",
             "-DF2C_NO_BLAS",
             f"-I{tmp_path}",
-            f"-I{REPO_ROOT / 'src'}",
+            f"-I{REPO_ROOT / 'src' / 'alforce'}",
             str(cpp_path),
             "-lm",
             "-o",
@@ -1583,7 +1583,7 @@ end program main
     subprocess.run(
         [
             gxx, "-std=c++17", "-O3", "-fno-strict-aliasing", "-DF2C_NO_BLAS",
-            f"-I{tmp_path}", f"-I{REPO_ROOT / 'src'}", str(cpp_path), "-lm", "-o", str(exe),
+            f"-I{tmp_path}", f"-I{REPO_ROOT / 'src' / 'alforce'}", str(cpp_path), "-lm", "-o", str(exe),
         ],
         check=True,
         capture_output=True,
@@ -1667,7 +1667,7 @@ def test_m8b_common_blockdata_equivalence_and_entry_shared_runtime(tmp_path: Pat
     h_path.write_text(ctx._emitted[str(src)]["h"], encoding="utf-8")
     cpp_exe = tmp_path / "cpp_out"
     comp = subprocess.run(
-        ["g++", "-std=c++17", "-I", str(REPO_ROOT / "src"), "-I", str(tmp_path), str(cpp_path), "-o", str(cpp_exe)],
+        ["g++", "-std=c++17", "-I", str(REPO_ROOT / "src" / "alforce"), "-I", str(tmp_path), str(cpp_path), "-o", str(cpp_exe)],
         capture_output=True,
         text=True,
     )
@@ -1743,7 +1743,7 @@ def test_m8c_cray_pointer_scalar_array_and_rebind_runtime(tmp_path: Path) -> Non
     h_path.write_text(ctx._emitted[str(src)]["h"], encoding="utf-8")
     cpp_exe = tmp_path / "cpp_out"
     comp = subprocess.run(
-        ["g++", "-std=c++17", "-I", str(REPO_ROOT / "src"), "-I", str(tmp_path), str(cpp_path), "-o", str(cpp_exe)],
+        ["g++", "-std=c++17", "-I", str(REPO_ROOT / "src" / "alforce"), "-I", str(tmp_path), str(cpp_path), "-o", str(cpp_exe)],
         capture_output=True,
         text=True,
     )
@@ -1806,7 +1806,7 @@ end program main
     h_path.write_text(ctx._emitted[str(src)]["h"], encoding="utf-8")
     cpp_exe = tmp_path / "cpp_out"
     comp = subprocess.run(
-        ["g++", "-std=c++17", "-I", str(REPO_ROOT / "src"), "-I", str(tmp_path), str(cpp_path), "-o", str(cpp_exe)],
+        ["g++", "-std=c++17", "-I", str(REPO_ROOT / "src" / "alforce"), "-I", str(tmp_path), str(cpp_path), "-o", str(cpp_exe)],
         capture_output=True,
         text=True,
     )
@@ -1884,7 +1884,7 @@ end program main
     h_path.write_text(ctx._emitted[str(src)]["h"], encoding="utf-8")
     cpp_exe = tmp_path / "cpp_out"
     comp = subprocess.run(
-        ["g++", "-std=c++17", "-I", str(REPO_ROOT / "src"), "-I", str(tmp_path), str(cpp_path), "-o", str(cpp_exe)],
+        ["g++", "-std=c++17", "-I", str(REPO_ROOT / "src" / "alforce"), "-I", str(tmp_path), str(cpp_path), "-o", str(cpp_exe)],
         capture_output=True,
         text=True,
     )
@@ -1950,7 +1950,7 @@ end program main
     h_path.write_text(ctx._emitted[str(src)]["h"], encoding="utf-8")
     cpp_exe = tmp_path / "cpp_out"
     comp = subprocess.run(
-        ["g++", "-std=c++17", "-I", str(REPO_ROOT / "src"), "-I", str(tmp_path), str(cpp_path), "-o", str(cpp_exe)],
+        ["g++", "-std=c++17", "-I", str(REPO_ROOT / "src" / "alforce"), "-I", str(tmp_path), str(cpp_path), "-o", str(cpp_exe)],
         capture_output=True,
         text=True,
     )
@@ -2015,7 +2015,7 @@ end program main
     h_path.write_text(ctx._emitted[str(src)]["h"], encoding="utf-8")
     cpp_exe = tmp_path / "cpp_out"
     comp = subprocess.run(
-        ["g++", "-std=c++17", "-I", str(REPO_ROOT / "src"), "-I", str(tmp_path), str(cpp_path), "-o", str(cpp_exe)],
+        ["g++", "-std=c++17", "-I", str(REPO_ROOT / "src" / "alforce"), "-I", str(tmp_path), str(cpp_path), "-o", str(cpp_exe)],
         capture_output=True,
         text=True,
     )
@@ -2062,10 +2062,10 @@ end program m10_main
 """,
         encoding="utf-8",
     )
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
-    from src.passes.infrastructure import PassContext
-    from src.passes.pipeline_def import create_full_pipeline
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
+    from alforce.passes.infrastructure import PassContext
+    from alforce.passes.pipeline_def import create_full_pipeline
 
     parsed_files = []
     for fpath in (mod_src, main_src):
@@ -2098,7 +2098,7 @@ end program m10_main
     probe_cpp = out_dir / "probe.cpp"
     probe_cpp.write_text('#include "m10_defs.h"\n#include "m10_defs.h"\n', encoding="utf-8")
     chk = subprocess.run(
-        ["g++", "-std=c++17", "-fsyntax-only", "-I", str(REPO_ROOT / "src"), "-I", str(out_dir), str(probe_cpp)],
+        ["g++", "-std=c++17", "-fsyntax-only", "-I", str(REPO_ROOT / "src" / "alforce"), "-I", str(out_dir), str(probe_cpp)],
         capture_output=True,
         text=True,
     )
@@ -2109,7 +2109,7 @@ end program m10_main
         comp = subprocess.run(
             [
                 "g++", "-std=c++17", *extra_flags,
-                "-I", str(REPO_ROOT / "src"), "-I", str(out_dir),
+                "-I", str(REPO_ROOT / "src" / "alforce"), "-I", str(out_dir),
                 str(out_dir / "m10_defs.cpp"), str(out_dir / "m10_main.cpp"),
                 "-o", str(cpp_exe),
             ],
@@ -2158,7 +2158,7 @@ end program m10_cpp_cond
     for flags, expected in (([], "100"), (["-DMODE=2"], "200"), (["-DMODE=1", "-DFLAGS=5"], "200"), (["-DMODE=1", "-DFLAGS=2"], "100")):
         cpp_exe = tmp_path / f"cpp_{len(flags)}_{expected}"
         comp = subprocess.run(
-            ["g++", "-std=c++17", *flags, "-I", str(REPO_ROOT / "src"), "-I", str(tmp_path), str(cpp_path), "-o", str(cpp_exe)],
+            ["g++", "-std=c++17", *flags, "-I", str(REPO_ROOT / "src" / "alforce"), "-I", str(tmp_path), str(cpp_path), "-o", str(cpp_exe)],
             capture_output=True,
             text=True,
         )
@@ -2211,7 +2211,7 @@ def test_m10_al_matrix_and_linear_ir_growth(tmp_path: Path) -> None:
     for flags in ([], ["-DOPT_0", "-DOPT_2"], ["-DOPT_1", "-DOPT_3"], ["-DOPT_0", "-DOPT_1", "-DOPT_2", "-DOPT_3"]):
         cpp_exe = tmp_path / f"cpp_m_{len(flags)}"
         comp = subprocess.run(
-            ["g++", "-std=c++17", *flags, "-I", str(REPO_ROOT / "src"), "-I", str(tmp_path), str(cpp_path), "-o", str(cpp_exe)],
+            ["g++", "-std=c++17", *flags, "-I", str(REPO_ROOT / "src" / "alforce"), "-I", str(tmp_path), str(cpp_path), "-o", str(cpp_exe)],
             capture_output=True,
             text=True,
         )

@@ -4,13 +4,13 @@ Verifies that the final pipeline stage correctly renders
 CppTranslationUnit nodes into valid C++ source text.
 """
 
-from src.cpp_ir.nodes import (
+from alforce.cpp_ir.nodes import (
     CppTranslationUnit, CppExternBlock, CppFunction, CppParam,
     CppVarDecl, CppExprStmt, CppReturn, CppCompound,
 )
-from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral
-from src.cpp_ir.cpp_types import CppFundamentalType
-from src.cpp_ir.emitter import emit_translation_unit, emit_header
+from alforce.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral
+from alforce.cpp_ir.cpp_types import CppFundamentalType
+from alforce.cpp_ir.emitter import emit_translation_unit, emit_header
 
 
 # ── Helpers ────────────────────────────────────────────────────────

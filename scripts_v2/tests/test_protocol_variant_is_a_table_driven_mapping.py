@@ -105,7 +105,7 @@ def deployment(tmp_path: Path):
     return Deployment(
         tree=tmp_path / 'tree',
         cpp_root=f'{TREE}/cpp',
-        runtime_include=str(Path(__file__).resolve().parents[2] / 'src'),
+        runtime_include=str(Path(__file__).resolve().parents[2] / 'src' / 'alforce'),
         policy_flags=('-O2', '-g', '-fPIC', '-DNDEBUG'),
     )
 

@@ -11,11 +11,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
-from src.passes.solve_const import apply_unary_const
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
+from alforce.passes.solve_const import apply_unary_const
 from tests.unit._helpers import parse_file_entry
-from src.type_mapping import fold_const_extent, nonneg_extent
+from alforce.type_mapping import fold_const_extent, nonneg_extent
 
 
 def _run_fortran(tmp_path: Path, code: str) -> tuple[PassContext, object, Path]:

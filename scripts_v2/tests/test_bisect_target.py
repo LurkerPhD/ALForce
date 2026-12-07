@@ -430,9 +430,9 @@ def test_bisect_git_critical_aborts_on_dirty(tmp_path, monkeypatch):
     from edd.modules import edd_mods
     monkeypatch.setattr(
         edd_mods, 'check_critical_clean',
-        lambda *a, **k: ['src/runtime/write.h'])
+        lambda *a, **k: ['src/alforce/runtime/write.h'])
     monkeypatch.setattr(edd_mods, 'git_status_all',
-                        lambda *a, **k: {'all': ['src/runtime/write.h'],
+                        lambda *a, **k: {'all': ['src/alforce/runtime/write.h'],
                                       'untracked': [], 'deleted': [],
                                       'staged': []})
 
@@ -450,9 +450,9 @@ def test_without_fix_a_dirty_critical_path_is_only_a_warning(monkeypatch):
     from edd.modules import edd_mods
     monkeypatch.setattr(
         edd_mods, 'check_critical_clean',
-        lambda *a, **k: ['src/runtime/write.h'])
+        lambda *a, **k: ['src/alforce/runtime/write.h'])
     monkeypatch.setattr(edd_mods, 'git_status_all',
-                        lambda *a, **k: {'all': ['src/runtime/write.h'],
+                        lambda *a, **k: {'all': ['src/alforce/runtime/write.h'],
                                       'untracked': [], 'deleted': [],
                                       'staged': []})
 

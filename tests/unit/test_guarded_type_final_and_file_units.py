@@ -5,8 +5,8 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -39,7 +39,7 @@ def _syntax_check(tmp_path: Path, cpp_path: Path) -> None:
             "-fsyntax-only",
             "-std=c++17",
             f"-I{tmp_path}",
-            f"-I{REPO_ROOT / 'src'}",
+            f"-I{REPO_ROOT / 'src' / 'alforce'}",
             str(cpp_path),
         ],
         capture_output=True,

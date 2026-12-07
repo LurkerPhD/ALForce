@@ -7,10 +7,10 @@ used by the emitter and expression layer.
 
 import pytest
 
-from src.abi.types import (
+from alforce.abi.types import (
     descriptor_element_name, emit_type, module_var_type_to_string, type_to_string,
 )
-from src.cpp_ir.cpp_types import (
+from alforce.cpp_ir.cpp_types import (
     CppFundamentalType, CppArrayType, CppStringType, CppPointerType,
     CppNamedType, CppReferenceType, CppTemplateType, KIND_CLASS_DESC, KIND_POLY,
 )
@@ -99,7 +99,7 @@ class TestNamed:
         # (silently wrong C++ type → wrong ABI → silent numeric errors).
         class Unknown:
             pass
-        from src.pipeline_utils import PipelineError
+        from alforce.pipeline_utils import PipelineError
         with pytest.raises(PipelineError):
             type_to_string(Unknown())
 

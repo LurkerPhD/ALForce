@@ -5,11 +5,11 @@ from __future__ import annotations
 import dataclasses
 from pathlib import Path
 
-from src.hir.bound_program import BoundProgram
-from src.hir.semantic_plans import StatementFunctionPlan, StatementFunctionTarget
-from src.intrinsics import INTRINSIC_NAMES
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.hir.bound_program import BoundProgram
+from alforce.hir.semantic_plans import StatementFunctionPlan, StatementFunctionTarget
+from alforce.intrinsics import INTRINSIC_NAMES
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 def _convert(tmp_path: Path, code: str) -> tuple[PassContext, str]:
     src = tmp_path / "sf_intr.f"

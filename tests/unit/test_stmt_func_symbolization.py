@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.hir.semantic_plans import StatementFunctionPlan
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.hir.semantic_plans import StatementFunctionPlan
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 def _run_code(tmp_path: Path, code: str) -> tuple[PassContext, Path]:
     src = tmp_path / "sf.f90"

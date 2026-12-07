@@ -1,8 +1,8 @@
 """Collection gate diagnostics for absent and unprovable source evidence."""
 
-from src.hir.guards import GuardArena, Proof
-from src.hir.semantic_builder import CollectedRefRecord, SemanticBuilder
-from src.hir.semantic_values import (
+from alforce.hir.guards import GuardArena, Proof
+from alforce.hir.semantic_builder import CollectedRefRecord, SemanticBuilder
+from alforce.hir.semantic_values import (
     CompilationID,
     ExpansionID,
     FileID,
@@ -13,8 +13,8 @@ from src.hir.semantic_values import (
     ScopeKind,
     SourceSpan,
 )
-from src.passes.collection_validation import CollectionValidationPass
-from src.passes.infrastructure import PassContext
+from alforce.passes.collection_validation import CollectionValidationPass
+from alforce.passes.infrastructure import PassContext
 
 
 def test_collection_validation_requires_an_initialized_builder():

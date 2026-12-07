@@ -19,7 +19,7 @@ def main():
     work_dir = tempfile.mkdtemp(prefix="f2c_nastran_manifest_")
     try:
         # Run pipeline --to-step discover on the TEST_DIR directory
-        cmd = [sys.executable, "-m", "src.pipeline", "--work-dir", work_dir,
+        cmd = [sys.executable, "-m", "alforce.pipeline", "--work-dir", work_dir,
                "--to-step", "discover", "--force", TEST_DIR]
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=PIPE_ENV)
         if result.returncode != 0:

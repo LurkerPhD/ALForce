@@ -8,10 +8,10 @@ import sys
 
 import pytest
 
-from src.hir.source_event_builder import source_token_dag_from_data
-from src.hir.source_model import MacroCandidateSourceKind, SourceForm
-from src.pipeline_utils import pop_live_preproc, read_json, write_json
-from src.steps import step2_preproc
+from alforce.hir.source_event_builder import source_token_dag_from_data
+from alforce.hir.source_model import MacroCandidateSourceKind, SourceForm
+from alforce.pipeline_utils import pop_live_preproc, read_json, write_json
+from alforce.steps import step2_preproc
 
 
 @pytest.mark.parametrize(

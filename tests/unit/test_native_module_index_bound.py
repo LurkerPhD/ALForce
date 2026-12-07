@@ -15,9 +15,9 @@ import os
 from pathlib import Path
 import tempfile
 
-from src.hir.source_program_builder import source_program_from_data
-from src.passes.ast_to_hir import FortranASTToHIRPass
-from src.passes.infrastructure import PassContext
+from alforce.hir.source_program_builder import source_program_from_data
+from alforce.passes.ast_to_hir import FortranASTToHIRPass
+from alforce.passes.infrastructure import PassContext
 from tests.unit._helpers import parse_file_entry
 def _parse_unit(path: Path) -> dict:
     parsed = parse_file_entry(
@@ -162,7 +162,7 @@ def test_native_module_pass_rejects_success_record_without_authoritative_source(
 
 
 def test_native_module_pass_keeps_discovering_after_unavailable_files(tmp_path, monkeypatch):
-    from src.steps import step3_parse
+    from alforce.steps import step3_parse
 
     root = tmp_path / "project"
     root.mkdir()

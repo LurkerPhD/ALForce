@@ -733,7 +733,7 @@ def _runtime_fp() -> str:
     """md5 over all runtime headers (content, not mtime)."""
     global _RUNTIME_FP
     if _RUNTIME_FP is None:
-        hdrs = sorted((PROJECT_ROOT / 'src' / 'runtime').glob('*.h'))
+        hdrs = sorted((PROJECT_ROOT / 'src' / 'alforce' / 'runtime').glob('*.h'))
         _RUNTIME_FP = _md5_files(hdrs) or 'no-runtime'
     return _RUNTIME_FP
 
@@ -798,7 +798,7 @@ def _src_dependent_fingerprint(src: Path | list[Path] | None) -> str:
     srcs = [src] if isinstance(src, Path) else list(src or [])
     text = '\0'.join(p.read_text(errors='replace') for p in srcs if p.is_file())
     m = newest_mtime(PROJECT_ROOT, 'src/**/*.py')
-    m = max(m, newest_mtime(PROJECT_ROOT, 'src/runtime/*.h'))
+    m = max(m, newest_mtime(PROJECT_ROOT, 'src/alforce/runtime/*.h'))
     return f'{_md5_text(text) if srcs else ""}|{m:.6f}'
 
 

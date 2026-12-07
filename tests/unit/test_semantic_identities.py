@@ -5,7 +5,7 @@ import pickle
 
 import pytest
 
-from src.hir.semantic_values import (
+from alforce.hir.semantic_values import (
     EntityID,
     EntityKind,
     ExpansionID,
@@ -26,7 +26,7 @@ from src.hir.semantic_values import (
     StorageKind,
     TypeID,
 )
-from src.hir.source_model import MacroEpochAnchor, MacroEpochID
+from alforce.hir.source_model import MacroEpochAnchor, MacroEpochID
 
 
 def _identities(path, column):

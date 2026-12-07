@@ -83,7 +83,7 @@ def cfg(tmp_path: Path) -> dict:
         'protocol': str(proto),
         'target_dir': str(tmp_path),
         'tree_root': str(tmp_path / 'build'),
-        'runtime_include': str(REPO / 'src'),
+        'runtime_include': str(REPO / 'src' / 'alforce'),
         'cpp_root': f'{TREE}/cpp_candidates',
         'driver_pair': 'gfortran->g++',
         'binary_name': 'app',

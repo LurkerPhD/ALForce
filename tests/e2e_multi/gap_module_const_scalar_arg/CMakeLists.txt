@@ -42,7 +42,7 @@ set_target_properties(f2c_gap_module_const_scalar_arg_cpp PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
     LINKER_LANGUAGE Fortran)
 target_include_directories(f2c_gap_module_const_scalar_arg_cpp PRIVATE
-    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src")
+    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src/alforce")
 target_link_libraries(f2c_gap_module_const_scalar_arg_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
 add_dependencies(f2c_gap_module_const_scalar_arg_cpp f2c_gap_module_const_scalar_arg_convert)
 add_dependencies(all_cpp f2c_gap_module_const_scalar_arg_cpp)

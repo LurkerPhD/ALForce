@@ -181,7 +181,7 @@ endif()
 #
 # `run_pipeline.py` itself stays: it is the entry point the edge names.
 file(GLOB_RECURSE PIPELINE_DEPS CONFIGURE_DEPENDS
-     ${PROJ}/src/*.py ${PROJ}/scripts_v2/run_pipeline.py)
+     ${PROJ}/src/alforce/*.py ${PROJ}/scripts_v2/run_pipeline.py)
 # The helper the edge actually executes — a change to IT does invalidate the
 # output, and it was not covered by the glob above (it lives in flow/, not at
 # scripts_v2's root).
@@ -195,7 +195,7 @@ set(F2C_PROJ_ROOT  "${PROJ}"             CACHE INTERNAL "" FORCE)
 set(F2C_BINARY_DIR "${CMAKE_BINARY_DIR}")
 set(F2C_PYTHON_EXECUTABLE "${Python3_EXECUTABLE}" CACHE INTERNAL "")
 set(F2C_PIPELINE_DEPS "${PIPELINE_DEPS}")
-file(GLOB_RECURSE F2C_RUNTIME_HDRS CONFIGURE_DEPENDS ${PROJ}/src/runtime/*.h)
+file(GLOB_RECURSE F2C_RUNTIME_HDRS CONFIGURE_DEPENDS ${PROJ}/src/alforce/runtime/*.h)
 
 enable_testing()
 
@@ -493,7 +493,7 @@ function(flow_add_e2e NAME FORT_SRCS CPP_SRCS)
     # NOT ${G}: a quoted include resolves against the .cpp's own dir, so the
     # generated <name>.h is found without putting gen/ on the -I path — which
     # would let a test called "errno" shadow the system <errno.h>.
-    target_include_directories(f2c_${NAME}_cpp PRIVATE ${PROJ}/src)
+    target_include_directories(f2c_${NAME}_cpp PRIVATE ${PROJ}/src/alforce)
     target_link_libraries(f2c_${NAME}_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
     target_compile_definitions(f2c_${NAME}_cpp PRIVATE ${F2C_BLAS_DEFS})
 
@@ -566,7 +566,7 @@ function(flow_add_e2e NAME FORT_SRCS CPP_SRCS)
                 RUNTIME_OUTPUT_DIRECTORY "${G}"
                 Fortran_MODULE_DIRECTORY "${G}/modules/cpp_${_label}"
                 LINKER_LANGUAGE Fortran)
-            target_include_directories(${_cpp_target} PRIVATE ${PROJ}/src)
+            target_include_directories(${_cpp_target} PRIVATE ${PROJ}/src/alforce)
             target_link_libraries(${_cpp_target} PRIVATE
                 m stdc++ ${F2C_BLAS_LINK_FLAGS})
             target_compile_definitions(${_cpp_target} PRIVATE ${F2C_BLAS_DEFS})
@@ -644,7 +644,7 @@ function(flow_add_runtime NAME SRC)
     set(G ${GEN}/${NAME})
     add_executable(f2c_${NAME}_cpp "${SRC}")
     set_target_properties(f2c_${NAME}_cpp PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${G})
-    target_include_directories(f2c_${NAME}_cpp PRIVATE ${PROJ}/src)
+    target_include_directories(f2c_${NAME}_cpp PRIVATE ${PROJ}/src/alforce)
     target_link_libraries(f2c_${NAME}_cpp PRIVATE m ${F2C_BLAS_LINK_FLAGS})
     target_compile_definitions(f2c_${NAME}_cpp PRIVATE ${F2C_BLAS_DEFS})
     target_compile_options(f2c_${NAME}_cpp PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -717,7 +717,7 @@ function(flow_add_gen NAME GEN_SCRIPT)
     set_target_properties(f2c_${NAME}_cpp PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${G} Fortran_MODULE_DIRECTORY ${G}/modules)
     target_compile_options(f2c_${NAME}_cpp PRIVATE -O0)
-    target_include_directories(f2c_${NAME}_cpp PRIVATE ${PROJ}/src)
+    target_include_directories(f2c_${NAME}_cpp PRIVATE ${PROJ}/src/alforce)
     target_link_libraries(f2c_${NAME}_cpp PRIVATE m ${F2C_BLAS_LINK_FLAGS})
     target_compile_definitions(f2c_${NAME}_cpp PRIVATE ${F2C_BLAS_DEFS})
     add_custom_command(

@@ -6,7 +6,7 @@ predefined fundamental-type singletons.
 """
 
 
-from src.cpp_ir.cpp_types import (
+from alforce.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType,
     CppPointerType, CppNamedType,
     cpp_type_to_dict, cpp_type_from_dict,

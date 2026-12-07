@@ -3,7 +3,7 @@ from typing import get_args
 
 import pytest
 
-from src.hir.source_event_builder import (
+from alforce.hir.source_event_builder import (
     _IncludeBoundary,
     build_source_event_file,
     build_source_event_bundle,
@@ -18,7 +18,7 @@ from src.hir.source_event_builder import (
     token_dag_from_source_file,
     token_dag_from_source_bundle,
 )
-from src.hir.source_model import (
+from alforce.hir.source_model import (
     MacroCandidateSourceKind,
     SourceConditionalArmEvent,
     SourceConditionalEndEvent,
@@ -35,11 +35,11 @@ from src.hir.source_model import (
     SOURCE_EVENT_PAYLOAD_REGISTRY,
     validate_source_event_registry,
 )
-from src.hir.semantic_values import SourceID
-from src.hir.guards import GuardArena, Proof
-from src.hir.source_normalization import _join_fixed_format
-from src.lexer.lexer import FortranLexer
-from src.steps.step3_parse import parse_file
+from alforce.hir.semantic_values import SourceID
+from alforce.hir.guards import GuardArena, Proof
+from alforce.hir.source_normalization import _join_fixed_format
+from alforce.lexer.lexer import FortranLexer
+from alforce.steps.step3_parse import parse_file
 
 
 def test_macro_define_and_undef_advance_source_epoch():
@@ -1134,8 +1134,8 @@ def test_token_dag_preserves_continuation_guard_after_conditional_without_else(t
     assert all(arena.satisfiable(guard) is Proof.YES for guard in second_guards)
     assert arena.implies(arena.true(), arena.or_(*second_guards)) is Proof.YES
 
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     pre = _build_preproc_file_record({"id": str(src_path), "path": str(src_path)}, [], "gfortran")
     res = _parse_file_worker(pre)
@@ -1180,8 +1180,8 @@ def test_fixed_form_one_arm_omp_choices_do_not_taint_subsequent_guards(tmp_path)
     assert len(third_guards) == 2
     assert all(arena.satisfiable(guard) is not Proof.NO for guard in third_guards)
 
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     pre = _build_preproc_file_record({"id": str(src_path), "path": str(src_path)}, [], "gfortran")
     res = _parse_file_worker(pre)

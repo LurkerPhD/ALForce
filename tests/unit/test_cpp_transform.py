@@ -6,23 +6,23 @@ text pattern matchers, DATA init application, and ASSIGN tracking.
 """
 
 
-from src.cpp_ir.transform import (
+from alforce.cpp_ir.transform import (
     constant_fold_string_concat, remove_cpp_var_decls,
     find_var_decl_insert_pos, dedup_stmt_by_text, match_loc_assignment,
     match_malloc_call, match_any_assignment,
     match_reinterpret_to_data, match_equiv_assignment,
     dedup_cpp_var_decls, apply_data_inits, insert_assign_tracking_var,
 )
-from src.cpp_ir.expressions import (
+from alforce.cpp_ir.expressions import (
     CppStringLiteral, CppBinaryOp, CppVariableRef, CppLiteral,
     CppFunctionCall, CppDataRef, CppReinterpretCast, CppArrayRef,
     CppDeref, CppPtrAdd,
 )
-from src.cpp_ir.nodes import (
+from alforce.cpp_ir.nodes import (
     CppVarDecl, CppExprStmt, CppFor, CppIf,
     CppContinue,
 )
-from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType
+from alforce.cpp_ir.cpp_types import CppFundamentalType, CppArrayType
 
 
 def _int32():

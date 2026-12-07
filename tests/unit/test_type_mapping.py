@@ -8,7 +8,7 @@ dispatch (arrays, characters, derived types, fixed-width kinds).
 
 import pytest
 
-from src.type_mapping import (
+from alforce.type_mapping import (
     TypeMappingFlags,
     fortran_to_cpp_type,
     fstring_type_name,
@@ -21,9 +21,9 @@ from src.type_mapping import (
     _BASE_MAP,
     _SIZE_MAP,
 )
-from src.ast_nodes import FortranType, ArrayType
-from src.pipeline_utils import PipelineError
-from src.cpp_ir.cpp_types import (
+from alforce.ast_nodes import FortranType, ArrayType
+from alforce.pipeline_utils import PipelineError
+from alforce.cpp_ir.cpp_types import (
     CppStringType,
     CppArrayType,
     CppNamedType,
@@ -195,7 +195,7 @@ class TestTypeNameHelpers:
         assert hollerith_type_name("f2c_real") == "f2c::hollerith<f2c_real>"
 
     def test_arr_template_constants(self):
-        from src.type_mapping import ARR_TEMPLATE
+        from alforce.type_mapping import ARR_TEMPLATE
         assert ARR_TEMPLATE == "f2c::array"
 
 

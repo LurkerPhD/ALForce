@@ -5,11 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 import pytest
 
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
-from src.pipeline_utils import PipelineError
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
+from alforce.pipeline_utils import PipelineError
 from tests.unit._helpers import parse_file_entry
-from src.type_mapping import TypeMappingFlags, fortran_scalar_cpp_name
+from alforce.type_mapping import TypeMappingFlags, fortran_scalar_cpp_name
 
 _I4_R4 = {
     "INTEGER": "f2c_i4", "REAL": "f2c_r4",

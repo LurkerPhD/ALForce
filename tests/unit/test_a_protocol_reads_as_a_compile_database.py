@@ -117,7 +117,7 @@ def _write_protocol(tmp_path: Path) -> tuple[Path, Path]:
 
 def test_a_placeholder_path_resolves_under_the_declared_tree(tmp_path):
     """The one thing that must hold: the file named is a file that exists."""
-    from src.compile_commands import parse_compile_commands
+    from alforce.compile_commands import parse_compile_commands
     path, tree = _write_protocol(tmp_path)
     cmds = parse_compile_commands(path, tree_root=tree)
     assert len(cmds) == 2
@@ -128,7 +128,7 @@ def test_a_placeholder_path_resolves_under_the_declared_tree(tmp_path):
 
 def test_an_include_dir_resolves_under_the_declared_tree(tmp_path):
     """An include directory that does not exist is a header found elsewhere."""
-    from src.compile_commands import parse_compile_commands
+    from alforce.compile_commands import parse_compile_commands
     path, tree = _write_protocol(tmp_path)
     for c in parse_compile_commands(path, tree_root=tree):
         for d in c.flags.include_dirs:
@@ -142,7 +142,7 @@ def test_a_tree_root_spelled_as_the_placeholder_is_not_doubled(tmp_path):
     This is the exact shape the corpus produced: the entry's directory is
     itself spelled with the placeholder.
     """
-    from src.compile_commands import parse_compile_commands
+    from alforce.compile_commands import parse_compile_commands
     path, tree = _write_protocol(tmp_path)
     for c in parse_compile_commands(path, tree_root=tree):
         assert str(c.directory) == str(tree) or str(tree) in str(c.directory)
@@ -155,7 +155,7 @@ def test_a_placeholder_with_no_tree_declared_is_refused(tmp_path):
     A caller that does not say which tree the placeholder means cannot get
     a right answer, and the wrong one is silent — so it has to be loud.
     """
-    from src.compile_commands import parse_compile_commands
+    from alforce.compile_commands import parse_compile_commands
     path, _ = _write_protocol(tmp_path)
     with pytest.raises(Exception) as exc:
         parse_compile_commands(path)
@@ -164,7 +164,7 @@ def test_a_placeholder_with_no_tree_declared_is_refused(tmp_path):
 
 def test_a_tree_root_produces_no_placeholder_in_any_root(tmp_path):
     """The tree roots a protocol implies are real directories."""
-    from src.output_layout import roots_from_compile_commands
+    from alforce.output_layout import roots_from_compile_commands
     path, tree = _write_protocol(tmp_path)
     roots = roots_from_compile_commands(path, tree_root=tree)
     assert roots, 'no roots'
@@ -191,7 +191,7 @@ def test_every_generated_protocol_file_resolves_to_a_real_file(tmp_path):
     ``<capture>/${TREE}/${TREE}/…`` — measured as 3489 of 6794 on LAPACK —
     and a corpus missing half its units was reported as clean.
     """
-    from src.compile_commands import parse_compile_commands
+    from alforce.compile_commands import parse_compile_commands
     path, tree = _write_generated_protocol(tmp_path)
     cmds = parse_compile_commands(path, tree_root=tree)
     assert cmds, 'read no entries at all'
@@ -201,7 +201,7 @@ def test_every_generated_protocol_file_resolves_to_a_real_file(tmp_path):
 
 def test_no_entry_survives_with_a_placeholder_in_its_path(tmp_path):
     """The doubled placeholder is the signature of the old resolution."""
-    from src.compile_commands import parse_compile_commands
+    from alforce.compile_commands import parse_compile_commands
     path, tree = _write_generated_protocol(tmp_path)
     for c in parse_compile_commands(path, tree_root=tree):
         assert TREE not in str(c.file), c.file
@@ -214,6 +214,6 @@ def test_no_entry_is_dropped_in_silence(tmp_path):
     A reader that resolved only the paths it could make sense of returned a
     corpus that looked healthy and was missing its generated half.
     """
-    from src.compile_commands import parse_compile_commands
+    from alforce.compile_commands import parse_compile_commands
     path, tree = _write_generated_protocol(tmp_path, entries=7)
     assert len(parse_compile_commands(path, tree_root=tree)) == 7

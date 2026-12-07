@@ -75,7 +75,7 @@ foreach(S ${GENERATED_CPP})
     add_custom_command(OUTPUT "${CPP_OBJ}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${MIXED_WD}"
         COMMAND "${CMAKE_CXX_COMPILER}" -std=c++17 -Wno-narrowing -Wno-stringop-overflow
-            -I"${GEN_DIR}" -I"${F2C_PROJ_ROOT}/src"
+            -I"${GEN_DIR}" -I"${F2C_PROJ_ROOT}/src/alforce"
             -c "${S}" -o "${CPP_OBJ}"
         DEPENDS "${S}"
         COMMENT "C++ compile: ${S_BASE}.cpp")

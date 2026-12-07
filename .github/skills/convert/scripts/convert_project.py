@@ -36,10 +36,11 @@ import threading
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-from src.compile_commands import parse_compile_commands  # noqa: E402
-from src.output_layout import stem_key  # noqa: E402
+for _p in (str(PROJECT_ROOT / "src"), str(PROJECT_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+from alforce.compile_commands import parse_compile_commands  # noqa: E402
+from alforce.output_layout import stem_key  # noqa: E402
 
 RUN_PIPELINE = PROJECT_ROOT / 'scripts_v2' / 'run_pipeline.py'
 STATE_FILE = 'f2c_state.json'
@@ -186,7 +187,7 @@ def build_stem_map(sources: list[Path] | None = None,
     """
     if cfg is not None and 'source_to_dir' in cfg:
         return dict(cfg['source_to_dir'])
-    from src.output_layout import final_dirs
+    from alforce.output_layout import final_dirs
     from scripts_v2.build_plan import roots_from_config
     srcs = list(sources or [])
     return final_dirs(srcs, roots_from_config(cfg))
@@ -384,7 +385,7 @@ def placement_dirs(sources: list[Path],
     ``final_dirs`` is still the right answer for STATE KEYS (``stem_key``);
     only the mover's input is this rule.
     """
-    from src.output_layout import assign_dirs
+    from alforce.output_layout import assign_dirs
     return assign_dirs(sources, roots)
 
 

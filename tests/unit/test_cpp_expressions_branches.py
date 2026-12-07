@@ -7,14 +7,14 @@ substring/write slice variants, and nil-child renders.
 """
 
 
-from src.cpp_ir.expressions import (
+from alforce.cpp_ir.expressions import (
     CppF2CArg, CppLiteral, CppUnaryOp, CppBinaryOp, CppParenExpr,
     CppVariableRef, CppSubstringRef, CppSubstringWrite, CppSliceRef,
     CppSliceRange, CppRowRef, CppColRef, CppReinterpretCast, CppFortranArrayRef,
     CppF2CCommonBind, CppStringLen, FLAT,
 )
-from src.cpp_ir.cpp_types import CppArrayType, CppStringType
-from src.type_mapping import local_array_is_farrs, module_array_is_farrs
+from alforce.cpp_ir.cpp_types import CppArrayType, CppStringType
+from alforce.type_mapping import local_array_is_farrs, module_array_is_farrs
 
 
 # ── f2c_arg width-widening edge cases ───────────────────────────
@@ -321,7 +321,7 @@ class TestEveryElementIsASubscriptCall:
         # ``name[expr]`` -- the exact regression this whole change removes.
         import re as _re
         from pathlib import Path as _P
-        root = _P(__file__).resolve().parents[2] / "src" / "lowering"
+        root = _P(__file__).resolve().parents[2] / "src" / "alforce" / "lowering"
         hits = []
         for f in sorted(root.rglob("*.py")):
             for i, ln in enumerate(f.read_text(errors="ignore").splitlines(), 1):

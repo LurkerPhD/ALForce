@@ -10,12 +10,12 @@ silent warnings.
 import ast
 import pathlib
 
-from src.passes.infrastructure import (
+from alforce.passes.infrastructure import (
     Pass, PassContext, PassPipeline, PassResult,
 )
 
 
-SRC = pathlib.Path(__file__).resolve().parents[2] / "src" / "passes"
+SRC = pathlib.Path(__file__).resolve().parents[2] / "src" / "alforce" / "passes"
 
 # Config/flag fields that are intentionally not declared per-pass.
 WHITELIST = {

@@ -7,8 +7,8 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from src.pipeline_utils import PipelineError
-from src.steps import step7_package
+from alforce.pipeline_utils import PipelineError
+from alforce.steps import step7_package
 
 
 def test_package_cli_writes_the_report_to_the_work_directory(tmp_path, monkeypatch, capsys):

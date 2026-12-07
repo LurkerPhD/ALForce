@@ -41,7 +41,7 @@ set_target_properties(f2c_gap_preproc_include_fortran_inc_2_cpp PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
     LINKER_LANGUAGE Fortran)
 target_include_directories(f2c_gap_preproc_include_fortran_inc_2_cpp PRIVATE
-    "${GEN_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}" "${F2C_PROJ_ROOT}/src")
+    "${GEN_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}" "${F2C_PROJ_ROOT}/src/alforce")
 target_link_libraries(f2c_gap_preproc_include_fortran_inc_2_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
 add_dependencies(f2c_gap_preproc_include_fortran_inc_2_cpp f2c_gap_preproc_include_fortran_inc_2_convert)
 add_dependencies(all_cpp f2c_gap_preproc_include_fortran_inc_2_cpp)

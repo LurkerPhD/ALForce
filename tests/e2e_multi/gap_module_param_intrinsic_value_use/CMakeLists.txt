@@ -48,7 +48,7 @@ set_target_properties(f2c_gap_module_param_intrinsic_value_use_cpp PROPERTIES
 # give ninja two rules for the same file.  The emitted C++ defines the same
 # linker symbol the driver resolves (F2C_ABI_MODULE), so the mixed link holds.
 target_include_directories(f2c_gap_module_param_intrinsic_value_use_cpp PRIVATE
-    "${GEN_DIR}" "${GEN_DIR}/mod_ref" "${F2C_PROJ_ROOT}/src"
+    "${GEN_DIR}" "${GEN_DIR}/mod_ref" "${F2C_PROJ_ROOT}/src/alforce"
 )
 target_link_libraries(f2c_gap_module_param_intrinsic_value_use_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
 

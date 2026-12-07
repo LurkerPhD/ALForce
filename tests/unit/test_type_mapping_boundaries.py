@@ -4,15 +4,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.abi.types import type_to_string
-from src.ast_nodes import ArrayType, CharacterType, FortranType, FunctionCall, Identifier, Literal, TypeMember
-from src.cpp_ir.cpp_types import (
+from alforce.abi.types import type_to_string
+from alforce.ast_nodes import ArrayType, CharacterType, FortranType, FunctionCall, Identifier, Literal, TypeMember
+from alforce.cpp_ir.cpp_types import (
     CppArrayType, CppFundamentalType, CppNamedType, CppPointerType, CppStringType,
     CppTemplateType, KIND_CLASS_DESC, KIND_COMMON_REF, KIND_POLY, KIND_PTR_ARRAY, KIND_SCALAR_PTR,
 )
-from src.diagnostics import SourceLocation
-from src.pipeline_utils import PipelineError
-from src.type_mapping import (
+from alforce.diagnostics import SourceLocation
+from alforce.pipeline_utils import PipelineError
+from alforce.type_mapping import (
     TypeMappingFlags, _eval_int_const, _fold_bound, _fundamental_name, _init_value_is_array,
     _poly_intrinsic_tag, array_result_type_name,
     derived_type_member_to_cpp_member, fold_const_extent, fortran_rule_to_cpp_type,
@@ -462,7 +462,7 @@ def test_zero_extent_component_does_not_repeat_a_scalar_initializer():
 
 @pytest.mark.parametrize("spec", ["CLASS(cell)", "TYPE(cell)"])
 def test_guard_binding_rejects_class_and_type_wrappers_even_if_a_tag_is_available(monkeypatch, spec):
-    from src import type_mapping
+    from alforce import type_mapping
 
     def tag_for_spec(text, int_width, real_width):
         assert (text, int_width, real_width) == (spec, 8, 4)

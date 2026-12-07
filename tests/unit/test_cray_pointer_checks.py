@@ -11,10 +11,10 @@ from pathlib import Path
 
 import pytest
 
-from src.hir.semantic_values import StorageID, StorageKind
-from src.lowering.bound_array import cray_pointee_info
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.hir.semantic_values import StorageID, StorageKind
+from alforce.lowering.bound_array import cray_pointee_info
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 def _run_cray(tmp_path: Path, stem: str, source: str):
     src = tmp_path / f"{stem}.f90"

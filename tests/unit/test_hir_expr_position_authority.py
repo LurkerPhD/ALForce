@@ -23,8 +23,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from src.hir.semantic_values import FileID, GuardID, NodeID, OriginID, SourceSpan  # noqa: E402
-from src.hir.source_model import (  # noqa: E402
+from alforce.hir.semantic_values import FileID, GuardID, NodeID, OriginID, SourceSpan  # noqa: E402
+from alforce.hir.source_model import (  # noqa: E402
     SOURCE_AST_DYNAMIC_FIELD_REGISTRY,
     SOURCE_AST_FIELD_REGISTRY,
     SOURCE_PROGRAM_NODE_FIELD_REGISTRY,

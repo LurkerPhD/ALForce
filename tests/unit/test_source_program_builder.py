@@ -5,10 +5,10 @@ from dataclasses import fields, is_dataclass, replace
 
 import pytest
 
-import src.ast_nodes as ast_nodes
-import src.hir.source_program_builder as source_program_builder
-from src.hir.source_event_builder import build_source_event_bundle, token_dag_from_source_bundle
-from src.hir.source_model import (
+import alforce.ast_nodes as ast_nodes
+import alforce.hir.source_program_builder as source_program_builder
+from alforce.hir.source_event_builder import build_source_event_bundle, token_dag_from_source_bundle
+from alforce.hir.source_model import (
     SOURCE_AST_DYNAMIC_FIELD_REGISTRY,
     SOURCE_AST_FIELD_REGISTRY,
     SOURCE_PROGRAM_NODE_FIELD_REGISTRY,
@@ -38,17 +38,17 @@ from src.hir.source_model import (
     SourceTypeSelectorSiteSyntax,
     NoSourceValue,
 )
-from src.hir.source_program_builder import (
+from alforce.hir.source_program_builder import (
     build_source_program,
     source_program_from_data,
     source_program_to_data,
 )
-from src.parser.guarded import parse_token_dag
-from src.hir.guards import GuardArena, Proof
-from src.hir.source_program_builder import (
+from alforce.parser.guarded import parse_token_dag
+from alforce.hir.guards import GuardArena, Proof
+from alforce.hir.source_program_builder import (
     _native_syntax_values, _syntax_fields, _validate_syntax_value, _tokens,
 )
-from src.parser.production_values import (
+from alforce.parser.production_values import (
     NativeSyntaxProgram,
     NumericKindSuffix,
     ActualArgumentProductionResult,
@@ -63,7 +63,7 @@ from src.parser.production_values import (
     SyntaxChoice,
     SyntaxTokenValue,
 )
-from src.lexer.lexer import TokenKind
+from alforce.lexer.lexer import TokenKind
 
 
 def _parse_source(text: str, source_path: str, *, include_text: dict[str, str] | None = None):
@@ -116,8 +116,8 @@ def test_native_constructor_syntax_uses_its_registered_source_fields(
 def test_repeated_projection_choices_union_distinct_opaque_guards(monkeypatch):
     from itertools import product
 
-    from src.hir.semantic_values import GuardID
-    from src.hir.source_model import SourceChoice
+    from alforce.hir.semantic_values import GuardID
+    from alforce.hir.source_model import SourceChoice
 
     source = (
         "      PROGRAM P\n"
@@ -393,8 +393,8 @@ def test_source_defined_cpp_macro_preserves_proven_impossible_arm_provenance():
 def test_step3_choice_reference_accepts_parser_pruned_dead_arm(tmp_path):
     from dataclasses import fields, is_dataclass
 
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "source-defined-choice.F90"
     source_path.write_text(
@@ -548,7 +548,7 @@ def test_typed_array_constructor_uses_a_closed_type_spec_node():
 
 
 def test_array_constructor_derived_type_parameters_keep_order_and_expression():
-    from src.hir import source_model
+    from alforce.hir import source_model
 
     program = _parse_source(
         "program p\n"
@@ -587,7 +587,7 @@ def test_array_constructor_derived_type_parameters_keep_order_and_expression():
 
 
 def test_guarded_derived_type_parameter_keeps_choice_inside_shared_spec():
-    from src.hir import source_model
+    from alforce.hir import source_model
 
     program = _parse_source(
         "program p\n"
@@ -619,7 +619,7 @@ def test_guarded_derived_type_parameter_keeps_choice_inside_shared_spec():
 
 
 def test_guarded_type_parameter_keyword_keeps_clause_choice_and_shared_expression():
-    from src.hir import source_model
+    from alforce.hir import source_model
 
     program = _parse_source(
         "program p\n"
@@ -653,7 +653,7 @@ def test_guarded_type_parameter_keyword_keeps_clause_choice_and_shared_expressio
 
 
 def test_guarded_equals_in_type_parameter_keyword_preserves_both_tokens():
-    from src.hir import source_model
+    from alforce.hir import source_model
 
     program = _parse_source(
         "program p\n"
@@ -870,11 +870,11 @@ def test_type_parameter_rejects_swapped_binary_operand_sources():
 
 def test_deep_type_parameter_source_order_validation_is_iterative():
     from dataclasses import replace
-    from src.hir.source_model import (
+    from alforce.hir.source_model import (
         SourceField,
         SourceFieldName,
     )
-    from src.hir.source_program_builder import (
+    from alforce.hir.source_program_builder import (
         _tokens,
         _validate_type_parameter_source_order,
     )
@@ -960,7 +960,7 @@ def test_deep_type_parameter_source_order_validation_is_iterative():
             token_positions, origin_positions, nodes)
 
 def test_independent_guarded_derived_parameters_share_one_type_spec():
-    from src.hir import source_model
+    from alforce.hir import source_model
 
     program = _parse_source(
         "program p\n"
@@ -989,7 +989,7 @@ def test_independent_guarded_derived_parameters_share_one_type_spec():
 
 
 def test_fixed_independent_guarded_derived_parameters_share_one_type_spec():
-    from src.hir import source_model
+    from alforce.hir import source_model
 
     source = (
         "      PROGRAM P\n"
@@ -1027,7 +1027,7 @@ def test_fixed_independent_guarded_derived_parameters_share_one_type_spec():
 
 
 def test_independent_guarded_type_parameters_do_not_expand_lookahead_worlds(monkeypatch):
-    from src.parser.production_machine import LookaheadID, ProductionMachine
+    from alforce.parser.production_machine import LookaheadID, ProductionMachine
 
     original = ProductionMachine._record_boolean_lookahead
     outcome_counts = []
@@ -1052,7 +1052,7 @@ def test_independent_guarded_type_parameters_do_not_expand_lookahead_worlds(monk
 
 
 def test_independent_guarded_type_parameters_do_not_expand_machine_paths(monkeypatch):
-    from src.parser.production_machine import ProductionMachine
+    from alforce.parser.production_machine import ProductionMachine
 
     original = ProductionMachine.apply
     max_paths = [0]
@@ -1307,8 +1307,8 @@ def test_interface_dummy_bounds_are_retained_in_source_program():
 
 
 def test_interface_dummy_bound_shell_reference_is_registered(tmp_path):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "interface-dummy-shell.f90"
     source_path.write_text(
@@ -1343,8 +1343,8 @@ def test_interface_dummy_bound_shell_reference_is_registered(tmp_path):
 ])
 def test_call_keyword_survives_named_expression_actual_in_production_worker(
         tmp_path, actual_expression):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "keyword-array-section.f90"
     source_path.write_text(
@@ -1438,8 +1438,8 @@ def test_array_dimension_bounds_have_an_exact_native_source_owner(tmp_path):
                    if field.field_key == ("value",)) for bound in bounds}
     assert values == {1, 2}
 
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "dimension.F90"
     source_path.write_text(
@@ -1472,8 +1472,8 @@ def test_array_dimension_bounds_have_an_exact_native_source_owner(tmp_path):
 
 
 def test_derived_type_member_dimension_keeps_its_native_source_owner(tmp_path):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "member_dimension.f90"
     source_path.write_text(
@@ -1512,8 +1512,8 @@ def test_derived_type_member_dimension_keeps_its_native_source_owner(tmp_path):
 
 
 def test_derived_type_dimension_attribute_keeps_its_native_source_owner(tmp_path):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "member_dimension_attribute.f90"
     source_path.write_text(
@@ -1549,8 +1549,8 @@ def test_derived_type_dimension_attribute_keeps_its_native_source_owner(tmp_path
 
 
 def test_allocate_character_type_selector_keeps_exact_source_owner(tmp_path):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "allocate_character_selector.f90"
     source_path.write_text(
@@ -1610,8 +1610,8 @@ def test_allocate_character_type_selector_keeps_exact_source_owner(tmp_path):
 
 
 def test_io_specifier_array_element_keeps_exact_source_owner(tmp_path):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "io_specifier_array_element.f90"
     source_path.write_text(
@@ -1653,8 +1653,8 @@ def test_io_specifier_array_element_keeps_exact_source_owner(tmp_path):
 
 
 def test_io_positional_unit_expression_keeps_exact_source_owner(tmp_path):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "io_positional_unit_expression.f90"
     source_path.write_text(
@@ -1696,8 +1696,8 @@ def test_io_positional_unit_expression_keeps_exact_source_owner(tmp_path):
 
 
 def test_io_file_expression_keeps_exact_source_owner(tmp_path):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "io_file_expression.f90"
     source_path.write_text(
@@ -1756,8 +1756,8 @@ def test_stop_character_code_slot_binds_to_its_message_field(tmp_path):
                and field.items[0] == SourceScalarValue("'halt'")
                for field in literal.fields)
 
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "stop-message.F90"
     source_path.write_text(
@@ -1804,9 +1804,9 @@ def test_native_builder_visitor_preserves_exact_kind_origin_and_slice():
 
 
 def test_ast_only_parser_result_cannot_be_promoted_to_canonical_source_program():
-    from src.lexer.lexer import FortranLexer
-    from src.parser.parser import FortranParser
-    from src.parser.production_values import ExpressionProductionResult
+    from alforce.lexer.lexer import FortranLexer
+    from alforce.parser.parser import FortranParser
+    from alforce.parser.production_values import ExpressionProductionResult
 
     source_path = "/src/ast-only-native.f90"
     bundle = build_source_event_bundle(
@@ -2245,7 +2245,7 @@ def test_sourceprogram_keeps_repeated_include_origin_identity():
 
 
 def test_sourceprogram_repeated_include_literal_kind_slices_keep_expansion_identity():
-    from src.hir.source_model import SourceLiteralKindSyntax
+    from alforce.hir.source_model import SourceLiteralKindSyntax
 
     program = _parse_source(
         'program p\n#include "literal.inc"\n#include "literal.inc"\n'
@@ -2311,7 +2311,7 @@ def test_sourceprogram_codec_rejects_root_moved_to_wrong_file():
 
 
 def test_sourceprogram_rejects_unregistered_ast_dictionary_fields():
-    from src.hir.source_program_builder import _syntax_fields
+    from alforce.hir.source_program_builder import _syntax_fields
 
     with pytest.raises(ValueError, match="fields differ from registry"):
         _syntax_fields({"__type__": "Identifier", "line": 1, "surprise": "name"},
@@ -2485,8 +2485,8 @@ def test_nested_keyword_actual_before_array_constructor_keeps_source_keyword():
 
 
 def test_step3_publishes_typed_source_program_for_guarded_default_input(tmp_path):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "guarded.f90"
     source_path.write_text(
@@ -2511,8 +2511,8 @@ def test_step3_publishes_typed_source_program_for_guarded_default_input(tmp_path
 
 def test_step3_native_expression_slots_link_exact_kind_syntax_and_shell_refs(tmp_path):
     from copy import deepcopy
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import (
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import (
         _parse_file_worker, validate_source_syntax_references, freeze_data,
     )
 
@@ -2620,8 +2620,8 @@ def test_step3_native_expression_slots_link_exact_kind_syntax_and_shell_refs(tmp
 
 
 def test_inquire_size_component_expression_has_exact_io_source_owner(tmp_path):
-    from src.hir.source_event_builder import source_token_dag_from_data
-    from src.steps.step2_preproc import _build_preproc_file_record
+    from alforce.hir.source_event_builder import source_token_dag_from_data
+    from alforce.steps.step2_preproc import _build_preproc_file_record
 
     source_path = tmp_path / "inquire-size-component.f90"
     source_path.write_text(
@@ -2658,7 +2658,7 @@ def test_inquire_size_component_expression_has_exact_io_source_owner(tmp_path):
     assert len(slots) == 1
     assert type(slots[0].slot.projected).__name__ == "MemberAccess"
 
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step3_parse import _parse_file_worker
     result = _parse_file_worker(preproc)
     assert result["status"] == "ok", result.get("errors")
     program = source_program_from_data(result["source_program"])
@@ -2667,10 +2667,10 @@ def test_inquire_size_component_expression_has_exact_io_source_owner(tmp_path):
 
 
 def test_step3_read_component_substring_is_one_internal_file_designator(tmp_path):
-    from src.lexer.lexer import tokenize
-    from src.parser.parser import FortranParser
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.lexer.lexer import tokenize
+    from alforce.parser.parser import FortranParser
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source = (
         "program p\n"
@@ -2780,8 +2780,8 @@ def test_scalar_case_value_shares_its_single_source_child():
 
 def test_step3_native_type_selector_keeps_exact_source_and_owner_field_ref(tmp_path):
     from copy import deepcopy
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker, validate_source_syntax_references, freeze_data
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker, validate_source_syntax_references, freeze_data
 
     source_path = tmp_path / "type-selector.F90"
     source_path.write_text(
@@ -2871,8 +2871,8 @@ def test_character_length_inquiry_actuals_keep_selector_source_tokens():
 
 
 def test_step3_guarded_type_selector_keeps_all_choice_arms_and_source_tokens(tmp_path):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "guarded-type-selector.F90"
     source_path.write_text(
@@ -2916,11 +2916,11 @@ def test_step3_guarded_type_selector_keeps_all_choice_arms_and_source_tokens(tmp
     assert not any(item.get("__type__") == "SyntaxChoice" for item in shell)
 
     from dataclasses import replace
-    from src.hir.semantic_values import NodeID
-    from src.hir.source_model import (
+    from alforce.hir.semantic_values import NodeID
+    from alforce.hir.source_model import (
         SourceTokenSlice,
     )
-    from src.hir.source_program_builder import validate_source_program
+    from alforce.hir.source_program_builder import validate_source_program
     foreign_bundle = build_source_event_bundle(
         "program q\ninteger :: y\nend\n", str(tmp_path / "foreign.F90"),
         lambda _name, _path: None, lambda _path: "")
@@ -2960,8 +2960,8 @@ def test_step3_guarded_type_selector_keeps_all_choice_arms_and_source_tokens(tmp
 
 
 def test_step3_split_kind_selector_equals_choice_preserves_exact_arms(tmp_path):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "split-kind-selector.F90"
     source_path.write_text(
@@ -3005,8 +3005,8 @@ def test_step3_split_kind_selector_equals_choice_preserves_exact_arms(tmp_path):
 
 def test_step3_interface_type_selectors_use_exact_procedure_token_anchors(tmp_path):
     from copy import deepcopy
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import (
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import (
         _parse_file_worker, validate_source_syntax_references, freeze_data,
     )
 
@@ -3083,8 +3083,8 @@ def test_step3_interface_type_selectors_use_exact_procedure_token_anchors(tmp_pa
 
 
 def test_step3_interface_accepts_prefix_before_keyword_procedure_name(tmp_path):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "interface-keyword-name.f90"
     source_path.write_text(
@@ -3114,8 +3114,8 @@ def test_step3_interface_accepts_prefix_before_keyword_procedure_name(tmp_path):
 
 
 def test_step3_function_return_kind_selector_is_owner_bound(tmp_path):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "function-return-kind.F90"
     source_path.write_text(
@@ -3152,8 +3152,8 @@ def test_step3_function_return_kind_selector_is_owner_bound(tmp_path):
 
 def test_step3_character_length_selectors_keep_exact_owner_refs(tmp_path):
     from copy import deepcopy
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker, validate_source_syntax_references, freeze_data
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker, validate_source_syntax_references, freeze_data
 
     source_path = tmp_path / "character-length-selector.F90"
     source_path.write_text(
@@ -3226,8 +3226,8 @@ def test_step3_character_length_selectors_keep_exact_owner_refs(tmp_path):
 
 
 def test_step3_type_component_selector_is_owned_by_type_member(tmp_path):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "type-component-selector.f90"
     source_path.write_text(
@@ -3260,8 +3260,8 @@ def test_step3_type_component_selector_is_owned_by_type_member(tmp_path):
 
 
 def test_step3_guarded_character_length_selectors_keep_choice_arms(tmp_path):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "guarded-character-length.F90"
     source_path.write_text(
@@ -3348,9 +3348,9 @@ def test_step3_guarded_character_length_selectors_keep_choice_arms(tmp_path):
 
 
 def test_step3_character_length_expression_choice_keeps_exact_native_arms(tmp_path):
-    from src.hir.source_model import SourceChoice
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import (
+    from alforce.hir.source_model import SourceChoice
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import (
         _parse_file_worker, freeze_data, validate_source_syntax_references,
     )
 
@@ -3474,8 +3474,8 @@ def test_step3_variableinfo_length_selector_has_exact_owner_and_shell_ref(
     tmp_path, declaration, expected_spans,
 ):
     from copy import deepcopy
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import (
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import (
         _parse_file_worker, freeze_data, validate_source_syntax_references,
     )
 
@@ -3570,11 +3570,11 @@ def test_step3_variableinfo_length_selector_has_exact_owner_and_shell_ref(
             wrong_field, source_data, expected_nodes, expected_fields)
 
 def test_unit_body_branch_slots_keep_arm_guard_and_exact_literal_source(tmp_path):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import (
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import (
         _parse_file_worker, validate_source_syntax_references,
     )
-    from src.hir.source_event_builder import (
+    from alforce.hir.source_event_builder import (
         source_token_dag_from_data,
     )
 
@@ -3635,12 +3635,12 @@ def test_unit_body_branch_slots_keep_arm_guard_and_exact_literal_source(tmp_path
 def test_open_construct_branch_expression_slots_are_native_and_guarded(
     tmp_path, construct,
 ):
-    from src.hir.source_event_builder import (
+    from alforce.hir.source_event_builder import (
         source_token_dag_from_data,
     )
-    from src.hir.source_model import SourceChoice
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.hir.source_model import SourceChoice
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     body = ("if (.true.) then\n" if construct == "if" else "do i=1,2\n")
     end = "end if\n" if construct == "if" else "end do\n"
@@ -3707,10 +3707,10 @@ def test_open_construct_branch_expression_slots_are_native_and_guarded(
 
 
 def test_step3_nested_expression_choice_uses_outer_native_node_ref(tmp_path):
-    from src.hir.source_event_builder import source_token_dag_from_data
-    from src.hir.source_model import SourceChild, SourceChoice
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.hir.source_event_builder import source_token_dag_from_data
+    from alforce.hir.source_model import SourceChild, SourceChoice
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "macro-choice-suffix.F90"
     source_path.write_text(
@@ -3780,8 +3780,8 @@ def test_step3_nested_expression_choice_uses_outer_native_node_ref(tmp_path):
 
 
 def test_step3_arrayref_indices_use_exact_native_list_slot_and_field_ref(tmp_path):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "native-indices.f90"
     source_path.write_text(
@@ -3838,8 +3838,8 @@ def test_step3_arrayref_indices_use_exact_native_list_slot_and_field_ref(tmp_pat
 
 
 def test_entry_body_reuses_native_array_index_slot_without_double_consumption(tmp_path):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "entry-reused-array-index.f"
     source_path.write_text(
@@ -3868,8 +3868,8 @@ def test_entry_body_reuses_native_array_index_slot_without_double_consumption(tm
 
 
 def test_module_contained_suffix_after_guarded_declaration_keeps_native_slots(tmp_path):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "guarded-module-contained-suffix.F90"
     source_path.write_text(
@@ -3907,8 +3907,8 @@ def test_module_contained_suffix_after_guarded_declaration_keeps_native_slots(tm
 
 
 def test_module_contains_after_guarded_kind_name_initializer_is_retained(tmp_path):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "guarded-kind-module-contains.F90"
     source_path.write_text(
@@ -3964,8 +3964,8 @@ def test_repeated_interface_result_dimension_expressions_keep_distinct_slots():
 
 
 def test_enum_initializer_expression_has_declaration_source_owner(tmp_path):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "enum-initializer-owner.f90"
     source_path.write_text(
@@ -4001,8 +4001,8 @@ def test_enum_initializer_expression_has_declaration_source_owner(tmp_path):
 
 
 def test_step3_data_array_element_target_has_registered_ast_fields(tmp_path):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "data-array-element.f90"
     source_path.write_text(
@@ -4036,8 +4036,8 @@ def test_step3_data_array_element_target_has_registered_ast_fields(tmp_path):
 
 
 def test_step3_data_named_constant_value_has_registered_ast_fields(tmp_path):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "data-named-constant.f90"
     source_path.write_text(
@@ -4061,8 +4061,8 @@ def test_step3_data_named_constant_value_has_registered_ast_fields(tmp_path):
 
 
 def test_step3_open_character_specifier_has_registered_identifier_fields(tmp_path):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "open-character-specifier.f90"
     source_path.write_text(
@@ -4087,8 +4087,8 @@ def test_step3_open_character_specifier_has_registered_identifier_fields(tmp_pat
 
 @pytest.mark.parametrize("separator", ["", "::"])
 def test_step3_intent_statement_has_unit_body_phase(tmp_path, separator):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "intent-statement.f90"
     source_path.write_text(
@@ -4111,8 +4111,8 @@ def test_step3_intent_statement_has_unit_body_phase(tmp_path, separator):
 
 
 def test_step3_memberarrayref_indices_use_exact_native_list_slot_and_field_ref(tmp_path):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "native-member-indices.f90"
     source_path.write_text(
@@ -4195,8 +4195,8 @@ def test_source_builder_rejects_wrong_native_expression_list_owner_or_field():
 
 
 def test_step3_projects_native_member_access_with_registered_source_fields(tmp_path):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "member-access.f90"
     source_path.write_text(
@@ -4224,9 +4224,9 @@ def test_step3_projects_native_member_access_with_registered_source_fields(tmp_p
 
 
 def test_read_pos_component_expression_has_exact_io_source_owner(tmp_path):
-    from src.hir.source_event_builder import source_token_dag_from_data
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.hir.source_event_builder import source_token_dag_from_data
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
 
     source_path = tmp_path / "read-pos-component.f90"
     source_path.write_text(
@@ -4271,11 +4271,11 @@ def test_read_pos_component_expression_has_exact_io_source_owner(tmp_path):
 
 
 def test_sequential_choices_after_param_divergent_choice_preserve_arm_paths(tmp_path):
-    from src.hir.source_event_builder import (
+    from alforce.hir.source_event_builder import (
         source_token_dag_from_data,
     )
-    from src.hir.source_model import SourceFieldName, SourceUnitBodySyntax
-    from src.steps.step2_preproc import _build_preproc_file_record
+    from alforce.hir.source_model import SourceFieldName, SourceUnitBodySyntax
+    from alforce.steps.step2_preproc import _build_preproc_file_record
 
     source_path = tmp_path / "sequential-choices-after-param.F90"
     source_path.write_text(
@@ -4332,7 +4332,7 @@ def test_sequential_choices_after_param_divergent_choice_preserve_arm_paths(tmp_
 
 
 def test_not_line_origin_stays_in_inherited_statement_before_later_procedure():
-    from src.parser.guarded import parse_token_dag
+    from alforce.parser.guarded import parse_token_dag
 
     source = (
         "module m_alloc\n"
@@ -4367,7 +4367,7 @@ def test_not_line_origin_stays_in_inherited_statement_before_later_procedure():
 
 
 def test_module_procedure_resolves_interface_dummy_headers_and_deepcopies_dim_slots():
-    from src.parser.guarded import parse_token_dag
+    from alforce.parser.guarded import parse_token_dag
 
     source = (
         "module m_modproc\n"
@@ -4406,7 +4406,7 @@ def test_module_procedure_resolves_interface_dummy_headers_and_deepcopies_dim_sl
 
 
 def test_call_actual_keyword_resolves_type_bound_and_subscripted_designators():
-    from src.parser.guarded import parse_token_dag
+    from alforce.parser.guarded import parse_token_dag
 
     source = (
         "module m_tbp\n"
@@ -4448,8 +4448,8 @@ def test_call_actual_keyword_resolves_type_bound_and_subscripted_designators():
 
 
 def test_unit_body_syntax_projects_guarded_contained_procedure_phase():
-    from src.hir.source_model import SourceUnitBodyPhase
-    from src.parser.guarded import parse_token_dag
+    from alforce.hir.source_model import SourceUnitBodyPhase
+    from alforce.parser.guarded import parse_token_dag
 
     source = (
         "module m_phase\n"
@@ -4500,7 +4500,7 @@ def test_unit_body_syntax_projects_guarded_contained_procedure_phase():
 
 
 def test_type_parameter_sequence_validates_each_guarded_fragment_and_delimiter():
-    from src.hir.source_model import SourceFieldValueAlternative, validate_source_node_schema
+    from alforce.hir.source_model import SourceFieldValueAlternative, validate_source_node_schema
 
     program = _parse_source(
         "program p\n"
@@ -4551,7 +4551,7 @@ def test_type_parameter_sequence_validates_each_guarded_fragment_and_delimiter()
 
 
 def test_array_constructor_type_spec_rejects_inconsistent_scalar_and_selector_fields():
-    from src.hir.source_model import validate_source_node_schema
+    from alforce.hir.source_model import validate_source_node_schema
 
     program = _parse_source(
         "program p\nprint *, [character(len=2) :: 'a']\nend program\n",
@@ -4583,7 +4583,7 @@ def test_array_constructor_type_spec_rejects_inconsistent_scalar_and_selector_fi
 
 
 def test_native_literal_schema_rejects_invalid_kind_and_parenthesis_markers():
-    from src.hir.source_model import validate_source_node_schema
+    from alforce.hir.source_model import validate_source_node_schema
 
     program = _parse_source(
         "program p\nprint *, 1_4, (2_4), 4_'a', (value)\nend program\n",

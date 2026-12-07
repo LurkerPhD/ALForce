@@ -4,14 +4,14 @@ from dataclasses import replace
 
 import pytest
 
-from src.hir.semantic_values import FileID
-from src.hir.source_epochs import (
+from alforce.hir.semantic_values import FileID
+from alforce.hir.source_epochs import (
     SourceMacroEnvironmentIndex,
     source_identity_from_files,
     validate_file_epoch_order,
 )
-from src.hir.source_event_builder import build_source_event_bundle, build_source_event_file
-from src.hir.source_model import MacroEpochID, SourceMacroDefineEvent, UndefinedMacroValue
+from alforce.hir.source_event_builder import build_source_event_bundle, build_source_event_file
+from alforce.hir.source_model import MacroEpochID, SourceMacroDefineEvent, UndefinedMacroValue
 
 
 def test_macro_lookup_is_scoped_to_the_requested_point_in_source_history():

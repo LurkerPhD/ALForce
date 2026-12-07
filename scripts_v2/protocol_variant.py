@@ -470,7 +470,7 @@ def _protocol_roots(protocol_path: str,
     for one answer that cannot change within a run.  A tuple, not a list,
     so a caller cannot mutate the cached value.
     """
-    from src.output_layout import roots_from_compile_commands
+    from alforce.output_layout import roots_from_compile_commands
 
     return tuple(str(r) for r in roots_from_compile_commands(
         Path(protocol_path), tree_root=capture_tree, corpus_root=corpus_root))
@@ -500,7 +500,7 @@ def converted_source_for(fortran_source: str, cfg: Deployment,
     # agree with the one the EMITTER uses (src/steps/step6_transpile.py
     # writes through `assign_dirs`).  Disagreeing would place the converted
     # source where the build does not look for it.
-    from src.output_layout import assign_dirs
+    from alforce.output_layout import assign_dirs
 
     # The tree the PROTOCOL's paths live in, not the tree being built into.
     # `sub` is relative to a root, so it is the same relative path in either

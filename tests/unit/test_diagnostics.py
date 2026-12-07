@@ -7,7 +7,7 @@ aggregation, and error-code registry.
 
 import pytest
 
-from src.diagnostics import (
+from alforce.diagnostics import (
     SourceLocation, Diagnostic, DiagnosticSeverity, DiagnosticCollector,
     unknown_location, SourceMap, E_LEX_INVALID_CHAR, E_PARSE_UNEXPECTED,
 )
@@ -106,11 +106,11 @@ class TestDiagnosticNotes:
 class TestImplicitDiagLocation:
     def test_implicit_entities_and_parser_diags_preserve_line_numbers(self, tmp_path):
         """Path A preserves line/col provenance on implicit entities and parse diagnostics."""
-        from src.hir.semantic_values import IntrinsicCategory, IntrinsicTypeExpr
-        from src.passes.infrastructure import PassContext
-        from src.passes.pipeline_def import create_full_pipeline
-        from src.steps.step2_preproc import _build_preproc_file_record
-        from src.steps.step3_parse import _parse_file_worker, parse_file
+        from alforce.hir.semantic_values import IntrinsicCategory, IntrinsicTypeExpr
+        from alforce.passes.infrastructure import PassContext
+        from alforce.passes.pipeline_def import create_full_pipeline
+        from alforce.steps.step2_preproc import _build_preproc_file_record
+        from alforce.steps.step3_parse import _parse_file_worker, parse_file
 
         src = tmp_path / "t.f"
         src.write_text(
@@ -280,7 +280,7 @@ class TestErrorCodes:
 
     def test_codes_are_unique(self):
         # All E/W code constants must be distinct
-        import src.diagnostics as D
+        import alforce.diagnostics as D
         seen = {}
         for name in dir(D):
             val = getattr(D, name)

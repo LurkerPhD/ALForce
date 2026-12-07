@@ -8,6 +8,9 @@ than by every entry point.
 import sys
 from pathlib import Path
 
-_ALC = Path(__file__).resolve().parent.parent / 'ALCorpora'
-if _ALC.is_dir() and str(_ALC) not in sys.path:
-    sys.path.insert(0, str(_ALC))
+_ROOT = Path(__file__).resolve().parent.parent
+_SRC = _ROOT / 'src'
+_ALC = _ROOT / 'ALCorpora'
+for _p in (_SRC, _ALC):
+    if _p.is_dir() and str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))

@@ -10,9 +10,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.hir.semantic_values import EntityKind, FileID, GuardID
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.hir.semantic_values import EntityKind, FileID, GuardID
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 def _run_three_files(tmp_path: Path) -> tuple[PassContext, dict[str, Path]]:
     caller = tmp_path / "caller.f"
@@ -91,13 +91,13 @@ def test_dummy_lde_is_isolated_from_external_function_lde(tmp_path: Path) -> Non
 
 
 def test_semantic_builder_scope_lookup_separates_dummy_from_other_unit_procedure(tmp_path: Path) -> None:
-    from src.passes.association_closure import AssociationClosurePass
-    from src.passes.ast_to_hir import FortranASTToHIRPass
-    from src.passes.declaration_collect import DeclarationCollectPass
-    from src.passes.implicit_entity import ImplicitEntityPass
-    from src.passes.infrastructure import PassPipeline
-    from src.passes.scope_collect import ScopeCollectPass
-    from src.passes.source_validation import SourceValidationPass
+    from alforce.passes.association_closure import AssociationClosurePass
+    from alforce.passes.ast_to_hir import FortranASTToHIRPass
+    from alforce.passes.declaration_collect import DeclarationCollectPass
+    from alforce.passes.implicit_entity import ImplicitEntityPass
+    from alforce.passes.infrastructure import PassPipeline
+    from alforce.passes.scope_collect import ScopeCollectPass
+    from alforce.passes.source_validation import SourceValidationPass
 
     caller = tmp_path / "caller.f"
     caller.write_text("      subroutine caller(lde)\n      integer lde\n      end\n", encoding="utf-8")

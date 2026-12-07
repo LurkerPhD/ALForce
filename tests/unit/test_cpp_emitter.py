@@ -7,24 +7,24 @@ ABI naming, and compiler macros.
 """
 
 
-from src.cpp_ir.nodes import (
+from alforce.cpp_ir.nodes import (
     CppTranslationUnit, CppExternBlock, CppFunction, CppParam,
     CppVarDecl, CppExprStmt, CppReturn, CppIf, CppFor,
     CppWhile, CppGoto, CppLabel, CppSwitch, CppCase, CppBreak,
     CppContinue, CppGlobalVar, CppCommonBlock, CppWriteStmt, CppReadStmt, CppOpenStmt,
 )
-from src.cpp_ir.expressions import (
+from alforce.cpp_ir.expressions import (
     CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall,
 )
-from src.cpp_ir.cpp_types import (
+from alforce.cpp_ir.cpp_types import (
     CppFundamentalType, CppArrayType,
 )
-from src.cpp_ir.emitter import (
+from alforce.cpp_ir.emitter import (
     emit_translation_unit, emit_header, emit_abi_func_name,
     emit_abi_fwd_decl, emit_fwd_decl, emit_common_blocks_header,
     emit_common_blocks_source, emit_type, CppEmitter,
 )
-from src.abi.calling import param_void_ptr_name
+from alforce.abi.calling import param_void_ptr_name
 
 
 def _int32():

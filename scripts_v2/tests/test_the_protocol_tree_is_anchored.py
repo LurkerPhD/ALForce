@@ -101,7 +101,7 @@ def test_a_protocol_entry_resolves_under_the_real_tree_not_the_corpus(tmp_path):
     operand to and what the plan's include dirs are built from, so it is the
     observable that shows the anchor is wrong.
     """
-    from src.compile_commands import parse_compile_commands
+    from alforce.compile_commands import parse_compile_commands
 
     cfg_path, _a = _corpus(tmp_path)
     cfg, _project_dir = convert_project.load_project_config(cfg_path)

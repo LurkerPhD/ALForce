@@ -22,7 +22,7 @@ def test_a_protocol_reads_as_a_standard_compile_database(tmp_path):
     superset keys (``stem``, ``language``, …) must be ignored rather than
     choke the reader.
     """
-    from src.compile_commands import parse_compile_commands
+    from alforce.compile_commands import parse_compile_commands
 
     tree = tmp_path / 'tree'
     (tree / 'build').mkdir(parents=True)

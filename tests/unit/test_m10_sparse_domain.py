@@ -10,8 +10,8 @@ import typing
 
 import pytest
 
-from src.cpp_ir.emitter import emit_header, emit_translation_unit
-from src.hir.semantic_values import ConfigDomainStatus, InvalidSubdomainRecord
+from alforce.cpp_ir.emitter import emit_header, emit_translation_unit
+from alforce.hir.semantic_values import ConfigDomainStatus, InvalidSubdomainRecord
 from tests.unit.test_bound_pipeline_gate import _run_bound_pipeline
 
 
@@ -90,7 +90,7 @@ def test_sparse_valid_domain_multiconfig_runtime_parity(tmp_path: Path) -> None:
         )
         assert f_comp.returncode == 0, f_comp.stderr
         c_comp = subprocess.run(
-            [gxx, "-std=gnu++17", f"-I{REPO_ROOT / 'src'}", f"-I{tmp_path}", *flags, str(cpp_path), "-o", str(c_exe)],
+            [gxx, "-std=gnu++17", f"-I{REPO_ROOT / 'src' / 'alforce'}", f"-I{tmp_path}", *flags, str(cpp_path), "-o", str(c_exe)],
             capture_output=True, text=True, check=False,
         )
         assert c_comp.returncode == 0, c_comp.stderr
@@ -103,7 +103,7 @@ def test_sparse_valid_domain_multiconfig_runtime_parity(tmp_path: Path) -> None:
         capture_output=True, text=True, check=False,
     )
     bad_c = subprocess.run(
-        [gxx, "-std=gnu++17", f"-I{REPO_ROOT / 'src'}", f"-I{tmp_path}", "-DUSE_X", str(cpp_path), "-o", str(tmp_path / "bad_c")],
+        [gxx, "-std=gnu++17", f"-I{REPO_ROOT / 'src' / 'alforce'}", f"-I{tmp_path}", "-DUSE_X", str(cpp_path), "-o", str(tmp_path / "bad_c")],
         capture_output=True, text=True, check=False,
     )
     assert bad_f.returncode != 0
@@ -196,7 +196,7 @@ def test_sparse_invalid_function_call_under_implicit_none(tmp_path: Path) -> Non
     c_exe = tmp_path / "c_ok"
     subprocess.run([gfortran, "-cpp", str(f90_path), "-o", str(f_exe)], check=True)
     subprocess.run(
-        [gxx, "-std=gnu++17", f"-I{REPO_ROOT / 'src'}", f"-I{tmp_path}", str(cpp_path), "-o", str(c_exe)],
+        [gxx, "-std=gnu++17", f"-I{REPO_ROOT / 'src' / 'alforce'}", f"-I{tmp_path}", str(cpp_path), "-o", str(c_exe)],
         check=True,
     )
     f_run = subprocess.run([str(f_exe)], capture_output=True, text=True, check=True)
@@ -204,7 +204,7 @@ def test_sparse_invalid_function_call_under_implicit_none(tmp_path: Path) -> Non
     assert c_run.stdout.strip() == f_run.stdout.strip()
 
     bad_c = subprocess.run(
-        [gxx, "-std=gnu++17", f"-I{REPO_ROOT / 'src'}", f"-I{tmp_path}", "-DBAD_ARM", str(cpp_path), "-o", str(tmp_path / "bad_c")],
+        [gxx, "-std=gnu++17", f"-I{REPO_ROOT / 'src' / 'alforce'}", f"-I{tmp_path}", "-DBAD_ARM", str(cpp_path), "-o", str(tmp_path / "bad_c")],
         capture_output=True, text=True, check=False,
     )
     assert bad_c.returncode != 0
@@ -241,8 +241,8 @@ end module mod_beta
         encoding="utf-8",
     )
 
-    from src.passes.infrastructure import PassContext
-    from src.passes.pipeline_def import create_full_pipeline
+    from alforce.passes.infrastructure import PassContext
+    from alforce.passes.pipeline_def import create_full_pipeline
     from tests.unit._helpers import parse_file_entry
     parsed_files = []
     for fpath in (mod_a, mod_b):
@@ -278,7 +278,7 @@ end module mod_beta
         probe = out_dir / f"probe_{idx}.cpp"
         probe.write_text(order, encoding="utf-8")
         chk = subprocess.run(
-            [gxx, "-std=c++17", "-fsyntax-only", f"-I{REPO_ROOT / 'src'}", f"-I{out_dir}", str(probe)],
+            [gxx, "-std=c++17", "-fsyntax-only", f"-I{REPO_ROOT / 'src' / 'alforce'}", f"-I{out_dir}", str(probe)],
             capture_output=True, text=True, check=False,
         )
         assert chk.returncode == 0, chk.stderr

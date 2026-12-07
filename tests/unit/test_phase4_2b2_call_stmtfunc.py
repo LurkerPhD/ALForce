@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.passes.infrastructure import FileCompileFlags, PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.passes.infrastructure import FileCompileFlags, PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 def _convert_sources(
     tmp_path: Path,

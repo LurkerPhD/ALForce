@@ -7,8 +7,8 @@ are resolved by the later semantic pass; a multi-block COMMON that is the
 last statement of unit A must not leak into unit B's body.
 """
 
-from src.lexer.lexer import tokenize
-from src.parser.parser import FortranParser
+from alforce.lexer.lexer import tokenize
+from alforce.parser.parser import FortranParser
 
 
 def _parse(src, free_format=False):
@@ -141,8 +141,8 @@ def test_a_directive_before_a_type_block_does_not_crash_the_parser():
 
 
 def _parse_guarded_unit_source(source):
-    from src.hir.source_event_builder import build_source_event_file, token_dag_from_source_file
-    from src.parser.guarded import parse_token_dag
+    from alforce.hir.source_event_builder import build_source_event_file, token_dag_from_source_file
+    from alforce.parser.guarded import parse_token_dag
 
     path = "/src/unit-contracts.F90"
     dag = token_dag_from_source_file(build_source_event_file(source, path))
@@ -150,7 +150,7 @@ def _parse_guarded_unit_source(source):
 
 
 def test_conditional_declarations_keep_each_kind_of_dimension_and_share_execution_suffix():
-    from src.parser.guarded import GuardedSyntaxChoice
+    from alforce.parser.guarded import GuardedSyntaxChoice
 
     unit, = _parse_guarded_unit_source("""subroutine f(a,b,c,d,e,n)
 integer :: n

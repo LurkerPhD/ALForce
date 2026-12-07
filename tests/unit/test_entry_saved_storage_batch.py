@@ -3,7 +3,7 @@
 import sys
 from pathlib import Path
 
-from src.pipeline import cli_main
+from alforce.pipeline import cli_main
 
 
 def test_entry_saved_local_in_multi_unit_fno_automatic_batch(tmp_path: Path) -> None:

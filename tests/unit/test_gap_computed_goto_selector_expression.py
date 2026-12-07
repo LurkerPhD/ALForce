@@ -31,8 +31,8 @@ defect rather than on a downstream symptom.
 """
 
 
-from src.lexer.lexer import FortranLexer
-from src.parser.parser import FortranParser
+from alforce.lexer.lexer import FortranLexer
+from alforce.parser.parser import FortranParser
 
 
 def _parse_body(src):

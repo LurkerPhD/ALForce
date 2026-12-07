@@ -1,7 +1,7 @@
 """Assumed-shape declarations preserve explicit lower bounds."""
 
-from src.lexer.lexer import FortranLexer
-from src.parser.parser import FortranParser
+from alforce.lexer.lexer import FortranLexer
+from alforce.parser.parser import FortranParser
 
 
 def test_dimension_attribute_accepts_explicit_lower_and_omitted_upper() -> None:

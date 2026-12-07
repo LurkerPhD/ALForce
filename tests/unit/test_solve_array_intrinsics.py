@@ -2,8 +2,8 @@
 
 import pytest
 
-from src.hir.semantic_values import ConstArrayValue, IntrinsicCategory
-from src.passes.solve_array_const import (
+from alforce.hir.semantic_values import ConstArrayValue, IntrinsicCategory
+from alforce.passes.solve_array_const import (
     MAX_CONST_ARRAY_ELEMENTS, _fold_group, _identity_for_reduction,
     apply_binary_semantic_const, apply_unary_semantic_const, coerce_const_for_decl,
     coerce_scalar_to_type, default_scalar_for_type, eval_dot_product_const,
@@ -12,7 +12,7 @@ from src.passes.solve_array_const import (
     eval_transfer_bytes_for_const, eval_transfer_const, eval_transpose_const,
     infer_const_array_element_type,
 )
-from src.passes.solve_const import (
+from alforce.passes.solve_const import (
     apply_binary_const, apply_unary_const, char_len_value, make_intrinsic_type,
 )
 
@@ -341,7 +341,7 @@ def test_constant_subscript_rejects_unregistered_selector_before_reading_values(
 
 
 def test_reshape_refuses_an_incomplete_permutation_instead_of_publishing_partial_values(monkeypatch):
-    from src.passes import solve_array_const
+    from alforce.passes import solve_array_const
 
     values = vector(1, 2, 3, 4)
     shape = vector(2, 2)
@@ -361,7 +361,7 @@ def test_transfer_rejects_absent_input_and_prevents_oversize_result():
 
 
 def test_transfer_does_not_publish_prefix_bytes_if_a_source_element_cannot_be_packed(monkeypatch):
-    from src.passes import solve_array_const
+    from alforce.passes import solve_array_const
 
     words = make_intrinsic_type(IntrinsicCategory.INTEGER, 2)
     values = vector(1, 2, 3)
@@ -385,7 +385,7 @@ def test_transfer_does_not_publish_prefix_bytes_if_a_source_element_cannot_be_pa
     ids=["ordinary-element", "zero-length-character"],
 )
 def test_transfer_refuses_the_result_when_an_element_cannot_be_decoded(monkeypatch, raw, zero_length_character):
-    from src.passes import solve_array_const
+    from alforce.passes import solve_array_const
 
     mold = (
         make_intrinsic_type(IntrinsicCategory.CHARACTER, 1, 0)

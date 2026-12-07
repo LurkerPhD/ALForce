@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.cpp_ir.emitter import CppEmitter
+from alforce.cpp_ir.emitter import CppEmitter
 from tests.unit.test_bound_pipeline_gate import _run_bound_pipeline
 
 

@@ -25,18 +25,18 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from src.hir.semantic_plans import CallPlan  # noqa: E402
-from src.hir.source_model import (  # noqa: E402
+from alforce.hir.semantic_plans import CallPlan  # noqa: E402
+from alforce.hir.source_model import (  # noqa: E402
     SOURCE_CONSTRUCT_BODY_FIELDS,
     SourceSyntaxClass,
     iter_source_nested_stmt_ids,
 )
-from src.passes.infrastructure import PassContext  # noqa: E402
-from src.passes.pipeline_def import create_full_pipeline  # noqa: E402
-from src.steps.step2_preproc import _build_preproc_file_record  # noqa: E402
-from src.steps.step3_parse import _parse_file_worker, parse_file_to_source_program  # noqa: E402
+from alforce.passes.infrastructure import PassContext  # noqa: E402
+from alforce.passes.pipeline_def import create_full_pipeline  # noqa: E402
+from alforce.steps.step2_preproc import _build_preproc_file_record  # noqa: E402
+from alforce.steps.step3_parse import _parse_file_worker, parse_file_to_source_program  # noqa: E402
 
-_SRC = Path(__file__).resolve().parents[2] / "src"
+_SRC = Path(__file__).resolve().parents[2] / "src" / "alforce"
 
 _MULTI_BODY = {
     "IfBlock": ("then_body", "else_if_blocks", "else_body"),
@@ -265,5 +265,5 @@ def test_no_pass_walker_handles_only_one_branch_of_multi_body_construct() -> Non
             fset = set(fields)
             hit = fset & (str_consts & all_multi_fields)
             if hit and hit != fset:
-                offenders.append(f"src/passes/{p.name}: handles {sorted(hit)} of {tag}, misses {sorted(fset - hit)}")
+                offenders.append(f"src/alforce/passes/{p.name}: handles {sorted(hit)} of {tag}, misses {sorted(fset - hit)}")
     assert not offenders, "\n".join(offenders)

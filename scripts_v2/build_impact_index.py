@@ -32,7 +32,9 @@ DB_PATH = ROOT / 'tests' / 'cache' / 'impact_index.sqlite'
 SCHEMA_VERSION = '2'
 
 DEFAULT_CORE_UPGRADE_FILES = {
-    'src/passes/pipeline_def.py', 'src/cpp_ir/emitter.py', 'src/runtime/common.h',
+    'src/alforce/passes/pipeline_def.py',
+    'src/alforce/cpp_ir/emitter.py',
+    'src/alforce/runtime/common.h',
 }
 DEFAULT_RUNTIME_FAMILY: dict[str, str] = {}
 
@@ -61,8 +63,8 @@ def load_impact_policy(suites: Path, *, root: Path | None = None) -> tuple[set[s
     for header, family in families.items():
         if Path(header).name != header or Path(family).name != family or not family:
             raise ValueError('runtime header and family must be plain names')
-        if not (repo / 'src' / 'runtime' / header).is_file():
-            raise FileNotFoundError(repo / 'src' / 'runtime' / header)
+        if not (repo / 'src' / 'alforce' / 'runtime' / header).is_file():
+            raise FileNotFoundError(repo / 'src' / 'alforce' / 'runtime' / header)
         if not (suites / 'families' / f'{family}.txt').is_file():
             raise FileNotFoundError(suites / 'families' / f'{family}.txt')
         runtime[header] = family
@@ -221,7 +223,7 @@ def affected_selection(base: str = 'HEAD', db_path: Path = DB_PATH,
     if any(path in core_files for path in paths):
         return _read_manifest(suites / 'core.txt'), 'core: core framework file changed'
 
-    if any(path.startswith('src/runtime/') and Path(path).name not in runtime_family
+    if any(path.startswith('src/alforce/runtime/') and Path(path).name not in runtime_family
            for path in paths):
         return _read_manifest(suites / 'core.txt'), 'core: unmapped runtime header changed'
 
@@ -244,7 +246,7 @@ def affected_selection(base: str = 'HEAD', db_path: Path = DB_PATH,
         uncertain = False
         for relpath in sorted(paths):
             path = ROOT / relpath
-            if relpath.startswith('src/runtime/'):
+            if relpath.startswith('src/alforce/runtime/'):
                 family = runtime_family.get(path.name)
                 if family is None:
                     uncertain = True
@@ -361,11 +363,14 @@ def _init_worker(src_root_str: str) -> None:
     import coverage
 
     src_root = Path(src_root_str).resolve()
+    pkg_parent = str(src_root / 'src')
+    if pkg_parent not in sys.path:
+        sys.path.insert(0, pkg_parent)
     if str(src_root) not in sys.path:
         sys.path.insert(0, str(src_root))
 
-    pipeline_mod = importlib.import_module('src.pipeline')
-    step3_mod = importlib.import_module('src.steps.step3_parse')
+    pipeline_mod = importlib.import_module('alforce.pipeline')
+    step3_mod = importlib.import_module('alforce.steps.step3_parse')
     for _, mod_name in pipeline_mod.STEPS:
         importlib.import_module(mod_name)
 
@@ -379,8 +384,8 @@ def _init_worker(src_root_str: str) -> None:
         if isinstance(cmd, (list, tuple)) and len(cmd) >= 2 and str(cmd[1]).endswith('.py'):
             script_path = Path(cmd[1]).resolve()
             parts = script_path.parts
-            if 'src' in parts and 'steps' in parts:
-                idx = parts.index('src')
+            if 'alforce' in parts and 'steps' in parts:
+                idx = parts.index('alforce')
                 mod = importlib.import_module('.'.join(parts[idx:])[:-3])
                 old_argv = sys.argv
                 sys.argv = [str(script_path), *[str(x) for x in cmd[2:]]]
@@ -395,7 +400,7 @@ def _init_worker(src_root_str: str) -> None:
         return orig_sub_run(cmd, *args, **kwargs)
 
     pipeline_mod.subprocess.run = inproc_step_run
-    cov = coverage.Coverage(branch=False, source=[str(src_root / 'src')], data_file=None)
+    cov = coverage.Coverage(branch=False, source=[str(src_root / 'src' / 'alforce')], data_file=None)
     _WORKER_STATE.clear()
     _WORKER_STATE.update({
         'src_root': src_root,
@@ -445,7 +450,7 @@ def _measure_case(payload: tuple[str, list[str]]) -> tuple:
         functions: set[tuple[str, str]] = set()
         for filename in data.measured_files():
             resolved = Path(filename).resolve()
-            if not resolved.is_relative_to(src_root / 'src') or not resolved.is_file():
+            if not resolved.is_relative_to(src_root / 'src' / 'alforce') or not resolved.is_file():
                 continue
             lines = set(data.lines(filename) or ())
             if not lines:

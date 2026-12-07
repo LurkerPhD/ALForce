@@ -95,7 +95,7 @@ def test_read_star_actually_reads_stdin(tmp_path):
     out, cpp = _convert(tmp_path)
     gen = tmp_path / "gen"
     r = _run(["g++", "-std=c++17", "-O1", "-I", str(out),
-              "-I", str(ROOT / "src"), str(cpp), "-o", str(gen), "-lpthread"])
+              "-I", str(ROOT / "src" / "alforce"), str(cpp), "-o", str(gen), "-lpthread"])
     assert r.returncode == 0, r.stderr[:1500]
     got = _run([str(gen)], input=STDIN)
     assert got.returncode == 0, got.stderr[:400]

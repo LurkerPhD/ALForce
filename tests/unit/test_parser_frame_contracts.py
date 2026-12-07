@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import pytest
 
-from src.parser.production_machine import (
+from alforce.parser.production_machine import (
     ActivationAnchor,
     CallSiteID,
     ExpressionFrame,
@@ -23,7 +23,7 @@ from src.parser.production_machine import (
     TypeSpecFrame,
     TypeSpecPhase,
 )
-from src.parser.production_values import SyntaxScalar
+from alforce.parser.production_values import SyntaxScalar
 
 
 _FRAME_SPECS = {

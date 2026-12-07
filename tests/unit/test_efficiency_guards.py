@@ -19,14 +19,14 @@ from __future__ import annotations
 import ast
 import pathlib
 
-from src.hir.guards import GuardArena
-from src.hir.semantic_builder import SemanticBuilder
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.hir.guards import GuardArena
+from alforce.hir.semantic_builder import SemanticBuilder
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-_BOUND_LOWERING_FILES = sorted((ROOT / "src" / "lowering").glob("bound_*.py")) + [
-    ROOT / "src" / "passes" / "bound_lowering.py",
+_BOUND_LOWERING_FILES = sorted((ROOT / "src" / "alforce" / "lowering").glob("bound_*.py")) + [
+    ROOT / "src" / "alforce" / "passes" / "bound_lowering.py",
 ]
 
 

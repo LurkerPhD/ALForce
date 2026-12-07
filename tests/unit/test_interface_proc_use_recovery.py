@@ -24,8 +24,8 @@ here — the file this repository ships is not what the test is about.
 
 import pytest
 
-from src.parser.parser import FortranParser
-from src.lexer.lexer import tokenize
+from alforce.parser.parser import FortranParser
+from alforce.lexer.lexer import tokenize
 
 # The corpus's own shape, cut down to what the defect needs.  `USE
 # BANDIT_MODULE` sits between two `ONLY` uses, exactly as at

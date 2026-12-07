@@ -6,11 +6,11 @@ import sys
 
 import pytest
 
-from src.ast_nodes import ast_node_to_dict
-from src.hir.source_event_builder import source_token_dag_from_data
-from src.parser.guarded import parse_token_dag
-from src.pipeline_utils import PipelineError, pop_live_parse, read_json, write_json
-from src.steps import step2_preproc, step3_parse
+from alforce.ast_nodes import ast_node_to_dict
+from alforce.hir.source_event_builder import source_token_dag_from_data
+from alforce.parser.guarded import parse_token_dag
+from alforce.pipeline_utils import PipelineError, pop_live_parse, read_json, write_json
+from alforce.steps import step2_preproc, step3_parse
 
 
 def test_parse_worker_requires_the_preprocessor_source_model():

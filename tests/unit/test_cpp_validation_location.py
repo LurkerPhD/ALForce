@@ -27,13 +27,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from src.cpp_ir.cpp_types import CppFundamentalType  # noqa: E402
-from src.cpp_ir.nodes import (  # noqa: E402
+from alforce.cpp_ir.cpp_types import CppFundamentalType  # noqa: E402
+from alforce.cpp_ir.nodes import (  # noqa: E402
     CppCompound, CppExternBlock, CppFunction, CppGoto, CppIf, CppLabel,
     CppTranslationUnit, CppVarDecl,
 )
-from src.cpp_ir.validation import validate_translation_unit  # noqa: E402
-from src.diagnostics import SourceLocation  # noqa: E402
+from alforce.cpp_ir.validation import validate_translation_unit  # noqa: E402
+from alforce.diagnostics import SourceLocation  # noqa: E402
 
 SRC = "mis/alg.f"
 
@@ -148,7 +148,7 @@ def test_none_return_type_names_the_file():
 
 
 def test_none_param_type_names_the_file():
-    from src.cpp_ir.nodes import CppParam
+    from alforce.cpp_ir.nodes import CppParam
     f = CppFunction(name="h_", return_type=CppFundamentalType("void", 0),
                     params=[CppParam(name="p", type=None)], body=[])
     d = _one(validate_translation_unit(_tu(f)))

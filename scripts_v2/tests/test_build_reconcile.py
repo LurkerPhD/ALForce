@@ -249,7 +249,7 @@ def test_rt_h_stale_purges_once_not_forever(tmp_path, monkeypatch):
     from edd import config as cfg_mod
 
     root = tmp_path / 'proj'
-    rt = root / 'src' / 'runtime'
+    rt = root / 'src' / 'alforce' / 'runtime'
     rt.mkdir(parents=True)
     (rt / 'common.h').write_text('x')
     (rt / 'common.h').touch()  # now — newer than the candidates below

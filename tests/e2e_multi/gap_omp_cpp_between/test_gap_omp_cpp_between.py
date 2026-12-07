@@ -84,11 +84,11 @@ def test_a_cpp_directive_between_the_directive_and_its_loop(tmp_path):
     # ...and the whole thing must compile with the flag, which is the defect
     # as the compiler saw it.
     cc = _run(["g++", "-std=c++17", "-fopenmp", "-fsyntax-only",
-               "-I", str(out), "-I", str(ROOT / "src"), str(cpp[0])])
+               "-I", str(out), "-I", str(ROOT / "src" / "alforce"), str(cpp[0])])
     assert cc.returncode == 0, cc.stderr[-1500:]
 
     # And without it, which is what makes the pragma harmless when the corpus
     # needs no OpenMP at all.
     cc = _run(["g++", "-std=c++17", "-fsyntax-only",
-               "-I", str(out), "-I", str(ROOT / "src"), str(cpp[0])])
+               "-I", str(out), "-I", str(ROOT / "src" / "alforce"), str(cpp[0])])
     assert cc.returncode == 0, cc.stderr[-1500:]

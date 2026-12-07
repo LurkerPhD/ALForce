@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 import pytest
 
-from src.cpp_ir.nodes import (
+from alforce.cpp_ir.nodes import (
     CppStatement, CppCompound, CppVarDecl, CppExprStmt, CppReturn,
     CppWhile, CppFor, CppIf, CppGoto, CppContinue, CppBreak, CppLabel,
     CppSwitch, CppCase, CppGlobalVar, CppCommonBlock, CppCommonMember,
@@ -24,8 +24,8 @@ from src.cpp_ir.nodes import (
     CppForallIndex, CppStructDef, CppStructMember, CppTranslationUnit,
     CppExternBlock, CppFunction, CppParam,
 )
-from src.cpp_ir.expressions import CppLiteral, CppVariableRef
-from src.cpp_ir.cpp_types import CppFundamentalType
+from alforce.cpp_ir.expressions import CppLiteral, CppVariableRef
+from alforce.cpp_ir.cpp_types import CppFundamentalType
 
 
 # ── Legacy field auto-conversion ─────────────────────────────────
@@ -233,7 +233,7 @@ class TestSerialization:
 
 class TestNonStatementNodes:
     def test_global_var_to_dict_via_helper(self):
-        from src.cpp_ir.nodes import _dataclass_to_dict
+        from alforce.cpp_ir.nodes import _dataclass_to_dict
         d = _dataclass_to_dict(CppGlobalVar(name="g", is_extern=True))
         assert d["__type__"] == "CppGlobalVar"
         assert d["name"] == "g"

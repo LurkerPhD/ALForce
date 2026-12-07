@@ -47,7 +47,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-ARRAY_H = ROOT / "src" / "runtime" / "array_v2.h"
+ARRAY_H = ROOT / "src" / "alforce" / "runtime" / "array_v2.h"
 
 
 def _run(cmd, **kw):
@@ -295,7 +295,7 @@ def test_zero_fillable_element_types_are_a_guarded_partition():
     """
     import inspect
 
-    from src.cpp_ir import cpp_types as ct
+    from alforce.cpp_ir import cpp_types as ct
 
     subclasses = {
         name: obj for name, obj in vars(ct).items()

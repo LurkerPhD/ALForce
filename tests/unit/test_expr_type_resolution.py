@@ -7,8 +7,8 @@ documented exemptions (intrinsic calls, empty array constructors).
 """
 
 
-from src.hir.semantic_values import DefaultKind, ExplicitKind, IntegerLiteral, IntrinsicCategory
-from src.passes.solve_const import make_intrinsic_type, promote_numeric
+from alforce.hir.semantic_values import DefaultKind, ExplicitKind, IntegerLiteral, IntrinsicCategory
+from alforce.passes.solve_const import make_intrinsic_type, promote_numeric
 from tests.unit.deck_path import deck_path
 
 
@@ -80,8 +80,8 @@ class TestEndToEndFill:
         from pathlib import Path
         import sys
         sys.path.insert(0, ".")
-        from src.passes.infrastructure import PassContext
-        from src.passes.pipeline_def import create_full_pipeline
+        from alforce.passes.infrastructure import PassContext
+        from alforce.passes.pipeline_def import create_full_pipeline
         from tests.unit._helpers import parse_file_entry
         p = Path(path)
         parsed = parse_file_entry(
@@ -130,9 +130,9 @@ class TestEndToEndFill:
         assert len(expr_facts) >= 5
 
     def test_external_function_call_implicit_type(self):
-        from src.hir.semantic_plans import CallPlan, StatementFunctionPlan
-        from src.passes.infrastructure import PassContext
-        from src.passes.pipeline_def import create_full_pipeline
+        from alforce.hir.semantic_plans import CallPlan, StatementFunctionPlan
+        from alforce.passes.infrastructure import PassContext
+        from alforce.passes.pipeline_def import create_full_pipeline
         from tests.unit._helpers import parse_file_entry
         src = deck_path("call_grids3_para.f")
         parsed = parse_file_entry(
@@ -201,10 +201,10 @@ class TestEndToEndFill:
         2.0.  Assert the FUNCTION unit's return type resolves to the RESULT
         variable's implicit type.
         """
-        from src.hir.semantic_plans import ProcedurePlan, ResultKind, ResultProtocol
-        from src.hir.semantic_values import ExplicitKind, IntegerLiteral, IntrinsicCategory
-        from src.passes.infrastructure import PassContext
-        from src.passes.pipeline_def import create_full_pipeline
+        from alforce.hir.semantic_plans import ProcedurePlan, ResultKind, ResultProtocol
+        from alforce.hir.semantic_values import ExplicitKind, IntegerLiteral, IntrinsicCategory
+        from alforce.passes.infrastructure import PassContext
+        from alforce.passes.pipeline_def import create_full_pipeline
         from tests.unit._helpers import parse_file_entry
         path = tmp_path / "imp.f"
         path.write_text("      FUNCTION IG() RESULT(RES)\n      RES = 2.5\n      END\n")

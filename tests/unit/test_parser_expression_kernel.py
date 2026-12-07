@@ -2,7 +2,7 @@
 
 import pytest
 
-from src.ast_nodes import (
+from alforce.ast_nodes import (
     ASTNode,
     Allocate,
     Assignment,
@@ -18,22 +18,22 @@ from src.ast_nodes import (
     SubstringRef,
     UnaryOp,
 )
-from src.hir.guards import GuardArena
-from src.hir.semantic_values import SourceID
-from src.hir.source_model import GuardDomainSnapshot, SourceChoice, SourceTokenDAG, SourceToken
-from src.hir.source_event_builder import build_source_event_bundle, token_dag_from_source_bundle
-from src.lexer.lexer import FortranLexer, Token, TokenKind
-from src.parser.expression_kernel import ExpressionKernel
-from src.parser._expr_mixin import _ExprHost, _ExprMixin
-from src.parser.parser import FortranParser
-from src.parser.guarded import parse_token_dag
-from src.steps.step3_parse import parse_file
-from src.parser.production_cursor import (
+from alforce.hir.guards import GuardArena
+from alforce.hir.semantic_values import SourceID
+from alforce.hir.source_model import GuardDomainSnapshot, SourceChoice, SourceTokenDAG, SourceToken
+from alforce.hir.source_event_builder import build_source_event_bundle, token_dag_from_source_bundle
+from alforce.lexer.lexer import FortranLexer, Token, TokenKind
+from alforce.parser.expression_kernel import ExpressionKernel
+from alforce.parser._expr_mixin import _ExprHost, _ExprMixin
+from alforce.parser.parser import FortranParser
+from alforce.parser.guarded import parse_token_dag
+from alforce.steps.step3_parse import parse_file
+from alforce.parser.production_cursor import (
     AstOnlyTokenInput, BranchCursor, CanonicalSourceInput,
     CanonicalLexicalToken, CanonicalTokenAlternative, CanonicalTokenChoice,
     ProductionCursor, ReadToken,
 )
-from src.parser.production_values import (
+from alforce.parser.production_values import (
     ExpressionProductionResult,
     NativeSyntaxProgram,
     NamedKindSuffix,
@@ -51,8 +51,8 @@ from src.parser.production_values import (
     SyntaxTokenValue,
     syntax_field,
 )
-from src.parser.source_cursor_adapter import build_canonical_source_input
-from src.parser.production_machine import (
+from alforce.parser.source_cursor_adapter import build_canonical_source_input
+from alforce.parser.production_machine import (
     ActivationAnchor,
     FrameTable,
     MachineScopeRef,
@@ -862,7 +862,7 @@ def test_expression_list_projection_failure_does_not_publish_cursor_or_outputs()
 
 
 def test_call_component_designator_uses_expression_list_kernel() -> None:
-    from src.parser.expression_kernel import ExpressionKernel
+    from alforce.parser.expression_kernel import ExpressionKernel
 
     source_path = "expression-list-call.f90"
     parser = FortranParser(
@@ -878,7 +878,7 @@ def test_call_component_designator_uses_expression_list_kernel() -> None:
 
 
 def test_indexed_assignment_target_uses_expression_list_kernel() -> None:
-    from src.parser.expression_kernel import ExpressionKernel
+    from alforce.parser.expression_kernel import ExpressionKernel
 
     source_path = "expression-list-indexed-target.f90"
     parser = FortranParser(

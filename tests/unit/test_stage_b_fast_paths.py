@@ -6,12 +6,12 @@ from pathlib import Path
 
 import pytest
 
-from src.hir.bound_program import BoundProgram
-from src.hir.guards import GuardArena
-from src.hir.semantic_builder import source_field
-from src.passes.bound_validation import BoundValidationError, validate_bound_program
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.hir.bound_program import BoundProgram
+from alforce.hir.guards import GuardArena
+from alforce.hir.semantic_builder import source_field
+from alforce.passes.bound_validation import BoundValidationError, validate_bound_program
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 def _run_to_bound(tmp_path: Path, name: str, source: str) -> tuple[BoundProgram, str]:
     f = tmp_path / name
@@ -105,7 +105,7 @@ def test_comment_coalescing_preserves_omp_sentinels_and_ifdef_branches(tmp_path:
 
 def test_batched_fixed_form_preserves_continuations_ifdef_and_dir_free(tmp_path: Path) -> None:
     """Batched fixed-form normalization handles continuations, #ifdef directives, and !DIR$ FREE."""
-    from src.hir.source_event_builder import build_source_event_bundle, token_dag_from_source_bundle
+    from alforce.hir.source_event_builder import build_source_event_bundle, token_dag_from_source_bundle
 
     src = (
         "      PROGRAM P\n"

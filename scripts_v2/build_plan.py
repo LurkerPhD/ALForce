@@ -21,8 +21,8 @@ from typing import Any
 
 from pathlib import Path
 
-from src.compile_commands import FileCompileFlags, parse_compile_commands
-from src.output_layout import final_dirs, roots_from_compile_commands
+from alforce.compile_commands import FileCompileFlags, parse_compile_commands
+from alforce.output_layout import final_dirs, roots_from_compile_commands
 from alcorpora.private_protocol import TREE, Protocol
 
 #: The instances the flow keeps under one corpus root.  `origin_<mode>` is

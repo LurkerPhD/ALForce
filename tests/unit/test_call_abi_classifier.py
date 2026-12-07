@@ -11,10 +11,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.hir.semantic_plans import ArgumentPlan, CallPlan, PassingKind
-from src.hir.semantic_values import IntrinsicCategory, IntrinsicTypeExpr
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.hir.semantic_plans import ArgumentPlan, CallPlan, PassingKind
+from alforce.hir.semantic_values import IntrinsicCategory, IntrinsicTypeExpr
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 def _compile_call_case(tmp_path: Path, actual_expr: str) -> tuple[ArgumentPlan, str]:
     src = tmp_path / "call_case.f90"

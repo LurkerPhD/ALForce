@@ -46,7 +46,7 @@ def test_lowering_performs_no_subscript_arithmetic():
     病根：``wrt_bug`` / ``elmtyp`` / ``kp[0]`` 三处都是**复用既有路径**、
     计数没变，而它们照样发 ``[]``。
     """
-    src = ROOT / "src"
+    src = ROOT / "src" / "alforce"
     found = []
     for p in src.rglob("*.py"):
         text = p.read_text(errors="ignore")
@@ -67,7 +67,7 @@ def test_no_flat_elem_form_in_lowering():
     ``, ``elem_form=FLAT`` 的**渲染**仍然存在（运行库的切片继承它），
     这里钉的是 lowering 不得**生产**它。
     """
-    src = ROOT / "src" / "lowering"
+    src = ROOT / "src" / "alforce" / "lowering"
     hits = []
     for p in src.rglob("*.py"):
         for i, ln in enumerate(p.read_text(errors="ignore").splitlines(), 1):
@@ -98,7 +98,7 @@ def test_runtime_containers_expose_no_subscript_operator():
     反例（正例的反面）：一条都不许有。这条与生成码文本那半边互补 ——
     那边管**生成码**里不出现 ``[]``，这条管**接口**上不给退路。
     """
-    runtime = ROOT / "src" / "runtime"
+    runtime = ROOT / "src" / "alforce" / "runtime"
     hits = []
     for p in sorted(runtime.glob("*.h")):
         for i, ln in enumerate(p.read_text(errors="ignore").splitlines(), 1):
@@ -131,7 +131,7 @@ def test_lowering_has_no_flat_fold_left():
     ``elmtyp`` / ``kp[0]`` 三处都是复用既有路径、计数没变，计数守卫对它们
     **零信息量**。
     """
-    src = ROOT / "src"
+    src = ROOT / "src" / "alforce"
     leftovers = []
     for p in src.rglob("*.py"):
         t = p.read_text(errors="ignore")

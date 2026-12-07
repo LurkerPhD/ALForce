@@ -1,7 +1,7 @@
 """Test: PassResult diagnostics wiring and PassPipeline aggregation."""
 import pathlib
-from src.passes.infrastructure import PassContext, PassPipeline, Pass, PassResult
-from src.diagnostics import DiagnosticCollector, DiagnosticSeverity
+from alforce.passes.infrastructure import PassContext, PassPipeline, Pass, PassResult
+from alforce.diagnostics import DiagnosticCollector, DiagnosticSeverity
 
 
 def _count(dc, sev):
@@ -90,7 +90,7 @@ def test_only_ast_to_hir_reads_input_data():
     (the AST→HIR bridge).  This test greps all pass source files for
     input_data access patterns and reports any violation.
     """
-    passes_dir = pathlib.Path(__file__).resolve().parents[2] / "src" / "passes"
+    passes_dir = pathlib.Path(__file__).resolve().parents[2] / "src" / "alforce" / "passes"
     violations = []
     for fpath in sorted(passes_dir.glob("*.py")):
         fname = fpath.name
@@ -107,7 +107,7 @@ def test_only_ast_to_hir_reads_input_data():
 
 def test_pipeline_def_has_purge_enabled():
     """Guard: create_full_pipeline must enable AST purge."""
-    from src.passes.pipeline_def import create_full_pipeline
+    from alforce.passes.pipeline_def import create_full_pipeline
     pipeline = create_full_pipeline()
     assert pipeline.purge_ast_after_n_passes == 8, (
         "AST purge must be enabled (purge_ast_after_n_passes=8)"
@@ -180,8 +180,8 @@ def test_pipeline_runs_emit_deterministic_cppir(tmp_path):
     Exercise the current production path instead and compare both non-empty
     CppIR and emitted C++ across runs on the module-shared pass instances.
     """
-    from src.passes.pipeline_def import create_full_pipeline
-    from src.passes.infrastructure import PassContext
+    from alforce.passes.pipeline_def import create_full_pipeline
+    from alforce.passes.infrastructure import PassContext
     from tests.unit._helpers import parse_file_entry
     source = tmp_path / "repeat.f90"
     source.write_text(
@@ -220,9 +220,9 @@ def test_pipeline_runs_emit_deterministic_cppir(tmp_path):
 def test_emit_uses_legacy_file_ids_only_for_paths_without_an_explicit_mapping():
     from types import SimpleNamespace
 
-    from src.compile_commands import FileCompileFlags
-    from src.cpp_ir.nodes import CppTranslationUnit
-    from src.passes.emit_pass import EmitPass
+    from alforce.compile_commands import FileCompileFlags
+    from alforce.cpp_ir.nodes import CppTranslationUnit
+    from alforce.passes.emit_pass import EmitPass
 
     ctx = PassContext(
         file_flags={

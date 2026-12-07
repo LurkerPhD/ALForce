@@ -59,7 +59,7 @@ add_custom_command(
     # printed RESULT=1.  Do not drop this flag; an optimization-level change
     # here silently disarms the guard.
     COMMAND ${CMAKE_CXX_COMPILER} -std=c++17 -O2 -g ${_F2C_CXX_FLAGS_LIST}
-            -I"${GEN_DIR}" -I"${F2C_PROJ_ROOT}/src"
+            -I"${GEN_DIR}" -I"${F2C_PROJ_ROOT}/src/alforce"
             "${GEN_DIR}/main.cpp" "${GEN_DIR}/sorter.cpp"
             -o "${GEN_DIR}/f2c_gap_arith_if_overflow_cross_tu_cpp" -lm
     DEPENDS "${GEN_DIR}/main.cpp" "${GEN_DIR}/sorter.cpp" ${F2C_RUNTIME_HDRS}

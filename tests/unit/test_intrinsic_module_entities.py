@@ -5,15 +5,15 @@ from __future__ import annotations
 from pathlib import Path
 import pytest
 
-from src.hir.associations import build_intrinsic_module_specs
-from src.intrinsics import (
+from alforce.hir.associations import build_intrinsic_module_specs
+from alforce.intrinsics import (
     intrinsic_module_constant_value,
     intrinsic_module_entity,
     intrinsic_module_kind,
     intrinsic_module_kind_array,
 )
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 def _run_code(tmp_path: Path, code: str) -> tuple[PassContext, object]:
     src = tmp_path / "intr_mod.f90"

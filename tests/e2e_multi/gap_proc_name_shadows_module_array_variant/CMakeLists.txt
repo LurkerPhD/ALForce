@@ -51,7 +51,7 @@ add_executable(f2c_gap_proc_name_shadows_module_array_variant_cpp ${GENERATED_CP
 set_target_properties(f2c_gap_proc_name_shadows_module_array_variant_cpp PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}")
 target_include_directories(f2c_gap_proc_name_shadows_module_array_variant_cpp PRIVATE
-    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src")
+    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src/alforce")
 target_link_libraries(f2c_gap_proc_name_shadows_module_array_variant_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
 
 add_dependencies(all_fortran f2c_gap_proc_name_shadows_module_array_variant_${FC_COMPILER})

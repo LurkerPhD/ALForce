@@ -5,21 +5,21 @@ from textwrap import dedent
 
 import pytest
 
-from src.hir.guards import GuardArena
-from src.hir.semantic_builder import SemanticBuilder
-from src.hir.semantic_values import (
+from alforce.hir.guards import GuardArena
+from alforce.hir.semantic_builder import SemanticBuilder
+from alforce.hir.semantic_values import (
     CompilationID, ConstArrayValue, ExpansionID, FileCompileOptions, FileID,
     IntrinsicCategory, NodeID, OriginID, ScopeID, ScopeKind, SourceSpan, StorageKind,
 )
-from src.hir.source_model import SourceNode, SourceNodeKind
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
-from src.passes.solve_array_const import (
+from alforce.hir.source_model import SourceNode, SourceNodeKind
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
+from alforce.passes.solve_array_const import (
     MAX_CONST_ARRAY_ELEMENTS, eval_const_array_subscript, eval_cshift_const,
     eval_eoshift_const, eval_merge_const, eval_pack_const, eval_reshape_const,
     eval_spread_const, eval_transfer_bytes_for_const, eval_transfer_const, eval_unpack_const,
 )
-from src.passes.solve_const import (
+from alforce.passes.solve_const import (
     GuardConstEvaluator, apply_binary_const, apply_unary_const, make_intrinsic_type,
 )
 from tests.unit._helpers import parse_file_entry
@@ -578,7 +578,7 @@ def test_constant_type_inquiries_do_not_evaluate_intrinsics_with_runtime_argumen
 
 
 def test_constant_evaluation_keeps_values_in_their_preprocessor_domains(tmp_path):
-    from src.hir.guards import Proof
+    from alforce.hir.guards import Proof
 
     ctx, result = _solve_parameter_declarations(tmp_path, """
         #ifdef WIDE
@@ -726,8 +726,8 @@ def test_nested_scope_uses_host_derived_constants_for_members_and_storage_inquir
     ("integer", None, None), ("unknown", "value", None),
 ])
 def test_literal_decoder_preserves_payload_and_distinguishes_invalid_literals(tag, payload, expected):
-    from src.hir.source_model import SourceField, SourceFieldName, SourceScalarValue
-    from src.passes.solve_const import eval_literal_value
+    from alforce.hir.source_model import SourceField, SourceFieldName, SourceScalarValue
+    from alforce.passes.solve_const import eval_literal_value
 
     origin = OriginID(FileID(("literal.f90",)), SourceSpan(1, 1, 1, 10), ExpansionID(None, (), 0))
     node = SourceNode(
@@ -805,7 +805,7 @@ def test_semantic_solve_diagnoses_wrong_intrinsic_argument_types_and_ranks(tmp_p
     ("shape(matrix)", 2),
 ])
 def test_semantic_solve_derives_reshape_rank_without_requiring_extent_values(tmp_path, shape_expr, expected_rank):
-    from src.hir.semantic_plans import IntrinsicCallPlan, ShapeSpec
+    from alforce.hir.semantic_plans import IntrinsicCallPlan, ShapeSpec
 
     ctx, result = _solve_parameter_declarations(tmp_path, f"""
         integer :: n, m, out_shape(-1:0), head(2)
@@ -827,7 +827,7 @@ def test_semantic_solve_derives_reshape_rank_without_requiring_extent_values(tmp
 
 
 def test_semantic_solve_records_ranks_of_shifts_spread_and_keyword_reductions(tmp_path):
-    from src.hir.semantic_plans import IntrinsicCallPlan, NoShape, ShapeSpec
+    from alforce.hir.semantic_plans import IntrinsicCallPlan, NoShape, ShapeSpec
 
     ctx, result = _solve_parameter_declarations(tmp_path, """
         integer(kind=8) :: values(2,3), vector(6)
@@ -894,7 +894,7 @@ def test_semantic_solve_reports_rank_limits_before_sealing(tmp_path, declaration
     ("logical", ("LOGICAL", 0, "")),
 ])
 def test_interface_type_spelling_recovers_base_and_kind(specification, expected):
-    from src.passes.semantic_solve import _split_iface_ret_spec
+    from alforce.passes.semantic_solve import _split_iface_ret_spec
 
     assert _split_iface_ret_spec(specification) == expected
 
@@ -912,7 +912,7 @@ def test_semantic_solve_distinguishes_missing_from_unsupported_type_selectors(tm
 
 
 def test_semantic_solve_keeps_character_length_protocols_distinct_in_procedure_scope(tmp_path):
-    from src.hir.semantic_values import (
+    from alforce.hir.semantic_values import (
         AssumedCharacterLength, DeferredCharacterLength, ExplicitCharacterLength, SpecificationCharacterLength,
     )
 
@@ -1012,7 +1012,7 @@ def test_len_folds_a_computed_string_when_length_depends_on_constant_values(tmp_
 
 
 def _solve_data_writes(tmp_path, declarations):
-    from src.hir.semantic_plans import StorageActionKind
+    from alforce.hir.semantic_plans import StorageActionKind
 
     ctx, result = _solve_parameter_declarations(tmp_path, declarations)
     assert result.ok, [(error.code, error.message) for error in result.diagnostics.errors()]
@@ -1030,7 +1030,7 @@ def _solve_data_writes(tmp_path, declarations):
 
 
 def test_data_sections_initialize_in_source_order_and_column_major_order(tmp_path):
-    from src.hir.semantic_plans import DataSubscriptStep, DataWriteKind
+    from alforce.hir.semantic_plans import DataSubscriptStep, DataWriteKind
 
     _, writes = _solve_data_writes(tmp_path, """
         integer :: a(0:5), b(0:2,-1:1)
@@ -1049,7 +1049,7 @@ def test_data_sections_initialize_in_source_order_and_column_major_order(tmp_pat
 
 
 def test_data_implied_do_substitutes_nested_loop_variables_and_named_repeat_counts(tmp_path):
-    from src.hir.semantic_plans import DataSubscriptStep
+    from alforce.hir.semantic_plans import DataSubscriptStep
 
     _, writes = _solve_data_writes(tmp_path, """
         integer :: a(0:7), b(0:2,-1:1), c(-4:0), i, j
@@ -1072,7 +1072,7 @@ def test_data_implied_do_substitutes_nested_loop_variables_and_named_repeat_coun
 
 
 def test_data_substrings_keep_element_subscript_and_character_bounds_separate(tmp_path):
-    from src.hir.semantic_plans import DataSubscriptStep, DataSubstringStep
+    from alforce.hir.semantic_plans import DataSubscriptStep, DataSubstringStep
 
     _, writes = _solve_data_writes(tmp_path, """
         character(len=6) :: text, labels(0:1)
@@ -1089,7 +1089,7 @@ def test_data_substrings_keep_element_subscript_and_character_bounds_separate(tm
 
 
 def test_data_derived_constructor_and_component_designators_target_the_same_components(tmp_path):
-    from src.hir.semantic_plans import DataComponentStep, DataSubscriptStep
+    from alforce.hir.semantic_plans import DataComponentStep, DataSubscriptStep
 
     program, writes = _solve_data_writes(tmp_path, """
         type cell
@@ -1117,7 +1117,7 @@ def test_data_derived_constructor_and_component_designators_target_the_same_comp
 
 
 def test_data_pointer_initialization_uses_distinct_null_and_target_actions(tmp_path):
-    from src.hir.semantic_plans import DataWriteKind
+    from alforce.hir.semantic_plans import DataWriteKind
 
     program, writes = _solve_data_writes(tmp_path, """
         integer, target, save :: element
@@ -1145,7 +1145,7 @@ def test_bad_data_initialization_is_diagnosed_before_sealing(tmp_path, declarati
 
 
 def test_data_lowering_reaches_inherited_component_through_parent_storage(tmp_path):
-    from src.lowering.bound_stmt import lower_scope_data_initializations
+    from alforce.lowering.bound_stmt import lower_scope_data_initializations
 
     program, writes = _solve_data_writes(tmp_path, """
         type base
@@ -1172,7 +1172,7 @@ def test_data_lowering_reaches_inherited_component_through_parent_storage(tmp_pa
 
 
 def test_data_lowering_wraps_pointer_associations_in_a_static_initializer(tmp_path):
-    from src.lowering.bound_stmt import lower_scope_data_initializations
+    from alforce.lowering.bound_stmt import lower_scope_data_initializations
 
     program, writes = _solve_data_writes(tmp_path, """
         character(len=5), target, save :: text
@@ -1200,10 +1200,10 @@ def test_data_lowering_wraps_pointer_associations_in_a_static_initializer(tmp_pa
 
 
 def test_data_initializer_keeps_alternative_constant_values_under_disjoint_guards(tmp_path):
-    from src.cpp_ir.nodes import CppPreprocessorChoice
-    from src.hir.guards import Proof
-    from src.hir.semantic_plans import StorageActionKind
-    from src.lowering.bound_stmt import lower_scope_data_initializations
+    from alforce.cpp_ir.nodes import CppPreprocessorChoice
+    from alforce.hir.guards import Proof
+    from alforce.hir.semantic_plans import StorageActionKind
+    from alforce.lowering.bound_stmt import lower_scope_data_initializations
 
     ctx, result = _solve_parameter_declarations(tmp_path, """
 #ifdef WIDE
@@ -1238,7 +1238,7 @@ def test_data_initializer_keeps_alternative_constant_values_under_disjoint_guard
 
 
 def test_storage_layout_accounts_for_padding_descriptors_and_entity_extent(tmp_path):
-    from src.hir.semantic_plans import StaticByteExtent
+    from alforce.hir.semantic_plans import StaticByteExtent
 
     ctx, result = _solve_parameter_declarations(tmp_path, """
         type record
@@ -1273,7 +1273,7 @@ def test_storage_layout_accounts_for_padding_descriptors_and_entity_extent(tmp_p
 
 
 def test_storage_layout_preserves_runtime_extents_for_automatic_arrays_and_dummies(tmp_path):
-    from src.hir.semantic_plans import DynamicByteExtent, StaticByteExtent
+    from alforce.hir.semantic_plans import DynamicByteExtent, StaticByteExtent
 
     ctx, result = _solve_parameter_declarations(tmp_path, """
         contains
@@ -1302,7 +1302,7 @@ def test_storage_layout_preserves_runtime_extents_for_automatic_arrays_and_dummi
 
 
 def test_equivalence_anchors_arrays_and_substrings_and_offsets_data_writes(tmp_path):
-    from src.hir.semantic_plans import StaticByteExtent
+    from alforce.hir.semantic_plans import StaticByteExtent
 
     ctx, result = _solve_parameter_declarations(tmp_path, """
         integer, parameter :: j = 3

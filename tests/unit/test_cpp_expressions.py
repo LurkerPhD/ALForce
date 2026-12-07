@@ -7,7 +7,7 @@ output.  Also tests the ``f2c_arg()`` width-widening logic in CppF2CArg.
 
 import pytest
 
-from src.cpp_ir.expressions import (
+from alforce.cpp_ir.expressions import (
     CppExpression, CppLiteral, CppVariableRef, CppVoidPtrRef, CppPtrDeref,
     CppF2CArg, CppBinaryOp, CppUnaryOp, CppFunctionCall, CppF2CAbiCall,
     CppArrayRef, CppStringLiteral, CppMemberAccess,
@@ -182,13 +182,13 @@ class TestArrayRef:
 
     def test_op_call_form_is_fortran_style(self):
         """The declared type says "operator() exists" → ``a(i, j)``."""
-        from src.cpp_ir.expressions import OP_CALL
+        from alforce.cpp_ir.expressions import OP_CALL
         e = CppArrayRef(name="a", indices=[CppLiteral(value="i"), CppLiteral(value="j")],
                         elem_form=OP_CALL)
         assert e.render() == "a(i, j)"
 
     def test_op_call_single_index(self):
-        from src.cpp_ir.expressions import OP_CALL
+        from alforce.cpp_ir.expressions import OP_CALL
         e = CppArrayRef(name="a", indices=[CppLiteral(value="i")], elem_form=OP_CALL)
         assert e.render() == "a(i)"
 

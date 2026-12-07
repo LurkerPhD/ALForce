@@ -57,7 +57,7 @@ end module iface_alloc_mod
     cpp_file = tmp_path / "iface_alloc.cpp"
     cpp_file.write_text(cpp_text, encoding="utf-8")
     check = subprocess.run(
-        [gxx, "-std=c++17", "-fsyntax-only", f"-I{REPO_ROOT / 'src'}", f"-I{tmp_path}", str(cpp_file)],
+        [gxx, "-std=c++17", "-fsyntax-only", f"-I{REPO_ROOT / 'src' / 'alforce'}", f"-I{tmp_path}", str(cpp_file)],
         capture_output=True,
         text=True,
         check=False,

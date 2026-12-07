@@ -7,8 +7,8 @@ import sys
 
 import pytest
 
-from src.pipeline_utils import ConfigError
-from src.steps import step1_discover
+from alforce.pipeline_utils import ConfigError
+from alforce.steps import step1_discover
 
 
 def test_discover_cli_loads_legacy_input_and_keeps_the_database_format_override(tmp_path, monkeypatch):

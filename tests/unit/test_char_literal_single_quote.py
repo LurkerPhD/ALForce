@@ -12,12 +12,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.cpp_ir.expressions import CppStringLiteral
-from src.lowering.bound_expr import _lower_literal_node
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.cpp_ir.expressions import CppStringLiteral
+from alforce.lowering.bound_expr import _lower_literal_node
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
-from src.type_mapping import (
+from alforce.type_mapping import (
     character_literal_cpp,
     character_literal_payload,
     literal_to_cpp,

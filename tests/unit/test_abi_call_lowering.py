@@ -13,8 +13,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.abi.call_lowering import _is_array_elem_var, _is_simple_var, wrap_call_arg
-from src.cpp_ir.expressions import (
+from alforce.abi.call_lowering import _is_array_elem_var, _is_simple_var, wrap_call_arg
+from alforce.cpp_ir.expressions import (
     CppAddrOf,
     CppDataRef,
     CppF2CArg,
@@ -23,9 +23,9 @@ from src.cpp_ir.expressions import (
     CppReinterpretCast,
     CppVariableRef,
 )
-from src.cpp_ir.nodes import CppVarDecl
-from src.passes.infrastructure import PassContext, PassResult
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.cpp_ir.nodes import CppVarDecl
+from alforce.passes.infrastructure import PassContext, PassResult
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 def _var(name: str) -> SimpleNamespace:
     return SimpleNamespace(name=name)
@@ -202,13 +202,13 @@ class TestExternal:
 
 class TestMisc:
     def test_unknown_abi_raises(self):
-        from src.abi.arg_classes import UnknownArgAbiClass
+        from alforce.abi.arg_classes import UnknownArgAbiClass
 
         with pytest.raises(UnknownArgAbiClass):
             wrap_call_arg("unknown_thing", _cv("x"))
 
     def test_the_former_dead_arm_raises_too(self):
-        from src.abi.arg_classes import UnknownArgAbiClass
+        from alforce.abi.arg_classes import UnknownArgAbiClass
 
         with pytest.raises(UnknownArgAbiClass):
             wrap_call_arg("subroutine_dummy", _cv("sub"))

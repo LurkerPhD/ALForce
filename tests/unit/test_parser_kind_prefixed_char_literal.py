@@ -17,8 +17,8 @@ Two root causes, both reached from
 
 import signal
 
-from src.lexer.lexer import tokenize
-from src.parser.parser import FortranParser
+from alforce.lexer.lexer import tokenize
+from alforce.parser.parser import FortranParser
 
 
 def _parse(src):

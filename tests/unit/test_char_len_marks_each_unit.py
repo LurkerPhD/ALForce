@@ -13,10 +13,10 @@ from pathlib import Path
 
 import pytest
 
-from src.hir.semantic_plans import HiddenSlotKind, ProcedurePlan
-from src.hir.semantic_values import AssumedCharacterLength, IntrinsicCategory, IntrinsicTypeExpr
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.hir.semantic_plans import HiddenSlotKind, ProcedurePlan
+from alforce.hir.semantic_values import AssumedCharacterLength, IntrinsicCategory, IntrinsicTypeExpr
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 _ALAERH_SOURCE = """\
       SUBROUTINE ALAERH_64(PATH, SUBNAM, OPTS)

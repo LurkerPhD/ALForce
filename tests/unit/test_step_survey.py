@@ -7,8 +7,8 @@ from textwrap import dedent
 
 import pytest
 
-from src.pipeline_utils import PipelineError
-from src.steps import step_survey
+from alforce.pipeline_utils import PipelineError
+from alforce.steps import step_survey
 
 
 def test_survey_cli_records_modules_parameters_and_common_across_files(tmp_path, monkeypatch):

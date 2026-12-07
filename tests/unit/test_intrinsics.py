@@ -7,7 +7,7 @@ duplicate keys or obvious inconsistencies.
 """
 
 
-from src.intrinsics import (
+from alforce.intrinsics import (
     FORTRAN_INTRINSIC_TO_C,
     INTRINSIC_NAMES,
     runtime_name,

@@ -2,14 +2,14 @@
 
 import pytest
 
-from src.abi.calling import param_void_ptr_name
-from src.cpp_ir.cpp_types import (
+from alforce.abi.calling import param_void_ptr_name
+from alforce.cpp_ir.cpp_types import (
     CppArrayType, CppFundamentalType, CppNamedType, CppPointerType, CppReferenceType,
     CppStringType, CppTemplateType, KIND_POLY, KIND_SCALAR_PTR,
 )
-from src.cpp_ir.emitter import _is_scalar_aggregate_init, emit_fwd_decl, emit_header, emit_translation_unit
-from src.cpp_ir.expressions import CppFunctionCall, CppLiteral, CppTemplateInstantiation, CppVariableRef
-from src.cpp_ir.nodes import (
+from alforce.cpp_ir.emitter import _is_scalar_aggregate_init, emit_fwd_decl, emit_header, emit_translation_unit
+from alforce.cpp_ir.expressions import CppFunctionCall, CppLiteral, CppTemplateInstantiation, CppVariableRef
+from alforce.cpp_ir.nodes import (
     CppExprStmt, CppExternBlock, CppFunction, CppGlobalVar, CppLambda, CppParam,
     CppPreprocessorFunctionArm, CppPreprocessorParamArm, CppReturn,
     CppStructDef, CppTranslationUnit, CppVarDecl,

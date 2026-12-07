@@ -2,34 +2,34 @@ from copy import deepcopy
 from dataclasses import fields, is_dataclass
 from pathlib import Path
 
-from src.ast_nodes import DoLoop, IfBlock, Module, NodeType, Program, Subroutine, ast_node_to_dict
-from src.hir.source_event_builder import (
+from alforce.ast_nodes import DoLoop, IfBlock, Module, NodeType, Program, Subroutine, ast_node_to_dict
+from alforce.hir.source_event_builder import (
     build_source_event_bundle,
     build_source_event_file,
     source_token_dag_from_data,
     token_dag_from_source_bundle,
     token_dag_from_source_file,
 )
-from src.hir.source_program_builder import (
+from alforce.hir.source_program_builder import (
     build_source_program,
     source_program_from_data,
     source_program_to_data,
 )
-from src.hir.source_model import (
+from alforce.hir.source_model import (
     NoSourceDiagnostic, SourceChoice, SourceDummyArgument,
     SourceConditionalArmEvent,
     SourceFieldValueChoice, SourceGuardedOrdinal, SourceMappingValue,
     SourceScalarValue, SourceSequenceValue, SourceSyntaxDiagnostic,
     SourceUnitBodySyntax, source_field_value_choice_path,
 )
-from src.hir.semantic_values import GuardID
-from src.parser.guarded import GuardedSyntaxChoice, parse_token_dag
-from src.parser.guarded import GuardedParseError
-from src.parser.expression_kernel import ExpressionKernel
-from src.parser.production_cursor import CanonicalSourceInput
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
-from src.hir.guards import GuardArena, Proof
+from alforce.hir.semantic_values import GuardID
+from alforce.parser.guarded import GuardedSyntaxChoice, parse_token_dag
+from alforce.parser.guarded import GuardedParseError
+from alforce.parser.expression_kernel import ExpressionKernel
+from alforce.parser.production_cursor import CanonicalSourceInput
+from alforce.steps.step2_preproc import _build_preproc_file_record
+from alforce.steps.step3_parse import _parse_file_worker
+from alforce.hir.guards import GuardArena, Proof
 
 
 def test_guarded_parser_no_choice_statements_use_canonical_expression_kernel(monkeypatch):
@@ -104,8 +104,8 @@ def test_in_unit_declaration_choice_keeps_shared_execution_suffix_once():
 
 
 def test_nested_independent_choices_parse_common_suffix_once(monkeypatch):
-    from src.parser.production_machine import IoStmtFrame, IoStmtPhase
-    from src.parser.statement_kernel import StatementKernel
+    from alforce.parser.production_machine import IoStmtFrame, IoStmtPhase
+    from alforce.parser.statement_kernel import StatementKernel
 
     source = (
         "program sample\n"
@@ -465,7 +465,7 @@ def test_choice_inside_direct_do_body_keeps_arms_and_shared_continuation():
                for statement in loop.body) == 1
     assert type(program.body[1]).__name__ == "IoStatement"
 
-    from src.hir.guards import GuardArena, Proof
+    from alforce.hir.guards import GuardArena, Proof
     arena = GuardArena.from_snapshot(dag.guard_domain)
     guards = tuple(arm.guard for arm in choice.alternatives)
     assert arena.disjoint(*guards) is Proof.YES
@@ -505,7 +505,7 @@ def test_choice_inside_direct_if_then_body_shares_end_if_and_source_program():
     assert len(program.body) == 2
     assert type(program.body[1]).__name__ == "IoStatement"
 
-    from src.hir.guards import GuardArena, Proof
+    from alforce.hir.guards import GuardArena, Proof
     arena = GuardArena.from_snapshot(dag.guard_domain)
     arm_guards = tuple(arm.guard for arm in choice.alternatives)
     assert arena.disjoint(*arm_guards) is Proof.YES
@@ -575,7 +575,7 @@ def test_malformed_direct_if_arm_keeps_diagnostic_and_valid_sibling():
     assert type(valid.items[0]).__name__ == "IoStatement"
     assert len(if_block.then_body) == 2
     assert type(if_block.then_body[1]).__name__ == "IoStatement"
-    from src.hir.guards import GuardArena, Proof
+    from alforce.hir.guards import GuardArena, Proof
     arena = GuardArena.from_snapshot(dag.guard_domain)
     assert arena.disjoint(broken.guard, valid.guard) is Proof.YES
     assert arena.implies(arena.true(), arena.or_(broken.guard, valid.guard)) is Proof.YES
@@ -692,7 +692,7 @@ def test_choice_inside_direct_if_else_body_keeps_else_and_shared_suffix():
     assert type(shared_else).__name__ == "IoStatement"
     assert len(program.body) == 2
     assert type(program.body[1]).__name__ == "IoStatement"
-    from src.hir.guards import GuardArena, Proof
+    from alforce.hir.guards import GuardArena, Proof
     arena = GuardArena.from_snapshot(dag.guard_domain)
     guards = tuple(arm.guard for arm in choice.alternatives)
     assert arena.disjoint(*guards) is Proof.YES
@@ -787,7 +787,7 @@ def test_choice_inside_direct_if_elseif_body_resumes_shared_if_tail():
     assert len(program.body) == 2
     assert type(program.body[1]).__name__ == "IoStatement"
 
-    from src.hir.guards import GuardArena, Proof
+    from alforce.hir.guards import GuardArena, Proof
     arena = GuardArena.from_snapshot(dag.guard_domain)
     guards = tuple(arm.guard for arm in choice.alternatives)
     assert arena.disjoint(*guards) is Proof.YES
@@ -810,7 +810,7 @@ def test_choice_inside_direct_if_elseif_body_resumes_shared_if_tail():
     # ambiguous and must be rejected.
     import pytest
     from dataclasses import replace
-    from src.parser.guarded import GuardedNativeExpressionSlot
+    from alforce.parser.guarded import GuardedNativeExpressionSlot
 
     shared_slot = next(
         entry for entry in syntax.native_expression_slots
@@ -2145,7 +2145,7 @@ def test_openmp_directive_source_span_precedes_following_do(tmp_path):
 
 
 def test_module_contains_procedures_support_branch_contains_and_subsequent_unit(tmp_path):
-    from src.ast_nodes import Function
+    from alforce.ast_nodes import Function
 
     source = (
         "module sample_mod\n"
@@ -2284,7 +2284,7 @@ def test_guarded_parser_no_deepcopy_or_transitional_open_routes() -> None:
     """Enforce M3/M4: no deepcopy and no transitional _parse_open_if_choice/_parse_open_do_choice."""
     from pathlib import Path
 
-    guarded_src = (Path(__file__).resolve().parents[2] / "src" / "parser" / "guarded.py").read_text(encoding="utf-8")
+    guarded_src = (Path(__file__).resolve().parents[2] / "src" / "alforce" / "parser" / "guarded.py").read_text(encoding="utf-8")
     assert "deepcopy" not in guarded_src
     assert "def _parse_open_if_choice" not in guarded_src
     assert "def _parse_open_do_choice" not in guarded_src
@@ -2293,8 +2293,8 @@ def test_guarded_parser_no_deepcopy_or_transitional_open_routes() -> None:
 def test_parser_no_unused_semantic_caches() -> None:
     """Enforce M3.a: FortranParser and ParserContinuation have no _declared_type_names/_output_format_names."""
     from dataclasses import fields
-    from src.lexer.lexer import Token, TokenKind
-    from src.parser.parser import FortranParser, ParserContinuation
+    from alforce.lexer.lexer import Token, TokenKind
+    from alforce.parser.parser import FortranParser, ParserContinuation
 
     parser = FortranParser([Token(TokenKind.EOF, "", 1, 1, "test.f90")], "test.f90")
     assert not hasattr(parser, "_declared_type_names")

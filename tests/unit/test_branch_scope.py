@@ -17,18 +17,18 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.hir.guards import GuardArena, Proof
-from src.hir.semantic_values import EntityKind
-from src.hir.source_event_builder import (
+from alforce.hir.guards import GuardArena, Proof
+from alforce.hir.semantic_values import EntityKind
+from alforce.hir.source_event_builder import (
     build_source_event_bundle,
     source_token_dag_from_data,
     token_dag_from_source_bundle,
 )
-from src.hir.source_model import SourceChoice, SourceToken
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker
+from alforce.hir.source_model import SourceChoice, SourceToken
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
+from alforce.steps.step2_preproc import _build_preproc_file_record
+from alforce.steps.step3_parse import _parse_file_worker
 
 _CHAIN = """\
 module m

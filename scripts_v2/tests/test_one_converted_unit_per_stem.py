@@ -84,7 +84,7 @@ def _deployment(tmp_path: Path, cap: Path, proto: Path):
     from scripts_v2.protocol_variant import Deployment
     return Deployment(tree=tmp_path / 'build',
                       cpp_root=f'{TREE}/cpp_candidates',
-                      runtime_include=str(REPO / 'src'),
+                      runtime_include=str(REPO / 'src' / 'alforce'),
                       capture_tree=str(cap),
                       protocol_path=str(proto))
 

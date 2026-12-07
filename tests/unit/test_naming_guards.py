@@ -15,7 +15,7 @@ changed from ``"_"``.
 import ast
 import pathlib
 
-SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
+SRC = pathlib.Path(__file__).resolve().parents[2] / "src" / "alforce"
 
 # Files that implement the canonical manglers — permitted to use + "_"
 _PERMITTED = frozenset({

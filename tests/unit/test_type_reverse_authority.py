@@ -5,11 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 import pytest
 
-from src.cpp_ir.cpp_types import CppFundamentalType, is_integer_cpp_type
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.cpp_ir.cpp_types import CppFundamentalType, is_integer_cpp_type
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
-from src.type_mapping import (
+from alforce.type_mapping import (
     _BASE_MAP,
     TypeMappingFlags,
     cpp_name_to_fortran_base,

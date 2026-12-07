@@ -13,21 +13,21 @@ from pathlib import Path
 
 import pytest
 
-from src.abi.mangle import safe_ident
-from src.cpp_ir.cpp_types import CppFundamentalType
-from src.cpp_ir.emitter import emit_translation_unit
-from src.cpp_ir.nodes import (
+from alforce.abi.mangle import safe_ident
+from alforce.cpp_ir.cpp_types import CppFundamentalType
+from alforce.cpp_ir.emitter import emit_translation_unit
+from alforce.cpp_ir.nodes import (
     CppExternBlock,
     CppFunction,
     CppOmpDirective,
     CppParam,
     CppTranslationUnit,
 )
-from src.hir.source_normalization import _join_fixed_format
-from src.lexer.lexer import TokenKind, omp_directive_payload, tokenize
-from src.lowering.bound_omp import lower_omp_directive, omp_payload_to_c
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.hir.source_normalization import _join_fixed_format
+from alforce.lexer.lexer import TokenKind, omp_directive_payload, tokenize
+from alforce.lowering.bound_omp import lower_omp_directive, omp_payload_to_c
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 def _omp_payloads(src: str, *, free: bool) -> list:
     """The payloads of every OMP_DIRECTIVE token in *src*."""

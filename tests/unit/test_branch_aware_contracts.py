@@ -12,11 +12,11 @@ import typing
 
 import pytest
 
-SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
+SRC = pathlib.Path(__file__).resolve().parents[2] / "src" / "alforce"
 
 
 def test_legacy_hir_inventory_is_isolated_from_source_model():
-    from src.hir.source_model import (
+    from alforce.hir.source_model import (
         LEGACY_HIR_FIELD_INVENTORY,
         SourceFieldName,
         SourceNodeKind,
@@ -35,7 +35,7 @@ def test_legacy_hir_inventory_is_isolated_from_source_model():
 
 @pytest.mark.parametrize("omission", ["class", "field"])
 def test_legacy_inventory_gate_rejects_an_unregistered_node_or_field(omission):
-    from src.hir.source_model import (
+    from alforce.hir.source_model import (
         LEGACY_HIR_FIELD_INVENTORY,
         validate_legacy_hir_field_inventory,
     )
@@ -51,7 +51,7 @@ def test_legacy_inventory_gate_rejects_an_unregistered_node_or_field(omission):
 
 
 def test_source_syntax_registry_excludes_legacy_semantic_nodes_and_covers_kinds_fields():
-    from src.hir.source_model import (
+    from alforce.hir.source_model import (
         SOURCE_NODE_REGISTRY,
         SourceFieldName,
         SourceNodeKind,
@@ -66,7 +66,7 @@ def test_source_syntax_registry_excludes_legacy_semantic_nodes_and_covers_kinds_
 
 @pytest.mark.parametrize("omission", ["node_kind", "field_name", "duplicate_field"])
 def test_source_syntax_registry_gate_rejects_omissions_and_duplicates(omission):
-    from src.hir.source_model import (
+    from alforce.hir.source_model import (
         SOURCE_NODE_REGISTRY,
         SourceFieldName,
         SourceNodeKind,
@@ -87,7 +87,7 @@ def test_source_syntax_registry_gate_rejects_omissions_and_duplicates(omission):
 
 
 def test_emission_context_has_only_frozen_output_capabilities():
-    from src.lowering.bound_context import EmissionContext
+    from alforce.lowering.bound_context import EmissionContext
 
     allowed = {
         "bound_program", "abi_target", "output_file", "node_position",
@@ -120,7 +120,7 @@ def _runtime_imports(path: pathlib.Path, src_root: pathlib.Path = SRC) -> set[st
     parts = list(relative.with_suffix("").parts)
     if parts[-1] == "__init__":
         parts.pop()
-    package = ["src", *parts[:-1]]
+    package = ["alforce", *parts[:-1]]
 
     def resolve_relative(level: int, module: str | None) -> str:
         base = package[:len(package) - level + 1]
@@ -138,12 +138,12 @@ def _runtime_imports(path: pathlib.Path, src_root: pathlib.Path = SRC) -> set[st
                 if node.level:
                     base = resolve_relative(node.level, node.module)
                     imports.add(base)
-                    if node.module is None or node.module == "src":
+                    if node.module is None or node.module == "alforce":
                         imports.update(f"{base}.{alias.name}" for alias in node.names)
                 elif node.module:
                     imports.add(node.module)
-                    if node.module == "src":
-                        imports.update(f"src.{alias.name}" for alias in node.names)
+                    if node.module == "alforce":
+                        imports.update(f"alforce.{alias.name}" for alias in node.names)
             for child in ast.iter_child_nodes(node):
                 if isinstance(child, ast.stmt):
                     walk([child])
@@ -157,34 +157,34 @@ def test_abi_and_cppir_do_not_import_hir():
     for layer in ("abi", "cpp_ir"):
         for path in sorted((SRC / layer).rglob("*.py")):
             for imported in _runtime_imports(path):
-                if imported == "hir" or imported.startswith("src.hir"):
+                if imported == "hir" or imported.startswith("alforce.hir"):
                     violations.append(f"{path.relative_to(SRC)} -> {imported}")
     assert not violations, violations
 
 
 def test_import_scanner_resolves_absolute_and_relative_hir_imports(tmp_path):
-    package = tmp_path / "src" / "abi" / "nested"
+    package = tmp_path / "alforce" / "abi" / "nested"
     package.mkdir(parents=True)
     source = package / "module.py"
-    source.write_text("from ...hir.nodes import HirUnit\nimport src.hir.semantic_values\n")
-    imports = _runtime_imports(source, tmp_path / "src")
-    assert "src.hir.nodes" in imports
-    assert "src.hir.semantic_values" in imports
+    source.write_text("from ...hir.nodes import HirUnit\nimport alforce.hir.semantic_values\n")
+    imports = _runtime_imports(source, tmp_path / "alforce")
+    assert "alforce.hir.nodes" in imports
+    assert "alforce.hir.semantic_values" in imports
 
 
 def test_all_public_contract_types_are_frozen_dataclasses_or_value_types():
     modules = {
-        "src.hir.source_model": {"SourceProgram", "SourceNode", "SourceEvent", "SourceChoice"},
-        "src.hir.semantic_values": {
+        "alforce.hir.source_model": {"SourceProgram", "SourceNode", "SourceEvent", "SourceChoice"},
+        "alforce.hir.semantic_values": {
             "GuardedValue", "CoverageEvidence", "EntityID", "BoundReference", "NoPlan",
             "Role", "AssumedTypeExpr", "UnlimitedPolymorphicTypeExpr",
         },
-        "src.hir.semantic_plans": {
+        "alforce.hir.semantic_plans": {
             "AccessPlan", "ProcedurePlan", "CallPlan", "TypeLayout",
             "StoragePlan", "LifecyclePlan", "IOPlan", "NamePlan", "ExportPlan",
             "NoResult",
         },
-        "src.hir.bound_program": {"BoundEntity", "BoundNode", "BoundProgram"},
+        "alforce.hir.bound_program": {"BoundEntity", "BoundNode", "BoundProgram"},
     }
     for module_name, expected in modules.items():
         module = importlib.import_module(module_name)
@@ -197,8 +197,8 @@ def test_all_public_contract_types_are_frozen_dataclasses_or_value_types():
 
 
 def test_public_contracts_use_ids_and_guarded_typed_alternatives():
-    from src.hir.bound_program import BoundEntity, BoundProgram
-    from src.hir.semantic_plans import (
+    from alforce.hir.bound_program import BoundEntity, BoundProgram
+    from alforce.hir.semantic_plans import (
         ArgumentPlan,
         IOControl,
         IOItem,
@@ -209,7 +209,7 @@ def test_public_contracts_use_ids_and_guarded_typed_alternatives():
         ResultKind,
         TypeLayout,
     )
-    from src.hir.semantic_values import (
+    from alforce.hir.semantic_values import (
         CompilationID,
         CoverageClaim,
         CoverageEvidence,
@@ -226,7 +226,7 @@ def test_public_contracts_use_ids_and_guarded_typed_alternatives():
         ReferenceID,
         ScopeID,
     )
-    from src.hir.semantic_plans import (
+    from alforce.hir.semantic_plans import (
         BoundDeclaration,
         DimensionPlan,
         NoBoundExpression,
@@ -234,7 +234,7 @@ def test_public_contracts_use_ids_and_guarded_typed_alternatives():
         ShapeForm,
         ShapeSpec,
     )
-    from src.hir.source_model import (
+    from alforce.hir.source_model import (
         SourceField,
         SourceNode,
         SourceNodeKind,
@@ -247,7 +247,7 @@ def test_public_contracts_use_ids_and_guarded_typed_alternatives():
     member_type = typing.get_type_hints(TypeLayout)["members"]
     assert typing.get_origin(member_type) is tuple
     assert typing.get_origin(typing.get_args(member_type)[0]).__name__ == "GuardedValue"
-    from src.hir.semantic_plans import ByteExtent, DescriptorByteExtent, DynamicByteExtent, StaticByteExtent, StorageMember, StoragePlan
+    from alforce.hir.semantic_plans import ByteExtent, DescriptorByteExtent, DynamicByteExtent, StaticByteExtent, StorageMember, StoragePlan
     assert set(typing.get_args(ByteExtent)) == {StaticByteExtent, DynamicByteExtent, DescriptorByteExtent}
     for field_owner, field_key in ((TypeLayout, "size"), (StorageMember, "byte_size"), (StoragePlan, "byte_size")):
         f_hint = typing.get_type_hints(field_owner)[field_key]
@@ -315,7 +315,7 @@ def test_public_contracts_use_ids_and_guarded_typed_alternatives():
 
 
 def test_semantic_type_role_contracts_are_symbolic_and_closed():
-    from src.hir.semantic_values import (
+    from alforce.hir.semantic_values import (
         ArrayConstructor,
         ArrayImpliedDo,
         AssumedCharacterLength,
@@ -361,7 +361,7 @@ def test_semantic_type_role_contracts_are_symbolic_and_closed():
         UnaryConstExpr,
         DeferredCharacterLength,
     )
-    from src.hir.semantic_plans import (
+    from alforce.hir.semantic_plans import (
         BoundDeclaration,
         FormalSlot,
         HiddenSlot,
@@ -370,7 +370,7 @@ def test_semantic_type_role_contracts_are_symbolic_and_closed():
         StorageMember,
         TypeComponent,
     )
-    from src.hir.semantic_values import BoundReference, EntityID
+    from alforce.hir.semantic_values import BoundReference, EntityID
 
     assert set(typing.get_args(TypeExpr)) == {
         IntrinsicTypeExpr, DerivedTypeExpr, AssumedTypeExpr,
@@ -461,7 +461,7 @@ def test_semantic_type_role_contracts_are_symbolic_and_closed():
     assert combined_role.parameter and combined_role.dummy and combined_role.optional
     assert combined_role.value and combined_role.intent is IntentMode.INOUT
 
-    from src.hir.semantic_values import (
+    from alforce.hir.semantic_values import (
         ExpansionID,
         FileID,
         NodeID,
@@ -523,7 +523,7 @@ def test_semantic_type_role_contracts_are_symbolic_and_closed():
     assert not isinstance(unlimited_polymorphic, DerivedTypeExpr)
 
 def test_core_record_payload_fields_cover_the_specification():
-    from src.hir.semantic_plans import (
+    from alforce.hir.semantic_plans import (
         AccessPlan,
         BoundDeclaration,
         CallPlan,
@@ -538,7 +538,7 @@ def test_core_record_payload_fields_cover_the_specification():
         TypeComponent,
         TypeLayout,
     )
-    from src.hir.semantic_values import BoundReference
+    from alforce.hir.semantic_values import BoundReference
 
     required_fields = {
         BoundDeclaration: {"entity", "guard", "type", "shape", "role", "initializer", "storage", "name_plan_id", "owner"},
@@ -563,8 +563,8 @@ def test_core_record_payload_fields_cover_the_specification():
         actual = {field.name for field in dataclasses.fields(record_type)}
         assert required <= actual, f"{record_type.__name__} lacks {sorted(required - actual)}"
 
-    from src.hir.semantic_plans import HiddenSlot, ResultProtocol
-    from src.hir.semantic_values import PlanID
+    from alforce.hir.semantic_plans import HiddenSlot, ResultProtocol
+    from alforce.hir.semantic_values import PlanID
 
     procedure_hints = typing.get_type_hints(ProcedurePlan)
     hidden_slots = procedure_hints["hidden_slots"]
@@ -581,7 +581,7 @@ def test_core_record_payload_fields_cover_the_specification():
 
 
 def test_bound_program_owns_typed_nodes_and_resolves_roots_and_node_ids():
-    from src.hir.bound_program import (
+    from alforce.hir.bound_program import (
         BOUND_SYNTAX_KINDS,
         BoundNode,
         BoundProgram,
@@ -590,7 +590,7 @@ def test_bound_program_owns_typed_nodes_and_resolves_roots_and_node_ids():
         MissingBoundRecord,
         NoBoundAssociations,
     )
-    from src.hir.semantic_values import (
+    from alforce.hir.semantic_values import (
         CompilationID,
         ExpansionID,
         FileID,
@@ -599,7 +599,7 @@ def test_bound_program_owns_typed_nodes_and_resolves_roots_and_node_ids():
         OriginID,
         SourceSpan,
     )
-    from src.hir.source_model import SourceField, SourceNode, SourceNodeKind, SOURCE_NODE_REGISTRY
+    from alforce.hir.source_model import SourceField, SourceNode, SourceNodeKind, SOURCE_NODE_REGISTRY
 
     assert dataclasses.fields(BoundNode)
     assert BoundNode.__dataclass_params__.frozen
@@ -670,11 +670,11 @@ def test_bound_program_owns_typed_nodes_and_resolves_roots_and_node_ids():
 
 
 def test_semantic_absence_is_tagged_and_only_root_parent_links_are_optional():
-    import src.hir.semantic_plans as plans
-    import src.hir.source_model as source_model
-    import src.hir.semantic_values as semantic_values
-    from src.hir.semantic_values import ExpansionID, ScopeID
-    from src.hir.source_model import MacroEpochID
+    import alforce.hir.semantic_plans as plans
+    import alforce.hir.source_model as source_model
+    import alforce.hir.semantic_values as semantic_values
+    from alforce.hir.semantic_values import ExpansionID, ScopeID
+    from alforce.hir.source_model import MacroEpochID
 
     def contains_none(annotation):
         return annotation is type(None) or any(contains_none(arg) for arg in typing.get_args(annotation))
@@ -698,7 +698,7 @@ def test_semantic_absence_is_tagged_and_only_root_parent_links_are_optional():
 
 
 def test_source_program_core_is_ordered_syntax_with_no_semantic_node_payloads():
-    from src.hir.source_model import (
+    from alforce.hir.source_model import (
         SOURCE_NODE_REGISTRY,
         SourceEvent,
         SourceField,
@@ -710,7 +710,7 @@ def test_source_program_core_is_ordered_syntax_with_no_semantic_node_payloads():
         SourceProgram,
         validate_source_node_schema,
     )
-    from src.hir.semantic_values import GuardID
+    from alforce.hir.semantic_values import GuardID
 
     assert tuple(field.name for field in dataclasses.fields(SourceProgram)) == (
         "source_id", "files", "nodes", "macro_epochs", "diagnostics",
@@ -764,7 +764,7 @@ def test_source_program_core_is_ordered_syntax_with_no_semantic_node_payloads():
 
 
 def test_bound_program_abolishes_unguarded_expression_tables():
-    from src.hir.bound_program import BoundProgram
+    from alforce.hir.bound_program import BoundProgram
 
     field_names = {f.name for f in dataclasses.fields(BoundProgram)}
     for legacy in ("expr_types", "expr_ranks", "expr_constants", "expr_guarded_ranks"):
@@ -787,8 +787,8 @@ def test_no_legacy_cases_zero_or_manual_mangling_in_passes_and_bound_lowering():
     from pathlib import Path
 
     repo_root = Path(__file__).resolve().parents[2]
-    targets = sorted((repo_root / "src" / "passes").glob("*.py")) + sorted(
-        (repo_root / "src" / "lowering").glob("bound_*.py")
+    targets = sorted((repo_root / "src" / "alforce" / "passes").glob("*.py")) + sorted(
+        (repo_root / "src" / "alforce" / "lowering").glob("bound_*.py")
     )
     assert targets
     violations: list[str] = []
@@ -827,13 +827,13 @@ def test_no_deepcopy_in_branch_aware_production_modules():
 
     repo_root = Path(__file__).resolve().parents[2]
     targets = (
-        sorted((repo_root / "src" / "hir").glob("*.py"))
+        sorted((repo_root / "src" / "alforce" / "hir").glob("*.py"))
         + sorted(
-            p for p in (repo_root / "src" / "passes").glob("*.py")
+            p for p in (repo_root / "src" / "alforce" / "passes").glob("*.py")
             if p.name != "module_use_pass.py"
         )
-        + sorted((repo_root / "src" / "lowering").glob("bound_*.py"))
-        + [repo_root / "src" / "parser" / "guarded.py"]
+        + sorted((repo_root / "src" / "alforce" / "lowering").glob("bound_*.py"))
+        + [repo_root / "src" / "alforce" / "parser" / "guarded.py"]
     )
     violations: list[str] = []
     for path in targets:
@@ -851,11 +851,11 @@ def test_no_deepcopy_in_branch_aware_production_modules():
 def test_no_json_dumps_in_source_checkpoint_and_shared_records_are_frozen():
     """Enforce zero json.dumps in source_checkpoint and strict frozen/disjoint _SHARED invariants."""
     from pathlib import Path
-    from src.hir import source_checkpoint as sc
+    from alforce.hir import source_checkpoint as sc
 
     repo_root = Path(__file__).resolve().parents[2]
-    sc_path = repo_root / "src" / "hir" / "source_checkpoint.py"
-    tree = ast.parse(sc_path.read_text(encoding="utf-8"), filename="src/hir/source_checkpoint.py")
+    sc_path = repo_root / "src" / "alforce" / "hir" / "source_checkpoint.py"
+    tree = ast.parse(sc_path.read_text(encoding="utf-8"), filename="src/alforce/hir/source_checkpoint.py")
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr == "dumps":
             if isinstance(node.value, ast.Name) and node.value.id == "json":
@@ -880,9 +880,9 @@ def test_no_json_dumps_in_source_checkpoint_and_shared_records_are_frozen():
 
 def test_validate_and_seal_rejects_mutable_containers_and_mapping_proxy():
     """Enforce §3.2: validate_and_seal must reject mutable containers and MappingProxyType."""
-    from src.hir.bound_program import validate_and_seal
-    from src.hir.guards import GuardDomainSnapshot
-    from src.hir.semantic_values import CompilationID
+    from alforce.hir.bound_program import validate_and_seal
+    from alforce.hir.guards import GuardDomainSnapshot
+    from alforce.hir.semantic_values import CompilationID
 
     class _FakeBuilder:
         def __init__(self, bad_payload):
@@ -935,10 +935,10 @@ def test_validate_and_seal_rejects_mutable_containers_and_mapping_proxy():
 def test_source_program_builder_scales_linearly_and_preserves_comment_spans(tmp_path):
     """Guard against O(N^2) regressions in build_source_program and verify lossless comment spans."""
     import time
-    from src.hir.source_event_builder import build_source_event_bundle, token_dag_from_source_bundle
-    from src.hir.source_model import SourceToken
-    from src.hir.source_program_builder import build_source_program
-    from src.parser.guarded import parse_token_dag
+    from alforce.hir.source_event_builder import build_source_event_bundle, token_dag_from_source_bundle
+    from alforce.hir.source_model import SourceToken
+    from alforce.hir.source_program_builder import build_source_program
+    from alforce.parser.guarded import parse_token_dag
 
     def _build_n(n_stmts: int) -> float:
         body = "\n".join(f"      x = x + {i}" for i in range(n_stmts))
@@ -987,7 +987,7 @@ def test_source_program_builder_scales_linearly_and_preserves_comment_spans(tmp_
     )
     assert len(fc_bundle.files[0].events[1].payload.tokens) <= 2
 
-    from src.hir.source_event_builder import source_token_dag_from_data, source_token_dag_to_data
+    from alforce.hir.source_event_builder import source_token_dag_from_data, source_token_dag_to_data
     encoded_c_dag = source_token_dag_to_data(c_dag)
     first_ref = next(
         row["origin"]
@@ -1004,11 +1004,11 @@ def test_branch_aware_pipeline_has_no_hot_loop_quadratic_or_snapshot_antipattern
 
     repo_root = Path(__file__).resolve().parents[2]
     # 1. bound_expr.py: at most 1 GuardArena.from_snapshot call (inside _get_arena helper).
-    bound_expr_src = (repo_root / "src" / "lowering" / "bound_expr.py").read_text(encoding="utf-8")
+    bound_expr_src = (repo_root / "src" / "alforce" / "lowering" / "bound_expr.py").read_text(encoding="utf-8")
     assert bound_expr_src.count("GuardArena.from_snapshot") <= 1
 
     # 2. operation_plan.py / name_export_plan.py: no builder.operations() inside builder.calls() or builder.units() loops.
-    for rel_path in ("src/passes/operation_plan.py", "src/passes/name_export_plan.py"):
+    for rel_path in ("src/alforce/passes/operation_plan.py", "src/alforce/passes/name_export_plan.py"):
         tree = ast.parse((repo_root / rel_path).read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.For):
@@ -1022,7 +1022,7 @@ def test_branch_aware_pipeline_has_no_hot_loop_quadratic_or_snapshot_antipattern
                             )
 
     # 3. step3_parse.py: collect_visible_slot_paths must not linearly scan native_* lists.
-    step3_tree = ast.parse((repo_root / "src" / "steps" / "step3_parse.py").read_text(encoding="utf-8"))
+    step3_tree = ast.parse((repo_root / "src" / "alforce" / "steps" / "step3_parse.py").read_text(encoding="utf-8"))
     collect_fn = next(
         n for n in ast.walk(step3_tree)
         if isinstance(n, ast.FunctionDef) and n.name == "collect_visible_slot_paths"
@@ -1043,10 +1043,10 @@ def test_branch_aware_pipeline_has_no_hot_loop_quadratic_or_snapshot_antipattern
 
 
 def test_emission_contexts_isolate_temporary_numbers_and_node_tracking_by_output():
-    from src.abi.target import AbiTarget
-    from src.hir.bound_program import BoundProgram
-    from src.hir.semantic_values import CompilationID, ExpansionID, FileID, NodeID, OriginID, SourceSpan
-    from src.lowering.bound_context import EmissionContext
+    from alforce.abi.target import AbiTarget
+    from alforce.hir.bound_program import BoundProgram
+    from alforce.hir.semantic_values import CompilationID, ExpansionID, FileID, NodeID, OriginID, SourceSpan
+    from alforce.lowering.bound_context import EmissionContext
 
     program = BoundProgram(
         compilation_id=CompilationID("source-digest", (), (), "semantic-digest"),

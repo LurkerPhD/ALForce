@@ -5,11 +5,11 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from src.hir.source_event_builder import (
+from alforce.hir.source_event_builder import (
     build_source_event_bundle,
     token_dag_from_source_bundle,
 )
-from src.hir.source_model import SourceChoice
+from alforce.hir.source_model import SourceChoice
 
 
 def test_consecutive_guarded_macro_calls_do_not_explode(tmp_path: Path) -> None:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from src.ast_nodes import (
+from alforce.ast_nodes import (
     ArithmeticIf,
     Assignment,
     AssociateConstruct,
@@ -25,12 +25,12 @@ from src.ast_nodes import (
     Stop,
     WhereConstruct,
 )
-from src.hir.guards import GuardArena
-from src.hir.source_event_builder import build_source_event_bundle, token_dag_from_source_bundle
-from src.lexer.lexer import FortranLexer
-from src.parser.parser import FortranParser
-from src.parser.production_cursor import AstOnlyTokenInput, BranchCursor, ProductionCursor
-from src.parser.production_machine import (
+from alforce.hir.guards import GuardArena
+from alforce.hir.source_event_builder import build_source_event_bundle, token_dag_from_source_bundle
+from alforce.lexer.lexer import FortranLexer
+from alforce.parser.parser import FortranParser
+from alforce.parser.production_cursor import AstOnlyTokenInput, BranchCursor, ProductionCursor
+from alforce.parser.production_machine import (
     ActivationAnchor,
     FrameTable,
     MachineScopeRef,
@@ -39,7 +39,7 @@ from src.parser.production_machine import (
     ParserScopeTable,
     ProductionMachine,
 )
-from src.parser.production_values import (
+from alforce.parser.production_values import (
     StatementProductionResult,
     StatementResultKind,
     SyntaxChoice,
@@ -47,8 +47,8 @@ from src.parser.production_values import (
     SyntaxNode,
     syntax_field,
 )
-from src.parser.source_cursor_adapter import build_canonical_source_input
-from src.parser.statement_kernel import StatementKernel
+from alforce.parser.source_cursor_adapter import build_canonical_source_input
+from alforce.parser.statement_kernel import StatementKernel
 
 
 def _ast_machine(text: str, *, free_format: bool = True):
@@ -557,7 +557,7 @@ def test_unclosed_io_control_list_is_rejected_at_the_statement_boundary(parse_st
 
 
 def _parse_conditional_and_following(tmp_path, text):
-    from src.hir.guards import Proof
+    from alforce.hir.guards import Proof
 
     machine, cursor, scope, _ = _canonical_machine(tmp_path, text + "after = marker\n")
     kernel = StatementKernel()
@@ -573,7 +573,7 @@ def _parse_conditional_and_following(tmp_path, text):
 
 
 def _assert_guard_partition(arena, guards):
-    from src.hir.guards import Proof
+    from alforce.hir.guards import Proof
 
     first, second = guards
     assert arena.satisfiable(first) is Proof.YES
@@ -597,7 +597,7 @@ def test_guarded_assignment_rhs_finishes_in_each_domain_before_parsing_the_commo
 
 
 def test_guarded_call_argument_lists_join_at_the_same_closing_parenthesis(tmp_path):
-    from src.parser.syntax_projection import project_syntax
+    from alforce.parser.syntax_projection import project_syntax
 
     arena, [item] = _parse_conditional_and_following(tmp_path, """call calc(&
 #ifdef LEFT
@@ -616,7 +616,7 @@ def test_guarded_call_argument_lists_join_at_the_same_closing_parenthesis(tmp_pa
 
 
 def test_associate_selector_alternatives_share_the_following_selector_and_body(tmp_path):
-    from src.parser.syntax_projection import project_syntax
+    from alforce.parser.syntax_projection import project_syntax
 
     arena, [item] = _parse_conditional_and_following(tmp_path, """connect: associate(&
 #ifdef LEFT
@@ -644,7 +644,7 @@ end associate connect
 
 
 def test_guarded_formats_join_before_the_following_statement_without_losing_label_or_operand(tmp_path):
-    from src.parser.syntax_projection import project_syntax
+    from alforce.parser.syntax_projection import project_syntax
 
     arena, [item] = _parse_conditional_and_following(tmp_path, """100 format(&
 #ifdef LEFT
@@ -961,7 +961,7 @@ def test_malformed_forall_reports_the_context_of_the_error(text, diagnostic):
 
 
 def test_forall_guarded_body_joins_at_the_shared_assignment(tmp_path):
-    from src.parser.syntax_projection import project_syntax
+    from alforce.parser.syntax_projection import project_syntax
 
     source = """forall (i=1:n)
 #ifdef ADD

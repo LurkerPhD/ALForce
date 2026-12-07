@@ -2,16 +2,16 @@
 
 import pytest
 
-from src.hir.guards import GuardArena, Proof
-from src.hir.semantic_values import ExpansionID, FileID, OriginID, SourceID, SourceSpan
-from src.hir.source_event_builder import build_source_event_file, token_dag_from_source_file
-from src.hir.source_event_builder import (
+from alforce.hir.guards import GuardArena, Proof
+from alforce.hir.semantic_values import ExpansionID, FileID, OriginID, SourceID, SourceSpan
+from alforce.hir.source_event_builder import build_source_event_file, token_dag_from_source_file
+from alforce.hir.source_event_builder import (
     build_source_event_bundle, token_dag_from_source_bundle,
 )
-from src.hir.source_model import ArmID, SourceChoice, SourceSyntaxClass, SourceToken
-from src.lexer.lexer import FortranLexer, TokenKind
-from src.parser.expression_kernel import ExpressionKernel
-from src.parser.production_machine import (
+from alforce.hir.source_model import ArmID, SourceChoice, SourceSyntaxClass, SourceToken
+from alforce.lexer.lexer import FortranLexer, TokenKind
+from alforce.parser.expression_kernel import ExpressionKernel
+from alforce.parser.production_machine import (
     ActivationAnchor,
     CallSiteID,
     CallProductionEffect,
@@ -57,7 +57,7 @@ from src.parser.production_machine import (
     SyntaxScalar,
     WriteSyntaxEffect,
 )
-from src.parser.production_cursor import (
+from alforce.parser.production_cursor import (
     AstOnlyTokenInput,
     BranchCursor,
     CanonicalLexicalToken,
@@ -69,8 +69,8 @@ from src.parser.production_cursor import (
     SourceArmPathEntry,
     SourceTokenSlice,
 )
-from src.parser.source_cursor_adapter import build_canonical_source_input
-from src.parser.production_values import (
+from alforce.parser.source_cursor_adapter import build_canonical_source_input
+from alforce.parser.production_values import (
     ExpressionProductionResult,
     SyntaxAbsent,
     SyntaxArm,
@@ -831,7 +831,7 @@ def test_registered_lookahead_scanners_keep_the_main_cursor_unmoved() -> None:
 ])
 def test_io_list_array_section_keeps_scalar_subscript_before_triplet(
         section: str, range_lower: int | None, dimensions: int) -> None:
-    from src.steps.step3_parse import parse_file
+    from alforce.steps.step3_parse import parse_file
 
     parsed = parse_file(
         "program p\n"
@@ -859,7 +859,7 @@ def test_io_list_array_section_keeps_scalar_subscript_before_triplet(
 
 
 def test_parenthesized_primary_parses_full_logical_expression() -> None:
-    from src.steps.step3_parse import parse_file
+    from alforce.steps.step3_parse import parse_file
 
     parsed = parse_file(
         "program p\n"
@@ -879,7 +879,7 @@ def test_parenthesized_primary_parses_full_logical_expression() -> None:
 
 
 def test_nested_parentheses_keep_one_parenthesized_syntax_marker() -> None:
-    from src.steps.step3_parse import parse_file
+    from alforce.steps.step3_parse import parse_file
 
     parsed = parse_file(
         "program p\n"
@@ -901,7 +901,7 @@ def test_nested_parentheses_keep_one_parenthesized_syntax_marker() -> None:
 
 
 def test_named_kind_suffix_can_end_with_underscore() -> None:
-    from src.steps.step3_parse import parse_file
+    from alforce.steps.step3_parse import parse_file
 
     parsed = parse_file(
         "program p\n"

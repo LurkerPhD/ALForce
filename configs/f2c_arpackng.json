@@ -11,7 +11,7 @@
   "binary_name": "arpack-ng",
   "driver_pair": "gfortran->g++",
   "cpp_root": "${TREE}/cpp_candidates",
-  "runtime_include": "src",
+  "runtime_include": "src/alforce",
   "policy_flags": [
     "-falign-functions=64",
     "-DF2C_NO_BLAS"

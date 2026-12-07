@@ -4,21 +4,21 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.abi.call_lowering import (
+from alforce.abi.call_lowering import (
     char_array_hidden_len, chars_flattened_actual, descriptor_arg_parts,
     descriptor_char_elem_len, descriptor_value_expr, pack_descriptor_slice,
     intrinsic_procedure_address, poly_array_view_arg, poly_descriptor_arg,
     proc_pointer_address_name, substring_arg_parts, wrap_call_arg, wrap_proc_pointer_target,
 )
-from src.cpp_ir.cpp_types import (
+from alforce.cpp_ir.cpp_types import (
     CppArrayType, CppFundamentalType, CppNamedType, CppStringType,
     CppTemplateType, KIND_CLASS_DESC, KIND_POLY, KIND_SCALAR_PTR,
 )
-from src.cpp_ir.expressions import (
+from alforce.cpp_ir.expressions import (
     CppF2CArg, CppFunctionCall, CppLiteral, CppMethodCall, CppSliceRange, CppSliceRef,
     CppSubstringRef, CppVariableRef,
 )
-from src.pipeline_utils import PipelineError
+from alforce.pipeline_utils import PipelineError
 
 
 _INT = CppFundamentalType("f2c_i4", 4)
@@ -380,7 +380,7 @@ def test_fixed_character_pointer_uses_the_pointee_type_for_hidden_length():
 
 
 def test_argument_dispatch_fails_closed_when_the_vocabulary_adds_an_unimplemented_class(monkeypatch):
-    from src.abi import arg_classes
+    from alforce.abi import arg_classes
 
     future_class = "future_descriptor"
     monkeypatch.setattr(arg_classes, "ARG_ABI_CLASSES", arg_classes.ARG_ABI_CLASSES | {future_class})
@@ -391,7 +391,7 @@ def test_argument_dispatch_fails_closed_when_the_vocabulary_adds_an_unimplemente
 
 
 def test_character_intrinsic_thunk_rejects_a_signature_with_no_character_adapter(monkeypatch):
-    from src import intrinsics
+    from alforce import intrinsics
 
     signatures = dict(intrinsics.INTRINSIC_PROCEDURE_SIGNATURES)
     signatures["SCAN"] = ("int", ("char", "char"))

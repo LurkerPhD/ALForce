@@ -18,9 +18,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from src.cpp_ir.analysis import body_has_goto_to  # noqa: E402
-from src.cpp_ir.cpp_types import CppFundamentalType  # noqa: E402
-from src.cpp_ir.nodes import (  # noqa: E402
+from alforce.cpp_ir.analysis import body_has_goto_to  # noqa: E402
+from alforce.cpp_ir.cpp_types import CppFundamentalType  # noqa: E402
+from alforce.cpp_ir.nodes import (  # noqa: E402
     CppCompound,
     CppElsewhere,
     CppFor,
@@ -32,15 +32,15 @@ from src.cpp_ir.nodes import (  # noqa: E402
     CppWhereStmt,
     CppWhile,
 )
-from src.hir.source_model import (  # noqa: E402
+from alforce.hir.source_model import (  # noqa: E402
     SOURCE_CONSTRUCT_BODY_FIELDS,
     SourceSyntaxClass,
     iter_source_nested_stmt_ids,
 )
-from src.passes.infrastructure import PassContext  # noqa: E402
-from src.passes.pipeline_def import create_full_pipeline  # noqa: E402
-from src.steps.step2_preproc import _build_preproc_file_record  # noqa: E402
-from src.steps.step3_parse import _parse_file_worker, parse_file_to_source_program  # noqa: E402
+from alforce.passes.infrastructure import PassContext  # noqa: E402
+from alforce.passes.pipeline_def import create_full_pipeline  # noqa: E402
+from alforce.steps.step2_preproc import _build_preproc_file_record  # noqa: E402
+from alforce.steps.step3_parse import _parse_file_worker, parse_file_to_source_program  # noqa: E402
 
 
 def _int_var(name: str) -> CppVarDecl:

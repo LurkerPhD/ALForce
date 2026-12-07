@@ -6,16 +6,16 @@ import json
 
 import pytest
 
-from src.hir.source_checkpoint import source_checkpoint_from_data
-from src.hir.source_event_builder import (
+from alforce.hir.source_checkpoint import source_checkpoint_from_data
+from alforce.hir.source_event_builder import (
     build_source_event_bundle, build_source_event_file,
     source_event_bundle_from_data, source_event_bundle_to_data,
     source_event_file_to_data, source_token_dag_from_data, source_token_dag_to_data,
     token_dag_from_source_bundle, token_dag_from_source_file,
 )
-from src.hir.source_epochs import SourceMacroEnvironmentIndex
-from src.hir.semantic_values import GuardID
-from src.hir.source_model import (
+from alforce.hir.source_epochs import SourceMacroEnvironmentIndex
+from alforce.hir.semantic_values import GuardID
+from alforce.hir.source_model import (
     MacroEpochAnchor,
     NoSourceValue,
     SourceFile,
@@ -31,8 +31,8 @@ from src.hir.source_model import (
     SourceToken,
     SourceTokenSlice,
 )
-from src.hir.source_program_builder import build_source_program, source_program_from_data, source_program_to_data
-from src.parser.guarded import parse_token_dag
+from alforce.hir.source_program_builder import build_source_program, source_program_from_data, source_program_to_data
+from alforce.parser.guarded import parse_token_dag
 
 
 def _build(source, path="/src/graph.F90", includes=None):
@@ -346,7 +346,7 @@ def test_source_program_roundtrips_native_literal_kind_forms_and_logical_literal
                    for part in item["source_slices"])
                for item in encoded_kinds)
 def test_source_type_selector_checkpoint_roundtrip_and_closed_owner_schema():
-    from src.hir.source_model import validate_source_node_schema
+    from alforce.hir.source_model import validate_source_node_schema
 
     _bundle, dag, program = _build(
         "program p\ninteger(kind=8) :: x\nend\n", "/src/type-selector.F90")
@@ -525,8 +525,8 @@ def test_long_update_chain_has_flat_identity_hashes_and_linear_record_graph():
 
 
 def test_step3_serializes_only_source_references_in_compatibility_views(tmp_path):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
     path = tmp_path / "embedded.F90"
     path.write_text("#if A\n#define D x\n#else\n#define D y\n#endif\nsubroutine p(D)\nend\n")
     preproc = _build_preproc_file_record({"id": "embedded", "path": str(path), "flags": {}}, [], "gfortran")
@@ -602,8 +602,8 @@ def test_checkpoint_rejects_distinct_epochs_with_the_same_complete_anchor():
 
 @pytest.mark.parametrize("context", ["unit", "if", "do"])
 def test_step3_nested_guarded_compatibility_shell_uses_canonical_choice_key(tmp_path, context):
-    from src.steps.step2_preproc import _build_preproc_file_record
-    from src.steps.step3_parse import _parse_file_worker
+    from alforce.steps.step2_preproc import _build_preproc_file_record
+    from alforce.steps.step3_parse import _parse_file_worker
     choice = "#if A\ncall f()\n#else\ncall g()\n#endif\n"
     middle = {"unit": choice, "if": "if (.true.) then\n" + choice + "end if\n",
               "do": "do i=1,2\n" + choice + "end do\n"}[context]
@@ -681,7 +681,7 @@ def test_source_name_requires_its_exact_spelling_and_immutable_slices(source_tok
      ValueError, "slices do not spell the written component"),
 ])
 def test_literal_kind_rejects_bad_record_fields(fields, exc, message):
-    from src.hir.guards import GuardArena
+    from alforce.hir.guards import GuardArena
 
     absent = SourceLiteralKindSyntax(
         SourceLiteralKindSite.NONE, SourceLiteralKindForm.NONE, "", (),
@@ -692,7 +692,7 @@ def test_literal_kind_rejects_bad_record_fields(fields, exc, message):
 
 
 def test_literal_kind_requires_a_written_form_and_a_typed_name():
-    from src.hir.guards import GuardArena
+    from alforce.hir.guards import GuardArena
 
     file = build_source_event_file("x = 2_wp\n", "/src/record.F90")
     token = next(
@@ -724,7 +724,7 @@ def test_literal_kind_requires_a_written_form_and_a_typed_name():
 def test_type_selector_requires_typed_and_source_anchored_values(
     source_token_for_syntax_records, fields, message,
 ):
-    from src.hir.guards import GuardArena
+    from alforce.hir.guards import GuardArena
 
     slices = (SourceTokenSlice(source_token_for_syntax_records, 0, 4),)
     name = SourceNameSyntax("name", slices)
@@ -736,8 +736,8 @@ def test_type_selector_requires_typed_and_source_anchored_values(
 
 
 def test_interface_type_selector_requires_the_procedure_name_token(source_token_for_syntax_records):
-    from src.hir.guards import GuardArena
-    from src.hir.source_model import SourceTypeSelectorSiteSyntax
+    from alforce.hir.guards import GuardArena
+    from alforce.hir.source_model import SourceTypeSelectorSiteSyntax
 
     slices = (SourceTokenSlice(source_token_for_syntax_records, 0, 4),)
     name = SourceNameSyntax("name", slices)
@@ -752,9 +752,9 @@ def test_interface_type_selector_requires_the_procedure_name_token(source_token_
 
 
 def test_type_parameter_keeps_exact_keyword_marker_and_diagnostic_source():
-    from src.hir.guards import GuardArena
-    from src.hir.semantic_values import NodeID
-    from src.hir.source_model import (
+    from alforce.hir.guards import GuardArena
+    from alforce.hir.semantic_values import NodeID
+    from alforce.hir.source_model import (
         NoSourceDiagnostic,
         SourceSyntaxDiagnostic,
         SourceTypeParameterKeywordSyntax,

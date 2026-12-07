@@ -6,10 +6,10 @@ from pathlib import Path
 import re
 import pytest
 
-from src.hir.semantic_values import EntityKind
-from src.kind_defaults import _MODEL_BY_TYPE, _MODEL_INQUIRIES
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.hir.semantic_values import EntityKind
+from alforce.kind_defaults import _MODEL_BY_TYPE, _MODEL_INQUIRIES
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 from tests.unit.test_bound_pipeline_gate import _run_bound_pipeline
 

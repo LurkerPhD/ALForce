@@ -7,21 +7,21 @@ in ``EmitPass``.
 
 from pathlib import Path
 
-from src.diagnostics import SourceLocation
-from src.cpp_ir.emitter import (
+from alforce.diagnostics import SourceLocation
+from alforce.cpp_ir.emitter import (
     emit_translation_unit, extract_line_map,
 )
-from src.cpp_ir.nodes import (
+from alforce.cpp_ir.nodes import (
     CppTranslationUnit, CppExternBlock, CppFunction, CppExprStmt,
 )
-from src.cpp_ir.expressions import CppLiteral
-from src.cpp_ir.cpp_types import CppFundamentalType
-from src.hir.source_model import SourceSyntaxClass
-from src.passes.infrastructure import PassContext
-from src.passes.emit_pass import EmitPass
-from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import _parse_file_worker, parse_file_to_source_program
+from alforce.cpp_ir.expressions import CppLiteral
+from alforce.cpp_ir.cpp_types import CppFundamentalType
+from alforce.hir.source_model import SourceSyntaxClass
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.emit_pass import EmitPass
+from alforce.passes.pipeline_def import create_full_pipeline
+from alforce.steps.step2_preproc import _build_preproc_file_record
+from alforce.steps.step3_parse import _parse_file_worker, parse_file_to_source_program
 
 
 def _void():

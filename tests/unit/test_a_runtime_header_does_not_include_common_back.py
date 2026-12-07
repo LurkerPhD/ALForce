@@ -26,7 +26,7 @@ header's own include path differ.
 
 from pathlib import Path
 
-RUNTIME = Path(__file__).resolve().parents[2] / 'src' / 'runtime'
+RUNTIME = Path(__file__).resolve().parents[2] / 'src' / 'alforce' / 'runtime'
 COMMON = RUNTIME / 'common.h'
 
 

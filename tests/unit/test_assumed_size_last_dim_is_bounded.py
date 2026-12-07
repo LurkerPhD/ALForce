@@ -57,9 +57,9 @@ def test_assumed_size_view_keeps_rank_and_bounds_the_last_dim():
     秩不能省 —— 源码写的是 `A(i,j)`，而 `operator()` 要求
     ``sizeof...(I) == N``。末维的值可以有界地任取 —— 因为合法源码读不到它。
     """
-    from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType
-    from src.abi.calling import _emit_array_derefs
-    from src.cpp_ir.nodes import CppParam
+    from alforce.cpp_ir.cpp_types import CppArrayType, CppFundamentalType
+    from alforce.abi.calling import _emit_array_derefs
+    from alforce.cpp_ir.nodes import CppParam
 
     t = CppArrayType(element_type=CppFundamentalType("f2c_r8", 8),
                      extents=["lda", "0"],
@@ -89,7 +89,7 @@ def test_no_producer_can_name_a_rank_less_arr():
     296 行覆盖丢弃），所以留着它就是留一条能溜进无界末维的口子。
     """
     import inspect
-    from src.type_mapping import arr_type_name
+    from alforce.type_mapping import arr_type_name
     sig = inspect.signature(arr_type_name)
     assert "assumed_size" not in sig.parameters, (
         "`arr_type_name` 还留着 `assumed_size` 参数，就等于还留着"

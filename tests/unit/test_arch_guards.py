@@ -9,7 +9,7 @@ import ast
 import pathlib
 import re
 
-SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
+SRC = pathlib.Path(__file__).resolve().parents[2] / "src" / "alforce"
 
 
 def _get_py_files(dirname):
@@ -132,7 +132,7 @@ def test_no_print_in_passes():
     )
 
 
-# ── Guard 5: No ``from src.abi.mangle import *`` (use explicit) ──
+# ── Guard 5: No ``from alforce.abi.mangle import *`` (use explicit) ──
 
 def test_no_wildcard_import_from_abi():
     """Wildcard imports from ABI modules are forbidden.
@@ -144,7 +144,7 @@ def test_no_wildcard_import_from_abi():
     pyfiles = _get_py_files("passes") + _get_py_files("lowering")
     for pyfile in pyfiles:
         text = pyfile.read_text()
-        if "from src.abi import *" in text or "from src.abi.mangle import *" in text:
+        if "from alforce.abi import *" in text or "from alforce.abi.mangle import *" in text:
             violations.append(pyfile.name)
     assert not violations, (
         f"Wildcard imports from ABI modules are forbidden.  "
@@ -520,8 +520,8 @@ def test_bound_syntax_kinds_is_exhaustive():
     """``BOUND_SYNTAX_KINDS`` must cover every ``BoundSyntax`` variant and ``SourceNodeKind``."""
     import typing
 
-    from src.hir.bound_program import BOUND_SYNTAX_KINDS, BoundSyntax
-    from src.hir.source_model import SourceNodeKind
+    from alforce.hir.bound_program import BOUND_SYNTAX_KINDS, BoundSyntax
+    from alforce.hir.source_model import SourceNodeKind
 
     syntax_variants = set(typing.get_args(BoundSyntax))
     listed = set(BOUND_SYNTAX_KINDS)
@@ -535,7 +535,7 @@ def test_bound_syntax_kinds_is_exhaustive():
 
 def test_legacy_modules_are_removed_from_src():
     """Every module banned in ``_FORBIDDEN_LEGACY_MODULE_PREFIXES`` must stay deleted."""
-    from src.passes.bound_validation import _FORBIDDEN_LEGACY_MODULE_PREFIXES
+    from alforce.passes.bound_validation import _FORBIDDEN_LEGACY_MODULE_PREFIXES
 
     root = SRC.parent
     lingering = [

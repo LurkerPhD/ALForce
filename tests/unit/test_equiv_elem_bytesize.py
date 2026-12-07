@@ -10,9 +10,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.hir.guards import GuardArena
-from src.hir.semantic_builder import make_guarded_value
-from src.hir.semantic_plans import (
+from alforce.hir.guards import GuardArena
+from alforce.hir.semantic_builder import make_guarded_value
+from alforce.hir.semantic_plans import (
     BoundDeclaration,
     NoInitializer,
     NoShape,
@@ -20,7 +20,7 @@ from src.hir.semantic_plans import (
     StaticByteExtent,
     TypeLayout,
 )
-from src.hir.semantic_values import (
+from alforce.hir.semantic_values import (
     AssumedCharacterLength,
     CoverageEvidenceKind,
     DefaultKind,
@@ -49,10 +49,10 @@ from src.hir.semantic_values import (
     StorageKind,
     TypeID,
 )
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
-from src.passes.solve_array_const import _elem_byte_size
-from src.passes.storage_lifecycle_plan import _elem_byte_size_from_decl
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
+from alforce.passes.solve_array_const import _elem_byte_size
+from alforce.passes.storage_lifecycle_plan import _elem_byte_size_from_decl
 from tests.unit._helpers import parse_file_entry
 def _dummy_bdecl(texpr) -> BoundDeclaration:
     arena = GuardArena()

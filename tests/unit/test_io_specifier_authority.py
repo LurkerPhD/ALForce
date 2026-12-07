@@ -47,8 +47,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from src.ast_nodes import IoStatement  # noqa: E402  (needs the path above)
-from src.io_specifiers import (  # noqa: E402
+from alforce.ast_nodes import IoStatement  # noqa: E402  (needs the path above)
+from alforce.io_specifiers import (  # noqa: E402
     CHAR_EXPR_IO_SPECS,
     INQUIRE_RESULT_VARS,
     MIN_CHAR_EXPR_IO_SPECS,
@@ -60,8 +60,8 @@ ROOT = Path(__file__).resolve().parents[2]
 # Consumers that must agree with the authority.  A new consumer is added
 # here; the guard then fails until that consumer uses the authority.
 INQUIRE_RESULT_CONSUMERS = [
-    "src/passes/implicit_entity.py",
-    "src/passes/reference_inventory.py",
+    "src/alforce/passes/implicit_entity.py",
+    "src/alforce/passes/reference_inventory.py",
 ]
 
 
@@ -186,9 +186,9 @@ def test_char_expr_specs_are_real_fields_and_the_parser_uses_them():
 
     # The parser must READ the authority, not DEFINE a local copy.  Importing
     # the name is the fix; assigning to it is the defect that drifted.
-    assert not _defines("src/parser/statement_kernel.py", "_CHAR_EXPR_IO_SPECS"), (
+    assert not _defines("src/alforce/parser/statement_kernel.py", "_CHAR_EXPR_IO_SPECS"), (
         "statement_kernel.py defines a local _CHAR_EXPR_IO_SPECS again — import it "
-        "from src.io_specifiers instead")
-    assert _consumer_uses_authority("src/parser/statement_kernel.py",
+        "from alforce.io_specifiers instead")
+    assert _consumer_uses_authority("src/alforce/parser/statement_kernel.py",
                                     "CHAR_EXPR_IO_SPECS"), (
         "statement_kernel.py no longer reads the CHAR_EXPR_IO_SPECS authority")

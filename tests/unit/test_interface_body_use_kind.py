@@ -5,8 +5,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from src.hir.f2cmod import extract_f2cmod_symbols
-from src.pipeline import cli_main
+from alforce.hir.f2cmod import extract_f2cmod_symbols
+from alforce.pipeline import cli_main
 from tests.unit._helpers import parse_file_entry
 
 
@@ -138,8 +138,8 @@ def test_interface_body_use_derived_type_resolves(tmp_path: Path) -> None:
 
 def test_f2cmod_symbols_include_interface_body_uses(tmp_path: Path) -> None:
     """extract_f2cmod_symbols records modules USEd inside INTERFACE bodies."""
-    from src.passes.pipeline_def import create_full_pipeline
-    from src.passes.infrastructure import PassContext
+    from alforce.passes.pipeline_def import create_full_pipeline
+    from alforce.passes.infrastructure import PassContext
 
     f90 = tmp_path / "iface_mod.f90"
     f90.write_text(

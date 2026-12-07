@@ -1,0 +1,1070 @@
+"""Structural guarded Boolean domain used by the source-condition pipeline."""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import itertools
+import operator
+import re
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any, TypeVar
+
+from alforce.hir.semantic_values import GuardExpressionPart, GuardedValue, GuardID
+from alforce.hir.source_model import (
+    GuardAtomRecord, GuardDomainSnapshot, GuardGroupRecord,
+)
+
+
+class Proof(Enum):
+    YES = "yes"
+    NO = "no"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class GuardAtom:
+    key: str
+    source_key: tuple[str | int, ...]
+    epoch_key: tuple[str | int, ...]
+    tokens: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class GuardGroup:
+    key: str
+    arm_guards: tuple[GuardID, ...]
+    complete: bool
+
+
+def guard_domain_from_data(data: Mapping[str, object]) -> GuardDomainSnapshot:
+    """Restore a guard snapshot serialized with source-event records."""
+    def tuple_tree(value: object) -> object:
+        if isinstance(value, list):
+            return tuple(tuple_tree(item) for item in value)
+        return value
+
+    def guard(value: object) -> GuardID:
+        if isinstance(value, Mapping):
+            value = value["expression_key"]
+        tree = tuple_tree(value)
+        if not isinstance(tree, tuple):
+            raise ValueError("serialized GuardID expression_key must be a tuple")
+        return GuardID(tree)
+
+    max_atoms = data["max_atoms"]
+    atoms_data = data["atoms"]
+    groups_data = data["groups"]
+    constraints_data = data["constraints"]
+    unknowns_data = data["unknowns"]
+    if (not isinstance(max_atoms, int) or not isinstance(atoms_data, list)
+            or not isinstance(groups_data, list)
+            or not isinstance(constraints_data, list)
+            or not isinstance(unknowns_data, list)):
+        raise ValueError("malformed serialized GuardDomainSnapshot")
+    atoms = tuple(GuardAtomRecord(
+        str(item["key"]), tuple(item["source_key"]),
+        tuple(item["epoch_key"]), tuple(item["tokens"]))
+        for item in atoms_data if isinstance(item, Mapping))
+    groups = tuple(GuardGroupRecord(
+        str(item["key"]), tuple(guard(value) for value in item["arm_guards"]),
+        bool(item["complete"]))
+        for item in groups_data if isinstance(item, Mapping))
+    if len(atoms) != len(atoms_data) or len(groups) != len(groups_data):
+        raise ValueError("malformed guard atom/group record")
+    return GuardDomainSnapshot(
+        max_atoms, atoms, groups,
+        tuple(guard(value) for value in constraints_data),
+        tuple(str(value) for value in unknowns_data))
+
+
+_TRUE = GuardID(("bool", 1))
+_FALSE = GuardID(("bool", 0))
+
+
+def _nested_guard(value: GuardExpressionPart) -> GuardID:
+    if not isinstance(value, tuple):
+        raise ValueError("compound guard child must be a nested expression tuple")
+    return GuardID(value)
+
+
+def _digest(value: object) -> str:
+    return hashlib.sha256(repr(value).encode("utf-8")).hexdigest()
+
+
+class GuardArena:
+    """Canonical Boolean expressions with bounded exact propositional proof.
+
+    CPP integer expressions with no unresolved identifiers are folded exactly.
+    Other conditions remain source/epoch-keyed atoms. Exhausting the proof
+    budget returns UNKNOWN; it never chooses a build's macro configuration.
+    """
+
+    def __init__(self, max_atoms: int = 64) -> None:
+        if max_atoms < 0:
+            raise ValueError("max_atoms must be non-negative")
+        self.max_atoms = max_atoms
+        self._atoms: dict[str, GuardAtom] = {}
+        self._groups: dict[str, GuardGroup] = {}
+        self._constraints: list[GuardID] = []
+        self._unknowns: set[str] = set()
+        self._sat_cache: dict[GuardID, Proof] = {}
+        self._sat_cache_n: int = 0
+        self._constraints_sat: Proof | None = None
+
+    @classmethod
+    def from_snapshot(cls, snapshot: GuardDomainSnapshot) -> GuardArena:
+        """Create an independent mutable proof arena from an immutable domain."""
+        arena = cls(snapshot.max_atoms)
+        arena._atoms = {
+            atom.key: GuardAtom(atom.key, atom.source_key, atom.epoch_key, atom.tokens)
+            for atom in snapshot.atoms
+        }
+        arena._groups = {
+            group.key: GuardGroup(group.key, group.arm_guards, group.complete)
+            for group in snapshot.groups
+        }
+        arena._constraints = list(snapshot.constraints)
+        arena._unknowns = set(snapshot.unknowns)
+        return arena
+
+    def snapshot(self) -> GuardDomainSnapshot:
+        """Export all proof state as immutable, deterministic source data."""
+        return GuardDomainSnapshot(
+            self.max_atoms,
+            tuple(GuardAtomRecord(atom.key, atom.source_key, atom.epoch_key, atom.tokens)
+                  for _key, atom in sorted(self._atoms.items())),
+            tuple(GuardGroupRecord(group.key, group.arm_guards, group.complete)
+                  for _key, group in sorted(self._groups.items())),
+            tuple(sorted(set(self._constraints), key=repr)),
+            tuple(sorted(self._unknowns)),
+        )
+
+    @staticmethod
+    def true() -> GuardID:
+        return _TRUE
+
+    @staticmethod
+    def false() -> GuardID:
+        return _FALSE
+
+    def atom(self, source_key: tuple[str | int, ...],
+             epoch_key: tuple[str | int, ...],
+             tokens: tuple[str, ...]) -> GuardID:
+        atom_key = _digest((source_key, epoch_key, tokens))
+        self._atoms.setdefault(
+            atom_key, GuardAtom(atom_key, source_key, epoch_key, tokens))
+        return GuardID(("atom", atom_key))
+
+    def exclusive_selectors(
+        self, source_key: tuple[str | int, ...],
+        epoch_key: tuple[str | int, ...], labels: tuple[str, ...],
+        *, require_cover: bool = False,
+    ) -> tuple[GuardID, ...]:
+        """Create exclusive configuration guards, optionally covering the domain."""
+        selectors = tuple(self.atom(
+            ("selector", *source_key, label), epoch_key,
+            ("candidate", label)) for label in labels)
+        for index, left in enumerate(selectors):
+            for right in selectors[index + 1:]:
+                self._constraints.append(self.not_(self.and_(left, right)))
+        if require_cover:
+            if not selectors:
+                raise ValueError("a complete selector universe needs an explicit empty-set arm")
+            self._constraints.append(self.or_(*selectors))
+        return selectors
+
+    def condition(self, source_key: tuple[str | int, ...],
+                  epoch_key: tuple[str | int, ...],
+                  tokens: tuple[str, ...],
+                  macros: Mapping[str, int | None] | None = None) -> GuardID:
+        if macros is None:
+            text = "".join(tokens).strip()
+            defined_match = re.fullmatch(
+                r"defined\s*(?:\(\s*([A-Za-z_]\w*)\s*\)|([A-Za-z_]\w*))",
+                text,
+            )
+            if defined_match:
+                return self.macro_defined(
+                    epoch_key, defined_match.group(1) or defined_match.group(2))
+            identifier_match = re.fullmatch(r"[A-Za-z_]\w*", text)
+            if identifier_match:
+                return self.macro_truth(epoch_key, identifier_match.group(0))
+            comparison = re.fullmatch(
+                r"\(?\s*([A-Za-z_]\w*)\s*\)?\s*(==|!=)\s*0", text)
+            if comparison:
+                truth = self.macro_truth(epoch_key, comparison.group(1))
+                return truth if comparison.group(2) == "!=" else self.not_(truth)
+            comparison = re.fullmatch(
+                r"0\s*(==|!=)\s*\(?\s*([A-Za-z_]\w*)\s*\)?", text)
+            if comparison:
+                truth = self.macro_truth(epoch_key, comparison.group(2))
+                return truth if comparison.group(1) == "!=" else self.not_(truth)
+            ordered = re.fullmatch(
+                r"\(?\s*([A-Za-z_]\w*)\s*\)?\s*(>=|<=|>|<)\s*0", text)
+            if ordered:
+                name, op = ordered.groups()
+                positive = self.macro_positive(epoch_key, name)
+                negative = self.macro_negative(epoch_key, name)
+                if op == ">":
+                    return positive
+                if op == "<":
+                    return negative
+                if op == ">=":
+                    return self.not_(negative)
+                return self.not_(positive)
+        folded = _fold_cpp_condition(tokens, macros)
+        if folded is not None:
+            return self.true() if folded else self.false()
+        text = "".join(tokens)
+        if macros is not None:
+            identifier_match = re.fullmatch(r"\s*([A-Za-z_]\w*)\s*", text)
+            if (identifier_match
+                    and macros.get(identifier_match.group(1), 0) is None):
+                return self.macro_nonzero(epoch_key, identifier_match.group(1))
+            comparison = re.fullmatch(
+                r"\s*([A-Za-z_]\w*)\s*(==|!=)\s*0\s*", text)
+            if comparison and macros.get(comparison.group(1), 0) is None:
+                value = self.macro_nonzero(epoch_key, comparison.group(1))
+                return value if comparison.group(2) == "!=" else self.not_(value)
+            comparison = re.fullmatch(
+                r"\s*0\s*(==|!=)\s*([A-Za-z_]\w*)\s*", text)
+            if comparison and macros.get(comparison.group(2), 0) is None:
+                value = self.macro_nonzero(epoch_key, comparison.group(2))
+                return value if comparison.group(1) == "!=" else self.not_(value)
+            ordered = re.fullmatch(
+                r"\s*([A-Za-z_]\w*)\s*(>=|<=|>|<)\s*0\s*", text)
+            if ordered and macros.get(ordered.group(1), 0) is None:
+                name, op = ordered.groups()
+                positive = self.macro_positive(epoch_key, name)
+                negative = self.macro_negative(epoch_key, name)
+                if op == ">":
+                    return positive
+                if op == "<":
+                    return negative
+                if op == ">=":
+                    return self.not_(negative)
+                return self.not_(positive)
+        unresolved_macro_value = macros is not None and any(
+            value is None and re.search(rf"\b{re.escape(name)}\b", text)
+            for name, value in macros.items())
+        if ((macros is None and re.search(r"\b[A-Za-z_]\w*\b", text))
+                or unresolved_macro_value):
+            return self.unknown(source_key, epoch_key, tokens)
+        return self.atom(source_key, epoch_key, tokens)
+
+    def unknown(self, source_key: tuple[str | int, ...],
+                epoch_key: tuple[str | int, ...],
+                tokens: tuple[str, ...]) -> GuardID:
+        key = _digest(("unknown", source_key, epoch_key, tokens))
+        self._unknowns.add(key)
+        return GuardID(("unknown", key))
+
+    def defined(self, source_key: tuple[str | int, ...],
+                epoch_key: tuple[str | int, ...], name: str,
+                macros: Mapping[str, int | None] | None) -> GuardID:
+        if macros is not None:
+            return self.true() if name in macros else self.false()
+        del source_key
+        return self.macro_defined(epoch_key, name)
+
+    def macro_defined(self, epoch_key: tuple[str | int, ...], name: str) -> GuardID:
+        return self.atom(("macro-defined", name), epoch_key, ("defined", name))
+
+    def macro_truth(self, epoch_key: tuple[str | int, ...], name: str) -> GuardID:
+        defined = self.macro_defined(epoch_key, name)
+        nonzero = self.macro_nonzero(epoch_key, name)
+        # Undefined identifiers have value zero, so nonzero implies defined.
+        self._constraints.append(self.or_(self.not_(nonzero), defined))
+        return self.and_(defined, nonzero)
+
+    def macro_nonzero(self, epoch_key: tuple[str | int, ...],
+                      name: str) -> GuardID:
+        return self.atom(("macro-nonzero", name), epoch_key,
+                         ("nonzero", name))
+
+    def macro_positive(self, epoch_key: tuple[str | int, ...],
+                       name: str) -> GuardID:
+        positive = self.atom(("macro-value-positive", name), epoch_key,
+                             ("value", name, ">", "0"))
+        nonzero = self.macro_nonzero(epoch_key, name)
+        self._constraints.append(self.or_(self.not_(positive), nonzero))
+        defined = self.macro_defined(epoch_key, name)
+        self._constraints.append(self.or_(self.not_(positive), defined))
+        return positive
+
+    def macro_negative(self, epoch_key: tuple[str | int, ...],
+                       name: str) -> GuardID:
+        negative = self.atom(("macro-value-negative", name), epoch_key,
+                             ("value", name, "<", "0"))
+        nonzero = self.macro_nonzero(epoch_key, name)
+        self._constraints.append(self.or_(self.not_(negative), nonzero))
+        defined = self.macro_defined(epoch_key, name)
+        self._constraints.append(self.or_(self.not_(negative), defined))
+        return negative
+
+    def choice(self, source_key: tuple[str | int, ...],
+               epoch_key: tuple[str | int, ...],
+               conditions: tuple[tuple[str, ...] | None, ...],
+               macros: Mapping[str, int | None] | None = None) -> tuple[GuardID, ...]:
+        """Return disjoint guards for ordered if/elif/else conditions.
+
+        A `None` condition denotes the final else arm. The caller must pass
+        source order and declare whether the group is complete.
+        """
+        if not conditions:
+            raise ValueError("conditional group must contain at least one arm")
+        if any(cond is None for cond in conditions[:-1]):
+            raise ValueError("else arm must be last")
+        arms: list[GuardID] = []
+        preceding = self.false()
+        for index, condition_tokens in enumerate(conditions):
+            if condition_tokens is None:
+                arm_guard = self.not_(preceding)
+            else:
+                cond = self.condition(
+                    (*source_key, index), epoch_key, condition_tokens, macros)
+                arm_guard = self.and_(self.not_(preceding), cond)
+                preceding = self.or_(preceding, cond)
+            arms.append(arm_guard)
+        group_key = _digest((source_key, epoch_key, conditions))
+        self._groups[group_key] = GuardGroup(
+            group_key, tuple(arms), conditions[-1] is None)
+        return tuple(arms)
+
+    def and_(self, *guards: GuardID) -> GuardID:
+        n = len(guards)
+        if n == 0:
+            return _TRUE
+        if n == 1:
+            return guards[0]
+        if n == 2:
+            a, b = guards
+            if a is _FALSE or b is _FALSE:
+                return _FALSE
+            if a is _TRUE:
+                return b
+            if b is _TRUE or a is b:
+                return a
+            if a == _FALSE or b == _FALSE:
+                return _FALSE
+            if a == _TRUE:
+                return b
+            if b == _TRUE or a == b:
+                return a
+        elif all(g is _TRUE or g == _TRUE for g in guards):
+            return _TRUE
+        items: set[GuardID] = set()
+        for guard in guards:
+            if guard == _FALSE:
+                return _FALSE
+            if guard == _TRUE:
+                continue
+            if guard.expression_key[:1] == ("and",):
+                items.update(_nested_guard(item) for item in guard.expression_key[1:])
+            else:
+                items.add(guard)
+        if not items:
+            return _TRUE
+        for item in items:
+            if self.not_(item) in items:
+                return _FALSE
+
+        # Simplify negated conjunctions: A & !(A & B) -> A & !B, !A & !(A & B) -> !A.
+        if any(
+            g.expression_key[:1] == ("not",)
+            and isinstance(g.expression_key[1], tuple)
+            and g.expression_key[1][:1] == ("and",)
+            for g in items
+        ):
+            def _neg_key(k: GuardExpressionPart) -> GuardExpressionPart:
+                if isinstance(k, tuple) and k[:1] == ("not",):
+                    return k[1]
+                return ("not", k)
+
+            changed = True
+            while changed:
+                changed = False
+                item_keys = {g.expression_key for g in items}
+                next_items: set[GuardID] = set()
+                for g in items:
+                    ek = g.expression_key
+                    if (
+                        ek[:1] == ("not",)
+                        and isinstance(ek[1], tuple)
+                        and ek[1][:1] == ("and",)
+                    ):
+                        sub = ek[1][1:]
+                        if any(_neg_key(s) in item_keys for s in sub):
+                            changed = True
+                            continue
+                        rem = [s for s in sub if s not in item_keys]
+                        if not rem:
+                            return _FALSE
+                        if len(rem) == 1:
+                            ng = self.not_(_nested_guard(rem[0]))
+                            if self.not_(ng) in next_items or self.not_(ng) in items:
+                                return _FALSE
+                            next_items.add(ng)
+                            changed = True
+                            continue
+                        if len(rem) < len(sub):
+                            next_items.add(GuardID(("not", ("and", *rem))))
+                            changed = True
+                            continue
+                    next_items.add(g)
+                items = next_items
+                if not items:
+                    return _TRUE
+                for item in items:
+                    if self.not_(item) in items:
+                        return _FALSE
+
+        if len(items) == 1:
+            return next(iter(items))
+        return GuardID(("and", *sorted((g.expression_key for g in items), key=repr)))
+
+    def or_(self, *guards: GuardID) -> GuardID:
+        n = len(guards)
+        if n == 0:
+            return _FALSE
+        if n == 1:
+            return guards[0]
+        if n == 2:
+            a, b = guards
+            if a is _TRUE or b is _TRUE:
+                return _TRUE
+            if a is _FALSE:
+                return b
+            if b is _FALSE or a is b:
+                return a
+            if a == _TRUE or b == _TRUE:
+                return _TRUE
+            if a == _FALSE:
+                return b
+            if b == _FALSE or a == b:
+                return a
+        elif all(g is _FALSE or g == _FALSE for g in guards):
+            return _FALSE
+        items: set[GuardID] = set()
+        for guard in guards:
+            if guard == _TRUE:
+                return _TRUE
+            if guard == _FALSE:
+                continue
+            if guard.expression_key[:1] == ("or",):
+                items.update(_nested_guard(item) for item in guard.expression_key[1:])
+            else:
+                items.add(guard)
+        if not items:
+            return _FALSE
+        for item in items:
+            if self.not_(item) in items:
+                return _TRUE
+        if len(items) == 1:
+            return next(iter(items))
+        if 2 <= len(items) <= 32:
+            def _neg_key(k: GuardExpressionPart) -> GuardExpressionPart:
+                if isinstance(k, tuple) and k[:1] == ("not",):
+                    return k[1]
+                return ("not", k)
+
+            clauses: list[frozenset[GuardExpressionPart]] = []
+            seen_clauses: set[frozenset[GuardExpressionPart]] = set()
+            for g in items:
+                ek = g.expression_key
+                cl = frozenset(ek[1:] if ek[:1] == ("and",) else (ek,))
+                if cl not in seen_clauses:
+                    seen_clauses.add(cl)
+                    clauses.append(cl)
+
+            changed = True
+            while changed:
+                changed = False
+                # Absorption: drop strict supersets of another clause.
+                filtered = [
+                    c for i, c in enumerate(clauses)
+                    if not any(i != j and other < c for j, other in enumerate(clauses))
+                ]
+                if len(filtered) != len(clauses):
+                    clauses = filtered
+                    changed = True
+                    continue
+                # Complementary pair resolution: (X & A) | (X & !A) -> X.
+                n_cl = len(clauses)
+                for i in range(n_cl):
+                    ci = clauses[i]
+                    for j in range(i + 1, n_cl):
+                        cj = clauses[j]
+                        if len(ci) != len(cj):
+                            continue
+                        d1 = ci - cj
+                        d2 = cj - ci
+                        if len(d1) == 1 and len(d2) == 1:
+                            k1 = next(iter(d1))
+                            k2 = next(iter(d2))
+                            is_unknown_lit = isinstance(k1, tuple) and (
+                                k1[:1] == ("unknown",)
+                                or (
+                                    k1[:1] == ("not",)
+                                    and isinstance(k1[1], tuple)
+                                    and k1[1][:1] == ("unknown",)
+                                )
+                            )
+                            if not is_unknown_lit and _neg_key(k1) == k2:
+                                merged = ci & cj
+                                if not merged:
+                                    return _TRUE
+                                next_clauses = [
+                                    c for idx, c in enumerate(clauses)
+                                    if idx != i and idx != j
+                                ]
+                                if merged not in next_clauses:
+                                    next_clauses.append(merged)
+                                clauses = next_clauses
+                                changed = True
+                                break
+                    if changed:
+                        break
+
+            simplified: list[GuardID] = []
+            for cl in clauses:
+                if len(cl) == 1:
+                    simplified.append(_nested_guard(next(iter(cl))))
+                else:
+                    simplified.append(self.and_(*(_nested_guard(k) for k in cl)))
+            if len(simplified) == 1:
+                return simplified[0]
+            return GuardID(("or", *sorted((g.expression_key for g in simplified), key=repr)))
+        return GuardID(("or", *sorted((g.expression_key for g in items), key=repr)))
+
+    def not_(self, guard: GuardID) -> GuardID:
+        if guard is _TRUE or guard == _TRUE:
+            return _FALSE
+        if guard is _FALSE or guard == _FALSE:
+            return _TRUE
+        if guard.expression_key[:1] == ("not",):
+            return _nested_guard(guard.expression_key[1])
+        return GuardID(("not", guard.expression_key))
+
+    def restrict(self, guard: GuardID,
+                 assignments: Mapping[GuardID, bool]) -> GuardID:
+        if guard in assignments:
+            return self.true() if assignments[guard] else self.false()
+        tag = guard.expression_key[0]
+        if tag == "not":
+            return self.not_(self.restrict(_nested_guard(guard.expression_key[1]), assignments))
+        if tag == "and":
+            return self.and_(*(self.restrict(_nested_guard(x), assignments)
+                               for x in guard.expression_key[1:]))
+        if tag == "or":
+            return self.or_(*(self.restrict(_nested_guard(x), assignments)
+                              for x in guard.expression_key[1:]))
+        return guard
+
+    def _atoms_in(self, guard: GuardID) -> set[str]:
+        out: set[str] = set()
+
+        def _walk(key: tuple[Any, ...]) -> None:
+            tag = key[0]
+            if tag == "atom":
+                out.add(str(key[1]))
+            elif tag in {"and", "or"}:
+                for sub in key[1:]:
+                    _walk(sub)
+            elif tag == "not":
+                _walk(key[1])
+
+        _walk(guard.expression_key)
+        return out
+
+    def _contains_unknown(self, guard: GuardID) -> bool:
+        def _walk(key: tuple[Any, ...]) -> bool:
+            tag = key[0]
+            if tag == "unknown":
+                return True
+            if tag in {"and", "or"}:
+                return any(_walk(sub) for sub in key[1:])
+            if tag == "not":
+                return _walk(key[1])
+            return False
+
+        return _walk(guard.expression_key)
+
+    def _evaluate(self, guard: GuardID, assignment: Mapping[str, bool]) -> bool:
+        key = guard.expression_key
+        if key == _TRUE.expression_key:
+            return True
+        if key == _FALSE.expression_key:
+            return False
+        if key[0] == "atom":
+            return assignment[str(key[1])]
+        if key[0] == "not":
+            return not self._evaluate(_nested_guard(key[1]), assignment)
+        if key[0] == "and":
+            return all(self._evaluate(_nested_guard(x), assignment) for x in key[1:])
+        if key[0] == "or":
+            return any(self._evaluate(_nested_guard(x), assignment) for x in key[1:])
+        raise ValueError(f"unknown guard expression tag: {key[0]!r}")
+
+    def _dpll_satisfiable(self, guard: GuardID, atoms: list[str], *, max_branches: int = 8192) -> Proof:
+        atom_var = {atom: idx + 1 for idx, atom in enumerate(atoms)}
+        next_var = len(atoms) + 2  # 1..len(atoms) are atoms; len(atoms)+1 is TRUE const
+        true_lit = len(atoms) + 1
+        clauses: list[list[int]] = [[true_lit]]
+        memo: dict[tuple[Any, ...], int] = {}
+
+        def encode(key: tuple[Any, ...]) -> int:
+            nonlocal next_var
+            cached_lit = memo.get(key)
+            if cached_lit is not None:
+                return cached_lit
+            tag = key[0]
+            if tag == "bool":
+                lit = true_lit if key[1] else -true_lit
+            elif tag == "atom":
+                lit = atom_var[str(key[1])]
+            elif tag == "not":
+                lit = -encode(key[1])
+            elif tag == "and":
+                subs = [encode(sub) for sub in key[1:]]
+                if not subs:
+                    lit = true_lit
+                elif len(subs) == 1:
+                    lit = subs[0]
+                else:
+                    lit = next_var
+                    next_var += 1
+                    for c in subs:
+                        clauses.append([-lit, c])
+                    clauses.append([lit, *(-c for c in subs)])
+            elif tag == "or":
+                subs = [encode(sub) for sub in key[1:]]
+                if not subs:
+                    lit = -true_lit
+                elif len(subs) == 1:
+                    lit = subs[0]
+                else:
+                    lit = next_var
+                    next_var += 1
+                    for c in subs:
+                        clauses.append([lit, -c])
+                    clauses.append([-lit, *subs])
+            else:
+                raise ValueError(f"unknown guard expression tag: {tag!r}")
+            memo[key] = lit
+            return lit
+
+        root_lit = encode(guard.expression_key)
+        clauses.append([root_lit])
+
+        n_vars = next_var - 1
+        budget = [max_branches]
+
+        class _BudgetExceeded(Exception):
+            pass
+
+        def solve(assign: list[int | None]) -> bool:
+            trail: list[int] = []
+            try:
+                while True:
+                    propagated = False
+                    all_sat = True
+                    best_clause: list[int] | None = None
+                    for cl in clauses:
+                        sat = False
+                        unassigned: list[int] = []
+                        for lit in cl:
+                            val = assign[abs(lit)]
+                            if val is None:
+                                unassigned.append(lit)
+                            elif (val == 1 and lit > 0) or (val == 0 and lit < 0):
+                                sat = True
+                                break
+                        if sat:
+                            continue
+                        if not unassigned:
+                            return False
+                        all_sat = False
+                        if len(unassigned) == 1:
+                            ulit = unassigned[0]
+                            assign[abs(ulit)] = 1 if ulit > 0 else 0
+                            trail.append(abs(ulit))
+                            propagated = True
+                            break
+                        if best_clause is None or len(unassigned) < len(best_clause):
+                            best_clause = unassigned
+                    if all_sat:
+                        return True
+                    if not propagated:
+                        break
+                # Branch on an unassigned variable from the shortest unsatisfied clause
+                assert best_clause is not None
+                var = abs(best_clause[0])
+                if budget[0] <= 0:
+                    raise _BudgetExceeded()
+                budget[0] -= 1
+                for val in (1, 0):
+                    assign[var] = val
+                    if solve(assign):
+                        return True
+                assign[var] = None
+                return False
+            finally:
+                for v in trail:
+                    assign[v] = None
+
+        try:
+            init_assign: list[int | None] = [None] * (n_vars + 1)
+            return Proof.YES if solve(init_assign) else Proof.NO
+        except _BudgetExceeded:
+            return Proof.UNKNOWN
+
+    def _solve_formula(self, formula: GuardID) -> Proof:
+        if formula == _TRUE:
+            return Proof.YES
+        if formula == _FALSE:
+            return Proof.NO
+        if self._contains_unknown(formula):
+            return Proof.UNKNOWN
+        atoms = sorted(self._atoms_in(formula))
+        if len(atoms) > self.max_atoms:
+            return Proof.UNKNOWN
+        if len(atoms) <= 8:
+            for values in itertools.product((False, True), repeat=len(atoms)):
+                if self._evaluate(formula, dict(zip(atoms, values))):
+                    return Proof.YES
+            return Proof.NO
+        return self._dpll_satisfiable(formula, atoms)
+
+    def satisfiable(self, guard: GuardID) -> Proof:
+        if guard is _FALSE or guard == _FALSE:
+            return Proof.NO
+        n_constraints = len(self._constraints)
+        if n_constraints == 0 and (guard is _TRUE or guard == _TRUE):
+            return Proof.YES
+        if n_constraints != self._sat_cache_n:
+            self._sat_cache.clear()
+            self._sat_cache_n = n_constraints
+            self._constraints_sat = None
+        cached = self._sat_cache.get(guard)
+        if cached is not None:
+            return cached
+        if n_constraints > 0 and self._constraints_sat is None:
+            # Check each connected component of constraints independently
+            comp_sat = Proof.YES
+            remaining = list(self._constraints)
+            while remaining:
+                seed = remaining.pop()
+                comp_atoms = set(self._atoms_in(seed))
+                comp_list = [seed]
+                changed = True
+                while changed:
+                    changed = False
+                    nxt_rem = []
+                    for c in remaining:
+                        c_atoms = self._atoms_in(c)
+                        if c_atoms & comp_atoms:
+                            comp_atoms |= c_atoms
+                            comp_list.append(c)
+                            changed = True
+                        else:
+                            nxt_rem.append(c)
+                    remaining = nxt_rem
+                c_res = self._solve_formula(self.and_(*comp_list))
+                if c_res is Proof.NO:
+                    comp_sat = Proof.NO
+                    break
+                if c_res is Proof.UNKNOWN:
+                    comp_sat = Proof.UNKNOWN
+            self._constraints_sat = comp_sat
+        if n_constraints > 0 and self._constraints_sat is Proof.NO:
+            self._sat_cache[guard] = Proof.NO
+            return Proof.NO
+        if n_constraints == 0:
+            res = self._solve_formula(guard)
+        else:
+            relevant_atoms = set(self._atoms_in(guard))
+            relevant_constraints: list[GuardID] = []
+            remaining = list(self._constraints)
+            changed = True
+            while changed:
+                changed = False
+                nxt_rem = []
+                for c in remaining:
+                    c_atoms = self._atoms_in(c)
+                    if not c_atoms or (c_atoms & relevant_atoms):
+                        relevant_atoms |= c_atoms
+                        relevant_constraints.append(c)
+                        changed = True
+                    else:
+                        nxt_rem.append(c)
+                remaining = nxt_rem
+            constrained = self.and_(guard, *relevant_constraints) if relevant_constraints else guard
+            res = self._solve_formula(constrained)
+            if res is Proof.YES and self._constraints_sat is Proof.UNKNOWN:
+                res = Proof.UNKNOWN
+        self._sat_cache[guard] = res
+        return res
+
+    def implies(self, left: GuardID, right: GuardID) -> Proof:
+        if left == _FALSE or right == _TRUE or left == right:
+            return Proof.YES
+        counterexample = self.satisfiable(self.and_(left, self.not_(right)))
+        return {Proof.YES: Proof.NO, Proof.NO: Proof.YES,
+                Proof.UNKNOWN: Proof.UNKNOWN}[counterexample]
+
+    def disjoint(self, left: GuardID, right: GuardID) -> Proof:
+        if left == self.not_(right):
+            return Proof.YES
+        return {Proof.YES: Proof.NO, Proof.NO: Proof.YES,
+                Proof.UNKNOWN: Proof.UNKNOWN}[
+                    self.satisfiable(self.and_(left, right))]
+
+    def equivalent(self, left: GuardID, right: GuardID) -> Proof:
+        if left == right:
+            return Proof.YES
+        left_right = self.implies(left, right)
+        right_left = self.implies(right, left)
+        if left_right is Proof.YES and right_left is Proof.YES:
+            return Proof.YES
+        if left_right is Proof.NO or right_left is Proof.NO:
+            return Proof.NO
+        return Proof.UNKNOWN
+
+
+_CPP_BINOPS = {
+    ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+    ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod,
+    ast.LShift: operator.lshift, ast.RShift: operator.rshift,
+    ast.BitAnd: operator.and_, ast.BitOr: operator.or_, ast.BitXor: operator.xor,
+    ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt,
+    ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge,
+}
+
+
+def _fold_cpp_condition(tokens: tuple[str, ...],
+                        macros: Mapping[str, int | None] | None) -> bool | None:
+    text = "".join(tokens).strip()
+    if not text:
+        return None
+    import re
+    if macros is not None:
+        text = re_sub_defined(text, macros)
+        for name, value in macros.items():
+            if value is not None:
+                text = re_sub_identifier(text, name, str(value))
+        # A supplied mapping is a complete environment: absent identifiers
+        # are CPP zero. A None value means defined with unknown replacement.
+        known_names = {name for name, value in macros.items() if value is None}
+    else:
+        known_names = set()
+    text = re.sub(
+        r"\b[A-Za-z_]\w*\b",
+        lambda match: match.group(0) if macros is None
+        or match.group(0) in known_names
+        or match.group(0) in {"and", "or", "not"} else "0",
+        text,
+    )
+    text = text.replace("&&", " and ").replace("||", " or ")
+    text = re.sub(r"!(?!=)", " not ", text)
+    try:
+        tree = ast.parse(text, mode="eval")
+        value = _eval_cpp_ast(tree.body)
+    except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError):
+        return None
+    return bool(value)
+
+
+def re_sub_identifier(text: str, name: str, replacement: str) -> str:
+    import re
+    return re.sub(rf"\b{re.escape(name)}\b", replacement, text)
+
+
+def re_sub_defined(text: str, macros: Mapping[str, int | None]) -> str:
+    import re
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(1) or match.group(2)
+        return "1" if name in macros else "0"
+    return re.sub(r"\bdefined\s*(?:\(\s*([A-Za-z_]\w*)\s*\)|([A-Za-z_]\w*))",
+                  replace, text)
+
+
+def _eval_cpp_ast(node: ast.AST) -> int | bool:
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, bool)):
+        if isinstance(node.value, int) and not isinstance(node.value, bool):
+            if not -(1 << 15) <= node.value <= (1 << 15) - 1:
+                raise OverflowError("outside universally safe CPP int range")
+        return node.value
+    if isinstance(node, ast.Name):
+        raise ValueError("unresolved preprocessor identifier")
+    if isinstance(node, ast.UnaryOp):
+        value = _eval_cpp_ast(node.operand)
+        if isinstance(node.op, ast.Not):
+            return not value
+        if isinstance(node.op, ast.Invert):
+            result = ~int(value)
+            if not -(1 << 15) <= result <= (1 << 15) - 1:
+                raise OverflowError("outside universally safe CPP int range")
+            return result
+        if isinstance(node.op, ast.UAdd):
+            return +int(value)
+        if isinstance(node.op, ast.USub):
+            result = -int(value)
+            if not -(1 << 15) <= result <= (1 << 15) - 1:
+                raise OverflowError("outside universally safe CPP int range")
+            return result
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.And):
+            for child in node.values:
+                if not _eval_cpp_ast(child):
+                    return False
+            return True
+        for child in node.values:
+            if _eval_cpp_ast(child):
+                return True
+        return False
+    if isinstance(node, ast.BinOp):
+        left = _eval_cpp_ast(node.left)
+        right = _eval_cpp_ast(node.right)
+        if isinstance(node.op, (ast.Div, ast.FloorDiv)):
+            if int(right) == 0:
+                raise ZeroDivisionError
+            quotient = abs(int(left)) // abs(int(right))
+            return -quotient if (int(left) < 0) != (int(right) < 0) else quotient
+        if isinstance(node.op, ast.Mod):
+            if int(right) == 0:
+                raise ZeroDivisionError
+            quotient = abs(int(left)) // abs(int(right))
+            if (int(left) < 0) != (int(right) < 0):
+                quotient = -quotient
+            return int(left) - quotient * int(right)
+        if type(node.op) in _CPP_BINOPS:
+            value = _CPP_BINOPS[type(node.op)](left, right)
+            # Without the target's exact preprocessing integer model, only
+            # fold the range guaranteed representable by every supported C
+            # `int`. Wider/overflow-sensitive cases remain unproved.
+            if isinstance(value, int) and not isinstance(value, bool):
+                if not -(1 << 15) <= value <= (1 << 15) - 1:
+                    raise OverflowError("outside universally safe CPP int range")
+            return value
+    if isinstance(node, ast.Compare) and len(node.ops) == 1 and type(node.ops[0]) in _CPP_BINOPS:
+        return bool(_CPP_BINOPS[type(node.ops[0])](
+            _eval_cpp_ast(node.left), _eval_cpp_ast(node.comparators[0])))
+    raise ValueError("unsupported CPP integer expression")
+
+
+_T = TypeVar("_T")
+
+
+def iter_guarded_cases(
+    gv: GuardedValue[_T],
+    active_guard: GuardID,
+    arena: GuardArena,
+) -> Iterator[tuple[GuardID, _T]]:
+    """Yield (intersected_guard, value) for every case satisfiable under *active_guard*."""
+    for case in gv.cases:
+        combined = arena.and_(case.guard, active_guard)
+        if arena.satisfiable(combined) is not Proof.NO:
+            yield combined, case.value
+
+
+def select_guarded_case(
+    gv: GuardedValue[_T],
+    active_guard: GuardID,
+    arena: GuardArena,
+) -> _T:
+    """Return the unique value of *gv* active under *active_guard*, or raise ValueError."""
+    matched: list[_T] = []
+    for _g, val in iter_guarded_cases(gv, active_guard, arena):
+        if val not in matched:
+            matched.append(val)
+    if len(matched) != 1:
+        raise ValueError(
+            f"expected 1 active guarded case under {active_guard}, found {len(matched)}"
+        )
+    return matched[0]
+
+
+def evaluate_guard_in_build(
+    guard: GuardID,
+    arena: GuardArena,
+    active_macros: Mapping[str, str | None],
+    file_defined_macros: frozenset[str] = frozenset(),
+) -> bool | None:
+    """Evaluate *guard* under a build's active macro table, or return None if unknown.
+
+    Used for dead-branch storage pruning (e.g. COMMON blocks) without stripping
+    conditional compilation branches from general codegen.
+    """
+    memo: dict[GuardID, bool | None] = {}
+
+    def _eval(g: GuardID) -> bool | None:
+        if g in memo:
+            return memo[g]
+        key = g.expression_key
+        tag = key[0] if key else None
+        res: bool | None = None
+        if tag == "bool":
+            res = bool(key[1])
+        elif tag == "not":
+            sub = _eval(_nested_guard(key[1]))
+            res = None if sub is None else (not sub)
+        elif tag == "and":
+            all_true = True
+            for part in key[1:]:
+                sub = _eval(_nested_guard(part))
+                if sub is False:
+                    res = False
+                    all_true = False
+                    break
+                if sub is None:
+                    all_true = False
+            else:
+                res = True if all_true else None
+        elif tag == "or":
+            all_false = True
+            for part in key[1:]:
+                sub = _eval(_nested_guard(part))
+                if sub is True:
+                    res = True
+                    all_false = False
+                    break
+                if sub is None:
+                    all_false = False
+            else:
+                res = False if all_false else None
+        elif tag == "atom" and len(key) == 2 and isinstance(key[1], str):
+            atom = arena._atoms.get(key[1])
+            if atom is not None and len(atom.source_key) == 2 and isinstance(atom.source_key[1], str):
+                kind, name = atom.source_key[0], atom.source_key[1]
+                if kind in ("macro-defined", "macro-nonzero", "macro-value-positive", "macro-value-negative"):
+                    if name in file_defined_macros:
+                        res = None
+                    elif name not in active_macros:
+                        res = False
+                    elif kind == "macro-defined":
+                        res = True
+                    else:
+                        val_str = active_macros[name]
+                        if val_str is None:
+                            # `-DNAME` with no `=val` defaults to 1 in C preprocessor.
+                            res = True if kind in ("macro-nonzero", "macro-value-positive") else False
+                        else:
+                            try:
+                                ival = int(val_str, 0)
+                            except ValueError:
+                                res = None
+                            else:
+                                if kind == "macro-nonzero":
+                                    res = ival != 0
+                                elif kind == "macro-value-positive":
+                                    res = ival > 0
+                                else:
+                                    res = ival < 0
+        memo[g] = res
+        return res
+
+    return _eval(guard)

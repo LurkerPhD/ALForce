@@ -9,14 +9,14 @@ from edd import gitguard  # noqa: E402
 
 def test_categorize_paths_all_buckets():
     paths = [
-        'src/passes/a.py', 'src/runtime/common.h', 'tests/e2e_single/x.f',
+        'src/passes/a.py', 'src/alforce/runtime/common.h', 'tests/e2e_single/x.f',
         'tests/e2e_multi/gap_abc/main.f', 'benchmarks/NASTRAN-95/source/m.f',
         'build_nastran/f2c_state.json', 'scripts/foo.py', 'README.md',
     ]
     cat = gitguard.categorize_paths(
         paths, source_prefix='benchmarks/NASTRAN-95/',
         build_prefix='build_nastran/')
-    assert cat['src']['runtime'] == ['src/runtime/common.h']
+    assert cat['src']['runtime'] == ['src/alforce/runtime/common.h']
     assert cat['src']['non_runtime'] == ['src/passes/a.py']
     assert cat['tests']['all'] == ['tests/e2e_single/x.f',
                                    'tests/e2e_multi/gap_abc/main.f']

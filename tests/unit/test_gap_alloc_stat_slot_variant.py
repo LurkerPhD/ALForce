@@ -7,10 +7,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.cpp_ir.expressions import CppBinaryOp
-from src.cpp_ir.nodes import CppExprStmt, CppIf
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.cpp_ir.expressions import CppBinaryOp
+from alforce.cpp_ir.nodes import CppExprStmt, CppIf
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 def _render(expr) -> str:
     try:

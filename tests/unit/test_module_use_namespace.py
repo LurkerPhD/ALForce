@@ -8,8 +8,8 @@ import subprocess
 
 import pytest
 
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 def _transpile_files(
     files: list[Path],
@@ -240,7 +240,7 @@ end program main
         encoding="utf-8",
     )
 
-    inc_dir = Path(__file__).resolve().parents[2] / "src"
+    inc_dir = Path(__file__).resolve().parents[2] / "src" / "alforce"
     subprocess.run(
         ["gfortran", "-fsyntax-only", "-J", str(tmp_path), str(cpp_mod_f90)],
         cwd=tmp_path,
@@ -324,7 +324,7 @@ def test_external_module_included_via_two_consumer_headers_compiles(tmp_path: Pa
         (tmp_path / f"{fpath.stem}.h").write_text(em["h"], encoding="utf-8")
         (tmp_path / f"{fpath.stem}.cpp").write_text(em["cpp"], encoding="utf-8")
 
-    inc_dir = Path(__file__).resolve().parents[2] / "src"
+    inc_dir = Path(__file__).resolve().parents[2] / "src" / "alforce"
     subprocess.run(
         [
             "g++", "-std=c++17", "-fsyntax-only",
@@ -393,7 +393,7 @@ end program main
     (tmp_path / "mod_common_data.h").write_text(em["h"], encoding="utf-8")
     (tmp_path / "mod_common_data.cpp").write_text(em["cpp"], encoding="utf-8")
 
-    inc_dir = Path(__file__).resolve().parents[2] / "src"
+    inc_dir = Path(__file__).resolve().parents[2] / "src" / "alforce"
     shim = tmp_path / "main_shim.cpp"
     shim.write_text('extern "C" void MAIN__();\nint main() { MAIN__(); return 0; }\n', encoding="utf-8")
     subprocess.run(
@@ -433,7 +433,7 @@ end module m_cb_bi
     (tmp_path / "m_cb_bi.h").write_text(em["h"], encoding="utf-8")
     (tmp_path / "m_cb_bi.cpp").write_text(em["cpp"], encoding="utf-8")
 
-    inc_dir = Path(__file__).resolve().parents[2] / "src"
+    inc_dir = Path(__file__).resolve().parents[2] / "src" / "alforce"
     subprocess.run(
         [
             "g++", "-std=c++17", "-O3", "-c",
@@ -483,10 +483,10 @@ end program main
 
 def test_auto_reference_preserves_lvalue_vs_rvalue() -> None:
     """``CppReferenceType(auto)`` emits ``auto &&`` for rvalue refs and ``auto &`` for lvalue refs."""
-    from src.cpp_ir.cpp_types import CppFundamentalType, CppReferenceType
-    from src.cpp_ir.emitter import _emit_statement
-    from src.cpp_ir.expressions import CppVariableRef
-    from src.cpp_ir.nodes import CppVarDecl
+    from alforce.cpp_ir.cpp_types import CppFundamentalType, CppReferenceType
+    from alforce.cpp_ir.emitter import _emit_statement
+    from alforce.cpp_ir.expressions import CppVariableRef
+    from alforce.cpp_ir.nodes import CppVarDecl
 
     lines: list[str] = []
     _emit_statement(
@@ -564,7 +564,7 @@ end program main
     (tmp_path / "mod_common_decl_init.h").write_text(em["h"], encoding="utf-8")
     (tmp_path / "mod_common_decl_init.cpp").write_text(em["cpp"], encoding="utf-8")
 
-    inc_dir = Path(__file__).resolve().parents[2] / "src"
+    inc_dir = Path(__file__).resolve().parents[2] / "src" / "alforce"
     shim = tmp_path / "main_shim.cpp"
     shim.write_text('extern "C" void MAIN__();\nint main() { MAIN__(); return 0; }\n', encoding="utf-8")
     subprocess.run(

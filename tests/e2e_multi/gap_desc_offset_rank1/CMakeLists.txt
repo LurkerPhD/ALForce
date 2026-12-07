@@ -44,7 +44,7 @@ set_target_properties(f2c_gap_desc_offset_rank1_cpp PROPERTIES
     LINKER_LANGUAGE Fortran
 )
 target_include_directories(f2c_gap_desc_offset_rank1_cpp PRIVATE
-    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src"
+    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src/alforce"
 )
 target_link_libraries(f2c_gap_desc_offset_rank1_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
 

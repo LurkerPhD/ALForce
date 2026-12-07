@@ -19,16 +19,16 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from src.hir.bound_program import MissingBoundRecord  # noqa: E402
-from src.hir.semantic_builder import BoundValidationError  # noqa: E402
-from src.hir.semantic_values import CompilationID  # noqa: E402
-from src.hir.source_program_builder import validate_source_program  # noqa: E402
-from src.passes.bound_validation import assert_no_legacy_post_seal_access, validate_bound_program  # noqa: E402
-from src.passes.infrastructure import PassContext  # noqa: E402
-from src.passes.pipeline_def import create_full_pipeline  # noqa: E402
-from src.passes.source_validation import SourceValidationPass  # noqa: E402
-from src.steps.step2_preproc import _build_preproc_file_record  # noqa: E402
-from src.steps.step3_parse import _parse_file_worker, parse_file_to_source_program  # noqa: E402
+from alforce.hir.bound_program import MissingBoundRecord  # noqa: E402
+from alforce.hir.semantic_builder import BoundValidationError  # noqa: E402
+from alforce.hir.semantic_values import CompilationID  # noqa: E402
+from alforce.hir.source_program_builder import validate_source_program  # noqa: E402
+from alforce.passes.bound_validation import assert_no_legacy_post_seal_access, validate_bound_program  # noqa: E402
+from alforce.passes.infrastructure import PassContext  # noqa: E402
+from alforce.passes.pipeline_def import create_full_pipeline  # noqa: E402
+from alforce.passes.source_validation import SourceValidationPass  # noqa: E402
+from alforce.steps.step2_preproc import _build_preproc_file_record  # noqa: E402
+from alforce.steps.step3_parse import _parse_file_worker, parse_file_to_source_program  # noqa: E402
 
 
 def _run_pipeline(src: str, tmp_path: Path, fname: str):
@@ -173,7 +173,7 @@ def test_bound_validation_enforces_compilation_id_and_legacy_isolation(tmp_path:
     except MissingBoundRecord:
         pass
     try:
-        assert_no_legacy_post_seal_access("from src.hir.nodes import HirUnit\n")
+        assert_no_legacy_post_seal_access("from alforce.hir.nodes import HirUnit\n")
         raise AssertionError("expected BoundValidationError")
     except BoundValidationError:
         pass
@@ -197,7 +197,7 @@ def test_source_validation_reports_wrong_input_type_and_malformed_provenance(tmp
 
 
 def test_source_validation_forwards_source_event_diagnostics(tmp_path):
-    from src.hir.source_model import SourceEventDiagnostic
+    from alforce.hir.source_model import SourceEventDiagnostic
 
     source = tmp_path / "missing_include.F90"
     source.write_text('#include "absent.inc"\nprogram p\nend program p\n', encoding="utf-8")
@@ -215,11 +215,11 @@ def test_source_validation_forwards_source_event_diagnostics(tmp_path):
 
 
 def test_source_validation_collects_nested_choice_and_field_value_diagnostics():
-    from src.diagnostics import DiagnosticCollector
-    from src.hir.guards import GuardArena
-    from src.hir.semantic_values import ExpansionID, FileID, NodeID, OriginID, SourceSpan
-    from src.hir.source_event_builder import build_source_event_file
-    from src.hir.source_model import (
+    from alforce.diagnostics import DiagnosticCollector
+    from alforce.hir.guards import GuardArena
+    from alforce.hir.semantic_values import ExpansionID, FileID, NodeID, OriginID, SourceSpan
+    from alforce.hir.source_event_builder import build_source_event_file
+    from alforce.hir.source_model import (
         ArmID,
         SourceAlternative,
         SourceChild,
@@ -339,14 +339,14 @@ def test_bound_validation_rejects_storage_members_outside_their_plan(validated_l
         validate_bound_program(invalid)
 
 
-@pytest.mark.parametrize("source", ["def broken(\n", "from src.hir.nodes import\n"])
+@pytest.mark.parametrize("source", ["def broken(\n", "from alforce.hir.nodes import\n"])
 def test_post_seal_checker_reports_syntax_errors_before_legacy_access_analysis(source):
     with pytest.raises(BoundValidationError, match="invalid Python syntax in post-seal consumer"):
         assert_no_legacy_post_seal_access(source)
 
 
 def test_bound_validation_rejects_dynamic_byte_extent_on_a_derived_type_layout(validated_layout_program):
-    from src.hir.semantic_plans import DynamicByteExtent
+    from alforce.hir.semantic_plans import DynamicByteExtent
 
     program = validated_layout_program
     layout = next(plan for plan in program.layouts
@@ -361,7 +361,7 @@ def test_bound_validation_rejects_dynamic_byte_extent_on_a_derived_type_layout(v
 
 
 def test_bound_validation_rejects_a_reference_pointing_to_a_non_access_plan(validated_layout_program):
-    from src.hir.semantic_plans import AccessPlan, ProcedurePlan
+    from alforce.hir.semantic_plans import AccessPlan, ProcedurePlan
 
     program = validated_layout_program
     procedure = next(pid for pid, plan in program.operations if isinstance(plan, ProcedurePlan))

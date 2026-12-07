@@ -12,10 +12,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.hir.semantic_plans import BoundProcedureTarget, CallPlan, ProcedurePlan
-from src.hir.semantic_values import FileID
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.hir.semantic_plans import BoundProcedureTarget, CallPlan, ProcedurePlan
+from alforce.hir.semantic_values import FileID
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 def test_several_definers_keep_top_level_and_module_child_distinct(tmp_path: Path) -> None:
     disnan_f = tmp_path / "disnan.f"

@@ -4,9 +4,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.abi.call_lowering import proc_pointer_address_name, wrap_call_arg
-from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType, CppStringType
-from src.cpp_ir.expressions import (
+from alforce.abi.call_lowering import proc_pointer_address_name, wrap_call_arg
+from alforce.cpp_ir.cpp_types import CppArrayType, CppFundamentalType, CppStringType
+from alforce.cpp_ir.expressions import (
     CppF2CArg,
     CppFunctionCall,
     CppLiteral,

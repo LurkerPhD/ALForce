@@ -12,7 +12,7 @@ import json
 
 import pytest
 
-from src.cpp_ir.nodes import (
+from alforce.cpp_ir.nodes import (
     CppTranslationUnit, CppExternBlock, CppFunction, CppParam,
     CppVarDecl, CppExprStmt, CppReturn, CppIf, CppSwitch, CppCase, CppBreak,
     CppContinue, CppCommonBlock, CppCommonMember,
@@ -21,19 +21,19 @@ from src.cpp_ir.nodes import (
     CppElsewhere, CppForallStmt, CppForallIndex, CppStructDef,
     CppStructMember, CppIolengthStmt, CppStatement, CppDefinedIoWriteStmt,
 )
-from src.cpp_ir.expressions import (
+from alforce.cpp_ir.expressions import (
     CppBinaryOp, CppVariableRef, CppLiteral, CppMemberAccess, CppArrayRef, CppConditional, CppFortranArrayRef,
 )
-from src.cpp_ir.cpp_types import (
+from alforce.cpp_ir.cpp_types import (
     CppFundamentalType, CppArrayType, CppStringType,
 )
-from src.cpp_ir.emitter import (
+from alforce.cpp_ir.emitter import (
     emit_translation_unit, emit_common_blocks_source,
     emit_header, extract_line_map, _render_iostat_arg,
 )
 
-from src.diagnostics import SourceLocation
-from src.pipeline_utils import PipelineError
+from alforce.diagnostics import SourceLocation
+from alforce.pipeline_utils import PipelineError
 
 
 def _int32():

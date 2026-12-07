@@ -6,24 +6,24 @@ import json
 
 import pytest
 
-from src.hir.guards import GuardArena, Proof
-from src.hir.semantic_values import SourceID
-from src.hir.source_event_builder import (
+from alforce.hir.guards import GuardArena, Proof
+from alforce.hir.semantic_values import SourceID
+from alforce.hir.source_event_builder import (
     build_source_event_bundle, external_macro_candidates_from_operation_sets,
     source_token_dag_from_data, source_token_dag_to_data, token_dag_from_source_bundle,
 )
-from src.hir.source_model import (
+from alforce.hir.source_model import (
     MacroEpochID, MacroEpochSnapshot, MacroExpansionArmID, SourceFieldValueChoice,
     SourceMacroInvocation, SourceMacroInvocationRoot, SourceIncludeEvent, SourceSyntaxClass, SourceTextEvent,
     SourceTokenProducerKind, source_field_value_choice_path, source_dummy_argument_path,
 )
-from src.hir.source_macro_provenance import (
+from alforce.hir.source_macro_provenance import (
     canonical_normalized_dag, origin_matches_epoch, validate_macro_invocations,
 )
-from src.hir.source_program_builder import (
+from alforce.hir.source_program_builder import (
     build_source_program, source_program_from_data, source_program_to_data,
 )
-from src.parser.guarded import parse_token_dag
+from alforce.parser.guarded import parse_token_dag
 
 
 _DEFINITIONS = (

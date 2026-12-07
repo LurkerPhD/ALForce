@@ -3,7 +3,7 @@
 import random
 from pathlib import Path
 
-from src.pipeline import _split_balanced
+from alforce.pipeline import _split_balanced
 
 
 def test_empty_and_small_edge_cases() -> None:

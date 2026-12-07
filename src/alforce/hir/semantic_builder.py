@@ -1,0 +1,4084 @@
+"""Private semantic analysis workspace with phase locking and SCC scheduling."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, is_dataclass, replace
+from enum import Enum
+from itertools import product
+from pathlib import Path
+from typing import Any, TypeVar, cast
+
+from alforce.hir.associations import (
+    AssociationEdge,
+    AssociationStepKind,
+    ResolvedBindingCase,
+    ResolvedNameResult,
+)
+from alforce.hir.bound_program import (
+    BoundAssociations,
+    BoundEntity,
+    BoundNode,
+    BoundRecordID,
+    NoBoundAssociations,
+    PlanRecord,
+    wrap_bound_syntax,
+)
+from alforce.hir.guards import GuardArena, Proof
+from alforce.hir.semantic_plans import (
+    BoundDeclaration,
+    ExportPlan,
+    IOPlan,
+    LifecyclePlan,
+    NamePlan,
+    NoShape,
+    ProcedurePlan,
+    SaveEvidenceKind,
+    ShapeForm,
+    ShapeSpec,
+    ShapeState,
+    StorageAction,
+    StoragePlan,
+    TypeLayout,
+)
+from alforce.hir.semantic_values import (
+    BoundReference,
+    CompilationID,
+    ConfigDomainStatus,
+    CoverageClaim,
+    CoverageEvidence,
+    CoverageEvidenceKind,
+    CoverageInput,
+    CoverageState,
+    EntityID,
+    EntityKind,
+    ExplicitCharacterLength,
+    ExplicitKind,
+    FileID,
+    GuardedCase,
+    GuardedValue,
+    GuardID,
+    IntegerLiteral,
+    IntrinsicCategory,
+    IntrinsicTypeExpr,
+    InvalidSubdomainRecord,
+    FileCompileOptions,
+    DefaultCharacterLength,
+    DefaultKind,
+    DerivedTypeExpr,
+    AssumedCharacterLength,
+    NodeID,
+    OriginID,
+    PlanID,
+    ReferenceID,
+    ScopeID,
+    ScopeKind,
+    SemanticConstValue,
+    TypeExpr,
+    TypeID,
+    UnlimitedPolymorphicTypeExpr,
+    AssumedTypeExpr,
+)
+from alforce.hir.source_model import (
+    ActualKeywordToken,
+    ArmID,
+    ConditionalArmKind,
+    ExpressionActual,
+    GuardDomainSnapshot,
+    GuardedExpressionActual,
+    NoActualKeyword,
+    NoSourceValue,
+    PercentValueActual,
+    SourceChoice,
+    SourceActual,
+    SourceChild,
+    SourceConditionalArmEvent,
+    SourceConditionalEndEvent,
+    SourceDummyArgument,
+    SourceField,
+    SourceFieldName,
+    SourceFieldValueChoice,
+    SourceForm,
+    SourceMacroDefineEvent,
+    SourceMacroEnvironmentEvent,
+    SourceMacroUndefEvent,
+    SourceMappingEntry,
+    SourceMappingValue,
+    SourceNameSyntax,
+    SourceNode,
+    SourceNodeKind,
+    SourceProgram,
+    SourceScalarValue,
+    SourceSequenceValue,
+    SourceSyntaxClass,
+    SourceSyntaxValue,
+    SourceTextEvent,
+    SourceToken,
+    SourceTokenSlice,
+    SourceUnitBodySyntax,
+)
+
+_REMAP_LEAF_TYPES: frozenset[type] = frozenset((
+    type(None),
+    str,
+    int,
+    float,
+    bool,
+    OriginID,
+    NodeID,
+    FileID,
+    NoSourceValue,
+    SourceNameSyntax,
+    SourceChild,
+    SourceScalarValue,
+    SourceToken,
+    SourceTokenSlice,
+    ExpressionActual,
+    PercentValueActual,
+))
+
+
+class DomainState(Enum):
+    """Lifecycle state of a semantic domain inside SemanticBuilder."""
+
+    OPEN = "open"
+    SOLVING = "solving"
+    FROZEN = "frozen"
+    SEALED = "sealed"
+
+
+class CellState(Enum):
+    """Solver state of a single semantic property cell."""
+
+    UNSOLVED = "unsolved"
+    SOLVING = "solving"
+    SOLVED = "solved"
+    CONFLICTED = "conflicted"
+    UNSUPPORTED = "unsupported"
+
+
+class PhaseOrderViolation(RuntimeError):
+    """Raised on illegal access after sealing or writes to a frozen domain."""
+
+
+class UnsupportedConstructError(ValueError):
+    """Structured error tagged with the owning R-family when syntax is out of scope."""
+
+    def __init__(
+        self,
+        family: str,
+        message: str,
+        *,
+        code: str = "UNSUPPORTED_CONSTRUCT",
+        node_id: NodeID | None = None,
+    ) -> None:
+        self.family = family
+        self.code = code
+        self.message = message
+        self.node_id = node_id
+        super().__init__(f"[{family}] {message}")
+
+
+class BoundConflictError(ValueError):
+    """Structured error raised when overlapping guards have incompatible bindings."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        subject: Any = None,
+        guard: GuardID | None = None,
+        node_id: NodeID | None = None,
+    ) -> None:
+        self.subject = subject
+        self.guard = guard
+        self.node_id = node_id
+        self.message = message
+        super().__init__(message)
+
+
+class UnboundReferenceError(ValueError):
+    """Structured error raised when a reference guard is not covered by visible definitions."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reference_id: ReferenceID | None = None,
+        guard: GuardID | None = None,
+        node_id: NodeID | None = None,
+    ) -> None:
+        self.reference_id = reference_id
+        self.guard = guard
+        self.node_id = node_id
+        self.message = message
+        super().__init__(message)
+
+
+class BoundValidationError(ValueError):
+    """Raised when sealed BoundProgram or post-seal consumer invariants fail."""
+
+
+SEMANTIC_DOMAINS: tuple[str, ...] = (
+    "entities",
+    "references",
+    "types",
+    "values",
+    "layouts",
+    "operations",
+    "storage",
+    "exports",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CellKey:
+    """Unique identifier for one semantic property cell."""
+
+    subject: Any
+    family: str
+    property: str
+
+
+@dataclass(slots=True)
+class SemanticCell:
+    """Mutable working cell owned by SemanticBuilder prior to sealing."""
+
+    key: CellKey
+    state: CellState = CellState.UNSOLVED
+    value: Any = None
+    error: Exception | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class StageToken:
+    """Phase completion token recording frozen domains after a pass boundary."""
+
+    stage_name: str
+    completed_pass: str
+    frozen_domains: tuple[str, ...]
+
+
+_EXTERNAL_MACRO_ATOM_PREFIXES = frozenset({
+    "macro-defined",
+    "macro-nonzero",
+    "macro-value-positive",
+    "macro-value-negative",
+})
+
+
+_REMAP_DC_FIELDS: dict[type, tuple[str, ...]] = {}
+
+
+def _remap_guard_tree(
+    guard: GuardID,
+    program_index: int,
+    guard_map: Mapping[tuple[str, int], GuardID],
+    arena: GuardArena,
+) -> GuardID:
+    cached = guard_map.get((repr(guard.expression_key), program_index))
+    if cached is not None:
+        return cached
+    key = guard.expression_key
+    if not key:
+        return guard
+    tag = key[0]
+    if tag == "bool" and len(key) == 2:
+        return arena.true() if key[1] == 1 else arena.false()
+    if tag in ("atom", "unknown") and len(key) == 2:
+        mapped = guard_map.get((str(key[1]), program_index))
+        if mapped is None:
+            raise KeyError(
+                f"missing merged guard mapping for {tag} {key[1]!r} in program {program_index}")
+        return mapped
+    if tag == "not" and len(key) == 2 and isinstance(key[1], tuple):
+        return arena.not_(_remap_guard_tree(GuardID(key[1]), program_index, guard_map, arena))
+    if tag in ("and", "or"):
+        children = tuple(
+            _remap_guard_tree(GuardID(part), program_index, guard_map, arena)
+            for part in key[1:]
+            if isinstance(part, tuple)
+        )
+        return arena.and_(*children) if tag == "and" else arena.or_(*children)
+    raise ValueError(f"unsupported guard expression tag during domain merge: {key!r}")
+
+
+def _map_external_macro_atom(
+    arena: GuardArena,
+    kind: str,
+    macro_name: str,
+    epoch_key: tuple[str | int, ...],
+) -> GuardID:
+    if kind == "macro-defined":
+        return arena.macro_defined(epoch_key, macro_name)
+    if kind == "macro-nonzero":
+        return arena.macro_nonzero(epoch_key, macro_name)
+    if kind == "macro-value-positive":
+        return arena.macro_positive(epoch_key, macro_name)
+    if kind == "macro-value-negative":
+        return arena.macro_negative(epoch_key, macro_name)
+    raise ValueError(f"unexpected external macro atom kind: {kind!r}")
+
+
+def merge_source_guard_domains(
+    programs: Sequence[SourceProgram],
+) -> tuple[GuardDomainSnapshot, dict[tuple[str, int], GuardID]]:
+    """Merge per-SourceProgram GuardDomainSnapshots into one compilation domain.
+
+    Per docs/architecture/branch-aware-hir.md §4.1:
+    - Unmodified external macro condition atoms (in the initial environment epoch)
+      and external candidate-set selectors with identical operation digests coalesce
+      across files.
+    - Macro condition atoms touched by in-source #define/#undef, local conditional
+      group/arm atoms, and unknown atoms retain per-source/per-epoch scope keys and
+      never coalesce across files or epochs.
+    """
+    max_atoms = max([14, *(program.guard_domain.max_atoms for program in programs)])
+    merged_arena = GuardArena(max_atoms=max_atoms)
+    guard_map: dict[tuple[str, int], GuardID] = {}
+    external_epoch_key: tuple[str | int, ...] = ("compilation-external-env",)
+
+    for program_index, program in enumerate(programs):
+        touched_macros: set[str] = set()
+        env_epoch_keys: set[tuple[str | int, ...]] = set()
+        selector_digests: dict[GuardID, str] = {}
+
+        if program.macro_epochs and program.macro_epochs[0].epoch_id.predecessor is None:
+            env_epoch_keys.add((repr(program.macro_epochs[0].epoch_id.event_origin),))
+
+        for source_file in program.files:
+            for event in source_file.events:
+                payload = event.payload
+                if isinstance(payload, SourceMacroEnvironmentEvent):
+                    env_epoch_keys.add((repr(event.origin),))
+                    for candidate_set in payload.candidate_sets:
+                        selector_digests[candidate_set.selector_guard] = (
+                            candidate_set.candidate_set_id.operations_digest
+                        )
+                elif isinstance(payload, (SourceMacroDefineEvent, SourceMacroUndefEvent)):
+                    touched_macros.add(payload.name)
+
+        source_scope = repr(program.source_id.key)
+        snapshot = program.guard_domain
+
+        for atom in snapshot.atoms:
+            orig_guard = GuardID(("atom", atom.key))
+            if orig_guard in selector_digests:
+                digest = selector_digests[orig_guard]
+                mapped = merged_arena.atom(
+                    ("external-candidate-set", digest),
+                    external_epoch_key,
+                    ("candidate", digest),
+                )
+            elif (
+                len(atom.source_key) == 2
+                and str(atom.source_key[0]) in _EXTERNAL_MACRO_ATOM_PREFIXES
+                and atom.epoch_key in env_epoch_keys
+                and str(atom.source_key[1]) not in touched_macros
+            ):
+                mapped = _map_external_macro_atom(
+                    merged_arena,
+                    str(atom.source_key[0]),
+                    str(atom.source_key[1]),
+                    external_epoch_key,
+                )
+            else:
+                scoped_source = ("source", program_index, source_scope, *atom.source_key)
+                scoped_epoch = ("source-epoch", program_index, source_scope, *atom.epoch_key)
+                mapped = merged_arena.atom(scoped_source, scoped_epoch, atom.tokens)
+
+            guard_map[(atom.key, program_index)] = mapped
+            guard_map[(repr(orig_guard.expression_key), program_index)] = mapped
+
+        for unknown_key in snapshot.unknowns:
+            orig_unknown = GuardID(("unknown", unknown_key))
+            mapped_unknown = merged_arena.unknown(
+                ("source-unknown", program_index, source_scope, unknown_key),
+                ("unknown",),
+                (unknown_key,),
+            )
+            guard_map[(unknown_key, program_index)] = mapped_unknown
+            guard_map[(repr(orig_unknown.expression_key), program_index)] = mapped_unknown
+
+        for constraint in snapshot.constraints:
+            mapped_constraint = _remap_guard_tree(
+                constraint, program_index, guard_map, merged_arena
+            )
+            if mapped_constraint not in merged_arena._constraints:
+                merged_arena._constraints.append(mapped_constraint)
+
+        for group in snapshot.groups:
+            mapped_arms = tuple(
+                _remap_guard_tree(arm, program_index, guard_map, merged_arena)
+                for arm in group.arm_guards
+            )
+            scoped_group_key = f"{program_index}:{group.key}"
+            from alforce.hir.guards import GuardGroup
+            merged_arena._groups[scoped_group_key] = GuardGroup(
+                scoped_group_key, mapped_arms, group.complete
+            )
+
+        for node in program.nodes:
+            node_guard = _remap_guard_tree(
+                node.source_guard, program_index, guard_map, merged_arena
+            )
+            guard_map[(repr(node.source_guard.expression_key), program_index)] = node_guard
+
+    return merged_arena.snapshot(), guard_map
+
+
+def remap_source_guard(
+    guard: GuardID,
+    program_index: int,
+    guard_map: Mapping[tuple[str, int], GuardID],
+    arena: GuardArena,
+) -> GuardID:
+    """Translate a SourceProgram GuardID into a merged compilation GuardArena."""
+    return _remap_guard_tree(guard, program_index, guard_map, arena)
+
+
+_T = TypeVar("_T")
+
+
+def source_actual_nodes(actual: SourceActual) -> tuple[NodeID, ...]:
+    """Return each source expression alternative of one actual argument."""
+    if not isinstance(actual.value, GuardedExpressionActual):
+        return (actual.value.expression_node,)
+    nodes: list[NodeID] = []
+
+    def collect(choice: SourceChoice) -> None:
+        for alternative in choice.alternatives:
+            for item in alternative.items:
+                if isinstance(item, SourceChild):
+                    nodes.append(item.node_id)
+                elif isinstance(item, SourceChoice):
+                    collect(item)
+
+    collect(actual.value.choice)
+    return tuple(nodes)
+
+
+def source_actual_slots(node: SourceNode) -> tuple[tuple[str | None, tuple[NodeID, ...]], ...]:
+    """Read ordered actual slots while retaining each slot's source alternatives."""
+    slots: list[tuple[str | None, tuple[NodeID, ...]]] = []
+    stack: list[object] = list(reversed(source_field(node, "actuals")))
+    while stack:
+        item = stack.pop()
+        if isinstance(item, SourceActual):
+            keyword = item.keyword.spelling.strip().lower() if isinstance(item.keyword, ActualKeywordToken) else None
+            slots.append((keyword, source_actual_nodes(item)))
+        elif isinstance(item, SourceChild):
+            slots.append((None, (item.node_id,)))
+        elif isinstance(item, SourceSequenceValue):
+            stack.extend(reversed(item.items))
+    return tuple(slots)
+
+
+def source_has_guarded_actuals(node: SourceNode) -> bool:
+    stack: list[object] = list(source_field(node, "actuals"))
+    while stack:
+        item = stack.pop()
+        if isinstance(item, SourceActual):
+            if isinstance(item.value, GuardedExpressionActual):
+                return True
+        elif isinstance(item, SourceSequenceValue):
+            stack.extend(item.items)
+    return False
+
+
+def source_actual_variants(node: SourceNode, arena: GuardArena, domain: GuardID,
+                           node_guard: Callable[[NodeID], GuardID]
+                           ) -> tuple[tuple[GuardID, tuple[tuple[str | None, NodeID], ...]], ...]:
+    """Project source alternatives for an intrinsic or array-designator expression.
+
+    Procedure CallPlan slots remain independent and do not use this projection.
+    """
+    slots = source_actual_slots(node)
+    result: list[tuple[GuardID, tuple[tuple[str | None, NodeID], ...]]] = []
+    for selected in product(*(nodes for _, nodes in slots)):
+        active = arena.and_(domain, *(node_guard(node_id) for node_id in selected))
+        if arena.satisfiable(active) is not Proof.NO:
+            result.append((active, tuple((slot[0], node_id) for slot, node_id in zip(slots, selected))))
+    return tuple(result)
+
+
+_NO_SOURCE_VALUE = NoSourceValue()
+_NO_SHAPE = NoShape()
+_STR_TO_FIELD_NAME: dict[str, SourceFieldName] = {m.value: m for m in SourceFieldName}
+
+
+def source_field(node: SourceNode, field_name: str) -> tuple[SourceSyntaxValue, ...]:
+    """Return the items sequence for a named field on a SourceNode."""
+    str_match: tuple[SourceSyntaxValue, ...] | None = None
+    name_match: tuple[SourceSyntaxValue, ...] | None = None
+    target_enum = _STR_TO_FIELD_NAME.get(field_name)
+    for fld in node.fields:
+        fk = fld.field_key
+        if fk:
+            last = fk[-1]
+            if last == field_name:
+                return fld.items
+            if str_match is None and type(last) is not str and str(last) == field_name:
+                str_match = fld.items
+        if name_match is None and fld.name is target_enum:
+            name_match = fld.items
+    if str_match is not None:
+        return str_match
+    return () if name_match is None else name_match
+
+
+def is_assignment_shaped_data_stmt(node: SourceNode) -> bool:
+    """Return True when a ``DataStmt`` node encodes an executable assignment misparsed as DATA."""
+    tgt_items = source_field(node, "targets")
+    val_items = source_field(node, "values")
+    return (
+        len(tgt_items) == 3
+        and isinstance(tgt_items[0], SourceChild)
+        and isinstance(tgt_items[1], NoSourceValue)
+        and isinstance(tgt_items[2], SourceChild)
+        and not val_items
+    )
+
+
+def extract_io_stmt_keyword_specs(
+    builder: SemanticBuilder,
+    node: SourceNode,
+    keys: frozenset[str] = frozenset({
+        "ACTION", "POSITION", "DELIM", "SIGN", "PAD", "BLANK", "DECIMAL",
+    }),
+) -> dict[str, tuple[bool, str]]:
+    """Recover keyword I/O specifiers from *node*'s logical statement tokens."""
+    from bisect import bisect_right
+
+    fid = node.origin.file_id
+    anchor = node.origin.source_span.start_line
+    if anchor <= 0:
+        return {}
+    starts, items = builder.text_events_for_file(fid)
+    if not items:
+        return {}
+    pos = bisect_right(starts, anchor) - 1
+    if pos < 0:
+        return {}
+
+    _IO_HEADS = frozenset({"OPEN", "CLOSE", "READ", "WRITE", "INQUIRE"})
+
+    def _ev_raw_toks(idx: int) -> list[tuple[str, int]]:
+        return [
+            (t.spelling.strip(), int(t.origin.source_span.start_column))
+            for t in items[idx][2]
+            if t.spelling.strip()
+        ]
+
+    # Walk backward if anchor landed on a continuation line.
+    head_idx = pos
+    for back in range(pos, max(-1, pos - 25), -1):
+        rtoks = _ev_raw_toks(back)
+        if not rtoks:
+            continue
+        is_cont = (rtoks[0][0] == "&") or (rtoks[0][1] == 6 and rtoks[0][0] in ("*", "&", "+"))
+        if is_cont:
+            head_idx = back
+            continue
+        head_tok = rtoks[1][0] if (rtoks[0][0].isdigit() and len(rtoks) > 1) else rtoks[0][0]
+        if head_tok.upper() in _IO_HEADS or back == pos:
+            head_idx = back
+            break
+        if back < pos:
+            break
+
+    # Walk forward assembling tokens across continuations while parentheses balance.
+    combined: list[str] = []
+    depth = 0
+    seen_open_paren = False
+    for fwd in range(head_idx, min(len(items), head_idx + 25)):
+        rtoks = _ev_raw_toks(fwd)
+        if not rtoks:
+            continue
+        if fwd > head_idx:
+            is_cont = (rtoks[0][0] == "&") or (rtoks[0][1] == 6 and rtoks[0][0] in ("*", "&", "+"))
+            if is_cont:
+                rtoks = rtoks[1:]
+            elif not seen_open_paren or depth <= 0:
+                break
+        if rtoks and rtoks[-1][0] == "&":
+            rtoks = rtoks[:-1]
+        for tok_s, _col in rtoks:
+            if tok_s == ";" and depth == 0:
+                break
+            combined.append(tok_s)
+            if tok_s == "(":
+                depth += 1
+                seen_open_paren = True
+            elif tok_s == ")":
+                depth = max(0, depth - 1)
+        if seen_open_paren and depth == 0:
+            break
+
+    open_idx = -1
+    for i, t in enumerate(combined):
+        if t.upper() in _IO_HEADS and i + 1 < len(combined) and combined[i + 1] == "(":
+            open_idx = i + 1
+            break
+    if open_idx < 0:
+        return {}
+
+    args_toks: list[list[str]] = []
+    cur: list[str] = []
+    pdepth = 0
+    for t in combined[open_idx:]:
+        if t == "(":
+            pdepth += 1
+            if pdepth == 1:
+                continue
+        elif t == ")":
+            pdepth -= 1
+            if pdepth == 0:
+                if cur:
+                    args_toks.append(cur)
+                break
+        elif t == "," and pdepth == 1:
+            if cur:
+                args_toks.append(cur)
+                cur = []
+            continue
+        if pdepth >= 1:
+            cur.append(t)
+
+    out: dict[str, tuple[bool, str]] = {}
+    for part in args_toks:
+        if len(part) >= 3 and part[1] == "=" and part[0].upper() in keys:
+            k_low = part[0].lower()
+            val_part = part[2:]
+            if len(val_part) == 1:
+                vs = val_part[0]
+                if len(vs) >= 2 and vs[0] == "'" and vs[-1] == "'":
+                    inner = vs[1:-1].replace("''", "'").replace("\\", "\\\\").replace('"', '\\"')
+                    out[k_low] = (True, inner)
+                elif len(vs) >= 2 and vs[0] == '"' and vs[-1] == '"':
+                    inner = vs[1:-1].replace('""', '"').replace("\\", "\\\\").replace('"', '\\"')
+                    out[k_low] = (True, inner)
+                elif vs.isidentifier():
+                    out[k_low] = (False, vs.lower())
+    return out
+
+
+def source_single_field(node: SourceNode, field_name: str) -> SourceSyntaxValue:
+    """Return the single value for a field on a SourceNode, or NoSourceValue."""
+    items = source_field(node, field_name)
+    if not items:
+        return _NO_SOURCE_VALUE
+    return items[0]
+
+
+def source_scalar_str(node: SourceNode, field_name: str, default: str = "") -> str:
+    """Return a string scalar or SourceNameSyntax spelling from a SourceNode field."""
+    item = source_single_field(node, field_name)
+    if isinstance(item, SourceScalarValue) and isinstance(item.value, str):
+        return item.value
+    if isinstance(item, SourceNameSyntax):
+        return item.spelling
+    return default
+
+
+def source_scalar_int(node: SourceNode, field_name: str, default: int = 0) -> int:
+    """Return an int scalar from a SourceNode field."""
+    item = source_single_field(node, field_name)
+    if isinstance(item, SourceScalarValue) and type(item.value) is int:
+        return item.value
+    return default
+
+
+def source_scalar_bool(node: SourceNode, field_name: str, default: bool = False) -> bool:
+    """Return a bool scalar from a SourceNode field."""
+    item = source_single_field(node, field_name)
+    if isinstance(item, SourceScalarValue) and isinstance(item.value, bool):
+        return item.value
+    return default
+
+
+def source_substring_parts(
+    node: SourceNode,
+) -> tuple[str | None, NodeID | None, NodeID | None, NodeID | None] | None:
+    """Decode a CHARACTER substring SourceNode (ArrayRef range or SubstringRef).
+
+    Returns ``(base_name, base_target_node_id, lo_node_id, hi_node_id)`` when *node*
+    represents a substring slice ``parent(lo:hi)``, or ``None`` otherwise.
+    """
+    st = node.node_id.structural_path
+    tag = str(st[1]) if len(st) > 1 else ""
+    if tag == "SubstringRef":
+        base_name = (
+            source_scalar_str(node, "name") or source_scalar_str(node, "base_name")
+        ).strip() or None
+        tgt = source_single_field(node, "target")
+        base_target_id = tgt.node_id if isinstance(tgt, SourceChild) else None
+        st_f = source_single_field(node, "start")
+        en_f = source_single_field(node, "end")
+        if not (
+            isinstance(st_f, (SourceChild, NoSourceValue))
+            and isinstance(en_f, (SourceChild, NoSourceValue))
+        ):
+            return None
+        if base_name is None and base_target_id is None:
+            return None
+        return (
+            base_name,
+            base_target_id,
+            st_f.node_id if isinstance(st_f, SourceChild) else None,
+            en_f.node_id if isinstance(en_f, SourceChild) else None,
+        )
+    if tag == "ArrayRef":
+        base_name = (
+            source_scalar_str(node, "name") or source_scalar_str(node, "base_name")
+        ).strip() or None
+        if base_name is None:
+            return None
+        idx_field = source_field(node, "subscripts") or source_field(node, "indices")
+        idx_items = (
+            idx_field[0].items
+            if (len(idx_field) == 1 and isinstance(idx_field[0], SourceSequenceValue))
+            else idx_field
+        )
+        if len(idx_items) == 2 and all(
+            isinstance(x, (SourceChild, NoSourceValue)) for x in idx_items
+        ):
+            lo_item, hi_item = idx_items[0], idx_items[1]
+            return (
+                base_name,
+                None,
+                lo_item.node_id if isinstance(lo_item, SourceChild) else None,
+                hi_item.node_id if isinstance(hi_item, SourceChild) else None,
+            )
+        if len(idx_items) == 1 and isinstance(idx_items[0], SourceMappingValue):
+            for entry in idx_items[0].entries:
+                if (
+                    entry.key == "expression"
+                    and isinstance(entry.value, SourceSequenceValue)
+                    and len(entry.value.items) == 2
+                    and all(
+                        isinstance(x, (SourceChild, NoSourceValue))
+                        for x in entry.value.items
+                    )
+                ):
+                    lo_item, hi_item = entry.value.items[0], entry.value.items[1]
+                    return (
+                        base_name,
+                        None,
+                        lo_item.node_id if isinstance(lo_item, SourceChild) else None,
+                        hi_item.node_id if isinstance(hi_item, SourceChild) else None,
+                    )
+        return None
+    return None
+
+
+def flatten_io_group_node_ids(
+    items: Sequence[object],
+    get_source_node: Callable[[NodeID], SourceNode | None],
+    is_const_node: Callable[[NodeID], bool],
+) -> list[NodeID]:
+    """Flatten parenthesized I/O item groups parsed as non-constant COMPLEX literals."""
+    result: list[NodeID] = []
+
+    def _visit(nid: NodeID) -> None:
+        sn = get_source_node(nid)
+        if sn is not None:
+            st = sn.node_id.structural_path
+            tag = str(st[1]) if len(st) > 1 else ""
+            if tag == "Literal" and source_scalar_str(sn, "lit_type").strip().upper() in (
+                "COMPLEX",
+                "DOUBLE_COMPLEX",
+            ):
+                comp_nodes = [
+                    it.node_id for it in source_field(sn, "value") if isinstance(it, SourceChild)
+                ]
+                if len(comp_nodes) == 2 and not is_const_node(nid):
+                    _visit(comp_nodes[0])
+                    _visit(comp_nodes[1])
+                    return
+        result.append(nid)
+
+    for item in items:
+        if isinstance(item, SourceChild):
+            _visit(item.node_id)
+    return result
+
+
+@dataclass(frozen=True, slots=True)
+class SourceDimSpec:
+    """Decoded single dimension from a Fortran declaration."""
+
+    lower_node: NodeID | None = None
+    upper_node: NodeID | None = None
+    lower_scalar: int | str | None = None
+    upper_scalar: int | str | None = None
+    form_hint: str = "explicit"
+
+
+@dataclass(frozen=True, slots=True)
+class SourceSubscriptSpec:
+    """Decoded single subscript or section triplet from an ArrayRef."""
+
+    is_range: bool
+    expr_node: NodeID | None = None
+    lower_node: NodeID | None = None
+    upper_node: NodeID | None = None
+    step_node: NodeID | None = None
+
+
+def _decode_dim_bound_slot(
+    part: object,
+    fallback: object | None,
+) -> tuple[NodeID | None, int | str | None, str]:
+    if isinstance(part, SourceChild):
+        return part.node_id, None, "explicit"
+    if isinstance(fallback, SourceChild):
+        return fallback.node_id, None, "explicit"
+    if isinstance(part, SourceScalarValue) and not isinstance(part.value, bool):
+        if part.value == ":":
+            return None, None, "deferred"
+        if part.value == "*":
+            return None, None, "assumed_size"
+        if part.value == "..":
+            return None, None, "assumed_rank"
+        if isinstance(part.value, (int, str)):
+            return None, part.value, "explicit"
+    if isinstance(part, NoSourceValue):
+        return None, None, "deferred"
+    return None, None, "unsupported"
+
+
+def source_decl_dimensions(
+    var_node: SourceNode,
+    decl_node: SourceNode | None = None,
+) -> tuple[SourceDimSpec, ...]:
+    """Decode declared array dimensions from VariableInfo and/or Declaration."""
+    var_dims = source_field(var_node, "dimension")
+    decl_dims = source_field(decl_node, "dimension") if decl_node is not None else ()
+    raw_dims = var_dims if var_dims else decl_dims
+    if not raw_dims:
+        return ()
+    use_decl_fallback = (
+        bool(var_dims)
+        and len(var_dims) == len(decl_dims)
+    )
+    specs: list[SourceDimSpec] = []
+    for idx, item in enumerate(raw_dims):
+        parts = item.items if isinstance(item, SourceSequenceValue) else (item,)
+        fb_raw = decl_dims[idx] if (use_decl_fallback and idx < len(decl_dims)) else None
+        fb_parts = (
+            fb_raw.items
+            if isinstance(fb_raw, SourceSequenceValue)
+            else ((fb_raw,) if fb_raw is not None else ())
+        )
+        if not parts:
+            specs.append(SourceDimSpec(form_hint="unsupported"))
+            continue
+        if len(parts) == 1:
+            fb0 = fb_parts[0] if len(fb_parts) == 1 else None
+            u_node, u_scalar, hint = _decode_dim_bound_slot(parts[0], fb0)
+            if hint == "assumed_size":
+                specs.append(SourceDimSpec(lower_scalar=1, form_hint="assumed_size"))
+            elif hint != "explicit":
+                specs.append(SourceDimSpec(form_hint=hint))
+            else:
+                specs.append(
+                    SourceDimSpec(
+                        lower_scalar=1,
+                        upper_node=u_node,
+                        upper_scalar=u_scalar,
+                        form_hint="explicit",
+                    )
+                )
+            continue
+        if len(parts) == 2:
+            p0, p1 = parts[0], parts[1]
+            fb0 = fb_parts[0] if len(fb_parts) == 2 else None
+            fb1 = fb_parts[1] if len(fb_parts) == 2 else None
+            if isinstance(p1, NoSourceValue) or (
+                isinstance(p1, SourceScalarValue) and p1.value == ":"
+            ):
+                l_node, l_scalar, l_hint = _decode_dim_bound_slot(p0, fb0)
+                if l_hint == "explicit":
+                    specs.append(
+                        SourceDimSpec(
+                            lower_node=l_node,
+                            lower_scalar=l_scalar,
+                            form_hint="assumed_shape",
+                        )
+                    )
+                else:
+                    specs.append(SourceDimSpec(form_hint=l_hint))
+                continue
+            if isinstance(p1, SourceScalarValue) and p1.value == "*":
+                l_node, l_scalar, l_hint = _decode_dim_bound_slot(p0, fb0)
+                if l_hint == "explicit":
+                    specs.append(
+                        SourceDimSpec(
+                            lower_node=l_node,
+                            lower_scalar=l_scalar,
+                            form_hint="assumed_size",
+                        )
+                    )
+                else:
+                    specs.append(SourceDimSpec(form_hint=l_hint))
+                continue
+            l_node, l_scalar, l_hint = _decode_dim_bound_slot(p0, fb0)
+            u_node, u_scalar, u_hint = _decode_dim_bound_slot(p1, fb1)
+            if l_hint != "explicit":
+                specs.append(SourceDimSpec(form_hint=l_hint))
+            elif u_hint != "explicit":
+                specs.append(SourceDimSpec(form_hint=u_hint))
+            else:
+                specs.append(
+                    SourceDimSpec(
+                        lower_node=l_node,
+                        upper_node=u_node,
+                        lower_scalar=l_scalar,
+                        upper_scalar=u_scalar,
+                        form_hint="explicit",
+                    )
+                )
+            continue
+        specs.append(SourceDimSpec(form_hint="unsupported"))
+    return tuple(specs)
+
+
+def _decode_triplet_items(
+    items: tuple[SourceSyntaxValue, ...],
+) -> SourceSubscriptSpec | None:
+    if len(items) not in (2, 3) or not all(
+        isinstance(sub, (SourceChild, NoSourceValue)) for sub in items
+    ):
+        return None
+    lo = items[0].node_id if isinstance(items[0], SourceChild) else None
+    hi = items[1].node_id if isinstance(items[1], SourceChild) else None
+    step = items[2].node_id if (len(items) == 3 and isinstance(items[2], SourceChild)) else None
+    return SourceSubscriptSpec(
+        is_range=True,
+        lower_node=lo,
+        upper_node=hi,
+        step_node=step,
+    )
+
+
+def source_array_subscripts(
+    node: SourceNode,
+) -> tuple[str | None, tuple[SourceSubscriptSpec, ...]] | None:
+    """Decode an ArrayRef or MemberArrayRef SourceNode into (base_name, subscript_specs)."""
+    st = node.node_id.structural_path
+    tag = str(st[1]) if len(st) > 1 else ""
+    if tag not in ("ArrayRef", "MemberArrayRef"):
+        return None
+    base_name = (
+        source_scalar_str(node, "name")
+        or source_scalar_str(node, "base_name")
+        or (source_scalar_str(node, "member") if tag == "MemberArrayRef" else "")
+    ).strip() or None
+    if base_name is None:
+        return None
+    idx_field = source_field(node, "indices")
+    if (
+        len(idx_field) == 1
+        and isinstance(idx_field[0], SourceSequenceValue)
+        and (
+            tag == "MemberArrayRef"
+            or (
+                idx_field[0].items
+                and all(isinstance(it, SourceMappingValue) for it in idx_field[0].items)
+            )
+        )
+    ):
+        raw_items = idx_field[0].items
+    else:
+        raw_items = idx_field
+    specs: list[SourceSubscriptSpec] = []
+    for item in raw_items:
+        if isinstance(item, SourceChild):
+            specs.append(SourceSubscriptSpec(is_range=False, expr_node=item.node_id))
+        elif isinstance(item, SourceSequenceValue):
+            tri = _decode_triplet_items(item.items)
+            if tri is None:
+                return None
+            specs.append(tri)
+        elif isinstance(item, SourceMappingValue):
+            expr_val = next(
+                (entry.value for entry in item.entries if entry.key == "expression"),
+                None,
+            )
+            if isinstance(expr_val, SourceChild):
+                specs.append(SourceSubscriptSpec(is_range=False, expr_node=expr_val.node_id))
+            elif isinstance(expr_val, SourceSequenceValue):
+                tri = _decode_triplet_items(expr_val.items)
+                if tri is None:
+                    return None
+                specs.append(tri)
+            else:
+                return None
+        else:
+            return None
+    return base_name, tuple(specs)
+
+
+def source_implied_do_parts(
+    node: SourceNode,
+) -> tuple[str, NodeID, NodeID, NodeID, NodeID | None] | None:
+    """Decode a native or ast ImpliedDo into (var_name, body, start, end, step)."""
+    st = node.node_id.structural_path
+    tag = str(st[1]) if len(st) > 1 else ""
+    if tag != "ImpliedDo":
+        return None
+    var_name = source_scalar_str(node, "var").strip()
+    body_f = source_single_field(node, "body")
+    start_f = source_single_field(node, "start")
+    end_f = source_single_field(node, "end")
+    step_f = source_single_field(node, "step")
+    if (
+        not var_name
+        or not isinstance(body_f, SourceChild)
+        or not isinstance(start_f, SourceChild)
+        or not isinstance(end_f, SourceChild)
+    ):
+        return None
+    step_id = step_f.node_id if isinstance(step_f, SourceChild) else None
+    return var_name, body_f.node_id, start_f.node_id, end_f.node_id, step_id
+
+
+def source_implied_do_all_parts(
+    node: SourceNode,
+) -> tuple[str, tuple[NodeID, ...], NodeID, NodeID, NodeID | None] | None:
+    """Decode a native or ast ImpliedDo into (var_name, body_ids, start, end, step)."""
+    st = node.node_id.structural_path
+    tag = str(st[1]) if len(st) > 1 else ""
+    if tag != "ImpliedDo":
+        return None
+    var_name = source_scalar_str(node, "var").strip()
+    body_ids = tuple(item.node_id for item in source_field(node, "body") if isinstance(item, SourceChild))
+    start_f = source_single_field(node, "start")
+    end_f = source_single_field(node, "end")
+    step_f = source_single_field(node, "step")
+    if (
+        not var_name
+        or not body_ids
+        or not isinstance(start_f, SourceChild)
+        or not isinstance(end_f, SourceChild)
+    ):
+        return None
+    step_id = step_f.node_id if isinstance(step_f, SourceChild) else None
+    return var_name, body_ids, start_f.node_id, end_f.node_id, step_id
+
+
+_TRUE_GUARD = GuardArena.true()
+_FALSE_GUARD = GuardArena.false()
+_TRUE_NO_SHAPE_GV: GuardedValue[ShapeState] = GuardedValue(
+    domain=_TRUE_GUARD,
+    cases=(GuardedCase(_TRUE_GUARD, _NO_SHAPE, ()),),
+    missing=_FALSE_GUARD,
+    conflict=_FALSE_GUARD,
+    unknown=_FALSE_GUARD,
+    evidence=(),
+)
+_TRUE_RESOLVED_EVIDENCE: dict[CoverageEvidenceKind, tuple[CoverageEvidence, ...]] = {
+    k: (CoverageEvidence(
+        kind=k,
+        claim=CoverageClaim.DOMAIN_COVERED_BY_CASES,
+        domain=_TRUE_GUARD,
+        covered_domain=_TRUE_GUARD,
+        input_ids=(),
+        result=CoverageState.RESOLVED,
+    ),)
+    for k in CoverageEvidenceKind
+}
+
+
+def make_guarded_value(
+    arena: GuardArena,
+    domain: GuardID,
+    cases: tuple[GuardedCase[_T], ...],
+    *,
+    kind: CoverageEvidenceKind = CoverageEvidenceKind.PROOF,
+    input_ids: tuple[CoverageInput, ...] = (),
+) -> GuardedValue[_T]:
+    """Construct a GuardedValue with exact GuardArena coverage and conflict fields."""
+    if len(cases) == 1 and cases[0].guard == domain:
+        ev_tuple = (
+            _TRUE_RESOLVED_EVIDENCE.get(kind)
+            if domain == _TRUE_GUARD and not input_ids
+            else None
+        )
+        if ev_tuple is None:
+            ev_tuple = (
+                CoverageEvidence(
+                    kind=kind,
+                    claim=CoverageClaim.DOMAIN_COVERED_BY_CASES,
+                    domain=domain,
+                    covered_domain=domain,
+                    input_ids=input_ids,
+                    result=CoverageState.RESOLVED,
+                ),
+            )
+        return GuardedValue(
+            domain=domain,
+            cases=cases,
+            missing=_FALSE_GUARD,
+            conflict=_FALSE_GUARD,
+            unknown=_FALSE_GUARD,
+            evidence=ev_tuple,
+        )
+    covered = arena.or_(*(case.guard for case in cases)) if cases else arena.false()
+    missing_raw = arena.and_(domain, arena.not_(covered))
+    missing = (
+        arena.false()
+        if covered == domain
+        else missing_raw
+        if arena.satisfiable(missing_raw) is not Proof.NO
+        else arena.false()
+    )
+    conflict_terms: list[GuardID] = []
+    for idx, c1 in enumerate(cases):
+        for c2 in cases[idx + 1:]:
+            if c1.value == c2.value:
+                continue
+            inter = arena.and_(domain, c1.guard, c2.guard)
+            if arena.satisfiable(inter) is not Proof.NO:
+                conflict_terms.append(inter)
+    conflict = arena.or_(*conflict_terms) if conflict_terms else arena.false()
+    unknown = arena.false()
+    if conflict != arena.false():
+        state = CoverageState.CONFLICT
+    elif missing != arena.false():
+        state = CoverageState.MISSING
+    else:
+        state = CoverageState.RESOLVED
+    evidence = (
+        CoverageEvidence(
+            kind=kind,
+            claim=CoverageClaim.DOMAIN_COVERED_BY_CASES,
+            domain=domain,
+            covered_domain=arena.and_(domain, covered),
+            input_ids=input_ids,
+            result=state,
+        ),
+    )
+    return GuardedValue(
+        domain=domain,
+        cases=cases,
+        missing=missing,
+        conflict=conflict,
+        unknown=unknown,
+        evidence=evidence,
+    )
+
+
+def source_dummy_arguments(
+    unit_node: SourceNode,
+) -> tuple[tuple[tuple[NodeID, str, bool], ...], bool]:
+    """Decode procedure header dummy arguments from SourceDummyArgument items."""
+    dummies: list[tuple[NodeID, str, bool]] = []
+    has_guarded_choice = False
+    for item in source_field(unit_node, "params"):
+        if isinstance(item, SourceFieldValueChoice):
+            has_guarded_choice = True
+            continue
+        if isinstance(item, SourceDummyArgument) and isinstance(item.value, SourceMappingValue):
+            entries = {
+                entry.key: entry.value
+                for entry in item.value.entries
+                if isinstance(entry, SourceMappingEntry)
+            }
+            arg_type_val = entries.get("type")
+            arg_type = (
+                str(arg_type_val.value).strip().lower()
+                if isinstance(arg_type_val, SourceScalarValue)
+                else ""
+            )
+            if arg_type == "alt_return":
+                dummies.append((item.node_id, "*", True))
+                continue
+            name_val = entries.get("name")
+            if isinstance(name_val, SourceScalarValue) and isinstance(name_val.value, str):
+                raw_name = name_val.value.strip()
+                if raw_name:
+                    dummies.append((item.node_id, raw_name, False))
+    return tuple(dummies), has_guarded_choice
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedEntryRecord:
+    """One ENTRY statement collected inside a SUBROUTINE or FUNCTION unit."""
+
+    name: str
+    proc_entity_id: EntityID
+    node_id: NodeID
+    body_pos: int
+    dummy_names: tuple[str, ...]
+    dummy_node_ids: tuple[NodeID, ...]
+    alt_return_count: int
+    result_name: str
+    guard: GuardID
+
+
+@dataclass(frozen=True, slots=True)
+class ProcedureActualType:
+    """Lightweight marker used only during generic/TBP overload matching for procedure actuals."""
+
+    name: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedInterfaceProcedure:
+    """One explicit or abstract procedure signature inside an InterfaceBlock."""
+
+    scope_id: ScopeID
+    node_id: NodeID
+    proc_name: str
+    is_module_procedure: bool
+    bind_c_name: str
+    return_type: str
+    result_name: str
+    param_names: tuple[str, ...]
+    param_types: dict[str, str]
+    param_ranks: dict[str, int]
+    param_lengths: dict[str, int]
+    param_dims: dict[str, tuple[str, ...]]
+    param_attrs: dict[str, tuple[str, ...]]
+    bind_c_params: tuple[tuple[str, str, bool], ...]
+    bind_c_result: str
+    guard: GuardID
+    is_bind_c: bool = False
+    result_dims: tuple[str, ...] = ()
+    result_attrs: tuple[str, ...] = ()
+    is_elemental: bool = False
+    return_length: int = 0
+    result_char_len_expr: str = ""
+    uses: tuple[tuple[str, bool, tuple[tuple[str, str], ...]], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedTypeMemberRecord:
+    """Collected component of a derived type or VAX STRUCTURE before semantic solving."""
+
+    entity_id: EntityID
+    name: str
+    raw_name: str
+    node_id: NodeID
+    guard: GuardID
+    var_type: str
+    kind_value: int
+    kind_name: str
+    kind_selector_node: NodeID | None
+    kind_selector_token: str
+    char_len_value: int
+    char_len_name: str
+    char_len_inquiry: str
+    char_len_expr_node: NodeID | None
+    char_len_assumed: bool
+    dim_specs: tuple[SourceDimSpec, ...]
+    initializer_node: NodeID | None
+    is_pointer: bool = False
+    is_allocatable: bool = False
+    is_polymorphic: bool = False
+    nopass: bool = False
+    pass_arg: str = ""
+    char_len_deferred: bool = False
+    is_procedure: bool = False
+    procedure_interface: str = ""
+    origin: OriginID | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedTypeBindingRecord:
+    """Collected type-bound procedure or generic binding before semantic solving."""
+
+    name: str
+    target: str
+    nopass: bool
+    pass_arg: str
+    generics: tuple[str, ...]
+    deferred: bool
+    non_overridable: bool
+    iface: str
+    guard: GuardID
+    origin: OriginID
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedDerivedTypeRecord:
+    """Collected derived TYPE or VAX STRUCTURE definition before semantic solving."""
+
+    type_id: TypeID
+    entity_id: EntityID
+    scope_id: ScopeID
+    name: str
+    raw_name: str
+    node_id: NodeID
+    guard: GuardID
+    is_sequence: bool
+    extends_name: str
+    access: str
+    members: tuple[CollectedTypeMemberRecord, ...]
+    origin: OriginID
+    bindings: tuple[CollectedTypeBindingRecord, ...] = ()
+    finals: tuple[str, ...] = ()
+    guarded_finals: tuple[tuple[str, GuardID, OriginID], ...] = ()
+
+
+def normalize_derived_type_spelling(raw_type: str) -> str:
+    """Normalize TYPE(...) / CLASS(...) / RECORD /name/ spellings."""
+    text = raw_type.strip()
+    upper = text.upper()
+    if upper.startswith("RECORD"):
+        rest = text[6:].strip()
+        if rest.startswith("/") and rest.endswith("/") and len(rest) >= 2:
+            return f"TYPE({rest[1:-1].strip()})"
+    if upper.startswith("TYPE(") and text.endswith(")"):
+        return f"TYPE({text[5:-1].strip()})"
+    if upper.startswith("CLASS(") and text.endswith(")"):
+        return f"CLASS({text[6:-1].strip()})"
+    return upper
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedInterfaceRecord:
+    """One INTERFACE / ABSTRACT INTERFACE / generic INTERFACE block."""
+
+    scope_id: ScopeID
+    node_id: NodeID
+    generic_name: str
+    procedures: tuple[str, ...]
+    module_procedures: tuple[str, ...]
+    entries: tuple[CollectedInterfaceProcedure, ...]
+    guard: GuardID
+    origin: OriginID
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedUnitRecord:
+    """Collected top-level program unit before semantic solving."""
+
+    program_index: int
+    file_id: FileID
+    unit_node_id: NodeID
+    unit_scope: ScopeID
+    name: str
+    unit_kind: str = "Program"
+    proc_entity_id: EntityID | None = None
+    dummy_names: tuple[str, ...] = ()
+    dummy_node_ids: tuple[NodeID, ...] = ()
+    result_name: str = ""
+    has_explicit_result_clause: bool = False
+    prefix_return_type: str = ""
+    prefix_return_kind: int = 0
+    prefix_return_kind_name: str = ""
+    prefix_return_kind_node: NodeID | None = None
+    prefix_return_len: int = 0
+    prefix_return_len_node: NodeID | None = None
+    prefix_return_len_is_assumed: bool = False
+    is_pure: bool = False
+    is_recursive: bool = False
+    alt_return_count: int = 0
+    parent_scope: ScopeID | None = None
+    enclosing_module_name: str = ""
+    ancestor_module_name: str = ""
+    parent_submodule_name: str = ""
+    is_module_procedure: bool = False
+    is_internal_procedure: bool = False
+    is_separate_module_procedure: bool = False
+    is_bind_c: bool = False
+    bind_c_name: str = ""
+    is_elemental: bool = False
+    entries: tuple[CollectedEntryRecord, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedImplicitRule:
+    """One guarded IMPLICIT letter rule collected for a unit scope."""
+
+    scope_id: ScopeID
+    letter: str
+    guard: GuardID
+    var_type: str
+    kind_or_len: int
+    length_name: str = ""
+    length_inquiry: bool = False
+    length_expr_node: NodeID | None = None
+    origin: OriginID | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedDeclArm:
+    """One guarded declaration arm collected for a variable or PARAMETER."""
+
+    entity_id: EntityID
+    scope_id: ScopeID
+    var_name: str
+    guard: GuardID
+    var_type: str
+    kind_value: int
+    kind_name: str
+    kind_selector_node: NodeID | None
+    kind_selector_token: str
+    is_parameter: bool
+    initializer_node: NodeID | None
+    decl_node_id: NodeID
+    origin: OriginID
+    char_len_value: int = 0
+    char_len_name: str = ""
+    char_len_inquiry: bool = False
+    char_len_expr_node: NodeID | None = None
+    char_len_is_assumed: bool = False
+    dim_specs: tuple[SourceDimSpec, ...] = ()
+    intent: str = ""
+    is_optional: bool = False
+    is_value: bool = False
+    is_attr_only: bool = False
+    is_from_function_header: bool = False
+    is_external: bool = False
+    is_intrinsic: bool = False
+    is_procedure: bool = False
+    procedure_interface: str = ""
+    is_pointer: bool = False
+    is_allocatable: bool = False
+    is_target: bool = False
+    is_contiguous: bool = False
+    char_len_deferred: bool = False
+    is_save: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedSaveStmtRecord:
+    """One standalone SAVE statement collected in a scope."""
+
+    scope_id: ScopeID
+    node_id: NodeID
+    var_names: tuple[str, ...]
+    common_names: tuple[str, ...]
+    is_bare: bool
+    guard: GuardID
+    origin: OriginID
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedDataStmtRecord:
+    """One DATA statement collected in a scope."""
+
+    scope_id: ScopeID
+    node_id: NodeID
+    guard: GuardID
+    origin: OriginID
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedCommonBlockRecord:
+    """One COMMON block declaration statement collected in a scope."""
+
+    block_name: str
+    scope_id: ScopeID
+    node_id: NodeID
+    member_names: tuple[str, ...]
+    member_nodes: tuple[NodeID, ...]
+    guard: GuardID
+    origin: OriginID
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedEquivalenceItem:
+    """One variable/array-element/substring designator in an EQUIVALENCE group."""
+
+    var_name: str
+    index_values: tuple[int | NodeID, ...]
+    substr_start: int | NodeID | None
+    substr_end: int | NodeID | None
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedEquivalenceGroupRecord:
+    """One parenthesized EQUIVALENCE group collected in a scope."""
+
+    scope_id: ScopeID
+    node_id: NodeID
+    group_ordinal: int
+    items: tuple[CollectedEquivalenceItem, ...]
+    guard: GuardID
+    origin: OriginID
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedCrayPointerRecord:
+    """One Cray POINTER(ptr, pointee) pair collected in a scope."""
+
+    scope_id: ScopeID
+    node_id: NodeID
+    pointer_name: str
+    pointee_name: str
+    dim_specs: tuple[SourceDimSpec, ...]
+    guard: GuardID
+    origin: OriginID
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedFormatRecord:
+    """One FORMAT statement collected in a scope."""
+
+    scope_id: ScopeID
+    node_id: NodeID
+    label: int
+    format_string: str
+    guard: GuardID
+    origin: OriginID
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedNamelistRecord:
+    """One NAMELIST /group/ var1, ... declaration collected in a scope."""
+
+    scope_id: ScopeID
+    node_id: NodeID
+    group_name: str
+    member_names: tuple[str, ...]
+    guard: GuardID
+    origin: OriginID
+
+
+def unwrap_percent_val_node(
+    builder: SemanticBuilder,
+    node_id: NodeID,
+    guard: GuardID,
+) -> NodeID | None:
+    """Return inner actual expression NodeID if *node_id* is a `%VAL(expr)` call parsed as `val(expr)`."""
+    if not builder.has_source_node(node_id):
+        return None
+    sn = builder.source_node(node_id)
+    if sn.syntax_class is not SourceSyntaxClass.FUNCTIONCALL:
+        return None
+    fn_name = (source_scalar_str(sn, "name") or source_scalar_str(sn, "base_name")).strip().lower()
+    if fn_name != "val":
+        return None
+    act_nodes: list[NodeID] = []
+    for item in source_field(sn, "actuals"):
+        if isinstance(item, SourceActual):
+            if not isinstance(item.keyword, NoActualKeyword):
+                return None
+            act_nodes.extend(source_actual_nodes(item))
+        elif isinstance(item, SourceSequenceValue):
+            for sub in item.items:
+                if isinstance(sub, SourceActual):
+                    if not isinstance(sub.keyword, NoActualKeyword):
+                        return None
+                    act_nodes.extend(source_actual_nodes(sub))
+    if len(act_nodes) != 1:
+        return None
+    span = sn.origin.source_span
+    arena = builder.guard_arena()
+    for prog_idx, sp in enumerate(builder.source_programs()):
+        for sf in sp.files:
+            if sf.file_id != sn.origin.file_id:
+                continue
+            for ev in sf.events:
+                if not isinstance(ev.payload, SourceTextEvent):
+                    continue
+                ev_g = builder.remap_guard(ev.guard, prog_idx)
+                if arena.satisfiable(arena.and_(guard, ev_g)) is Proof.NO:
+                    continue
+                prev_spelling = ""
+                for tok in ev.payload.tokens:
+                    sp_str = tok.spelling.strip()
+                    if not sp_str:
+                        continue
+                    tsp = tok.origin.source_span
+                    if (
+                        tsp.start_line == span.start_line
+                        and tsp.start_column == span.start_column
+                        and sp_str.lower() == "val"
+                    ):
+                        if prev_spelling == "%":
+                            return act_nodes[0]
+                    if tsp.start_line == span.start_line:
+                        prev_spelling = sp_str
+    return None
+
+
+def _resolve_iface_use_candidates(
+    iface_uses: tuple[tuple[str, bool, tuple[tuple[str, str], ...]], ...],
+    target_low: str,
+) -> list[tuple[str, str]]:
+    """Return ``(module_name, original_name)`` candidates visible via interface-body USE."""
+    out: list[tuple[str, str]] = []
+    for mod_name, is_only, renames in iface_uses:
+        if is_only:
+            for local_n, orig_n in renames:
+                if local_n == target_low:
+                    out.append((mod_name, orig_n))
+        else:
+            renamed_origs = {orig_n for local_n, orig_n in renames if local_n != orig_n}
+            matched = False
+            for local_n, orig_n in renames:
+                if local_n == target_low:
+                    out.append((mod_name, orig_n))
+                    matched = True
+            if not matched and target_low not in renamed_origs:
+                out.append((mod_name, target_low))
+    return out
+
+
+def interface_type_str_to_expr(
+    raw_type: str,
+    char_len: int = 0,
+    *,
+    builder: SemanticBuilder | None = None,
+    scope_id: ScopeID | None = None,
+    guard: GuardID | None = None,
+    iface_uses: tuple[tuple[str, bool, tuple[tuple[str, str], ...]], ...] = (),
+) -> TypeExpr | None:
+    """Parse an InterfaceBlock type string (e.g. 'INTEGER', 'REAL(8)', 'TYPE(C_PTR)') into TypeExpr."""
+    t = raw_type.strip().upper()
+    if not t:
+        return None
+    if t == "TYPE(*)":
+        return AssumedTypeExpr()
+    if t == "CLASS(*)":
+        return UnlimitedPolymorphicTypeExpr()
+    if (t.startswith("TYPE(") or t.startswith("CLASS(")) and t.endswith(")"):
+        is_poly = t.startswith("CLASS(")
+        inner_dt = t[6:-1].strip() if is_poly else t[5:-1].strip()
+        if builder is not None and scope_id is not None:
+            eff_guard = guard if guard is not None else builder.guard_arena().true()
+            if iface_uses:
+                for mod_name, orig_name in _resolve_iface_use_candidates(iface_uses, inner_dt.lower()):
+                    if mod_name == "iso_c_binding" and orig_name in ("c_ptr", "c_funptr"):
+                        res_ct = builder.resolve_name_in_scope(scope_id, orig_name, eff_guard)
+                        for rc in res_ct.cases:
+                            im_ct = builder.intrinsic_module_entity(rc.entity_id)
+                            if im_ct is not None and im_ct.kind_category == "intrinsic_type":
+                                return DerivedTypeExpr(
+                                    type_id=TypeID(
+                                        defining_entity=rc.entity_id,
+                                        declaration_node=rc.entity_id.declaration_node,
+                                    ),
+                                    polymorphic=False,
+                                    parameters=(),
+                                )
+                    for mod_scope in builder.module_scopes_by_name(mod_name):
+                        dt_rec = builder.resolve_derived_type_in_scope(mod_scope, orig_name, eff_guard)
+                        if dt_rec is not None:
+                            return DerivedTypeExpr(
+                                type_id=dt_rec.type_id,
+                                polymorphic=is_poly,
+                                parameters=(),
+                            )
+            if inner_dt in ("C_PTR", "C_FUNPTR"):
+                res_ct = builder.resolve_name_in_scope(scope_id, inner_dt.lower(), eff_guard)
+                for rc in res_ct.cases:
+                    im_ct = builder.intrinsic_module_entity(rc.entity_id)
+                    if im_ct is not None and im_ct.kind_category == "intrinsic_type":
+                        return DerivedTypeExpr(
+                            type_id=TypeID(
+                                defining_entity=rc.entity_id,
+                                declaration_node=rc.entity_id.declaration_node,
+                            ),
+                            polymorphic=False,
+                            parameters=(),
+                        )
+            dt_rec = builder.resolve_derived_type_in_scope(scope_id, inner_dt, eff_guard)
+            if dt_rec is not None:
+                return DerivedTypeExpr(
+                    type_id=dt_rec.type_id,
+                    polymorphic=is_poly,
+                    parameters=(),
+                )
+        return None
+    kind_val: int | None = None
+    base = t
+    if "(" in t and t.endswith(")"):
+        base_part, inner = t.split("(", 1)
+        base = base_part.strip()
+        inner = inner[:-1].strip()
+        if inner.startswith("KIND="):
+            inner = inner[5:].strip()
+        elif base == "CHARACTER" and inner == "*":
+            char_len = -1
+            inner = ""
+        elif inner.startswith("LEN=") and base == "CHARACTER":
+            len_part = inner[4:].strip()
+            if len_part == "*":
+                char_len = -1
+            elif len_part.isdigit():
+                char_len = int(len_part)
+            inner = ""
+        if inner.isdigit():
+            kind_val = int(inner)
+        elif inner:
+            from alforce.intrinsics import intrinsic_module_kind
+
+            if iface_uses and builder is not None:
+                eff_guard = guard if guard is not None else builder.guard_arena().true()
+                for mod_name, orig_name in _resolve_iface_use_candidates(iface_uses, inner.lower()):
+                    if mod_name in ("iso_c_binding", "iso_fortran_env"):
+                        mod_k_u = intrinsic_module_kind(orig_name.upper())
+                        if mod_k_u is not None:
+                            kind_val = mod_k_u
+                            break
+                    for mod_scope in builder.module_scopes_by_name(mod_name):
+                        res_uk = builder.resolve_name_in_scope(mod_scope, orig_name, eff_guard)
+                        for rc in res_uk.cases:
+                            pv = builder.param_value(rc.entity_id)
+                            if pv is not None:
+                                for pc in pv.cases:
+                                    if (
+                                        builder.guard_arena().satisfiable(
+                                            builder.guard_arena().and_(eff_guard, pc.guard)
+                                        )
+                                        is not Proof.NO
+                                        and isinstance(pc.value, int)
+                                        and not isinstance(pc.value, bool)
+                                    ):
+                                        kind_val = pc.value
+                                        break
+                            if kind_val is not None:
+                                break
+                        if kind_val is not None:
+                            break
+                    if kind_val is not None:
+                        break
+            if kind_val is None:
+                mod_k = intrinsic_module_kind(inner)
+                if mod_k is not None:
+                    kind_val = mod_k
+                elif builder is not None and scope_id is not None:
+                    eff_guard = guard if guard is not None else builder.guard_arena().true()
+                    res_k = builder.resolve_name_in_scope(scope_id, inner.lower(), eff_guard)
+                    for rc in res_k.cases:
+                        pv = builder.param_value(rc.entity_id)
+                        if pv is not None:
+                            for pc in pv.cases:
+                                if (
+                                    builder.guard_arena().satisfiable(
+                                        builder.guard_arena().and_(eff_guard, pc.guard)
+                                    )
+                                    is not Proof.NO
+                                    and isinstance(pc.value, int)
+                                    and not isinstance(pc.value, bool)
+                                ):
+                                    kind_val = pc.value
+                                    break
+                        if kind_val is not None:
+                            break
+    cat_map = {
+        "INTEGER": IntrinsicCategory.INTEGER,
+        "REAL": IntrinsicCategory.REAL,
+        "DOUBLE PRECISION": IntrinsicCategory.REAL,
+        "DOUBLE_PRECISION": IntrinsicCategory.REAL,
+        "LOGICAL": IntrinsicCategory.LOGICAL,
+        "CHARACTER": IntrinsicCategory.CHARACTER,
+        "COMPLEX": IntrinsicCategory.COMPLEX,
+        "DOUBLE COMPLEX": IntrinsicCategory.COMPLEX,
+        "DOUBLE_COMPLEX": IntrinsicCategory.COMPLEX,
+    }
+    cat = cat_map.get(base)
+    if cat is None:
+        return None
+    if base in ("DOUBLE PRECISION", "DOUBLE_PRECISION", "DOUBLE COMPLEX", "DOUBLE_COMPLEX") and kind_val is None:
+        kind_val = 8
+    kind_spec = ExplicitKind(IntegerLiteral(kind_val, DefaultKind())) if kind_val is not None else DefaultKind()
+    if cat is IntrinsicCategory.CHARACTER:
+        if char_len == -1:
+            clen: Any = AssumedCharacterLength()
+        elif char_len > 0:
+            clen = ExplicitCharacterLength(IntegerLiteral(char_len, DefaultKind()))
+        else:
+            clen = DefaultCharacterLength()
+        return IntrinsicTypeExpr(cat, kind_spec, clen)
+    from alforce.hir.semantic_values import NoCharacterLength
+    return IntrinsicTypeExpr(cat, kind_spec, NoCharacterLength())
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedStmtFuncRecord:
+    entity_id: EntityID
+    scope_id: ScopeID
+    name: str
+    guard: GuardID
+    stmt_node_id: NodeID
+    body_node_id: NodeID
+    dummy_names: tuple[str, ...]
+    dummy_node_ids: tuple[NodeID, ...]
+    dummy_entities: tuple[EntityID, ...]
+    origin: OriginID
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedCallRecord:
+    node_id: NodeID
+    scope_id: ScopeID
+    guard: GuardID
+    callee_name: str
+    is_subroutine_call: bool
+    origin: OriginID
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedRefRecord:
+    """One collected identifier reference site in a unit."""
+
+    reference_id: ReferenceID
+    scope_id: ScopeID
+    node_id: NodeID
+    name: str
+    guard: GuardID
+    origin: OriginID
+    is_write: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SolvedExprFact:
+    """Solved type, rank, and optional constant value for an expression node."""
+
+    node_id: NodeID
+    guard: GuardID
+    type_expr: TypeExpr | None
+    const_value: SemanticConstValue | None = None
+    rank: int = 0
+    guarded_type: GuardedValue[TypeExpr] | None = None
+    guarded_rank: GuardedValue[int] | None = None
+    guarded_shape: GuardedValue[ShapeState] | None = None
+    guarded_constant: GuardedValue[SemanticConstValue] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WritePlanRecord:
+    """Lowerable print/write operation plan anchored to a statement node."""
+
+    plan_id: PlanID
+    stmt_node_id: NodeID
+    guard: GuardID
+    unit: str
+    fmt: str
+    is_list_directed: bool
+    item_nodes: tuple[NodeID, ...]
+    io_plan: IOPlan
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedCallOverride:
+    """Resolved target procedure & passed-object metadata for type-bound / operator / assignment nodes."""
+
+    node_id: NodeID
+    target_unit: CollectedUnitRecord | None
+    iface_proc: CollectedInterfaceProcedure | None
+    passed_obj_node: NodeID | None
+    passed_obj_type: TypeExpr | None
+    binding: CollectedTypeBindingRecord | None
+    owner_type: CollectedDerivedTypeRecord | None
+    arg_nodes: tuple[NodeID, ...]
+    keyword_args: tuple[tuple[str | None, NodeID], ...] = ()
+    is_dynamic: bool = False
+    ppc_member: CollectedTypeMemberRecord | None = None
+    ppc_expr_node: NodeID | None = None
+    called_via_subscripts: tuple[tuple[int, tuple[tuple[str, ...], ...]], ...] = ()
+    specific_name: str = ""
+
+
+def extract_call_via_step_subscripts_from_tokens(
+    tokens: Sequence[str],
+) -> tuple[tuple[int, tuple[tuple[str, ...], ...]], ...]:
+    """Recover per-step subscript token tuples from a CALL statement's tokens."""
+    n = len(tokens)
+    i = 0
+    if i < n and tokens[i].isdigit():
+        i += 1
+    while i < n and tokens[i].lower() != "call":
+        i += 1
+    if i >= n:
+        return ()
+    i += 1
+    steps: list[tuple[int, tuple[tuple[str, ...], ...] | None]] = []
+    step_idx = 0
+    while i < n:
+        tok = tokens[i]
+        if not (tok[0].isalpha() or tok[0] == "_"):
+            break
+        i += 1
+        subs: tuple[tuple[str, ...], ...] | None = None
+        if i < n and tokens[i] == "(":
+            depth = 1
+            j = i + 1
+            groups: list[tuple[str, ...]] = []
+            cur: list[str] = []
+            while j < n and depth > 0:
+                tj = tokens[j]
+                if tj == "(":
+                    depth += 1
+                    cur.append(tj)
+                elif tj == ")":
+                    depth -= 1
+                    if depth == 0:
+                        groups.append(tuple(cur))
+                        break
+                    cur.append(tj)
+                elif tj == "," and depth == 1:
+                    groups.append(tuple(cur))
+                    cur = []
+                else:
+                    cur.append(tj)
+                j += 1
+            if depth != 0:
+                break
+            subs = tuple(g for g in groups if g)
+            i = j + 1
+        steps.append((step_idx, subs))
+        if i < n and tokens[i] == "%":
+            i += 1
+            step_idx += 1
+            continue
+        break
+    if len(steps) < 2:
+        return ()
+    return tuple((s_i, subs) for s_i, subs in steps[:-1] if subs)
+
+
+@dataclass(slots=True)
+class SemanticBuilder:
+    """Mutable private semantic workspace consumed prior to BoundProgram sealing."""
+
+    compilation_id: CompilationID
+    guard_domain: GuardDomainSnapshot
+    int_width: int = 4
+    real_width: int = 4
+    _domain_states: dict[str, DomainState] = field(
+        default_factory=lambda: {name: DomainState.OPEN for name in SEMANTIC_DOMAINS}
+    )
+    _sealed: bool = False
+    _cells: dict[CellKey, SemanticCell] = field(default_factory=dict)
+    _dependencies: dict[CellKey, list[CellKey]] = field(default_factory=dict)
+    _scopes: list[ScopeID] = field(default_factory=list)
+    _nodes: dict[NodeID, BoundNode] = field(default_factory=dict)
+    _root_node_ids: list[NodeID] = field(default_factory=list)
+    _entities: dict[EntityID, BoundEntity] = field(default_factory=dict)
+    _references: dict[ReferenceID, BoundReference] = field(default_factory=dict)
+    _operations: dict[PlanID, PlanRecord] = field(default_factory=dict)
+    _layouts: list[TypeLayout] = field(default_factory=list)
+    _storage: list[StoragePlan] = field(default_factory=list)
+    _lifecycles: list[LifecyclePlan] = field(default_factory=list)
+    _names: list[NamePlan] = field(default_factory=list)
+    _save_stmt_records: list[CollectedSaveStmtRecord] = field(default_factory=list)
+    _save_stmt_records_by_scope: dict[ScopeID, list[CollectedSaveStmtRecord]] = field(default_factory=dict)
+    _data_stmt_records: list[CollectedDataStmtRecord] = field(default_factory=list)
+    _data_stmt_records_by_scope: dict[ScopeID, list[CollectedDataStmtRecord]] = field(default_factory=dict)
+    _common_blocks: list[CollectedCommonBlockRecord] = field(default_factory=list)
+    _common_blocks_by_scope: dict[ScopeID, list[CollectedCommonBlockRecord]] = field(default_factory=dict)
+    _equivalence_groups: list[CollectedEquivalenceGroupRecord] = field(default_factory=list)
+    _equivalence_groups_by_scope: dict[ScopeID, list[CollectedEquivalenceGroupRecord]] = field(default_factory=dict)
+    _cray_pointers: list[CollectedCrayPointerRecord] = field(default_factory=list)
+    _cray_pointers_by_scope: dict[ScopeID, list[CollectedCrayPointerRecord]] = field(default_factory=dict)
+    _format_records: list[CollectedFormatRecord] = field(default_factory=list)
+    _namelist_records: list[CollectedNamelistRecord] = field(default_factory=list)
+    _solved_data_actions: dict[EntityID, tuple[GuardedValue[StorageAction], ...]] = field(default_factory=dict)
+    _save_evidence: dict[EntityID, tuple[GuardedValue[SaveEvidenceKind], ...]] = field(default_factory=dict)
+    _exports: dict[PlanID, ExportPlan] = field(default_factory=dict)
+    _call_overrides: dict[NodeID, ResolvedCallOverride] = field(default_factory=dict)
+    _stage_tokens: list[StageToken] = field(default_factory=list)
+    _unsupported_constructs: list[UnsupportedConstructError] = field(default_factory=list)
+    _conflicts: list[BoundConflictError] = field(default_factory=list)
+    _unbound_references: list[UnboundReferenceError] = field(default_factory=list)
+    _invalid_subdomains: list[InvalidSubdomainRecord] = field(default_factory=list)
+    _arena: GuardArena = field(init=False)
+    _source_programs: list[SourceProgram] = field(default_factory=list)
+    _guard_map: dict[tuple[str, int], GuardID] = field(default_factory=dict)
+    _source_nodes: dict[NodeID, tuple[int, SourceNode, GuardID]] = field(default_factory=dict)
+    _file_paths: dict[FileID, str] = field(default_factory=dict)
+    _file_source_forms: dict[FileID, SourceForm] = field(default_factory=dict)
+    _file_compilers: dict[FileID, str] = field(default_factory=dict)
+    _arm_directives: dict[ArmID, str] = field(default_factory=dict)
+    _end_directives: dict[OriginID, str] = field(default_factory=dict)
+    _conditional_groups: dict[OriginID, list[tuple[ArmID, GuardID]]] = field(default_factory=dict)
+    _units: list[CollectedUnitRecord] = field(default_factory=list)
+    _units_by_scope: dict[ScopeID, CollectedUnitRecord] = field(default_factory=dict)
+    _module_scopes_cache: dict[str, tuple[ScopeID, ...]] = field(default_factory=dict)
+    _units_by_proc_eid: dict[EntityID, CollectedUnitRecord] = field(default_factory=dict)
+    _ext_proc_units_by_name: dict[str, list[CollectedUnitRecord]] = field(default_factory=dict)
+    _proc_units_by_parent_name: dict[tuple[ScopeID | None, str], list[CollectedUnitRecord]] = field(default_factory=dict)
+    _mod_procs_by_mod_and_name: dict[tuple[str, str], CollectedUnitRecord] = field(default_factory=dict)
+    _entries_by_eid: dict[EntityID, tuple[CollectedUnitRecord, CollectedEntryRecord]] = field(default_factory=dict)
+    _entries_by_name: dict[str, tuple[CollectedUnitRecord, CollectedEntryRecord]] = field(default_factory=dict)
+    _file_parent_parts_cache: dict[FileID, tuple[str, ...]] = field(default_factory=dict)
+    _stmt_funcs: list[CollectedStmtFuncRecord] = field(default_factory=list)
+    _calls: list[CollectedCallRecord] = field(default_factory=list)
+    _implicit_none: dict[ScopeID, GuardID] = field(default_factory=dict)
+    _implicit_rules: dict[ScopeID, list[CollectedImplicitRule]] = field(default_factory=dict)
+    _decl_arms: dict[tuple[ScopeID, str], list[CollectedDeclArm]] = field(default_factory=dict)
+    _entity_names: dict[EntityID, str] = field(default_factory=dict)
+    _ref_records: list[CollectedRefRecord] = field(default_factory=list)
+    _node_ref_ids: dict[NodeID, ReferenceID] = field(default_factory=dict)
+    _node_record_ids: dict[NodeID, list[BoundRecordID]] = field(default_factory=dict)
+    _solved_exprs: dict[NodeID, SolvedExprFact] = field(default_factory=dict)
+    _expr_guarded_types: dict[NodeID, GuardedValue[TypeExpr]] = field(default_factory=dict)
+    _expr_guarded_shapes: dict[NodeID, GuardedValue[ShapeState]] = field(default_factory=dict)
+    _expr_guarded_constants: dict[NodeID, GuardedValue[SemanticConstValue]] = field(default_factory=dict)
+    _param_values: dict[EntityID, GuardedValue[SemanticConstValue]] = field(default_factory=dict)
+    _write_plans: dict[PlanID, WritePlanRecord] = field(default_factory=dict)
+    _bound_declarations: dict[EntityID, list[BoundDeclaration]] = field(default_factory=dict)
+    _procedure_plans: dict[ScopeID, ProcedurePlan] = field(default_factory=dict)
+    _blocks: list[Any] = field(default_factory=list)
+    _blocks_by_node: dict[NodeID, Any] = field(default_factory=dict)
+    _use_records: dict[ScopeID, list[Any]] = field(default_factory=dict)
+    _accessibility_records: dict[ScopeID, list[Any]] = field(default_factory=dict)
+    _import_records: dict[ScopeID, list[Any]] = field(default_factory=dict)
+    _submodule_parents: dict[ScopeID, ScopeID] = field(default_factory=dict)
+    _module_topo_scopes: list[ScopeID] = field(default_factory=list)
+    _module_exports: dict[ScopeID, dict[str, tuple[tuple[EntityID, GuardID, tuple[EntityID, ...]], ...]]] = field(default_factory=dict)
+    _scope_use_visible: dict[ScopeID, dict[str, tuple[tuple[EntityID, GuardID, tuple[EntityID, ...]], ...]]] = field(default_factory=dict)
+    _scope_use_ambiguous: dict[ScopeID, dict[str, GuardID]] = field(default_factory=dict)
+    _scope_local_entities: dict[ScopeID, dict[str, list[tuple[EntityID, GuardID]]]] = field(default_factory=dict)
+    _intrinsic_module_entities: dict[EntityID, Any] = field(default_factory=dict)
+    _host_captures: dict[ScopeID, list[tuple[EntityID, GuardID]]] = field(default_factory=dict)
+    _internal_proc_topo: dict[ScopeID, tuple[ScopeID, ...]] = field(default_factory=dict)
+    _internal_proc_recursive: dict[ScopeID, frozenset[ScopeID]] = field(default_factory=dict)
+    _module_deps: dict[ScopeID, tuple[ScopeID, ...]] = field(default_factory=dict)
+    _interfaces: dict[ScopeID, list[CollectedInterfaceRecord]] = field(default_factory=dict)
+    _generic_use_map: dict[ScopeID, dict[str, list[tuple[CollectedInterfaceRecord, GuardID]]]] = field(default_factory=dict)
+    _derived_types: list[CollectedDerivedTypeRecord] = field(default_factory=list)
+    _derived_types_by_id: dict[TypeID, CollectedDerivedTypeRecord] = field(default_factory=dict)
+    _derived_types_by_entity: dict[EntityID, CollectedDerivedTypeRecord] = field(default_factory=dict)
+    _external_file_ids: set[FileID] = field(default_factory=set)
+    _file_compile_options: dict[FileID, FileCompileOptions] = field(default_factory=dict)
+    _construct_headers: dict[NodeID, Any] = field(default_factory=dict)
+    _io_text_events_by_file: dict[FileID, tuple[list[int], list[tuple[int, int, tuple[Any, ...]]]]] | None = None
+
+    def set_construct_header(self, node_id: NodeID, header: Any) -> None:
+        self._require_open_write()
+        self._construct_headers[node_id] = header
+
+    def construct_headers(self) -> tuple[tuple[NodeID, Any], ...]:
+        self._require_open_read()
+        return tuple(self._construct_headers.items())
+
+    def set_external_file_ids(self, file_ids: frozenset[FileID] | set[FileID]) -> None:
+        self._external_file_ids = set(file_ids)
+
+    def is_external_file(self, file_id: FileID) -> bool:
+        return file_id in self._external_file_ids
+
+    def external_file_ids(self) -> tuple[FileID, ...]:
+        return tuple(sorted(self._external_file_ids, key=lambda f: repr(f.key)))
+
+    def set_file_compile_options(
+        self, options: Mapping[FileID, FileCompileOptions]
+    ) -> None:
+        self._require_open_write()
+        self._file_compile_options = dict(options)
+
+    def file_compile_options(self, file_id: FileID) -> FileCompileOptions:
+        self._require_open_read()
+        found = self._file_compile_options.get(file_id)
+        if found is not None:
+            return found
+        return FileCompileOptions(
+            int_width=int(self.int_width),
+            real_width=int(self.real_width),
+        )
+
+    def source_form_for_file(self, file_id: FileID) -> SourceForm:
+        self._require_open_read()
+        return self._file_source_forms.get(file_id, SourceForm.FREE)
+
+    def compiler_for_file(self, file_id: FileID) -> str:
+        self._require_open_read()
+        return self._file_compilers.get(file_id, "gfortran")
+
+    def all_file_compile_options(self) -> tuple[tuple[FileID, FileCompileOptions], ...]:
+        self._require_open_read()
+        return tuple(sorted(self._file_compile_options.items(), key=lambda it: repr(it[0].key)))
+
+    _identity_guard_programs: dict[int, bool] = field(default_factory=dict)
+    _decl_arms_by_scope: dict[ScopeID, dict[str, list[CollectedDeclArm]]] = field(default_factory=dict)
+    _scope_decls_by_key_cache: dict[tuple[ScopeID, str], tuple[CollectedDeclArm, ...]] | None = None
+
+    def __post_init__(self) -> None:
+        self._arena = GuardArena.from_snapshot(self.guard_domain)
+
+    @property
+    def is_sealed(self) -> bool:
+        """Whether SemanticBuilder has been permanently sealed."""
+        return self._sealed
+
+    def _require_open_read(self) -> None:
+        if self._sealed:
+            raise PhaseOrderViolation(
+                "SemanticBuilder is sealed; all post-seal reads are forbidden"
+            )
+
+    def _require_open_write(self, domain: str | None = None) -> None:
+        if self._sealed:
+            raise PhaseOrderViolation(
+                "SemanticBuilder is sealed; all post-seal writes are forbidden"
+            )
+        if domain is not None:
+            if domain not in self._domain_states:
+                raise KeyError(f"unknown semantic domain: {domain!r}")
+            state = self._domain_states[domain]
+            if state in (DomainState.FROZEN, DomainState.SEALED):
+                raise PhaseOrderViolation(
+                    f"semantic domain {domain!r} is {state.value}; writes are forbidden"
+                )
+
+    def domain_state(self, domain: str) -> DomainState:
+        self._require_open_read()
+        if domain not in self._domain_states:
+            raise KeyError(f"unknown semantic domain: {domain!r}")
+        return self._domain_states[domain]
+
+    def freeze_domain(
+        self,
+        domain: str,
+        stage_name: str = "",
+        completed_pass: str = "",
+    ) -> StageToken:
+        self._require_open_write(domain)
+        self._domain_states[domain] = DomainState.FROZEN
+        frozen = tuple(
+            name for name in SEMANTIC_DOMAINS
+            if self._domain_states[name] is DomainState.FROZEN
+        )
+        token = StageToken(stage_name, completed_pass, frozen)
+        self._stage_tokens.append(token)
+        return token
+
+    def guard_arena(self) -> GuardArena:
+        self._require_open_read()
+        return self._arena
+
+    def get_or_create_cell(self, key: CellKey) -> SemanticCell:
+        self._require_open_write()
+        cell = self._cells.get(key)
+        if cell is None:
+            cell = SemanticCell(key=key)
+            self._cells[key] = cell
+        return cell
+
+    def get_cell(self, key: CellKey) -> SemanticCell:
+        self._require_open_read()
+        if key not in self._cells:
+            raise KeyError(f"semantic cell not registered: {key!r}")
+        return self._cells[key]
+
+    def solve_cell(
+        self,
+        key: CellKey,
+        value: Any,
+        *,
+        domain: str | None = None,
+    ) -> SemanticCell:
+        self._require_open_write(domain)
+        cell = self._cells.get(key)
+        if cell is None:
+            cell = SemanticCell(key=key)
+            self._cells[key] = cell
+        cell.state = CellState.SOLVED
+        cell.value = value
+        cell.error = None
+        return cell
+
+    def mark_unsupported(
+        self,
+        key: CellKey,
+        family: str,
+        message: str,
+        node_id: NodeID | None = None,
+        *,
+        code: str = "UNSUPPORTED_CONSTRUCT",
+    ) -> SemanticCell:
+        self._require_open_write()
+        err = UnsupportedConstructError(family, message, code=code, node_id=node_id)
+        cell = self._cells.get(key)
+        if cell is None:
+            cell = SemanticCell(key=key)
+            self._cells[key] = cell
+        cell.state = CellState.UNSUPPORTED
+        cell.error = err
+        self._unsupported_constructs.append(err)
+        return cell
+
+    def mark_conflict(
+        self,
+        key: CellKey,
+        message: str,
+        *,
+        subject: Any = None,
+        guard: GuardID | None = None,
+        node_id: NodeID | None = None,
+    ) -> SemanticCell:
+        self._require_open_write()
+        err = BoundConflictError(message, subject=subject, guard=guard, node_id=node_id)
+        cell = self._cells.get(key)
+        if cell is None:
+            cell = SemanticCell(key=key)
+            self._cells[key] = cell
+        cell.state = CellState.CONFLICTED
+        cell.error = err
+        self._conflicts.append(err)
+        return cell
+
+    def record_unbound_reference(
+        self,
+        reference_id: ReferenceID,
+        guard: GuardID,
+        message: str,
+        *,
+        node_id: NodeID | None = None,
+    ) -> None:
+        self._require_open_write()
+        self._unbound_references.append(
+            UnboundReferenceError(
+                message, reference_id=reference_id, guard=guard, node_id=node_id
+            )
+        )
+
+    def add_dependency(self, dependent: CellKey, dependency: CellKey) -> None:
+        self._require_open_write()
+        if dependent not in self._cells:
+            self._cells[dependent] = SemanticCell(key=dependent)
+        if dependency not in self._cells:
+            self._cells[dependency] = SemanticCell(key=dependency)
+        edges = self._dependencies.setdefault(dependent, [])
+        if dependency not in edges:
+            edges.append(dependency)
+
+    def solve_sccs(
+        self,
+        evaluator: Callable[[tuple[CellKey, ...]], None],
+    ) -> tuple[tuple[CellKey, ...], ...]:
+        """Schedule cell evaluation in dependency-first Tarjan SCC order."""
+        self._require_open_write()
+        index_counter = 0
+        indices: dict[CellKey, int] = {}
+        lowlink: dict[CellKey, int] = {}
+        on_stack: set[CellKey] = set()
+        tarjan_stack: list[CellKey] = []
+        sccs: list[tuple[CellKey, ...]] = []
+
+        for root in list(self._cells):
+            if root in indices:
+                continue
+            call_stack: list[tuple[CellKey, int]] = [(root, 0)]
+            indices[root] = lowlink[root] = index_counter
+            index_counter += 1
+            tarjan_stack.append(root)
+            on_stack.add(root)
+
+            while call_stack:
+                node, dep_pos = call_stack[-1]
+                deps = self._dependencies.get(node, ())
+                if dep_pos < len(deps):
+                    call_stack[-1] = (node, dep_pos + 1)
+                    dep = deps[dep_pos]
+                    if dep not in indices:
+                        indices[dep] = lowlink[dep] = index_counter
+                        index_counter += 1
+                        tarjan_stack.append(dep)
+                        on_stack.add(dep)
+                        call_stack.append((dep, 0))
+                    elif dep in on_stack:
+                        lowlink[node] = min(lowlink[node], indices[dep])
+                    continue
+
+                call_stack.pop()
+                if call_stack:
+                    parent, _ = call_stack[-1]
+                    lowlink[parent] = min(lowlink[parent], lowlink[node])
+                if lowlink[node] == indices[node]:
+                    component: list[CellKey] = []
+                    while True:
+                        member = tarjan_stack.pop()
+                        on_stack.remove(member)
+                        component.append(member)
+                        if member == node:
+                            break
+                    sccs.append(tuple(component))
+
+        for scc_group in sccs:
+            for key in scc_group:
+                cell = self._cells[key]
+                if cell.state is CellState.UNSOLVED:
+                    cell.state = CellState.SOLVING
+            evaluator(scc_group)
+        return tuple(sccs)
+
+    def add_scope(self, scope_id: ScopeID) -> None:
+        self._require_open_write("entities")
+        if scope_id not in self._scopes:
+            self._scopes.append(scope_id)
+
+    def scopes(self) -> tuple[ScopeID, ...]:
+        self._require_open_read()
+        return tuple(self._scopes)
+
+    def add_bound_node(self, node: BoundNode, *, is_root: bool = False) -> None:
+        self._require_open_write()
+        self._nodes[node.node_id] = node
+        if is_root and node.node_id not in self._root_node_ids:
+            self._root_node_ids.append(node.node_id)
+
+    def bound_nodes(self) -> tuple[BoundNode, ...]:
+        self._require_open_read()
+        return tuple(self._nodes.values())
+
+    def root_node_ids(self) -> tuple[NodeID, ...]:
+        self._require_open_read()
+        return tuple(self._root_node_ids)
+
+    def add_entity(self, entity: BoundEntity) -> None:
+        self._require_open_write("entities")
+        self._entities[entity.entity_id] = entity
+
+    def entities(self) -> tuple[BoundEntity, ...]:
+        self._require_open_read()
+        return tuple(self._entities.values())
+
+    def add_reference(self, reference_id: ReferenceID, reference: BoundReference) -> None:
+        self._require_open_write("references")
+        self._references[reference_id] = reference
+
+    def references(self) -> tuple[tuple[ReferenceID, BoundReference], ...]:
+        self._require_open_read()
+        return tuple(self._references.items())
+
+    def add_operation(self, plan_id: PlanID, plan: PlanRecord) -> None:
+        self._require_open_write("operations")
+        self._operations[plan_id] = plan
+
+    def operations(self) -> tuple[tuple[PlanID, PlanRecord], ...]:
+        self._require_open_read()
+        return tuple(self._operations.items())
+
+    def add_layout(self, layout: TypeLayout) -> None:
+        self._require_open_write("layouts")
+        self._layouts.append(layout)
+
+    def set_call_override(self, override: ResolvedCallOverride) -> None:
+        self._require_open_write("operations")
+        self._call_overrides[override.node_id] = override
+
+    def call_override(self, node_id: NodeID) -> ResolvedCallOverride | None:
+        self._require_open_read()
+        return self._call_overrides.get(node_id)
+
+    def call_overrides(self) -> tuple[ResolvedCallOverride, ...]:
+        self._require_open_read()
+        return tuple(self._call_overrides.values())
+
+    def layouts(self) -> tuple[TypeLayout, ...]:
+        self._require_open_read()
+        return tuple(self._layouts)
+
+    def add_storage(self, plan: StoragePlan) -> None:
+        self._require_open_write("storage")
+        self._storage.append(plan)
+
+    def storage_plans(self) -> tuple[StoragePlan, ...]:
+        self._require_open_read()
+        return tuple(self._storage)
+
+    def add_save_stmt_record(self, rec: CollectedSaveStmtRecord) -> None:
+        self._require_open_write("entities")
+        self._save_stmt_records.append(rec)
+        self._save_stmt_records_by_scope.setdefault(rec.scope_id, []).append(rec)
+
+    def save_stmt_records(self) -> tuple[CollectedSaveStmtRecord, ...]:
+        self._require_open_read()
+        return tuple(self._save_stmt_records)
+
+    def save_stmt_records_in_scope(self, scope_id: ScopeID) -> tuple[CollectedSaveStmtRecord, ...]:
+        self._require_open_read()
+        return tuple(self._save_stmt_records_by_scope.get(scope_id, ()))
+
+    def add_data_stmt_record(self, rec: CollectedDataStmtRecord) -> None:
+        self._require_open_write("entities")
+        self._data_stmt_records.append(rec)
+        self._data_stmt_records_by_scope.setdefault(rec.scope_id, []).append(rec)
+
+    def data_stmt_records(self) -> tuple[CollectedDataStmtRecord, ...]:
+        self._require_open_read()
+        return tuple(self._data_stmt_records)
+
+    def data_stmt_records_in_scope(self, scope_id: ScopeID) -> tuple[CollectedDataStmtRecord, ...]:
+        self._require_open_read()
+        return tuple(self._data_stmt_records_by_scope.get(scope_id, ()))
+
+    def add_common_block(self, rec: CollectedCommonBlockRecord) -> None:
+        self._require_open_write("entities")
+        self._common_blocks.append(rec)
+        self._common_blocks_by_scope.setdefault(rec.scope_id, []).append(rec)
+
+    def common_blocks(self) -> tuple[CollectedCommonBlockRecord, ...]:
+        self._require_open_read()
+        return tuple(self._common_blocks)
+
+    def common_blocks_for_scope(self, scope_id: ScopeID) -> tuple[CollectedCommonBlockRecord, ...]:
+        self._require_open_read()
+        return tuple(self._common_blocks_by_scope.get(scope_id, ()))
+
+    def add_equivalence_group(self, rec: CollectedEquivalenceGroupRecord) -> None:
+        self._require_open_write("entities")
+        self._equivalence_groups.append(rec)
+        self._equivalence_groups_by_scope.setdefault(rec.scope_id, []).append(rec)
+
+    def equivalence_groups(self) -> tuple[CollectedEquivalenceGroupRecord, ...]:
+        self._require_open_read()
+        return tuple(self._equivalence_groups)
+
+    def equivalence_groups_for_scope(self, scope_id: ScopeID) -> tuple[CollectedEquivalenceGroupRecord, ...]:
+        self._require_open_read()
+        return tuple(self._equivalence_groups_by_scope.get(scope_id, ()))
+
+    def add_cray_pointer(self, rec: CollectedCrayPointerRecord) -> None:
+        self._require_open_write("entities")
+        self._cray_pointers.append(rec)
+        self._cray_pointers_by_scope.setdefault(rec.scope_id, []).append(rec)
+
+    def cray_pointers(self) -> tuple[CollectedCrayPointerRecord, ...]:
+        self._require_open_read()
+        return tuple(self._cray_pointers)
+
+    def cray_pointers_for_scope(self, scope_id: ScopeID) -> tuple[CollectedCrayPointerRecord, ...]:
+        self._require_open_read()
+        return tuple(self._cray_pointers_by_scope.get(scope_id, ()))
+
+    def add_format_record(self, rec: CollectedFormatRecord) -> None:
+        self._require_open_write("entities")
+        self._format_records.append(rec)
+
+    def format_records_for_scope(self, scope_id: ScopeID) -> tuple[CollectedFormatRecord, ...]:
+        self._require_open_read()
+        return tuple(r for r in self._format_records if r.scope_id == scope_id)
+
+    def add_namelist_record(self, rec: CollectedNamelistRecord) -> None:
+        self._require_open_write("entities")
+        self._namelist_records.append(rec)
+
+    def namelist_records_for_scope(self, scope_id: ScopeID) -> tuple[CollectedNamelistRecord, ...]:
+        self._require_open_read()
+        return tuple(r for r in self._namelist_records if r.scope_id == scope_id)
+
+    def visible_namelist_records(
+        self, scope_id: ScopeID, group_name: str = ""
+    ) -> tuple[CollectedNamelistRecord, ...]:
+        """Return NAMELIST records visible in *scope_id* (local, USE-imported, and host ancestors)."""
+        self._require_open_read()
+        target_group = group_name.strip().lower()
+        units_by_name: dict[str, CollectedUnitRecord] = {}
+        for u in self._units:
+            if u.unit_kind in ("Module", "Submodule") and u.name:
+                units_by_name.setdefault(u.name.lower(), u)
+
+        out: list[CollectedNamelistRecord] = []
+        claimed_groups: set[str] = set()
+        cur: ScopeID | None = scope_id
+        visited: set[ScopeID] = set()
+        while cur is not None and cur not in visited:
+            visited.add(cur)
+            scope_locals: dict[str, list[CollectedNamelistRecord]] = {}
+            for rec in self._namelist_records:
+                if rec.scope_id != cur:
+                    continue
+                if target_group and rec.group_name != target_group:
+                    continue
+                if rec.group_name in claimed_groups:
+                    continue
+                scope_locals.setdefault(rec.group_name, []).append(rec)
+            for gname, recs in scope_locals.items():
+                out.extend(recs)
+                claimed_groups.add(gname)
+
+            scope_imported: dict[str, list[CollectedNamelistRecord]] = {}
+            for use_rec in self._use_records.get(cur, ()):
+                mod_u = units_by_name.get(use_rec.module_name.lower())
+                if mod_u is None:
+                    continue
+                mod_scope = mod_u.unit_scope
+                # Respect PRIVATE visibility inside the exporting module when stated.
+                default_private = False
+                explicit_pub: set[str] = set()
+                explicit_priv: set[str] = set()
+                for acc in self._accessibility_records.get(mod_scope, ()):
+                    if not acc.names:
+                        default_private = acc.access == "PRIVATE"
+                    elif acc.access == "PUBLIC":
+                        explicit_pub.update(acc.names)
+                    elif acc.access == "PRIVATE":
+                        explicit_priv.update(acc.names)
+
+                rename_pairs = getattr(use_rec, "rename_pairs", ()) or ()
+                by_remote: dict[str, list[str]] = {}
+                for local_n, remote_n in rename_pairs:
+                    by_remote.setdefault(remote_n, []).append(local_n)
+                only_flag = bool(getattr(use_rec, "only_flag", False))
+
+                for rec in self._namelist_records:
+                    if rec.scope_id != mod_scope:
+                        continue
+                    rname = rec.group_name
+                    if rname in explicit_priv or (default_private and rname not in explicit_pub):
+                        continue
+                    if only_flag:
+                        local_aliases = by_remote.get(rname, ())
+                    else:
+                        local_aliases = by_remote.get(rname, [rname])
+                    for alias in local_aliases:
+                        if target_group and alias != target_group:
+                            continue
+                        if alias in claimed_groups:
+                            continue
+                        eff_rec = (
+                            rec
+                            if alias == rname
+                            else CollectedNamelistRecord(
+                                scope_id=rec.scope_id,
+                                node_id=rec.node_id,
+                                group_name=alias,
+                                member_names=rec.member_names,
+                                guard=rec.guard,
+                                origin=rec.origin,
+                            )
+                        )
+                        scope_imported.setdefault(alias, []).append(eff_rec)
+            for gname, recs in scope_imported.items():
+                out.extend(recs)
+                claimed_groups.add(gname)
+
+            cur = self.parent_scope_of(cur)
+        return tuple(out)
+
+    def set_solved_data_actions(
+        self, entity_id: EntityID, actions: tuple[GuardedValue[StorageAction], ...]
+    ) -> None:
+        self._require_open_write("values")
+        self._solved_data_actions[entity_id] = actions
+
+    def solved_data_actions(self, entity_id: EntityID) -> tuple[GuardedValue[StorageAction], ...]:
+        self._require_open_read()
+        return self._solved_data_actions.get(entity_id, ())
+
+    def set_save_evidence(
+        self, entity_id: EntityID, evidence: tuple[GuardedValue[SaveEvidenceKind], ...]
+    ) -> None:
+        self._require_open_write("values")
+        self._save_evidence[entity_id] = evidence
+
+    def save_evidence(self, entity_id: EntityID) -> tuple[GuardedValue[SaveEvidenceKind], ...]:
+        self._require_open_read()
+        return self._save_evidence.get(entity_id, ())
+
+    def add_lifecycle_plan(self, plan: LifecyclePlan) -> None:
+        self._require_open_write("storage")
+        self._lifecycles.append(plan)
+
+    def lifecycle_plans(self) -> tuple[LifecyclePlan, ...]:
+        self._require_open_read()
+        return tuple(self._lifecycles)
+
+    def add_name_plan(self, plan: NamePlan) -> None:
+        self._require_open_write("exports")
+        self._names.append(plan)
+
+    def name_plans(self) -> tuple[NamePlan, ...]:
+        self._require_open_read()
+        return tuple(self._names)
+
+    def add_export_plan(self, plan_id: PlanID, plan: ExportPlan) -> None:
+        self._require_open_write("exports")
+        self._exports[plan_id] = plan
+
+    def export_plans(self) -> tuple[tuple[PlanID, ExportPlan], ...]:
+        self._require_open_read()
+        return tuple(self._exports.items())
+
+    def unsupported_constructs(self) -> tuple[UnsupportedConstructError, ...]:
+        self._require_open_read()
+        return tuple(self._unsupported_constructs)
+
+    def conflicts(self) -> tuple[BoundConflictError, ...]:
+        self._require_open_read()
+        return tuple(self._conflicts)
+
+    def unbound_references(self) -> tuple[UnboundReferenceError, ...]:
+        self._require_open_read()
+        return tuple(self._unbound_references)
+
+    def add_invalid_subdomain(self, record: InvalidSubdomainRecord) -> None:
+        self._require_open_read()
+        self._invalid_subdomains.append(record)
+
+    def invalid_subdomains(self) -> tuple[InvalidSubdomainRecord, ...]:
+        self._require_open_read()
+        return tuple(self._invalid_subdomains)
+
+    def invalid_guard_for_node(self, node_id: NodeID) -> GuardID:
+        self._require_open_read()
+        guards = [
+            rec.guard
+            for rec in self._invalid_subdomains
+            if rec.node_id == node_id
+            and rec.status in (ConfigDomainStatus.SOURCE_INVALID, ConfigDomainStatus.INPUT_MISSING)
+        ]
+        if not guards:
+            return self._arena.false()
+        return self._arena.or_(*guards)
+
+    def stage_tokens(self) -> tuple[StageToken, ...]:
+        self._require_open_read()
+        return tuple(self._stage_tokens)
+
+    def remap_guard(self, guard: GuardID, program_index: int) -> GuardID:
+        """Translate a per-SourceProgram guard into the builder's compilation GuardArena."""
+        self._require_open_read()
+        return remap_source_guard(guard, program_index, self._guard_map, self._arena)
+
+    def _record_group_arm(self, origin: OriginID, arm_id: ArmID, guard: GuardID) -> None:
+        arms = self._conditional_groups.setdefault(origin, [])
+        for existing_arm, _existing_guard in arms:
+            if existing_arm == arm_id:
+                return
+        arms.append((arm_id, guard))
+
+    def _scan_choice_guards(self, val: Any, prog_idx: int) -> None:
+        if isinstance(val, SourceChoice):
+            for alt in val.alternatives:
+                if isinstance(alt.arm_id, ArmID):
+                    self._record_group_arm(
+                        alt.arm_id.conditional_origin,
+                        alt.arm_id,
+                        self.remap_guard(alt.guard, prog_idx),
+                    )
+                for item in alt.items:
+                    self._scan_choice_guards(item, prog_idx)
+        elif isinstance(val, SourceFieldValueChoice):
+            for fv_alt in val.alternatives:
+                if isinstance(fv_alt.arm_id, ArmID):
+                    self._record_group_arm(
+                        fv_alt.arm_id.conditional_origin,
+                        fv_alt.arm_id,
+                        self.remap_guard(fv_alt.guard, prog_idx),
+                    )
+        elif isinstance(val, SourceUnitBodySyntax):
+            for body_item in val.source_order:
+                self._scan_choice_guards(body_item.child, prog_idx)
+        elif isinstance(val, SourceActual) and isinstance(val.value, GuardedExpressionActual):
+            self._scan_choice_guards(val.value.choice, prog_idx)
+        elif isinstance(val, SourceSequenceValue):
+            for seq_item in val.items:
+                self._scan_choice_guards(seq_item, prog_idx)
+        elif isinstance(val, SourceMappingValue):
+            for entry in val.entries:
+                self._scan_choice_guards(entry.value, prog_idx)
+
+    def register_source_programs(
+        self,
+        programs: Sequence[SourceProgram],
+        guard_map: Mapping[tuple[str, int], GuardID],
+        file_paths: Mapping[FileID, str] | None = None,
+    ) -> None:
+        """Register decoded SourcePrograms, merged guard mappings, and directives."""
+        self._require_open_write()
+        self._source_programs = list(programs)
+        self._io_text_events_by_file = None
+        self._guard_map = dict(guard_map)
+        self._file_paths = dict(file_paths or {})
+        for prog_idx, program in enumerate(programs):
+            line_guards: dict[tuple[FileID, int], GuardID] = {}
+            for sf in program.files:
+                self._file_source_forms[sf.file_id] = program.normalization.form
+                self._file_compilers[sf.file_id] = program.normalization.fc
+                if sf.file_id not in self._file_paths:
+                    self._file_paths[sf.file_id] = (
+                        str(sf.file_id.key[0]) if sf.file_id.key else ""
+                    )
+                pending_arm: ArmID | None = None
+                pending_end: OriginID | None = None
+                for ev in sf.events:
+                    payload = ev.payload
+                    if isinstance(payload, SourceConditionalArmEvent):
+                        remapped = self.remap_guard(ev.guard, prog_idx)
+                        self._record_group_arm(
+                            payload.arm_id.conditional_origin, payload.arm_id, remapped
+                        )
+                        pending_arm = payload.arm_id
+                        pending_end = None
+                        cond_text = "".join(
+                            tok.spelling for tok in payload.condition_tokens
+                        ).strip()
+                        if payload.kind is ConditionalArmKind.ELSE:
+                            self._arm_directives.setdefault(payload.arm_id, "#else")
+                        elif payload.kind is ConditionalArmKind.ELIF:
+                            self._arm_directives.setdefault(
+                                payload.arm_id, f"#elif {cond_text}"
+                            )
+                        else:
+                            self._arm_directives.setdefault(
+                                payload.arm_id, f"#if {cond_text}"
+                            )
+                    elif isinstance(payload, SourceConditionalEndEvent):
+                        pending_end = payload.conditional_origin
+                        pending_arm = None
+                        self._end_directives.setdefault(payload.conditional_origin, "#endif")
+                    elif isinstance(payload, SourceTextEvent):
+                        text = "".join(tok.spelling for tok in payload.tokens).strip()
+                        if text.startswith("#"):
+                            if pending_arm is not None:
+                                self._arm_directives[pending_arm] = text
+                                pending_arm = None
+                            elif pending_end is not None:
+                                self._end_directives[pending_end] = text
+                                pending_end = None
+                        elif text:
+                            ev_guard = self.remap_guard(ev.guard, prog_idx)
+                            if ev_guard != self._arena.true():
+                                for tok in payload.tokens:
+                                    if tok.spelling.strip():
+                                        line_guards[
+                                            (tok.origin.file_id, tok.origin.source_span.start_line)
+                                        ] = ev_guard
+            for node in program.nodes:
+                remapped = self.remap_guard(node.source_guard, prog_idx)
+                if (
+                    remapped == self._arena.true()
+                    and node.kind is not SourceNodeKind.PROGRAM_UNIT
+                    and node.origin.source_span.start_line > 0
+                ):
+                    lguard = line_guards.get(
+                        (node.origin.file_id, node.origin.source_span.start_line)
+                    )
+                    if lguard is not None and lguard != self._arena.true():
+                        remapped = lguard
+                self._source_nodes[node.node_id] = (prog_idx, node, remapped)
+                for fld in node.fields:
+                    for item in fld.items:
+                        self._scan_choice_guards(item, prog_idx)
+            for node in program.nodes:
+                p_idx, _pnode, parent_guard = self._source_nodes[node.node_id]
+                if parent_guard == self._arena.true():
+                    continue
+                for fld in node.fields:
+                    for item in fld.items:
+                        if isinstance(item, SourceChild) and item.node_id in self._source_nodes:
+                            c_idx, c_node, c_guard = self._source_nodes[item.node_id]
+                            if c_guard == self._arena.true():
+                                self._source_nodes[item.node_id] = (
+                                    c_idx,
+                                    c_node,
+                                    parent_guard,
+                                )
+
+    def source_programs(self) -> tuple[SourceProgram, ...]:
+        self._require_open_read()
+        return tuple(self._source_programs)
+
+    def text_events_for_file(
+        self, file_id: FileID
+    ) -> tuple[list[int], list[tuple[int, int, tuple[Any, ...]]]]:
+        """Return cached (starts, items) text-event index for *file_id*."""
+        self._require_open_read()
+        by_file = self._io_text_events_by_file
+        if by_file is None:
+            from alforce.hir.source_model import SourceTextEvent
+
+            grouped: dict[FileID, list[tuple[int, int, tuple[Any, ...]]]] = {}
+            for sp in self._source_programs:
+                for sf in sp.files:
+                    bucket = grouped.setdefault(sf.file_id, [])
+                    for ev in sf.events:
+                        tev = ev if isinstance(ev, SourceTextEvent) else getattr(ev, "payload", None)
+                        if isinstance(tev, SourceTextEvent):
+                            sp_ev = ev.origin.source_span
+                            bucket.append((sp_ev.start_line, sp_ev.end_line, tev.tokens))
+            by_file = {}
+            for fid_k, items in grouped.items():
+                items.sort(key=lambda it: (it[0], it[1]))
+                by_file[fid_k] = ([it[0] for it in items], items)
+            self._io_text_events_by_file = by_file
+        return by_file.get(file_id, ([], []))
+
+    def has_source_node(self, node_id: NodeID) -> bool:
+        self._require_open_read()
+        return node_id in self._source_nodes
+
+    def has_syntax_class(self, *syntax_classes: SourceSyntaxClass) -> bool:
+        """Return True if any registered SourceNode has one of *syntax_classes*."""
+        self._require_open_read()
+        targets = frozenset(syntax_classes)
+        return any(rec[1].syntax_class in targets for rec in self._source_nodes.values())
+
+    def source_node(self, node_id: NodeID) -> SourceNode:
+        self._require_open_read()
+        return self._source_nodes[node_id][1]
+
+    def node_guard(self, node_id: NodeID) -> GuardID:
+        self._require_open_read()
+        return self._source_nodes[node_id][2]
+
+    def node_program_index(self, node_id: NodeID) -> int:
+        self._require_open_read()
+        return self._source_nodes[node_id][0]
+
+    def file_paths(self) -> tuple[tuple[FileID, str], ...]:
+        self._require_open_read()
+        return tuple(self._file_paths.items())
+
+    def arm_directives(self) -> tuple[tuple[ArmID, str], ...]:
+        self._require_open_read()
+        return tuple(self._arm_directives.items())
+
+    def end_directives(self) -> tuple[tuple[OriginID, str], ...]:
+        self._require_open_read()
+        return tuple(self._end_directives.items())
+
+    def conditional_groups(self) -> tuple[tuple[OriginID, tuple[tuple[ArmID, GuardID], ...]], ...]:
+        self._require_open_read()
+        return tuple((origin, tuple(arms)) for origin, arms in self._conditional_groups.items())
+
+    def add_unit(self, unit: CollectedUnitRecord) -> None:
+        self._require_open_write("entities")
+        self._units.append(unit)
+        self._units_by_scope[unit.unit_scope] = unit
+        if unit.unit_kind == "Module":
+            self._module_scopes_cache.clear()
+        if unit.proc_entity_id is not None:
+            self._units_by_proc_eid[unit.proc_entity_id] = unit
+            self._proc_units_by_parent_name.setdefault(
+                (unit.parent_scope, unit.name), []
+            ).append(unit)
+            if unit.parent_scope is None:
+                self._ext_proc_units_by_name.setdefault(unit.name, []).append(unit)
+            if unit.is_module_procedure and unit.enclosing_module_name:
+                self._mod_procs_by_mod_and_name.setdefault(
+                    (unit.enclosing_module_name, unit.name), unit
+                )
+        for ent in unit.entries:
+            self._entries_by_eid[ent.proc_entity_id] = (unit, ent)
+            self._entries_by_name.setdefault(ent.name, (unit, ent))
+
+    def units(self) -> tuple[CollectedUnitRecord, ...]:
+        self._require_open_read()
+        return tuple(self._units)
+
+    def module_scopes_by_name(self, mod_name: str) -> tuple[ScopeID, ...]:
+        self._require_open_read()
+        low = mod_name.strip().lower()
+        cached = self._module_scopes_cache.get(low)
+        if cached is not None:
+            return cached
+        scopes = tuple(u.unit_scope for u in self._units if u.unit_kind == "Module" and u.name == low)
+        self._module_scopes_cache[low] = scopes
+        return scopes
+
+    def add_stmt_func(self, record: CollectedStmtFuncRecord) -> None:
+        self._require_open_write("entities")
+        self._stmt_funcs.append(record)
+
+    def stmt_funcs(self) -> tuple[CollectedStmtFuncRecord, ...]:
+        self._require_open_read()
+        return tuple(self._stmt_funcs)
+
+    def add_call(self, record: CollectedCallRecord) -> None:
+        self._require_open_write("references")
+        self._calls.append(record)
+
+    def calls(self) -> tuple[CollectedCallRecord, ...]:
+        self._require_open_read()
+        return tuple(self._calls)
+
+    def procedure_unit_by_scope(self) -> dict[ScopeID, CollectedUnitRecord]:
+        self._require_open_read()
+        return {unit.unit_scope: unit for unit in self._units if unit.proc_entity_id is not None}
+
+    def resolve_procedure_unit(self, caller_scope: ScopeID, name: str) -> CollectedUnitRecord | None:
+        """Resolve a compilation-local external procedure by file, then nearest source tree."""
+        self._require_open_read()
+        caller = self._units_by_scope.get(caller_scope)
+        if caller is None:
+            return None
+        candidates = self._ext_proc_units_by_name.get(name.lower())
+        if not candidates:
+            return None
+        if len(candidates) == 1:
+            return candidates[0]
+        parts_cache = self._file_parent_parts_cache
+        caller_parts = parts_cache.get(caller.file_id)
+        if caller_parts is None:
+            caller_parts = Path(self._file_paths.get(caller.file_id, "")).parent.parts
+            parts_cache[caller.file_id] = caller_parts
+
+        def order(unit: CollectedUnitRecord) -> tuple[int, int, str]:
+            path = self._file_paths.get(unit.file_id, "")
+            u_parts = parts_cache.get(unit.file_id)
+            if u_parts is None:
+                u_parts = Path(path).parent.parts
+                parts_cache[unit.file_id] = u_parts
+            common = 0
+            for left, right in zip(caller_parts, u_parts):
+                if left != right:
+                    break
+                common += 1
+            return (0 if unit.file_id == caller.file_id else 1, -common, path)
+
+        return min(candidates, key=order)
+
+    def resolve_contained_or_external_procedure(self, scope_id: ScopeID, name: str) -> CollectedUnitRecord | None:
+        """Resolve a procedure in *scope_id*, its enclosing/USE scopes, or external units."""
+        self._require_open_read()
+        low = name.lower()
+        cur: ScopeID | None = scope_id
+        while cur is not None:
+            matched = self._proc_units_by_parent_name.get((cur, low))
+            if matched:
+                return matched[0]
+            cur = cur.parent
+        res = self.resolve_name_in_scope(scope_id, low, self._arena.true())
+        if res.cases:
+            for rc in res.cases:
+                matched_eid = self._units_by_proc_eid.get(rc.entity_id)
+                if matched_eid is not None:
+                    return matched_eid
+        return self.resolve_procedure_unit(scope_id, name)
+
+    def procedure_plans(self) -> tuple[ProcedurePlan, ...]:
+        self._require_open_read()
+        return tuple(plan for plan in self._operations.values() if isinstance(plan, ProcedurePlan))
+
+    def add_block(self, record: Any) -> None:
+        self._require_open_write("entities")
+        self._blocks.append(record)
+        self._blocks_by_node[record.block_node_id] = record
+
+    def blocks(self) -> tuple[Any, ...]:
+        self._require_open_read()
+        return tuple(self._blocks)
+
+    def block_for_node(self, node_id: NodeID) -> Any:
+        self._require_open_read()
+        return self._blocks_by_node.get(node_id)
+
+    def blocks_in_scope(self, scope_id: ScopeID) -> tuple[Any, ...]:
+        self._require_open_read()
+        return tuple(b for b in self._blocks if b.parent_scope == scope_id)
+
+    def add_use_record(self, record: Any) -> None:
+        self._require_open_write("entities")
+        self._use_records.setdefault(record.scope_id, []).append(record)
+
+    def use_records(self, scope_id: ScopeID) -> tuple[Any, ...]:
+        self._require_open_read()
+        return tuple(self._use_records.get(scope_id, ()))
+
+    def all_use_records(self) -> tuple[Any, ...]:
+        self._require_open_read()
+        return tuple(rec for recs in self._use_records.values() for rec in recs)
+
+    def add_accessibility_record(self, record: Any) -> None:
+        self._require_open_write("entities")
+        self._accessibility_records.setdefault(record.scope_id, []).append(record)
+
+    def accessibility_records(self, scope_id: ScopeID) -> tuple[Any, ...]:
+        self._require_open_read()
+        return tuple(self._accessibility_records.get(scope_id, ()))
+
+    def add_import_record(self, record: Any) -> None:
+        self._require_open_write("entities")
+        self._import_records.setdefault(record.scope_id, []).append(record)
+
+    def import_records(self, scope_id: ScopeID) -> tuple[Any, ...]:
+        self._require_open_read()
+        return tuple(self._import_records.get(scope_id, ()))
+
+    def set_submodule_parent(self, sub_scope: ScopeID, parent_scope: ScopeID) -> None:
+        self._require_open_write("entities")
+        self._submodule_parents[sub_scope] = parent_scope
+
+    def parent_scope_of(self, scope_id: ScopeID) -> ScopeID | None:
+        self._require_open_read()
+        if scope_id in self._submodule_parents:
+            return self._submodule_parents[scope_id]
+        return scope_id.parent
+
+    def set_module_topo_order(self, order: Sequence[ScopeID]) -> None:
+        self._require_open_write("entities")
+        self._module_topo_scopes = list(order)
+
+    def solve_unit_order(self) -> list[CollectedUnitRecord]:
+        self._require_open_read()
+        rank = {sid: idx for idx, sid in enumerate(self._module_topo_scopes)}
+        modules: list[CollectedUnitRecord] = []
+        submodules: list[CollectedUnitRecord] = []
+        others: list[CollectedUnitRecord] = []
+        for u in self._units:
+            if u.unit_kind == "Module":
+                modules.append(u)
+            elif u.unit_kind == "Submodule":
+                submodules.append(u)
+            else:
+                others.append(u)
+        modules.sort(key=lambda u: rank.get(u.unit_scope, len(rank)))
+        submodules.sort(key=lambda u: rank.get(u.unit_scope, len(rank)))
+        return [*modules, *submodules, *others]
+
+    def register_intrinsic_module_entity(self, spec: Any) -> None:
+        self._require_open_write("entities")
+        self._intrinsic_module_entities[spec.entity_id] = spec
+        if getattr(spec, "entity_name", None):
+            self._entity_names.setdefault(spec.entity_id, spec.entity_name)
+
+    def intrinsic_module_entity(self, entity_id: EntityID) -> Any:
+        self._require_open_read()
+        return self._intrinsic_module_entities.get(entity_id)
+
+    def intrinsic_module_entities(self) -> tuple[Any, ...]:
+        self._require_open_read()
+        return tuple(self._intrinsic_module_entities.values())
+
+    def set_association_tables(
+        self,
+        *,
+        local_entities: dict[ScopeID, dict[str, list[tuple[EntityID, GuardID]]]],
+        module_exports: dict[ScopeID, dict[str, tuple[tuple[EntityID, GuardID, tuple[EntityID, ...]], ...]]],
+        use_visible: dict[ScopeID, dict[str, tuple[tuple[EntityID, GuardID, tuple[EntityID, ...]], ...]]],
+        use_ambiguous: dict[ScopeID, dict[str, GuardID]],
+        module_deps: dict[ScopeID, tuple[ScopeID, ...]],
+    ) -> None:
+        self._require_open_write("entities")
+        self._scope_local_entities = local_entities
+        self._module_exports = module_exports
+        self._scope_use_visible = use_visible
+        self._scope_use_ambiguous = use_ambiguous
+        self._module_deps = module_deps
+
+    def register_local_entity(self, scope_id: ScopeID, name: str, entity_id: EntityID, guard: GuardID) -> None:
+        self._require_open_write("entities")
+        self._scope_local_entities.setdefault(scope_id, {}).setdefault(name.lower(), []).append((entity_id, guard))
+
+    def module_dependencies(self, scope_id: ScopeID) -> tuple[ScopeID, ...]:
+        self._require_open_read()
+        return self._module_deps.get(scope_id, ())
+
+    def add_interface_record(self, record: CollectedInterfaceRecord) -> None:
+        self._require_open_write("entities")
+        self._interfaces.setdefault(record.scope_id, []).append(record)
+
+    def interfaces_in_scope(self, scope_id: ScopeID) -> tuple[CollectedInterfaceRecord, ...]:
+        self._require_open_read()
+        return tuple(self._interfaces.get(scope_id, ()))
+
+    def all_interfaces(self) -> tuple[CollectedInterfaceRecord, ...]:
+        self._require_open_read()
+        return tuple(rec for recs in self._interfaces.values() for rec in recs)
+
+    def find_interface_proc(
+        self, scope_id: ScopeID, proc_name: str
+    ) -> CollectedInterfaceProcedure | None:
+        self._require_open_read()
+        low = proc_name.strip().lower()
+        walk: ScopeID | None = scope_id
+        visited: set[ScopeID] = set()
+        while walk is not None and walk not in visited:
+            visited.add(walk)
+            for rec in self._interfaces.get(walk, ()):
+                for ent in rec.entries:
+                    if ent.proc_name == low:
+                        return ent
+            for rec, _g in self._generic_use_map.get(walk, {}).get("*", ()):
+                for ent in rec.entries:
+                    if ent.proc_name == low:
+                        return ent
+            for recs in self._generic_use_map.get(walk, {}).values():
+                for rec, _g in recs:
+                    for ent in rec.entries:
+                        if ent.proc_name == low:
+                            return ent
+            walk = self.parent_scope_of(walk)
+        return None
+
+    def register_generic_use(
+        self, scope_id: ScopeID, generic_name: str, record: CollectedInterfaceRecord, guard: GuardID
+    ) -> None:
+        self._require_open_write("entities")
+        self._generic_use_map.setdefault(scope_id, {}).setdefault(generic_name.lower(), []).append(
+            (record, guard)
+        )
+
+    def add_derived_type(self, record: CollectedDerivedTypeRecord) -> None:
+        self._require_open_write("entities")
+        self._derived_types.append(record)
+        self._derived_types_by_id[record.type_id] = record
+        self._derived_types_by_entity[record.entity_id] = record
+
+    def derived_types(self) -> tuple[CollectedDerivedTypeRecord, ...]:
+        self._require_open_read()
+        return tuple(self._derived_types)
+
+    def derived_type_for_id(self, type_id: TypeID) -> CollectedDerivedTypeRecord | None:
+        self._require_open_read()
+        return self._derived_types_by_id.get(type_id)
+
+    def derived_type_for_entity(self, entity_id: EntityID) -> CollectedDerivedTypeRecord | None:
+        self._require_open_read()
+        return self._derived_types_by_entity.get(entity_id)
+
+    def resolve_derived_type_in_scope(
+        self, scope_id: ScopeID, type_name: str, guard: GuardID
+    ) -> CollectedDerivedTypeRecord | None:
+        self._require_open_read()
+        low = type_name.strip().lower()
+        res = self.resolve_name_in_scope(scope_id, low, guard)
+        for rc in res.cases:
+            dt = self._derived_types_by_entity.get(rc.entity_id)
+            if dt is not None:
+                return dt
+        walk: ScopeID | None = scope_id
+        visited: set[ScopeID] = set()
+        while walk is not None and walk not in visited:
+            visited.add(walk)
+            for dt in self._derived_types:
+                if dt.scope_id == walk and dt.name == low:
+                    return dt
+            walk = self.parent_scope_of(walk)
+        return None
+
+    def derived_type_ancestors(
+        self, type_id: TypeID, guard: GuardID
+    ) -> tuple[tuple[GuardID, CollectedDerivedTypeRecord], ...]:
+        """Return ordered EXTENDS ancestor (intersected_guard, record) pairs from immediate parent up."""
+        self._require_open_read()
+        out: list[tuple[GuardID, CollectedDerivedTypeRecord]] = []
+        visited: set[tuple[TypeID, GuardID]] = {(type_id, guard)}
+        cur = self._derived_types_by_id.get(type_id)
+        cur_guard = guard
+        while cur is not None and cur.extends_name:
+            parent_dt = self.resolve_derived_type_in_scope(cur.scope_id, cur.extends_name, cur_guard)
+            if parent_dt is None:
+                break
+            inter = self.guard_arena().and_(cur_guard, parent_dt.guard)
+            if self.guard_arena().satisfiable(inter) is Proof.NO:
+                break
+            key = (parent_dt.type_id, inter)
+            if key in visited:
+                break
+            visited.add(key)
+            out.append((inter, parent_dt))
+            cur = parent_dt
+            cur_guard = inter
+        return tuple(out)
+
+    def resolve_type_binding(
+        self, type_id: TypeID, binding_name: str, guard: GuardID
+    ) -> tuple[CollectedTypeBindingRecord, CollectedDerivedTypeRecord] | None:
+        """Resolve a type-bound procedure or generic binding on *type_id* or its EXTENDS ancestors."""
+        self._require_open_read()
+        low = binding_name.strip().lower()
+        arena = self.guard_arena()
+        first_generic: CollectedTypeBindingRecord | None = None
+        first_generic_dt: CollectedDerivedTypeRecord | None = None
+        merged_generics: list[str] = []
+        seen_generics: set[str] = set()
+
+        def _collect_from(
+            rec_dt: CollectedDerivedTypeRecord, eff_guard: GuardID
+        ) -> tuple[CollectedTypeBindingRecord, CollectedDerivedTypeRecord] | None:
+            nonlocal first_generic, first_generic_dt
+            for b in rec_dt.bindings:
+                if b.name != low:
+                    continue
+                if arena.satisfiable(arena.and_(eff_guard, b.guard)) is Proof.NO:
+                    continue
+                if not b.generics:
+                    if first_generic is None:
+                        return b, rec_dt
+                    continue
+                if first_generic is None:
+                    first_generic = b
+                    first_generic_dt = rec_dt
+                for spec in b.generics:
+                    if spec not in seen_generics:
+                        seen_generics.add(spec)
+                        merged_generics.append(spec)
+            return None
+
+        dt = self._derived_types_by_id.get(type_id)
+        if dt is not None:
+            direct = _collect_from(dt, guard)
+            if direct is not None:
+                return direct
+        for anc_guard, anc_dt in self.derived_type_ancestors(type_id, guard):
+            direct = _collect_from(anc_dt, anc_guard)
+            if direct is not None:
+                return direct
+        if first_generic is not None and first_generic_dt is not None:
+            return replace(first_generic, generics=tuple(merged_generics)), first_generic_dt
+        return None
+
+    def visible_generics_in_scope(
+        self, scope_id: ScopeID, generic_name: str
+    ) -> tuple[tuple[CollectedInterfaceRecord, GuardID], ...]:
+        self._require_open_read()
+        low = generic_name.strip().lower()
+        out: list[tuple[CollectedInterfaceRecord, GuardID]] = []
+        walk: ScopeID | None = scope_id
+        visited: set[ScopeID] = set()
+        while walk is not None and walk not in visited:
+            visited.add(walk)
+            for rec in self._interfaces.get(walk, ()):
+                if rec.generic_name == low:
+                    out.append((rec, rec.guard))
+            for rec, g in self._generic_use_map.get(walk, {}).get(low, ()):
+                out.append((rec, g))
+            walk = self.parent_scope_of(walk)
+        return tuple(out)
+
+    def generic_uses_in_scope(
+        self, scope_id: ScopeID
+    ) -> dict[str, tuple[tuple[CollectedInterfaceRecord, GuardID], ...]]:
+        self._require_open_read()
+        return {
+            k: tuple(v)
+            for k, v in self._generic_use_map.get(scope_id, {}).items()
+        }
+
+    def resolve_generic_specific(
+        self,
+        scope_id: ScopeID,
+        generic_name: str,
+        actual_facts: Sequence[tuple[str | None, TypeExpr | None, int]],
+        is_subroutine: bool,
+        guard: GuardID,
+        entity_type_gvs: Mapping[EntityID, Any] | None = None,
+        entity_shapes: Mapping[EntityID, Any] | None = None,
+    ) -> tuple[str, CollectedUnitRecord | None, CollectedInterfaceProcedure | None] | None:
+        """Resolve a call to a generic interface name against visible specific procedures."""
+        generics = self.visible_generics_in_scope(scope_id, generic_name)
+        if not generics:
+            return None
+        decls_by_key = self.scope_decls_by_key()
+        units_by_eid = self._units_by_proc_eid
+        mod_procs_by_mod_and_name = self._mod_procs_by_mod_and_name
+        entries_by_eid = self._entries_by_eid
+        entries_by_name = self._entries_by_name
+        units_by_scope = self._units_by_scope
+        candidates: list[
+            tuple[str, CollectedUnitRecord | None, CollectedInterfaceProcedure | None, CollectedEntryRecord | None]
+        ] = []
+        seen_names: set[tuple[ScopeID, str]] = set()
+        for irec, ig in generics:
+            if self._arena.satisfiable(self._arena.and_(guard, ig)) is Proof.NO:
+                continue
+            entry_by_name = {e.proc_name: e for e in irec.entries}
+            irec_unit = units_by_scope.get(irec.scope_id)
+            irec_mod_name = (
+                irec_unit.name
+                if irec_unit is not None and irec_unit.unit_kind == "Module"
+                else irec_unit.ancestor_module_name
+                if irec_unit is not None and irec_unit.unit_kind == "Submodule"
+                else ""
+            )
+            for sp_name in (*irec.module_procedures, *irec.procedures):
+                if (irec.scope_id, sp_name) in seen_names:
+                    continue
+                seen_names.add((irec.scope_id, sp_name))
+                target_unit: CollectedUnitRecord | None = None
+                target_entry: CollectedEntryRecord | None = None
+                if irec.scope_id != scope_id:
+                    if irec_mod_name:
+                        target_unit = mod_procs_by_mod_and_name.get((irec_mod_name, sp_name.lower()))
+                    if target_unit is None:
+                        res_def = self.resolve_name_in_scope(irec.scope_id, sp_name, guard)
+                        for rc in res_def.cases:
+                            if rc.entity_id in units_by_eid:
+                                target_unit = units_by_eid[rc.entity_id]
+                                break
+                            if rc.entity_id in entries_by_eid:
+                                target_unit, target_entry = entries_by_eid[rc.entity_id]
+                                break
+                    if target_unit is None:
+                        target_unit = self.resolve_procedure_unit(irec.scope_id, sp_name)
+                if target_unit is None:
+                    res = self.resolve_name_in_scope(scope_id, sp_name, guard)
+                    for rc in res.cases:
+                        if rc.entity_id in units_by_eid:
+                            target_unit = units_by_eid[rc.entity_id]
+                            break
+                        if rc.entity_id in entries_by_eid:
+                            target_unit, target_entry = entries_by_eid[rc.entity_id]
+                            break
+                if target_unit is None and irec_mod_name:
+                    target_unit = mod_procs_by_mod_and_name.get((irec_mod_name, sp_name.lower()))
+                if target_unit is None:
+                    target_unit = self.resolve_procedure_unit(scope_id, sp_name)
+                if target_unit is None and sp_name in entries_by_name:
+                    target_unit, target_entry = entries_by_name[sp_name]
+                iface_proc = (
+                    entry_by_name.get(sp_name)
+                    or self.find_interface_proc(scope_id, sp_name)
+                    or (self.find_interface_proc(irec.scope_id, sp_name) if irec.scope_id != scope_id else None)
+                )
+                if target_unit is not None or iface_proc is not None:
+                    candidates.append((sp_name, target_unit, iface_proc, target_entry))
+
+        def _types_match(act_t: object, dum_t: TypeExpr | None, dum_is_proc: bool = False) -> bool:
+            if isinstance(act_t, ProcedureActualType):
+                return dum_is_proc
+            if dum_is_proc:
+                return False
+            if act_t is None or dum_t is None:
+                return True
+            if isinstance(dum_t, UnlimitedPolymorphicTypeExpr):
+                return True
+            if isinstance(act_t, DerivedTypeExpr) and isinstance(dum_t, DerivedTypeExpr):
+                if act_t.type_id == dum_t.type_id:
+                    return True
+                if dum_t.polymorphic:
+                    return any(
+                        anc_dt.type_id == dum_t.type_id
+                        for _ag, anc_dt in self.derived_type_ancestors(act_t.type_id, guard)
+                    )
+                return False
+            if not isinstance(act_t, IntrinsicTypeExpr) or not isinstance(dum_t, IntrinsicTypeExpr):
+                return False
+            if act_t.category is not dum_t.category:
+                return False
+            def _eff_kw(tp: IntrinsicTypeExpr) -> int:
+                if isinstance(tp.kind, ExplicitKind) and isinstance(tp.kind.expression, IntegerLiteral):
+                    return tp.kind.expression.value
+                if tp.category in (IntrinsicCategory.INTEGER, IntrinsicCategory.LOGICAL):
+                    return self.int_width
+                if tp.category in (IntrinsicCategory.REAL, IntrinsicCategory.COMPLEX):
+                    return self.real_width
+                return 1
+
+            return _eff_kw(act_t) == _eff_kw(dum_t)
+
+        elem_fallback: tuple[str, CollectedUnitRecord | None, CollectedInterfaceProcedure | None] | None = None
+        for sp_name, u_rec, i_proc, e_rec in candidates:
+            if u_rec is not None:
+                if is_subroutine and u_rec.unit_kind == "Function":
+                    continue
+                if not is_subroutine and u_rec.unit_kind != "Function":
+                    continue
+                dnames = list(e_rec.dummy_names if e_rec is not None else u_rec.dummy_names)
+                d_opt: dict[str, bool] = {}
+                d_type: dict[str, TypeExpr | None] = {}
+                d_types_all: dict[str, list[TypeExpr | None]] = {}
+                d_rank: dict[str, int] = {}
+                d_proc: dict[str, bool] = {}
+                for dn in dnames:
+                    arms = decls_by_key.get((u_rec.unit_scope, dn), ())
+                    bds = self._bound_declarations.get(arms[0].entity_id, ()) if arms else ()
+                    d_opt[dn] = (
+                        any(rc.value.optional for rc in bds[0].role.cases)
+                        if bds
+                        else any(a.is_optional for a in arms)
+                    )
+                    d_proc[dn] = (
+                        any(rc.value.entity_kind is EntityKind.PROCEDURE or rc.value.external for rc in bds[0].role.cases)
+                        if bds
+                        else any(a.is_procedure or a.is_external for a in arms)
+                    )
+                    dt: TypeExpr | None = None
+                    dt_cands: list[TypeExpr | None] = []
+                    if bds and bds[0].type.cases:
+                        dt_cands = [
+                            c.value for c in bds[0].type.cases
+                            if self._arena.satisfiable(self._arena.and_(guard, c.guard)) is not Proof.NO
+                        ]
+                        dt = dt_cands[0] if dt_cands else bds[0].type.cases[0].value
+                    elif arms and entity_type_gvs and arms[0].entity_id in entity_type_gvs:
+                        gv = entity_type_gvs[arms[0].entity_id]
+                        if gv.cases:
+                            dt_cands = [
+                                c.value  # type: ignore[misc]
+                                for c in gv.cases
+                                if self._arena.satisfiable(self._arena.and_(guard, c.guard)) is not Proof.NO
+                            ]
+                            dt = dt_cands[0] if dt_cands else gv.cases[0].value  # type: ignore[assignment]
+                    elif arms:
+                        raw_vt = arms[0].var_type
+                        if arms[0].kind_value > 0 and "(" not in raw_vt:
+                            raw_vt = f"{raw_vt}({arms[0].kind_value})"
+                        elif arms[0].kind_name and "(" not in raw_vt:
+                            raw_vt = f"{raw_vt}({arms[0].kind_name})"
+                        dt = interface_type_str_to_expr(
+                            raw_vt, arms[0].char_len_value,
+                            builder=self, scope_id=u_rec.unit_scope, guard=guard,
+                        )
+                        dt_cands = [dt]
+                    else:
+                        dt_cands = [None]
+                    d_type[dn] = dt
+                    d_types_all[dn] = dt_cands or [dt]
+                    dr = 0
+                    if bds and bds[0].shape.cases and hasattr(bds[0].shape.cases[0].value, "dimensions"):
+                        dr = len(bds[0].shape.cases[0].value.dimensions)
+                    elif arms and entity_shapes and arms[0].entity_id in entity_shapes:
+                        sgv = entity_shapes[arms[0].entity_id]
+                        if sgv.cases and hasattr(sgv.cases[0].value, "dimensions"):
+                            dr = len(sgv.cases[0].value.dimensions)
+                    elif arms:
+                        dr = max((len(a.dim_specs) for a in arms if a.dim_specs), default=0)
+                    d_rank[dn] = dr
+                is_elem = u_rec.is_elemental
+            elif i_proc is not None:
+                if is_subroutine and bool(i_proc.return_type):
+                    continue
+                if not is_subroutine and not i_proc.return_type:
+                    continue
+                dnames = list(i_proc.param_names)
+                d_opt = {dn: "OPTIONAL" in i_proc.param_attrs.get(dn, ()) for dn in dnames}
+                d_proc = {
+                    dn: (
+                        "EXTERNAL" in i_proc.param_attrs.get(dn, ())
+                        or any(pa.upper().startswith("PROCEDURE") for pa in i_proc.param_attrs.get(dn, ()))
+                    )
+                    for dn in dnames
+                }
+                d_type = {
+                    dn: interface_type_str_to_expr(
+                        i_proc.param_types.get(dn, ""),
+                        i_proc.param_lengths.get(dn, 0),
+                        builder=self,
+                        scope_id=i_proc.scope_id,
+                        guard=guard,
+                        iface_uses=i_proc.uses,
+                    )
+                    for dn in dnames
+                }
+                d_rank = {dn: i_proc.param_ranks.get(dn, 0) for dn in dnames}
+                is_elem = False
+            else:
+                continue
+
+            if len(actual_facts) > len(dnames):
+                continue
+            matched: dict[str, tuple[object, int]] = {}
+            pos = 0
+            ok = True
+            for kw, act_t, act_r in actual_facts:
+                if kw is not None:
+                    k_low = kw.lower()
+                    if k_low not in dnames or k_low in matched:
+                        ok = False
+                        break
+                    dn = k_low
+                else:
+                    if pos >= len(dnames):
+                        ok = False
+                        break
+                    dn = dnames[pos]
+                    pos += 1
+                matched[dn] = (act_t, act_r)
+                dt_cands_dn = d_types_all[dn] if u_rec is not None else [d_type[dn]]
+                if not any(_types_match(act_t, cand_dt, d_proc.get(dn, False)) for cand_dt in dt_cands_dn):
+                    ok = False
+                    break
+                if act_r != d_rank[dn] and not (is_elem and d_rank[dn] == 0 and act_r > 0):
+                    ok = False
+                    break
+            if not ok:
+                continue
+            if any(dn not in matched and not d_opt.get(dn, False) for dn in dnames):
+                continue
+            if not is_elem:
+                return (sp_name, u_rec, i_proc)
+            if elem_fallback is None:
+                elem_fallback = (sp_name, u_rec, i_proc)
+        return elem_fallback
+
+    def module_export_guard(self, mod_scope: ScopeID, name: str) -> GuardID:
+        self._require_open_read()
+        entries = self._module_exports.get(mod_scope, {}).get(name.lower(), ())
+        if not entries:
+            return self._arena.false()
+        return self._arena.or_(*(g for _, g, _ in entries))
+
+    def record_host_capture(self, child_scope: ScopeID, host_eid: EntityID, guard: GuardID) -> None:
+        self._require_open_write("references")
+        self._host_captures.setdefault(child_scope, []).append((host_eid, guard))
+
+    def host_captures(self, child_scope: ScopeID) -> tuple[tuple[EntityID, GuardID], ...]:
+        self._require_open_read()
+        return tuple(self._host_captures.get(child_scope, ()))
+
+    def set_internal_proc_scc_info(
+        self,
+        host_scope: ScopeID,
+        topo_order: tuple[ScopeID, ...],
+        recursive_scopes: frozenset[ScopeID],
+    ) -> None:
+        self._require_open_write("entities")
+        self._internal_proc_topo[host_scope] = topo_order
+        self._internal_proc_recursive[host_scope] = recursive_scopes
+
+    def internal_proc_topo_order(self, host_scope: ScopeID) -> tuple[ScopeID, ...]:
+        self._require_open_read()
+        return self._internal_proc_topo.get(host_scope, ())
+
+    def is_recursive_internal_proc(self, proc_scope: ScopeID, host_scope: ScopeID) -> bool:
+        self._require_open_read()
+        return proc_scope in self._internal_proc_recursive.get(host_scope, frozenset())
+
+    def _import_allowed_guard(self, sid: ScopeID, low: str) -> GuardID:
+        arena = self._arena
+        imps = self._import_records.get(sid, ())
+        if not imps:
+            if sid.kind is ScopeKind.INTERFACE:
+                return arena.false()
+            return arena.true()
+        allowed = arena.true() if sid.kind is not ScopeKind.INTERFACE else arena.false()
+        none_g = arena.false()
+        only_g = arena.false()
+        only_allows = arena.false()
+        add_g = arena.false()
+        for imp in imps:
+            if imp.mode == "NONE":
+                none_g = arena.or_(none_g, imp.guard)
+            elif imp.mode == "ONLY":
+                only_g = arena.or_(only_g, imp.guard)
+                if low in imp.names:
+                    only_allows = arena.or_(only_allows, imp.guard)
+            elif imp.mode == "ALL":
+                if sid.kind is ScopeKind.INTERFACE:
+                    allowed = arena.or_(allowed, imp.guard)
+            elif imp.mode == "ADD":
+                if low in imp.names:
+                    add_g = arena.or_(add_g, imp.guard)
+        if sid.kind is ScopeKind.INTERFACE:
+            return arena.and_(
+                arena.or_(allowed, add_g, only_allows),
+                arena.not_(none_g),
+            )
+        return arena.and_(
+            arena.or_(
+                arena.and_(allowed, arena.not_(only_g)),
+                only_allows,
+                add_g,
+            ),
+            arena.not_(none_g),
+        )
+
+    def _walk_resolve_name(
+        self,
+        cur_scope: ScopeID,
+        g_rem: GuardID,
+        via_host: bool,
+        low: str,
+        cases: list[ResolvedBindingCase],
+        ambig_guards: list[GuardID],
+    ) -> GuardID:
+        arena = self._arena
+        if arena.satisfiable(g_rem) is Proof.NO:
+            return g_rem
+        # 1. Local declarations in cur_scope
+        local_entries = self._scope_local_entities.get(cur_scope, {}).get(low, [])
+        g_local_total = arena.false()
+        for eid, g_decl in local_entries:
+            g_hit = arena.and_(g_rem, g_decl)
+            if arena.satisfiable(g_hit) is not Proof.NO:
+                edge = (
+                    AssociationEdge(
+                        kind=AssociationStepKind.HOST_ASSOCIATION,
+                        source_scope=cur_scope,
+                        target_entity=eid,
+                        local_name=low,
+                        original_name=low,
+                        guard=g_hit,
+                        site_node=eid.declaration_node,
+                        path=(eid,),
+                    )
+                    if via_host
+                    else None
+                )
+                cases.append(ResolvedBindingCase(guard=g_hit, entity_id=eid, edge=edge))
+                g_local_total = arena.or_(g_local_total, g_decl)
+        g_rem = arena.and_(g_rem, arena.not_(g_local_total))
+        if arena.satisfiable(g_rem) is Proof.NO:
+            return g_rem
+
+        # 2. USE-associated entities in cur_scope
+        g_amb = self._scope_use_ambiguous.get(cur_scope, {}).get(low, arena.false())
+        g_amb_hit = arena.and_(g_rem, g_amb)
+        if arena.satisfiable(g_amb_hit) is not Proof.NO:
+            ambig_guards.append(g_amb_hit)
+        use_entries = self._scope_use_visible.get(cur_scope, {}).get(low, ())
+        g_use_total = arena.false()
+        for eid, g_u, path in use_entries:
+            g_hit = arena.and_(g_rem, g_u, arena.not_(g_amb))
+            if arena.satisfiable(g_hit) is not Proof.NO:
+                kind = (
+                    AssociationStepKind.HOST_ASSOCIATION
+                    if via_host
+                    else AssociationStepKind.USE_ASSOCIATION
+                )
+                cases.append(
+                    ResolvedBindingCase(
+                        guard=g_hit,
+                        entity_id=eid,
+                        edge=AssociationEdge(
+                            kind=kind,
+                            source_scope=cur_scope,
+                            target_entity=eid,
+                            local_name=low,
+                            original_name=low,
+                            guard=g_hit,
+                            site_node=eid.declaration_node,
+                            path=path,
+                        ),
+                    )
+                )
+                g_use_total = arena.or_(g_use_total, g_u)
+        g_rem = arena.and_(g_rem, arena.not_(arena.or_(g_use_total, g_amb_hit)))
+        if arena.satisfiable(g_rem) is Proof.NO:
+            return g_rem
+
+        # 3. Host association to parent scope
+        parent = self.parent_scope_of(cur_scope)
+        if parent is not None:
+            allowed = self._import_allowed_guard(cur_scope, low)
+            g_host = arena.and_(g_rem, allowed)
+            if arena.satisfiable(g_host) is not Proof.NO:
+                g_host_rem = self._walk_resolve_name(
+                    parent, g_host, True, low, cases, ambig_guards)
+                g_bound_in_host = arena.and_(g_host, arena.not_(g_host_rem))
+                g_rem = arena.and_(g_rem, arena.not_(g_bound_in_host))
+        return g_rem
+
+    def resolve_name_in_scope(
+        self,
+        scope_id: ScopeID,
+        name: str,
+        ref_guard: GuardID,
+    ) -> Any:
+        """Resolve *name* in *scope_id* under *ref_guard* with complement-guard shadowing."""
+        self._require_open_read()
+        arena = self._arena
+        low = name.lower()
+        if ref_guard == _TRUE_GUARD and not arena._constraints:
+            local_map = self._scope_local_entities.get(scope_id)
+            local_entries = local_map.get(low) if local_map is not None else None
+            if local_entries:
+                if len(local_entries) == 1 and local_entries[0][1] == _TRUE_GUARD:
+                    return ResolvedNameResult(
+                        cases=(ResolvedBindingCase(guard=_TRUE_GUARD, entity_id=local_entries[0][0], edge=None),),
+                        ambiguous_guard=_FALSE_GUARD,
+                        unresolved_guard=_FALSE_GUARD,
+                    )
+            else:
+                amb_map = self._scope_use_ambiguous.get(scope_id)
+                amb = amb_map.get(low) if amb_map is not None else None
+                if amb is None or amb == _FALSE_GUARD:
+                    use_map = self._scope_use_visible.get(scope_id)
+                    use_entries = use_map.get(low) if use_map is not None else None
+                    if use_entries and len(use_entries) == 1 and use_entries[0][1] == _TRUE_GUARD:
+                        eid, _, path = use_entries[0]
+                        return ResolvedNameResult(
+                            cases=(
+                                ResolvedBindingCase(
+                                    guard=_TRUE_GUARD,
+                                    entity_id=eid,
+                                    edge=AssociationEdge(
+                                        kind=AssociationStepKind.USE_ASSOCIATION,
+                                        source_scope=scope_id,
+                                        target_entity=eid,
+                                        local_name=low,
+                                        original_name=low,
+                                        guard=_TRUE_GUARD,
+                                        site_node=eid.declaration_node,
+                                        path=path,
+                                    ),
+                                ),
+                            ),
+                            ambiguous_guard=_FALSE_GUARD,
+                            unresolved_guard=_FALSE_GUARD,
+                        )
+        cases: list[ResolvedBindingCase] = []
+        ambig_guards: list[GuardID] = []
+        unresolved = self._walk_resolve_name(scope_id, ref_guard, False, low, cases, ambig_guards)
+        ambiguous = arena.or_(*ambig_guards) if ambig_guards else arena.false()
+        return ResolvedNameResult(
+            cases=tuple(cases),
+            ambiguous_guard=ambiguous,
+            unresolved_guard=unresolved,
+        )
+
+    def set_implicit_none(self, scope_id: ScopeID, guard: GuardID) -> None:
+        self._require_open_write("entities")
+        existing = self._implicit_none.get(scope_id)
+        self._implicit_none[scope_id] = (
+            guard if existing is None else self._arena.or_(existing, guard)
+        )
+
+    def implicit_none_guard(self, scope_id: ScopeID) -> GuardID:
+        self._require_open_read()
+        return self._implicit_none.get(scope_id, self._arena.false())
+
+    def is_implicit_none(self, scope_id: ScopeID, guard: GuardID) -> bool:
+        self._require_open_read()
+        none_guard = self._implicit_none.get(scope_id, self._arena.false())
+        return self._arena.implies(guard, none_guard) is Proof.YES
+
+    def add_implicit_rule(self, rule: CollectedImplicitRule) -> None:
+        self._require_open_write("entities")
+        self._implicit_rules.setdefault(rule.scope_id, []).append(rule)
+
+    def implicit_rules_for_scope(self, scope_id: ScopeID) -> tuple[CollectedImplicitRule, ...]:
+        self._require_open_read()
+        return tuple(self._implicit_rules.get(scope_id, ()))
+
+    def add_decl_arm(self, arm: CollectedDeclArm) -> None:
+        self._require_open_write("entities")
+        self._decl_arms.setdefault((arm.scope_id, arm.var_name), []).append(arm)
+        self._decl_arms_by_scope.setdefault(arm.scope_id, {}).setdefault(arm.var_name, []).append(arm)
+        self._scope_decls_by_key_cache = None
+
+    def decl_arms_for_scope(self, scope_id: ScopeID) -> Mapping[str, tuple[CollectedDeclArm, ...]]:
+        self._require_open_read()
+        by_name = self._decl_arms_by_scope.get(scope_id)
+        if not by_name:
+            return {}
+        return {name: tuple(arms) for name, arms in by_name.items()}
+
+    def decl_arms_for_key(self, scope_id: ScopeID, var_name: str) -> tuple[CollectedDeclArm, ...]:
+        self._require_open_read()
+        return tuple(self._decl_arms.get((scope_id, var_name), ()))
+
+    def scope_decls_by_key(self) -> dict[tuple[ScopeID, str], tuple[CollectedDeclArm, ...]]:
+        self._require_open_read()
+        cached = self._scope_decls_by_key_cache
+        if cached is None:
+            cached = {k: tuple(v) for k, v in self._decl_arms.items()}
+            self._scope_decls_by_key_cache = cached
+        return cached
+
+    def replace_decl_arms(
+        self,
+        scope_id: ScopeID,
+        var_name: str,
+        arms: Sequence[CollectedDeclArm],
+    ) -> None:
+        self._require_open_write("entities")
+        arms_list = list(arms)
+        self._decl_arms[(scope_id, var_name)] = arms_list
+        self._decl_arms_by_scope.setdefault(scope_id, {})[var_name] = arms_list
+        self._scope_decls_by_key_cache = None
+
+    def set_entity_name(self, entity_id: EntityID, name: str) -> None:
+        self._require_open_write("entities")
+        self._entity_names[entity_id] = name
+
+    def entity_name(self, entity_id: EntityID) -> str:
+        self._require_open_read()
+        return self._entity_names[entity_id]
+
+    def add_ref_record(self, rec: CollectedRefRecord) -> None:
+        self._require_open_write("references")
+        self._ref_records.append(rec)
+        self._node_ref_ids[rec.node_id] = rec.reference_id
+
+    def ref_records(self) -> tuple[CollectedRefRecord, ...]:
+        self._require_open_read()
+        return tuple(self._ref_records)
+
+    def ref_id_for_node(self, node_id: NodeID) -> ReferenceID | None:
+        self._require_open_read()
+        return self._node_ref_ids.get(node_id)
+
+    def associate_node_record(self, node_id: NodeID, record_id: BoundRecordID) -> None:
+        self._require_open_write()
+        bucket = self._node_record_ids.setdefault(node_id, [])
+        if record_id not in bucket:
+            bucket.append(record_id)
+
+    def _wrap_single_guard_value(self, guard: GuardID, value: _T) -> GuardedValue[_T]:
+        return GuardedValue(
+            domain=guard,
+            cases=(GuardedCase(guard, value, ()),),
+            missing=_FALSE_GUARD,
+            conflict=_FALSE_GUARD,
+            unknown=_FALSE_GUARD,
+            evidence=(),
+        )
+
+    def _rank_to_shape(self, rank: int, guard: GuardID) -> ShapeState:
+        if rank <= 0:
+            return _NO_SHAPE
+        return ShapeSpec(
+            form=self._wrap_single_guard_value(guard, ShapeForm.EXPLICIT_SHAPE),
+            rank=self._wrap_single_guard_value(guard, rank),
+            dimensions=(),
+            codimensions=(),
+        )
+
+    def set_solved_expr(self, fact: SolvedExprFact) -> None:
+        self._require_open_write("types")
+        self._solved_exprs[fact.node_id] = fact
+        if fact.guarded_type is not None:
+            self._expr_guarded_types[fact.node_id] = fact.guarded_type
+        elif fact.type_expr is not None:
+            self._expr_guarded_types[fact.node_id] = self._wrap_single_guard_value(
+                fact.guard, fact.type_expr
+            )
+        if fact.guarded_shape is not None:
+            self._expr_guarded_shapes[fact.node_id] = fact.guarded_shape
+        elif fact.guarded_rank is not None:
+            gr = fact.guarded_rank
+            self._expr_guarded_shapes[fact.node_id] = GuardedValue(
+                domain=gr.domain,
+                cases=tuple(
+                    GuardedCase(c.guard, self._rank_to_shape(c.value, c.guard), c.provenance)
+                    for c in gr.cases
+                ),
+                missing=gr.missing,
+                conflict=gr.conflict,
+                unknown=gr.unknown,
+                evidence=gr.evidence,
+            )
+        elif fact.rank <= 0 and fact.guard == _TRUE_GUARD:
+            self._expr_guarded_shapes[fact.node_id] = _TRUE_NO_SHAPE_GV
+        else:
+            self._expr_guarded_shapes[fact.node_id] = self._wrap_single_guard_value(
+                fact.guard, self._rank_to_shape(fact.rank, fact.guard)
+            )
+        if fact.guarded_constant is not None:
+            self._expr_guarded_constants[fact.node_id] = fact.guarded_constant
+        elif fact.const_value is not None:
+            self._expr_guarded_constants[fact.node_id] = self._wrap_single_guard_value(
+                fact.guard, fact.const_value
+            )
+        else:
+            self._expr_guarded_constants.pop(fact.node_id, None)
+
+    def solved_expr(self, node_id: NodeID) -> SolvedExprFact | None:
+        self._require_open_read()
+        return self._solved_exprs.get(node_id)
+
+    def set_param_value(
+        self, entity_id: EntityID, value: GuardedValue[SemanticConstValue]
+    ) -> None:
+        self._require_open_write("values")
+        self._param_values[entity_id] = value
+
+    def param_value(
+        self, entity_id: EntityID
+    ) -> GuardedValue[SemanticConstValue] | None:
+        self._require_open_read()
+        return self._param_values.get(entity_id)
+
+    def param_values(
+        self,
+    ) -> tuple[tuple[EntityID, GuardedValue[SemanticConstValue]], ...]:
+        self._require_open_read()
+        return tuple(self._param_values.items())
+
+    def expr_guarded_types(self) -> tuple[tuple[NodeID, GuardedValue[TypeExpr]], ...]:
+        self._require_open_read()
+        return tuple(self._expr_guarded_types.items())
+
+    def expr_guarded_shapes(self) -> tuple[tuple[NodeID, GuardedValue[ShapeState]], ...]:
+        self._require_open_read()
+        return tuple(self._expr_guarded_shapes.items())
+
+    def expr_guarded_constants(
+        self,
+    ) -> tuple[tuple[NodeID, GuardedValue[SemanticConstValue]], ...]:
+        self._require_open_read()
+        return tuple(self._expr_guarded_constants.items())
+
+    def add_bound_declaration(self, entity_id: EntityID, decl: BoundDeclaration) -> None:
+        self._require_open_write("entities")
+        self._bound_declarations.setdefault(entity_id, []).append(decl)
+
+    def bound_declarations(self, entity_id: EntityID) -> tuple[BoundDeclaration, ...]:
+        self._require_open_read()
+        return tuple(self._bound_declarations.get(entity_id, ()))
+
+    def add_write_plan(self, record: WritePlanRecord) -> None:
+        self._require_open_write("operations")
+        self._write_plans[record.plan_id] = record
+        self._operations[record.plan_id] = record.io_plan
+
+    def add_procedure_plan(self, plan_id: PlanID, plan: ProcedurePlan) -> None:
+        self._require_open_write("operations")
+        self._operations[plan_id] = plan
+        if plan.owner not in self._procedure_plans:
+            self._procedure_plans[plan.owner] = plan
+
+    def procedure_plan_for_scope(self, scope_id: ScopeID) -> ProcedurePlan | None:
+        self._require_open_read()
+        return self._procedure_plans.get(scope_id)
+
+    def write_plans(self) -> tuple[WritePlanRecord, ...]:
+        self._require_open_read()
+        return tuple(self._write_plans.values())
+
+    def _remap_source_value(
+        self,
+        value: Any,
+        prog_idx: int,
+        *,
+        owner_guard: GuardID | None = None,
+    ) -> Any:
+        if owner_guard is None:
+            is_id = self._identity_guard_programs.get(prog_idx)
+            if is_id is None:
+                gd = self._source_programs[prog_idx].guard_domain
+                is_id = not gd.unknowns and (
+                    not gd.atoms
+                    or all(
+                        self._guard_map.get((atom.key, prog_idx)) == GuardID(("atom", atom.key))
+                        for atom in gd.atoms
+                    )
+                )
+                self._identity_guard_programs[prog_idx] = is_id
+            if is_id:
+                return value
+        vtype = type(value)
+        if vtype in _REMAP_LEAF_TYPES:
+            return value
+        if vtype is SourceActual and (
+            type(value.value) is ExpressionActual
+            or type(value.value) is PercentValueActual
+        ):
+            return value
+        if vtype is GuardID:
+            return self.remap_guard(value, prog_idx)
+        if vtype is tuple:
+            if not value:
+                return value
+            remap_val = self._remap_source_value
+            changed = False
+            out_list = []
+            for item in value:
+                new_item = remap_val(item, prog_idx, owner_guard=owner_guard)
+                if new_item is not item:
+                    changed = True
+                out_list.append(new_item)
+            return tuple(out_list) if changed else value
+        if vtype is SourceField:
+            new_items = self._remap_source_value(
+                value.items, prog_idx, owner_guard=owner_guard
+            )
+            if new_items is value.items:
+                return value
+            return SourceField(field_key=value.field_key, name=value.name, items=new_items)
+        if vtype is SourceNode:
+            new_guard = self.remap_guard(value.source_guard, prog_idx)
+            if owner_guard is not None and new_guard == self._arena.true():
+                new_guard = owner_guard
+            new_fields = self._remap_source_value(
+                value.fields, prog_idx, owner_guard=owner_guard
+            )
+            if new_guard == value.source_guard and new_fields is value.fields:
+                return value
+            return SourceNode(
+                node_id=value.node_id,
+                kind=value.kind,
+                origin=value.origin,
+                source_guard=new_guard,
+                fields=new_fields,
+                syntax_class=value.syntax_class,
+            )
+        if isinstance(value, Enum):
+            return value
+        if is_dataclass(value) and not isinstance(value, type):
+            changes = {}
+            fld_names = _REMAP_DC_FIELDS.get(vtype)
+            if fld_names is None:
+                fld_names = tuple(vtype.__dataclass_fields__.keys())
+                _REMAP_DC_FIELDS[vtype] = fld_names
+            true_guard = self._arena.true()
+            remap_val = self._remap_source_value
+            for fld_name in fld_names:
+                old_val = getattr(value, fld_name)
+                new_val = remap_val(
+                    old_val, prog_idx, owner_guard=owner_guard
+                )
+                if (
+                    owner_guard is not None
+                    and fld_name == "source_guard"
+                    and type(new_val) is GuardID
+                    and new_val == true_guard
+                ):
+                    new_val = owner_guard
+                if new_val is not old_val:
+                    changes[fld_name] = new_val
+            return replace(cast(Any, value), **changes) if changes else value
+        return value
+
+    def finalize_bound_nodes(self) -> None:
+        """Materialize immutable BoundNodes for every registered SourceNode."""
+        self._require_open_write()
+        root_ids: set[NodeID] = {u.unit_node_id for u in self._units}
+        remap_guard = self.remap_guard
+        remap_val = self._remap_source_value
+        add_bound_node = self.add_bound_node
+        node_record_ids = self._node_record_ids
+        for node_id, (prog_idx, src_node, remapped_guard) in self._source_nodes.items():
+            orig_remapped = remap_guard(src_node.source_guard, prog_idx)
+            owner_override = (
+                remapped_guard
+                if remapped_guard != orig_remapped
+                else None
+            )
+            remapped_node = cast(
+                SourceNode,
+                remap_val(
+                    src_node, prog_idx, owner_guard=owner_override
+                ),
+            )
+            if remapped_node.source_guard != remapped_guard:
+                remapped_node = replace(remapped_node, source_guard=remapped_guard)
+            syntax = wrap_bound_syntax(remapped_node)
+            recs = node_record_ids.get(node_id)
+            records: BoundAssociations = tuple(recs) if recs else NoBoundAssociations()
+            bound_node = BoundNode(
+                node_id=node_id,
+                syntax=syntax,
+                source_guard=remapped_guard,
+                records=records,
+            )
+            add_bound_node(bound_node, is_root=node_id in root_ids)
+
+    def seal(self) -> None:
+        """Permanently seal SemanticBuilder so every subsequent read or write fails."""
+        if self._sealed:
+            raise PhaseOrderViolation("SemanticBuilder is already sealed")
+        self._sealed = True
+        for domain in SEMANTIC_DOMAINS:
+            self._domain_states[domain] = DomainState.SEALED
+        self._source_programs.clear()
+        self._source_nodes.clear()
+        self._cells.clear()
+        self._dependencies.clear()
+        self._nodes.clear()
+        self._units.clear()
+        self._units_by_scope.clear()
+        self._units_by_proc_eid.clear()
+        self._ext_proc_units_by_name.clear()
+        self._proc_units_by_parent_name.clear()
+        self._mod_procs_by_mod_and_name.clear()
+        self._entries_by_eid.clear()
+        self._entries_by_name.clear()
+        self._file_parent_parts_cache.clear()
+        self._save_stmt_records_by_scope.clear()
+        self._data_stmt_records_by_scope.clear()
+        self._common_blocks_by_scope.clear()
+        self._equivalence_groups_by_scope.clear()
+        self._cray_pointers_by_scope.clear()
+        self._io_text_events_by_file = None
+        self._scope_local_entities.clear()
+        self._scope_use_visible.clear()
+        self._scope_use_ambiguous.clear()
+        self._module_exports.clear()
+        self._node_record_ids.clear()
+        self._node_ref_ids.clear()
+        self._ref_records.clear()
+        self._calls.clear()
+        self._solved_exprs.clear()
+        self._write_plans.clear()
+        self._bound_declarations.clear()
+        self._decl_arms_by_scope.clear()
+        self._scope_decls_by_key_cache = None
+        self._guard_map.clear()

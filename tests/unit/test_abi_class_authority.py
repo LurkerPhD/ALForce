@@ -16,26 +16,26 @@ from pathlib import Path
 
 import pytest
 
-from src.abi.arg_classes import (
+from alforce.abi.arg_classes import (
     ARG_ABI_CLASSES,
     MIN_ARG_ABI_CLASSES,
     UnknownArgAbiClass,
     is_known_arg_abi,
     require_arg_abi,
 )
-from src.hir.semantic_plans import PassingKind
+from alforce.hir.semantic_plans import PassingKind
 
 ROOT = Path(__file__).resolve().parents[2]
 
-_DISPATCH_FILE = "src/abi/call_lowering.py"
-_PASSING_KIND_PRODUCER = "src/passes/operation_plan.py"
+_DISPATCH_FILE = "src/alforce/abi/call_lowering.py"
+_PASSING_KIND_PRODUCER = "src/alforce/passes/operation_plan.py"
 _PASSING_KIND_CONSUMERS = (
-    "src/lowering/bound_call.py",
-    "src/lowering/_call_slot.py",
-    "src/lowering/_call_elemental.py",
-    "src/lowering/_call_fwd.py",
-    "src/lowering/_call_user_func.py",
-    "src/lowering/bound_proc.py",
+    "src/alforce/lowering/bound_call.py",
+    "src/alforce/lowering/_call_slot.py",
+    "src/alforce/lowering/_call_elemental.py",
+    "src/alforce/lowering/_call_fwd.py",
+    "src/alforce/lowering/_call_user_func.py",
+    "src/alforce/lowering/bound_proc.py",
 )
 
 
@@ -131,7 +131,7 @@ class TestUnknownClassesAreLoud:
             require_arg_abi("unknown_thing")
 
     def test_the_wrapper_raises_instead_of_defaulting(self):
-        from src.abi.call_lowering import wrap_call_arg
+        from alforce.abi.call_lowering import wrap_call_arg
 
         with pytest.raises(UnknownArgAbiClass):
             wrap_call_arg("unknown_thing", _a_var())
@@ -140,6 +140,6 @@ class TestUnknownClassesAreLoud:
 
 
 def _a_var():
-    from src.cpp_ir.expressions import CppVariableRef
+    from alforce.cpp_ir.expressions import CppVariableRef
 
     return CppVariableRef(name="x")

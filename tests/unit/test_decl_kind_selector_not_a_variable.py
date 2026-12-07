@@ -15,16 +15,16 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from src.hir.source_model import (  # noqa: E402
+from alforce.hir.source_model import (  # noqa: E402
     SOURCE_AST_FIELD_REGISTRY,
     SOURCE_PROGRAM_NODE_FIELD_REGISTRY,
     SourceSyntaxClass,
     validate_source_node_schema,
 )
-from src.passes.infrastructure import PassContext  # noqa: E402
-from src.passes.pipeline_def import create_full_pipeline  # noqa: E402
-from src.steps.step2_preproc import _build_preproc_file_record  # noqa: E402
-from src.steps.step3_parse import _parse_file_worker, parse_file_to_source_program  # noqa: E402
+from alforce.passes.infrastructure import PassContext  # noqa: E402
+from alforce.passes.pipeline_def import create_full_pipeline  # noqa: E402
+from alforce.steps.step2_preproc import _build_preproc_file_record  # noqa: E402
+from alforce.steps.step3_parse import _parse_file_worker, parse_file_to_source_program  # noqa: E402
 
 
 CHAR_LEN_KIND = """\

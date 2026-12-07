@@ -872,7 +872,7 @@ def main(argv: list[str] | None = None) -> int:
     # them itself.  `runtime_include` defaults to the repo's src/, `tree_root`
     # to the build dir; both must be absolute before a build is generated.
     _cfg_dir = args.config.resolve().parent
-    _ri = cfg.get('runtime_include') or 'src'
+    _ri = cfg.get('runtime_include') or 'src/alforce'
     if not Path(_ri).is_absolute():
         _ri = str(_cfg_dir / _ri)
     _tr = cfg.get('tree_root')

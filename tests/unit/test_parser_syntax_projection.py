@@ -2,13 +2,13 @@
 
 import pytest
 
-from src.ast_nodes import Assignment, BinaryOp, Deallocate, Declaration, Identifier, Literal, PointerAssignment
-from src.hir.semantic_values import ExpansionID, FileID, GuardID, OriginID, SourceSpan
-from src.hir.guards import GuardArena
-from src.hir.source_event_builder import build_source_event_file, token_dag_from_source_file
-from src.hir.source_model import ArmID, SourceSyntaxClass, SourceToken
-from src.lexer.lexer import TokenKind
-from src.parser.production_values import (
+from alforce.ast_nodes import Assignment, BinaryOp, Deallocate, Declaration, Identifier, Literal, PointerAssignment
+from alforce.hir.semantic_values import ExpansionID, FileID, GuardID, OriginID, SourceSpan
+from alforce.hir.guards import GuardArena
+from alforce.hir.source_event_builder import build_source_event_file, token_dag_from_source_file
+from alforce.hir.source_model import ArmID, SourceSyntaxClass, SourceToken
+from alforce.lexer.lexer import TokenKind
+from alforce.parser.production_values import (
     ActualArgumentProductionResult,
     ExpressionProductionResult,
     NamedKindSuffix,
@@ -28,7 +28,7 @@ from src.parser.production_values import (
     StatementResultKind,
     SyntaxAbsent,
 )
-from src.parser.syntax_projection import (
+from alforce.parser.syntax_projection import (
     SyntaxProjectionError,
     project_guarded_syntax,
     project_production_result,

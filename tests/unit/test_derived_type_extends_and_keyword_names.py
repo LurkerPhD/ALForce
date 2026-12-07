@@ -11,8 +11,8 @@ lookup as "this object has no such component" when they were dropped:
   declares.  Dropping the clause hid those components.
 """
 
-from src.lexer.lexer import tokenize
-from src.parser.parser import FortranParser
+from alforce.lexer.lexer import tokenize
+from alforce.parser.parser import FortranParser
 
 
 def _parse(src: str):
@@ -24,7 +24,7 @@ def _parse(src: str):
 
 def _type_decls(node):
     """Every TypeDeclaration reachable from *node* (a unit or a statement)."""
-    from src.ast_nodes import TypeDeclaration
+    from alforce.ast_nodes import TypeDeclaration
     found = []
     if isinstance(node, TypeDeclaration):
         found.append(node)

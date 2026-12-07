@@ -43,11 +43,11 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-UNIT_MANAGER_H = ROOT / "src" / "runtime" / "unit_manager.h"
+UNIT_MANAGER_H = ROOT / "src" / "alforce" / "runtime" / "unit_manager.h"
 # Per-statement paths (the WRITE/READ builders).  unit_manager.h is where
 # the setters live, so it is checked by rule 1 only.
-HOT_HEADERS = (ROOT / "src" / "runtime" / "write.h",
-               ROOT / "src" / "runtime" / "io.h")
+HOT_HEADERS = (ROOT / "src" / "alforce" / "runtime" / "write.h",
+               ROOT / "src" / "alforce" / "runtime" / "io.h")
 
 ATTRIBUTES = ("form", "access")
 CONNECTION_WORDS = ("UNFORMATTED", "FORMATTED", "STREAM", "SEQUENTIAL")

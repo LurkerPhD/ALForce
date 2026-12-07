@@ -19,7 +19,7 @@ from pathlib import Path
 
 TEST_DIR = Path(__file__).resolve().parent
 PROJ_ROOT = TEST_DIR.parent.parent.parent
-RUNTIME_DIR = PROJ_ROOT / "src"
+RUNTIME_DIR = PROJ_ROOT / "src" / "alforce"
 PIPE_ENV = {**os.environ, "PYTHONPATH": str(PROJ_ROOT)}
 
 SOURCES = [
@@ -32,7 +32,7 @@ SOURCES = [
 def run_pipeline(work_dir: str, output_dir: str):
     """Run the full pipeline on all source files."""
     cmd = [
-        sys.executable, "-m", "src.pipeline",
+        sys.executable, "-m", "alforce.pipeline",
         "--work-dir", work_dir,
         "--output-dir", output_dir,
         "--to-step", "package",

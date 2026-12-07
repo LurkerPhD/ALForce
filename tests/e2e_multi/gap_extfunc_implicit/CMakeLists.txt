@@ -30,7 +30,7 @@ set_target_properties(f2c_gap_extfunc_implicit_cpp PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
     LINKER_LANGUAGE Fortran)
 target_include_directories(f2c_gap_extfunc_implicit_cpp PRIVATE
-    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src")
+    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src/alforce")
 target_link_libraries(f2c_gap_extfunc_implicit_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
 
 add_dependencies(all_fortran f2c_gap_extfunc_implicit_${FC_COMPILER})

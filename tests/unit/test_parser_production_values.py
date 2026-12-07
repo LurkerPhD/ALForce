@@ -2,11 +2,11 @@
 
 import pytest
 
-from src.hir.semantic_values import GuardID
-from src.hir.source_model import SourceSyntaxClass
-from src.lexer.lexer import FortranLexer
-from src.parser.production_cursor import AstOnlyTokenInput, ProductionCursor
-from src.parser.production_values import (
+from alforce.hir.semantic_values import GuardID
+from alforce.hir.source_model import SourceSyntaxClass
+from alforce.lexer.lexer import FortranLexer
+from alforce.parser.production_cursor import AstOnlyTokenInput, ProductionCursor
+from alforce.parser.production_values import (
     ActualArgumentProductionResult,
     ExpressionProductionResult,
     NamedKindSuffix,

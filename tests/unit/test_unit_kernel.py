@@ -3,7 +3,7 @@
 from __future__ import annotations
 import pytest
 
-from src.ast_nodes import (
+from alforce.ast_nodes import (
     BlockData,
     Declaration,
     Function,
@@ -13,11 +13,11 @@ from src.ast_nodes import (
     Subroutine,
     UseStmt,
 )
-from src.hir.guards import GuardArena
-from src.hir.source_event_builder import build_source_event_bundle, token_dag_from_source_bundle
-from src.lexer.lexer import FortranLexer
-from src.parser.production_cursor import AstOnlyTokenInput, BranchCursor, ProductionCursor
-from src.parser.production_machine import (
+from alforce.hir.guards import GuardArena
+from alforce.hir.source_event_builder import build_source_event_bundle, token_dag_from_source_bundle
+from alforce.lexer.lexer import FortranLexer
+from alforce.parser.production_cursor import AstOnlyTokenInput, BranchCursor, ProductionCursor
+from alforce.parser.production_machine import (
     ActivationAnchor,
     FrameTable,
     MachineScopeRef,
@@ -26,14 +26,14 @@ from src.parser.production_machine import (
     ParserScopeTable,
     ProductionMachine,
 )
-from src.parser.production_values import (
+from alforce.parser.production_values import (
     StatementProductionResult,
     StatementResultKind,
     SyntaxChoice,
     syntax_field,
 )
-from src.parser.source_cursor_adapter import build_canonical_source_input
-from src.parser.unit_kernel import UnitKernel
+from alforce.parser.source_cursor_adapter import build_canonical_source_input
+from alforce.parser.unit_kernel import UnitKernel
 
 
 def _ast_machine(text: str):
@@ -173,7 +173,7 @@ end module m_cfg
 
 def test_unit_kernel_m3c2_star_specs_dimensions_and_standalone_specs(tmp_path) -> None:
     """Star-kind/len, variable dimensions, and standalone PARAMETER/COMMON/NAMELIST/EQUIVALENCE/DATA."""
-    from src.ast_nodes import DataStmt
+    from alforce.ast_nodes import DataStmt
 
     src = """\
 subroutine specs(n)
@@ -234,7 +234,7 @@ end subroutine g
 
 def test_unit_kernel_m3c3_io_format_allocate_omp_and_implicit_program(tmp_path) -> None:
     """I/O statements, FORMAT, ALLOCATE, OMP directives, and implicit main PROGRAM."""
-    from src.ast_nodes import Allocate, Format, IoStatement, OmpDirective
+    from alforce.ast_nodes import Allocate, Format, IoStatement, OmpDirective
 
     src = """\
 integer :: x, ios
@@ -285,7 +285,7 @@ end program g_io
 
 def test_unit_kernel_m3c4_type_interface_forall_select_type_submodule_entry(tmp_path) -> None:
     """TYPE, INTERFACE, FORALL, DO CONCURRENT, SELECT TYPE, SUBMODULE, ENTRY, ENUM, per-var *len."""
-    from src.ast_nodes import (
+    from alforce.ast_nodes import (
         Declaration,
         DoLoop,
         ForallConstruct,
@@ -400,7 +400,7 @@ end program g_m3c4
 
 def test_unit_kernel_m4a_alt_return_spaced_goto_cray_pointer_do_concurrent() -> None:
     """CALL *label alternate returns, spaced GO TO, Cray POINTER, and DO CONCURRENT loop control."""
-    from src.ast_nodes import Call, DoLoop, Goto, Program
+    from alforce.ast_nodes import Call, DoLoop, Goto, Program
 
     src = """\
 program m4a_test
@@ -527,7 +527,7 @@ def test_malformed_declaration_reports_its_syntax_context(statement, message):
 
 
 def test_data_keeps_named_repeat_for_semantic_resolution_and_expands_numeric_repeat():
-    from src.ast_nodes import DataStmt
+    from alforce.ast_nodes import DataStmt
 
     data = _parse_declaration("data a /repeats*9/, b /2*5/")
     assert isinstance(data, DataStmt)
@@ -708,7 +708,7 @@ end module records
 
 
 def test_legacy_structure_member_kind_and_record_reference_share_the_declared_tag():
-    from src.ast_nodes import StructureDeclaration
+    from alforce.ast_nodes import StructureDeclaration
 
     (unit,) = _parse_unit_file(
         """subroutine legacy()
@@ -737,7 +737,7 @@ def test_derived_type_errors_identify_the_incomplete_production(body, message):
 
 
 def _dimension_cursor(text):
-    from src.lexer.lexer import TokenKind
+    from alforce.lexer.lexer import TokenKind
 
     tokens = tuple(token for token in FortranLexer(text, free_format=True).tokenize()
                    if token.kind not in (TokenKind.EOL, TokenKind.EOF))
@@ -756,8 +756,8 @@ def _dimension_cursor(text):
     ],
 )
 def test_simple_dimension_scan_keeps_bound_forms_and_following_token(dimensions, expected):
-    from src.parser.syntax_projection import project_syntax
-    from src.parser.unit_kernel import _try_read_simple_dims
+    from alforce.parser.syntax_projection import project_syntax
+    from alforce.parser.unit_kernel import _try_read_simple_dims
 
     cursor = BranchCursor(_dimension_cursor(dimensions + " next"))
 
@@ -779,9 +779,9 @@ def test_simple_dimension_scan_keeps_bound_forms_and_following_token(dimensions,
     [(":", ",:) next", [":", ":"]), ("*", ") next", ["*"]), (":", "*) next", [[1, "*"]])],
 )
 def test_dimension_scan_preserves_suffix_across_a_return_edge(branch, suffix, expected):
-    from src.parser.production_cursor import CursorReturn
-    from src.parser.syntax_projection import project_syntax
-    from src.parser.unit_kernel import _try_read_simple_dims
+    from alforce.parser.production_cursor import CursorReturn
+    from alforce.parser.syntax_projection import project_syntax
+    from alforce.parser.unit_kernel import _try_read_simple_dims
 
     cursor = BranchCursor(_dimension_cursor(branch), CursorReturn(_dimension_cursor(suffix)))
     dimensions, following = _try_read_simple_dims(cursor)
@@ -794,8 +794,8 @@ def test_dimension_scan_preserves_suffix_across_a_return_edge(branch, suffix, ex
 
 @pytest.mark.parametrize("fragment", ["", "* invalid", ":(", "2:(", "3 x", "3,"])
 def test_dimension_lookahead_leaves_unrecognized_fragment_for_full_parser(fragment):
-    from src.parser.production_cursor import CursorReturn
-    from src.parser.unit_kernel import _try_read_simple_dims
+    from alforce.parser.production_cursor import CursorReturn
+    from alforce.parser.unit_kernel import _try_read_simple_dims
 
     source = _dimension_cursor(fragment)
     for cursor in (BranchCursor(source), BranchCursor(source, CursorReturn(_dimension_cursor("")))):

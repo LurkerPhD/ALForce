@@ -31,7 +31,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from src.steps import step1_discover  # noqa: E402
+from alforce.steps import step1_discover  # noqa: E402
 
 
 def _write_sources(tmp_path: Path, n: int) -> list[str]:
@@ -84,7 +84,7 @@ def test_database_is_parsed_once_for_many_files(tmp_path, monkeypatch):
     paths = _write_sources(tmp_path, 12)
     db = _write_db(tmp_path, paths, flag="-fno-automatic")
 
-    from src import compile_commands as cc
+    from alforce import compile_commands as cc
 
     parses = 0
     real_parse = cc.parse_compile_commands

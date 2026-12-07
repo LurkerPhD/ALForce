@@ -31,9 +31,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from src.ast_nodes import Allocate  # noqa: E402
-from src.lexer.lexer import tokenize  # noqa: E402
-from src.parser.parser import FortranParser  # noqa: E402
+from alforce.ast_nodes import Allocate  # noqa: E402
+from alforce.lexer.lexer import tokenize  # noqa: E402
+from alforce.parser.parser import FortranParser  # noqa: E402
 
 
 def _allocations(src: str):
@@ -71,7 +71,7 @@ def _flat(shape):
         # node KIND over duck-typing: a Literal also has a .name-free shape
         # while an Identifier carries `value` for its raw spelling, so testing
         # `hasattr(node,'value')` first returns the UNLOWERED source text.
-        from src.ast_nodes import Identifier, Literal
+        from alforce.ast_nodes import Identifier, Literal
         if isinstance(node, Literal):
             return node.value
         if isinstance(node, Identifier):

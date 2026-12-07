@@ -46,7 +46,7 @@ set_target_properties(f2c_gap_module_type_component_missing_header_variant_cpp P
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
     LINKER_LANGUAGE CXX)
 target_include_directories(f2c_gap_module_type_component_missing_header_variant_cpp PRIVATE
-    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src")
+    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src/alforce")
 target_link_libraries(f2c_gap_module_type_component_missing_header_variant_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
 add_dependencies(f2c_gap_module_type_component_missing_header_variant_cpp
     f2c_gap_module_type_component_missing_header_variant_convert)

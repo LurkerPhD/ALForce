@@ -91,7 +91,7 @@ def build_cpp(output_dir: Path, work: Path) -> Path:
     cpp_o = work / "c_impl_cpp.o"
     r = subprocess.run(
         ["g++", "-std=c++17", "-g", "-fno-strict-aliasing",
-         "-I", str(output_dir), "-I", str(PROJ_ROOT / "src"),
+         "-I", str(output_dir), "-I", str(PROJ_ROOT / "src" / "alforce"),
          "-c", str(gen_cpp), "-o", str(cpp_o)],
         capture_output=True, text=True, timeout=120)
     if r.returncode != 0:

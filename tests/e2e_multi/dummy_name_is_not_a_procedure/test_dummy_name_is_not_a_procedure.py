@@ -162,7 +162,7 @@ def test_a_dummy_name_is_not_a_cross_file_procedure(tmp_path):
         "实际 include:\n  " + "\n  ".join(incs))
 
     rc = _run(["g++", "-std=c++17", "-fsyntax-only", "-I", str(out),
-               "-I", str(ROOT / "src"), str(cpp[0])])
+               "-I", str(ROOT / "src" / "alforce"), str(cpp[0])])
     assert rc.returncode == 0, (
         "生成的 C++ 未通过编译 —— 两个同名声明各带一份默认实参：\n"
         + rc.stderr[:2500])

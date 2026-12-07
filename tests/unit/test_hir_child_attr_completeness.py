@@ -16,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from src.hir.source_model import (  # noqa: E402
+from alforce.hir.source_model import (  # noqa: E402
     SOURCE_AST_FIELD_REGISTRY,
     SOURCE_CONSTRUCT_BODY_FIELDS,
     SOURCE_NODE_REGISTRY,

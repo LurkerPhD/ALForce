@@ -1,11 +1,11 @@
 {
   "core_upgrade_files": [
-    "src/passes/pipeline_def.py",
-    "src/hir/bound_program.py",
-    "src/hir/semantic_builder.py",
-    "src/lowering/bound_context.py",
-    "src/cpp_ir/emitter.py",
-    "src/runtime/common.h"
+    "src/alforce/passes/pipeline_def.py",
+    "src/alforce/hir/bound_program.py",
+    "src/alforce/hir/semantic_builder.py",
+    "src/alforce/lowering/bound_context.py",
+    "src/alforce/cpp_ir/emitter.py",
+    "src/alforce/runtime/common.h"
   ],
   "runtime_family": {
     "f2c_class_desc.h": "M7_derived_alloc_oop",

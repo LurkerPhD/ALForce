@@ -174,7 +174,7 @@ def build_cpp(output: Path, build_dir: Path, proj_root: Path) -> Path:
     if not cpp_sources:
         raise RuntimeError(f"no generated .cpp files under {output}")
     exe = build_dir / "gen" / "gap_compile_commands_per_file" / "cpp_gap_compile_commands_per_file"
-    include_args = [f"-I{output}", f"-I{proj_root / 'src'}"]
+    include_args = [f"-I{output}", f"-I{proj_root / 'src' / 'alforce'}"]
     include_args += [f"-I{p.parent}" for p in cpp_sources]
     subprocess.run(
         ["g++", "-std=c++17", "-g",

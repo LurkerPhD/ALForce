@@ -21,7 +21,7 @@ import pathlib
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-SRC = ROOT / "src"
+SRC = ROOT / "src" / "alforce"
 WIDTHS = ("int_width", "real_width")
 
 

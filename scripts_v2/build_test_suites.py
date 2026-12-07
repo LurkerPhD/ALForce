@@ -90,8 +90,8 @@ def _strip_all_comments(sources: list[str], is_free_list: list[bool]) -> str:
 
 def _scan_ast_capabilities(parsed_units: list[dict], required: set[str]) -> bool:
     """Walk parsed unit dicts and record required milestone capabilities."""
-    from src.ast_nodes import NodeType
-    from src.intrinsics import INTRINSIC_NAMES
+    from alforce.ast_nodes import NodeType
+    from alforce.intrinsics import INTRINSIC_NAMES
 
     node_names: set[str] = set()
     declared_indexed: set[str] = set()
@@ -219,8 +219,8 @@ def classify_sources(stem: str, sources: list[str], *,
     if not sources:
         return set()
 
-    from src.pipeline_utils import is_free_format
-    from src.steps.step3_parse import parse_file
+    from alforce.pipeline_utils import is_free_format
+    from alforce.steps.step3_parse import parse_file
 
     is_free_list = []
     filenames = []
@@ -409,17 +409,20 @@ def _init_branch_worker(src_root_str: str) -> None:
     import coverage
 
     src_root = Path(src_root_str).resolve()
-    for mod_key in [k for k in sys.modules if k == 'src' or k.startswith('src.')]:
+    for mod_key in [k for k in sys.modules if k == 'alforce' or k.startswith('alforce.')]:
         sys.modules.pop(mod_key, None)
-    while str(src_root) in sys.path:
-        sys.path.remove(str(src_root))
+    pkg_parent = src_root / 'src'
+    for p in (str(src_root), str(pkg_parent)):
+        while p in sys.path:
+            sys.path.remove(p)
     sys.path.insert(0, str(src_root))
+    sys.path.insert(0, str(pkg_parent))
     importlib.invalidate_caches()
 
-    pipeline_mod = importlib.import_module('src.pipeline')
-    if not Path(pipeline_mod.__file__).resolve().is_relative_to(src_root / 'src'):
-        raise RuntimeError(f'expected src.pipeline under {src_root}, got {pipeline_mod.__file__}')
-    step3_mod = importlib.import_module('src.steps.step3_parse')
+    pipeline_mod = importlib.import_module('alforce.pipeline')
+    if not Path(pipeline_mod.__file__).resolve().is_relative_to(pkg_parent / 'alforce'):
+        raise RuntimeError(f'expected alforce.pipeline under {pkg_parent}, got {pipeline_mod.__file__}')
+    step3_mod = importlib.import_module('alforce.steps.step3_parse')
     for _, mod_name in pipeline_mod.STEPS:
         importlib.import_module(mod_name)
 
@@ -433,8 +436,8 @@ def _init_branch_worker(src_root_str: str) -> None:
         if isinstance(cmd, (list, tuple)) and len(cmd) >= 2 and str(cmd[1]).endswith('.py'):
             script_path = Path(cmd[1]).resolve()
             parts = script_path.parts
-            if 'src' in parts and 'steps' in parts:
-                idx = parts.index('src')
+            if 'alforce' in parts and 'steps' in parts:
+                idx = parts.index('alforce')
                 mod = importlib.import_module('.'.join(parts[idx:])[:-3])
                 old_argv = sys.argv
                 sys.argv = [str(script_path), *[str(x) for x in cmd[2:]]]
@@ -449,7 +452,7 @@ def _init_branch_worker(src_root_str: str) -> None:
         return orig_sub_run(cmd, *args, **kwargs)
 
     pipeline_mod.subprocess.run = inproc_step_run
-    cov = coverage.Coverage(branch=True, source=[str(src_root / 'src')], data_file=None)
+    cov = coverage.Coverage(branch=True, source=[str(src_root / 'src' / 'alforce')], data_file=None)
     _BRANCH_WORKER_STATE.clear()
     _BRANCH_WORKER_STATE.update({
         'src_root': src_root,
@@ -502,7 +505,7 @@ def _collect_one_branch_case(payload: tuple[str, list[str]]) -> tuple[str, list[
         data = cov.get_data()
         for filename in data.measured_files():
             resolved = Path(filename).resolve()
-            if not resolved.is_relative_to(src_root / 'src') or not resolved.is_file():
+            if not resolved.is_relative_to(src_root / 'src' / 'alforce') or not resolved.is_file():
                 continue
             file_arcs = data.arcs(filename)
             if not file_arcs:
@@ -644,7 +647,7 @@ def build_core_suite(db_path: Path | None, output: Path,
         branch_coverage, len(branch_ids), target_ratio)) if branch_ids else set()
     mark(f'greedy selected {len(coverage_selected)} stems')
 
-    from src.pipeline_utils import is_free_format
+    from alforce.pipeline_utils import is_free_format
 
     all_discovered = set(runner.discover_tests())
     discovered = all_discovered - blacklisted
@@ -694,7 +697,7 @@ def build_core_suite(db_path: Path | None, output: Path,
                 used_semantic_stems.add(chosen)
     mark(f'matched {len(matrix_selected)} semantic dimensions ({len(used_semantic_stems)} distinct stems)')
 
-    from src.intrinsics import INTRINSIC_NAMES
+    from alforce.intrinsics import INTRINSIC_NAMES
     if inventory_path is None:
         intrinsic_names = set(INTRINSIC_NAMES)
     else:

@@ -24,7 +24,7 @@ add_custom_command(
     OUTPUT "${GEN_DIR}/f2c_calling_conversion_check_cpp"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${GEN_DIR}"
     COMMAND ${CMAKE_CXX_COMPILER} -std=c++17 -g -Wno-narrowing -Wno-stringop-overflow
-            -I"${GEN_DIR}" -I"${F2C_PROJ_ROOT}/src"
+            -I"${GEN_DIR}" -I"${F2C_PROJ_ROOT}/src/alforce"
             "${GEN_DIR}/main.cpp" "${GEN_DIR}/func.cpp"
             -o "${GEN_DIR}/f2c_calling_conversion_check_cpp" -lm
     DEPENDS "${GEN_DIR}/main.cpp" "${GEN_DIR}/func.cpp" ${F2C_RUNTIME_HDRS}

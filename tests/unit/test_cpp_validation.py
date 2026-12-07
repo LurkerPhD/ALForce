@@ -6,7 +6,7 @@ Covers label matching, type None-checks, and duplicate function names.
 
 import pytest
 
-from src.cpp_ir.nodes import (
+from alforce.cpp_ir.nodes import (
     CppTranslationUnit, CppExternBlock, CppFunction, CppCompound,
     CppVarDecl, CppGoto, CppLabel, CppFor, CppIf, CppSwitch, CppCase,
     CppWhile,
@@ -14,9 +14,9 @@ from src.cpp_ir.nodes import (
     CppPreprocessorArm, CppPreprocessorChoice, CppPreprocessorFunctionArm,
     CppPreprocessorParamArm,
 )
-from src.cpp_ir.cpp_types import CppFundamentalType
-from src.diagnostics import SourceLocation
-from src.cpp_ir.validation import validate_translation_unit
+from alforce.cpp_ir.cpp_types import CppFundamentalType
+from alforce.diagnostics import SourceLocation
+from alforce.cpp_ir.validation import validate_translation_unit
 
 
 def _func(name="f_", body=None, return_type=None, params=None):

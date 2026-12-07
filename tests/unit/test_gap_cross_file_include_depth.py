@@ -6,9 +6,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.output_layout import assign_dirs
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.output_layout import assign_dirs
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 def _run_multi(files: list[tuple[Path, str]]) -> tuple[PassContext, object]:
     parsed_files = []

@@ -28,7 +28,7 @@ restatement of the guard it strengthens.
 import ast
 import pathlib
 
-SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
+SRC = pathlib.Path(__file__).resolve().parents[2] / "src" / "alforce"
 
 #: The layers 铁律 2 covers — the same scope the arch guard uses.
 _LAYERS = ("passes", "lowering", "cpp_ir")

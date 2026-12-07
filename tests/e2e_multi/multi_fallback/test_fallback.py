@@ -16,7 +16,7 @@ import shutil
 
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJ_ROOT = os.path.normpath(os.path.join(TEST_DIR, "..", "..", ".."))
-RUNTIME_DIR = os.path.join(PROJ_ROOT, "src")
+RUNTIME_DIR = os.path.join(PROJ_ROOT, "src", "alforce")
 PIPE_ENV = {**os.environ, "PYTHONPATH": PROJ_ROOT}
 
 SOURCES = [
@@ -28,7 +28,7 @@ SOURCES = [
 def run_pipeline(work_dir: str, output_dir: str):
     """Run the full pipeline on both source files."""
     cmd = [
-        sys.executable, "-m", "src.pipeline",
+        sys.executable, "-m", "alforce.pipeline",
         "--work-dir", work_dir,
         "--output-dir", output_dir,
         "--to-step", "package",

@@ -2,9 +2,9 @@
 
 import pytest
 
-from src.cpp_ir.cpp_types import CppFundamentalType, CppStringType
-from src.cpp_ir.expressions import CppStringLiteral, CppVariableRef
-from src.hir.semantic_plans import (
+from alforce.cpp_ir.cpp_types import CppFundamentalType, CppStringType
+from alforce.cpp_ir.expressions import CppStringLiteral, CppVariableRef
+from alforce.hir.semantic_plans import (
     AbsentActual,
     ActualBinding,
     ArgumentPlan,
@@ -13,7 +13,7 @@ from src.hir.semantic_plans import (
     PassingKind,
     TemporaryLifetime,
 )
-from src.hir.semantic_values import (
+from alforce.hir.semantic_values import (
     DefaultKind,
     ExplicitCharacterLength,
     IntegerLiteral,
@@ -23,7 +23,7 @@ from src.hir.semantic_values import (
     NoPlan,
     PlanFamily,
 )
-from src.lowering.bound_call import (
+from alforce.lowering.bound_call import (
     _absent_by_value_expr,
     _cast_by_value_expr,
     _length,

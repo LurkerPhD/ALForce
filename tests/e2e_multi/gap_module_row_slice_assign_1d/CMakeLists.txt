@@ -34,7 +34,7 @@ set_target_properties(f2c_gap_module_row_slice_assign_1d_cpp PROPERTIES
     Fortran_MODULE_DIRECTORY "${GEN_DIR}/mod_cpp"
     LINKER_LANGUAGE Fortran)
 target_include_directories(f2c_gap_module_row_slice_assign_1d_cpp PRIVATE
-    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src")
+    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src/alforce")
 target_link_libraries(f2c_gap_module_row_slice_assign_1d_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
 add_dependencies(f2c_gap_module_row_slice_assign_1d_cpp f2c_gap_module_row_slice_assign_1d_convert)
 add_dependencies(all_cpp f2c_gap_module_row_slice_assign_1d_cpp)

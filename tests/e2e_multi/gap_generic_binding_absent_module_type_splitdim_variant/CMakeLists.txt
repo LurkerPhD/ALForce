@@ -42,7 +42,7 @@ set_target_properties(f2c_gap_generic_binding_absent_module_type_splitdim_varian
     LINKER_LANGUAGE Fortran
 )
 target_include_directories(f2c_gap_generic_binding_absent_module_type_splitdim_variant_cpp PRIVATE
-    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src"
+    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src/alforce"
 )
 target_link_libraries(f2c_gap_generic_binding_absent_module_type_splitdim_variant_cpp PRIVATE
     m stdc++ ${F2C_BLAS_LINK_FLAGS})

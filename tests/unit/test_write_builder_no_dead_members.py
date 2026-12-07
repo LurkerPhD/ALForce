@@ -42,7 +42,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-WRITE_H = ROOT / "src" / "runtime" / "write.h"
+WRITE_H = ROOT / "src" / "alforce" / "runtime" / "write.h"
 
 # The number of members ``write_builder`` declares.  This is a FLOOR, not an
 # exact count: it exists so a scan that silently stopped finding declarations

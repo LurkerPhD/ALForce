@@ -31,7 +31,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PERF_DIR = ROOT / 'tests' / 'perf'
-SRC_RUNTIME = ROOT / 'src'
+SRC_RUNTIME = ROOT / 'src' / 'alforce'
 
 # Release flags, mirroring the NASTRAN all-C++ build.
 FFLAGS = ('-O2 -w -fno-range-check -fno-automatic -fcray-pointer '

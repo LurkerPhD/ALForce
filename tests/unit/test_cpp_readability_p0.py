@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 def _transpile_f90(tmp_path: Path, stem: str, src: str) -> str:
     src_path = tmp_path / f"{stem}.f90"
@@ -150,7 +150,7 @@ end program p
         cpp_bin = tmp_path / "step_do_cpp.exe"
         gf_bin = tmp_path / "step_do_gf.exe"
         res_gxx = subprocess.run(
-            [gxx, "-std=c++17", "-I", str(repo_root / "src"), "-I", str(tmp_path), str(cpp_file), "-o", str(cpp_bin)],
+            [gxx, "-std=c++17", "-I", str(repo_root / "src" / "alforce"), "-I", str(tmp_path), str(cpp_file), "-o", str(cpp_bin)],
             capture_output=True,
             text=True,
             check=False,

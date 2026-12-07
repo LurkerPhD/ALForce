@@ -1,14 +1,14 @@
-from src.hir.guards import GuardArena
-from src.hir.semantic_values import ExpansionID, OriginID, SourceSpan
-from src.hir.source_event_builder import _file_id, _tokens
-from src.hir.source_model import MacroEpochID
-from src.hir.source_normalization import (
+from alforce.hir.guards import GuardArena
+from alforce.hir.semantic_values import ExpansionID, OriginID, SourceSpan
+from alforce.hir.source_event_builder import _file_id, _tokens
+from alforce.hir.source_model import MacroEpochID
+from alforce.hir.source_normalization import (
     FixedFormNormalizerState,
     FreeFormNormalizerState,
     _join_fixed_format,
     _join_fixed_format_mapped,
 )
-from src.lexer.lexer import FortranLexer
+from alforce.lexer.lexer import FortranLexer
 
 
 def test_mapped_fixed_core_matches_legacy_text_for_supported_cases():

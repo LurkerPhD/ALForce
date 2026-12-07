@@ -59,9 +59,9 @@ import pytest
 
 sys.path.insert(0, ".")
 
-from src.lexer.lexer import tokenize
-from src.parser.parser import FortranParser
-from src.steps.step3_parse import ast_to_dict
+from alforce.lexer.lexer import tokenize
+from alforce.parser.parser import FortranParser
+from alforce.steps.step3_parse import ast_to_dict
 
 
 def _allocate_allocations(body_stmt: str, decl: str) -> list:
@@ -173,8 +173,8 @@ class TestAllocateCharacterSpecGate:
     def _run(stmt: str):
         from pathlib import Path
         import tempfile
-        from src.passes.infrastructure import PassContext
-        from src.passes.pipeline_def import create_full_pipeline
+        from alforce.passes.infrastructure import PassContext
+        from alforce.passes.pipeline_def import create_full_pipeline
         from tests.unit._helpers import parse_file_entry
         src = (
             "program p\n"

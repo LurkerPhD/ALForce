@@ -23,7 +23,7 @@ add_custom_command(
     OUTPUT "${GEN_DIR}/f2c_external_declaration_reaches_the_top_level_proc_cpp"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${GEN_DIR}"
     COMMAND ${CMAKE_CXX_COMPILER} -std=c++17 -g -Wno-narrowing -Wno-stringop-overflow
-            -I"${GEN_DIR}" -I"${F2C_PROJ_ROOT}/src"
+            -I"${GEN_DIR}" -I"${F2C_PROJ_ROOT}/src/alforce"
             "${GEN_DIR}/caller.cpp" "${GEN_DIR}/laxisnanx.cpp" "${GEN_DIR}/sisnanx.cpp"
             -o "${GEN_DIR}/f2c_external_declaration_reaches_the_top_level_proc_cpp" -lm
     DEPENDS "${GEN_DIR}/caller.cpp" "${GEN_DIR}/laxisnanx.cpp" "${GEN_DIR}/sisnanx.cpp" ${F2C_RUNTIME_HDRS}

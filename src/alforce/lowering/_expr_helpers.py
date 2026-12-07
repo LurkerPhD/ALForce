@@ -1,0 +1,500 @@
+"""Shared scalar/literal/width helpers for bound_expr lowering."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from contextvars import ContextVar
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    pass
+
+from alforce.abi.names import (
+    complex_ctor_name,
+    default_int_type_name,
+    default_logical_type_name,
+    default_real_type_name,
+)
+from alforce.cpp_ir.expressions import (
+    CppAggregateInit,
+    CppBinaryOp,
+    CppExpression,
+    CppFunctionCall,
+    CppLiteral,
+    CppParenExpr,
+    CppStaticCast,
+    CppStringLiteral,
+)
+from alforce.hir.bound_program import BoundProgram
+from alforce.hir.guards import GuardArena, Proof
+from alforce.hir.semantic_builder import (
+    source_field,
+    source_scalar_str,
+    source_single_field,
+)
+from alforce.hir.semantic_values import (
+    ConstArrayValue,
+    EntityID,
+    GuardID,
+    IntrinsicCategory,
+    IntrinsicTypeExpr,
+    NodeID,
+    ReferenceID,
+    ScalarConstValue,
+    SemanticConstValue,
+    TypeExpr,
+)
+from alforce.hir.source_model import (
+    ActualKeywordToken,
+    SourceActual,
+    SourceChild,
+    SourceNode,
+    SourceSequenceValue,
+)
+from alforce.lowering.bound_array import (
+    const_array_to_cpp,
+    explicit_kind_width,
+)
+from alforce.type_mapping import literal_to_cpp
+
+
+_BINARY_OP_MAP: dict[str, str] = {
+    "+": " + ",
+    "-": " - ",
+    "*": " * ",
+    "/": " / ",
+    ".AND.": " && ",
+    ".OR.": " || ",
+    "==": " == ",
+    ".EQ.": " == ",
+    "/=": " != ",
+    ".NE.": " != ",
+    "<": " < ",
+    ".LT.": " < ",
+    "<=": " <= ",
+    ".LE.": " <= ",
+    ">": " > ",
+    ".GT.": " > ",
+    ">=": " >= ",
+    ".GE.": " >= ",
+}
+
+_UNARY_OP_MAP: dict[str, str] = {
+    "+": "+",
+    "-": "-",
+    ".NOT.": "!",
+}
+
+# Elemental math intrinsics whose executable call is kept as a runtime call
+# even when the argument is constant: folding ``SQRT(4.0)`` to ``2.0f`` hides
+# the type-directed helper (real ``std::sqrt`` vs complex ``f2c::csqrt``).
+_EXECUTABLE_MATH_INTRINSICS: frozenset[str] = frozenset({
+    "SQRT", "EXP", "LOG", "LOG10", "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN",
+    "ATAN2", "SINH", "COSH", "TANH",
+})
+
+
+def _format_real_value(raw: object, kind_width: int) -> str:
+    text = str(raw).replace("d", "e").replace("D", "E")
+    if "." not in text and "e" not in text.lower():
+        text = f"{text}.0"
+    if kind_width <= 4 and not text.lower().endswith("f"):
+        return f"{text}f"
+    return text
+
+
+def _explicit_kind_width(type_expr: TypeExpr | None) -> int | None:
+    return explicit_kind_width(type_expr)
+
+
+def _type_key_from_expr_type(
+    type_expr: TypeExpr | None,
+    int_width: int,
+    real_width: int,
+) -> str | None:
+    if not isinstance(type_expr, IntrinsicTypeExpr):
+        return None
+    kw = _explicit_kind_width(type_expr)
+    if type_expr.category is IntrinsicCategory.INTEGER:
+        return "int"
+    if type_expr.category is IntrinsicCategory.REAL:
+        w = max(4, kw) if kw is not None else real_width
+        return default_real_type_name(w)
+    if type_expr.category is IntrinsicCategory.COMPLEX:
+        w = max(4, kw) if kw is not None else real_width
+        return complex_ctor_name(w)
+    if type_expr.category is IntrinsicCategory.CHARACTER:
+        return "char"
+    _ = int_width
+    return None
+
+
+def _integer_operand_width(
+    type_exprs: Sequence[TypeExpr | None],
+    int_width: int,
+) -> int:
+    best: int | None = None
+    for texpr in type_exprs:
+        if isinstance(texpr, IntrinsicTypeExpr) and texpr.category is IntrinsicCategory.INTEGER:
+            kw = _explicit_kind_width(texpr) or int_width
+            if best is None or kw > best:
+                best = kw
+    return best if best is not None else int_width
+
+
+_STR_REL_SUFFIX: dict[str, str] = {
+    "==": "eq",
+    ".EQ.": "eq",
+    "/=": "ne",
+    ".NE.": "ne",
+    "<": "lt",
+    ".LT.": "lt",
+    "<=": "le",
+    ".LE.": "le",
+    ">": "gt",
+    ".GT.": "gt",
+    ">=": "ge",
+    ".GE.": "ge",
+}
+
+
+def _is_unpadded_cpp_str_expr(expr: CppExpression | None) -> bool:
+    if expr is None:
+        return False
+    if isinstance(expr, CppStringLiteral):
+        return True
+    if isinstance(expr, CppParenExpr):
+        return _is_unpadded_cpp_str_expr(expr.inner)
+    if isinstance(expr, CppBinaryOp) and expr.op == " + ":
+        return True
+    if isinstance(expr, CppFunctionCall):
+        return expr.name.endswith(("::trim", "::repeat", "::char_", "::achar", "char_", "achar"))
+    return False
+
+
+def lower_hollerith_expr(
+    raw_val: object,
+    target_cpp_type: str | None = None,
+) -> CppExpression:
+    """Lower a Hollerith literal value to a string literal or ``f2c::hollerith<T>``."""
+    from alforce.type_mapping import hollerith_chars, hollerith_type_name
+
+    s = str(raw_val)
+    chars = hollerith_chars(s)
+    if chars is None:
+        chars = s
+    cpp_str = literal_to_cpp("CHARACTER", "'" + chars.replace("'", "''") + "'")
+    if cpp_str is None:
+        cpp_str = '""'
+    if target_cpp_type:
+        return CppFunctionCall(
+            name=hollerith_type_name(target_cpp_type),
+            args=[CppStringLiteral(value=cpp_str)],
+            is_intrinsic=True,
+        )
+    return CppStringLiteral(value=cpp_str)
+
+
+def _lower_literal_node(
+    raw_value: object,
+    lit_type: str,
+    kw: int | None,
+    real_width: int,
+) -> CppExpression:
+    if lit_type == "HOLLERITH":
+        return lower_hollerith_expr(raw_value, None)
+    if lit_type == "LOGICAL":
+        val = "true" if bool(raw_value) else "false"
+        if kw is not None and kw != 4:
+            return CppLiteral(
+                value=f"{default_logical_type_name(kw)}({val})",
+                lit_type="LOGICAL",
+                explicit_type=True,
+            )
+        return CppLiteral(value=val, lit_type="LOGICAL")
+
+    if lit_type in ("DOUBLE", "DOUBLE PRECISION"):
+        width = kw if kw is not None else 8
+        return CppLiteral(value=_format_real_value(raw_value, width), lit_type="DOUBLE")
+
+    if lit_type in ("CHARACTER", "STRING"):
+        from alforce.type_mapping import character_literal_payload
+
+        cpp_value = literal_to_cpp("CHARACTER", raw_value)
+        if cpp_value is None:
+            raise ValueError(f"cannot lower CHARACTER literal value {raw_value!r}")
+        payload = character_literal_payload(raw_value)
+        if payload is None:
+            payload = str(raw_value)
+        if "\x00" in payload:
+            return CppFunctionCall(
+                name="std::string",
+                args=[CppStringLiteral(value=cpp_value), CppLiteral(value=str(len(payload.encode("utf-8"))))],
+                is_intrinsic=True,
+            )
+        return CppStringLiteral(value=cpp_value)
+
+    if lit_type == "REAL":
+        width = kw if kw is not None else real_width
+        return CppLiteral(value=_format_real_value(raw_value, width), lit_type="REAL")
+
+    if kw is not None:
+        return CppLiteral(
+            value=f"{default_int_type_name(kw)}({raw_value})",
+            lit_type="INTEGER",
+            explicit_type=True,
+        )
+    if isinstance(raw_value, int) and not isinstance(raw_value, bool) and (raw_value > 0x7FFFFFFF or raw_value < -0x80000000):
+        if raw_value <= 0x7FFFFFFFFFFFFFFF:
+            return CppLiteral(
+                value=f"{default_int_type_name(8)}({raw_value}LL)",
+                lit_type="INTEGER",
+                explicit_type=True,
+            )
+        return CppStaticCast(
+            target_type=default_int_type_name(8),
+            inner=CppLiteral(value=f"{raw_value}ULL", lit_type="INTEGER", explicit_type=True),
+        )
+    return CppLiteral(value=str(raw_value), lit_type="INTEGER")
+
+
+def lower_scalar_const_value(
+    val: ScalarConstValue,
+    type_expr: TypeExpr | None,
+    real_width: int,
+    int_width: int = 4,
+) -> CppExpression:
+    """Lower a folded scalar constant into a CppExpression."""
+    kw = _explicit_kind_width(type_expr)
+    if isinstance(val, bool):
+        return _lower_literal_node(val, "LOGICAL", kw, real_width)
+    if isinstance(val, int):
+        return _lower_literal_node(val, "INTEGER", kw, real_width)
+    if isinstance(val, float):
+        return _lower_literal_node(repr(val), "REAL", kw or real_width, real_width)
+    if isinstance(val, str):
+        if isinstance(type_expr, IntrinsicTypeExpr) and type_expr.category is not IntrinsicCategory.CHARACTER:
+            if type_expr.category is IntrinsicCategory.INTEGER:
+                tcpp = default_int_type_name(kw or int_width)
+            elif type_expr.category is IntrinsicCategory.REAL:
+                tcpp = default_real_type_name(kw or real_width)
+            else:
+                tcpp = default_logical_type_name(kw or int_width)
+            return lower_hollerith_expr(val, tcpp)
+        quoted = "'" + val.replace("'", "''") + "'"
+        return _lower_literal_node(quoted, "CHARACTER", kw, real_width)
+    w = max(4, kw) if kw is not None else real_width
+
+    def _fmt_cx_part(x: float) -> str:
+        s = repr(float(x))
+        if "." not in s and "e" not in s.lower():
+            s += ".0"
+        return s
+
+    return CppAggregateInit(
+        type_name=complex_ctor_name(w),
+        elements=[
+            CppLiteral(value=_fmt_cx_part(val.real), lit_type="DOUBLE" if w >= 8 else "REAL"),
+            CppLiteral(value=_fmt_cx_part(val.imag), lit_type="DOUBLE" if w >= 8 else "REAL"),
+        ],
+    )
+
+
+def _lower_const_value(
+    val: SemanticConstValue,
+    type_expr: TypeExpr | None,
+    int_width: int,
+    real_width: int,
+    *,
+    for_var_decl: bool = False,
+) -> CppExpression:
+    if isinstance(val, ConstArrayValue):
+        if type_expr is None:
+            raise ValueError("folded ConstArrayValue missing resolved TypeExpr")
+        return const_array_to_cpp(
+            val,
+            type_expr,
+            int_width,
+            real_width,
+            lambda sv, ste, srw: lower_scalar_const_value(sv, ste, srw, int_width=int_width),
+            for_var_decl=for_var_decl,
+        )
+    return lower_scalar_const_value(val, type_expr, real_width, int_width=int_width)
+
+
+def _extract_call_actuals(syntax: SourceNode) -> list[tuple[str | None, NodeID]]:
+    actuals: list[tuple[str | None, NodeID]] = []
+    stack: list[object] = list(reversed(source_field(syntax, "actuals")))
+    while stack:
+        item = stack.pop()
+        if isinstance(item, SourceActual):
+            kw = (
+                item.keyword.spelling.strip().lower()
+                if isinstance(item.keyword, ActualKeywordToken)
+                else None
+            )
+            val = item.value
+            if hasattr(val, "expression_node") and isinstance(getattr(val, "expression_node"), NodeID):
+                actuals.append((kw, getattr(val, "expression_node")))
+        elif isinstance(item, SourceSequenceValue):
+            stack.extend(reversed(item.items))
+        elif isinstance(item, SourceChild):
+            actuals.append((None, item.node_id))
+    return actuals
+
+
+def _bind_call_args(
+    actuals: list[tuple[str | None, NodeID]],
+    param_names: tuple[str, ...],
+) -> dict[str, NodeID]:
+    bound: dict[str, NodeID] = {}
+    pos_idx = 0
+    for kw, nid in actuals:
+        if kw is not None:
+            bound[kw] = nid
+            continue
+        while pos_idx < len(param_names) and param_names[pos_idx] in bound:
+            pos_idx += 1
+        if pos_idx < len(param_names):
+            bound[param_names[pos_idx]] = nid
+            pos_idx += 1
+    return bound
+
+
+_LAST_MPA_CID: object = None
+_LAST_MPA_EIDS: frozenset[EntityID] = frozenset()
+_LOCAL_MPA_ENABLED: ContextVar[bool] = ContextVar("_LOCAL_MPA_ENABLED", default=True)
+
+
+def local_mod_param_array_eids(program: BoundProgram) -> frozenset[EntityID]:
+    """Return module PARAMETER array EntityIDs never referenced from another file."""
+    if not _LOCAL_MPA_ENABLED.get():
+        return frozenset()
+    global _LAST_MPA_CID, _LAST_MPA_EIDS
+    if _LAST_MPA_CID == program.compilation_id:
+        return _LAST_MPA_EIDS
+    from alforce.hir.semantic_plans import ShapeSpec
+    from alforce.hir.semantic_values import ScopeKind
+
+    candidates: dict[EntityID, object] = {}
+    for ent in program.entities:
+        if ent.entity_id.scope.kind is not ScopeKind.MODULE or not ent.declarations:
+            continue
+        is_param = any(rc.value.parameter for decl in ent.declarations for rc in decl.role.cases)
+        is_arr = any(isinstance(sc.value, ShapeSpec) for decl in ent.declarations for sc in decl.shape.cases)
+        if is_param and is_arr:
+            candidates[ent.entity_id] = ent.entity_id.scope.owner_node.origin.file_id
+    if candidates:
+        for rid, ref in program.references:
+            r_file = rid.node_id.origin.file_id
+            for tc in ref.targets.cases:
+                owner_file = candidates.get(tc.value)
+                if owner_file is not None and r_file != owner_file:
+                    candidates.pop(tc.value, None)
+    result = frozenset(candidates.keys())
+    _LAST_MPA_CID = program.compilation_id
+    _LAST_MPA_EIDS = result
+    return result
+
+
+def _guarded_int_widths(
+    program: BoundProgram,
+    node_id: NodeID,
+    int_width: int,
+    arena: GuardArena,
+    depth: int = 0,
+) -> list[tuple[GuardID, int | None]]:
+    """Collect active (guard, int_kind_width) pairs, recovering multi-arm ReferenceID types."""
+    bnode = program.node(node_id)
+    if depth < 4:
+        sn = bnode.syntax.source
+        st = sn.node_id.structural_path
+        tag = str(st[1]) if len(st) > 1 else ""
+        if tag == "UnaryOp":
+            op = source_scalar_str(sn, "op").strip().upper()
+            ch = source_single_field(sn, "operand")
+            if op in ("+", "-") and isinstance(ch, SourceChild):
+                return _guarded_int_widths(program, ch.node_id, int_width, arena, depth + 1)
+        elif tag == "BinaryOp":
+            op = source_scalar_str(sn, "op").strip().upper()
+            lc = source_single_field(sn, "left")
+            rc = source_single_field(sn, "right")
+            if op in ("+", "-", "*", "/") and isinstance(lc, SourceChild) and isinstance(rc, SourceChild):
+                lw = _guarded_int_widths(program, lc.node_id, int_width, arena, depth + 1)
+                rw = _guarded_int_widths(program, rc.node_id, int_width, arena, depth + 1)
+                if len(lw) > 1 or len(rw) > 1:
+                    combined: list[tuple[GuardID, int | None]] = []
+                    for g1, w1 in lw:
+                        for g2, w2 in rw:
+                            ag = arena.and_(g1, g2)
+                            if arena.satisfiable(ag) is Proof.NO:
+                                continue
+                            w = max(w1, w2) if (w1 is not None and w2 is not None) else None
+                            combined.append((ag, w))
+                    if combined:
+                        return combined
+
+    gv = program.expr_guarded_type(node_id)
+    cases = [c for c in gv.cases if arena.satisfiable(c.guard) is not Proof.NO] if gv is not None else []
+    if isinstance(bnode.records, tuple):
+        for rec_id in bnode.records:
+            if isinstance(rec_id, ReferenceID):
+                ref_gv = program.reference(rec_id).value_type
+                ref_live = [c for c in ref_gv.cases if arena.satisfiable(c.guard) is not Proof.NO]
+                if len(ref_live) > len(cases):
+                    cases = ref_live
+                break
+    return [
+        (
+            c.guard,
+            (explicit_kind_width(c.value) or int_width)
+            if isinstance(c.value, IntrinsicTypeExpr) and c.value.category is IntrinsicCategory.INTEGER
+            else None,
+        )
+        for c in cases
+    ]
+
+
+def _maybe_narrow_int_result(
+    program: BoundProgram,
+    node_id: NodeID,
+    expr: CppExpression,
+    int_width: int,
+    arena: GuardArena,
+) -> CppExpression:
+    """Narrow integer unary/binary op results when active cases have width 1 or 2."""
+    gv = program.expr_guarded_type(node_id)
+    if gv is None or not gv.cases:
+        return expr
+    cases = _guarded_int_widths(program, node_id, int_width, arena)
+    if not cases:
+        return expr
+    kws = [kw for _, kw in cases]
+    if not any(kw in (1, 2) for kw in kws):
+        return expr
+    if len(set(kws)) == 1:
+        kw0 = kws[0]
+        assert kw0 is not None
+        return CppStaticCast(target_type=default_int_type_name(kw0), inner=expr)
+    from alforce.cpp_ir.expressions import CppIifeExpr
+    from alforce.cpp_ir.nodes import CppReturn, CppStatement
+    from alforce.lowering.bound_guards import guarded_statements
+
+    arms: list[tuple[GuardID, list[CppStatement]]] = [
+        (
+            g,
+            [
+                CppReturn(
+                    value_expr=(
+                        CppStaticCast(target_type=default_int_type_name(kw), inner=expr)
+                        if kw in (1, 2)
+                        else expr
+                    )
+                )
+            ],
+        )
+        for g, kw in cases
+    ]
+    return CppIifeExpr(stmts=guarded_statements(program, arena, gv.domain, arms))
+
+

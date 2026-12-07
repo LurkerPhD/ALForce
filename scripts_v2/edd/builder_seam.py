@@ -60,7 +60,7 @@ def openmp_sources(cfg: dict) -> list[str]:
     protocol resolves its paths against the tree the build reads.
     """
     from scripts_v2.build_plan import protocol_tree, corpus_root
-    from src.lexer.lexer import is_omp_directive
+    from alforce.lexer.lexer import is_omp_directive
 
     declared = cfg.get('protocol')
     if not declared:
@@ -167,7 +167,7 @@ def layout_from_config(cfg: dict, *, target_dir: Path,
     # it against the config dir so a generated build's `-I` is absolute.
     _cfg_dir = Path(cfg.get('_config_dir') or cfg.get('_repo_root')
                     or Path(__file__).resolve().parents[2])
-    _ri = cfg.get('runtime_include') or 'src'
+    _ri = cfg.get('runtime_include') or 'src/alforce'
     if not Path(_ri).is_absolute():
         _ri = str(_cfg_dir / _ri)
     runtime_include = _ri

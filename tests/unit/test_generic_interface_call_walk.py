@@ -15,9 +15,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.hir.semantic_plans import BoundProcedureTarget, CallPlan, ExternalContract
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.hir.semantic_plans import BoundProcedureTarget, CallPlan, ExternalContract
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 _MODULE_CODE = (
     "module gm\n"

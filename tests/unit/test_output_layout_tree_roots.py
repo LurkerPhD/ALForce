@@ -27,7 +27,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
-from src.output_layout import (  # noqa: E402
+from alforce.output_layout import (  # noqa: E402
     assign_dirs, final_dirs, find_repo_root, roots_from_compile_commands, stem_key,
 )
 from scripts_v2.build_plan import roots_from_config  # noqa: E402
@@ -91,11 +91,14 @@ def test_generated_include_addresses_the_written_header(tmp_path):
         'program consumer\nuse values, only: value\nprint *, value\nend program\n'
     )
     output = tmp_path / 'generated'
+    import os
+    env = {**os.environ, 'PYTHONPATH': str(REPO / 'src')}
     result = subprocess.run(
-        [sys.executable, '-m', 'src.pipeline', '--fc', 'gfortran',
+        [sys.executable, '-m', 'alforce.pipeline', '--fc', 'gfortran',
          '--tree-root', str(root), '--output-dir', str(output),
          str(library), str(consumer)],
         cwd=REPO,
+        env=env,
         capture_output=True,
         text=True,
         check=False,
@@ -119,10 +122,13 @@ def test_native_module_does_not_change_the_generated_header_root(tmp_path):
     )
     native.write_text('module native_values\ninteger, parameter :: offset = 8\nend module\n')
     output = tmp_path / 'generated'
+    import os
+    env = {**os.environ, 'PYTHONPATH': str(REPO / 'src')}
     result = subprocess.run(
-        [sys.executable, '-m', 'src.pipeline', '--fc', 'gfortran',
+        [sys.executable, '-m', 'alforce.pipeline', '--fc', 'gfortran',
          '--output-dir', str(output), str(library), str(consumer)],
         cwd=REPO,
+        env=env,
         capture_output=True,
         text=True,
         check=False,
@@ -136,7 +142,7 @@ def test_native_module_does_not_change_the_generated_header_root(tmp_path):
 
 
 def test_write_output_files_falls_back_to_root_for_unmapped_source(tmp_path):
-    from src.steps.step6_transpile import _write_output_files
+    from alforce.steps.step6_transpile import _write_output_files
 
     out_dir = tmp_path / 'out'
     out_dir.mkdir()
@@ -152,8 +158,8 @@ def test_write_output_files_falls_back_to_root_for_unmapped_source(tmp_path):
 
 
 def test_create_full_pipeline_honors_ctx_tree_roots(tmp_path):
-    from src.passes.infrastructure import PassContext
-    from src.passes.pipeline_def import create_full_pipeline
+    from alforce.passes.infrastructure import PassContext
+    from alforce.passes.pipeline_def import create_full_pipeline
     from tests.unit._helpers import parse_file_entry
     root = tmp_path / 'corpus'
     library = root / 'Source' / 'library' / 'values.f90'
@@ -473,7 +479,7 @@ def test_lapack_scans_every_participating_file(tmp_path):
     """
     import pytest
     from scripts_v2.build_plan import resolve
-    from src.compile_commands import parse_compile_commands
+    from alforce.compile_commands import parse_compile_commands
     pytest.importorskip("alcorpora.private_protocol")
     from alcorpora.private_protocol import TREE
 
@@ -513,7 +519,7 @@ def test_a_single_level_corpus_is_untouched(tmp_path):
     the rule change cost this corpus nothing; the same rule must therefore
     leave it exactly as it was.
     """
-    from src.compile_commands import parse_compile_commands
+    from alforce.compile_commands import parse_compile_commands
 
     tree = tmp_path / 'origin_release'
     corpus = tmp_path / 'benchmarks' / 'NASTRAN-95' / 'source'
@@ -610,15 +616,15 @@ def test_nothing_downstream_parses_the_config_or_the_database():
         # resolves the plan (the only place a config becomes data)
         _P('scripts_v2/build_plan.py'),
         # the layout rule itself
-        _P('src/output_layout.py'),
+        _P('src/alforce/output_layout.py'),
         # the database parser
-        _P('src/compile_commands.py'),
+        _P('src/alforce/compile_commands.py'),
         # the front-end assembly of the run's compiler facts: it reads the
         # database in order to fold it together with the caller's flags, so
         # it is part of resolving, not a downstream re-derivation of it
         _P('scripts_v2/compile_facts.py'),
         # the CLI's own argument handling (--compile-commands with no paths)
-        _P('src/pipeline.py'),
+        _P('src/alforce/pipeline.py'),
         # the standalone driver's loader
         _P('.github/skills/convert/scripts/convert_project.py'),
     }

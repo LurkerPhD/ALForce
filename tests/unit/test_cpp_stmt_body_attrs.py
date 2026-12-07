@@ -32,12 +32,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from src.cpp_ir.cpp_types import CppFundamentalType  # noqa: E402
-from src.cpp_ir.nodes import (  # noqa: E402
+from alforce.cpp_ir.cpp_types import CppFundamentalType  # noqa: E402
+from alforce.cpp_ir.nodes import (  # noqa: E402
     CppCompound, CppElsewhere, CppForallStmt, CppGoto, CppVarDecl,
     CppWhereStmt, cpp_stmt_body_attrs,
 )
-from src.cpp_ir.transform import (  # noqa: E402
+from alforce.cpp_ir.transform import (  # noqa: E402
     _has_goto_or_label, dedup_cpp_var_decls,
 )
 
@@ -64,13 +64,13 @@ def test_the_authority_covers_every_statement_list_field():
     import dataclasses
     import inspect
     import re
-    from src.cpp_ir import nodes as CN
+    from alforce.cpp_ir import nodes as CN
 
     stmt_pat = re.compile(r"\bCppStatement\b")
     missing = []
     for name, obj in sorted(vars(CN).items()):
         if not (inspect.isclass(obj) and dataclasses.is_dataclass(obj)
-                and getattr(obj, "__module__", "") == "src.cpp_ir.nodes"):
+                and getattr(obj, "__module__", "") == "alforce.cpp_ir.nodes"):
             continue
         attrs = set(cpp_stmt_body_attrs(obj()))
         for f in dataclasses.fields(obj):
@@ -111,7 +111,7 @@ def test_goto_guard_does_not_invent_a_goto():
 
 
 def test_goto_guard_still_sees_the_shapes_it_always_did():
-    from src.cpp_ir.nodes import CppFor, CppIf, CppWhile
+    from alforce.cpp_ir.nodes import CppFor, CppIf, CppWhile
     assert _has_goto_or_label([CppGoto(label=1)]) is True
     assert _has_goto_or_label([CppFor(body=[CppGoto(label=2)])]) is True
     assert _has_goto_or_label([CppWhile(body=[CppGoto(label=3)])]) is True

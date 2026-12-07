@@ -8,11 +8,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from src.cpp_ir.nodes import _BODY_ATTRS_BY_CLASS, CPP_CONTAINER_CLASSES, CppIf, CppWhereStmt, cpp_stmt_body_attrs  # noqa: E402
-from src.hir.source_model import SOURCE_CONSTRUCT_BODY_FIELDS  # noqa: E402
-from src.hir.source_program_builder import _CONSTRUCT_CLASSES  # noqa: E402
+from alforce.cpp_ir.nodes import _BODY_ATTRS_BY_CLASS, CPP_CONTAINER_CLASSES, CppIf, CppWhereStmt, cpp_stmt_body_attrs  # noqa: E402
+from alforce.hir.source_model import SOURCE_CONSTRUCT_BODY_FIELDS  # noqa: E402
+from alforce.hir.source_program_builder import _CONSTRUCT_CLASSES  # noqa: E402
 
-SRC = Path(__file__).resolve().parents[2] / "src"
+SRC = Path(__file__).resolve().parents[2] / "src" / "alforce"
 
 _EXEMPT: set[str] = set()
 
@@ -120,5 +120,5 @@ def test_path_a_passes_do_not_hand_write_construct_body_walkers() -> None:
                 offenders.append(f"src/{rel}:{fn.lineno} defines custom nested walker {fn.name}")
     assert not offenders, (
         "Path A passes must use SOURCE_CONSTRUCT_BODY_FIELDS / iter_source_nested_stmt_ids "
-        "from src.hir.source_model:\n  " + "\n  ".join(offenders)
+        "from alforce.hir.source_model:\n  " + "\n  ".join(offenders)
     )

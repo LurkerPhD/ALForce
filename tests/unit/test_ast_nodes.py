@@ -6,7 +6,7 @@ and the Fortran type hierarchy.
 """
 
 
-from src.ast_nodes import (
+from alforce.ast_nodes import (
     FortranType, ScalarType, CharacterType, ArrayType,
     DerivedType,
 )

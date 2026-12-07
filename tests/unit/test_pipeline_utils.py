@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from src import pipeline_utils as utils
+from alforce import pipeline_utils as utils
 
 
 def test_json_checkpoint_round_trips_surrogateescaped_source(tmp_path):

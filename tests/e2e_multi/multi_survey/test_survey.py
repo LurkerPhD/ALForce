@@ -33,7 +33,7 @@ SOURCES = [
 def run_pipeline(work_dir: str) -> dict:
     """Run pipeline --to-step survey and return survey.json contents."""
     cmd = [
-        sys.executable, "-m", "src.pipeline",
+        sys.executable, "-m", "alforce.pipeline",
         "--work-dir", work_dir,
         "--to-step", "survey",
         "--force",

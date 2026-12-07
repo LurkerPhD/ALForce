@@ -63,7 +63,7 @@ set_source_files_properties("${COMMON_CPP}" PROPERTIES GENERATED TRUE)
 
 add_library(f2c_common_data SHARED "${COMMON_CPP}")
 target_include_directories(f2c_common_data PRIVATE
-    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src")
+    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src/alforce")
 set_target_properties(f2c_common_data PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${GEN_DIR}"
     POSITION_INDEPENDENT_CODE ON)
@@ -85,7 +85,7 @@ set(HAS_MAIN_CONVERTED TRUE)
 add_executable(f2c_multi_common_all_cpp ${GENERATED_CPP} ${NATIVE_SRCS})
 set_source_files_properties(${NATIVE_SRCS} PROPERTIES COMPILE_FLAGS "-fPIE")
 target_include_directories(f2c_multi_common_all_cpp PRIVATE
-    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src")
+    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src/alforce")
 target_link_libraries(f2c_multi_common_all_cpp PRIVATE m ${F2C_BLAS_LINK_FLAGS})
 
 # CRITICAL: Allow multiple definitions of COMMON block symbols.

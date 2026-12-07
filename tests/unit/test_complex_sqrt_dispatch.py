@@ -48,14 +48,14 @@ ROOT = Path(__file__).resolve().parents[2]
 # 这里直接钉住权威函数，而不是钉住某次发射结果。
 
 def _t(name, size):
-    from src.cpp_ir.cpp_types import CppFundamentalType
+    from alforce.cpp_ir.cpp_types import CppFundamentalType
     return CppFundamentalType(name=name, size=size)
 
 
 def test_the_dominant_key_rank_is_by_type_not_by_name():
     """复数支配实数（SQRT 靠这条选 `f2c::csqrt`）；同类取更宽。"""
     sys.path.insert(0, str(ROOT))
-    from src.intrinsics import dominant_type_key
+    from alforce.intrinsics import dominant_type_key
 
     c8, c16 = _t("f2c_c8", 8), _t("f2c_c16", 16)
     r4, r8, r16 = _t("f2c_r4", 4), _t("f2c_r8", 8), _t("f2c_r16", 16)
@@ -82,8 +82,8 @@ def test_the_dominant_key_rank_is_by_type_not_by_name():
 def test_the_dominant_key_unwraps_an_array_operand():
     """数组操作数按元素类型定键（与 `type_key_of_cpp_type` 一致）。"""
     sys.path.insert(0, str(ROOT))
-    from src.cpp_ir.cpp_types import CppArrayType
-    from src.intrinsics import dominant_type_key
+    from alforce.cpp_ir.cpp_types import CppArrayType
+    from alforce.intrinsics import dominant_type_key
 
     arr_r8 = CppArrayType(element_type=_t("f2c_r8", 8), extents=["10"])
     assert dominant_type_key([arr_r8]) == "f2c_r8"

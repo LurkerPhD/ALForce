@@ -11,10 +11,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.hir.source_event_builder import build_source_event_bundle
-from src.hir.source_model import SourceIncludeEvent, SourceIncludeKind, SourceToken
-from src.steps.step2_preproc import _build_preproc_file_record, _build_source_models
-from src.steps.step3_parse import _parse_file_worker
+from alforce.hir.source_event_builder import build_source_event_bundle
+from alforce.hir.source_model import SourceIncludeEvent, SourceIncludeKind, SourceToken
+from alforce.steps.step2_preproc import _build_preproc_file_record, _build_source_models
+from alforce.steps.step3_parse import _parse_file_worker
 
 
 def _write_tmp(tmp_path: Path, name: str, body: str) -> str:

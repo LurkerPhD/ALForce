@@ -17,20 +17,20 @@ Three issues, each with a failing test that documents the CORRECT behavior:
 """
 
 
-from src.cpp_ir.nodes import (
+from alforce.cpp_ir.nodes import (
     CppStatement, CppVarDecl, CppExprStmt, CppReturn, CppIf, CppWhile,
     CppFor, CppSwitch, CppCase, CppWhereStmt, CppElsewhere,
     CppForallStmt, CppForallIndex,
 )
-from src.cpp_ir.expressions import (
+from alforce.cpp_ir.expressions import (
     CppLiteral, CppVariableRef, CppBinaryOp, CppReinterpretCast,
     CppStringLen, CppF2CArg,
 )
-from src.cpp_ir.cpp_types import (
+from alforce.cpp_ir.cpp_types import (
     CppFundamentalType, CppArrayType, CppStringType,
 )
-from src.ast_nodes import ArrayType, FortranType
-from src.type_mapping import fortran_to_cpp_type
+from alforce.ast_nodes import ArrayType, FortranType
+from alforce.type_mapping import fortran_to_cpp_type
 
 
 # ═════════════════════════════════════════════════════════════════

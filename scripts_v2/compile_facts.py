@@ -45,7 +45,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Optional, Sequence, TypeVar
 
-from src.compile_commands import FileCompileFlags, parse_compile_commands
+from alforce.compile_commands import FileCompileFlags, parse_compile_commands
 from alcorpora.private_protocol import PROTOCOL_VERSION
 
 #: The built-in fallbacks, used when neither the caller nor a database says.

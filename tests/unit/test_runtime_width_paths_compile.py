@@ -10,9 +10,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.intrinsics import runtime_name
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.intrinsics import runtime_name
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 def test_runtime_name_resolves_width_placeholder_once():
     assert runtime_name("NOT", int_width=4) == "f2c::bit_not<f2c_i4>"

@@ -5,9 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 import pytest
 
-from src.hir.semantic_values import DefaultKind, ExplicitKind, IntegerLiteral, IntrinsicCategory, IntrinsicTypeExpr
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
+from alforce.hir.semantic_values import DefaultKind, ExplicitKind, IntegerLiteral, IntrinsicCategory, IntrinsicTypeExpr
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_file_entry
 _MOD_SOURCE = """\
 module m_w

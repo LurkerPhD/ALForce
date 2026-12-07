@@ -32,8 +32,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from src.compile_commands import FileCompileFlags, parse_compile_commands  # noqa: E402
-from src.passes.infrastructure import PassContext, flags_for_file  # noqa: E402
+from alforce.compile_commands import FileCompileFlags, parse_compile_commands  # noqa: E402
+from alforce.passes.infrastructure import PassContext, flags_for_file  # noqa: E402
 
 
 def _run(cmd, **kw):

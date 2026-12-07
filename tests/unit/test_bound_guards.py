@@ -4,19 +4,19 @@ from dataclasses import replace
 
 import pytest
 
-from src.cpp_ir.cpp_types import CppFundamentalType
-from src.cpp_ir.expressions import CppLiteral, CppPreprocessorArgChoice
-from src.cpp_ir.nodes import CppFunction, CppParam, CppReturn
-from src.hir.bound_program import BoundProgram
-from src.hir.guards import GuardArena
-from src.hir.semantic_builder import make_guarded_value
-from src.hir.semantic_plans import DimensionPlan, NoBoundExpression, NoShape, ShapeForm, ShapeSpec
-from src.hir.semantic_values import (
+from alforce.cpp_ir.cpp_types import CppFundamentalType
+from alforce.cpp_ir.expressions import CppLiteral, CppPreprocessorArgChoice
+from alforce.cpp_ir.nodes import CppFunction, CppParam, CppReturn
+from alforce.hir.bound_program import BoundProgram
+from alforce.hir.guards import GuardArena
+from alforce.hir.semantic_builder import make_guarded_value
+from alforce.hir.semantic_plans import DimensionPlan, NoBoundExpression, NoShape, ShapeForm, ShapeSpec
+from alforce.hir.semantic_values import (
     CompilationID, DefaultKind, ExpansionID, FileID, GuardedCase, IntrinsicCategory,
     IntrinsicTypeExpr, NoCharacterLength, NodeID, OriginID, SourceSpan,
 )
-from src.hir.source_model import ArmID
-from src.lowering.bound_guards import (
+from alforce.hir.source_model import ArmID
+from alforce.lowering.bound_guards import (
     expr_const_in_domain, expr_rank_in_domain, expr_type_in_domain, guarded_argument,
     guarded_case_value, guarded_function, guarded_parameter, guarded_statements, shape_state_rank,
 )

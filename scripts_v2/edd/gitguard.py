@@ -58,7 +58,7 @@ def categorize_paths(paths: list[str], *,
     tests_by_stem: dict[str, list[str]] = {}
     tests_all, corpus, other = [], [], []
     for p in paths:
-        if p.startswith('src/runtime/'):
+        if p.startswith('src/alforce/runtime/'):
             src_runtime.append(p)
         elif p.startswith('src/'):
             src_other.append(p)

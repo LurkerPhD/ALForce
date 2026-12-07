@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import sys
 
-from src.hir.f2cmod import (
+from alforce.hir.f2cmod import (
     build_f2cmod_artifact,
     extract_f2cmod_symbols,
     read_f2cmod,
@@ -18,9 +18,9 @@ from src.hir.f2cmod import (
     write_f2cmod,
     write_f2cmod_index,
 )
-from src.hir.source_program_builder import source_program_from_data
-from src.passes.infrastructure import PassContext
-from src.passes.source_validation import SourceValidationPass
+from alforce.hir.source_program_builder import source_program_from_data
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.source_validation import SourceValidationPass
 from tests.unit._helpers import parse_file_entry
 def _parse_f90(tmp_path: Path, stem: str, src: str):
     p = tmp_path / f"{stem}.F90"
@@ -239,13 +239,13 @@ end program consumer
     )
 
     env = os.environ.copy()
-    env["PYTHONPATH"] = str(repo_root)
+    env["PYTHONPATH"] = str(repo_root / "src")
 
     res_mod = subprocess.run(
         [
             sys.executable,
             "-m",
-            "src.pipeline",
+            "alforce.pipeline",
             str(mod_src),
             "--mod-dir",
             str(mod_dir),
@@ -268,7 +268,7 @@ end program consumer
         [
             sys.executable,
             "-m",
-            "src.pipeline",
+            "alforce.pipeline",
             str(app_src),
             "--mod-dir",
             str(mod_dir),
@@ -325,8 +325,8 @@ end program consumer
 
 @pytest.mark.compiler_integration
 def test_preloaded_f2cmod_and_session_has_program_override(tmp_path: Path) -> None:
-    from src.passes.ast_to_hir import FortranASTToHIRPass
-    from src.passes.scope_collect import ScopeCollectPass
+    from alforce.passes.ast_to_hir import FortranASTToHIRPass
+    from alforce.passes.scope_collect import ScopeCollectPass
 
     prov_path, prov_prog = _parse_f90(
         tmp_path,
@@ -468,13 +468,13 @@ end program main_prog
 
     srcs = [mod_base, mod_mid, common_init, ext_helper, main_prog]
     env = os.environ.copy()
-    env["PYTHONPATH"] = str(repo_root)
+    env["PYTHONPATH"] = str(repo_root / "src")
 
     res = subprocess.run(
         [
             sys.executable,
             "-m",
-            "src.pipeline",
+            "alforce.pipeline",
             *[str(s) for s in srcs],
             "--batch-size",
             "2",
@@ -569,12 +569,12 @@ def test_batched_transpilation_external_entry_prototype_links(tmp_path: Path) ->
     )
 
     env = os.environ.copy()
-    env["PYTHONPATH"] = str(repo_root)
+    env["PYTHONPATH"] = str(repo_root / "src")
     res = subprocess.run(
         [
             sys.executable,
             "-m",
-            "src.pipeline",
+            "alforce.pipeline",
             str(provider),
             str(caller),
             "--batch-size",
@@ -688,14 +688,14 @@ end program app_char
     out_impl = tmp_path / "out_impl"
     out_app = tmp_path / "out_app"
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(repo_root)
+    env["PYTHONPATH"] = str(repo_root / "src")
 
     for idx, (src_p, out_p) in enumerate(((iface_src, out_iface), (impl_src, out_impl), (app_src, out_app))):
         res = subprocess.run(
             [
                 sys.executable,
                 "-m",
-                "src.pipeline",
+                "alforce.pipeline",
                 str(src_p),
                 "--mod-dir",
                 str(mod_dir),
@@ -757,7 +757,7 @@ end program app_char
 def test_read_f2cmod_rejects_legacy_pickle_payload(tmp_path: Path) -> None:
     import pickle
     import zlib
-    from src.hir.f2cmod import _F2CMOD_MAGIC
+    from alforce.hir.f2cmod import _F2CMOD_MAGIC
 
     legacy_path = tmp_path / "legacy.f2cmod"
     legacy_path.write_bytes(b"F2CM\x00\x02" + zlib.compress(pickle.dumps({"bad": True})))
@@ -772,7 +772,7 @@ def test_read_f2cmod_rejects_legacy_pickle_payload(tmp_path: Path) -> None:
 
 def test_read_f2cmod_rejects_decompression_bomb(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import zlib
-    import src.hir.f2cmod as f2cmod_mod
+    import alforce.hir.f2cmod as f2cmod_mod
 
     monkeypatch.setattr(f2cmod_mod, "_MAX_F2CMOD_UNCOMPRESSED_BYTES", 1024)
     bomb_path = tmp_path / "bomb.f2cmod"

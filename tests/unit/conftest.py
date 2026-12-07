@@ -12,9 +12,12 @@ from pathlib import Path
 
 import pytest
 
-from src.cpp_ir.expressions import CppExpression, CppVariableRef
+from alforce.cpp_ir.expressions import CppExpression, CppVariableRef
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+for _p in (str(_REPO_ROOT / "src"), str(_REPO_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 
 def token_kinds(tokens):
@@ -54,5 +57,5 @@ def equiv_ref_names(expr):
 
 @pytest.fixture
 def src_path():
-    """Absolute path to the src/ directory."""
-    return Path(__file__).resolve().parents[2] / "src"
+    """Absolute path to the alforce package directory."""
+    return Path(__file__).resolve().parents[2] / "src" / "alforce"

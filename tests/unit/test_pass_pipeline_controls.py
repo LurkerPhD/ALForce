@@ -6,7 +6,7 @@ Tests for pass-level pipeline execution controls (audit B1/C2):
 import json
 import pathlib
 
-from src.passes.infrastructure import (
+from alforce.passes.infrastructure import (
     Pass, PassContext, PassPipeline, PassResult,
 )
 
@@ -83,7 +83,7 @@ class TestDebugDump:
         assert "cpp_ir" in data
 
     def test_dump_ir_writes_bound_program_summary_and_full_cppir_json(self, tmp_path):
-        from src.passes.pipeline_def import create_full_pipeline
+        from alforce.passes.pipeline_def import create_full_pipeline
         from tests.unit._helpers import parse_file_entry
         src = tmp_path / "p.f90"
         src.write_text("program p\n  integer :: x\n  x = 1\nend program p\n", encoding="utf-8")
@@ -116,7 +116,7 @@ class TestDebugDump:
 
 def test_split_paths_by_abi_group_splits_mixed_widths(tmp_path):
     import argparse
-    from src.pipeline import STEP_INDEX, STEPS, _split_paths_by_abi_group
+    from alforce.pipeline import STEP_INDEX, STEPS, _split_paths_by_abi_group
 
     cc_path = tmp_path / "compile_commands.json"
     f32 = tmp_path / "a.f"
@@ -150,7 +150,7 @@ def test_split_paths_by_abi_group_splits_mixed_widths(tmp_path):
 
 def test_split_paths_by_abi_group_pulls_cross_shard_use_providers(tmp_path):
     import argparse
-    from src.pipeline import STEP_INDEX, _split_paths_by_abi_group
+    from alforce.pipeline import STEP_INDEX, _split_paths_by_abi_group
 
     cc_path = tmp_path / "compile_commands.json"
     mod_f = tmp_path / "la_constants.f90"

@@ -21,8 +21,8 @@ program whose generic interface lists its specifics by the bare statement,
 with the specifics themselves in the program's CONTAINS.
 """
 
-from src.lexer.lexer import tokenize
-from src.parser.parser import FortranParser
+from alforce.lexer.lexer import tokenize
+from alforce.parser.parser import FortranParser
 
 BARE_PROCEDURE_SRC = """program test
   implicit none

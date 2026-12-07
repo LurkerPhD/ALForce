@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from src.pipeline_utils import PipelineError
-from src.steps import step_fallback
+from alforce.pipeline_utils import PipelineError
+from alforce.steps import step_fallback
 
 
 def test_fallback_cli_emits_nested_stubs_from_parse_and_survey(tmp_path, monkeypatch):

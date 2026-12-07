@@ -4,9 +4,9 @@ from dataclasses import replace
 
 import pytest
 
-from src.lexer.lexer import FortranLexer, TokenKind
-from src.parser.parser import FortranParser
-from src.parser.production_cursor import (
+from alforce.lexer.lexer import FortranLexer, TokenKind
+from alforce.parser.parser import FortranParser
+from alforce.parser.production_cursor import (
     BranchCursor,
     CanonicalTokenAlternative,
     CanonicalTokenChoice,
@@ -19,13 +19,13 @@ from src.parser.production_cursor import (
     SourceArmPathEntry,
     SourceTokenSlice,
 )
-from src.hir.source_event_builder import (
+from alforce.hir.source_event_builder import (
     build_source_event_file,
     token_dag_from_source_file,
 )
-from src.hir.semantic_values import SourceID
-from src.hir.source_model import SourceToken
-from src.parser.source_cursor_adapter import build_canonical_source_input
+from alforce.hir.semantic_values import SourceID
+from alforce.hir.source_model import SourceToken
+from alforce.parser.source_cursor_adapter import build_canonical_source_input
 
 
 def test_ast_only_cursor_reads_without_canonical_provenance() -> None:

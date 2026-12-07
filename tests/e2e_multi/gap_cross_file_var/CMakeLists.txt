@@ -53,7 +53,7 @@ set_target_properties(f2c_gap_cross_file_var_cpp PROPERTIES
     LINKER_LANGUAGE Fortran
 )
 target_include_directories(f2c_gap_cross_file_var_cpp PRIVATE
-    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src"
+    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src/alforce"
 )
 target_link_libraries(f2c_gap_cross_file_var_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
 

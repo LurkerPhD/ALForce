@@ -58,7 +58,7 @@ def _reconcile_stale(ctx, *, reset: bool) -> bool:
     done_sentinel = cpp_candidates / '_pipeline_done'
 
     newest_py = newest_mtime(config.PROJECT_ROOT, 'src/**/*.py')
-    newest_rt_h = newest_mtime(config.PROJECT_ROOT, 'src/runtime/*.h')
+    newest_rt_h = newest_mtime(config.PROJECT_ROOT, 'src/alforce/runtime/*.h')
     oldest_cpp = oldest_mtime(cpp_candidates, '*.cpp', recursive=True)
     if oldest_cpp == 0.0 and done_sentinel.exists():
         oldest_cpp = done_sentinel.stat().st_mtime

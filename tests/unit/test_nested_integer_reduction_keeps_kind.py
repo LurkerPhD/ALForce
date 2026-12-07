@@ -45,7 +45,7 @@ runtime/intrinsic domain (resolved during lowering)」）。而 lowering 的
 * 反向红线 (REAL 归约不得被拖成整数) 也已迁 codegen_check ——
   `real_reduction_keeps_the_float_helper.f90` (`CHECK: HAS max_double` /
   `NOT max_int`)。
-* 余下一条是 **Python 集合断言**: `import src.intrinsics` 查归约集合与类型导向
+* 余下一条是 **Python 集合断言**: `import alforce.intrinsics` 查归约集合与类型导向
   集合的包含关系 (防漂移), 生成文本表达不了。
 """
 
@@ -98,7 +98,7 @@ def test_the_reduction_set_is_a_subset_of_the_type_directed_set():
     的提升，逐元素结果 kind 就是它那一个实参的 kind）。
     """
     sys.path.insert(0, str(ROOT))
-    from src.intrinsics import (REDUCTION_TYPE_INTRINSICS,
+    from alforce.intrinsics import (REDUCTION_TYPE_INTRINSICS,
                                 TYPE_DIRECTED_INTRINSICS)
     _directed = frozenset(TYPE_DIRECTED_INTRINSICS)
     assert REDUCTION_TYPE_INTRINSICS <= _directed, (

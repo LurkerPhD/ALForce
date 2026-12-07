@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from src.hir.guards import GuardArena, Proof
-from src.hir.semantic_builder import (
+from alforce.hir.guards import GuardArena, Proof
+from alforce.hir.semantic_builder import (
     CellKey,
     CellState,
     DomainState,
@@ -18,7 +18,7 @@ from src.hir.semantic_builder import (
     merge_source_guard_domains,
     remap_source_guard,
 )
-from src.hir.semantic_values import (
+from alforce.hir.semantic_values import (
     CompilationID,
     EntityID,
     EntityKind,
@@ -32,13 +32,13 @@ from src.hir.semantic_values import (
     SourceSpan,
     GuardedCase,
 )
-from src.hir.source_event_builder import (
+from alforce.hir.source_event_builder import (
     source_token_dag_from_data,
 )
-from src.hir.source_model import SourceChoice, SourceFieldName, SourceUnitBodySyntax
-from src.hir.source_program_builder import build_source_program
-from src.parser.guarded import parse_token_dag
-from src.steps.step2_preproc import _build_preproc_file_record
+from alforce.hir.source_model import SourceChoice, SourceFieldName, SourceUnitBodySyntax
+from alforce.hir.source_program_builder import build_source_program
+from alforce.parser.guarded import parse_token_dag
+from alforce.steps.step2_preproc import _build_preproc_file_record
 
 
 def _build_program(tmp_path: Path, filename: str, source: str):

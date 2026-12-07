@@ -16,7 +16,7 @@ add_executable(f2c_gap_preproc_include_fortran_inc_cpp ${GENERATED_CPP})
 set_target_properties(f2c_gap_preproc_include_fortran_inc_cpp PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}")
 target_include_directories(f2c_gap_preproc_include_fortran_inc_cpp PRIVATE
-    "${GEN_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}" "${F2C_PROJ_ROOT}/src")
+    "${GEN_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}" "${F2C_PROJ_ROOT}/src/alforce")
 target_link_libraries(f2c_gap_preproc_include_fortran_inc_cpp PRIVATE m ${F2C_BLAS_LINK_FLAGS})
 add_dependencies(all_fortran f2c_gap_preproc_include_fortran_inc_${FC_COMPILER})
 add_dependencies(all_cpp     f2c_gap_preproc_include_fortran_inc_cpp)

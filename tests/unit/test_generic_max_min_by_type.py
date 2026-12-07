@@ -96,13 +96,13 @@ def test_the_type_directed_table_covers_every_runtime_helper_it_names():
     the failure would surface as a corpus CPP_BUILD_FAIL rather than as a
     unit failure — so pin the linkage against the header.
     """
-    from src.intrinsics import TYPE_DIRECTED_INTRINSICS
+    from alforce.intrinsics import TYPE_DIRECTED_INTRINSICS
     # The whole header set, not one file: a helper lives in the header that
     # owns its operand types (a CHARACTER comparison is in
     # ``fortran_string.h``, a numeric one in ``intrinsics.h``), and the
     # question here is whether the name exists in the RUNTIME at all.
     runtime = (Path(__file__).resolve().parents[2]
-               / "src" / "runtime")
+               / "src" / "alforce" / "runtime")
     header = "\n".join(p.read_text() for p in sorted(runtime.glob("*.h")))
     missing = []
     for _intr, _by_key in TYPE_DIRECTED_INTRINSICS.items():
@@ -125,7 +125,7 @@ def test_explicit_kind_max_variants_are_not_type_directed():
     Pins the boundary of this fix: only the bare generic names are
     type-directed.
     """
-    from src.intrinsics import TYPE_DIRECTED_INTRINSICS
+    from alforce.intrinsics import TYPE_DIRECTED_INTRINSICS
     for _explicit in ("MAX0", "MAX1", "AMAX0", "AMAX1", "DMAX1",
                       "MIN0", "MIN1", "AMIN0", "AMIN1", "DMIN1"):
         assert _explicit not in TYPE_DIRECTED_INTRINSICS, (

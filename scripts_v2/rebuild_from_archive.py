@@ -342,7 +342,8 @@ def materialize(archive_dir: Path, scratch: Path, force: bool = False) -> dict:
     p = _tar(['-xf', str(tarp), '-C', str(scratch)])       # member is "src"
     if p.returncode != 0:
         _fail(f'extract failed for {tarp.name}: {p.stderr.strip()}')
-    plan['src'] = str(scratch / 'src')
+    alforce_dir = scratch / 'src' / 'alforce'
+    plan['src'] = str(alforce_dir if (alforce_dir / 'runtime').is_dir() else (scratch / 'src'))
     plan['runtime_digest'] = src_info.get('runtime_digest', '')[:12]
 
     for proj, j in srcs.items():

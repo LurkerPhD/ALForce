@@ -5,9 +5,9 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from src.hir.guards import GuardArena
-from src.hir.semantic_values import GuardID
-from src.steps.step2_preproc import _build_source_models
+from alforce.hir.guards import GuardArena
+from alforce.hir.semantic_values import GuardID
+from alforce.steps.step2_preproc import _build_source_models
 
 
 def test_guard_arena_and_simplifies_negated_conjunction() -> None:

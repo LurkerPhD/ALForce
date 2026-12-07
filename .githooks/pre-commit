@@ -92,7 +92,7 @@ if [ -n "$py_changed" ]; then
     run_static "ruff" ruff check src/ scripts_v2/ tests/
     run_static "dead code" vulture
     run_static "security lint" bandit -c pyproject.toml -r src/ -q
-    run_static "layer architecture" lint-imports
+    PYTHONPATH="src${PYTHONPATH:+:$PYTHONPATH}" run_static "layer architecture" lint-imports
 fi
 
 if [ -n "$src_changed" ]; then
@@ -122,7 +122,7 @@ if [ -n "$src_changed" ]; then
     if ! (
         git ls-files -z -- src | git checkout-index -z --stdin --prefix="$index_tmpdir/" &&
         ln -s "$(pwd)/ALCorpora" "$index_tmpdir/ALCorpora" &&
-        "$py_bin" -I -c "import sys; sys.path.insert(0, '$index_tmpdir'); from src.steps import step2_preproc, step3_parse; from src.passes.pipeline_def import create_full_pipeline; create_full_pipeline(); print('[pre-commit] staged index import check: IMPORT_OK')"
+        "$py_bin" -I -c "import sys; sys.path.insert(0, '$index_tmpdir/src'); from alforce.steps import step2_preproc, step3_parse; from alforce.passes.pipeline_def import create_full_pipeline; create_full_pipeline(); print('[pre-commit] staged index import check: IMPORT_OK')"
     ); then
         rm -rf "$index_tmpdir"
         echo "[pre-commit] FAILED: staged index cannot import parse steps or create_full_pipeline()."
@@ -133,7 +133,7 @@ if [ -n "$src_changed" ]; then
 fi
 
 # ── C++ runtime zero-warning gate (only when src/runtime/ or tests/runtime/ changed) ──
-if echo "$staged" | grep -qE '^(src/runtime/|tests/runtime/)'; then
+if echo "$staged" | grep -qE '^(src/alforce/runtime/|tests/runtime/)'; then
     echo "[pre-commit] C++ runtime changed — checking -Wall -Wextra -Wpedantic -Werror..."
     rt_cpp_staged=$(echo "$staged" | grep -E '^tests/runtime/.*\.cpp$' || true)
     for cc in g++ clang++; do
@@ -141,7 +141,7 @@ if echo "$staged" | grep -qE '^(src/runtime/|tests/runtime/)'; then
             continue
         fi
         for abi in F2C_ABI_GFORTRAN F2C_ABI_IFORT; do
-            if ! echo '#include "runtime/common.h"' | "$cc" -std=c++17 -Wall -Wextra -Wpedantic -Werror -fsyntax-only -I src -I src/runtime "-D$abi" -x c++ -; then
+            if ! echo '#include "runtime/common.h"' | "$cc" -std=c++17 -Wall -Wextra -Wpedantic -Werror -fsyntax-only -I src/alforce -I src/alforce/runtime "-D$abi" -x c++ -; then
                 echo "[pre-commit] FAILED: C++ runtime headers must compile with zero warnings ($cc -D$abi)."
                 echo "[pre-commit] (override with: git commit --no-verify)"
                 exit 1
@@ -156,7 +156,7 @@ if echo "$staged" | grep -qE '^(src/runtime/|tests/runtime/)'; then
                 *ifort*) ;;
                 *) rt_defs="$rt_defs -DF2C_ABI_GFORTRAN" ;;
             esac
-            if ! "$cc" -std=c++17 -Wall -Wextra -Wpedantic -Werror -fsyntax-only -I src $rt_defs "$rt_cpp"; then
+            if ! "$cc" -std=c++17 -Wall -Wextra -Wpedantic -Werror -fsyntax-only -I src/alforce $rt_defs "$rt_cpp"; then
                 echo "[pre-commit] FAILED: $rt_cpp must compile with zero warnings ($cc)."
                 echo "[pre-commit] (override with: git commit --no-verify)"
                 exit 1

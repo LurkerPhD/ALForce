@@ -22,8 +22,8 @@ Semantics under test (all flag-aware where the original was flag-aware):
 
 import pytest
 
-from src.type_mapping import TypeMappingFlags, fortran_scalar_size
-from src.pipeline_utils import PipelineError
+from alforce.type_mapping import TypeMappingFlags, fortran_scalar_size
+from alforce.pipeline_utils import PipelineError
 
 
 # Expected values captured from the original CommonLayoutPass._fort_type_size

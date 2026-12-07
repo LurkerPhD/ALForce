@@ -38,12 +38,12 @@ import pytest
 
 sys.path.insert(0, ".")
 
-from src.lexer.lexer import tokenize
-from src.parser.parser import FortranParser
-from src.passes.infrastructure import PassContext
-from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step2_preproc import _build_preproc_file_record
-from src.steps.step3_parse import ast_to_dict, _parse_file_worker
+from alforce.lexer.lexer import tokenize
+from alforce.parser.parser import FortranParser
+from alforce.passes.infrastructure import PassContext
+from alforce.passes.pipeline_def import create_full_pipeline
+from alforce.steps.step2_preproc import _build_preproc_file_record
+from alforce.steps.step3_parse import ast_to_dict, _parse_file_worker
 
 #: ``(stop-code as written in Fortran source, the value it denotes, the C++
 #: call the emitter must produce)`` for the three quote-valued spellings the

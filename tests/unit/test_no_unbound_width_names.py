@@ -16,7 +16,7 @@ load them.
 import ast
 import pathlib
 
-SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
+SRC = pathlib.Path(__file__).resolve().parents[2] / "src" / "alforce"
 WIDTHS = ("int_width", "real_width")
 
 

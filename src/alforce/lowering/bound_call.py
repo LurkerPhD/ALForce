@@ -54,6 +54,69 @@ __all__ = [
     "reset_retbuf_counter",
 ]
 
+
+def _c_string_literal_byte_len(interior: str) -> int:
+    """Return the runtime byte length of a C++ string literal interior."""
+    total = 0
+    idx = 0
+    n = len(interior)
+    while idx < n:
+        ch = interior[idx]
+        if ch != "\\":
+            total += len(ch.encode("utf-8"))
+            idx += 1
+            continue
+        if idx + 1 >= n:
+            total += 1
+            idx += 1
+            continue
+        nxt = interior[idx + 1]
+        if "0" <= nxt <= "7":
+            end = min(idx + 4, n)
+            idx += 2
+            while idx < end and "0" <= interior[idx] <= "7":
+                idx += 1
+            total += 1
+        elif nxt == "x":
+            idx += 2
+            while idx < n and interior[idx] in "0123456789abcdefABCDEF":
+                idx += 1
+            total += 1
+        else:
+            total += 1
+            idx += 2
+    return total
+
+
+def _abi_call_char_len_matches(
+    unwrapped: CppExpression,
+    len_expr: CppExpression,
+    int_width: int,
+    real_width: int,
+) -> bool:
+    """Return True iff *len_expr* matches what ``f2c::abi_call`` derives for *unwrapped*."""
+    from alforce.abi.names import char_array_elem_len_fn_name
+    from alforce.cpp_ir.expressions import CppFunctionCall, CppLiteral, CppStringLiteral
+    from alforce.intrinsics import runtime_name
+
+    inner = len_expr.inner if isinstance(len_expr, CppStaticCast) and len_expr.inner is not None else len_expr
+    if isinstance(unwrapped, CppStringLiteral):
+        return (
+            isinstance(inner, CppLiteral)
+            and inner.value == str(_c_string_literal_byte_len(unwrapped.interior()))
+        )
+    return (
+        isinstance(inner, CppFunctionCall)
+        and inner.name in (
+            runtime_name("LEN"),
+            runtime_name("LEN", int_width, real_width),
+            char_array_elem_len_fn_name(),
+        )
+        and len(inner.args) == 1
+        and inner.args[0] == unwrapped
+    )
+
+
 def lower_bound_stmt_func_decl(
     program: BoundProgram,
     arena: GuardArena,
@@ -747,8 +810,6 @@ def _call_parts(
                             expr_c.inner,
                             (CppStringLiteral, CppVariableRef, CppMemberAccess, CppArrayRef, CppFortranArrayRef),
                         ):
-                            if isinstance(expr_c.inner, CppVariableRef) and expr_c.inner.name.endswith("_descriptor"):
-                                return None
                             return expr_c.inner
                         if (
                             isinstance(expr_c, CppMethodCall)
@@ -772,9 +833,9 @@ def _call_parts(
                     ]
                     char_unwrapped: dict[int, CppExpression] = {}
                     if len(char_slot_indices) == len(call_lengths):
-                        for ci in char_slot_indices:
+                        for ci, len_expr in zip(char_slot_indices, call_lengths):
                             uw = _unwrap_char_arg(call_args[ci])
-                            if uw is None:
+                            if uw is None or not _abi_call_char_len_matches(uw, len_expr, int_width, real_width):
                                 break
                             char_unwrapped[ci] = uw
                         else:

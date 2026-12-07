@@ -70,12 +70,6 @@ struct is_common_ref_fstring<common_ref<fstring<N>>> : std::true_type {};
 template <typename T, int Rank>
 struct is_abi_char<fortran_array<T, Rank>> : is_abi_char<std::decay_t<T>> {};
 
-template <typename T>
-struct is_fortran_array_type : std::false_type {};
-
-template <typename T, int Rank>
-struct is_fortran_array_type<fortran_array<T, Rank>> : std::true_type {};
-
 template <typename T, typename = void>
 struct is_abi_char_container : std::false_type {};
 
@@ -124,8 +118,6 @@ inline auto abi_char_lens(const Arg& arg) {
         return std::tuple<f2c_len_t>{static_cast<f2c_len_t>(arg.len())};
     } else if constexpr (std::is_same_v<std::decay_t<Arg>, char_array_pack>) {
         return std::tuple<f2c_len_t>{static_cast<f2c_len_t>(f2c::char_array_elem_len(arg))};
-    } else if constexpr (is_fortran_array_type<std::decay_t<Arg>>::value && is_abi_char_arg_v<Arg>) {
-        return std::tuple<f2c_len_t>{static_cast<f2c_len_t>(arg.elem_len_bytes())};
     } else if constexpr (is_abi_char_arg_v<Arg>) {
         return std::tuple<f2c_len_t>{static_cast<f2c_len_t>(f2c::len<f2c_len_t>(arg))};
     } else {

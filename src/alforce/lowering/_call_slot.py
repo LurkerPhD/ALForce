@@ -120,6 +120,7 @@ def _length(
         IntrinsicCategory,
         IntrinsicTypeExpr,
         ReferenceID,
+        SpecificationCharacterLength,
     )
     from alforce.hir.semantic_builder import source_scalar_str
     from alforce.intrinsics import runtime_name
@@ -157,7 +158,7 @@ def _length(
                         and typ.category is IntrinsicCategory.CHARACTER
                     ):
                         clen = typ.character_length
-                        if isinstance(clen, AssumedCharacterLength):
+                        if isinstance(clen, (AssumedCharacterLength, SpecificationCharacterLength)):
                             return CppStaticCast(
                                 target_type=f2c_len_type_name(),
                                 inner=CppVariableRef(name=hidden_len_param_name(dname)),

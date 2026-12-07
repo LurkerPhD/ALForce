@@ -159,7 +159,7 @@ It is a chain of agreements that ends with a confident report built on
 nothing — the exact outcome §3 exists to forbid, reached through the tone
 rather than through the analysis.
 
-## 5. Language Conventions
+## 5. Git and Language Conventions
 
 **Git commits: English.** Both subject and body, no exceptions. This is a hard
 rule and does not follow the language of the rest of the repository.
@@ -170,6 +170,18 @@ rule and does not follow the language of the rest of the repository.
 - A commit that violates this should be rewritten (`git rebase -i` reword) before
   it is merged.
 - Attribution line: `Co-Authored-By: Claude Code <noreply@anthropic.com>`
+
+**Master branch merge policy:**
+
+Every first-parent commit on `master` must be a self-contained unit that is easy
+to revert (`git revert`).
+
+- **Multi-commit branch (2+ commits):** merge with `git merge --no-ff` so the
+  entire logical change lands as a single revertible merge commit
+  (`git revert -m 1 <merge>`).
+- **Single-commit branch (1 commit):** do **not** use `--no-ff`. Fast-forward
+  (or rebase/cherry-pick) the commit directly onto `master`; a single commit is
+  already an atomic rollback unit, so a merge commit adds noise without value.
 
 **Everything else:**
 

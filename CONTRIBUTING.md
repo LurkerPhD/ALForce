@@ -44,3 +44,4 @@ python3 scripts_v2/test.py run --kind codegen_check --fc gfortran -i 4
 - Keep changes focused: avoid mixing unrelated refactors with bug fixes.
 - Ensure all unit tests, harness tests, and static checks pass before opening a pull request.
 - Every bug fix in `src/` should include a minimal reproduction test in `tests/`.
+- **Master merge policy:** every first-parent commit on `master` should be a self-contained, revertible unit — use `--no-ff` for multi-commit branches, and fast-forward (no `--no-ff` merge commit) for single-commit changes.

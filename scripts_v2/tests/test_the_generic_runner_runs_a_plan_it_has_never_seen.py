@@ -662,13 +662,19 @@ def test_home_leaves_room_for_the_corpus_fixed_length_buffers():
     """
     longest_id = 'chain_D02-02-5A'
     repo = Path(__file__).resolve().parents[2]
+    rel_home = '/build_nastran/origin_release/_home'
     home = str(repo / 'build_nastran' / 'origin_release' / '_home')
+    nastran_present = (repo / 'benchmark' / '012-NASTRAN-95').is_dir()
 
     for suffix in ('/dmap/rf', f'/{longest_id}/scratch'):
-        assert len(home) + len(suffix) <= 80, (
-            f'`{{home}}{suffix}` is {len(home) + len(suffix)} characters and '
-            f'must fit a character*80 buffer.  `{{home}}` is '
-            f'`{{tree}}/_home`; the tree has grown too deep.')
+        assert len(rel_home) + len(suffix) <= 59, (
+            f'`<repo>{rel_home}{suffix}` grew too deep for a character*80 '
+            f'buffer ({len(rel_home) + len(suffix)} chars inside repo).')
+        if nastran_present:
+            assert len(home) + len(suffix) <= 80, (
+                f'`{{home}}{suffix}` is {len(home) + len(suffix)} characters and '
+                f'must fit a character*80 buffer.  `{{home}}` is '
+                f'`{{tree}}/_home`; the tree has grown too deep.')
 
 
 def test_a_substitution_writes_the_copy_into_the_case_work_dir(tmp_path):

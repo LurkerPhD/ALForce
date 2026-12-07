@@ -6598,11 +6598,36 @@ public:
                 const bool b_ok = bhi < dlo || blo > dhi || (bp == d && bstep == dstep);
                 if (a_ok && b_ok) {
                     const auto bo = e._b;
-                    for (int i = 0; i < n; ++i) {
-                        const T av = ap[static_cast<std::ptrdiff_t>(i) * astp];
-                        const T bv = bo._apply(bp[static_cast<std::ptrdiff_t>(i) * bstep]);
-                        d[static_cast<std::ptrdiff_t>(i) * dstep] =
-                            Op == 0 ? static_cast<T>(av + bv) : static_cast<T>(av - bv);
+                    auto run_inplace_a = [](T* __restrict__ dp, const T* __restrict__ bp2,
+                                            int n2, int ds2, int bs2, auto bo2) {
+                        for (int i = 0; i < n2; ++i) {
+                            const T av = dp[static_cast<std::ptrdiff_t>(i) * ds2];
+                            const T bv = bo2._apply(bp2[static_cast<std::ptrdiff_t>(i) * bs2]);
+                            dp[static_cast<std::ptrdiff_t>(i) * ds2] =
+                                Op == 0 ? static_cast<T>(av + bv) : static_cast<T>(av - bv);
+                        }
+                    };
+                    auto run_disjoint = [](T* __restrict__ dp, const T* __restrict__ ap2,
+                                           const T* __restrict__ bp2, int n2, int ds2, int as2, int bs2,
+                                           auto bo2) {
+                        for (int i = 0; i < n2; ++i) {
+                            const T av = ap2[static_cast<std::ptrdiff_t>(i) * as2];
+                            const T bv = bo2._apply(bp2[static_cast<std::ptrdiff_t>(i) * bs2]);
+                            dp[static_cast<std::ptrdiff_t>(i) * ds2] =
+                                Op == 0 ? static_cast<T>(av + bv) : static_cast<T>(av - bv);
+                        }
+                    };
+                    if (ap == d && astp == dstep && (bhi < dlo || blo > dhi)) {
+                        run_inplace_a(d, bp, n, dstep, bstep, bo);
+                    } else if ((ahi < dlo || alo > dhi) && (bhi < dlo || blo > dhi)) {
+                        run_disjoint(d, ap, bp, n, dstep, astp, bstep, bo);
+                    } else {
+                        for (int i = 0; i < n; ++i) {
+                            const T av = ap[static_cast<std::ptrdiff_t>(i) * astp];
+                            const T bv = bo._apply(bp[static_cast<std::ptrdiff_t>(i) * bstep]);
+                            d[static_cast<std::ptrdiff_t>(i) * dstep] =
+                                Op == 0 ? static_cast<T>(av + bv) : static_cast<T>(av - bv);
+                        }
                     }
                     return *this;
                 }

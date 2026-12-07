@@ -83,6 +83,11 @@ def _convert(deck: str, out: Path, seed: str) -> str:
         "-q",
     ]
     env = os.environ.copy()
+    src_dir = str(REPO / "src")
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{src_dir}{os.pathsep}{existing_pp}" if existing_pp else src_dir
+    )
     env["PYTHONHASHSEED"] = seed
     proc = subprocess.run(cmd, cwd=REPO, env=env, capture_output=True,
                           text=True, timeout=600)

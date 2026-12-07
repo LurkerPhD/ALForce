@@ -150,7 +150,7 @@ jobs:
           python -m pip wheel --no-deps -w /tmp/dist .
           python - <<'EOF'
           import glob, zipfile
-          whls = glob.glob("/tmp/dist/alforce-*.whl")
+          whls = glob.glob("/tmp/dist/alf2c-*.whl")
           assert len(whls) == 1, whls
           with zipfile.ZipFile(whls[0]) as z:
               names = z.namelist()
@@ -162,7 +162,7 @@ jobs:
       - name: Install wheel and run outside repo
         run: |
           python -m venv /tmp/venv
-          /tmp/venv/bin/pip install /tmp/dist/alforce-*.whl
+          /tmp/venv/bin/pip install /tmp/dist/alf2c-*.whl
           mkdir -p /tmp/smoke
           cd /tmp/smoke
           /tmp/venv/bin/python -c "import alforce; from alforce.compile_commands import parse_compile_commands"

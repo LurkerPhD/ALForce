@@ -3,7 +3,7 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "alforce"
+name = "alf2c"
 dynamic = ["version"]
 description = "Fortran to C++17 transpiler with bidirectional ABI compatibility"
 readme = "README.md"

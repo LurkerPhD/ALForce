@@ -19,6 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 def test_pyproject_uses_alforce_src_layout_and_bundles_runtime_headers():
     data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert data["project"]["name"] == "alf2c"
     assert data["project"]["dynamic"] == ["version"]
     assert data["tool"]["setuptools"]["dynamic"]["version"]["attr"] == "alforce.__version__"
     assert data["project"]["urls"]["Homepage"] == "https://github.com/LurkerPhD/ALForce"

@@ -49,11 +49,11 @@ jobs:
           python -m twine check --strict dist/*
       - name: Verify wheel contents and smoke-test CLI outside repo
         run: |
-          python - <<'EOF'
+          PYTHONPATH=src python - <<'EOF'
           import glob, zipfile
           import alforce
           ver = alforce.__version__
-          whls = glob.glob(f"dist/alforce-{ver}-*.whl")
+          whls = glob.glob(f"dist/alf2c-{ver}-*.whl")
           assert len(whls) == 1, whls
           with zipfile.ZipFile(whls[0]) as z:
               names = z.namelist()
@@ -63,7 +63,7 @@ jobs:
           assert not any(n.startswith("alforce/") and n.endswith(".md") for n in names)
           EOF
           python -m venv /tmp/release-smoke-venv
-          /tmp/release-smoke-venv/bin/pip install dist/alforce-*.whl
+          /tmp/release-smoke-venv/bin/pip install dist/alf2c-*.whl
           mkdir -p /tmp/release-smoke
           cd /tmp/release-smoke
           /tmp/release-smoke-venv/bin/python -c "import alforce; from alforce.compile_commands import parse_compile_commands"
@@ -88,7 +88,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: testpypi
-      url: https://test.pypi.org/p/alforce
+      url: https://test.pypi.org/p/alf2c
     permissions:
       id-token: write
     steps:
@@ -107,7 +107,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/p/alforce
+      url: https://pypi.org/p/alf2c
     permissions:
       id-token: write
     steps:

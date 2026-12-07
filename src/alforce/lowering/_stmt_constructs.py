@@ -2142,7 +2142,20 @@ def _lower_associate_construct(
                 or (isinstance(tgt_t_sel, DerivedTypeExpr) and tgt_t_sel.polymorphic)
             ):
                 tgt_expr = CppMethodCall(target=tgt_expr, method="to_arr", args=[])
-        if is_lv and _is_scalar_ptr_selector(
+        sel_t_cf = expr_type_in_domain(program, tgt_nid)
+        sel_is_poly = isinstance(sel_t_cf, UnlimitedPolymorphicTypeExpr) or (
+            isinstance(sel_t_cf, DerivedTypeExpr) and sel_t_cf.polymorphic
+        )
+        is_poly_assoc = is_lv and sel_is_poly
+        if is_poly_assoc:
+            from alforce.abi.names import poly_assoc_fn_name
+
+            tgt_expr = CppFunctionCall(
+                name=poly_assoc_fn_name(),
+                args=[tgt_expr],
+            )
+            assoc_non_ptr_shadows.discard(aname)
+        elif is_lv and _is_scalar_ptr_selector(
             program, tgt_nid, program.node(tgt_nid).source_guard, state.non_ptr_shadows
         ):
             tgt_expr = CppUnaryOp(
@@ -2159,7 +2172,7 @@ def _lower_associate_construct(
         )
         decl_type: CppType = (
             CppReferenceType(pointee_type=CppFundamentalType("auto", 0))
-            if is_lv
+            if (is_lv and not is_poly_assoc)
             else CppFundamentalType("auto", 0)
         )
         decls.append(
@@ -2174,10 +2187,6 @@ def _lower_associate_construct(
         assoc_entity_names.add(aname)
         assoc_entity_names.add(safe_aname)
         sel_alloc, sel_ptr, sel_ashape = _expr_descriptor_info(program, arena, program.node(tgt_nid).source_guard, tgt_nid)
-        sel_t_cf = expr_type_in_domain(program, tgt_nid)
-        sel_is_poly = isinstance(sel_t_cf, UnlimitedPolymorphicTypeExpr) or (
-            isinstance(sel_t_cf, DerivedTypeExpr) and sel_t_cf.polymorphic
-        )
         if (
             is_lv
             and not is_paren_sel

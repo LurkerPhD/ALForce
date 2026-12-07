@@ -328,7 +328,7 @@ def _lower_select_type_stmt(
         sel_src = program.node(sel_fld.node_id).syntax.source
         if len(sel_src.node_id.structural_path) > 1 and sel_src.node_id.structural_path[1] == "Identifier":
             assoc_name = source_scalar_str(sel_src, "name").strip().lower()
-    from alforce.abi.names import poly_class_is_fn_name, poly_type_is_fn_name
+    from alforce.abi.names import poly_assoc_fn_name, poly_class_is_fn_name, poly_type_is_fn_name
     from alforce.abi.types import type_to_string
     from alforce.cpp_ir.expressions import CppDeref
     from alforce.type_mapping import poly_tag_for_cpp_type
@@ -343,7 +343,6 @@ def _lower_select_type_stmt(
         )
     ]
     sel_ref = CppVariableRef(name=sel_tmp)
-    safe_explicit_assoc = safe_ident(explicit_assoc_name) if explicit_assoc_name else ""
     safe_assoc = safe_ident(assoc_name) if assoc_name else ""
     sel_scope: ScopeID | None = None
 
@@ -371,11 +370,11 @@ def _lower_select_type_stmt(
         _sc_cur = _sc_cur.parent
 
     default_state = active_state
-    if explicit_assoc_name:
+    if assoc_name:
         from dataclasses import replace as _dc_replace_st
         default_state = _dc_replace_st(
             active_state,
-            local_vars={**active_state.local_vars, explicit_assoc_name: safe_explicit_assoc},
+            local_vars={**active_state.local_vars, assoc_name: safe_assoc},
         )
     chain: list[CppStatement] = _lower_body_fields(
         program,
@@ -386,13 +385,16 @@ def _lower_select_type_stmt(
         emitted_entities,
         default_state,
     )
-    if chain and explicit_assoc_name:
+    if chain and assoc_name:
         chain = [
             CppVarDecl(
-                name=safe_explicit_assoc,
-                type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0)),
+                name=safe_assoc,
+                type=CppFundamentalType("auto", 0),
                 is_shadow=True,
-                init_expr=sel_ref,
+                init_expr=CppFunctionCall(
+                    name=poly_assoc_fn_name(),
+                    args=[sel_ref],
+                ),
             ),
             *chain,
         ]
@@ -426,11 +428,11 @@ def _lower_select_type_stmt(
             g_kind = str(kv.value).strip().lower() if isinstance(kv, _SSV_st) else ""
             g_spec = str(sv.value).strip().lower() if isinstance(sv, _SSV_st) and sv.value else ""
         br_state = active_state
-        if explicit_assoc_name:
+        if assoc_name:
             from dataclasses import replace as _dc_replace
             br_state = _dc_replace(
                 br_state,
-                local_vars={**br_state.local_vars, explicit_assoc_name: safe_explicit_assoc},
+                local_vars={**br_state.local_vars, assoc_name: safe_assoc},
             )
         if assoc_name and g_kind == "type_is" and sel_rank == 0:
             from dataclasses import replace as _dc_replace
@@ -563,6 +565,6 @@ def _lower_select_type_stmt(
                 chain = br_body
         else:
             chain = br_body
-    stmts = prelude + chain
+    stmts = [CppCompound(stmts=prelude + chain)]
 
     return stmts

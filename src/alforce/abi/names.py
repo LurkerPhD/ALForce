@@ -699,7 +699,7 @@ def poly_type_is_fn_name() -> str:
 
 _POLY_RUNTIME_TOKENS = (
     "class_desc", "poly_array", "poly_type", "poly_alloc", "poly_dealloc",
-    "poly_assign", "poly_move_alloc", "poly_bind_ptr_section", "poly_type_is",
+    "poly_assign", "poly_assoc", "poly_move_alloc", "poly_bind_ptr_section", "poly_type_is",
     "poly_cast", "poly_scalar", "poly_copy", "poly_final", "f2c::poly",
     "same_type_as", "extends_type_of", "dynamic_type_token",
     "target_object", "make_class_desc", "elem_ptr_of", "elem_extent_of",
@@ -745,6 +745,17 @@ def poly_class_is_fn_name() -> str:
     the token chain's answer; see ``poly_type_is_fn_name``.
     """
     return "f2c::poly_class_is"
+
+
+def poly_assoc_fn_name() -> str:
+    """C++ runtime helper establishing a construct association (F2018 19.5.1.6).
+
+    In ``SELECT TYPE`` and ``ASSOCIATE``, a polymorphic selector with the
+    ``POINTER`` or ``ALLOCATABLE`` attribute associates the associate name
+    with the target data object designated at construct entry rather than the
+    selector descriptor slot itself (``runtime/f2c_class_desc.h``).
+    """
+    return "f2c::poly_assoc"
 
 
 def poly_pack_fn_name() -> str:

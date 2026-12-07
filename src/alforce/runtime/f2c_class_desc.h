@@ -3287,6 +3287,34 @@ inline poly_array<N> poly_array_view(
     return p;
 }
 
+// ── Construct association (F2018 19.5.1.6) ─────────────────────
+//
+// In a SELECT TYPE or ASSOCIATE construct, when the selector is a
+// polymorphic POINTER (or ALLOCATABLE), the associate name is associated
+// with the TARGET data object designated at construct entry — never with
+// the selector's own descriptor slot — and does not have the POINTER or
+// ALLOCATABLE attribute.  Returning a non-owning descriptor snapshot by
+// value preserves direct access/mutation through ``data`` while isolating
+// the associate name from any subsequent reassociation of the selector
+// (e.g. ``tp%ptr => j``).
+inline poly poly_assoc(const poly& src) {
+    poly r;
+    r.bind_from(src);
+    return r;
+}
+
+template<typename T>
+inline class_desc<T> poly_assoc(const class_desc<T>& src) {
+    return class_desc<T>(src.data, src.type_info);
+}
+
+template<int N, typename T>
+inline poly_array<N, T> poly_assoc(const poly_array<N, T>& src) {
+    poly_array<N, T> r(src);
+    r.owns = false;
+    return r;
+}
+
 // ── Guard matching (F2018 11.1.3.3) ────────────────────────────
 
 namespace detail {

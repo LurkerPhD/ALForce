@@ -1,0 +1,5 @@
+{
+  "source": "https://github.com/jacobwilliams/bspline-fortran.git",
+  "corpus_folder": "benchmark/026-bspline-fortran",
+  "checkout": "bspline-fortran"
+}

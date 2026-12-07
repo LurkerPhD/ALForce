@@ -233,15 +233,16 @@ def test_the_build_and_the_converter_place_every_unit_the_same_way(path):
     root = expand_tree(layout.cpp_root, build_curr)
 
     # Only the units that are CONVERTED: a protocol entry that was already
-    # `cpp` (MYSTRAN's 243 `.c` files) is carried through untouched, keeps
-    # its capture-space path, and is not placed by this rule at all.
+    # `cpp` (MYSTRAN's 243 `.c` files, or stdlib's companion `.c` files that
+    # share a stem with `.F90` files) is carried through untouched, keeps its
+    # capture-space `.c` path, and is not placed by this rule at all.
     converted = {e.stem for e in layout.load_fortran().compilation
                  if (e.language or 'fortran') == 'fortran'}
 
     capture = protocol_tree(cfg)
     generator: dict[str, str] = {}
     for e in mapping.protocol.compilation:
-        if e.language != 'cpp' or e.stem not in converted:
+        if e.language != 'cpp' or not e.file.endswith('.cpp') or e.stem not in converted:
             continue
         placed = expand_tree(e.file, build_curr) if e.file.startswith(TREE) \
             else e.file
@@ -254,6 +255,8 @@ def test_the_build_and_the_converter_place_every_unit_the_same_way(path):
     # reader spells it — which is the identity the placement rests on.
     source_of = {}
     for e in layout.load_fortran().compilation:
+        if (e.language or 'fortran') != 'fortran':
+            continue
         source_of[e.stem] = (expand_tree(e.file, capture)
                              if e.file.startswith(TREE) else e.file)
 

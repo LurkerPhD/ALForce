@@ -1,0 +1,21 @@
+{
+  "comment": "bspline-fortran Fortran-to-C++ project config (alforce benchmark corpus). The corpus is FETCHED and its protocol CAPTURED by PDD (ALCorpora) into benchmark/026-bspline-fortran/; this config only says how ALForce consumes it. Nothing here restates the build.",
+  "tree_root": "build_bspline_fortran",
+  "protocol": "benchmark/026-bspline-fortran/protocol.json",
+  "corpus_root": "benchmark/026-bspline-fortran",
+  "setup_script": "scripts_v2/util/corpus_setup/ensure_corpus.py",
+  "setup_args": [
+    "--descriptor",
+    "scripts_v2/util/corpus_setup/bspline_fortran.corpus.json"
+  ],
+  "binary_name": "bspline-fortran",
+  "driver_pair": "gfortran->g++",
+  "cpp_root": "${TREE}/cpp_candidates",
+  "runtime_include": "src/alforce",
+  "policy_flags": [
+    "-falign-functions=64",
+    "-DF2C_NO_BLAS"
+  ],
+  "target_dir": "build_bspline_fortran",
+  "origin_instance": "origin_release"
+}

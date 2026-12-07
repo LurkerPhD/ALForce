@@ -1,0 +1,5 @@
+{
+  "source": "https://github.com/fortran-lang/fftpack.git",
+  "corpus_folder": "benchmark/025-fftpack",
+  "checkout": "fftpack"
+}

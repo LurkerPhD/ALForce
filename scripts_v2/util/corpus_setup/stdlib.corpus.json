@@ -1,0 +1,5 @@
+{
+  "source": "https://github.com/fortran-lang/stdlib.git",
+  "corpus_folder": "benchmark/008-stdlib",
+  "checkout": "stdlib"
+}

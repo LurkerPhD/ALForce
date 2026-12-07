@@ -1,0 +1,21 @@
+{
+  "comment": "fftpack Fortran-to-C++ project config (alforce benchmark corpus). The corpus is FETCHED and its protocol CAPTURED by PDD (ALCorpora) into benchmark/025-fftpack/; this config only says how ALForce consumes it. Nothing here restates the build.",
+  "tree_root": "build_fftpack",
+  "protocol": "benchmark/025-fftpack/protocol.json",
+  "corpus_root": "benchmark/025-fftpack",
+  "setup_script": "scripts_v2/util/corpus_setup/ensure_corpus.py",
+  "setup_args": [
+    "--descriptor",
+    "scripts_v2/util/corpus_setup/fftpack.corpus.json"
+  ],
+  "binary_name": "fftpack",
+  "driver_pair": "gfortran->g++",
+  "cpp_root": "${TREE}/cpp_candidates",
+  "runtime_include": "src/alforce",
+  "policy_flags": [
+    "-falign-functions=64",
+    "-DF2C_NO_BLAS"
+  ],
+  "target_dir": "build_fftpack",
+  "origin_instance": "origin_release"
+}

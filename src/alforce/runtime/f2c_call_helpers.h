@@ -125,20 +125,63 @@ inline auto abi_char_lens(const Arg& arg) {
     }
 }
 
+template <typename Sig>
+struct abi_fn_params;
+
+template <typename Ret, typename... Params>
+struct abi_fn_params<Ret(Params...)> {
+    using tuple_type = std::tuple<Params...>;
+};
+
+template <typename Ret, typename... Params>
+struct abi_fn_params<Ret(Params...) noexcept> {
+    using tuple_type = std::tuple<Params...>;
+};
+
+template <typename Param, typename Arg>
+inline decltype(auto) to_abi_param(Arg&& arg) {
+    using DecParam = std::decay_t<Param>;
+    if constexpr (std::is_same_v<DecParam, void*> ||
+                  std::is_same_v<DecParam, const void*>) {
+        return to_abi_arg(std::forward<Arg>(arg));
+    } else {
+        return std::forward<Arg>(arg);
+    }
+}
+
+template <typename Fn, std::size_t... Is, typename... Args>
+inline decltype(auto) abi_call_impl(Fn&& fn, std::index_sequence<Is...>, Args&&... args) {
+    if constexpr (sizeof...(Args) == 0) {
+        return std::forward<Fn>(fn)();
+    } else {
+        using FnSig = std::remove_pointer_t<std::decay_t<Fn>>;
+        using Params = typename abi_fn_params<FnSig>::tuple_type;
+        if constexpr (!(is_abi_char_arg_v<Args> || ...)) {
+            return std::forward<Fn>(fn)(
+                to_abi_param<std::tuple_element_t<Is, Params>>(
+                    std::forward<Args>(args))...);
+        } else {
+            auto lens = std::tuple_cat(abi_char_lens(args)...);
+            return std::apply(
+                std::forward<Fn>(fn),
+                std::tuple_cat(
+                    std::forward_as_tuple(
+                        to_abi_param<std::tuple_element_t<Is, Params>>(
+                            std::forward<Args>(args))...),
+                    std::move(lens)));
+        }
+    }
+}
+
 }  // namespace detail
 
 // Forward a Fortran ABI call without call-site f2c_arg(...) or trailing char lengths.
 template <typename Fn, typename... Args>
 inline decltype(auto) abi_call(Fn&& fn, Args&&... args) {
-    if constexpr (!(detail::is_abi_char_arg_v<Args> || ...)) {
-        return fn(detail::to_abi_arg(args)...);
-    } else {
-        return std::apply(
-            std::forward<Fn>(fn),
-            std::tuple_cat(
-                std::make_tuple(detail::to_abi_arg(args)...),
-                detail::abi_char_lens(args)...));
-    }
+    return detail::abi_call_impl(
+        std::forward<Fn>(fn),
+        std::index_sequence_for<Args...>{},
+        std::forward<Args>(args)...);
 }
 
 }  // namespace f2c

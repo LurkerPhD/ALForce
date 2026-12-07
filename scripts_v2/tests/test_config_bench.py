@@ -288,6 +288,11 @@ def test_every_shipped_corpus_builds_from_its_protocol():
     assert len(configs) >= 3, (
         f"found only {len(configs)} corpus configs — the discovery is broken")
     problems = []
+    # The corpora under benchmark/ are fetched by PDD and gitignored, so a clean
+    # checkout (CI) has the configs but not the protocols they point at.  The
+    # existence of each protocol file is only enforceable where the corpora
+    # were fetched; everything else is checked everywhere.
+    corpora_fetched = (root / 'benchmark').is_dir()
     for c in configs:
         cfg = _json.loads(c.read_text())
         if not cfg.get('protocol'):
@@ -295,7 +300,8 @@ def test_every_shipped_corpus_builds_from_its_protocol():
             continue
         cfg['_config_dir'] = root
         if not (root / cfg['protocol']).exists():
-            problems.append(f"{c.name}: protocol {cfg['protocol']} is not there")
+            if corpora_fetched:
+                problems.append(f"{c.name}: protocol {cfg['protocol']} is not there")
             continue
         b = builder_for(cfg, target_dir=root / 'build_probe')
         missing = [n for n in cfg_mod.BUILDER_CONTRACT if not hasattr(b, n)]

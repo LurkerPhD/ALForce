@@ -39,6 +39,7 @@ class FortranASTToHIRPass(Pass):
         "mixed_build",
         "external_module_file_ids",
         "f2cmod_file_headers",
+        "file_flags",
     }
 
     def __init__(self) -> None:

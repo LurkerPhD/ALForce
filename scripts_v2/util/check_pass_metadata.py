@@ -321,12 +321,19 @@ def _find_pass_classes(source: str):
                 continue
             produces: set = set()
             for stmt in node.body:
-                if isinstance(stmt, ast.AnnAssign) and stmt.target.id == "produces":
-                    if isinstance(stmt.value, (ast.Set, ast.Tuple)):
-                        produces = {
-                            elt.value for elt in stmt.value.elts
-                            if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
-                        }
+                value = None
+                if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) \
+                        and stmt.target.id == "produces":
+                    value = stmt.value
+                elif isinstance(stmt, ast.Assign) and any(
+                        isinstance(t, ast.Name) and t.id == "produces"
+                        for t in stmt.targets):
+                    value = stmt.value
+                if isinstance(value, (ast.Set, ast.Tuple, ast.List)):
+                    produces = {
+                        elt.value for elt in value.elts
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                    }
             yield node.name, produces
 
 

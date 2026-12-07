@@ -37,7 +37,12 @@ def lower_bound_user_func_call(
     from alforce.lowering.bound_call import _call_parts
     from alforce.cpp_ir.cpp_types import CppFundamentalType, CppNamedType
     from alforce.cpp_ir.expressions import (CppF2CAbiCall, CppF2CArg, CppFunctionCall, CppIifeExpr,
-                                        CppInitializerList, CppLiteral, CppMethodCall, CppPtrDeref, CppStringLiteral, CppTemplateInstantiation, CppVariableRef)
+                                        CppIndirectCall, CppInitializerList, CppLiteral, CppMethodCall, CppPtrDeref, CppStringLiteral, CppTemplateInstantiation, CppVariableRef)
+    _abi_call_nodes: tuple[type[CppF2CAbiCall], type[CppFunctionCall], type[CppIndirectCall]] = (
+        CppF2CAbiCall,
+        CppFunctionCall,
+        CppIndirectCall,
+    )
     from alforce.cpp_ir.nodes import CppExprStmt, CppVarDecl
     from alforce.hir.semantic_plans import (BoundExpression, BoundProcedureTarget, CallPlan, CallVariant,
                                         ExternalContract, FormalSlot, NoResult, PassingKind, ProcedurePlan,
@@ -96,7 +101,7 @@ def lower_bound_user_func_call(
     def _materialize_ptr_slot_var(idx_slot: int) -> str:
         """Return a live void* variable holding argument ``idx_slot`` without dangling temporaries."""
         slot_name_s = f"_f2c_slot_{idx_slot}"
-        if not isinstance(invocation, (CppF2CAbiCall, CppFunctionCall)) or idx_slot >= len(invocation.args):
+        if not isinstance(invocation, _abi_call_nodes) or idx_slot >= len(invocation.args):
             return slot_name_s
         cur_arg = invocation.args[idx_slot]
         if isinstance(cur_arg, CppVariableRef) and cur_arg.name in pre_decl_names:
@@ -145,7 +150,7 @@ def lower_bound_user_func_call(
         is_char: bool = False,
     ) -> str | None:
         """Bind a scalar non-optional specification argument by typed value (no void* round-trip)."""
-        if not isinstance(invocation, (CppF2CAbiCall, CppFunctionCall)) or idx_slot >= len(invocation.args):
+        if not isinstance(invocation, _abi_call_nodes) or idx_slot >= len(invocation.args):
             return None
         cur_arg = invocation.args[idx_slot]
         if isinstance(cur_arg, CppVariableRef) and cur_arg.name in pre_decl_names:
@@ -1167,7 +1172,7 @@ def lower_bound_user_func_call(
         return _tx_iface_spec
 
     if result.kind is ResultKind.CHARACTER_BUFFER:
-        if not isinstance(invocation, (CppF2CAbiCall, CppFunctionCall)):
+        if not isinstance(invocation, _abi_call_nodes):
             raise ValueError("character result requires a Fortran ABI call")
         result_type_expr = selected_result_type
         char_length = getattr(result_type_expr, "character_length", None)
@@ -1199,11 +1204,19 @@ def lower_bound_user_func_call(
             buffer_init = CppFunctionCall(name=retbuf_name(), args=[len_expr])
         else:
             raise ValueError("character function result has no sealed explicit length")
-        if not before and not after and isinstance(invocation, CppF2CAbiCall):
+        if not before and not after and (
+            isinstance(invocation, CppF2CAbiCall)
+            or (isinstance(invocation, CppIndirectCall) and invocation.callee is not None)
+        ):
             from alforce.abi.names import call_char_ret_fn_name
             from alforce.abi.target import DEFAULT_TARGET as _ABI_T_char
 
-            fn_sym = invocation.symbol or _ABI_T_char.call_symbol(invocation.name, invocation.mod_name)
+            if isinstance(invocation, CppF2CAbiCall):
+                fn_sym = invocation.symbol or _ABI_T_char.call_symbol(invocation.name, invocation.mod_name)
+                fn_arg: CppExpression = CppLiteral(value=fn_sym, lit_type="OTHER")
+            else:
+                assert invocation.callee is not None
+                fn_arg = invocation.callee
             if not is_iface_char_len and not isinstance(char_length, SpecificationCharacterLength):
                 if (
                     isinstance(length, CppLiteral)
@@ -1213,14 +1226,14 @@ def lower_bound_user_func_call(
                     return CppTemplateInstantiation(
                         template_name=call_char_ret_fn_name(),
                         template_args=[str(length.value)],
-                        ctor_args=[CppLiteral(value=fn_sym, lit_type="OTHER"), *invocation.args],
+                        ctor_args=[fn_arg, *invocation.args],
                     )
             else:
                 return CppFunctionCall(
                     name=call_char_ret_fn_name(),
                     args=[
                         CppStaticCast(target_type=f2c_len_type_name(), inner=len_expr),
-                        CppLiteral(value=fn_sym, lit_type="OTHER"),
+                        fn_arg,
                         *invocation.args,
                     ],
                 )
@@ -1244,7 +1257,7 @@ def lower_bound_user_func_call(
                                   CppReturn(value_expr=CppVariableRef(name=buffer))],
                            return_type=CppNamedType(name=buffer_type))
     if result.kind is ResultKind.ARRAY_BUFFER:
-        if not isinstance(invocation, (CppF2CAbiCall, CppFunctionCall)):
+        if not isinstance(invocation, _abi_call_nodes):
             raise ValueError("array result requires a Fortran ABI call")
         declarations = program.entity(result.entity).declarations if program.has_entity(result.entity) else ()
         shapes = [case for decl in declarations for case in decl.shape.cases
@@ -1393,13 +1406,21 @@ def lower_bound_user_func_call(
             not before
             and not after
             and not is_spec_char_array_res
-            and isinstance(invocation, CppF2CAbiCall)
+            and (
+                isinstance(invocation, CppF2CAbiCall)
+                or (isinstance(invocation, CppIndirectCall) and invocation.callee is not None)
+            )
             and all_one_lbs
         ):
             from alforce.abi.names import call_arr_ret_fn_name
             from alforce.abi.target import DEFAULT_TARGET as _ABI_T_arr
 
-            fn_sym = invocation.symbol or _ABI_T_arr.call_symbol(invocation.name, invocation.mod_name)
+            if isinstance(invocation, CppF2CAbiCall):
+                fn_sym = invocation.symbol or _ABI_T_arr.call_symbol(invocation.name, invocation.mod_name)
+                fn_arg = CppLiteral(value=fn_sym, lit_type="OTHER")
+            else:
+                assert invocation.callee is not None
+                fn_arg = invocation.callee
             dims_arg: CppExpression = (
                 CppInitializerList(elements=list(extent_array.ctor_args))
                 if isinstance(extent_array, CppTemplateInstantiation) and extent_array.template_name == "std::array"
@@ -1408,7 +1429,7 @@ def lower_bound_user_func_call(
             arr_call_expr: CppExpression = CppTemplateInstantiation(
                 template_name=call_arr_ret_fn_name(),
                 template_args=[element_type, str(rank)],
-                ctor_args=[dims_arg, CppLiteral(value=fn_sym, lit_type="OTHER"), *invocation.args],
+                ctor_args=[dims_arg, fn_arg, *invocation.args],
             )
         else:
             buffer = "_f2c_call_result"

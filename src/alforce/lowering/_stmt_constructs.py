@@ -27,6 +27,7 @@ from alforce.cpp_ir.expressions import (
     CppF2CArg,
     CppFortranArrayRef,
     CppFunctionCall,
+    CppIndirectCall,
     CppLiteral,
     CppMemberAccess,
     CppMethodCall,
@@ -589,7 +590,7 @@ def _cpp_expr_or_stmts_may_modify(stmts: Sequence[CppStatement], var_name: str) 
             if cur.op.strip() in ("++", "--", "&"):
                 if _cpp_node_refs_var(cur.operand, var_name):
                     return True
-        elif isinstance(cur, (CppF2CArg, CppF2CAbiCall)):
+        elif isinstance(cur, (CppF2CArg, CppF2CAbiCall, CppIndirectCall)):
             if _cpp_node_refs_var(cur, var_name):
                 return True
         elif isinstance(cur, CppFunctionCall) and not cur.is_intrinsic:

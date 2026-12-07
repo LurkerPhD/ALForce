@@ -1405,7 +1405,7 @@ def _slot_parts(
             from alforce.cpp_ir.expressions import CppIifeExpr as _CIE_c, CppSliceRef as _CSR_c
             if not skip_poly_desc_copy and isinstance(out_arg, CppF2CArg) and (
                 out_arg.inner != expr
-                or isinstance(expr, (_CFAR_c, CppFunctionCall, _CIE_c, _CSR_c))
+                or isinstance(expr, (_CFAR_c, CppFunctionCall, CppIndirectCall, _CIE_c, _CSR_c))
             ):
                 poly_desc_name = slot + "_poly_desc"
                 before.append(

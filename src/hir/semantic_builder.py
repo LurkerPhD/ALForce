@@ -1251,6 +1251,7 @@ class CollectedInterfaceProcedure:
     is_elemental: bool = False
     return_length: int = 0
     result_char_len_expr: str = ""
+    uses: tuple[tuple[str, bool, tuple[tuple[str, str], ...]], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1597,6 +1598,29 @@ def unwrap_percent_val_node(
     return None
 
 
+def _resolve_iface_use_candidates(
+    iface_uses: tuple[tuple[str, bool, tuple[tuple[str, str], ...]], ...],
+    target_low: str,
+) -> list[tuple[str, str]]:
+    """Return ``(module_name, original_name)`` candidates visible via interface-body USE."""
+    out: list[tuple[str, str]] = []
+    for mod_name, is_only, renames in iface_uses:
+        if is_only:
+            for local_n, orig_n in renames:
+                if local_n == target_low:
+                    out.append((mod_name, orig_n))
+        else:
+            renamed_origs = {orig_n for local_n, orig_n in renames if local_n != orig_n}
+            matched = False
+            for local_n, orig_n in renames:
+                if local_n == target_low:
+                    out.append((mod_name, orig_n))
+                    matched = True
+            if not matched and target_low not in renamed_origs:
+                out.append((mod_name, target_low))
+    return out
+
+
 def interface_type_str_to_expr(
     raw_type: str,
     char_len: int = 0,
@@ -1604,6 +1628,7 @@ def interface_type_str_to_expr(
     builder: SemanticBuilder | None = None,
     scope_id: ScopeID | None = None,
     guard: GuardID | None = None,
+    iface_uses: tuple[tuple[str, bool, tuple[tuple[str, str], ...]], ...] = (),
 ) -> TypeExpr | None:
     """Parse an InterfaceBlock type string (e.g. 'INTEGER', 'REAL(8)', 'TYPE(C_PTR)') into TypeExpr."""
     t = raw_type.strip().upper()
@@ -1618,6 +1643,29 @@ def interface_type_str_to_expr(
         inner_dt = t[6:-1].strip() if is_poly else t[5:-1].strip()
         if builder is not None and scope_id is not None:
             eff_guard = guard if guard is not None else builder.guard_arena().true()
+            if iface_uses:
+                for mod_name, orig_name in _resolve_iface_use_candidates(iface_uses, inner_dt.lower()):
+                    if mod_name == "iso_c_binding" and orig_name in ("c_ptr", "c_funptr"):
+                        res_ct = builder.resolve_name_in_scope(scope_id, orig_name, eff_guard)
+                        for rc in res_ct.cases:
+                            im_ct = builder.intrinsic_module_entity(rc.entity_id)
+                            if im_ct is not None and im_ct.kind_category == "intrinsic_type":
+                                return DerivedTypeExpr(
+                                    type_id=TypeID(
+                                        defining_entity=rc.entity_id,
+                                        declaration_node=rc.entity_id.declaration_node,
+                                    ),
+                                    polymorphic=False,
+                                    parameters=(),
+                                )
+                    for mod_scope in builder.module_scopes_by_name(mod_name):
+                        dt_rec = builder.resolve_derived_type_in_scope(mod_scope, orig_name, eff_guard)
+                        if dt_rec is not None:
+                            return DerivedTypeExpr(
+                                type_id=dt_rec.type_id,
+                                polymorphic=is_poly,
+                                parameters=(),
+                            )
             if inner_dt in ("C_PTR", "C_FUNPTR"):
                 res_ct = builder.resolve_name_in_scope(scope_id, inner_dt.lower(), eff_guard)
                 for rc in res_ct.cases:
@@ -1662,28 +1710,59 @@ def interface_type_str_to_expr(
         elif inner:
             from src.intrinsics import intrinsic_module_kind
 
-            mod_k = intrinsic_module_kind(inner)
-            if mod_k is not None:
-                kind_val = mod_k
-            elif builder is not None and scope_id is not None:
+            if iface_uses and builder is not None:
                 eff_guard = guard if guard is not None else builder.guard_arena().true()
-                res_k = builder.resolve_name_in_scope(scope_id, inner.lower(), eff_guard)
-                for rc in res_k.cases:
-                    pv = builder.param_value(rc.entity_id)
-                    if pv is not None:
-                        for pc in pv.cases:
-                            if (
-                                builder.guard_arena().satisfiable(
-                                    builder.guard_arena().and_(eff_guard, pc.guard)
-                                )
-                                is not Proof.NO
-                                and isinstance(pc.value, int)
-                                and not isinstance(pc.value, bool)
-                            ):
-                                kind_val = pc.value
+                for mod_name, orig_name in _resolve_iface_use_candidates(iface_uses, inner.lower()):
+                    if mod_name in ("iso_c_binding", "iso_fortran_env"):
+                        mod_k_u = intrinsic_module_kind(orig_name.upper())
+                        if mod_k_u is not None:
+                            kind_val = mod_k_u
+                            break
+                    for mod_scope in builder.module_scopes_by_name(mod_name):
+                        res_uk = builder.resolve_name_in_scope(mod_scope, orig_name, eff_guard)
+                        for rc in res_uk.cases:
+                            pv = builder.param_value(rc.entity_id)
+                            if pv is not None:
+                                for pc in pv.cases:
+                                    if (
+                                        builder.guard_arena().satisfiable(
+                                            builder.guard_arena().and_(eff_guard, pc.guard)
+                                        )
+                                        is not Proof.NO
+                                        and isinstance(pc.value, int)
+                                        and not isinstance(pc.value, bool)
+                                    ):
+                                        kind_val = pc.value
+                                        break
+                            if kind_val is not None:
                                 break
+                        if kind_val is not None:
+                            break
                     if kind_val is not None:
                         break
+            if kind_val is None:
+                mod_k = intrinsic_module_kind(inner)
+                if mod_k is not None:
+                    kind_val = mod_k
+                elif builder is not None and scope_id is not None:
+                    eff_guard = guard if guard is not None else builder.guard_arena().true()
+                    res_k = builder.resolve_name_in_scope(scope_id, inner.lower(), eff_guard)
+                    for rc in res_k.cases:
+                        pv = builder.param_value(rc.entity_id)
+                        if pv is not None:
+                            for pc in pv.cases:
+                                if (
+                                    builder.guard_arena().satisfiable(
+                                        builder.guard_arena().and_(eff_guard, pc.guard)
+                                    )
+                                    is not Proof.NO
+                                    and isinstance(pc.value, int)
+                                    and not isinstance(pc.value, bool)
+                                ):
+                                    kind_val = pc.value
+                                    break
+                        if kind_val is not None:
+                            break
     cat_map = {
         "INTEGER": IntrinsicCategory.INTEGER,
         "REAL": IntrinsicCategory.REAL,
@@ -1914,6 +1993,7 @@ class SemanticBuilder:
     _conditional_groups: dict[OriginID, list[tuple[ArmID, GuardID]]] = field(default_factory=dict)
     _units: list[CollectedUnitRecord] = field(default_factory=list)
     _units_by_scope: dict[ScopeID, CollectedUnitRecord] = field(default_factory=dict)
+    _module_scopes_cache: dict[str, tuple[ScopeID, ...]] = field(default_factory=dict)
     _units_by_proc_eid: dict[EntityID, CollectedUnitRecord] = field(default_factory=dict)
     _ext_proc_units_by_name: dict[str, list[CollectedUnitRecord]] = field(default_factory=dict)
     _proc_units_by_parent_name: dict[tuple[ScopeID | None, str], list[CollectedUnitRecord]] = field(default_factory=dict)
@@ -2759,6 +2839,8 @@ class SemanticBuilder:
         self._require_open_write("entities")
         self._units.append(unit)
         self._units_by_scope[unit.unit_scope] = unit
+        if unit.unit_kind == "Module":
+            self._module_scopes_cache.clear()
         if unit.proc_entity_id is not None:
             self._units_by_proc_eid[unit.proc_entity_id] = unit
             self._proc_units_by_parent_name.setdefault(
@@ -2777,6 +2859,16 @@ class SemanticBuilder:
     def units(self) -> tuple[CollectedUnitRecord, ...]:
         self._require_open_read()
         return tuple(self._units)
+
+    def module_scopes_by_name(self, mod_name: str) -> tuple[ScopeID, ...]:
+        self._require_open_read()
+        low = mod_name.strip().lower()
+        cached = self._module_scopes_cache.get(low)
+        if cached is not None:
+            return cached
+        scopes = tuple(u.unit_scope for u in self._units if u.unit_kind == "Module" and u.name == low)
+        self._module_scopes_cache[low] = scopes
+        return scopes
 
     def add_stmt_func(self, record: CollectedStmtFuncRecord) -> None:
         self._require_open_write("entities")
@@ -3350,6 +3442,7 @@ class SemanticBuilder:
                         builder=self,
                         scope_id=i_proc.scope_id,
                         guard=guard,
+                        iface_uses=i_proc.uses,
                     )
                     for dn in dnames
                 }

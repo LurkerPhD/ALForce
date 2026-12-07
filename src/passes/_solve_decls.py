@@ -1392,6 +1392,7 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                     if m_ip is not None and m_ip.return_type:
                         m_it = interface_type_str_to_expr(
                             m_ip.return_type, builder=builder, scope_id=m_ip.scope_id, guard=mem.guard,
+                            iface_uses=m_ip.uses,
                         )
                         if m_it is not None:
                             m_type_cases = [GuardedCase(mem.guard, m_it, (mem_origin,))]

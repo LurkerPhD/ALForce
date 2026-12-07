@@ -300,6 +300,71 @@ def _normalize_iface_type_tokens(type_toks: list[str]) -> tuple[str, int, str]:
     return "", 0, ""
 
 
+def _parse_iface_use_stmt(
+    st: list[str],
+) -> tuple[str, bool, tuple[tuple[str, str], ...]] | None:
+    """Parse ``USE`` inside an interface body into ``(mod_name, is_only, renames)``."""
+    if not st or st[0].upper() != "USE":
+        return None
+    idx = 1
+    if idx < len(st) and st[idx] == ",":
+        idx += 1
+        while idx < len(st) and st[idx] != "::":
+            idx += 1
+        if idx < len(st) and st[idx] == "::":
+            idx += 1
+    elif idx < len(st) and st[idx] == "::":
+        idx += 1
+    if idx >= len(st):
+        return None
+    mod_name = st[idx].strip().lower()
+    if not mod_name or not (mod_name[0].isalpha() or mod_name[0] == "_"):
+        return None
+    idx += 1
+    if idx >= len(st):
+        return (mod_name, False, ())
+    if st[idx] != ",":
+        return (mod_name, False, ())
+    rest = st[idx + 1 :]
+    is_only = False
+    if rest and rest[0].upper() == "ONLY":
+        is_only = True
+        if len(rest) >= 2 and rest[1] == ":":
+            rest = rest[2:]
+        else:
+            rest = rest[1:]
+    def _parse_use_item(cur_toks: list[str]) -> tuple[str, str] | None:
+        if not cur_toks:
+            return None
+        if "=>" in cur_toks:
+            ai = cur_toks.index("=>")
+            if ai > 0 and ai + 1 < len(cur_toks):
+                return (cur_toks[ai - 1].strip().lower(), cur_toks[ai + 1].strip().lower())
+            return None
+        for i in range(len(cur_toks) - 1):
+            if cur_toks[i] == "=" and cur_toks[i + 1] == ">":
+                if i > 0 and i + 2 < len(cur_toks):
+                    return (cur_toks[i - 1].strip().lower(), cur_toks[i + 2].strip().lower())
+                return None
+        n = cur_toks[0].strip().lower()
+        return (n, n) if n else None
+
+    items: list[tuple[str, str]] = []
+    cur: list[str] = []
+    for tok in rest:
+        if tok == ",":
+            parsed_item = _parse_use_item(cur)
+            if parsed_item is not None:
+                items.append(parsed_item)
+            cur = []
+        else:
+            cur.append(tok)
+    parsed_item = _parse_use_item(cur)
+    if parsed_item is not None:
+        items.append(parsed_item)
+    return (mod_name, is_only, tuple(items))
+
+
 def extract_interface_procs_from_source(
     builder: SemanticBuilder,
     node: SourceNode,
@@ -330,6 +395,7 @@ def extract_interface_procs_from_source(
     cur_param_dims: dict[str, tuple[str, ...]] = {}
     cur_is_bind_c = False
     cur_bind_c_name = ""
+    cur_uses: list[tuple[str, bool, tuple[tuple[str, str], ...]]] = []
 
     nested_proc: str | None = None
     nested_is_func = False
@@ -461,6 +527,7 @@ def extract_interface_procs_from_source(
                 "result_dims": res_dims,
                 "result_attrs": tuple(cur_param_attrs.get(eff_res, ())) if cur_is_func else (),
                 "is_elemental": cur_is_elem,
+                "uses": tuple(cur_uses),
             }
             cur_proc = None
 
@@ -573,12 +640,18 @@ def extract_interface_procs_from_source(
             cur_param_dims = {}
             cur_is_bind_c = is_bc
             cur_bind_c_name = bc_name
+            cur_uses = []
             continue
         # Inside cur_proc
         if u0 in ("END", "ENDFUNCTION", "ENDSUBROUTINE"):
             _flush_proc()
             continue
-        if u0 in ("USE", "IMPORT", "IMPLICIT", "INTERFACE"):
+        if u0 == "USE":
+            parsed_use = _parse_iface_use_stmt(st)
+            if parsed_use is not None:
+                cur_uses.append(parsed_use)
+            continue
+        if u0 in ("IMPORT", "IMPLICIT", "INTERFACE"):
             if u0 == "INTERFACE":
                 depth += 1
             continue

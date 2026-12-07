@@ -161,6 +161,7 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                                             builder=builder,
                                             scope_id=ov.iface_proc.scope_id,
                                             guard=ov_guard,
+                                            iface_uses=ov.iface_proc.uses,
                                         )
                                         if raw_cp
                                         else None
@@ -230,7 +231,11 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                     raw_pt = ov.iface_proc.param_types.get(fn_k, "").strip()
                     if raw_pt:
                         parsed_pt = interface_type_str_to_expr(
-                            raw_pt, builder=builder, scope_id=ov.iface_proc.scope_id, guard=ov_guard,
+                            raw_pt,
+                            builder=builder,
+                            scope_id=ov.iface_proc.scope_id,
+                            guard=ov_guard,
+                            iface_uses=ov.iface_proc.uses,
                         )
                         if parsed_pt is not None:
                             d_type = parsed_pt
@@ -634,6 +639,7 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                     builder=builder,
                     scope_id=ov.iface_proc.scope_id,
                     guard=ov_guard,
+                    iface_uses=ov.iface_proc.uses,
                 )
                 if ip_rt is not None:
                     ip_rt_gv = make_guarded_value(
@@ -709,6 +715,7 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                     builder=builder,
                     scope_id=ov.iface_proc.scope_id,
                     guard=ov_guard,
+                    iface_uses=ov.iface_proc.uses,
                 )
                 if dt_rt is not None:
                     dt_rt_gv = make_guarded_value(

@@ -433,6 +433,7 @@ def _solve_call_expr(
                 builder=builder,
                 scope_id=iface_proc.scope_id,
                 guard=guard,
+                iface_uses=iface_proc.uses,
             )
             if iface_res_t is not None:
                 iface_rk = len(iface_proc.result_dims) if iface_proc.result_dims else 0

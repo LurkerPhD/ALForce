@@ -347,9 +347,12 @@ def extract_f2cmod_symbols(program: SourceProgram) -> dict[str, Any]:
         )
 
     referenced_procs: set[str] = set()
+    has_interface_block = False
     for node in program.nodes:
         tag = _node_tag(node)
-        if tag == "UseStmt":
+        if tag == "InterfaceBlock":
+            has_interface_block = True
+        elif tag == "UseStmt":
             mname = _scalar_str(node, "module_name").strip().lower()
             if mname and mname not in _INTRINSIC_MODULES:
                 uses_modules.add(mname)
@@ -362,6 +365,35 @@ def extract_f2cmod_symbols(program: SourceProgram) -> dict[str, Any]:
             rname = (_scalar_str(node, "name") or _scalar_str(node, "base_name")).strip().lower()
             if rname:
                 referenced_procs.add(rname)
+
+    if has_interface_block:
+        from src.hir.source_model import SourceTextEvent
+        for sf in program.files:
+            for ev in sf.events:
+                payload = ev.payload
+                if isinstance(payload, SourceTextEvent) and payload.tokens:
+                    toks = [t.spelling for t in payload.tokens if t.spelling.strip()]
+                    if toks and toks[0].isdigit():
+                        toks = toks[1:]
+                    if toks and toks[0].upper() == "USE":
+                        idx_u = 1
+                        if idx_u < len(toks) and toks[idx_u] == ",":
+                            idx_u += 1
+                            while idx_u < len(toks) and toks[idx_u] != "::":
+                                idx_u += 1
+                            if idx_u < len(toks) and toks[idx_u] == "::":
+                                idx_u += 1
+                        elif idx_u < len(toks) and toks[idx_u] == "::":
+                            idx_u += 1
+                        if idx_u < len(toks):
+                            mname = toks[idx_u].strip().lower()
+                            if (
+                                mname
+                                and (mname[0].isalpha() or mname[0] == "_")
+                                and mname not in _INTRINSIC_MODULES
+                                and mname not in defines_modules
+                            ):
+                                uses_modules.add(mname)
 
     return {
         "defines_modules": tuple(sorted(defines_modules)),

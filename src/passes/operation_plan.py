@@ -752,6 +752,7 @@ def _plan_calls(state: OperationPlanState) -> None:
                                 builder=builder,
                                 scope_id=iface_proc.scope_id,
                                 guard=ent_active,
+                                iface_uses=iface_proc.uses,
                             )
                             dummy_type_cases = [(ent_active, iface_dt)] if iface_dt is not None else actual_type_cases
                         else:
@@ -1153,6 +1154,7 @@ def _plan_calls(state: OperationPlanState) -> None:
                         builder=builder,
                         scope_id=iface_proc.scope_id,
                         guard=call.guard,
+                        iface_uses=iface_proc.uses,
                     )
                     if iface_proc is not None and iface_proc.return_type
                     else None

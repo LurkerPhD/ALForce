@@ -1,0 +1,5 @@
+{
+  "source": "https://github.com/Unidata/netcdf-fortran.git",
+  "corpus_folder": "benchmark/029-netcdf-fortran",
+  "checkout": "netcdf-fortran"
+}

@@ -1,0 +1,6 @@
+{
+  "source": "https://github.com/Goddard-Fortran-Ecosystem/gFTL.git",
+  "corpus_folder": "benchmark/030-gftl",
+  "checkout": "gFTL",
+  "commit": "d3fbc4b98e716a9d2eaaa20a40fa837822dabb25"
+}

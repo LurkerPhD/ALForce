@@ -1,0 +1,5 @@
+{
+  "suite_jobs": 8,
+  "suite_exclude": "stress",
+  "case_timeout_s": 120
+}

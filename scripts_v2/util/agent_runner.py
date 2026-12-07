@@ -47,12 +47,12 @@ def load_agent_config(name: Optional[str] = None,
 
     Returns:
         The matching profile dict {"name": str, "args": list}. Falls back to
-        {"name": "default", "args": ["opencode", "run", "{prompt}"]} if the
-        config is missing/invalid or the name is not found.
+        {"name": "agy", "args": ["agy", "--dangerously-skip-permissions", "-p", "{prompt}"]}
+        if the config is missing/invalid or the name is not found.
     """
     path = Path(config_path) if config_path else _CONFIG_PATH
-    default = {"name": "default",
-               "args": ["opencode", "run", "{prompt}"]}
+    default = {"name": "agy",
+               "args": ["agy", "--dangerously-skip-permissions", "-p", "{prompt}"]}
     try:
         cfg = json.loads(path.read_text(encoding='utf-8'))
     except (json.JSONDecodeError, OSError):
@@ -76,20 +76,20 @@ def list_agent_names(config_path: Optional[str] = None) -> list[str]:
         config_path: config.json path (default: project root config.json).
 
     Returns:
-        Profile names, e.g. ['opencode', 'copilot', 'claude', 'codex']. Falls
-        back to ``['opencode']`` when the config is missing/invalid or has no
+        Profile names, e.g. ['agy', 'claude', 'opencode', 'copilot', 'codex'].
+        Falls back to ``['agy']`` when the config is missing/invalid or has no
         named profiles.
     """
     path = Path(config_path) if config_path else _CONFIG_PATH
     try:
         cfg = json.loads(path.read_text(encoding='utf-8'))
     except (json.JSONDecodeError, OSError):
-        return ['opencode']
+        return ['agy']
     agents = cfg.get('agent') or []
     if isinstance(agents, dict):  # tolerate old single-object form
         agents = [agents]
     names = [a.get('name') for a in agents if isinstance(a, dict) and a.get('name')]
-    return names or ['opencode']
+    return names or ['agy']
 
 
 def _load_agent_env(agent: str) -> Optional[dict]:

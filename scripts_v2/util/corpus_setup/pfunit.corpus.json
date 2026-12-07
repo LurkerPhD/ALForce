@@ -1,0 +1,6 @@
+{
+  "source": "https://github.com/Goddard-Fortran-Ecosystem/pFUnit.git",
+  "corpus_folder": "benchmark/031-pfunit",
+  "checkout": "pFUnit",
+  "commit": "9ad0b43da072907e9e70223d9fc9b7da99a4fcdb"
+}

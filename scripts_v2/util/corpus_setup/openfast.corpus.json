@@ -1,0 +1,6 @@
+{
+  "source": "https://github.com/OpenFAST/openfast.git",
+  "corpus_folder": "benchmark/032-openfast",
+  "checkout": "openfast",
+  "commit": "2895884d2be01862173c88d70e84ed7a55955"
+}

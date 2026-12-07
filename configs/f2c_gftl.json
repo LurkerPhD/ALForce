@@ -1,0 +1,21 @@
+{
+  "comment": "gFTL Fortran generic container templates",
+  "tree_root": "build_gftl",
+  "protocol": "benchmark/030-gftl/protocol.json",
+  "corpus_root": "benchmark/030-gftl",
+  "setup_script": "scripts_v2/util/corpus_setup/ensure_corpus.py",
+  "setup_args": [
+    "--descriptor",
+    "scripts_v2/util/corpus_setup/gftl.corpus.json"
+  ],
+  "binary_name": "gftl",
+  "driver_pair": "gfortran->g++",
+  "cpp_root": "${TREE}/cpp_candidates",
+  "runtime_include": "src/alforce",
+  "policy_flags": [
+    "-falign-functions=64",
+    "-DF2C_NO_BLAS"
+  ],
+  "target_dir": "build_gftl",
+  "origin_instance": "origin_release"
+}

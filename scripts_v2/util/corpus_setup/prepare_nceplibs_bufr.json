@@ -1,0 +1,12 @@
+[
+  {
+    "op": "bufr_per_test_mod_dir",
+    "check": "grep -q 'mod_\\${testID}' test/CMakeLists.txt",
+    "run": "sed -i 's/set_target_properties(\\${testID} PROPERTIES COMPILE_FLAGS \"\\${fortran_\\${kind}_flags}\")/set_target_properties(${testID} PROPERTIES COMPILE_FLAGS \"${fortran_${kind}_flags}\" Fortran_MODULE_DIRECTORY \"${CMAKE_CURRENT_BINARY_DIR}\\/mod_${testID}\")/g' test/CMakeLists.txt"
+  },
+  {
+    "op": "bufr_fixed_len_catx_cstr",
+    "check": "grep -q 'character\\*(128), allocatable :: catx' src/modules_arrs.F90",
+    "run": "python3 -c \"from pathlib import Path; p1=Path('src/modules_arrs.F90'); s1=p1.read_text().replace('character*(:), allocatable :: catx(:,:)','character*(128), allocatable :: catx(:,:)').replace('character*(:), allocatable :: cstr(:)','character*(128), allocatable :: cstr(:)'); p1.write_text(s1); p2=Path('src/arallocf.F90'); s2=p2.read_text().replace('allocate( character*(mxlcc) :: cstr(mxcdv), stat=iost )','allocate( cstr(mxcdv), stat=iost )').replace('allocate( character*(mxlcc) :: catx(mxcdv,mxcsb), stat=iost )','allocate( catx(mxcdv,mxcsb), stat=iost )'); p2.write_text(s2)\""
+  }
+]

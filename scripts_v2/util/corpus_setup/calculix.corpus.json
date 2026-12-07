@@ -1,0 +1,6 @@
+{
+  "source": "https://github.com/Dhondtguido/CalculiX.git",
+  "corpus_folder": "benchmark/034-calculix",
+  "checkout": "CalculiX",
+  "commit": "57a4e718102da4af484911f9c3cd753849d454ab"
+}

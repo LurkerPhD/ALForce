@@ -170,6 +170,15 @@
   },
   "agent": [
     {
+      "name": "agy",
+      "args": [
+        "agy",
+        "--dangerously-skip-permissions",
+        "-p",
+        "{prompt}"
+      ]
+    },
+    {
       "name": "claude",
       "args": [
         "claude",

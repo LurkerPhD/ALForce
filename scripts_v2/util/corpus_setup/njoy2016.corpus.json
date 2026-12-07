@@ -1,0 +1,5 @@
+{
+  "source": "https://github.com/njoy/NJOY2016.git",
+  "corpus_folder": "benchmark/021-njoy2016",
+  "checkout": "njoy2016"
+}

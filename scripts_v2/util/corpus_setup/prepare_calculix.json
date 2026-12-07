@@ -1,0 +1,7 @@
+[
+  {
+    "op": "calculix_register_ctest",
+    "check": "grep -q 'include(CTest)' CMakeLists.txt",
+    "run": "python3 /home/lurker/deepf2c/scripts_v2/util/corpus_setup/add_calculix_tests.py"
+  }
+]

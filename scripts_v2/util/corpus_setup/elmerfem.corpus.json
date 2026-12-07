@@ -1,0 +1,6 @@
+{
+  "source": "https://github.com/ElmerCSC/elmerfem.git",
+  "corpus_folder": "benchmark/033-elmerfem",
+  "checkout": "elmerfem",
+  "commit": "fc595f1de7db5a950577d0283d70e84ed7a55955"
+}

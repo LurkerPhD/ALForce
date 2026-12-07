@@ -1,0 +1,21 @@
+{
+  "comment": "njoy2016 Fortran-to-C++ project config (alforce benchmark corpus). The corpus is FETCHED and its protocol CAPTURED by PDD (ALCorpora) into benchmark/021-njoy2016/; this config only says how ALForce consumes it. Nothing here restates the build.",
+  "tree_root": "build_njoy2016",
+  "protocol": "benchmark/021-njoy2016/protocol.json",
+  "corpus_root": "benchmark/021-njoy2016",
+  "setup_script": "scripts_v2/util/corpus_setup/ensure_corpus.py",
+  "setup_args": [
+    "--descriptor",
+    "scripts_v2/util/corpus_setup/njoy2016.corpus.json"
+  ],
+  "binary_name": "njoy",
+  "driver_pair": "gfortran->g++",
+  "cpp_root": "${TREE}/cpp_candidates",
+  "runtime_include": "src/alforce",
+  "policy_flags": [
+    "-falign-functions=64",
+    "-DF2C_NO_BLAS"
+  ],
+  "target_dir": "build_njoy2016",
+  "origin_instance": "origin_release"
+}

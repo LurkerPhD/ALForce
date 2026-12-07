@@ -1,0 +1,5 @@
+{
+  "source": "https://github.com/NOAA-EMC/NCEPLIBS-w3emc.git",
+  "corpus_folder": "benchmark/024-nceplibs-w3emc",
+  "checkout": "nceplibs-w3emc"
+}

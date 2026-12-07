@@ -1,0 +1,1 @@
+{"suite_jobs": 16, "suite_exclude": "Linear|^py_|_py|openfast_io_library|IEA22MW_ModalDamping|5MW_OC4Jckt_DLL_WTurb_WavesIrr_MGrowth|StC_test_OC4Semi|Damped_Beam_Rotating", "case_timeout_s": 300}

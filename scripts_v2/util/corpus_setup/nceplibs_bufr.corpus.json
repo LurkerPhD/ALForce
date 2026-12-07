@@ -1,0 +1,6 @@
+{
+  "source": "https://github.com/NOAA-EMC/NCEPLIBS-bufr.git",
+  "corpus_folder": "benchmark/022-nceplibs-bufr",
+  "checkout": "nceplibs-bufr",
+  "commit": "a48a6fb669fb5652520b9e7d1a70cf64f4686ec3"
+}

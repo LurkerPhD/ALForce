@@ -1,0 +1,21 @@
+{
+  "comment": "OpenFAST wind turbine aero-hydro-servo-elastic simulator",
+  "tree_root": "build_openfast",
+  "protocol": "benchmark/032-openfast/protocol.json",
+  "corpus_root": "benchmark/032-openfast",
+  "setup_script": "scripts_v2/util/corpus_setup/ensure_corpus.py",
+  "setup_args": [
+    "--descriptor",
+    "scripts_v2/util/corpus_setup/openfast.corpus.json"
+  ],
+  "binary_name": "openfast",
+  "driver_pair": "gfortran->g++",
+  "cpp_root": "${TREE}/cpp_candidates",
+  "runtime_include": "src/alforce",
+  "policy_flags": [
+    "-falign-functions=64",
+    "-DF2C_NO_BLAS"
+  ],
+  "target_dir": "build_openfast",
+  "origin_instance": "origin_release"
+}

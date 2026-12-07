@@ -1,0 +1,21 @@
+{
+  "comment": "CalculiX CrunchiX finite element solver",
+  "tree_root": "build_calculix",
+  "protocol": "benchmark/034-calculix/protocol.json",
+  "corpus_root": "benchmark/034-calculix",
+  "setup_script": "scripts_v2/util/corpus_setup/ensure_corpus.py",
+  "setup_args": [
+    "--descriptor",
+    "scripts_v2/util/corpus_setup/calculix.corpus.json"
+  ],
+  "binary_name": "CalculiX",
+  "driver_pair": "gfortran->g++",
+  "cpp_root": "${TREE}/cpp_candidates",
+  "runtime_include": "src/alforce",
+  "policy_flags": [
+    "-falign-functions=64",
+    "-DF2C_NO_BLAS"
+  ],
+  "target_dir": "build_calculix",
+  "origin_instance": "origin_release"
+}

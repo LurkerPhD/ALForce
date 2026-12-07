@@ -1,0 +1,6 @@
+{
+  "source": "https://github.com/dftbplus/dftbplus.git",
+  "corpus_folder": "benchmark/035-dftbplus",
+  "checkout": "dftbplus",
+  "commit": "949c2485f625fff1a70e1136c25fd9ef9ab230c4"
+}

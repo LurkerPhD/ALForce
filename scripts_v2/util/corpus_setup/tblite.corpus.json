@@ -1,0 +1,5 @@
+{
+  "source": "https://github.com/tblite/tblite.git",
+  "corpus_folder": "benchmark/028-tblite",
+  "checkout": "tblite"
+}

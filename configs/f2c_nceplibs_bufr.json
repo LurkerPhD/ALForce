@@ -1,0 +1,21 @@
+{
+  "comment": "NOAA NCEPLIBS-bufr BUFR encoding/decoding library",
+  "tree_root": "build_nceplibs_bufr",
+  "protocol": "benchmark/022-nceplibs-bufr/protocol.json",
+  "corpus_root": "benchmark/022-nceplibs-bufr",
+  "setup_script": "scripts_v2/util/corpus_setup/ensure_corpus.py",
+  "setup_args": [
+    "--descriptor",
+    "scripts_v2/util/corpus_setup/nceplibs_bufr.corpus.json"
+  ],
+  "binary_name": "nceplibs_bufr",
+  "driver_pair": "gfortran->g++",
+  "cpp_root": "${TREE}/cpp_candidates",
+  "runtime_include": "src/alforce",
+  "policy_flags": [
+    "-falign-functions=64",
+    "-DF2C_NO_BLAS"
+  ],
+  "target_dir": "build_nceplibs_bufr",
+  "origin_instance": "origin_release"
+}

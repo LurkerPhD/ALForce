@@ -1,0 +1,7 @@
+[
+  {
+    "op": "gftl_distinct_fixed_form_filenames",
+    "check": "grep -q 'VectorFixed.F' tests/v1/Vector/SUT/CMakeLists.txt && grep -q 'SetFixed.F' tests/v1/Set/SUT/CMakeLists.txt && grep -q 'altSetFixed.F' tests/v1/altSet/SUT/CMakeLists.txt",
+    "run": "python3 -c \"from pathlib import Path\nfor sub, suf in [('Vector', 'Vector'), ('Set', 'Set'), ('altSet', 'altSet')]:\n    p = Path('tests/v1') / sub / 'SUT' / 'CMakeLists.txt'\n    p.write_text(p.read_text().replace(suf + '.F)', suf + 'Fixed.F)'))\n\""
+  }
+]

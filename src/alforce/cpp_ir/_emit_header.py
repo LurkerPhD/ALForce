@@ -21,6 +21,7 @@ from alforce.cpp_ir.nodes import (
     CppCommonBlock,
 )
 from alforce.abi.names import (
+    POLY_OPT_OUT_MACRO,
     common_scalar_layout,
     module_namespace_name,
 )
@@ -451,10 +452,15 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
     and the target procedure's ABI symbol.  A DEFERRED binding is skipped —
     it names an interface, not a procedure of this code, and its implementor
     is exactly what the dispatch looks up in the object's own type.
+
+    These specializations target primary templates declared in
+    ``runtime/f2c_class_desc.h``, which ``runtime/common.h`` skips when
+    ``F2C_NO_POLY`` is defined; they are therefore guarded by
+    ``#ifndef F2C_NO_POLY`` to match ``runtime/common.h``.
     """
     by_name: Dict[str, CppStructDef] = {
         _sd.name.lower(): _sd for _sd in tu.struct_defs}
-    emitted_any_poly = False
+    poly_lines: List[str] = []
     for sd in tu.struct_defs:
         flat: List[str] = []
         for b in sd.bindings:
@@ -476,29 +482,29 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
                 "        static const f2c::poly_binding _t[] = {\n"
                 + "".join(f"            {e},\n" for e in flat)
                 + "        };\n")
-            lines.append(
+            poly_lines.append(
                 f"namespace f2c {{ template<> struct poly_bindings<::{sd.name}> {{ "
                 f"static const poly_binding* table(size_t& n) {{\n"
                 f"{entries}        n = sizeof(_t) / sizeof(_t[0]); return _t; }} }}; }}")
-            emitted_any_poly = True
         has_scalar_fin = _poly_final_has(sd, by_name)
         has_array_fin = _poly_final_array_has(sd, by_name)
         if has_scalar_fin or has_array_fin:
-            lines.append(
+            poly_lines.append(
                 f"namespace f2c {{ template<> struct poly_final<::{sd.name}> {{ "
                 f"static void scalar(void* p) "
                 f"{{ {_poly_final_body(sd, by_name)} }} "
                 f"static constexpr bool has = "
                 f"{'true' if has_scalar_fin else 'false'}; "
                 f"{_poly_final_array_member(sd, by_name)} }}; }}")
-            emitted_any_poly = True
         if not sd.extends:
             continue
-        lines.append(
+        poly_lines.append(
             f"namespace f2c {{ template<> struct poly_parent<::{sd.name}> "
             f"{{ using type = ::{sd.extends}; }}; }}")
-        emitted_any_poly = True
-    if emitted_any_poly:
+    if poly_lines:
+        lines.append(f"#ifndef {POLY_OPT_OUT_MACRO}")
+        lines.extend(poly_lines)
+        lines.append(f"#endif // {POLY_OPT_OUT_MACRO}")
         lines.append("")
 
 

@@ -697,12 +697,15 @@ def poly_type_is_fn_name() -> str:
     return "f2c::poly_type_is"
 
 
+POLY_OPT_OUT_MACRO = "F2C_NO_POLY"
+
 _POLY_RUNTIME_TOKENS = (
     "class_desc", "poly_array", "poly_type", "poly_alloc", "poly_dealloc",
     "poly_assign", "poly_assoc", "poly_move_alloc", "poly_bind_ptr_section", "poly_type_is",
     "poly_cast", "poly_scalar", "poly_copy", "poly_final", "f2c::poly",
     "same_type_as", "extends_type_of", "dynamic_type_token",
     "target_object", "make_class_desc", "elem_ptr_of", "elem_extent_of",
+    "elem_stride_of", "make_poly", "tag_of", "class_move_alloc",
 )
 _NAMELIST_RUNTIME_TOKENS = (
     "namelist", "Namelist", "f2c::nml", "read_namelist", "write_namelist",
@@ -725,7 +728,7 @@ def runtime_opt_out_macros(scan_text: str, has_ext_inc: bool) -> list[str]:
     """Return ``F2C_NO_*`` macro names safe to define before ``runtime/common.h``."""
     opt_outs: list[str] = []
     if not has_ext_inc and not any(tok in scan_text for tok in _POLY_RUNTIME_TOKENS):
-        opt_outs.append("F2C_NO_POLY")
+        opt_outs.append(POLY_OPT_OUT_MACRO)
     no_nml = not any(tok in scan_text for tok in _NAMELIST_RUNTIME_TOKENS)
     if no_nml:
         opt_outs.append("F2C_NO_NAMELIST")

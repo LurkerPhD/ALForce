@@ -19,9 +19,11 @@ def _run_cli(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
 
 
 def test_version_flag(tmp_path: Path) -> None:
+    import alforce
+
     res = _run_cli("--version", cwd=tmp_path)
     assert res.returncode == 0
-    assert "alforce 0.1.0" in res.stdout
+    assert f"alforce {alforce.__version__}" in res.stdout
 
 
 def test_status_default_work_dir(tmp_path: Path) -> None:

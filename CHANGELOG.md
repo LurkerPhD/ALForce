@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-07
+
+### Added
+- `alf2c` CLI console alias alongside `alforce`.
+- Copy-pasteable `g++` compile hints (with automatic `-DF2C_NO_BLAS` / `-fopenmp` detection) and `--emit-cmake` to generate standalone `CMakeLists.txt`.
+- `--copy-runtime` option and automatic copying of `runtime/*.h` into `<output-dir>/runtime/` when installed as a wheel.
+- Grouped `--help` option sections and PyPI Quick Start documentation in `README.md` / `README.zh-CN.md`.
+
+### Fixed
+- Input-fingerprint cache invalidation (`.f2c_fingerprint.json`) so edited sources, new inputs, changed flags, or deleted outputs re-transpile automatically without `--force`.
+
+## [0.1.0] - 2026-12-07
+
 ### Added
 - PEP 621 packaging metadata in `pyproject.toml` with `alforce` console entry point (`src.pipeline:cli_main`) and `--version` / `-V` CLI flag.
 - Bounded JSON + zlib serialization format (`F2CMOD_VERSION = 3`, 128 MiB decompression cap) for `.f2cmod` module artifacts, replacing `pickle`.

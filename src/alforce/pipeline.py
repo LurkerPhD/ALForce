@@ -10,16 +10,26 @@ import sys
 import os
 
 import argparse
+import glob
+import hashlib
 import inspect
+import json
 import subprocess
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from alforce import __version__
+from alforce.build_hint import (
+    analyze_generated_cpp,
+    collect_emitted_cpp_files,
+    format_compile_hint,
+    write_cmakelists,
+)
+from alforce.compile_commands import FORTRAN_EXTS
 from alforce.pipeline_utils import (
     check_step_done, get_completed_steps, get_next_step,
     load_config, scan_project, load_manifest,
     is_manifest, PipelineError, StepError, ConfigError,
-    clear_live_handoffs,
+    clear_live_handoffs, read_json,
 )
 
 
@@ -105,7 +115,8 @@ def run_step(step_name: str, script: str, work_dir: str,
              mod_out_dir: Optional[str] = None,
              preloaded_f2cmod_paths: Optional[List[str]] = None,
              session_has_program_override: Optional[bool] = None,
-             write_shared_headers: bool = True) -> Optional[dict]:
+             write_shared_headers: bool = True,
+             copy_runtime: bool = False) -> Optional[dict]:
     """Run a single pipeline step -- in-process when possible, subprocess otherwise."""
     step_fn = _import_step_function(step_name)
     if step_fn is not None:
@@ -170,6 +181,7 @@ def run_step(step_name: str, script: str, work_dir: str,
             kwargs["preloaded_f2cmod_paths"] = preloaded_f2cmod_paths
             kwargs["session_has_program_override"] = session_has_program_override
             kwargs["write_shared_headers"] = write_shared_headers
+            kwargs["copy_runtime"] = copy_runtime
             # Skip re-reading parse.json when run_parse produced it in-process.
             kwargs["parse_result"] = _IN_PROCESS_RESULTS.pop((work_dir, "parse"), None)
             kwargs["live_source_programs"] = _IN_PROCESS_MODELS.pop((work_dir, "parse"), None)
@@ -192,7 +204,8 @@ def run_step(step_name: str, script: str, work_dir: str,
                           compile_commands_tree_root,
                           compile_commands_corpus_root,
                           mod_dirs=mod_dirs,
-                          mod_out_dir=mod_out_dir)
+                          mod_out_dir=mod_out_dir,
+                          copy_runtime=copy_runtime)
 
     if not quiet:
         print(f"[RUN ] {step_name} — {os.path.basename(cmd[1])}")
@@ -225,6 +238,7 @@ def _build_step_cmd(step_name: str, script: str, work_dir: str,
                     compile_commands_corpus_root: Optional[str] = None,
                     mod_dirs: Optional[List[str]] = None,
                     mod_out_dir: Optional[str] = None,
+                    copy_runtime: bool = False,
                     ) -> List[str]:
     """Build the subprocess command for an external pipeline step.
 
@@ -273,6 +287,8 @@ def _build_step_cmd(step_name: str, script: str, work_dir: str,
             cmd.append("--inplace")
         if source_map:
             cmd.append("--source-map")
+        if copy_runtime:
+            cmd.append("--copy-runtime")
         for mdir in mod_dirs or []:
             cmd.extend(["--mod-dir", str(mdir)])
         if mod_out_dir:
@@ -324,90 +340,92 @@ def cmd_clean(work_dir: str, output_dir: str = ".f2c_output", quiet: bool = Fals
 def _build_arg_parser() -> argparse.ArgumentParser:
     """Build the ALForce command-line argument parser."""
     parser = argparse.ArgumentParser(
-        description="ALForce — Fortran to C++ Transpiler",
+        description="ALForce — Fortran to C++17 Transpiler",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  alforce src/                          # Convert all Fortran files in src/
-  alforce src/main.f                    # Convert a single file
+  alforce hello.f90 -o out              # Transpile a single file
+  alforce src/ -o out --emit-cmake      # Transpile a project and emit CMakeLists.txt
   alforce --config project.json         # Use JSON config
-  alforce --project /path/to/proj       # Scan project directory
-  alforce --project /path --manifest m.json  # With manifest
-  alforce --single path/to/a.f          # Single file (directory as project root)
-  alforce --to-step parse src/          # Only parse, don't transpile
-  alforce --from-step transpile         # Resume from transpilation
-  alforce --step parse src/             # Run only the parse step
+  alforce --compile-commands cc.json    # Use compile_commands.json
   alforce --status                      # Show pipeline status
-  alforce --clean                       # Clean intermediate files
+  alforce --clean                       # Clean intermediate and output files
         """
     )
 
-    parser.add_argument("paths", nargs="*", help="Input paths (files, dirs, globs, or JSON config)")
-    parser.add_argument("--config", "-c", default=None, help="JSON config file path")
-    parser.add_argument("--project", default=None, help="Scan project directory recursively")
-    parser.add_argument("--manifest", default=None, help="Manifest JSON file (with --project)")
-    parser.add_argument("--single", default=None, help="Single file: treat file's parent dir as project root")
-    parser.add_argument("--work-dir", "-w", default=None, help="Working directory for intermediates (default: <output-dir>/.f2c_work)")
-    parser.add_argument("--output-dir", "-o", default=".f2c_output", help="Output directory for generated C++")
-    parser.add_argument("--from-step", default=None, choices=[s[0] for s in STEPS],
-                       help="Start from this step")
-    parser.add_argument("--to-step", default=None, choices=[s[0] for s in STEPS],
-                       help="Stop after this step")
-    parser.add_argument("--step", default=None, choices=[s[0] for s in STEPS],
-                       help="Run only this single step")
-    parser.add_argument("--force", "-f", action="store_true", help="Force re-run all steps")
-    parser.add_argument("--dry-run", action="store_true", help="Show what would be done")
-    parser.add_argument("--status", action="store_true", help="Show pipeline status")
-    parser.add_argument("--clean", action="store_true", help="Clean intermediate files")
-    parser.add_argument("--version", "-V", action="version", version=f"alforce {__version__}")
-    parser.add_argument("--int8", action="store_true", help="Assume INTEGER is 8 bytes (Fortran -i8)")
-    parser.add_argument("--real8", action="store_true", help="Assume REAL is 8 bytes (Fortran -r8)")
-    parser.add_argument("--fc", default="gfortran", help="Fortran compiler name (gfortran, ifort, etc.)")
-    parser.add_argument("--fno-automatic", action="store_true",
-                        help="All local variables are implicitly SAVE'd (gfortran -fno-automatic / ifort -save)")
-    parser.add_argument("--finit-local-zero", action="store_true",
-                        help="Initialize local INTEGER/REAL/COMPLEX to zero (gfortran -finit-local-zero); default off, matching gfortran")
-    parser.add_argument("--inplace", action="store_true",
+    io_grp = parser.add_argument_group("Input & Output")
+    io_grp.add_argument("paths", nargs="*", help="Input paths (files, dirs, globs, or JSON config)")
+    io_grp.add_argument("--output-dir", "-o", default=".f2c_output",
+                        help="Output directory for generated C++ (default: .f2c_output)")
+    io_grp.add_argument("--work-dir", "-w", default=None,
+                        help="Working directory for intermediates (default: <output-dir>/.f2c_work)")
+    io_grp.add_argument("--config", "-c", default=None, help="JSON config file path")
+    io_grp.add_argument("--project", default=None, help="Scan project directory recursively")
+    io_grp.add_argument("--manifest", default=None, help="Manifest JSON file (with --project)")
+    io_grp.add_argument("--single", default=None, help="Single file: treat file's parent dir as project root")
+    io_grp.add_argument("--inplace", action="store_true",
                         help="Generate .cpp/.h next to original .f source files")
-    parser.add_argument("--include-dir", action="append", default=[],
-                        help="Additional directory to search for INCLUDE files (may be repeated)")
-    parser.add_argument("--compile-commands", default=None,
-                        help="compile_commands.json with per-file compiler flags")
-    parser.add_argument("--compile-commands-tree-root", default=None,
-                        help="What ${TREE} means in --compile-commands (the "
-                             "tree the protocol was captured from)")
-    parser.add_argument("--compile-commands-corpus-root", default=None,
-                        help="What ${CORPUS} means in --compile-commands (the "
-                             "corpus checkout the protocol sits beside)")
-    parser.add_argument("--tree-root", action="append", default=[],
-                        help="Root of a source tree (repeatable); each file "
-                             "keeps its path below the root containing it")
-    parser.add_argument("--mod-dir", action="append", default=[],
-                        help="Directory to search for .f2cmod files (repeatable); "
-                             "also receives emitted .f2cmod files unless --mod-out-dir is set")
-    parser.add_argument("--mod-out-dir", default=None,
-                        help="Explicit output directory for emitted .f2cmod files")
-    parser.add_argument("--batch-size", type=int, default=None,
-                        help="Transpile in bounded-memory batches of N files via .f2cmod "
-                             "(0 disables auto-batching; default: auto at >500 files)")
-    parser.add_argument("--batch-jobs", type=int, default=4,
-                        help="Max concurrent batch subprocesses in batched .f2cmod mode (default: 4)")
-    parser.add_argument("--stop-after", default=None,
-                        help="Transpile: run the pipeline up to and including this pass name, then stop")
-    parser.add_argument("--pass-filter", default=None,
-                        help="Transpile: only run passes whose name contains this substring")
-    parser.add_argument("--bisect-limit", type=int, default=None,
-                        help="Transpile: stop after this many executed passes (opt-bisect style)")
-    parser.add_argument("--debug-pipeline", action="store_true",
-                        help="Transpile: write a per-pass JSON snapshot (HIR/CppIR repr) into <output-dir>/pass_dumps/")
-    parser.add_argument("--dump-ir", action="store_true",
-                        help="Transpile: with --debug-pipeline, write the full "
-                             "HIR/CppIR tree JSON into each pass snapshot "
-                             "(diffable across builds)")
-    parser.add_argument("--source-map", action="store_true",
-                        help="Transpile: emit #line source-mapping directives in generated C++")
-    parser.add_argument("--quiet", "-q", action="store_true",
-                        help="Suppress all stdout output")
+    io_grp.add_argument("--copy-runtime", action="store_true",
+                        help="Copy runtime/*.h into <output-dir>/runtime instead of symlinking")
+    io_grp.add_argument("--emit-cmake", action="store_true",
+                        help="Generate <output-dir>/CMakeLists.txt alongside the emitted C++")
+
+    dialect_grp = parser.add_argument_group("Fortran Dialect & ABI")
+    dialect_grp.add_argument("--fc", default="gfortran", help="Fortran compiler name (gfortran, ifort, etc.)")
+    dialect_grp.add_argument("--int8", action="store_true", help="Assume INTEGER is 8 bytes (Fortran -i8)")
+    dialect_grp.add_argument("--real8", action="store_true", help="Assume REAL is 8 bytes (Fortran -r8)")
+    dialect_grp.add_argument("--fno-automatic", action="store_true",
+                             help="All local variables are implicitly SAVE'd (gfortran -fno-automatic / ifort -save)")
+    dialect_grp.add_argument("--finit-local-zero", action="store_true",
+                             help="Initialize local INTEGER/REAL/COMPLEX to zero (gfortran -finit-local-zero)")
+    dialect_grp.add_argument("--include-dir", action="append", default=[],
+                             help="Additional directory to search for INCLUDE files (may be repeated)")
+
+    proj_grp = parser.add_argument_group("Multi-file & Large Projects")
+    proj_grp.add_argument("--compile-commands", default=None,
+                          help="compile_commands.json with per-file compiler flags")
+    proj_grp.add_argument("--compile-commands-tree-root", default=None,
+                          help="What ${TREE} means in --compile-commands (the tree the protocol was captured from)")
+    proj_grp.add_argument("--compile-commands-corpus-root", default=None,
+                          help="What ${CORPUS} means in --compile-commands (the corpus checkout the protocol sits beside)")
+    proj_grp.add_argument("--tree-root", action="append", default=[],
+                          help="Root of a source tree (repeatable); each file keeps its path below the root containing it")
+    proj_grp.add_argument("--mod-dir", action="append", default=[],
+                          help="Directory to search for .f2cmod files (repeatable); also receives emitted .f2cmod")
+    proj_grp.add_argument("--mod-out-dir", default=None,
+                          help="Explicit output directory for emitted .f2cmod files")
+    proj_grp.add_argument("--batch-size", type=int, default=None,
+                          help="Transpile in bounded-memory batches of N files via .f2cmod (0 disables; auto at >500 files)")
+    proj_grp.add_argument("--batch-jobs", type=int, default=4,
+                          help="Max concurrent batch subprocesses in batched .f2cmod mode (default: 4)")
+
+    ctrl_grp = parser.add_argument_group("Pipeline Control")
+    ctrl_grp.add_argument("--force", "-f", action="store_true", help="Force re-run all steps")
+    ctrl_grp.add_argument("--dry-run", action="store_true", help="Show what would be done")
+    ctrl_grp.add_argument("--status", action="store_true", help="Show pipeline status")
+    ctrl_grp.add_argument("--clean", action="store_true", help="Clean intermediate files")
+    ctrl_grp.add_argument("--quiet", "-q", action="store_true", help="Suppress all stdout output")
+    ctrl_grp.add_argument("--version", "-V", action="version", version=f"alforce {__version__}")
+    ctrl_grp.add_argument("--from-step", default=None, choices=[s[0] for s in STEPS],
+                          help="Start from this step")
+    ctrl_grp.add_argument("--to-step", default=None, choices=[s[0] for s in STEPS],
+                          help="Stop after this step")
+    ctrl_grp.add_argument("--step", default=None, choices=[s[0] for s in STEPS],
+                          help="Run only this single step")
+
+    dbg_grp = parser.add_argument_group("Internal / Debugging")
+    dbg_grp.add_argument("--source-map", action="store_true",
+                         help="Transpile: emit #line source-mapping directives in generated C++")
+    dbg_grp.add_argument("--stop-after", default=None,
+                         help="Transpile: run the pipeline up to and including this pass name, then stop")
+    dbg_grp.add_argument("--pass-filter", default=None,
+                         help="Transpile: only run passes whose name contains this substring")
+    dbg_grp.add_argument("--bisect-limit", type=int, default=None,
+                         help="Transpile: stop after this many executed passes (opt-bisect style)")
+    dbg_grp.add_argument("--debug-pipeline", action="store_true",
+                         help="Transpile: write a per-pass JSON snapshot (HIR/CppIR repr) into <output-dir>/pass_dumps/")
+    dbg_grp.add_argument("--dump-ir", action="store_true",
+                         help="Transpile: with --debug-pipeline, write the full HIR/CppIR tree JSON into each pass snapshot")
     return parser
 
 
@@ -484,25 +502,137 @@ def _resolve_input_paths(args: argparse.Namespace
         paths, config = _load_json_config_paths(args, paths)
     return paths, config
 
+_FINGERPRINT_FILE = ".f2c_fingerprint.json"
+
+
+def _sha256_file(path: Path) -> str:
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def _expand_input_files(paths: List[str]) -> List[Path]:
+    """Expand file/dir/glob arguments into sorted unique Fortran source paths."""
+    found: Dict[Path, None] = {}
+    for raw in paths:
+        p = Path(raw)
+        if p.is_file():
+            found[p.resolve()] = None
+        elif p.is_dir():
+            for child in sorted(p.rglob("*")):
+                if child.is_file() and child.suffix in FORTRAN_EXTS:
+                    found[child.resolve()] = None
+        else:
+            for match in sorted(glob.glob(raw, recursive=True)):
+                mp = Path(match)
+                if mp.is_file() and mp.suffix in FORTRAN_EXTS:
+                    found[mp.resolve()] = None
+    return sorted(found.keys())
+
+
+def _compute_input_fingerprint(args: argparse.Namespace, paths: List[str]) -> str:
+    """Compute a deterministic JSON fingerprint of all inputs and flags."""
+    files_fp = [[str(p), _sha256_file(p)] for p in _expand_input_files(paths)]
+    extra_hashes: Dict[str, Optional[str]] = {}
+    for attr in ("compile_commands", "config"):
+        val = getattr(args, attr, None)
+        if val and os.path.isfile(val):
+            extra_hashes[attr] = _sha256_file(Path(val))
+        else:
+            extra_hashes[attr] = None
+
+    payload = {
+        "version": __version__,
+        "files": files_fp,
+        "extra_hashes": extra_hashes,
+        "flags": {
+            "fc": args.fc,
+            "int8": bool(args.int8),
+            "real8": bool(args.real8),
+            "fno_automatic": bool(args.fno_automatic),
+            "finit_local_zero": bool(args.finit_local_zero),
+            "inplace": bool(args.inplace),
+            "include_dir": list(args.include_dir or []),
+            "compile_commands": getattr(args, "compile_commands", None),
+            "compile_commands_tree_root": getattr(args, "compile_commands_tree_root", None),
+            "compile_commands_corpus_root": getattr(args, "compile_commands_corpus_root", None),
+            "tree_root": list(getattr(args, "tree_root", None) or []),
+            "mod_dir": list(getattr(args, "mod_dir", None) or []),
+            "mod_out_dir": getattr(args, "mod_out_dir", None),
+            "source_map": bool(args.source_map),
+            "stop_after": getattr(args, "stop_after", None),
+            "pass_filter": getattr(args, "pass_filter", None),
+            "bisect_limit": getattr(args, "bisect_limit", None),
+            "copy_runtime": bool(getattr(args, "copy_runtime", False)),
+        },
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
+def _cached_outputs_present(work_dir: str, output_dir: str, inplace: bool) -> bool:
+    """True when cached outputs on disk match generate.json expectations."""
+    if not inplace and not (Path(output_dir) / "runtime" / "common.h").is_file():
+        return False
+    gen_path = Path(work_dir) / "generate.json"
+    if not gen_path.is_file():
+        return True
+    try:
+        gen_data = read_json(work_dir, "generate.json")
+    except Exception:
+        return False
+    out_root = Path(output_dir)
+    if not inplace:
+        existing_names = {
+            p.name for p in out_root.rglob("*.cpp")
+            if ".f2c_work" not in p.parts and "runtime" not in p.parts
+        }
+        for entry in gen_data.get("files", []):
+            fname = entry.get("file", "")
+            if fname and fname not in existing_names:
+                return False
+        if gen_data.get("common_blocks") and not (out_root / "common_blocks.cpp").is_file():
+            return False
+    return True
+
+
 def _run_pipeline_steps(args: argparse.Namespace, paths: List[str],
                         start_idx: int, end_idx: int) -> None:
     """Run the pipeline steps from *start_idx* through *end_idx*."""
     will_parse_in_process = any(STEPS[j][0] == "parse" for j in range(start_idx, end_idx + 1))
+    copy_runtime = bool(getattr(args, "copy_runtime", False))
+    emit_cmake = bool(getattr(args, "emit_cmake", False))
+
+    fp_path = Path(args.work_dir) / _FINGERPRINT_FILE
+    track_fingerprint = (start_idx == 0 and not args.step and not args.from_step)
+    current_fp: Optional[str] = None
+    effective_force = bool(args.force)
+
+    if track_fingerprint:
+        current_fp = _compute_input_fingerprint(args, paths)
+        old_fp = fp_path.read_text(encoding="utf-8") if fp_path.is_file() else None
+        if (
+            effective_force
+            or old_fp != current_fp
+            or not _cached_outputs_present(args.work_dir, args.output_dir, args.inplace)
+        ):
+            effective_force = True
+            if fp_path.is_file():
+                fp_path.unlink()
+
     try:
         for i in range(start_idx, end_idx + 1):
             step_name, script = STEPS[i]
 
             # Check if step is already done (skip for incremental)
-            if check_step_done(step_name, args.work_dir) and not args.force and not args.step:
+            if check_step_done(step_name, args.work_dir) and not effective_force and not args.step:
                 if not args.quiet:
-                    print(f"[SKIP] {step_name} \u2014 already done (use --force to re-run)")
+                    print(f"[SKIP] {step_name} \u2014 inputs unchanged (use --force to re-run)")
                 continue
 
             run_step(step_name, script, args.work_dir,
                     paths=paths if step_name == "discover" else None,
                     config_path=args.config,
                     output_dir=args.output_dir,
-                    force=args.force,
+                    force=effective_force,
                     int8=args.int8,
                     real8=args.real8,
                     fno_automatic=args.fno_automatic,
@@ -526,13 +656,36 @@ def _run_pipeline_steps(args: argparse.Namespace, paths: List[str],
                     mod_out_dir=(
                         getattr(args, "mod_out_dir", None)
                         or ((getattr(args, "mod_dir", None) or [None])[0])
-                    ))
+                    ),
+                    copy_runtime=copy_runtime)
     finally:
         clear_live_handoffs(args.work_dir)
         _IN_PROCESS_RESULTS.pop((args.work_dir, "preproc"), None)
         _IN_PROCESS_RESULTS.pop((args.work_dir, "parse"), None)
         _IN_PROCESS_MODELS.pop((args.work_dir, "preproc"), None)
         _IN_PROCESS_MODELS.pop((args.work_dir, "parse"), None)
+
+    if track_fingerprint and current_fp is not None:
+        fp_path.write_text(current_fp, encoding="utf-8")
+
+    ran_transpile = any(
+        STEPS[j][0] in ("transpile", "package")
+        for j in range(start_idx, end_idx + 1)
+    )
+    if ran_transpile and not args.inplace:
+        cpp_files = collect_emitted_cpp_files(args.output_dir)
+        if cpp_files:
+            info = analyze_generated_cpp(cpp_files)
+            if emit_cmake:
+                write_cmakelists(args.output_dir, cpp_files, args.fc, info)
+            if not args.quiet:
+                hint = format_compile_hint(
+                    args.output_dir, cpp_files, args.fc, info,
+                    emitted_cmake=emit_cmake,
+                )
+                if hint:
+                    print()
+                    print(hint)
 
     if not args.quiet:
         print()

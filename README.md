@@ -2,6 +2,7 @@
 
 An ABI-level Fortran-to-C++17 transpiler providing bidirectional binary compatibility for incremental modernization of Fortran 77–2008 codebases.
 
+[![PyPI version](https://img.shields.io/pypi/v/alf2c.svg)](https://pypi.org/project/alf2c/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/LurkerPhD/ALForce/blob/master/LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/)
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-blue.svg)](https://isocpp.org/)
@@ -28,6 +29,31 @@ ALForce starts from a practical premise: **a risk-controlled, incremental approa
 - **Incremental migration with safe fallback**: Convert one file, module, or directory at a time. Unsupported units remain Fortran and participate seamlessly in mixed Fortran/C++ builds.
 - **Broad standard and legacy coverage**: Handles fixed-form F77 and free-form F90/F95/F2003/F2008 alongside real-world legacy extensions (argument count/type mismatches, `IMPLICIT` typing, `EQUIVALENCE`, multi-`ENTRY` procedures, Cray pointers).
 - **Verified on 8 real-world Fortran corpora**: 100% full-C++ conversion and reference-output parity across industrial CAE, linear algebra, scientific, and modern OOP Fortran projects.
+
+---
+
+## 🚀 Quick Start
+
+Install from PyPI (`alforce` and `alf2c` are equivalent CLI aliases):
+
+```bash
+pip install alf2c
+```
+
+Single file:
+
+```bash
+alforce hello.f90 -o out
+g++ -std=c++17 -O2 -fno-strict-aliasing -DF2C_ABI_GFORTRAN -I out out/hello.cpp -o out/a.out
+./out/a.out
+```
+
+Multi-file project with generated `CMakeLists.txt`:
+
+```bash
+alforce src/ -o out --emit-cmake
+cmake -S out -B out/build && cmake --build out/build
+```
 
 ---
 

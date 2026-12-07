@@ -2,7 +2,8 @@
 
 ABI 级 Fortran 到 C++17 转译器，提供双向二进制兼容能力，用于 Fortran 77–2008 工程代码的渐进式现代化迁移。
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![PyPI version](https://img.shields.io/pypi/v/alf2c.svg)](https://pypi.org/project/alf2c/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/LurkerPhD/ALForce/blob/master/LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/)
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-blue.svg)](https://isocpp.org/)
 [![Fortran](https://img.shields.io/badge/Fortran-F77%E2%80%93F2008-blue.svg)](https://fortran-lang.org/)
@@ -28,6 +29,31 @@ ABI 级 Fortran 到 C++17 转译器，提供双向二进制兼容能力，用于
 - **渐进式迁移与安全回退**：支持按单文件、模块或目录逐步替换。暂不支持的单元可保留 Fortran 原样，通过 `fallback` 机制无缝参与混合构建。
 - **广泛的标准与历史方言覆盖**：支持固定格式 F77 与自由格式 F90/F95/F2003/F2008，以及实参数量/类型不匹配、`IMPLICIT` 隐含类型、`EQUIVALENCE`、多入口 `ENTRY`、Cray 指针等工业常见写法。
 - **8 个真实 Fortran 语料全量验证**：在工业级 CAE、线性代数、科学计算与现代 OOP Fortran 项目上完成 100% 全量 C++ 转译与输出一致性验证。
+
+---
+
+## 🚀 快速开始
+
+从 PyPI 安装（`alforce` 与 `alf2c` 为等价命令别名）：
+
+```bash
+pip install alf2c
+```
+
+单文件转译与编译：
+
+```bash
+alforce hello.f90 -o out
+g++ -std=c++17 -O2 -fno-strict-aliasing -DF2C_ABI_GFORTRAN -I out out/hello.cpp -o out/a.out
+./out/a.out
+```
+
+多文件工程并自动生成 `CMakeLists.txt`：
+
+```bash
+alforce src/ -o out --emit-cmake
+cmake -S out -B out/build && cmake --build out/build
+```
 
 ---
 

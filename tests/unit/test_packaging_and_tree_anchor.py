@@ -25,6 +25,7 @@ def test_pyproject_uses_alforce_src_layout_and_bundles_runtime_headers():
     assert data["project"]["urls"]["Homepage"] == "https://github.com/LurkerPhD/ALForce"
     assert data["project"]["urls"]["Repository"] == "https://github.com/LurkerPhD/ALForce"
     assert data["project"]["scripts"]["alforce"] == "alforce.pipeline:cli_main"
+    assert data["project"]["scripts"]["alf2c"] == "alforce.pipeline:cli_main"
     find_cfg = data["tool"]["setuptools"]["packages"]["find"]
     assert find_cfg["where"] == ["src"]
     assert find_cfg["include"] == ["alforce*"]

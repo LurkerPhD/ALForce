@@ -22,17 +22,19 @@ from alforce.output_layout import assign_dirs
 from alforce.passes.infrastructure import PassContext
 
 
-def _bundle_runtime(output_dir: str) -> None:
+def _bundle_runtime(output_dir: str, copy_runtime: bool = False) -> None:
     """Make the generated output self-contained w.r.t. the runtime headers.
 
     Generated code starts with ``#include "runtime/common.h"`` and relies on
     the compiler seeing a ``runtime/`` directory on its include path.  The
     output directory is always on that path, so exposing ``src/runtime``
     under ``<output_dir>/runtime`` lets the generated ``.cpp``/``.h`` compile
-    regardless of any other ``-I`` flags the consumer supplies.  A symlink
-    keeps the bundle in sync with ``src/runtime``; on filesystems without
-    symlink support the runtime tree is copied instead (build artifacts such
-    as precompiled headers, depfiles and object files are omitted).
+    regardless of any other ``-I`` flags the consumer supplies.  Inside a
+    source checkout a symlink keeps the bundle in sync with ``src/runtime``;
+    inside an installed wheel (``site-packages``/``dist-packages``) or when
+    ``copy_runtime=True`` (or on filesystems without symlink support), only the
+    ``*.h`` headers are copied so ``<output_dir>`` is self-contained and
+    portable.
     """
     runtime_src = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "runtime")
@@ -42,19 +44,38 @@ def _bundle_runtime(output_dir: str) -> None:
             f"Runtime header directory not found: {runtime_src}",
             step="transpile",
         )
-    if os.path.islink(runtime_dst) or os.path.isdir(runtime_dst):
-        return
-    os.makedirs(output_dir, exist_ok=True)
-    try:
-        os.symlink(runtime_src, runtime_dst)
-    except OSError:
-        def _ignore_build_artifacts(_d: str, names: List[str]) -> List[str]:
-            return [n for n in names
-                    if n.endswith((".gch", ".d", ".o", ".a", ".md"))
-                    or n == "__pycache__"]
+    should_copy = copy_runtime or any(
+        part in ("site-packages", "dist-packages")
+        for part in Path(runtime_src).resolve().parts
+    )
+    if not should_copy:
+        if os.path.islink(runtime_dst) or os.path.isdir(runtime_dst):
+            return
+        os.makedirs(output_dir, exist_ok=True)
+        try:
+            os.symlink(runtime_src, runtime_dst)
+            return
+        except OSError:
+            pass
 
-        shutil.copytree(runtime_src, runtime_dst,
-                        ignore=_ignore_build_artifacts, symlinks=True)
+    if os.path.islink(runtime_dst):
+        os.unlink(runtime_dst)
+    os.makedirs(output_dir, exist_ok=True)
+
+    def _ignore_non_headers(_d: str, names: List[str]) -> List[str]:
+        return [
+            n for n in names
+            if n.endswith((".gch", ".d", ".o", ".a", ".md"))
+            or n == "__pycache__"
+        ]
+
+    shutil.copytree(
+        runtime_src,
+        runtime_dst,
+        ignore=_ignore_non_headers,
+        symlinks=False,
+        dirs_exist_ok=True,
+    )
 
 
 def _write_output_files(emitted: dict, inplace: bool, src_dir_map: dict,
@@ -254,7 +275,8 @@ def _collect_emitted_and_errors(ctx: PassContext, source_paths: List[str],
     return emitted, shared, errors
 
 
-def _init_run(work_dir: str, output_dir: str, inplace: bool) -> Dict[str, str]:
+def _init_run(work_dir: str, output_dir: str, inplace: bool,
+              copy_runtime: bool = False) -> Dict[str, str]:
     """Load manifest, build source-dir map, and prepare output directory."""
     manifest = read_json(work_dir, "manifest.json")
     src_dir_map = {}
@@ -263,7 +285,7 @@ def _init_run(work_dir: str, output_dir: str, inplace: bool) -> Dict[str, str]:
         src_dir_map[base] = os.path.dirname(e.get("path", ""))
     if not inplace:
         os.makedirs(output_dir, exist_ok=True)
-    _bundle_runtime(output_dir)
+    _bundle_runtime(output_dir, copy_runtime=copy_runtime)
     return src_dir_map
 
 
@@ -291,7 +313,8 @@ def run_transpile(work_dir: str, output_dir: str,
                  mod_out_dir: Optional[str] = None,
                  preloaded_f2cmod_paths: Optional[List[str]] = None,
                  session_has_program_override: Optional[bool] = None,
-                 write_shared_headers: bool = True) -> dict:
+                 write_shared_headers: bool = True,
+                 copy_runtime: bool = False) -> dict:
     global _RUN_TRANSPILE_LOG_SETUP
     if not _RUN_TRANSPILE_LOG_SETUP:
         setup_logging(work_dir, "step6_transpile")
@@ -318,7 +341,7 @@ def run_transpile(work_dir: str, output_dir: str,
                 "without --from-step",
                 step="transpile",
             )
-    src_dir_map = _init_run(work_dir, output_dir, inplace)
+    src_dir_map = _init_run(work_dir, output_dir, inplace, copy_runtime=copy_runtime)
 
     # Collect the parsed files' source paths (used by the pipeline and by
     # the emitted/error accounting below).
@@ -443,6 +466,8 @@ def main() -> None:
     p.add_argument("--finit-local-zero", action="store_true")
     p.add_argument("--source-map", action="store_true",
                    help="Emit #line source-mapping directives in generated C++")
+    p.add_argument("--copy-runtime", action="store_true",
+                   help="Copy runtime/*.h into <output-dir>/runtime instead of symlinking")
     p.add_argument("--fc", default="gfortran")
     p.add_argument("--tree-root", action="append", default=[],
                    help="Root of a source tree; each generated file keeps its "
@@ -461,7 +486,8 @@ def main() -> None:
         source_map=args.source_map,
         tree_roots=args.tree_root or None,
         mod_dirs=mod_dirs,
-        mod_out_dir=mod_out_dir)
+        mod_out_dir=mod_out_dir,
+        copy_runtime=args.copy_runtime)
 
 
 if __name__ == "__main__":

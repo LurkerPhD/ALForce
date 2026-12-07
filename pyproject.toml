@@ -34,6 +34,7 @@ Changelog = "https://github.com/LurkerPhD/ALForce/blob/master/CHANGELOG.md"
 
 [project.scripts]
 alforce = "alforce.pipeline:cli_main"
+alf2c = "alforce.pipeline:cli_main"
 
 [project.optional-dependencies]
 test = ["pytest>=9.0"]

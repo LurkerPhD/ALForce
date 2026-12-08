@@ -53,21 +53,28 @@ def _dispatchable_open(entries) -> todo_v2.Entry | None:
     # on a non-blacklisted config must still reach the agent.  (The
     # historical union-of-all-groups check wrongly skipped entries that
     # were blacklisted on one compiler while genuinely failing on another.)
+    bl = blacklist or {}
     bl_by_compiler = {
-        fc: set(group) for fc, group in (blacklist or {}).items()
+        fc: set(group) for fc, group in bl.items()
         if fc in ('gfortran', 'ifort')}
+    bl_i4 = set(bl.get('i4', ()))
+    bl_i8 = set(bl.get('i8', ()))
     for e in entries:
         if e.status == 'open' \
                 and e.fail_type != runner.FORTRAN_BUILD_FAIL \
                 and (e.kind not in todo_v2.MANAGED_KINDS
                      or (e.test or e.id) in known):
             test = e.test or e.id
-            # A config is unreachable when its compiler's blacklist group
-            # lists this test.  Skip only when EVERY remaining failing
-            # config is unreachable — otherwise the entry is fixable and
-            # must be dispatched (regressions included).
-            unreachable = [cfg for cfg in e.configs
-                           if test in bl_by_compiler.get(_compiler(cfg), set())]
+            # A config is unreachable when its compiler's or width's
+            # blacklist group lists this test.  Skip only when EVERY remaining
+            # failing config is unreachable — otherwise the entry is fixable
+            # and must be dispatched (regressions included).
+            unreachable = [
+                cfg for cfg in e.configs
+                if test in bl_by_compiler.get(_compiler(cfg), set())
+                or (cfg.startswith('i4_') and test in bl_i4)
+                or (cfg.startswith('i8_') and test in bl_i8)
+            ]
             if e.configs and len(unreachable) == len(e.configs):
                 continue
             return e

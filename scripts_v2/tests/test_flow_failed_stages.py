@@ -60,8 +60,16 @@ def test_macro_matrix_compile_failures_are_attributed():
         'beta': runner.FORTRAN_BUILD_FAIL}
 
 
-def test_nested_e2e_multi_matrix_compile_failures_are_attributed():
-    """e2e_multi object outputs include the per-stem CMake binary dir."""
+def test_nested_e2e_multi_compile_failures_are_attributed():
+    """Non-matrix and matrix e2e_multi object outputs include cmake/<t>/."""
+    assert _stages('FAILED: [code=1] '
+                   'cmake/alpha/CMakeFiles/'
+                   'f2c_alpha_cpp.dir/__/__/gen/alpha/consumer.cpp.o\n') == {
+        'alpha': runner.CPP_BUILD_FAIL}
+    assert _stages('FAILED: [code=1] '
+                   'cmake/beta/CMakeFiles/'
+                   'f2c_beta_gfortran.dir/provider.F90.o\n') == {
+        'beta': runner.FORTRAN_BUILD_FAIL}
     assert _stages('FAILED: [code=1] '
                    'cmake/alpha/CMakeFiles/'
                    'f2c_alpha_matrix_wide_cpp.dir/__/__/gen/alpha/consumer.cpp.o\n') == {

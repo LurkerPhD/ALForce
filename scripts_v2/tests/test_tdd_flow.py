@@ -12,11 +12,17 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from edd import agent as agent_mod  # noqa: E402
+from edd import lock as lock_mod  # noqa: E402
 from edd import report as report_mod  # noqa: E402
 from edd import todo_v2  # noqa: E402
 from edd import verify  # noqa: E402
 from edd.mod import ABORT, EXIT, NEXT, FlowCtx, run_flow  # noqa: E402
 from edd.modules import tdd_mods  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _isolate_build_lock(tmp_path, monkeypatch):
+    monkeypatch.setattr(lock_mod, '_lock_path', lambda: tmp_path / '.test_build.lock')
 
 
 @pytest.fixture

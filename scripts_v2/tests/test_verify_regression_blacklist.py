@@ -11,7 +11,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import pytest  # noqa: E402
+from edd import lock as lock_mod  # noqa: E402
 from edd import runner, todo_v2, verify  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _isolate_build_lock(tmp_path, monkeypatch):
+    monkeypatch.setattr(lock_mod, '_lock_path', lambda: tmp_path / '.test_build.lock')
 
 
 def _mk(statuses):
@@ -82,3 +89,40 @@ def test_fortran_build_fail_not_blacklisted_still_fails(monkeypatch):
     """A genuine FORTRAN_BUILD_FAIL (not blacklisted) still fails."""
     results = _mk({('gfortran', False): runner.FORTRAN_BUILD_FAIL})
     assert _run(monkeypatch, results, {}) is False
+
+
+def test_i4_i8_blacklist_filtered_in_verify_regression(monkeypatch):
+    """i8-only blacklisted tests are skipped on i8 configs, not i4."""
+    results = _mk({('gfortran', True): runner.SKIP,
+                   ('ifort', True): runner.SKIP})
+    bl = {'gfortran': set(), 'ifort': set(), 'i4': set(), 'i8': {'gap_demo'}}
+    assert _run(monkeypatch, results, bl) is True
+
+    results_i4_fail = _mk({('gfortran', True): runner.SKIP,
+                           ('ifort', True): runner.SKIP,
+                           ('gfortran', False): runner.DIFF})
+    assert _run(monkeypatch, results_i4_fail, bl) is False
+
+
+def test_sync_todo_v2_only_skips_common_blacklist(tmp_path, monkeypatch):
+    """Partial runs must not skip compiler-specific blacklisted entries."""
+    todo_path = tmp_path / 'todo_v2.yml'
+    todo_v2.write(todo_path, [
+        todo_v2.Entry(id='gap_ifort_only', status='open', kind='e2e_single',
+                      fail_type='DIFF', configs=['i4_gfortran']),
+    ])
+    monkeypatch.setattr(runner, 'discover_tests', lambda: ['gap_ifort_only', 'other'])
+    monkeypatch.setattr(runner, 'classify_test', lambda _: 'e2e_single')
+    monkeypatch.setattr(runner, 'load_blacklist', lambda: {
+        'common': set(),
+        'ifort': {'gap_ifort_only'},
+        'gfortran': set(),
+        'i4': set(),
+        'i8': set(),
+    })
+    verify.sync_todo_v2_incremental(
+        [runner.RunResult('other', 'gfortran', False, runner.PASS)],
+        todo_path=todo_path,
+    )
+    entries = {e.id: e for e in todo_v2.parse(todo_path)}
+    assert entries['gap_ifort_only'].status == 'open'

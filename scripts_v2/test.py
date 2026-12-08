@@ -269,6 +269,13 @@ def _cmd_run_locked(args) -> int:
         return 1
     _mark('validate todo_v2.yml')
     tests = (args.names if affected_mode else (args.names or suite_names))
+    if not affected_mode and args.names and not args.filter:
+        known_set = set(runner.discover_tests())
+        missing = [n for n in args.names if n not in known_set]
+        if missing:
+            log.action(f"Unknown test(s): {', '.join(missing)}",
+                       action=Action.ERROR)
+            return 1
     if args.names and suite_names:
         tests = [name for name in args.names if name in set(suite_names)]
     if args.filter:

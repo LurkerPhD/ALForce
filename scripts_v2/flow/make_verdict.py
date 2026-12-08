@@ -17,9 +17,23 @@ import sys
 out = pathlib.Path(sys.argv[1])
 timeout = float(sys.argv[2])
 cmd = sys.argv[sys.argv.index('--') + 1:]
+log_path = out.with_name('verdict.log')
 try:
-    r = subprocess.run(cmd, capture_output=True, timeout=timeout)
-    verdict = 'PASS' if r.returncode == 0 else 'FAIL'
-except subprocess.TimeoutExpired:
+    r = subprocess.run(cmd, capture_output=True, text=True,
+                       errors='replace', timeout=timeout)
+    if r.returncode == 0:
+        verdict = 'PASS'
+        if log_path.exists():
+            log_path.unlink(missing_ok=True)
+    else:
+        verdict = 'FAIL'
+        combined = (r.stdout or '') + (r.stderr or '')
+        log_path.write_text(combined[-8192:], encoding='utf-8')
+except subprocess.TimeoutExpired as exc:
     verdict = 'TIMEOUT'
+    out_b = exc.stdout or b''
+    err_b = exc.stderr or b''
+    out_s = out_b.decode('utf-8', 'replace') if isinstance(out_b, bytes) else out_b
+    err_s = err_b.decode('utf-8', 'replace') if isinstance(err_b, bytes) else err_b
+    log_path.write_text((out_s + err_s)[-8192:], encoding='utf-8')
 out.write_text(verdict)

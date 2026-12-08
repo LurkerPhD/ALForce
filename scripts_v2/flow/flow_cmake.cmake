@@ -344,7 +344,9 @@ function(flow_add_e2e NAME FORT_SRCS CPP_SRCS)
                         --name "${NAME}" --src "${s}"
                         --build-dir "${CMAKE_BINARY_DIR}" --fc "${FC_SHORT}"
                         ${INT8_ARGS}
-                DEPENDS ${CONVERT_OUT} "${s}" COMMENT "[check] ${NAME}")
+                DEPENDS ${CONVERT_OUT} "${s}"
+                        "${PROJ}/scripts_v2/util/f2c_check.py"
+                COMMENT "[check] ${NAME}")
             add_custom_target(f2c_${NAME}_verdict ALL DEPENDS ${G}/verdict.txt)
             add_test(NAME "${NAME}"
                      COMMAND ${Python3_EXECUTABLE} ${HELPERS}/assert_verdict.py
@@ -629,7 +631,9 @@ function(flow_add_codegen_check NAME SRC)
                 --name "${NAME}" --src "${SRC}"
                 --build-dir "${CMAKE_BINARY_DIR}" --fc "${FC_SHORT}"
                 ${INT8_ARGS}
-        DEPENDS ${CONVERT_OUT} "${SRC}" COMMENT "[check] ${NAME}")
+        DEPENDS ${CONVERT_OUT} "${SRC}"
+                "${PROJ}/scripts_v2/util/f2c_check.py"
+        COMMENT "[check] ${NAME}")
     add_custom_target(f2c_${NAME}_verdict ALL DEPENDS ${G}/verdict.txt)
     add_test(NAME "${NAME}"
              COMMAND ${Python3_EXECUTABLE} ${HELPERS}/assert_verdict.py
@@ -729,7 +733,8 @@ function(flow_add_gen NAME GEN_SCRIPT)
                 --ref-exe "$<TARGET_FILE:f2c_${NAME}_${FC_COMPILER}>"
                 --cpp-exe "$<TARGET_FILE:f2c_${NAME}_cpp>"
                 --fc "${FC_SHORT}"
-        DEPENDS f2c_${NAME}_${FC_COMPILER} f2c_${NAME}_cpp COMMENT "[check] ${NAME}")
+        DEPENDS f2c_${NAME}_${FC_COMPILER} f2c_${NAME}_cpp "${_dir}/check.py"
+        COMMENT "[check] ${NAME}")
     add_custom_target(f2c_${NAME}_verdict ALL DEPENDS ${G}/verdict.txt)
     add_test(NAME "${NAME}"
              COMMAND ${Python3_EXECUTABLE} ${HELPERS}/assert_verdict.py
@@ -888,6 +893,9 @@ function(_flow_wrap_tests)
     get_property(_subdirs DIRECTORY PROPERTY SUBDIRECTORIES)
     foreach(_sd ${_subdirs})
         get_property(_st DIRECTORY "${_sd}" PROPERTY TESTS)
+        foreach(_t ${_st})
+            set("_flow_sd_${_t}" "${_sd}")
+        endforeach()
         list(APPEND _all_tests ${_st})
     endforeach()
     if(_all_tests)
@@ -907,15 +915,32 @@ function(_flow_wrap_tests)
             continue()
         endif()
         set(_g "${GEN}/${_t}")
-        set(_deps "")
-        if(TARGET f2c_${_t}_cpp)
-            list(APPEND _deps f2c_${_t}_cpp)
-        endif()
-        if(TARGET f2c_${_t}_${FC_COMPILER})
-            list(APPEND _deps f2c_${_t}_${FC_COMPILER})
-        endif()
-        if(TARGET f2c_${_t}_convert)
-            list(APPEND _deps f2c_${_t}_convert)
+        set(_deps ${PIPELINE_DEPS} ${F2C_RUNTIME_HDRS})
+        foreach(_cand "${_t}")
+            if(TARGET f2c_${_cand}_cpp)
+                list(APPEND _deps f2c_${_cand}_cpp)
+            endif()
+            if(TARGET f2c_${_cand}_${FC_COMPILER})
+                list(APPEND _deps f2c_${_cand}_${FC_COMPILER})
+            endif()
+            if(TARGET f2c_${_cand}_convert)
+                list(APPEND _deps f2c_${_cand}_convert)
+            endif()
+        endforeach()
+        set(_sd_name "")
+        if(DEFINED "_flow_sd_${_t}")
+            get_filename_component(_sd_name "${_flow_sd_${_t}}" NAME)
+            if(_sd_name AND NOT "${_sd_name}" STREQUAL "${_t}")
+                if(TARGET f2c_${_sd_name}_cpp)
+                    list(APPEND _deps f2c_${_sd_name}_cpp)
+                endif()
+                if(TARGET f2c_${_sd_name}_${FC_COMPILER})
+                    list(APPEND _deps f2c_${_sd_name}_${FC_COMPILER})
+                endif()
+                if(TARGET f2c_${_sd_name}_convert)
+                    list(APPEND _deps f2c_${_sd_name}_convert)
+                endif()
+            endif()
         endif()
         # WHAT THE VERDICT READS must be a dependency, or the verdict is a
         # cache of an answer about a file that has since changed -- a stale
@@ -926,16 +951,37 @@ function(_flow_wrap_tests)
         # list above cannot see.  Globbing the test's own source directory
         # covers all of them without naming each one, so a fixture added
         # later is picked up instead of silently ignored.
-        set(_t_dir "${TESTS}/e2e_multi/${_t}")
-        if(IS_DIRECTORY "${_t_dir}")
-            file(GLOB_RECURSE _t_files CONFIGURE_DEPENDS "${_t_dir}/*")
-            list(APPEND _deps ${_t_files})
+        foreach(_dir_name "${_t}" "${_sd_name}")
+            if(NOT _dir_name)
+                continue()
+            endif()
+            set(_t_dir "${TESTS}/e2e_multi/${_dir_name}")
+            if(IS_DIRECTORY "${_t_dir}")
+                file(GLOB_RECURSE _t_files CONFIGURE_DEPENDS "${_t_dir}/*")
+                foreach(_tf ${_t_files})
+                    if(NOT _tf MATCHES "(/|^)(__pycache__|\\.pytest_cache)(/|$)|\\.pyc$")
+                        list(APPEND _deps "${_tf}")
+                    endif()
+                endforeach()
+            endif()
+        endforeach()
+        if(_deps)
+            list(REMOVE_DUPLICATES _deps)
+        endif()
+        set(_t_timeout "")
+        if(DEFINED "_flow_sd_${_t}")
+            get_property(_t_timeout TEST "${_t}" DIRECTORY "${_flow_sd_${_t}}" PROPERTY TIMEOUT)
+        else()
+            get_test_property("${_t}" TIMEOUT _t_timeout)
+        endif()
+        if(NOT _t_timeout OR _t_timeout STREQUAL "NOTFOUND")
+            set(_t_timeout 120)
         endif()
         add_custom_command(
             OUTPUT "${_g}/verdict.txt"
             COMMAND ${CMAKE_COMMAND} -E make_directory "${_g}"
             COMMAND ${Python3_EXECUTABLE} ${HELPERS}/make_verdict.py
-                    "${_g}/verdict.txt" 120 --
+                    "${_g}/verdict.txt" ${_t_timeout} --
                     ${CMAKE_CTEST_COMMAND} --test-dir "${CMAKE_BINARY_DIR}"
                     -R "^${_t}$" --output-on-failure
             DEPENDS ${_deps} COMMENT "[diff] ${_t}")

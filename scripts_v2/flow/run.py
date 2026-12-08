@@ -111,6 +111,9 @@ def _cmake_fingerprint(cfg_args: list[str], tests_root: Path) -> str:
     # Per-e2e macro matrices change the generated target graph without
     # changing a Fortran source or CMake list; they are configure inputs too.
     files += list(tests_root.rglob('*.branch'))
+    e2e_gen_dir = tests_root / 'e2e_gen'
+    if e2e_gen_dir.is_dir():
+        files += list(e2e_gen_dir.rglob('*.py'))
     for f in sorted(set(files)):
         try:
             st = f.stat()
@@ -196,7 +199,9 @@ def _failed_stages(ninja_out: str, tests: list[str], fc: str) -> dict[str, str]:
                 # e2e_multi directory builds its own and calls it f2c_<t>_cpp.
                 elif out in (f'gen/{t}/{t}_cpp', f'gen/{t}/f2c_{t}_cpp') \
                         or out.startswith(f'CMakeFiles/{t}_cpp.dir/') \
-                        or out.startswith(f'CMakeFiles/f2c_{t}_cpp.dir/') \
+                        or re.match(
+                            rf'(?:.*/)?CMakeFiles/f2c_{re.escape(t)}_cpp\.dir/',
+                            out) \
                         or re.match(
                             rf'(?:.*/)?CMakeFiles/'
                             rf'f2c_{re.escape(t)}_matrix_.+_cpp\.dir/',
@@ -207,7 +212,10 @@ def _failed_stages(ninja_out: str, tests: list[str], fc: str) -> dict[str, str]:
                     fail.setdefault(t, runner.CPP_BUILD_FAIL)
                 elif out in (f'gen/{t}/{t}_ref', f'gen/{t}/f2c_{t}_{fc}') \
                         or out.startswith(f'CMakeFiles/{t}_ref.dir/') \
-                        or out.startswith(f'CMakeFiles/f2c_{t}_{fc}.dir/') \
+                        or re.match(
+                            rf'(?:.*/)?CMakeFiles/'
+                            rf'f2c_{re.escape(t)}_{re.escape(fc)}\.dir/',
+                            out) \
                         or re.match(
                             rf'(?:.*/)?CMakeFiles/'
                             rf'f2c_{re.escape(t)}_matrix_.+_ref\.dir/',
@@ -218,6 +226,40 @@ def _failed_stages(ninja_out: str, tests: list[str], fc: str) -> dict[str, str]:
                     fail.setdefault(t, runner.FORTRAN_BUILD_FAIL)
     return fail
 
+
+
+def _test_elapsed_from_ninja_log(bd: Path) -> dict[str, float]:
+    """Sum per-test edge durations (seconds) from ``.ninja_log``."""
+    nlog = bd / '.ninja_log'
+    if not nlog.is_file():
+        return {}
+    spans: dict[str, set[tuple[int, int]]] = {}
+    try:
+        text = nlog.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return {}
+    for line in text.splitlines():
+        if not line or line.startswith('#'):
+            continue
+        parts = line.split('\t', 4)
+        if len(parts) < 4:
+            continue
+        out = parts[3]
+        idx = out.find('gen/')
+        if idx < 0:
+            continue
+        rest = out[idx + 4:]
+        t = rest.split('/', 1)[0]
+        if not t:
+            continue
+        try:
+            s_ms = int(parts[0])
+            e_ms = int(parts[1])
+        except ValueError:
+            continue
+        if e_ms >= s_ms:
+            spans.setdefault(t, set()).add((s_ms, e_ms))
+    return {t: sum(e - s for s, e in se) / 1000.0 for t, se in spans.items()}
 
 
 def _verdicts(bd: Path, tests: list[str]) -> dict[str, str]:
@@ -483,6 +525,7 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
     verdicts = _verdicts(bd, tests)
     residue = [t for t in tests if t not in failed and t not in verdicts]
     ctest_st = _ctest_names(bd, residue, env=env)
+    elapsed_by_test = _test_elapsed_from_ninja_log(bd)
 
     results: list[runner.RunResult] = []
     for t in tests:
@@ -515,7 +558,8 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
         else:
             # Registered and built, but neither the build nor ctest spoke.
             st, detail = runner.BUILD_FAIL, 'no verdict'
-        results.append(runner.RunResult(t, fc, int8, st, detail=detail))
+        results.append(runner.RunResult(
+            t, fc, int8, st, elapsed=elapsed_by_test.get(t, 0.0), detail=detail))
     if on_result:
         for r in results:
             on_result(r)

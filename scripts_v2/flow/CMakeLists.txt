@@ -15,7 +15,8 @@ include(${CMAKE_CURRENT_LIST_DIR}/flow_cmake.cmake)
 # e2e_single
 file(GLOB SINGLE CONFIGURE_DEPENDS
      ${TESTS}/e2e_single/*.f ${TESTS}/e2e_single/*.f90
-     ${TESTS}/e2e_single/*.F ${TESTS}/e2e_single/*.F90)
+     ${TESTS}/e2e_single/*.F ${TESTS}/e2e_single/*.F90
+     ${TESTS}/e2e_single/*.for ${TESTS}/e2e_single/*.f77)
 foreach(s ${SINGLE})
     get_filename_component(n "${s}" NAME_WE)
     flow_wanted(${n} W)
@@ -26,7 +27,9 @@ endforeach()
 
 # codegen_check
 file(GLOB CHECKS CONFIGURE_DEPENDS
-     ${TESTS}/codegen_check/*.f ${TESTS}/codegen_check/*.f90)
+     ${TESTS}/codegen_check/*.f ${TESTS}/codegen_check/*.f90
+     ${TESTS}/codegen_check/*.F ${TESTS}/codegen_check/*.F90
+     ${TESTS}/codegen_check/*.for ${TESTS}/codegen_check/*.f77)
 foreach(s ${CHECKS})
     get_filename_component(n "${s}" NAME_WE)
     flow_wanted(${n} W)
@@ -93,7 +96,9 @@ foreach(d ${MULTI_CHECKS})
         # edge never touches its ``.done`` stamp.  Measured: verdict 14:57
         # still FAIL while the generated slassq.cpp already carried the
         # asserted spelling, and deleting the verdict made it PASS.
-        DEPENDS ${CONVERT_OUT} ${_srcs} COMMENT "[check] ${n}")
+        DEPENDS ${CONVERT_OUT} ${_srcs}
+                "${PROJ}/scripts_v2/util/f2c_check.py"
+        COMMENT "[check] ${n}")
     add_custom_target(f2c_${n}_verdict ALL DEPENDS ${G}/verdict.txt)
     add_test(NAME "${n}"
              COMMAND ${Python3_EXECUTABLE} ${HELPERS}/assert_verdict.py

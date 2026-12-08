@@ -186,9 +186,13 @@ def verify_regression(entry, jobs: int | None = None) -> bool:
     blacklist = runner.load_blacklist() or {}
     bl_gfortran = blacklist.get('gfortran', set())
     bl_ifort = blacklist.get('ifort', set())
+    bl_i4 = blacklist.get('i4', set())
+    bl_i8 = blacklist.get('i8', set())
     relevant = [r for r in results
                 if not (r.fc == 'gfortran' and test in bl_gfortran)
-                and not (r.fc == 'ifort' and test in bl_ifort)]
+                and not (r.fc == 'ifort' and test in bl_ifort)
+                and not (not r.int8 and test in bl_i4)
+                and not (r.int8 and test in bl_i8)]
     ok = all(r.status == runner.PASS for r in relevant)
     log.raw(f"    {count.test_summary(results)}")
     if ok:
@@ -239,8 +243,8 @@ def sync_todo_v2_from_results(results, todo_path: Path | None = None) -> None:
     # Only the common group marks a test unfixable on EVERY config — a
     # test blacklisted on one compiler but genuinely failing on another is
     # judged by its real results, never wholesale-skipped.
-    bl_all = set().union(*runner.load_blacklist().values())
-    entries = todo_v2.sync_with_results(entries, results, known, bl_all)
+    bl_common = (runner.load_blacklist() or {}).get('common', set())
+    entries = todo_v2.sync_with_results(entries, results, known, bl_common)
     todo_v2.write(todo_path, entries)
     n_open = sum(1 for e in entries if e.status == 'open')
     log.action(f"todo_v2.yml synced — {n_open} open entries",
@@ -265,8 +269,8 @@ def sync_todo_v2_incremental(results, todo_path: Path | None = None) -> None:
                    action=Action.WARN)
         return
     known = {t: runner.classify_test(t) for t in runner.discover_tests()}
-    bl_all = set().union(*runner.load_blacklist().values())
-    entries = todo_v2.apply_incremental_results(entries, results, known, bl_all)
+    bl_common = (runner.load_blacklist() or {}).get('common', set())
+    entries = todo_v2.apply_incremental_results(entries, results, known, bl_common)
     todo_v2.write(todo_path, entries)
     n_open = sum(1 for e in entries if e.status == 'open')
     log.action(f"todo_v2.yml incremental sync — {n_open} open entries",

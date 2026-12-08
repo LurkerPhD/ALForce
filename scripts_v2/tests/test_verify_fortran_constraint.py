@@ -11,8 +11,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import pytest  # noqa: E402
+from edd import lock as lock_mod  # noqa: E402
 from edd import verify  # noqa: E402
 from edd import runner  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _isolate_build_lock(tmp_path, monkeypatch):
+    monkeypatch.setattr(lock_mod, '_lock_path', lambda: tmp_path / '.test_build.lock')
 
 
 def _mk(status):

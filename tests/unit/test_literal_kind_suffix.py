@@ -63,7 +63,7 @@ def test_param_literal_renderer_strips_kind_suffix(value, expected):
     ("1.5", 4, "1.5f"),
     ("1.5", 8, "1.5"),
     ("1.5E0", 8, "1.5E0"),
-    ("1.5", 16, "1.5"),
+    ("1.5", 16, "1.5L"),
     ("1.5", None, "1.5f"),
     ("1.5E0", None, "1.5E0f"),
 ])

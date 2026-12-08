@@ -16,8 +16,13 @@ import shutil
 
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJ_ROOT = os.path.normpath(os.path.join(TEST_DIR, "..", "..", ".."))
-RUNTIME_DIR = os.path.join(PROJ_ROOT, "src", "alforce")
-PIPE_ENV = {**os.environ, "PYTHONPATH": PROJ_ROOT}
+SRC_DIR = os.path.join(PROJ_ROOT, "src")
+RUNTIME_DIR = os.path.join(SRC_DIR, "alforce")
+_EXISTING_PP = os.environ.get("PYTHONPATH", "")
+PIPE_ENV = {
+    **os.environ,
+    "PYTHONPATH": f"{SRC_DIR}{os.pathsep}{_EXISTING_PP}" if _EXISTING_PP else SRC_DIR,
+}
 
 SOURCES = [
     os.path.join(TEST_DIR, "good.f"),

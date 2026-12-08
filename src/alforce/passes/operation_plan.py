@@ -344,10 +344,30 @@ def _plan_calls(state: OperationPlanState) -> None:
                     procedure = proc_plans_by_eid.get(entry_proc_by_name[resolved_callee])
                 elif target_unit is not None:
                     procedure = builder.procedure_plan_for_scope(target_unit.unit_scope)
+                gen_covered_g = arena.false()
                 if procedure is not None:
-                    proc_candidates.append((call.guard, procedure))
-                if iface_proc is not None:
-                    iface_candidates.append((call.guard, iface_proc))
+                    pg_gen = arena.and_(call.guard, procedure.guard)
+                    if arena.satisfiable(pg_gen) is not Proof.NO:
+                        proc_candidates.append((pg_gen, procedure))
+                        gen_covered_g = arena.or_(gen_covered_g, pg_gen)
+                rem_gen_g = arena.and_(call.guard, arena.not_(gen_covered_g))
+                if arena.satisfiable(rem_gen_g) is not Proof.NO:
+                    gen_iface_hits = builder.find_interface_procs_with_guards(
+                        call.scope_id, resolved_callee, rem_gen_g
+                    )
+                    for ig_h, ip_h in gen_iface_hits:
+                        iface_candidates.append((ig_h, ip_h))
+                        rem_gen_g = arena.and_(rem_gen_g, arena.not_(ig_h))
+                    if iface_proc is not None and arena.satisfiable(rem_gen_g) is not Proof.NO:
+                        ig_gen = arena.and_(rem_gen_g, iface_proc.guard)
+                        if arena.satisfiable(ig_gen) is not Proof.NO:
+                            iface_candidates.append((ig_gen, iface_proc))
+                if not proc_candidates:
+                    procedure = None
+                if iface_candidates:
+                    iface_proc = iface_candidates[0][1]
+                elif iface_proc is not None and iface_proc.is_module_procedure:
+                    iface_proc = None
             else:
                 low_callee_op = call.callee_name.lower()
                 seen_proc_pids: set[PlanID] = set()
@@ -355,7 +375,7 @@ def _plan_calls(state: OperationPlanState) -> None:
 
                 def _add_proc_cand(cg: GuardID, cp: ProcedurePlan) -> None:
                     nonlocal proc_covered_g
-                    ig = arena.and_(call.guard, cg, cp.guard)
+                    ig = arena.and_(call.guard, arena.not_(proc_covered_g), cg, cp.guard)
                     if cp.plan_id in seen_proc_pids or arena.satisfiable(ig) is Proof.NO:
                         return
                     seen_proc_pids.add(cp.plan_id)
@@ -663,7 +683,16 @@ def _plan_calls(state: OperationPlanState) -> None:
                 else [(call.guard, None, iface_proc)]
             )
             for formal_guard, formal, alt_iface in alternatives:
-                cur_iface = alt_iface if formal is None else iface_proc
+                cur_iface = (
+                    alt_iface
+                    if formal is None
+                    else (
+                        iface_proc
+                        if iface_proc is not None
+                        and arena.satisfiable(arena.and_(formal_guard, iface_proc.guard)) is not Proof.NO
+                        else None
+                    )
+                )
                 iface_dname = (
                     cur_iface.param_names[position]
                     if cur_iface is not None and position < len(cur_iface.param_names)

@@ -320,17 +320,37 @@ def _solve_call_expr(
             if gen_match is not None:
                 _sp_name, target, iface_proc = gen_match
                 matched_entry = entry_by_name[_sp_name][1] if _sp_name in entry_by_name else None
+                gen_covered_g = arena.false()
                 if target is not None:
-                    target_candidates.append((guard, target))
-                if iface_proc is not None:
-                    iface_candidates.append((guard, iface_proc))
+                    tg_gen = arena.and_(guard, builder.node_guard(target.unit_node_id))
+                    if arena.satisfiable(tg_gen) is not Proof.NO:
+                        target_candidates.append((tg_gen, target))
+                        gen_covered_g = arena.or_(gen_covered_g, tg_gen)
+                rem_gen_g = arena.and_(guard, arena.not_(gen_covered_g))
+                if arena.satisfiable(rem_gen_g) is not Proof.NO:
+                    gen_iface_hits = builder.find_interface_procs_with_guards(
+                        scope_id, _sp_name, rem_gen_g
+                    )
+                    for ig_h, ip_h in gen_iface_hits:
+                        iface_candidates.append((ig_h, ip_h))
+                        rem_gen_g = arena.and_(rem_gen_g, arena.not_(ig_h))
+                    if iface_proc is not None and arena.satisfiable(rem_gen_g) is not Proof.NO:
+                        ig_gen = arena.and_(rem_gen_g, iface_proc.guard)
+                        if arena.satisfiable(ig_gen) is not Proof.NO:
+                            iface_candidates.append((ig_gen, iface_proc))
+                if not target_candidates:
+                    target = None
+                if iface_candidates:
+                    iface_proc = iface_candidates[0][1]
+                elif iface_proc is not None and iface_proc.is_module_procedure:
+                    iface_proc = None
             else:
                 seen_target_scopes: set[ScopeID] = set()
                 covered_by_targets = arena.false()
 
                 def _add_target_cand(cg: GuardID, cu: Any) -> None:
                     nonlocal covered_by_targets
-                    ug = arena.and_(guard, cg, builder.node_guard(cu.unit_node_id))
+                    ug = arena.and_(guard, arena.not_(covered_by_targets), cg, builder.node_guard(cu.unit_node_id))
                     if cu.unit_scope in seen_target_scopes or arena.satisfiable(ug) is Proof.NO:
                         return
                     seen_target_scopes.add(cu.unit_scope)

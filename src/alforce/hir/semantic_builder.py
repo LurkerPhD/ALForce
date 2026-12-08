@@ -3138,21 +3138,24 @@ class SemanticBuilder:
         visited: set[ScopeID] = set()
         while walk is not None and walk not in visited and arena.satisfiable(g_rem) is not Proof.NO:
             visited.add(walk)
-            g_local_cov = arena.false()
             for rec in self._interfaces.get(walk, ()):
                 for ent in rec.entries:
                     if ent.proc_name == low and (include_module_procedures or not ent.is_module_procedure):
                         g_hit = arena.and_(g_rem, ent.guard)
                         if arena.satisfiable(g_hit) is not Proof.NO:
                             out.append((g_hit, ent))
-                            g_local_cov = arena.or_(g_local_cov, ent.guard)
+                            g_rem = arena.and_(g_rem, arena.not_(g_hit))
+                            if arena.satisfiable(g_rem) is Proof.NO:
+                                return tuple(out)
             for rec, g_use in self._generic_use_map.get(walk, {}).get("*", ()):
                 for ent in rec.entries:
                     if ent.proc_name == low and (include_module_procedures or not ent.is_module_procedure):
                         g_hit = arena.and_(g_rem, g_use, ent.guard)
                         if arena.satisfiable(g_hit) is not Proof.NO:
                             out.append((g_hit, ent))
-                            g_local_cov = arena.or_(g_local_cov, arena.and_(g_use, ent.guard))
+                            g_rem = arena.and_(g_rem, arena.not_(g_hit))
+                            if arena.satisfiable(g_rem) is Proof.NO:
+                                return tuple(out)
             for gname, recs in self._generic_use_map.get(walk, {}).items():
                 if gname == "*":
                     continue
@@ -3162,8 +3165,9 @@ class SemanticBuilder:
                             g_hit = arena.and_(g_rem, g_use, ent.guard)
                             if arena.satisfiable(g_hit) is not Proof.NO:
                                 out.append((g_hit, ent))
-                                g_local_cov = arena.or_(g_local_cov, arena.and_(g_use, ent.guard))
-            g_rem = arena.and_(g_rem, arena.not_(g_local_cov))
+                                g_rem = arena.and_(g_rem, arena.not_(g_hit))
+                                if arena.satisfiable(g_rem) is Proof.NO:
+                                    return tuple(out)
             parent = self.parent_scope_of(walk)
             if parent is not None:
                 g_rem = arena.and_(g_rem, self._import_allowed_guard(walk, low))

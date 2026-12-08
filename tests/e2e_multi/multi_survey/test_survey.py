@@ -20,7 +20,12 @@ import shutil
 # Paths
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJ_ROOT = os.path.normpath(os.path.join(TEST_DIR, "..", "..", ".."))
-PIPE_ENV = {**os.environ, "PYTHONPATH": PROJ_ROOT}
+SRC_DIR = os.path.join(PROJ_ROOT, "src")
+_EXISTING_PP = os.environ.get("PYTHONPATH", "")
+PIPE_ENV = {
+    **os.environ,
+    "PYTHONPATH": f"{SRC_DIR}{os.pathsep}{_EXISTING_PP}" if _EXISTING_PP else SRC_DIR,
+}
 
 # Test sources
 SOURCES = [

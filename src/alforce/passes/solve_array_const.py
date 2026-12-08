@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from decimal import Decimal
 from itertools import product
 import math
 import struct
 
+from alforce.abi.names import default_real_type_name
 from alforce.hir.semantic_values import (
     ConstArrayValue,
     DefaultKind,
@@ -17,6 +19,11 @@ from alforce.hir.semantic_values import (
     IntrinsicTypeExpr,
     ScalarConstValue,
     SemanticConstValue,
+)
+from alforce.kind_defaults import (
+    _MODEL_BY_TYPE,
+    EXTENDED_REAL_CTX,
+    to_extended_real,
 )
 
 ScalarUnaryFn = Callable[[str, ScalarConstValue], ScalarConstValue | None]
@@ -49,17 +56,37 @@ def coerce_scalar_to_type(
     """Convert a folded scalar constant to *target_type* following Fortran conversion rules."""
     cat = target_type.category
     if cat is IntrinsicCategory.INTEGER:
-        if isinstance(val, bool) or not isinstance(val, (int, float, complex)):
+        if isinstance(val, bool) or not isinstance(val, (int, float, Decimal, complex)):
             return None
-        return int(val.real if isinstance(val, complex) else val)
+        sr = val.real if isinstance(val, complex) else val
+        if isinstance(sr, Decimal) and not sr.is_finite():
+            return None
+        if isinstance(sr, float) and not math.isfinite(sr):
+            return None
+        return int(sr)
     if cat is IntrinsicCategory.REAL:
-        if isinstance(val, bool) or not isinstance(val, (int, float, complex)):
+        if isinstance(val, bool) or not isinstance(val, (int, float, Decimal, complex)):
             return None
-        return float(val.real if isinstance(val, complex) else val)
+        sr = val.real if isinstance(val, complex) else val
+        kw = (
+            target_type.kind.expression.value
+            if isinstance(target_type.kind, ExplicitKind) and isinstance(target_type.kind.expression, IntegerLiteral)
+            else None
+        )
+        if kw is not None and kw >= 16:
+            return to_extended_real(sr)
+        try:
+            fval = float(sr)
+        except OverflowError:
+            return None
+        return fval if math.isfinite(fval) else None
     if cat is IntrinsicCategory.COMPLEX:
-        if isinstance(val, bool) or not isinstance(val, (int, float, complex)):
+        if isinstance(val, bool) or not isinstance(val, (int, float, Decimal, complex)):
             return None
-        return complex(val)
+        try:
+            return complex(val)
+        except OverflowError:
+            return None
     if cat is IntrinsicCategory.LOGICAL:
         if not isinstance(val, bool):
             return None
@@ -119,6 +146,12 @@ def default_scalar_for_type(texpr: IntrinsicTypeExpr) -> ScalarConstValue:
     if texpr.category is IntrinsicCategory.INTEGER:
         return 0
     if texpr.category is IntrinsicCategory.REAL:
+        if (
+            isinstance(texpr.kind, ExplicitKind)
+            and isinstance(texpr.kind.expression, IntegerLiteral)
+            and texpr.kind.expression.value >= 16
+        ):
+            return Decimal(0)
         return 0.0
     if texpr.category is IntrinsicCategory.COMPLEX:
         return 0j
@@ -147,6 +180,12 @@ def infer_const_array_element_type(
         return IntrinsicTypeExpr(IntrinsicCategory.LOGICAL, DefaultKind(), _no_char_len())
     if isinstance(first, int):
         return IntrinsicTypeExpr(IntrinsicCategory.INTEGER, DefaultKind(), _no_char_len())
+    if isinstance(first, Decimal):
+        return IntrinsicTypeExpr(
+            IntrinsicCategory.REAL,
+            ExplicitKind(IntegerLiteral(16, DefaultKind())),
+            _no_char_len(),
+        )
     if isinstance(first, float):
         return IntrinsicTypeExpr(IntrinsicCategory.REAL, DefaultKind(), _no_char_len())
     if isinstance(first, complex):
@@ -376,6 +415,8 @@ def _identity_for_reduction(
     if op_tag == "SUM":
         if isinstance(sample, complex):
             return 0j
+        if isinstance(sample, Decimal):
+            return Decimal(0)
         if isinstance(sample, float):
             return 0.0
         if isinstance(sample, int) and not isinstance(sample, bool):
@@ -384,6 +425,8 @@ def _identity_for_reduction(
     if op_tag == "PRODUCT":
         if isinstance(sample, complex):
             return 1 + 0j
+        if isinstance(sample, Decimal):
+            return Decimal(1)
         if isinstance(sample, float):
             return 1.0
         if isinstance(sample, int) and not isinstance(sample, bool):
@@ -424,8 +467,10 @@ def _empty_minmax_identity(
             hi = (1 << (kw * 8 - 1)) - 1
             return hi if op_tag == "MINVAL" else (-hi - 1)
         if cat is IntrinsicCategory.REAL:
-            hi_f = 3.4028234663852886e38 if kw <= 4 else 1.7976931348623157e308
-            return hi_f if op_tag == "MINVAL" else -hi_f
+            hi_r = _MODEL_BY_TYPE.get(default_real_type_name(kw), {}).get("HUGE")
+            if not isinstance(hi_r, (int, float, Decimal)):
+                hi_r = 3.4028234663852886e38 if kw <= 4 else 1.7976931348623157e308
+            return hi_r if op_tag == "MINVAL" else -hi_r
         if cat is IntrinsicCategory.CHARACTER:
             clen = (
                 elem_type.character_length.expression.value
@@ -437,6 +482,9 @@ def _empty_minmax_identity(
     if isinstance(sample, int) and not isinstance(sample, bool):
         hi = (1 << (int_w * 8 - 1)) - 1
         return hi if op_tag == "MINVAL" else (-hi - 1)
+    if isinstance(sample, Decimal):
+        hi_d = _MODEL_BY_TYPE[default_real_type_name(16)]["HUGE"]
+        return hi_d if op_tag == "MINVAL" else -hi_d
     if isinstance(sample, float):
         hi_f = 3.4028234663852886e38 if real_w <= 4 else 1.7976931348623157e308
         return hi_f if op_tag == "MINVAL" else -hi_f
@@ -513,6 +561,17 @@ def _fold_group(
                 acc_i ^= v
         return acc_i
     if op_tag == "NORM2":
+        if any(isinstance(v, Decimal) for v in vals):
+            acc_sq = Decimal(0)
+            for v in vals:
+                if isinstance(v, bool) or not isinstance(v, (int, float, Decimal, complex)):
+                    return None
+                mag = abs(v)
+                dv = to_extended_real(mag) if isinstance(mag, (int, float, Decimal)) else None
+                if dv is None:
+                    return None
+                acc_sq = EXTENDED_REAL_CTX.add(acc_sq, EXTENDED_REAL_CTX.multiply(dv, dv))
+            return EXTENDED_REAL_CTX.sqrt(acc_sq)
         mags: list[float] = []
         for v in vals:
             if isinstance(v, bool) or not isinstance(v, (int, float, complex)):
@@ -524,26 +583,40 @@ def _fold_group(
         if acc is None:
             return None
         for v in vals:
-            if isinstance(v, bool) or not isinstance(v, (int, float, complex)):
+            if isinstance(v, bool) or not isinstance(v, (int, float, Decimal, complex)):
                 return None
-            acc = acc + v  # type: ignore[operator]
+            if isinstance(acc, Decimal) or isinstance(v, Decimal):
+                da = to_extended_real(acc) if not isinstance(acc, complex) else None
+                dv = to_extended_real(v) if not isinstance(v, complex) else None
+                if da is None or dv is None:
+                    return None
+                acc = EXTENDED_REAL_CTX.add(da, dv)
+            else:
+                acc = acc + v  # type: ignore[operator]
         return acc
     if op_tag == "PRODUCT":
         acc_p = _identity_for_reduction("PRODUCT", sample)
         if acc_p is None:
             return None
         for v in vals:
-            if isinstance(v, bool) or not isinstance(v, (int, float, complex)):
+            if isinstance(v, bool) or not isinstance(v, (int, float, Decimal, complex)):
                 return None
-            acc_p = acc_p * v  # type: ignore[operator]
+            if isinstance(acc_p, Decimal) or isinstance(v, Decimal):
+                da = to_extended_real(acc_p) if not isinstance(acc_p, complex) else None
+                dv = to_extended_real(v) if not isinstance(v, complex) else None
+                if da is None or dv is None:
+                    return None
+                acc_p = EXTENDED_REAL_CTX.multiply(da, dv)
+            else:
+                acc_p = acc_p * v  # type: ignore[operator]
         return acc_p
     if op_tag in ("MINVAL", "MAXVAL"):
         if all(isinstance(v, str) for v in vals):
             svals = [str(v) for v in vals]
             return min(svals) if op_tag == "MINVAL" else max(svals)
-        if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals):
-            nvals = [v for v in vals if isinstance(v, (int, float))]
-            return min(nvals) if op_tag == "MINVAL" else max(nvals)
+        if all(isinstance(v, (int, float, Decimal)) and not isinstance(v, bool) for v in vals):
+            nvals = [v for v in vals if isinstance(v, (int, float, Decimal))]
+            return min(nvals) if op_tag == "MINVAL" else max(nvals)  # type: ignore[type-var]
         return None
     return None
 
@@ -613,6 +686,29 @@ def eval_reduction_const(
     return ConstArrayValue(shape=out_dims, elements=tuple(out_elems), lower_bounds=(1,) * len(out_dims))
 
 
+def _dot_or_mul_add(
+    acc: int | float | Decimal | complex,
+    va: int | float | Decimal | complex,
+    vb: int | float | Decimal | complex,
+) -> int | float | Decimal | complex | None:
+    if isinstance(acc, Decimal) or isinstance(va, Decimal) or isinstance(vb, Decimal):
+        if isinstance(acc, complex) or isinstance(va, complex) or isinstance(vb, complex):
+            try:
+                ca = complex(float(acc), 0.0) if isinstance(acc, Decimal) else complex(acc)
+                cva = complex(float(va), 0.0) if isinstance(va, Decimal) else complex(va)
+                cvb = complex(float(vb), 0.0) if isinstance(vb, Decimal) else complex(vb)
+            except OverflowError:
+                return None
+            return ca + (cva * cvb)
+        da = to_extended_real(acc)
+        dva = to_extended_real(va)
+        dvb = to_extended_real(vb)
+        if da is None or dva is None or dvb is None:
+            return None
+        return EXTENDED_REAL_CTX.add(da, EXTENDED_REAL_CTX.multiply(dva, dvb))
+    return acc + (va * vb)
+
+
 def eval_dot_product_const(
     a: ConstArrayValue,
     b: ConstArrayValue,
@@ -624,16 +720,26 @@ def eval_dot_product_const(
         return 0
     if isinstance(a.elements[0], bool) and isinstance(b.elements[0], bool):
         return any(bool(x) and bool(y) for x, y in zip(a.elements, b.elements))
-    total: int | float | complex = 0
+    total: int | float | Decimal | complex = 0
     has_cplx = any(isinstance(x, complex) for x in (*a.elements, *b.elements))
+    has_dec = any(isinstance(x, Decimal) for x in (*a.elements, *b.elements))
     has_flt = any(isinstance(x, float) for x in (*a.elements, *b.elements))
     for x, y in zip(a.elements, b.elements):
-        if isinstance(x, bool) or isinstance(y, bool) or not isinstance(x, (int, float, complex)) or not isinstance(y, (int, float, complex)):
+        if isinstance(x, bool) or isinstance(y, bool) or not isinstance(x, (int, float, Decimal, complex)) or not isinstance(y, (int, float, Decimal, complex)):
             return None
         lx = x.conjugate() if isinstance(x, complex) else x
-        total = total + (lx * y)
+        nxt = _dot_or_mul_add(total, lx, y)
+        if nxt is None:
+            return None
+        total = nxt
     if has_cplx:
-        return complex(total)
+        return complex(float(total), 0.0) if isinstance(total, Decimal) else complex(total)
+    if has_dec:
+        if isinstance(total, Decimal):
+            return total
+        if isinstance(total, (int, float)):
+            return to_extended_real(total)
+        return None
     if has_flt:
         return float(total.real if isinstance(total, complex) else total)
     return total
@@ -660,12 +766,15 @@ def eval_matmul_const(
                     acc_b = any(bool(a.elements[i + p * m]) and bool(b.elements[p + j * k]) for p in range(k))
                     out.append(acc_b)
                 else:
-                    acc_num: int | float | complex = 0
+                    acc_num: int | float | Decimal | complex = 0
                     for p in range(k):
                         va, vb = a.elements[i + p * m], b.elements[p + j * k]
-                        if isinstance(va, bool) or isinstance(vb, bool) or not isinstance(va, (int, float, complex)) or not isinstance(vb, (int, float, complex)):
+                        if isinstance(va, bool) or isinstance(vb, bool) or not isinstance(va, (int, float, Decimal, complex)) or not isinstance(vb, (int, float, Decimal, complex)):
                             return None
-                        acc_num = acc_num + (va * vb)
+                        nxt_mm = _dot_or_mul_add(acc_num, va, vb)
+                        if nxt_mm is None:
+                            return None
+                        acc_num = nxt_mm
                     out.append(acc_num)
         return ConstArrayValue(shape=(m, n), elements=tuple(out), lower_bounds=(1, 1))
     if ra == 2 and rb == 1:
@@ -677,12 +786,15 @@ def eval_matmul_const(
             if is_log:
                 out_mv.append(any(bool(a.elements[i + p * m]) and bool(b.elements[p]) for p in range(k)))
             else:
-                acc_mv: int | float | complex = 0
+                acc_mv: int | float | Decimal | complex = 0
                 for p in range(k):
                     va, vb = a.elements[i + p * m], b.elements[p]
-                    if isinstance(va, bool) or isinstance(vb, bool) or not isinstance(va, (int, float, complex)) or not isinstance(vb, (int, float, complex)):
+                    if isinstance(va, bool) or isinstance(vb, bool) or not isinstance(va, (int, float, Decimal, complex)) or not isinstance(vb, (int, float, Decimal, complex)):
                         return None
-                    acc_mv = acc_mv + (va * vb)
+                    nxt_mv = _dot_or_mul_add(acc_mv, va, vb)
+                    if nxt_mv is None:
+                        return None
+                    acc_mv = nxt_mv
                 out_mv.append(acc_mv)
         return ConstArrayValue(shape=(m,), elements=tuple(out_mv), lower_bounds=(1,))
     # ra == 1 and rb == 2
@@ -695,12 +807,15 @@ def eval_matmul_const(
         if is_log:
             out_vm.append(any(bool(a.elements[p]) and bool(b.elements[p + j * k]) for p in range(k)))
         else:
-            acc_vm: int | float | complex = 0
+            acc_vm: int | float | Decimal | complex = 0
             for p in range(k):
                 va, vb = a.elements[p], b.elements[p + j * k]
-                if isinstance(va, bool) or isinstance(vb, bool) or not isinstance(va, (int, float, complex)) or not isinstance(vb, (int, float, complex)):
+                if isinstance(va, bool) or isinstance(vb, bool) or not isinstance(va, (int, float, Decimal, complex)) or not isinstance(vb, (int, float, Decimal, complex)):
                     return None
-                acc_vm = acc_vm + (va * vb)
+                nxt_vm = _dot_or_mul_add(acc_vm, va, vb)
+                if nxt_vm is None:
+                    return None
+                acc_vm = nxt_vm
             out_vm.append(acc_vm)
     return ConstArrayValue(shape=(n,), elements=tuple(out_vm), lower_bounds=(1,))
 
@@ -923,12 +1038,12 @@ def _loc_is_better(op_tag: str, cand: ScalarConstValue, best: ScalarConstValue, 
     if (
         not isinstance(cand, bool)
         and not isinstance(best, bool)
-        and isinstance(cand, (int, float))
-        and isinstance(best, (int, float))
+        and isinstance(cand, (int, float, Decimal))
+        and isinstance(best, (int, float, Decimal))
     ):
-        if isinstance(cand, float) and math.isnan(cand):
+        if (isinstance(cand, float) and math.isnan(cand)) or (isinstance(cand, Decimal) and cand.is_nan()):
             return False
-        if isinstance(best, float) and math.isnan(best):
+        if (isinstance(best, float) and math.isnan(best)) or (isinstance(best, Decimal) and best.is_nan()):
             return True
         return (cand <= best if back else cand < best) if op_tag == "MINLOC" else (cand >= best if back else cand > best)
     return None
@@ -1031,7 +1146,7 @@ def _findloc_eq(a: ScalarConstValue, b: ScalarConstValue) -> bool:
     if isinstance(a, str) and isinstance(b, str):
         w = max(len(a), len(b))
         return a.ljust(w) == b.ljust(w)
-    if isinstance(a, (int, float, complex)) and isinstance(b, (int, float, complex)):
+    if isinstance(a, (int, float, Decimal, complex)) and isinstance(b, (int, float, Decimal, complex)):
         return a == b
     return False
 
@@ -1124,13 +1239,17 @@ def _pack_scalar_bytes(
             return struct.pack("<f" if kw <= 4 else "<d", float(val))
         mask_bits = (1 << (kw * 8)) - 1
         return (val & mask_bits).to_bytes(kw, "little", signed=False)
-    if isinstance(val, float):
+    if isinstance(val, (float, Decimal)):
         kw = (
             texpr.kind.expression.value
             if texpr is not None and isinstance(texpr.kind, ExplicitKind) and isinstance(texpr.kind.expression, IntegerLiteral)
             else real_w
         )
-        return struct.pack("<f" if kw <= 4 else "<d", val)
+        try:
+            fval_b = float(val)
+        except OverflowError:
+            return None
+        return struct.pack("<f" if kw <= 4 else "<d", fval_b)
     if isinstance(val, complex):
         kw = (
             texpr.kind.expression.value

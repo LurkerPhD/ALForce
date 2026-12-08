@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import decimal
+from decimal import Decimal
 import math
 import struct
 
@@ -35,8 +37,11 @@ from alforce.intrinsics import (
 )
 from alforce.kind_defaults import (
     _MODEL_BY_TYPE,
+    EXTENDED_REAL_CTX,
+    EXTENDED_REAL_MAX,
     select_char_kind,
     select_kind_from_precision,
+    to_extended_real,
 )
 from alforce.passes.solve_array_const import (
     _prod,
@@ -68,6 +73,83 @@ from alforce.passes._const_helpers import (
     effective_width,
     extract_call_actuals,
 )
+
+def _eval_decimal_unary_math(fn_name: str, val: Decimal) -> Decimal | None:
+    """Evaluate SQRT/EXP/LOG/LOG10 in extended-precision Decimal arithmetic."""
+    try:
+        if fn_name in ("SQRT", "DSQRT"):
+            if val < 0:
+                return None
+            res = EXTENDED_REAL_CTX.sqrt(val)
+        elif fn_name in ("EXP", "DEXP"):
+            res = EXTENDED_REAL_CTX.exp(val)
+        elif fn_name in ("LOG", "ALOG", "DLOG"):
+            if val <= 0:
+                return None
+            res = EXTENDED_REAL_CTX.ln(val)
+        elif fn_name in ("LOG10", "ALOG10", "DLOG10"):
+            if val <= 0:
+                return None
+            res = EXTENDED_REAL_CTX.log10(val)
+        else:
+            return None
+    except decimal.DecimalException:
+        return None
+    if not res.is_finite() or abs(res) > EXTENDED_REAL_MAX:
+        return None
+    return res
+
+
+def _eval_decimal_round(fn_name: str, val: Decimal) -> int | Decimal | None:
+    """Evaluate FLOOR/CEILING/NINT/ANINT/DNINT on a finite Decimal."""
+    if not val.is_finite():
+        return None
+    if fn_name == "FLOOR":
+        return math.floor(val)
+    if fn_name == "CEILING":
+        return math.ceil(val)
+    n = int(val.to_integral_value(rounding=decimal.ROUND_HALF_UP, context=EXTENDED_REAL_CTX))
+    return Decimal(n) if fn_name in ("ANINT", "DNINT") else n
+
+
+def _eval_decimal_binary_fn(fn_name: str, lv: int | float | Decimal, rv: int | float | Decimal) -> Decimal | None:
+    """Evaluate MOD/MODULO/SIGN/DIM/DPROD in extended-precision Decimal arithmetic."""
+    dl = to_extended_real(lv)
+    dr = to_extended_real(rv)
+    if dl is None or dr is None:
+        return None
+    try:
+        if fn_name == "MOD":
+            if dr == 0:
+                return None
+            q_mod = abs(dl) // abs(dr)
+            if (dl < 0) != (dr < 0):
+                q_mod = -q_mod
+            res = EXTENDED_REAL_CTX.subtract(dl, EXTENDED_REAL_CTX.multiply(q_mod, dr))
+            if res == 0:
+                res = Decimal(0).copy_sign(dl)
+        elif fn_name == "MODULO":
+            if dr == 0:
+                return None
+            q_flo = math.floor(EXTENDED_REAL_CTX.divide(dl, dr))
+            res = EXTENDED_REAL_CTX.subtract(dl, EXTENDED_REAL_CTX.multiply(Decimal(q_flo), dr))
+            if res == 0 or res == dr:
+                res = Decimal(0).copy_sign(dr)
+        elif fn_name == "SIGN":
+            res = abs(dl).copy_sign(dr)
+        elif fn_name == "DIM":
+            diff = EXTENDED_REAL_CTX.subtract(dl, dr)
+            res = diff if diff > 0 else Decimal(0)
+        elif fn_name == "DPROD":
+            res = EXTENDED_REAL_CTX.multiply(dl, dr)
+        else:
+            return None
+    except decimal.DecimalException:
+        return None
+    if not res.is_finite() or abs(res) > EXTENDED_REAL_MAX:
+        return None
+    return res
+
 
 class _ConstIntrinsicsMixin(_ConstEvaluatorBase):
     __slots__ = ()
@@ -334,74 +416,99 @@ class _ConstIntrinsicsMixin(_ConstEvaluatorBase):
         eff_iw, eff_rw = self._scope_widths(scope_id)
         if fn_name in ("ABS", "IABS", "DABS", "CABS", "CDABS") and len(vals) == 1:
             v0 = vals[0]
+            if isinstance(v0, Decimal):
+                return abs(v0)
             return abs(v0) if not isinstance(v0, bool) and isinstance(v0, (int, float, complex)) else None
         if fn_name in ("INT", "IFIX", "IDINT", "REAL", "DBLE", "SNGL", "FLOAT") and vals:
             v0 = vals[0]
-            if isinstance(v0, bool) or not isinstance(v0, (int, float, complex)):
+            if isinstance(v0, bool) or not isinstance(v0, (int, float, Decimal, complex)):
                 return None
             sr = v0.real if isinstance(v0, complex) else v0
-            return int(sr) if fn_name in ("INT", "IFIX", "IDINT") else float(sr)
-        if fn_name in ("SQRT", "DSQRT") and len(vals) == 1:
+            if fn_name in ("INT", "IFIX", "IDINT"):
+                if isinstance(sr, Decimal) and not sr.is_finite():
+                    return None
+                return int(sr)
+            t_res_s = self.infer_call_type_cases(fn_name, actuals, scope_id, active_guard, node.origin)
+            target_ws = effective_width(t_res_s[0][1], eff_iw, eff_rw) if t_res_s else (8 if fn_name == "DBLE" else eff_rw)
+            if target_ws >= 16:
+                return to_extended_real(sr)
+            try:
+                f_sr = float(sr)
+            except OverflowError:
+                return None
+            return f_sr if math.isfinite(f_sr) else None
+        if fn_name in ("SQRT", "DSQRT", "EXP", "DEXP", "LOG", "ALOG", "DLOG", "LOG10", "ALOG10", "DLOG10") and len(vals) == 1:
             v0 = vals[0]
-            if not isinstance(v0, bool) and isinstance(v0, (int, float)) and float(v0) >= 0.0:
-                return math.sqrt(float(v0))
-            return None
-        if fn_name in ("EXP", "DEXP") and len(vals) == 1:
-            v0 = vals[0]
+            if isinstance(v0, Decimal):
+                return _eval_decimal_unary_math(fn_name, v0)
             if not isinstance(v0, bool) and isinstance(v0, (int, float)):
-                return math.exp(float(v0))
-            return None
-        if fn_name in ("LOG", "ALOG", "DLOG") and len(vals) == 1:
-            v0 = vals[0]
-            if not isinstance(v0, bool) and isinstance(v0, (int, float)) and float(v0) > 0.0:
-                return math.log(float(v0))
-            return None
-        if fn_name in ("LOG10", "ALOG10", "DLOG10") and len(vals) == 1:
-            v0 = vals[0]
-            if not isinstance(v0, bool) and isinstance(v0, (int, float)) and float(v0) > 0.0:
-                return math.log10(float(v0))
+                fv = float(v0)
+                if fn_name in ("SQRT", "DSQRT"):
+                    return math.sqrt(fv) if fv >= 0.0 else None
+                if fn_name in ("EXP", "DEXP"):
+                    return math.exp(fv)
+                if fn_name in ("LOG", "ALOG", "DLOG"):
+                    return math.log(fv) if fv > 0.0 else None
+                return math.log10(fv) if fv > 0.0 else None
             return None
         if fn_name in ("SIN", "DSIN", "COS", "DCOS", "TAN", "DTAN", "ASIN", "DASIN", "ACOS", "DACOS", "ATAN", "DATAN", "SINH", "DSINH", "COSH", "DCOSH", "TANH", "DTANH") and len(vals) == 1:
             v0 = vals[0]
-            if not isinstance(v0, bool) and isinstance(v0, (int, float)):
-                fx = float(v0)
+            if not isinstance(v0, bool) and isinstance(v0, (int, float, Decimal)):
+                try:
+                    fx = float(v0)
+                except OverflowError:
+                    return None
+                res_t: float | None = None
                 if fn_name in ("SIN", "DSIN"):
-                    return math.sin(fx)
-                if fn_name in ("COS", "DCOS"):
-                    return math.cos(fx)
-                if fn_name in ("TAN", "DTAN"):
-                    return math.tan(fx)
-                if fn_name in ("ASIN", "DASIN") and -1.0 <= fx <= 1.0:
-                    return math.asin(fx)
-                if fn_name in ("ACOS", "DACOS") and -1.0 <= fx <= 1.0:
-                    return math.acos(fx)
-                if fn_name in ("ATAN", "DATAN"):
-                    return math.atan(fx)
-                if fn_name in ("SINH", "DSINH"):
-                    return math.sinh(fx)
-                if fn_name in ("COSH", "DCOSH"):
-                    return math.cosh(fx)
-                if fn_name in ("TANH", "DTANH"):
-                    return math.tanh(fx)
+                    res_t = math.sin(fx)
+                elif fn_name in ("COS", "DCOS"):
+                    res_t = math.cos(fx)
+                elif fn_name in ("TAN", "DTAN"):
+                    res_t = math.tan(fx)
+                elif fn_name in ("ASIN", "DASIN") and -1.0 <= fx <= 1.0:
+                    res_t = math.asin(fx)
+                elif fn_name in ("ACOS", "DACOS") and -1.0 <= fx <= 1.0:
+                    res_t = math.acos(fx)
+                elif fn_name in ("ATAN", "DATAN"):
+                    res_t = math.atan(fx)
+                elif fn_name in ("SINH", "DSINH"):
+                    res_t = math.sinh(fx)
+                elif fn_name in ("COSH", "DCOSH"):
+                    res_t = math.cosh(fx)
+                elif fn_name in ("TANH", "DTANH"):
+                    res_t = math.tanh(fx)
+                if res_t is None or not math.isfinite(res_t):
+                    return None
+                return to_extended_real(res_t) if isinstance(v0, Decimal) else res_t
             return None
         if fn_name in ("ATAN2", "DATAN2") or (fn_name == "ATAN" and len(vals) == 2):
             if len(vals) == 2:
                 v0, v1 = vals[0], vals[1]
-                if not isinstance(v0, bool) and not isinstance(v1, bool) and isinstance(v0, (int, float)) and isinstance(v1, (int, float)):
-                    return math.atan2(float(v0), float(v1))
+                if not isinstance(v0, bool) and not isinstance(v1, bool) and isinstance(v0, (int, float, Decimal)) and isinstance(v1, (int, float, Decimal)):
+                    try:
+                        res_a2 = math.atan2(float(v0), float(v1))
+                    except OverflowError:
+                        return None
+                    return to_extended_real(res_a2) if (isinstance(v0, Decimal) or isinstance(v1, Decimal)) else res_a2
             return None
         if fn_name in ("SIND", "COSD", "TAND", "ATAND") and len(vals) == 1:
             v0 = vals[0]
-            if not isinstance(v0, bool) and isinstance(v0, (int, float)):
-                fx = float(v0)
+            if not isinstance(v0, bool) and isinstance(v0, (int, float, Decimal)):
+                try:
+                    fx = float(v0)
+                except OverflowError:
+                    return None
                 if fn_name == "ATAND":
-                    return math.degrees(math.atan(fx))
-                rad = math.radians(fx)
-                if fn_name == "SIND":
-                    return math.sin(rad)
-                if fn_name == "COSD":
-                    return math.cos(rad)
-                return math.tan(rad)
+                    res_d = math.degrees(math.atan(fx))
+                else:
+                    rad = math.radians(fx)
+                    if fn_name == "SIND":
+                        res_d = math.sin(rad)
+                    elif fn_name == "COSD":
+                        res_d = math.cos(rad)
+                    else:
+                        res_d = math.tan(rad)
+                return to_extended_real(res_d) if isinstance(v0, Decimal) else res_d
             return None
         if fn_name in ("MASKL", "MASKR", "POPCNT", "POPPAR", "LEADZ", "TRAILZ") and vals:
             v0 = vals[0]
@@ -474,8 +581,10 @@ class _ConstIntrinsicsMixin(_ConstEvaluatorBase):
             return None
         if fn_name in ("FLOOR", "CEILING", "NINT", "ANINT", "DNINT") and vals:
             v0 = vals[0]
-            if isinstance(v0, bool) or not isinstance(v0, (int, float)):
+            if isinstance(v0, bool) or not isinstance(v0, (int, float, Decimal)):
                 return None
+            if isinstance(v0, Decimal):
+                return _eval_decimal_round(fn_name, v0)
             x = float(v0)
             if fn_name == "FLOOR":
                 return math.floor(x)
@@ -491,6 +600,10 @@ class _ConstIntrinsicsMixin(_ConstEvaluatorBase):
                 q = abs(lv) // abs(rv)
                 t = -q if (lv < 0) != (rv < 0) else q
                 return lv - t * rv
+            if isinstance(lv, Decimal) or isinstance(rv, Decimal):
+                if isinstance(lv, (int, float, Decimal)) and isinstance(rv, (int, float, Decimal)):
+                    return _eval_decimal_binary_fn("MOD", lv, rv)
+                return None
             if isinstance(lv, (int, float)) and isinstance(rv, (int, float)):
                 return math.fmod(float(lv), float(rv))
         if fn_name in ("INDEX", "SCAN", "VERIFY") and len(vals) in (2, 3):
@@ -521,10 +634,13 @@ class _ConstIntrinsicsMixin(_ConstEvaluatorBase):
                     else max(svals, key=lambda s: s.ljust(width_mm))
                 )
                 return best.ljust(width_mm)
-            if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals):
-                nvals = [v for v in vals if isinstance(v, (int, float))]
+            if all(isinstance(v, (int, float, Decimal)) and not isinstance(v, bool) for v in vals):
+                nvals = [v for v in vals if isinstance(v, (int, float, Decimal))]
+                has_dec = any(isinstance(v, Decimal) for v in nvals)
                 has_flt = any(isinstance(v, float) for v in nvals)
-                picked = min(nvals) if "MIN" in fn_name else max(nvals)
+                picked = min(nvals) if "MIN" in fn_name else max(nvals)  # type: ignore[type-var]
+                if has_dec:
+                    return to_extended_real(picked)
                 return float(picked) if has_flt else picked
             return None
         if fn_name in ("ISHFT", "ISHFTC") and len(vals) in (2, 3):
@@ -1144,29 +1260,51 @@ class _ConstIntrinsicsMixin(_ConstEvaluatorBase):
                 return []
             a_is_boz = _is_boz_arg(bound["a"])
             t_res_c = self.infer_call_type_cases(fn_name, actuals, scope_id, active_guard, node.origin)
-            target_w = effective_width(t_res_c[0][1], eff_iw, eff_rw) if t_res_c else (8 if fn_name in ("DBLE", "INT8") else 4)
+            default_w = 8 if fn_name in ("DBLE", "INT8") else (4 if fn_name in ("SNGL", "INT4") else (eff_iw if fn_name in ("INT", "IFIX", "IDINT") else eff_rw))
+            width_arms: list[tuple[GuardID, int, tuple[OriginID, ...]]] = (
+                [(tg, effective_width(tt, eff_iw, eff_rw), tp) for tg, tt, tp in t_res_c]
+                if t_res_c
+                else [(active_guard, default_w, ())]
+            )
             out_cv: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
             for cg, (av,), cp in self._cross_eval((bound["a"],), scope_id, active_guard, local_env=local_env):
-                if isinstance(av, bool) or not isinstance(av, (int, float, complex)):
+                if isinstance(av, bool) or not isinstance(av, (int, float, Decimal, complex)):
                     continue
-                if a_is_boz and isinstance(av, int):
+                for tg, target_w, tp in width_arms:
+                    ig = self.arena.and_(cg, tg)
+                    if self.arena.satisfiable(ig) is Proof.NO:
+                        continue
+                    if a_is_boz and isinstance(av, int):
+                        if fn_name in ("INT", "IFIX", "IDINT", "INT1", "INT2", "INT4", "INT8"):
+                            bmask = (1 << (target_w * 8)) - 1
+                            uv = av & bmask
+                            sbit = 1 << (target_w * 8 - 1)
+                            res_v: CONST_VALUE = uv - (1 << (target_w * 8)) if (uv & sbit) else uv
+                        else:
+                            sz_f = 8 if target_w >= 8 else 4
+                            b_raw = (av & ((1 << (sz_f * 8)) - 1)).to_bytes(sz_f, "little", signed=False)
+                            res_v = struct.unpack("<d" if sz_f == 8 else "<f", b_raw)[0]
+                        out_cv.append((ig, res_v, (*cp, *tp, node.origin)))
+                        continue
+                    scalar_real = av.real if isinstance(av, complex) else av
                     if fn_name in ("INT", "IFIX", "IDINT", "INT1", "INT2", "INT4", "INT8"):
-                        bmask = (1 << (target_w * 8)) - 1
-                        uv = av & bmask
-                        sbit = 1 << (target_w * 8 - 1)
-                        res_v: CONST_VALUE = uv - (1 << (target_w * 8)) if (uv & sbit) else uv
+                        if isinstance(scalar_real, Decimal) and not scalar_real.is_finite():
+                            continue
+                        res_v = int(scalar_real)
+                    elif target_w >= 16:
+                        res_d = to_extended_real(scalar_real)
+                        if res_d is None:
+                            continue
+                        res_v = res_d
                     else:
-                        sz_f = 8 if target_w >= 8 else 4
-                        b_raw = (av & ((1 << (sz_f * 8)) - 1)).to_bytes(sz_f, "little", signed=False)
-                        res_v = struct.unpack("<d" if sz_f == 8 else "<f", b_raw)[0]
-                    out_cv.append((cg, res_v, (*cp, node.origin)))
-                    continue
-                scalar_real = av.real if isinstance(av, complex) else av
-                if fn_name in ("INT", "IFIX", "IDINT", "INT1", "INT2", "INT4", "INT8"):
-                    res_v = int(scalar_real)
-                else:
-                    res_v = float(scalar_real)
-                out_cv.append((cg, res_v, (*cp, node.origin)))
+                        try:
+                            f_rv = float(scalar_real)
+                        except OverflowError:
+                            continue
+                        if not math.isfinite(f_rv):
+                            continue
+                        res_v = f_rv
+                    out_cv.append((ig, res_v, (*cp, *tp, node.origin)))
             return out_cv
         if fn_name in ("CMPLX", "DCMPLX", "COMPLEX"):
             bound, _ = bind_intrinsic_args(actuals, ("x", "y", "kind"))
@@ -1179,8 +1317,12 @@ class _ConstIntrinsicsMixin(_ConstEvaluatorBase):
                 if _is_boz_arg(nid) and isinstance(val, int) and not isinstance(val, bool):
                     b_raw = (val & ((1 << (bw_cx * 8)) - 1)).to_bytes(bw_cx, "little", signed=False)
                     return float(struct.unpack("<d" if bw_cx == 8 else "<f", b_raw)[0])
-                if not isinstance(val, bool) and isinstance(val, (int, float)):
-                    return float(val)
+                if not isinstance(val, bool) and isinstance(val, (int, float, Decimal)):
+                    try:
+                        fv_cx = float(val)
+                    except OverflowError:
+                        return None
+                    return fv_cx if math.isfinite(fv_cx) else None
                 return None
             out_cx: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
             for cg, vals, cp in self._cross_eval(cx_nodes, scope_id, active_guard, local_env=local_env):
@@ -1217,16 +1359,24 @@ class _ConstIntrinsicsMixin(_ConstEvaluatorBase):
                 return []
             out_ab: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
             for cg, (av,), cp in self._cross_eval((actuals[0][1],), scope_id, active_guard):
-                if isinstance(av, bool) or not isinstance(av, (int, float, complex)):
+                if isinstance(av, bool):
                     continue
-                out_ab.append((cg, abs(av), (*cp, node.origin)))
+                if isinstance(av, Decimal):
+                    out_ab.append((cg, abs(av), (*cp, node.origin)))
+                elif isinstance(av, (int, float, complex)):
+                    out_ab.append((cg, abs(av), (*cp, node.origin)))
             return out_ab
         if fn_name in ("FLOOR", "CEILING", "NINT", "ANINT", "DNINT"):
             if not actuals:
                 return []
             out_rn: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
             for cg, (av,), cp in self._cross_eval((actuals[0][1],), scope_id, active_guard):
-                if isinstance(av, bool) or not isinstance(av, (int, float)):
+                if isinstance(av, bool) or not isinstance(av, (int, float, Decimal)):
+                    continue
+                if isinstance(av, Decimal):
+                    res_rn = _eval_decimal_round(fn_name, av)
+                    if res_rn is not None:
+                        out_rn.append((cg, res_rn, (*cp, node.origin)))
                     continue
                 x = float(av)
                 if fn_name == "FLOOR":
@@ -1252,7 +1402,12 @@ class _ConstIntrinsicsMixin(_ConstEvaluatorBase):
             for cg, (lv, rv), cp in self._cross_eval((actuals[0][1], actuals[1][1]), scope_id, active_guard, local_env=local_env):
                 if isinstance(lv, bool) or isinstance(rv, bool):
                     continue
-                if not (isinstance(lv, (int, float)) and isinstance(rv, (int, float))):
+                if not (isinstance(lv, (int, float, Decimal)) and isinstance(rv, (int, float, Decimal))):
+                    continue
+                if isinstance(lv, Decimal) or isinstance(rv, Decimal):
+                    res_db2 = _eval_decimal_binary_fn(fn_name, lv, rv)
+                    if res_db2 is not None:
+                        out_b2.append((cg, res_db2, (*cp, node.origin)))
                     continue
                 if fn_name == "MOD":
                     if rv == 0:
@@ -1375,11 +1530,21 @@ class _ConstIntrinsicsMixin(_ConstEvaluatorBase):
                         else max(svals, key=lambda s: s.ljust(width))
                     )
                     out_mm.append((cg, best.ljust(width), (*cp, node.origin)))
-                elif all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals):
-                    nvals = [v for v in vals if isinstance(v, (int, float))]
+                elif all(isinstance(v, (int, float, Decimal)) and not isinstance(v, bool) for v in vals):
+                    nvals = [v for v in vals if isinstance(v, (int, float, Decimal))]
+                    has_dec = any(isinstance(v, Decimal) for v in nvals)
                     has_flt = any(isinstance(v, float) for v in nvals)
-                    picked = min(nvals) if "MIN" in fn_name else max(nvals)
-                    out_mm.append((cg, float(picked) if has_flt else picked, (*cp, node.origin)))
+                    picked: int | float | Decimal = nvals[0]
+                    is_min = "MIN" in fn_name
+                    for cand_n in nvals[1:]:
+                        if (cand_n < picked) if is_min else (cand_n > picked):
+                            picked = cand_n
+                    if has_dec:
+                        d_picked = to_extended_real(picked)
+                        if d_picked is not None:
+                            out_mm.append((cg, d_picked, (*cp, node.origin)))
+                    else:
+                        out_mm.append((cg, float(picked) if has_flt else picked, (*cp, node.origin)))
             return out_mm
         if fn_name in ("IAND", "IOR", "IEOR", "ISHFT", "NOT"):
             nodes = tuple(n for _k, n in actuals)

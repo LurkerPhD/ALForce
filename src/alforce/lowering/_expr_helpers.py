@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from contextvars import ContextVar
+from decimal import Decimal
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -24,6 +25,7 @@ from alforce.cpp_ir.expressions import (
     CppParenExpr,
     CppStaticCast,
     CppStringLiteral,
+    CppUnaryOp,
 )
 from alforce.hir.bound_program import BoundProgram
 from alforce.hir.guards import GuardArena, Proof
@@ -51,6 +53,8 @@ from alforce.hir.source_model import (
     SourceNode,
     SourceSequenceValue,
 )
+from alforce.intrinsics import runtime_name
+from alforce.kind_defaults import X87_LDBL_MAX
 from alforce.lowering.bound_array import (
     const_array_to_cpp,
     explicit_kind_width,
@@ -100,6 +104,8 @@ def _format_real_value(raw: object, kind_width: int) -> str:
         text = f"{text}.0"
     if kind_width <= 4 and not text.lower().endswith("f"):
         return f"{text}f"
+    if kind_width >= 16 and not text.lower().endswith(("l", "f")):
+        return f"{text}L"
     return text
 
 
@@ -270,6 +276,21 @@ def lower_scalar_const_value(
         return _lower_literal_node(val, "LOGICAL", kw, real_width)
     if isinstance(val, int):
         return _lower_literal_node(val, "INTEGER", kw, real_width)
+    if isinstance(val, Decimal):
+        w_dec = kw if kw is not None else 16
+        if w_dec >= 16 and abs(val) > X87_LDBL_MAX:
+            huge_call = CppFunctionCall(
+                name=runtime_name("HUGE"),
+                args=[
+                    CppStaticCast(
+                        target_type=default_real_type_name(w_dec),
+                        inner=CppLiteral(value="0", lit_type="INTEGER"),
+                    )
+                ],
+                is_intrinsic=True,
+            )
+            return CppUnaryOp(op="-", operand=huge_call) if val < 0 else huge_call
+        return _lower_literal_node(str(val), "REAL", w_dec, real_width)
     if isinstance(val, float):
         return _lower_literal_node(repr(val), "REAL", kw or real_width, real_width)
     if isinstance(val, str):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from decimal import Decimal
 
 from alforce.hir.guards import Proof
 from alforce.hir.semantic_builder import (
@@ -396,7 +397,7 @@ class _ConstDerivedMixin(_ConstEvaluatorBase):
             if fval is None:
                 return None
             if isinstance(m_type, IntrinsicTypeExpr):
-                if not isinstance(fval, (ConstArrayValue, int, float, complex, bool, str)):
+                if not isinstance(fval, (ConstArrayValue, int, float, Decimal, complex, bool, str)):
                     return None
                 fb = eval_transfer_bytes_for_const(fval, m_type, eff_iw, eff_rw)
             else:
@@ -887,7 +888,7 @@ class _ConstDerivedMixin(_ConstEvaluatorBase):
                 if mem not in dv.fields:
                     continue
                 fv = dv.fields[mem]
-                if not isinstance(fv, (ConstArrayValue, int, float, complex, bool, str)):
+                if not isinstance(fv, (ConstArrayValue, int, float, Decimal, complex, bool, str)):
                     continue
                 if tag == "MemberArrayRef" and isinstance(fv, ConstArrayValue):
                     idx_nids = [
@@ -911,7 +912,7 @@ class _ConstDerivedMixin(_ConstEvaluatorBase):
                 ok_all = True
                 for el in dv.elements:
                     f_el = el.fields.get(mem)
-                    if not isinstance(f_el, (int, float, complex, bool, str)):
+                    if not isinstance(f_el, (int, float, Decimal, complex, bool, str)):
                         ok_all = False
                         break
                     vals_f.append(f_el)

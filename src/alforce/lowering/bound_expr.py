@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import replace as _dc_replace
+from decimal import Decimal
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -258,11 +259,20 @@ def lower_bound_expr(
                     and all(not isinstance(c.value, ConstArrayValue) for c in cv.cases)
                     and (target_eid.kind is EntityKind.SYNTHETIC or bool(np.module_name))
                 ):
-                    def _const_lit(cval: object) -> CppExpression | None:
+                    def _const_lit(cval: object, guard_ctx: GuardID | None = None) -> CppExpression | None:
                         if isinstance(cval, bool):
                             return CppLiteral(value="true" if cval else "false", lit_type="LOGICAL")
                         if isinstance(cval, int):
                             return CppLiteral(value=str(cval), lit_type="INTEGER")
+                        if isinstance(cval, Decimal):
+                            return lower_scalar_const_value(
+                                cval,
+                                expr_type_in_domain(program, node_id, guard_ctx, _arena_id)
+                                if guard_ctx is not None
+                                else expr_type_in_domain(program, node_id),
+                                real_width,
+                                int_width=int_width,
+                            )
                         if isinstance(cval, float):
                             return CppLiteral(value=repr(cval), lit_type="REAL")
                         if isinstance(cval, str):
@@ -274,7 +284,7 @@ def lower_bound_expr(
                         return None
 
                     if len(cv.cases) == 1:
-                        lit = _const_lit(guarded_case_value(cv))
+                        lit = _const_lit(guarded_case_value(cv), target_guard)
                         if lit is not None:
                             return lit
                     else:
@@ -287,7 +297,7 @@ def lower_bound_expr(
                             active = _arena_id.and_(target_guard, ccase.guard)
                             if _arena_id.satisfiable(active) is Proof.NO:
                                 continue
-                            lit = _const_lit(ccase.value)
+                            lit = _const_lit(ccase.value, active)
                             if lit is not None:
                                 param_branches.append((active, [CppReturn(value_expr=lit)]))
                         if param_branches:

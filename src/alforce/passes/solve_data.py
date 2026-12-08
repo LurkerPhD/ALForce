@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from decimal import Decimal
 
 from alforce.hir.guards import GuardArena, Proof
 from alforce.hir.semantic_builder import (
@@ -36,6 +37,7 @@ from alforce.hir.semantic_values import (
     DerivedTypeExpr,
     EntityID,
     ExplicitCharacterLength,
+    ExplicitKind,
     GuardedCase,
     GuardID,
     IntegerLiteral,
@@ -48,6 +50,7 @@ from alforce.hir.semantic_values import (
     TypeID,
 )
 from alforce.hir.source_model import SourceActual, SourceChild, SourceNode, SourceSequenceValue
+from alforce.kind_defaults import to_extended_real
 from alforce.passes.infrastructure import DiagnosticCollector
 from alforce.type_mapping import hollerith_chars
 from alforce.passes.solve_const import GuardConstEvaluator
@@ -172,14 +175,19 @@ def _const_to_int(val: SemanticConstValue) -> int | None:
         return int(val)
     if isinstance(val, int):
         return val
+    if isinstance(val, Decimal):
+        return int(val) if val.is_finite() else None
     if isinstance(val, float):
         return int(val)
     return None
 
 
 def _const_to_float(val: SemanticConstValue) -> float | None:
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return float(val)
+    if isinstance(val, (int, float, Decimal)) and not isinstance(val, bool):
+        try:
+            return float(val)
+        except OverflowError:
+            return None
     if isinstance(val, complex):
         return float(val.real)
     return None
@@ -191,15 +199,28 @@ def _coerce_const(
 ) -> SemanticConstValue:
     if isinstance(target_type, IntrinsicTypeExpr):
         cat = target_type.category
-        if cat is IntrinsicCategory.INTEGER and isinstance(val, (int, float)) and not isinstance(val, bool):
+        if cat is IntrinsicCategory.INTEGER and isinstance(val, (int, float, Decimal)) and not isinstance(val, bool):
             return int(val)
-        if cat is IntrinsicCategory.REAL and isinstance(val, (int, float)) and not isinstance(val, bool):
-            return float(val)
+        if cat is IntrinsicCategory.REAL and isinstance(val, (int, float, Decimal)) and not isinstance(val, bool):
+            if (
+                isinstance(target_type.kind, ExplicitKind)
+                and isinstance(target_type.kind.expression, IntegerLiteral)
+                and target_type.kind.expression.value >= 16
+            ):
+                ext = to_extended_real(val)
+                return ext if ext is not None else val
+            try:
+                return float(val)
+            except OverflowError:
+                return val
         if cat is IntrinsicCategory.COMPLEX:
             if isinstance(val, complex):
                 return val
-            if isinstance(val, (int, float)) and not isinstance(val, bool):
-                return complex(float(val), 0.0)
+            if isinstance(val, (int, float, Decimal)) and not isinstance(val, bool):
+                try:
+                    return complex(float(val), 0.0)
+                except OverflowError:
+                    return val
         if cat is IntrinsicCategory.CHARACTER and isinstance(val, str):
             return val
         if cat is IntrinsicCategory.LOGICAL and isinstance(val, bool):

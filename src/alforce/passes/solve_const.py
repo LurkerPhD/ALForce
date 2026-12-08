@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal
+import math
 
 from alforce.hir.guards import GuardArena, Proof
 from alforce.hir.semantic_builder import (
@@ -30,6 +32,8 @@ from alforce.hir.semantic_values import (
 )
 from alforce.hir.source_model import (
     SourceChild,
+    SourceLiteralKindForm,
+    SourceLiteralKindSyntax,
 )
 from alforce.passes.solve_array_const import (
     MAX_CONST_ARRAY_ELEMENTS,
@@ -338,13 +342,35 @@ class GuardConstEvaluator(
                         inter = self.arena.and_(rg, ig)
                         if (
                             self.arena.satisfiable(inter) is not Proof.NO
-                            and isinstance(rv, (int, float))
+                            and isinstance(rv, (int, float, Decimal))
                             and not isinstance(rv, bool)
-                            and isinstance(iv, (int, float))
+                            and isinstance(iv, (int, float, Decimal))
                             and not isinstance(iv, bool)
                         ):
-                            out_cx.append((inter, complex(float(rv), float(iv)), (*rp, *ip, node.origin)))
+                            try:
+                                frv = float(rv)
+                                fiv = float(iv)
+                            except OverflowError:
+                                continue
+                            if math.isfinite(frv) and math.isfinite(fiv):
+                                out_cx.append((inter, complex(frv, fiv), (*rp, *ip, node.origin)))
                 return out_cx
+            if lit_type in ("REAL", "DOUBLE", "DOUBLE PRECISION"):
+                _, eff_rw = self._scope_widths(scope_id)
+                kind_syn = source_single_field(node, "kind_syntax")
+                if eff_rw >= 16 or (
+                    isinstance(kind_syn, SourceLiteralKindSyntax)
+                    and kind_syn.form is not SourceLiteralKindForm.NONE
+                ):
+                    kcases = self.literal_kind_cases(node, scope_id, active_guard)
+                    if kcases and any((kw if kw is not None else eff_rw) >= 16 for _, kw, _ in kcases):
+                        out_rl_lit: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
+                        for kg, kw, kp in kcases:
+                            use_ext = (kw if kw is not None else eff_rw) >= 16
+                            val_k, _ = eval_literal_value(node, extended_real=use_ext)
+                            if val_k is not None:
+                                out_rl_lit.append((kg, val_k, kp))
+                        return out_rl_lit
             val, _lt = eval_literal_value(node)
             if val is None:
                 return []

@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING, Protocol
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import decimal
+from decimal import Decimal
 
 from alforce.hir.guards import GuardArena, Proof
 from alforce.hir.semantic_builder import (
@@ -46,7 +48,10 @@ from alforce.hir.source_model import (
     SourceSequenceValue,
 )
 from alforce.kind_defaults import (
+    EXTENDED_REAL_CTX,
+    EXTENDED_REAL_MAX,
     KIND_CHARACTER,
+    to_extended_real,
 )
 from alforce.type_mapping import character_literal_payload
 
@@ -179,7 +184,11 @@ def collect_node_ref_names(
             stack.append(getattr(val, "expression"))
 
 
-def eval_literal_value(node: SourceNode) -> tuple[SCALAR_VALUE | None, str]:
+def eval_literal_value(
+    node: SourceNode,
+    *,
+    extended_real: bool = False,
+) -> tuple[SCALAR_VALUE | None, str]:
     """Decode a scalar literal AST node into its Python constant value and raw lit_type."""
     val_item = source_single_field(node, "value")
     lit_type = source_scalar_str(node, "lit_type").strip().upper()
@@ -189,6 +198,13 @@ def eval_literal_value(node: SourceNode) -> tuple[SCALAR_VALUE | None, str]:
     if lit_type == "LOGICAL":
         return bool(raw), lit_type
     if lit_type in ("DOUBLE", "DOUBLE PRECISION", "REAL"):
+        if extended_real:
+            if isinstance(raw, str):
+                norm = raw.split("_", 1)[0].replace("d", "e").replace("D", "E")
+                return to_extended_real(norm), lit_type
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                return to_extended_real(raw), lit_type
+            return None, lit_type
         if isinstance(raw, str):
             norm = raw.split("_", 1)[0].replace("d", "e").replace("D", "E")
             return float(norm), lit_type
@@ -328,12 +344,71 @@ def promote_numeric(
 def apply_unary_const(op: str, val: SCALAR_VALUE) -> SCALAR_VALUE | None:
     """Evaluate a unary constant operator."""
     if op == "+":
+        if isinstance(val, Decimal):
+            return EXTENDED_REAL_CTX.plus(val)
         return +val if isinstance(val, (int, float, complex)) and not isinstance(val, bool) else None
     if op == "-":
+        if isinstance(val, Decimal):
+            return EXTENDED_REAL_CTX.minus(val)
         return -val if isinstance(val, (int, float, complex)) and not isinstance(val, bool) else None
     if op == ".NOT.":
         return (not val) if isinstance(val, bool) else None
     return None
+
+
+def _apply_binary_extended_real(
+    op: str,
+    lv: int | float | Decimal,
+    rv: int | float | Decimal,
+) -> Decimal | bool | None:
+    """Evaluate a binary constant operator in extended-precision Decimal arithmetic."""
+    dl = to_extended_real(lv)
+    dr = to_extended_real(rv)
+    if dl is None or dr is None:
+        return None
+    if op in ("==", ".EQ."):
+        return dl == dr
+    if op in ("/=", ".NE."):
+        return dl != dr
+    if op in ("<", ".LT."):
+        return dl < dr
+    if op in ("<=", ".LE."):
+        return dl <= dr
+    if op in (">", ".GT."):
+        return dl > dr
+    if op in (">=", ".GE."):
+        return dl >= dr
+    try:
+        if op == "+":
+            res = EXTENDED_REAL_CTX.add(dl, dr)
+        elif op == "-":
+            res = EXTENDED_REAL_CTX.subtract(dl, dr)
+        elif op == "*":
+            res = EXTENDED_REAL_CTX.multiply(dl, dr)
+        elif op == "/":
+            if dr == 0:
+                return None
+            res = EXTENDED_REAL_CTX.divide(dl, dr)
+        elif op == "**":
+            if dl == 0:
+                if dr == 0 and isinstance(rv, int) and not isinstance(rv, bool):
+                    return Decimal(1)
+                if dr > 0:
+                    return Decimal(0)
+                return None
+            if isinstance(rv, int) and not isinstance(rv, bool):
+                res = EXTENDED_REAL_CTX.power(dl, Decimal(rv))
+            else:
+                if dl < 0:
+                    return None
+                res = EXTENDED_REAL_CTX.power(dl, dr)
+        else:
+            return None
+    except (decimal.DecimalException, OverflowError, ValueError, ZeroDivisionError):
+        return None
+    if not res.is_finite() or abs(res) > EXTENDED_REAL_MAX:
+        return None
+    return res
 
 
 def apply_binary_const(op: str, lv: SCALAR_VALUE, rv: SCALAR_VALUE) -> SCALAR_VALUE | None:
@@ -373,6 +448,18 @@ def apply_binary_const(op: str, lv: SCALAR_VALUE, rv: SCALAR_VALUE) -> SCALAR_VA
         return lv != rv
     if isinstance(lv, bool) or isinstance(rv, bool):
         return None
+    if isinstance(lv, Decimal) or isinstance(rv, Decimal):
+        if isinstance(lv, complex) or isinstance(rv, complex):
+            try:
+                clv = complex(float(lv), 0.0) if isinstance(lv, Decimal) else complex(lv)
+                crv = complex(float(rv), 0.0) if isinstance(rv, Decimal) else complex(rv)
+            except OverflowError:
+                return None
+            lv, rv = clv, crv
+        elif isinstance(lv, (int, float, Decimal)) and isinstance(rv, (int, float, Decimal)):
+            return _apply_binary_extended_real(op, lv, rv)
+        else:
+            return None
     if isinstance(lv, complex) or isinstance(rv, complex):
         clv = complex(lv)
         crv = complex(rv)

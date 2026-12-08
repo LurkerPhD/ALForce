@@ -1351,6 +1351,30 @@ inline f2c_r4 pow(int x, f2c_r4 y) {
     return static_cast<f2c_r4>(std::pow(static_cast<f2c_r4>(x), y));
 }
 
+inline f2c_r16 pow(f2c_r16 x, f2c_r16 y) {
+    return std::pow(x, y);
+}
+
+inline f2c_r16 pow(f2c_r16 x, f2c_i4 m) {
+    return pow_int(x, m);
+}
+
+inline f2c_r16 pow(f2c_r16 x, f2c_i8 m) {
+    return pow_int(x, static_cast<f2c_i4>(m));
+}
+
+inline f2c_r16 pow(f2c_r16 x, f2c_r8 y) {
+    return std::pow(x, static_cast<f2c_r16>(y));
+}
+
+inline f2c_r16 pow(f2c_r16 x, f2c_r4 y) {
+    return std::pow(x, static_cast<f2c_r16>(y));
+}
+
+inline f2c_r16 pow(int x, f2c_r16 y) {
+    return std::pow(static_cast<f2c_r16>(x), y);
+}
+
 // ── Fortran-style exponentiation: x**y with real/complex exponent ──
 // For non-integer exponents, use std::pow or polar-form computation.
 
@@ -1595,7 +1619,7 @@ inline void free(int64_t ptr) {
 // The argument value itself is NOT used — only its type matters for dispatch.
 template<typename T,
          std::enable_if_t<!is_array_like<std::decay_t<T>>::value, int> = 0>
-inline T huge(T) {
+constexpr T huge(T) {
     return std::numeric_limits<T>::max();
 }
 
@@ -1614,14 +1638,14 @@ inline auto huge(const A& a) {
 // ── TINY(x) — smallest positive normalized number for the type of x ──
 // Fortran inquiry function; the argument value is not used (type only).
 template<typename T>
-inline T tiny(T) {
+constexpr T tiny(T) {
     return std::numeric_limits<T>::min();
 }
 
 // ── EPSILON(x) — machine epsilon for the type of x ─────────────
 // Fortran inquiry function; the argument value is not used (type only).
 template<typename T>
-inline T epsilon(T) {
+constexpr T epsilon(T) {
     return std::numeric_limits<T>::epsilon();
 }
 

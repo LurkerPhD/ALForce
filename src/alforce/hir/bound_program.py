@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, is_dataclass
+from decimal import Decimal
 from enum import Enum
 import operator
 from types import MappingProxyType
@@ -667,7 +668,7 @@ class BoundProgram:
 
 _BOUND_SYNTAX_TYPES: frozenset[type[BoundSyntax]] = frozenset(BOUND_SYNTAX_KINDS)
 _IMMUTABLE_ATOMS: set[type] = {
-    type(None), str, int, float, bool, bytes, complex,
+    type(None), str, int, float, Decimal, bool, bytes, complex,
     NoBoundAssociations, NoShape, DefaultKind, NoActualKeyword,
     NoSourceDiagnostic, NoSourceValue,
     NoAliasAnchor, NoHiddenSource, NoResult,

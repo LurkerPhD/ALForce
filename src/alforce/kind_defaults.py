@@ -14,7 +14,10 @@ can import — instead of being duplicated in the parser.
 ``type_mapping``'s width logic applies ``-i8``/``-r8`` on top.
 """
 
+import decimal
+from decimal import Decimal
 from fractions import Fraction
+import math
 from typing import Dict, Optional, Tuple, Union
 
 KIND_CHARACTER = 1        # default character kind
@@ -210,7 +213,7 @@ def kind_of_literal(lit_type: str, explicit_kind: int = 0) -> Optional[int]:
     return None
 
 
-def _integer_model(width: int) -> Dict[str, Union[int, float]]:
+def _integer_model(width: int) -> Dict[str, Union[int, float, Decimal]]:
     """The INTEGER model at *width* bytes: RADIX / DIGITS / RANGE / HUGE."""
     p = 8 * width - 1
     r = 0
@@ -219,33 +222,71 @@ def _integer_model(width: int) -> Dict[str, Union[int, float]]:
     return {"RADIX": 2, "DIGITS": p, "RANGE": r, "HUGE": (2 ** p) - 1}
 
 
+EXTENDED_REAL_CTX = decimal.Context(prec=40, Emax=100000, Emin=-100000)
+
+
+def fraction_to_extended_real(value: Fraction) -> Decimal:
+    """Convert an exact Fraction to a 40-digit extended-range Decimal."""
+    return EXTENDED_REAL_CTX.divide(Decimal(value.numerator), Decimal(value.denominator))
+
+
+def to_extended_real(value: Union[int, float, Decimal, str]) -> Optional[Decimal]:
+    """Convert an int, finite float, Decimal, or numeric string to extended Decimal."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        res = EXTENDED_REAL_CTX.plus(value)
+    elif isinstance(value, int):
+        res = EXTENDED_REAL_CTX.create_decimal(value)
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        res = EXTENDED_REAL_CTX.plus(Decimal.from_float(value))
+    elif isinstance(value, str):
+        try:
+            res = EXTENDED_REAL_CTX.create_decimal(value.strip())
+        except decimal.InvalidOperation:
+            return None
+    else:
+        return None
+    return res if res.is_finite() else None
+
+
 def _real_model(
     digits: int,
     precision: int,
     range_: int,
     minexponent: int,
     maxexponent: int,
-) -> Dict[str, Union[int, float]]:
+) -> Dict[str, Union[int, float, Decimal]]:
     """The REAL model at a width: inquiry properties and derived exact values."""
     eps = Fraction(1, 2 ** (digits - 1))
     tiny = Fraction(1, 2 ** (1 - minexponent))
     huge = (1 - Fraction(1, 2 ** digits)) * (2 ** maxexponent)
-    model: Dict[str, Union[int, float]] = {
+    model: Dict[str, Union[int, float, Decimal]] = {
         "RADIX": 2,
         "DIGITS": digits,
         "PRECISION": precision,
         "RANGE": range_,
         "MINEXPONENT": minexponent,
         "MAXEXPONENT": maxexponent,
-        "EPSILON": float(eps),
     }
     if maxexponent <= 1024:
+        model["EPSILON"] = float(eps)
         model["TINY"] = float(tiny)
         model["HUGE"] = float(huge)
+    else:
+        model["EPSILON"] = fraction_to_extended_real(eps)
+        model["TINY"] = fraction_to_extended_real(tiny)
+        model["HUGE"] = fraction_to_extended_real(huge)
     return model
 
 
-_MODEL_BY_TYPE: Dict[str, Dict[str, Union[int, float]]] = {
+EXTENDED_REAL_MAX: Decimal = fraction_to_extended_real((1 - Fraction(1, 2 ** 113)) * (2 ** 16384))
+X87_LDBL_MAX: Decimal = fraction_to_extended_real((1 - Fraction(1, 2 ** 64)) * (2 ** 16384))
+
+
+_MODEL_BY_TYPE: Dict[str, Dict[str, Union[int, float, Decimal]]] = {
     **{f"f2c_i{w}": _integer_model(w) for w in (1, 2, 4, 8, 16)},
     "f2c_r4": _real_model(digits=24, precision=6, range_=37,
                           minexponent=-125, maxexponent=128),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Generic, TypeAlias, TypeVar
 
@@ -498,7 +499,7 @@ ConstExpr = (
     | StructureConstructor
 )
 
-ScalarConstValue: TypeAlias = int | float | bool | str | complex
+ScalarConstValue: TypeAlias = int | float | Decimal | bool | str | complex
 
 
 @dataclass(frozen=True, slots=True)

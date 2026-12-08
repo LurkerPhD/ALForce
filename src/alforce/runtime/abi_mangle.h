@@ -57,6 +57,19 @@
   #define F2C_ABI_CHAR_LEN_SYM(mod, name) F2C_ABI_MODULE(mod, name)
 #endif
 
+// ── Deferred-length ALLOCATABLE CHARACTER scalar function result ABI ──
+// gfortran passes two leading pointers: (char** pstr, size_t* plen).
+// ifort passes one leading pointer to a 48-byte rank-0 Intel descriptor.
+#ifdef F2C_ABI_IFORT
+  #define F2C_ABI_ALLOC_CHAR_RES_PARAMS(pstr, plen) void* pstr
+  #define F2C_ABI_ALLOC_CHAR_RES_ARGS(pstr, plen)   (pstr)
+  #define F2C_ABI_ALLOC_CHAR_RES_TYPES              void*
+#else
+  #define F2C_ABI_ALLOC_CHAR_RES_PARAMS(pstr, plen) void* pstr, f2c::f2c_len_t* plen
+  #define F2C_ABI_ALLOC_CHAR_RES_ARGS(pstr, plen)   (pstr), (plen)
+  #define F2C_ABI_ALLOC_CHAR_RES_TYPES              void*, f2c::f2c_len_t*
+#endif
+
 // ── Canonical LOGICAL .TRUE. representation ────────────────────────
 // What a Fortran compiler stores for .TRUE. differs per target, and the
 // difference is observable rather than cosmetic: it is what a LOGICAL

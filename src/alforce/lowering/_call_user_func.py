@@ -1465,6 +1465,37 @@ def lower_bound_user_func_call(
             program, arr_call_expr, selected_result_type, rank,
             guard=domain, int_width=int_width, real_width=real_width,
         )
+    if result.kind is ResultKind.DESCRIPTOR:
+        if not isinstance(invocation, _abi_call_nodes):
+            raise ValueError("deferred allocatable character result requires a Fortran ABI call")
+        from alforce.abi.names import call_alloc_char_ret_fn_name
+        from alforce.abi.target import DEFAULT_TARGET as _ABI_T_dchar
+
+        if isinstance(invocation, CppF2CAbiCall):
+            fn_sym = invocation.symbol or _ABI_T_dchar.call_symbol(invocation.name, invocation.mod_name)
+            fn_arg_d: CppExpression = CppLiteral(value=fn_sym, lit_type="OTHER")
+        elif isinstance(invocation, CppIndirectCall):
+            assert invocation.callee is not None
+            fn_arg_d = invocation.callee
+        else:
+            assert isinstance(invocation, CppFunctionCall)
+            fn_arg_d = CppVariableRef(name=invocation.name)
+        alloc_call = CppFunctionCall(
+            name=call_alloc_char_ret_fn_name(),
+            args=[fn_arg_d, *invocation.args],
+        )
+        if not before and not after:
+            return alloc_call
+        dchar_ret_t = CppNamedType(name=fstring_dyn_type_name())
+        return CppIifeExpr(
+            stmts=[
+                *before,
+                CppVarDecl(name="_f2c_call_result", type=dchar_ret_t, init_expr=alloc_call),
+                *after,
+                CppReturn(value_expr=CppVariableRef(name="_f2c_call_result")),
+            ],
+            return_type=dchar_ret_t,
+        )
     if result.kind is not ResultKind.VALUE:
         raise ValueError("unsupported function result protocol")
     from alforce.hir.semantic_plans import NoShape as _NS_res

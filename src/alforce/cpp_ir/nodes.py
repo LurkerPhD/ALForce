@@ -344,6 +344,7 @@ class CppParam:
     # ``abi.calling._emit_proc_pointer_binding``.
     is_proc_pointer: bool = False
     is_entry_nullable: bool = False      # ENTRY union param: may be nullptr when absent from entry
+    alloc_char_len_name: Optional[str] = None
     guard_arms: List[CppPreprocessorParamArm] = field(default_factory=list)
     guard_end_directive: str = "#endif"
 

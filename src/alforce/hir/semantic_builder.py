@@ -1785,10 +1785,15 @@ def interface_type_str_to_expr(
         elif base == "CHARACTER" and inner == "*":
             char_len = -1
             inner = ""
+        elif base == "CHARACTER" and inner == ":":
+            char_len = -2
+            inner = ""
         elif inner.startswith("LEN=") and base == "CHARACTER":
             len_part = inner[4:].strip()
             if len_part == "*":
                 char_len = -1
+            elif len_part == ":":
+                char_len = -2
             elif len_part.isdigit():
                 char_len = int(len_part)
             inner = ""
@@ -1886,8 +1891,12 @@ def interface_type_str_to_expr(
         kind_val = 8
     kind_spec = ExplicitKind(IntegerLiteral(kind_val, DefaultKind())) if kind_val is not None else DefaultKind()
     if cat is IntrinsicCategory.CHARACTER:
-        if char_len == -1:
-            clen: Any = AssumedCharacterLength()
+        if char_len == -2:
+            from alforce.hir.semantic_values import DeferredCharacterLength
+
+            clen: Any = DeferredCharacterLength()
+        elif char_len == -1:
+            clen = AssumedCharacterLength()
         elif char_len > 0:
             clen = ExplicitCharacterLength(IntegerLiteral(char_len, DefaultKind()))
         else:

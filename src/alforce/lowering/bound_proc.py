@@ -9,7 +9,8 @@ from typing import Any
 from alforce.abi.calling import (ARRAY_RESULT_PARAM_NAME, hidden_len_param_name,
                              hidden_present_param_name, param_void_ptr_name,
                              result_var_name)
-from alforce.abi.names import (array_dims_func_name, array_extent_type_name, array_view_func_name,
+from alforce.abi.names import (alloc_char_res_args_macro_name, alloc_char_result_scope_type_name,
+                           array_dims_func_name, array_extent_type_name, array_view_func_name,
                            array_view_lb_func_name, as_char_array_fn_name, default_int_type_name,
                            farrs_view_type_name, poly_array_shaped_fn_name, poly_array_type_name,
                            proc_scope_type_name)
@@ -45,8 +46,8 @@ from alforce.lowering.bound_stmt import (
 )
 from alforce.type_mapping import (ARR_TEMPLATE, array_result_data_name, arr_type_name,
                               bind_c_interop_element_type, f2c_len_type_name,
-                              fortran_descriptor_type_name, fstring_type_name,
-                              fstring_view_type_name, fstrs_view_type_name)
+                              fortran_char_type_name, fortran_descriptor_type_name,
+                              fstring_type_name, fstring_view_type_name, fstrs_view_type_name)
 
 
 def _char_length(typ: object, name: str) -> CppExpression:
@@ -653,6 +654,43 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                         )
                     result_entries_stmts.append((guard, arm_stmts))
             result_bindings.extend(guarded_statements(program, arena, domain, result_entries_stmts))
+        elif result_case.kind is ResultKind.DESCRIPTOR:
+            slot_name = result_var_name(unit_name)
+            length_name = hidden_len_param_name(slot_name)
+            params.append(
+                CppParam(
+                    name=slot_name,
+                    cpp_name=slot_name,
+                    type=CppFundamentalType('void', 0),
+                    is_void_ptr=True,
+                    alloc_char_len_name=length_name,
+                )
+            )
+            ptr = param_void_ptr_name(params[-1])
+            scope_var_name = f"_f2c_res_scope_{result_name}"
+            result_bindings.append(
+                CppVarDecl(
+                    name=result_name,
+                    type=CppNamedType(name=fortran_char_type_name()),
+                )
+            )
+            result_bindings.append(
+                CppVarDecl(
+                    name=scope_var_name,
+                    type=CppNamedType(name=alloc_char_result_scope_type_name()),
+                    init_expr=CppFunctionCall(
+                        name=alloc_char_result_scope_type_name(),
+                        args=[
+                            CppVariableRef(name=result_name),
+                            CppFunctionCall(
+                                name=alloc_char_res_args_macro_name(),
+                                args=[CppVariableRef(name=ptr), CppVariableRef(name=length_name)],
+                                is_intrinsic=True,
+                            ),
+                        ],
+                    ),
+                )
+            )
         else:
             raise ValueError('unsupported procedure result protocol')
     elif not isinstance(result_case, NoResult):
@@ -1025,7 +1063,11 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                     elif isinstance(vc_d.value.result, ResultProtocol):
                                         matched_res_proto = vc_d.value.result
                                         matched_tgt_proto = tgt_d
-                                        if vc_d.value.result.kind in (ResultKind.ARRAY_BUFFER, ResultKind.CHARACTER_BUFFER):
+                                        if vc_d.value.result.kind in (
+                                            ResultKind.ARRAY_BUFFER,
+                                            ResultKind.CHARACTER_BUFFER,
+                                            ResultKind.DESCRIPTOR,
+                                        ):
                                             is_buf_dummy = True
                             is_void_dummy_proc = isinstance(cpp_type, CppStringType) or is_buf_dummy or (is_sub_dummy and not has_alt_ret_dummy)
                             if is_void_dummy_proc:
@@ -1274,6 +1316,25 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                     init_expr=CppVariableRef(name=return_name),
                                 )
                             )
+            elif isinstance(result_case, ResultProtocol) and result_case.kind is ResultKind.DESCRIPTOR:
+                desc_res_name = program.name_for(result_case.entity, domain, arena).emitted_name
+                desc_ref_t = CppNamedType(name=fortran_char_type_name())
+                for res_case in sibling_plan.result.cases:
+                    if not isinstance(res_case.value, ResultProtocol):
+                        continue
+                    sib_reid = res_case.value.entity
+                    if sib_reid in emitted or sib_reid == result_case.entity:
+                        continue
+                    if res_case.value.kind is ResultKind.DESCRIPTOR:
+                        sib_res_name = program.name_for(sib_reid, res_case.guard, arena).emitted_name
+                        emitted.add(sib_reid)
+                        result_bindings.append(
+                            CppVarDecl(
+                                name=sib_res_name,
+                                type=CppReferenceType(pointee_type=desc_ref_t),
+                                init_expr=CppVariableRef(name=desc_res_name),
+                            )
+                        )
             for slot_group in sibling_plan.formal_slots:
                 for slot_case in slot_group.cases:
                     s_slot = slot_case.value

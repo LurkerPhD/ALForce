@@ -38,6 +38,8 @@ from alforce.hir.semantic_plans import (
 from alforce.hir.semantic_values import (
     AssumedCharacterLength,
     BoundReference,
+    DeferredCharacterLength,
+    DerivedTypeExpr,
     EntityID,
     EntityKind,
     GuardedCase,
@@ -52,6 +54,7 @@ from alforce.hir.semantic_values import (
     ScopeID,
     SpecificationCharacterLength,
     TypeExpr,
+    UnlimitedPolymorphicTypeExpr,
 )
 from alforce.hir.source_model import (
     SourceActual,
@@ -86,6 +89,42 @@ def _resolve_iface_result_char_len(
                 ):
                     return pc.value, ""
     return rlen, rlen_expr
+
+
+def classify_result_kind(
+    typ_expr: TypeExpr | None,
+    *,
+    is_array_res: bool,
+    res_is_alloc: bool,
+    res_is_ptr: bool,
+    res_is_poly: bool = False,
+    use_internal_value: bool = False,
+) -> ResultKind:
+    """Map Fortran function result type/shape/attributes to its ABI ResultKind."""
+    if use_internal_value:
+        return ResultKind.VALUE
+    eff_poly = (
+        res_is_poly
+        or isinstance(typ_expr, UnlimitedPolymorphicTypeExpr)
+        or (isinstance(typ_expr, DerivedTypeExpr) and typ_expr.polymorphic)
+    )
+    if (
+        not is_array_res
+        and res_is_alloc
+        and not res_is_ptr
+        and not eff_poly
+        and isinstance(typ_expr, IntrinsicTypeExpr)
+        and typ_expr.category is IntrinsicCategory.CHARACTER
+        and isinstance(typ_expr.character_length, DeferredCharacterLength)
+    ):
+        return ResultKind.DESCRIPTOR
+    if res_is_alloc or res_is_ptr or eff_poly:
+        return ResultKind.VALUE
+    if is_array_res:
+        return ResultKind.ARRAY_BUFFER
+    if isinstance(typ_expr, IntrinsicTypeExpr) and typ_expr.category is IntrinsicCategory.CHARACTER:
+        return ResultKind.CHARACTER_BUFFER
+    return ResultKind.VALUE
 
 
 def _result_protocol_case(
@@ -145,16 +184,17 @@ def _result_protocol_case(
             )
         elif isinstance(typ_match, IntrinsicTypeExpr) and typ_match.category is IntrinsicCategory.CHARACTER:
             use_internal_value = not isinstance(typ_match.character_length, AssumedCharacterLength)
-    kind = (
-        ResultKind.VALUE if (res_is_dyn or use_internal_value)
-        else ResultKind.ARRAY_BUFFER if is_array_res
-        else ResultKind.CHARACTER_BUFFER if isinstance(typ_match, IntrinsicTypeExpr)
-        and typ_match.category is IntrinsicCategory.CHARACTER
-        else ResultKind.VALUE
+    kind = classify_result_kind(
+        typ_match,
+        is_array_res=is_array_res,
+        res_is_alloc=res_is_alloc,
+        res_is_ptr=res_is_ptr,
+        res_is_poly=res_is_poly,
+        use_internal_value=use_internal_value,
     )
     hidden: tuple[HiddenSlot, ...] = ()
     hidden_slot: HiddenSlot | None = None
-    if kind is not ResultKind.VALUE:
+    if kind in (ResultKind.ARRAY_BUFFER, ResultKind.CHARACTER_BUFFER):
         slot_kind = (
             HiddenSlotKind.ARRAY_RESULT
             if kind is ResultKind.ARRAY_BUFFER

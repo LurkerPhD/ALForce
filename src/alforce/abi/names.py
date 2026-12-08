@@ -1017,3 +1017,28 @@ def abi_call_fn_name() -> str:
 def intent_out_fn_name() -> str:
     """Return the C++ adapter marking an ALLOCATABLE, INTENT(OUT) actual argument."""
     return "f2c::intent_out"
+
+
+def alloc_char_res_params_macro_name() -> str:
+    """Return the ABI macro declaring deferred-length ALLOCATABLE CHARACTER result params."""
+    return "F2C_ABI_ALLOC_CHAR_RES_PARAMS"
+
+
+def alloc_char_res_args_macro_name() -> str:
+    """Return the ABI macro forwarding deferred-length ALLOCATABLE CHARACTER result args."""
+    return "F2C_ABI_ALLOC_CHAR_RES_ARGS"
+
+
+def alloc_char_res_types_macro_name() -> str:
+    """Return the ABI macro spelling deferred-length ALLOCATABLE CHARACTER result types."""
+    return "F2C_ABI_ALLOC_CHAR_RES_TYPES"
+
+
+def alloc_char_result_scope_type_name() -> str:
+    """Return the C++ RAII scope binding a scalar deferred-length ALLOCATABLE CHARACTER result."""
+    return "f2c::alloc_char_result_scope"
+
+
+def call_alloc_char_ret_fn_name() -> str:
+    """Return the C++ helper invoking deferred-length ALLOCATABLE CHARACTER ABI functions."""
+    return "f2c::call_alloc_char_ret"

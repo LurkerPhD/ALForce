@@ -99,9 +99,9 @@ def _unit_result_type_rank(
             ), 0
     if ip is not None and ip.return_type:
         return interface_type_str_to_expr(
-            ip.return_type, builder=builder, scope_id=ip.scope_id, guard=guard,
+            ip.return_type, char_len=ip.return_length, builder=builder, scope_id=ip.scope_id, guard=guard,
             iface_uses=ip.uses,
-        ), 0
+        ), (len(ip.result_dims) if ip.result_dims else 0)
     return None, 0
 
 

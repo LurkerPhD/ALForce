@@ -106,6 +106,15 @@ def _external_contract_fwd_function(
                                     is_void_ptr=False)])
         elif result.kind is ResultKind.ARRAY_BUFFER:
             params.append(CppParam(name="_array_result", type=CppFundamentalType("void", 0), is_void_ptr=True))
+        elif result.kind is ResultKind.DESCRIPTOR:
+            params.append(
+                CppParam(
+                    name="_ret",
+                    type=CppFundamentalType("void", 0),
+                    is_void_ptr=True,
+                    alloc_char_len_name=hidden_len_param_name("_ret"),
+                )
+            )
     flags: list[CppParam] = []
     lengths: list[CppParam] = []
     for position, slot in enumerate(plan.argument_slots):

@@ -3,11 +3,29 @@
 #ifdef __cplusplus
 #include <array>
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
+#include <string>
 #include <tuple>
 #include <type_traits>
 #include <utility>
 
 namespace f2c {
+
+#ifdef F2C_ABI_IFORT
+namespace detail {
+struct ifort_alloc_char_desc {
+    void* base_addr = nullptr;
+    std::size_t elem_len = 0;
+    std::ptrdiff_t reserved0 = 0;
+    std::ptrdiff_t flags = 0x80;
+    std::ptrdiff_t rank = 0;
+    std::ptrdiff_t reserved1 = 0;
+};
+static_assert(sizeof(ifort_alloc_char_desc) == 48,
+              "Intel rank-0 allocatable CHARACTER descriptor must be 48 bytes");
+}  // namespace detail
+#endif
 
 // Invoke a fixed-length CHARACTER-returning Fortran ABI procedure without an IIFE.
 template <int N, typename Fn, typename... Args>
@@ -26,6 +44,107 @@ inline fstring_dyn call_char_ret(f2c_len_t len, Fn&& fn, Args&&... args) {
        std::forward<Args>(args)...);
     return _res;
 }
+
+// Invoke a scalar deferred-length ALLOCATABLE CHARACTER Fortran ABI procedure.
+template <typename Fn, typename... Args>
+inline fstring_dyn call_alloc_char_ret(Fn&& fn, Args&&... args) {
+#ifdef F2C_ABI_IFORT
+    detail::ifort_alloc_char_desc _desc{};
+    std::forward<Fn>(fn)(static_cast<void*>(&_desc), std::forward<Args>(args)...);
+    fstring_dyn _res;
+    if ((_desc.flags & 1) != 0 && _desc.base_addr != nullptr) {
+        if (_desc.elem_len > 0) {
+            _res = fstring_dyn(std::string(
+                static_cast<const char*>(_desc.base_addr), _desc.elem_len));
+        }
+        detail::ifort_free_block(_desc.base_addr);
+    }
+    return _res;
+#else
+    char* _pstr = nullptr;
+    f2c_len_t _slen = 0;
+    std::forward<Fn>(fn)(static_cast<void*>(&_pstr), &_slen, std::forward<Args>(args)...);
+    fstring_dyn _res;
+    if (_pstr != nullptr) {
+        if (_slen > 0) {
+            _res = fstring_dyn(std::string(_pstr, static_cast<std::size_t>(_slen)));
+        }
+        std::free(_pstr);
+    }
+    return _res;
+#endif
+}
+
+// Callee-side RAII binder transferring a local f2c::fortran_char result to the
+// target Fortran compiler's deferred-length ALLOCATABLE CHARACTER result ABI.
+class alloc_char_result_scope {
+public:
+#ifdef F2C_ABI_IFORT
+    alloc_char_result_scope(fortran_char& res, void* desc_slot) noexcept
+        : res_(res), desc_(static_cast<detail::ifort_alloc_char_desc*>(desc_slot)) {
+        if (desc_ != nullptr) {
+            if ((desc_->flags & 1) != 0 && desc_->base_addr != nullptr) {
+                detail::ifort_free_block(desc_->base_addr);
+            }
+            desc_->base_addr = nullptr;
+            desc_->elem_len = 0;
+            desc_->reserved0 = 0;
+            desc_->flags = 0x80;
+            desc_->rank = 0;
+            desc_->reserved1 = 0;
+        }
+    }
+
+    ~alloc_char_result_scope() noexcept {
+        if (desc_ != nullptr && res_.data_ != nullptr) {
+            const std::size_t n = res_.len();
+            void* mem = detail::ifort_alloc_block(n > 0 ? n : 1);
+            if (mem != nullptr) {
+                if (n > 0 && res_.data() != nullptr) {
+                    std::memcpy(mem, res_.data(), n);
+                } else {
+                    static_cast<char*>(mem)[0] = ' ';
+                }
+                desc_->base_addr = mem;
+                desc_->elem_len = n;
+                desc_->flags = 0x85;
+            }
+        }
+        res_.deallocate();
+    }
+#else
+    alloc_char_result_scope(fortran_char& res, void* pstr_slot, f2c_len_t* plen_slot) noexcept
+        : res_(res), pstr_(static_cast<char**>(pstr_slot)), plen_(plen_slot) {
+        if (pstr_ != nullptr) *pstr_ = nullptr;
+        if (plen_ != nullptr) *plen_ = 0;
+    }
+
+    ~alloc_char_result_scope() noexcept {
+        if (pstr_ != nullptr && plen_ != nullptr && res_.data_ != nullptr) {
+            *pstr_ = res_.data();
+            *plen_ = static_cast<f2c_len_t>(res_.len());
+            res_.data_ = nullptr;
+            res_.len_ = 0;
+        } else {
+            res_.deallocate();
+        }
+    }
+#endif
+
+    alloc_char_result_scope(const alloc_char_result_scope&) = delete;
+    alloc_char_result_scope& operator=(const alloc_char_result_scope&) = delete;
+    alloc_char_result_scope(alloc_char_result_scope&&) = delete;
+    alloc_char_result_scope& operator=(alloc_char_result_scope&&) = delete;
+
+private:
+    fortran_char& res_;
+#ifdef F2C_ABI_IFORT
+    detail::ifort_alloc_char_desc* desc_;
+#else
+    char** pstr_;
+    f2c_len_t* plen_;
+#endif
+};
 
 // Invoke an explicit-shape ARRAY-returning Fortran ABI procedure without an IIFE.
 template <typename T, int R, typename Fn, typename... Args>

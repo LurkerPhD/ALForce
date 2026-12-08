@@ -22,6 +22,7 @@ from alforce.cpp_ir.nodes import (
     CppCommonBlock,
 )
 from alforce.abi.mangle import compiler_header_macros
+from alforce.abi.names import alloc_char_res_params_macro_name
 from alforce.abi.target import DEFAULT_TARGET
 
 
@@ -576,6 +577,11 @@ def _fmt_fwd_param(p: CppParam, used_names: Set[str],
         pname = param_void_ptr_name(p, used_names)
         used_names.add(pname)
         return f"{emit_type(_bind_c_boundary_type(p))}* {pname}"
+    if p.alloc_char_len_name:
+        pname = param_void_ptr_name(p, used_names)
+        used_names.add(pname)
+        used_names.add(p.alloc_char_len_name)
+        return f"{alloc_char_res_params_macro_name()}({pname}, {p.alloc_char_len_name})"
     if p.is_void_ptr:
         pname = param_void_ptr_name(p, used_names)
         used_names.add(pname)

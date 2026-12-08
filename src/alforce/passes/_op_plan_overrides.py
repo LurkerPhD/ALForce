@@ -70,7 +70,11 @@ from alforce.hir.source_model import (
 )
 from alforce.intrinsics import FORTRAN_INTRINSIC_TO_C
 from alforce.passes._op_plan_arg import build_argument_plan, intent_from_iface_attrs, resolve_actual_decls
-from alforce.passes._op_plan_state import OperationPlanState, _resolve_iface_result_char_len
+from alforce.passes._op_plan_state import (
+    OperationPlanState,
+    _resolve_iface_result_char_len,
+    classify_result_kind,
+)
 
 
 def plan_call_overrides(state: OperationPlanState) -> None:
@@ -593,21 +597,22 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                         arena, ov_guard, (GuardedCase(ov_guard, ip_rt, (ov_node.origin,)),),
                         kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(ov_call_id,),
                     )
-                    ip_rk = (
-                        ResultKind.ARRAY_BUFFER
-                        if ov.iface_proc.result_dims
-                        else ResultKind.CHARACTER_BUFFER
-                        if isinstance(ip_rt, IntrinsicTypeExpr) and ip_rt.category is IntrinsicCategory.CHARACTER
-                        else ResultKind.VALUE
-                    )
                     ip_res_attrs = {a.upper() for a in ov.iface_proc.result_attrs}
+                    ip_is_alloc = "ALLOCATABLE" in ip_res_attrs
+                    ip_is_ptr = "POINTER" in ip_res_attrs
+                    ip_rk = classify_result_kind(
+                        ip_rt,
+                        is_array_res=bool(ov.iface_proc.result_dims),
+                        res_is_alloc=ip_is_alloc,
+                        res_is_ptr=ip_is_ptr,
+                    )
                     ov_result = ResultProtocol(
                         ip_rk,
                         ov.ppc_member.entity_id,
                         ip_rt_gv,
                         (),
-                        is_allocatable="ALLOCATABLE" in ip_res_attrs,
-                        is_pointer="POINTER" in ip_res_attrs,
+                        is_allocatable=ip_is_alloc,
+                        is_pointer=ip_is_ptr,
                     )
                 else:
                     ov_result = NoResult()
@@ -657,8 +662,10 @@ def plan_call_overrides(state: OperationPlanState) -> None:
             ov_target = ExternalContract(LinkageKind.FORTRAN_ABI, ov_abi, NoKnownProcedure())
             ov_result = NoResult()
             if ov.iface_proc is not None and ov.iface_proc.return_type:
+                dt_rlen, _ = _resolve_iface_result_char_len(ov.iface_proc, builder, ov_guard)
                 dt_rt = interface_type_str_to_expr(
                     ov.iface_proc.return_type,
+                    char_len=dt_rlen,
                     builder=builder,
                     scope_id=ov.iface_proc.scope_id,
                     guard=ov_guard,
@@ -669,21 +676,22 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                         arena, ov_guard, (GuardedCase(ov_guard, dt_rt, (ov_node.origin,)),),
                         kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(ov_call_id,),
                     )
-                    dt_rk = (
-                        ResultKind.ARRAY_BUFFER
-                        if ov.iface_proc.result_dims
-                        else ResultKind.CHARACTER_BUFFER
-                        if isinstance(dt_rt, IntrinsicTypeExpr) and dt_rt.category is IntrinsicCategory.CHARACTER
-                        else ResultKind.VALUE
-                    )
                     dt_res_attrs = {a.upper() for a in ov.iface_proc.result_attrs}
+                    dt_is_alloc = "ALLOCATABLE" in dt_res_attrs
+                    dt_is_ptr = "POINTER" in dt_res_attrs
+                    dt_rk = classify_result_kind(
+                        dt_rt,
+                        is_array_res=bool(ov.iface_proc.result_dims),
+                        res_is_alloc=dt_is_alloc,
+                        res_is_ptr=dt_is_ptr,
+                    )
                     ov_result = ResultProtocol(
                         dt_rk,
                         EntityID(EntityKind.PROCEDURE, ov.iface_proc.scope_id, ov.node_id, 0),
                         dt_rt_gv,
                         (),
-                        is_allocatable="ALLOCATABLE" in dt_res_attrs,
-                        is_pointer="POINTER" in dt_res_attrs,
+                        is_allocatable=dt_is_alloc,
+                        is_pointer=dt_is_ptr,
                     )
             ov_deps = ()
         ov_dispatch = DispatchKind.DYNAMIC if ov.is_dynamic else DispatchKind.DIRECT

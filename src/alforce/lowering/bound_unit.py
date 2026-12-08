@@ -200,6 +200,7 @@ def _try_lower_entry_impl_and_stubs(
         for p in sig.params:
             if (
                 p.guard_arms
+                or p.alloc_char_len_name
                 or p.is_optional
                 or p.is_bind_c_byaddr
                 or p.is_proc_pointer

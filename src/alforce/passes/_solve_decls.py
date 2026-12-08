@@ -1419,7 +1419,7 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                     m_ip = builder.find_interface_proc(dt.scope_id, mem.procedure_interface)
                     if m_ip is not None and m_ip.return_type:
                         m_it = interface_type_str_to_expr(
-                            m_ip.return_type, builder=builder, scope_id=m_ip.scope_id, guard=mem.guard,
+                            m_ip.return_type, char_len=m_ip.return_length, builder=builder, scope_id=m_ip.scope_id, guard=mem.guard,
                             iface_uses=m_ip.uses,
                         )
                         if m_it is not None:
@@ -1914,11 +1914,30 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
             ):
                 for rc in role_gv.cases:
                     overlap = arena.and_(tc.guard, rc.guard)
-                    if (
-                        arena.satisfiable(overlap) is not Proof.NO
-                        and not rc.value.allocatable
-                        and not rc.value.pointer
-                    ):
+                    if arena.satisfiable(overlap) is Proof.NO:
+                        continue
+                    if rc.value.entity_kind is EntityKind.PROCEDURE:
+                        proc_res_missing_role = False
+                        for a_dc in arms:
+                            if (
+                                a_dc.procedure_interface
+                                and arena.satisfiable(arena.and_(overlap, a_dc.guard)) is not Proof.NO
+                            ):
+                                ip_dc = builder.find_interface_proc(scope_id, a_dc.procedure_interface)
+                                if ip_dc is not None and ip_dc.return_length == -2:
+                                    r_attrs_dc = {x.upper() for x in ip_dc.result_attrs}
+                                    if "ALLOCATABLE" not in r_attrs_dc and "POINTER" not in r_attrs_dc:
+                                        proc_res_missing_role = True
+                        if proc_res_missing_role:
+                            _emit_conf(
+                                CellKey(eid, "R2", "deferred_char_role"),
+                                "E_CONFLICT",
+                                f"deferred-length CHARACTER '{var_name}' requires ALLOCATABLE or POINTER",
+                                subject=eid,
+                                guard=overlap,
+                                node_id=eid.declaration_node,
+                            )
+                    elif not rc.value.allocatable and not rc.value.pointer:
                         _emit_conf(
                             CellKey(eid, "R2", "deferred_char_role"),
                             "E_CONFLICT",

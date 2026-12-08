@@ -23,6 +23,7 @@ from alforce.cpp_ir.nodes import (
 )
 from alforce.cpp_ir.expressions import (CppLiteral, CppVariableRef, CppTemplateInstantiation)
 from alforce.abi.names import (
+    alloc_char_res_params_macro_name,
     default_int_type_name,
 )
 from alforce.abi.target import DEFAULT_TARGET
@@ -794,8 +795,17 @@ def _lambda_params_text(stmt: CppLambda) -> str:
     Shared by the lambda form and the recursive form, so the two spellings
     of one procedure's signature cannot drift.
     """
-    return _render_guarded_params(stmt.params, lambda p, _used:
-        f"void* {param_void_ptr_name(p)}" if p.is_void_ptr else f"{emit_type(p.type)} {p.name}")
+    def _lambda_param_str(p: CppParam, used: Set[str]) -> str:
+        if p.alloc_char_len_name:
+            pname = param_void_ptr_name(p, used)
+            used.add(pname)
+            used.add(p.alloc_char_len_name)
+            return f"{alloc_char_res_params_macro_name()}({pname}, {p.alloc_char_len_name})"
+        if p.is_void_ptr:
+            return f"void* {param_void_ptr_name(p)}"
+        return f"{emit_type(p.type)} {p.name}"
+
+    return _render_guarded_params(stmt.params, _lambda_param_str)
 
 
 def _render_guarded_return_type(param: CppParam) -> str:
@@ -1082,6 +1092,11 @@ def _emit_function_params(func: CppFunction) -> str:
             pname = param_void_ptr_name(p, used)
             used.add(pname)
             return f"{emit_type(_bind_c_boundary_type(p))}* {pname}"
+        if p.alloc_char_len_name:
+            pname = param_void_ptr_name(p, used)
+            used.add(pname)
+            used.add(p.alloc_char_len_name)
+            return f"{alloc_char_res_params_macro_name()}({pname}, {p.alloc_char_len_name})"
         if p.is_void_ptr:
             pname = param_void_ptr_name(p, used)
             used.add(pname)

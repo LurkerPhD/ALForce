@@ -26,7 +26,6 @@ from alforce.hir.semantic_values import (
     AssumedCharacterLength,
     ConfigDomainStatus,
     CoverageEvidenceKind,
-    IntrinsicCategory,
     IntrinsicTypeExpr,
     EntityID,
     ScopeID,
@@ -105,6 +104,7 @@ from alforce.passes._op_plan_proc import plan_procedures
 from alforce.passes._op_plan_state import (
     OperationPlanState,
     _resolve_iface_result_char_len,
+    classify_result_kind,
 )
 from alforce.passes.infrastructure import (
     DiagnosticCollector,
@@ -1017,17 +1017,13 @@ def _plan_calls(state: OperationPlanState) -> None:
                         kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
                         input_ids=(call_id,),
                     )
-                    rkind_e = (
-                        ResultKind.VALUE
-                        if (has_ip_alloc or has_ip_ptr)
-                        else ResultKind.ARRAY_BUFFER
-                        if has_ip_arr
-                        else ResultKind.CHARACTER_BUFFER
-                        if isinstance(ip_ret_t, IntrinsicTypeExpr)
-                        and ip_ret_t.category is IntrinsicCategory.CHARACTER
-                        else ResultKind.VALUE
-                    )
                     res_attrs_e = {a.upper() for a in ip_opt.result_attrs}
+                    rkind_e = classify_result_kind(
+                        ip_ret_t,
+                        is_array_res=has_ip_arr,
+                        res_is_alloc=has_ip_alloc,
+                        res_is_ptr=has_ip_ptr,
+                    )
                     ext_result = ResultProtocol(
                         rkind_e,
                         ret_eid_e,
@@ -1046,17 +1042,24 @@ def _plan_calls(state: OperationPlanState) -> None:
                         rc.value.pointer and (rc.value.result or rc.value.entity_kind is not EntityKind.PROCEDURE)
                         for rc in decl_e.role.cases
                     )
-                    rkind_e = (
-                        ResultKind.VALUE
-                        if (c_res_alloc_e or c_res_ptr_e)
-                        else ResultKind.ARRAY_BUFFER
-                        if has_ip_arr
-                        else ResultKind.CHARACTER_BUFFER
-                        if any(
-                            isinstance(c.value, IntrinsicTypeExpr) and c.value.category is IntrinsicCategory.CHARACTER
+                    c_res_poly_e = any(
+                        rc.value.polymorphic and (rc.value.result or rc.value.entity_kind is not EntityKind.PROCEDURE)
+                        for rc in decl_e.role.cases
+                    )
+                    first_decl_t = next(
+                        (
+                            c.value
                             for c in decl_e.type.cases
-                        )
-                        else ResultKind.VALUE
+                            if arena.satisfiable(arena.and_(ext_guard, c.guard)) is not Proof.NO
+                        ),
+                        None,
+                    )
+                    rkind_e = classify_result_kind(
+                        first_decl_t,
+                        is_array_res=has_ip_arr,
+                        res_is_alloc=c_res_alloc_e,
+                        res_is_ptr=c_res_ptr_e,
+                        res_is_poly=c_res_poly_e,
                     )
                     ext_result = ResultProtocol(
                         rkind_e,
@@ -1073,13 +1076,11 @@ def _plan_calls(state: OperationPlanState) -> None:
                     g_e = arena.and_(ext_guard, tc_e.guard)
                     if arena.satisfiable(g_e) is Proof.NO:
                         continue
-                    rk_e = (
-                        ResultKind.ARRAY_BUFFER
-                        if ext_result.kind is ResultKind.ARRAY_BUFFER
-                        else ResultKind.CHARACTER_BUFFER
-                        if isinstance(tc_e.value, IntrinsicTypeExpr)
-                        and tc_e.value.category is IntrinsicCategory.CHARACTER
-                        else ResultKind.VALUE
+                    rk_e = classify_result_kind(
+                        tc_e.value,
+                        is_array_res=ext_result.kind is ResultKind.ARRAY_BUFFER,
+                        res_is_alloc=ext_result.is_allocatable,
+                        res_is_ptr=ext_result.is_pointer,
                     )
                     sel_e = replace(ext_result, kind=rk_e)
                     for idx_e, (pg_e, pr_e) in enumerate(ext_res_alts):

@@ -276,6 +276,10 @@ def _build_dynamic_binding_fn_ptr(
             p_types.extend(["void*", f2c_len_type_name()])
         elif variant.result.kind is ResultKind.ARRAY_BUFFER:
             p_types.append("void*")
+        elif variant.result.kind is ResultKind.DESCRIPTOR:
+            from alforce.abi.names import alloc_char_res_types_macro_name
+
+            p_types.append(alloc_char_res_types_macro_name())
     for grp in plan.argument_slots:
         c0 = _first_live_arg_plan(grp, domain, arena)
         if c0.representation is PassingKind.BY_VALUE:
@@ -854,6 +858,10 @@ def _call_parts(
                         p_types_pp.extend(["void*", f2c_len_type_name()])
                     elif variant.result.kind is ResultKind.ARRAY_BUFFER:
                         p_types_pp.append("void*")
+                    elif variant.result.kind is ResultKind.DESCRIPTOR:
+                        from alforce.abi.names import alloc_char_res_types_macro_name
+
+                        p_types_pp.append(alloc_char_res_types_macro_name())
                 for grp in plan.argument_slots:
                     c0 = _first_live_arg_plan(grp, domain, arena)
                     if c0.representation is PassingKind.BY_VALUE:
@@ -1132,7 +1140,7 @@ def lower_bound_call_stmt(
             continue
         if (not isinstance(case.value.continuation, AlternateReturnContinuation)
                 and isinstance(case.value.result, ResultProtocol)
-                and case.value.result.kind in (ResultKind.CHARACTER_BUFFER, ResultKind.ARRAY_BUFFER)):
+                and case.value.result.kind in (ResultKind.CHARACTER_BUFFER, ResultKind.ARRAY_BUFFER, ResultKind.DESCRIPTOR)):
             fn_expr = lower_bound_user_func_call(
                 program, arena, None, plan, int_width, real_width,
                 state.local_vars or None, state.optional_bindings,

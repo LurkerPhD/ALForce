@@ -283,6 +283,8 @@ def _normalize_iface_type_tokens(type_toks: list[str]) -> tuple[str, int, str]:
                     lv = p_up[4:].strip()
                     if lv == "*":
                         char_len = -1
+                    elif lv == ":":
+                        char_len = -2
                     elif lv.isdigit():
                         char_len = int(lv)
                     elif lv:
@@ -290,6 +292,8 @@ def _normalize_iface_type_tokens(type_toks: list[str]) -> tuple[str, int, str]:
                 elif base == "CHARACTER" and idx_p == 0:
                     if p_up == "*":
                         char_len = -1
+                    elif p_up == ":":
+                        char_len = -2
                     elif p_up.isdigit():
                         char_len = int(p_up)
                     elif p_up:

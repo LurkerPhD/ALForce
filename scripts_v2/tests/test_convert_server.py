@@ -125,3 +125,70 @@ def test_convert_falls_back_when_socket_missing(tmp_path):
     res = _run_convert(fx, tmp_path / "fallback", env)
     assert res.returncode == 0, res.stderr
     assert (tmp_path / "fallback" / fx.stem / "gen" / f"{fx.stem}.cpp").is_file()
+
+
+def test_convert_multifile_bypasses_server(tmp_path):
+    import socket
+    import tempfile
+    import threading
+
+    mod_a = tmp_path / "mod_a.f90"
+    main_a = tmp_path / "main_a.f90"
+    mod_a.write_text("module mod_a\n  integer, parameter :: k = 7\nend module mod_a\n")
+    main_a.write_text("program p\n  use mod_a\n  print *, k\nend program p\n")
+
+    with tempfile.TemporaryDirectory(prefix="f2c_") as sock_dir:
+        sock_path = Path(sock_dir) / "t.sock"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        srv.listen(4)
+        srv.settimeout(0.1)
+
+        stop_event = threading.Event()
+        connected = False
+
+        def _accept_loop():
+            nonlocal connected
+            while not stop_event.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                connected = True
+                conn.close()
+
+        t = threading.Thread(target=_accept_loop, daemon=True)
+        t.start()
+        try:
+            work = tmp_path / "multi" / "work"
+            out = work / "out"
+            gen = tmp_path / "multi" / "gen"
+            env = dict(os.environ)
+            env["F2C_CONVERT_SOCKET"] = str(sock_path)
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(CONVERT_PY),
+                    str(PIPELINE_PY),
+                    str(mod_a),
+                    str(main_a),
+                    "--",
+                    str(work),
+                    str(out),
+                    str(gen),
+                    "gfortran",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            assert res.returncode == 0, res.stderr
+            assert (gen / "mod_a.cpp").is_file()
+            assert (gen / "main_a.cpp").is_file()
+            assert not connected, "multi-file convert unexpectedly connected to F2C_CONVERT_SOCKET"
+        finally:
+            stop_event.set()
+            t.join(timeout=2)
+            srv.close()

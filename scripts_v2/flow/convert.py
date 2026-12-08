@@ -103,7 +103,10 @@ def _run_via_server(sock_path: str) -> int | None:
 
 rc = None
 sock_path = os.environ.get('F2C_CONVERT_SOCKET')
-if sock_path:
+# Multi-file conversions spawn multiprocessing.Pool(fork) inside step3_parse,
+# which can deadlock on inherited futex state inside a forked convert_server
+# worker. Route only single-file conversions through the fork zygote.
+if sock_path and len(srcs) == 1:
     rc = _run_via_server(sock_path)
 
 if rc is None:

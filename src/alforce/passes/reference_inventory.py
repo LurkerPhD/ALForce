@@ -221,6 +221,16 @@ def _collect_refs_recursive(
                 )
             else:
                 _visit_block_item(b_item_blk)
+        if blk is not None:
+            _collect_implicit_rule_refs(
+                builder,
+                target_scope,
+                dc,
+                seen,
+                decls_by_key,
+                local_vars=local_vars,
+                call_keys=call_keys,
+            )
         return
 
     if tag == "Return":
@@ -867,6 +877,34 @@ def _collect_decl_refs(
                 )
 
 
+def _collect_implicit_rule_refs(
+    builder: SemanticBuilder,
+    scope_id: ScopeID,
+    dc: DiagnosticCollector,
+    seen: set[NodeID] | None,
+    decls_by_key: Mapping[tuple[ScopeID, str], tuple[Any, ...]] | None,
+    *,
+    local_vars: frozenset[str] = frozenset(),
+    call_keys: frozenset[tuple[NodeID, ScopeID]] | None = None,
+) -> None:
+    """Collect identifier references in non-constant IMPLICIT length expressions."""
+    eff_seen = seen if seen is not None else set()
+    eff_decls = decls_by_key if decls_by_key is not None else {}
+    for rule in builder.implicit_rules_for_scope(scope_id):
+        if rule.length_expr_node is not None:
+            _collect_refs_recursive(
+                builder,
+                scope_id,
+                rule.length_expr_node,
+                dc,
+                eff_seen,
+                decls_by_key=eff_decls,
+                local_vars=local_vars,
+                is_write_ctx=False,
+                call_keys=call_keys,
+            )
+
+
 class ReferenceInventoryPass(Pass):
     """Build the closed ReferenceID inventory across declarations and statements."""
 
@@ -985,6 +1023,14 @@ class ReferenceInventoryPass(Pass):
                                 seen_nodes,
                                 decls_by_key=decls_by_key, call_keys=call_keys,
                             )
+            _collect_implicit_rule_refs(
+                builder,
+                unit.unit_scope,
+                dc,
+                seen_nodes,
+                decls_by_key,
+                call_keys=call_keys,
+            )
 
         ctx.reference_inventory = tuple(rec.reference_id for rec in builder.ref_records())
         if dc.has_errors:

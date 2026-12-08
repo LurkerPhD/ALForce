@@ -309,9 +309,15 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                     )
                     continue
                 elif a.is_external and not a.is_procedure:
-                    vt, kw, clen_imp, clen_name_imp, clen_inq_imp, clen_en_imp = _implicit_spec_for_name(
-                        builder, arena, scope_id, name, a.guard
-                    )
+                    (
+                        vt,
+                        kw,
+                        clen_imp,
+                        clen_name_imp,
+                        clen_inq_imp,
+                        clen_en_imp,
+                        clen_assumed_imp,
+                    ) = _implicit_spec_for_name(builder, scope_id, name, a.guard)
                     if vt == "CHARACTER":
                         promoted_original.append(
                             replace(
@@ -322,7 +328,7 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                                 char_len_name=clen_name_imp,
                                 char_len_inquiry=clen_inq_imp,
                                 char_len_expr_node=clen_en_imp,
-                                char_len_is_assumed=False,
+                                char_len_is_assumed=clen_assumed_imp,
                                 is_attr_only=False,
                                 is_external=True,
                             )
@@ -362,9 +368,15 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                 if arena.satisfiable(imp_bad_g) is not Proof.NO:
                     dc.error("E_UNBOUND", f"attributes of '{name}' have no type covering their guard")
                 if arena.satisfiable(imp_ok_g) is not Proof.NO:
-                    vt, kw, clen_imp, clen_name_imp, clen_inq_imp, clen_en_imp = _implicit_spec_for_name(
-                        builder, arena, scope_id, name, imp_ok_g
-                    )
+                    (
+                        vt,
+                        kw,
+                        clen_imp,
+                        clen_name_imp,
+                        clen_inq_imp,
+                        clen_en_imp,
+                        clen_assumed_imp,
+                    ) = _implicit_spec_for_name(builder, scope_id, name, imp_ok_g)
                     typed.append(
                         replace(
                             attr,
@@ -375,7 +387,7 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                             char_len_name=clen_name_imp,
                             char_len_inquiry=clen_inq_imp,
                             char_len_expr_node=clen_en_imp,
-                            char_len_is_assumed=False,
+                            char_len_is_assumed=clen_assumed_imp,
                             is_attr_only=False,
                         )
                     )

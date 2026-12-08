@@ -1137,6 +1137,17 @@ class ImplicitEntityPass(Pass):
                         known_names=known_names,
                     )
 
+            for rule in builder.implicit_rules_for_scope(unit.unit_scope):
+                if rule.length_expr_node is not None:
+                    _collect_designators_in_node(
+                        builder,
+                        rule.length_expr_node,
+                        dc,
+                        designators,
+                        seen_nodes,
+                        known_names=known_names,
+                    )
+
             for arms in existing.values():
                 for arm in arms:
                     if arm.var_type in ("PARAMETER", "DIMENSION"):
@@ -1423,16 +1434,6 @@ class ImplicitEntityPass(Pass):
                     for arm in arms
                 )
             }
-            local_none_guard = builder.implicit_none_guard(unit.unit_scope)
-            host_none_guard = arena.false()
-            local_rules = list(builder.implicit_rules_for_scope(unit.unit_scope))
-            custom_rules = list(local_rules)
-            parent_walk = builder.parent_scope_of(unit.unit_scope)
-            while parent_walk is not None:
-                host_none_guard = arena.or_(host_none_guard, builder.implicit_none_guard(parent_walk))
-                if not custom_rules:
-                    custom_rules = list(builder.implicit_rules_for_scope(parent_walk))
-                parent_walk = builder.parent_scope_of(parent_walk)
             implicit_seen: dict[str, tuple[EntityID, str]] = {}
             next_pos_by_decl: dict[NodeID, int] = {}
             for arms_list in existing.values():
@@ -1560,13 +1561,7 @@ class ImplicitEntityPass(Pass):
                     )
                     continue
 
-                first_char = key_name[:1]
-                local_rule_guards = [r.guard for r in local_rules if r.letter == first_char]
-                local_rule_cov = arena.or_(*local_rule_guards) if local_rule_guards else arena.false()
-                none_for_name = arena.or_(
-                    local_none_guard,
-                    arena.and_(host_none_guard, arena.not_(local_rule_cov)),
-                )
+                none_for_name = builder.implicit_none_guard(unit.unit_scope, key_name)
                 implicit_allowed = arena.and_(uncovered, arena.not_(none_for_name))
                 if arena.satisfiable(implicit_allowed) is Proof.NO:
                     continue
@@ -1587,33 +1582,22 @@ class ImplicitEntityPass(Pass):
                     builder.set_entity_name(entity_id, raw_name)
 
                 desig_origin = builder.source_node(desig_id).origin
-                matching_rules = [r for r in custom_rules if r.letter == first_char]
                 unit_fopts = builder.file_compile_options(unit.unit_scope.file_id)
                 ext_flag = key_name in external_call_names
                 covered_custom = arena.false()
-                for rule in matching_rules:
-                    rule_guard = arena.and_(implicit_allowed, rule.guard)
-                    if arena.satisfiable(rule_guard) is Proof.NO:
-                        continue
+                for rule_guard, rule in builder.effective_implicit_rules(
+                    unit.unit_scope, key_name, implicit_allowed
+                ):
                     covered_custom = arena.or_(covered_custom, rule_guard)
-                    is_char = rule.var_type == "CHARACTER"
-                    r_vtype = "INTEGER" if rule.var_type == "BYTE" else rule.var_type
-                    r_kind = (
-                        rule.kind_or_len
-                        if (not is_char and rule.kind_or_len > 0)
-                        else (1 if rule.var_type == "BYTE" else 0)
-                    )
-                    is_assumed_char = (
-                        is_char
-                        and rule.kind_or_len == -1
-                        and not rule.length_name
-                        and rule.length_expr_node is None
-                    )
-                    r_clen = (
-                        rule.kind_or_len
-                        if (is_char and rule.kind_or_len > 0)
-                        else (0 if (is_assumed_char or rule.length_name or rule.length_expr_node is not None) else (1 if is_char else 0))
-                    )
+                    (
+                        r_vtype,
+                        r_kind,
+                        r_clen,
+                        r_clen_name,
+                        r_clen_inq,
+                        r_clen_expr,
+                        is_assumed_char,
+                    ) = rule.to_decl_type_fields()
                     builder.add_decl_arm(
                         CollectedDeclArm(
                             entity_id=entity_id,
@@ -1630,9 +1614,9 @@ class ImplicitEntityPass(Pass):
                             decl_node_id=desig_id,
                             origin=desig_origin,
                             char_len_value=r_clen,
-                            char_len_name=rule.length_name,
-                            char_len_inquiry=rule.length_inquiry,
-                            char_len_expr_node=rule.length_expr_node,
+                            char_len_name=r_clen_name,
+                            char_len_inquiry=r_clen_inq,
+                            char_len_expr_node=r_clen_expr,
                             char_len_is_assumed=is_assumed_char,
                             is_external=ext_flag,
                         )
@@ -1690,29 +1674,26 @@ class ImplicitEntityPass(Pass):
                             initializer_node=None, is_optional=False, is_value=False,
                             intent="", is_external=False))
                         covered_dummy = arena.or_(covered_dummy, guard)
-                    first_char_d = dummy_name[:1]
-                    local_d_guards = [r.guard for r in local_rules if r.letter == first_char_d]
-                    local_d_cov = arena.or_(*local_d_guards) if local_d_guards else arena.false()
-                    none_for_dummy = arena.or_(
-                        local_none_guard,
-                        arena.and_(host_none_guard, arena.not_(local_d_cov)),
-                    )
+                    none_for_dummy = builder.implicit_none_guard(unit.unit_scope, dummy_name)
                     uncovered = arena.and_(sf.guard, arena.not_(covered_dummy), arena.not_(none_for_dummy))
-                    for rule in custom_rules:
-                        if rule.letter != dummy_name[:1]:
-                            continue
-                        active = arena.and_(uncovered, rule.guard)
-                        if arena.satisfiable(active) is Proof.NO:
-                            continue
-                        is_char = rule.var_type == "CHARACTER"
-                        is_assumed_sf_c = is_char and rule.kind_or_len == -1
+                    for active, rule in builder.effective_implicit_rules(
+                        unit.unit_scope, dummy_name, uncovered
+                    ):
+                        (
+                            r_vtype,
+                            r_kind,
+                            r_clen,
+                            r_clen_name,
+                            r_clen_inq,
+                            r_clen_expr,
+                            is_assumed_sf_c,
+                        ) = rule.to_decl_type_fields()
                         builder.add_decl_arm(CollectedDeclArm(
-                            dummy_entity, dummy_entity.scope, dummy_name, active, rule.var_type,
-                            rule.kind_or_len if not is_char and rule.kind_or_len > 0 else 0,
-                            "", None, "", False, None, dummy_id, sf.origin,
-                            char_len_value=(rule.kind_or_len if is_char and rule.kind_or_len > 0
-                                            else 0 if is_assumed_sf_c else 1 if is_char and not rule.length_name else 0),
-                            char_len_name=rule.length_name, char_len_inquiry=rule.length_inquiry,
+                            dummy_entity, dummy_entity.scope, dummy_name, active, r_vtype,
+                            r_kind, "", None, "", False, None, dummy_id, sf.origin,
+                            char_len_value=r_clen,
+                            char_len_name=r_clen_name, char_len_inquiry=r_clen_inq,
+                            char_len_expr_node=r_clen_expr,
                             char_len_is_assumed=is_assumed_sf_c))
                         covered_dummy = arena.or_(covered_dummy, active)
                     remaining = arena.and_(sf.guard, arena.not_(covered_dummy), arena.not_(none_for_dummy))

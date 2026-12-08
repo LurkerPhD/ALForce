@@ -1405,6 +1405,41 @@ class CollectedImplicitRule:
     length_expr_node: NodeID | None = None
     origin: OriginID | None = None
 
+    def to_decl_type_fields(self) -> tuple[str, int, int, str, bool, NodeID | None, bool]:
+        """Return ``(var_type, kind_value, char_len_value, char_len_name, char_len_inquiry, char_len_expr_node, char_len_is_assumed)``."""
+        vt_raw = self.var_type.strip().upper()
+        is_char = vt_raw == "CHARACTER"
+        r_vtype = "INTEGER" if vt_raw == "BYTE" else vt_raw
+        r_kind = (
+            self.kind_or_len
+            if (not is_char and self.kind_or_len > 0)
+            else (1 if vt_raw == "BYTE" else 0)
+        )
+        is_assumed_char = (
+            is_char
+            and self.kind_or_len == -1
+            and not self.length_name
+            and self.length_expr_node is None
+        )
+        r_clen = (
+            self.kind_or_len
+            if (is_char and self.kind_or_len > 0)
+            else (
+                0
+                if (is_assumed_char or self.length_name or self.length_expr_node is not None)
+                else (1 if is_char else 0)
+            )
+        )
+        return (
+            r_vtype,
+            r_kind,
+            r_clen,
+            self.length_name,
+            self.length_inquiry,
+            self.length_expr_node,
+            is_assumed_char,
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class CollectedDeclArm:
@@ -3822,6 +3857,51 @@ class SemanticBuilder:
     def implicit_rules_for_scope(self, scope_id: ScopeID) -> tuple[CollectedImplicitRule, ...]:
         self._require_open_read()
         return tuple(self._implicit_rules.get(scope_id, ()))
+
+    def effective_implicit_rules(
+        self,
+        scope_id: ScopeID,
+        name: str,
+        guard: GuardID,
+    ) -> tuple[tuple[GuardID, CollectedImplicitRule], ...]:
+        """Return guarded IMPLICIT rules effective for *name* in *scope_id* (per F2018 8.7)."""
+        self._require_open_read()
+        ch = name[:1].lower()
+        if not ch:
+            return ()
+        arena = self._arena
+        remaining = guard
+        out: list[tuple[GuardID, CollectedImplicitRule]] = []
+        cur: ScopeID | None = scope_id
+        visited: set[ScopeID] = set()
+        while (
+            cur is not None
+            and cur not in visited
+            and arena.satisfiable(remaining) is not Proof.NO
+        ):
+            visited.add(cur)
+            local_none = self._implicit_none.get(cur, arena.false())
+            if local_none != arena.false():
+                remaining = arena.and_(remaining, arena.not_(local_none))
+                if arena.satisfiable(remaining) is Proof.NO:
+                    break
+            for rule in reversed(self._implicit_rules.get(cur, ())):
+                if rule.letter != ch:
+                    continue
+                hit = arena.and_(remaining, rule.guard)
+                if arena.satisfiable(hit) is Proof.NO:
+                    continue
+                out.append((hit, rule))
+                remaining = arena.and_(remaining, arena.not_(hit))
+                if arena.satisfiable(remaining) is Proof.NO:
+                    break
+            if cur.kind is ScopeKind.INTERFACE:
+                break
+            parent = self.parent_scope_of(cur)
+            if parent is None or parent.kind is ScopeKind.INTERFACE:
+                break
+            cur = parent
+        return tuple(out)
 
     def add_decl_arm(self, arm: CollectedDeclArm) -> None:
         self._require_open_write("entities")

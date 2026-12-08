@@ -865,8 +865,11 @@ def _lower_bound_stmt_body(
                     ]
                     strat = BUILTIN_ARG_STRATEGY.get(fn_name.lower())
                     callee_c = BUILTIN_RUNTIME_NAME.get(fn_name.lower()) or runtime_name(fn_name, int_width, real_width)
-                    if strat == "passthrough_zero" and not call_args:
-                        call_args = [CppLiteral(value="0", lit_type="INTEGER")]
+                    if strat in (None, "passthrough"):
+                        pass
+                    elif strat == "passthrough_zero":
+                        if not call_args:
+                            call_args = [CppLiteral(value="0", lit_type="INTEGER")]
                     elif strat == "addr_for_scalar":
                         call_args = [
                             (
@@ -876,29 +879,30 @@ def _lower_bound_stmt_body(
                             )
                             for nid, a in zip(actual_nodes, call_args)
                         ]
-                    elif strat == "poly_move_alloc" and len(actual_nodes) == 2:
-                        from alforce.abi.names import class_move_alloc_fn_name, poly_move_alloc_fn_name
-                        from alforce.type_mapping import poly_tag_for_cpp_type
-                        from_nid, to_nid = actual_nodes
-                        from_t = expr_type_in_domain(program, from_nid)
-                        to_t = expr_type_in_domain(program, to_nid)
-                        from_is_poly = isinstance(from_t, UnlimitedPolymorphicTypeExpr) or (
-                            isinstance(from_t, DerivedTypeExpr) and from_t.polymorphic
-                        )
-                        if isinstance(to_t, DerivedTypeExpr) and to_t.polymorphic:
-                            callee_c = class_move_alloc_fn_name()
-                            if not from_is_poly and from_t is not None:
-                                from_cpp = type_expr_to_cpp(from_t, int_width, real_width, program=program)
-                                from_tag = poly_tag_for_cpp_type(from_cpp)
-                                if from_tag is not None:
-                                    call_args = [call_args[0], call_args[1], CppLiteral(value=from_tag[0])]
-                        elif isinstance(to_t, UnlimitedPolymorphicTypeExpr):
-                            callee_c = poly_move_alloc_fn_name()
-                            if not from_is_poly and from_t is not None:
-                                from_cpp = type_expr_to_cpp(from_t, int_width, real_width, program=program)
-                                from_tag = poly_tag_for_cpp_type(from_cpp)
-                                if from_tag is not None:
-                                    call_args = [call_args[0], call_args[1], CppLiteral(value=from_tag[0])]
+                    elif strat == "poly_move_alloc":
+                        if len(actual_nodes) == 2:
+                            from alforce.abi.names import class_move_alloc_fn_name, poly_move_alloc_fn_name
+                            from alforce.type_mapping import poly_tag_for_cpp_type
+                            from_nid, to_nid = actual_nodes
+                            from_t = expr_type_in_domain(program, from_nid)
+                            to_t = expr_type_in_domain(program, to_nid)
+                            from_is_poly = isinstance(from_t, UnlimitedPolymorphicTypeExpr) or (
+                                isinstance(from_t, DerivedTypeExpr) and from_t.polymorphic
+                            )
+                            if isinstance(to_t, DerivedTypeExpr) and to_t.polymorphic:
+                                callee_c = class_move_alloc_fn_name()
+                                if not from_is_poly and from_t is not None:
+                                    from_cpp = type_expr_to_cpp(from_t, int_width, real_width, program=program)
+                                    from_tag = poly_tag_for_cpp_type(from_cpp)
+                                    if from_tag is not None:
+                                        call_args = [call_args[0], call_args[1], CppLiteral(value=from_tag[0])]
+                            elif isinstance(to_t, UnlimitedPolymorphicTypeExpr):
+                                callee_c = poly_move_alloc_fn_name()
+                                if not from_is_poly and from_t is not None:
+                                    from_cpp = type_expr_to_cpp(from_t, int_width, real_width, program=program)
+                                    from_tag = poly_tag_for_cpp_type(from_cpp)
+                                    if from_tag is not None:
+                                        call_args = [call_args[0], call_args[1], CppLiteral(value=from_tag[0])]
                     elif strat == "deref_array":
                         call_args = [
                             (
@@ -908,7 +912,7 @@ def _lower_bound_stmt_body(
                             )
                             for nid, a in zip(actual_nodes, call_args)
                         ]
-                    elif strat not in (None, "passthrough"):
+                    else:
                         raise PipelineError(f"unknown BUILTIN_ARG_STRATEGY {strat!r} for {fn_name}")
                     stmts = [
                         CppExprStmt(

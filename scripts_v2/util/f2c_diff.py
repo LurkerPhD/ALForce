@@ -9,12 +9,14 @@ Returns 0 on match, 1 on mismatch.
 Side-by-side diff is printed to stdout.
 """
 import argparse
+import atexit
 import subprocess
 import sys
 import re
 import os
 import shutil
 import pathlib
+import tempfile
 
 _DEFAULT_BUILD_DIR = os.path.normpath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "build_test"))
@@ -131,10 +133,10 @@ def isolated_run_dir(exe: str) -> str:
     The executable path is also made ABSOLUTE for the caller's benefit: `cwd=`
     changes what a relative program path resolves against.
     """
-    d = os.path.join(os.path.dirname(os.path.abspath(exe)),
-                     f".cwd_{os.path.basename(exe)}")
-    shutil.rmtree(d, ignore_errors=True)
-    os.makedirs(d, exist_ok=True)
+    parent = os.path.dirname(os.path.abspath(exe))
+    os.makedirs(parent, exist_ok=True)
+    d = tempfile.mkdtemp(prefix=f".cwd_{os.path.basename(exe)}_", dir=parent)
+    atexit.register(shutil.rmtree, d, True)
     # The build root is three levels up from `gen/<test>/<exe-dir>`; fall back
     # to walking up looking for `data/`, so a differently-shaped tree still
     # works rather than silently restocking nothing.

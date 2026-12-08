@@ -1057,7 +1057,7 @@ function(_flow_wrap_tests)
                     "${_g}/verdict.txt" ${_t_timeout} --
                     ${CMAKE_CTEST_COMMAND} --test-dir "${CMAKE_BINARY_DIR}"
                     -R "^${_t}$" --output-on-failure
-            DEPENDS ${_deps} COMMENT "[diff] ${_t}")
+            DEPENDS ${_deps} VERBATIM COMMENT "[diff] ${_t}")
         add_custom_target(f2c_${_t}_flow_verdict ALL DEPENDS "${_g}/verdict.txt")
         add_dependencies(all_convert f2c_${_t}_flow_verdict)
     endforeach()

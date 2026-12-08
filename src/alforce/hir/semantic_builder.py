@@ -1091,6 +1091,48 @@ _TRUE_RESOLVED_EVIDENCE: dict[CoverageEvidenceKind, tuple[CoverageEvidence, ...]
 }
 
 
+def _coalesce_hir_cases(
+    arena: GuardArena,
+    cases: tuple[GuardedCase[_T], ...],
+) -> tuple[GuardedCase[_T], ...]:
+    """Merge GuardedCase entries with identical values (type-strict to keep bool/int distinct)."""
+    groups: list[tuple[_T, list[GuardID], list[OriginID]]] = []
+    by_key: dict[tuple[type[object], object], int] = {}
+    for c in cases:
+        val = c.value
+        idx: int | None = None
+        try:
+            key: tuple[type[object], object] | None = (type(val), val)
+            hash(key)
+        except TypeError:
+            key = None
+        if key is not None:
+            idx = by_key.get(key)
+        else:
+            for i, (gv, _gs, _ps) in enumerate(groups):
+                if type(gv) is type(val) and gv == val:
+                    idx = i
+                    break
+        if idx is None:
+            idx = len(groups)
+            groups.append((val, [c.guard], list(c.provenance)))
+            if key is not None:
+                by_key[key] = idx
+        else:
+            groups[idx][1].append(c.guard)
+            groups[idx][2].extend(c.provenance)
+    if len(groups) == len(cases):
+        return cases
+    return tuple(
+        GuardedCase(
+            gs[0] if len(gs) == 1 else arena.or_(*gs),
+            val,
+            tuple(dict.fromkeys(ps)),
+        )
+        for val, gs, ps in groups
+    )
+
+
 def make_guarded_value(
     arena: GuardArena,
     domain: GuardID,
@@ -1100,6 +1142,15 @@ def make_guarded_value(
     input_ids: tuple[CoverageInput, ...] = (),
 ) -> GuardedValue[_T]:
     """Construct a GuardedValue with exact GuardArena coverage and conflict fields."""
+    if len(cases) > 1:
+        cases = _coalesce_hir_cases(arena, cases)
+        if (
+            len(cases) == 1
+            and cases[0].guard != domain
+            and arena.implies(domain, cases[0].guard) is Proof.YES
+            and arena.implies(cases[0].guard, domain) is Proof.YES
+        ):
+            cases = (GuardedCase(domain, cases[0].value, cases[0].provenance),)
     if len(cases) == 1 and cases[0].guard == domain:
         ev_tuple = (
             _TRUE_RESOLVED_EVIDENCE.get(kind)

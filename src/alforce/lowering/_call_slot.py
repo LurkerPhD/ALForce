@@ -303,6 +303,8 @@ def _slot_parts(
     bind_c_formal_type: object | None = None,
     inline_value: bool = False,
     is_subroutine_call: bool = False,
+    active_guard: GuardID | None = None,
+    arena: GuardArena | None = None,
 ) -> tuple[list[CppStatement], CppExpression, CppExpression | None, CppExpression | None, list[CppStatement]]:
     """Materialize one independent actual, with its own lifetime and copy-back.
 
@@ -456,6 +458,7 @@ def _slot_parts(
             expression = lower_bound_expr(
                 program, binding.actual, int_width, real_width, local_vars,
                 optional_bindings=optional, non_ptr_shadows=non_ptr_shadows,
+                arena=arena, active_guard=active_guard,
             )
     expr = expression
     flag: CppExpression | None = CppLiteral(value="true") if arg.hidden_presence_needed else None

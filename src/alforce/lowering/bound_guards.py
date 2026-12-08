@@ -21,6 +21,24 @@ def _active_cases(arena: GuardArena, domain: GuardID, cases: Sequence[tuple[Guar
     return [(guard, value) for guard, value in cases if arena.satisfiable(arena.and_(domain, guard)) is not Proof.NO]
 
 
+def _coalesce_cases(arena: GuardArena, domain: GuardID, cases: Sequence[tuple[GuardID, _T]]) -> list[tuple[GuardID, _T]]:
+    """Merge active (guard, value) pairs that share identical values."""
+    active = _active_cases(arena, domain, cases)
+    if len(active) <= 1:
+        return active
+    groups: list[tuple[list[GuardID], _T]] = []
+    for guard, value in active:
+        for gs, gv in groups:
+            if type(gv) is type(value) and gv == value:
+                gs.append(guard)
+                break
+        else:
+            groups.append(([guard], value))
+    if len(groups) == len(active):
+        return active
+    return [(gs[0] if len(gs) == 1 else arena.or_(*gs), value) for gs, value in groups]
+
+
 def _uniform(arena: GuardArena, domain: GuardID, cases: Sequence[tuple[GuardID, _T]]) -> tuple[bool, _T | None]:
     active = _active_cases(arena, domain, cases)
     if not active:
@@ -71,6 +89,8 @@ def _split(program: BoundProgram, arena: GuardArena, domain: GuardID,
 def guarded_statements(program: BoundProgram, arena: GuardArena, domain: GuardID,
                        cases: Sequence[tuple[GuardID, list[CppStatement]]],
                        visited: frozenset[OriginID] = frozenset()) -> list[CppStatement]:
+    if not visited:
+        cases = _coalesce_cases(arena, domain, cases)
     uniform, value = _uniform(arena, domain, cases)
     if uniform:
         return value or []
@@ -88,6 +108,8 @@ def guarded_statements(program: BoundProgram, arena: GuardArena, domain: GuardID
 def guarded_parameter(program: BoundProgram, arena: GuardArena, domain: GuardID,
                       cases: Sequence[tuple[GuardID, CppParam | None]],
                       visited: frozenset[OriginID] = frozenset()) -> CppParam | None:
+    if not visited:
+        cases = _coalesce_cases(arena, domain, cases)
     uniform, value = _uniform(arena, domain, cases)
     if uniform:
         return value
@@ -104,6 +126,8 @@ def guarded_parameter(program: BoundProgram, arena: GuardArena, domain: GuardID,
 def guarded_function(program: BoundProgram, arena: GuardArena, domain: GuardID,
                      cases: Sequence[tuple[GuardID, CppFunction | None]],
                      visited: frozenset[OriginID] = frozenset()) -> CppFunction | None:
+    if not visited:
+        cases = _coalesce_cases(arena, domain, cases)
     uniform, value = _uniform(arena, domain, cases)
     if uniform:
         return value
@@ -126,6 +150,8 @@ def guarded_function(program: BoundProgram, arena: GuardArena, domain: GuardID,
 def guarded_argument(program: BoundProgram, arena: GuardArena, domain: GuardID,
                      cases: Sequence[tuple[GuardID, CppExpression | None]],
                      visited: frozenset[OriginID] = frozenset()) -> CppExpression | None:
+    if not visited:
+        cases = _coalesce_cases(arena, domain, cases)
     uniform, value = _uniform(arena, domain, cases)
     if uniform:
         return value
@@ -263,6 +289,8 @@ def guarded_struct_members(
     cases: Sequence[tuple[GuardID, list[CppStructMember]]],
     visited: frozenset[OriginID] = frozenset(),
 ) -> list[CppStructMember]:
+    if not visited:
+        cases = _coalesce_cases(arena, domain, cases)
     uniform, value = _uniform(arena, domain, cases)
     if uniform:
         return value or []

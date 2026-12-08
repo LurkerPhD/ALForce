@@ -44,6 +44,7 @@ from alforce.hir.semantic_builder import (
 from alforce.hir.semantic_plans import ShapeSpec
 from alforce.hir.semantic_values import (
     DerivedTypeExpr,
+    GuardID,
     IntrinsicCategory,
     IntrinsicTypeExpr,
     NodeID,
@@ -76,15 +77,18 @@ def _lower_member_expr(
     non_ptr_shadows: frozenset[str],
     get_arena: Callable[[], GuardArena],
     lower_bound_expr: Callable[..., CppExpression],
+    active_guard: GuardID | None = None,
 ) -> CppExpression:
     """Lower MemberAccess / MemberArrayRef to CppExpression."""
     bound_node = program.node(node_id)
     call_plan = program.call_plan_for_node(node_id)
     if call_plan is not None:
         from alforce.lowering.bound_call import lower_bound_user_func_call
+        sel_g = get_arena().and_(call_plan.guard, active_guard) if active_guard is not None else None
         return lower_bound_user_func_call(
             program, get_arena(), node_id, call_plan,
-            int_width, real_width, local_vars, optional_bindings, non_ptr_shadows=non_ptr_shadows)
+            int_width, real_width, local_vars, optional_bindings,
+            _selected_guard=sel_g, non_ptr_shadows=non_ptr_shadows)
     tgt_f = source_single_field(syntax, "target")
     assert isinstance(tgt_f, SourceChild)
     tgt_expr = lower_bound_expr(
@@ -96,6 +100,7 @@ def _lower_member_expr(
         is_lhs=is_lhs,
         optional_bindings=optional_bindings,
         non_ptr_shadows=non_ptr_shadows,
+        active_guard=active_guard,
     )
     tgt_type = expr_type_in_domain(program, tgt_f.node_id)
     tgt_rank = expr_rank_in_domain(program, tgt_f.node_id)
@@ -346,7 +351,7 @@ def _lower_member_expr(
         ):
             _sub_ch = arr_parts[1][0]
             _lo_ch = (
-                lower_bound_expr(program, _sub_ch.lower_node, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows)
+                lower_bound_expr(program, _sub_ch.lower_node, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows, active_guard=active_guard)
                 if _sub_ch.lower_node is not None
                 else CppLiteral(value="1", lit_type="INTEGER")
             )
@@ -354,7 +359,7 @@ def _lower_member_expr(
             if _sub_ch.upper_node is None:
                 res_sub_ch: CppExpression = CppMethodCall(target=_base_ch, method="substr_from", args=[_lo_ch])
             else:
-                _hi_ch = lower_bound_expr(program, _sub_ch.upper_node, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows)
+                _hi_ch = lower_bound_expr(program, _sub_ch.upper_node, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows, active_guard=active_guard)
                 res_sub_ch = CppMethodCall(target=_base_ch, method="substr", args=[_lo_ch, _hi_ch])
             if source_scalar_bool(syntax, "parenthesized", False):
                 return CppParenExpr(inner=res_sub_ch)
@@ -364,29 +369,29 @@ def _lower_member_expr(
                 if sub.is_range:
                     has_slice = True
                     lo_s = (
-                        lower_bound_expr(program, sub.lower_node, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows).render()
+                        lower_bound_expr(program, sub.lower_node, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows, active_guard=active_guard).render()
                         if sub.lower_node is not None
                         else None
                     )
                     hi_s = (
-                        lower_bound_expr(program, sub.upper_node, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows).render()
+                        lower_bound_expr(program, sub.upper_node, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows, active_guard=active_guard).render()
                         if sub.upper_node is not None
                         else None
                     )
                     if sub.step_node is not None:
-                        st_s = lower_bound_expr(program, sub.step_node, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows).render()
+                        st_s = lower_bound_expr(program, sub.step_node, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows, active_guard=active_guard).render()
                         slice_args.append(CppLiteral(value=f"{{{lo_s or '1'}, {hi_s or '0'}, {st_s}}}"))
                     else:
                         slice_args.append(CppLiteral(value=open_section_arg(lo_s, hi_s)))
                 elif sub.expr_node is not None:
-                    idx_e = lower_bound_expr(program, sub.expr_node, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows)
+                    idx_e = lower_bound_expr(program, sub.expr_node, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows, active_guard=active_guard)
                     idx_exprs.append(idx_e)
                     slice_args.append(idx_e)
         else:
             for idx_item in source_field(syntax, "indices"):
                 if isinstance(idx_item, SourceChild):
                     idx_exprs.append(
-                        lower_bound_expr(program, idx_item.node_id, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows)
+                        lower_bound_expr(program, idx_item.node_id, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows, active_guard=active_guard)
                     )
     use_indices = slice_args if has_slice else idx_exprs
     has_vector = (
@@ -437,6 +442,7 @@ def _lower_member_expr(
                 sel_e = lower_bound_expr(
                     program, sub.expr_node, int_width, real_width, local_vars,
                     optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows,
+                    active_guard=active_guard,
                 )
                 if expr_rank_in_domain(program, sub.expr_node) == 0:
                     sel_e = cast_to_c_int_if_wide(program, sub.expr_node, sel_e, int_width)
@@ -448,6 +454,7 @@ def _lower_member_expr(
                         lower_bound_expr(
                             program, sub.lower_node, int_width, real_width, local_vars,
                             optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows,
+                            active_guard=active_guard,
                         )
                         if sub.lower_node is not None
                         else CppFunctionCall(
@@ -463,6 +470,7 @@ def _lower_member_expr(
                         lower_bound_expr(
                             program, sub.upper_node, int_width, real_width, local_vars,
                             optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows,
+                            active_guard=active_guard,
                         )
                         if sub.upper_node is not None
                         else CppFunctionCall(
@@ -480,6 +488,7 @@ def _lower_member_expr(
                             inner=lower_bound_expr(
                                 program, sub.step_node, int_width, real_width, local_vars,
                                 optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows,
+                                active_guard=active_guard,
                             ),
                         )
                     )

@@ -56,14 +56,22 @@ def lower_bound_user_func_call(
                                   fstring_dyn_type_name, fstring_type_name)
     assert isinstance(plan, CallPlan)
     if _selected_variant is None and len(plan.variant.cases) > 1:
+        base_domain = _selected_guard if isinstance(_selected_guard, GuardID) else plan.guard
         returns: list[tuple[GuardID, list[CppStatement]]] = []
         for variant_case in plan.variant.cases:
+            vg = arena.and_(base_domain, variant_case.guard)
+            if arena.satisfiable(vg) is Proof.NO:
+                continue
             branch = lower_bound_user_func_call(program, arena, None, plan, int_width, real_width,
                 local_vars, optional, _result_shape=_result_shape, _result_type=_result_type,
-                _selected_variant=variant_case.value, _selected_guard=variant_case.guard,
+                _selected_variant=variant_case.value, _selected_guard=vg,
                 non_ptr_shadows=non_ptr_shadows)
-            returns.append((variant_case.guard, [CppReturn(value_expr=branch)]))
-        return CppIifeExpr(stmts=guarded_statements(program, arena, plan.guard, returns))
+            returns.append((vg, [CppReturn(value_expr=branch)]))
+        if returns and (len(returns) == 1 or all(r[1] == returns[0][1] for r in returns[1:])):
+            first_vr = returns[0][1][0]
+            if isinstance(first_vr, CppReturn) and first_vr.value_expr is not None:
+                return first_vr.value_expr
+        return CppIifeExpr(stmts=guarded_statements(program, arena, base_domain, returns))
     from alforce.lowering.bound_guards import guarded_case_value, guarded_case_value_or_none
     domain = _selected_guard if isinstance(_selected_guard, GuardID) else plan.guard
     variant = _selected_variant or guarded_case_value(plan.variant, domain, arena)
@@ -270,12 +278,19 @@ def lower_bound_user_func_call(
     if _result_type is None and len(distinct_result_types) > 1:
         guarded_returns: list[tuple[GuardID, list[CppStatement]]] = []
         for type_case in active_types:
+            tg_uf = arena.and_(domain, type_case.guard)
             branch_expr = lower_bound_user_func_call(
                 program, arena, None, plan, int_width, real_width, local_vars, optional,
                 _result_shape=_result_shape, _result_type=type_case.value,
-                _selected_variant=variant, _selected_guard=arena.and_(domain, type_case.guard),
+                _selected_variant=variant, _selected_guard=tg_uf,
                 non_ptr_shadows=non_ptr_shadows)
-            guarded_returns.append((type_case.guard, [CppReturn(value_expr=branch_expr)]))
+            guarded_returns.append((tg_uf, [CppReturn(value_expr=branch_expr)]))
+        if guarded_returns and (
+            len(guarded_returns) == 1 or all(r[1] == guarded_returns[0][1] for r in guarded_returns[1:])
+        ):
+            first_gr = guarded_returns[0][1][0]
+            if isinstance(first_gr, CppReturn) and first_gr.value_expr is not None:
+                return first_gr.value_expr
         return CppIifeExpr(stmts=guarded_statements(program, arena, domain, guarded_returns))
     if not active_types:
         raise ValueError("function result type does not cover its selected call variant")

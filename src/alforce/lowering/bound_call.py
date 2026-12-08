@@ -409,7 +409,9 @@ def _call_parts(
                                           called_via_node=passed_obj_nid_cv,
                                           bind_c_formal_type=bind_c_ft,
                                           inline_value=inline_value,
-                                          is_subroutine_call=is_subroutine_call)) for case in live_cases]
+                                          is_subroutine_call=is_subroutine_call,
+                                          active_guard=arena.and_(domain, case.guard),
+                                          arena=arena)) for case in live_cases]
         if not cases:
             raise ValueError("call argument does not cover selected variant")
         if len(cases) == 1 or all(case[1] == cases[0][1] for case in cases[1:]):

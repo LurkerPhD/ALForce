@@ -418,16 +418,54 @@ def local_mod_param_array_eids(program: BoundProgram) -> frozenset[EntityID]:
     return result
 
 
+def _coalesce_int_width_cases(
+    arena: GuardArena,
+    cases: list[tuple[GuardID, int | None]],
+) -> list[tuple[GuardID, int | None]]:
+    """Coalesce (guard, int_width) pairs that have the same width."""
+    if len(cases) <= 1:
+        return cases
+    groups: dict[int | None, list[GuardID]] = {}
+    for g, kw in cases:
+        groups.setdefault(kw, []).append(g)
+    if len(groups) == len(cases):
+        return cases
+    return [
+        (gs[0] if len(gs) == 1 else arena.or_(*gs), kw)
+        for kw, gs in groups.items()
+    ]
+
+
 def _guarded_int_widths(
     program: BoundProgram,
     node_id: NodeID,
     int_width: int,
     arena: GuardArena,
     depth: int = 0,
+    active_guard: GuardID | None = None,
 ) -> list[tuple[GuardID, int | None]]:
     """Collect active (guard, int_kind_width) pairs, recovering multi-arm ReferenceID types."""
     bnode = program.node(node_id)
-    if depth < 4:
+    gv = program.expr_guarded_type(node_id)
+    live_cases: list[tuple[GuardID, TypeExpr]] = []
+    if gv is not None:
+        for c in gv.cases:
+            ag = arena.and_(active_guard, c.guard) if active_guard is not None else c.guard
+            if arena.satisfiable(ag) is not Proof.NO:
+                live_cases.append((ag, c.value))
+    if isinstance(bnode.records, tuple):
+        for rec_id in bnode.records:
+            if isinstance(rec_id, ReferenceID):
+                ref_gv = program.reference(rec_id).value_type
+                ref_live: list[tuple[GuardID, TypeExpr]] = []
+                for c in ref_gv.cases:
+                    ag = arena.and_(active_guard, c.guard) if active_guard is not None else c.guard
+                    if arena.satisfiable(ag) is not Proof.NO:
+                        ref_live.append((ag, c.value))
+                if len(ref_live) > len(live_cases):
+                    live_cases = ref_live
+                break
+    if len(live_cases) <= 1 and depth < 4:
         sn = bnode.syntax.source
         st = sn.node_id.structural_path
         tag = str(st[1]) if len(st) > 1 else ""
@@ -435,14 +473,20 @@ def _guarded_int_widths(
             op = source_scalar_str(sn, "op").strip().upper()
             ch = source_single_field(sn, "operand")
             if op in ("+", "-") and isinstance(ch, SourceChild):
-                return _guarded_int_widths(program, ch.node_id, int_width, arena, depth + 1)
+                return _guarded_int_widths(
+                    program, ch.node_id, int_width, arena, depth + 1, active_guard=active_guard
+                )
         elif tag == "BinaryOp":
             op = source_scalar_str(sn, "op").strip().upper()
             lc = source_single_field(sn, "left")
             rc = source_single_field(sn, "right")
             if op in ("+", "-", "*", "/") and isinstance(lc, SourceChild) and isinstance(rc, SourceChild):
-                lw = _guarded_int_widths(program, lc.node_id, int_width, arena, depth + 1)
-                rw = _guarded_int_widths(program, rc.node_id, int_width, arena, depth + 1)
+                lw = _guarded_int_widths(
+                    program, lc.node_id, int_width, arena, depth + 1, active_guard=active_guard
+                )
+                rw = _guarded_int_widths(
+                    program, rc.node_id, int_width, arena, depth + 1, active_guard=active_guard
+                )
                 if len(lw) > 1 or len(rw) > 1:
                     combined: list[tuple[GuardID, int | None]] = []
                     for g1, w1 in lw:
@@ -453,69 +497,36 @@ def _guarded_int_widths(
                             w = max(w1, w2) if (w1 is not None and w2 is not None) else None
                             combined.append((ag, w))
                     if combined:
-                        return combined
-
-    gv = program.expr_guarded_type(node_id)
-    cases = [c for c in gv.cases if arena.satisfiable(c.guard) is not Proof.NO] if gv is not None else []
-    if isinstance(bnode.records, tuple):
-        for rec_id in bnode.records:
-            if isinstance(rec_id, ReferenceID):
-                ref_gv = program.reference(rec_id).value_type
-                ref_live = [c for c in ref_gv.cases if arena.satisfiable(c.guard) is not Proof.NO]
-                if len(ref_live) > len(cases):
-                    cases = ref_live
-                break
-    return [
-        (
-            c.guard,
-            (explicit_kind_width(c.value) or int_width)
-            if isinstance(c.value, IntrinsicTypeExpr) and c.value.category is IntrinsicCategory.INTEGER
-            else None,
-        )
-        for c in cases
-    ]
-
-
-def _maybe_narrow_int_result(
-    program: BoundProgram,
-    node_id: NodeID,
-    expr: CppExpression,
-    int_width: int,
-    arena: GuardArena,
-) -> CppExpression:
-    """Narrow integer unary/binary op results when active cases have width 1 or 2."""
-    gv = program.expr_guarded_type(node_id)
-    if gv is None or not gv.cases:
-        return expr
-    cases = _guarded_int_widths(program, node_id, int_width, arena)
-    if not cases:
-        return expr
-    kws = [kw for _, kw in cases]
-    if not any(kw in (1, 2) for kw in kws):
-        return expr
-    if len(set(kws)) == 1:
-        kw0 = kws[0]
-        assert kw0 is not None
-        return CppStaticCast(target_type=default_int_type_name(kw0), inner=expr)
-    from alforce.cpp_ir.expressions import CppIifeExpr
-    from alforce.cpp_ir.nodes import CppReturn, CppStatement
-    from alforce.lowering.bound_guards import guarded_statements
-
-    arms: list[tuple[GuardID, list[CppStatement]]] = [
+                        return _coalesce_int_width_cases(arena, combined)
+    raw = [
         (
             g,
-            [
-                CppReturn(
-                    value_expr=(
-                        CppStaticCast(target_type=default_int_type_name(kw), inner=expr)
-                        if kw in (1, 2)
-                        else expr
-                    )
-                )
-            ],
+            (explicit_kind_width(val) or int_width)
+            if isinstance(val, IntrinsicTypeExpr) and val.category is IntrinsicCategory.INTEGER
+            else None,
         )
-        for g, kw in cases
+        for g, val in live_cases
     ]
-    return CppIifeExpr(stmts=guarded_statements(program, arena, gv.domain, arms))
+    return _coalesce_int_width_cases(arena, raw)
+
+
+def _narrow_int_cases(
+    program: BoundProgram,
+    node_id: NodeID,
+    int_width: int,
+    arena: GuardArena,
+    active_guard: GuardID | None = None,
+) -> tuple[list[tuple[GuardID, int | None]], GuardID] | None:
+    """Return (coalesced (guard, width) cases, domain) when any active arm needs int8/int16 narrowing."""
+    gv = program.expr_guarded_type(node_id)
+    if gv is None or not gv.cases:
+        return None
+    cases = _guarded_int_widths(
+        program, node_id, int_width, arena, active_guard=active_guard
+    )
+    if not cases or not any(kw in (1, 2) for _, kw in cases):
+        return None
+    eff_domain = active_guard if active_guard is not None else gv.domain
+    return cases, eff_domain
 
 

@@ -128,6 +128,7 @@ def _lower_func_call_expr(
     get_arena: Callable[[], GuardArena],
     lower_bound_expr: Callable[..., CppExpression],
     lower_proc_target_expr: Callable[..., CppExpression],
+    active_guard: GuardID | None = None,
 ) -> CppExpression:
     """Lower FunctionCall to CppExpression."""
     bound_node = program.node(node_id)
@@ -140,7 +141,8 @@ def _lower_func_call_expr(
             int_width,
             real_width,
             lambda p, nid, iw, rw, lv: lower_bound_expr(
-                p, nid, iw, rw, lv, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows
+                p, nid, iw, rw, lv, optional_bindings=optional_bindings,
+                non_ptr_shadows=non_ptr_shadows, active_guard=active_guard,
             ),
             lower_scalar_const_value,
             local_vars,
@@ -153,9 +155,11 @@ def _lower_func_call_expr(
     call_plan = program.call_plan_for_node(node_id)
     if call_plan is not None:
         from alforce.lowering.bound_call import lower_bound_user_func_call
+        sel_g = get_arena().and_(call_plan.guard, active_guard) if active_guard is not None else None
         return lower_bound_user_func_call(
             program, get_arena(), node_id, call_plan,
-            int_width, real_width, local_vars, optional_bindings, non_ptr_shadows=non_ptr_shadows)
+            int_width, real_width, local_vars, optional_bindings,
+            _selected_guard=sel_g, non_ptr_shadows=non_ptr_shadows)
     intrinsic_plan = program.intrinsic_plan_for_node(node_id)
     if (intrinsic_plan is not None and _actuals_override is None
             and len(intrinsic_plan.variant.cases) > 1):
@@ -164,9 +168,15 @@ def _lower_func_call_expr(
         from alforce.cpp_ir.nodes import CppReturn, CppStatement
         from alforce.lowering.bound_guards import guarded_statements
         _ic_arena = get_arena()
+        _eff_ic_guard = (
+            _ic_arena.and_(bound_node.source_guard, active_guard)
+            if active_guard is not None
+            else bound_node.source_guard
+        )
         ic_branches: list[tuple[GuardID, list[CppStatement]]] = []
         for vc in intrinsic_plan.variant.cases:
-            if _ic_arena.satisfiable(vc.guard) is Proof.NO:
+            vc_active = _ic_arena.and_(_eff_ic_guard, vc.guard)
+            if _ic_arena.satisfiable(vc_active) is Proof.NO:
                 continue
             iv = vc.value
             selected_acts = [(act.keyword or None, act.node_id) for act in iv.actuals]
@@ -190,15 +200,17 @@ def _lower_func_call_expr(
                 _result_rank_override=res_r_ov,
                 _argument_type_overrides=arg_t_map,
                 _argument_rank_overrides=arg_r_map,
+                arena=_ic_arena,
+                active_guard=vc_active,
             )
-            ic_branches.append((vc.guard, [CppReturn(value_expr=branch)]))
+            ic_branches.append((vc_active, [CppReturn(value_expr=branch)]))
         if ic_branches:
             if len(ic_branches) == 1 or all(b[1] == ic_branches[0][1] for b in ic_branches[1:]):
                 first_ic_ret = ic_branches[0][1][0]
                 if isinstance(first_ic_ret, CppReturn) and first_ic_ret.value_expr is not None:
                     return first_ic_ret.value_expr
             return CppIifeExpr(
-                stmts=guarded_statements(program, _ic_arena, bound_node.source_guard, ic_branches),
+                stmts=guarded_statements(program, _ic_arena, _eff_ic_guard, ic_branches),
                 return_type=CppNamedType("decltype(auto)") if is_lhs else None,
             )
     result_type_facts = program.expr_guarded_type(node_id)
@@ -215,10 +227,15 @@ def _lower_func_call_expr(
         from alforce.cpp_ir.nodes import CppReturn, CppStatement
         from alforce.lowering.bound_guards import guarded_statements
         _act_arena = get_arena()
+        _eff_act_guard = (
+            _act_arena.and_(bound_node.source_guard, active_guard)
+            if active_guard is not None
+            else bound_node.source_guard
+        )
         type_facts = result_type_facts
         branches: list[tuple[GuardID, list[CppStatement]]] = []
         for actual_guard, selected in source_actual_variants(
-                syntax, _act_arena, bound_node.source_guard, lambda node: program.node(node).source_guard):
+                syntax, _act_arena, _eff_act_guard, lambda node: program.node(node).source_guard):
             argument_states: list[tuple[GuardID, dict[NodeID, IntrinsicTypeExpr], dict[NodeID, int]]] = [
                 (actual_guard, {}, {})]
             for _keyword, argument_node in selected:
@@ -271,13 +288,13 @@ def _lower_func_call_expr(
                             non_ptr_shadows=non_ptr_shadows,
                             _actuals_override=selected, _result_type_override=selected_type,
                             _result_rank_override=selected_rank, _argument_type_overrides=arg_types_map,
-                            _argument_rank_overrides=arg_ranks_map, arena=_act_arena)
+                            _argument_rank_overrides=arg_ranks_map, arena=_act_arena, active_guard=active)
                         branches.append((active, [CppReturn(value_expr=branch)]))
         if branches and (len(branches) == 1 or all(b[1] == branches[0][1] for b in branches[1:])):
             first_ret = branches[0][1][0]
             if isinstance(first_ret, CppReturn) and first_ret.value_expr is not None:
                 return first_ret.value_expr
-        return CppIifeExpr(stmts=guarded_statements(program, _act_arena, bound_node.source_guard, branches),
+        return CppIifeExpr(stmts=guarded_statements(program, _act_arena, _eff_act_guard, branches),
                            return_type=CppNamedType("decltype(auto)") if is_lhs else None)
     def _is_intrinsic_proc_entity(eid_chk: EntityID) -> bool:
         if not program.has_entity(eid_chk):
@@ -317,7 +334,8 @@ def _lower_func_call_expr(
             int_width,
             real_width,
             lambda p, nid, iw, rw, lv: lower_bound_expr(
-                p, nid, iw, rw, lv, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows
+                p, nid, iw, rw, lv, optional_bindings=optional_bindings,
+                non_ptr_shadows=non_ptr_shadows, active_guard=active_guard,
             ),
             lower_scalar_const_value,
             local_vars,
@@ -365,7 +383,9 @@ def _lower_func_call_expr(
         ctor_pos_exprs: list[tuple[CppExpression, TypeExpr | None, NodeID | None]] = []
         for ctor_kw, arg_nid in ctor_actuals:
             arg_expr = lower_bound_expr(
-                program, arg_nid, int_width, real_width, local_vars, optional_bindings=optional_bindings
+                program, arg_nid, int_width, real_width, local_vars,
+                optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows,
+                active_guard=active_guard,
             )
             arg_t = expr_type_in_domain(program, arg_nid)
             if ctor_kw is not None:
@@ -459,7 +479,9 @@ def _lower_func_call_expr(
                             val_nid = ival.source_nodes[0]
                             val_t = expr_type_in_domain(program, val_nid)
                             val_e = lower_bound_expr(
-                                program, val_nid, int_width, real_width, local_vars, optional_bindings=optional_bindings
+                                program, val_nid, int_width, real_width, local_vars,
+                                optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows,
+                                active_guard=active_guard,
                             )
                     if val_e is None:
                         val_e = CppLiteral(value="{}")
@@ -525,6 +547,7 @@ def _lower_func_call_expr(
                 else lower_bound_expr(
                     program, nid, int_width, real_width, local_vars,
                     optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows,
+                    active_guard=active_guard,
                 )
             )
             for arg_idx, (_kw, nid) in enumerate(actuals)
@@ -556,7 +579,8 @@ def _lower_func_call_expr(
         int_width,
         real_width,
         lambda p, nid, iw, rw, lv: lower_bound_expr(
-            p, nid, iw, rw, lv, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows
+            p, nid, iw, rw, lv, optional_bindings=optional_bindings,
+            non_ptr_shadows=non_ptr_shadows, active_guard=active_guard,
         ),
         local_vars,
         result_type_override=_result_type_override,
@@ -593,6 +617,7 @@ def _lower_func_call_expr(
                     lower_bound_expr(
                         program, bound_srk[k], int_width, real_width, local_vars,
                         optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows,
+                        active_guard=active_guard,
                     )
                 )
             else:
@@ -669,6 +694,7 @@ def _lower_func_call_expr(
                 lower_bound_expr(
                     program, nid, int_width, real_width, local_vars,
                     optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows,
+                    active_guard=active_guard,
                 )
                 for nid in value_nodes
             ]
@@ -684,6 +710,7 @@ def _lower_func_call_expr(
                 else lower_bound_expr(
                     program, nid, int_width, real_width, local_vars,
                     optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows,
+                    active_guard=active_guard,
                 )
             )
             for nid, is_proc_a in zip(value_nodes, proc_arg_flags)
@@ -755,6 +782,7 @@ def _lower_func_call_expr(
                                 inner=lower_bound_expr(
                                     program, step_nid_ic, int_width, real_width, local_vars,
                                     optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows,
+                                    active_guard=active_guard,
                                 ),
                             )
                             if step_nid_ic is not None

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace as _dc_replace
 from decimal import Decimal
 from typing import TYPE_CHECKING
@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 
 from alforce.abi.names import (
     char_value_fn_name,
+    default_int_type_name,
 )
 from alforce.cpp_ir.expressions import (
     CppBinaryOp,
@@ -82,7 +83,7 @@ from alforce.lowering._expr_helpers import (
     _extract_call_actuals,
     _is_unpadded_cpp_str_expr,
     _lower_literal_node,
-    _maybe_narrow_int_result,
+    _narrow_int_cases,
     local_mod_param_array_eids,
     lower_hollerith_expr,
     lower_scalar_const_value,
@@ -123,6 +124,7 @@ def lower_bound_expr(
     _argument_type_overrides: Mapping[NodeID, IntrinsicTypeExpr] | None = None,
     _argument_rank_overrides: Mapping[NodeID, int] | None = None,
     arena: GuardArena | None = None,
+    active_guard: GuardID | None = None,
 ) -> CppExpression:
     """Lower a sealed BoundNode expression/designator into a CppExpression."""
     def _get_arena() -> GuardArena:
@@ -132,6 +134,11 @@ def lower_bound_expr(
         return arena
 
     bound_node = program.node(node_id)
+    eff_guard = (
+        _get_arena().and_(bound_node.source_guard, active_guard)
+        if active_guard is not None
+        else bound_node.source_guard
+    )
     syntax = bound_node.syntax.source
     st = syntax.node_id.structural_path
     tag = str(st[1]) if len(st) > 1 else ""
@@ -145,7 +152,8 @@ def lower_bound_expr(
             int_width,
             real_width,
             lambda p, nid, iw, rw, lv: lower_bound_expr(
-                p, nid, iw, rw, lv, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows
+                p, nid, iw, rw, lv, optional_bindings=optional_bindings,
+                non_ptr_shadows=non_ptr_shadows, arena=arena, active_guard=active_guard,
             ),
             lower_scalar_const_value,
             local_vars,
@@ -156,11 +164,38 @@ def lower_bound_expr(
         et_gv_ac = program.expr_guarded_type(node_id)
         if et_gv_ac is not None and len(et_gv_ac.cases) > 1:
             arena_ac = _get_arena()
-            live_ac = [c for c in et_gv_ac.cases if arena_ac.satisfiable(c.guard) is not Proof.NO]
+            eff_ac_g = eff_guard if active_guard is not None else et_gv_ac.domain
+            live_ac = [
+                (ag, c.value)
+                for c in et_gv_ac.cases
+                if arena_ac.satisfiable(ag := arena_ac.and_(eff_ac_g, c.guard)) is not Proof.NO
+            ]
+            if len(live_ac) == 1:
+                return lower_array_constructor(
+                    program,
+                    node_id,
+                    syntax,
+                    int_width,
+                    real_width,
+                    lambda p, nid, iw, rw, lv: lower_bound_expr(
+                        p, nid, iw, rw, lv, optional_bindings=optional_bindings,
+                        non_ptr_shadows=non_ptr_shadows, arena=arena_ac, active_guard=live_ac[0][0],
+                    ),
+                    local_vars,
+                    elem_type_override=live_ac[0][1],
+                )
             if len(live_ac) > 1:
                 from alforce.cpp_ir.expressions import CppIifeExpr
                 from alforce.cpp_ir.nodes import CppReturn
                 from alforce.lowering.bound_guards import guarded_statements
+
+                def _make_ac_lowerer(
+                    ag_cap: GuardID,
+                ) -> Callable[[BoundProgram, NodeID, int, int, Mapping[str, str] | None], CppExpression]:
+                    return lambda p, nid, iw, rw, lv: lower_bound_expr(
+                        p, nid, iw, rw, lv, optional_bindings=optional_bindings,
+                        non_ptr_shadows=non_ptr_shadows, arena=arena_ac, active_guard=ag_cap,
+                    )
 
                 arm_ac_exprs = [
                     lower_array_constructor(
@@ -169,20 +204,18 @@ def lower_bound_expr(
                         syntax,
                         int_width,
                         real_width,
-                        lambda p, nid, iw, rw, lv: lower_bound_expr(
-                            p, nid, iw, rw, lv, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows
-                        ),
+                        _make_ac_lowerer(ag),
                         local_vars,
-                        elem_type_override=c.value,
+                        elem_type_override=val,
                     )
-                    for c in live_ac
+                    for ag, val in live_ac
                 ]
                 if any(ae != arm_ac_exprs[0] for ae in arm_ac_exprs[1:]):
                     body_ac = guarded_statements(
                         program,
                         arena_ac,
-                        et_gv_ac.domain,
-                        [(c.guard, [CppReturn(value_expr=ae)]) for c, ae in zip(live_ac, arm_ac_exprs)],
+                        eff_ac_g,
+                        [(ag, [CppReturn(value_expr=ae)]) for (ag, _val), ae in zip(live_ac, arm_ac_exprs)],
                     )
                     return CppIifeExpr(stmts=body_ac)
                 return arm_ac_exprs[0]
@@ -193,7 +226,8 @@ def lower_bound_expr(
             int_width,
             real_width,
             lambda p, nid, iw, rw, lv: lower_bound_expr(
-                p, nid, iw, rw, lv, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows
+                p, nid, iw, rw, lv, optional_bindings=optional_bindings,
+                non_ptr_shadows=non_ptr_shadows, arena=arena, active_guard=active_guard,
             ),
             local_vars,
         )
@@ -216,6 +250,8 @@ def lower_bound_expr(
                 logical_io_tag=logical_io_tag,
                 optional_bindings=optional_bindings,
                 non_ptr_shadows=non_ptr_shadows,
+                arena=arena,
+                active_guard=active_guard,
             ),
             local_vars,
             in_io_list=in_io_list,
@@ -236,7 +272,7 @@ def lower_bound_expr(
             raise ValueError(f"identifier node missing ReferenceID: {node_id}")
         bref = program.reference(ref_id)
         _arena_id = _get_arena()
-        effective_guard = bound_node.source_guard
+        effective_guard = eff_guard
         if program.invalid_subdomains:
             inv_g = program.invalid_guard_for_node(node_id, _arena_id)
             if _arena_id.satisfiable(inv_g) is not Proof.NO:
@@ -301,6 +337,12 @@ def lower_bound_expr(
                             if lit is not None:
                                 param_branches.append((active, [CppReturn(value_expr=lit)]))
                         if param_branches:
+                            if len(param_branches) == 1 or all(
+                                b[1] == param_branches[0][1] for b in param_branches[1:]
+                            ):
+                                first_p = param_branches[0][1][0]
+                                if isinstance(first_p, CppReturn) and first_p.value_expr is not None:
+                                    return first_p.value_expr
                             return CppIifeExpr(
                                 stmts=guarded_statements(
                                     program, _arena_id, target_guard, param_branches
@@ -353,8 +395,8 @@ def lower_bound_expr(
                     it.node_id for it in source_field(syntax, "value") if isinstance(it, SourceChild)
                 ]
                 assert len(comp_nodes) == 2
-                r_expr = lower_bound_expr(program, comp_nodes[0], int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows)
-                i_expr = lower_bound_expr(program, comp_nodes[1], int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows)
+                r_expr = lower_bound_expr(program, comp_nodes[0], int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows, arena=arena, active_guard=active_guard)
+                i_expr = lower_bound_expr(program, comp_nodes[1], int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows, arena=arena, active_guard=active_guard)
                 w = kw if kw is not None else (8 if lit_type == "DOUBLE_COMPLEX" else real_width)
                 return CppFunctionCall(
                     name=complex_ctor_for_kind(w),
@@ -377,9 +419,14 @@ def lower_bound_expr(
         expr: CppExpression
         if et_gv_lit is not None and len(et_gv_lit.cases) > 1:
             arena_lit = _get_arena()
-            live_lit = [c for c in et_gv_lit.cases if arena_lit.satisfiable(c.guard) is not Proof.NO]
+            eff_lit_g = eff_guard if active_guard is not None else et_gv_lit.domain
+            live_lit = [
+                (ag, c.value)
+                for c in et_gv_lit.cases
+                if arena_lit.satisfiable(ag := arena_lit.and_(eff_lit_g, c.guard)) is not Proof.NO
+            ]
             if len(live_lit) > 1:
-                arm_lit_exprs = [_lower_lit_with_type(c.value) for c in live_lit]
+                arm_lit_exprs = [_lower_lit_with_type(val) for _ag, val in live_lit]
                 if any(le != arm_lit_exprs[0] for le in arm_lit_exprs[1:]):
                     from alforce.cpp_ir.expressions import CppIifeExpr
                     from alforce.cpp_ir.nodes import CppReturn
@@ -388,14 +435,14 @@ def lower_bound_expr(
                     body_lit = guarded_statements(
                         program,
                         arena_lit,
-                        et_gv_lit.domain,
-                        [(c.guard, [CppReturn(value_expr=le)]) for c, le in zip(live_lit, arm_lit_exprs)],
+                        eff_lit_g,
+                        [(ag, [CppReturn(value_expr=le)]) for (ag, _val), le in zip(live_lit, arm_lit_exprs)],
                     )
                     expr = CppIifeExpr(stmts=body_lit)
                 else:
                     expr = arm_lit_exprs[0]
             else:
-                expr = _lower_lit_with_type(live_lit[0].value if live_lit else expr_type_in_domain(program, node_id))
+                expr = _lower_lit_with_type(live_lit[0][1] if live_lit else expr_type_in_domain(program, node_id))
         else:
             expr = _lower_lit_with_type(expr_type_in_domain(program, node_id))
         if source_scalar_bool(syntax, "parenthesized", False):
@@ -406,46 +453,84 @@ def lower_bound_expr(
         call_plan = program.call_plan_for_node(node_id)
         if call_plan is not None:
             from alforce.lowering.bound_call import lower_bound_user_func_call
+            sel_g = _get_arena().and_(call_plan.guard, active_guard) if active_guard is not None else None
             return lower_bound_user_func_call(
                 program, _get_arena(), node_id, call_plan,
-                int_width, real_width, local_vars, optional_bindings, non_ptr_shadows=non_ptr_shadows)
+                int_width, real_width, local_vars, optional_bindings,
+                _selected_guard=sel_g, non_ptr_shadows=non_ptr_shadows)
         op = source_scalar_str(syntax, "op").strip().upper()
         cpp_op = _UNARY_OP_MAP[op]
         op_child = source_single_field(syntax, "operand")
         assert isinstance(op_child, SourceChild)
-        inner = lower_bound_expr(program, op_child.node_id, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows)
-        if op == "+" and expr_rank_in_domain(program, op_child.node_id) > 0:
-            return CppParenExpr(inner=inner) if source_scalar_bool(syntax, "parenthesized", False) else inner
-        res: CppExpression
-        folded_narrowed = False
-        if op == "-" and expr_rank_in_domain(program, node_id) == 0:
-            if isinstance(inner, CppLiteral) and inner.lit_type == "INTEGER" and inner.value.isdigit() and int(inner.value) <= 2147483647:
-                res = CppLiteral(value=f"-{inner.value}", lit_type="INTEGER")
-            elif (
-                isinstance(inner, CppLiteral)
-                and inner.lit_type == "INTEGER"
-                and inner.explicit_type
-            ):
-                for fn, limit in (("f2c_i1", 127), ("f2c_i2", 32767), ("f2c_i4", 2147483647)):
-                    prefix = f"{fn}("
-                    if inner.value.startswith(prefix) and inner.value.endswith(")"):
-                        arg_s = inner.value[len(prefix):-1]
-                        if arg_s.isdigit() and int(arg_s) <= limit:
-                            res = CppLiteral(
-                                value=f"{fn}(-{arg_s})",
-                                lit_type="INTEGER",
-                                explicit_type=True,
-                            )
-                            folded_narrowed = True
-                        break
-                if not folded_narrowed:
-                    res = CppUnaryOp(op=cpp_op, operand=inner)
+
+        def _lower_unary_body(eff_ag: GuardID | None) -> tuple[CppExpression, bool]:
+            inner = lower_bound_expr(
+                program, op_child.node_id, int_width, real_width, local_vars,
+                optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows,
+                arena=arena, active_guard=eff_ag,
+            )
+            if op == "+" and expr_rank_in_domain(program, op_child.node_id) > 0:
+                return (CppParenExpr(inner=inner) if source_scalar_bool(syntax, "parenthesized", False) else inner), True
+            folded_narrowed = False
+            if op == "-" and expr_rank_in_domain(program, node_id) == 0:
+                if isinstance(inner, CppLiteral) and inner.lit_type == "INTEGER" and inner.value.isdigit() and int(inner.value) <= 2147483647:
+                    u_res: CppExpression = CppLiteral(value=f"-{inner.value}", lit_type="INTEGER")
+                elif (
+                    isinstance(inner, CppLiteral)
+                    and inner.lit_type == "INTEGER"
+                    and inner.explicit_type
+                ):
+                    u_res = CppUnaryOp(op=cpp_op, operand=inner)
+                    for fn, limit in (("f2c_i1", 127), ("f2c_i2", 32767), ("f2c_i4", 2147483647)):
+                        prefix = f"{fn}("
+                        if inner.value.startswith(prefix) and inner.value.endswith(")"):
+                            arg_s = inner.value[len(prefix):-1]
+                            if arg_s.isdigit() and int(arg_s) <= limit:
+                                u_res = CppLiteral(
+                                    value=f"{fn}(-{arg_s})",
+                                    lit_type="INTEGER",
+                                    explicit_type=True,
+                                )
+                                folded_narrowed = True
+                            break
+                else:
+                    u_res = CppUnaryOp(op=cpp_op, operand=inner)
             else:
-                res = CppUnaryOp(op=cpp_op, operand=inner)
+                u_res = CppUnaryOp(op=cpp_op, operand=inner)
+            return u_res, folded_narrowed
+
+        if op == "+" and expr_rank_in_domain(program, op_child.node_id) > 0:
+            res, _ = _lower_unary_body(active_guard)
+            return res
+        narrow_u = (
+            _narrow_int_cases(
+                program, node_id, int_width, _get_arena(),
+                active_guard=eff_guard if active_guard is not None else None,
+            )
+            if op in ("+", "-") and expr_rank_in_domain(program, node_id) == 0
+            else None
+        )
+        if narrow_u is not None:
+            u_cases, u_domain = narrow_u
+            if len(u_cases) == 1:
+                res, folded_narrowed = _lower_unary_body(active_guard)
+                kw0 = u_cases[0][1]
+                if not folded_narrowed and kw0 in (1, 2):
+                    res = CppStaticCast(target_type=default_int_type_name(kw0), inner=res)
+            else:
+                from alforce.cpp_ir.expressions import CppIifeExpr
+                from alforce.cpp_ir.nodes import CppReturn, CppStatement
+                from alforce.lowering.bound_guards import guarded_statements
+
+                u_arms: list[tuple[GuardID, list[CppStatement]]] = []
+                for cg, kw in u_cases:
+                    arm_expr, arm_folded = _lower_unary_body(cg)
+                    if kw in (1, 2) and not arm_folded:
+                        arm_expr = CppStaticCast(target_type=default_int_type_name(kw), inner=arm_expr)
+                    u_arms.append((cg, [CppReturn(value_expr=arm_expr)]))
+                res = CppIifeExpr(stmts=guarded_statements(program, _get_arena(), u_domain, u_arms))
         else:
-            res = CppUnaryOp(op=cpp_op, operand=inner)
-        if op in ("+", "-") and not folded_narrowed and expr_rank_in_domain(program, node_id) == 0:
-            res = _maybe_narrow_int_result(program, node_id, res, int_width, _get_arena())
+            res, _ = _lower_unary_body(active_guard)
         if source_scalar_bool(syntax, "parenthesized", False):
             return CppParenExpr(inner=res)
         return res
@@ -454,71 +539,93 @@ def lower_bound_expr(
         call_plan = program.call_plan_for_node(node_id)
         if call_plan is not None:
             from alforce.lowering.bound_call import lower_bound_user_func_call
+            sel_g = _get_arena().and_(call_plan.guard, active_guard) if active_guard is not None else None
             return lower_bound_user_func_call(
                 program, _get_arena(), node_id, call_plan,
-                int_width, real_width, local_vars, optional_bindings, non_ptr_shadows=non_ptr_shadows)
+                int_width, real_width, local_vars, optional_bindings,
+                _selected_guard=sel_g, non_ptr_shadows=non_ptr_shadows)
         op = source_scalar_str(syntax, "op").strip().upper()
         lc = source_single_field(syntax, "left")
         rc = source_single_field(syntax, "right")
         assert isinstance(lc, SourceChild) and isinstance(rc, SourceChild)
-        left = lower_bound_expr(program, lc.node_id, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows)
-        right = lower_bound_expr(program, rc.node_id, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows)
-        res_b: CppExpression
-        if op == "//":
-            if expr_rank_in_domain(program, node_id) > 0:
-                from alforce.abi.names import concat_arrays_fn_name
-                from alforce.lowering.bound_array import _materialize_section_if_needed
-                l_cat = _materialize_section_if_needed(
-                    program, lc.node_id, left, expr_rank_in_domain(program, lc.node_id)
-                )
-                r_cat = _materialize_section_if_needed(
-                    program, rc.node_id, right, expr_rank_in_domain(program, rc.node_id)
-                )
-                res_b = CppFunctionCall(
-                    name=concat_arrays_fn_name(),
-                    args=[l_cat, r_cat],
-                    is_intrinsic=True,
-                )
-            else:
+
+        def _active_type_for_op(nid_op: NodeID, eff_ag: GuardID | None) -> TypeExpr | None:
+            t = expr_type_in_domain(program, nid_op)
+            if t is not None or eff_ag is None:
+                return t
+            gv_t = program.expr_guarded_type(nid_op)
+            if gv_t is None:
+                return None
+            ar_t = _get_arena()
+            live_vals = {
+                c.value for c in gv_t.cases
+                if ar_t.satisfiable(ar_t.and_(eff_ag, c.guard)) is not Proof.NO
+            }
+            return next(iter(live_vals)) if len(live_vals) == 1 else None
+
+        def _lower_binary_body(eff_ag: GuardID | None) -> CppExpression:
+            left = lower_bound_expr(
+                program, lc.node_id, int_width, real_width, local_vars,
+                optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows,
+                arena=arena, active_guard=eff_ag,
+            )
+            right = lower_bound_expr(
+                program, rc.node_id, int_width, real_width, local_vars,
+                optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows,
+                arena=arena, active_guard=eff_ag,
+            )
+            if op == "//":
+                if expr_rank_in_domain(program, node_id) > 0:
+                    from alforce.abi.names import concat_arrays_fn_name
+                    from alforce.lowering.bound_array import _materialize_section_if_needed
+                    l_cat = _materialize_section_if_needed(
+                        program, lc.node_id, left, expr_rank_in_domain(program, lc.node_id)
+                    )
+                    r_cat = _materialize_section_if_needed(
+                        program, rc.node_id, right, expr_rank_in_domain(program, rc.node_id)
+                    )
+                    return CppFunctionCall(
+                        name=concat_arrays_fn_name(),
+                        args=[l_cat, r_cat],
+                        is_intrinsic=True,
+                    )
                 folded = constant_fold_string_concat(left, right, "//")
                 if folded is not None:
-                    res_b = folded
-                else:
-                    def _is_single_char_expr(nid_c: NodeID, e_c: CppExpression) -> bool:
-                        if isinstance(e_c, CppStaticCast) and e_c.target_type == "char":
-                            return True
-                        csyn = program.node(nid_c).syntax.source
-                        csp = csyn.node_id.structural_path
-                        if len(csp) > 1 and str(csp[1]) == "FunctionCall":
-                            cname_c = (source_scalar_str(csyn, "name") or source_scalar_str(csyn, "base_name")).strip().upper()
-                            if cname_c in ("CHAR", "ACHAR"):
-                                return True
-                        return False
+                    return folded
 
-                    if _is_single_char_expr(lc.node_id, left):
-                        left = CppFunctionCall(name=char_value_fn_name(), args=[left], is_intrinsic=True)
-                    if _is_single_char_expr(rc.node_id, right):
-                        right = CppFunctionCall(name=char_value_fn_name(), args=[right], is_intrinsic=True)
-                    res_b = CppBinaryOp(left=left, op=" + ", right=right)
-        elif op == "**":
-            res_b = CppFunctionCall(
-                name=runtime_name("pow"),
-                args=[left, right],
-                is_intrinsic=True,
-            )
-        elif op in (".EQV.", ".NEQV."):
-            if expr_rank_in_domain(program, node_id) > 0:
-                eqv_op = " == " if op == ".EQV." else " != "
-                res_b = CppBinaryOp(left=left, op=eqv_op, right=right)
-            else:
+                def _is_single_char_expr(nid_c: NodeID, e_c: CppExpression) -> bool:
+                    if isinstance(e_c, CppStaticCast) and e_c.target_type == "char":
+                        return True
+                    csyn = program.node(nid_c).syntax.source
+                    csp = csyn.node_id.structural_path
+                    if len(csp) > 1 and str(csp[1]) == "FunctionCall":
+                        cname_c = (source_scalar_str(csyn, "name") or source_scalar_str(csyn, "base_name")).strip().upper()
+                        if cname_c in ("CHAR", "ACHAR"):
+                            return True
+                    return False
+
+                if _is_single_char_expr(lc.node_id, left):
+                    left = CppFunctionCall(name=char_value_fn_name(), args=[left], is_intrinsic=True)
+                if _is_single_char_expr(rc.node_id, right):
+                    right = CppFunctionCall(name=char_value_fn_name(), args=[right], is_intrinsic=True)
+                return CppBinaryOp(left=left, op=" + ", right=right)
+            if op == "**":
+                return CppFunctionCall(
+                    name=runtime_name("pow"),
+                    args=[left, right],
+                    is_intrinsic=True,
+                )
+            if op in (".EQV.", ".NEQV."):
+                if expr_rank_in_domain(program, node_id) > 0:
+                    eqv_op = " == " if op == ".EQV." else " != "
+                    return CppBinaryOp(left=left, op=eqv_op, right=right)
                 bool_op = " == " if op == ".EQV." else " != "
                 lhs_b = CppFunctionCall(name="bool", args=[left], is_intrinsic=True)
                 rhs_b = CppFunctionCall(name="bool", args=[right], is_intrinsic=True)
-                res_b = CppBinaryOp(left=lhs_b, op=bool_op, right=rhs_b)
-        else:
+                return CppBinaryOp(left=lhs_b, op=bool_op, right=rhs_b)
+            lt_b = _active_type_for_op(lc.node_id, eff_ag)
+            rt_b = _active_type_for_op(rc.node_id, eff_ag)
             if op in ("==", "/=", ".EQ.", ".NE."):
-                lt_b = expr_type_in_domain(program, lc.node_id)
-                rt_b = expr_type_in_domain(program, rc.node_id)
                 lsyn = program.node(lc.node_id).syntax.source
                 rsyn = program.node(rc.node_id).syntax.source
                 l_lit_t = source_scalar_str(lsyn, "lit_type").strip().upper() if len(lsyn.node_id.structural_path) > 1 and str(lsyn.node_id.structural_path[1]) == "Literal" else ""
@@ -545,9 +652,6 @@ def lower_bound_expr(
                     from alforce.cpp_ir.emitter import emit_type
                     tcpp = emit_type(type_expr_to_cpp(rt_b, int_width, real_width, program=program))
                     left = lower_hollerith_expr(_hollerith_payload(lsyn, l_lit_t), tcpp)
-            else:
-                lt_b = expr_type_in_domain(program, lc.node_id)
-                rt_b = expr_type_in_domain(program, rc.node_id)
             rel_suf = _STR_REL_SUFFIX.get(op)
             if (
                 rel_suf is not None
@@ -587,90 +691,130 @@ def lower_bound_expr(
                 lcl = _as_char_lit(left)
                 rcl = _as_char_lit(right)
                 if lsc is not None and rsc is not None:
-                    res_b = CppBinaryOp(left=lsc, op=_BINARY_OP_MAP[op], right=rsc)
-                elif lsc is not None and rcl is not None:
-                    res_b = CppBinaryOp(left=lsc, op=_BINARY_OP_MAP[op], right=rcl)
-                elif lcl is not None and rsc is not None:
-                    res_b = CppBinaryOp(left=lcl, op=_BINARY_OP_MAP[op], right=rsc)
-                elif _is_unpadded_cpp_str_expr(left) and _is_unpadded_cpp_str_expr(right):
-                    res_b = CppFunctionCall(
+                    return CppBinaryOp(left=lsc, op=_BINARY_OP_MAP[op], right=rsc)
+                if lsc is not None and rcl is not None:
+                    return CppBinaryOp(left=lsc, op=_BINARY_OP_MAP[op], right=rcl)
+                if lcl is not None and rsc is not None:
+                    return CppBinaryOp(left=lcl, op=_BINARY_OP_MAP[op], right=rsc)
+                if _is_unpadded_cpp_str_expr(left) and _is_unpadded_cpp_str_expr(right):
+                    return CppFunctionCall(
                         name=runtime_name(f"STR_REL_{rel_suf.upper()}"),
                         args=[left, right],
                         is_intrinsic=True,
                     )
-                else:
-                    res_b = CppBinaryOp(left=left, op=_BINARY_OP_MAP[op], right=right)
-            else:
-                if (
-                    op in (".AND.", ".OR.")
-                    and expr_rank_in_domain(program, node_id) == 0
-                    and program.fortran_compiler != "ifort"
-                ):
-                    _BOOL_CALL_NAMES = frozenset({
-                        "bool",
-                        "present_",
-                        *(
-                            runtime_name(k)
-                            for k in (
-                                "ALLOCATED",
-                                "ASSOCIATED",
-                                "PRESENT",
-                                "ANY",
-                                "ALL",
-                                "ISNAN",
-                                "IS_CONTIGUOUS",
-                                "SAME_TYPE_AS",
-                                "EXTENDS_TYPE_OF",
-                                "STR_REL_EQ",
-                                "STR_REL_NE",
-                                "STR_REL_LT",
-                                "STR_REL_LE",
-                                "STR_REL_GT",
-                                "STR_REL_GE",
-                            )
-                        ),
-                    })
+                return CppBinaryOp(left=left, op=_BINARY_OP_MAP[op], right=right)
+            if (
+                op in (".AND.", ".OR.")
+                and expr_rank_in_domain(program, node_id) == 0
+                and program.fortran_compiler != "ifort"
+            ):
+                _BOOL_CALL_NAMES = frozenset({
+                    "bool",
+                    "present_",
+                    *(
+                        runtime_name(k)
+                        for k in (
+                            "ALLOCATED",
+                            "ASSOCIATED",
+                            "PRESENT",
+                            "ANY",
+                            "ALL",
+                            "ISNAN",
+                            "IS_CONTIGUOUS",
+                            "SAME_TYPE_AS",
+                            "EXTENDS_TYPE_OF",
+                            "STR_REL_EQ",
+                            "STR_REL_NE",
+                            "STR_REL_LT",
+                            "STR_REL_LE",
+                            "STR_REL_GT",
+                            "STR_REL_GE",
+                        )
+                    ),
+                })
 
-                    def _is_cpp_bool_expr(e: CppExpression) -> bool:
-                        cur: CppExpression | None = e
-                        while isinstance(cur, CppParenExpr):
-                            cur = cur.inner
-                        if cur is None:
-                            return False
-                        if isinstance(cur, CppLiteral):
-                            return cur.value in ("true", "false")
-                        if isinstance(cur, CppBinaryOp):
-                            return cur.op.strip() in ("==", "!=", "<", "<=", ">", ">=", "&&", "||")
-                        if isinstance(cur, CppUnaryOp):
-                            return cur.op.strip() == "!"
-                        if isinstance(cur, CppStaticCast):
-                            return cur.target_type == "bool"
-                        if isinstance(cur, CppFunctionCall):
-                            return cur.name in _BOOL_CALL_NAMES
+                def _is_cpp_bool_expr(e: CppExpression) -> bool:
+                    cur: CppExpression | None = e
+                    while isinstance(cur, CppParenExpr):
+                        cur = cur.inner
+                    if cur is None:
                         return False
+                    if isinstance(cur, CppLiteral):
+                        return cur.value in ("true", "false")
+                    if isinstance(cur, CppBinaryOp):
+                        return cur.op.strip() in ("==", "!=", "<", "<=", ">", ">=", "&&", "||")
+                    if isinstance(cur, CppUnaryOp):
+                        return cur.op.strip() == "!"
+                    if isinstance(cur, CppStaticCast):
+                        return cur.target_type == "bool"
+                    if isinstance(cur, CppFunctionCall):
+                        return cur.name in _BOOL_CALL_NAMES
+                    return False
 
-                    def _as_bool_sc(e: CppExpression) -> CppExpression:
-                        if _is_cpp_bool_expr(e):
-                            cur = e
-                            while isinstance(cur, CppParenExpr):
-                                inner_e = cur.inner
-                                if inner_e is None:
-                                    break
-                                if isinstance(inner_e, CppLiteral) and inner_e.value in ("true", "false"):
-                                    cur = inner_e
-                                elif isinstance(inner_e, CppUnaryOp) and inner_e.op.strip() == "!":
-                                    cur = inner_e
-                                elif isinstance(inner_e, CppBinaryOp) and inner_e.op.strip() in ("==", "!=", "<", "<=", ">", ">="):
-                                    cur = inner_e
-                                else:
-                                    break
-                            return cur
-                        return CppStaticCast(target_type="bool", inner=e)
-                    left = _as_bool_sc(left)
-                    right = _as_bool_sc(right)
-                res_b = CppBinaryOp(left=left, op=_BINARY_OP_MAP[op], right=right)
-        if op in ("+", "-", "*", "/") and expr_rank_in_domain(program, node_id) == 0:
-            res_b = _maybe_narrow_int_result(program, node_id, res_b, int_width, _get_arena())
+                def _as_bool_sc(e: CppExpression) -> CppExpression:
+                    if _is_cpp_bool_expr(e):
+                        cur = e
+                        while isinstance(cur, CppParenExpr):
+                            inner_e = cur.inner
+                            if inner_e is None:
+                                break
+                            if isinstance(inner_e, CppLiteral) and inner_e.value in ("true", "false"):
+                                cur = inner_e
+                            elif isinstance(inner_e, CppUnaryOp) and inner_e.op.strip() == "!":
+                                cur = inner_e
+                            elif isinstance(inner_e, CppBinaryOp) and inner_e.op.strip() in ("==", "!=", "<", "<=", ">", ">="):
+                                cur = inner_e
+                            else:
+                                break
+                        return cur
+                    return CppStaticCast(target_type="bool", inner=e)
+                left = _as_bool_sc(left)
+                right = _as_bool_sc(right)
+            return CppBinaryOp(left=left, op=_BINARY_OP_MAP[op], right=right)
+
+        narrow_b = (
+            _narrow_int_cases(
+                program, node_id, int_width, _get_arena(),
+                active_guard=eff_guard if active_guard is not None else None,
+            )
+            if op in ("+", "-", "*", "/") and expr_rank_in_domain(program, node_id) == 0
+            else None
+        )
+        if narrow_b is not None:
+            b_cases, b_domain = narrow_b
+            if len(b_cases) == 1:
+                res_b = _lower_binary_body(active_guard)
+                kw0_b = b_cases[0][1]
+                if kw0_b in (1, 2):
+                    res_b = CppStaticCast(target_type=default_int_type_name(kw0_b), inner=res_b)
+            else:
+                from alforce.cpp_ir.expressions import CppIifeExpr
+                from alforce.cpp_ir.nodes import CppReturn, CppStatement
+                from alforce.lowering.bound_guards import guarded_statements
+
+                b_arms: list[tuple[GuardID, list[CppStatement]]] = [
+                    (
+                        cg,
+                        [
+                            CppReturn(
+                                value_expr=(
+                                    CppStaticCast(target_type=default_int_type_name(kw), inner=_lower_binary_body(cg))
+                                    if kw in (1, 2)
+                                    else _lower_binary_body(cg)
+                                )
+                            )
+                        ],
+                    )
+                    for cg, kw in b_cases
+                ]
+                if all(a[1] == b_arms[0][1] for a in b_arms[1:]):
+                    first_b_ret = b_arms[0][1][0]
+                    assert isinstance(first_b_ret, CppReturn) and first_b_ret.value_expr is not None
+                    res_b = first_b_ret.value_expr
+                else:
+                    res_b = CppIifeExpr(stmts=guarded_statements(program, _get_arena(), b_domain, b_arms))
+        else:
+            res_b = _lower_binary_body(active_guard)
         if source_scalar_bool(syntax, "parenthesized", False):
             return CppParenExpr(inner=res_b)
         return res_b
@@ -680,6 +824,7 @@ def lower_bound_expr(
             program, node_id, syntax, tag, int_width, real_width,
             local_vars, is_lhs, optional_bindings, non_ptr_shadows,
             _get_arena, lower_bound_expr,
+            active_guard=active_guard,
         )
 
     if tag == "FunctionCall":
@@ -690,6 +835,7 @@ def lower_bound_expr(
             _result_type_override, _result_rank_override,
             _argument_type_overrides, _argument_rank_overrides,
             _get_arena, lower_bound_expr, lower_proc_target_expr,
+            active_guard=active_guard,
         )
 
     raise ValueError(f"unsupported expression syntax in M2 bound lowering: {tag!r}")

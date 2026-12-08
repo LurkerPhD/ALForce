@@ -266,6 +266,9 @@ def edd_fix_f2c_failures(ctx) -> str:
         if not todo:
             break
         for key in todo:
+            if _translated(ctx, key):
+                continue
+            errors = f2c_mod.parse_pipeline_errors(ctx.log_path)
             ctx.key = key
             ctx.stem = Path(key.split('/', 1)[1]).stem
             ctx.fail_status = st.STATE_F2C_FAIL

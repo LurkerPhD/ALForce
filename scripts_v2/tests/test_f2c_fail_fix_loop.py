@@ -293,3 +293,24 @@ def test_a_stem_that_already_has_a_cpp_is_skipped(tmp_path, monkeypatch):
     # the loop honours the artifact, which is the part that would otherwise
     # re-fix a file that is already converted.)
     assert converted == ['src/broken.F90']
+
+
+def test_stems_converted_by_earlier_fix_in_same_round_are_skipped(
+        tmp_path, monkeypatch):
+    """When fixing one F2C_FAIL stem triggers reconversion that translates
+    other stems in the same round, the remaining stems must be skipped."""
+    ctx = _Ctx(tmp_path, {
+        'src/a.F90': st.STATE_F2C_FAIL,
+        'src/b.F90': st.STATE_F2C_FAIL,
+        'src/c.F90': st.STATE_F2C_FAIL,
+    })
+    called = []
+
+    def run(c):
+        called.append(c.key)
+        for k in ('src/a.F90', 'src/b.F90', 'src/c.F90'):
+            _convert(c, k)
+    monkeypatch.setattr(edd_mods, '_run_fix', run)
+
+    assert edd_mods.edd_fix_f2c_failures(ctx) == NEXT
+    assert called == ['src/a.F90']

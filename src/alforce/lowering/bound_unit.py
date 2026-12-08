@@ -1510,6 +1510,7 @@ def _lower_bound_program_impl(
             from alforce.hir.semantic_builder import source_field, source_scalar_bool
             from alforce.hir.source_model import SourceChoice, SourceScalarValue, SourceSequenceValue
             dt_syntax = program.node(ly.type_id.declaration_node).syntax.source
+            dt_fortran_name = source_scalar_str(dt_syntax, "name", "").strip().lower()
             cpp_bindings: list[CppStructBinding] = []
             binding_eids_by_name: dict[str, str] = {}
             from alforce.hir.bound_program import MissingBoundRecord as _MBR_bu
@@ -1664,6 +1665,7 @@ def _lower_bound_program_impl(
                     array_finals_module=array_finals_mod,
                     extends=extends_name,
                     module=mod_name_str,
+                    fortran_name=dt_fortran_name,
                 )
             )
 

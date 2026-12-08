@@ -491,7 +491,7 @@ def _lower_allocate(
                     m_decl_cpp = emit_type(type_expr_to_cpp(mold_t, int_width, real_width, program=program))
                     m_fallback = f"{class_descriptor_tag_of_fn_name()}<{m_decl_cpp}>()"
                     opt_s = opt_cpp.render()
-                    m_tag_e = CppLiteral(value=f"({opt_s}.type_info ? {opt_s}.type_info : {m_fallback})")
+                    m_tag_e = CppLiteral(value=f"({opt_s}.resolved_tag() ? {opt_s}.resolved_tag() : {m_fallback})")
                 else:
                     mold_cpp = type_expr_to_cpp(mold_t, int_width, real_width, program=program) if mold_t is not None else None
                     mold_tag = poly_tag_for_cpp_type(mold_cpp) if mold_cpp is not None else None
@@ -1068,7 +1068,7 @@ def _lower_pointer_assignment(
             return [CppExprStmt(expr_obj=CppMethodCall(
                 target=lhs,
                 method="bind_ptr",
-                args=[CppMethodCall(target=rhs, method="ptr", args=[]), CppMemberAccess(target=rhs, member="type_info")],
+                args=[CppMethodCall(target=rhs, method="ptr", args=[]), CppMethodCall(target=rhs, method="resolved_tag", args=[])],
             ))]
         from alforce.type_mapping import poly_tag_for_cpp_type
         rhs_cpp = type_expr_to_cpp(rhs_t, int_width, real_width, program=program) if rhs_t is not None else None

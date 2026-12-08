@@ -494,7 +494,6 @@ def _lower_select_type_stmt(
                         )
                     elif g_kind == "class_is":
                         from alforce.type_mapping import class_desc_type_name
-                        tag_mem = "type_info" if isinstance(sel_t, DerivedTypeExpr) else "type"
                         cd_name = class_desc_type_name(gname)
                         bind_decl = CppVarDecl(
                             name=safe_assoc,
@@ -507,7 +506,7 @@ def _lower_select_type_stmt(
                                         target_type=f"{gname}*",
                                         inner=CppMemberAccess(target=sel_ref, member="data"),
                                     ),
-                                    CppMemberAccess(target=sel_ref, member=tag_mem),
+                                    CppMethodCall(target=sel_ref, method="resolved_tag", args=[]),
                                 ],
                             ),
                         )

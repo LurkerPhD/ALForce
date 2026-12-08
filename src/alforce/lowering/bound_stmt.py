@@ -1312,7 +1312,7 @@ def _lower_bound_stmt_body(
                                             method="assign_tagged",
                                             args=[
                                                 CppMethodCall(target=rhs, method="ptr", args=[]),
-                                                CppMemberAccess(target=rhs, member="type_info"),
+                                                CppMethodCall(target=rhs, method="resolved_tag", args=[]),
                                                 CppLiteral(value="0"),
                                             ],
                                         )

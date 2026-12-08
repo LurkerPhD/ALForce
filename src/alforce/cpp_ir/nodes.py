@@ -72,6 +72,10 @@ class CppStructDef:
     #: ``o%name(...)`` call reaches is decided from here — not from the flat
     #: name-keyed owner map, which holds one owner per bare name.
     module: str = ""
+    #: Original lowercased Fortran derived-type name before C++ identifier
+    #: escaping (``safe_ident`` / ``derived_type_name``), needed for native
+    #: compiler vtab/dyntype symbol naming.
+    fortran_name: str = ""
 
 
 @dataclass

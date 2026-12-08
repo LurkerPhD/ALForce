@@ -71,19 +71,31 @@
 // so matching is pointer identity and needs no registration.
 //
 // ``class_desc`` remains the FINITE polymorphic (``class(t)``) descriptor
-// and is still what crosses to a NATIVE module procedure.  ``type_info``
-// there is left null for the same reason as before: a native callee is
-// handed the object it declared, and the shapes alforce lowers never make a
-// native side observe the dynamic type of a ``class(t)`` dummy.
+// and is what crosses to BOTH a converted callee and a NATIVE module
+// procedure:
+//
+//   * gfortran: 16-byte ``{ data, _vptr }`` where ``_vptr`` holds the native
+//     ``__vtab_<mod>_<Type>`` pointer when a native module defines it (linked
+//     via weak extern), or an f2c ``poly_type*`` token when no native vtab
+//     is present.  A registered native vtab resolves back to its ``poly_type*``
+//     via ``resolve_poly_tag`` so C++ ``SELECT TYPE`` and native dispatch
+//     work on the exact same descriptor.
+//   * ifort: 128-byte descriptor (``0x80``) matching ifort's ``class(t)``
+//     layout (``data`` at ``0x00``, ``elem_len`` at ``0x08``, ``flags`` at
+//     ``0x18``, ``_dyntype`` at ``0x30``, ``_tbplist`` at ``0x38``,
+//     ``_info_list`` at ``0x68``, plus f2c ``type_info`` at ``0x78``).
 //
 // This is the SCALAR analogue of ``f2c::fortran_array``: a descriptor view
 // whose whole value is what the native side defines, so it crosses the ABI
 // by address (``is_abi_descriptor``).
 // ═══════════════════════════════════════════════════════════════
 #pragma once
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <new>
+#include <vector>
 
 namespace f2c {
 
@@ -295,6 +307,13 @@ struct poly_type {
     bool (*finalize_array)(void*, const ptrdiff_t*, const ptrdiff_t*, int,
                            size_t);
     void (*reset)(void*);
+#ifdef F2C_ABI_IFORT
+    const struct ifort_dyntype_t* ifort_dyntype;
+    const void* const* ifort_tbplist;
+    const struct ifort_info_list_t* ifort_info_list;
+#else
+    const void* native_vtab;
+#endif
 };
 
 // A value's storage: the element type is the TAG's declared one, so an
@@ -375,28 +394,147 @@ inline void poly_reset_scalar(void* p) {
 }
 
 // A NATIVE compiler's type_info in the descriptor's second word.  See the
-// header comment: null is "no dynamic type", ours is a valid token, anything
-// else is foreign and must not be interpreted.
+// header comment: null is "no dynamic type", ours is a valid token, and a
+// native vtab/dyntype registered by ``poly_tag_derived`` resolves back to
+// its ``poly_type*`` token; anything else is foreign and must not be
+// interpreted.
 inline bool poly_tag_is_ours(const void* tag) {
     if (tag == nullptr) return false;
     return static_cast<const poly_type*>(tag)->magic == POLY_TAG_MAGIC;
 }
 
-// Whether the descriptor holds an f2c tag.  A foreign (native) tag is not
-// silently treated as absent: a dynamic type check on it would otherwise
-// dispatch the wrong branch, which is a wrong program rather than a loud
-// failure.
+inline void poly_abort_foreign_tag() {
+    std::fprintf(stderr,
+                 "alforce runtime: a polymorphic type tag is not an alforce "
+                 "token (unregistered native compiler type_info in the "
+                 "descriptor); SELECT TYPE / dispatch over an unknown native "
+                 "polymorphic actual is not supported\n");
+    std::abort();
+}
+
+#ifdef F2C_ABI_IFORT
+struct ifort_dyntype_t {
+    const char* name;
+    const ifort_dyntype_t* parent;
+};
+
+struct ifort_info_list_t {
+    uint64_t count;
+    uint64_t pad0;
+    const void* def_init;
+    uint64_t pad1;
+};
+
+template<typename T>
+struct poly_ifort_type_name {
+    static const char* value() { return ""; }
+};
+
+struct ifort_dyntype_entry {
+    const ifort_dyntype_t* dt;
+    const poly_type* tag;
+};
+
+inline std::mutex& poly_ifort_registry_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+inline std::vector<ifort_dyntype_entry>& poly_ifort_registry() {
+    static auto* reg = new std::vector<ifort_dyntype_entry>();
+    return *reg;
+}
+
+inline void poly_register_ifort_dyntype(const ifort_dyntype_t* dt,
+                                        const poly_type* tag) {
+    if (dt == nullptr || tag == nullptr) return;
+    std::lock_guard<std::mutex> lk(poly_ifort_registry_mutex());
+    auto& reg = poly_ifort_registry();
+    for (const auto& e : reg) {
+        if (e.dt == dt) return;
+    }
+    reg.push_back({dt, tag});
+}
+
+inline const poly_type* poly_lookup_ifort_dyntype(const void* raw_dt) {
+    if (raw_dt == nullptr) return nullptr;
+    const auto* dt = static_cast<const ifort_dyntype_t*>(raw_dt);
+    std::lock_guard<std::mutex> lk(poly_ifort_registry_mutex());
+    const auto& reg = poly_ifort_registry();
+    for (const auto& e : reg) {
+        if (e.dt == dt) return e.tag;
+    }
+    if (dt->name != nullptr && dt->name[0] != '\0') {
+        for (const auto& e : reg) {
+            if (e.dt->name != nullptr && e.dt->name[0] != '\0'
+                    && std::strcmp(e.dt->name, dt->name) == 0) {
+                return e.tag;
+            }
+        }
+    }
+    return nullptr;
+}
+#else
+template<typename T>
+struct poly_native_vtab {
+    static const void* ptr() { return nullptr; }
+};
+
+struct native_vtab_entry {
+    const void* nv;
+    const poly_type* tag;
+};
+
+inline std::mutex& poly_native_vtab_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+inline std::vector<native_vtab_entry>& poly_native_vtab_registry() {
+    static auto* reg = new std::vector<native_vtab_entry>();
+    return *reg;
+}
+
+inline void poly_register_native_vtab(const void* nv, const poly_type* tag) {
+    if (nv == nullptr || tag == nullptr) return;
+    std::lock_guard<std::mutex> lk(poly_native_vtab_mutex());
+    auto& reg = poly_native_vtab_registry();
+    for (const auto& e : reg) {
+        if (e.nv == nv) return;
+    }
+    reg.push_back({nv, tag});
+}
+
+inline const poly_type* poly_lookup_native_vtab(const void* nv) {
+    if (nv == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lk(poly_native_vtab_mutex());
+    for (const auto& e : poly_native_vtab_registry()) {
+        if (e.nv == nv) return e.tag;
+    }
+    return nullptr;
+}
+#endif
+
+// Resolve either an f2c ``poly_type*`` token or a registered native compiler
+// vtab/dyntype pointer to its ``const poly_type*``.
+inline const poly_type* resolve_poly_tag(const void* raw) {
+    if (raw == nullptr) return nullptr;
+    if (poly_tag_is_ours(raw)) return static_cast<const poly_type*>(raw);
+#ifdef F2C_ABI_IFORT
+    return nullptr;
+#else
+    return poly_lookup_native_vtab(raw);
+#endif
+}
+
+// Whether the descriptor holds an f2c token (or registered native vtab).
+// An unregistered foreign (native) tag aborts instead of silently falling
+// into CLASS DEFAULT.
 inline bool poly_tag_matches(const void* tag) {
     if (tag == nullptr) return false;
-    if (!poly_tag_is_ours(tag)) {
-        std::fprintf(stderr,
-                     "alforce runtime: a CLASS(*) type tag is not an alforce "
-                     "token (native compiler type_info in the descriptor); "
-                     "a SELECT TYPE over a native polymorphic actual is not "
-                     "supported\n");
-        std::abort();
-    }
-    return true;
+    if (resolve_poly_tag(tag) != nullptr) return true;
+    poly_abort_foreign_tag();
+    return false;
 }
 
 // The tag of an INTRINSIC type, identified by its Fortran category and KIND
@@ -416,6 +554,11 @@ inline const poly_type* poly_tag_scalar() {
         nullptr,
         nullptr,
         &poly_reset_scalar<T>,
+#ifdef F2C_ABI_IFORT
+        nullptr, nullptr, nullptr,
+#else
+        nullptr,
+#endif
     };
     return &tag;
 }
@@ -498,15 +641,93 @@ inline const poly_type* poly_tag_derived_parent() {
     }
 }
 
+#ifdef F2C_ABI_IFORT
+template<typename T>
+inline const ifort_dyntype_t* poly_ifort_dyntype(const poly_type* parent) {
+    static const ifort_dyntype_t dt = {
+        poly_ifort_type_name<T>::value(),
+        parent ? parent->ifort_dyntype : nullptr,
+    };
+    return &dt;
+}
+
+inline void poly_apply_ifort_bindings(const poly_binding* bt, size_t nb,
+                                      std::vector<const char*>& names,
+                                      std::vector<const void*>& addrs) {
+    for (size_t k = 0; k < nb; ++k) {
+        const char* bname = bt[k].name;
+        const void* baddr = bt[k].addr;
+        if (bname == nullptr) continue;
+        bool replaced = false;
+        for (size_t j = 0; j < names.size(); ++j) {
+            if (std::strcmp(names[j], bname) == 0) {
+                addrs[j] = baddr;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            names.push_back(bname);
+            addrs.push_back(baddr);
+        }
+    }
+}
+
+inline void poly_collect_ifort_tbps(const poly_type* t,
+                                    std::vector<const char*>& names,
+                                    std::vector<const void*>& addrs) {
+    if (t == nullptr) return;
+    if (t->extends != nullptr) {
+        poly_collect_ifort_tbps(t->extends, names, addrs);
+    }
+    poly_apply_ifort_bindings(t->bindings, t->n_bindings, names, addrs);
+}
+
+template<typename T>
+inline const void* const* poly_ifort_tbplist(const poly_type* parent,
+                                             const poly_binding* own_bt,
+                                             size_t own_nb) {
+    static auto* tbl = [&]() {
+        std::vector<const char*> names;
+        std::vector<const void*> addrs;
+        poly_collect_ifort_tbps(parent, names, addrs);
+        poly_apply_ifort_bindings(own_bt, own_nb, names, addrs);
+        return new std::vector<const void*>(std::move(addrs));
+    }();
+    return tbl->empty() ? nullptr : tbl->data();
+}
+
+template<typename T>
+inline const ifort_info_list_t* poly_ifort_infolist() {
+    static const void* def_ptr = []() -> const void* {
+        if constexpr (std::is_default_constructible_v<T>) {
+            return static_cast<const void*>(new T());
+        } else {
+            return nullptr;
+        }
+    }();
+    static const ifort_info_list_t info = { 1, 0, def_ptr, 0 };
+    return &info;
+}
+#endif
+
 // One token per derived type.  ``extends`` is part of the DECLARATION's
 // trait, so every site that tags a value of this type gets the same chain.
 template<typename T>
 inline const poly_type* poly_tag_derived() {
     size_t nb = 0;
     const poly_binding* bt = poly_bindings<T>::table(nb);
+    const poly_type* parent = poly_tag_derived_parent<T>();
+#ifdef F2C_ABI_IFORT
+    const ifort_dyntype_t* dt = poly_ifort_dyntype<T>(parent);
+    const void* const* tbl = poly_ifort_tbplist<T>(parent, bt, nb);
+    const ifort_info_list_t* il = poly_ifort_infolist<T>();
+#else
+    const void* nv = poly_native_vtab<T>::ptr();
+#endif
     static const poly_type tag = {
         POLY_TAG_MAGIC, poly_derived, 0, sizeof(T),
-        poly_tag_derived_parent<T>(), nullptr,
+        parent, nullptr,
         &poly_destroy_scalar<T>, &poly_clone_scalar<T>,
         &poly_destroy_array<T>, &poly_clone_array<T>, &poly_alloc_array<T>,
         &poly_create_scalar<T>,
@@ -514,7 +735,18 @@ inline const poly_type* poly_tag_derived() {
         poly_final_scalar<T>(),
         poly_final_array<T>(),
         &poly_reset_scalar<T>,
+#ifdef F2C_ABI_IFORT
+        dt, tbl, il,
+#else
+        nv,
+#endif
     };
+#ifdef F2C_ABI_IFORT
+    static const bool _reg = (poly_register_ifort_dyntype(dt, &tag), true);
+#else
+    static const bool _reg = (poly_register_native_vtab(nv, &tag), true);
+#endif
+    (void)_reg;
     return &tag;
 }
 
@@ -558,15 +790,94 @@ inline const poly_type* tag_of();
 template<typename T>
 struct class_desc {
     T* data = nullptr;               // the object this descriptor designates
-    const poly_type* type_info = nullptr;   // its dynamic type (see above)
+#ifdef F2C_ABI_IFORT
+    size_t _ifort_elem_len = 0;      // 0x08: sizeof(T)
+    ptrdiff_t _ifort_reserved10 = 0; // 0x10
+    ptrdiff_t _ifort_flags = 0;      // 0x18: 0x03 when defined/allocated
+    ptrdiff_t _ifort_rank = 0;       // 0x20: 0 (scalar)
+    ptrdiff_t _ifort_type = 0;       // 0x28: 0
+    const void* _ifort_dyntype = nullptr;   // 0x30: _DYNTYPE_PACK*
+    const void* _ifort_tbplist = nullptr;   // 0x38: _TBPLIST_PACK*
+    ptrdiff_t _ifort_reserved40[5] = {};    // 0x40..0x60
+    const void* _ifort_info_list = nullptr; // 0x68: _INFO_LIST_PACK*
+    ptrdiff_t _ifort_reserved70 = 0;        // 0x70
+    const poly_type* type_info = nullptr;   // 0x78: f2c poly_type*
+#else
+    const poly_type* type_info = nullptr;   // 0x08: native _vptr or f2c poly_type*
+#endif
+
+    // Resolve the descriptor's dynamic type to an f2c ``poly_type*``.
+    // On ifort, ``_ifort_dyntype`` (0x30) is authoritative when present so a
+    // native-ifort-built descriptor with uninitialized 0x78 never dereferences
+    // garbage.
+    const poly_type* resolved_tag() const {
+#ifdef F2C_ABI_IFORT
+        if (_ifort_dyntype != nullptr) {
+            return poly_lookup_ifort_dyntype(_ifort_dyntype);
+        }
+        return poly_tag_is_ours(type_info) ? type_info : nullptr;
+#else
+        return resolve_poly_tag(type_info);
+#endif
+    }
+
+    bool has_foreign_tag() const {
+#ifdef F2C_ABI_IFORT
+        return _ifort_dyntype != nullptr
+            && poly_lookup_ifort_dyntype(_ifort_dyntype) == nullptr;
+#else
+        return type_info != nullptr && resolve_poly_tag(type_info) == nullptr;
+#endif
+    }
+
+    void clear_tag() {
+#ifdef F2C_ABI_IFORT
+        _ifort_elem_len = 0;
+        _ifort_flags = 0;
+        _ifort_dyntype = nullptr;
+        _ifort_tbplist = nullptr;
+        _ifort_info_list = nullptr;
+#endif
+        type_info = nullptr;
+    }
+
+    // Populate the descriptor's ABI vptr/vtable/dyntype slots from ``raw_tag``.
+    // Callers MUST assign ``data`` BEFORE calling ``set_tag`` so ``_ifort_flags``
+    // accurately reflects whether storage is associated/allocated.
+    void set_tag(const poly_type* raw_tag) {
+        const poly_type* tag = resolve_poly_tag(raw_tag);
+        if (tag == nullptr) {
+#ifdef F2C_ABI_IFORT
+            _ifort_elem_len = sizeof(T);
+            _ifort_flags = (data != nullptr) ? 0x03 : 0;
+            _ifort_dyntype = nullptr;
+            _ifort_tbplist = nullptr;
+            _ifort_info_list = nullptr;
+            type_info = nullptr;
+#else
+            type_info = raw_tag;
+#endif
+            return;
+        }
+#ifdef F2C_ABI_IFORT
+        _ifort_elem_len = tag->size ? tag->size : sizeof(T);
+        _ifort_flags = (data != nullptr) ? 0x03 : 0;
+        _ifort_dyntype = tag->ifort_dyntype;
+        _ifort_tbplist = tag->ifort_tbplist;
+        _ifort_info_list = tag->ifort_info_list;
+        type_info = tag;
+#else
+        type_info = tag->native_vtab
+            ? static_cast<const poly_type*>(tag->native_vtab)
+            : tag;
+#endif
+    }
 
     class_desc() = default;
     class_desc(std::nullptr_t) {}
     class_desc(null_ptr_t) {}
-    // A bare object address states no dynamic type; the tagged builder below
-    // is what a site that knows the type uses.
-    class_desc(T* p) : data(p) {}
-    class_desc(T* p, const poly_type* tag) : data(p), type_info(tag) {}
+    class_desc(T* p) : data(p) { if (p != nullptr) set_tag(tag_of<T>()); }
+    class_desc(T* p, const poly_type* tag) : data(p) { set_tag(tag); }
 
     // ── Association (``p => target``, F2018 10.2.2) ──
     // ``p => target`` where the target is a CONCRETE object: the target's
@@ -574,7 +885,7 @@ struct class_desc {
     // the layer that knows that type — states it.  A descriptor-to-descriptor
     // association carries the source's own tag, because a polymorphic
     // target's dynamic type is a run-time fact.
-    void bind_ptr(T* p, const poly_type* tag) { data = p; type_info = tag; }
+    void bind_ptr(T* p, const poly_type* tag) { data = p; set_tag(tag); }
     // The same association where the target's declared type EXTENDS this
     // descriptor's (F2018 10.2.2): the descriptor designates the target's
     // PARENT part.  ``EXTENDS`` is a named base subobject in this runtime,
@@ -590,11 +901,23 @@ struct class_desc {
             || std::is_same_v<typename poly_parent<U>::type, T>), int> = 0>
     void bind_ptr(U* p, const poly_type* tag) {
         data = p ? &static_cast<T&>(*p) : nullptr;
-        type_info = tag;
+        set_tag(tag);
     }
     void bind_ptr(const class_desc& other) {
         data = other.data;
-        type_info = other.type_info;
+        const poly_type* rtag = other.resolved_tag();
+        if (rtag != nullptr) {
+            set_tag(rtag);
+        } else {
+#ifdef F2C_ABI_IFORT
+            _ifort_elem_len = other._ifort_elem_len;
+            _ifort_flags = other._ifort_flags;
+            _ifort_dyntype = other._ifort_dyntype;
+            _ifort_tbplist = other._ifort_tbplist;
+            _ifort_info_list = other._ifort_info_list;
+#endif
+            type_info = other.type_info;
+        }
     }
 
     // ``p => target`` where the target is a SCALAR POINTER/ALLOCATABLE
@@ -631,15 +954,20 @@ struct class_desc {
         // through the struct's own converting operator.
         U* _u = const_cast<U*>(p.data());
         data = _u ? &static_cast<T&>(*_u) : nullptr;
-        type_info = tag;
+        set_tag(tag);
     }
 
-    class_desc& operator=(T* p) { data = p; type_info = nullptr; return *this; }
+    class_desc& operator=(T* p) {
+        data = p;
+        if (p != nullptr) set_tag(tag_of<T>());
+        else clear_tag();
+        return *this;
+    }
     class_desc& operator=(std::nullptr_t) {
-        data = nullptr; type_info = nullptr; return *this;
+        data = nullptr; clear_tag(); return *this;
     }
     class_desc& operator=(null_ptr_t) {
-        data = nullptr; type_info = nullptr; return *this;
+        data = nullptr; clear_tag(); return *this;
     }
 
     // ``b = a`` — intrinsic assignment between two polymorphic entities:
@@ -694,19 +1022,21 @@ struct class_desc {
             deallocate();
             return *this;
         }
-        if (data != nullptr && type_info != nullptr) {
-            type_info->destroy(data, 1);
+        const poly_type* self_tag = resolved_tag();
+        if (data != nullptr && self_tag != nullptr) {
+            self_tag->destroy(data, 1);
         } else {
             delete data;
         }
         data = nullptr;
-        const poly_type* tag = rhs.type_info ? rhs.type_info : poly_tag_derived<U>();
+        const poly_type* rtag = rhs.resolved_tag();
+        const poly_type* tag = rtag ? rtag : poly_tag_derived<U>();
         if (tag != nullptr && tag->clone != nullptr) {
             data = static_cast<T*>(tag->clone(rhs.data, 1));
-            type_info = tag;
+            set_tag(tag);
         } else {
             data = reinterpret_cast<T*>(new U(*rhs.data));
-            type_info = poly_tag_derived<U>();
+            set_tag(poly_tag_derived<U>());
         }
         return *this;
     }
@@ -716,21 +1046,23 @@ struct class_desc {
             deallocate();
             return;
         }
-        if (data != nullptr && type_info != nullptr) {
-            type_info->destroy(data, 1);
+        const poly_type* self_tag = resolved_tag();
+        if (data != nullptr && self_tag != nullptr) {
+            self_tag->destroy(data, 1);
         } else {
             delete data;
         }
         data = nullptr;
-        if (rhs.type_info != nullptr && rhs.type_info->clone != nullptr) {
-            data = static_cast<T*>(rhs.type_info->clone(rhs.data, 1));
-            type_info = rhs.type_info;
+        const poly_type* rtag = rhs.resolved_tag();
+        if (rtag != nullptr && rtag->clone != nullptr) {
+            data = static_cast<T*>(rtag->clone(rhs.data, 1));
+            set_tag(rtag);
         } else {
             // No tag on the source: the value's DECLARED type is the only
             // type this descriptor knows, and a copy of exactly that type is
             // the declared-type answer.
             data = new T(*rhs.data);
-            type_info = nullptr;
+            set_tag(tag_of<T>());
         }
     }
 
@@ -750,10 +1082,12 @@ struct class_desc {
                       "only the descriptor's declared type or an extension of "
                       "it can be stored into it");
         U* fresh = new U(v);
-        if (data != nullptr && type_info != nullptr) type_info->destroy(data, 1);
+        const poly_type* self_tag = resolved_tag();
+        if (data != nullptr && self_tag != nullptr) self_tag->destroy(data, 1);
         else delete data;
         data = reinterpret_cast<T*>(fresh);
-        if (tag != nullptr) type_info = tag;
+        if (tag != nullptr) set_tag(tag);
+        else set_tag(tag_of<U>());
     }
 
     // ── Value context ──
@@ -772,10 +1106,11 @@ struct class_desc {
     // MOLD/SOURCE states another).
     int resize() {
         T* fresh = new T();
-        if (data != nullptr && type_info != nullptr) type_info->destroy(data, 1);
+        const poly_type* self_tag = resolved_tag();
+        if (data != nullptr && self_tag != nullptr) self_tag->destroy(data, 1);
         else delete data;
         data = fresh;
-        type_info = tag_of<T>();
+        set_tag(tag_of<T>());
         return 0;
     }
 
@@ -796,7 +1131,7 @@ struct class_desc {
     // this allocates without releasing it.
     int resize_ptr() {
         data = new T();
-        type_info = tag_of<T>();
+        set_tag(tag_of<T>());
         return 0;
     }
 
@@ -805,13 +1140,15 @@ struct class_desc {
     // The storage therefore comes from the tag's own ``create`` (the same
     // table the ``class(*)`` descriptor allocates through), and the object
     // is reached as a ``T`` because every extension starts with its parent.
-    int resize_as(const poly_type* tag) {
+    int resize_as(const poly_type* raw_tag) {
+        const poly_type* tag = resolve_poly_tag(raw_tag);
         if (tag == nullptr || tag->create == nullptr) return resize();
         T* fresh = static_cast<T*>(tag->create());
-        if (data != nullptr && type_info != nullptr) type_info->destroy(data, 1);
+        const poly_type* self_tag = resolved_tag();
+        if (data != nullptr && self_tag != nullptr) self_tag->destroy(data, 1);
         else delete data;
         data = fresh;
-        type_info = tag;
+        set_tag(tag);
         return 0;
     }
 
@@ -821,7 +1158,7 @@ struct class_desc {
     // type (verified against gfortran: ``allocate(x, mold=e)`` with
     // ``type(ext) :: e`` selects ``type is (ext)``).
     void mould_from(const class_desc& src) {
-        resize_as(src.type_info);
+        resize_as(src.resolved_tag());
     }
     template<typename U>
     void mould_from(const U&, const poly_type* tag) {
@@ -830,15 +1167,30 @@ struct class_desc {
 
     int deallocate() {
         const bool was = (data != nullptr);
-        if (data != nullptr && type_info != nullptr) type_info->destroy(data, 1);
+        const poly_type* self_tag = resolved_tag();
+        if (data != nullptr && self_tag != nullptr) self_tag->destroy(data, 1);
         else delete data;
         data = nullptr;
-        type_info = nullptr;
+        clear_tag();
         return was ? 0 : 1;
     }
 
-    void nullify() { data = nullptr; type_info = nullptr; }
+    void nullify() { data = nullptr; clear_tag(); }
 };
+
+#ifdef F2C_ABI_IFORT
+static_assert(sizeof(class_desc<int>) == 128,
+              "ifort class(T) descriptor must be 128 bytes");
+static_assert(offsetof(class_desc<int>, _ifort_dyntype) == 0x30,
+              "ifort class(T) _dyntype offset must be 0x30");
+static_assert(offsetof(class_desc<int>, _ifort_tbplist) == 0x38,
+              "ifort class(T) _tbplist offset must be 0x38");
+static_assert(offsetof(class_desc<int>, _ifort_info_list) == 0x68,
+              "ifort class(T) _info_list offset must be 0x68");
+#else
+static_assert(sizeof(class_desc<int>) == 16,
+              "gfortran class(T) descriptor must be 16 bytes");
+#endif
 
 // The DECLARED type of a polymorphic entity (``class(t)``), defined: its own
 // token, which is what ALLOCATE without a type-spec makes the dynamic type.
@@ -860,7 +1212,7 @@ inline const poly_type* tag_of() {
 // through an alforce token.
 template<typename T>
 inline class_desc<T> make_class_desc(T& obj) {
-    return class_desc<T>(&obj, nullptr);
+    return class_desc<T>(&obj, tag_of<T>());
 }
 
 // The same descriptor when the ADDRESS and the DYNAMIC TYPE come from two
@@ -958,6 +1310,10 @@ struct poly {
     poly(null_ptr_t) {}
     poly(std::nullptr_t) {}
 
+    const poly_type* resolved_tag() const {
+        return resolve_poly_tag(type);
+    }
+
     // The number of storage units this value's ``destroy``/``clone`` take.
     size_t stretch() const {
         return (type && type->category == poly_character) ? len : 1;
@@ -977,7 +1333,7 @@ struct poly {
     // association's dynamic type is (F2018 10.2.2).
     void bind_ptr(void* target, const poly_type* tag, size_t n = 0) {
         data = target;
-        type = tag;
+        type = resolve_poly_tag(tag);
         len = n;
         owns = false;
     }
@@ -1020,8 +1376,9 @@ struct poly {
 
     template<typename U>
     poly& operator=(const class_desc<U>& rhs) {
-        if (rhs.data && rhs.type_info) {
-            assign_tagged(rhs.data, rhs.type_info, 1);
+        const poly_type* rtag = rhs.resolved_tag();
+        if (rhs.data && rtag) {
+            assign_tagged(rhs.data, rtag, 1);
         } else if (rhs.data) {
             assign_tagged(rhs.data, poly_tag_derived<U>(), 1);
         } else {
@@ -1045,7 +1402,8 @@ struct poly {
     // of the tag's declared parent is copied whole rather than sliced — the
     // same operation ``assign_poly`` performs, with the tag supplied by the
     // source descriptor instead of by another ``poly``.
-    void assign_tagged(const void* src, const poly_type* tag, size_t n) {
+    void assign_tagged(const void* src, const poly_type* raw_tag, size_t n) {
+        const poly_type* tag = resolve_poly_tag(raw_tag);
         if (src == nullptr || tag == nullptr || tag->clone == nullptr) {
             deallocate();
             return;
@@ -1107,8 +1465,9 @@ struct poly {
     void assign_value(const class_desc<U>& v, const poly_type* tag,
                       size_t n = POLY_LEN_FROM_VALUE) {
         (void)n;
+        const poly_type* rtag = v.resolved_tag();
         assign_tagged(v.data,
-                      v.type_info ? v.type_info : (tag ? tag : tag_of<U>()),
+                      rtag ? rtag : (tag ? tag : tag_of<U>()),
                       1);
     }
 };
@@ -1143,10 +1502,10 @@ inline void class_move_alloc_class(F& from, class_desc<T>& to,
     to.deallocate();
     if constexpr (std::is_same_v<std::decay_t<F>, class_desc<T>>) {
         to.data = from.ptr();
-        to.type_info = from.type_info;
+        to.set_tag(from.resolved_tag());
     } else {
         to.data = static_cast<T*>(static_cast<void*>(from.data()));
-        to.type_info = tag;
+        to.set_tag(tag);
     }
     if (allocated(from)) from.nullify();
 }
@@ -1155,7 +1514,7 @@ template<typename F, typename T>
 inline void class_move_alloc_class(F& from, class_desc<T>& to) {
     to.deallocate();
     to.data = from.data;
-    to.type_info = from.type_info;
+    to.set_tag(from.resolved_tag());
     from.nullify();
 }
 
@@ -1210,7 +1569,8 @@ inline void poly_assign(poly& p, const poly& v) { p.assign_poly(v); }
 // falls back to its DECLARED type — the only type such a descriptor knows.
 template<typename T>
 inline void poly_assign(poly& p, const class_desc<T>& v) {
-    p.assign_tagged(v.data, v.type_info ? v.type_info : tag_of<T>(), 1);
+    const poly_type* rtag = v.resolved_tag();
+    p.assign_tagged(v.data, rtag ? rtag : tag_of<T>(), 1);
 }
 
 // Value of a parenthesized finite-polymorphic expression ``(x)`` (F2018 9.4.2):
@@ -1892,7 +2252,7 @@ struct poly_array {
             type->destroy_array(_data);
         }
         _data = nullptr;
-        type = t;
+        type = resolve_poly_tag(t);
         len = 0;
         return resize(dims);
     }
@@ -1901,7 +2261,7 @@ struct poly_array {
         if (d >= 0 && d < _nd()) { _lb[d] = v; has_lower = true; }
     }
 
-    void set_type(const poly_type* t, size_t n = 0) { type = t; len = n; }
+    void set_type(const poly_type* t, size_t n = 0) { type = resolve_poly_tag(t); len = n; }
 
     // Intrinsic assignment / ALLOCATE(..., SOURCE=) from the SAME
     // polymorphic shape: deep copy; tag and shape follow the source.
@@ -2638,7 +2998,8 @@ struct poly_array {
     template<typename U, typename Dummy = T,
              std::enable_if_t<!std::is_void_v<Dummy>, int> = 0>
     void assign_scalar_class(const class_desc<U>& src) {
-        const poly_type* t_src = src.type_info ? src.type_info : tag_of<U>();
+        const poly_type* rtag = src.resolved_tag();
+        const poly_type* t_src = rtag ? rtag : tag_of<U>();
         if (src.data == nullptr || t_src == nullptr) return;
         if (_data == nullptr) {
             _ext[0] = 1;
@@ -2948,7 +3309,8 @@ inline void poly_finalize(poly& p) {
 template<typename T>
 inline void poly_finalize(class_desc<T>& d) {
     if (d.data == nullptr) return;
-    const poly_type* t = d.type_info != nullptr ? d.type_info : tag_of<T>();
+    const poly_type* rtag = d.resolved_tag();
+    const poly_type* t = rtag != nullptr ? rtag : tag_of<T>();
     if (t != nullptr && t->finalize_scalar != nullptr) {
         t->finalize_scalar(d.data);
     }
@@ -2971,7 +3333,8 @@ inline void poly_reset_default(poly& p) {
 template<typename T>
 inline void poly_reset_default(class_desc<T>& d) {
     if (d.data == nullptr) return;
-    const poly_type* t = d.type_info != nullptr ? d.type_info : tag_of<T>();
+    const poly_type* rtag = d.resolved_tag();
+    const poly_type* t = rtag != nullptr ? rtag : tag_of<T>();
     if (t != nullptr && t->reset != nullptr) {
         t->reset(d.data);
     }
@@ -3120,7 +3483,8 @@ template<typename T>
 inline poly_array<0, T> poly_class_assoc(class_desc<T>& c) {
     poly_array<0, T> d;
     d._data = c.data;
-    d.type = c.type_info != nullptr ? c.type_info : tag_of<T>();
+    const poly_type* rtag = c.resolved_tag();
+    d.type = rtag != nullptr ? rtag : tag_of<T>();
     d._rank = 0;
     d._ext[0] = 1;
     d._lb[0] = 1;
@@ -3136,7 +3500,7 @@ inline poly_array<0, T> poly_class_assoc(class_desc<T>& c) {
 template<typename T>
 inline void poly_class_sync(const poly_array<0, T>& d, class_desc<T>& c) {
     c.data = static_cast<T*>(d._data);
-    c.type_info = d.type;
+    c.set_tag(d.type);
 }
 
 // ── The RANK (0) case of a rank-erased selector ──
@@ -3153,7 +3517,7 @@ inline void poly_class_sync(const poly_array<0, T>& d, class_desc<T>& c) {
 template<typename T>
 inline void poly_rank0_sync(const class_desc<T>& c, poly_array<0, T>& d) {
     d._data = c.data;
-    d.type = c.type_info;
+    d.type = c.resolved_tag();
 }
 
 inline void poly_rank0_sync(const poly& e, poly_array<0>& d) {
@@ -3344,7 +3708,7 @@ inline poly poly_assoc(const poly& src) {
 
 template<typename T>
 inline class_desc<T> poly_assoc(const class_desc<T>& src) {
-    return class_desc<T>(src.data, src.type_info);
+    return src;
 }
 
 template<int N, typename T>
@@ -3431,20 +3795,28 @@ template<typename T>
 inline bool poly_type_is(const class_desc<T>& p, const poly_type* guard,
                          int guard_kind) {
     if (p.data == nullptr) return false;
-    if (!poly_tag_matches(p.type_info)) return false;
-    return detail::poly_token_eq(p.type_info, guard, guard_kind);
+    const poly_type* tag = p.resolved_tag();
+    if (tag == nullptr) {
+        if (p.has_foreign_tag()) poly_abort_foreign_tag();
+        return false;
+    }
+    return detail::poly_token_eq(tag, guard, guard_kind);
 }
 
 template<typename T>
 inline bool poly_class_is(const class_desc<T>& p, const poly_type* guard,
                           int guard_kind = 0) {
     if (p.data == nullptr) return false;
-    if (!poly_tag_matches(p.type_info)) return false;
-    if (p.type_info->category != guard->category) return false;
-    if (p.type_info->category != poly_derived) {
-        return detail::poly_token_eq(p.type_info, guard, guard_kind);
+    const poly_type* tag = p.resolved_tag();
+    if (tag == nullptr) {
+        if (p.has_foreign_tag()) poly_abort_foreign_tag();
+        return false;
     }
-    for (const poly_type* t = p.type_info; t != nullptr; t = t->extends) {
+    if (tag->category != guard->category) return false;
+    if (tag->category != poly_derived) {
+        return detail::poly_token_eq(tag, guard, guard_kind);
+    }
+    for (const poly_type* t = tag; t != nullptr; t = t->extends) {
         if (t == guard) return true;
     }
     return false;
@@ -3463,12 +3835,17 @@ inline bool poly_class_is(const class_desc<T>& p, const poly_type* guard,
 // One lookup for every polymorphic representation, because the question —
 // "the object's dynamic type" — is one question and each representation
 // keeps the tag in its own field.
-inline void* poly_binding_addr(const poly_type* tag, const char* name) {
-    if (tag == nullptr || name == nullptr) return nullptr;
-    if (!poly_tag_matches(tag)) return nullptr;
+inline void* poly_binding_addr(const poly_type* raw_tag, const char* name) {
+    if (raw_tag == nullptr || name == nullptr) return nullptr;
+    const poly_type* tag = resolve_poly_tag(raw_tag);
+    if (tag == nullptr) {
+        poly_abort_foreign_tag();
+        return nullptr;
+    }
     for (const poly_type* t = tag; t != nullptr; t = t->extends) {
         for (size_t k = 0; k < t->n_bindings; ++k) {
             if (t->bindings[k].name != nullptr
+                    && t->bindings[k].addr != nullptr
                     && std::strcmp(t->bindings[k].name, name) == 0)
                 return t->bindings[k].addr;
         }
@@ -3489,7 +3866,12 @@ template<typename T>
 inline void* poly_binding_addr(const class_desc<T>& p, const char* name) {
     // An untagged descriptor's dynamic type IS its declared type — the only
     // type such a descriptor knows (see ``class_desc::assign_from``).
-    return poly_binding_addr(p.type_info ? p.type_info : tag_of<T>(), name);
+    const poly_type* tag = p.resolved_tag();
+    if (tag == nullptr) {
+        if (p.has_foreign_tag()) poly_abort_foreign_tag();
+        tag = tag_of<T>();
+    }
+    return poly_binding_addr(tag, name);
 }
 
 // ── Intrinsic support ──────────────────────────────────────────
@@ -3635,7 +4017,8 @@ inline const poly_type* dynamic_type_token(const T&) {
 //: value — its DECLARED type (16.9.165 NOTE 1).
 template<typename T>
 inline const poly_type* dynamic_type_token(const class_desc<T>& p) {
-    return p.type_info != nullptr ? p.type_info : tag_of<T>();
+    const poly_type* rtag = p.resolved_tag();
+    return rtag != nullptr ? rtag : tag_of<T>();
 }
 
 template<int N, typename T>

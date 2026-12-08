@@ -464,7 +464,12 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
     for sd in tu.struct_defs:
         flat: List[str] = []
         for b in sd.bindings:
-            if not b.name or not b.target or getattr(b, 'deferred', False):
+            if not b.name or b.generics:
+                continue
+            if getattr(b, 'deferred', False):
+                flat.append('{"%s", nullptr}' % b.name.lower())
+                continue
+            if not b.target:
                 continue
             addr = None
             try:
@@ -496,6 +501,20 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
                 f"static constexpr bool has = "
                 f"{'true' if has_scalar_fin else 'false'}; "
                 f"{_poly_final_array_member(sd, by_name)} }}; }}")
+        if sd.module:
+            ft_name = sd.fortran_name or sd.name
+            vtab_sym = DEFAULT_TARGET.gfortran_vtab_symbol(sd.module, ft_name)
+            ifort_name = DEFAULT_TARGET.ifort_dyntype_name(sd.module, ft_name)
+            poly_lines.extend([
+                "#ifdef F2C_ABI_IFORT",
+                f'namespace f2c {{ template<> struct poly_ifort_type_name<::{sd.name}> '
+                f'{{ static const char* value() {{ return "{ifort_name}"; }} }}; }}',
+                "#else",
+                f'extern "C" {{ extern const char {vtab_sym} __attribute__((weak)); }}',
+                f"namespace f2c {{ template<> struct poly_native_vtab<::{sd.name}> "
+                f"{{ static const void* ptr() {{ return static_cast<const void*>(&{vtab_sym}); }} }}; }}",
+                "#endif",
+            ])
         if not sd.extends:
             continue
         poly_lines.append(

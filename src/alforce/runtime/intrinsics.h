@@ -321,6 +321,39 @@ inline f2c_r8 rrspacing(f2c_r8 x) {
     return std::ldexp(std::fabs(x), std::numeric_limits<f2c_r8>::digits - e);
 }
 
+// ── SPACING(x) — absolute spacing of model numbers near x ───────
+//
+// Fortran: SPACING(X) (F2018 16.9.180) returns b**(e - p) for normal model
+// numbers when representable, clamped below to TINY(X) (exp < min_exponent - 1,
+// including subnormals and X == 0).  IEEE +/-Inf returns NaN; NaN returns that
+// NaN.  Non-template overloads on f2c_r4 / f2c_r8 / f2c_r16 allow common_ref<T>
+// implicit conversion while preserving X's kind.
+namespace detail {
+template<typename T>
+inline T spacing_real(T x) {
+    if (std::isnan(x)) {
+        return x;
+    }
+    if (std::isinf(x)) {
+        return std::numeric_limits<T>::quiet_NaN();
+    }
+    if (x == T(0)) {
+        return std::numeric_limits<T>::min();
+    }
+    int e = 0;
+    std::frexp(x, &e);
+    const int exp = e - std::numeric_limits<T>::digits;
+    if (exp < std::numeric_limits<T>::min_exponent - 1) {
+        return std::numeric_limits<T>::min();
+    }
+    return std::ldexp(T(1), exp);
+}
+} // namespace detail
+
+inline f2c_r4 spacing(f2c_r4 x) { return detail::spacing_real(x); }
+inline f2c_r8 spacing(f2c_r8 x) { return detail::spacing_real(x); }
+inline f2c_r16 spacing(f2c_r16 x) { return detail::spacing_real(x); }
+
 // ── ERFC_SCALED / SCALE / FRACTION / SET_EXPONENT ──────────────
 //
 // The remaining "result type and kind are the value operand's" real

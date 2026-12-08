@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 import decimal
 from decimal import Decimal
+from fractions import Fraction
 import math
 import struct
 
@@ -39,6 +40,7 @@ from alforce.kind_defaults import (
     _MODEL_BY_TYPE,
     EXTENDED_REAL_CTX,
     EXTENDED_REAL_MAX,
+    fraction_to_extended_real,
     select_char_kind,
     select_kind_from_precision,
     to_extended_real,
@@ -149,6 +151,57 @@ def _eval_decimal_binary_fn(fn_name: str, lv: int | float | Decimal, rv: int | f
     if not res.is_finite() or abs(res) > EXTENDED_REAL_MAX:
         return None
     return res
+
+
+def _cmp_int_pow2(num: int, den: int, exp2: int) -> int:
+    """Compare ``num`` against ``den * 2**exp2`` without floating-point rounding."""
+    lhs, rhs = (num, den << exp2) if exp2 >= 0 else (num << (-exp2), den)
+    return -1 if lhs < rhs else (1 if lhs > rhs else 0)
+
+
+def _eval_spacing_const(val: ScalarConstValue, width: int) -> float | Decimal | None:
+    """Evaluate ``SPACING(val)`` at real byte width ``width`` per F2018 16.9.180."""
+    if isinstance(val, bool) or not isinstance(val, (int, float, Decimal)):
+        return None
+    model = _MODEL_BY_TYPE.get(default_real_type_name(width))
+    if model is None:
+        return None
+    digits, minexp, tiny_val = model.get("DIGITS"), model.get("MINEXPONENT"), model.get("TINY")
+    if not isinstance(digits, int) or not isinstance(minexp, int):
+        return None
+    if width >= 16:
+        d0 = to_extended_real(val)
+        if d0 is None or not d0.is_finite():
+            return None
+        if d0 == 0:
+            return tiny_val if isinstance(tiny_val, Decimal) else None
+        frac = Fraction(abs(d0))
+        p_num, q_den = frac.numerator, frac.denominator
+        e_bin = p_num.bit_length() - q_den.bit_length()
+        while _cmp_int_pow2(p_num, q_den, e_bin) >= 0:
+            e_bin += 1
+        while _cmp_int_pow2(p_num, q_den, e_bin - 1) < 0:
+            e_bin -= 1
+        exp_sp = e_bin - digits
+        if exp_sp < minexp - 1:
+            return tiny_val if isinstance(tiny_val, Decimal) else None
+        step = Fraction(1, 1 << (-exp_sp)) if exp_sp < 0 else Fraction(1 << exp_sp, 1)
+        return fraction_to_extended_real(step)
+    try:
+        fx = float(val)
+        if width == 4:
+            fx = struct.unpack("f", struct.pack("f", fx))[0]
+    except OverflowError:
+        return None
+    if not math.isfinite(fx):
+        return None
+    if fx == 0.0:
+        return tiny_val if isinstance(tiny_val, float) else None
+    _, e_bin = math.frexp(fx)
+    exp_sp = e_bin - digits
+    if exp_sp < minexp - 1:
+        return tiny_val if isinstance(tiny_val, float) else None
+    return math.ldexp(1.0, exp_sp)
 
 
 class _ConstIntrinsicsMixin(_ConstEvaluatorBase):
@@ -509,6 +562,12 @@ class _ConstIntrinsicsMixin(_ConstEvaluatorBase):
                     else:
                         res_d = math.tan(rad)
                 return to_extended_real(res_d) if isinstance(v0, Decimal) else res_d
+            return None
+        if fn_name == "SPACING" and len(vals) == 1 and actuals:
+            tcases_sp = self.infer_expr_type_under_guard(actuals[0][1], scope_id, active_guard)
+            if tcases_sp and tcases_sp[0][1].category is IntrinsicCategory.REAL:
+                w_sp = effective_width(tcases_sp[0][1], eff_iw, eff_rw)
+                return _eval_spacing_const(vals[0], w_sp)
             return None
         if fn_name in ("MASKL", "MASKR", "POPCNT", "POPPAR", "LEADZ", "TRAILZ") and vals:
             v0 = vals[0]
@@ -1496,7 +1555,7 @@ class _ConstIntrinsicsMixin(_ConstEvaluatorBase):
         if fn_name in (
             "ATAN2", "DATAN2", "ASIN", "DASIN", "ACOS", "DACOS", "ATAN", "DATAN",
             "SINH", "DSINH", "COSH", "DCOSH", "TANH", "DTANH", "SIND", "COSD", "TAND", "ATAND",
-            "MASKL", "MASKR", "POPCNT", "POPPAR", "LEADZ", "TRAILZ",
+            "MASKL", "MASKR", "POPCNT", "POPPAR", "LEADZ", "TRAILZ", "SPACING",
         ):
             v_nodes = tuple(nid for kw, nid in actuals if kw != "kind")
             if fn_name in ("MASKL", "MASKR", "POPCNT", "POPPAR", "LEADZ", "TRAILZ"):

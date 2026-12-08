@@ -702,7 +702,7 @@ ELEMENTAL_ARRAY_IMPLIED_DO = frozenset({
     # overload per element via lower_array_or_elemental_call, which
     # materializes a full f2c::arr<ret_cpp_s, rank> and lets MASKL/MASKR
     # project operand I to the bound result KIND.
-    "ISHFTC", "MASKL", "MASKR", "RRSPACING",
+    "ISHFTC", "MASKL", "MASKR", "RRSPACING", "SPACING",
     # The Bessel functions are ELEMENTAL per the standard (F2008 16.9.24),
     # and their runtime helpers take scalars only, so an ARRAY argument
     # elementizes through the generator — the same shape ISHFTC/RRSPACING
@@ -1005,6 +1005,10 @@ FORTRAN_INTRINSIC_TO_C = {
     # two rescaling of X (see the runtime body).  The result kind is the
     # argument's, so the runtime overloads on the two real widths.
     "RRSPACING":   "f2c::rrspacing",
+    # SPACING(X) — absolute spacing of model numbers near X (F2018 16.9.180).
+    # Result type and kind are X's own, so no ``{w}`` placeholder: runtime
+    # overloads select f2c_r4 / f2c_r8 / f2c_r16 from the operand.
+    "SPACING":     "f2c::spacing",
     "SUM":         "f2c::sum",
     "PRODUCT":     "f2c::product",
     "MAXVAL":      "f2c::maxval",
@@ -1894,7 +1898,7 @@ CONSTANT_ELEMENTAL_INTRINSICS = (ELEMENTAL_INTRINSICS | REDUCTION_TYPE_INTRINSIC
 # type before a generic interface can select a specific.
 OPERAND_TYPE_INTRINSICS = frozenset({
     "HYPOT", "ACOSH", "ASINH", "ATANH", "LOG_GAMMA", "ERFC_SCALED",
-    "SCALE", "FRACTION", "SET_EXPONENT",
+    "SCALE", "FRACTION", "SET_EXPONENT", "SPACING",
     "BESSEL_J0", "BESSEL_J1", "BESSEL_JN", "BESSEL_Y0", "BESSEL_Y1",
     "BESSEL_YN",
     # The element-wise math generics (F2018 16.9): each result is the value

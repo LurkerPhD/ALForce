@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from alforce.cpp_ir.cpp_types import CppType
 from alforce.cpp_ir.expressions import (
@@ -17,8 +17,8 @@ from alforce.cpp_ir.expressions import (
 from alforce.cpp_ir.nodes import CppLambda, CppParam, CppReturn, CppStatement
 from alforce.hir.bound_program import BoundProgram
 from alforce.hir.guards import GuardArena, GuardID, Proof
-from alforce.hir.semantic_plans import ArgumentPlan, StatementFunctionPlan
-from alforce.hir.semantic_values import EntityID, EntityKind, GuardedValue, IntentMode, IntrinsicTypeExpr, NodeID
+from alforce.hir.semantic_plans import ArgumentPlan, NoTypeExpr, StatementFunctionPlan
+from alforce.hir.semantic_values import EntityID, EntityKind, GuardedValue, IntentMode, IntrinsicTypeExpr, NodeID, TypeExpr
 from alforce.lowering.bound_array import type_expr_to_cpp
 from alforce.lowering.bound_context import OptionalBindings
 
@@ -287,6 +287,17 @@ def _actual_is_alloc_or_ptr(program: BoundProgram, binding: object, arg: object)
     return False
 
 
+@dataclass(frozen=True, slots=True)
+class _IntentOutDealloc:
+    """Caller-side deallocation metadata for an ALLOCATABLE, INTENT(OUT) argument."""
+
+    target: CppExpression
+    actual_type: TypeExpr | NoTypeExpr
+    rank: int
+    is_poly: bool
+    optional_guard_ptr: str | None = None
+
+
 def _slot_parts(
     program: BoundProgram,
     arg: object,
@@ -305,7 +316,7 @@ def _slot_parts(
     is_subroutine_call: bool = False,
     active_guard: GuardID | None = None,
     arena: GuardArena | None = None,
-) -> tuple[list[CppStatement], CppExpression, CppExpression | None, CppExpression | None, list[CppStatement]]:
+) -> tuple[list[CppStatement], CppExpression, CppExpression | None, CppExpression | None, list[CppStatement], _IntentOutDealloc | None]:
     """Materialize one independent actual, with its own lifetime and copy-back.
 
     ``inline_value`` means the returned expression is consumed inside the one
@@ -348,7 +359,7 @@ def _slot_parts(
         )
         return before, empty, CppLiteral(value="false") if arg.hidden_presence_needed else None, (
             CppStaticCast(target_type=f2c_len_type_name(), inner=CppLiteral(value="0"))
-            if arg.hidden_char_len_needed else None), after
+            if arg.hidden_char_len_needed else None), after, None
     if not isinstance(binding.actual, NodeID):
         raise ValueError("call actual must carry its source node identity")
     from alforce.abi.calling import param_void_ptr_name
@@ -367,22 +378,23 @@ def _slot_parts(
                 None,
                 None,
                 after,
+                None,
             )
         if pinfo.kind is ProcedureActualKind.DUMMY_PROCEDURE:
             d_emitted = program.single_name_for(pinfo.entity).emitted_name
-            return before, CppVariableRef(name=param_void_ptr_name(CppParam(name=d_emitted, cpp_name=d_emitted))), None, None, after
+            return before, CppVariableRef(name=param_void_ptr_name(CppParam(name=d_emitted, cpp_name=d_emitted))), None, None, after, None
         if pinfo.kind is ProcedureActualKind.INTRINSIC_PROCEDURE:
             from alforce.abi.call_lowering import intrinsic_procedure_address
             intr_addr = intrinsic_procedure_address(
                 pinfo.fixed_abi_name, int_width, real_width, len_by_value=True
             )
             if intr_addr is not None:
-                return before, intr_addr, None, None, after
+                return before, intr_addr, None, None, after, None
         p_sym = pinfo.fixed_abi_name
         return before, CppReinterpretCast(
             target_type="void*",
             inner=CppUnaryOp(op="&", operand=CppVariableRef(name=p_sym)),
-        ), None, None, after
+        ), None, None, after, None
     from alforce.abi.names import default_int_type_name
     from alforce.hir.semantic_builder import source_scalar_str, source_single_field
     from alforce.hir.source_model import SourceScalarValue
@@ -472,6 +484,14 @@ def _slot_parts(
                 if optional and isinstance(source, EntityID) and not binding.optional_source_is_value else None)
     value_flag = (optional.optional_value_flags.get(source)
                   if optional and isinstance(source, EntityID) and binding.optional_source_is_value else None)
+    needs_intent_out_dealloc = arg.dummy_is_allocatable and arg.dummy_intent is IntentMode.OUT
+    eff_dealloc_type = arg.actual_type if not isinstance(arg.actual_type, NoTypeExpr) else arg.dummy_type
+    eff_dealloc_rank = arg.actual_rank or arg.dummy_rank
+    eff_dealloc_poly = is_poly_dummy or isinstance(eff_dealloc_type, _UPTE_c) or (
+        isinstance(eff_dealloc_type, _DTE_c) and eff_dealloc_type.polymorphic
+    )
+    poly_ar_target: str | None = None
+
     if arg.presence is PresenceRule.OPTIONAL_FORWARD:
         condition = CppVariableRef(name=ptr_name or value_flag or "")
         if not ptr_name and not value_flag:
@@ -559,7 +579,18 @@ def _slot_parts(
         if length is not None:
             length = CppConditional(condition=condition, when_true=length,
                                     when_false=CppLiteral(value="0"))  # type: ignore[arg-type]
-        return before, actual_value, flag, length, after
+        opt_dealloc = (
+            _IntentOutDealloc(
+                target=expr,
+                actual_type=eff_dealloc_type,
+                rank=eff_dealloc_rank,
+                is_poly=eff_dealloc_poly,
+                optional_guard_ptr=ptr_name,
+            )
+            if needs_intent_out_dealloc and ptr_name
+            else None
+        )
+        return before, actual_value, flag, length, after, opt_dealloc
 
     formal_is_alloc_or_ptr = (
         arg.dummy_is_alloc_or_ptr
@@ -580,7 +611,7 @@ def _slot_parts(
             (isinstance(expr, CppLiteral) and expr.value == "nullptr")
             or (isinstance(expr, CppVariableRef) and expr.safe_name == "nullptr")
         ):
-            return before, CppLiteral(value="nullptr"), flag, length, after
+            return before, CppLiteral(value="nullptr"), flag, length, after, None
         if arg.hidden_presence_needed and not formal_is_alloc_or_ptr and _actual_is_alloc_or_ptr(program, binding, arg):
             pres_cond = CppBinaryOp(
                 left=CppFunctionCall(name=target_object_fn_name(), args=[expr], is_intrinsic=True),
@@ -599,8 +630,8 @@ def _slot_parts(
                 when_true=_cast_by_value_expr(dummy_type, expr, arg.actual_type),
                 when_false=_absent_by_value_expr(dummy_type),
             )
-            return before, val_out, flag, length, after
-        return before, _cast_by_value_expr(dummy_type, expr, arg.actual_type), flag, length, after
+            return before, val_out, flag, length, after, None
+        return before, _cast_by_value_expr(dummy_type, expr, arg.actual_type), flag, length, after, None
 
     from alforce.hir.semantic_values import DerivedTypeExpr as _DTE_c, UnlimitedPolymorphicTypeExpr as _UPTE_c
 
@@ -656,6 +687,7 @@ def _slot_parts(
                 flag,
                 length,
                 after,
+                None,
             )
 
     if arg.actual_is_substring and arg.actual_rank == 0 and not binding.parenthesized and not arg.needs_char_pad_temp:
@@ -688,7 +720,7 @@ def _slot_parts(
                     CppStaticCast(target_type=f2c_len_type_name(), inner=sec_len_sub)
                     if arg.hidden_char_len_needed
                     else None
-                ), after
+                ), after, None
         index_refs: list[CppExpression] = []
         for index, subscript in enumerate(expr.indices):
             index_name = f"{slot}_index_{index}"
@@ -709,7 +741,7 @@ def _slot_parts(
                                  op=" - ", right=CppStaticCast(target_type=default_int_type_name(8), inner=lo_ref)),
                 op=" + ", right=CppLiteral(value="1"))])
         return before, CppStaticCast(target_type="void*", inner=address), flag, (
-            CppStaticCast(target_type=f2c_len_type_name(), inner=size) if arg.hidden_char_len_needed else None), after
+            CppStaticCast(target_type=f2c_len_type_name(), inner=size) if arg.hidden_char_len_needed else None), after, None
 
     if (binding.parenthesized and arg.actual_rank == 0 and isinstance(arg.actual_type, IntrinsicTypeExpr)
             and arg.actual_type.category is IntrinsicCategory.CHARACTER):
@@ -1082,8 +1114,8 @@ def _slot_parts(
                         init_expr=CppInitializerList(elements=[]),
                     )
                 )
-                return before, CppUnaryOp(op="&", operand=CppVariableRef(name=np_name)), flag, length, after
-            return before, CppLiteral(value="nullptr"), flag, length, after
+                return before, CppUnaryOp(op="&", operand=CppVariableRef(name=np_name)), flag, length, after, None
+            return before, CppLiteral(value="nullptr"), flag, length, after, None
         if act_is_ptr_var:
             _act_tag_rval = (
                 str(act_syntax_src.node_id.structural_path[1])
@@ -1108,7 +1140,7 @@ def _slot_parts(
             return before, CppConstCast(
                 target_type="void*",
                 inner=CppStaticCast(target_type="const void*", inner=CppUnaryOp(op="&", operand=expr)),
-            ), flag, length, after
+            ), flag, length, after, None
         if formal_is_scalar_ptr:
             sp_name = slot + "_sptr"
             sp_type_str = _sptn_pa(emit_type(_cpp_type(eff_dummy_t, int_width, real_width, program=program)))
@@ -1122,7 +1154,7 @@ def _slot_parts(
                     ),
                 )
             )
-            return before, CppUnaryOp(op="&", operand=CppVariableRef(name=sp_name)), flag, length, after
+            return before, CppUnaryOp(op="&", operand=CppVariableRef(name=sp_name)), flag, length, after, None
         pv_name = slot + "_parr"
         pv_elem = (
             fstring_type_name(0)
@@ -1140,7 +1172,7 @@ def _slot_parts(
                 ),
             )
         )
-        return before, CppUnaryOp(op="&", operand=CppVariableRef(name=pv_name)), flag, length, after
+        return before, CppUnaryOp(op="&", operand=CppVariableRef(name=pv_name)), flag, length, after, None
 
     if (arg.representation is PassingKind.DESCRIPTOR
             and (arg.dummy_rank > 0 or arg.dummy_is_assumed_rank)
@@ -1348,6 +1380,7 @@ def _slot_parts(
                     real_width=real_width,
                 )
                 skip_poly_desc_copy = True
+                poly_ar_target = ar_name
             elif (arg.dummy_rank > 0 and not arg.dummy_is_assumed_rank) or (
                 arg.dummy_is_assumed_rank and arg.actual_rank > 0
             ):
@@ -1819,7 +1852,23 @@ def _slot_parts(
                 )
         if arg.hidden_presence_needed:
             flag = _opt_pres_ref
-    return before, out_arg, flag, length, after
+    dealloc_info: _IntentOutDealloc | None = None
+    if needs_intent_out_dealloc:
+        if poly_ar_target is not None:
+            dealloc_info = _IntentOutDealloc(
+                target=CppVariableRef(name=poly_ar_target),
+                actual_type=eff_dealloc_type,
+                rank=0,
+                is_poly=True,
+            )
+        else:
+            dealloc_info = _IntentOutDealloc(
+                target=expr,
+                actual_type=eff_dealloc_type,
+                rank=eff_dealloc_rank,
+                is_poly=eff_dealloc_poly,
+            )
+    return before, out_arg, flag, length, after, dealloc_info
 
 
 def _lower_subscript_tokens(

@@ -42,6 +42,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
+#include <cstdint>
 #include <limits>
 #include <new>
 #include <string>
@@ -263,6 +264,28 @@ arr<R, 1> reduce_extreme_subscripts(const A& a, GT wins, Sel selected,
 // in the header that owns the descriptor, and reused by ``fstrs_view`` so the
 // cap has one statement.
 inline constexpr int f2c_max_rank = 15;
+
+#ifdef F2C_ABI_IFORT
+namespace detail {
+inline void* ifort_alloc_block(size_t bytes) {
+    constexpr size_t align = 32;
+    const size_t total = bytes + align + sizeof(void*);
+    if (total < bytes) return nullptr;
+    void* raw = std::malloc(total);
+    if (!raw) return nullptr;
+    const uintptr_t addr =
+        (reinterpret_cast<uintptr_t>(raw) + sizeof(void*) + (align - 1)) & ~(align - 1);
+    void* aligned = reinterpret_cast<void*>(addr);
+    reinterpret_cast<void**>(aligned)[-1] = raw;
+    return aligned;
+}
+
+inline void ifort_free_block(void* ptr) {
+    if (!ptr) return;
+    std::free(reinterpret_cast<void**>(ptr)[-1]);
+}
+}  // namespace detail
+#endif
 
 template <typename T, int Rank>
 struct fortran_array {
@@ -3025,7 +3048,7 @@ public:
 #ifdef F2C_ABI_IFORT
         if (base_addr) {
             _destroy_elems();
-            std::free(base_addr);
+            detail::ifort_free_block(base_addr);
         }
         base_addr = nullptr;
         _flags = 0x40000080;      // unallocated marker (verified native value)
@@ -3625,7 +3648,11 @@ public:
         // pointer) and leaves the descriptor unallocated, which the field
         // writes below then overwrite.
         deallocate();
+#ifdef F2C_ABI_IFORT
+        void* mem = detail::ifort_alloc_block(bytes);
+#else
         void* mem = std::malloc(bytes);
+#endif
         if (!mem) return 1;
         // Fortran ALLOCATE of a derived-type/CHARACTER array default-
         // constructs every element, so each element's ALLOCATABLE/POINTER

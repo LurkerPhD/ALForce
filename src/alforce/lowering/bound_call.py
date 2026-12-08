@@ -7,6 +7,7 @@ plans; this module only materializes those decisions.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 
 from alforce.cpp_ir.expressions import (
     CppConstCast,
@@ -19,7 +20,7 @@ from alforce.cpp_ir.expressions import (
 from alforce.cpp_ir.nodes import CppLambda, CppParam, CppReturn, CppStatement
 from alforce.hir.bound_program import BoundProgram
 from alforce.hir.guards import GuardArena, GuardID, Proof
-from alforce.hir.semantic_plans import StatementFunctionPlan
+from alforce.hir.semantic_plans import NoTypeExpr, StatementFunctionPlan
 from alforce.hir.semantic_values import EntityID, EntityKind, IntentMode, NodeID
 from alforce.lowering.bound_array import type_expr_to_cpp
 from alforce.lowering.bound_context import OptionalBindings
@@ -32,6 +33,7 @@ from alforce.lowering._call_slot import (
     _cast_by_value_expr,
     _cpp_type,
     _first_live_arg_plan,
+    _IntentOutDealloc,
     _length,
     _lower_called_via_expr,
     _lower_subscript_tokens,
@@ -329,6 +331,183 @@ def _build_dynamic_binding_fn_ptr(
     )
 
 
+def _can_use_intent_out_abi_call(
+    program: BoundProgram,
+    domain: GuardID,
+    slot_deallocs: Mapping[int, _IntentOutDealloc],
+    guarded_deallocs: list[list[tuple[GuardID, list[CppStatement]]]],
+    call_args: list[CppExpression],
+    int_width: int,
+    real_width: int,
+) -> bool:
+    """Return True when every ALLOCATABLE INTENT(OUT) slot can use ``f2c::intent_out``."""
+    if not slot_deallocs or guarded_deallocs:
+        return False
+    from alforce.lowering.bound_final import allocatable_intent_out_final_stmts
+
+    for idx, d in slot_deallocs.items():
+        if idx >= len(call_args) or d.optional_guard_ptr is not None or d.is_poly:
+            return False
+        if not isinstance(d.actual_type, NoTypeExpr):
+            if allocatable_intent_out_final_stmts(
+                program,
+                d.target,
+                d.actual_type,
+                d.rank,
+                is_poly=False,
+                guard=domain,
+                int_width=int_width,
+                real_width=real_width,
+            ):
+                return False
+    return True
+
+
+def _emit_dealloc_for_slot(
+    program: BoundProgram,
+    domain: GuardID,
+    d: _IntentOutDealloc,
+    int_width: int,
+    real_width: int,
+) -> list[CppStatement]:
+    """Emit finalization + deallocation statements for one ``_IntentOutDealloc`` slot."""
+    from alforce.cpp_ir.expressions import CppMethodCall, CppVariableRef
+    from alforce.cpp_ir.nodes import CppExprStmt, CppIf
+    from alforce.lowering.bound_final import emit_allocatable_intent_out_dealloc
+
+    if isinstance(d.actual_type, NoTypeExpr):
+        stmt = CppExprStmt(expr_obj=CppMethodCall(target=d.target, method="deallocate", args=[]))
+        if d.optional_guard_ptr:
+            return [CppIf(cond_obj=CppVariableRef(name=d.optional_guard_ptr), then_body=[stmt])]
+        return [stmt]
+    return emit_allocatable_intent_out_dealloc(
+        program,
+        d.target,
+        d.actual_type,
+        d.rank,
+        is_poly=d.is_poly,
+        optional_guard_ptr=d.optional_guard_ptr,
+        guard=domain,
+        int_width=int_width,
+        real_width=real_width,
+    )
+
+
+def _hoist_non_trivial_arg_for_intent_out(
+    idx: int,
+    arg_expr: CppExpression,
+    before: list[CppStatement],
+    int_width: int,
+    real_width: int,
+) -> CppExpression:
+    """Hoist a non-trivial argument expression before caller-side INTENT(OUT) deallocation."""
+    from alforce.cpp_ir.cpp_types import CppFundamentalType
+    from alforce.cpp_ir.expressions import CppF2CArg, CppLiteral, CppStringLiteral, CppVariableRef
+    from alforce.cpp_ir.nodes import CppVarDecl
+
+    simple = (CppVariableRef, CppLiteral, CppStringLiteral)
+    if isinstance(arg_expr, simple):
+        return arg_expr
+    if isinstance(arg_expr, CppUnaryOp) and arg_expr.op == "&":
+        if isinstance(arg_expr.operand, CppVariableRef):
+            return arg_expr
+        ptr_name = f"_f2c_io_ptr_{idx}"
+        before.append(CppVarDecl(name=ptr_name, type=CppFundamentalType("auto", 0), init_expr=arg_expr))
+        return CppVariableRef(name=ptr_name)
+    if isinstance(arg_expr, CppF2CArg):
+        widened = arg_expr.widened_inner()
+        if widened is None or isinstance(widened, simple):
+            return arg_expr
+        val_name = f"_f2c_io_val_{idx}"
+        before.append(CppVarDecl(name=val_name, type=CppFundamentalType("decltype(auto)", 0), init_expr=widened))
+        return CppF2CArg(inner=CppVariableRef(name=val_name), int_width=int_width, real_width=real_width)
+    val_name = f"_f2c_io_val_{idx}"
+    before.append(CppVarDecl(name=val_name, type=CppFundamentalType("decltype(auto)", 0), init_expr=arg_expr))
+    return CppVariableRef(name=val_name)
+
+
+def _apply_intent_out_deallocs(
+    program: BoundProgram,
+    arena: GuardArena,
+    domain: GuardID,
+    expr: CppExpression,
+    before: list[CppStatement],
+    slot_deallocs: dict[int, _IntentOutDealloc],
+    guarded_deallocs: list[list[tuple[GuardID, list[CppStatement]]]],
+    length_slot_indices: list[int],
+    n_args: int,
+    n_flags: int,
+    int_width: int,
+    real_width: int,
+) -> CppExpression:
+    """Hoist pre-deallocation expressions and append caller-side INTENT(OUT) deallocations."""
+    from alforce.cpp_ir.cpp_types import CppFundamentalType, CppReferenceType
+    from alforce.cpp_ir.expressions import CppF2CAbiCall, CppF2CArg, CppFunctionCall, CppLiteral, CppVariableRef
+    from alforce.cpp_ir.nodes import CppVarDecl
+    from alforce.lowering.bound_guards import guarded_statements
+
+    if isinstance(expr, CppIndirectCall):
+        fn_name = "_f2c_io_fn"
+        before.append(CppVarDecl(name=fn_name, type=CppFundamentalType("auto", 0), init_expr=expr.callee))
+        expr = replace(expr, callee=CppVariableRef(name=fn_name))
+
+    if isinstance(expr, (CppFunctionCall, CppF2CAbiCall, CppIndirectCall)):
+        from alforce.abi.names import abi_call_fn_name
+
+        arg_offset = 1 if isinstance(expr, CppFunctionCall) and expr.name == abi_call_fn_name() else 0
+        new_args = list(expr.args)
+        vis_end = min(arg_offset + n_args, len(new_args))
+        for idx, arg_pos in enumerate(range(arg_offset, vis_end)):
+            if idx in slot_deallocs:
+                d = slot_deallocs[idx]
+                if d.optional_guard_ptr is None and not isinstance(d.target, CppVariableRef):
+                    ref_name = f"_f2c_io_ref_{idx}"
+                    before.append(
+                        CppVarDecl(
+                            name=ref_name,
+                            type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0)),
+                            init_expr=d.target,
+                        )
+                    )
+                    ref_var = CppVariableRef(name=ref_name)
+                    slot_deallocs[idx] = replace(d, target=ref_var)
+                    if isinstance(new_args[arg_pos], CppF2CArg):
+                        new_args[arg_pos] = CppF2CArg(inner=ref_var, int_width=int_width, real_width=real_width)
+                    elif isinstance(new_args[arg_pos], CppConstCast):
+                        new_args[arg_pos] = CppConstCast(
+                            target_type="void*",
+                            inner=CppStaticCast(
+                                target_type="const void*",
+                                inner=CppUnaryOp(op="&", operand=ref_var),
+                            ),
+                        )
+                    else:
+                        new_args[arg_pos] = ref_var
+            else:
+                new_args[arg_pos] = _hoist_non_trivial_arg_for_intent_out(
+                    idx, new_args[arg_pos], before, int_width, real_width
+                )
+        flag_end = min(vis_end + n_flags, len(new_args))
+        for k, arg_i in enumerate(range(vis_end, flag_end)):
+            if not isinstance(new_args[arg_i], (CppLiteral, CppVariableRef)):
+                f_name = f"_f2c_io_flag_{k}"
+                before.append(CppVarDecl(name=f_name, type=CppFundamentalType("bool", 0), init_expr=new_args[arg_i]))
+                new_args[arg_i] = CppVariableRef(name=f_name)
+        for k, arg_i in enumerate(range(flag_end, len(new_args))):
+            slot_i = length_slot_indices[k] if k < len(length_slot_indices) else -1
+            if slot_i not in slot_deallocs and not isinstance(new_args[arg_i], (CppLiteral, CppVariableRef)):
+                l_name = f"_f2c_io_len_{k}"
+                before.append(CppVarDecl(name=l_name, type=CppFundamentalType("auto", 0), init_expr=new_args[arg_i]))
+                new_args[arg_i] = CppVariableRef(name=l_name)
+        expr = replace(expr, args=new_args)
+
+    for idx in sorted(slot_deallocs):
+        before.extend(_emit_dealloc_for_slot(program, domain, slot_deallocs[idx], int_width, real_width))
+    for g_cases in guarded_deallocs:
+        before.extend(guarded_statements(program, arena, domain, g_cases))
+    return expr
+
+
 def _call_parts(
     program: BoundProgram,
     arena: GuardArena,
@@ -390,6 +569,9 @@ def _call_parts(
     args: list[CppExpression] = []
     flags: list[CppExpression] = []
     lengths: list[CppExpression] = []
+    length_slot_indices: list[int] = []
+    slot_deallocs: dict[int, _IntentOutDealloc] = {}
+    guarded_deallocs: list[list[tuple[GuardID, list[CppStatement]]]] = []
     passed_obj_nid_cv: object | None = _called_via_object_node(program, plan) if plan.called_via_subscripts else None
     for number, group in enumerate(plan.argument_slots):
         if not group.cases:
@@ -415,7 +597,7 @@ def _call_parts(
         if not cases:
             raise ValueError("call argument does not cover selected variant")
         if len(cases) == 1 or all(case[1] == cases[0][1] for case in cases[1:]):
-            pre, value, present, length, post = cases[0][1]
+            pre, value, present, length, post, dealloc = cases[0][1]
             before.extend(pre)
             args.append(value)
             after.extend(post)
@@ -423,8 +605,11 @@ def _call_parts(
                 flags.append(present)
             if length is not None:
                 lengths.append(length)
+                length_slot_indices.append(number)
                 if slot_lengths_out is not None:
                     slot_lengths_out[number] = length
+            if dealloc is not None:
+                slot_deallocs[number] = dealloc
             continue
         from alforce.lowering.bound_guards import guarded_argument, guarded_statements
 
@@ -433,9 +618,11 @@ def _call_parts(
         len_name = f"_f2c_length_{number}"
         pre_cases: list[tuple[GuardID, list[CppStatement]]] = []
         post_cases: list[tuple[GuardID, list[CppStatement]]] = []
+        dealloc_cases: list[tuple[GuardID, list[CppStatement]]] = []
         flag_cases: list[tuple[GuardID, CppExpression | None]] = []
         length_cases: list[tuple[GuardID, CppExpression | None]] = []
-        for guard, (pre, value, present, length, post) in cases:
+        has_guarded_dealloc = False
+        for guard, (pre, value, present, length, post, dealloc) in cases:
             declarations = [*pre, CppVarDecl(name=slot_name, type=CppFundamentalType("auto", 0), init_expr=value)]
             if present is not None:
                 declarations.append(CppVarDecl(name=flag_name, type=CppFundamentalType("bool", 1), init_expr=present))
@@ -443,10 +630,17 @@ def _call_parts(
                 declarations.append(CppVarDecl(name=len_name, type=CppFundamentalType("auto", 0), init_expr=length))
             pre_cases.append((guard, declarations))
             post_cases.append((guard, post))
+            if dealloc is not None:
+                has_guarded_dealloc = True
+                dealloc_cases.append((guard, _emit_dealloc_for_slot(program, guard, dealloc, int_width, real_width)))
+            else:
+                dealloc_cases.append((guard, []))
             flag_cases.append((guard, CppVariableRef(name=flag_name) if present is not None else None))
             length_cases.append((guard, CppVariableRef(name=len_name) if length is not None else None))
         before.extend(guarded_statements(program, arena, domain, pre_cases))
         after.extend(guarded_statements(program, arena, domain, post_cases))
+        if has_guarded_dealloc:
+            guarded_deallocs.append(dealloc_cases)
         args.append(CppVariableRef(name=slot_name))
         flag = guarded_argument(program, arena, domain, flag_cases)
         length = guarded_argument(program, arena, domain, length_cases)
@@ -454,8 +648,18 @@ def _call_parts(
             flags.append(flag)
         if length is not None:
             lengths.append(length)
+            length_slot_indices.append(number)
             if slot_lengths_out is not None:
                 slot_lengths_out[number] = length
+    def _finish_intent_out(call_expr: CppExpression) -> CppExpression:
+        if slot_deallocs or guarded_deallocs:
+            return _apply_intent_out_deallocs(
+                program, arena, domain, call_expr, before,
+                slot_deallocs, guarded_deallocs, length_slot_indices,
+                len(args), len(flags), int_width, real_width,
+            )
+        return call_expr
+
     if isinstance(variant.target, StatementFunctionTarget):
         expr: CppExpression = CppFunctionCall(name=program.name_for(variant.target.entity, domain, arena).emitted_name, args=args)
     else:
@@ -503,7 +707,7 @@ def _call_parts(
                     ]
                     _dyn_ge = _ga_dyn(program, arena, domain, _dyn_expr_cases)
                     assert _dyn_ge is not None
-                    return before, _dyn_ge, after
+                    return before, _finish_intent_out(_dyn_ge), after
             dyn_fn_expr = _build_dynamic_binding_fn_ptr(
                 program, arena, plan, variant, domain, int_width, real_width,
                 local_vars, optional, non_ptr_shadows, len(flags), len(lengths),
@@ -513,7 +717,7 @@ def _call_parts(
                 callee=dyn_fn_expr,
                 args=[*args, *flags, *lengths],
             )
-            return before, expr, after
+            return before, _finish_intent_out(expr), after
         target_linkage = LinkageKind.FORTRAN_ABI
         if isinstance(variant.target, BoundProcedureTarget):
             proc_plan = program.operation(variant.target.procedure_plan)
@@ -524,7 +728,7 @@ def _call_parts(
                     name=program.name_for(variant.target.entity, domain, arena).emitted_name,
                     args=[*args, *flags, *lengths],
                 )
-                return before, expr, after
+                return before, _finish_intent_out(expr), after
             abi_symbol = proc_plan.fixed_abi_name
         else:
             target_linkage = variant.target.linkage
@@ -708,7 +912,7 @@ def _call_parts(
                     ),
                     args=[*args, *flags, *lengths],
                 )
-                return before, expr, after
+                return before, _finish_intent_out(expr), after
         if target_linkage is LinkageKind.INTERNAL and isinstance(variant.target, ExternalContract) and isinstance(variant.target.known_procedure, EntityID):
             raw_call_name = program.name_for(variant.target.known_procedure, domain, arena).emitted_name
             call_name = (local_vars or {}).get(raw_call_name, raw_call_name)
@@ -854,9 +1058,15 @@ def _call_parts(
                 ):
                     can_abi_call = False
             if can_abi_call:
-                from alforce.abi.names import abi_call_fn_name
+                from alforce.abi.names import abi_call_fn_name, intent_out_fn_name
+
+                use_intent_out_adapter = _can_use_intent_out_abi_call(
+                    program, domain, slot_deallocs, guarded_deallocs, call_args, int_width, real_width
+                )
 
                 def _unwrap_abi_call_arg(idx_a: int, a: CppExpression) -> CppExpression:
+                    if use_intent_out_adapter and idx_a in slot_deallocs:
+                        return CppFunctionCall(name=intent_out_fn_name(), args=[slot_deallocs[idx_a].target])
                     if idx_a in char_unwrapped:
                         return char_unwrapped[idx_a]
                     if isinstance(a, CppF2CArg):
@@ -873,9 +1083,22 @@ def _call_parts(
                     name=abi_call_fn_name(),
                     args=[CppLiteral(value=abi_fn_sym, lit_type="OTHER"), *unwrapped_args],
                 )
+                if not use_intent_out_adapter:
+                    expr = _finish_intent_out(expr)
             else:
-                expr = CppF2CAbiCall(name="", symbol=abi_fn_sym,
-                                     args=[*call_args, *flags, *call_lengths])
+                expr = _finish_intent_out(
+                    CppF2CAbiCall(name="", symbol=abi_fn_sym, args=[*call_args, *flags, *call_lengths])
+                )
+    if (
+        isinstance(variant.target, StatementFunctionTarget)
+        or target_linkage is LinkageKind.BIND_C
+        or (
+            target_linkage is LinkageKind.INTERNAL
+            and isinstance(variant.target, ExternalContract)
+            and isinstance(variant.target.known_procedure, EntityID)
+        )
+    ):
+        expr = _finish_intent_out(expr)
     return before, expr, after
 
 

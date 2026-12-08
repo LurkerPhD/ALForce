@@ -1012,3 +1012,8 @@ def call_arr_ret_fn_name() -> str:
 def abi_call_fn_name() -> str:
     """Return the C++ variadic ABI call adapter forwarding arguments and char lengths."""
     return "f2c::abi_call"
+
+
+def intent_out_fn_name() -> str:
+    """Return the C++ adapter marking an ALLOCATABLE, INTENT(OUT) actual argument."""
+    return "f2c::intent_out"

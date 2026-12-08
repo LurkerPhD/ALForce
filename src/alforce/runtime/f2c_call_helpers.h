@@ -35,7 +35,25 @@ inline array<T, R> call_arr_ret(std::array<int, R> dims, Fn&& fn, Args&&... args
     return _res;
 }
 
+// Tag an ALLOCATABLE, INTENT(OUT) actual argument so f2c::abi_call
+// deallocates it on entry after all call-site expressions are evaluated.
+template <typename T>
+struct intent_out_arg {
+    T& ref;
+};
+
+template <typename T>
+inline intent_out_arg<T> intent_out(T& ref) noexcept {
+    return {ref};
+}
+
 namespace detail {
+
+template <typename T>
+struct is_intent_out_arg : std::false_type {};
+
+template <typename T>
+struct is_intent_out_arg<intent_out_arg<T>> : std::true_type {};
 
 template <typename T>
 struct is_abi_char : std::false_type {};
@@ -92,13 +110,25 @@ template <std::size_t N>
 struct is_abi_char_arg<char[N]> : std::true_type {};
 
 template <typename T>
+struct is_abi_char_arg<intent_out_arg<T>> : is_abi_char_arg<std::remove_reference_t<T>> {};
+
+template <typename Arg>
+inline void prepare_intent_out(Arg&& arg) {
+    if constexpr (is_intent_out_arg<std::decay_t<Arg>>::value) {
+        arg.ref.deallocate();
+    }
+}
+
+template <typename T>
 inline constexpr bool is_abi_char_arg_v = is_abi_char_arg<std::remove_reference_t<T>>::value;
 
 template <typename Arg>
 inline void* to_abi_arg(Arg&& arg) {
     using Raw = std::remove_reference_t<Arg>;
     using Dec = std::decay_t<Arg>;
-    if constexpr (std::is_array_v<Raw>) {
+    if constexpr (is_intent_out_arg<Dec>::value) {
+        return to_abi_arg(arg.ref);
+    } else if constexpr (std::is_array_v<Raw>) {
         return f2c_arg(arg);
     } else if constexpr (std::is_null_pointer_v<Dec>) {
         return static_cast<void*>(nullptr);
@@ -111,7 +141,9 @@ inline void* to_abi_arg(Arg&& arg) {
 
 template <typename Arg>
 inline auto abi_char_lens(const Arg& arg) {
-    if constexpr (std::is_array_v<Arg>) {
+    if constexpr (is_intent_out_arg<std::decay_t<Arg>>::value) {
+        return abi_char_lens(arg.ref);
+    } else if constexpr (std::is_array_v<Arg>) {
         constexpr std::size_t N = std::extent_v<Arg>;
         return std::tuple<f2c_len_t>{static_cast<f2c_len_t>(N > 0 ? N - 1 : 0)};
     } else if constexpr (is_common_ref_fstring<std::decay_t<Arg>>::value) {
@@ -154,6 +186,7 @@ inline decltype(auto) abi_call_impl(Fn&& fn, std::index_sequence<Is...>, Args&&.
     if constexpr (sizeof...(Args) == 0) {
         return std::forward<Fn>(fn)();
     } else {
+        (prepare_intent_out(args), ...);
         using FnSig = std::remove_pointer_t<std::decay_t<Fn>>;
         using Params = typename abi_fn_params<FnSig>::tuple_type;
         if constexpr (!(is_abi_char_arg_v<Args> || ...)) {

@@ -332,6 +332,16 @@ def _is_poly_type(typ: TypeExpr | NoTypeExpr) -> bool:
     )
 
 
+def intent_from_iface_attrs(iface_attrs: tuple[str, ...]) -> IntentMode:
+    """Extract dummy INTENT mode from explicit INTERFACE parameter attributes."""
+    for pa in iface_attrs:
+        if pa.startswith("INTENT(") and pa.endswith(")"):
+            mode = pa[7:-1].strip().lower()
+            if mode in ("in", "out", "inout"):
+                return IntentMode(mode)
+    return IntentMode.UNSPECIFIED
+
+
 def build_argument_plan(
     state: OperationPlanState,
     binding: ActualBinding,
@@ -377,6 +387,10 @@ def build_argument_plan(
     formal_alloc_or_ptr = bool(
         (formal_decls and any(rc.value.allocatable or rc.value.pointer for fd in formal_decls for rc in fd.role.cases))
         or ("POINTER" in iface_attrs or "ALLOCATABLE" in iface_attrs)
+    )
+    formal_is_allocatable = bool(
+        (formal_decls and any(rc.value.allocatable for fd in formal_decls for rc in fd.role.cases))
+        or ("ALLOCATABLE" in iface_attrs)
     )
     actual_is_ptr_func = _actual_is_pointer_function(actual_tag, bound_ref, state.proc_plans_by_eid)
     definable = _actual_is_definable(
@@ -483,8 +497,9 @@ def build_argument_plan(
         dummy_is_assumed_rank=dummy_is_assumed_rank_val,
         actual_is_assumed_size=actual_is_assumed_size_val,
         dummy_is_alloc_or_ptr=formal_alloc_or_ptr,
+        dummy_is_allocatable=formal_is_allocatable,
         procedure_actual=proc_actual,
     )
 
 
-__all__ = ["build_argument_plan", "resolve_actual_decls"]
+__all__ = ["build_argument_plan", "intent_from_iface_attrs", "resolve_actual_decls"]

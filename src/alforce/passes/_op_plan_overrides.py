@@ -69,7 +69,7 @@ from alforce.hir.source_model import (
     SourceSequenceValue,
 )
 from alforce.intrinsics import FORTRAN_INTRINSIC_TO_C
-from alforce.passes._op_plan_arg import build_argument_plan, resolve_actual_decls
+from alforce.passes._op_plan_arg import build_argument_plan, intent_from_iface_attrs, resolve_actual_decls
 from alforce.passes._op_plan_state import OperationPlanState, _resolve_iface_result_char_len
 
 
@@ -259,9 +259,7 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                         d_rep = PassingKind.DESCRIPTOR
                     elif "VALUE" in raw_pa:
                         d_rep = PassingKind.BY_VALUE
-                    for pa in raw_pa:
-                        if pa.startswith("INTENT(") and pa.endswith(")"):
-                            d_intent = IntentMode(pa[7:-1].strip().lower())
+                    d_intent = intent_from_iface_attrs(raw_pa)
             a_fact = builder.solved_expr(act_nid) if act_nid is not None else None
             a_type = a_fact.type_expr if a_fact is not None else NoTypeExpr()
             a_rank = a_fact.rank if a_fact is not None else 0

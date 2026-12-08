@@ -873,6 +873,90 @@ def _has_default_init_component(
     return False
 
 
+def allocatable_intent_out_final_stmts(
+    program: BoundProgram,
+    target_expr: CppExpression,
+    type_expr: TypeExpr,
+    rank: int,
+    *,
+    is_poly: bool,
+    guard: GuardID | None,
+    int_width: int,
+    real_width: int,
+    counter: list[int] | None = None,
+) -> list[CppStatement]:
+    """Return finalization statements for an ALLOCATABLE INTENT(OUT) object prior to deallocate."""
+    ctr = counter if counter is not None else [0]
+    fin_stmts = emit_finalize_object(
+        program,
+        target_expr,
+        type_expr,
+        rank,
+        is_alloc=True,
+        is_poly=is_poly,
+        expr_is_abi_desc=(rank > 0 and not is_poly),
+        guard=guard,
+        int_width=int_width,
+        real_width=real_width,
+        counter=ctr,
+    )
+    if isinstance(type_expr, DerivedTypeExpr) and not is_poly:
+        fin_stmts.extend(
+            emit_finalize_and_dealloc_subcomponents(
+                program,
+                target_expr,
+                type_expr.type_id,
+                rank,
+                is_alloc_outer=(rank == 0),
+                guard=guard,
+                int_width=int_width,
+                real_width=real_width,
+                counter=ctr,
+            )
+        )
+    return fin_stmts
+
+
+def emit_allocatable_intent_out_dealloc(
+    program: BoundProgram,
+    target_expr: CppExpression,
+    type_expr: TypeExpr,
+    rank: int,
+    *,
+    is_poly: bool,
+    optional_guard_ptr: str | None = None,
+    guard: GuardID | None,
+    int_width: int,
+    real_width: int,
+    counter: list[int] | None = None,
+) -> list[CppStatement]:
+    """Emit F2018 9.7.3.2 finalization and deallocation for an ALLOCATABLE INTENT(OUT) object."""
+    ctr = counter if counter is not None else [0]
+    stmts: list[CppStatement] = []
+    fin_stmts = allocatable_intent_out_final_stmts(
+        program,
+        target_expr,
+        type_expr,
+        rank,
+        is_poly=is_poly,
+        guard=guard,
+        int_width=int_width,
+        real_width=real_width,
+        counter=ctr,
+    )
+    if fin_stmts:
+        stmts.append(
+            CppIf(
+                cond_obj=CppFunctionCall(name=runtime_name("ALLOCATED"), args=[target_expr], is_intrinsic=True),
+                then_body=fin_stmts,
+            )
+        )
+    stmts.append(CppExprStmt(expr_obj=CppMethodCall(target=target_expr, method="deallocate", args=[])))
+    if optional_guard_ptr:
+        return [CppIf(cond_obj=CppVariableRef(name=optional_guard_ptr), then_body=stmts)]
+    return stmts
+
+
 def emit_intent_out_reset(
     program: BoundProgram,
     dummy_name: str,
@@ -899,34 +983,19 @@ def emit_intent_out_reset(
     stmts: list[CppStatement] = []
 
     if role.allocatable:
-        fin_stmts = emit_finalize_object(
-            program,
-            var_ref,
-            type_expr,
-            rank,
-            is_alloc=True,
-            is_poly=is_poly,
-            expr_is_abi_desc=(rank > 0 and not is_poly),
-            guard=guard,
-            int_width=int_width,
-            real_width=real_width,
-            counter=ctr,
+        stmts.extend(
+            emit_allocatable_intent_out_dealloc(
+                program,
+                var_ref,
+                type_expr,
+                rank,
+                is_poly=is_poly,
+                guard=guard,
+                int_width=int_width,
+                real_width=real_width,
+                counter=ctr,
+            )
         )
-        if isinstance(type_expr, DerivedTypeExpr) and not is_poly:
-            fin_stmts.extend(
-                emit_finalize_and_dealloc_subcomponents(
-                    program, var_ref, type_expr.type_id, rank,
-                    is_alloc_outer=(rank == 0), guard=guard, int_width=int_width, real_width=real_width, counter=ctr,
-                )
-            )
-        if fin_stmts:
-            stmts.append(
-                CppIf(
-                    cond_obj=CppFunctionCall(name=runtime_name("ALLOCATED"), args=[var_ref], is_intrinsic=True),
-                    then_body=fin_stmts,
-                )
-            )
-        stmts.append(CppExprStmt(expr_obj=CppMethodCall(target=var_ref, method="deallocate", args=[])))
     elif is_poly:
         stmts.extend(
             emit_finalize_object(

@@ -98,7 +98,7 @@ from alforce.hir.source_model import (
 )
 from alforce.intrinsics import FORTRAN_INTRINSIC_TO_C
 from alforce.passes._op_plan_access import plan_accesses
-from alforce.passes._op_plan_arg import build_argument_plan, resolve_actual_decls
+from alforce.passes._op_plan_arg import build_argument_plan, intent_from_iface_attrs, resolve_actual_decls
 from alforce.passes._op_plan_io import plan_io_operations
 from alforce.passes._op_plan_overrides import plan_call_overrides, plan_intrinsic_calls
 from alforce.passes._op_plan_proc import plan_procedures
@@ -746,7 +746,7 @@ def _plan_calls(state: OperationPlanState) -> None:
                             else PassingKind.BY_REFERENCE
                         )
                     )
-                    dummy_intent = formal.intent if formal else IntentMode.UNSPECIFIED
+                    dummy_intent = formal.intent if formal else intent_from_iface_attrs(iface_attrs)
                     actual_syntax = builder.source_node(actual_node) if actual_node else None
                     actual_tag = str(actual_syntax.node_id.structural_path[1]) if actual_syntax and len(actual_syntax.node_id.structural_path) > 1 else ""
                     dummy_type_cases: list[tuple[GuardID, TypeExpr | NoTypeExpr]]

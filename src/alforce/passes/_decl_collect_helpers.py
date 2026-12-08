@@ -923,6 +923,18 @@ def _collect_interface_block(
 
     entries: list[CollectedInterfaceProcedure] = []
     for pname in seen_procs:
+        if (
+            pname in mod_proc_set
+            and pname not in tok_procs
+            and pname not in ret_types
+            and pname not in res_names
+            and pname not in param_types_map
+            and pname not in proc_params_map
+            and pname not in bind_c_names
+            and pname not in bind_c_params_map
+            and pname not in bind_c_res_map
+        ):
+            continue
         tp = tok_procs.get(pname, {})
         ptypes = {k: _scalar(v).upper() for k, v in _mapping_entries(param_types_map.get(pname)).items()}
         tp_types = tp.get("param_types")

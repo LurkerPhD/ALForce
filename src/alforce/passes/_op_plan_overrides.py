@@ -83,18 +83,19 @@ def plan_call_overrides(state: OperationPlanState) -> None:
     arena = state.arena
     references = state.references
     proc_plans_by_eid = state.proc_plans_by_eid
-    entry_proc_by_name = state.entry_proc_by_name
     pending_call_plans = state.pending_call_plans
 
     for ov in builder.call_overrides():
         ov_node = builder.source_node(ov.node_id)
         ov_guard = builder.node_guard(ov.node_id)
         ov_call_id = PlanID(OperationID(ov.node_id, OperationKind.CALL, 0), PlanFamily.CALL)
-        ov_entry_eid = (
-            entry_proc_by_name.get(ov.specific_name.lower())
-            if ov.specific_name
-            else None
-        )
+        ov_entry_eid = None
+        if ov.specific_name and ov.target_unit is not None:
+            sp_low = ov.specific_name.lower()
+            ov_entry_eid = next(
+                (e.proc_entity_id for e in ov.target_unit.entries if e.name == sp_low),
+                None,
+            )
         ov_proc = (
             proc_plans_by_eid.get(ov_entry_eid)
             if ov_entry_eid is not None

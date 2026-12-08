@@ -11,8 +11,6 @@ from alforce.hir.guards import Proof
 from alforce.hir.semantic_builder import (
     CellKey,
     CollectedDeclArm,
-    CollectedEntryRecord,
-    CollectedUnitRecord,
     SolvedExprFact,
     SourceDimSpec,
     interface_type_str_to_expr,
@@ -426,10 +424,6 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
     for _cand_u in builder.units():
         if _cand_u.proc_entity_id is not None:
             proc_units_by_parent_name.setdefault((_cand_u.parent_scope, _cand_u.name), _cand_u)
-    entry_by_name: dict[str, tuple[CollectedUnitRecord, CollectedEntryRecord]] = {}
-    for _cand_u in builder.units():
-        for _cand_e in _cand_u.entries:
-            entry_by_name.setdefault(_cand_e.name, (_cand_u, _cand_e))
     for unit in builder.units():
         names = list(unit.dummy_names)
         if unit.unit_kind == "Function" and unit.result_name:
@@ -2082,7 +2076,6 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
     state.units_by_scope = units_by_scope
     state.proc_units_by_eid = proc_units_by_eid
     state.proc_units_by_parent_name = proc_units_by_parent_name
-    state.entry_by_name = entry_by_name
     state.calls_by_node_scope = calls_by_node_scope
     state.arms_by_entity = arms_by_entity
     state.entity_type_gvs = entity_type_gvs

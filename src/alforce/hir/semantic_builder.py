@@ -2053,7 +2053,7 @@ class SemanticBuilder:
     _proc_units_by_parent_name: dict[tuple[ScopeID | None, str], list[CollectedUnitRecord]] = field(default_factory=dict)
     _mod_procs_by_mod_and_name: dict[tuple[str, str], CollectedUnitRecord] = field(default_factory=dict)
     _entries_by_eid: dict[EntityID, tuple[CollectedUnitRecord, CollectedEntryRecord]] = field(default_factory=dict)
-    _entries_by_name: dict[str, tuple[CollectedUnitRecord, CollectedEntryRecord]] = field(default_factory=dict)
+    _ext_entries_by_name: dict[str, list[tuple[CollectedUnitRecord, CollectedEntryRecord]]] = field(default_factory=dict)
     _file_parent_parts_cache: dict[FileID, tuple[str, ...]] = field(default_factory=dict)
     _stmt_funcs: list[CollectedStmtFuncRecord] = field(default_factory=list)
     _calls: list[CollectedCallRecord] = field(default_factory=list)
@@ -2908,7 +2908,8 @@ class SemanticBuilder:
                 )
         for ent in unit.entries:
             self._entries_by_eid[ent.proc_entity_id] = (unit, ent)
-            self._entries_by_name.setdefault(ent.name, (unit, ent))
+            if unit.parent_scope is None:
+                self._ext_entries_by_name.setdefault(ent.name, []).append((unit, ent))
 
     def units(self) -> tuple[CollectedUnitRecord, ...]:
         self._require_open_read()
@@ -2944,16 +2945,58 @@ class SemanticBuilder:
         self._require_open_read()
         return {unit.unit_scope: unit for unit in self._units if unit.proc_entity_id is not None}
 
-    def resolve_procedure_unit(self, caller_scope: ScopeID, name: str) -> CollectedUnitRecord | None:
-        """Resolve a compilation-local external procedure by file, then nearest source tree."""
-        self._require_open_read()
-        walk_scope: ScopeID | None = caller_scope
-        caller = self._units_by_scope.get(caller_scope)
+    def _enclosing_unit_for_scope(self, scope_id: ScopeID) -> CollectedUnitRecord | None:
+        walk_scope: ScopeID | None = scope_id
+        caller = self._units_by_scope.get(scope_id)
         while caller is None and walk_scope is not None:
             walk_scope = self.parent_scope_of(walk_scope)
             if walk_scope is None:
                 break
             caller = self._units_by_scope.get(walk_scope)
+        return caller
+
+    def _nearest_unit_order_key(self, caller: CollectedUnitRecord, unit: CollectedUnitRecord) -> tuple[int, int, str]:
+        parts_cache = self._file_parent_parts_cache
+        caller_parts = parts_cache.get(caller.file_id)
+        if caller_parts is None:
+            caller_parts = Path(self._file_paths.get(caller.file_id, "")).parent.parts
+            parts_cache[caller.file_id] = caller_parts
+        path = self._file_paths.get(unit.file_id, "")
+        u_parts = parts_cache.get(unit.file_id)
+        if u_parts is None:
+            u_parts = Path(path).parent.parts
+            parts_cache[unit.file_id] = u_parts
+        common = 0
+        for left, right in zip(caller_parts, u_parts):
+            if left != right:
+                break
+            common += 1
+        return (0 if unit.file_id == caller.file_id else 1, -common, path)
+
+    def entry_by_entity_id(self, entity_id: EntityID) -> tuple[CollectedUnitRecord, CollectedEntryRecord] | None:
+        """Return the ``(unit, entry)`` pair for an ENTRY procedure ``EntityID``, if any."""
+        self._require_open_read()
+        return self._entries_by_eid.get(entity_id)
+
+    def resolve_external_entry(
+        self, caller_scope: ScopeID, name: str
+    ) -> tuple[CollectedUnitRecord, CollectedEntryRecord] | None:
+        """Resolve a compilation-local external ENTRY by file, then nearest source tree."""
+        self._require_open_read()
+        caller = self._enclosing_unit_for_scope(caller_scope)
+        if caller is None:
+            return None
+        candidates = self._ext_entries_by_name.get(name.lower())
+        if not candidates:
+            return None
+        if len(candidates) == 1:
+            return candidates[0]
+        return min(candidates, key=lambda pair: self._nearest_unit_order_key(caller, pair[0]))
+
+    def resolve_procedure_unit(self, caller_scope: ScopeID, name: str) -> CollectedUnitRecord | None:
+        """Resolve a compilation-local external procedure by file, then nearest source tree."""
+        self._require_open_read()
+        caller = self._enclosing_unit_for_scope(caller_scope)
         if caller is None:
             return None
         candidates = self._ext_proc_units_by_name.get(name.lower())
@@ -2961,26 +3004,7 @@ class SemanticBuilder:
             return None
         if len(candidates) == 1:
             return candidates[0]
-        parts_cache = self._file_parent_parts_cache
-        caller_parts = parts_cache.get(caller.file_id)
-        if caller_parts is None:
-            caller_parts = Path(self._file_paths.get(caller.file_id, "")).parent.parts
-            parts_cache[caller.file_id] = caller_parts
-
-        def order(unit: CollectedUnitRecord) -> tuple[int, int, str]:
-            path = self._file_paths.get(unit.file_id, "")
-            u_parts = parts_cache.get(unit.file_id)
-            if u_parts is None:
-                u_parts = Path(path).parent.parts
-                parts_cache[unit.file_id] = u_parts
-            common = 0
-            for left, right in zip(caller_parts, u_parts):
-                if left != right:
-                    break
-                common += 1
-            return (0 if unit.file_id == caller.file_id else 1, -common, path)
-
-        return min(candidates, key=order)
+        return min(candidates, key=lambda unit: self._nearest_unit_order_key(caller, unit))
 
     def resolve_contained_or_external_procedure(self, scope_id: ScopeID, name: str) -> CollectedUnitRecord | None:
         """Resolve a procedure in *scope_id*, its enclosing/USE scopes, or external units."""
@@ -3363,7 +3387,7 @@ class SemanticBuilder:
         guard: GuardID,
         entity_type_gvs: Mapping[EntityID, Any] | None = None,
         entity_shapes: Mapping[EntityID, Any] | None = None,
-    ) -> tuple[str, CollectedUnitRecord | None, CollectedInterfaceProcedure | None] | None:
+    ) -> tuple[str, CollectedUnitRecord | None, CollectedInterfaceProcedure | None, CollectedEntryRecord | None] | None:
         """Resolve a call to a generic interface name against visible specific procedures."""
         generics = self.visible_generics_in_scope(scope_id, generic_name)
         if not generics:
@@ -3372,7 +3396,6 @@ class SemanticBuilder:
         units_by_eid = self._units_by_proc_eid
         mod_procs_by_mod_and_name = self._mod_procs_by_mod_and_name
         entries_by_eid = self._entries_by_eid
-        entries_by_name = self._entries_by_name
         units_by_scope = self._units_by_scope
         candidates: list[
             tuple[str, CollectedUnitRecord | None, CollectedInterfaceProcedure | None, CollectedEntryRecord | None]
@@ -3423,8 +3446,10 @@ class SemanticBuilder:
                     target_unit = mod_procs_by_mod_and_name.get((irec_mod_name, sp_name.lower()))
                 if target_unit is None:
                     target_unit = self.resolve_procedure_unit(scope_id, sp_name)
-                if target_unit is None and sp_name in entries_by_name:
-                    target_unit, target_entry = entries_by_name[sp_name]
+                if target_unit is None:
+                    ext_ent = self.resolve_external_entry(irec.scope_id, sp_name) or self.resolve_external_entry(scope_id, sp_name)
+                    if ext_ent is not None:
+                        target_unit, target_entry = ext_ent
                 iface_proc = (
                     entry_by_name.get(sp_name)
                     or self.find_interface_proc(scope_id, sp_name)
@@ -3466,7 +3491,7 @@ class SemanticBuilder:
 
             return _eff_kw(act_t) == _eff_kw(dum_t)
 
-        elem_fallback: tuple[str, CollectedUnitRecord | None, CollectedInterfaceProcedure | None] | None = None
+        elem_fallback: tuple[str, CollectedUnitRecord | None, CollectedInterfaceProcedure | None, CollectedEntryRecord | None] | None = None
         for sp_name, u_rec, i_proc, e_rec in candidates:
             if u_rec is not None:
                 if is_subroutine and u_rec.unit_kind == "Function":
@@ -3596,9 +3621,9 @@ class SemanticBuilder:
             if any(dn not in matched and not d_opt.get(dn, False) for dn in dnames):
                 continue
             if not is_elem:
-                return (sp_name, u_rec, i_proc)
+                return (sp_name, u_rec, i_proc, e_rec)
             if elem_fallback is None:
-                elem_fallback = (sp_name, u_rec, i_proc)
+                elem_fallback = (sp_name, u_rec, i_proc, e_rec)
         return elem_fallback
 
     def module_export_guard(self, mod_scope: ScopeID, name: str) -> GuardID:
@@ -4236,7 +4261,7 @@ class SemanticBuilder:
         self._proc_units_by_parent_name.clear()
         self._mod_procs_by_mod_and_name.clear()
         self._entries_by_eid.clear()
-        self._entries_by_name.clear()
+        self._ext_entries_by_name.clear()
         self._file_parent_parts_cache.clear()
         self._save_stmt_records_by_scope.clear()
         self._data_stmt_records_by_scope.clear()

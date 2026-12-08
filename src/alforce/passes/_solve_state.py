@@ -92,7 +92,6 @@ class SemanticSolveState:
     units_by_scope: dict[ScopeID, CollectedUnitRecord] = field(default_factory=dict)
     proc_units_by_eid: dict[EntityID, CollectedUnitRecord] = field(default_factory=dict)
     proc_units_by_parent_name: dict[tuple[ScopeID | None, str], CollectedUnitRecord] = field(default_factory=dict)
-    entry_by_name: dict[str, tuple[CollectedUnitRecord, Any]] = field(default_factory=dict)
     calls_by_node_scope: dict[tuple[NodeID, ScopeID], Any] = field(default_factory=dict)
     arms_by_entity: dict[EntityID, list[CollectedDeclArm]] = field(default_factory=dict)
     entity_type_gvs: dict[EntityID, GuardedValue[TypeExpr]] = field(default_factory=dict)

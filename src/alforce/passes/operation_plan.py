@@ -191,7 +191,6 @@ def _plan_calls(state: OperationPlanState) -> None:
     proc_plans_by_eid = state.proc_plans_by_eid
     expr_type_map = state.expr_type_map
     expr_shape_map = state.expr_shape_map
-    entry_proc_by_name = state.entry_proc_by_name
     explicit_proc_entities = state.explicit_proc_entities
     proc_units_by_parent_name = state.proc_units_by_parent_name
     invalid_subdomains_by_node = state.invalid_subdomains_by_node
@@ -258,8 +257,8 @@ def _plan_calls(state: OperationPlanState) -> None:
             ).append(_cand_u)
             if _cand_u.is_module_procedure or _cand_u.is_internal_procedure:
                 explicit_proc_entities.add(_cand_u.proc_entity_id)
-        for _cand_e in _cand_u.entries:
-            entry_proc_by_name.setdefault(_cand_e.name, _cand_e.proc_entity_id)
+                for _cand_e in _cand_u.entries:
+                    explicit_proc_entities.add(_cand_e.proc_entity_id)
 
     for call in builder.calls():
         inv_call_guards = invalid_subdomains_by_node.get(call.node_id, ())
@@ -339,9 +338,9 @@ def _plan_calls(state: OperationPlanState) -> None:
                 call.scope_id, call.callee_name, actual_facts_op, call.is_subroutine_call, call.guard
             )
             if gen_match is not None:
-                resolved_callee, target_unit, iface_proc = gen_match
-                if resolved_callee in entry_proc_by_name:
-                    procedure = proc_plans_by_eid.get(entry_proc_by_name[resolved_callee])
+                resolved_callee, target_unit, iface_proc, target_entry = gen_match
+                if target_entry is not None:
+                    procedure = proc_plans_by_eid.get(target_entry.proc_entity_id)
                 elif target_unit is not None:
                     procedure = builder.procedure_plan_for_scope(target_unit.unit_scope)
                 gen_covered_g = arena.false()
@@ -432,9 +431,9 @@ def _plan_calls(state: OperationPlanState) -> None:
                         iface_candidates.extend(iface_hits_op)
 
                 if not proc_candidates and not iface_candidates:
-                    entry_eid = entry_proc_by_name.get(call.callee_name.lower())
-                    if entry_eid is not None:
-                        ent_p = proc_plans_by_eid.get(entry_eid)
+                    ext_entry_hit = builder.resolve_external_entry(call.scope_id, call.callee_name)
+                    if ext_entry_hit is not None:
+                        ent_p = proc_plans_by_eid.get(ext_entry_hit[1].proc_entity_id)
                         if ent_p is not None:
                             proc_candidates.append((call.guard, ent_p))
                 if not proc_candidates and not iface_candidates:

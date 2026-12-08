@@ -196,7 +196,6 @@ class OperationPlanState:
     pending_call_plans: list[tuple[PlanID, CallPlan, NodeID]] = field(default_factory=list)
     proc_plans_by_eid: dict[EntityID, ProcedurePlan] = field(default_factory=dict)
     defined_abi_names: set[str] = field(default_factory=set)
-    entry_proc_by_name: dict[str, EntityID] = field(default_factory=dict)
     explicit_proc_entities: set[EntityID] = field(default_factory=set)
     proc_units_by_parent_name: dict[tuple[ScopeID | None, str], list[Any]] = field(default_factory=dict)
     invalid_subdomains_by_node: dict[NodeID, list[GuardID]] = field(default_factory=dict)

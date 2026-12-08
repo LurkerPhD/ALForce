@@ -7,6 +7,8 @@ from typing import Any
 from alforce.hir.guards import Proof
 from alforce.hir.semantic_builder import (
     CellKey,
+    CollectedEntryRecord,
+    CollectedUnitRecord,
     ProcedureActualType,
     SolvedExprFact,
     interface_type_str_to_expr,
@@ -105,15 +107,12 @@ def _solve_call_expr(
     units_by_scope = state.units_by_scope
     proc_units_by_eid = state.proc_units_by_eid
     proc_units_by_parent_name = state.proc_units_by_parent_name
-    entry_by_name = state.entry_by_name
     arms_by_entity = state.arms_by_entity
     entity_type_gvs = state.entity_type_gvs
     stmt_func_by_scope_name = state.stmt_func_by_scope_name
     resolved_refs = state.resolved_refs
     dynamic_rank_locals = state.dynamic_rank_locals
     calls_by_node_scope = state.calls_by_node_scope
-    int_w = state.int_w
-    real_w = state.real_w
     _emit_unsup = state.emit_unsup
     _emit_conf = state.emit_conf
     _guard_in_input_missing_subdomain = state.guard_in_input_missing_subdomain
@@ -285,7 +284,8 @@ def _solve_call_expr(
                         return None
         target = None
         iface_proc = None
-        target_candidates: list[tuple[GuardID, Any]] = []
+        matched_entry: CollectedEntryRecord | None = None
+        target_candidates: list[tuple[GuardID, CollectedUnitRecord, CollectedEntryRecord | None]] = []
         iface_candidates: list[tuple[GuardID, Any]] = []
         if stmt_func is None and local_types is not None and low_fn in local_types:
             lt_type, lt_rank = local_types[low_fn]
@@ -318,13 +318,14 @@ def _solve_call_expr(
             )
             matched_entry = None
             if gen_match is not None:
-                _sp_name, target, iface_proc = gen_match
-                matched_entry = entry_by_name[_sp_name][1] if _sp_name in entry_by_name else None
+                _sp_name, target, iface_proc, matched_entry = gen_match
                 gen_covered_g = arena.false()
                 if target is not None:
                     tg_gen = arena.and_(guard, builder.node_guard(target.unit_node_id))
+                    if matched_entry is not None:
+                        tg_gen = arena.and_(tg_gen, matched_entry.guard)
                     if arena.satisfiable(tg_gen) is not Proof.NO:
-                        target_candidates.append((tg_gen, target))
+                        target_candidates.append((tg_gen, target, matched_entry))
                         gen_covered_g = arena.or_(gen_covered_g, tg_gen)
                 rem_gen_g = arena.and_(guard, arena.not_(gen_covered_g))
                 if arena.satisfiable(rem_gen_g) is not Proof.NO:
@@ -340,21 +341,27 @@ def _solve_call_expr(
                             iface_candidates.append((ig_gen, iface_proc))
                 if not target_candidates:
                     target = None
+                    matched_entry = None
                 if iface_candidates:
                     iface_proc = iface_candidates[0][1]
                 elif iface_proc is not None and iface_proc.is_module_procedure:
                     iface_proc = None
             else:
-                seen_target_scopes: set[ScopeID] = set()
+                seen_target_keys: set[tuple[ScopeID, NodeID | None]] = set()
                 covered_by_targets = arena.false()
 
-                def _add_target_cand(cg: GuardID, cu: Any) -> None:
+                def _add_target_cand(
+                    cg: GuardID, cu: CollectedUnitRecord, ce: CollectedEntryRecord | None = None
+                ) -> None:
                     nonlocal covered_by_targets
                     ug = arena.and_(guard, arena.not_(covered_by_targets), cg, builder.node_guard(cu.unit_node_id))
-                    if cu.unit_scope in seen_target_scopes or arena.satisfiable(ug) is Proof.NO:
+                    if ce is not None:
+                        ug = arena.and_(ug, ce.guard)
+                    tkey = (cu.unit_scope, ce.node_id if ce is not None else None)
+                    if tkey in seen_target_keys or arena.satisfiable(ug) is Proof.NO:
                         return
-                    seen_target_scopes.add(cu.unit_scope)
-                    target_candidates.append((ug, cu))
+                    seen_target_keys.add(tkey)
+                    target_candidates.append((ug, cu, ce))
                     covered_by_targets = arena.or_(covered_by_targets, ug)
 
                 direct_u = proc_units_by_parent_name.get((scope_id, low_fn))
@@ -364,6 +371,10 @@ def _solve_call_expr(
                 for rc in res_fn.cases:
                     if rc.entity_id in proc_units_by_eid:
                         _add_target_cand(rc.guard, proc_units_by_eid[rc.entity_id])
+                    else:
+                        ent_hit = builder.entry_by_entity_id(rc.entity_id)
+                        if ent_hit is not None:
+                            _add_target_cand(rc.guard, ent_hit[0], ent_hit[1])
                 walk_s: ScopeID | None = builder.parent_scope_of(scope_id)
                 while walk_s is not None:
                     anc_u = proc_units_by_parent_name.get((walk_s, low_fn))
@@ -396,10 +407,9 @@ def _solve_call_expr(
                     elif iface_hits:
                         iface_candidates.extend(iface_hits)
                 if not target_candidates and not iface_candidates:
-                    entry_hit = entry_by_name.get(low_fn)
-                    if entry_hit is not None:
-                        target, matched_entry = entry_hit
-                        target_candidates.append((guard, target))
+                    ext_entry_hit = builder.resolve_external_entry(scope_id, low_fn)
+                    if ext_entry_hit is not None:
+                        _add_target_cand(guard, ext_entry_hit[0], ext_entry_hit[1])
                 if not target_candidates and not iface_candidates:
                     fb_iface = builder.find_interface_proc(scope_id, low_fn)
                     if fb_iface is not None:
@@ -426,9 +436,10 @@ def _solve_call_expr(
                                         or builder.resolve_contained_or_external_procedure(ca.scope_id, ca.procedure_interface)
                                     )
                                     if found_u is not None:
-                                        target_candidates.append((guard, found_u))
+                                        target_candidates.append((guard, found_u, None))
                                 break
                 target = target_candidates[0][1] if target_candidates else None
+                matched_entry = target_candidates[0][2] if target_candidates else None
                 iface_proc = iface_candidates[0][1] if iface_candidates else None
         if target is not None and target.unit_kind != "Function":
             if target.file_id != scope_id.file_id and not target.is_module_procedure:
@@ -474,7 +485,7 @@ def _solve_call_expr(
             return None
         target_res_key = (
             (matched_entry.result_name or target.result_name)
-            if target is not None and "matched_entry" in locals() and matched_entry is not None
+            if target is not None and matched_entry is not None
             else target.result_name if target is not None else low_fn
         )
         result_arms = (
@@ -492,14 +503,10 @@ def _solve_call_expr(
             comb_type_cases: list[GuardedCase[TypeExpr]] = []
             comb_rank_cases: list[GuardedCase[int]] = []
             comb_covered = arena.false()
-            for tg, tu in target_candidates:
+            for tg, tu, te in target_candidates:
                 if tu.unit_kind != "Function":
                     continue
-                tu_res_key = (
-                    (matched_entry.result_name or tu.result_name)
-                    if matched_entry is not None and target is not None and tu == target
-                    else tu.result_name
-                )
+                tu_res_key = (te.result_name or tu.result_name) if te is not None else tu.result_name
                 tu_arms = (
                     decls_by_key.get((tu.unit_scope, tu_res_key), ())
                     or decls_by_key.get((tu.unit_scope, tu.result_name), ())

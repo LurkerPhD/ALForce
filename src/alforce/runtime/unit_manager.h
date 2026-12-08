@@ -5,6 +5,16 @@
 // to refer to files. This singleton manages the mapping.
 // ═══════════════════════════════════════════════════════════════
 #pragma once
+#ifndef F2C_RT_INLINE
+#if defined(F2C_RUNTIME_EXTERN) && !defined(F2C_MIXED_BUILD) && !defined(F2C_RUNTIME_IMPL)
+#define F2C_RT_EXTERN_DECL 1
+#endif
+#if defined(F2C_RUNTIME_IMPL)
+#define F2C_RT_INLINE
+#else
+#define F2C_RT_INLINE inline
+#endif
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -794,29 +804,7 @@ public:
         return nullptr;
     }
 
-    void init_defaults() {
-        std::lock_guard<std::recursive_mutex> _lk(mu_);
-        // Unit 5 = stdin (Fortran default).  Aggregate-init then derive the
-        // connection flags via the setters (the flags are the per-statement
-        // fast path; the strings answer INQUIRE).
-        UnitInfo u5;
-        u5.fp = stdin; u5.filename = "stdin";
-        u5.set_access("SEQUENTIAL"); u5.set_form("FORMATTED"); u5.status = "OLD";
-        u5.is_open = true;
-        units_[5] = std::move(u5);
-        // Unit 6 = stdout (Fortran default)
-        UnitInfo u6;
-        u6.fp = stdout; u6.filename = "stdout";
-        u6.set_access("SEQUENTIAL"); u6.set_form("FORMATTED"); u6.status = "OLD";
-        u6.is_open = true;
-        units_[6] = std::move(u6);
-        // Unit 0 = stderr (common extension)
-        UnitInfo u0;
-        u0.fp = stderr; u0.filename = "stderr";
-        u0.set_access("SEQUENTIAL"); u0.set_form("FORMATTED"); u0.status = "OLD";
-        u0.is_open = true;
-        units_[0] = std::move(u0);
-    }
+    void init_defaults();
 
     // ── OPEN ──
     // Register a freshly C++-opened unit with the Fortran runtime so a
@@ -1101,112 +1089,7 @@ public:
     //   - ifort: no FTELL bridge; FLUSH (flushqq_) lseek(2)s the runtime's
     //     descriptor to its logical position (verified via strace), so
     //     the runtime fd's kernel offset becomes the logical position.
-    void sync_position_from_fortran(int unit) {
-        std::lock_guard<std::recursive_mutex> _lk(mu_);
-        auto it = units_.find(unit);
-        if (it == units_.end() || !it->second.is_open) return;
-        if (!it->second.registered_with_fortran) return;  // adopted / pure-C++
-        FILE* fp = it->second.fp;
-        if (!fp) return;
-        int64_t pos = -1;
-        if (_gfortran_ftell_i8_sub) {
-            _gfortran_ftell_i8_sub(&unit, &pos);
-        } else if (flushqq_) {
-            flushqq_(&unit);
-            int fd = it->second.fortran_runtime_fd;
-            // The cached fd is the runtime's second connection on this
-            // file.  It can go stale without the C++ side knowing: a
-            // native Fortran CLOSE/REOPEN of the same unit tears down and
-            // recreates that connection through for_close/for_open
-            // (internal ifort ABI, invisible here), so the cached number
-            // may be closed or reused by an unrelated file.  lseek on a
-            // stale fd pulls an arbitrary offset into the C++ stream,
-            // mispositioning the next converted READ/WRITE — validate the
-            // cache still names this file and rescan on mismatch.
-            if (fd < 0 || !_fd_names_file(fd, it->second.filename)) {
-                // Scan /proc/self/fd once and cache: the runtime's second
-                // connection lives until CLOSE/reopen, so a per-call scan
-                // would cost ~1024 fstat()s on every converted I/O.
-                fd = _find_runtime_fd(it->second.filename);
-                it->second.fortran_runtime_fd = fd;
-            }
-            if (fd >= 0) {
-                off_t off = lseek(fd, 0, SEEK_CUR);
-                if (off >= 0) {
-                    // ifort FLUSH semantics: flushqq_ leaves the descriptor
-                    // at the trailing NEWLINE of the record just consumed,
-                    // not at the start of the next record (gfortran's FTELL
-                    // bridge answers the record boundary).  A converted
-                    // READ starting at that newline would consume an empty
-                    // record, so step past a newline sitting at the offset
-                    // to reach the next record start.  Unformatted records
-                    // carry size markers (never a newline) and an EOF
-                    // position reads no byte, so both are unaffected.
-                    char probe = 0;
-                    if (pread(fd, &probe, 1, off) == 1 && probe == '\n') off++;
-                    pos = off;
-                }
-            }
-        }
-        if (pos >= 0) {
-            // Optimistic state: the runtime's position has drifted from
-            // the position the C++ pushes were published at — a native
-            // Fortran statement moved the file, so land one reopen (size
-            // cache refresh) and switch to the conservative path.  When
-            // pos == last_published_pos the runtime never touched the
-            // file and the optimization stays (benchmark: write chains
-            // stay on the FSEEK bridge).
-            auto& _pi = it->second;
-            if (!_pi.fortran_touched && _pi.last_published_pos >= 0
-                    && pos != _pi.last_published_pos)
-                _land_optimistic_sync(unit);
-            // Mixed build: a native Fortran WRITE/READ since the last
-            // converted statement may have moved the runtime's logical
-            // position PAST the C++ record buffer's logical end (the
-            // position its records are anchored at).  The buffered records
-            // are invisible to the Fortran runtime — if they are later
-            // flushed at the STALE anchor after the Fortran side appended
-            // its own records at the higher position, they overwrite the
-            // Fortran records (gap_unf_cpp_write_clobbers_fortran: the C++
-            // STIME+RBE2 buffer flush at offset 0 clobbered the
-            // native-Fortran RBE3 records).  Land the buffer at its real
-            // anchor first, so this reposition starts a FRESH buffer at
-            // the pulled position.  The comparison (pos == buffer_end)
-            // keeps a pure-C++ sequential write chain on the accumulate
-            // path (the write finalize published buffer_end to the
-            // runtime, so the pull finds pos == buffer_end and nothing is
-            // flushed — no per-record syscall).
-            // The buffered records must land at their real anchor BEFORE
-            // the reposition, otherwise a later flush would overwrite the
-            // Fortran records the runtime just appended at `pos`.  Compare
-            // pos to the buffer's logical end and only flush on divergence —
-            // this keeps a pure-C++ sequential write chain on the accumulate
-            // path (the write finalize published buffer_end to the runtime,
-            // so the pull finds pos == buffer_end and nothing is flushed —
-            // no per-record syscall).  The anchor (_unf_buf_file_pos) is
-            // always set by _unformatted_begin_record before the buffer is
-            // first populated, so _buf_end < 0 with a non-empty buffer is a
-            // defensive unreachable state; the conservative choice there is
-            // still to leave the buffer in place (a forced flush at the
-            // pulled FILE* position was tried and regressed
-            // gap_unf_cpp_write_clobbers_fortran on the read phase).
-            auto& _i = it->second;
-            if (!_i.unf_buf.empty() && !_i.unf_record_active) {
-                long _buf_end = _i.unf_buf_end();
-                if (_buf_end >= 0 && pos != _buf_end)
-                    flush_unf_buf(unit);
-            }
-            // Only reposition the C++ stream when the pulled position
-            // differs from where it was last published.  In a pure-C++
-            // write chain (no native Fortran I/O intervening) the runtime's
-            // logical position equals last_published_pos on every pull, and
-            // the C++ FILE* already sits there after the previous
-            // finalize — the fseeko is a no-op that costs one lseek per
-            // I/O statement (strace: 16M lseek on a MYSTRAN deck).
-            if (pos != it->second.last_published_pos)
-                fseeko(fp, (off_t)pos, SEEK_SET);
-        }
-    }
+    void sync_position_from_fortran(int unit);
 
     bool open_unit(int unit, const char* filename,
                    const char* access = "SEQUENTIAL",
@@ -1219,231 +1102,7 @@ public:
                    const char* delim = nullptr,
                    const char* pad = nullptr,
                    const char* sign = nullptr,
-                   const char* decimal = nullptr) {
-        // F2018 12.5.6: a unit number must be non-negative unless it was
-        // assigned by NEWUNIT=.  A negative unit therefore can never name a
-        // unit here — NEWUNIT has already replaced it with a free positive
-        // one (``open_builder::newunit``) — so it is an error condition, not
-        // a connection: refuse it instead of creating ``fort.-1``.  gfortran
-        // reports IOSTAT 5002 for it, which ``open_builder::exec`` derives
-        // from this false (gap_dg_pr119502).
-        std::lock_guard<std::recursive_mutex> _lk(mu_);
-        if (unit < 0) return false;
-        const bool _is_scratch = status && strcasecmp(status, "SCRATCH") == 0;
-        if (units_.count(unit) && units_[unit].is_open) {
-            if (!_is_scratch && (!filename || !*filename || units_[unit].filename == filename)) {
-                UnitInfo& existing = units_[unit];
-                if (blank) existing.blank = blank;
-                if (delim) existing.delim = delim;
-                if (pad) existing.pad = pad;
-                if (sign) existing.sign = sign;
-                if (decimal) existing.decimal = decimal;
-                if (position) {
-                    existing.position = position;
-                    if (strcasecmp(position, "REWIND") == 0) {
-                        rewind_unit(unit);
-                    } else if (strcasecmp(position, "APPEND") == 0 && existing.fp) {
-                        flush_unf_buf(unit);
-                        clearerr(existing.fp);
-                        fseek(existing.fp, 0, SEEK_END);
-                        existing.eof_read_pending = false;
-                        existing.bof_after_rewind = false;
-                    }
-                }
-                return true;
-            }
-            close_unit(unit);
-        }
-
-        // A user-specified UNIT= is never negative (F2018 12.5.6: only a
-        // NEWUNIT=-assigned unit may be).  Rejecting it here — before the
-        // default file name and the fopen — keeps OPEN from creating a file
-        // for a unit the program could not then address (measured:
-        // ``open(-10, FILE=...)`` succeeded and created the file).
-        if (unit < 0) return false;
-
-        UnitInfo info;
-        // Fortran default filename when none specified: fort.<unit>.
-        //
-        // A SCRATCH connection is the exception, and it is decided by
-        // STATUS= — the specifier that DEFINES scratch-ness — not by whether
-        // a name happens to have been filled in yet.  F2018 12.5.6 forbids
-        // FILE= together with STATUS='SCRATCH', so such a connection has no
-        // name at all; the branch below gives it a private temporary file.
-        //
-        // Handing it the default ``fort.<unit>`` instead made every
-        // concurrent process in one working directory share a single file:
-        // measured with gap_dg_pr17286 (``open(unit=10,status='SCRATCH')``)
-        // run 64-way in one CWD, 9-12 of 192 runs took another process's
-        // bytes and tripped the test's own assertion (STOP 1).  gfortran
-        // answers the same program with a private ``/tmp/gfortrantmp*``
-        // opened O_EXCL and unlinked at once (traced), never ``fort.10``.
-        if (_is_scratch) {
-            // The name is chosen HERE, before the mode selection below, and not
-            // inside its STATUS branch.  F2018 12.5.6.10: with STATUS='SCRATCH'
-            // the FILE= specifier shall not appear, so the processor picks the
-            // name — and that is independent of ACTION=, which is what the mode
-            // chain switches on.  Naming it inside the STATUS branch left
-            // ``filename`` null whenever ACTION= was present (the ACTION branch
-            // was taken first), so fopen(nullptr) failed and every
-            // ``open(unit, status='scratch', action='readwrite')`` reported
-            // iostat 5001 while gfortran connects it.
-            static int _scratch_counter = 0;
-            _scratch_counter++;
-            info.filename = std::string("/tmp/f2c_scratch_")
-                          + std::to_string(getpid()) + "_"
-                          + std::to_string(_scratch_counter);
-            filename = info.filename.c_str();
-        } else if (!filename || !*filename) {
-            info.filename = std::string("fort.") + std::to_string(unit);
-            filename = info.filename.c_str();
-        } else {
-            info.filename = filename;
-        }
-        info.set_access(access);
-        info.set_form(form);
-        info.status = status;
-        if (blank) info.blank = blank;
-        if (position) info.position = position;
-        // UNFORMATTED connections: normalize RECL to bytes so all seek /
-        // record-padding math below is byte-based.  The ORIGINAL user
-        // value is what gets registered with the Fortran runtime (each
-        // runtime applies its own RECL unit); FORMATTED RECL is always
-        // in characters and is stored as-is.
-        info.recl = recl * (strcasecmp(form, "UNFORMATTED") == 0
-                                ? f2c_unformatted_recl_unit() : 1);
-        if (action) info.action = action;
-        if (delim) info.delim = delim;
-        if (pad) info.pad = pad;
-        if (sign) info.sign = sign;
-        if (decimal) info.decimal = decimal;
-
-        // Determine fopen mode based on action first, then fallback to status
-        const char* mode = "w";
-        std::string action_lower;
-        if (action) {
-            action_lower = action;
-            for (auto& c : action_lower) c = (c >= 'a' && c <= 'z') ? c - 32 : c;
-        }
-        // If action is explicitly set, use it to determine mode
-        if (action_lower == "READ") {
-            // Try "r" first, fall back to opening
-            FILE* test_fp = fopen(filename, "r");
-            if (test_fp) { fclose(test_fp); mode = "r"; }
-            else { mode = "r"; }  // Will fail, which is correct for error reporting
-        } else if (action_lower == "WRITE") {
-            mode = "w";
-        } else if (action_lower == "READWRITE") {
-            // r+ requires file to exist; try w+ if file does not exist
-            if (filename) {
-                FILE* test_fp = fopen(filename, "r");
-                if (test_fp) { fclose(test_fp); mode = "r+"; }
-                else { mode = "w+"; }
-            } else {
-                mode = "w+";
-            }
-        } else if (strcasecmp(status, "OLD") == 0) {
-            // OLD: file must exist. fopen will fail for non-existent files.
-            // For ACCESS='STREAM' with FORM='UNFORMATTED', use "rb"
-            if (strcasecmp(access, "STREAM") == 0) mode = "rb";
-            else mode = "r+";
-        } else if (strcasecmp(status, "REPLACE") == 0) {
-            // REPLACE: create new or replace existing
-            if (strcasecmp(access, "STREAM") == 0) mode = "w+b";
-            else mode = "w+";
-        } else if (strcasecmp(status, "NEW") == 0) {
-            // NEW: file must NOT exist. Check with fopen() first.
-            if (filename) {
-                FILE* _test = fopen(filename, "r");
-                bool _exists = (_test != nullptr);
-                if (_test) fclose(_test);
-                if (_exists) {
-                    info.is_open = false;
-                    _mru_clear();
-                    units_[unit] = info;
-                    return false;
-                }
-            }
-            mode = "w+";
-        } else if (strcasecmp(status, "SCRATCH") == 0) {
-            // The temporary name is assigned above, beside the fort.<unit>
-            // default — NOT here.  This branch only decides the mode, and it is
-            // reachable only when ACTION= is absent (the ACTION branches are
-            // taken first), so naming the file here made every
-            // ACTION='READ'/'WRITE'/'READWRITE' scratch connection fail.
-            info.status = "SCRATCH";
-            mode = "w+";
-        } else if (strcasecmp(status, "REPLACE") == 0) {
-            mode = "w+";
-        } else if (strcasecmp(status, "UNKNOWN") == 0 || strcasecmp(status, "") == 0 || status == nullptr) {
-            // For ACCESS='STREAM', use binary mode
-            if (strcasecmp(access, "STREAM") == 0) {
-                FILE* test_fp2 = fopen(filename, "r");
-                if (test_fp2) { fclose(test_fp2); mode = "r+b"; }
-                else { mode = "w+b"; }
-            } else {
-                FILE* test_fp2 = fopen(filename, "r");
-                if (test_fp2) { fclose(test_fp2); mode = "r+"; }
-                else { mode = "w+"; }
-            }
-        }
-
-        if (strcmp(form, "UNFORMATTED") == 0) {
-            // Append 'b' for binary if not already present
-            std::string fmode = mode;
-            if (fmode.find('b') == std::string::npos)
-                fmode += "b";
-            info.fp = fopen(filename, fmode.c_str());
-        } else {
-            info.fp = fopen(filename, mode);
-        }
-
-        if (!info.fp) {
-            return false;  // OPEN failed
-        }
-        clearerr(info.fp);
-
-        // Handle POSITION
-        if (position) {
-            if (strcasecmp(position, "APPEND") == 0) {
-                fseek(info.fp, 0, SEEK_END);
-            } else if (strcasecmp(position, "REWIND") == 0) {
-                rewind(info.fp);
-            }
-        }
-
-        info.is_open = true;
-        _mru_clear();
-        units_[unit] = info;
-
-        // Mixed build: register the connection with the Fortran runtime so
-        // later Fortran I/O statements on this unit succeed.  Only after
-        // the C++ side owns its FILE*; registration failures are not
-        // fatal (the C++ side still works standalone).  Pass the ORIGINAL
-        // RECL (not the byte-normalized info.recl): each Fortran runtime
-        // converts RECL with its own unit.
-        register_with_fortran_runtime(unit, info.filename.c_str(),
-                                      info.access.c_str(), info.form.c_str(),
-                                      info.status.c_str(), recl);
-        // The Fortran runtime now owns a connection for this unit, so a
-        // later Fortran I/O statement may touch the file at any moment
-        // through it.  Flag the connection so unformatted writes stay
-        // per-record-visible instead of buffering (flush_unf_buf has no
-        // hook into the Fortran runtime's I/O).  Pure-C++ programs link
-        // no runtime → no registration; SCRATCH files are never registered.
-        // A fully-converted executable (PROGRAM converted → no F2C_MIXED_
-        // BUILD) has no native-Fortran I/O that could touch a C++-opened
-        // unit, so the dual-connection registration (and its per-statement
-        // FTELL pull) is dead weight — skip it.
-#if defined(F2C_MIXED_BUILD)
-        if ((_gfortran_st_open || for_open) &&
-            strcasecmp(info.status.c_str(), "SCRATCH") != 0)
-            units_[unit].registered_with_fortran = true;
-#else
-        units_[unit].registered_with_fortran = false;
-#endif
-        return true;
-    }
+                   const char* decimal = nullptr);
 
     // ── CLOSE ──
     bool open_newunit(int& out_unit, const char* filename,
@@ -1650,42 +1309,7 @@ public:
     }
 
     // ── Get FILE* ──
-    FILE* get_fp(int unit) {
-        std::lock_guard<std::recursive_mutex> _lk(mu_);
-        UnitInfo* _inf = _find_info_ptr(unit);
-        if (_inf && _inf->is_open) {
-            // Special handling: Fortran may have redirected standard units
-            // via OPEN(UNIT=N, FILE=...). Check periodically.  A preconnected
-            // unit whose current connection is still the preconnected stream
-            // (not yet redirected) is re-synced with the Fortran runtime so
-            // a later OPEN(UNIT=N, FILE=...) is observed.
-            if (is_preconnected(unit, _inf->fp)) {
-                // The input preconnected stream (stdin) carries Fortran
-                // read-ahead state that needs its own sync path; other
-                // preconnected units use the generic sync.
-                if (_inf->fp == stdin)
-                    _sync_fortran_stdin();
-                else
-                    _sync_fortran_unit(unit);
-                // Re-check after sync
-                _inf = _find_info_ptr(unit);
-                if (_inf && _inf->is_open)
-                    return _inf->fp;
-            }
-            return _inf->fp;
-        }
-        // Unit unknown to the C++ UnitManager: it may have been opened by
-        // the Fortran runtime (mixed build — Fortran main OPENs a unit,
-        // converted C++ code WRITE/READs it).  Adopt the real connection
-        // lazily, mirroring the unit 5/6 sync above, so a converted
-        // f2c::write(7, ...) reaches the same file the Fortran side owns.
-        // Returns nullptr when the unit is genuinely not connected.
-        _sync_fortran_unit(unit);
-        _inf = _find_info_ptr(unit);
-        if (_inf && _inf->is_open)
-            return _inf->fp;
-        return nullptr;
-    }
+    FILE* get_fp(int unit);
 
     // ── The stream a DATA TRANSFER on *unit* writes to ──
     //
@@ -1781,92 +1405,7 @@ public:
     // Fortran INPUT module reads it again → "Bad value during integer
     // read").  Sharing the Fortran runtime's own descriptor (dup + fdopen,
     // unbuffered) keeps one kernel file offset for both sides.
-    void _sync_fortran_stdin() {
-        std::lock_guard<std::recursive_mutex> _lk(mu_);
-        std::string nm;
-        if (_gfortran_st_inquire) {  // gfortran-only: resolve the filename
-            char name_buf[512];
-            memset(name_buf, ' ', sizeof(name_buf));
-            int32_t opened = 0;
-            F2cGfcStParameterInquire iq;
-            memset(&iq, 0, sizeof(iq));
-            iq.common.flags = F2C_IOPARM_INQUIRE_HAS_OPENED | F2C_IOPARM_INQUIRE_HAS_NAME;
-            iq.common.unit = 5;
-            iq.opened = &opened;
-            iq.name = name_buf;
-            iq.name_len = sizeof(name_buf);
-            _gfortran_st_inquire(&iq);
-            if (!opened) return;
-            // Trim Fortran blank padding.
-            size_t len = iq.name_len;
-            while (len > 0 && name_buf[len - 1] == ' ') --len;
-            nm.assign(name_buf, len);
-            // Preconnected unit 5 still points at stdin (INQUIRE reports
-            // empty name under gfortran, or the preconnected stream's own
-            // name) → nothing to adopt.
-            if (nm.empty()) return;
-            if (const char* pc = preconnected_name(5)) {
-                if (nm == pc) return;
-            }
-        }
-#ifndef _WIN32
-        if (!nm.empty()) {
-            // Share the Fortran runtime's own fd for this file (located by
-            // inode — gfortran opens it on the lowest free fd, not fd 5).
-            FILE* fp = _adopt_fortran_fd(nm);
-            if (fp) {
-                _mru_clear();
-                UnitInfo u5;
-                u5.fp = fp; u5.filename = nm;
-                u5.set_access("SEQUENTIAL"); u5.set_form("FORMATTED"); u5.status = "OLD";
-                u5.is_open = true;
-                units_[5] = std::move(u5);
-                return;
-            }
-        } else if (_ifort_runtime_present()) {
-            // ifort: no INQUIRE bridge (libifcore has no public unit→file
-            // query).  Locate the file the Fortran runtime opened as unit 5
-            // by scanning the descriptor table for the one regular external
-            // file the C++ UnitManager does not already own.  Fortran
-            // preconnects unit 5 to stdin; once the Fortran main has done
-            // OPEN(5, FILE=...) the redirected file is the only external
-            // input at the moment a converted subroutine first reads it
-            // (the mixed-build gap test: data.txt).  When the fd table is
-            // ambiguous (several candidate files) keep stdin rather than
-            // guess — a later Fortran READ(5) still owns the real stream.
-            // Guarded by the ifort-runtime marker so a pure-C++ program
-            // (no Fortran runtime linked) never adopts an unrelated file.
-            // The scan runs once: the Fortran main opens unit 5 before any
-            // converted subroutine reads it, so the fd table is settled by
-            // the first READ(5).
-            if (_unit5_sync_attempted) return;
-            _unit5_sync_attempted = true;
-            int cand_fd = _scan_fortran_runtime_fd(5);
-            if (cand_fd >= 0) {
-                FILE* fp = _adopt_fortran_fd_fd(cand_fd);
-                if (fp) {
-                    _mru_clear();
-                    UnitInfo u5i;
-                    u5i.fp = fp; u5i.filename = _fd_path(cand_fd);
-                    u5i.set_access("SEQUENTIAL"); u5i.set_form("FORMATTED"); u5i.status = "OLD";
-                    u5i.is_open = true;
-                    units_[5] = std::move(u5i);
-                    return;
-                }
-            }
-        }
-#endif
-        // Fallback (no shared fd found): verify the file is openable before
-        // adopting it — open_unit() closes the current connection first, so
-        // a failed fopen would leave unit 5 disconnected.  Keep stdin as
-        // the fallback.  Reopening yields an independent offset, which is
-        // only correct when the Fortran side never reads unit 5 again.
-        if (nm.empty()) return;
-        FILE* test_fp = fopen(nm.c_str(), "r");
-        if (!test_fp) return;
-        fclose(test_fp);
-        open_unit(5, nm.c_str(), "SEQUENTIAL", "FORMATTED", "UNKNOWN");
-    }
+    void _sync_fortran_stdin();
 
     // ── Sync an arbitrary unit with the Fortran runtime ──
     // Mixed build: the Fortran main may OPEN(UNIT=N, FILE=...) any unit;
@@ -1904,225 +1443,7 @@ public:
     // from the record the Fortran side consumed last
     // (gap_unf_read_after_fortran_rewind: Fortran READs the STIME record,
     // converted C++ must read the next data record).
-    void _sync_fortran_unit(int unit) {
-        std::lock_guard<std::recursive_mutex> _lk(mu_);
-        if (_sync_attempted_units.count(unit)) return;  // adopted / scan settled
-        std::string nm;
-        std::string position;  // current position state (REWIND/APPEND/ASIS)
-        // Connection FORM= (FORMATTED/UNFORMATTED).  Default "FORMATTED":
-        // the ifort path has no form query before the fd-table scan, and
-        // the gfortran INQUIRE below overwrites this with the REAL answer
-        // for every connected unit (including nameless SCRATCH — verified
-        // gfortran answers "UNFORMATTED" for a SCRATCH UNFORMATTED unit).
-        std::string form = "FORMATTED";
-        if (_gfortran_st_inquire) {
-            char name_buf[512];
-            memset(name_buf, ' ', sizeof(name_buf));
-            int32_t opened = 0;
-            F2cGfcStParameterInquire iq;
-            memset(&iq, 0, sizeof(iq));
-            iq.common.flags = F2C_IOPARM_INQUIRE_HAS_OPENED
-                            | F2C_IOPARM_INQUIRE_HAS_NAME
-                            | F2C_IOPARM_INQUIRE_HAS_POSITION
-                            | F2C_IOPARM_INQUIRE_HAS_FORM;
-            iq.common.unit = unit;
-            iq.opened = &opened;
-            iq.name = name_buf;
-            iq.name_len = sizeof(name_buf);
-            char pos_buf[64];
-            memset(pos_buf, ' ', sizeof(pos_buf));
-            iq.position = pos_buf;
-            iq.position_len = sizeof(pos_buf);
-            char form_buf[32];
-            memset(form_buf, ' ', sizeof(form_buf));
-            iq.form = form_buf;
-            iq.form_len = sizeof(form_buf);
-            _gfortran_st_inquire(&iq);
-            // Not connected → keep retrying: a later Fortran OPEN may
-            // connect the unit before the next converted I/O statement.
-            if (!opened) return;
-            size_t len = iq.name_len;
-            while (len > 0 && name_buf[len - 1] == ' ') --len;
-            nm.assign(name_buf, len);
-            len = iq.position_len;
-            while (len > 0 && pos_buf[len - 1] == ' ') --len;
-            position.assign(pos_buf, len);
-            // Real FORM= of the connection: the authoritative answer for
-            // `f2c::write(u)` / `f2c::read(u)` auto-detection and for
-            // unformatted record-walking on BACKSPACE (rewind_target).
-            // INQUIRE always answers for a connected unit, so the
-            // fallback never kicks in on this path.
-            len = iq.form_len;
-            while (len > 0 && form_buf[len - 1] == ' ') --len;
-            form.assign(form_buf, len);
-            // Guard against an unexpected runtime answer: only the two
-            // legal values are meaningful, anything else keeps the
-            // pre-fix default.
-            if (form != "FORMATTED" && form != "UNFORMATTED") form = "FORMATTED";
-            // Preconnected standard units point at the console → nothing to
-            // adopt (stdin/stdout/stderr are already wired in init_defaults).
-            // Do NOT cache: the Fortran side may redirect the unit later
-            // (e.g. OPEN(6, FILE=...)), so re-check on the next access.
-            // A SCRATCH unit has NO INQUIRE name (gfortran leaves name_buf
-            // blank) yet IS a real file connection — do NOT return here;
-            // fall through to the fd-table scan (conservative: adopts only
-            // when exactly one external regular file is owned by the Fortran
-            // runtime).  gap_unf_scratch_rewind_cpp_read: Fortran opens a
-            // SCRATCH unformatted unit, writes + REWINDs; the converted C++
-            // READ must adopt it by fd, not by name.
-            // Preconnected standard units point at the console → nothing to
-            // adopt (the preconnected streams are already wired in
-            // init_defaults).  gfortran leaves INQUIRE name blank for a
-            // preconnected unit, so an empty name on a preconnected unit
-            // also means "still the console".  Do NOT cache: the Fortran
-            // side may redirect the unit later (e.g. OPEN(6, FILE=...)),
-            // so re-check on the next access.
-            // A SCRATCH unit has NO INQUIRE name (gfortran leaves name_buf
-            // blank) yet IS a real file connection — do NOT return here;
-            // fall through to the fd-table scan (conservative: adopts only
-            // when exactly one external regular file is owned by the Fortran
-            // runtime).  gap_unf_scratch_rewind_cpp_read: Fortran opens a
-            // SCRATCH unformatted unit, writes + REWINDs; the converted C++
-            // READ must adopt it by fd, not by name.
-            if (is_preconnected(unit)) {
-                if (!nm.empty()) {
-                    // Named and the name matches the preconnected stream's
-                    // own name → still the console.  A non-empty name that
-                    // differs means redirection → fall through to adopt.
-                    if (const char* pc = preconnected_name(unit))
-                        if (nm == pc) return;
-                } else {
-                    // Empty name on a preconnected unit = console (gfortran).
-                    return;
-                }
-            }
-        } else if (!_ifort_runtime_present()) {
-            return;  // pure-C++ program: no Fortran runtime to sync with
-        }
-#ifndef _WIN32
-        if (!nm.empty()) {
-            FILE* fp = _adopt_fortran_fd(nm);
-            if (!fp) {
-                // Path → inode match failed: the INQUIRE name is only the
-                // CURRENT pathname, and after OPEN the file may have been
-                // unlinked/replaced while the Fortran runtime's fd still
-                // points at the OPEN-time file (the runtimes' REPLACE
-                // creates a fresh inode, leaving the old one alive under
-                // the open fd).  Fall back to the same conservative
-                // fd-table scan used for ifort: the one external regular
-                // file owned by the runtime right now is this unit's
-                // connection (ambiguous → keep the unit unknown).
-                int cand_fd = _scan_fortran_runtime_fd(unit);
-                if (cand_fd >= 0)
-                    fp = _adopt_fortran_fd_fd(cand_fd);
-            }
-            if (fp) {
-                // Write direction: INQUIRE(POSITION=) answers the current
-                // position STATE for formatted files ('REWIND' after a
-                // REWIND statement, 'APPEND' at EOF), which a converted
-                // C++ WRITE must honor — the Fortran runtime's buffered
-                // write data is flushed by the write_builder before get_fp,
-                // leaving the kernel offset at the flushed position, so the
-                // REWIND/APPEND fixup below realigns it (gap_fortran_open_
-                // cpp_write: Fortran REWIND, converted C++ WRITE must
-                // overwrite from the file start).
-                _restore_fortran_position(fp, position);
-                // Read direction: the gfortran runtime prefetches whole
-                // blocks on unformatted reads, so the shared descriptor's
-                // KERNEL offset is a prefetch position, not the record
-                // position, and INQUIRE(POSITION=) is UNSPECIFIED for
-                // unformatted connections.  FTELL answers the runtime's
-                // LOGICAL position (its stell() reports the pending
-                // unix_stream.logical_offset).  Seed the tracked pread
-                // offset there so converted reads continue from where the
-                // Fortran side actually is — gap_unf_read_after_fortran_
-                // rewind: Fortran READs the STIME record (logical position
-                // 12), converted C++ must read the next data record.
-                f2c_flush_fortran_unit(unit);
-                int64_t _logical_pos = -1;
-                if (_gfortran_ftell_i8_sub)
-                    _gfortran_ftell_i8_sub(&unit, &_logical_pos);
-                long _kpos = ftell(fp);
-                _record_adopted_unit(unit, fp, nm,
-                                     _logical_pos >= 0 ? _logical_pos
-                                                       : (_kpos >= 0 ? _kpos : 0),
-                                     false, form);
-            }
-            // INQUIRE named a real Fortran-owned file: a failed inode
-            // adoption is a process-level anomaly, not a retryable state
-            // (the file would still not match on the next attempt), so
-            // settle permanently rather than re-query on every get_fp().
-            _sync_attempted_units.insert(unit);  // settled (adopted or failed)
-            return;
-        }
-        // Nameless-connection / ifort path: a gfortran SCRATCH (empty
-        // INQUIRE name) falls through to here too; for ifort there is no
-        // gfortran-style INQUIRE bridge, but the INQUIRE statement's own
-        // entry (for_inquire) answers the unit's NAME — even for a SCRATCH
-        // connection (named=.FALSE. yet NAME= gives the real /tmp path,
-        // verified against ifort 2021.4).  Adopt the runtime's fd by
-        // inode like any named file; fall back to the descriptor-table
-        // scan (same heuristics as unit 5) when the unit is nameless or
-        // not connected.
-        std::string inq_name;
-        if (_ifort_inquire_name(unit, inq_name) && !inq_name.empty()) {
-            // Preconnected console names (mirror of the gfortran guard
-            // above): a unit still wired to the console must keep its
-            // default stream — never adopt a file that merely shares the
-            // name "stdout" etc.  Not cached, so a later Fortran
-            // OPEN(6, FILE=...) is still seen.
-            // Preconnected console names (mirror of the gfortran guard
-            // above): a unit still wired to the console must keep its
-            // default stream — never adopt a file that merely shares the
-            // preconnected stream's name.  Not cached, so a later Fortran
-            // OPEN(6, FILE=...) is still seen.
-            if (const char* pc = preconnected_name(unit))
-                if (inq_name == pc) return;
-            FILE* fp = _adopt_fortran_fd(inq_name);
-            if (fp) {
-                f2c_flush_fortran_unit(unit);
-                long _pos = ftell(fp);
-                // FORM= comes from the same for_inquire bridge (keyword
-                // descriptor 0x0F0438); a failed query keeps the default
-                // "FORMATTED" UnitInfo (pre-fix behavior).
-                _ifort_inquire_form(unit, form);
-                _record_adopted_unit(unit, fp, inq_name,
-                                     _pos >= 0 ? _pos : 0, true, form);
-                return;
-            }
-        }
-        // Preconnected console units (0/5/6) keep their default wiring when
-        // the runtime reports no redirect — never guess them from the fd
-        // table: an unrelated Fortran file left open by the program would
-        // become the "one external candidate" and swallow WRITE(6) output
-        // (gap_unf_scratch_rewind_cpp_read_2: after the SCRATCH unit is
-        // adopted, sidefile.bin was the only remaining fd and got adopted
-        // as unit 6).  Mirrors the gfortran nm.empty() guard above; also
-        // NOT cached, so a later Fortran OPEN(6, FILE=...) is still seen.
-        if (is_preconnected(unit)) return;
-        int cand_fd = _scan_fortran_runtime_fd(unit);
-        if (cand_fd >= 0) {
-            FILE* fp = _adopt_fortran_fd_fd(cand_fd);
-            if (fp) {
-                f2c_flush_fortran_unit(unit);
-                long _pos = ftell(fp);
-                // Carry the form queried above (gfortran INQUIRE answers
-                // FORM= for nameless SCRATCH connections too): the fd-scan
-                // adoption is the SCRATCH path, and UnitInfo.form is the
-                // authority f2c::write/read auto-detection + INQUIRE(FORM=)
-                // read — dropping it here defaults a SCRATCH UNFORMATTED
-                // connection to "FORMATTED" (gap_unf_fortran_open_scratch_
-                // variant: converted INQUIRE(FORM=) must answer
-                // "UNFORMATTED" on an adopted SCRATCH unit).
-                _record_adopted_unit(unit, fp, _fd_path(cand_fd),
-                                     _pos >= 0 ? _pos : 0, false, form);
-            }
-        }
-        // The scan ran (possibly ambiguous): settle so the 1024-fd sweep is
-        // not repeated on every get_fp() call.
-        _sync_attempted_units.insert(unit);
-#endif
-    }
+    void _sync_fortran_unit(int unit);
 
     // Record an adopted Fortran-runtime connection in the unit registry
     // (shared by the gfortran and ifort adoption paths).  settle=true
@@ -2130,18 +1451,7 @@ public:
     // repeated on every get_fp() call.
     void _record_adopted_unit(int unit, FILE* fp, const std::string& name,
                               int64_t read_off, bool settle,
-                              const std::string& form = "FORMATTED") {
-        std::lock_guard<std::recursive_mutex> _lk(mu_);
-        _mru_clear();
-        UnitInfo u;
-        u.fp = fp; u.filename = name;
-        u.set_access("SEQUENTIAL"); u.set_form(form); u.status = "OLD";
-        u.is_open = true;
-        u.is_adopted = true;
-        u.read_offset = read_off;
-        units_[unit] = std::move(u);
-        if (settle) _sync_attempted_units.insert(unit);
-    }
+                              const std::string& form = "FORMATTED");
 
     // Realign a shared (dup'd) stream's kernel file offset with the Fortran
     // runtime's LOGICAL position state.  INQUIRE(POSITION=) answers the
@@ -2184,21 +1494,7 @@ public:
     // SCRATCH fd by INQUIRE(FILE=) (its pathname is a deleted temp, no
     // connected unit claims it), so the nameless connection stays the
     // one remaining candidate and is adopted.
-    int _scan_fortran_runtime_fd(int target_unit = -1) {
-        std::lock_guard<std::recursive_mutex> _lk(mu_);
-        int candidate = -1;
-        for (int fd = 3; fd < 1024; ++fd) {
-            struct stat fst;
-            if (fstat(fd, &fst) != 0) continue;
-            if (!S_ISREG(fst.st_mode)) continue;
-            if (_fd_owned_by_us(fd)) continue;  // C++ UnitManager's own file
-            if (target_unit >= 0 && _fd_is_other_named_unit(fd, target_unit))
-                continue;  // gfortran: another connected unit owns this file
-            if (candidate != -1) return -1;  // ambiguous → keep unit unknown
-            candidate = fd;
-        }
-        return candidate;
-    }
+    int _scan_fortran_runtime_fd(int target_unit = -1);
 
     // gfortran-only: is `fd`'s file claimed by a connected unit OTHER
     // than `target_unit`?  Asks the runtime itself (INQUIRE(FILE=...,
@@ -2670,15 +1966,7 @@ public:
 private:
     // One-time construction of the singleton instance() publishes.  Still a
     // function-local static (thread-safe init) but reached at most once.
-    static UnitManager& _create() {
-        // Heap-allocated on purpose: never destroyed at exit.  The
-        // process-exit flush (_f2c_flush_unf_bufs_at_exit) runs after the
-        // main-program static teardown would have destroyed a stack/Meyers
-        // singleton, so the manager must outlive every exit hook.
-        static UnitManager* mgr = new UnitManager();
-        _singleton = mgr;
-        return *mgr;
-    }
+    static UnitManager& _create();
 
     UnitManager() { init_defaults(); }
 
@@ -2937,6 +2225,762 @@ private:
     // settled by the first scan.
     bool _unit5_sync_attempted = false;
 };
+
+#if !defined(F2C_RT_EXTERN_DECL)
+F2C_RT_INLINE void UnitManager::init_defaults() {
+    std::lock_guard<std::recursive_mutex> _lk(mu_);
+    // Unit 5 = stdin (Fortran default).  Aggregate-init then derive the
+    // connection flags via the setters (the flags are the per-statement
+    // fast path; the strings answer INQUIRE).
+    UnitInfo u5;
+    u5.fp = stdin; u5.filename = "stdin";
+    u5.set_access("SEQUENTIAL"); u5.set_form("FORMATTED"); u5.status = "OLD";
+    u5.is_open = true;
+    units_[5] = std::move(u5);
+    // Unit 6 = stdout (Fortran default)
+    UnitInfo u6;
+    u6.fp = stdout; u6.filename = "stdout";
+    u6.set_access("SEQUENTIAL"); u6.set_form("FORMATTED"); u6.status = "OLD";
+    u6.is_open = true;
+    units_[6] = std::move(u6);
+    // Unit 0 = stderr (common extension)
+    UnitInfo u0;
+    u0.fp = stderr; u0.filename = "stderr";
+    u0.set_access("SEQUENTIAL"); u0.set_form("FORMATTED"); u0.status = "OLD";
+    u0.is_open = true;
+    units_[0] = std::move(u0);
+}
+
+F2C_RT_INLINE void UnitManager::sync_position_from_fortran(int unit) {
+    std::lock_guard<std::recursive_mutex> _lk(mu_);
+    auto it = units_.find(unit);
+    if (it == units_.end() || !it->second.is_open) return;
+    if (!it->second.registered_with_fortran) return;  // adopted / pure-C++
+    FILE* fp = it->second.fp;
+    if (!fp) return;
+    int64_t pos = -1;
+    if (_gfortran_ftell_i8_sub) {
+        _gfortran_ftell_i8_sub(&unit, &pos);
+    } else if (flushqq_) {
+        flushqq_(&unit);
+        int fd = it->second.fortran_runtime_fd;
+        // The cached fd is the runtime's second connection on this
+        // file.  It can go stale without the C++ side knowing: a
+        // native Fortran CLOSE/REOPEN of the same unit tears down and
+        // recreates that connection through for_close/for_open
+        // (internal ifort ABI, invisible here), so the cached number
+        // may be closed or reused by an unrelated file.  lseek on a
+        // stale fd pulls an arbitrary offset into the C++ stream,
+        // mispositioning the next converted READ/WRITE — validate the
+        // cache still names this file and rescan on mismatch.
+        if (fd < 0 || !_fd_names_file(fd, it->second.filename)) {
+            // Scan /proc/self/fd once and cache: the runtime's second
+            // connection lives until CLOSE/reopen, so a per-call scan
+            // would cost ~1024 fstat()s on every converted I/O.
+            fd = _find_runtime_fd(it->second.filename);
+            it->second.fortran_runtime_fd = fd;
+        }
+        if (fd >= 0) {
+            off_t off = lseek(fd, 0, SEEK_CUR);
+            if (off >= 0) {
+                // ifort FLUSH semantics: flushqq_ leaves the descriptor
+                // at the trailing NEWLINE of the record just consumed,
+                // not at the start of the next record (gfortran's FTELL
+                // bridge answers the record boundary).  A converted
+                // READ starting at that newline would consume an empty
+                // record, so step past a newline sitting at the offset
+                // to reach the next record start.  Unformatted records
+                // carry size markers (never a newline) and an EOF
+                // position reads no byte, so both are unaffected.
+                char probe = 0;
+                if (pread(fd, &probe, 1, off) == 1 && probe == '\n') off++;
+                pos = off;
+            }
+        }
+    }
+    if (pos >= 0) {
+        // Optimistic state: the runtime's position has drifted from
+        // the position the C++ pushes were published at — a native
+        // Fortran statement moved the file, so land one reopen (size
+        // cache refresh) and switch to the conservative path.  When
+        // pos == last_published_pos the runtime never touched the
+        // file and the optimization stays (benchmark: write chains
+        // stay on the FSEEK bridge).
+        auto& _pi = it->second;
+        if (!_pi.fortran_touched && _pi.last_published_pos >= 0
+                && pos != _pi.last_published_pos)
+            _land_optimistic_sync(unit);
+        // Mixed build: a native Fortran WRITE/READ since the last
+        // converted statement may have moved the runtime's logical
+        // position PAST the C++ record buffer's logical end (the
+        // position its records are anchored at).  The buffered records
+        // are invisible to the Fortran runtime — if they are later
+        // flushed at the STALE anchor after the Fortran side appended
+        // its own records at the higher position, they overwrite the
+        // Fortran records (gap_unf_cpp_write_clobbers_fortran: the C++
+        // STIME+RBE2 buffer flush at offset 0 clobbered the
+        // native-Fortran RBE3 records).  Land the buffer at its real
+        // anchor first, so this reposition starts a FRESH buffer at
+        // the pulled position.  The comparison (pos == buffer_end)
+        // keeps a pure-C++ sequential write chain on the accumulate
+        // path (the write finalize published buffer_end to the
+        // runtime, so the pull finds pos == buffer_end and nothing is
+        // flushed — no per-record syscall).
+        // The buffered records must land at their real anchor BEFORE
+        // the reposition, otherwise a later flush would overwrite the
+        // Fortran records the runtime just appended at `pos`.  Compare
+        // pos to the buffer's logical end and only flush on divergence —
+        // this keeps a pure-C++ sequential write chain on the accumulate
+        // path (the write finalize published buffer_end to the runtime,
+        // so the pull finds pos == buffer_end and nothing is flushed —
+        // no per-record syscall).  The anchor (_unf_buf_file_pos) is
+        // always set by _unformatted_begin_record before the buffer is
+        // first populated, so _buf_end < 0 with a non-empty buffer is a
+        // defensive unreachable state; the conservative choice there is
+        // still to leave the buffer in place (a forced flush at the
+        // pulled FILE* position was tried and regressed
+        // gap_unf_cpp_write_clobbers_fortran on the read phase).
+        auto& _i = it->second;
+        if (!_i.unf_buf.empty() && !_i.unf_record_active) {
+            long _buf_end = _i.unf_buf_end();
+            if (_buf_end >= 0 && pos != _buf_end)
+                flush_unf_buf(unit);
+        }
+        // Only reposition the C++ stream when the pulled position
+        // differs from where it was last published.  In a pure-C++
+        // write chain (no native Fortran I/O intervening) the runtime's
+        // logical position equals last_published_pos on every pull, and
+        // the C++ FILE* already sits there after the previous
+        // finalize — the fseeko is a no-op that costs one lseek per
+        // I/O statement (strace: 16M lseek on a MYSTRAN deck).
+        if (pos != it->second.last_published_pos)
+            fseeko(fp, (off_t)pos, SEEK_SET);
+    }
+}
+
+F2C_RT_INLINE bool UnitManager::open_unit(int unit, const char* filename,
+                                          const char* access,
+                                          const char* form,
+                                          const char* status,
+                                          const char* action,
+                                          const char* blank,
+                                          const char* position,
+                                          int64_t recl,
+                                          const char* delim,
+                                          const char* pad,
+                                          const char* sign,
+                                          const char* decimal) {
+    // F2018 12.5.6: a unit number must be non-negative unless it was
+    // assigned by NEWUNIT=.  A negative unit therefore can never name a
+    // unit here — NEWUNIT has already replaced it with a free positive
+    // one (``open_builder::newunit``) — so it is an error condition, not
+    // a connection: refuse it instead of creating ``fort.-1``.  gfortran
+    // reports IOSTAT 5002 for it, which ``open_builder::exec`` derives
+    // from this false (gap_dg_pr119502).
+    std::lock_guard<std::recursive_mutex> _lk(mu_);
+    if (unit < 0) return false;
+    const bool _is_scratch = status && strcasecmp(status, "SCRATCH") == 0;
+    if (units_.count(unit) && units_[unit].is_open) {
+        if (!_is_scratch && (!filename || !*filename || units_[unit].filename == filename)) {
+            UnitInfo& existing = units_[unit];
+            if (blank) existing.blank = blank;
+            if (delim) existing.delim = delim;
+            if (pad) existing.pad = pad;
+            if (sign) existing.sign = sign;
+            if (decimal) existing.decimal = decimal;
+            if (position) {
+                existing.position = position;
+                if (strcasecmp(position, "REWIND") == 0) {
+                    rewind_unit(unit);
+                } else if (strcasecmp(position, "APPEND") == 0 && existing.fp) {
+                    flush_unf_buf(unit);
+                    clearerr(existing.fp);
+                    fseek(existing.fp, 0, SEEK_END);
+                    existing.eof_read_pending = false;
+                    existing.bof_after_rewind = false;
+                }
+            }
+            return true;
+        }
+        close_unit(unit);
+    }
+
+    // A user-specified UNIT= is never negative (F2018 12.5.6: only a
+    // NEWUNIT=-assigned unit may be).  Rejecting it here — before the
+    // default file name and the fopen — keeps OPEN from creating a file
+    // for a unit the program could not then address (measured:
+    // ``open(-10, FILE=...)`` succeeded and created the file).
+    if (unit < 0) return false;
+
+    UnitInfo info;
+    // Fortran default filename when none specified: fort.<unit>.
+    //
+    // A SCRATCH connection is the exception, and it is decided by
+    // STATUS= — the specifier that DEFINES scratch-ness — not by whether
+    // a name happens to have been filled in yet.  F2018 12.5.6 forbids
+    // FILE= together with STATUS='SCRATCH', so such a connection has no
+    // name at all; the branch below gives it a private temporary file.
+    //
+    // Handing it the default ``fort.<unit>`` instead made every
+    // concurrent process in one working directory share a single file:
+    // measured with gap_dg_pr17286 (``open(unit=10,status='SCRATCH')``)
+    // run 64-way in one CWD, 9-12 of 192 runs took another process's
+    // bytes and tripped the test's own assertion (STOP 1).  gfortran
+    // answers the same program with a private ``/tmp/gfortrantmp*``
+    // opened O_EXCL and unlinked at once (traced), never ``fort.10``.
+    if (_is_scratch) {
+        // The name is chosen HERE, before the mode selection below, and not
+        // inside its STATUS branch.  F2018 12.5.6.10: with STATUS='SCRATCH'
+        // the FILE= specifier shall not appear, so the processor picks the
+        // name — and that is independent of ACTION=, which is what the mode
+        // chain switches on.  Naming it inside the STATUS branch left
+        // ``filename`` null whenever ACTION= was present (the ACTION branch
+        // was taken first), so fopen(nullptr) failed and every
+        // ``open(unit, status='scratch', action='readwrite')`` reported
+        // iostat 5001 while gfortran connects it.
+        static int _scratch_counter = 0;
+        _scratch_counter++;
+        info.filename = std::string("/tmp/f2c_scratch_")
+                      + std::to_string(getpid()) + "_"
+                      + std::to_string(_scratch_counter);
+        filename = info.filename.c_str();
+    } else if (!filename || !*filename) {
+        info.filename = std::string("fort.") + std::to_string(unit);
+        filename = info.filename.c_str();
+    } else {
+        info.filename = filename;
+    }
+    info.set_access(access);
+    info.set_form(form);
+    info.status = status;
+    if (blank) info.blank = blank;
+    if (position) info.position = position;
+    // UNFORMATTED connections: normalize RECL to bytes so all seek /
+    // record-padding math below is byte-based.  The ORIGINAL user
+    // value is what gets registered with the Fortran runtime (each
+    // runtime applies its own RECL unit); FORMATTED RECL is always
+    // in characters and is stored as-is.
+    info.recl = recl * (strcasecmp(form, "UNFORMATTED") == 0
+                            ? f2c_unformatted_recl_unit() : 1);
+    if (action) info.action = action;
+    if (delim) info.delim = delim;
+    if (pad) info.pad = pad;
+    if (sign) info.sign = sign;
+    if (decimal) info.decimal = decimal;
+
+    // Determine fopen mode based on action first, then fallback to status
+    const char* mode = "w";
+    std::string action_lower;
+    if (action) {
+        action_lower = action;
+        for (auto& c : action_lower) c = (c >= 'a' && c <= 'z') ? c - 32 : c;
+    }
+    // If action is explicitly set, use it to determine mode
+    if (action_lower == "READ") {
+        // Try "r" first, fall back to opening
+        FILE* test_fp = fopen(filename, "r");
+        if (test_fp) { fclose(test_fp); mode = "r"; }
+        else { mode = "r"; }  // Will fail, which is correct for error reporting
+    } else if (action_lower == "WRITE") {
+        mode = "w";
+    } else if (action_lower == "READWRITE") {
+        // r+ requires file to exist; try w+ if file does not exist
+        if (filename) {
+            FILE* test_fp = fopen(filename, "r");
+            if (test_fp) { fclose(test_fp); mode = "r+"; }
+            else { mode = "w+"; }
+        } else {
+            mode = "w+";
+        }
+    } else if (strcasecmp(status, "OLD") == 0) {
+        // OLD: file must exist. fopen will fail for non-existent files.
+        // For ACCESS='STREAM' with FORM='UNFORMATTED', use "rb"
+        if (strcasecmp(access, "STREAM") == 0) mode = "rb";
+        else mode = "r+";
+    } else if (strcasecmp(status, "REPLACE") == 0) {
+        // REPLACE: create new or replace existing
+        if (strcasecmp(access, "STREAM") == 0) mode = "w+b";
+        else mode = "w+";
+    } else if (strcasecmp(status, "NEW") == 0) {
+        // NEW: file must NOT exist. Check with fopen() first.
+        if (filename) {
+            FILE* _test = fopen(filename, "r");
+            bool _exists = (_test != nullptr);
+            if (_test) fclose(_test);
+            if (_exists) {
+                info.is_open = false;
+                _mru_clear();
+                units_[unit] = info;
+                return false;
+            }
+        }
+        mode = "w+";
+    } else if (strcasecmp(status, "SCRATCH") == 0) {
+        // The temporary name is assigned above, beside the fort.<unit>
+        // default — NOT here.  This branch only decides the mode, and it is
+        // reachable only when ACTION= is absent (the ACTION branches are
+        // taken first), so naming the file here made every
+        // ACTION='READ'/'WRITE'/'READWRITE' scratch connection fail.
+        info.status = "SCRATCH";
+        mode = "w+";
+    } else if (strcasecmp(status, "REPLACE") == 0) {
+        mode = "w+";
+    } else if (strcasecmp(status, "UNKNOWN") == 0 || strcasecmp(status, "") == 0 || status == nullptr) {
+        // For ACCESS='STREAM', use binary mode
+        if (strcasecmp(access, "STREAM") == 0) {
+            FILE* test_fp2 = fopen(filename, "r");
+            if (test_fp2) { fclose(test_fp2); mode = "r+b"; }
+            else { mode = "w+b"; }
+        } else {
+            FILE* test_fp2 = fopen(filename, "r");
+            if (test_fp2) { fclose(test_fp2); mode = "r+"; }
+            else { mode = "w+"; }
+        }
+    }
+
+    if (strcmp(form, "UNFORMATTED") == 0) {
+        // Append 'b' for binary if not already present
+        std::string fmode = mode;
+        if (fmode.find('b') == std::string::npos)
+            fmode += "b";
+        info.fp = fopen(filename, fmode.c_str());
+    } else {
+        info.fp = fopen(filename, mode);
+    }
+
+    if (!info.fp) {
+        return false;  // OPEN failed
+    }
+    clearerr(info.fp);
+
+    // Handle POSITION
+    if (position) {
+        if (strcasecmp(position, "APPEND") == 0) {
+            fseek(info.fp, 0, SEEK_END);
+        } else if (strcasecmp(position, "REWIND") == 0) {
+            rewind(info.fp);
+        }
+    }
+
+    info.is_open = true;
+    _mru_clear();
+    units_[unit] = info;
+
+    // Mixed build: register the connection with the Fortran runtime so
+    // later Fortran I/O statements on this unit succeed.  Only after
+    // the C++ side owns its FILE*; registration failures are not
+    // fatal (the C++ side still works standalone).  Pass the ORIGINAL
+    // RECL (not the byte-normalized info.recl): each Fortran runtime
+    // converts RECL with its own unit.
+    register_with_fortran_runtime(unit, info.filename.c_str(),
+                                  info.access.c_str(), info.form.c_str(),
+                                  info.status.c_str(), recl);
+    // The Fortran runtime now owns a connection for this unit, so a
+    // later Fortran I/O statement may touch the file at any moment
+    // through it.  Flag the connection so unformatted writes stay
+    // per-record-visible instead of buffering (flush_unf_buf has no
+    // hook into the Fortran runtime's I/O).  Pure-C++ programs link
+    // no runtime → no registration; SCRATCH files are never registered.
+    // A fully-converted executable (PROGRAM converted → no F2C_MIXED_
+    // BUILD) has no native-Fortran I/O that could touch a C++-opened
+    // unit, so the dual-connection registration (and its per-statement
+    // FTELL pull) is dead weight — skip it.
+#if defined(F2C_MIXED_BUILD)
+    if ((_gfortran_st_open || for_open) &&
+        strcasecmp(info.status.c_str(), "SCRATCH") != 0)
+        units_[unit].registered_with_fortran = true;
+#else
+    units_[unit].registered_with_fortran = false;
+#endif
+    return true;
+}
+
+F2C_RT_INLINE FILE* UnitManager::get_fp(int unit) {
+    std::lock_guard<std::recursive_mutex> _lk(mu_);
+    UnitInfo* _inf = _find_info_ptr(unit);
+    if (_inf && _inf->is_open) {
+        // Special handling: Fortran may have redirected standard units
+        // via OPEN(UNIT=N, FILE=...). Check periodically.  A preconnected
+        // unit whose current connection is still the preconnected stream
+        // (not yet redirected) is re-synced with the Fortran runtime so
+        // a later OPEN(UNIT=N, FILE=...) is observed.
+        if (is_preconnected(unit, _inf->fp)) {
+            // The input preconnected stream (stdin) carries Fortran
+            // read-ahead state that needs its own sync path; other
+            // preconnected units use the generic sync.
+            if (_inf->fp == stdin)
+                _sync_fortran_stdin();
+            else
+                _sync_fortran_unit(unit);
+            // Re-check after sync
+            _inf = _find_info_ptr(unit);
+            if (_inf && _inf->is_open)
+                return _inf->fp;
+        }
+        return _inf->fp;
+    }
+    // Unit unknown to the C++ UnitManager: it may have been opened by
+    // the Fortran runtime (mixed build — Fortran main OPENs a unit,
+    // converted C++ code WRITE/READs it).  Adopt the real connection
+    // lazily, mirroring the unit 5/6 sync above, so a converted
+    // f2c::write(7, ...) reaches the same file the Fortran side owns.
+    // Returns nullptr when the unit is genuinely not connected.
+    _sync_fortran_unit(unit);
+    _inf = _find_info_ptr(unit);
+    if (_inf && _inf->is_open)
+        return _inf->fp;
+    return nullptr;
+}
+
+F2C_RT_INLINE void UnitManager::_sync_fortran_stdin() {
+    std::lock_guard<std::recursive_mutex> _lk(mu_);
+    std::string nm;
+    if (_gfortran_st_inquire) {  // gfortran-only: resolve the filename
+        char name_buf[512];
+        memset(name_buf, ' ', sizeof(name_buf));
+        int32_t opened = 0;
+        F2cGfcStParameterInquire iq;
+        memset(&iq, 0, sizeof(iq));
+        iq.common.flags = F2C_IOPARM_INQUIRE_HAS_OPENED | F2C_IOPARM_INQUIRE_HAS_NAME;
+        iq.common.unit = 5;
+        iq.opened = &opened;
+        iq.name = name_buf;
+        iq.name_len = sizeof(name_buf);
+        _gfortran_st_inquire(&iq);
+        if (!opened) return;
+        // Trim Fortran blank padding.
+        size_t len = iq.name_len;
+        while (len > 0 && name_buf[len - 1] == ' ') --len;
+        nm.assign(name_buf, len);
+        // Preconnected unit 5 still points at stdin (INQUIRE reports
+        // empty name under gfortran, or the preconnected stream's own
+        // name) → nothing to adopt.
+        if (nm.empty()) return;
+        if (const char* pc = preconnected_name(5)) {
+            if (nm == pc) return;
+        }
+    }
+#ifndef _WIN32
+    if (!nm.empty()) {
+        // Share the Fortran runtime's own fd for this file (located by
+        // inode — gfortran opens it on the lowest free fd, not fd 5).
+        FILE* fp = _adopt_fortran_fd(nm);
+        if (fp) {
+            _mru_clear();
+            UnitInfo u5;
+            u5.fp = fp; u5.filename = nm;
+            u5.set_access("SEQUENTIAL"); u5.set_form("FORMATTED"); u5.status = "OLD";
+            u5.is_open = true;
+            units_[5] = std::move(u5);
+            return;
+        }
+    } else if (_ifort_runtime_present()) {
+        // ifort: no INQUIRE bridge (libifcore has no public unit→file
+        // query).  Locate the file the Fortran runtime opened as unit 5
+        // by scanning the descriptor table for the one regular external
+        // file the C++ UnitManager does not already own.  Fortran
+        // preconnects unit 5 to stdin; once the Fortran main has done
+        // OPEN(5, FILE=...) the redirected file is the only external
+        // input at the moment a converted subroutine first reads it
+        // (the mixed-build gap test: data.txt).  When the fd table is
+        // ambiguous (several candidate files) keep stdin rather than
+        // guess — a later Fortran READ(5) still owns the real stream.
+        // Guarded by the ifort-runtime marker so a pure-C++ program
+        // (no Fortran runtime linked) never adopts an unrelated file.
+        // The scan runs once: the Fortran main opens unit 5 before any
+        // converted subroutine reads it, so the fd table is settled by
+        // the first READ(5).
+        if (_unit5_sync_attempted) return;
+        _unit5_sync_attempted = true;
+        int cand_fd = _scan_fortran_runtime_fd(5);
+        if (cand_fd >= 0) {
+            FILE* fp = _adopt_fortran_fd_fd(cand_fd);
+            if (fp) {
+                _mru_clear();
+                UnitInfo u5i;
+                u5i.fp = fp; u5i.filename = _fd_path(cand_fd);
+                u5i.set_access("SEQUENTIAL"); u5i.set_form("FORMATTED"); u5i.status = "OLD";
+                u5i.is_open = true;
+                units_[5] = std::move(u5i);
+                return;
+            }
+        }
+    }
+#endif
+    // Fallback (no shared fd found): verify the file is openable before
+    // adopting it — open_unit() closes the current connection first, so
+    // a failed fopen would leave unit 5 disconnected.  Keep stdin as
+    // the fallback.  Reopening yields an independent offset, which is
+    // only correct when the Fortran side never reads unit 5 again.
+    if (nm.empty()) return;
+    FILE* test_fp = fopen(nm.c_str(), "r");
+    if (!test_fp) return;
+    fclose(test_fp);
+    open_unit(5, nm.c_str(), "SEQUENTIAL", "FORMATTED", "UNKNOWN");
+}
+
+F2C_RT_INLINE void UnitManager::_sync_fortran_unit(int unit) {
+    std::lock_guard<std::recursive_mutex> _lk(mu_);
+    if (_sync_attempted_units.count(unit)) return;  // adopted / scan settled
+    std::string nm;
+    std::string position;  // current position state (REWIND/APPEND/ASIS)
+    // Connection FORM= (FORMATTED/UNFORMATTED).  Default "FORMATTED":
+    // the ifort path has no form query before the fd-table scan, and
+    // the gfortran INQUIRE below overwrites this with the REAL answer
+    // for every connected unit (including nameless SCRATCH — verified
+    // gfortran answers "UNFORMATTED" for a SCRATCH UNFORMATTED unit).
+    std::string form = "FORMATTED";
+    if (_gfortran_st_inquire) {
+        char name_buf[512];
+        memset(name_buf, ' ', sizeof(name_buf));
+        int32_t opened = 0;
+        F2cGfcStParameterInquire iq;
+        memset(&iq, 0, sizeof(iq));
+        iq.common.flags = F2C_IOPARM_INQUIRE_HAS_OPENED
+                        | F2C_IOPARM_INQUIRE_HAS_NAME
+                        | F2C_IOPARM_INQUIRE_HAS_POSITION
+                        | F2C_IOPARM_INQUIRE_HAS_FORM;
+        iq.common.unit = unit;
+        iq.opened = &opened;
+        iq.name = name_buf;
+        iq.name_len = sizeof(name_buf);
+        char pos_buf[64];
+        memset(pos_buf, ' ', sizeof(pos_buf));
+        iq.position = pos_buf;
+        iq.position_len = sizeof(pos_buf);
+        char form_buf[32];
+        memset(form_buf, ' ', sizeof(form_buf));
+        iq.form = form_buf;
+        iq.form_len = sizeof(form_buf);
+        _gfortran_st_inquire(&iq);
+        // Not connected → keep retrying: a later Fortran OPEN may
+        // connect the unit before the next converted I/O statement.
+        if (!opened) return;
+        size_t len = iq.name_len;
+        while (len > 0 && name_buf[len - 1] == ' ') --len;
+        nm.assign(name_buf, len);
+        len = iq.position_len;
+        while (len > 0 && pos_buf[len - 1] == ' ') --len;
+        position.assign(pos_buf, len);
+        // Real FORM= of the connection: the authoritative answer for
+        // `f2c::write(u)` / `f2c::read(u)` auto-detection and for
+        // unformatted record-walking on BACKSPACE (rewind_target).
+        // INQUIRE always answers for a connected unit, so the
+        // fallback never kicks in on this path.
+        len = iq.form_len;
+        while (len > 0 && form_buf[len - 1] == ' ') --len;
+        form.assign(form_buf, len);
+        // Guard against an unexpected runtime answer: only the two
+        // legal values are meaningful, anything else keeps the
+        // pre-fix default.
+        if (form != "FORMATTED" && form != "UNFORMATTED") form = "FORMATTED";
+        // Preconnected standard units point at the console → nothing to
+        // adopt (stdin/stdout/stderr are already wired in init_defaults).
+        // Do NOT cache: the Fortran side may redirect the unit later
+        // (e.g. OPEN(6, FILE=...)), so re-check on the next access.
+        // A SCRATCH unit has NO INQUIRE name (gfortran leaves name_buf
+        // blank) yet IS a real file connection — do NOT return here;
+        // fall through to the fd-table scan (conservative: adopts only
+        // when exactly one external regular file is owned by the Fortran
+        // runtime).  gap_unf_scratch_rewind_cpp_read: Fortran opens a
+        // SCRATCH unformatted unit, writes + REWINDs; the converted C++
+        // READ must adopt it by fd, not by name.
+        // Preconnected standard units point at the console → nothing to
+        // adopt (the preconnected streams are already wired in
+        // init_defaults).  gfortran leaves INQUIRE name blank for a
+        // preconnected unit, so an empty name on a preconnected unit
+        // also means "still the console".  Do NOT cache: the Fortran
+        // side may redirect the unit later (e.g. OPEN(6, FILE=...)),
+        // so re-check on the next access.
+        // A SCRATCH unit has NO INQUIRE name (gfortran leaves name_buf
+        // blank) yet IS a real file connection — do NOT return here;
+        // fall through to the fd-table scan (conservative: adopts only
+        // when exactly one external regular file is owned by the Fortran
+        // runtime).  gap_unf_scratch_rewind_cpp_read: Fortran opens a
+        // SCRATCH unformatted unit, writes + REWINDs; the converted C++
+        // READ must adopt it by fd, not by name.
+        if (is_preconnected(unit)) {
+            if (!nm.empty()) {
+                // Named and the name matches the preconnected stream's
+                // own name → still the console.  A non-empty name that
+                // differs means redirection → fall through to adopt.
+                if (const char* pc = preconnected_name(unit))
+                    if (nm == pc) return;
+            } else {
+                // Empty name on a preconnected unit = console (gfortran).
+                return;
+            }
+        }
+    } else if (!_ifort_runtime_present()) {
+        return;  // pure-C++ program: no Fortran runtime to sync with
+    }
+#ifndef _WIN32
+    if (!nm.empty()) {
+        FILE* fp = _adopt_fortran_fd(nm);
+        if (!fp) {
+            // Path → inode match failed: the INQUIRE name is only the
+            // CURRENT pathname, and after OPEN the file may have been
+            // unlinked/replaced while the Fortran runtime's fd still
+            // points at the OPEN-time file (the runtimes' REPLACE
+            // creates a fresh inode, leaving the old one alive under
+            // the open fd).  Fall back to the same conservative
+            // fd-table scan used for ifort: the one external regular
+            // file owned by the runtime right now is this unit's
+            // connection (ambiguous → keep the unit unknown).
+            int cand_fd = _scan_fortran_runtime_fd(unit);
+            if (cand_fd >= 0)
+                fp = _adopt_fortran_fd_fd(cand_fd);
+        }
+        if (fp) {
+            // Write direction: INQUIRE(POSITION=) answers the current
+            // position STATE for formatted files ('REWIND' after a
+            // REWIND statement, 'APPEND' at EOF), which a converted
+            // C++ WRITE must honor — the Fortran runtime's buffered
+            // write data is flushed by the write_builder before get_fp,
+            // leaving the kernel offset at the flushed position, so the
+            // REWIND/APPEND fixup below realigns it (gap_fortran_open_
+            // cpp_write: Fortran REWIND, converted C++ WRITE must
+            // overwrite from the file start).
+            _restore_fortran_position(fp, position);
+            // Read direction: the gfortran runtime prefetches whole
+            // blocks on unformatted reads, so the shared descriptor's
+            // KERNEL offset is a prefetch position, not the record
+            // position, and INQUIRE(POSITION=) is UNSPECIFIED for
+            // unformatted connections.  FTELL answers the runtime's
+            // LOGICAL position (its stell() reports the pending
+            // unix_stream.logical_offset).  Seed the tracked pread
+            // offset there so converted reads continue from where the
+            // Fortran side actually is — gap_unf_read_after_fortran_
+            // rewind: Fortran READs the STIME record (logical position
+            // 12), converted C++ must read the next data record.
+            f2c_flush_fortran_unit(unit);
+            int64_t _logical_pos = -1;
+            if (_gfortran_ftell_i8_sub)
+                _gfortran_ftell_i8_sub(&unit, &_logical_pos);
+            long _kpos = ftell(fp);
+            _record_adopted_unit(unit, fp, nm,
+                                 _logical_pos >= 0 ? _logical_pos
+                                                   : (_kpos >= 0 ? _kpos : 0),
+                                 false, form);
+        }
+        // INQUIRE named a real Fortran-owned file: a failed inode
+        // adoption is a process-level anomaly, not a retryable state
+        // (the file would still not match on the next attempt), so
+        // settle permanently rather than re-query on every get_fp().
+        _sync_attempted_units.insert(unit);  // settled (adopted or failed)
+        return;
+    }
+    // Nameless-connection / ifort path: a gfortran SCRATCH (empty
+    // INQUIRE name) falls through to here too; for ifort there is no
+    // gfortran-style INQUIRE bridge, but the INQUIRE statement's own
+    // entry (for_inquire) answers the unit's NAME — even for a SCRATCH
+    // connection (named=.FALSE. yet NAME= gives the real /tmp path,
+    // verified against ifort 2021.4).  Adopt the runtime's fd by
+    // inode like any named file; fall back to the descriptor-table
+    // scan (same heuristics as unit 5) when the unit is nameless or
+    // not connected.
+    std::string inq_name;
+    if (_ifort_inquire_name(unit, inq_name) && !inq_name.empty()) {
+        // Preconnected console names (mirror of the gfortran guard
+        // above): a unit still wired to the console must keep its
+        // default stream — never adopt a file that merely shares the
+        // name "stdout" etc.  Not cached, so a later Fortran
+        // OPEN(6, FILE=...) is still seen.
+        // Preconnected console names (mirror of the gfortran guard
+        // above): a unit still wired to the console must keep its
+        // default stream — never adopt a file that merely shares the
+        // preconnected stream's name.  Not cached, so a later Fortran
+        // OPEN(6, FILE=...) is still seen.
+        if (const char* pc = preconnected_name(unit))
+            if (inq_name == pc) return;
+        FILE* fp = _adopt_fortran_fd(inq_name);
+        if (fp) {
+            f2c_flush_fortran_unit(unit);
+            long _pos = ftell(fp);
+            // FORM= comes from the same for_inquire bridge (keyword
+            // descriptor 0x0F0438); a failed query keeps the default
+            // "FORMATTED" UnitInfo (pre-fix behavior).
+            _ifort_inquire_form(unit, form);
+            _record_adopted_unit(unit, fp, inq_name,
+                                 _pos >= 0 ? _pos : 0, true, form);
+            return;
+        }
+    }
+    // Preconnected console units (0/5/6) keep their default wiring when
+    // the runtime reports no redirect — never guess them from the fd
+    // table: an unrelated Fortran file left open by the program would
+    // become the "one external candidate" and swallow WRITE(6) output
+    // (gap_unf_scratch_rewind_cpp_read_2: after the SCRATCH unit is
+    // adopted, sidefile.bin was the only remaining fd and got adopted
+    // as unit 6).  Mirrors the gfortran nm.empty() guard above; also
+    // NOT cached, so a later Fortran OPEN(6, FILE=...) is still seen.
+    if (is_preconnected(unit)) return;
+    int cand_fd = _scan_fortran_runtime_fd(unit);
+    if (cand_fd >= 0) {
+        FILE* fp = _adopt_fortran_fd_fd(cand_fd);
+        if (fp) {
+            f2c_flush_fortran_unit(unit);
+            long _pos = ftell(fp);
+            // Carry the form queried above (gfortran INQUIRE answers
+            // FORM= for nameless SCRATCH connections too): the fd-scan
+            // adoption is the SCRATCH path, and UnitInfo.form is the
+            // authority f2c::write/read auto-detection + INQUIRE(FORM=)
+            // read — dropping it here defaults a SCRATCH UNFORMATTED
+            // connection to "FORMATTED" (gap_unf_fortran_open_scratch_
+            // variant: converted INQUIRE(FORM=) must answer
+            // "UNFORMATTED" on an adopted SCRATCH unit).
+            _record_adopted_unit(unit, fp, _fd_path(cand_fd),
+                                 _pos >= 0 ? _pos : 0, false, form);
+        }
+    }
+    // The scan ran (possibly ambiguous): settle so the 1024-fd sweep is
+    // not repeated on every get_fp() call.
+    _sync_attempted_units.insert(unit);
+#endif
+}
+
+F2C_RT_INLINE void UnitManager::_record_adopted_unit(int unit, FILE* fp, const std::string& name,
+                                                     int64_t read_off, bool settle,
+                                                     const std::string& form) {
+    std::lock_guard<std::recursive_mutex> _lk(mu_);
+    _mru_clear();
+    UnitInfo u;
+    u.fp = fp; u.filename = name;
+    u.set_access("SEQUENTIAL"); u.set_form(form); u.status = "OLD";
+    u.is_open = true;
+    u.is_adopted = true;
+    u.read_offset = read_off;
+    units_[unit] = std::move(u);
+    if (settle) _sync_attempted_units.insert(unit);
+}
+
+F2C_RT_INLINE int UnitManager::_scan_fortran_runtime_fd(int target_unit) {
+    std::lock_guard<std::recursive_mutex> _lk(mu_);
+    int candidate = -1;
+    for (int fd = 3; fd < 1024; ++fd) {
+        struct stat fst;
+        if (fstat(fd, &fst) != 0) continue;
+        if (!S_ISREG(fst.st_mode)) continue;
+        if (_fd_owned_by_us(fd)) continue;  // C++ UnitManager's own file
+        if (target_unit >= 0 && _fd_is_other_named_unit(fd, target_unit))
+            continue;  // gfortran: another connected unit owns this file
+        if (candidate != -1) return -1;  // ambiguous → keep unit unknown
+        candidate = fd;
+    }
+    return candidate;
+}
+
+F2C_RT_INLINE UnitManager& UnitManager::_create() {
+    // Heap-allocated on purpose: never destroyed at exit.  The
+    // process-exit flush (_f2c_flush_unf_bufs_at_exit) runs after the
+    // main-program static teardown would have destroyed a stack/Meyers
+    // singleton, so the manager must outlive every exit hook.
+    static UnitManager* mgr = new UnitManager();
+    _singleton = mgr;
+    return *mgr;
+}
+
+#endif  // !F2C_RT_EXTERN_DECL
 
 // Convenience global accessor
 inline UnitManager& units() { return UnitManager::instance(); }

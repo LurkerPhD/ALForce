@@ -163,6 +163,18 @@ else()
     set(F2C_BLAS_DEFS "F2C_NO_BLAS")
 endif()
 
+set(F2C_IFORT_RUNTIME_LINK "")
+if(FC_COMPILER MATCHES "ifort")
+    find_library(_f2c_ifport NAMES ifport HINTS ${CMAKE_Fortran_IMPLICIT_LINK_DIRECTORIES})
+    find_library(_f2c_ifcore NAMES ifcoremt ifcore HINTS ${CMAKE_Fortran_IMPLICIT_LINK_DIRECTORIES})
+    if(_f2c_ifport AND _f2c_ifcore)
+        get_filename_component(_f2c_ifort_libdir "${_f2c_ifport}" DIRECTORY)
+        set(F2C_IFORT_RUNTIME_LINK
+            "-L${_f2c_ifort_libdir}" "-Wl,-rpath,${_f2c_ifort_libdir}"
+            "-Wl,--as-needed" "${_f2c_ifport}" "${_f2c_ifcore}" "-Wl,--no-as-needed")
+    endif()
+endif()
+
 # The converter's true inputs are the pipeline sources under `src/`.
 # Runtime headers are inputs of the C++ compile edges, which track them through
 # compiler depfiles; they cannot affect emitted C++ and must not dirty every
@@ -206,6 +218,25 @@ if(NOT TARGET all_fortran)
     add_custom_target(all_fortran ALL)
     add_custom_target(all_cpp ALL)
     add_custom_target(all_convert ALL)
+endif()
+
+if(NOT TARGET f2c_runtime_lib)
+    add_library(f2c_runtime_lib STATIC ${HELPERS}/f2c_runtime_impl.cpp)
+    target_include_directories(f2c_runtime_lib PRIVATE ${PROJ}/src/alforce)
+    if(FC_COMPILER MATCHES "ifort")
+        set(_f2c_rt_defs F2C_COMPILER_IFORT F2C_ABI_IFORT)
+    else()
+        set(_f2c_rt_defs F2C_COMPILER_GFORTRAN F2C_ABI_GFORTRAN F2C_FC_GFORTRAN)
+    endif()
+    target_compile_definitions(f2c_runtime_lib PRIVATE ${_f2c_rt_defs} ${F2C_BLAS_DEFS})
+
+    add_library(f2c_stdlib_pch STATIC ${HELPERS}/f2c_pch_stub.cpp)
+    target_compile_definitions(f2c_stdlib_pch PRIVATE ${F2C_BLAS_DEFS} F2C_RUNTIME_EXTERN)
+    target_precompile_headers(f2c_stdlib_pch PRIVATE
+        <cstdint> <cstddef> <cstdio> <cstdlib> <cerrno> <cmath> <limits>
+        <cstring> <cstdarg> <type_traits> <vector> <algorithm> <functional>
+        <string> <complex> <memory> <array> <unordered_map> <unordered_set>
+        <map> <sstream> <iostream> <iomanip> <tuple> <utility> <mutex>)
 endif()
 
 # The transpiler's include path, shared by every conversion site (flow_convert
@@ -492,8 +523,14 @@ function(flow_add_e2e NAME FORT_SRCS CPP_SRCS)
     # generated <name>.h is found without putting gen/ on the -I path — which
     # would let a test called "errno" shadow the system <errno.h>.
     target_include_directories(f2c_${NAME}_cpp PRIVATE ${PROJ}/src/alforce)
-    target_link_libraries(f2c_${NAME}_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
-    target_compile_definitions(f2c_${NAME}_cpp PRIVATE ${F2C_BLAS_DEFS})
+    if(_native)
+        target_link_libraries(f2c_${NAME}_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
+        target_compile_definitions(f2c_${NAME}_cpp PRIVATE ${F2C_BLAS_DEFS})
+    else()
+        target_link_libraries(f2c_${NAME}_cpp PRIVATE f2c_runtime_lib m stdc++ ${F2C_BLAS_LINK_FLAGS} ${F2C_IFORT_RUNTIME_LINK})
+        target_compile_definitions(f2c_${NAME}_cpp PRIVATE ${F2C_BLAS_DEFS} F2C_RUNTIME_EXTERN)
+        target_precompile_headers(f2c_${NAME}_cpp REUSE_FROM f2c_stdlib_pch)
+    endif()
 
     # Optional branch-aware macro matrix.  The transpiler output above is
     # deliberately shared by every row: only the reference and generated C++

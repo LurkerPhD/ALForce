@@ -436,7 +436,7 @@ def main():
         ok, out = run_exe(fort_exe, expect=expected_exit,
                           cwd=_isolated(fort_exe))
         if not ok:
-            print(f"FAIL: Fortran runtime error: {out[:120]}", file=sys.stderr)
+            print(f"FAIL: Fortran runtime error: {out[:600]}", file=sys.stderr)
             sys.exit(1)
         return out
 
@@ -454,7 +454,7 @@ def main():
 
     ok_c, out_c = run_exe(cpp_exe,  expect=expected_exit, cwd=_isolated(cpp_exe))
     if not ok_c:
-        print(f"FAIL: C++ runtime error: {out_c[:120]}", file=sys.stderr)
+        print(f"FAIL: C++ runtime error: {out_c[:600]}", file=sys.stderr)
         sys.exit(1)
 
     matched, diffs = compare_outputs(out_c, out_f)

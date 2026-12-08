@@ -81,9 +81,10 @@
 //     via ``resolve_poly_tag`` so C++ ``SELECT TYPE`` and native dispatch
 //     work on the exact same descriptor.
 //   * ifort: 128-byte descriptor (``0x80``) matching ifort's ``class(t)``
-//     layout (``data`` at ``0x00``, ``elem_len`` at ``0x08``, ``flags`` at
-//     ``0x18``, ``_dyntype`` at ``0x30``, ``_tbplist`` at ``0x38``,
-//     ``_info_list`` at ``0x68``, plus f2c ``type_info`` at ``0x78``).
+//     and ``class(*)`` layout (``data`` at ``0x00``, ``elem_len``/``len`` at
+//     ``0x08``, ``flags`` at ``0x18``, ``_dyntype`` at ``0x30``, ``_tbplist``
+//     at ``0x38``, ``_info_list`` at ``0x68``, plus f2c ``type_info``/``type``
+//     at ``0x78``).
 //
 // This is the SCALAR analogue of ``f2c::fortran_array``: a descriptor view
 // whose whole value is what the native side defines, so it crosses the ABI
@@ -1291,16 +1292,39 @@ struct is_abi_descriptor<class_desc<T>> : std::true_type {};
 
 // ── The unlimited-polymorphic scalar descriptor ────────────────
 //
-// Layout-compatible with gfortran's ``class(*)`` descriptor (data, vptr,
-// len); see the header comment.  It owns nothing implicitly: the same
-// object is also the storage of an ALLOCATABLE or the association of a
-// POINTER, and ``deallocate`` is the operation that releases data — the
-// ``scalar_ptr`` lifetime convention this runtime already uses.
+// Layout-compatible with the target compiler's ``class(*)`` descriptor:
+//   * gfortran: ``{data, type, len, owns}`` (32 bytes, matching
+//     ``class_desc<T>``'s 16-byte ``{data, type_info}`` prefix).
+//   * ifort: 128 bytes matching ``class_desc<T>`` and native ifort
+//     ``class(*)`` (``data`` at ``0x00``, ``len``/``_ifort_elem_len`` at
+//     ``0x08``, ``_ifort_flags`` at ``0x18``, ``_ifort_dyntype`` at ``0x30``,
+//     ``_ifort_tbplist`` at ``0x38``, ``_ifort_info_list`` at ``0x68``,
+//     ``owns`` at ``0x70``, and f2c ``type`` at ``0x78``).
+//
+// It owns nothing implicitly: the same object is also the storage of an
+// ALLOCATABLE or the association of a POINTER, and ``deallocate`` is the
+// operation that releases data — the ``scalar_ptr`` lifetime convention
+// this runtime already uses.
 struct poly {
-    void* data = nullptr;
-    const poly_type* type = nullptr;
-    size_t len = 0;          // CHARACTER length of the dynamic value
-    bool owns = true;        // false for an association (``p => q``)
+    void* data = nullptr;                   // 0x00
+#ifdef F2C_ABI_IFORT
+    size_t len = 0;                         // 0x08: _ifort_elem_len (CHARACTER length / elem size)
+    ptrdiff_t _ifort_reserved10 = 0;        // 0x10
+    ptrdiff_t _ifort_flags = 0;             // 0x18: 0x03 (derived) / 0x1003 (intrinsic)
+    ptrdiff_t _ifort_rank = 0;              // 0x20: 0 (scalar)
+    ptrdiff_t _ifort_type = 0;              // 0x28: 0
+    const void* _ifort_dyntype = nullptr;   // 0x30: _DYNTYPE_PACK*
+    const void* _ifort_tbplist = nullptr;   // 0x38: _TBPLIST_PACK*
+    ptrdiff_t _ifort_reserved40[5] = {};    // 0x40..0x60
+    const void* _ifort_info_list = nullptr; // 0x68: _INFO_LIST_PACK*
+    bool owns = true;                       // 0x70: false for an association (``p => q``)
+    unsigned char _ifort_pad71[7] = {};     // 0x71..0x77
+    const poly_type* type = nullptr;        // 0x78: f2c poly_type* (matches class_desc::type_info)
+#else
+    const poly_type* type = nullptr;        // 0x08: native _vptr or f2c poly_type*
+    size_t len = 0;                         // 0x10: CHARACTER length of the dynamic value
+    bool owns = true;                       // 0x18: false for an association (``p => q``)
+#endif
 
     poly() = default;
     // ``class(*), pointer :: p => NULL()`` — the DISASSOCIATED state, which
@@ -1311,21 +1335,87 @@ struct poly {
     poly(std::nullptr_t) {}
 
     const poly_type* resolved_tag() const {
+#ifdef F2C_ABI_IFORT
+        if (_ifort_dyntype != nullptr) {
+            return poly_lookup_ifort_dyntype(_ifort_dyntype);
+        }
+        return poly_tag_is_ours(type) ? type : nullptr;
+#else
         return resolve_poly_tag(type);
+#endif
+    }
+
+    bool has_foreign_tag() const {
+#ifdef F2C_ABI_IFORT
+        return _ifort_dyntype != nullptr
+            && poly_lookup_ifort_dyntype(_ifort_dyntype) == nullptr;
+#else
+        return type != nullptr && resolve_poly_tag(type) == nullptr;
+#endif
+    }
+
+    size_t char_len() const {
+        const poly_type* tag = resolved_tag();
+        return (tag && tag->category == poly_character) ? len : 0;
+    }
+
+    void clear_tag() {
+#ifdef F2C_ABI_IFORT
+        _ifort_flags = 0;
+        _ifort_dyntype = nullptr;
+        _ifort_tbplist = nullptr;
+        _ifort_info_list = nullptr;
+#endif
+        type = nullptr;
+        len = 0;
+    }
+
+    void set_tag(const poly_type* raw_tag, size_t clen = 0) {
+        const poly_type* tag = resolve_poly_tag(raw_tag);
+        if (tag == nullptr) {
+#ifdef F2C_ABI_IFORT
+            len = clen;
+            _ifort_flags = 0;
+            _ifort_dyntype = nullptr;
+            _ifort_tbplist = nullptr;
+            _ifort_info_list = nullptr;
+            type = nullptr;
+#else
+            type = raw_tag;
+            len = clen;
+#endif
+            return;
+        }
+#ifdef F2C_ABI_IFORT
+        len = (tag->category == poly_character) ? clen : tag->size;
+        _ifort_flags = (data != nullptr)
+            ? (tag->category == poly_derived ? 0x03 : 0x1003)
+            : 0;
+        _ifort_dyntype = tag->ifort_dyntype;
+        _ifort_tbplist = tag->ifort_tbplist;
+        _ifort_info_list = tag->ifort_info_list;
+        type = tag;
+#else
+        type = tag->native_vtab
+            ? static_cast<const poly_type*>(tag->native_vtab)
+            : tag;
+        len = (tag->category == poly_character) ? clen : 0;
+#endif
     }
 
     // The number of storage units this value's ``destroy``/``clone`` take.
     size_t stretch() const {
-        return (type && type->category == poly_character) ? len : 1;
+        const poly_type* tag = resolved_tag();
+        return (tag && tag->category == poly_character) ? len : 1;
     }
 
     void deallocate() {
-        if (data != nullptr && type != nullptr && owns) {
-            type->destroy(data, stretch());
+        const poly_type* tag = resolved_tag();
+        if (data != nullptr && tag != nullptr && owns) {
+            tag->destroy(data, stretch());
         }
         data = nullptr;
-        type = nullptr;
-        len = 0;
+        clear_tag();
     }
 
     // Pointer association (``p => target``): shares the target, deallocates
@@ -1333,8 +1423,7 @@ struct poly {
     // association's dynamic type is (F2018 10.2.2).
     void bind_ptr(void* target, const poly_type* tag, size_t n = 0) {
         data = target;
-        type = resolve_poly_tag(tag);
-        len = n;
+        set_tag(tag, n);
         owns = false;
     }
 
@@ -1342,8 +1431,21 @@ struct poly {
     // tag), copy nothing (F2018 10.2.2).
     void bind_from(const poly& src) {
         data = src.data;
-        type = src.type;
-        len = src.len;
+        const poly_type* rtag = src.resolved_tag();
+        if (rtag != nullptr) {
+            set_tag(rtag, rtag->category == poly_character ? src.len : 0);
+        } else {
+#ifdef F2C_ABI_IFORT
+            len = src.len;
+            _ifort_flags = src._ifort_flags;
+            _ifort_dyntype = src._ifort_dyntype;
+            _ifort_tbplist = src._ifort_tbplist;
+            _ifort_info_list = src._ifort_info_list;
+#else
+            len = 0;
+#endif
+            type = src.type;
+        }
         owns = false;
     }
 
@@ -1363,14 +1465,12 @@ struct poly {
     }
     poly& operator=(std::nullptr_t) {
         data = nullptr;
-        type = nullptr;
-        len = 0;
+        clear_tag();
         return *this;
     }
     poly& operator=(null_ptr_t) {
         data = nullptr;
-        type = nullptr;
-        len = 0;
+        clear_tag();
         return *this;
     }
 
@@ -1388,11 +1488,12 @@ struct poly {
     }
 
     void assign_poly(const poly& rhs) {
-        if (rhs.data == nullptr || rhs.type == nullptr) {
+        const poly_type* rtag = rhs.resolved_tag();
+        if (rhs.data == nullptr || rtag == nullptr) {
             deallocate();
             return;
         }
-        assign_tagged(rhs.data, rhs.type, rhs.stretch());
+        assign_tagged(rhs.data, rtag, rhs.stretch());
     }
 
     // Deep copy of a value whose dynamic type is a RUN-TIME fact held by the
@@ -1413,10 +1514,12 @@ struct poly {
             deallocate();
             return;
         }
-        if (data != nullptr && type != nullptr) type->destroy(data, stretch());
+        const poly_type* old_tag = resolved_tag();
+        if (data != nullptr && old_tag != nullptr && owns) {
+            old_tag->destroy(data, stretch());
+        }
         data = fresh;
-        type = tag;
-        len = n;
+        set_tag(tag, tag->category == poly_character ? n : 0);
         owns = true;
     }
 
@@ -1432,12 +1535,12 @@ struct poly {
             return;
         } else {
             using E = typename poly_elem<std::decay_t<T>>::type;
+            const poly_type* rtag = resolve_poly_tag(tag);
+            const size_t el = (n == POLY_LEN_FROM_VALUE) ? poly_value_len(v) : n;
             void* fresh;
             if constexpr (std::is_same_v<E, char>) {
                 // A CHARACTER value's storage is the flat buffer the native
                 // descriptor points at (data + len), padded/truncated.
-                const size_t el = (n == POLY_LEN_FROM_VALUE)
-                                      ? poly_value_len(v) : n;
                 char* d = new char[el > 0 ? el : 1]();
                 const char* sp = poly_char_ptr(v);
                 const size_t plen = poly_value_len(v);
@@ -1448,10 +1551,12 @@ struct poly {
             } else {
                 fresh = new E(v);
             }
-            if (data != nullptr && type != nullptr) type->destroy(data, stretch());
+            const poly_type* old_tag = resolved_tag();
+            if (data != nullptr && old_tag != nullptr && owns) {
+                old_tag->destroy(data, stretch());
+            }
             data = fresh;
-            type = tag;
-            len = (n == POLY_LEN_FROM_VALUE) ? poly_value_len(v) : n;
+            set_tag(rtag ? rtag : tag, el);
             owns = true;
         }
     }
@@ -1471,6 +1576,27 @@ struct poly {
                       1);
     }
 };
+
+#ifdef F2C_ABI_IFORT
+static_assert(sizeof(poly) == 128, "ifort CLASS(*) descriptor must be 128 bytes");
+static_assert(offsetof(poly, data) == offsetof(class_desc<int>, data),
+              "ifort poly::data offset must match class_desc::data");
+static_assert(offsetof(poly, len) == offsetof(class_desc<int>, _ifort_elem_len),
+              "ifort poly::len offset must match class_desc::_ifort_elem_len");
+static_assert(offsetof(poly, _ifort_dyntype) == offsetof(class_desc<int>, _ifort_dyntype),
+              "ifort poly::_ifort_dyntype offset must match class_desc::_ifort_dyntype");
+static_assert(offsetof(poly, _ifort_tbplist) == offsetof(class_desc<int>, _ifort_tbplist),
+              "ifort poly::_ifort_tbplist offset must match class_desc::_ifort_tbplist");
+static_assert(offsetof(poly, _ifort_info_list) == offsetof(class_desc<int>, _ifort_info_list),
+              "ifort poly::_ifort_info_list offset must match class_desc::_ifort_info_list");
+static_assert(offsetof(poly, type) == offsetof(class_desc<int>, type_info),
+              "ifort poly::type offset must match class_desc::type_info");
+#else
+static_assert(offsetof(poly, data) == offsetof(class_desc<int>, data),
+              "gfortran poly::data offset must match class_desc::data");
+static_assert(offsetof(poly, type) == offsetof(class_desc<int>, type_info),
+              "gfortran poly::type offset must match class_desc::type_info");
+#endif
 
 // ``poly`` IS an ABI descriptor (see the header comment): it crosses as the
 // descriptor's ADDRESS, never as its data field.
@@ -1535,7 +1661,7 @@ inline void class_move_alloc(F& from, class_desc<T>& to) {
 // fact lives.  Declared here, after ``poly``, for that reason.
 template<typename T>
 inline void class_desc_mould_from_poly(class_desc<T>& dst, const poly& src) {
-    dst.resize_as(src.type);
+    dst.resize_as(src.resolved_tag());
 }
 
 // A descriptor for a concrete actual bound to a ``class(*)`` dummy.  The
@@ -1611,7 +1737,7 @@ inline void poly_move_alloc(F& from, poly& to, const poly_type* tag) {
 // is left deallocated (F2018 16.9.137).
 inline void poly_move_alloc(poly& from, poly& to) {
     if (&from == &to) return;
-    if (from.data == nullptr || from.type == nullptr) {
+    if (from.data == nullptr || from.resolved_tag() == nullptr) {
         to.deallocate();
         return;
     }
@@ -2528,8 +2654,7 @@ struct poly_array {
         r.data = static_cast<char*>(_data)
                  + static_cast<size_t>(off) * stride()
                    * static_cast<size_t>(_stride);
-        r.type = type;
-        r.len = len;
+        r.set_tag(type, len);
         r.owns = false;
         return r;
     }
@@ -2557,8 +2682,7 @@ struct poly_array {
         if constexpr (std::is_void_v<T>) {
             poly r;
             r.data = _data;
-            r.type = type;
-            r.len = len;
+            r.set_tag(type, len);
             r.owns = false;
             return r;
         } else if (rank() == 0) {
@@ -3301,8 +3425,9 @@ inline void poly_move_alloc(poly_array<N, T>& from, poly_array<N, T>& to) {
 
 // Dynamic-type F2018 finalization dispatchers for polymorphic descriptors.
 inline void poly_finalize(poly& p) {
-    if (p.data != nullptr && p.type != nullptr && p.type->finalize_scalar != nullptr) {
-        p.type->finalize_scalar(p.data);
+    const poly_type* tag = p.resolved_tag();
+    if (p.data != nullptr && tag != nullptr && tag->finalize_scalar != nullptr) {
+        tag->finalize_scalar(p.data);
     }
 }
 
@@ -3324,9 +3449,10 @@ inline void poly_finalize(poly_array<N, T>& a) {
 inline void poly_finalize(fortran_char&) {}
 
 inline void poly_reset_default(poly& p) {
-    if (p.data == nullptr || p.type == nullptr) return;
-    if (p.type->reset != nullptr) {
-        p.type->reset(p.data);
+    const poly_type* tag = p.resolved_tag();
+    if (p.data == nullptr || tag == nullptr) return;
+    if (tag->reset != nullptr) {
+        tag->reset(p.data);
     }
 }
 
@@ -3451,8 +3577,8 @@ inline poly_array<N> make_poly_array(
 inline poly_array<0> poly_scalar_assoc(poly& p) {
     poly_array<0> d;
     d._data = p.data;
-    d.type = p.type;
-    d.len = p.len;
+    d.type = p.resolved_tag();
+    d.len = p.char_len();
     d._rank = 0;
     d._ext[0] = 1;
     d._lb[0] = 1;
@@ -3467,8 +3593,7 @@ inline poly_array<0> poly_scalar_assoc(poly& p) {
 // alone, and the caller's ``poly`` must state the same thing.
 inline void poly_scalar_sync(const poly_array<0>& d, poly& p) {
     p.data = d._data;
-    p.type = d.type;
-    p.len = d.len;
+    p.set_tag(d.type, d.len);
     p.owns = true;
 }
 
@@ -3522,8 +3647,8 @@ inline void poly_rank0_sync(const class_desc<T>& c, poly_array<0, T>& d) {
 
 inline void poly_rank0_sync(const poly& e, poly_array<0>& d) {
     d._data = e.data;
-    d.type = e.type;
-    d.len = e.len;
+    d.type = e.resolved_tag();
+    d.len = e.char_len();
 }
 
 // A descriptor for a SCALAR actual bound to an ASSUMED-RANK ``class(*)``
@@ -3543,8 +3668,9 @@ inline poly_array<0, Decl> make_poly_scalar(const T& v, const poly_type* tag,
                                             size_t n = POLY_LEN_FROM_VALUE) {
     poly tmp = make_poly(v, tag, n);
     poly_array<0, Decl> p;
-    p.set_type(tmp.type,
-               (tmp.type && tmp.type->category == poly_character) ? tmp.len : 0);
+    const poly_type* ttag = tmp.resolved_tag();
+    p.set_type(ttag,
+               (ttag && ttag->category == poly_character) ? tmp.len : 0);
     p._rank = 0;
     p.owns = tmp.owns;
     // TAKEOVER, not a copy: the boxed value's storage becomes the
@@ -3736,8 +3862,12 @@ inline bool poly_token_eq(const poly_type* have, const poly_type* guard,
 // match the token itself, i.e. the same type declaration.
 inline bool poly_type_is(const poly& p, const poly_type* guard, int guard_kind) {
     if (p.data == nullptr) return false;
-    if (!poly_tag_matches(p.type)) return false;
-    return detail::poly_token_eq(p.type, guard, guard_kind);
+    const poly_type* tag = p.resolved_tag();
+    if (tag == nullptr) {
+        if (p.has_foreign_tag()) poly_abort_foreign_tag();
+        return false;
+    }
+    return detail::poly_token_eq(tag, guard, guard_kind);
 }
 
 // ``CLASS IS (spec)``: the dynamic type is the guard's or an extension of it.
@@ -3748,14 +3878,18 @@ inline bool poly_type_is(const poly& p, const poly_type* guard, int guard_kind) 
 inline bool poly_class_is(const poly& p, const poly_type* guard,
                           int guard_kind = 0) {
     if (p.data == nullptr) return false;
-    if (!poly_tag_matches(p.type)) return false;
-    if (p.type->category != guard->category) return false;
-    if (p.type->category != poly_derived) {
+    const poly_type* tag = p.resolved_tag();
+    if (tag == nullptr) {
+        if (p.has_foreign_tag()) poly_abort_foreign_tag();
+        return false;
+    }
+    if (tag->category != guard->category) return false;
+    if (tag->category != poly_derived) {
         // An intrinsic type extends nothing: CLASS IS is the same answer as
         // TYPE IS for it.
-        return detail::poly_token_eq(p.type, guard, guard_kind);
+        return detail::poly_token_eq(tag, guard, guard_kind);
     }
-    for (const poly_type* t = p.type; t != nullptr; t = t->extends) {
+    for (const poly_type* t = tag; t != nullptr; t = t->extends) {
         if (t == guard) return true;
     }
     return false;
@@ -3768,20 +3902,28 @@ template<int N, typename T>
 inline bool poly_type_is(const poly_array<N, T>& p, const poly_type* guard,
                          int guard_kind) {
     if (p._data == nullptr) return false;
-    if (!poly_tag_matches(p.type)) return false;
-    return detail::poly_token_eq(p.type, guard, guard_kind);
+    const poly_type* tag = resolve_poly_tag(p.type);
+    if (tag == nullptr) {
+        if (p.type != nullptr) poly_abort_foreign_tag();
+        return false;
+    }
+    return detail::poly_token_eq(tag, guard, guard_kind);
 }
 
 template<int N, typename T>
 inline bool poly_class_is(const poly_array<N, T>& p, const poly_type* guard,
                           int guard_kind = 0) {
     if (p._data == nullptr) return false;
-    if (!poly_tag_matches(p.type)) return false;
-    if (p.type->category != guard->category) return false;
-    if (p.type->category != poly_derived) {
-        return detail::poly_token_eq(p.type, guard, guard_kind);
+    const poly_type* tag = resolve_poly_tag(p.type);
+    if (tag == nullptr) {
+        if (p.type != nullptr) poly_abort_foreign_tag();
+        return false;
     }
-    for (const poly_type* t = p.type; t != nullptr; t = t->extends) {
+    if (tag->category != guard->category) return false;
+    if (tag->category != poly_derived) {
+        return detail::poly_token_eq(tag, guard, guard_kind);
+    }
+    for (const poly_type* t = tag; t != nullptr; t = t->extends) {
         if (t == guard) return true;
     }
     return false;
@@ -3854,7 +3996,12 @@ inline void* poly_binding_addr(const poly_type* raw_tag, const char* name) {
 }
 
 inline void* poly_binding_addr(const poly& p, const char* name) {
-    return poly_binding_addr(p.type, name);
+    const poly_type* tag = p.resolved_tag();
+    if (tag == nullptr) {
+        if (p.has_foreign_tag()) poly_abort_foreign_tag();
+        return nullptr;
+    }
+    return poly_binding_addr(tag, name);
 }
 
 template<int N, typename T>
@@ -3936,7 +4083,7 @@ inline f2c_l4 associated(const class_desc<T>& p,
 // LEN() of a polymorphic CHARACTER value: the descriptor's length word.
 template<typename R>
 inline R len(const poly& p) {
-    return static_cast<R>(p.len);
+    return static_cast<R>(p.char_len());
 }
 
 // SHAPE() / SIZE() of a polymorphic array.
@@ -3970,8 +4117,9 @@ inline R size(const poly_array<N, T>& a, int dim = 0) {
 // gap_dg_pr78092's ``sizeof(arg1(1,1))`` on a ``class(*), intent(in)``
 // array answered the descriptor's size instead of the INTEGER element's 4.
 inline size_t size_of(const poly& p) {
-    if (p.type == nullptr) return 0;
-    return p.type->category == poly_character ? p.len : p.type->size;
+    const poly_type* tag = p.resolved_tag();
+    if (tag == nullptr) return 0;
+    return tag->category == poly_character ? p.len : tag->size;
 }
 
 inline f2c_i8 storage_size(const poly& p) {
@@ -4027,7 +4175,7 @@ inline const poly_type* dynamic_type_token(const poly_array<N, T>& a) {
 }
 
 inline const poly_type* dynamic_type_token(const poly& p) {
-    return p.type;
+    return p.resolved_tag();
 }
 
 //: SAME_TYPE_AS where at least one operand is a ``class(t)`` descriptor.

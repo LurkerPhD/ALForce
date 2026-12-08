@@ -486,7 +486,7 @@ def _lower_allocate(
             mold_t = expr_type_in_domain(program, opt_node) if opt_node is not None else None
             if is_poly_array and dim_exprs and not opt_is_array:
                 if isinstance(mold_t, UnlimitedPolymorphicTypeExpr):
-                    m_tag_e: CppExpression = CppMemberAccess(target=opt_cpp, member="type")
+                    m_tag_e: CppExpression = CppMethodCall(target=opt_cpp, method="resolved_tag", args=[])
                 elif isinstance(mold_t, DerivedTypeExpr) and mold_t.polymorphic:
                     m_decl_cpp = emit_type(type_expr_to_cpp(mold_t, int_width, real_width, program=program))
                     m_fallback = f"{class_descriptor_tag_of_fn_name()}<{m_decl_cpp}>()"

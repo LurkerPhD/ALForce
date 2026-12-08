@@ -3139,11 +3139,11 @@ public:
     // fact it exists to carry.  Element i therefore goes through ``_elem_ptr``,
     // the SAME flat walk ``fill`` uses, so this accessor and the whole-array
     // assignment cannot disagree about which element index i names.
-    decltype(auto) flat_elem(int i) {
+    decltype(auto) flat_elem(ptrdiff_t i) {
         if constexpr (_is_char_marker) return _marker_elem(_flat_off(i));
         else return *_flat_elem_ptr(i);
     }
-    decltype(auto) flat_elem(int i) const {
+    decltype(auto) flat_elem(ptrdiff_t i) const {
         if constexpr (_is_char_marker) return _marker_elem(_flat_off(i));
         else return *_flat_elem_ptr(i);
     }
@@ -3859,18 +3859,33 @@ inline T huge(const fortran_array<T, Rank>&) {
 }
 
 template <typename T, int Rank>
+inline bool _is_dense_unit_span(const fortran_array<T, Rank>& a) {
+    return a.contiguous() && a.elem_len_bytes() == static_cast<ptrdiff_t>(sizeof(T));
+}
+
+template <typename T, int Rank>
 inline T sum(const fortran_array<T, Rank>& a) {
     T s = T(0);
-    const T* d = a.base();
-    for (ptrdiff_t i = 0; i < a.size(); ++i) s += d[i];
+    const ptrdiff_t n = a.size();
+    if (_is_dense_unit_span(a)) {
+        const T* d = a.base();
+        for (ptrdiff_t i = 0; i < n; ++i) s += d[i];
+    } else {
+        for (ptrdiff_t i = 0; i < n; ++i) s += a.flat_elem(i);
+    }
     return s;
 }
 
 template <typename T, int Rank>
 inline T product(const fortran_array<T, Rank>& a) {
     T p = T(1);
-    const T* d = a.base();
-    for (ptrdiff_t i = 0; i < a.size(); ++i) p *= d[i];
+    const ptrdiff_t n = a.size();
+    if (_is_dense_unit_span(a)) {
+        const T* d = a.base();
+        for (ptrdiff_t i = 0; i < n; ++i) p *= d[i];
+    } else {
+        for (ptrdiff_t i = 0; i < n; ++i) p *= a.flat_elem(i);
+    }
     return p;
 }
 
@@ -3883,19 +3898,37 @@ inline T maxval(const fortran_array<T, Rank>& a) {
     // complement's lowest value is ``-HUGE-1``, which the standard states
     // and gfortran answers (measured: gap_dg_maxlocval_1's ``maxval`` over a
     // zero-extent array).
-    const T* d = a.base();
-    if (a.size() <= 0) return reduce_ident_maxval<T>();
-    T m = d[0];
-    for (ptrdiff_t i = 1; i < a.size(); ++i) if (reduce_gt(d[i], m)) m = d[i];
+    const ptrdiff_t n = a.size();
+    if (n <= 0) return reduce_ident_maxval<T>();
+    if (_is_dense_unit_span(a)) {
+        const T* d = a.base();
+        T m = d[0];
+        for (ptrdiff_t i = 1; i < n; ++i) if (reduce_gt(d[i], m)) m = d[i];
+        return m;
+    }
+    T m = a.flat_elem(0);
+    for (ptrdiff_t i = 1; i < n; ++i) {
+        const T v = a.flat_elem(i);
+        if (reduce_gt(v, m)) m = v;
+    }
     return m;
 }
 
 template <typename T, int Rank>
 inline T minval(const fortran_array<T, Rank>& a) {
-    const T* d = a.base();
-    if (a.size() <= 0) return reduce_ident_minval<T>();
-    T m = d[0];
-    for (ptrdiff_t i = 1; i < a.size(); ++i) if (reduce_lt(d[i], m)) m = d[i];
+    const ptrdiff_t n = a.size();
+    if (n <= 0) return reduce_ident_minval<T>();
+    if (_is_dense_unit_span(a)) {
+        const T* d = a.base();
+        T m = d[0];
+        for (ptrdiff_t i = 1; i < n; ++i) if (reduce_lt(d[i], m)) m = d[i];
+        return m;
+    }
+    T m = a.flat_elem(0);
+    for (ptrdiff_t i = 1; i < n; ++i) {
+        const T v = a.flat_elem(i);
+        if (reduce_lt(v, m)) m = v;
+    }
     return m;
 }
 
@@ -3923,16 +3956,22 @@ maxloc(const fortran_array<T, Rank>& a) {
     // Answering a bare R there made `ALLOCATABLE :: r(:) ; r = MAXLOC(a)`
     // assign a scalar to an unallocated descriptor (a null-base write).
     if constexpr (Rank == 1) {
-        const T* d = a.base();
-        // A rank-one ARRAY's DIM-less result is a ONE-ELEMENT VECTOR, not a
-        // scalar (16.9.123 makes the result the subscript vector, whose length
-        // is RANK(ARRAY)).  ``integer, allocatable :: m(:)`` / ``m = maxloc(a)``
-        // is legal Fortran and a scalar cannot be assigned to it — measured on
-        // gap_dg_maxloc_7, whose allocatable rank-one result target SEGV'd the
-        // descriptor's scalar-assign path.
-        if (a.size() <= 0) return _index_vector<R>(R(0));  // nothing maximal
+        const ptrdiff_t n = a.size();
+        if (n <= 0) return _index_vector<R>(R(0));  // nothing maximal
         int idx = 0;
-        for (ptrdiff_t i = 1; i < a.size(); ++i) if (reduce_gt(d[i], d[idx])) idx = (int)i;
+        if (_is_dense_unit_span(a)) {
+            const T* d = a.base();
+            for (ptrdiff_t i = 1; i < n; ++i) if (reduce_gt(d[i], d[idx])) idx = (int)i;
+        } else {
+            T best = a.flat_elem(0);
+            for (ptrdiff_t i = 1; i < n; ++i) {
+                const T v = a.flat_elem(i);
+                if (reduce_gt(v, best)) {
+                    best = v;
+                    idx = (int)i;
+                }
+            }
+        }
         return _index_vector<R>(static_cast<R>(idx + 1));
     } else {
         return reduce_extreme_subscripts<R>(
@@ -3945,10 +3984,22 @@ template <typename R = f2c_i4, typename T, int Rank>
 inline arr<R, 1>
 minloc(const fortran_array<T, Rank>& a) {
     if constexpr (Rank == 1) {
-        const T* d = a.base();
-        if (a.size() <= 0) return _index_vector<R>(R(0));
+        const ptrdiff_t n = a.size();
+        if (n <= 0) return _index_vector<R>(R(0));
         int idx = 0;
-        for (ptrdiff_t i = 1; i < a.size(); ++i) if (reduce_lt(d[i], d[idx])) idx = (int)i;
+        if (_is_dense_unit_span(a)) {
+            const T* d = a.base();
+            for (ptrdiff_t i = 1; i < n; ++i) if (reduce_lt(d[i], d[idx])) idx = (int)i;
+        } else {
+            T best = a.flat_elem(0);
+            for (ptrdiff_t i = 1; i < n; ++i) {
+                const T v = a.flat_elem(i);
+                if (reduce_lt(v, best)) {
+                    best = v;
+                    idx = (int)i;
+                }
+            }
+        }
         return _index_vector<R>(static_cast<R>(idx + 1));
     } else {
         return reduce_extreme_subscripts<R>(
@@ -3960,17 +4011,31 @@ minloc(const fortran_array<T, Rank>& a) {
 template <typename T, int Rank>
 inline T dot_product(const fortran_array<T, Rank>& a,
                      const fortran_array<T, Rank>& b) {
-    const T* x = a.base();
-    const T* y = b.base();
     const ptrdiff_t n = a.size() < b.size() ? a.size() : b.size();
+    const bool dense = _is_dense_unit_span(a) && _is_dense_unit_span(b);
     if constexpr (is_logical_elem<T>::value) {
-        for (ptrdiff_t i = 0; i < n; ++i)
-            if (static_cast<bool>(x[i]) && static_cast<bool>(y[i]))
-                return T(F2C_LOGICAL_TRUE_4);
+        if (dense) {
+            const T* x = a.base();
+            const T* y = b.base();
+            for (ptrdiff_t i = 0; i < n; ++i)
+                if (static_cast<bool>(x[i]) && static_cast<bool>(y[i]))
+                    return T(F2C_LOGICAL_TRUE_4);
+        } else {
+            for (ptrdiff_t i = 0; i < n; ++i)
+                if (static_cast<bool>(a.flat_elem(i)) && static_cast<bool>(b.flat_elem(i)))
+                    return T(F2C_LOGICAL_TRUE_4);
+        }
         return T(0);
     } else {
         T s = T(0);
-        for (ptrdiff_t i = 0; i < n; ++i) s += _desc_dot_lhs(x[i]) * y[i];
+        if (dense) {
+            const T* x = a.base();
+            const T* y = b.base();
+            for (ptrdiff_t i = 0; i < n; ++i) s += _desc_dot_lhs(x[i]) * y[i];
+        } else {
+            for (ptrdiff_t i = 0; i < n; ++i)
+                s += _desc_dot_lhs(a.flat_elem(i)) * b.flat_elem(i);
+        }
         return s;
     }
 }

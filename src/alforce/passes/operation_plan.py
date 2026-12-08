@@ -16,43 +16,35 @@ from alforce.hir.semantic_builder import (
     make_guarded_value,
     source_actual_nodes,
     source_actual_variants,
-    source_array_subscripts,
     source_field,
     source_scalar_bool,
     source_scalar_str,
     source_single_field,
-    source_substring_parts,
     unwrap_percent_val_node,
 )
 from alforce.hir.semantic_values import (
     AssumedCharacterLength,
     ConfigDomainStatus,
     CoverageEvidenceKind,
-    DerivedTypeExpr,
     IntrinsicCategory,
     IntrinsicTypeExpr,
     EntityID,
     ScopeID,
     EntityKind,
-    ExplicitCharacterLength,
     GuardedValue,
     GuardID,
     GuardedCase,
     IntentMode,
-    IntegerLiteral,
     NodeID,
-    NoPlan,
     OperationID,
     OperationKind,
     PlanFamily,
     PlanID,
     TypeExpr,
-    UnlimitedPolymorphicTypeExpr,
 )
 from alforce.hir.semantic_plans import (
     AbsentActual,
     ActualBinding,
-    AdaptationKind,
     AlternateReturnContinuation,
     ArgumentPlan,
     BoundProcedureTarget,
@@ -82,11 +74,9 @@ from alforce.hir.semantic_plans import (
     ResultKind,
     ResultProtocol,
     ProcedureResult,
-    ShapeForm,
     ShapeSpec,
     ShapeState,
     StatementFunctionTarget,
-    TemporaryLifetime,
 )
 from alforce.hir.source_model import (
     ActualKeywordToken,
@@ -108,6 +98,7 @@ from alforce.hir.source_model import (
 )
 from alforce.intrinsics import FORTRAN_INTRINSIC_TO_C
 from alforce.passes._op_plan_access import plan_accesses
+from alforce.passes._op_plan_arg import build_argument_plan, resolve_actual_decls
 from alforce.passes._op_plan_io import plan_io_operations
 from alforce.passes._op_plan_overrides import plan_call_overrides, plan_intrinsic_calls
 from alforce.passes._op_plan_proc import plan_procedures
@@ -780,7 +771,6 @@ def _plan_calls(state: OperationPlanState) -> None:
                         and actual_node is not None
                         and len(source_actuals(actual_node)) <= 1
                     )
-                    is_substring = actual_tag == "SubstringRef"
                     dummy_shapes: list[tuple[GuardID, Any]] = (
                         [(case.guard, case.value) for fd in formal_decls for case in fd.shape.cases]
                         if formal_decls else [(active, None)]
@@ -789,23 +779,11 @@ def _plan_calls(state: OperationPlanState) -> None:
                         ent_active = arena.and_(active, ent_guard)
                         if arena.satisfiable(ent_active) is Proof.NO:
                             continue
-                        actual_decls = builder.bound_declarations(entity) if entity else ()
-                        if actual_syntax is not None and actual_tag in ("MemberAccess", "MemberArrayRef"):
-                            tgt_m_f = source_single_field(actual_syntax, "target")
-                            mem_m_s = source_scalar_str(actual_syntax, "member").strip().lower()
-                            tgt_m_fact = builder.solved_expr(tgt_m_f.node_id) if isinstance(tgt_m_f, SourceChild) else None
-                            if tgt_m_fact is not None and isinstance(tgt_m_fact.type_expr, DerivedTypeExpr) and mem_m_s:
-                                dt_m = builder.derived_type_for_id(tgt_m_fact.type_expr.type_id)
-                                comp_m = next((m for m in dt_m.members if m.name == mem_m_s), None) if dt_m is not None else None
-                                if comp_m is None:
-                                    for _ag_m, anc_m in builder.derived_type_ancestors(tgt_m_fact.type_expr.type_id, ent_active):
-                                        comp_m = next((m for m in anc_m.members if m.name == mem_m_s), None)
-                                        if comp_m is not None:
-                                            break
-                                if comp_m is not None:
-                                    cdecls_m = builder.bound_declarations(comp_m.entity_id)
-                                    if cdecls_m:
-                                        actual_decls = cdecls_m
+                        actual_decls = resolve_actual_decls(
+                            builder, actual_syntax, actual_tag,
+                            builder.bound_declarations(entity) if entity else (),
+                            ent_active,
+                        )
                         actual_type_cases: list[tuple[GuardID, TypeExpr | NoTypeExpr]] = (
                             [(case.guard, case.value) for case in fact.guarded_type.cases]
                             if fact is not None and fact.guarded_type is not None else
@@ -869,231 +847,59 @@ def _plan_calls(state: OperationPlanState) -> None:
                                                 optional_source, bool(role and role.value))
                                             if not bindings or bindings[-1].dummy_position != position:
                                                 bindings.append(binding)
-                                            substr_base_ref = bound_ref
-                                            if is_substring and substr_base_ref is None and actual_syntax is not None:
-                                                sub_parts_act = source_substring_parts(actual_syntax)
-                                                if sub_parts_act is not None and sub_parts_act[1] is not None:
-                                                    base_nid: NodeID | None = sub_parts_act[1]
-                                                    while base_nid is not None:
-                                                        b_ref_id = builder.ref_id_for_node(base_nid)
-                                                        if b_ref_id is not None and b_ref_id in references:
-                                                            substr_base_ref = references[b_ref_id]
-                                                            break
-                                                        if builder.has_source_node(base_nid):
-                                                            next_f = source_single_field(builder.source_node(base_nid), "target")
-                                                            base_nid = next_f.node_id if isinstance(next_f, SourceChild) else None
-                                                        else:
-                                                            break
-                                            formal_is_ptr = bool(
-                                                (
-                                                    formal_decls
-                                                    and any(
-                                                        rc.value.pointer
-                                                        for fd in formal_decls
-                                                        for rc in fd.role.cases
-                                                    )
-                                                )
-                                                or ("POINTER" in iface_attrs)
-                                            )
-                                            actual_is_ptr_func = False
-                                            if actual_tag == "FunctionCall" and bound_ref is not None:
-                                                for tc_fn in bound_ref.targets.cases:
-                                                    if tc_fn.value in proc_plans_by_eid:
-                                                        pp_fn = proc_plans_by_eid[tc_fn.value]
-                                                        if isinstance(pp_fn.result, ResultProtocol) and pp_fn.result.is_pointer:
-                                                            actual_is_ptr_func = True
-                                                            break
-                                            bound_ref_is_data_obj = bool(
-                                                bound_ref is not None
-                                                and any(
-                                                    tc.value.kind is EntityKind.DATA
-                                                    for tc in bound_ref.targets.cases
-                                                )
-                                                and not (
-                                                    role is not None
-                                                    and (
-                                                        role.entity_kind is EntityKind.PROCEDURE
-                                                        or role.external
-                                                    )
-                                                )
-                                            )
-                                            actual_is_call = (
-                                                (actual_tag == "FunctionCall" and not bound_ref_is_data_obj and not actual_is_ptr_func)
-                                                or (actual_node is not None and builder.call_override(actual_node) is not None)
-                                            )
-                                            definable = bool(
-                                                (substr_base_ref or bound_ref)
-                                                and not actual_is_call
-                                                and not binding.parenthesized
-                                                and not (
-                                                    not actual_is_ptr_func
-                                                    and role
-                                                    and (
-                                                        role.parameter
-                                                        or (role.intent is IntentMode.IN and (not role.pointer or formal_is_ptr))
-                                                    )
-                                                )
-                                            )
-                                            if (formal and dummy_intent in (IntentMode.OUT, IntentMode.INOUT)
-                                                    and actual_node and not definable):
-                                                dc.error("E_CONFLICT", f"non-definable argument for '{formal_names[position]}'")
-                                            assumed_shape_actual = (isinstance(actual_shape, ShapeSpec) and any(
-                                                f.value is ShapeForm.ASSUMED_SHAPE for f in actual_shape.form.cases))
-                                            assumed_rank_actual = (isinstance(actual_shape, ShapeSpec) and any(
-                                                f.value is ShapeForm.ASSUMED_RANK for f in actual_shape.form.cases))
-                                            actual_is_assumed_size_val = (
-                                                actual_tag == "Identifier"
-                                                and not parenthesized
-                                                and isinstance(actual_shape, ShapeSpec)
-                                                and any(f.value is ShapeForm.ASSUMED_SIZE for f in actual_shape.form.cases)
-                                            )
-                                            dummy_is_assumed_rank_val = (
-                                                (isinstance(dummy_shape, ShapeSpec)
-                                                 and any(f.value is ShapeForm.ASSUMED_RANK for f in dummy_shape.form.cases))
-                                                or iface_is_assumed_rank
-                                            )
-                                            formal_alloc_or_ptr = bool(
-                                                (
-                                                    formal_decls
-                                                    and any(
-                                                        rc.value.allocatable or rc.value.pointer
-                                                        for fd in formal_decls
-                                                        for rc in fd.role.cases
-                                                    )
-                                                )
-                                                or ("POINTER" in iface_attrs or "ALLOCATABLE" in iface_attrs)
-                                            )
-                                            actual_is_poly = isinstance(guarded_actual_type, UnlimitedPolymorphicTypeExpr) or (
-                                                isinstance(guarded_actual_type, DerivedTypeExpr) and guarded_actual_type.polymorphic
-                                            )
-                                            dummy_is_poly = isinstance(guarded_dummy_type, UnlimitedPolymorphicTypeExpr) or (
-                                                isinstance(guarded_dummy_type, DerivedTypeExpr) and guarded_dummy_type.polymorphic
-                                            )
                                             case_rank = (len(actual_shape.dimensions)
                                                          if actual_tag == "Identifier" and isinstance(actual_shape, ShapeSpec)
                                                          else selected_rank)
-                                            is_data_ptr_actual = bool(
-                                                role
-                                                and (
-                                                    role.allocatable
-                                                    or (role.pointer and role.entity_kind is not EntityKind.PROCEDURE)
-                                                )
+                                            dummy_rank = (
+                                                len(dummy_shape.dimensions)
+                                                if isinstance(dummy_shape, ShapeSpec)
+                                                else (len(iface_dims) if iface_dims else 0)
                                             )
-                                            descriptor = (
-                                                (assumed_shape_actual and case_rank > 0)
-                                                or assumed_rank_actual
-                                                or (is_data_ptr_actual and actual_tag in ("Identifier", "MemberAccess"))
-                                                or actual_is_ptr_func
-                                                or (actual_is_poly and case_rank > 0 and actual_tag == "Identifier")
-                                                or formal_alloc_or_ptr
-                                            ) and not (actual_is_poly and case_rank == 0 and not dummy_is_poly and not formal_alloc_or_ptr)
-                                            is_elem_slot = bool(
-                                                procedure is not None and procedure.is_elemental and case_rank > 0
-                                            )
-                                            tgt_rank_act = 0
-                                            has_range_member = False
-                                            if actual_syntax is not None and actual_tag in ("MemberAccess", "MemberArrayRef"):
-                                                tgt_f_act = source_single_field(actual_syntax, "target")
-                                                tgt_fact_act = builder.solved_expr(tgt_f_act.node_id) if isinstance(tgt_f_act, SourceChild) else None
-                                                if tgt_fact_act is not None:
-                                                    tgt_rank_act = (
-                                                        max((c.value for c in tgt_fact_act.guarded_rank.cases), default=0)
-                                                        if tgt_fact_act.guarded_rank is not None
-                                                        else tgt_fact_act.rank
-                                                    )
-                                                if actual_tag == "MemberArrayRef":
-                                                    sub_m = source_array_subscripts(actual_syntax)
-                                                    has_range_member = bool(sub_m is not None and any(s.is_range for s in sub_m[1]))
-                                            is_section = (
-                                                not is_elem_slot
-                                                and (
-                                                    (actual_tag in ("ArrayRef", "FunctionCall") and bound_ref is not None)
-                                                    or (actual_tag in ("MemberAccess", "MemberArrayRef") and tgt_rank_act > 0)
-                                                    or has_range_member
-                                                    or is_substring
-                                                )
-                                                and case_rank > 0
-                                            )
-                                            needs_pack = (
-                                                not is_elem_slot
-                                                and (
-                                                    ((is_section or (assumed_shape_actual and case_rank > 0)) and form is PassingKind.BY_REFERENCE)
-                                                    or (role is not None and role.pointer and not role.contiguous and case_rank > 0 and form is PassingKind.BY_REFERENCE)
-                                                    or (is_substring and case_rank > 0)
-                                                )
-                                            )
-                                            copy_out = bool(needs_pack and definable and dummy_intent is not IntentMode.IN)
-                                            steps = ((AdaptationKind.COPY_IN, AdaptationKind.COPY_OUT) if copy_out else
-                                                     (AdaptationKind.COPY_IN,) if needs_pack or binding.parenthesized else ())
                                             presence = (PresenceRule.ABSENT_ACTUAL if (actual_node is None or is_bare_null_optional) else
                                                         PresenceRule.OPTIONAL_FORWARD if isinstance(optional_source, EntityID) else
                                                         PresenceRule.OPTIONAL_PRESENCE if formal and formal.optional else
                                                         PresenceRule.REQUIRED)
-                                            is_hollerith_actual = (
-                                                actual_syntax is not None
-                                                and actual_tag == "Literal"
-                                                and source_scalar_str(actual_syntax, "lit_type").strip().upper() == "HOLLERITH"
-                                            )
-                                            char_dummy = (isinstance(guarded_dummy_type, IntrinsicTypeExpr)
-                                                          and guarded_dummy_type.category is IntrinsicCategory.CHARACTER)
-                                            char_actual = (
-                                                isinstance(guarded_actual_type, IntrinsicTypeExpr)
-                                                and guarded_actual_type.category is IntrinsicCategory.CHARACTER
-                                                and not (is_hollerith_actual and formal and not char_dummy)
-                                            )
                                             conversion = (ConversionKind.NUMERIC if sf_target is not None
                                                           and guarded_actual_type != guarded_dummy_type else ConversionKind.NONE)
-                                            actual_len = (guarded_actual_type.character_length
-                                                          if isinstance(guarded_actual_type, IntrinsicTypeExpr) else None)
-                                            dummy_len = (guarded_dummy_type.character_length
-                                                         if isinstance(guarded_dummy_type, IntrinsicTypeExpr) else None)
-                                            is_array_elem_actual = (
-                                                case_rank == 0
-                                                and (
-                                                    actual_tag in ("ArrayRef", "MemberArrayRef")
-                                                    or (actual_tag == "FunctionCall" and bound_ref is not None)
-                                                )
+                                            callee_is_bind_c = bool(
+                                                (procedure is not None and formal is not None and procedure.linkage is LinkageKind.BIND_C)
+                                                or (cur_iface is not None and (cur_iface.is_bind_c or cur_iface.bind_c_name or cur_iface.bind_c_params))
                                             )
-                                            needs_pad = (case_rank == 0 and not is_array_elem_actual
-                                                         and isinstance(actual_len, ExplicitCharacterLength)
-                                                         and isinstance(actual_len.expression, IntegerLiteral)
-                                                         and isinstance(dummy_len, ExplicitCharacterLength)
-                                                         and isinstance(dummy_len.expression, IntegerLiteral)
-                                                         and actual_len.expression.value < dummy_len.expression.value)
-                                            copyback = ((AdaptationKind.COPY_OUT,) if copy_out or (
-                                                needs_pad and definable and dummy_intent is not IntentMode.IN) else ())
                                             proc_actual = _classify_procedure_actual(actual_node, case_guard)
-                                            argument_cases.append(GuardedCase(case_guard, ArgumentPlan(
-                                                binding, form, conversion, steps, (),
-                                                bound_ref.access_plan_id if bound_ref else NoPlan(PlanFamily.ACCESS), copyback,
-                                                TemporaryLifetime.THROUGH_POST_CALL_ACTIONS if copyback else TemporaryLifetime.CALL,
-                                                presence, guarded_dummy_type, guarded_actual_type,
-                                                dummy_rank=(
-                                                    len(dummy_shape.dimensions)
-                                                    if isinstance(dummy_shape, ShapeSpec)
-                                                    else (len(iface_dims) if iface_dims else 0)
-                                                ),
-                                                actual_rank=case_rank, dummy_intent=dummy_intent,
-                                                actual_is_definable=definable, actual_is_noncontiguous=needs_pack,
-                                                actual_is_descriptor=descriptor,
-                                                actual_is_char_array=char_actual and case_rank > 0,
-                                                actual_is_substring=is_substring,
+                                            arg_plan = build_argument_plan(
+                                                state,
+                                                binding,
+                                                actual_node=actual_node,
+                                                actual_syntax=actual_syntax,
+                                                actual_tag=actual_tag,
+                                                bound_ref=bound_ref,
+                                                form=form,
+                                                conversion=conversion,
+                                                presence=presence,
+                                                dummy_type=guarded_dummy_type,
+                                                actual_type=guarded_actual_type,
+                                                dummy_rank=dummy_rank,
+                                                actual_rank=case_rank,
+                                                dummy_intent=dummy_intent,
+                                                role=role,
+                                                actual_shape=actual_shape,
+                                                dummy_shape=dummy_shape,
+                                                formal=formal,
+                                                formal_decls=formal_decls,
+                                                iface_attrs=iface_attrs,
+                                                iface_dims=iface_dims,
+                                                callee_is_elemental=bool(procedure is not None and procedure.is_elemental),
+                                                callee_is_bind_c=callee_is_bind_c,
                                                 hidden_presence_needed=bool(
                                                     (formal and formal.optional and formal.value_mode)
                                                     or (iface_is_opt and iface_is_val)
                                                 ),
-                                                hidden_char_len_needed=(
-                                                    False
-                                                    if (procedure is not None and formal is not None and procedure.linkage is LinkageKind.BIND_C)
-                                                    or (cur_iface is not None and (cur_iface.is_bind_c or cur_iface.bind_c_name or cur_iface.bind_c_params))
-                                                    else (char_dummy if formal else (char_actual and not is_hollerith_actual))
-                                                ),
-                                                needs_char_pad_temp=needs_pad,
-                                                actual_is_section=is_section,
-                                                dummy_is_assumed_rank=dummy_is_assumed_rank_val,
-                                                actual_is_assumed_size=actual_is_assumed_size_val,
-                                                dummy_is_alloc_or_ptr=formal_alloc_or_ptr,
-                                                procedure_actual=proc_actual), (source.origin,)))
+                                                proc_actual=proc_actual,
+                                            )
+                                            if (formal and dummy_intent in (IntentMode.OUT, IntentMode.INOUT)
+                                                    and actual_node and not arg_plan.actual_is_definable):
+                                                dc.error("E_CONFLICT", f"non-definable argument for '{formal_names[position]}'")
+                                            argument_cases.append(GuardedCase(case_guard, arg_plan, (source.origin,)))
             # Equal descriptions can arise from intersecting a formal's
             # type, role and shape guards.  Merge them within this slot;
             # never form a product with alternatives of another slot.

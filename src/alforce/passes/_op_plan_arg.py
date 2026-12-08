@@ -1,0 +1,478 @@
+"""Single authoritative ArgumentPlan construction for OperationPlanPass."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from alforce.hir.guards import GuardID
+from alforce.hir.semantic_builder import (
+    SemanticBuilder,
+    source_array_subscripts,
+    source_scalar_str,
+    source_single_field,
+    source_substring_parts,
+)
+from alforce.hir.semantic_plans import (
+    ActualBinding,
+    AdaptationKind,
+    ArgumentPlan,
+    BoundDeclaration,
+    ConversionKind,
+    FormalSlot,
+    NoProcedureActual,
+    NoTypeExpr,
+    PassingKind,
+    PresenceRule,
+    ProcedureActualInfo,
+    ProcedurePlan,
+    ResultProtocol,
+    ShapeForm,
+    ShapeSpec,
+    ShapeState,
+    TemporaryLifetime,
+)
+from alforce.hir.semantic_values import (
+    BoundReference,
+    DerivedTypeExpr,
+    EntityID,
+    EntityKind,
+    ExplicitCharacterLength,
+    IntegerLiteral,
+    IntentMode,
+    IntrinsicCategory,
+    IntrinsicTypeExpr,
+    NoPlan,
+    NodeID,
+    PlanFamily,
+    ReferenceID,
+    Role,
+    TypeExpr,
+    UnlimitedPolymorphicTypeExpr,
+)
+from alforce.hir.source_model import SourceChild, SourceNode
+from alforce.passes._op_plan_state import OperationPlanState
+
+
+def resolve_actual_decls(
+    builder: SemanticBuilder,
+    actual_syntax: SourceNode | None,
+    actual_tag: str,
+    entity_decls: tuple[BoundDeclaration, ...],
+    guard: GuardID,
+) -> tuple[BoundDeclaration, ...]:
+    """Resolve component declarations when an actual is a derived-type member access."""
+    if actual_syntax is None or actual_tag not in ("MemberAccess", "MemberArrayRef"):
+        return entity_decls
+    tgt_field = source_single_field(actual_syntax, "target")
+    member_name = source_scalar_str(actual_syntax, "member").strip().lower()
+    if not isinstance(tgt_field, SourceChild) or not member_name:
+        return entity_decls
+    tgt_fact = builder.solved_expr(tgt_field.node_id)
+    if tgt_fact is None or not isinstance(tgt_fact.type_expr, DerivedTypeExpr):
+        return entity_decls
+    dt_rec = builder.derived_type_for_id(tgt_fact.type_expr.type_id)
+    comp = next((m for m in dt_rec.members if m.name == member_name), None) if dt_rec is not None else None
+    if comp is None:
+        for _anc_g, anc_dt in builder.derived_type_ancestors(tgt_fact.type_expr.type_id, guard):
+            comp = next((m for m in anc_dt.members if m.name == member_name), None)
+            if comp is not None:
+                break
+    if comp is not None:
+        comp_decls = builder.bound_declarations(comp.entity_id)
+        if comp_decls:
+            return comp_decls
+    return entity_decls
+
+
+def _resolve_substring_base_ref(
+    builder: SemanticBuilder,
+    references: dict[ReferenceID, BoundReference],
+    actual_syntax: SourceNode | None,
+    bound_ref: BoundReference | None,
+    is_substring: bool,
+) -> BoundReference | None:
+    """Locate the base variable's BoundReference for a substring actual."""
+    if not is_substring or bound_ref is not None or actual_syntax is None:
+        return bound_ref
+    sub_parts = source_substring_parts(actual_syntax)
+    if sub_parts is None or sub_parts[1] is None:
+        return None
+    base_nid: NodeID | None = sub_parts[1]
+    while base_nid is not None:
+        b_ref_id = builder.ref_id_for_node(base_nid)
+        if b_ref_id is not None and b_ref_id in references:
+            return references[b_ref_id]
+        if builder.has_source_node(base_nid):
+            next_f = source_single_field(builder.source_node(base_nid), "target")
+            base_nid = next_f.node_id if isinstance(next_f, SourceChild) else None
+        else:
+            break
+    return None
+
+
+def _actual_is_section(
+    builder: SemanticBuilder,
+    actual_syntax: SourceNode | None,
+    actual_tag: str,
+    bound_ref: BoundReference | None,
+    case_rank: int,
+    *,
+    is_elem_slot: bool,
+    is_substring: bool,
+) -> bool:
+    """Whether the actual denotes an array section (or substring array section)."""
+    if is_elem_slot or case_rank <= 0:
+        return False
+    tgt_rank_act = 0
+    has_range_member = False
+    if actual_syntax is not None and actual_tag in ("MemberAccess", "MemberArrayRef"):
+        tgt_f_act = source_single_field(actual_syntax, "target")
+        tgt_fact_act = builder.solved_expr(tgt_f_act.node_id) if isinstance(tgt_f_act, SourceChild) else None
+        if tgt_fact_act is not None:
+            tgt_rank_act = (
+                max((c.value for c in tgt_fact_act.guarded_rank.cases), default=0)
+                if tgt_fact_act.guarded_rank is not None
+                else tgt_fact_act.rank
+            )
+        if actual_tag == "MemberArrayRef":
+            sub_m = source_array_subscripts(actual_syntax)
+            has_range_member = bool(sub_m is not None and any(s.is_range for s in sub_m[1]))
+    return bool(
+        (actual_tag in ("ArrayRef", "FunctionCall") and bound_ref is not None)
+        or (actual_tag in ("MemberAccess", "MemberArrayRef") and tgt_rank_act > 0)
+        or has_range_member
+        or is_substring
+    )
+
+
+def _actual_is_descriptor(
+    *,
+    actual_tag: str,
+    case_rank: int,
+    role: Role | None,
+    actual_shape: ShapeState | None,
+    actual_is_poly: bool,
+    dummy_is_poly: bool,
+    formal_alloc_or_ptr: bool,
+    actual_is_ptr_func: bool,
+    is_passed_object: bool,
+    has_elem_via_subs: bool,
+    base_arr_indexed: bool,
+) -> bool:
+    """Whether the actual argument is already represented by a Fortran descriptor."""
+    if has_elem_via_subs:
+        return bool(
+            (not base_arr_indexed and role is not None and (role.allocatable or role.pointer or role.polymorphic))
+            or actual_is_poly
+        )
+    assumed_shape_actual = isinstance(actual_shape, ShapeSpec) and any(
+        f.value is ShapeForm.ASSUMED_SHAPE for f in actual_shape.form.cases
+    )
+    assumed_rank_actual = isinstance(actual_shape, ShapeSpec) and any(
+        f.value is ShapeForm.ASSUMED_RANK for f in actual_shape.form.cases
+    )
+    is_data_ptr_actual = bool(
+        role is not None
+        and (role.allocatable or (role.pointer and role.entity_kind is not EntityKind.PROCEDURE))
+    )
+    return (
+        (assumed_shape_actual and case_rank > 0)
+        or assumed_rank_actual
+        or (is_data_ptr_actual and actual_tag in ("Identifier", "MemberAccess"))
+        or actual_is_ptr_func
+        or (actual_is_poly and case_rank > 0 and actual_tag == "Identifier")
+        or (
+            is_passed_object
+            and (
+                (actual_tag in ("Identifier", "MemberAccess") and role is not None and role.polymorphic)
+                or actual_is_poly
+            )
+        )
+        or formal_alloc_or_ptr
+    ) and not (actual_is_poly and case_rank == 0 and not dummy_is_poly and not formal_alloc_or_ptr)
+
+
+def _actual_is_pointer_function(
+    actual_tag: str,
+    bound_ref: BoundReference | None,
+    proc_plans_by_eid: dict[EntityID, ProcedurePlan],
+) -> bool:
+    """Whether *bound_ref* refers to a function returning a POINTER result."""
+    if actual_tag != "FunctionCall" or bound_ref is None:
+        return False
+    for tc_fn in bound_ref.targets.cases:
+        pp_fn = proc_plans_by_eid.get(tc_fn.value)
+        if pp_fn is not None and isinstance(pp_fn.result, ResultProtocol) and pp_fn.result.is_pointer:
+            return True
+    return False
+
+
+def _actual_is_definable(
+    builder: SemanticBuilder,
+    *,
+    actual_node: NodeID | None,
+    actual_tag: str,
+    bound_ref: BoundReference | None,
+    substr_base_ref: BoundReference | None,
+    role: Role | None,
+    parenthesized: bool,
+    formal_is_ptr: bool,
+    actual_is_ptr_func: bool,
+    is_passed_object: bool,
+) -> bool:
+    """Whether the actual argument denotes a definable Fortran variable/subobject."""
+    bound_ref_is_data_obj = bool(
+        bound_ref is not None
+        and any(tc.value.kind is EntityKind.DATA for tc in bound_ref.targets.cases)
+        and not (
+            role is not None
+            and (role.entity_kind is EntityKind.PROCEDURE or role.external)
+        )
+    )
+    actual_is_call = (
+        (actual_tag == "FunctionCall" and not bound_ref_is_data_obj and not actual_is_ptr_func)
+        or (actual_node is not None and builder.call_override(actual_node) is not None)
+    )
+    return bool(
+        (
+            substr_base_ref is not None
+            or bound_ref is not None
+            or (is_passed_object and actual_tag == "Identifier")
+        )
+        and not actual_is_call
+        and not parenthesized
+        and not (
+            not actual_is_ptr_func
+            and role is not None
+            and (
+                role.parameter
+                or (role.intent is IntentMode.IN and (not role.pointer or formal_is_ptr))
+            )
+        )
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _CharFlags:
+    is_char_array: bool
+    hidden_char_len_needed: bool
+    needs_pad: bool
+
+
+def _compute_char_flags(
+    *,
+    actual_syntax: SourceNode | None,
+    actual_tag: str,
+    bound_ref: BoundReference | None,
+    dummy_type: TypeExpr | NoTypeExpr,
+    actual_type: TypeExpr | NoTypeExpr,
+    actual_rank: int,
+    formal: FormalSlot | None,
+    has_iface_dummy_type: bool,
+    callee_is_bind_c: bool,
+) -> _CharFlags:
+    """Compute character-specific ArgumentPlan flags (array, hidden length, padding)."""
+    is_hollerith_actual = (
+        actual_syntax is not None
+        and actual_tag == "Literal"
+        and source_scalar_str(actual_syntax, "lit_type").strip().upper() == "HOLLERITH"
+    )
+    char_dummy = isinstance(dummy_type, IntrinsicTypeExpr) and dummy_type.category is IntrinsicCategory.CHARACTER
+    char_actual = (
+        isinstance(actual_type, IntrinsicTypeExpr)
+        and actual_type.category is IntrinsicCategory.CHARACTER
+        and not (is_hollerith_actual and formal is not None and not char_dummy)
+    )
+    actual_len = actual_type.character_length if isinstance(actual_type, IntrinsicTypeExpr) else None
+    dummy_len = dummy_type.character_length if isinstance(dummy_type, IntrinsicTypeExpr) else None
+    is_array_elem_actual = actual_rank == 0 and (
+        actual_tag in ("ArrayRef", "MemberArrayRef")
+        or (actual_tag == "FunctionCall" and bound_ref is not None)
+    )
+    needs_pad = (
+        actual_rank == 0
+        and not is_array_elem_actual
+        and isinstance(actual_len, ExplicitCharacterLength)
+        and isinstance(actual_len.expression, IntegerLiteral)
+        and isinstance(dummy_len, ExplicitCharacterLength)
+        and isinstance(dummy_len.expression, IntegerLiteral)
+        and actual_len.expression.value < dummy_len.expression.value
+    )
+    hidden_char_len_needed = (
+        False
+        if callee_is_bind_c
+        else (
+            char_dummy
+            if (formal is not None or has_iface_dummy_type)
+            else (char_actual and not is_hollerith_actual)
+        )
+    )
+    return _CharFlags(
+        is_char_array=char_actual and actual_rank > 0,
+        hidden_char_len_needed=hidden_char_len_needed,
+        needs_pad=needs_pad,
+    )
+
+
+def _is_poly_type(typ: TypeExpr | NoTypeExpr) -> bool:
+    return isinstance(typ, UnlimitedPolymorphicTypeExpr) or (
+        isinstance(typ, DerivedTypeExpr) and typ.polymorphic
+    )
+
+
+def build_argument_plan(
+    state: OperationPlanState,
+    binding: ActualBinding,
+    *,
+    actual_node: NodeID | None,
+    actual_syntax: SourceNode | None,
+    actual_tag: str,
+    bound_ref: BoundReference | None,
+    form: PassingKind,
+    conversion: ConversionKind,
+    presence: PresenceRule,
+    dummy_type: TypeExpr | NoTypeExpr,
+    actual_type: TypeExpr | NoTypeExpr,
+    dummy_rank: int,
+    actual_rank: int,
+    dummy_intent: IntentMode,
+    role: Role | None,
+    actual_shape: ShapeState | None,
+    dummy_shape: ShapeState | None,
+    formal: FormalSlot | None,
+    formal_decls: tuple[BoundDeclaration, ...],
+    iface_attrs: tuple[str, ...],
+    iface_dims: tuple[str, ...],
+    callee_is_elemental: bool,
+    callee_is_bind_c: bool,
+    hidden_presence_needed: bool,
+    proc_actual: ProcedureActualInfo | NoProcedureActual,
+    has_iface_dummy_type: bool = False,
+    is_passed_object: bool = False,
+    has_elem_via_subs: bool = False,
+    base_arr_indexed: bool = False,
+) -> ArgumentPlan:
+    """Construct an authoritative ``ArgumentPlan`` for both regular and override calls."""
+    builder = state.builder
+    is_substring = actual_tag == "SubstringRef"
+    substr_base_ref = _resolve_substring_base_ref(
+        builder, state.references, actual_syntax, bound_ref, is_substring
+    )
+    formal_is_ptr = bool(
+        (formal_decls and any(rc.value.pointer for fd in formal_decls for rc in fd.role.cases))
+        or ("POINTER" in iface_attrs)
+    )
+    formal_alloc_or_ptr = bool(
+        (formal_decls and any(rc.value.allocatable or rc.value.pointer for fd in formal_decls for rc in fd.role.cases))
+        or ("POINTER" in iface_attrs or "ALLOCATABLE" in iface_attrs)
+    )
+    actual_is_ptr_func = _actual_is_pointer_function(actual_tag, bound_ref, state.proc_plans_by_eid)
+    definable = _actual_is_definable(
+        builder,
+        actual_node=actual_node,
+        actual_tag=actual_tag,
+        bound_ref=bound_ref,
+        substr_base_ref=substr_base_ref,
+        role=role,
+        parenthesized=binding.parenthesized,
+        formal_is_ptr=formal_is_ptr,
+        actual_is_ptr_func=actual_is_ptr_func,
+        is_passed_object=is_passed_object,
+    )
+    assumed_shape_actual = isinstance(actual_shape, ShapeSpec) and any(
+        f.value is ShapeForm.ASSUMED_SHAPE for f in actual_shape.form.cases
+    )
+    actual_is_assumed_size_val = (
+        actual_tag == "Identifier"
+        and not binding.parenthesized
+        and isinstance(actual_shape, ShapeSpec)
+        and any(f.value is ShapeForm.ASSUMED_SIZE for f in actual_shape.form.cases)
+    )
+    dummy_is_assumed_rank_val = (
+        isinstance(dummy_shape, ShapeSpec)
+        and any(f.value is ShapeForm.ASSUMED_RANK for f in dummy_shape.form.cases)
+    ) or any(d.strip() == ".." for d in iface_dims)
+    descriptor = _actual_is_descriptor(
+        actual_tag=actual_tag,
+        case_rank=actual_rank,
+        role=role,
+        actual_shape=actual_shape,
+        actual_is_poly=_is_poly_type(actual_type),
+        dummy_is_poly=_is_poly_type(dummy_type),
+        formal_alloc_or_ptr=formal_alloc_or_ptr,
+        actual_is_ptr_func=actual_is_ptr_func,
+        is_passed_object=is_passed_object,
+        has_elem_via_subs=has_elem_via_subs,
+        base_arr_indexed=base_arr_indexed,
+    )
+    is_elem_slot = bool(callee_is_elemental and actual_rank > 0)
+    is_section = _actual_is_section(
+        builder,
+        actual_syntax,
+        actual_tag,
+        bound_ref,
+        actual_rank,
+        is_elem_slot=is_elem_slot,
+        is_substring=is_substring,
+    )
+    needs_pack = not is_elem_slot and (
+        ((is_section or (assumed_shape_actual and actual_rank > 0)) and form is PassingKind.BY_REFERENCE)
+        or (role is not None and role.pointer and not role.contiguous and actual_rank > 0 and form is PassingKind.BY_REFERENCE)
+        or (is_substring and actual_rank > 0)
+    )
+    copy_out = bool(needs_pack and definable and dummy_intent is not IntentMode.IN)
+    steps: tuple[AdaptationKind, ...] = (
+        (AdaptationKind.COPY_IN, AdaptationKind.COPY_OUT)
+        if copy_out
+        else (AdaptationKind.COPY_IN,)
+        if needs_pack or binding.parenthesized
+        else ()
+    )
+    char_flags = _compute_char_flags(
+        actual_syntax=actual_syntax,
+        actual_tag=actual_tag,
+        bound_ref=bound_ref,
+        dummy_type=dummy_type,
+        actual_type=actual_type,
+        actual_rank=actual_rank,
+        formal=formal,
+        has_iface_dummy_type=has_iface_dummy_type,
+        callee_is_bind_c=callee_is_bind_c,
+    )
+    copyback: tuple[AdaptationKind, ...] = (
+        (AdaptationKind.COPY_OUT,)
+        if copy_out or (char_flags.needs_pad and definable and dummy_intent is not IntentMode.IN)
+        else ()
+    )
+    return ArgumentPlan(
+        actual_binding=binding,
+        representation=form,
+        conversion=conversion,
+        adaptation_steps=steps,
+        prefix_actions=(),
+        expression_access=bound_ref.access_plan_id if bound_ref is not None else NoPlan(PlanFamily.ACCESS),
+        suffix_copyback=copyback,
+        temporary_lifetime=TemporaryLifetime.THROUGH_POST_CALL_ACTIONS if copyback else TemporaryLifetime.CALL,
+        presence=presence,
+        dummy_type=dummy_type,
+        actual_type=actual_type,
+        dummy_rank=dummy_rank,
+        actual_rank=actual_rank,
+        dummy_intent=dummy_intent,
+        actual_is_definable=definable,
+        actual_is_noncontiguous=needs_pack,
+        actual_is_descriptor=descriptor,
+        actual_is_char_array=char_flags.is_char_array,
+        actual_is_substring=is_substring,
+        hidden_presence_needed=hidden_presence_needed,
+        hidden_char_len_needed=char_flags.hidden_char_len_needed,
+        needs_char_pad_temp=char_flags.needs_pad,
+        actual_is_section=is_section,
+        dummy_is_assumed_rank=dummy_is_assumed_rank_val,
+        actual_is_assumed_size=actual_is_assumed_size_val,
+        dummy_is_alloc_or_ptr=formal_alloc_or_ptr,
+        procedure_actual=proc_actual,
+    )
+
+
+__all__ = ["build_argument_plan", "resolve_actual_decls"]

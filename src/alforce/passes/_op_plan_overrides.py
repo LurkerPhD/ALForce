@@ -12,12 +12,10 @@ from alforce.hir.semantic_builder import (
     source_actual_variants,
     source_scalar_bool,
     source_scalar_str,
-    source_single_field,
 )
 from alforce.hir.semantic_plans import (
     AbsentActual,
     ActualBinding,
-    ArgumentPlan,
     BoundProcedureTarget,
     CallPlan,
     CallVariant,
@@ -44,7 +42,6 @@ from alforce.hir.semantic_plans import (
     ResultProtocol,
     ShapeSpec,
     ShapeState,
-    TemporaryLifetime,
 )
 from alforce.hir.semantic_values import (
     CoverageEvidenceKind,
@@ -58,14 +55,12 @@ from alforce.hir.semantic_values import (
     IntrinsicCategory,
     IntrinsicTypeExpr,
     NodeID,
-    NoPlan,
     OperationID,
     OperationKind,
     PlanFamily,
     PlanID,
     ScopeID,
     TypeExpr,
-    UnlimitedPolymorphicTypeExpr,
 )
 from alforce.hir.source_model import (
     SourceChild,
@@ -74,6 +69,7 @@ from alforce.hir.source_model import (
     SourceSequenceValue,
 )
 from alforce.intrinsics import FORTRAN_INTRINSIC_TO_C
+from alforce.passes._op_plan_arg import build_argument_plan, resolve_actual_decls
 from alforce.passes._op_plan_state import OperationPlanState, _resolve_iface_result_char_len
 
 
@@ -195,8 +191,19 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                     if free_pos < len(ov_ordered):
                         ov_ordered[free_pos] = nid_a
                         free_pos += 1
+        ov_is_elem_callee = bool(
+            (ov_proc is not None and ov_proc.is_elemental)
+            or (ov.iface_proc is not None and ov.iface_proc.is_elemental)
+        )
+        ov_is_bind_c = bool(
+            (ov_proc is not None and ov_proc.linkage is LinkageKind.BIND_C)
+            or (
+                ov.iface_proc is not None
+                and (ov.iface_proc.is_bind_c or ov.iface_proc.bind_c_name or ov.iface_proc.bind_c_params)
+            )
+        )
         ov_bindings: list[ActualBinding] = []
-        ov_slots: list[GuardedValue[ArgumentPlan]] = []
+        ov_slots: list[GuardedValue[Any]] = []
         for pos, act_nid in enumerate(ov_ordered):
             formal_s = (
                 next(
@@ -271,7 +278,6 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                 if a_bref is not None
                 else None
             )
-            a_decls = builder.bound_declarations(a_eid) if a_eid is not None else ()
             a_syn_ov = (
                 builder.source_node(act_nid)
                 if act_nid is not None and builder.has_source_node(act_nid)
@@ -282,28 +288,13 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                 if a_syn_ov is not None and len(a_syn_ov.node_id.structural_path) > 1
                 else ""
             )
-            if a_syn_ov is not None and a_tag_ov in ("MemberAccess", "MemberArrayRef"):
-                tgt_mf_ov = source_single_field(a_syn_ov, "target")
-                mem_ms_ov = source_scalar_str(a_syn_ov, "member").strip().lower()
-                tgt_mfact_ov = builder.solved_expr(tgt_mf_ov.node_id) if isinstance(tgt_mf_ov, SourceChild) else None
-                if tgt_mfact_ov is not None and isinstance(tgt_mfact_ov.type_expr, DerivedTypeExpr) and mem_ms_ov:
-                    dt_m_ov = builder.derived_type_for_id(tgt_mfact_ov.type_expr.type_id)
-                    comp_m_ov = (
-                        next((m for m in dt_m_ov.members if m.name == mem_ms_ov), None)
-                        if dt_m_ov is not None
-                        else None
-                    )
-                    if comp_m_ov is None:
-                        for _ag_m_ov, anc_m_ov in builder.derived_type_ancestors(
-                            tgt_mfact_ov.type_expr.type_id, ov_guard
-                        ):
-                            comp_m_ov = next((m for m in anc_m_ov.members if m.name == mem_ms_ov), None)
-                            if comp_m_ov is not None:
-                                break
-                    if comp_m_ov is not None:
-                        cdecls_m_ov = builder.bound_declarations(comp_m_ov.entity_id)
-                        if cdecls_m_ov:
-                            a_decls = cdecls_m_ov
+            a_decls = resolve_actual_decls(
+                builder,
+                a_syn_ov,
+                a_tag_ov,
+                builder.bound_declarations(a_eid) if a_eid is not None else (),
+                ov_guard,
+            )
             a_role = next(
                 (
                     rc.value for ad in a_decls for rc in ad.role.cases
@@ -311,72 +302,34 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                 ),
                 None,
             )
-            a_par_ov = bool(a_syn_ov is not None and source_scalar_bool(a_syn_ov, "parenthesized", False))
-            a_bref_is_data_ov = bool(
-                a_bref is not None
-                and any(tc.value.kind is EntityKind.DATA for tc in a_bref.targets.cases)
-                and not (a_role is not None and (a_role.entity_kind is EntityKind.PROCEDURE or a_role.external))
-            )
-            a_is_call_ov = (
-                (a_tag_ov == "FunctionCall" and not a_bref_is_data_ov)
-                or (act_nid is not None and builder.call_override(act_nid) is not None)
-            )
-            a_definable_ov = bool(
+            a_shape = next(
                 (
-                    a_bref is not None
-                    or (act_nid == ov.passed_obj_node and a_tag_ov == "Identifier")
-                )
-                and not a_is_call_ov
-                and not a_par_ov
-                and not (
-                    a_role is not None
-                    and (
-                        a_role.parameter
-                        or (a_role.intent is IntentMode.IN and not a_role.pointer)
-                    )
-                )
+                    sc.value for ad in a_decls for sc in ad.shape.cases
+                    if arena.satisfiable(arena.and_(ov_guard, sc.guard)) is not Proof.NO
+                ),
+                None,
             )
+            a_par_ov = bool(a_syn_ov is not None and source_scalar_bool(a_syn_ov, "parenthesized", False))
             has_elem_via_subs = bool(
                 ov.called_via_subscripts
                 and act_nid == ov.passed_obj_node
                 and all(":" not in sg for _si, sgs in ov.called_via_subscripts for sg in sgs)
             )
-            if has_elem_via_subs:
-                a_rank = 0
-                act_via_tag = (
-                    str(builder.source_node(act_nid).node_id.structural_path[1])
-                    if act_nid is not None and builder.has_source_node(act_nid)
-                    and len(builder.source_node(act_nid).node_id.structural_path) > 1
-                    else ""
+            base_arr_indexed = bool(
+                has_elem_via_subs
+                and any(si == 0 for si, _ in ov.called_via_subscripts)
+                and a_tag_ov == "Identifier"
+            )
+            eff_a_rank = (
+                0
+                if has_elem_via_subs
+                else (
+                    len(a_shape.dimensions)
+                    if a_tag_ov == "Identifier" and isinstance(a_shape, ShapeSpec)
+                    else a_rank
                 )
-                base_arr_indexed = any(si == 0 for si, _ in ov.called_via_subscripts) and act_via_tag == "Identifier"
-                a_is_desc = bool(
-                    (not base_arr_indexed and a_role and (a_role.allocatable or a_role.pointer or a_role.polymorphic))
-                    or isinstance(a_type, UnlimitedPolymorphicTypeExpr)
-                    or (isinstance(a_type, DerivedTypeExpr) and a_type.polymorphic)
-                    or (
-                        formal_s is not None
-                        and formal_s.representation is PassingKind.DESCRIPTOR
-                        and isinstance(a_type, DerivedTypeExpr)
-                        and a_type.polymorphic
-                    )
-                )
-            else:
-                a_is_desc = bool(
-                    (
-                        a_tag_ov in ("Identifier", "MemberAccess")
-                        and a_role
-                        and (a_role.allocatable or a_role.pointer or a_role.polymorphic)
-                    )
-                    or isinstance(a_type, UnlimitedPolymorphicTypeExpr)
-                    or (isinstance(a_type, DerivedTypeExpr) and a_type.polymorphic)
-                    or (
-                        formal_s is not None
-                        and formal_s.representation is PassingKind.DESCRIPTOR
-                        and isinstance(a_type, DerivedTypeExpr)
-                        and a_type.polymorphic
-                    )
-                )
+            )
+            is_passed_obj_slot = act_nid is not None and act_nid == ov.passed_obj_node
             d_decls = builder.bound_declarations(d_ent) if isinstance(d_ent, EntityID) else ()
             if (
                 any(
@@ -413,16 +366,11 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                 if (ov.iface_proc is not None and pos < len(ov_formal_names))
                 else ()
             )
-            ov_dummy_alloc_or_ptr = (
-                ("POINTER" in ov_iface_attrs_r or "ALLOCATABLE" in ov_iface_attrs_r)
-                or any(
-                    rc.value.allocatable or rc.value.pointer
-                    for dd in d_decls
-                    for rc in dd.role.cases
-                    if arena.satisfiable(arena.and_(ov_guard, rc.guard)) is not Proof.NO
-                )
-            )
             ov_iface_is_opt = "OPTIONAL" in ov_iface_attrs_r
+            ov_iface_is_val = "VALUE" in ov_iface_attrs_r
+            ov_has_iface_dtype = bool(
+                formal_s is None and ov.iface_proc is not None and not isinstance(d_type, NoTypeExpr)
+            )
             ov_opt_src_default: EntityID | NoOptionalSource = (
                 a_eid
                 if (
@@ -466,7 +414,7 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                 if a_decls
                 else [(ov_guard, a_type if a_type is not None else NoTypeExpr())]
             )
-            ov_arg_cases: list[GuardedCase[ArgumentPlan]] = []
+            ov_arg_cases: list[GuardedCase[Any]] = []
             ov_proc_actual = state.classify_procedure_actual(act_nid, ov_guard)
             for dt_g, fc_slot, dt_val in ov_dummy_cases:
                 eff_dt_val = dt_val
@@ -484,7 +432,10 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                 eff_d_rep = fc_slot.representation if fc_slot is not None else d_rep
                 eff_d_intent = fc_slot.intent if fc_slot is not None else d_intent
                 eff_fc_opt = (fc_slot is not None and fc_slot.optional) or ov_iface_is_opt
-                eff_hidden_pres = bool(fc_slot and fc_slot.optional and fc_slot.value_mode)
+                eff_hidden_pres = bool(
+                    (fc_slot and fc_slot.optional and fc_slot.value_mode)
+                    or (ov_iface_is_opt and ov_iface_is_val)
+                )
                 eff_opt_src: EntityID | NoOptionalSource = (
                     a_eid
                     if (
@@ -515,39 +466,36 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                     cg = arena.and_(ov_guard, arena.and_(dt_g, at_g))
                     if arena.satisfiable(cg) is Proof.NO:
                         continue
-                    ov_arg_plan = ArgumentPlan(
-                        actual_binding=eff_bind,
-                        representation=eff_d_rep,
+                    ov_arg_plan = build_argument_plan(
+                        state,
+                        eff_bind,
+                        actual_node=act_nid,
+                        actual_syntax=a_syn_ov,
+                        actual_tag=a_tag_ov,
+                        bound_ref=a_bref,
+                        form=eff_d_rep,
                         conversion=ConversionKind.NONE,
-                        adaptation_steps=(),
-                        prefix_actions=(),
-                        expression_access=a_bref.access_plan_id if a_bref is not None else NoPlan(PlanFamily.ACCESS),
-                        suffix_copyback=(),
-                        temporary_lifetime=TemporaryLifetime.CALL,
                         presence=eff_presence,
                         dummy_type=eff_dt_val,
                         actual_type=at_val,
                         dummy_rank=d_rank,
-                        actual_rank=a_rank,
+                        actual_rank=eff_a_rank,
                         dummy_intent=eff_d_intent,
-                        actual_is_definable=a_definable_ov,
-                        actual_is_noncontiguous=False,
-                        actual_is_descriptor=a_is_desc,
-                        actual_is_char_array=bool(
-                            isinstance(at_val, IntrinsicTypeExpr)
-                            and at_val.category is IntrinsicCategory.CHARACTER
-                            and a_rank > 0
-                        ),
-                        actual_is_substring=False,
+                        role=a_role,
+                        actual_shape=a_shape,
+                        dummy_shape=d_shape,
+                        formal=fc_slot,
+                        formal_decls=d_decls,
+                        iface_attrs=ov_iface_attrs_r,
+                        iface_dims=ov_iface_dims_r,
+                        callee_is_elemental=ov_is_elem_callee,
+                        callee_is_bind_c=ov_is_bind_c,
                         hidden_presence_needed=eff_hidden_pres,
-                        hidden_char_len_needed=bool(
-                            isinstance(eff_dt_val, IntrinsicTypeExpr)
-                            and eff_dt_val.category is IntrinsicCategory.CHARACTER
-                        ),
-                        needs_char_pad_temp=False,
-                        actual_is_section=False,
-                        dummy_is_alloc_or_ptr=ov_dummy_alloc_or_ptr,
-                        procedure_actual=ov_proc_actual,
+                        proc_actual=ov_proc_actual,
+                        has_iface_dummy_type=ov_has_iface_dtype,
+                        is_passed_object=is_passed_obj_slot,
+                        has_elem_via_subs=has_elem_via_subs,
+                        base_arr_indexed=base_arr_indexed,
                     )
                     ov_arg_cases.append(GuardedCase(cg, ov_arg_plan, (ov_node.origin,)))
             rem_guard = (
@@ -569,39 +517,39 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                 ov_arg_cases.append(
                     GuardedCase(
                         rem_guard,
-                        ArgumentPlan(
-                            actual_binding=ov_bind,
-                            representation=d_rep,
+                        build_argument_plan(
+                            state,
+                            ov_bind,
+                            actual_node=act_nid,
+                            actual_syntax=a_syn_ov,
+                            actual_tag=a_tag_ov,
+                            bound_ref=a_bref,
+                            form=d_rep,
                             conversion=ConversionKind.NONE,
-                            adaptation_steps=(),
-                            prefix_actions=(),
-                            expression_access=a_bref.access_plan_id if a_bref is not None else NoPlan(PlanFamily.ACCESS),
-                            suffix_copyback=(),
-                            temporary_lifetime=TemporaryLifetime.CALL,
                             presence=rem_presence,
                             dummy_type=d_type,
                             actual_type=a_type if a_type is not None else NoTypeExpr(),
                             dummy_rank=d_rank,
-                            actual_rank=a_rank,
+                            actual_rank=eff_a_rank,
                             dummy_intent=d_intent,
-                            actual_is_definable=a_definable_ov,
-                            actual_is_noncontiguous=False,
-                            actual_is_descriptor=a_is_desc,
-                            actual_is_char_array=bool(
-                                isinstance(a_type, IntrinsicTypeExpr)
-                                and a_type.category is IntrinsicCategory.CHARACTER
-                                and a_rank > 0
+                            role=a_role,
+                            actual_shape=a_shape,
+                            dummy_shape=d_shape,
+                            formal=formal_s,
+                            formal_decls=d_decls,
+                            iface_attrs=ov_iface_attrs_r,
+                            iface_dims=ov_iface_dims_r,
+                            callee_is_elemental=ov_is_elem_callee,
+                            callee_is_bind_c=ov_is_bind_c,
+                            hidden_presence_needed=bool(
+                                (formal_s and formal_s.optional and formal_s.value_mode)
+                                or (ov_iface_is_opt and ov_iface_is_val)
                             ),
-                            actual_is_substring=False,
-                            hidden_presence_needed=bool(formal_s and formal_s.optional and formal_s.value_mode),
-                            hidden_char_len_needed=bool(
-                                isinstance(d_type, IntrinsicTypeExpr)
-                                and d_type.category is IntrinsicCategory.CHARACTER
-                            ),
-                            needs_char_pad_temp=False,
-                            actual_is_section=False,
-                            dummy_is_alloc_or_ptr=ov_dummy_alloc_or_ptr,
-                            procedure_actual=ov_proc_actual,
+                            proc_actual=ov_proc_actual,
+                            has_iface_dummy_type=ov_has_iface_dtype,
+                            is_passed_object=is_passed_obj_slot,
+                            has_elem_via_subs=has_elem_via_subs,
+                            base_arr_indexed=base_arr_indexed,
                         ),
                         (ov_node.origin,),
                     )
@@ -742,7 +690,7 @@ def plan_call_overrides(state: OperationPlanState) -> None:
             ov_deps = ()
         ov_dispatch = DispatchKind.DYNAMIC if ov.is_dynamic else DispatchKind.DIRECT
         ov_is_elem = bool(
-            ((ov_proc is not None and ov_proc.is_elemental) or (ov.iface_proc is not None and ov.iface_proc.is_elemental))
+            ov_is_elem_callee
             and any(
                 c.value.actual_rank > c.value.dummy_rank
                 for g in ov_slots

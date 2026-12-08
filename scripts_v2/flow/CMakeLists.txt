@@ -12,6 +12,22 @@ project(alforce_tests LANGUAGES C CXX Fortran)
 
 include(${CMAKE_CURRENT_LIST_DIR}/flow_cmake.cmake)
 
+# ── generated e2e: tests/e2e_gen/<name>/ (gen.py + check.py) ─────────────
+# Registered FIRST so Ninja schedules long serial generators (fmtmatrix) at t=0
+# instead of at the tail of the build when other cores are idle.
+file(GLOB GEN_SCRIPTS CONFIGURE_DEPENDS ${TESTS}/e2e_gen/*/gen.py)
+foreach(g ${GEN_SCRIPTS})
+    get_filename_component(d "${g}" DIRECTORY)
+    get_filename_component(n "${d}" NAME)
+    if(NOT EXISTS "${d}/check.py")
+        continue()
+    endif()
+    flow_wanted(${n} W)
+    if(W)
+        flow_add_gen(${n} "${g}")
+    endif()
+endforeach()
+
 # e2e_single
 file(GLOB SINGLE CONFIGURE_DEPENDS
      ${TESTS}/e2e_single/*.f ${TESTS}/e2e_single/*.f90
@@ -105,20 +121,6 @@ foreach(d ${MULTI_CHECKS})
                      ${G}/verdict.txt)
     set_tests_properties("${n}" PROPERTIES TIMEOUT 120
                          WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
-endforeach()
-
-# ── generated e2e: tests/e2e_gen/<name>/ (gen.py + check.py) ─────────────
-file(GLOB GEN_SCRIPTS CONFIGURE_DEPENDS ${TESTS}/e2e_gen/*/gen.py)
-foreach(g ${GEN_SCRIPTS})
-    get_filename_component(d "${g}" DIRECTORY)
-    get_filename_component(n "${d}" NAME)
-    if(NOT EXISTS "${d}/check.py")
-        continue()
-    endif()
-    flow_wanted(${n} W)
-    if(W)
-        flow_add_gen(${n} "${g}")
-    endif()
 endforeach()
 
 # Unit (pytest) tests are NOT registered here on purpose: a unit verdict is a

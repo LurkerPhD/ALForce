@@ -28,6 +28,9 @@ def _get_intel_env() -> dict:
     global _INTEL_ENV
     if _INTEL_ENV is not None:
         return _INTEL_ENV
+    if os.environ.get("SETVARS_COMPLETED") == "1":
+        _INTEL_ENV = {}
+        return _INTEL_ENV
     ivar = "/opt/intel/oneapi/setvars.sh"
     if not os.path.isfile(ivar):
         _INTEL_ENV = {}

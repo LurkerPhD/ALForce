@@ -453,10 +453,19 @@ def load_blacklist() -> dict[str, set[str]]:
     return bl
 
 
+_INTEL_ENV_CACHE: dict[tuple[str, str], dict] = {}
+
+
 def intel_env() -> dict:
     """Environment with Intel oneAPI loaded (ifort runtime), if available."""
-    env = {**os.environ}
+    if os.environ.get('SETVARS_COMPLETED') == '1':
+        return {**os.environ}
     ivar = os.environ.get('ONEAPI_SETVARS', '/opt/intel/oneapi/setvars.sh')
+    key = (ivar, os.environ.get('PATH', ''))
+    cached = _INTEL_ENV_CACHE.get(key)
+    if cached is not None:
+        return {**cached, **os.environ} if os.environ.get('SETVARS_COMPLETED') == '1' else dict(cached)
+    env = {**os.environ}
     if os.path.isfile(ivar):
         out = subprocess.run(['bash', '-c', f'source {shlex.quote(ivar)} 2>/dev/null && env'],
                              capture_output=True, text=True)
@@ -464,6 +473,7 @@ def intel_env() -> dict:
             if '=' in line:
                 k, v = line.split('=', 1)
                 env[k] = v
+    _INTEL_ENV_CACHE[key] = dict(env)
     return env
 
 
@@ -655,14 +665,22 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
                    if classify_test(t) not in PYTEST_KINDS]
 
     results: list[RunResult] = []
-    for t in unit_tests:
+    if len(unit_tests) == 1:
         # Unit tests are NEVER cached.  A unit verdict is a statement about
         # ``src/`` right now; a stored PASS on a pytest file is a held-over
         # result, not a measurement, and re-running a pytest file is cheap.
-        r = _run_unit_test(t)
+        r = _run_unit_test(unit_tests[0])
         results.append(r)
         if on_result:
             on_result(r)
+    elif unit_tests:
+        from concurrent.futures import ThreadPoolExecutor
+        workers = min(len(unit_tests), jobs or os.cpu_count() or 4, 24)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for r in pool.map(_run_unit_test, unit_tests):
+                results.append(r)
+                if on_result:
+                    on_result(r)
 
     if build_tests:
         # Everything else — e2e single/multi, codegen-check, runtime and

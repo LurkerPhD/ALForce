@@ -16,6 +16,7 @@ Each test fails if the pattern appears anywhere in src/.
 """
 
 import ast
+import functools
 import pathlib
 
 SRC = pathlib.Path(__file__).resolve().parents[2] / "src" / "alforce"
@@ -24,8 +25,14 @@ SRC = pathlib.Path(__file__).resolve().parents[2] / "src" / "alforce"
 _TEMPLATE_KINDS = ("common_ref", "ptr_array", "scalar_ptr", "hollerith")
 
 
+@functools.lru_cache(maxsize=1)
 def _py_files():
-    return sorted(SRC.rglob("*.py"))
+    return tuple(sorted(SRC.rglob("*.py")))
+
+
+@functools.lru_cache(maxsize=None)
+def _parsed(pyfile: pathlib.Path) -> ast.AST:
+    return ast.parse(pyfile.read_text())
 
 
 def _find(name, node):
@@ -57,7 +64,7 @@ def test_no_type_name_substring_judgment():
     """
     violations = []
     for pyfile in _py_files():
-        tree = ast.parse(pyfile.read_text())
+        tree = _parsed(pyfile)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Compare):
                 continue
@@ -89,7 +96,7 @@ def test_no_template_kind_substring_judgment():
     """
     violations = []
     for pyfile in _py_files():
-        tree = ast.parse(pyfile.read_text())
+        tree = _parsed(pyfile)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Compare):
                 continue
@@ -136,7 +143,7 @@ def test_no_cpp_syntax_in_type_constructor_names():
     """
     violations = []
     for pyfile in _py_files():
-        tree = ast.parse(pyfile.read_text())
+        tree = _parsed(pyfile)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
@@ -178,7 +185,7 @@ def test_no_getattr_name_judgment():
     """
     violations = []
     for pyfile in _py_files():
-        tree = ast.parse(pyfile.read_text())
+        tree = _parsed(pyfile)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Compare):
                 continue
@@ -208,7 +215,7 @@ def test_no_type_name_equality_judgment():
     for pyfile in _py_files():
         if pyfile.parts[-2] not in ("passes", "lowering"):
             continue
-        tree = ast.parse(pyfile.read_text())
+        tree = _parsed(pyfile)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Compare):
                 continue
@@ -243,7 +250,7 @@ def test_no_classname_string_judgment():
     """
     violations = []
     for pyfile in _py_files():
-        tree = ast.parse(pyfile.read_text())
+        tree = _parsed(pyfile)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Compare):
                 continue
@@ -273,7 +280,7 @@ def test_no_type_name_string_eq():
     """
     violations = []
     for pyfile in _py_files():
-        tree = ast.parse(pyfile.read_text())
+        tree = _parsed(pyfile)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Compare):
                 continue

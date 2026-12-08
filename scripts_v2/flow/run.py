@@ -393,18 +393,20 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
     args_fp = _cmake_fingerprint(cfg_args, root)
     fp_file = bd / '.cmake_args.fp'
     reg_file = bd / '.cmake_registered.txt'
-    tests = _registered(bd)
     # Reuse needs TWO agreements, not one.  The fingerprint says the INPUTS are
     # unchanged; the saved registration says the OUTCOME still matches them.
     # A build dir whose registration drifted is rebuilt, so a reused dir can
     # never test fewer tests than it then reports PASS for — which is exactly
     # the false green (1/1 PASS for a config that should run 1832) that a
     # fingerprint alone let through once.  Reading the registration is cheap
-    # (`ctest -N`), so this check is paid on every run, not only on suspicion.
-    warm = (bd / 'build.ninja').exists() and fp_file.exists() \
-        and fp_file.read_text().strip() == args_fp \
-        and reg_file.exists() \
-        and sorted(reg_file.read_text().splitlines()) == sorted(tests)
+    # (`ctest -N`), so this check is paid on every reuse, not only on suspicion.
+    tests: list[str] = []
+    warm = False
+    if ((bd / 'build.ninja').exists() and fp_file.exists()
+            and fp_file.read_text().strip() == args_fp
+            and reg_file.exists()):
+        tests = _registered(bd)
+        warm = sorted(reg_file.read_text().splitlines()) == sorted(tests)
     # A build dir is only reusable if it was configured from THIS source dir.
     # CMake bakes the source path into the cache and REFUSES to configure a
     # cache generated from a different one ("source ... does not match the

@@ -90,12 +90,13 @@ fi
 # ── static checks (skipped entirely when no Python is staged) ──
 if [ -n "$py_changed" ]; then
     run_static "ruff" ruff check src/ scripts_v2/ tests/
-    run_static "dead code" vulture
-    run_static "security lint" bandit -c pyproject.toml -r src/ -q
     PYTHONPATH="src${PYTHONPATH:+:$PYTHONPATH}" run_static "layer architecture" lint-imports
 fi
 
 if [ -n "$src_changed" ]; then
+    run_static "dead code" vulture
+    # shellcheck disable=SC2086
+    run_static "security lint" bandit -c pyproject.toml -q $src_changed
     run_static "type check" mypy src/
 
     # Not a third-party tool: this one ships with the repo, so "installed" is
@@ -105,6 +106,7 @@ if [ -n "$src_changed" ]; then
     # evaluates the flag as True) and the whole unit suite both stay green.
     if [ -f scripts_v2/util/check_type_checking_runtime.py ]; then
         echo "[pre-commit] TYPE_CHECKING runtime use: scanning staged src/ ..."
+        # shellcheck disable=SC2086
         if ! python3 scripts_v2/util/check_type_checking_runtime.py $src_changed; then
             echo "[pre-commit] FAILED: a TYPE_CHECKING-only name is used at runtime."
             echo "[pre-commit] (override with: git commit --no-verify)"
@@ -147,8 +149,8 @@ if echo "$staged" | grep -qE '^(src/alforce/runtime/|tests/runtime/)'; then
                 exit 1
             fi
         done
-        for rt_cpp in $rt_cpp_staged; do
-            if [ ! -f "$rt_cpp" ]; then
+        while IFS= read -r rt_cpp; do
+            if [ -z "$rt_cpp" ] || [ ! -f "$rt_cpp" ]; then
                 continue
             fi
             rt_defs="-DF2C_COMPILER_GFORTRAN -DF2C_FC_GFORTRAN"
@@ -161,7 +163,7 @@ if echo "$staged" | grep -qE '^(src/alforce/runtime/|tests/runtime/)'; then
                 echo "[pre-commit] (override with: git commit --no-verify)"
                 exit 1
             fi
-        done
+        done <<< "$rt_cpp_staged"
     done
     echo "[pre-commit] C++ runtime -Werror gate OK."
 fi
@@ -191,8 +193,29 @@ if echo "$staged" | grep -q '^scripts_v2/'; then
     # the leak is the RUNNER's, not any single test's.
     if ! env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE \
             -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
-            python3 -m pytest scripts_v2/tests/ -q -p no:cacheprovider \
-            --no-cov; then
+            python3 -c '
+import concurrent.futures, os, pathlib, subprocess, sys, time
+files = sorted(str(p) for p in pathlib.Path("scripts_v2/tests").glob("test_*.py"))
+t0 = time.monotonic()
+def _run(f):
+    r = subprocess.run([sys.executable, "-m", "pytest", f, "-q", "-p", "no:cacheprovider", "--no-cov"],
+                       capture_output=True, text=True)
+    return f, r.returncode, r.stdout, r.stderr
+workers = min(len(files), os.cpu_count() or 4, 16)
+failed = []
+with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+    for f, rc, out, err in ex.map(_run, files):
+        if rc != 0:
+            failed.append((f, out, err))
+dt = time.monotonic() - t0
+if failed:
+    for f, out, err in failed:
+        print(f"=== FAILED: {f} ===")
+        print(out)
+        print(err, file=sys.stderr)
+    sys.exit(1)
+print(f"{len(files)} scripts_v2 test files passed in {dt:.1f}s ({workers} workers)")
+'; then
         echo "[pre-commit] FAILED: scripts_v2 tests must pass."
         echo "[pre-commit] (override with: git commit --no-verify)"
         exit 1

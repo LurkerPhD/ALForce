@@ -59,7 +59,7 @@ exe = sys.argv[1]
 out, status = pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
 env = {**os.environ}
 ivar = '/opt/intel/oneapi/setvars.sh'
-if os.path.isfile(ivar):
+if env.get('SETVARS_COMPLETED') != '1' and os.path.isfile(ivar):
     _r = subprocess.run(f"bash -c 'source {ivar} 2>/dev/null && env'",
                         shell=True, capture_output=True, text=True)
     for line in _r.stdout.splitlines():

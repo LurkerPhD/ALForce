@@ -238,7 +238,6 @@ function(flow_convert NAME OUTVAR SRC_LIST)
     set(G ${GEN}/${NAME})
     set(W ${WORK}/${NAME}/out)
     file(MAKE_DIRECTORY ${G})
-    flow_has_common(HC "")
     set(_common FALSE)
     foreach(s ${SRC_LIST})
         flow_has_common(_c "${s}")
@@ -310,15 +309,8 @@ endfunction()
 function(flow_add_e2e NAME FORT_SRCS CPP_SRCS)
     set(G ${GEN}/${NAME})
     file(MAKE_DIRECTORY ${G})
-    # Sample inputs for a bare-name read.  `input.txt` is opened as
-    # `file='input.txt'`, so it must be found in the process's CWD — and the
-    # two halves of this test run in ISOLATED directories (ref/ and cpp/, see
-    # emit_out.py and verify.py), not in the shared build root.  Both get a
-    # copy; a configure-time copy is enough because the tests only read it.
-    if(F2C_INPUT_SAMPLES)
-        file(COPY "${F2C_INPUT_SAMPLES}" DESTINATION "${G}/ref")
-        file(COPY "${F2C_INPUT_SAMPLES}" DESTINATION "${G}/cpp")
-    endif()
+    # Sample inputs for a bare-name read (``input.txt``) are populated into
+    # isolated per-run working directories by emit_out.py / f2c_diff.py.
     # A CODEGEN_CHECK source is converted and asserted structurally — it has no
     # runnable main program, so linking an executable would fail on `main`.
     # The original alforce_add_single dispatched on this marker the same way,
@@ -488,10 +480,14 @@ function(flow_add_e2e NAME FORT_SRCS CPP_SRCS)
         endif()
     endforeach()
     add_executable(f2c_${NAME}_cpp ${_cpp} ${_native})
+    set(_cpp_link_lang CXX)
+    if(_native)
+        set(_cpp_link_lang Fortran)
+    endif()
     set_target_properties(f2c_${NAME}_cpp PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${G}
         Fortran_MODULE_DIRECTORY ${G}/modules/cpp
-        LINKER_LANGUAGE Fortran)
+        LINKER_LANGUAGE ${_cpp_link_lang})
     # NOT ${G}: a quoted include resolves against the .cpp's own dir, so the
     # generated <name>.h is found without putting gen/ on the -I path — which
     # would let a test called "errno" shadow the system <errno.h>.

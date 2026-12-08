@@ -67,20 +67,30 @@ _ROOT = Path(__file__).resolve().parents[2]
 _BUILD_GLOB = "build_test_v2_*"
 
 
+_COMMANDS_CACHE: dict[Path, list[str]] = {}
+
+
 def _commands(build: Path) -> list[str]:
     """整棵树的命令行,一次 ninja 调用取回。
 
     `ninja -t commands <target>` 逐目标调用要 spawn 一次进程,几百个目标就
     是几百次 fork(实测超时)。不带目标时一次性给出全部命令行 —— 0.3 秒。
     """
+    cached = _COMMANDS_CACHE.get(build)
+    if cached is not None:
+        return cached
     try:
         out = subprocess.run(["ninja", "-t", "commands"], cwd=build,
                              capture_output=True, text=True, timeout=180)
     except (OSError, subprocess.SubprocessError):
+        _COMMANDS_CACHE[build] = []
         return []
     if out.returncode != 0:
+        _COMMANDS_CACHE[build] = []
         return []
-    return out.stdout.splitlines()
+    lines = out.stdout.splitlines()
+    _COMMANDS_CACHE[build] = lines
+    return lines
 
 
 def _link_commands(build: Path) -> dict[str, str]:

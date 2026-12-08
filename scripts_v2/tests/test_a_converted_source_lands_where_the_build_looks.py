@@ -194,9 +194,26 @@ def _config(name: str) -> dict:
     return cfg
 
 
+_LAYOUT_CACHE: dict = {}
+_FORTRAN_PROTO_CACHE: dict = {}
+
+
 def _layout(cfg: dict):
     from scripts_v2.edd.builder_seam import layout_from_config
-    return layout_from_config(cfg, target_dir=Path(cfg['target_dir']))
+    key = (cfg.get('protocol', ''), cfg.get('target_dir', ''))
+    lay = _LAYOUT_CACHE.get(key)
+    if lay is None:
+        lay = layout_from_config(cfg, target_dir=Path(cfg['target_dir']))
+        orig_load = lay.load_fortran
+
+        def _cached_load(k=key, fn=orig_load):
+            if k not in _FORTRAN_PROTO_CACHE:
+                _FORTRAN_PROTO_CACHE[k] = fn()
+            return _FORTRAN_PROTO_CACHE[k]
+
+        lay.load_fortran = _cached_load
+        _LAYOUT_CACHE[key] = lay
+    return lay
 
 
 def _protocol_there(cfg: dict) -> bool:

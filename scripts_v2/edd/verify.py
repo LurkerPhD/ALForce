@@ -205,17 +205,16 @@ def verify_regression(entry, jobs: int | None = None) -> bool:
 def run_full_regression(jobs: int | None = None, todo_path: Path | None = None) -> None:
     """Run the FULL suite on all 4 configs and reconcile todo_v2.yml.
 
-    This is deliberately a side-effect-only step: it runs every test,
-    saves results, then lets ``sync_todo_v2_from_results`` move entries
-    between open/done per the actual outcome — PASS on all configs →
-    done, any failing config → stays open.  No pass/fail judgement is made
-    here; the caller reads the entry's post-sync status from todo_v2.yml
-    to decide whether the fix is accepted.  A fix that failed simply stays
-    open and is picked up again on the next loop.
+    This is deliberately a side-effect-only step: it runs every test, then
+    lets ``sync_todo_v2_from_results`` move entries between open/done per the
+    actual outcome — PASS on all configs → done, any failing config → stays
+    open.  No pass/fail judgement is made here; the caller reads the entry's
+    post-sync status from todo_v2.yml to decide whether the fix is accepted.
+    A fix that failed simply stays open and is picked up again on the next
+    loop.
     """
     log.action("full suite (all tests × 4 configs) ...", action=Action.INFO)
     results = _run_all(None, jobs=jobs)
-    runner.save_results(results)
     sync_todo_v2_from_results(results, todo_path=todo_path)
     log.raw(f"    {count.test_summary(results)}")
 

@@ -16,11 +16,11 @@ reported a green test whose conversion produces no C++ at all.
 
 usage: convert.py <pipeline> <src>... -- <work> <out> <gen> <fc> [int8args...]
 """
-import sys
-import subprocess
-import pathlib
 import json
+import os
+import pathlib
 import shutil
+import sys
 
 
 def _missing_conversion(work_p):
@@ -69,12 +69,52 @@ srcs = sys.argv[2:sep]
 work, out, gen, fc, *extra = sys.argv[sep + 1:]
 work_p, out_p, gen_p = pathlib.Path(work), pathlib.Path(out), pathlib.Path(gen)
 work_p.mkdir(parents=True, exist_ok=True)
-cmd = [sys.executable, pipeline, *srcs, '--work-dir', work,
-       '--output-dir', out, '--force', '--fc', fc, *extra]
-with (work_p / 'pipeline.log').open('w') as lf:
-    r = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT)
-if r.returncode != 0:
-    sys.exit(r.returncode)
+pipeline_args = [*srcs, '--work-dir', work,
+                 '--output-dir', out, '--force', '--fc', fc, *extra]
+log_file = work_p / 'pipeline.log'
+
+
+def _run_via_server(sock_path: str) -> int | None:
+    import socket
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.connect(sock_path)
+            payload = json.dumps({
+                'argv': pipeline_args,
+                'log': str(log_file),
+                'cwd': os.getcwd(),
+            }) + '\n'
+            sock.sendall(payload.encode('utf-8'))
+            sock.shutdown(socket.SHUT_WR)
+            chunks = []
+            while True:
+                data = sock.recv(256)
+                if not data:
+                    break
+                chunks.append(data)
+            resp = b''.join(chunks).decode('ascii', errors='replace').strip()
+            return int(resp) if resp else None
+        finally:
+            sock.close()
+    except (OSError, ValueError):
+        return None
+
+
+rc = None
+sock_path = os.environ.get('F2C_CONVERT_SOCKET')
+if sock_path:
+    rc = _run_via_server(sock_path)
+
+if rc is None:
+    import subprocess
+    cmd = [sys.executable, pipeline, *pipeline_args]
+    with log_file.open('w') as lf:
+        r = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT)
+    rc = r.returncode
+
+if rc != 0:
+    sys.exit(rc)
 # Fail the edge BEFORE copying anything: a conversion that produced no C++ has
 # no output to sync, and the files already in gen/ are exactly the stale ones
 # this check exists to stop a verdict from being read against.

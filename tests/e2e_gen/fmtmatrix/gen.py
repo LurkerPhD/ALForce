@@ -32,6 +32,7 @@ separately, for the converter side.)
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 import sys
 
 
@@ -316,6 +317,16 @@ SUB_HEADER = """\
 """
 
 
+def _subroutine_text(k: int, parts: int) -> str:
+    cases, start = _slice_of(k, parts)
+    out = [f"  SUBROUTINE PART_{k}\n", SUB_HEADER]
+    for i, (_dn, _vc, fmt, expr, _axis) in enumerate(cases):
+        out.append(f"  WRITE(S,'{fmt}') {expr}\n"
+                   f"  PRINT '(A)', '<{start + i}|'//S//'|>'\n")
+    out.append("  END\n")
+    return "".join(out)
+
+
 def _program() -> str:
     """The fixture: one internal WRITE per case, printed with its index.
 
@@ -331,14 +342,28 @@ def _program() -> str:
         out.append(f"  CALL PART_{k}\n")
     out.append("  END\n")
     for k in range(parts):
-        cases, start = _slice_of(k, parts)
-        out.append(f"  SUBROUTINE PART_{k}\n")
-        out.append(SUB_HEADER)
-        for i, (_dn, _vc, fmt, expr, _axis) in enumerate(cases):
-            out.append(f"  WRITE(S,'{fmt}') {expr}\n"
-                       f"  PRINT '(A)', '<{start + i}|'//S//'|>'\n")
-        out.append("  END\n")
+        out.append(_subroutine_text(k, parts))
     return "".join(out)
+
+
+def _write_sharded(out_path: Path, shards: int) -> None:
+    """Write ``out_path`` (main PROGRAM) and ``shards`` sibling ``_s<n>`` files."""
+    parts = n_parts()
+    main_lines = [PROG_HEADER]
+    for k in range(parts):
+        main_lines.append(f"  CALL PART_{k}\n")
+    main_lines.append("  END\n")
+    out_path.write_text("".join(main_lines))
+
+    for s in range(shards):
+        lo = (s * parts) // shards
+        hi = ((s + 1) * parts) // shards
+        shard_path = out_path.with_name(f"{out_path.stem}_s{s}{out_path.suffix}")
+        if lo < hi:
+            body = "".join(_subroutine_text(k, parts) for k in range(lo, hi))
+        else:
+            body = f"  ! empty shard {s}\n"
+        shard_path.write_text(body)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -346,7 +371,14 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('-o', '--out', default=None,
                     help='write here (default: stdout)')
+    ap.add_argument('--shards', type=int, default=0,
+                    help='if > 0, split subroutines into N sibling *_s<k>.f90 files')
     args = ap.parse_args(argv)
+    if args.shards > 0:
+        if not args.out:
+            ap.error('--shards requires --out')
+        _write_sharded(Path(args.out), args.shards)
+        return 0
     text = _program()
     if args.out:
         with open(args.out, 'w') as fh:

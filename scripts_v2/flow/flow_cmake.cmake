@@ -697,28 +697,68 @@ function(flow_add_gen NAME GEN_SCRIPT)
     get_filename_component(_dir "${GEN_SCRIPT}" DIRECTORY)
     set(G ${GEN}/${NAME})
     set(FORT_SRC ${G}/${NAME}.f90)
-    add_custom_command(
-        OUTPUT ${FORT_SRC}
-        COMMAND ${CMAKE_COMMAND} -E make_directory ${G}
-        COMMAND ${Python3_EXECUTABLE} "${GEN_SCRIPT}" -o "${FORT_SRC}"
-        DEPENDS "${GEN_SCRIPT}" COMMENT "[gen] ${NAME}")
-    add_executable(f2c_${NAME}_${FC_COMPILER} "${FORT_SRC}")
-    set_source_files_properties("${FORT_SRC}" PROPERTIES GENERATED TRUE)
-    set_target_properties(f2c_${NAME}_${FC_COMPILER} PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${G} Fortran_MODULE_DIRECTORY ${G}/modules)
-    add_custom_command(
-        OUTPUT ${G}/${NAME}.cpp ${G}/${NAME}.h
-        COMMAND ${Python3_EXECUTABLE} ${HELPERS}/convert.py
-                ${PIPELINE} ${FORT_SRC} -- ${WORK}/${NAME} ${WORK}/${NAME}/out ${G}
-                ${FC_SHORT} ${CONVERT_ARGS} ${PIPELINE_INCLUDE_FLAGS}
-        DEPENDS ${FORT_SRC} ${PIPELINE_DEPS} COMMENT "[f2c] ${NAME}")
-    add_executable(f2c_${NAME}_cpp ${G}/${NAME}.cpp)
-    set_source_files_properties(${G}/${NAME}.cpp PROPERTIES GENERATED TRUE)
-    set_target_properties(f2c_${NAME}_cpp PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${G} Fortran_MODULE_DIRECTORY ${G}/modules)
+    file(STRINGS "${GEN_SCRIPT}" _has_shards REGEX "--shards")
+    if(_has_shards)
+        set(_n_shards 8)
+        set(_fort_srcs ${FORT_SRC})
+        math(EXPR _last_shard "${_n_shards} - 1")
+        foreach(_s RANGE 0 ${_last_shard})
+            list(APPEND _fort_srcs ${G}/${NAME}_s${_s}.f90)
+        endforeach()
+        add_custom_command(
+            OUTPUT ${_fort_srcs}
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${G}
+            COMMAND ${Python3_EXECUTABLE} "${GEN_SCRIPT}" --shards ${_n_shards} -o "${FORT_SRC}"
+            DEPENDS "${GEN_SCRIPT}" COMMENT "[gen] ${NAME}")
+        set(_cpp_srcs "")
+        foreach(_fs ${_fort_srcs})
+            get_filename_component(_b "${_fs}" NAME_WE)
+            add_custom_command(
+                OUTPUT ${G}/${_b}.cpp ${G}/${_b}.h
+                COMMAND ${Python3_EXECUTABLE} ${HELPERS}/convert.py
+                        ${PIPELINE} ${_fs} -- ${WORK}/${NAME}_${_b} ${WORK}/${NAME}_${_b}/out ${G}
+                        ${FC_SHORT} ${CONVERT_ARGS} ${PIPELINE_INCLUDE_FLAGS}
+                DEPENDS ${_fs} ${PIPELINE_DEPS} COMMENT "[f2c] ${NAME}/${_b}")
+            list(APPEND _cpp_srcs ${G}/${_b}.cpp)
+        endforeach()
+        add_executable(f2c_${NAME}_${FC_COMPILER} ${_fort_srcs})
+        set_source_files_properties(${_fort_srcs} PROPERTIES GENERATED TRUE)
+        set_target_properties(f2c_${NAME}_${FC_COMPILER} PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY ${G} Fortran_MODULE_DIRECTORY ${G}/modules)
+        add_executable(f2c_${NAME}_cpp ${_cpp_srcs})
+        set_source_files_properties(${_cpp_srcs} PROPERTIES GENERATED TRUE)
+        set(_gen_link_lang CXX)
+        if(FC_COMPILER MATCHES "ifort")
+            set(_gen_link_lang Fortran)
+        endif()
+        set_target_properties(f2c_${NAME}_cpp PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY ${G} Fortran_MODULE_DIRECTORY ${G}/modules
+            LINKER_LANGUAGE ${_gen_link_lang})
+    else()
+        add_custom_command(
+            OUTPUT ${FORT_SRC}
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${G}
+            COMMAND ${Python3_EXECUTABLE} "${GEN_SCRIPT}" -o "${FORT_SRC}"
+            DEPENDS "${GEN_SCRIPT}" COMMENT "[gen] ${NAME}")
+        add_executable(f2c_${NAME}_${FC_COMPILER} "${FORT_SRC}")
+        set_source_files_properties("${FORT_SRC}" PROPERTIES GENERATED TRUE)
+        set_target_properties(f2c_${NAME}_${FC_COMPILER} PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY ${G} Fortran_MODULE_DIRECTORY ${G}/modules)
+        add_custom_command(
+            OUTPUT ${G}/${NAME}.cpp ${G}/${NAME}.h
+            COMMAND ${Python3_EXECUTABLE} ${HELPERS}/convert.py
+                    ${PIPELINE} ${FORT_SRC} -- ${WORK}/${NAME} ${WORK}/${NAME}/out ${G}
+                    ${FC_SHORT} ${CONVERT_ARGS} ${PIPELINE_INCLUDE_FLAGS}
+            DEPENDS ${FORT_SRC} ${PIPELINE_DEPS} COMMENT "[f2c] ${NAME}")
+        add_executable(f2c_${NAME}_cpp ${G}/${NAME}.cpp)
+        set_source_files_properties(${G}/${NAME}.cpp PROPERTIES GENERATED TRUE)
+        set_target_properties(f2c_${NAME}_cpp PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY ${G} Fortran_MODULE_DIRECTORY ${G}/modules
+            LINKER_LANGUAGE CXX)
+    endif()
     target_compile_options(f2c_${NAME}_cpp PRIVATE -O0)
     target_include_directories(f2c_${NAME}_cpp PRIVATE ${PROJ}/src/alforce)
-    target_link_libraries(f2c_${NAME}_cpp PRIVATE m ${F2C_BLAS_LINK_FLAGS})
+    target_link_libraries(f2c_${NAME}_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
     target_compile_definitions(f2c_${NAME}_cpp PRIVATE ${F2C_BLAS_DEFS})
     add_custom_command(
         OUTPUT ${G}/verdict.txt

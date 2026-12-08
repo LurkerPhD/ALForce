@@ -125,8 +125,11 @@ def main(argv: list[str] | None = None) -> int:
     # handed us a stale .f90 (a regeneration that did not fire), the line
     # count would still match CASES while the cells differ — catch it here
     # rather than reporting a phantom divergence.
-    lines_of_src = len([ln for ln in src.read_text().splitlines()
-                        if ln.startswith('  WRITE(')])
+    src_files = [src] + sorted(src.parent.glob(f'{src.stem}_s*.f90'))
+    lines_of_src = sum(
+        len([ln for ln in f.read_text().splitlines() if ln.startswith('  WRITE(')])
+        for f in src_files
+    )
     if lines_of_src != len(CASES):
         print(f'FIXTURE/MATRIX MISMATCH: {src} has {lines_of_src} WRITE '
               f'statements, the matrix has {len(CASES)} cells.  The fixture '

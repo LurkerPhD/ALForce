@@ -14,12 +14,15 @@ Nothing here computes staleness: that is entirely Ninja's job.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -79,6 +82,54 @@ def _run(cmd: list[str], env=None) -> subprocess.CompletedProcess:
 def _label(fc: str, int8: bool) -> str:
     """The configuration as one token, for the start/end log lines."""
     return f"{fc} i{'8' if int8 else '4'}"
+
+
+@contextmanager
+def _convert_server(env: dict[str, str]):
+    """Run a pre-warmed fork-zygote converter server around a Ninja build."""
+    tmp_dir = tempfile.mkdtemp(prefix='f2c_conv_')
+    sock_path = os.path.join(tmp_dir, 'conv.sock')
+    r_fd, w_fd = os.pipe()
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, str(HERE / 'convert_server.py'),
+             '--socket', sock_path, '--ready-fd', str(w_fd)],
+            env=env,
+            pass_fds=(w_fd,),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        os.close(w_fd)
+        w_fd = -1
+        ready, _, _ = select.select([r_fd], [], [], 15.0)
+        line = os.read(r_fd, 64) if ready else b''
+        os.close(r_fd)
+        r_fd = -1
+        if not line.startswith(b'OK'):
+            log.action('[convert_server] failed to start cleanly; falling back '
+                       'to direct subprocesses', action=Action.INFO)
+            yield env
+        else:
+            ninja_env = dict(env)
+            ninja_env['F2C_CONVERT_SOCKET'] = sock_path
+            yield ninja_env
+    finally:
+        if w_fd >= 0:
+            os.close(w_fd)
+        if r_fd >= 0:
+            os.close(r_fd)
+        if proc is not None:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            if proc.stderr:
+                proc.stderr.close()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def _cmake_fingerprint(cfg_args: list[str], tests_root: Path) -> str:
@@ -457,73 +508,74 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
     # Build EVERYTHING (verdicts are build artifacts) and keep going past
     # failures so one broken test does not hide the rest. A subset names only
     # its registered verdict targets; a full run uses Ninja's default target.
-    targets = (_targets_for_tests(bd, tests) if selected is not None else [])
-    nj = _run(['ninja', '-C', str(bd), '-k', '0', *targets], env=env)
-    failed = _failed_stages(nj.stdout + nj.stderr, tests, fc)
-    # A NON-ZERO ninja exit that no test accounts for is the BUILD being
-    # broken, not the tests failing, and the two must not be reported the same
-    # way.  Ninja can abort the whole configuration on its own state — e.g.
-    #
-    #   ninja: src/build.cc:435: bool Plan::RefreshDyndepDependents(...):
-    #          Assertion `edge && !edge->outputs_ready()' failed.
-    #
-    # which names no test, so every test then fell through to "no verdict" and
-    # was reported as a DIFF: a red for a build that never ran, in a tree the
-    # flow had made itself.  The build dir is DERIVED state owned by this
-    # driver (that is why it configures it at all, with
-    # CMAKE_SUPPRESS_REGENERATION=ON), so the self-consistent answer is to
-    # regenerate it and try once more rather than report its wreckage as test
-    # results.  Whatever the directory is left in — a partial delete, an
-    # interrupted build, a narrower `ONLY` from an earlier filtered run — the
-    # next run recovers instead of inheriting the damage.
-    if nj.returncode != 0 and not failed:
-        log.action(f"[config] {label} — the build failed without any test "
-                   f"accounting for it; regenerating the build dir",
-                   action=Action.INFO)
-        stale = bd.with_name(f'{bd.name}.stale-{os.getpid()}')
-        try:
-            os.rename(bd, stale)
-            shutil.rmtree(stale, ignore_errors=True)
-        except OSError:
-            shutil.rmtree(bd, ignore_errors=True)
-        bd.mkdir(parents=True, exist_ok=True)
-        cfg = _run(['cmake', '-GNinja', '-S', str(HERE), '-B', str(bd),
-                    *cfg_args], env=env)
-        if cfg.returncode != 0:
-            log.action(f"cmake configure failed ({label})", action=Action.FAIL)
-            log.action(f"[config] {label} — end (configure failed)",
-                       action=Action.FAIL)
-            return [runner.RunResult(
-                test=f'__infra__:{label}',
-                fc=fc,
-                int8=int8,
-                status=runner.BUILD_FAIL,
-                detail='cmake configure failed',
-            )]
-        fp_file.write_text(args_fp)
-        tests = _registered(bd)
-        reg_file.write_text('\n'.join(tests))
-        if selected is not None:
-            tests = [t for t in tests if t in set(selected)]
-        if not tests:
-            return []
-        targets = (_targets_for_tests(bd, tests)
-                   if selected is not None else [])
-        nj = _run(['ninja', '-C', str(bd), '-k', '0', *targets], env=env)
+    with _convert_server(env) as ninja_env:
+        targets = (_targets_for_tests(bd, tests) if selected is not None else [])
+        nj = _run(['ninja', '-C', str(bd), '-k', '0', *targets], env=ninja_env)
         failed = _failed_stages(nj.stdout + nj.stderr, tests, fc)
+        # A NON-ZERO ninja exit that no test accounts for is the BUILD being
+        # broken, not the tests failing, and the two must not be reported the same
+        # way.  Ninja can abort the whole configuration on its own state — e.g.
+        #
+        #   ninja: src/build.cc:435: bool Plan::RefreshDyndepDependents(...):
+        #          Assertion `edge && !edge->outputs_ready()' failed.
+        #
+        # which names no test, so every test then fell through to "no verdict" and
+        # was reported as a DIFF: a red for a build that never ran, in a tree the
+        # flow had made itself.  The build dir is DERIVED state owned by this
+        # driver (that is why it configures it at all, with
+        # CMAKE_SUPPRESS_REGENERATION=ON), so the self-consistent answer is to
+        # regenerate it and try once more rather than report its wreckage as test
+        # results.  Whatever the directory is left in — a partial delete, an
+        # interrupted build, a narrower `ONLY` from an earlier filtered run — the
+        # next run recovers instead of inheriting the damage.
         if nj.returncode != 0 and not failed:
-            # Still broken after a clean regeneration: that is an
-            # infrastructure failure and must be reported as one, never as
-            # tests that happened to produce no verdict.
-            log.action(f"[config] {label} — end (build failed after a fresh "
-                       f"configure; not a test result)", action=Action.FAIL)
-            return [runner.RunResult(
-                test=f'__infra__:{label}',
-                fc=fc,
-                int8=int8,
-                status=runner.BUILD_FAIL,
-                detail='ninja build failed without test attribution',
-            )]
+            log.action(f"[config] {label} — the build failed without any test "
+                       f"accounting for it; regenerating the build dir",
+                       action=Action.INFO)
+            stale = bd.with_name(f'{bd.name}.stale-{os.getpid()}')
+            try:
+                os.rename(bd, stale)
+                shutil.rmtree(stale, ignore_errors=True)
+            except OSError:
+                shutil.rmtree(bd, ignore_errors=True)
+            bd.mkdir(parents=True, exist_ok=True)
+            cfg = _run(['cmake', '-GNinja', '-S', str(HERE), '-B', str(bd),
+                        *cfg_args], env=env)
+            if cfg.returncode != 0:
+                log.action(f"cmake configure failed ({label})", action=Action.FAIL)
+                log.action(f"[config] {label} — end (configure failed)",
+                           action=Action.FAIL)
+                return [runner.RunResult(
+                    test=f'__infra__:{label}',
+                    fc=fc,
+                    int8=int8,
+                    status=runner.BUILD_FAIL,
+                    detail='cmake configure failed',
+                )]
+            fp_file.write_text(args_fp)
+            tests = _registered(bd)
+            reg_file.write_text('\n'.join(tests))
+            if selected is not None:
+                tests = [t for t in tests if t in set(selected)]
+            if not tests:
+                return []
+            targets = (_targets_for_tests(bd, tests)
+                       if selected is not None else [])
+            nj = _run(['ninja', '-C', str(bd), '-k', '0', *targets], env=ninja_env)
+            failed = _failed_stages(nj.stdout + nj.stderr, tests, fc)
+            if nj.returncode != 0 and not failed:
+                # Still broken after a clean regeneration: that is an
+                # infrastructure failure and must be reported as one, never as
+                # tests that happened to produce no verdict.
+                log.action(f"[config] {label} — end (build failed after a fresh "
+                           f"configure; not a test result)", action=Action.FAIL)
+                return [runner.RunResult(
+                    test=f'__infra__:{label}',
+                    fc=fc,
+                    int8=int8,
+                    status=runner.BUILD_FAIL,
+                    detail='ninja build failed without test attribution',
+                )]
     verdicts = _verdicts(bd, tests)
     residue = [t for t in tests if t not in failed and t not in verdicts]
     ctest_st = _ctest_names(bd, residue, env=env)

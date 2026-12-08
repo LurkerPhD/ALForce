@@ -1067,28 +1067,49 @@ struct poly {
     // the lowering, which reads them off the value's Fortran declaration.
     template<typename T>
     void assign_value(const T& v, const poly_type* tag, size_t n = POLY_LEN_FROM_VALUE) {
-        using E = typename poly_elem<std::decay_t<T>>::type;
-        void* fresh;
-        if constexpr (std::is_same_v<E, char>) {
-            // A CHARACTER value's storage is the flat buffer the native
-            // descriptor points at (data + len), padded/truncated.
-            const size_t el = (n == POLY_LEN_FROM_VALUE)
-                                  ? poly_value_len(v) : n;
-            char* d = new char[el > 0 ? el : 1]();
-            const char* sp = poly_char_ptr(v);
-            const size_t plen = poly_value_len(v);
-            const size_t cp = plen < el ? plen : el;
-            if (cp) std::memcpy(d, sp, cp);
-            for (size_t k = cp; k < el; ++k) d[k] = ' ';
-            fresh = d;
+        if constexpr (std::is_same_v<std::decay_t<T>, poly>) {
+            (void)tag;
+            (void)n;
+            assign_poly(v);
+            return;
         } else {
-            fresh = new E(v);
+            using E = typename poly_elem<std::decay_t<T>>::type;
+            void* fresh;
+            if constexpr (std::is_same_v<E, char>) {
+                // A CHARACTER value's storage is the flat buffer the native
+                // descriptor points at (data + len), padded/truncated.
+                const size_t el = (n == POLY_LEN_FROM_VALUE)
+                                      ? poly_value_len(v) : n;
+                char* d = new char[el > 0 ? el : 1]();
+                const char* sp = poly_char_ptr(v);
+                const size_t plen = poly_value_len(v);
+                const size_t cp = plen < el ? plen : el;
+                if (cp) std::memcpy(d, sp, cp);
+                for (size_t k = cp; k < el; ++k) d[k] = ' ';
+                fresh = d;
+            } else {
+                fresh = new E(v);
+            }
+            if (data != nullptr && type != nullptr) type->destroy(data, stretch());
+            data = fresh;
+            type = tag;
+            len = (n == POLY_LEN_FROM_VALUE) ? poly_value_len(v) : n;
+            owns = true;
         }
-        if (data != nullptr && type != nullptr) type->destroy(data, stretch());
-        data = fresh;
-        type = tag;
-        len = (n == POLY_LEN_FROM_VALUE) ? poly_value_len(v) : n;
-        owns = true;
+    }
+
+    // Assigning from a FINITE polymorphic descriptor (``class_desc<U>``):
+    // the value lives at ``v.data`` and its dynamic type is the run-time
+    // token ``v.type_info`` (which may be an extension of ``U``), never
+    // the descriptor struct itself and never the static declared ``tag``
+    // when a dynamic token is already present.
+    template<typename U>
+    void assign_value(const class_desc<U>& v, const poly_type* tag,
+                      size_t n = POLY_LEN_FROM_VALUE) {
+        (void)n;
+        assign_tagged(v.data,
+                      v.type_info ? v.type_info : (tag ? tag : tag_of<U>()),
+                      1);
     }
 };
 
@@ -1190,6 +1211,23 @@ inline void poly_assign(poly& p, const poly& v) { p.assign_poly(v); }
 template<typename T>
 inline void poly_assign(poly& p, const class_desc<T>& v) {
     p.assign_tagged(v.data, v.type_info ? v.type_info : tag_of<T>(), 1);
+}
+
+// Value of a parenthesized finite-polymorphic expression ``(x)`` (F2018 9.4.2):
+// deep-copy through the dynamic type so mutations through the dummy cannot
+// alias the enclosed object and an extension's dynamic type is preserved.
+template<typename T>
+inline class_desc<T> value_of(const class_desc<T>& d) {
+    class_desc<T> copy;
+    copy.assign_from(d);
+    return copy;
+}
+
+// Value of a parenthesized unlimited-polymorphic expression ``(x)``.
+inline poly value_of(const poly& p) {
+    poly copy;
+    copy.assign_poly(p);
+    return copy;
 }
 
 // MOVE_ALLOC(FROM, TO) where TO is unlimited polymorphic (F2018 16.9.137):
@@ -3139,11 +3177,12 @@ inline void poly_rank0_sync(const poly& e, poly_array<0>& d) {
 template<typename Decl = void, typename T>
 inline poly_array<0, Decl> make_poly_scalar(const T& v, const poly_type* tag,
                                             size_t n = POLY_LEN_FROM_VALUE) {
-    poly_array<0, Decl> p;
-    p.set_type(tag, n == POLY_LEN_FROM_VALUE ? poly_value_len(v) : n);
-    p._rank = 0;
-    p.owns = true;
     poly tmp = make_poly(v, tag, n);
+    poly_array<0, Decl> p;
+    p.set_type(tmp.type,
+               (tmp.type && tmp.type->category == poly_character) ? tmp.len : 0);
+    p._rank = 0;
+    p.owns = tmp.owns;
     // TAKEOVER, not a copy: the boxed value's storage becomes the
     // descriptor's, and the temporary gives up ownership so its destructor
     // leaves the block alone.

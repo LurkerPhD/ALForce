@@ -499,6 +499,7 @@ def solve_expr_fact(state: SemanticSolveState,
         _is_proc_designator_actual as _ipda_fn,
         _resolve_defined_op_or_assign as _rdo_fn,
         _resolve_tbp_target as _rtbp_fn,
+        _unit_result_type_cases as _urtc_fn,
         _unit_result_type_rank as _urtr_fn,
     )
     dc = state.dc
@@ -508,6 +509,8 @@ def solve_expr_fact(state: SemanticSolveState,
         return _ipda_fn(state, *args, **kwargs)
     def _resolve_tbp_target(*args: Any, **kwargs: Any) -> Any:
         return _rtbp_fn(state, *args, **kwargs)
+    def _unit_result_type_cases(*args: Any, **kwargs: Any) -> Any:
+        return _urtc_fn(state, *args, **kwargs)
     def _unit_result_type_rank(*args: Any, **kwargs: Any) -> Any:
         return _urtr_fn(state, *args, **kwargs)
     arena = state.arena
@@ -1213,43 +1216,60 @@ def solve_expr_fact(state: SemanticSolveState,
         if tgt_fact is None:
             return None
         tgt_type, tgt_rank = tgt_fact
+        tgt_solved = builder.solved_expr(tgt_field.node_id)
         member_name = source_scalar_str(node, "member").strip().lower()
         comp_type: TypeExpr | None = None
+        comp_type_cases: list[GuardedCase[TypeExpr]] = []
         res_rank = tgt_rank
         if isinstance(tgt_type, IntrinsicTypeExpr):
             if member_name in ("kind", "len"):
                 comp_type = make_intrinsic_type(IntrinsicCategory.INTEGER, None)
                 res_rank = 0
             elif member_name in ("re", "im") and tgt_type.category is IntrinsicCategory.COMPLEX:
+                if tgt_solved is not None and tgt_solved.guarded_type is not None:
+                    for tc in tgt_solved.guarded_type.cases:
+                        cg = arena.and_(guard, tc.guard)
+                        if (
+                            arena.satisfiable(cg) is not Proof.NO
+                            and isinstance(tc.value, IntrinsicTypeExpr)
+                            and tc.value.category is IntrinsicCategory.COMPLEX
+                        ):
+                            kw_c = (
+                                tc.value.kind.expression.value
+                                if isinstance(tc.value.kind, ExplicitKind)
+                                and isinstance(tc.value.kind.expression, IntegerLiteral)
+                                else None
+                            )
+                            comp_type_cases.append(
+                                GuardedCase(cg, make_intrinsic_type(IntrinsicCategory.REAL, kw_c), (node.origin,))
+                            )
                 kw_r = (
                     tgt_type.kind.expression.value
                     if isinstance(tgt_type.kind, ExplicitKind)
                     and isinstance(tgt_type.kind.expression, IntegerLiteral)
                     else None
                 )
-                comp_type = make_intrinsic_type(IntrinsicCategory.REAL, kw_r)
+                comp_type = (
+                    comp_type_cases[0].value
+                    if comp_type_cases
+                    else make_intrinsic_type(IntrinsicCategory.REAL, kw_r)
+                )
                 res_rank = tgt_rank
         elif isinstance(tgt_type, DerivedTypeExpr):
             dt_rec = builder.derived_type_for_id(tgt_type.type_id)
             if dt_rec is not None:
-                def _pick_member(members: Any) -> Any:
-                    cands = [
+                def _matching_members(members: Any, eff_guard: GuardID) -> list[Any]:
+                    return [
                         m for m in members
                         if m.name == member_name
-                        and arena.satisfiable(arena.and_(guard, m.guard)) is not Proof.NO
+                        and arena.satisfiable(arena.and_(eff_guard, m.guard)) is not Proof.NO
                     ]
-                    for m in cands:
-                        tgv = entity_type_gvs.get(m.entity_id)
-                        if tgv is not None and any(
-                            arena.satisfiable(arena.and_(guard, c.guard)) is not Proof.NO
-                            for c in tgv.cases
-                        ):
-                            return m
-                    return cands[0] if cands else None
 
-                matched_m = _pick_member(dt_rec.members)
-                if matched_m is None:
-                    for _anc_g, anc_dt in builder.derived_type_ancestors(tgt_type.type_id, guard):
+                matched_with_guard: list[tuple[GuardID, Any]] = [
+                    (guard, m) for m in _matching_members(dt_rec.members, guard)
+                ]
+                if not matched_with_guard:
+                    for anc_g, anc_dt in builder.derived_type_ancestors(tgt_type.type_id, guard):
                         if anc_dt.name == member_name:
                             comp_type = DerivedTypeExpr(
                                 type_id=anc_dt.type_id,
@@ -1258,17 +1278,37 @@ def solve_expr_fact(state: SemanticSolveState,
                             )
                             res_rank = tgt_rank
                             break
-                        matched_m = _pick_member(anc_dt.members)
-                        if matched_m is not None:
+                        anc_eff = arena.and_(guard, anc_g)
+                        anc_matches = _matching_members(anc_dt.members, anc_eff)
+                        if anc_matches:
+                            matched_with_guard = [(anc_eff, m) for m in anc_matches]
                             break
+                matched_m: Any = None
+                for base_g, m in matched_with_guard:
+                    tgv = entity_type_gvs.get(m.entity_id)
+                    if tgv is not None and any(
+                        arena.satisfiable(arena.and_(base_g, m.guard, c.guard)) is not Proof.NO
+                        for c in tgv.cases
+                    ):
+                        matched_m = m
+                        break
+                if matched_m is None and matched_with_guard:
+                    matched_m = matched_with_guard[0][1]
                 if matched_m is not None:
-                    m_tgv = entity_type_gvs.get(matched_m.entity_id)
-                    if m_tgv is not None:
-                        comp_type = next(
-                            (c.value for c in m_tgv.cases if arena.satisfiable(arena.and_(guard, c.guard)) is not Proof.NO),
-                            comp_type,
-                        )
-                    comp_rank = _entity_rank_under_guard(matched_m.entity_id, guard)
+                    covered_g = arena.false()
+                    for base_g, m in matched_with_guard:
+                        m_tgv = entity_type_gvs.get(m.entity_id)
+                        if m_tgv is None:
+                            continue
+                        m_eff = arena.and_(base_g, m.guard)
+                        for c in m_tgv.cases:
+                            cg = arena.and_(m_eff, c.guard, arena.not_(covered_g))
+                            if arena.satisfiable(cg) is not Proof.NO:
+                                comp_type_cases.append(GuardedCase(cg, c.value, (node.origin,)))
+                                covered_g = arena.or_(covered_g, cg)
+                    if comp_type_cases:
+                        comp_type = comp_type_cases[0].value
+                    comp_rank = _entity_rank_under_guard(matched_m.entity_id, arena.and_(guard, matched_m.guard))
                     if tag == "MemberArrayRef" and matched_m.is_procedure:
                         ppc_arg_nids: list[NodeID] = []
                         ppc_kw_pairs: list[tuple[str | None, NodeID]] = []
@@ -1325,6 +1365,9 @@ def solve_expr_fact(state: SemanticSolveState,
                         if ppc_res_t is not None:
                             comp_type = ppc_res_t
                             res_rank = ppc_res_r
+                            comp_type_cases = _unit_result_type_cases(
+                                guard, ppc_u, ppc_ip, origin=node.origin
+                            )
                         else:
                             res_rank = 0
                         builder.set_call_override(
@@ -1422,6 +1465,9 @@ def solve_expr_fact(state: SemanticSolveState,
                             if res_tb_t is not None:
                                 comp_type = res_tb_t
                                 res_rank = res_tb_r
+                                comp_type_cases = _unit_result_type_cases(
+                                    guard, u, ip, origin=node.origin
+                                )
                                 builder.set_call_override(
                                     ResolvedCallOverride(
                                         node_id=node_id,
@@ -1458,13 +1504,20 @@ def solve_expr_fact(state: SemanticSolveState,
                 node_id=node_id,
             )
             return None
+        if not comp_type_cases:
+            comp_type_cases = [GuardedCase(guard, comp_type, (node.origin,))]
+        else:
+            rem_comp_g = arena.and_(guard, arena.not_(arena.or_(*(c.guard for c in comp_type_cases))))
+            if arena.satisfiable(rem_comp_g) is not Proof.NO:
+                comp_type_cases.append(GuardedCase(rem_comp_g, comp_type, (node.origin,)))
+        comp_cases_tup = tuple(comp_type_cases)
         ref_id = ReferenceID(scope_id, node_id, ("name",))
         bref = resolved_refs.get(ref_id)
         if bref is not None:
             comp_gv = make_guarded_value(
                 arena,
                 guard,
-                (GuardedCase(guard, comp_type, (node.origin,)),),
+                comp_cases_tup,
                 kind=CoverageEvidenceKind.SCOPE_RESOLUTION,
                 input_ids=(ref_id,),
             )
@@ -1474,7 +1527,7 @@ def solve_expr_fact(state: SemanticSolveState,
         guarded_mt = make_guarded_value(
             arena,
             guard,
-            (GuardedCase(guard, comp_type, (node.origin,)),),
+            comp_cases_tup,
             input_ids=(node_id,),
         )
         guarded_mr = make_guarded_value(

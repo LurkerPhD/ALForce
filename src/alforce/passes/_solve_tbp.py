@@ -22,9 +22,11 @@ from alforce.hir.semantic_values import (
     DerivedTypeExpr,
     EntityKind,
     FileID,
+    GuardedCase,
     GuardID,
     IntrinsicTypeExpr,
     NodeID,
+    OriginID,
     ScopeID,
     TypeExpr,
     TypeID,
@@ -101,6 +103,43 @@ def _unit_result_type_rank(
             iface_uses=ip.uses,
         ), 0
     return None, 0
+
+
+def _unit_result_type_cases(
+    state: SemanticSolveState,
+    guard: GuardID,
+    u: CollectedUnitRecord | None,
+    ip: CollectedInterfaceProcedure | None,
+    specific_name: str = "",
+    origin: OriginID | None = None,
+) -> list[GuardedCase[TypeExpr]]:
+    """Return all satisfiable guarded result TypeExpr cases for *u* under *guard*."""
+    if u is None:
+        return []
+    arena = state.arena
+    decls_by_key = state.decls_by_key
+    entity_type_gvs = state.entity_type_gvs
+    ent_r = (
+        next((e for e in u.entries if e.name == specific_name.lower()), None)
+        if specific_name
+        else None
+    )
+    rkey = (ent_r.result_name or ent_r.name) if ent_r is not None else (u.result_name or u.name)
+    rarms = decls_by_key.get((u.unit_scope, rkey), ()) or decls_by_key.get((u.unit_scope, u.name), ())
+    if not rarms:
+        return []
+    rt_gv = entity_type_gvs.get(rarms[0].entity_id)
+    if rt_gv is None:
+        return []
+    return [
+        GuardedCase(
+            arena.and_(guard, c.guard),
+            c.value,
+            (origin,) if origin is not None else c.provenance,
+        )
+        for c in rt_gv.cases
+        if arena.satisfiable(arena.and_(guard, c.guard)) is not Proof.NO
+    ]
 
 
 def _passed_dummy_index(

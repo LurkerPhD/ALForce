@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from alforce.hir.guards import GuardID
+from alforce.hir.guards import GuardID, Proof
 from alforce.hir.semantic_builder import (
     SemanticBuilder,
     source_array_subscripts,
@@ -71,14 +71,26 @@ def resolve_actual_decls(
     if tgt_fact is None or not isinstance(tgt_fact.type_expr, DerivedTypeExpr):
         return entity_decls
     dt_rec = builder.derived_type_for_id(tgt_fact.type_expr.type_id)
-    comp = next((m for m in dt_rec.members if m.name == member_name), None) if dt_rec is not None else None
-    if comp is None:
+    arena = builder.guard_arena()
+    comps = (
+        [
+            m for m in dt_rec.members
+            if m.name == member_name and arena.satisfiable(arena.and_(guard, m.guard)) is not Proof.NO
+        ]
+        if dt_rec is not None
+        else []
+    )
+    if not comps:
         for _anc_g, anc_dt in builder.derived_type_ancestors(tgt_fact.type_expr.type_id, guard):
-            comp = next((m for m in anc_dt.members if m.name == member_name), None)
-            if comp is not None:
+            anc_eff = arena.and_(guard, _anc_g)
+            comps = [
+                m for m in anc_dt.members
+                if m.name == member_name and arena.satisfiable(arena.and_(anc_eff, m.guard)) is not Proof.NO
+            ]
+            if comps:
                 break
-    if comp is not None:
-        comp_decls = builder.bound_declarations(comp.entity_id)
+    if comps:
+        comp_decls = tuple(d for m in comps for d in builder.bound_declarations(m.entity_id))
         if comp_decls:
             return comp_decls
     return entity_decls

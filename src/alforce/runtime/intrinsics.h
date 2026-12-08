@@ -9,6 +9,7 @@
 // ═══════════════════════════════════════════════════════════════
 #pragma once
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <ctime>
 #include <chrono>
@@ -1937,12 +1938,139 @@ inline void time(char* t, std::size_t len) {
 //
 // The generator IS the processor's random-number state, so it belongs to the
 // generator and not to either intrinsic that touches it: RANDOM_NUMBER draws
-// from it and RANDOM_SEED below resets it (F2018 16.9.158 defines RANDOM_SEED
-// as acting on exactly the sequence RANDOM_NUMBER produces).  One object per
-// thread, held behind an accessor so both entry points name the SAME one —
-// each holding a private static would be two processors' worth of state.
-inline std::mt19937_64& _rng_state() {
-    static thread_local std::mt19937_64 gen{std::random_device{}()};
+// from it and RANDOM_SEED / RANDOM_INIT below reset or inspect it (F2018
+// 16.9.157 defines RANDOM_SEED as acting on exactly the sequence RANDOM_NUMBER
+// produces).  One object per thread, held behind an accessor so all entry
+// points name the SAME one.
+//
+// 256-bit xoshiro256** state (4 x uint64_t = 32 bytes -> 8 f2c_i4 / 4 f2c_i8
+// seed words) with a bijective encode/decode layer between the external
+// PUT/GET seed array and the internal PRNG state:
+//   - Any user PUT seed (including all zeros, e.g. seed = 0 or seed = 97)
+//     maps to a high-entropy non-zero internal state.
+//   - GET followed by PUT restores the exact internal state.
+//   - PUT(s1) -> GET(s2) -> draw(x1) -> PUT(s2) -> draw(x2) guarantees x2 == x1
+//     (F2018 16.9.157 para 5).
+struct _rng_engine {
+    static constexpr std::size_t STATE_WORDS = 4;
+    static constexpr std::size_t STATE_BYTES = STATE_WORDS * sizeof(std::uint64_t);
+    std::uint64_t s[STATE_WORDS];
+
+    _rng_engine() : s{0ULL, 0ULL, 0ULL, 0ULL} { seed_entropy(); }
+
+    static constexpr std::uint64_t _rotl(std::uint64_t x, int k) {
+        return (x << k) | (x >> (64 - k));
+    }
+
+    static constexpr std::uint64_t _mix_k(std::size_t i) {
+        return i == 0 ? 0x9e3779b97f4a7c15ULL
+             : i == 1 ? 0xbf58476d1ce4e5b9ULL
+             : i == 2 ? 0x94d049bb133111ebULL
+                      : 0x3c6ef372fe94f82bULL;
+    }
+
+    static inline void _encode_state(const std::uint64_t in[STATE_WORDS],
+                                     std::uint64_t out[STATE_WORDS]) {
+        for (std::size_t i = 0; i < STATE_WORDS; ++i) out[i] = in[i] ^ _mix_k(i);
+        for (int r = 0; r < 2; ++r) {
+            out[0] ^= _rotl(out[3] + _mix_k(0), 17);
+            out[1] ^= _rotl(out[0] + _mix_k(1), 23);
+            out[2] ^= _rotl(out[1] + _mix_k(2), 31);
+            out[3] ^= _rotl(out[2] + _mix_k(3), 43);
+        }
+        if ((out[0] | out[1] | out[2] | out[3]) == 0ULL) out[0] = 1ULL;
+    }
+
+    static inline void _decode_state(const std::uint64_t in[STATE_WORDS],
+                                     std::uint64_t out[STATE_WORDS]) {
+        for (std::size_t i = 0; i < STATE_WORDS; ++i) out[i] = in[i];
+        for (int r = 0; r < 2; ++r) {
+            out[3] ^= _rotl(out[2] + _mix_k(3), 43);
+            out[2] ^= _rotl(out[1] + _mix_k(2), 31);
+            out[1] ^= _rotl(out[0] + _mix_k(1), 23);
+            out[0] ^= _rotl(out[3] + _mix_k(0), 17);
+        }
+        for (std::size_t i = 0; i < STATE_WORDS; ++i) out[i] ^= _mix_k(i);
+    }
+
+    void seed_fixed(std::uint64_t seed) {
+        std::uint64_t z = seed;
+        for (std::size_t i = 0; i < STATE_WORDS; ++i) {
+            z += 0x9e3779b97f4a7c15ULL;
+            std::uint64_t x = z;
+            x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+            s[i] = x ^ (x >> 31);
+        }
+        if ((s[0] | s[1] | s[2] | s[3]) == 0ULL) s[0] = 1ULL;
+    }
+
+    void seed_entropy() {
+        std::random_device rd;
+        for (std::size_t i = 0; i < STATE_WORDS; ++i) {
+            const std::uint64_t hi = static_cast<std::uint64_t>(rd());
+            const std::uint64_t lo = static_cast<std::uint64_t>(rd());
+            s[i] = (hi << 32) | lo;
+        }
+        if ((s[0] | s[1] | s[2] | s[3]) == 0ULL) s[0] = 1ULL;
+    }
+
+    std::uint64_t next_u64() {
+        const std::uint64_t result = _rotl(s[1] * 5ULL, 7) * 9ULL;
+        const std::uint64_t t = s[1] << 17;
+        s[2] ^= s[0];
+        s[3] ^= s[1];
+        s[1] ^= s[2];
+        s[0] ^= s[3];
+        s[2] ^= t;
+        s[3] = _rotl(s[3], 45);
+        return result;
+    }
+
+    static inline std::size_t seed_size(std::size_t elem_bytes) {
+        return (STATE_BYTES + elem_bytes - 1) / elem_bytes;
+    }
+
+    template<typename ElemT, typename A>
+    inline void put_seed(const A& arr) {
+        using U = typename std::make_unsigned<ElemT>::type;
+        std::uint64_t ext[STATE_WORDS] = {0ULL, 0ULL, 0ULL, 0ULL};
+        const std::size_t elem_bytes = sizeof(ElemT);
+        const std::size_t need = seed_size(elem_bytes);
+        const std::size_t avail = static_cast<std::size_t>(arr.size());
+        const std::size_t count = avail < need ? avail : need;
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::uint64_t v = static_cast<std::uint64_t>(
+                static_cast<U>(arr.flat_elem(static_cast<int>(i))));
+            const std::size_t byte_off = i * elem_bytes;
+            const std::size_t word_idx = byte_off / 8;
+            const unsigned bit_shift = static_cast<unsigned>((byte_off % 8) * 8);
+            ext[word_idx] |= (v << bit_shift);
+        }
+        _encode_state(ext, s);
+    }
+
+    template<typename ElemT, typename A>
+    inline void get_seed(A& arr) const {
+        using U = typename std::make_unsigned<ElemT>::type;
+        std::uint64_t ext[STATE_WORDS] = {0ULL, 0ULL, 0ULL, 0ULL};
+        _decode_state(s, ext);
+        const std::size_t elem_bytes = sizeof(ElemT);
+        const std::size_t need = seed_size(elem_bytes);
+        const std::size_t avail = static_cast<std::size_t>(arr.size());
+        const std::size_t count = avail < need ? avail : need;
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::size_t byte_off = i * elem_bytes;
+            const std::size_t word_idx = byte_off / 8;
+            const unsigned bit_shift = static_cast<unsigned>((byte_off % 8) * 8);
+            const U u = static_cast<U>(ext[word_idx] >> bit_shift);
+            arr.flat_elem(static_cast<int>(i)) = static_cast<ElemT>(u);
+        }
+    }
+};
+
+inline _rng_engine& _rng_state() {
+    static thread_local _rng_engine gen;
     return gen;
 }
 
@@ -2000,20 +2128,23 @@ struct _is_array_harvest
     : std::is_floating_point<typename _array_elem_type<A>::type> {};
 
 inline void random_number(f2c_r4& r) {
-    static thread_local std::uniform_real_distribution<f2c_r4> _dist{0.0, 1.0};
-    r = _dist(_rng_state());
+    r = static_cast<f2c_r4>(_rng_state().next_u64() >> 40) * (1.0f / 16777216.0f);
+}
+
+inline void random_number(f2c_r8& r) {
+    r = static_cast<f2c_r8>(_rng_state().next_u64() >> 11) * (1.0 / 9007199254740992.0);
 }
 
 // RANDOM_NUMBER into any real kind: the argument is the file's default REAL,
-// 8 bytes under -r8, which the f2c_r4 form cannot bind.  Arrays are excluded —
-// they have their own overload below, and without the exclusion the two are
-// ambiguous — but that is the ONLY thing this condition adds: every non-array
-// real kind the emitter can produce still binds here.
+// or another kind not covered by the direct overloads above.  Arrays are
+// excluded — they have their own overload below, and without the exclusion
+// the two are ambiguous.
 template<typename R,
          typename std::enable_if<!std::is_same<R, f2c_r4>::value &&
+                                 !std::is_same<R, f2c_r8>::value &&
                                  !_is_array_harvest<R>::value, int>::type = 0>
 inline void random_number(R& r) {
-    f2c_r4 t;
+    f2c_r8 t;
     random_number(t);
     r = static_cast<R>(t);
 }
@@ -2065,35 +2196,103 @@ inline void random_number(A&& a) {
     random_number(a);   // ``a`` names the temporary: binds the A& overload
 }
 
-// RANDOM_SEED([SIZE, PUT, GET]) — F2018 16.9.158, an intrinsic SUBROUTINE
+// RANDOM_SEED([SIZE, PUT, GET]) — F2018 16.9.157, an intrinsic SUBROUTINE
 // whose three arguments are OPTIONAL, mutually exclusive and at most one per
-// call.  This entry point implements the form ``CALL RANDOM_SEED()``: the
-// standard defines it as returning the processor's random state to its
-// default, i.e. to a processor-dependent (unreproducible) seed, which is
-// exactly what re-seeding from the entropy source does here.  It resets the
-// state RANDOM_NUMBER draws from, so the two share one processor state.
-//
-// SIZE/PUT/GET are deliberately NOT overloaded, and this is a measured
-// limitation rather than an omission.  They are told apart by POSITION
-// (SIZE, PUT, GET) while the program names at most one of them by KEYWORD,
-// and the lowering hook that routes an intrinsic subroutine's arguments is
-// one strategy per NAME — it never sees the keyword.  Measured: converting
-// ``call random_seed(get=s)`` and ``call random_seed(put=s)`` emits two
-// byte-identical statements, both the single argument `s.base()`, so a
-// positional overload would bind BOTH to the same parameter and silently
-// write the seed where the program asked to read it.  Declaring no such
-// overload makes those forms fail loudly (no viable candidate) instead of
-// answering wrongly; the corpus calls only ``call random_seed()``.
+// call.  Lowering emits either the zero-argument form ``f2c::random_seed()``
+// or the 3-slot form ``f2c::random_seed(size, put, get)`` with omitted slots
+// as ``nullptr`` (or runtime-checked conditional pointers when forwarding
+// OPTIONAL dummies).
+template<typename T>
+struct _is_fortran_int
+    : std::integral_constant<bool,
+          std::is_integral<T>::value &&
+          !std::is_same<T, bool>::value &&
+          !std::is_same<T, char>::value> {};
+
+template<typename A>
+struct _is_int_array_seed
+    : _is_fortran_int<typename _array_elem_type<std::remove_cv_t<A>>::type> {};
+
+template<typename T,
+         typename std::enable_if<_is_fortran_int<T>::value, int>::type = 0>
+inline bool _random_seed_apply_size(T* out) {
+    if (out == nullptr) return false;
+    *out = static_cast<T>(_rng_state().seed_size(sizeof(T)));
+    return true;
+}
+
+template<typename A,
+         typename std::enable_if<_is_int_array_seed<A>::value, int>::type = 0>
+inline bool _random_seed_apply_put(const A* arr) {
+    if (arr == nullptr) return false;
+    using ElemT = typename _array_elem_type<std::remove_cv_t<A>>::type;
+    _rng_state().template put_seed<ElemT>(*arr);
+    return true;
+}
+
+template<typename A,
+         typename std::enable_if<_is_int_array_seed<A>::value, int>::type = 0>
+inline bool _random_seed_apply_put(const A& arr) {
+    using ElemT = typename _array_elem_type<std::remove_cv_t<A>>::type;
+    _rng_state().template put_seed<ElemT>(arr);
+    return true;
+}
+
+template<typename A,
+         typename std::enable_if<_is_int_array_seed<A>::value, int>::type = 0>
+inline bool _random_seed_apply_get(A* arr) {
+    if (arr == nullptr) return false;
+    using ElemT = typename _array_elem_type<std::remove_cv_t<A>>::type;
+    _rng_state().template get_seed<ElemT>(*arr);
+    return true;
+}
+
+template<typename A,
+         typename std::enable_if<_is_int_array_seed<A>::value, int>::type = 0>
+inline bool _random_seed_apply_get(A& arr) {
+    using ElemT = typename _array_elem_type<std::remove_cv_t<A>>::type;
+    _rng_state().template get_seed<ElemT>(arr);
+    return true;
+}
+
+template<typename A,
+         typename std::enable_if<_is_int_array_seed<std::remove_reference_t<A>>::value &&
+                                 !std::is_lvalue_reference<A>::value, int>::type = 0>
+inline bool _random_seed_apply_get(A&& arr) {
+    return _random_seed_apply_get(arr);
+}
+
 inline void random_seed() {
-    _rng_state().seed(std::random_device{}());
+    _rng_state().seed_entropy();
+}
+
+template<typename S, typename P, typename G>
+inline void random_seed(S&& size_arg, P&& put_arg, G&& get_arg) {
+    bool handled = false;
+    if constexpr (!std::is_same_v<std::decay_t<S>, std::nullptr_t>) {
+        handled = _random_seed_apply_size(std::forward<S>(size_arg)) || handled;
+    } else {
+        (void)size_arg;
+    }
+    if constexpr (!std::is_same_v<std::decay_t<P>, std::nullptr_t>) {
+        handled = _random_seed_apply_put(std::forward<P>(put_arg)) || handled;
+    } else {
+        (void)put_arg;
+    }
+    if constexpr (!std::is_same_v<std::decay_t<G>, std::nullptr_t>) {
+        handled = _random_seed_apply_get(std::forward<G>(get_arg)) || handled;
+    } else {
+        (void)get_arg;
+    }
+    if (!handled) random_seed();
 }
 
 // RANDOM_INIT(REPEATABLE, IMAGE_DISTINCT) — F2018 16.9.156, an intrinsic
 // SUBROUTINE that RESEEDS the processor's generator.
 //
-// * REPEATABLE true → the sequence must be reproducible from one run to the
+// * REPEATABLE true -> the sequence must be reproducible from one run to the
 //   next, so the seed is the FIXED one below rather than the entropy source.
-//   false → the processor picks it, i.e. the entropy source again, which is
+//   false -> the processor picks it, i.e. the entropy source again, which is
 //   what makes two RE-INITIALIZATIONS differ (gap_dg_random_init_2's
 //   ``call random_init(.true., .false.)`` twice, expecting different draws
 //   the second time).
@@ -2106,11 +2305,9 @@ inline void random_seed() {
 // as acting on one processor state.
 inline void random_init(f2c_l4 repeatable, f2c_l4 /*image_distinct*/) {
     if (repeatable) {
-        // A literal seed, not a hash of anything environment-dependent: the
-        // requirement is the same sequence in every run of the program.
-        _rng_state().seed(0x5eed1234ULL);
+        _rng_state().seed_fixed(0x5eed1234ULL);
     } else {
-        _rng_state().seed(std::random_device{}());
+        _rng_state().seed_entropy();
     }
 }
 

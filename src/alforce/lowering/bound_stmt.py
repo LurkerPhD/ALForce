@@ -474,6 +474,87 @@ def lower_bound_body_item(
         body_stmts.append(CppPreprocDirective(text=program.end_directive(origin)))
 
 
+def _optional_presence_cond(
+    program: BoundProgram,
+    arena: GuardArena,
+    nid: NodeID,
+    active_state: BoundLoweringState,
+) -> CppExpression | None:
+    """Return a C++ presence condition if *nid* refers to an OPTIONAL dummy."""
+    if active_state.optional_bindings is None:
+        return None
+    bnode = program.node(nid)
+    if not isinstance(bnode.records, tuple):
+        return None
+    ref_id = next((r for r in bnode.records if isinstance(r, ReferenceID)), None)
+    if ref_id is None:
+        return None
+    ref = program.reference(ref_id)
+    if not ref.targets.cases:
+        return None
+    eid = guarded_case_value(ref.targets, bnode.source_guard, arena)
+    ptr_name = active_state.optional_bindings.optional_ptr_names.get(eid)
+    if ptr_name is not None:
+        return CppBinaryOp(
+            left=CppVariableRef(name=ptr_name),
+            op=" != ",
+            right=CppLiteral(value="nullptr"),
+        )
+    flag_name = active_state.optional_bindings.optional_value_flags.get(eid)
+    if flag_name is not None:
+        return CppVariableRef(name=flag_name)
+    return None
+
+
+def _lower_random_seed_call(
+    program: BoundProgram,
+    arena: GuardArena,
+    actual_pairs: list[tuple[str | None, NodeID]],
+    int_width: int,
+    real_width: int,
+    active_state: BoundLoweringState,
+) -> list[CppStatement]:
+    """Lower ``CALL RANDOM_SEED([SIZE, PUT, GET])`` via ``KEYWORD_DUMMY_ORDER``."""
+    from alforce.intrinsics import KEYWORD_DUMMY_ORDER, runtime_name
+    from alforce.lowering.bound_expr import _bind_call_args, lower_bound_expr
+
+    callee = runtime_name("RANDOM_SEED", int_width, real_width)
+    if not actual_pairs:
+        return [CppExprStmt(expr_obj=CppFunctionCall(name=callee, args=[], is_intrinsic=True))]
+
+    bound_rs = _bind_call_args(actual_pairs, KEYWORD_DUMMY_ORDER["RANDOM_SEED"][0])
+
+    def _slot_arg(slot_key: str, *, is_out: bool, scalar_addr: bool) -> CppExpression:
+        nid = bound_rs.get(slot_key)
+        if nid is None:
+            return CppLiteral(value="nullptr")
+        expr = lower_bound_expr(
+            program,
+            nid,
+            int_width,
+            real_width,
+            local_vars=active_state.local_vars or None,
+            is_lhs=is_out,
+            optional_bindings=active_state.optional_bindings,
+            non_ptr_shadows=active_state.non_ptr_shadows,
+        )
+        cond = _optional_presence_cond(program, arena, nid, active_state)
+        if cond is not None:
+            return CppConditional(
+                condition=cond,
+                when_true=CppUnaryOp(op="&", operand=expr),
+                when_false=CppLiteral(value="nullptr"),
+            )
+        return CppUnaryOp(op="&", operand=expr) if scalar_addr else expr
+
+    args = [
+        _slot_arg("size", is_out=True, scalar_addr=True),
+        _slot_arg("put", is_out=False, scalar_addr=False),
+        _slot_arg("get", is_out=True, scalar_addr=False),
+    ]
+    return [CppExprStmt(expr_obj=CppFunctionCall(name=callee, args=args, is_intrinsic=True))]
+
+
 def _lower_bound_stmt_body(
     program: BoundProgram,
     arena: GuardArena,
@@ -762,6 +843,15 @@ def _lower_bound_stmt_body(
                             )
                         )
                     ]
+                elif fn_name == "RANDOM_SEED":
+                    stmts = _lower_random_seed_call(
+                        program,
+                        arena,
+                        actual_pairs,
+                        int_width,
+                        real_width,
+                        active_state,
+                    )
                 else:
                     actual_nodes = [nid for _kw, nid in actual_pairs]
                     call_args: list[CppExpression] = [

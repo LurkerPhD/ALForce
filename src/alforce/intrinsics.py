@@ -266,6 +266,11 @@ KEYWORD_DUMMY_ORDER: Dict[str, Tuple[Tuple[str, ...],
     "ANY":     (("mask", "dim"), {1: None}),
     "ALL":     (("mask", "dim"), {1: None}),
     "COUNT":   (("mask", "dim", "kind"), {1: None, 2: None}),
+    # F2018 16.9.157 — RANDOM_SEED([SIZE, PUT, GET]).  Standard positional
+    # dummy order for keyword-to-slot binding in CALL lowering; omitted slots
+    # lower to nullptr so the runtime distinguishes SIZE, PUT, and GET even
+    # when optional dummy actuals are forwarded at runtime.
+    "RANDOM_SEED": (("size", "put", "get"), {0: "nullptr", 1: "nullptr", 2: "nullptr"}),
 }
 
 # name -> (dummy name, the C++ wrapper that tags the actual bound to it).
@@ -1428,16 +1433,11 @@ FORTRAN_INTRINSIC_TO_C = {
     # took the external path and emitted `system_clock_`, a symbol that exists
     # nowhere (015-wannier90 src/io.F90: `call system_clock(c0, rate)`).
     "SYSTEM_CLOCK": "f2c::system_clock",
-    # RANDOM_SEED([SIZE, PUT, GET]) — F2018 16.9.158, an intrinsic SUBROUTINE
+    # RANDOM_SEED([SIZE, PUT, GET]) — F2018 16.9.157, an intrinsic SUBROUTINE
     # whose three arguments are OPTIONAL and mutually exclusive.  Registered
-    # for the form the corpora call, ``CALL RANDOM_SEED()`` (015-wannier90
-    # src/{readwrite,wannierise}.F90), which without this entry took the
-    # external path and emitted `random_seed_`, a symbol that exists nowhere.
-    # The SIZE/PUT/GET forms stay UNIMPLEMENTED on purpose — see the runtime
-    # entry for the measured reason (the keyword->position binding is not
-    # visible to the one-strategy-per-name hook, so PUT and GET reach the
-    # runtime as the same call and any positional overload would answer one of
-    # them wrongly).  They fail loudly instead: no overload accepts them.
+    # here and in KEYWORD_DUMMY_ORDER["RANDOM_SEED"] so zero-argument calls
+    # emit ``f2c::random_seed()`` and keyword/positional calls bind SIZE, PUT,
+    # and GET into the 3-slot ``f2c::random_seed(size, put, get)`` form.
     "RANDOM_SEED": "f2c::random_seed",
     "RAND":    "f2c::rand",
     "RAN":     "f2c::rand",
@@ -2318,13 +2318,9 @@ BUILTIN_ARG_STRATEGY = {
     # take their INTENT(OUT) array by address.  An omitted argument is what
     # makes the runtime parameters defaulted rather than required.
     "system_clock":   "addr_for_scalar",
-    # RANDOM_SEED(): the argument-less form carries no argument to wrap, and
-    # the SIZE/PUT/GET forms are not served by this strategy either — a
-    # positional `addr_for_scalar` binding would accept an integer ARRAY as
-    # the SIZE scalar (both are `f2c_i4*`), which is the silent
-    # wrong-answer shape the runtime entry refuses.  Kept on the
-    # "passthrough" strategy that passes each argument as written, so an
-    # unimplemented form cannot accidentally find a candidate.
+    # RANDOM_SEED([SIZE, PUT, GET]): CALL lowering binds arguments via
+    # KEYWORD_DUMMY_ORDER["RANDOM_SEED"] into (size, put, get) slots; kept as
+    # "passthrough" here for consistency with the builtin table.
     "random_seed":    "passthrough",
     # C_F_POINTER(CPTR, FPTR [, SHAPE]): FPTR is the POINTER object being
     # associated, so the runtime must receive the OBJECT, not a buffer of

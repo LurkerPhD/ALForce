@@ -1953,18 +1953,42 @@ inline void second(T& t) {
 inline f2c_i4 mclock()  { return static_cast<f2c_i4>(std::clock()); }
 inline f2c_i8 mclock8() { return static_cast<f2c_i8>(std::clock()); }
 
-// DATE — gfortran/ifort extension, returns date string (CCYYMMDD or YYMMDD)
+// DATE — gfortran/ifort extension, returns 9-char date string (dd-Mmm-yy)
 inline void date(char* d, std::size_t len) {
+    if (d == nullptr || len == 0) return;
     std::time_t now = std::time(nullptr);
     std::tm* tm = std::localtime(&now);
-    std::strftime(d, len, "%Y%m%d", tm);
+    if (tm == nullptr) {
+        f2c_strcpy(d, len, "", 0);
+        return;
+    }
+    static constexpr const char* kMonths[12] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+    const int mon = (tm->tm_mon >= 0 && tm->tm_mon < 12) ? tm->tm_mon : 0;
+    const int yr = ((tm->tm_year % 100) + 100) % 100;
+    const int mday = (tm->tm_mday >= 0 && tm->tm_mday < 100) ? tm->tm_mday : 0;
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%02d-%s-%02d", mday, kMonths[mon], yr);
+    f2c_strcpy(d, len, buf, 9);
 }
 
-// TIME — gfortran/ifort extension, returns time string (HH:MM:SS)
+// TIME — gfortran/ifort extension, returns 8-char time string (HH:MM:SS)
 inline void time(char* t, std::size_t len) {
+    if (t == nullptr || len == 0) return;
     std::time_t now = std::time(nullptr);
     std::tm* tm = std::localtime(&now);
-    std::strftime(t, len, "%H:%M:%S", tm);
+    if (tm == nullptr) {
+        f2c_strcpy(t, len, "", 0);
+        return;
+    }
+    const int hh = (tm->tm_hour >= 0 && tm->tm_hour < 100) ? tm->tm_hour : 0;
+    const int mm = (tm->tm_min >= 0 && tm->tm_min < 100) ? tm->tm_min : 0;
+    const int ss = (tm->tm_sec >= 0 && tm->tm_sec < 100) ? tm->tm_sec : 0;
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d", hh, mm, ss);
+    f2c_strcpy(t, len, buf, 8);
 }
 
 // RANDOM_NUMBER — Fortran 95 intrinsic, returns uniform random in [0, 1)

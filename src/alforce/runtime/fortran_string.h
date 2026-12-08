@@ -20,6 +20,9 @@
 #include <ctime>
 #include <chrono>
 #include <type_traits>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/wait.h>
+#endif
 #include "f2c_null.h"
 
 namespace f2c {
@@ -5230,6 +5233,11 @@ inline char_out_slot make_char_out_slot(substr_proxy<S> p) {
     return {p.data(), p.size(), true};
 }
 
+template<typename T>
+inline char_out_slot make_char_out_slot(common_ref<T> s) {
+    return make_char_out_slot(static_cast<T&>(s));
+}
+
 inline std::string _char_in_str(const char* s) {
     return std::string(s ? s : "");
 }
@@ -5329,11 +5337,35 @@ inline void get_environment_variable(const N& name, char_out_slot value,
 
 // ── SYSTEM — Fortran SYSTEM intrinsic ────────────────────────────
 // Executes a shell command and returns the exit status.
-// Converts the fstring command to a null-terminated C string for std::system().
-template<size_t N>
-inline f2c_i4 system(f2c::fstring<N>& cmd) {
-    std::string cmd_str = cmd.to_string();
-    return static_cast<f2c_i4>(std::system(cmd_str.c_str()));
+// Flushes open Fortran/stdio streams before spawning the subshell, trims
+// trailing Fortran blanks, and extracts WEXITSTATUS under ifort ABI.
+namespace detail {
+inline f2c_i4 exec_system_cmd(const char* ptr, size_t len) {
+    while (len > 0 && ptr != nullptr && ptr[len - 1] == ' ') {
+        --len;
+    }
+    std::string cmd_str(ptr != nullptr ? ptr : "", len);
+    units().flush_all_unf_bufs();
+    std::fflush(nullptr);
+    const int rc = std::system(cmd_str.c_str());
+#if defined(F2C_COMPILER_IFORT) && (defined(__unix__) || defined(__APPLE__))
+    if (rc != -1 && WIFEXITED(rc)) {
+        return static_cast<f2c_i4>(WEXITSTATUS(rc));
+    }
+#endif
+    return static_cast<f2c_i4>(rc);
+}
+} // namespace detail
+
+template<typename Cmd, typename = decltype(_sptr(std::declval<const Cmd&>()))>
+inline f2c_i4 system(const Cmd& cmd) {
+    return detail::exec_system_cmd(_sptr(cmd), _slen(cmd));
+}
+
+template<typename Cmd, typename StatusT,
+         typename = decltype(_sptr(std::declval<const Cmd&>()))>
+inline void system(const Cmd& cmd, StatusT& status) {
+    status = static_cast<StatusT>(detail::exec_system_cmd(_sptr(cmd), _slen(cmd)));
 }
 
 // ── Free concatenation operators ────────────────────────────────
@@ -5566,22 +5598,16 @@ inline bool operator<=(const fstring_view& v, const fstring_dyn& d) { return d >
 inline bool operator> (const fstring_view& v, const fstring_dyn& d) { return d <  v; }
 inline bool operator>=(const fstring_view& v, const fstring_dyn& d) { return d <= v; }
 
-// ── Fortran DATE/TIME intrinsic subroutines (fstring overloads) ──
-template<std::size_t N>
-inline void date(fstring<N>& d) {
-    std::time_t now = std::time(nullptr);
-    std::tm* tm = std::localtime(&now);
-    char buf[16];
-    std::strftime(buf, sizeof(buf), "%Y%m%d", tm);
-    d = buf;
+// ── Fortran DATE/TIME intrinsic subroutines (all writable CHARACTER shapes) ──
+template<typename Out, typename = decltype(make_char_out_slot(std::declval<Out&&>()))>
+inline void date(Out&& d) {
+    char_out_slot slot = make_char_out_slot(std::forward<Out>(d));
+    date(slot.data, slot.len);
 }
-template<std::size_t N>
-inline void time(fstring<N>& t) {
-    std::time_t now = std::time(nullptr);
-    std::tm* tm_info = std::localtime(&now);
-    char buf[16];
-    std::strftime(buf, sizeof(buf), "%H:%M:%S", tm_info);
-    t = buf;
+template<typename Out, typename = decltype(make_char_out_slot(std::declval<Out&&>()))>
+inline void time(Out&& t) {
+    char_out_slot slot = make_char_out_slot(std::forward<Out>(t));
+    time(slot.data, slot.len);
 }
 
 // TIME — the FUNCTION form (the GNU extension ``R = TIME()``): the same

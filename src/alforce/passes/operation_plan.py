@@ -95,7 +95,7 @@ from alforce.hir.source_model import (
     SourceTokenSlice,
     SourceUnitBodySyntax,
 )
-from alforce.intrinsics import FORTRAN_INTRINSIC_TO_C
+from alforce.intrinsics import FORTRAN_INTRINSIC_TO_C, INTRINSIC_SUBROUTINE_NAMES
 from alforce.passes._op_plan_access import plan_accesses
 from alforce.passes._op_plan_arg import build_argument_plan, intent_from_iface_attrs, resolve_actual_decls
 from alforce.passes._op_plan_io import plan_io_operations
@@ -464,36 +464,7 @@ def _plan_calls(state: OperationPlanState) -> None:
                 procedure = proc_candidates[0][1] if proc_candidates else None
                 iface_proc = iface_candidates[0][1] if iface_candidates else None
         labels = alternate_labels(call.node_id)
-        _INTRINSIC_SUBROUTINES = frozenset({
-            "move_alloc",
-            "random_number",
-            "random_seed",
-            "cpu_time",
-            "abort",
-            "tracebackqq",
-            "exit",
-            "getarg",
-            "itime",
-            "idate",
-            "get_environment_variable",
-            "date_and_time",
-            "ltime",
-            "gmtime",
-            "second",
-            "fgetc",
-            "fputc",
-            "ftell",
-            "unlink",
-            "flush",
-            "fseek",
-            "sleep",
-            "system",
-            "execute_command_line",
-            "get_command",
-            "get_command_argument",
-            "perror",
-        })
-        is_intr_sub = call.callee_name.lower() in _INTRINSIC_SUBROUTINES and not labels
+        is_intr_sub = call.callee_name.upper() in INTRINSIC_SUBROUTINE_NAMES and not labels
         if not is_intr_sub and sf_target is None and procedure is None and iface_proc is None:
             _res_im_op = builder.resolve_name_in_scope(call.scope_id, call.callee_name, call.guard)
             _im_match = next(

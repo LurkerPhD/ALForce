@@ -53,6 +53,7 @@ from alforce.cpp_ir.nodes import (
 )
 from alforce.hir.bound_program import BoundProgram
 from alforce.hir.semantic_values import InvalidSubdomainRecord
+from alforce.pipeline_utils import PipelineError
 from alforce.lowering.bound_guards import (
     expr_rank_in_domain,
     expr_type_in_domain,
@@ -907,6 +908,8 @@ def _lower_bound_stmt_body(
                             )
                             for nid, a in zip(actual_nodes, call_args)
                         ]
+                    elif strat not in (None, "passthrough"):
+                        raise PipelineError(f"unknown BUILTIN_ARG_STRATEGY {strat!r} for {fn_name}")
                     stmts = [
                         CppExprStmt(
                             expr_obj=CppFunctionCall(

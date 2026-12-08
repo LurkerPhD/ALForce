@@ -812,8 +812,12 @@ inline endfile_builder endfile(int unit) {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// FLUSH — Fortran CALL FLUSH(unit) → fflush(fp)
+// FLUSH — Fortran CALL FLUSH([unit]) → fflush(fp)
 // ═══════════════════════════════════════════════════════════════
+inline void flush() {
+    units().flush_all_unf_bufs();
+    std::fflush(nullptr);
+}
 inline void flush(int unit) {
     units().flush_unf_buf(unit);  // FLUSH must observe buffered records too
     FILE* fp = units().get_fp(unit);

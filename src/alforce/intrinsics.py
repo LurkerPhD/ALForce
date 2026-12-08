@@ -2255,6 +2255,78 @@ INTRINSIC_NAMES: frozenset = frozenset().union(
      "RANK"},
 )
 
+# ── Callable intrinsic procedure authorities ─────────────────────
+# Single source of truth for which Fortran names are recognized as callable
+# intrinsic/extension FUNCTIONS vs SUBROUTINES during semantic resolution and
+# operation planning.  Dual-form intrinsics (e.g. ETIME, TIME, SYSTEM, FGETC)
+# appear in both sets.
+INTRINSIC_FUNCTION_NAMES: frozenset[str] = frozenset({
+    "KIND", "SELECTED_INT_KIND", "SELECTED_REAL_KIND", "SELECTED_CHAR_KIND",
+    "LEN", "LEN_TRIM", "TRIM", "REPEAT", "CHAR", "ACHAR", "ICHAR", "IACHAR",
+    "INDEX", "SCAN", "VERIFY", "ADJUSTL", "ADJUSTR",
+    "INT", "REAL", "DBLE", "SNGL", "FLOAT", "IFIX", "IDINT", "CMPLX", "DCMPLX",
+    "AIMAG", "DIMAG", "CONJG", "DCONJG",
+    "ABS", "IABS", "DABS", "CABS", "CDABS", "MOD", "MODULO",
+    "MIN", "MAX", "MIN0", "MAX0", "AMIN1", "AMAX1", "DMIN1", "DMAX1",
+    "SIGN", "DIM", "DPROD", "FLOOR", "CEILING",
+    "SAME_TYPE_AS", "EXTENDS_TYPE_OF",
+    "NINT", "ANINT", "DNINT",
+    "SQRT", "DSQRT", "CSQRT", "EXP", "DEXP", "CEXP",
+    "LOG", "ALOG", "DLOG", "CLOG", "LOG10", "ALOG10", "DLOG10",
+    "SIN", "DSIN", "CSIN", "COS", "DCOS", "CCOS", "TAN", "DTAN",
+    "ASIN", "ACOS", "ATAN", "ATAN2", "SINH", "COSH", "TANH",
+    "IAND", "IOR", "IEOR", "ISHFT", "ISHFTC", "IBSET", "IBCLR", "BTEST",
+    "IBITS", "NOT", "POPCNT", "POPPAR", "LEADZ", "TRAILZ",
+    "SHIFTL", "SHIFTR", "SHIFTA", "MERGE",
+    "HUGE", "TINY", "EPSILON", "DIGITS", "PRECISION", "RANGE", "RADIX",
+    "MINEXPONENT", "MAXEXPONENT", "BIT_SIZE", "NEW_LINE",
+    "SIZE", "SHAPE", "LBOUND", "UBOUND", "RANK",
+    "SUM", "PRODUCT", "MINVAL", "MAXVAL", "ANY", "ALL", "COUNT",
+    "DOT_PRODUCT", "MATMUL", "RESHAPE", "TRANSPOSE", "PACK", "UNPACK",
+    "CSHIFT", "EOSHIFT", "SPREAD", "MAXLOC", "MINLOC", "PRESENT",
+    "ETIME", "SECOND", "DSECND", "ISNAN", "HYPOT", "ERF", "ERFC", "ERFC_SCALED",
+    "GAMMA", "LGAMMA", "LOG_GAMMA", "DGAMMA", "DLGAMA", "ALGAMA",
+    "BESSEL_J0", "BESSEL_J1", "BESSEL_JN", "BESSEL_Y0", "BESSEL_Y1", "BESSEL_YN",
+    "BESJ0", "BESJ1", "BESJN", "BESY0", "BESY1", "BESYN",
+    "AND", "OR", "XOR", "BGE", "BGT", "BLE", "BLT", "LGE", "LGT", "LLE", "LLT",
+    "IALL", "IANY", "IPARITY", "PARITY", "NORM2", "REDUCE", "FINDLOC",
+    "EXPONENT", "FRACTION", "NEAREST", "RRSPACING", "SCALE", "SET_EXPONENT", "SPACING",
+    "MASKL", "MASKR",
+    "SIND", "COSD", "TAND", "ATAND", "ASINH", "ACOSH", "ATANH",
+    "DACOS", "DACOSH", "DASIN", "DASINH", "DATAN", "DATAN2", "DATANH",
+    "DCOSH", "DSINH", "DTANH", "DFLOAT", "DREAL", "DDIM", "DINT", "DMOD", "DSIGN",
+    "AINT", "AMOD", "AMAX0", "AMIN0", "MAX1", "MIN1", "IDIM", "IDNINT", "ISIGN",
+    "IMAG", "COMPLEX", "INT1", "INT2", "INT4", "INT8",
+    "CDCOS", "CDEXP", "CDLOG", "CDSIN", "CDSQRT",
+    "ZABS", "ZCOS", "ZEXP", "ZLOG", "ZSIN", "ZSQRT",
+    "COMMAND_ARGUMENT_COUNT", "IARGC", "LNBLNK", "MCLOCK", "MCLOCK8", "TIME",
+    "RAND", "RAN", "IRAND",
+    "IS_CONTIGUOUS", "IS_IOSTAT_END", "IS_IOSTAT_EOR",
+    "IEEE_IS_FINITE", "IEEE_IS_NAN", "IEEE_SUPPORT_INF", "IEEE_SUPPORT_NAN", "IEEE_VALUE",
+    "C_LOC", "C_FUNLOC", "C_ASSOCIATED", "C_SIZEOF",
+    "SIZEOF", "STORAGE_SIZE", "TRANSFER", "LOC", "MALLOC", "MVBITS",
+    "ALLOCATED", "ASSOCIATED", "NULL",
+    "FGETC", "FPUTC", "FTELL", "UNLINK", "FSEEK", "SYSTEM",
+})
+
+INTRINSIC_SUBROUTINE_NAMES: frozenset[str] = frozenset({
+    "ETIME", "SECOND", "CPU_TIME", "RANDOM_NUMBER", "RANDOM_SEED", "RANDOM_INIT",
+    "SYSTEM_CLOCK", "DATE_AND_TIME", "LTIME", "GMTIME", "MVBITS",
+    "ITIME", "IDATE", "DATE", "TIME",
+    "FLUSH", "ABORT", "TRACEBACKQQ",
+    "GETENV", "GET_ENVIRONMENT_VARIABLE", "GETARG", "GET_COMMAND", "GET_COMMAND_ARGUMENT",
+    "EXECUTE_COMMAND_LINE", "EXIT", "MOVE_ALLOC", "FREE",
+    "FGETC", "FPUTC", "FTELL", "UNLINK", "FSEEK", "SLEEP", "SYSTEM", "PERROR",
+})
+
+BUILTIN_ARG_STRATEGIES: frozenset[str] = frozenset({
+    "passthrough",
+    "passthrough_zero",
+    "addr_for_scalar",
+    "deref_array",
+    "poly_move_alloc",
+})
+
 
 # ── Builtin runtime subroutine arg-wrapping strategy ──────────────
 # Single source of truth for the lowering layer's ABI choice per builtin
@@ -2263,11 +2335,12 @@ INTRINSIC_NAMES: frozenset = frozenset().union(
 # duplicated across layers.
 BUILTIN_ARG_STRATEGY = {
     "free":           "passthrough",
-    "flush":          "flush_special",
-    "fortran_flush":  "flush_special",
+    "flush":          "passthrough",
+    "fortran_flush":  "passthrough",
     "etime":          "addr_for_scalar",
-    "date":           "deref_string",
-    "time":           "deref_string",
+    "date":           "passthrough",
+    "time":           "passthrough",
+    "system":         "passthrough",
     "cpu_time":       "passthrough",
     "getenv":         "passthrough",
     "get_environment_variable": "passthrough",
@@ -2287,10 +2360,10 @@ BUILTIN_ARG_STRATEGY = {
     "get_command_argument": "passthrough",
     # MOVE_ALLOC(FROM, TO): the runtime helper takes the two ALLOCATABLE
     # objects themselves, by reference — it has to reassign TO and leave FROM
-    # unallocated.  Every other strategy here (deref_array's ``.base()``,
-    # deref_string's ``(data, len)`` pair) passes STORAGE, which is what the
-    # generic external-call path did to MOVE_ALLOC and why the emitted
-    # ``move_alloc_`` call could not even have the right shape.
+    # unallocated.  Every other strategy here (deref_array's ``.base()``)
+    # passes STORAGE, which is what the generic external-call path did to
+    # MOVE_ALLOC and why the emitted ``move_alloc_`` call could not even have
+    # the right shape.
     # MOVE_ALLOC into a CLASS(*) target must record the value's DYNAMIC TYPE
     # (the source's declared type), which the runtime cannot derive from the
     # C++ type alone — the strategy hands the lowering the token's side.

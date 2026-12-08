@@ -279,14 +279,18 @@ def _failed_stages(ninja_out: str, tests: list[str], fc: str) -> dict[str, str]:
 
 
 
-def _test_elapsed_from_ninja_log(bd: Path) -> dict[str, float]:
-    """Sum per-test edge durations (seconds) from ``.ninja_log``."""
+def _test_elapsed_from_ninja_log(bd: Path, start_offset: int = 0) -> dict[str, float]:
+    """Sum per-test edge durations (seconds) from ``.ninja_log`` since ``start_offset``."""
     nlog = bd / '.ninja_log'
     if not nlog.is_file():
         return {}
     spans: dict[str, set[tuple[int, int]]] = {}
     try:
-        text = nlog.read_text(encoding='utf-8', errors='replace')
+        with nlog.open('rb') as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(start_offset if 0 < start_offset <= size else 0)
+            text = fh.read().decode('utf-8', errors='replace')
     except OSError:
         return {}
     for line in text.splitlines():
@@ -510,6 +514,8 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
     # its registered verdict targets; a full run uses Ninja's default target.
     with _convert_server(env) as ninja_env:
         targets = (_targets_for_tests(bd, tests) if selected is not None else [])
+        nlog_path = bd / '.ninja_log'
+        nlog_offset = nlog_path.stat().st_size if nlog_path.is_file() else 0
         nj = _run(['ninja', '-C', str(bd), '-k', '0', *targets], env=ninja_env)
         failed = _failed_stages(nj.stdout + nj.stderr, tests, fc)
         # A NON-ZERO ninja exit that no test accounts for is the BUILD being
@@ -561,6 +567,7 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
                 return []
             targets = (_targets_for_tests(bd, tests)
                        if selected is not None else [])
+            nlog_offset = 0
             nj = _run(['ninja', '-C', str(bd), '-k', '0', *targets], env=ninja_env)
             failed = _failed_stages(nj.stdout + nj.stderr, tests, fc)
             if nj.returncode != 0 and not failed:
@@ -579,7 +586,7 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
     verdicts = _verdicts(bd, tests)
     residue = [t for t in tests if t not in failed and t not in verdicts]
     ctest_st = _ctest_names(bd, residue, env=env)
-    elapsed_by_test = _test_elapsed_from_ninja_log(bd)
+    elapsed_by_test = _test_elapsed_from_ninja_log(bd, start_offset=nlog_offset)
 
     results: list[runner.RunResult] = []
     for t in tests:

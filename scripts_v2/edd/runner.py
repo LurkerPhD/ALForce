@@ -458,23 +458,29 @@ _INTEL_ENV_CACHE: dict[tuple[str, str], dict] = {}
 
 def intel_env() -> dict:
     """Environment with Intel oneAPI loaded (ifort runtime), if available."""
-    if os.environ.get('SETVARS_COMPLETED') == '1':
-        return {**os.environ}
-    ivar = os.environ.get('ONEAPI_SETVARS', '/opt/intel/oneapi/setvars.sh')
-    key = (ivar, os.environ.get('PATH', ''))
-    cached = _INTEL_ENV_CACHE.get(key)
-    if cached is not None:
-        return {**cached, **os.environ} if os.environ.get('SETVARS_COMPLETED') == '1' else dict(cached)
-    env = {**os.environ}
-    if os.path.isfile(ivar):
-        out = subprocess.run(['bash', '-c', f'source {shlex.quote(ivar)} 2>/dev/null && env'],
-                             capture_output=True, text=True)
-        for line in out.stdout.splitlines():
-            if '=' in line:
-                k, v = line.split('=', 1)
-                env[k] = v
-    _INTEL_ENV_CACHE[key] = dict(env)
-    return env
+    base_env = {**os.environ}
+    if base_env.get('SETVARS_COMPLETED') == '1':
+        return base_env
+    ivar = base_env.get('ONEAPI_SETVARS', '/opt/intel/oneapi/setvars.sh')
+    key = (
+        ivar,
+        base_env.get('PATH', ''),
+        base_env.get('LD_LIBRARY_PATH', ''),
+        base_env.get('LIBRARY_PATH', ''),
+    )
+    delta = _INTEL_ENV_CACHE.get(key)
+    if delta is None:
+        delta = {}
+        if os.path.isfile(ivar):
+            out = subprocess.run(['bash', '-c', f'source {shlex.quote(ivar)} 2>/dev/null && env'],
+                                 capture_output=True, text=True)
+            for line in out.stdout.splitlines():
+                if '=' in line:
+                    k, v = line.split('=', 1)
+                    if base_env.get(k) != v:
+                        delta[k] = v
+        _INTEL_ENV_CACHE[key] = delta
+    return {**base_env, **delta}
 
 
 

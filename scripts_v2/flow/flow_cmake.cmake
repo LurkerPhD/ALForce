@@ -734,7 +734,15 @@ function(flow_add_gen NAME GEN_SCRIPT)
     get_filename_component(_dir "${GEN_SCRIPT}" DIRECTORY)
     set(G ${GEN}/${NAME})
     set(FORT_SRC ${G}/${NAME}.f90)
-    file(STRINGS "${GEN_SCRIPT}" _has_shards REGEX "--shards")
+    execute_process(
+        COMMAND ${Python3_EXECUTABLE} "${GEN_SCRIPT}" --help
+        RESULT_VARIABLE _gen_help_rc
+        OUTPUT_VARIABLE _gen_help_out
+        ERROR_QUIET)
+    set(_has_shards FALSE)
+    if(_gen_help_rc EQUAL 0 AND _gen_help_out MATCHES "(^|[ \t,])--shards([ \t=]|$)")
+        set(_has_shards TRUE)
+    endif()
     if(_has_shards)
         set(_n_shards 8)
         set(_fort_srcs ${FORT_SRC})
@@ -1050,13 +1058,14 @@ function(_flow_wrap_tests)
         if(NOT _t_timeout OR _t_timeout STREQUAL "NOTFOUND")
             set(_t_timeout 120)
         endif()
+        string(REGEX REPLACE "([][\\\\^$.|*+?(){}])" "\\\\\\1" _t_re "${_t}")
         add_custom_command(
             OUTPUT "${_g}/verdict.txt"
             COMMAND ${CMAKE_COMMAND} -E make_directory "${_g}"
             COMMAND ${Python3_EXECUTABLE} ${HELPERS}/make_verdict.py
                     "${_g}/verdict.txt" ${_t_timeout} --
                     ${CMAKE_CTEST_COMMAND} --test-dir "${CMAKE_BINARY_DIR}"
-                    -R "^${_t}$" --output-on-failure
+                    --no-tests=error -R "^${_t_re}$" --output-on-failure
             DEPENDS ${_deps} VERBATIM COMMENT "[diff] ${_t}")
         add_custom_target(f2c_${_t}_flow_verdict ALL DEPENDS "${_g}/verdict.txt")
         add_dependencies(all_convert f2c_${_t}_flow_verdict)

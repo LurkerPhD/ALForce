@@ -1147,15 +1147,16 @@ class ImplicitEntityPass(Pass):
             stmt_func_names = {sf.name for sf in stmt_funcs_by_scope.get(unit.unit_scope, ())}
             function_call_names: set[str] = set()
             external_call_names: set[str] = set()
+            external_call_scope_names: set[tuple[ScopeID, str]] = set()
             # Discover calls independently of the designator walk: statement
             # functions supply a local dummy-name environment and therefore
             # intentionally do not enter its shared ``seen_nodes`` set.
-            call_nodes: set[NodeID] = set()
+            call_nodes: set[tuple[NodeID, ScopeID]] = set()
             ptr_assign_rhs_idents: list[tuple[NodeID, str]] = []
             walked: set[NodeID] = set()
-            pending: list[object] = [
+            pending: list[tuple[ScopeID, object]] = [
                 *(
-                    SourceChild(hdr_nid)
+                    (unit.unit_scope, SourceChild(hdr_nid))
                     for hdr_nid in (
                         (unit.prefix_return_kind_node, unit.prefix_return_len_node)
                         if unit.unit_kind == "Function"
@@ -1163,10 +1164,10 @@ class ImplicitEntityPass(Pass):
                     )
                     if hdr_nid is not None
                 ),
-                *(SourceChild(child_id) for _, child_id in iter_unit_body_nodes(builder, unit_node)),
+                *((unit.unit_scope, SourceChild(child_id)) for _, child_id in iter_unit_body_nodes(builder, unit_node)),
             ]
             while pending:
-                item = pending.pop()
+                cur_scope, item = pending.pop()
                 if isinstance(item, SourceChild):
                     nid = item.node_id
                     if nid in walked or not builder.has_source_node(nid):
@@ -1176,6 +1177,11 @@ class ImplicitEntityPass(Pass):
                     path = n.node_id.structural_path
                     if len(path) > 1 and path[1] == "InterfaceBlock":
                         continue
+                    if len(path) > 1 and path[1] == "BlockConstruct":
+                        blk_c = builder.block_for_node(nid)
+                        next_scope = blk_c.block_scope if blk_c is not None else cur_scope
+                    else:
+                        next_scope = cur_scope
                     if len(path) > 1 and path[1] == "PointerAssignment":
                         rhs_f = source_single_field(n, "value")
                         if isinstance(rhs_f, SourceChild) and builder.has_source_node(rhs_f.node_id):
@@ -1190,40 +1196,45 @@ class ImplicitEntityPass(Pass):
                     if len(path) > 1 and path[1] == "FunctionCall":
                         inner_val_nid = unwrap_percent_val_node(builder, nid, builder.node_guard(nid))
                         if inner_val_nid is not None:
-                            pending.append(SourceChild(inner_val_nid))
+                            pending.append((next_scope, SourceChild(inner_val_nid)))
                             continue
                     if len(path) > 1 and path[1] in ("Call", "FunctionCall"):
-                        call_nodes.add(nid)
+                        call_nodes.add((nid, cur_scope))
                     for field in n.fields:
-                        pending.extend(field.items)
+                        pending.extend((next_scope, f_it) for f_it in field.items)
                 elif isinstance(item, SourceTypeSelectorSyntax):
-                    pending.append(item.expression)
-                    pending.append(item.syntax)
+                    pending.append((cur_scope, item.expression))
+                    pending.append((cur_scope, item.syntax))
                 elif isinstance(item, SourceTypeSelectorSiteSyntax):
-                    pending.append(item.selector)
+                    pending.append((cur_scope, item.selector))
                 elif isinstance(item, SourceActual):
-                    pending.append(item.value)
+                    pending.append((cur_scope, item.value))
                 elif hasattr(item, "choice") and isinstance(getattr(item, "choice"), SourceChoice):
-                    pending.append(getattr(item, "choice"))
+                    pending.append((cur_scope, getattr(item, "choice")))
                 elif hasattr(item, "expression_node") and isinstance(getattr(item, "expression_node"), NodeID):
-                    pending.append(SourceChild(getattr(item, "expression_node")))
+                    pending.append((cur_scope, SourceChild(getattr(item, "expression_node"))))
                 elif isinstance(item, SourceChoice):
                     for alternative in item.alternatives:
-                        pending.extend(alternative.items)
+                        pending.extend((cur_scope, a_it) for a_it in alternative.items)
                 elif isinstance(item, SourceFieldValueChoice):
-                    pending.extend(alternative.value for alternative in item.alternatives)
+                    pending.extend((cur_scope, alternative.value) for alternative in item.alternatives)
                 elif hasattr(item, "entries") and isinstance(getattr(item, "entries"), tuple):
-                    pending.extend(entry.value for entry in getattr(item, "entries") if hasattr(entry, "value"))
+                    pending.extend(
+                        (cur_scope, entry.value)
+                        for entry in getattr(item, "entries")
+                        if hasattr(entry, "value")
+                    )
                 elif hasattr(item, "items") and isinstance(getattr(item, "items"), tuple):
-                    pending.extend(getattr(item, "items"))
-            for nid in sorted(call_nodes, key=repr):
+                    pending.extend((cur_scope, s_it) for s_it in getattr(item, "items"))
+            for nid, call_scope in sorted(call_nodes, key=lambda pair: (repr(pair[0]), repr(pair[1]))):
                 source = builder.source_node(nid)
                 path = source.node_id.structural_path
                 tag = str(path[1]) if len(path) > 1 else ""
                 if tag not in ("Call", "FunctionCall"):
                     continue
                 name = (source_scalar_str(source, "name") or source_scalar_str(source, "base_name")).strip().lower()
-                arms = existing.get(name, ())
+                scope_arms_map = existing if call_scope == unit.unit_scope else builder.decl_arms_for_scope(call_scope)
+                arms = scope_arms_map.get(name, ())
                 explicit_external = any(arm.is_external or arm.is_procedure for arm in arms)
                 explicit_intrinsic = any(arm.is_intrinsic for arm in arms)
                 all_dummy_names = set(unit.dummy_names)
@@ -1232,7 +1243,7 @@ class ImplicitEntityPass(Pass):
                 is_array = any(arm.dim_specs for arm in arms) and not explicit_external
                 if not is_array and not explicit_external:
                     resolved = builder.resolve_name_in_scope(
-                        unit.unit_scope, name, builder.node_guard(nid)
+                        call_scope, name, builder.node_guard(nid)
                     )
                     for case in resolved.cases:
                         target_eid = case.entity_id
@@ -1267,8 +1278,8 @@ class ImplicitEntityPass(Pass):
                 has_visible_user_proc = (
                     tag == "Call"
                     and (
-                        builder.resolve_procedure_unit(unit.unit_scope, name) is not None
-                        or bool(builder.resolve_name_in_scope(unit.unit_scope, name.lower(), builder.node_guard(nid)).cases)
+                        builder.resolve_procedure_unit(call_scope, name) is not None
+                        or bool(builder.resolve_name_in_scope(call_scope, name.lower(), builder.node_guard(nid)).cases)
                     )
                 )
                 is_builtin_sub = (
@@ -1286,9 +1297,9 @@ class ImplicitEntityPass(Pass):
                 is_derived_type_ctor = (
                     tag == "FunctionCall"
                     and builder.resolve_derived_type_in_scope(
-                        unit.unit_scope, name, builder.node_guard(nid)
+                        call_scope, name, builder.node_guard(nid)
                     ) is not None
-                    and not builder.visible_generics_in_scope(unit.unit_scope, name)
+                    and not builder.visible_generics_in_scope(call_scope, name)
                 )
                 is_via_call = (
                     tag == "Call"
@@ -1308,28 +1319,36 @@ class ImplicitEntityPass(Pass):
                             and (
                                 is_dummy_arg
                                 or name.upper() not in _SUPPORTED_INTRINSIC_FUNCTIONS
-                                or bool(builder.visible_generics_in_scope(unit.unit_scope, name))
+                                or bool(builder.visible_generics_in_scope(call_scope, name))
                             )
                         )
                     )
                 )
                 if name and is_user:
-                    builder.add_call(CollectedCallRecord(nid, unit.unit_scope, builder.node_guard(nid),
+                    builder.add_call(CollectedCallRecord(nid, call_scope, builder.node_guard(nid),
                                                          name, tag == "Call", source.origin))
                     if is_dummy_arg and not explicit_intrinsic:
                         external_call_names.add(name)
+                        external_call_scope_names.add((call_scope, name))
                     if tag == "FunctionCall" and name not in stmt_func_names:
                         function_call_names.add(name)
                         external_call_names.add(name)
+                        external_call_scope_names.add((call_scope, name))
                         # EXTERNAL may override an intrinsic with no explicit
                         # result type; implicit typing still applies to calls.
                         if explicit_external:
                             designators.append((nid, name))
-            for name in external_call_names:
-                if name in existing:
-                    updated = tuple(replace(arm, is_external=True) for arm in existing[name])
-                    builder.replace_decl_arms(unit.unit_scope, name, list(updated))
-                    existing[name] = updated
+            for escope, ename in external_call_scope_names:
+                if escope == unit.unit_scope and ename in existing:
+                    updated = tuple(replace(arm, is_external=True) for arm in existing[ename])
+                    builder.replace_decl_arms(unit.unit_scope, ename, list(updated))
+                    existing[ename] = updated
+                elif escope != unit.unit_scope:
+                    blk_arms = builder.decl_arms_for_key(escope, ename)
+                    if blk_arms:
+                        builder.replace_decl_arms(
+                            escope, ename, [replace(arm, is_external=True) for arm in blk_arms]
+                        )
             scalar_desig_names = {raw_n.strip().lower() for _did, raw_n in designators}
             all_dummy_l = {d.lower() for d in unit.dummy_names}
             for ent_u in unit.entries:
@@ -1339,7 +1358,7 @@ class ImplicitEntityPass(Pass):
                     source_scalar_str(builder.source_node(nid), "name")
                     or source_scalar_str(builder.source_node(nid), "base_name")
                 ).strip().lower()
-                for nid in call_nodes
+                for nid, _cscope in call_nodes
                 if len(builder.source_node(nid).node_id.structural_path) > 1
                 and builder.source_node(nid).node_id.structural_path[1] == "FunctionCall"
             }

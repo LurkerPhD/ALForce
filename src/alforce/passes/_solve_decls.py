@@ -356,7 +356,7 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                     typed.append(attr)
                     continue
                 uncov = arena.and_(attr.guard, arena.not_(covered))
-                imp_none_g = builder.implicit_none_guard(scope_id)
+                imp_none_g = builder.implicit_none_guard(scope_id, name)
                 imp_ok_g = arena.and_(uncov, arena.not_(imp_none_g))
                 imp_bad_g = arena.and_(uncov, imp_none_g)
                 if arena.satisfiable(imp_bad_g) is not Proof.NO:
@@ -1219,6 +1219,28 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
         var_name: str,
         allow_assumed_char: bool,
     ) -> list[GuardedCase[TypeExpr]]:
+        if (
+            arm.is_procedure
+            and arm.procedure_interface
+            and not arm.procedure_interface.startswith("__type__:")
+        ):
+            from alforce.hir.semantic_builder import interface_type_str_to_expr
+
+            ip_matches = builder.find_interface_procs_with_guards(
+                scope_id, arm.procedure_interface, arm.guard, include_module_procedures=True
+            )
+            ip_match = ip_matches[0][1] if ip_matches else builder.find_interface_proc(scope_id, arm.procedure_interface)
+            if ip_match is not None and ip_match.return_type:
+                ip_ret_t = interface_type_str_to_expr(
+                    ip_match.return_type,
+                    char_len=ip_match.return_length,
+                    builder=builder,
+                    scope_id=ip_match.scope_id,
+                    guard=arm.guard,
+                    iface_uses=ip_match.uses,
+                )
+                if ip_ret_t is not None:
+                    return [GuardedCase(arm.guard, ip_ret_t, (arm.origin,))]
         norm_vt = normalize_derived_type_spelling(arm.var_type)
         if norm_vt.upper().startswith(("TYPE(", "CLASS(")):
             is_arm_poly = getattr(arm, "is_polymorphic", False)

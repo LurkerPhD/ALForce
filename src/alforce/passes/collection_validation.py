@@ -75,7 +75,7 @@ class CollectionValidationPass(Pass):
                     ur.node_id in missing_use_nodes
                     for ur in builder.use_records(ref.scope_id)
                 )
-                imp_none_g = builder.implicit_none_guard(ref.scope_id)
+                imp_none_g = builder.implicit_none_guard(ref.scope_id, ref.name)
                 implicit_none_on_unresolved = (
                     arena.satisfiable(
                         arena.and_(res.unresolved_guard, arena.not_(imp_none_g))

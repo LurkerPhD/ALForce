@@ -153,11 +153,14 @@ class DeclarationCollectPass(Pass):
             file_active_macros_cache[fid] = res_m
             return res_m
 
+        arena_dc = builder.guard_arena()
         all_units_dc = builder.units()
-        contained_names_by_parent: dict[ScopeID | None, set[str]] = {}
+        contained_guards_by_parent: dict[ScopeID | None, dict[str, Any]] = {}
         mod_scope_by_name_sf: dict[str, ScopeID] = {}
         for _u_dc in all_units_dc:
-            contained_names_by_parent.setdefault(_u_dc.parent_scope, set()).add(_u_dc.name)
+            cg_map = contained_guards_by_parent.setdefault(_u_dc.parent_scope, {})
+            ug_dc = builder.node_guard(_u_dc.unit_node_id)
+            cg_map[_u_dc.name] = arena_dc.or_(cg_map[_u_dc.name], ug_dc) if _u_dc.name in cg_map else ug_dc
             if _u_dc.unit_kind == "Module":
                 mod_scope_by_name_sf[_u_dc.name] = _u_dc.unit_scope
 
@@ -1505,28 +1508,39 @@ class DeclarationCollectPass(Pass):
                     _collect_nested_formats(b_nid, blk.block_scope)
                 pending_blocks.extend(builder.blocks_in_scope(blk.block_scope))
 
-            contained_names = contained_names_by_parent.get(unit.unit_scope, ())
+            contained_guards = contained_guards_by_parent.get(unit.unit_scope, {})
+            derived_type_names = {
+                dt.name for dt in builder.derived_types() if dt.scope_id == unit.unit_scope
+            }
             all_dummy_set = {d.lower() for d in unit.dummy_names}
             for ent_u in unit.entries:
                 all_dummy_set.update(d.lower() for d in ent_u.dummy_names)
             for iface_rec in builder.interfaces_in_scope(unit.unit_scope):
                 for ent_idx, ent in enumerate(iface_rec.entries):
                     pname = ent.proc_name.strip().lower()
-                    if not pname or pname == unit.name or ent.is_module_procedure or pname in contained_names:
+                    if not pname or pname == unit.name or ent.is_module_procedure or pname in derived_type_names:
+                        continue
+                    cont_g = contained_guards.get(pname, arena_dc.false())
+                    uncov_g = arena_dc.and_(ent.guard, arena_dc.not_(cont_g))
+                    if arena_dc.satisfiable(uncov_g) is Proof.NO:
                         continue
                     is_dum_proc = pname in all_dummy_set
                     key = (unit.unit_scope, pname)
                     existing_arms = builder.decl_arms_for_key(unit.unit_scope, pname)
-                    if any(a.is_procedure or a.is_external for a in existing_arms):
-                        continue
+                    proc_arms = [a for a in existing_arms if a.is_procedure or a.is_external]
+                    if proc_arms:
+                        proc_cov = arena_dc.or_(*(a.guard for a in proc_arms))
+                        uncov_g = arena_dc.and_(uncov_g, arena_dc.not_(proc_cov))
+                        if arena_dc.satisfiable(uncov_g) is Proof.NO:
+                            continue
                     is_attr_ptr_proc = (
                         bool(existing_arms)
                         and all(a.is_attr_only for a in existing_arms)
                         and any(a.is_pointer for a in existing_arms)
                     )
-                    if not is_dum_proc and not is_attr_ptr_proc and unit.unit_scope.kind is ScopeKind.MODULE:
+                    if iface_rec.is_abstract and unit.unit_scope.kind is ScopeKind.MODULE and not is_dum_proc and not is_attr_ptr_proc:
                         continue
-                    if not is_dum_proc and existing_arms and not is_attr_ptr_proc:
+                    if not is_dum_proc and existing_arms and not is_attr_ptr_proc and not proc_arms:
                         continue
                     if key in entity_counter:
                         entity_id, _ = entity_counter[key]
@@ -1544,7 +1558,7 @@ class DeclarationCollectPass(Pass):
                             entity_id=entity_id,
                             scope_id=unit.unit_scope,
                             var_name=pname,
-                            guard=ent.guard,
+                            guard=uncov_g,
                             var_type="",
                             kind_value=0,
                             kind_name="",

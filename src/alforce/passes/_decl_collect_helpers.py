@@ -1047,6 +1047,7 @@ def _collect_interface_block(
             entries=tuple(entries),
             guard=guard,
             origin=node.origin,
+            is_abstract=source_scalar_bool(node, "is_abstract", False),
         )
     )
     eff_iface_line = (

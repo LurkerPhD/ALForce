@@ -285,6 +285,8 @@ def _solve_call_expr(
                         return None
         target = None
         iface_proc = None
+        target_candidates: list[tuple[GuardID, Any]] = []
+        iface_candidates: list[tuple[GuardID, Any]] = []
         if stmt_func is None and local_types is not None and low_fn in local_types:
             lt_type, lt_rank = local_types[low_fn]
             if lt_rank > 0:
@@ -314,42 +316,75 @@ def _solve_call_expr(
                 scope_id, low_fn, actual_facts_gen, False, guard,
                 entity_type_gvs=entity_type_gvs, entity_shapes=evaluator.entity_shapes,
             )
+            matched_entry = None
             if gen_match is not None:
                 _sp_name, target, iface_proc = gen_match
                 matched_entry = entry_by_name[_sp_name][1] if _sp_name in entry_by_name else None
+                if target is not None:
+                    target_candidates.append((guard, target))
+                if iface_proc is not None:
+                    iface_candidates.append((guard, iface_proc))
             else:
-                target = proc_units_by_parent_name.get((scope_id, low_fn))
-                if target is None:
-                    res_fn = builder.resolve_name_in_scope(scope_id, low_fn, guard)
-                    for rc in res_fn.cases:
-                        if rc.entity_id in proc_units_by_eid:
-                            target = proc_units_by_eid[rc.entity_id]
-                            break
-                if target is None:
-                    walk_s: ScopeID | None = builder.parent_scope_of(scope_id)
-                    while walk_s is not None:
-                        target = proc_units_by_parent_name.get((walk_s, low_fn))
-                        if target is not None:
-                            break
-                        walk_s = builder.parent_scope_of(walk_s)
-                if target is None:
-                    cand_iface = builder.find_interface_proc(scope_id, low_fn)
-                    cand_ext = builder.resolve_procedure_unit(scope_id, low_fn)
-                    if cand_iface is not None and cand_ext is not None:
-                        iface_lbl = (cand_iface.bind_c_name or cand_iface.proc_name).lower() if cand_iface.is_bind_c else ""
-                        ext_lbl = (cand_ext.bind_c_name or cand_ext.name).lower() if cand_ext.is_bind_c else ""
-                        if (cand_iface.is_bind_c != cand_ext.is_bind_c) or (cand_iface.is_bind_c and iface_lbl != ext_lbl) or (len(cand_iface.param_names) != len(cand_ext.dummy_names)):
-                            iface_proc = cand_iface
-                            cand_ext = None
-                    target = cand_ext
-                matched_entry = None
-                if target is None and iface_proc is None:
+                seen_target_scopes: set[ScopeID] = set()
+                covered_by_targets = arena.false()
+
+                def _add_target_cand(cg: GuardID, cu: Any) -> None:
+                    nonlocal covered_by_targets
+                    ug = arena.and_(guard, cg, builder.node_guard(cu.unit_node_id))
+                    if cu.unit_scope in seen_target_scopes or arena.satisfiable(ug) is Proof.NO:
+                        return
+                    seen_target_scopes.add(cu.unit_scope)
+                    target_candidates.append((ug, cu))
+                    covered_by_targets = arena.or_(covered_by_targets, ug)
+
+                direct_u = proc_units_by_parent_name.get((scope_id, low_fn))
+                if direct_u is not None:
+                    _add_target_cand(guard, direct_u)
+                res_fn = builder.resolve_name_in_scope(scope_id, low_fn, guard)
+                for rc in res_fn.cases:
+                    if rc.entity_id in proc_units_by_eid:
+                        _add_target_cand(rc.guard, proc_units_by_eid[rc.entity_id])
+                walk_s: ScopeID | None = builder.parent_scope_of(scope_id)
+                while walk_s is not None:
+                    anc_u = proc_units_by_parent_name.get((walk_s, low_fn))
+                    if anc_u is not None:
+                        _add_target_cand(guard, anc_u)
+                    walk_s = builder.parent_scope_of(walk_s)
+
+                rem_g = arena.and_(guard, arena.not_(covered_by_targets))
+                if arena.satisfiable(rem_g) is not Proof.NO:
+                    iface_hits = builder.find_interface_procs_with_guards(scope_id, low_fn, rem_g)
+                    if not target_candidates:
+                        cand_ext = builder.resolve_procedure_unit(scope_id, low_fn)
+                        cand_iface = iface_hits[0][1] if iface_hits else builder.find_interface_proc(scope_id, low_fn)
+                        if cand_iface is not None and cand_ext is not None:
+                            iface_lbl = (cand_iface.bind_c_name or cand_iface.proc_name).lower() if cand_iface.is_bind_c else ""
+                            ext_lbl = (cand_ext.bind_c_name or cand_ext.name).lower() if cand_ext.is_bind_c else ""
+                            if (cand_iface.is_bind_c != cand_ext.is_bind_c) or (cand_iface.is_bind_c and iface_lbl != ext_lbl) or (len(cand_iface.param_names) != len(cand_ext.dummy_names)):
+                                cand_ext = None
+                        if cand_ext is not None:
+                            _add_target_cand(rem_g, cand_ext)
+                            rem_g = arena.and_(guard, arena.not_(covered_by_targets))
+                        if arena.satisfiable(rem_g) is not Proof.NO:
+                            if iface_hits:
+                                for ig_h, ip_h in iface_hits:
+                                    ig_rem = arena.and_(rem_g, ig_h)
+                                    if arena.satisfiable(ig_rem) is not Proof.NO:
+                                        iface_candidates.append((ig_rem, ip_h))
+                            elif cand_iface is not None and cand_ext is None:
+                                iface_candidates.append((rem_g, cand_iface))
+                    elif iface_hits:
+                        iface_candidates.extend(iface_hits)
+                if not target_candidates and not iface_candidates:
                     entry_hit = entry_by_name.get(low_fn)
                     if entry_hit is not None:
                         target, matched_entry = entry_hit
-                if target is None and iface_proc is None:
-                    iface_proc = builder.find_interface_proc(scope_id, low_fn)
-                    if iface_proc is None:
+                        target_candidates.append((guard, target))
+                if not target_candidates and not iface_candidates:
+                    fb_iface = builder.find_interface_proc(scope_id, low_fn)
+                    if fb_iface is not None:
+                        iface_candidates.append((guard, fb_iface))
+                    else:
                         cand_arms_fn = decls_by_key.get((scope_id, low_fn), ())
                         if not cand_arms_fn:
                             res_ca = builder.resolve_name_in_scope(scope_id, low_fn, guard)
@@ -359,16 +394,22 @@ def _solve_call_expr(
                                     break
                         for ca in cand_arms_fn:
                             if ca.is_procedure and ca.procedure_interface:
-                                iface_proc = (
+                                found_ip = (
                                     builder.find_interface_proc(scope_id, ca.procedure_interface)
                                     or builder.find_interface_proc(ca.scope_id, ca.procedure_interface)
                                 )
-                                if iface_proc is None:
-                                    target = (
+                                if found_ip is not None:
+                                    iface_candidates.append((guard, found_ip))
+                                else:
+                                    found_u = (
                                         builder.resolve_contained_or_external_procedure(scope_id, ca.procedure_interface)
                                         or builder.resolve_contained_or_external_procedure(ca.scope_id, ca.procedure_interface)
                                     )
+                                    if found_u is not None:
+                                        target_candidates.append((guard, found_u))
                                 break
+                target = target_candidates[0][1] if target_candidates else None
+                iface_proc = iface_candidates[0][1] if iface_candidates else None
         if target is not None and target.unit_kind != "Function":
             if target.file_id != scope_id.file_id and not target.is_module_procedure:
                 caller_arms_sub = decls_by_key.get((scope_id, low_fn), ())
@@ -427,27 +468,79 @@ def _solve_call_expr(
                 if rc.entity_id in arms_by_entity:
                     result_arms = tuple(arms_by_entity[rc.entity_id])
                     break
-        if target is None and iface_proc is not None and iface_proc.return_type:
-            iface_res_t = interface_type_str_to_expr(
-                iface_proc.return_type,
-                builder=builder,
-                scope_id=iface_proc.scope_id,
-                guard=guard,
-                iface_uses=iface_proc.uses,
-            )
-            if iface_res_t is not None:
-                iface_rk = len(iface_proc.result_dims) if iface_proc.result_dims else 0
-                guarded_iface_t = make_guarded_value(
-                    arena, guard, (GuardedCase(guard, iface_res_t, (node.origin,)),), input_ids=(node_id,)
+        if len(target_candidates) > 1 or (target_candidates and iface_candidates) or (not target_candidates and iface_candidates):
+            comb_type_cases: list[GuardedCase[TypeExpr]] = []
+            comb_rank_cases: list[GuardedCase[int]] = []
+            comb_covered = arena.false()
+            for tg, tu in target_candidates:
+                if tu.unit_kind != "Function":
+                    continue
+                tu_res_key = (
+                    (matched_entry.result_name or tu.result_name)
+                    if matched_entry is not None and target is not None and tu == target
+                    else tu.result_name
                 )
-                guarded_iface_r = make_guarded_value(
-                    arena, guard, (GuardedCase(guard, iface_rk, (node.origin,)),), input_ids=(node_id,)
+                tu_arms = (
+                    decls_by_key.get((tu.unit_scope, tu_res_key), ())
+                    or decls_by_key.get((tu.unit_scope, tu.result_name), ())
                 )
-                builder.set_solved_expr(
-                    SolvedExprFact(node_id, guard, iface_res_t, None, rank=iface_rk,
-                                   guarded_type=guarded_iface_t, guarded_rank=guarded_iface_r)
+                if not tu_arms:
+                    continue
+                tu_ent = tu_arms[0].entity_id
+                tu_types = entity_type_gvs.get(tu_ent)
+                if tu_types is None or not tu_types.cases:
+                    continue
+                tu_active = [c for c in tu_types.cases if arena.satisfiable(arena.and_(tg, c.guard)) is not Proof.NO]
+                if not tu_active:
+                    continue
+                for rc_t in tu_active:
+                    act_t = arena.and_(tg, rc_t.guard)
+                    if arena.satisfiable(act_t) is not Proof.NO:
+                        comb_type_cases.append(GuardedCase(act_t, rc_t.value, rc_t.provenance))
+                        comb_covered = arena.or_(comb_covered, act_t)
+                tu_shape = evaluator.entity_shapes.get(tu_ent)
+                if tu_shape is not None:
+                    for sc_r in tu_shape.cases:
+                        act_r = arena.and_(tg, sc_r.guard)
+                        if arena.satisfiable(act_r) is not Proof.NO:
+                            rk_v = len(sc_r.value.dimensions) if isinstance(sc_r.value, ShapeSpec) else 0
+                            comb_rank_cases.append(GuardedCase(act_r, rk_v, sc_r.provenance))
+                else:
+                    comb_rank_cases.append(GuardedCase(tg, 0, (node.origin,)))
+            for ig, ip in iface_candidates:
+                if not ip.return_type:
+                    continue
+                ip_res_t = interface_type_str_to_expr(
+                    ip.return_type,
+                    char_len=ip.return_length,
+                    builder=builder,
+                    scope_id=ip.scope_id,
+                    guard=ig,
+                    iface_uses=ip.uses,
                 )
-                return iface_res_t, iface_rk  # type: ignore[return-value]
+                if ip_res_t is not None:
+                    ip_rk = len(ip.result_dims) if ip.result_dims else 0
+                    comb_type_cases.append(GuardedCase(ig, ip_res_t, (node.origin,)))
+                    comb_rank_cases.append(GuardedCase(ig, ip_rk, (node.origin,)))
+                    comb_covered = arena.or_(comb_covered, ig)
+            if comb_type_cases and arena.implies(guard, comb_covered) is Proof.YES:
+                guarded_comb_t = make_guarded_value(arena, guard, tuple(comb_type_cases), input_ids=(node_id,))
+                guarded_comb_r = make_guarded_value(arena, guard, tuple(comb_rank_cases), input_ids=(node_id,))
+                if (
+                    arena.satisfiable(guarded_comb_t.missing) is Proof.NO
+                    and arena.satisfiable(guarded_comb_t.conflict) is Proof.NO
+                    and arena.satisfiable(guarded_comb_r.missing) is Proof.NO
+                    and arena.satisfiable(guarded_comb_r.conflict) is Proof.NO
+                ):
+                    first_t = comb_type_cases[0].value
+                    first_r = comb_rank_cases[0].value if comb_rank_cases else 0
+                    builder.set_solved_expr(
+                        SolvedExprFact(
+                            node_id, guard, first_t, None, rank=first_r,
+                            guarded_type=guarded_comb_t, guarded_rank=guarded_comb_r,
+                        )
+                    )
+                    return first_t, first_r  # type: ignore[return-value]
         if target is None and iface_proc is None:
             dt_ctor = builder.resolve_derived_type_in_scope(scope_id, low_fn, guard)
             if dt_ctor is not None:
@@ -488,7 +581,7 @@ def _solve_call_expr(
             )
         )
         if not result_arms and not _generic_intr_fallthrough:
-            imp_none_g = builder.implicit_none_guard(scope_id)
+            imp_none_g = builder.implicit_none_guard(scope_id, raw_fn)
             implicit_none_on_guard = (
                 arena.satisfiable(arena.and_(guard, arena.not_(imp_none_g))) is Proof.NO
             )

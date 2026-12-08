@@ -110,7 +110,15 @@ class NameExportPlanPass(Pass):
             elif eid.scope.kind is ScopeKind.MODULE and eid.scope in units_by_scope and eid.kind is not EntityKind.DERIVED_TYPE:
                 decls = entity.declarations
                 is_comp = any(role.value.component for decl in decls for role in decl.role.cases)
-                if not is_comp:
+                is_ext_iface_proc = (
+                    eid.kind is EntityKind.PROCEDURE
+                    and not any(role.value.pointer for decl in decls for role in decl.role.cases)
+                )
+                if is_ext_iface_proc:
+                    mangled_ext = abi.mangle(raw_name.lower())
+                    fixed_names[eid] = mangled_ext
+                    occupied_by_scope.setdefault(eid.scope.file_id, set()).add(mangled_ext)
+                elif not is_comp:
                     fixed_names[eid] = raw_name.lower()
                     occupied_by_scope.setdefault(eid.scope, set()).add(raw_name.lower())
 
@@ -172,19 +180,28 @@ class NameExportPlanPass(Pass):
                 name_kind = NameKind.FIXED_ABI
                 vis_cases = [GuardedCase(domain, Visibility.EXPORTED, ())]
             elif eid.scope.kind is ScopeKind.MODULE and eid.scope in units_by_scope:
-                mod_unit = units_by_scope[eid.scope]
-                mod_name = mod_unit.name
-                emitted_name = raw_name.lower()
-                name_kind = NameKind.FIXED_ABI
-                g_pub = arena.and_(domain, builder.module_export_guard(eid.scope, raw_name.lower()))
-                g_priv = arena.and_(domain, arena.not_(g_pub))
-                vis_cases = []
-                if arena.satisfiable(g_pub) is not Proof.NO:
-                    vis_cases.append(GuardedCase(g_pub, Visibility.EXPORTED, ()))
-                if arena.satisfiable(g_priv) is not Proof.NO:
-                    vis_cases.append(GuardedCase(g_priv, Visibility.PRIVATE, ()))
-                if not vis_cases:
-                    vis_cases = [GuardedCase(domain, Visibility.PRIVATE, ())]
+                is_ext_iface_proc = (
+                    eid.kind is EntityKind.PROCEDURE
+                    and not any(role.value.pointer for decl in decls for role in decl.role.cases)
+                )
+                if is_ext_iface_proc:
+                    emitted_name = abi.mangle(raw_name.lower())
+                    name_kind = NameKind.FIXED_ABI
+                    vis_cases = [GuardedCase(domain, Visibility.EXPORTED, ())]
+                else:
+                    mod_unit = units_by_scope[eid.scope]
+                    mod_name = mod_unit.name
+                    emitted_name = raw_name.lower()
+                    name_kind = NameKind.FIXED_ABI
+                    g_pub = arena.and_(domain, builder.module_export_guard(eid.scope, raw_name.lower()))
+                    g_priv = arena.and_(domain, arena.not_(g_pub))
+                    vis_cases = []
+                    if arena.satisfiable(g_pub) is not Proof.NO:
+                        vis_cases.append(GuardedCase(g_pub, Visibility.EXPORTED, ()))
+                    if arena.satisfiable(g_priv) is not Proof.NO:
+                        vis_cases.append(GuardedCase(g_priv, Visibility.PRIVATE, ()))
+                    if not vis_cases:
+                        vis_cases = [GuardedCase(domain, Visibility.PRIVATE, ())]
             else:
                 from alforce.abi.mangle import escape_intrinsic_ident
 

@@ -70,24 +70,33 @@ def _implicit_spec_for_name(
     guard: GuardID,
 ) -> tuple[str, int, int, str, bool, NodeID | None]:
     """Return ``(var_type, kind_value, char_len_value, char_len_name, char_len_inquiry, char_len_expr_node)`` from IMPLICIT rules."""
+    from alforce.hir.semantic_values import ScopeKind
+
     first_ch = name[:1].lower()
-    imp_rule = next(
-        (
-            r
-            for r in reversed(builder.implicit_rules_for_scope(scope_id))
-            if r.letter == first_ch
-            and arena.satisfiable(arena.and_(guard, r.guard)) is not Proof.NO
-        ),
-        None,
-    )
-    if imp_rule is not None:
-        vt = imp_rule.var_type.strip().upper()
-        if vt == "CHARACTER":
-            has_expr = bool(imp_rule.length_name or imp_rule.length_expr_node is not None)
-            clen = imp_rule.kind_or_len if imp_rule.kind_or_len > 0 else (0 if has_expr else 1)
-            return vt, 0, clen, imp_rule.length_name, imp_rule.length_inquiry, imp_rule.length_expr_node
-        kw = imp_rule.kind_or_len if imp_rule.kind_or_len > 0 else 0
-        return vt, kw, 0, "", False, None
+    cur: ScopeID | None = scope_id
+    visited: set[ScopeID] = set()
+    while cur is not None and cur not in visited:
+        visited.add(cur)
+        imp_rule = next(
+            (
+                r
+                for r in reversed(builder.implicit_rules_for_scope(cur))
+                if r.letter == first_ch
+                and arena.satisfiable(arena.and_(guard, r.guard)) is not Proof.NO
+            ),
+            None,
+        )
+        if imp_rule is not None:
+            vt = imp_rule.var_type.strip().upper()
+            if vt == "CHARACTER":
+                has_expr = bool(imp_rule.length_name or imp_rule.length_expr_node is not None)
+                clen = imp_rule.kind_or_len if imp_rule.kind_or_len > 0 else (0 if has_expr else 1)
+                return vt, 0, clen, imp_rule.length_name, imp_rule.length_inquiry, imp_rule.length_expr_node
+            kw = imp_rule.kind_or_len if imp_rule.kind_or_len > 0 else 0
+            return vt, kw, 0, "", False, None
+        if cur.kind is ScopeKind.INTERFACE:
+            break
+        cur = builder.parent_scope_of(cur)
     return ("INTEGER" if first_ch in "ijklmn" else "REAL"), 0, 0, "", False, None
 
 

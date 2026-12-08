@@ -296,6 +296,7 @@ def _plan_calls(state: OperationPlanState) -> None:
         procedure: ProcedurePlan | None = None
         proc_candidates: list[tuple[GuardID, ProcedurePlan]] = []
         iface_proc: CollectedInterfaceProcedure | None = None
+        iface_candidates: list[tuple[GuardID, CollectedInterfaceProcedure]] = []
         resolved_callee = call.callee_name
         if sf_target is None:
             from alforce.hir.semantic_builder import ProcedureActualType
@@ -343,61 +344,84 @@ def _plan_calls(state: OperationPlanState) -> None:
                     procedure = proc_plans_by_eid.get(entry_proc_by_name[resolved_callee])
                 elif target_unit is not None:
                     procedure = builder.procedure_plan_for_scope(target_unit.unit_scope)
+                if procedure is not None:
+                    proc_candidates.append((call.guard, procedure))
+                if iface_proc is not None:
+                    iface_candidates.append((call.guard, iface_proc))
             else:
                 low_callee_op = call.callee_name.lower()
+                seen_proc_pids: set[PlanID] = set()
+                proc_covered_g = arena.false()
+
+                def _add_proc_cand(cg: GuardID, cp: ProcedurePlan) -> None:
+                    nonlocal proc_covered_g
+                    ig = arena.and_(call.guard, cg, cp.guard)
+                    if cp.plan_id in seen_proc_pids or arena.satisfiable(ig) is Proof.NO:
+                        return
+                    seen_proc_pids.add(cp.plan_id)
+                    proc_candidates.append((ig, cp))
+                    proc_covered_g = arena.or_(proc_covered_g, ig)
+
                 for cand_u_op in proc_units_by_parent_name.get((call.scope_id, low_callee_op), ()):
                     cand_p = builder.procedure_plan_for_scope(cand_u_op.unit_scope)
                     if cand_p is not None:
-                        ig = arena.and_(call.guard, cand_p.guard)
-                        if arena.satisfiable(ig) is not Proof.NO:
-                            proc_candidates.append((ig, cand_p))
-                if proc_candidates:
-                    procedure = proc_candidates[0][1]
-                if procedure is None:
-                    res = builder.resolve_name_in_scope(call.scope_id, call.callee_name, call.guard)
-                    for rc in res.cases:
-                        if rc.entity_id in proc_plans_by_eid:
-                            cand_p = proc_plans_by_eid[rc.entity_id]
-                            ig = arena.and_(call.guard, rc.guard, cand_p.guard)
-                            if arena.satisfiable(ig) is not Proof.NO:
-                                proc_candidates.append((ig, cand_p))
-                    if proc_candidates:
-                        procedure = proc_candidates[0][1]
-                if procedure is None:
-                    walk_op: ScopeID | None = builder.parent_scope_of(call.scope_id)
-                    while walk_op is not None:
-                        for cand_u_op in proc_units_by_parent_name.get((walk_op, low_callee_op), ()):
-                            cand_p = builder.procedure_plan_for_scope(cand_u_op.unit_scope)
-                            if cand_p is not None:
-                                ig = arena.and_(call.guard, cand_p.guard)
-                                if arena.satisfiable(ig) is not Proof.NO:
-                                    proc_candidates.append((ig, cand_p))
-                        if proc_candidates:
-                            procedure = proc_candidates[0][1]
-                            break
-                        walk_op = builder.parent_scope_of(walk_op)
-                if procedure is None:
-                    cand_iface = builder.find_interface_proc(call.scope_id, call.callee_name)
-                    cand_ext = builder.resolve_procedure_unit(call.scope_id, call.callee_name)
-                    if cand_iface is not None and cand_ext is not None:
-                        iface_lbl = (cand_iface.bind_c_name or cand_iface.proc_name).lower() if cand_iface.is_bind_c else ""
-                        ext_lbl = (cand_ext.bind_c_name or cand_ext.name).lower() if cand_ext.is_bind_c else ""
-                        if (
-                            (cand_iface.is_bind_c != cand_ext.is_bind_c)
-                            or (cand_iface.is_bind_c and iface_lbl != ext_lbl)
-                            or (len(cand_iface.param_names) != len(cand_ext.dummy_names))
-                        ):
-                            iface_proc = cand_iface
-                            cand_ext = None
-                    if cand_ext is not None:
-                        procedure = builder.procedure_plan_for_scope(cand_ext.unit_scope)
-                if procedure is None and iface_proc is None:
+                        _add_proc_cand(call.guard, cand_p)
+                res = builder.resolve_name_in_scope(call.scope_id, call.callee_name, call.guard)
+                for rc in res.cases:
+                    if rc.entity_id in proc_plans_by_eid:
+                        _add_proc_cand(rc.guard, proc_plans_by_eid[rc.entity_id])
+                walk_op: ScopeID | None = builder.parent_scope_of(call.scope_id)
+                while walk_op is not None:
+                    for cand_u_op in proc_units_by_parent_name.get((walk_op, low_callee_op), ()):
+                        cand_p = builder.procedure_plan_for_scope(cand_u_op.unit_scope)
+                        if cand_p is not None:
+                            _add_proc_cand(call.guard, cand_p)
+                    walk_op = builder.parent_scope_of(walk_op)
+
+                rem_call_g = arena.and_(call.guard, arena.not_(proc_covered_g))
+                if arena.satisfiable(rem_call_g) is not Proof.NO:
+                    iface_hits_op = builder.find_interface_procs_with_guards(
+                        call.scope_id, call.callee_name, rem_call_g
+                    )
+                    if not proc_candidates:
+                        cand_ext = builder.resolve_procedure_unit(call.scope_id, call.callee_name)
+                        cand_iface = iface_hits_op[0][1] if iface_hits_op else builder.find_interface_proc(call.scope_id, call.callee_name)
+                        if cand_iface is not None and cand_ext is not None:
+                            iface_lbl = (cand_iface.bind_c_name or cand_iface.proc_name).lower() if cand_iface.is_bind_c else ""
+                            ext_lbl = (cand_ext.bind_c_name or cand_ext.name).lower() if cand_ext.is_bind_c else ""
+                            if (
+                                (cand_iface.is_bind_c != cand_ext.is_bind_c)
+                                or (cand_iface.is_bind_c and iface_lbl != ext_lbl)
+                                or (len(cand_iface.param_names) != len(cand_ext.dummy_names))
+                            ):
+                                cand_ext = None
+                        if cand_ext is not None:
+                            ext_p = builder.procedure_plan_for_scope(cand_ext.unit_scope)
+                            if ext_p is not None:
+                                _add_proc_cand(rem_call_g, ext_p)
+                                rem_call_g = arena.and_(call.guard, arena.not_(proc_covered_g))
+                        if arena.satisfiable(rem_call_g) is not Proof.NO:
+                            if iface_hits_op:
+                                for ig_h, ip_h in iface_hits_op:
+                                    ig_rem = arena.and_(rem_call_g, ig_h)
+                                    if arena.satisfiable(ig_rem) is not Proof.NO:
+                                        iface_candidates.append((ig_rem, ip_h))
+                            elif cand_iface is not None and cand_ext is None:
+                                iface_candidates.append((rem_call_g, cand_iface))
+                    elif iface_hits_op:
+                        iface_candidates.extend(iface_hits_op)
+
+                if not proc_candidates and not iface_candidates:
                     entry_eid = entry_proc_by_name.get(call.callee_name.lower())
                     if entry_eid is not None:
-                        procedure = proc_plans_by_eid.get(entry_eid)
-                if procedure is None and iface_proc is None:
-                    iface_proc = builder.find_interface_proc(call.scope_id, call.callee_name)
-                    if iface_proc is None:
+                        ent_p = proc_plans_by_eid.get(entry_eid)
+                        if ent_p is not None:
+                            proc_candidates.append((call.guard, ent_p))
+                if not proc_candidates and not iface_candidates:
+                    fb_ip = builder.find_interface_proc(call.scope_id, call.callee_name)
+                    if fb_ip is not None:
+                        iface_candidates.append((call.guard, fb_ip))
+                    else:
                         cand_arms_c = decls_by_key.get((call.scope_id, call.callee_name), ())
                         if not cand_arms_c:
                             res_ca_c = builder.resolve_name_in_scope(call.scope_id, call.callee_name, call.guard)
@@ -411,18 +435,24 @@ def _plan_calls(state: OperationPlanState) -> None:
                                     break
                         for ca in cand_arms_c:
                             if ca.is_procedure and ca.procedure_interface:
-                                iface_proc = (
+                                found_ip = (
                                     builder.find_interface_proc(call.scope_id, ca.procedure_interface)
                                     or builder.find_interface_proc(ca.scope_id, ca.procedure_interface)
                                 )
-                                if iface_proc is None:
+                                if found_ip is not None:
+                                    iface_candidates.append((call.guard, found_ip))
+                                else:
                                     t_u = (
                                         builder.resolve_contained_or_external_procedure(call.scope_id, ca.procedure_interface)
                                         or builder.resolve_contained_or_external_procedure(ca.scope_id, ca.procedure_interface)
                                     )
                                     if t_u is not None:
-                                        procedure = builder.procedure_plan_for_scope(t_u.unit_scope)
+                                        t_p = builder.procedure_plan_for_scope(t_u.unit_scope)
+                                        if t_p is not None:
+                                            proc_candidates.append((call.guard, t_p))
                                 break
+                procedure = proc_candidates[0][1] if proc_candidates else None
+                iface_proc = iface_candidates[0][1] if iface_candidates else None
         labels = alternate_labels(call.node_id)
         _INTRINSIC_SUBROUTINES = frozenset({
             "move_alloc",
@@ -605,48 +635,61 @@ def _plan_calls(state: OperationPlanState) -> None:
         bindings: list[ActualBinding] = []
         for position, actual_opt in enumerate(ordered):
             formal_cases = (formal_groups[position].cases if (procedure and position < len(formal_groups)) else ())
-            iface_dname = (
-                iface_proc.param_names[position]
-                if iface_proc is not None and position < len(iface_proc.param_names)
-                else ""
+            init_iface_opt = any(
+                "OPTIONAL" in ip_o.param_attrs.get(ip_o.param_names[position], ())
+                for _ig_o, ip_o in (iface_candidates or ((call.guard, iface_proc),) if (iface_candidates or iface_proc is not None) else ())
+                if ip_o is not None and position < len(ip_o.param_names)
             )
-            iface_attrs = iface_proc.param_attrs.get(iface_dname, ()) if iface_dname and iface_proc is not None else ()
-            iface_raw_t = iface_proc.param_types.get(iface_dname, "").strip() if iface_dname and iface_proc is not None else ""
-            iface_dims = iface_proc.param_dims.get(iface_dname, ()) if iface_dname and iface_proc is not None else ()
-            iface_is_assumed_rank = any(d.strip() == ".." for d in iface_dims)
-            iface_is_assumed_shape = bool(iface_dims) and all(d.strip().endswith(":") for d in iface_dims)
-            iface_is_opt = "OPTIONAL" in iface_attrs
-            iface_is_desc = (
-                "POINTER" in iface_attrs
-                or "ALLOCATABLE" in iface_attrs
-                or iface_raw_t.upper().startswith("CLASS(")
-                or iface_is_assumed_shape
-                or iface_is_assumed_rank
-            )
-            iface_is_val = (
-                iface_proc is not None
-                and iface_dname != ""
-                and (
-                    "VALUE" in iface_attrs
-                    or any(p[0] == iface_dname and p[2] for p in iface_proc.bind_c_params)
-                )
-            )
-            if actual_opt is None and not formal_cases and not iface_is_opt:
+            if actual_opt is None and not formal_cases and not init_iface_opt:
                 dc.error("E_CONFLICT", f"missing argument for '{call.callee_name}'")
                 continue
             argument_cases: list[GuardedCase[ArgumentPlan]] = []
             nodes: list[NodeID | None] = list(source_actual_nodes(actual_opt)) if actual_opt is not None else [None]
-            alternatives: list[tuple[GuardID, FormalSlot | None]] = (
+            alternatives: list[tuple[GuardID, FormalSlot | None, CollectedInterfaceProcedure | None]] = (
                 [
-                    (arena.and_(pg, case.guard), case.value)
-                    for pg, pc in proc_candidates
-                    if position < len(pc.formal_slots)
-                    for case in pc.formal_slots[position].cases
+                    *[
+                        (arena.and_(pg, case.guard), case.value, None)
+                        for pg, pc in proc_candidates
+                        if position < len(pc.formal_slots)
+                        for case in pc.formal_slots[position].cases
+                    ],
+                    *((ig, None, ip) for ig, ip in iface_candidates),
                 ]
-                if len(proc_candidates) > 1
-                else [(case.guard, case.value) for case in formal_cases]
-                if (procedure and formal_cases) else [(call.guard, None)])
-            for formal_guard, formal in alternatives:
+                if (len(proc_candidates) > 1 or (proc_candidates and iface_candidates))
+                else [(case.guard, case.value, None) for case in formal_cases]
+                if (procedure and formal_cases)
+                else [(ig, None, ip) for ig, ip in iface_candidates]
+                if iface_candidates
+                else [(call.guard, None, iface_proc)]
+            )
+            for formal_guard, formal, alt_iface in alternatives:
+                cur_iface = alt_iface if formal is None else iface_proc
+                iface_dname = (
+                    cur_iface.param_names[position]
+                    if cur_iface is not None and position < len(cur_iface.param_names)
+                    else ""
+                )
+                iface_attrs = cur_iface.param_attrs.get(iface_dname, ()) if iface_dname and cur_iface is not None else ()
+                iface_raw_t = cur_iface.param_types.get(iface_dname, "").strip() if iface_dname and cur_iface is not None else ""
+                iface_dims = cur_iface.param_dims.get(iface_dname, ()) if iface_dname and cur_iface is not None else ()
+                iface_is_assumed_rank = any(d.strip() == ".." for d in iface_dims)
+                iface_is_assumed_shape = bool(iface_dims) and all(d.strip().endswith(":") for d in iface_dims)
+                iface_is_opt = "OPTIONAL" in iface_attrs
+                iface_is_desc = (
+                    "POINTER" in iface_attrs
+                    or "ALLOCATABLE" in iface_attrs
+                    or iface_raw_t.upper().startswith("CLASS(")
+                    or iface_is_assumed_shape
+                    or iface_is_assumed_rank
+                )
+                iface_is_val = (
+                    cur_iface is not None
+                    and iface_dname != ""
+                    and (
+                        "VALUE" in iface_attrs
+                        or any(p[0] == iface_dname and p[2] for p in cur_iface.bind_c_params)
+                    )
+                )
                 for actual_node in nodes:
                     active = arena.and_(call.guard, formal_guard,
                                         builder.node_guard(actual_node) if actual_node else call.guard)
@@ -745,14 +788,14 @@ def _plan_calls(state: OperationPlanState) -> None:
                         elif sf_target is not None:
                             dummy_type_cases = [(case.guard, case.value)
                                                 for case in sf_target.dummy_types[position].cases]
-                        elif iface_proc is not None and iface_dname and iface_proc.param_types.get(iface_dname):
+                        elif cur_iface is not None and iface_dname and cur_iface.param_types.get(iface_dname):
                             iface_dt = interface_type_str_to_expr(
-                                iface_proc.param_types[iface_dname],
-                                iface_proc.param_lengths.get(iface_dname, 0),
+                                cur_iface.param_types[iface_dname],
+                                cur_iface.param_lengths.get(iface_dname, 0),
                                 builder=builder,
-                                scope_id=iface_proc.scope_id,
+                                scope_id=cur_iface.scope_id,
                                 guard=ent_active,
-                                iface_uses=iface_proc.uses,
+                                iface_uses=cur_iface.uses,
                             )
                             dummy_type_cases = [(ent_active, iface_dt)] if iface_dt is not None else actual_type_cases
                         else:
@@ -1013,8 +1056,8 @@ def _plan_calls(state: OperationPlanState) -> None:
                                                 ),
                                                 hidden_char_len_needed=(
                                                     False
-                                                    if (procedure is not None and procedure.linkage is LinkageKind.BIND_C)
-                                                    or (iface_proc is not None and (iface_proc.is_bind_c or iface_proc.bind_c_name or iface_proc.bind_c_params))
+                                                    if (procedure is not None and formal is not None and procedure.linkage is LinkageKind.BIND_C)
+                                                    or (cur_iface is not None and (cur_iface.is_bind_c or cur_iface.bind_c_name or cur_iface.bind_c_params))
                                                     else (char_dummy if formal else (char_actual and not is_hollerith_actual))
                                                 ),
                                                 needs_char_pad_temp=needs_pad,
@@ -1073,19 +1116,231 @@ def _plan_calls(state: OperationPlanState) -> None:
 
         indirect_callee_eid = _find_indirect_callee_entity()
         iface_rlen, iface_rlen_expr = _resolve_iface_result_char_len(iface_proc, builder, call.guard)
-        dependencies: tuple[PlanID, ...]
+
+        def _build_external_variant_cases(
+            ip_opt: CollectedInterfaceProcedure | None,
+            ext_guard: GuardID,
+        ) -> list[GuardedCase[CallVariant]]:
+            ip_rlen, ip_rlen_expr = _resolve_iface_result_char_len(ip_opt, builder, ext_guard)
+            ip_pnames = ip_opt.param_names if ip_opt is not None else ()
+            ip_rdims = ip_opt.result_dims if ip_opt is not None else ()
+            if indirect_callee_eid is not None:
+                ext_target: ExternalContract = ExternalContract(
+                    LinkageKind.INTERNAL,
+                    resolved_callee,
+                    indirect_callee_eid,
+                    iface_param_names=ip_pnames,
+                    iface_result_dims=ip_rdims,
+                    iface_result_char_len=ip_rlen_expr,
+                )
+            else:
+                is_ip_bind_c = bool(
+                    ip_opt is not None
+                    and (ip_opt.is_bind_c or ip_opt.bind_c_name or ip_opt.bind_c_params)
+                )
+                c_linkage = LinkageKind.BIND_C if is_ip_bind_c else LinkageKind.FORTRAN_ABI
+                c_abi_name = (
+                    ip_opt.bind_c_name
+                    if ip_opt is not None and ip_opt.bind_c_name
+                    else resolved_callee if is_ip_bind_c
+                    else abi.mangle(resolved_callee)
+                )
+                ext_target = ExternalContract(
+                    c_linkage,
+                    c_abi_name,
+                    NoKnownProcedure(),
+                    iface_param_names=ip_pnames,
+                    iface_result_dims=ip_rdims,
+                    iface_result_char_len=ip_rlen_expr,
+                )
+            ext_result: ProcedureResult = NoResult()
+            if not call.is_subroutine_call:
+                has_ip_arr = bool(ip_opt is not None and ip_opt.result_dims)
+                has_ip_alloc = bool(ip_opt is not None and "ALLOCATABLE" in ip_opt.result_attrs)
+                has_ip_ptr = bool(ip_opt is not None and "POINTER" in ip_opt.result_attrs)
+                caller_arms_e = decls_by_key.get((call.scope_id, call.callee_name), ())
+                ip_ret_t = (
+                    interface_type_str_to_expr(
+                        ip_opt.return_type,
+                        char_len=ip_rlen,
+                        builder=builder,
+                        scope_id=ip_opt.scope_id,
+                        guard=ext_guard,
+                        iface_uses=ip_opt.uses,
+                    )
+                    if ip_opt is not None and ip_opt.return_type
+                    else None
+                )
+                if ip_ret_t is not None:
+                    assert ip_opt is not None
+                    ret_eid_e = caller_arms_e[0].entity_id if caller_arms_e else EntityID(
+                        EntityKind.PROCEDURE, call.scope_id, call.node_id, 0
+                    )
+                    ret_gv_e = make_guarded_value(
+                        arena,
+                        ext_guard,
+                        (GuardedCase(ext_guard, ip_ret_t, (source.origin,)),),
+                        kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                        input_ids=(call_id,),
+                    )
+                    rkind_e = (
+                        ResultKind.VALUE
+                        if (has_ip_alloc or has_ip_ptr)
+                        else ResultKind.ARRAY_BUFFER
+                        if has_ip_arr
+                        else ResultKind.CHARACTER_BUFFER
+                        if isinstance(ip_ret_t, IntrinsicTypeExpr)
+                        and ip_ret_t.category is IntrinsicCategory.CHARACTER
+                        else ResultKind.VALUE
+                    )
+                    res_attrs_e = {a.upper() for a in ip_opt.result_attrs}
+                    ext_result = ResultProtocol(
+                        rkind_e,
+                        ret_eid_e,
+                        ret_gv_e,
+                        (),
+                        is_allocatable="ALLOCATABLE" in res_attrs_e,
+                        is_pointer="POINTER" in res_attrs_e,
+                    )
+                elif caller_arms_e and builder.bound_declarations(caller_arms_e[0].entity_id):
+                    decl_e = builder.bound_declarations(caller_arms_e[0].entity_id)[0]
+                    c_res_alloc_e = has_ip_alloc or any(
+                        rc.value.allocatable and (rc.value.result or rc.value.entity_kind is not EntityKind.PROCEDURE)
+                        for rc in decl_e.role.cases
+                    )
+                    c_res_ptr_e = has_ip_ptr or any(
+                        rc.value.pointer and (rc.value.result or rc.value.entity_kind is not EntityKind.PROCEDURE)
+                        for rc in decl_e.role.cases
+                    )
+                    rkind_e = (
+                        ResultKind.VALUE
+                        if (c_res_alloc_e or c_res_ptr_e)
+                        else ResultKind.ARRAY_BUFFER
+                        if has_ip_arr
+                        else ResultKind.CHARACTER_BUFFER
+                        if any(
+                            isinstance(c.value, IntrinsicTypeExpr) and c.value.category is IntrinsicCategory.CHARACTER
+                            for c in decl_e.type.cases
+                        )
+                        else ResultKind.VALUE
+                    )
+                    ext_result = ResultProtocol(
+                        rkind_e,
+                        decl_e.entity,
+                        decl_e.type,
+                        (),
+                        is_allocatable=c_res_alloc_e,
+                        is_pointer=c_res_ptr_e,
+                    )
+            ext_res_alts: list[tuple[GuardID, ProcedureResult]] = [(ext_guard, ext_result)]
+            if isinstance(ext_result, ResultProtocol):
+                ext_res_alts = []
+                for tc_e in ext_result.type.cases:
+                    g_e = arena.and_(ext_guard, tc_e.guard)
+                    if arena.satisfiable(g_e) is Proof.NO:
+                        continue
+                    rk_e = (
+                        ResultKind.ARRAY_BUFFER
+                        if ext_result.kind is ResultKind.ARRAY_BUFFER
+                        else ResultKind.CHARACTER_BUFFER
+                        if isinstance(tc_e.value, IntrinsicTypeExpr)
+                        and tc_e.value.category is IntrinsicCategory.CHARACTER
+                        else ResultKind.VALUE
+                    )
+                    sel_e = replace(ext_result, kind=rk_e)
+                    for idx_e, (pg_e, pr_e) in enumerate(ext_res_alts):
+                        if pr_e == sel_e:
+                            ext_res_alts[idx_e] = (arena.or_(pg_e, g_e), pr_e)
+                            break
+                    else:
+                        ext_res_alts.append((g_e, sel_e))
+            cont_e = AlternateReturnContinuation(labels) if labels else NormalContinuation()
+            return [
+                GuardedCase(
+                    g_alt,
+                    CallVariant(
+                        ext_target, tuple(bindings), (), NoPassedObject(), res_alt,
+                        DispatchKind.DIRECT, (), cont_e, is_elemental_call=False,
+                    ),
+                    (source.origin,),
+                )
+                for g_alt, res_alt in ext_res_alts
+            ]
+
+        is_elem_call = bool(
+            procedure is not None
+            and procedure.is_elemental
+            and any(
+                c.value.actual_rank > 0
+                for g in slot_values
+                for c in g.cases
+            )
+        )
+        variant_cases: tuple[GuardedCase[CallVariant], ...]
         if sf_target:
-            target: BoundProcedureTarget | ExternalContract | StatementFunctionTarget = StatementFunctionTarget(
-                sf_target.entity, sf_target.plan_id)
-            result: ProcedureResult = ResultProtocol(ResultKind.VALUE, sf_target.entity, sf_target.return_type, ())
-            dependencies = (sf_target.plan_id,)
+            sf_target_obj = StatementFunctionTarget(sf_target.entity, sf_target.plan_id)
+            sf_result = ResultProtocol(ResultKind.VALUE, sf_target.entity, sf_target.return_type, ())
+            variant_cases = (
+                GuardedCase(
+                    call.guard,
+                    CallVariant(
+                        sf_target_obj, tuple(bindings), (), NoPassedObject(), sf_result,
+                        DispatchKind.DIRECT, (sf_target.plan_id,),
+                        AlternateReturnContinuation(labels) if labels else NormalContinuation(),
+                        is_elemental_call=False,
+                    ),
+                    (source.origin,),
+                ),
+            )
+        elif len(proc_candidates) > 1 or (proc_candidates and iface_candidates):
+            mixed_cases: list[GuardedCase[CallVariant]] = []
+            for pg, pc in proc_candidates:
+                if indirect_callee_eid is not None:
+                    pc_pnames = tuple(
+                        builder.entity_name(next(iter(g.cases)).value.dummy_entity)
+                        for g in pc.formal_slots
+                    )
+                    pc_target: BoundProcedureTarget | ExternalContract = ExternalContract(
+                        LinkageKind.INTERNAL,
+                        resolved_callee,
+                        indirect_callee_eid,
+                        iface_param_names=pc_pnames,
+                        iface_result_dims=iface_proc.result_dims if iface_proc else (),
+                        iface_result_char_len=iface_rlen_expr,
+                    )
+                else:
+                    pc_target = BoundProcedureTarget(pc.procedure, pc.plan_id)
+                for rc in pc.result.cases:
+                    vg = arena.and_(call.guard, pg, rc.guard)
+                    if arena.satisfiable(vg) is Proof.NO:
+                        continue
+                    mixed_cases.append(
+                        GuardedCase(
+                            vg,
+                            CallVariant(
+                                pc_target,
+                                tuple(bindings),
+                                (),
+                                NoPassedObject(),
+                                rc.value,
+                                DispatchKind.DIRECT,
+                                (pc.plan_id,),
+                                AlternateReturnContinuation(labels) if labels else NormalContinuation(),
+                                is_elemental_call=is_elem_call,
+                            ),
+                            (source.origin,),
+                        )
+                    )
+            for ig, ip in iface_candidates:
+                mixed_cases.extend(_build_external_variant_cases(ip, ig))
+            variant_cases = tuple(mixed_cases)
         elif procedure:
             if indirect_callee_eid is not None:
                 proc_pnames = tuple(
                     builder.entity_name(next(iter(g.cases)).value.dummy_entity)
                     for g in procedure.formal_slots
                 )
-                target = ExternalContract(
+                target: BoundProcedureTarget | ExternalContract = ExternalContract(
                     LinkageKind.INTERNAL,
                     resolved_callee,
                     indirect_callee_eid,
@@ -1098,132 +1353,7 @@ def _plan_calls(state: OperationPlanState) -> None:
             if not procedure.result.cases:
                 dc.error("E_UNBOUND", f"procedure '{call.callee_name}' has no covered result protocol")
                 continue
-            result = next(iter(procedure.result.cases)).value
-            if (isinstance(result, ResultProtocol) and result.kind is ResultKind.CHARACTER_BUFFER
-                    and any(isinstance(case.value, IntrinsicTypeExpr)
-                            and isinstance(case.value.character_length, AssumedCharacterLength)
-                            for case in result.type.cases)):
-                caller_arms = decls_by_key.get((call.scope_id, call.callee_name), ())
-                caller_decls = builder.bound_declarations(caller_arms[0].entity_id) if caller_arms else ()
-                if caller_decls:
-                    result = replace(result, type=caller_decls[0].type)
-            dependencies = (procedure.plan_id,)
-        else:
-            dummy_target_eid = indirect_callee_eid
-            iface_pnames = iface_proc.param_names if iface_proc else ()
-            iface_rdims = iface_proc.result_dims if iface_proc else ()
-            if dummy_target_eid is not None:
-                target = ExternalContract(
-                    LinkageKind.INTERNAL,
-                    resolved_callee,
-                    dummy_target_eid,
-                    iface_param_names=iface_pnames,
-                    iface_result_dims=iface_rdims,
-                    iface_result_char_len=iface_rlen_expr,
-                )
-            else:
-                is_iface_bind_c = bool(
-                    iface_proc is not None
-                    and (iface_proc.is_bind_c or iface_proc.bind_c_name or iface_proc.bind_c_params)
-                )
-                contract_linkage = LinkageKind.BIND_C if is_iface_bind_c else LinkageKind.FORTRAN_ABI
-                contract_abi_name = (
-                    iface_proc.bind_c_name
-                    if iface_proc is not None and iface_proc.bind_c_name
-                    else resolved_callee if is_iface_bind_c
-                    else abi.mangle(resolved_callee)
-                )
-                target = ExternalContract(
-                    contract_linkage,
-                    contract_abi_name,
-                    NoKnownProcedure(),
-                    iface_param_names=iface_pnames,
-                    iface_result_dims=iface_rdims,
-                    iface_result_char_len=iface_rlen_expr,
-                )
-            result = NoResult()
-            if not call.is_subroutine_call:
-                has_iface_array_res = bool(iface_proc is not None and iface_proc.result_dims)
-                has_iface_alloc = bool(iface_proc is not None and "ALLOCATABLE" in iface_proc.result_attrs)
-                has_iface_ptr = bool(iface_proc is not None and "POINTER" in iface_proc.result_attrs)
-                caller_arms = decls_by_key.get((call.scope_id, call.callee_name), ())
-                iface_ret_t = (
-                    interface_type_str_to_expr(
-                        iface_proc.return_type,
-                        char_len=iface_rlen,
-                        builder=builder,
-                        scope_id=iface_proc.scope_id,
-                        guard=call.guard,
-                        iface_uses=iface_proc.uses,
-                    )
-                    if iface_proc is not None and iface_proc.return_type
-                    else None
-                )
-                if iface_ret_t is not None:
-                    assert iface_proc is not None
-                    ret_eid = caller_arms[0].entity_id if caller_arms else EntityID(
-                        EntityKind.PROCEDURE, call.scope_id, call.node_id, 0
-                    )
-                    ret_gv = make_guarded_value(
-                        arena,
-                        call.guard,
-                        (GuardedCase(call.guard, iface_ret_t, (source.origin,)),),
-                        kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                        input_ids=(call_id,),
-                    )
-                    result_kind = (
-                        ResultKind.VALUE
-                        if (has_iface_alloc or has_iface_ptr)
-                        else ResultKind.ARRAY_BUFFER
-                        if has_iface_array_res
-                        else ResultKind.CHARACTER_BUFFER
-                        if isinstance(iface_ret_t, IntrinsicTypeExpr)
-                        and iface_ret_t.category is IntrinsicCategory.CHARACTER
-                        else ResultKind.VALUE
-                    )
-                    res_attrs_up = {a.upper() for a in iface_proc.result_attrs}
-                    result = ResultProtocol(
-                        result_kind,
-                        ret_eid,
-                        ret_gv,
-                        (),
-                        is_allocatable="ALLOCATABLE" in res_attrs_up,
-                        is_pointer="POINTER" in res_attrs_up,
-                    )
-                elif caller_arms and builder.bound_declarations(caller_arms[0].entity_id):
-                    decl = builder.bound_declarations(caller_arms[0].entity_id)[0]
-                    c_res_alloc = has_iface_alloc or any(
-                        rc.value.allocatable and (rc.value.result or rc.value.entity_kind is not EntityKind.PROCEDURE)
-                        for rc in decl.role.cases
-                    )
-                    c_res_ptr = has_iface_ptr or any(
-                        rc.value.pointer and (rc.value.result or rc.value.entity_kind is not EntityKind.PROCEDURE)
-                        for rc in decl.role.cases
-                    )
-                    result_kind = (
-                        ResultKind.VALUE
-                        if (c_res_alloc or c_res_ptr)
-                        else ResultKind.ARRAY_BUFFER
-                        if has_iface_array_res
-                        else ResultKind.CHARACTER_BUFFER
-                        if any(
-                            isinstance(c.value, IntrinsicTypeExpr) and c.value.category is IntrinsicCategory.CHARACTER
-                            for c in decl.type.cases
-                        )
-                        else ResultKind.VALUE
-                    )
-                    result = ResultProtocol(
-                        result_kind,
-                        decl.entity,
-                        decl.type,
-                        (),
-                        is_allocatable=c_res_alloc,
-                        is_pointer=c_res_ptr,
-                    )
-            dependencies = ()
-        result_alternatives: list[tuple[GuardID, ProcedureResult]] = [(call.guard, result)]
-        if procedure is not None:
-            result_alternatives = []
+            result_alternatives: list[tuple[GuardID, ProcedureResult]] = []
             for case in procedure.result.cases:
                 guard = arena.and_(call.guard, case.guard)
                 if arena.satisfiable(guard) is Proof.NO:
@@ -1243,63 +1373,26 @@ def _plan_calls(state: OperationPlanState) -> None:
                         break
                 else:
                     result_alternatives.append((guard, selected))
-        elif isinstance(target, ExternalContract) and isinstance(result, ResultProtocol):
-            result_alternatives = []
-            for type_case in result.type.cases:
-                guard = arena.and_(call.guard, type_case.guard)
-                if arena.satisfiable(guard) is Proof.NO:
-                    continue
-                result_kind = (
-                    ResultKind.ARRAY_BUFFER
-                    if result.kind is ResultKind.ARRAY_BUFFER
-                    else ResultKind.CHARACTER_BUFFER
-                    if isinstance(type_case.value, IntrinsicTypeExpr)
-                    and type_case.value.category is IntrinsicCategory.CHARACTER
-                    else ResultKind.VALUE
-                )
-                selected = replace(result, kind=result_kind)
-                for index, (previous_guard, previous_result) in enumerate(result_alternatives):
-                    if previous_result == selected:
-                        result_alternatives[index] = (arena.or_(previous_guard, guard), previous_result)
-                        break
-                else:
-                    result_alternatives.append((guard, selected))
-        is_elem_call = bool(
-            procedure is not None
-            and procedure.is_elemental
-            and any(
-                c.value.actual_rank > 0
-                for g in slot_values
-                for c in g.cases
-            )
-        )
-        if len(proc_candidates) > 1:
             variant_cases = tuple(
                 GuardedCase(
-                    arena.and_(call.guard, pg, rc.guard),
+                    guard,
                     CallVariant(
-                        BoundProcedureTarget(pc.procedure, pc.plan_id),
-                        tuple(bindings),
-                        (),
-                        NoPassedObject(),
-                        rc.value,
-                        DispatchKind.DIRECT,
-                        (pc.plan_id,),
+                        target, tuple(bindings), (), NoPassedObject(), selected,
+                        DispatchKind.DIRECT, (procedure.plan_id,),
                         AlternateReturnContinuation(labels) if labels else NormalContinuation(),
                         is_elemental_call=is_elem_call,
                     ),
                     (source.origin,),
                 )
-                for pg, pc in proc_candidates
-                for rc in pc.result.cases
-                if arena.satisfiable(arena.and_(call.guard, pg, rc.guard)) is not Proof.NO
+                for guard, selected in result_alternatives
             )
+        elif iface_candidates:
+            ext_cases_all: list[GuardedCase[CallVariant]] = []
+            for ig, ip in iface_candidates:
+                ext_cases_all.extend(_build_external_variant_cases(ip, ig))
+            variant_cases = tuple(ext_cases_all)
         else:
-            variant_cases = tuple(GuardedCase(guard, CallVariant(
-                target, tuple(bindings), (), NoPassedObject(), selected, DispatchKind.DIRECT, dependencies,
-                AlternateReturnContinuation(labels) if labels else NormalContinuation(),
-                is_elemental_call=is_elem_call), (source.origin,))
-                for guard, selected in result_alternatives)
+            variant_cases = tuple(_build_external_variant_cases(iface_proc, call.guard))
         call_plan = CallPlan(call_id, call.guard, make_guarded_value(
             arena, call.guard, variant_cases,
             kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(call_id,)), tuple(slot_values))

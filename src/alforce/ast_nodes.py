@@ -1419,6 +1419,7 @@ class StructureDeclaration(ASTNode):
 class InterfaceBlock(ASTNode):
     """Fortran INTERFACE block: INTERFACE [name] ... END INTERFACE"""
     name: str = ""
+    is_abstract: bool = False
     procedures: list = field(default_factory=list)  # list of specific procedure names
     # The subset named by a ``module procedure`` statement: module procedures
     # of the module declaring the block (F2018 R1507).  A specific named by

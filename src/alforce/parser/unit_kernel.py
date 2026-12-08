@@ -4880,6 +4880,7 @@ def _build_interface_node(frame: InterfaceFrame) -> SyntaxNode:
 
     fields: list[SyntaxField] = [
         SyntaxField("name", SyntaxScalar(frame.name)),
+        SyntaxField("is_abstract", SyntaxScalar(frame.is_abstract)),
         SyntaxField("procedures", SyntaxSequence(tuple(SyntaxScalar(p) for p in frame.procedures))),
         SyntaxField("module_procedures", SyntaxSequence(tuple(SyntaxScalar(p) for p in frame.module_procedures))),
         SyntaxField("proc_bodies", SyntaxSequence(frame.proc_bodies)),

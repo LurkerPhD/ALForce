@@ -1350,6 +1350,7 @@ class CollectedInterfaceRecord:
     entries: tuple[CollectedInterfaceProcedure, ...]
     guard: GuardID
     origin: OriginID
+    is_abstract: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1734,6 +1735,15 @@ def interface_type_str_to_expr(
                                     ):
                                         kind_val = pc.value
                                         break
+                            if kind_val is None:
+                                im_spec = builder.intrinsic_module_entity(rc.entity_id)
+                                if (
+                                    im_spec is not None
+                                    and (im_spec.is_width_only or im_spec.kind_category == "kind_param")
+                                    and isinstance(im_spec.const_value, int)
+                                    and not isinstance(im_spec.const_value, bool)
+                                ):
+                                    kind_val = im_spec.const_value
                             if kind_val is not None:
                                 break
                         if kind_val is not None:
@@ -1761,6 +1771,15 @@ def interface_type_str_to_expr(
                                 ):
                                     kind_val = pc.value
                                     break
+                        if kind_val is None:
+                            im_spec = builder.intrinsic_module_entity(rc.entity_id)
+                            if (
+                                im_spec is not None
+                                and (im_spec.is_width_only or im_spec.kind_category == "kind_param")
+                                and isinstance(im_spec.const_value, int)
+                                and not isinstance(im_spec.const_value, bool)
+                            ):
+                                kind_val = im_spec.const_value
                         if kind_val is not None:
                             break
     cat_map = {
@@ -2893,7 +2912,13 @@ class SemanticBuilder:
     def resolve_procedure_unit(self, caller_scope: ScopeID, name: str) -> CollectedUnitRecord | None:
         """Resolve a compilation-local external procedure by file, then nearest source tree."""
         self._require_open_read()
+        walk_scope: ScopeID | None = caller_scope
         caller = self._units_by_scope.get(caller_scope)
+        while caller is None and walk_scope is not None:
+            walk_scope = self.parent_scope_of(walk_scope)
+            if walk_scope is None:
+                break
+            caller = self._units_by_scope.get(walk_scope)
         if caller is None:
             return None
         candidates = self._ext_proc_units_by_name.get(name.lower())
@@ -3094,6 +3119,56 @@ class SemanticBuilder:
                             return ent
             walk = self.parent_scope_of(walk)
         return None
+
+    def find_interface_procs_with_guards(
+        self,
+        scope_id: ScopeID,
+        proc_name: str,
+        guard: GuardID,
+        *,
+        include_module_procedures: bool = False,
+    ) -> tuple[tuple[GuardID, CollectedInterfaceProcedure], ...]:
+        """Return guarded interface procedures matching *proc_name* visible in *scope_id*."""
+        self._require_open_read()
+        arena = self._arena
+        low = proc_name.strip().lower()
+        out: list[tuple[GuardID, CollectedInterfaceProcedure]] = []
+        g_rem = guard
+        walk: ScopeID | None = scope_id
+        visited: set[ScopeID] = set()
+        while walk is not None and walk not in visited and arena.satisfiable(g_rem) is not Proof.NO:
+            visited.add(walk)
+            g_local_cov = arena.false()
+            for rec in self._interfaces.get(walk, ()):
+                for ent in rec.entries:
+                    if ent.proc_name == low and (include_module_procedures or not ent.is_module_procedure):
+                        g_hit = arena.and_(g_rem, ent.guard)
+                        if arena.satisfiable(g_hit) is not Proof.NO:
+                            out.append((g_hit, ent))
+                            g_local_cov = arena.or_(g_local_cov, ent.guard)
+            for rec, g_use in self._generic_use_map.get(walk, {}).get("*", ()):
+                for ent in rec.entries:
+                    if ent.proc_name == low and (include_module_procedures or not ent.is_module_procedure):
+                        g_hit = arena.and_(g_rem, g_use, ent.guard)
+                        if arena.satisfiable(g_hit) is not Proof.NO:
+                            out.append((g_hit, ent))
+                            g_local_cov = arena.or_(g_local_cov, arena.and_(g_use, ent.guard))
+            for gname, recs in self._generic_use_map.get(walk, {}).items():
+                if gname == "*":
+                    continue
+                for rec, g_use in recs:
+                    for ent in rec.entries:
+                        if ent.proc_name == low and (include_module_procedures or not ent.is_module_procedure):
+                            g_hit = arena.and_(g_rem, g_use, ent.guard)
+                            if arena.satisfiable(g_hit) is not Proof.NO:
+                                out.append((g_hit, ent))
+                                g_local_cov = arena.or_(g_local_cov, arena.and_(g_use, ent.guard))
+            g_rem = arena.and_(g_rem, arena.not_(g_local_cov))
+            parent = self.parent_scope_of(walk)
+            if parent is not None:
+                g_rem = arena.and_(g_rem, self._import_allowed_guard(walk, low))
+            walk = parent
+        return tuple(out)
 
     def register_generic_use(
         self, scope_id: ScopeID, generic_name: str, record: CollectedInterfaceRecord, guard: GuardID
@@ -3710,9 +3785,26 @@ class SemanticBuilder:
             guard if existing is None else self._arena.or_(existing, guard)
         )
 
-    def implicit_none_guard(self, scope_id: ScopeID) -> GuardID:
+    def implicit_none_guard(self, scope_id: ScopeID, name: str | None = None) -> GuardID:
+        """Return guard under which IMPLICIT NONE applies in *scope_id* (inheriting host per F2018 8.7)."""
         self._require_open_read()
-        return self._implicit_none.get(scope_id, self._arena.false())
+        arena = self._arena
+        local_none = self._implicit_none.get(scope_id, arena.false())
+        if scope_id.kind is ScopeKind.INTERFACE:
+            return local_none
+        parent = self.parent_scope_of(scope_id)
+        if parent is None or parent.kind is ScopeKind.INTERFACE:
+            return local_none
+        parent_none = self.implicit_none_guard(parent, name)
+        if parent_none == arena.false():
+            return local_none
+        if name:
+            ch = name[:1].lower()
+            rule_guards = [r.guard for r in self._implicit_rules.get(scope_id, ()) if r.letter == ch]
+            if rule_guards:
+                rule_cov = arena.or_(*rule_guards)
+                return arena.or_(local_none, arena.and_(parent_none, arena.not_(rule_cov)))
+        return arena.or_(local_none, parent_none)
 
     def is_implicit_none(self, scope_id: ScopeID, guard: GuardID) -> bool:
         self._require_open_read()

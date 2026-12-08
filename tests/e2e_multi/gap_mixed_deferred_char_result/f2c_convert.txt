@@ -1,0 +1,7 @@
+# gap_mixed_deferred_char_result — convert list
+# Mirrors the bspline-fortran EDD incremental build: the pipeline converts
+# both consumer.f90 and native_mod.f90 together (producing headers and C++
+# for the tree), while the mixed binary compiles consumer.cpp as C++ and links
+# it against native Fortran native_mod.f90 (consumer-before-producer order).
+consumer.f90
+native_mod.f90

@@ -708,6 +708,7 @@ class CppLambda(CppStatement):
     params: List[CppParam] = field(default_factory=list)
     body: List[CppStatement] = field(default_factory=list)
     return_type: Optional[CppType] = None  # None = void
+    guarded_return_type: Optional['CppParam'] = None
     comment: str = ""
     capture: str = "&"
     #: Whether this internal procedure belongs to a call CYCLE — it reaches

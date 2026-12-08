@@ -425,16 +425,34 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                     _ext_rv, _lb_rv = _array_dimensions(
                         program, res_shape, int_width, real_width, local_vars=None
                     )
-                    _arr_el_v = emit_type(type_expr_to_cpp(active_types[0].value, int_width, real_width, program=program))
-                    _arr_t_str = _atn_rv(_arr_el_v, len(res_shape.dimensions))
                     _ctor_arg = _ext_rv[0] if len(_ext_rv) == 1 else _array_arg(_ext_rv)
-                    result_bindings.append(
-                        CppVarDecl(
-                            name=result_name,
-                            type=return_type,
-                            init_expr=CppFunctionCall(name=_arr_t_str, args=[_ctor_arg]),
+                    arr_type_cases = [
+                        (
+                            case.guard,
+                            CppNamedType(
+                                name=_atn_rv(
+                                    emit_type(type_expr_to_cpp(case.value, int_width, real_width, program=program)),
+                                    len(res_shape.dimensions),
+                                )
+                            ),
                         )
-                    )
+                        for case in active_types
+                    ]
+                    if any(typ != return_type for _, typ in arr_type_cases):
+                        guarded_return_type = guarded_parameter(program, arena, domain, [
+                            (guard, CppParam(type=typ, is_void_ptr=False)) for guard, typ in arr_type_cases])
+                        result_bindings.extend(guarded_statements(program, arena, domain, [
+                            (guard, [CppVarDecl(name=result_name, type=typ,
+                                                init_expr=CppFunctionCall(name=typ.name, args=[_ctor_arg]))])
+                            for guard, typ in arr_type_cases]))
+                    else:
+                        result_bindings.append(
+                            CppVarDecl(
+                                name=result_name,
+                                type=return_type,
+                                init_expr=CppFunctionCall(name=arr_type_cases[0][1].name, args=[_ctor_arg]),
+                            )
+                        )
                     for _i_lb, _lb_e in enumerate(_lb_rv):
                         if not (isinstance(_lb_e, CppStaticCast) and isinstance(_lb_e.inner, CppLiteral) and _lb_e.inner.value == "1"):
                             result_post_slot_stmts.append(
@@ -1749,6 +1767,7 @@ def lower_bound_internal_lambdas(
                 params=fn.params,
                 body=[],
                 return_type=fn.return_type,
+                guarded_return_type=fn.guarded_return_type,
                 capture="&",
                 is_recursive=True,
                 declare_only=True,
@@ -1759,6 +1778,7 @@ def lower_bound_internal_lambdas(
             params=fn.params,
             body=[*fn.early_decls, *fn.body],
             return_type=fn.return_type,
+            guarded_return_type=fn.guarded_return_type,
             capture="&",
             is_recursive=use_std_fn,
             declare_only=False,

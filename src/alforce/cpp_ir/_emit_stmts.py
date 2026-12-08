@@ -798,6 +798,20 @@ def _lambda_params_text(stmt: CppLambda) -> str:
         f"void* {param_void_ptr_name(p)}" if p.is_void_ptr else f"{emit_type(p.type)} {p.name}")
 
 
+def _render_guarded_return_type(param: CppParam) -> str:
+    """Render a preprocessor-guarded return type tree (each directive on its own line)."""
+    if not param.guard_arms:
+        return emit_type(param.type)
+    parts: list[str] = []
+    for arm in param.guard_arms:
+        if arm.param is None:
+            raise ValueError("function return type is missing under a source guard")
+        rendered = _render_guarded_return_type(arm.param)
+        parts.extend((arm.directive, rendered.rstrip("\n")))
+    parts.append(param.guard_end_directive)
+    return "\n".join(parts) + "\n"
+
+
 def _recursive_lambda_type(stmt: CppLambda) -> str:
     """Rendered C++ type of a recursive internal procedure.
 
@@ -805,14 +819,21 @@ def _recursive_lambda_type(stmt: CppLambda) -> str:
     forward declaration and its assignment) so the two cannot disagree.
     """
     from alforce.abi.names import recursive_proc_type_name
-    return recursive_proc_type_name(
-        emit_type(stmt.return_type) if stmt.return_type else "void",
-        _lambda_params_text(stmt))
+    if stmt.guarded_return_type is not None:
+        ret = _render_guarded_return_type(stmt.guarded_return_type)
+        if stmt.guarded_return_type.guard_arms:
+            ret = "\n" + ret
+    else:
+        ret = emit_type(stmt.return_type) if stmt.return_type else "void"
+    return recursive_proc_type_name(ret, _lambda_params_text(stmt))
 
 
 def _emit_lambda(stmt: CppLambda, lines: List[str], indent: int) -> None:
     ret = ""
-    if stmt.return_type:
+    if stmt.guarded_return_type is not None:
+        ret_text = _render_guarded_return_type(stmt.guarded_return_type)
+        ret = f" ->\n{ret_text}" if stmt.guarded_return_type.guard_arms else f" -> {ret_text}"
+    elif stmt.return_type:
         ret = f" -> {emit_type(stmt.return_type)}"
     params = _lambda_params_text(stmt)
     # A procedure that reaches itself cannot be an `auto` lambda: the
@@ -890,19 +911,7 @@ def _render_function_return_type(func: CppFunction) -> str:
     """Render a guarded return type without hiding preprocessor directives."""
     if func.guarded_return_type is None:
         return "void" if is_void_cpp_type(func.return_type) else emit_type(func.return_type)
-
-    def render(param: CppParam) -> str:
-        if not param.guard_arms:
-            return emit_type(param.type)
-        parts: list[str] = []
-        for arm in param.guard_arms:
-            if arm.param is None:
-                raise ValueError("function return type is missing under a source guard")
-            parts.extend((arm.directive, render(arm.param)))
-        parts.append(param.guard_end_directive)
-        return "\n".join(parts) + "\n"
-
-    return render(func.guarded_return_type)
+    return _render_guarded_return_type(func.guarded_return_type)
 
 
 def _emit_function(func: CppFunction, lines: List[str], indent: int) -> None:

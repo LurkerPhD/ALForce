@@ -134,18 +134,24 @@ def _validate_labels(tu: CppTranslationUnit) -> List[Diagnostic]:
     return diags
 
 
+def _validate_param_type(
+    param: CppParam,
+    func_name: str,
+    loc: Optional[SourceLocation],
+    diags: List[Diagnostic],
+) -> None:
+    if param.guard_arms:
+        for arm in param.guard_arms:
+            if arm.param is not None:
+                _validate_param_type(arm.param, func_name, loc, diags)
+    elif param.type is None:
+        diags.append(_diag("V003", f"Function {func_name} param {param.name} has None type", loc))
+
+
 def _validate_types(tu: CppTranslationUnit) -> List[Diagnostic]:
     """Check that all CppTypes are valid (no None type fields)."""
     diags: List[Diagnostic] = []
     _fallback = _tu_loc(tu)
-
-    def validate_parameter(param: CppParam, func_name: str) -> None:
-        if param.guard_arms:
-            for arm in param.guard_arms:
-                if arm.param is not None:
-                    validate_parameter(arm.param, func_name)
-        elif param.type is None:
-            diags.append(_diag("V003", f"Function {func_name} param {param.name} has None type", _fallback))
 
     for block in tu.extern_c_blocks:
         for func in (leaf for root in block.functions for leaf in cpp_function_leaves(root)):
@@ -156,9 +162,9 @@ def _validate_types(tu: CppTranslationUnit) -> List[Diagnostic]:
                                    f"Function {func.name} has None return type",
                                    _fallback))
             for p in func.params:
-                validate_parameter(p, func.name)
+                _validate_param_type(p, func.name, _fallback, diags)
             if func.guarded_return_type is not None:
-                validate_parameter(func.guarded_return_type, func.name)
+                _validate_param_type(func.guarded_return_type, func.name, _fallback, diags)
             diags.extend(_validate_stmt_types(func.body, func.name, _fallback))
     return diags
 
@@ -174,6 +180,13 @@ def _validate_stmt_types(stmts: List[Any], func_name: str = "",
             # likely to fire on a real project — points at the line.
             diags.append(_diag("V004", f"VarDecl {s.name} has None type",
                                _loc_of(s, fallback)))
+        elif isinstance(s, CppLambda):
+            lam_name = s.name or func_name
+            lam_loc = _loc_of(s, fallback)
+            for p in s.params:
+                _validate_param_type(p, lam_name, lam_loc, diags)
+            if s.guarded_return_type is not None:
+                _validate_param_type(s.guarded_return_type, lam_name, lam_loc, diags)
         for child in _stmt_child_bodies(s):
             diags.extend(_validate_stmt_types(child, func_name, fallback))
     return diags

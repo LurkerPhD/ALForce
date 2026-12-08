@@ -854,10 +854,17 @@ def _call_parts(
             if can_abi_call:
                 from alforce.abi.names import abi_call_fn_name
 
+                def _unwrap_abi_call_arg(idx_a: int, a: CppExpression) -> CppExpression:
+                    if idx_a in char_unwrapped:
+                        return char_unwrapped[idx_a]
+                    if isinstance(a, CppF2CArg):
+                        widened = a.widened_inner()
+                        if widened is not None:
+                            return widened
+                    return a
+
                 unwrapped_args = [
-                    char_unwrapped[idx_a]
-                    if idx_a in char_unwrapped
-                    else (a.inner if (isinstance(a, CppF2CArg) and a.inner is not None) else a)
+                    _unwrap_abi_call_arg(idx_a, a)
                     for idx_a, a in enumerate(call_args)
                 ]
                 expr = CppFunctionCall(

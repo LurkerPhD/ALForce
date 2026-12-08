@@ -108,7 +108,7 @@ def lower_bound_user_func_call(
             return cur_arg.name
         ptr_name = f"_f2c_spec_ptr_{idx_slot}"
         if isinstance(cur_arg, CppF2CArg):
-            inner_e = cur_arg.inner
+            inner_e = cur_arg.widened_inner()
             if inner_e is not None and not isinstance(inner_e, CppVariableRef):
                 val_name = f"_f2c_spec_val_{idx_slot}"
                 before.append(

@@ -17,6 +17,7 @@ from alforce.hir.semantic_builder import (
     extract_call_via_step_subscripts_from_tokens,
     interface_type_str_to_expr,
     is_assignment_shaped_data_stmt,
+    make_guarded_value,
     source_field,
     source_scalar_bool,
     source_scalar_int,
@@ -24,23 +25,36 @@ from alforce.hir.semantic_builder import (
     source_single_field,
 )
 from alforce.hir.semantic_plans import (
+    BoundDeclaration,
     BoundExpression,
     ConstructTokenHeader,
+    DimensionPlan,
     Initializer,
+    NoBoundExpression,
+    NoInitializer,
+    NoShape,
+    NoStorage,
     ShapeForm,
     ShapeSpec,
+    ShapeState,
 )
 from alforce.hir.semantic_values import (
+    ConstArrayValue,
+    CoverageEvidenceKind,
     DerivedTypeExpr,
     EntityKind,
     FileID,
     GuardedCase,
     GuardID,
+    IntentMode,
     IntrinsicCategory,
     IntrinsicTypeExpr,
     SpecificationCharacterLength,
     NodeID,
+    PlanFamily,
+    PlanID,
     ReferenceID,
+    Role,
     ScopeID,
     TypeExpr,
     UnlimitedPolymorphicTypeExpr,
@@ -1281,9 +1295,128 @@ def solve_statements_and_finalize(state: SemanticSolveState) -> None:
             builder.add_entity(BoundEntity(entity_id=ent.proc_entity_id, declarations=()))
 
     known_entities = {entity.entity_id for entity in builder.entities()}
+    _im_true_guard = arena.true()
+    _im_role = Role(
+        entity_kind=EntityKind.SYNTHETIC,
+        parameter=True,
+        statement_function=False,
+        dummy=False,
+        result=False,
+        component=False,
+        optional=False,
+        value=False,
+        intent=IntentMode.UNSPECIFIED,
+        allocatable=False,
+        pointer=False,
+        target=False,
+        polymorphic=False,
+        save=False,
+        external=False,
+        intrinsic=True,
+        contiguous=False,
+        volatile=False,
+        asynchronous=False,
+    )
     for spec in builder.intrinsic_module_entities():
         if spec.entity_id not in known_entities:
-            builder.add_entity(BoundEntity(entity_id=spec.entity_id, declarations=()))
+            if spec.kind_category in ("kind_param", "kind_array", "const_value"):
+                im_eid = spec.entity_id
+                im_type_gv = make_guarded_value(
+                    arena,
+                    _im_true_guard,
+                    (GuardedCase(_im_true_guard, spec.fortran_type, ()),),
+                    kind=CoverageEvidenceKind.SCOPE_RESOLUTION,
+                    input_ids=(im_eid,),
+                )
+                im_shape_val: ShapeState = NoShape()
+                if (
+                    spec.kind_category == "kind_array"
+                    and isinstance(spec.const_value, ConstArrayValue)
+                    and spec.const_value.shape
+                ):
+                    ub = int(spec.const_value.shape[0])
+                    im_shape_val = ShapeSpec(
+                        form=make_guarded_value(
+                            arena,
+                            _im_true_guard,
+                            (GuardedCase(_im_true_guard, ShapeForm.EXPLICIT_SHAPE, ()),),
+                            kind=CoverageEvidenceKind.SCOPE_RESOLUTION,
+                            input_ids=(im_eid,),
+                        ),
+                        rank=make_guarded_value(
+                            arena,
+                            _im_true_guard,
+                            (GuardedCase(_im_true_guard, 1, ()),),
+                            kind=CoverageEvidenceKind.SCOPE_RESOLUTION,
+                            input_ids=(im_eid,),
+                        ),
+                        dimensions=(
+                            DimensionPlan(
+                                lower_expression=NoBoundExpression(),
+                                upper_expression=NoBoundExpression(),
+                                lower_value=make_guarded_value(
+                                    arena,
+                                    _im_true_guard,
+                                    (GuardedCase(_im_true_guard, 1, ()),),
+                                    kind=CoverageEvidenceKind.SCOPE_RESOLUTION,
+                                    input_ids=(im_eid,),
+                                ),
+                                upper_value=make_guarded_value(
+                                    arena,
+                                    _im_true_guard,
+                                    (GuardedCase(_im_true_guard, ub, ()),),
+                                    kind=CoverageEvidenceKind.SCOPE_RESOLUTION,
+                                    input_ids=(im_eid,),
+                                ),
+                            ),
+                        ),
+                        codimensions=(),
+                    )
+                im_shape_gv = make_guarded_value(
+                    arena,
+                    _im_true_guard,
+                    (GuardedCase(_im_true_guard, im_shape_val, ()),),
+                    kind=CoverageEvidenceKind.SCOPE_RESOLUTION,
+                    input_ids=(im_eid,),
+                )
+                im_role_gv = make_guarded_value(
+                    arena,
+                    _im_true_guard,
+                    (GuardedCase(_im_true_guard, _im_role, ()),),
+                    kind=CoverageEvidenceKind.SCOPE_RESOLUTION,
+                    input_ids=(im_eid,),
+                )
+                im_init_gv = make_guarded_value(
+                    arena,
+                    _im_true_guard,
+                    (GuardedCase(_im_true_guard, NoInitializer(), ()),),
+                    kind=CoverageEvidenceKind.SCOPE_RESOLUTION,
+                    input_ids=(im_eid,),
+                )
+                im_storage_gv = make_guarded_value(
+                    arena,
+                    _im_true_guard,
+                    (GuardedCase(_im_true_guard, NoStorage(), ()),),
+                    kind=CoverageEvidenceKind.SCOPE_RESOLUTION,
+                    input_ids=(im_eid,),
+                )
+                im_bdecl = BoundDeclaration(
+                    entity=im_eid,
+                    guard=_im_true_guard,
+                    type=im_type_gv,
+                    shape=im_shape_gv,
+                    role=im_role_gv,
+                    owner=im_eid.scope,
+                    initializer=im_init_gv,
+                    storage=im_storage_gv,
+                    name_plan_id=PlanID(im_eid, PlanFamily.NAME),
+                )
+                builder.add_bound_declaration(im_eid, im_bdecl)
+                builder.add_entity(
+                    BoundEntity(entity_id=im_eid, declarations=builder.bound_declarations(im_eid))
+                )
+            else:
+                builder.add_entity(BoundEntity(entity_id=spec.entity_id, declarations=()))
             known_entities.add(spec.entity_id)
 
     # An untyped EXTERNAL used only as a subroutine has identity and

@@ -197,16 +197,23 @@ class CppF2CArg(CppExpression):
     int_width: int = 4
     real_width: int = 4
 
-    def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
-        inner_str = self.inner.render(emit_type) if self.inner is not None else ""
+    def widened_inner(self) -> Optional[CppExpression]:
+        """Return ``self.inner`` widened to the translation unit's Fortran ABI scalar type.
+
+        Bare C++ integer/logical/real/double literals and relational ``bool``
+        expressions have C++ built-in widths (e.g. 4-byte ``int`` or 1-byte
+        ``bool``) that do not match ``-i8`` / ``-r8`` or canonical LOGICAL
+        patterns when their address crosses the ``void*`` Fortran ABI.
+        """
+        if self.inner is None:
+            return None
         # Widen a pure integer-literal expression to the file's INTEGER type
         # so the ABI temporary has the right width — a bare C++ literal is
         # int (4 bytes) even when the Fortran default INTEGER is 8.  Integer
         # literals are the only C++ built-in-int operands in generated code;
         # any variable or function operand is already f2c_*-typed.
         if self._is_integer_literal_expr(self.inner):
-            ct = default_int_type_name(self.int_width)
-            return f"{F2C_ARG_WRAPPER}({ct}({inner_str}))"
+            return CppFunctionCall(name=default_int_type_name(self.int_width), args=[self.inner])
         # LOGICAL literals lower to C++ bool (1 byte).  A BARE literal becomes
         # the runtime's named constant (F2C_TRUE4 / F2C_FALSE4), a named static
         # object rather than a temporary: it is what the callee receives by
@@ -219,9 +226,11 @@ class CppF2CArg(CppExpression):
         # pattern.
         if self._is_logical_literal_expr(self.inner):
             if self._is_bare_logical_literal(self.inner):
-                return f"{F2C_ARG_WRAPPER}({logical_literal_name(self.int_width, self.inner.value == 'true')})"
-            ct = default_logical_type_name(self.int_width)
-            return f"{F2C_ARG_WRAPPER}({ct}({inner_str}))"
+                return CppLiteral(
+                    value=logical_literal_name(self.int_width, self.inner.value == "true"),
+                    lit_type="OTHER",
+                )
+            return CppFunctionCall(name=default_logical_type_name(self.int_width), args=[self.inner])
         # A RELATIONAL expression is LOGICAL in Fortran but ``bool`` (1 byte)
         # in C++.  The runtime defines ``f2c_l4``'s ``==``/``&&``/``||`` only
         # for LOGICAL operands, so a comparison of INTEGER (or REAL, or
@@ -229,24 +238,22 @@ class CppF2CArg(CppExpression):
         # a plain ``bool``.  ``f2c_arg`` then hands the callee the address of
         # a 1-byte object while the callee's ABI deref block reads a 4-byte
         # ``f2c_l4`` — the high bytes are stack garbage, so ``.FALSE.`` comes
-        # out ``.TRUE.``.  Not hypothetical: ``TESTING/MATGEN/slatms.f:797``
-        # passes ``JR+JKU.LT.N`` as SLAROT's LRIGHT, the garbage flipped it
-        # to TRUE, SLAROT rotated one pair instead of two and corrupted
-        # padding that SLATB4's "scaled near underflow" type 7 then turned
-        # into ``?gbsvx`` INFO=N+1 (51 error messages + 81 threshold failures
-        # in stest; the same matgen feeds the ssg/csg/zsg/dsg family).
+        # out ``.TRUE.``.
         if self._is_relational_expr(self.inner):
-            ct = default_logical_type_name(self.int_width)
-            return f"{F2C_ARG_WRAPPER}({ct}({inner_str}))"
+            return CppFunctionCall(name=default_logical_type_name(self.int_width), args=[self.inner])
         # DOUBLE PRECISION literals lower to a bare C++ double literal; widen
         # to f2c_r8 so the ABI temporary matches the Fortran DOUBLE PRECISION
         # dummy's storage (f2c_r8 is always 8 bytes).
         if self._is_double_literal_expr(self.inner):
-            return f"{F2C_ARG_WRAPPER}({F2C_DOUBLE_CTOR}({inner_str}))"
-        if self._is_float_literal(inner_str):
-            ct = default_real_type_name(self.real_width)
-            return f"{F2C_ARG_WRAPPER}({ct}({inner_str}))"
-        return f"{F2C_ARG_WRAPPER}({inner_str})"
+            return CppFunctionCall(name=F2C_DOUBLE_CTOR, args=[self.inner])
+        if self._is_float_literal_expr(self.inner):
+            return CppFunctionCall(name=default_real_type_name(self.real_width), args=[self.inner])
+        return self.inner
+
+    def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
+        widened = self.widened_inner()
+        widened_str = widened.render(emit_type) if widened is not None else ""
+        return f"{F2C_ARG_WRAPPER}({widened_str})"
 
     @classmethod
     def _is_integer_literal_expr(cls, e: Any) -> bool:
@@ -348,6 +355,15 @@ class CppF2CArg(CppExpression):
         """Check if a string is a bare float literal (e.g. 5.0f, 1.5e-10f)."""
         import re
         return bool(re.match(r'^-?\d+\.\d+([eE][+-]?\d+)?f$', s.strip()))
+
+    @classmethod
+    def _is_float_literal_expr(cls, e: Any) -> bool:
+        """True if e is a bare REAL literal (e.g. 5.0f) or a negated one (-5.0f)."""
+        if isinstance(e, CppUnaryOp):
+            return e.op == "-" and cls._is_float_literal_expr(e.operand)
+        if isinstance(e, CppLiteral):
+            return cls._is_float_literal(e.value)
+        return False
 
     @staticmethod
     def _is_double_literal_expr(e: Any) -> bool:

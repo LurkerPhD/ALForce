@@ -4211,6 +4211,12 @@ template<typename S> inline size_t _slen(const scalar_ptr<S>& s) {
 template<typename S> inline const char* _sptr(const scalar_ptr<S>& s) {
     return s.ptr_ ? _sptr(*s.ptr_) : "";
 }
+template<typename T> inline size_t _slen(const common_ref<T>& s) {
+    return _slen(static_cast<const T&>(s));
+}
+template<typename T> inline const char* _sptr(const common_ref<T>& s) {
+    return _sptr(static_cast<const T&>(s));
+}
 
 // Space-padded CHARACTER relational comparisons for unpadded C++ string expressions
 // (``"a" + f2c::trim(b)``, string literals, ``char_``, ``repeat``).

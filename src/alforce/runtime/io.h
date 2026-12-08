@@ -1786,6 +1786,8 @@ struct read_builder {
     FILE* fp;
     bool owns_fp = false;
     const char* fmt = nullptr;           // nullptr → list-directed
+    std::string _owned_fmt;
+    bool _fmt_owned = false;
     bool is_unformatted = false;
     int end_label = 0;
     int err_label = 0;
@@ -2095,6 +2097,13 @@ struct read_builder {
 
     // ── Formatted constructor ──
     read_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) { _record_buf[0] = '\0'; _record_offset = 0; _record_len = 0; _blank_mode = 0; _scale_factor = 0; _mark_transfer(); _init_pread_base(); }
+    read_builder(FILE* f, std::string&& fm, int u = 0)
+        : fp(f), fmt(nullptr), _owned_fmt(std::move(fm)), _fmt_owned(true),
+          unit_num(u) {
+        fmt = _owned_fmt.c_str();
+        _record_buf[0] = '\0'; _record_offset = 0; _record_len = 0;
+        _blank_mode = 0; _scale_factor = 0; _mark_transfer(); _init_pread_base();
+    }
 
     // ── List-directed constructor ──
     explicit read_builder(FILE* f, int u = 0) : fp(f), unit_num(u) { _record_buf[0] = '\0'; _record_len = 0; _mark_transfer(); _init_pread_base(); }
@@ -2116,6 +2125,13 @@ struct read_builder {
     // any caller needing those paths must use the FILE* constructors.
     read_builder(const char* src, size_t len, const char* fm)
         : fp(nullptr), fmt(fm), unit_num(0), _src(src), _src_len(len) {
+        _record_buf[0] = '\0'; _record_offset = 0; _record_len = 0;
+        _blank_mode = 0; _scale_factor = 0;
+    }
+    read_builder(const char* src, size_t len, std::string&& fm)
+        : fp(nullptr), fmt(nullptr), _owned_fmt(std::move(fm)), _fmt_owned(true),
+          unit_num(0), _src(src), _src_len(len) {
+        fmt = _owned_fmt.c_str();
         _record_buf[0] = '\0'; _record_offset = 0; _record_len = 0;
         _blank_mode = 0; _scale_factor = 0;
     }
@@ -2148,6 +2164,15 @@ struct read_builder {
         _record_buf[0] = '\0'; _record_offset = 0; _record_len = 0;
         _blank_mode = 0; _scale_factor = 0;
     }
+    read_builder(std::string&& src, std::string&& fm)
+        : fp(nullptr), fmt(nullptr), _owned_fmt(std::move(fm)), _fmt_owned(true),
+          unit_num(0), _owned_src(std::move(src)), _src_owned(true) {
+        fmt = _owned_fmt.c_str();
+        _src = _owned_src.data();
+        _src_len = _owned_src.size();
+        _record_buf[0] = '\0'; _record_offset = 0; _record_len = 0;
+        _blank_mode = 0; _scale_factor = 0;
+    }
 
     // Adopted streams: start the tracked pread offset at the position the
     // Fortran runtime CURRENTLY is.  resync_adopted_read_offset() re-queries
@@ -2171,6 +2196,7 @@ struct read_builder {
     read_builder& operator=(const read_builder&) = delete;
     read_builder(read_builder&& other) noexcept
         : fp(other.fp), owns_fp(other.owns_fp), fmt(other.fmt),
+          _owned_fmt(std::move(other._owned_fmt)), _fmt_owned(other._fmt_owned),
           is_unformatted(other.is_unformatted), end_label(other.end_label),
           err_label(other.err_label), iostat_ptr(other.iostat_ptr), read_error(other.read_error),
           dtio_error(other.dtio_error),
@@ -2203,6 +2229,8 @@ struct read_builder {
           _reject_msg(other._reject_msg), iomsg_ptr(other.iomsg_ptr),
           _pread_base(other._pread_base) {
         other._fmem_buf = nullptr;
+        if (_fmt_owned) fmt = _owned_fmt.c_str();
+        other._fmt_owned = false;
         if (_src_owned) { _src = _owned_src.data(); _src_len = _owned_src.size(); }
         std::memcpy(_record_buf, other._record_buf, sizeof(_record_buf));
         r_specs = std::move(other.r_specs);
@@ -2231,6 +2259,10 @@ struct read_builder {
             if (owns_fp && fp) fclose(fp);
             if (_fmem_buf) { delete[] _fmem_buf; _fmem_buf = nullptr; }
             fp = other.fp; owns_fp = other.owns_fp; fmt = other.fmt;
+            _owned_fmt = std::move(other._owned_fmt);
+            _fmt_owned = other._fmt_owned;
+            if (_fmt_owned) fmt = _owned_fmt.c_str();
+            other._fmt_owned = false;
             is_unformatted = other.is_unformatted;
             end_label = other.end_label; err_label = other.err_label;
             iostat_ptr = other.iostat_ptr;
@@ -4852,6 +4884,15 @@ inline read_builder read(int unit, const char* fmt) {
     return read_builder(units().get_transfer_fp(unit, true), fmt, unit);
 }
 
+template<typename Fmt,
+         std::enable_if_t<_is_scalar_char_fmt_v<Fmt>, int> = 0>
+inline read_builder read(int unit, const Fmt& fmt) {
+    units().flush_unf_buf(unit);
+    f2c::f2c_sync_position_from_fortran(unit);
+    return read_builder(units().get_transfer_fp(unit, true),
+                        _materialize_char_fmt(fmt), unit);
+}
+
 inline read_builder read(int unit) {
     // C++-buffered unformatted records must land before a read of the same
     // unit (the read stream cannot see user-space buffered bytes).
@@ -5026,7 +5067,7 @@ inline read_builder read(int unit, const f2c::fixed_arr<f2c_r4, N>& fmt_arr) {
 template<typename FmtArr,
          typename E = std::decay_t<decltype(
              std::declval<const FmtArr&>()[0])>,
-         std::enable_if_t<is_fstring<E>::value, int> = 0>
+         std::enable_if_t<!_is_scalar_char_fmt_v<FmtArr> && is_fstring<E>::value, int> = 0>
 inline read_builder read(int unit, const FmtArr& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
@@ -5070,17 +5111,18 @@ inline read_builder sscanf(const fstring_view& buf, const char* fmt = nullptr) {
     return r;
 }
 
-// Read from internal file - assumed-length CHARACTER format (FORMAT operand).
-// The mirror of the ``sscanf(buf, const char*)`` overload above, and of the
-// internal-WRITE ``sprintf`` view overload in write.h: ``FMT=`` may be a
-// ``CHARACTER(LEN=*),INTENT(IN)`` dummy, which binds as ``f2c::fstring_view``
-// — a representation with no NUL at its declared length and no implicit
-// conversion to ``const char*``, so the ``const char*`` overload cannot serve
-// it and the statement fails to compile (016-json-fortran).  The view's
-// declared length bounds the format text, exactly as the buffer's own length
-// bounds the record on the line above.
-inline read_builder sscanf(const fstring_view& buf, const fstring_view& fmt) {
-    return read_builder(buf.data(), buf.len(), fmt.data());
+// Read from internal file - scalar CHARACTER format operand (including
+// assumed-length `fstring_view`, substrings, `fortran_char`, and `fstring<N>`).
+template<typename Buf, typename Fmt,
+         std::enable_if_t<_is_scalar_char_fmt_v<Buf>
+                          && _is_scalar_char_fmt_v<Fmt>, int> = 0>
+inline read_builder sscanf(const Buf& buf, const Fmt& fmt) {
+    if constexpr (std::is_same_v<std::decay_t<Buf>, std::string>) {
+        return read_builder(std::string(buf), _materialize_char_fmt(fmt));
+    } else {
+        return read_builder(_sptr(buf), _slen(buf),
+                            _materialize_char_fmt(fmt));
+    }
 }
 
 // Read from an ARRAY internal file (F2018 12.6.2.2: the records of an
@@ -5103,11 +5145,20 @@ inline read_builder sscanf_array(const Target& buf, const char* fmt = nullptr) {
     return read_builder(std::move(src), fmt);
 }
 
-// An assumed-length CHARACTER format operand (FMT= dummy) — see the
-// internal-WRITE ``sprintf`` view overload for why the view cannot convert.
-template<typename Target>
-inline read_builder sscanf_array(const Target& buf, const fstring_view& fmt) {
-    return sscanf_array(buf, fmt.data());
+// Scalar CHARACTER format operand (including assumed-length `fstring_view`,
+// substrings, deferred-length `fortran_char`, and `fstring<N>`).
+template<typename Target, typename Fmt,
+         std::enable_if_t<_is_scalar_char_fmt_v<Fmt>, int> = 0>
+inline read_builder sscanf_array(const Target& buf, const Fmt& fmt) {
+    std::string src;
+    const int n = static_cast<int>(buf.size());
+    src.reserve(static_cast<size_t>(n) * 16 + 1);
+    for (int i = 0; i < n; ++i) {
+        auto&& el = buf.flat_elem(i);
+        if (i) src.push_back('\n');
+        src.append(el.data(), el.capacity());
+    }
+    return read_builder(std::move(src), _materialize_char_fmt(fmt));
 }
 
 // Read from internal file - std::string overload (for substrings)

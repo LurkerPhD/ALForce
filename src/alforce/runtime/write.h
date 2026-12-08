@@ -1450,6 +1450,13 @@ inline std::string fortran_marker_to_string(const std::string& fmt_spec, const T
 inline bool format_has_dollar_control(const char* fmt) {
     if (!fmt) return false;
     const char* p = fmt;
+    while (*p == ' ' || *p == '\t') ++p;
+    bool has_outer_paren = (*p == '(');
+    int depth = 0;
+    if (has_outer_paren) {
+        depth = 1;
+        p++;
+    }
     while (*p) {
         char c = *p;
         // Quoted character literal: '...' or "..." with Fortran doubled
@@ -1480,6 +1487,17 @@ inline bool format_has_dollar_control(const char* fmt) {
                 continue;
             }
             p = num; // not a Hollerith — rescan the digits
+        }
+        // F2018 13.2.2 ¶2: characters following the closing ')' of the format
+        // specification have no effect on its interpretation.
+        if (has_outer_paren) {
+            if (c == '(') { ++depth; p++; continue; }
+            if (c == ')') {
+                --depth;
+                p++;
+                if (depth == 0) return false;
+                continue;
+            }
         }
         if (*p == '$') return true;
         p++;
@@ -3235,12 +3253,42 @@ inline const std::string* no_data_literal_cached(const char* fmt) {
     return nullptr;
 }
 
+// Scalar Fortran CHARACTER format operands carrying explicit length
+// (`_sptr` / `_slen`).  Materializing a bounded NUL-terminated copy
+// prevents implicit `operator const char*()` / raw `.data()` overruns.
+template<typename T>
+struct _is_scalar_char_fmt : std::bool_constant<
+    is_fstring_like_v<T> || std::is_same_v<T, fortran_char>
+    || std::is_same_v<T, std::string>> {};
+template<typename T>
+struct _is_scalar_char_fmt<common_ref<T>>
+    : _is_scalar_char_fmt<std::decay_t<T>> {};
+template<typename T>
+struct _is_scalar_char_fmt<scalar_ptr<T>>
+    : _is_scalar_char_fmt<std::decay_t<T>> {};
+
+template<typename T>
+inline constexpr bool _is_scalar_char_fmt_v =
+    _is_scalar_char_fmt<std::decay_t<T>>::value;
+
+template<typename Fmt,
+         std::enable_if_t<_is_scalar_char_fmt_v<Fmt>, int> = 0>
+inline std::string _materialize_char_fmt(const Fmt& s) {
+    const char* p = _sptr(s);
+    size_t n = _slen(s);
+    if (!p || n == 0) return std::string();
+    while (n > 0 && p[n - 1] == ' ') --n;
+    return std::string(p, n);
+}
+
 struct write_builder {
     FILE* fp;
     FILE* _real_fp = nullptr;   // pre-batching fp (memstream flush target)
     bool _batched = false;      // fp currently points at the shared memstream
     int unit_num = 0;
     const char* fmt = nullptr;          // nullptr → list-directed
+    std::string _owned_fmt;
+    bool _fmt_owned = false;
     const char* advance_val = "YES";
     bool is_unformatted = false;
     bool fmt_parsed = false;             // have we parsed fmt into specs yet?
@@ -3527,6 +3575,16 @@ struct write_builder {
         }
         _init_write_builder();
     }
+    write_builder(FILE* f, std::string&& fm, int u = 0)
+        : fp(f), unit_num(u), fmt(nullptr),
+          _owned_fmt(std::move(fm)), _fmt_owned(true) {
+        fmt = _owned_fmt.c_str();
+        if (format_has_dollar_control(fmt)) {
+            advance_val = "NO";
+            _dollar_control = true;
+        }
+        _init_write_builder();
+    }
 
     // ── List-directed constructor ──
     explicit write_builder(FILE* f, int u = 0) : fp(f), unit_num(u) {
@@ -3551,6 +3609,7 @@ struct write_builder {
     // ── Move constructor ──
     write_builder(write_builder&& other) noexcept
         : fp(other._take_fp()), unit_num(other.unit_num), fmt(other.fmt),
+          _owned_fmt(std::move(other._owned_fmt)), _fmt_owned(other._fmt_owned),
           advance_val(other.advance_val), is_unformatted(other.is_unformatted),
           fmt_parsed(other.fmt_parsed),
           first(other.first), prev_char(other.prev_char),
@@ -3584,6 +3643,8 @@ struct write_builder {
           _suppressed(other._suppressed)
     {
         // Mark source as moved-out so its destructor won't do file I/O
+        if (_fmt_owned) fmt = _owned_fmt.c_str();
+        other._fmt_owned = false;
         other.fp = nullptr;
         other._moved_out = true;
         other.iostat_ptr = {};
@@ -6049,6 +6110,21 @@ inline write_builder write(U unit, const char* fmt) {
     b._reject_msg = "Unit number in I/O statement too large";
     return b;
 }
+template<typename U, typename Fmt,
+         std::enable_if_t<std::is_integral_v<U>
+                          && (sizeof(U) > sizeof(int))
+                          && _is_scalar_char_fmt_v<Fmt>, int> = 0>
+inline write_builder write(U unit, const Fmt& fmt) {
+    if (unit == internal_unit_number)
+        return write(static_cast<int>(internal_unit_number), fmt);
+    if (unit >= 0 && (long long)unit <= 0x7fffffffLL)
+        return write(static_cast<int>(unit), fmt);
+    write_builder b(nullptr, _materialize_char_fmt(fmt), -1);
+    b._rejected = true;
+    b._reject_code = 5005;
+    b._reject_msg = "Unit number in I/O statement too large";
+    return b;
+}
 
 // ── Literal-direct formatted WRITE (overload of write) ──
 // Lowering emits `f2c::write(unit, fmt, f2c::literal)` for WRITE(unit,
@@ -6260,14 +6336,19 @@ inline write_builder write(int unit, const f2c::fixed_arr<f2c_r4, N>& fmt_arr) {
 // declared ``f2c::farrs_view`` made ``WRITE (L,FMT)`` a hard error in 1830-
 // stem NASTRAN (mis/ofppnt.f: ``CHARACTER*1 FMT(1200)``).  Every container
 // surface the concatenation needs.
-inline write_builder write(int unit, const std::string& fmt) {
-    return write(unit, fmt.c_str());
+template<typename Fmt,
+         std::enable_if_t<_is_scalar_char_fmt_v<Fmt>, int> = 0>
+inline write_builder write(int unit, const Fmt& fmt) {
+    _mark_write_transfer(unit);
+    f2c_sync_position_from_fortran(unit);
+    return write_builder(units().get_transfer_fp(unit),
+                         _materialize_char_fmt(fmt), unit);
 }
 
 template<typename FmtArr,
          typename E = std::decay_t<decltype(
              std::declval<const FmtArr&>().flat_elem(0))>,
-         std::enable_if_t<is_fstring<E>::value, int> = 0>
+         std::enable_if_t<!_is_scalar_char_fmt_v<FmtArr> && is_fstring<E>::value, int> = 0>
 inline write_builder write(int unit, const FmtArr& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
@@ -6473,6 +6554,7 @@ struct sprintf_builder {
                                          fstring_view, Target&>;
     _target_t target;
     const char* fmt;
+    std::string _owned_fmt;
     char _buf[512];
     size_t _pos;
     bool parsed = false;
@@ -6724,6 +6806,13 @@ struct sprintf_builder {
     sprintf_builder(_target_t t, const char* f, bool keep_trailing_records = false)
         : target(t), fmt(f), _pos(0), _range_hi(t.capacity()),
           _keep_trailing(keep_trailing_records) { _buf[0] = '\0'; }
+    sprintf_builder(_target_t t, std::string&& f, bool keep_trailing_records = false)
+        : target(t), fmt(nullptr), _owned_fmt(std::move(f)),
+          _pos(0), _range_hi(t.capacity()),
+          _keep_trailing(keep_trailing_records) {
+        fmt = _owned_fmt.c_str();
+        _buf[0] = '\0';
+    }
 
     // The target is an ARRAY internal file, so every element is a RECORD
     // (F2018 12.6.2.2) and format REVERSION therefore begins a new record
@@ -6735,6 +6824,12 @@ struct sprintf_builder {
 
     sprintf_builder(_target_t t, size_t lo, size_t hi, const char* f)
         : target(t), fmt(f), _pos(0), is_range(true), _range_lo(lo), _range_hi(hi) { _buf[0] = '\0'; }
+    sprintf_builder(_target_t t, size_t lo, size_t hi, std::string&& f)
+        : target(t), fmt(nullptr), _owned_fmt(std::move(f)),
+          _pos(0), is_range(true), _range_lo(lo), _range_hi(hi) {
+        fmt = _owned_fmt.c_str();
+        _buf[0] = '\0';
+    }
 
     sprintf_builder(const sprintf_builder&) = delete;
     sprintf_builder& operator=(const sprintf_builder&) = delete;
@@ -7626,13 +7721,16 @@ inline sprintf_builder<fstring_view> sprintf(fstring_view target, const char* fm
 // Fortran takes the operand's VALUE: the dummy's declared length IS the
 // format text (trailing blanks included — the format processor ignores them),
 // so the character range is the view's, never a NUL check on the same buffer.
-template<typename Target,
-         std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>, int> = 0>
-inline sprintf_builder<Target> sprintf(Target& target, const fstring_view& fmt) {
-    return sprintf_builder<Target>(target, fmt.data());
+template<typename Target, typename Fmt,
+         std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>
+                          && _is_scalar_char_fmt_v<Fmt>, int> = 0>
+inline sprintf_builder<Target> sprintf(Target& target, const Fmt& fmt) {
+    return sprintf_builder<Target>(target, _materialize_char_fmt(fmt));
 }
-inline sprintf_builder<fstring_view> sprintf(fstring_view target, const fstring_view& fmt) {
-    return sprintf_builder<fstring_view>(target, fmt.data());
+template<typename Fmt,
+         std::enable_if_t<_is_scalar_char_fmt_v<Fmt>, int> = 0>
+inline sprintf_builder<fstring_view> sprintf(fstring_view target, const Fmt& fmt) {
+    return sprintf_builder<fstring_view>(target, _materialize_char_fmt(fmt));
 }
 
 // Substring range sprintf: f2c::sprintf(buf, lo, hi, "(i3)"), val;
@@ -7648,17 +7746,19 @@ inline sprintf_builder<fstring_view> sprintf(fstring_view target, size_t lo, siz
 }
 
 // The range form of the same operand (WRITE (str(lo:hi), fmt) val): the range
-// bounds the TARGET, the view bounds the format — the two lengths of one
-// statement, neither standing in for the other.
-template<typename Target,
-         std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>, int> = 0>
+// bounds the TARGET, the format operand's declared length bounds the format.
+template<typename Target, typename Fmt,
+         std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>
+                          && _is_scalar_char_fmt_v<Fmt>, int> = 0>
 inline sprintf_builder<Target> sprintf(Target& target, size_t lo, size_t hi,
-                                       const fstring_view& fmt) {
-    return sprintf_builder<Target>(target, lo, hi, fmt.data());
+                                       const Fmt& fmt) {
+    return sprintf_builder<Target>(target, lo, hi, _materialize_char_fmt(fmt));
 }
+template<typename Fmt,
+         std::enable_if_t<_is_scalar_char_fmt_v<Fmt>, int> = 0>
 inline sprintf_builder<fstring_view> sprintf(fstring_view target, size_t lo, size_t hi,
-                                             const fstring_view& fmt) {
-    return sprintf_builder<fstring_view>(target, lo, hi, fmt.data());
+                                             const Fmt& fmt) {
+    return sprintf_builder<fstring_view>(target, lo, hi, _materialize_char_fmt(fmt));
 }
 
 // ── A CHARACTER ARRAY as the format operand ──
@@ -7831,6 +7931,15 @@ struct sprintf_array_builder {
           _owned(std::move(t)), target(*_owned) {
         _b.set_array_records();
     }
+    sprintf_array_builder(Target& t, std::string&& fmt)
+        : _b(_sink, std::move(fmt), /*keep_trailing_records=*/true), target(t) {
+        _b.set_array_records();
+    }
+    sprintf_array_builder(Target&& t, std::string&& fmt)
+        : _b(_sink, std::move(fmt), /*keep_trailing_records=*/true),
+          _owned(std::move(t)), target(*_owned) {
+        _b.set_array_records();
+    }
     sprintf_array_builder(const sprintf_array_builder&) = delete;
     sprintf_array_builder& operator=(const sprintf_array_builder&) = delete;
 
@@ -7880,17 +7989,21 @@ inline sprintf_array_builder<Target> sprintf_array(Target&& target,
     return sprintf_array_builder<Target>(std::move(target), fmt);
 }
 
-// An assumed-length CHARACTER format operand binds as ``fstring_view`` (see
-// the scalar overloads above for why it cannot convert to ``const char*``).
-template<typename Target>
+// Scalar CHARACTER format operands (including assumed-length `fstring_view`,
+// substrings, deferred-length `fortran_char`, and `fstring<N>`).
+template<typename Target, typename Fmt,
+         std::enable_if_t<_is_scalar_char_fmt_v<Fmt>, int> = 0>
 inline sprintf_array_builder<Target> sprintf_array(Target& target,
-                                                   const fstring_view& fmt) {
-    return sprintf_array_builder<Target>(target, fmt.data());
+                                                   const Fmt& fmt) {
+    return sprintf_array_builder<Target>(target, _materialize_char_fmt(fmt));
 }
-template<typename Target>
+template<typename Target, typename Fmt,
+         std::enable_if_t<!std::is_lvalue_reference_v<Target>
+                          && _is_scalar_char_fmt_v<Fmt>, int> = 0>
 inline sprintf_array_builder<Target> sprintf_array(Target&& target,
-                                                   const fstring_view& fmt) {
-    return sprintf_array_builder<Target>(std::move(target), fmt.data());
+                                                   const Fmt& fmt) {
+    return sprintf_array_builder<Target>(std::move(target),
+                                         _materialize_char_fmt(fmt));
 }
 
 // ── List-directed sprintf (no format string) ──

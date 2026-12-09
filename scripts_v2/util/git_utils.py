@@ -53,29 +53,57 @@ def git_log_authors(cwd: Path | str, rev_a: str, rev_b: str) -> list[str]:
 # ── Clean / dirty checks ─────────────────────────────────────
 
 def git_status(cwd: Path | str, paths: list[str] | None = None) -> dict:
-    """Parsed ``git status --porcelain --untracked-files=all``.
+    """Parsed ``git status --porcelain -z --untracked-files=all``.
 
-    Returns ``{'modified', 'untracked', 'deleted', 'staged', 'all'}`` — flat
-    relative paths.  *paths* restricts the query to those prefixes
-    (e.g. ``['src/', 'tests/']``).
+    Returns ``{'modified', 'untracked', 'deleted', 'staged', 'index_added',
+    'all'}`` — flat relative paths.  *paths* restricts the query to those
+    prefixes (e.g. ``['src/', 'tests/']``).
 
     ``--untracked-files=all`` lists untracked FILES individually instead of
     collapsing a wholly-untracked directory into one ``dir/`` entry — callers
     that identify files by path (e.g. gap-test names) need the individual paths.
+
+    ``-z`` (NUL-delimited) makes git emit paths RAW and UNQUOTED.  Without it,
+    a path with non-ASCII bytes is printed under C-style quoting when
+    ``core.quotePath`` is on — ``"tests/gap_\\346\\225\\260.f90"`` — and every
+    ``startswith('tests/')`` check silently misses it.  With ``-z`` the record
+    is ``XY <path>\\0`` so the path is the raw bytes after the 3-char prefix.
     """
-    args = ['status', '--porcelain', '--untracked-files=all']
+    args = ['status', '--porcelain', '-z', '--untracked-files=all']
     if paths:
         args += ['--'] + paths
     r = git(cwd, *args)
-    modified, untracked, deleted, staged = [], [], [], []
-    for line in r.stdout.splitlines():
-        if not line.rstrip():
+    modified, untracked, deleted, staged, index_added = [], [], [], [], []
+    # ``-z`` records are NUL-delimited; a rename/copy record is followed by a
+    # SECOND NUL field (the original path), which must be skipped or it would
+    # be misread as a record of its own (``old.txt`` → path ``.txt``).
+    records = r.stdout.split('\0')
+    i = 0
+    while i < len(records):
+        record = records[i]
+        i += 1
+        if not record:
             continue
-        xy = line[:2]
-        path = line[3:].rstrip()
+        xy = record[:2]
+        path = record[3:]
+        if xy[0] in ('R', 'C'):
+            i += 1                       # skip the original-path field
         if xy == '??':
             untracked.append(path)
-        elif 'M' in xy[1]:
+            continue
+        # Index-added: the X column says the file is ADDED (or renamed/copied)
+        # relative to HEAD.  This is an ADDITIONAL view only — it does not
+        # change the original `staged`/`all` classification below (callers
+        # such as et_verify_a read `staged` to reject an agent staging src/,
+        # and that must keep working).  It exists so the new-test guard can
+        # tell "a brand new file this attempt staged" from "an existing file
+        # modified": ``git add newtest`` then edit it is porcelain ``AM``
+        # (index A, worktree M), and the worktree M must not hide the index A.
+        if xy[0] in ('A', 'R', 'C'):
+            index_added.append(path)
+        # Original classification, unchanged: worktree-mode M → modified;
+        # index-space D → deleted; anything else → staged.
+        if 'M' in xy[1]:
             modified.append(path)
         elif xy[0] == ' ' and xy[1] == 'D':
             deleted.append(path)
@@ -83,7 +111,7 @@ def git_status(cwd: Path | str, paths: list[str] | None = None) -> dict:
             staged.append(path)
     return {
         'modified': modified, 'untracked': untracked,
-        'deleted': deleted, 'staged': staged,
+        'deleted': deleted, 'staged': staged, 'index_added': index_added,
         'all': modified + untracked + deleted + staged,
     }
 
@@ -163,16 +191,27 @@ def git_add(cwd: Path | str, paths: list[str]) -> None:
 
 def git_commit(cwd: Path | str, paths: list[str], message: str,
                author: str | None = None) -> tuple[int, str]:
-    """Stage *paths* and commit with *message*.
+    """Stage *paths* and commit them, and ONLY them.
 
     *author* (e.g. ``'lurker/opencode'``) overrides ``user.name`` for this one
     commit via ``-c user.name=...``.  Returns ``(returncode, output)``.
+
+    ``git commit --only -- <paths>`` commits exactly *paths* regardless of
+    what else is already staged: a bare ``git commit`` after ``git add`` takes
+    the WHOLE index, so a file staged by another step (or a stray ``git add``)
+    would ride into this commit.  The TDD flow commits src/ and test files in
+    separate steps (one-commit-one-layer), so a commit that sweeps unrelated
+    staged entries breaks that contract — ``--only`` keeps the index clean.
     """
-    git_add(cwd, paths)
+    if not paths:
+        return 1, 'no paths supplied for commit'
+    added = git(cwd, 'add', '--', *paths)
+    if added.returncode:
+        return added.returncode, (added.stdout + added.stderr).strip()
     args = []
     if author:
         args += ['-c', f'user.name={author}']
-    args += ['commit', '-m', message]
+    args += ['commit', '--only', '-m', message, '--', *paths]
     r = git(cwd, *args)
     return r.returncode, (r.stdout + r.stderr).strip()
 

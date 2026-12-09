@@ -10,7 +10,9 @@ import json
 from typing import Optional
 from pathlib import Path
 
-from agent_runner import load_agent_config, run_agent  # noqa: F401
+from agent_runner import (  # noqa: F401
+    AgentCallFailed, load_agent_config, run_agent,
+)
 
 from alcorpora.verify import log
 from .config import PROJECT_ROOT, root_config_path
@@ -40,14 +42,23 @@ def run(prompt: str, label: str, root, agent: Optional[str] = None,
 
     *timeout* (seconds) bounds the run; default from
     ``config.json edd.agent_timeout_min`` (0 = unbounded).
+
+    A preflight or invocation failure propagates as
+    :class:`agent_runner.AgentCallFailed` — callers must catch it and
+    stop the whole flow (not retry), never fold it into an ordinary rc.
     """
     log.action(f"{label} ...", action=Action.AGENT)
     if timeout is None:
         tm = _agent_timeout_min()
         timeout = tm * 60 if tm > 0 else None
-    rc = run_agent(prompt, agent=agent, cwd=root,
-                   continue_session=continue_session, log_path=log_path,
-                   timeout=timeout)
+    try:
+        rc = run_agent(prompt, agent=agent, cwd=root,
+                       continue_session=continue_session, log_path=log_path,
+                       timeout=timeout)
+    except AgentCallFailed:
+        if log_path and log_path.is_file():
+            log.action(f'{label}: agent output in {log_path}', action=Action.FAIL)
+        raise
     if log_path:
         log.action(f"{label} → rc={rc}（完整输出已存 {log_path}）",
                    action=Action.AGENT)

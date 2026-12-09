@@ -32,7 +32,7 @@ from .. import state as st
 from alcorpora.verify import log
 from .. import webprogress
 from alcorpora.verify.log import Action
-from ..mod import NEXT, ABORT, register, run_flow
+from ..mod import NEXT, ABORT, AGENT_FAILED, register, run_flow
 
 # The web-progress artifacts are shared with edd_loop (see edd/progress.py):
 # same page, same file names, same event stream.  The bisect keeps its own
@@ -211,7 +211,8 @@ def bisect_prepare(ctx) -> str:
     # flag — the flow's own unit fixtures — is not crashed by the call; the
     # module keeps the authoritative gate either way.
     if getattr(ctx, 'fix', False):
-        edd_mods.edd_fix_f2c_failures(ctx)
+        if edd_mods.edd_fix_f2c_failures(ctx) == AGENT_FAILED:
+            return AGENT_FAILED
     # Phase ② of the same three-phase division (① F2C_FAIL → ② BUILD_FAIL →
     # ③ runtime): with the conversion settled, build the WHOLE tree as C++
     # once and repair its compile errors before any bisecting starts.  It is
@@ -224,7 +225,8 @@ def bisect_prepare(ctx) -> str:
     # below therefore reads the REAL conversion state: bisect suspects come
     # from a state comparison, so an all-PASS table left on disk would make
     # every stem a suspect and the whole bisection meaningless.
-    edd_mods.edd_fix_build_failures(ctx)
+    if edd_mods.edd_fix_build_failures(ctx) == AGENT_FAILED:
+        return AGENT_FAILED
     ctx.stem_status = st.load_state(ctx.state_path)
     # edd_ensure_candidates guarantees cpp_candidates *presence* AND
     # *freshness* (the single ensure_current choke point); the dependency
@@ -468,6 +470,13 @@ def _fix_bad_stem(ctx, key: str) -> str:
     )
     ctx.fail_details = ctx.fail_details or ctx.fail_status
     sig = run_flow(ctx, fix_flow(ctx))
+    if sig == AGENT_FAILED:
+        # Agent call failed: stop the whole bisect.  Do not rebuild the
+        # dependency index, do not re-dispatch the stem, do not mark giveup.
+        log.action(f"agent call failed — stopping the bisect at {key}",
+                   action=Action.FAIL)
+        ctx.fix_outcome = AGENT_FAILED
+        return ctx.fix_outcome
     if sig == ABORT:
         ctx.fix_outcome = 'giveup'
     # The fix flow may have modified src/ and re-run f2c (``edd_reconvert``),
@@ -712,6 +721,12 @@ def bisect_batch_classify(ctx) -> str:
                 outcome = _fix_bad_stem(ctx, key)
                 _emit_event(ctx, {'type': 'fix', 'stem': key,
                                   'outcome': outcome})
+                if outcome == AGENT_FAILED:
+                    # Agent call failed: stop the whole bisect.  Never
+                    # re-queue, re-dispatch, or fall back to Fortran.
+                    log.action(f"agent call failed — stopping the "
+                               f"bisect at {key}", action=Action.FAIL)
+                    return AGENT_FAILED
                 if outcome == 'done':
                     # The fix flow left the stem as WIP and may have
                     # reconverted after modifying src/.  Put it back into

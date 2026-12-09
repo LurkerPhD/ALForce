@@ -60,7 +60,7 @@ from alcorpora.verify import reference as bench, counts as count, log  # noqa: E
 from edd import config, reconcile, state as st  # noqa: E402
 from alcorpora.verify.log import Action  # noqa: E402
 from edd.context import EddContext  # noqa: E402
-from edd.mod import ABORT, run_flow  # noqa: E402
+from edd.mod import ABORT, AGENT_FAILED, AGENT_EXIT_CODE, run_flow  # noqa: E402
 from edd.modules import error_to_test_mods  # noqa: E402, F401 (registers fix_flow modules)
 
 BACKUP_SUFFIX = 'f2c_state.sweep_backup.json'
@@ -72,6 +72,7 @@ SWEEP_GIVEUP = 'giveup'        # the fix flow aborted
 SWEEP_EXHAUSTED = 'exhausted'  # the caller's iteration budget ran out
 SWEEP_NO_PROGRESS = 'no_progress'  # a round changed nothing (see the guard)
 SWEEP_EMPTY = 'empty'          # f2c_state.json holds no stem
+SWEEP_AGENT_FAILED = AGENT_FAILED          # agent call failed — stop the sweep
 
 
 def _load_or_init_state(ctx) -> dict[str, str]:
@@ -280,6 +281,11 @@ def _run_baseline_fix(ctx, build_output: str,
     # The virtual baseline key must never persist into f2c_state.json.
     ctx.stem_status.pop(st.BASELINE_KEY, None)
     ctx.save()
+    if sig == AGENT_FAILED:
+        # Agent call failed: stop the sweep.  Do NOT record giveup, do
+        # NOT let the loop rebuild — the caller maps this to a stop.
+        ctx.fix_outcome = AGENT_FAILED
+        return ctx.fix_outcome
     if sig == ABORT:
         ctx.fix_outcome = 'giveup'
     return ctx.fix_outcome
@@ -381,6 +387,10 @@ def sweep_all_cpp_to_build(ctx, *, max_iterations: int | None = None,
             log.action(f"{fail_status} — triaging (round {round_no})",
                        action=Action.FAIL)
             outcome = _run_baseline_fix(ctx, output, fail_status)
+            if outcome == AGENT_FAILED:
+                log.action("agent call failed — stopping the sweep",
+                           action=Action.FAIL)
+                return SWEEP_AGENT_FAILED
             if outcome == 'giveup':
                 log.action("fix flow gave up — aborting sweep",
                            action=Action.FAIL)
@@ -440,6 +450,8 @@ def main() -> int:
     outcome = sweep_all_cpp_to_build(
         ctx, max_iterations=args.max_iterations, benchmark=args.benchmark,
         all_pass=args.all_pass, restore_state=False)
+    if outcome == SWEEP_AGENT_FAILED:
+        return AGENT_EXIT_CODE
     return 0 if outcome == SWEEP_PASS else 1
 
 

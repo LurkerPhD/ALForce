@@ -28,7 +28,8 @@ from alcorpora.verify import log  # noqa: E402
 from alcorpora.verify.log import Action  # noqa: E402
 from edd import todo_v2  # noqa: E402
 from edd.config import PROJECT_ROOT  # noqa: E402
-from edd.mod import FlowCtx, ABORT, run_flow  # noqa: E402
+from edd.mod import (FlowCtx, ABORT, AGENT_FAILED,  # noqa: E402
+                     AGENT_EXIT_CODE, run_flow)
 from edd.modules import tdd_mods  # noqa: E402 (registers modules)
 from edd.tdd import commit_entry  # noqa: E402
 
@@ -75,6 +76,7 @@ def main() -> int:
                  'body': [
                      'todo_focus_entry',
                      'agent_tdd_task',
+                     'check_new_tests',
                      'check_report_contract',
                      'check_git_guard',
                      {'branch': 'verify_kind',
@@ -88,7 +90,10 @@ def main() -> int:
         flow = tdd_mods.tdd_flow(args)
     sig = run_flow(ctx, flow)
     # NEXT = flow ran to completion, EXIT = normal early stop → success;
-    # ABORT is the only failure signal.
+    # ABORT is the only ordinary failure signal.  AGENT_FAILED is its own
+    # status so the parent EDD flow can recognise it and stop, not retry.
+    if sig == AGENT_FAILED:
+        return AGENT_EXIT_CODE
     return 0 if sig != ABORT else 1
 
 

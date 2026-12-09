@@ -27,7 +27,8 @@ from edd import config, runner  # noqa: E402
 from alcorpora.verify import log  # noqa: E402
 from alcorpora.verify.log import Action  # noqa: E402
 from edd.context import EddContext  # noqa: E402
-from edd.mod import ABORT, run_flow  # noqa: E402
+from edd.mod import (ABORT, AGENT_FAILED, AGENT_EXIT_CODE,  # noqa: E402
+                     run_flow)
 from edd.modules import bisect_mods  # noqa: E402 (registers all modules)
 from agent_runner import list_agent_names  # noqa: E402
 
@@ -73,6 +74,10 @@ def main() -> None:
 
     ctx = EddContext(cfg, args)
     sig = run_flow(ctx, bisect_mods.bisect_flow(ctx))
+    if sig == AGENT_FAILED:
+        log.action(f"{log.C['red']}bisect stopped — agent call "
+                   f"failed{log.C['reset']}", action=Action.INFO)
+        sys.exit(AGENT_EXIT_CODE)
     sys.exit(1 if sig == ABORT else 0)
 
 

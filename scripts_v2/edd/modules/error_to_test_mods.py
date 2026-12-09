@@ -147,17 +147,22 @@ def et_agent(ctx) -> str:
         prompt = (f"**注意:这是你第{ctx.verify_attempt}次尝试,前面的案例已被弃用,"
                   f"请换一种思路重新生成。**\n\n" + prompt)
     from .. import agent as agent_mod
+    from ..mod import AGENT_FAILED
     log_path = PROJECT_ROOT / 'edd_log' \
         / f"edd_{log.file_ts()}_{ctx.stem}.log"
-    rc = agent_mod.run(prompt, f'error-to-test for {ctx.key}', PROJECT_ROOT,
-                       agent=ctx.args.agent,
-                       continue_session=False,
-                       log_path=log_path)
+    try:
+        rc = agent_mod.run(prompt, f'error-to-test for {ctx.key}',
+                           PROJECT_ROOT, agent=ctx.args.agent,
+                           continue_session=False,
+                           log_path=log_path)
+    except agent_mod.AgentCallFailed as exc:
+        log.action(f"agent call failed for {ctx.key} — stopping the whole flow: {exc}",
+                   action=Action.FAIL)
+        return AGENT_FAILED
     if rc != 0:
-        log.action("Agent returned non-zero", action=Action.FAIL)
-        gap_mod.cleanup_invalid_tests(
-            set(git_status_all(PROJECT_ROOT)['by_type']['untracked']['tests']['all']))
-        return RETRY
+        log.action(f"agent call failed for {ctx.key} — stopping the whole flow: rc={rc}",
+                   action=Action.FAIL)
+        return AGENT_FAILED
     return NEXT
 
 
@@ -197,8 +202,8 @@ def et_verify_a(ctx) -> str:
                        action=Action.FAIL)
         else:
             # Commits added on top of head_before.  If every one carries the
-            # script's "{user}/{agent}" author (et_commit / commit_gap_variant
-            # / commit_src all pass author=f"{user}/{agent}", e.g.
+            # script's "{user}/{agent}" author (et_commit / commit_src all
+            # pass author=f"{user}/{agent}", e.g.
             # "Lurker/claude"), they are legitimate concurrent commits from
             # another job (e.g. a parallel tdd run), not the error-to-test
             # agent's unauthorized commit — do not reset them away.  Any
@@ -426,6 +431,14 @@ def et_tdd(ctx) -> str:
     log.action("Trigger tdd-loop to fix all open stem in todo_v2.yml ...",
                action=Action.AGENT)
     rc = _run_tdd(ctx)
+    from ..mod import AGENT_FAILED, AGENT_EXIT_CODE
+    if rc == AGENT_EXIT_CODE:
+        # The nested TDD run stopped on an agent call failure.
+        # This is NOT a retryable tdd failure and NOT a giveup: propagate
+        # the dedicated signal so the outer flow stops cleanly.
+        log.action(f"tdd_loop.py exited {rc} (agent call failed) — "
+                   f"stopping the whole flow", action=Action.FAIL)
+        return AGENT_FAILED
     if rc != 0:
         log.action(f"tdd_loop.py exited {rc}", action=Action.FAIL)
         ctx.fix_outcome = 'retry'

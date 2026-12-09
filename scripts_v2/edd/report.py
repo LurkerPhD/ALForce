@@ -12,7 +12,6 @@ from pathlib import Path
 SCHEMA_VERSION = 1
 CONCLUSIONS = ('fixed', 'not_fixed', 'need_help')
 REPORT_DIR = 'tdd_log'  # relative to PROJECT_ROOT
-GAP_PREFIX = 'gap_'  # gap test naming prefix (shared with edd.gap)
 
 
 def report_candidates(root: Path, entry_id: str) -> list[Path]:
@@ -78,42 +77,15 @@ def load_report(path: Path) -> tuple[dict | None, list[str]]:
     return report, []
 
 
-def _is_new_variant_test(rel: str, root: Path) -> bool:
-    """True if *rel* names a NEW (untracked) gap test file.
-
-    prompt.tdd rule 6 directs the agent to add discriminating variant
-    tests (``gap_*_variant`` or similar) when it identifies a proxy-fix
-    temptation, and to declare them honestly in ``files_changed``.  The
-    flow's commit_gap_variant commits them separately from the src/ fix,
-    so a variant path in the report is the expected honest report, not a
-    scope violation (observed: a correct 99.5-minute fix was rejected
-    wholesale because the validator only allowed src/ entries).
-
-    Untracked is the line between ADDING a test (allowed here) and
-    MODIFYING a tracked test (the git-guard's domain, still rejected
-    here).  Fail-safe: on any git error the file counts as tracked.
-    """
-    import subprocess
-    from .gap import is_gap_test_path
-    if not is_gap_test_path(rel, GAP_PREFIX):
-        return False
-    try:
-        out = subprocess.run(
-            ['git', '-C', str(root), 'ls-files', '--', rel],
-            capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return out.returncode == 0 and not out.stdout.strip()
-
-
 def validate_report(report: dict, entry_id: str,
                     root: Path | None = None) -> list[str]:
     """Validate the report against the contract. Returns error list (empty = ok).
 
-    *root* enables the untracked-gap-variant allowance for
-    ``files_changed`` entries under tests/ (conclusion != need_help
-    only).  Without it (legacy pure-function callers, unit tests) the
-    allowance is unavailable and non-src/ entries stay out of scope.
+    ``files_changed`` is strictly src/-only (``need_help`` is descriptive).
+    The normal TDD fixer never touches ``tests/``: a new test file is no
+    longer accepted here and no flow step commits one.  *root* is kept in
+    the signature for callers that still pass it, but the untracked-gap-
+    variant allowance it used to enable has been removed.
     """
     errors: list[str] = []
 
@@ -155,13 +127,6 @@ def validate_report(report: dict, entry_id: str,
             if not isinstance(f, str) or not f.startswith('src/'):
                 if is_need_help:
                     continue  # descriptive only
-                if root is not None and isinstance(f, str) \
-                        and _is_new_variant_test(f, root):
-                    # New discriminating-variant gap test added by the
-                    # fixer (prompt rule 6).  It is committed separately
-                    # by commit_gap_variant, never by commit_src; listing
-                    # it here is the honest report, not a scope violation.
-                    continue
                 errors.append(
                     f"files_changed entry out of scope "
                     f"(must be under src/): {f!r}")

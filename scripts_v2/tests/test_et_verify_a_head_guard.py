@@ -174,3 +174,22 @@ def test_et_verify_a_non_ancestor_not_reset(tmp_project, monkeypatch):
 
 class fake_args:
     agent = None
+
+
+def test_et_verify_a_rejects_staged_src_add(tmp_project, monkeypatch):
+    """An agent that ``git add``s a NEW src/ file (no commit) must be
+    rejected.  ``et_verify_a`` reads ``staged['src']`` to catch this; if the
+    shared ``git_status`` classification stops putting index-added files in
+    ``staged``, the guard goes blind and returns NEXT."""
+    monkeypatch.setattr(et, 'PROJECT_ROOT', tmp_project)
+    _git(tmp_project, 'commit', '--allow-empty', '-m', 'init', check=True)
+    head_before = _head(tmp_project)
+
+    src_file = tmp_project / 'src/unexpected.py'
+    src_file.parent.mkdir(parents=True, exist_ok=True)
+    src_file.write_text('y\n')
+    _git(tmp_project, 'add', 'src/unexpected.py', check=True)
+
+    ctx = _new_ctx(tmp_project)
+    ctx.head_before = head_before
+    assert et.et_verify_a(ctx) == 'retry'

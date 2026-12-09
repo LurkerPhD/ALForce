@@ -27,9 +27,15 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Optional, Union
+
+
+class AgentCallFailed(RuntimeError):
+    """A failed probe or task; a workflow must stop rather than retry it."""
+
 
 # ── Per-agent environment loaded from .vscode/agent.json ──────────
 _AGENT_CONFIG_PATH = Path(__file__).resolve().parents[1] / '.vscode' / 'agent.json'
@@ -110,12 +116,13 @@ def _load_agent_env(agent: str) -> Optional[dict]:
 
 
 def _stream_process(process: subprocess.Popen, out,
-                    timeout: Optional[float] = None) -> int:
+                    timeout: Optional[float] = None,
+                    tail: Optional[list] = None) -> int:
     """逐行读取子进程输出写入 *out*，返回退出码。
 
     *timeout* (seconds) bounds the whole run: on expiry the process group
-    is killed and a non-zero rc is returned, so the loop retries
-    deterministically instead of hanging forever (observed: agent runs up
+    is killed and a non-zero rc is returned so the flow stops
+    instead of hanging forever (observed: agent runs up
     to 107 minutes; a stuck agent once wedged the loop indefinitely).
     ``None`` (default) → no timeout (old behavior).
 
@@ -126,6 +133,7 @@ def _stream_process(process: subprocess.Popen, out,
     import select
     assert process.stdout is not None
     deadline = None if timeout is None else time.monotonic() + timeout
+    kept: list[str] = []
     try:
         while True:
             if deadline is not None:
@@ -135,6 +143,8 @@ def _stream_process(process: subprocess.Popen, out,
                               f"— killing process group\n")
                     out.flush()
                     _kill_group(process)
+                    if tail is not None:
+                        tail[0] = ''.join(kept[-40:])
                     return 124  # conventional timeout exit code
                 wait = min(remaining, 1.0)
             else:
@@ -147,9 +157,21 @@ def _stream_process(process: subprocess.Popen, out,
                 break  # EOF: child closed stdout
             out.write(line)
             out.flush()
+            kept.append(line)
+            if len(kept) > 200:
+                del kept[:-100]
     except (BrokenPipeError, ValueError, OSError):
         pass
-    return process.wait()
+    if tail is not None:
+        tail[0] = ''.join(kept[-40:])
+    try:
+        return process.wait(timeout=None if deadline is None else
+                            max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        out.write(f"\n[agent_runner] TIMEOUT after {timeout}s — killing process group\n")
+        out.flush()
+        _kill_group(process)
+        return 124
 
 
 def _kill_group(process: subprocess.Popen) -> None:
@@ -178,21 +200,17 @@ def _kill_group(process: subprocess.Popen) -> None:
 
 
 def _spawn(cmd: list, env: Optional[dict] = None,
-           cwd: Optional[str] = None) -> subprocess.Popen:
-    proc_env = None
-    if env:
-        base = dict(os.environ)
-        base.update(env)
-        proc_env = base
+           cwd: Optional[str] = None, stderr=subprocess.STDOUT) -> subprocess.Popen:
     return subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=stderr,
         stdin=subprocess.DEVNULL,
         text=True,
+        errors='replace',
         bufsize=1,
         universal_newlines=True,
-        env=proc_env,
+        env=env,
         cwd=cwd,
         # New session so the agent process leads its own group: the
         # timeout kill path (killpg) can then reap the agent AND any
@@ -214,68 +232,157 @@ def _build_command(args: list, prompt: str, continue_session: bool) -> list:
     return cmd
 
 
+_PROBE_PROMPT = 'Reply with exactly OK. Do not call any tools.'
+_PROBE_PERMISSION_FLAGS = {'--dangerously-skip-permissions', '--allow-all-tools', '--auto'}
+
+
+def _object(text: str) -> dict:
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        return {}
+    return obj if isinstance(obj, dict) else {}
+
+
+def _agy_result(text: str) -> dict:
+    result = _object(text)
+    if 'status' in result:
+        return result
+    for line in reversed(text.splitlines()):
+        event = _object(line)
+        if (event.get('event', event.get('type')) == 'result'
+                and isinstance(event.get('result'), dict)):
+            return event['result']
+    return {}
+
+
+def _agy_error(text: str) -> str:
+    """Report the documented AGY_ERROR record, not a guess based on HTTP 429."""
+    for line in reversed(text.splitlines()):
+        if line.startswith('AGY_ERROR:'):
+            data = _object(line.partition(':')[2])
+            status = data.get('status')
+            if isinstance(status, str) and status and status.isascii() and status.replace('_', '').isalnum():
+                return status
+    return ''
+
+
+def _output_format(cmd: list[str]) -> str:
+    for i, arg in enumerate(cmd):
+        if arg.startswith('--output-format='):
+            return arg.partition('=')[2]
+        if arg == '--output-format' and i + 1 < len(cmd):
+            return cmd[i + 1]
+    return ''
+
+
+def _probe_command(args: list[str]) -> list[str]:
+    if sum(arg.count('{prompt}') for arg in args) != 1:
+        raise AgentCallFailed('preflight: expected exactly one {prompt} placeholder')
+    # Do not inject a probe into a pre-existing conversation. The ordinary
+    # {continue} template can still be used by the actual task.
+    if any(a.split('=', 1)[0] in ('--continue', '--conversation', '-c', '--resume')
+           for a in args[1:]):
+        raise AgentCallFailed('preflight: use {continue} rather than explicit session reuse')
+    cmd = _build_command([a for a in args if a not in _PROBE_PERMISSION_FLAGS],
+                         _PROBE_PROMPT, False)
+    if Path(cmd[0]).name == 'agy' and not _output_format(cmd):
+        cmd.extend(['--output-format', 'json'])
+    return cmd
+
+
+def _run_probe(cmd: list[str], env: dict, cwd: Optional[str], out) -> None:
+    # Let the OS resolve exactly the same exe token, cwd and PATH for both
+    # calls. Resolving here in the parent can select a different binary.
+    try:
+        proc = _spawn(cmd, cwd=cwd, env=env, stderr=subprocess.PIPE)
+    except (OSError, ValueError) as exc:
+        raise AgentCallFailed(f'preflight: could not start agent: {exc}') from exc
+    try:
+        stdout, stderr = proc.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        _kill_group(proc)
+        stdout, stderr = proc.communicate()
+        out.write(f'# preflight timed out\n{stdout}{stderr}\n')
+        out.flush()
+        raise AgentCallFailed('preflight: timed out') from None
+    out.write(f'# preflight rc={proc.returncode}\n{stdout}{stderr}\n')
+    out.flush()
+    is_agy = Path(cmd[0]).name == 'agy'
+    backend_error = _agy_error(stderr) if is_agy else ''
+    if proc.returncode or backend_error:
+        detail = f' ({backend_error})' if backend_error else ''
+        raise AgentCallFailed(f'preflight: agent failed rc={proc.returncode}{detail}')
+    if is_agy and _output_format(cmd) in ('json', 'stream-json'):
+        result = _agy_result(stdout)
+        confirmed = (result.get('status') == 'SUCCESS' and
+                     isinstance(result.get('response'), str) and result['response'].strip() == 'OK')
+    else:
+        confirmed = stdout.strip() == 'OK'
+    if not confirmed:
+        raise AgentCallFailed('preflight: agent did not return OK')
+
+
+def _run_task(cmd: list[str], env: dict, cwd: Optional[str], timeout: Optional[float], out) -> None:
+    is_agy = Path(cmd[0]).name == 'agy'
+    # The CLI error record belongs to stderr. Do not mistake model text on
+    # stdout for a backend error. A file lets stderr drain without a pipe.
+    with tempfile.TemporaryFile(mode='w+t', encoding='utf-8', errors='replace') as agy_stderr:
+        try:
+            proc = _spawn(cmd, env=env, cwd=cwd,
+                          stderr=agy_stderr if is_agy else subprocess.STDOUT)
+        except (OSError, ValueError) as exc:
+            raise AgentCallFailed(f'task: could not start agent: {exc}') from exc
+        tail: list = ['']
+        rc = _stream_process(proc, out, timeout=timeout, tail=tail)
+        agy_stderr.seek(0)
+        stderr = agy_stderr.read()
+    if stderr:
+        out.write(stderr)
+    out.write(f'\n# end: {time.strftime("%Y-%m-%d %H:%M:%S")} (rc={rc})\n')
+    out.flush()
+    backend_error = _agy_error(stderr) if is_agy else ''
+    if is_agy and not backend_error and _output_format(cmd) in ('json', 'stream-json'):
+        if _agy_result(tail[0]).get('status') == 'ERROR':
+            backend_error = 'AGY reported ERROR'
+    if rc or backend_error:
+        detail = f' ({backend_error})' if backend_error else ''
+        raise AgentCallFailed(f'task: agent failed rc={rc}{detail}')
+
+
 def run_agent(prompt: str, *, agent: Optional[str] = None,
-              args: Optional[list] = None,
-              env: Optional[dict] = None,
-              cwd: Optional[str] = None,
-              continue_session: bool = False,
+              args: Optional[list] = None, env: Optional[dict] = None,
+              cwd: Optional[str] = None, continue_session: bool = False,
               log_path: Optional[Union[str, Path]] = None,
-              timeout: Optional[float] = None,
-              **kwargs) -> int:
-    """运行 agent 执行指定提示。
+              timeout: Optional[float] = None, **kwargs) -> int:
+    """Run a one-turn OK probe and then the task, or raise AgentCallFailed.
 
-    profile 与运行参数默认从 config.json 的 `agent` 数组读取；显式传入
-    agent / args 时覆盖 config.json 中的值。
-
-    自动从 .vscode/agent.json 加载对应 profile 的环境变量，
-    与调用者传入的 env 合并（调用者 env 优先级更高）。
-
-    Args:
-        prompt: 发送给 agent 的提示文本。
-        agent: profile 名称（如 "opencode1"）。None = 第一个 profile。
-        args: 完整命令列表（首元素为可执行文件，可含 {prompt} 占位符）。
-              None = 从选中的 profile 读取。
-        env: 额外环境变量（与当前进程环境 + profile 默认环境合并）。
-        cwd: 工作目录（None = 当前目录）。
-        continue_session: True 时 {continue} → `--continue`；False 时丢弃。
-        log_path: 非 None 时 agent 的完整输出写入该文件（屏幕不显示），
-              调用命令写入文件头；None = 保持旧行为，逐行实时打印到屏幕。
-        timeout: 整个 agent 运行的超时秒数；None（默认）= 不限时。超时后
-             进程组被终止并返回 rc=124，循环走既有重试路径而非永久挂死。
-        **kwargs: 保留，供扩展（不参与命令构造）。
-
-    Returns:
-        子进程退出码。
+    Both calls use the selected profile/environment/route. A successful
+    probe only demonstrates availability at that moment, not remaining quota.
     """
     profile = load_agent_config(agent)
+    if agent is not None and profile['name'] != agent:
+        raise AgentCallFailed(f'preflight: unknown agent profile {agent!r}')
     if args is None:
         args = profile['args']
-
+    effective_env = dict(os.environ)
+    effective_env.update(_load_agent_env(profile['name']) or {})
+    effective_env.update(env or {})
+    probe = _probe_command(args)
     cmd = _build_command(args, prompt, continue_session)
-
-    # Merge: agent default env < caller override env
-    merged_env = _load_agent_env(profile['name'])
-    if env:
-        if merged_env is None:
-            merged_env = {}
-        merged_env.update(env)
-
-    proc = _spawn(cmd, env=merged_env, cwd=cwd)
     if log_path:
         path = Path(log_path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open('w', encoding='utf-8', buffering=1) as lf:
-            lf.write(f"# start: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
-                     f"# profile: {profile['name']}\n"
-                     f"# cmd: {' '.join(cmd)}\n\n")
-            lf.flush()
-            rc = _stream_process(proc, lf, timeout=timeout)
-            lf.write(f"\n# end: {time.strftime('%Y-%m-%d %H:%M:%S')} "
-                     f"(rc={rc})\n")
-            lf.flush()
-            return rc
-    print(f"Running {profile['name']} with cmd: {' '.join(cmd)}")
-    return _stream_process(proc, sys.stdout, timeout=timeout)
+        with path.open('w', encoding='utf-8', buffering=1) as out:
+            out.write(f'# profile: {profile["name"]}\n')
+            _run_probe(probe, effective_env, cwd, out)
+            out.write(f'# task start: {time.strftime("%Y-%m-%d %H:%M:%S")}\n')
+            out.flush()
+            _run_task(cmd, effective_env, cwd, timeout, out)
+    else:
+        _run_probe(probe, effective_env, cwd, sys.stderr)
+        _run_task(cmd, effective_env, cwd, timeout, sys.stdout)
+    return 0
 
 
 if __name__ == "__main__":
@@ -286,4 +393,7 @@ if __name__ == "__main__":
     ap.add_argument("--agent", default=None,
                     help="agent profile 名称（默认: config.json 第一个 profile）")
     args = ap.parse_args()
-    sys.exit(run_agent(args.prompt, agent=args.agent))
+    try:
+        sys.exit(run_agent(args.prompt, agent=args.agent))
+    except AgentCallFailed as exc:
+        sys.exit(str(exc))

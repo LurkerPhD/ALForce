@@ -158,14 +158,16 @@ def test_validate_id_still_rejects_unrelated_strip():
     assert any('does not match' in e for e in errs)
 
 
-# ── untracked gap-variant allowance (conclusion=fixed) ──────────────
+# ── no variant allowance: tests/ paths are out of scope ─────────────
 
-def test_fixed_accepts_untracked_gap_variant(tmp_path):
-    """prompt.tdd rule 6 requires the agent to ADD a discriminating
-    variant test and declare it honestly in files_changed; the flow's
-    commit_gap_variant commits it separately.  An UNTRACKED variant
-    path alongside real src/ changes must be accepted — the observed
-    incident: a correct 99.5-min fix was rejected wholesale."""
+def test_fixed_rejects_untracked_gap_variant(tmp_path):
+    """The normal TDD fixer only repairs src/.  A new (untracked) gap
+    test declared in files_changed is NOT a commit target any more: the
+    flow has no commit_gap_variant step, so accepting the path would
+    promise a commit the flow never makes.  The contract is src/-only
+    even when the path is named like a variant and does not exist in
+    git yet (that allowance was removed with the automatic variant
+    collection)."""
     git_repo = tmp_path / 'repo'
     git_repo.mkdir()
     import subprocess
@@ -176,7 +178,7 @@ def test_fixed_accepts_untracked_gap_variant(tmp_path):
     rep = {**_good(), 'files_changed': ['src/passes/a.py',
                                         'tests/e2e_single/gap_aaa_variant.f']}
     errs = report.validate_report(rep, 'gap_aaa', root=git_repo)
-    assert errs == []
+    assert any('out of scope' in e for e in errs)
 
 
 def test_fixed_rejects_tracked_variant_path(tmp_path):
@@ -214,13 +216,22 @@ def test_fixed_rejects_non_variant_tests_path(tmp_path):
     assert any('out of scope' in e for e in errs)
 
 
-def test_variant_allowance_requires_root():
-    """Legacy pure-function callers (no root): non-src/ entries stay out
-    of scope — fail safe, matches pre-change behavior."""
+def test_variant_path_rejected_with_or_without_root(tmp_path):
+    """The src/-only contract holds whether or not the caller passes
+    ``root``; the untracked-variant allowance is gone for every caller."""
+    git_repo = tmp_path / 'repo'
+    git_repo.mkdir()
+    import subprocess
+    subprocess.run(['git', 'init', '-q'], cwd=git_repo, check=True)
+    variant = git_repo / 'tests/e2e_single/gap_aaa_variant.f'
+    variant.parent.mkdir(parents=True)
+    variant.write_text('* variant\n', encoding='utf-8')
     rep = {**_good(), 'files_changed': ['src/passes/a.py',
                                         'tests/e2e_single/gap_aaa_variant.f']}
-    errs = report.validate_report(rep, 'gap_aaa')
-    assert any('out of scope' in e for e in errs)
+    assert any('out of scope' in e
+               for e in report.validate_report(rep, 'gap_aaa', root=git_repo))
+    assert any('out of scope' in e
+               for e in report.validate_report(rep, 'gap_aaa'))
 
 
 def test_fixed_requires_src_entry():

@@ -143,19 +143,20 @@ loop[entry_loop, cond=has_open_entry, max_iter=args.max_iterations]:
                                             #   不可分发: FORTRAN_BUILD_FAIL /
                                             #   blacklisted / 测试已删除 / requirement
     agent_tdd_task                          # 记录 head_before; 调 agent 修复 src/
-                                            #   agent rc!=0 → mark_reopen + RETRY
+                                            #   预检或 agent 调用失败 → AGENT_FAILED，整轮退出
+    check_new_tests                         # 本轮新增 tests/ 文件 → 停机，保留文件
     check_report_contract                   # 校验 agent 的 report.json
                                             #   need_help → 自动调 repair-test-case
                                             #   非 fixed → mark_reopen + RETRY
-    check_git_guard                         # 守门: 无 git commit / tests/ 未弱化 /
-                                            #   src/ 有改动; 违规 → 回滚 + RETRY
+    check_git_guard                         # 守门: 无 git commit / tests/ 未新增或弱化 /
+                                            #   src/ 有改动; 本轮新增 tests/ 文件 → 停机
+                                            #   (保留文件, 条目不结案); 违规 → 回滚 + RETRY
     branch[verify_kind, selector=entry_kind]:
         unit    → unit_pytest               # pytest tests/unit/<id>.py 须通过
         default → verify_regression         # 该测试全 4 配置(ifort+gfortran × i4+i8)全 PASS
     verify_full_regression                  # 全量套件 × 4 配置, 增量同步 todo_v2.yml
                                             #   (PASS→done, 失败→保持 open)
     commit_src                              # 提交 src/ 修复; 失败仅警告, 不回滚条目
-    commit_gap_variant                      # 提交 agent 新增的未跟踪鉴别性变体测试
 ```
 
 ### 2.3 流程图
@@ -174,7 +175,8 @@ loop[entry_loop, cond=has_open_entry, max_iter=args.max_iterations]:
                      ┌────────────────────────────────┐
                      │ agent_tdd_task: agent 修 src/     │
                      └────────────────────────────────┘
-                       │ agent rc != 0? ──是──► mark_reopen + RETRY(重启循环体)
+                       │ 预检或 agent 调用失败? ──是──► AGENT_FAILED(退出整轮)
+                       │ 本轮新增 tests/ 文件? ──是──► 停机并保留文件
                        ▼
                      ┌────────────────────────────────┐
                      │ check_report_contract            │
@@ -187,12 +189,15 @@ loop[entry_loop, cond=has_open_entry, max_iter=args.max_iterations]:
                      ┌────────────────────────────────┐
                      │ check_git_guard                 │
                      └────────────────────────────────┘
+                       │ 本轮新增 tests/ 文件?
+                       │   └─ 是 → 保留文件, 若条目已被增量同步标 done 则重新打开,
+                       │            EXIT(本 run 停止, 不进入验证/提交分支)
+                       ▼
                        │ 违规?
                        │   ├─ 硬失败(无 src/ 改动/agent 已提交)
                        │   │    ├─ 条目已 done(增量同步所致)→ 正常继续
                        │   │    └─ 否则 回滚 src/ 编辑 + EXIT(本 run 停止,条目留 open)
-                       │   └─ 软失败 → 恢复被弱化的 tests/
-                       │        (agent 新增的变体测试保留) + mark_reopen + RETRY
+                       │   └─ 软失败 → 恢复被弱化的 tests/ + mark_reopen + RETRY
                        ▼
                      ┌────────────────────────────────┐
                      │ 分支: 条目类型                   │
@@ -209,47 +214,29 @@ loop[entry_loop, cond=has_open_entry, max_iter=args.max_iterations]:
                        ▼
                      ┌────────────────────────────────┐
                      │ commit_src: 提交 src/ 修复        │
-                     │ commit_gap_variant: 提交新增的     │
-                     │   鉴别性变体测试(无则跳过)          │
                      └────────────────────────────────┘
                        │
                        └───────► 回到循环顶, 重新读 todo_v2.yml
 ```
 
-### 2.4 鉴别性变体 (discriminating variant)
+### 2.4 临时探针与 gap 入库的边界
 
-TDD 流程里"变体"不是可选增强,而是修复正确性的**核心机制**,体现在
-`git_guard_check`(守门)与 `commit_gap_variant`(提交)两个环节。
+普通 TDD 只修复**已有条目**,不自动生成或收录变体测试。
 
-**tests/ 守门原则**
-
-```
-修改/删除已有测试 → 禁止(视为"弱化"测试, 守门直接恢复 + 重试)
-新增未跟踪测试    → 允许(这是修复的"鉴别性变体", 由脚本单独提交)
-```
-
-**为什么要变体**: 单看原 gap 测试转绿并不足以证明修复正确。agent 可能用
-一个**代理修复 (proxy fix)** 让测试通过——比如硬编码输出、绕过产生 bug 的
-代码路径、针对该测试特判。鉴别性变体就是一个**新增的测试文件**,它描述的
-是同一 bug 的另一个场景/输入,代理修复会在它上面失败、而真实修复能通过。
-因此变体是防止"修假了"的检验手段。
-
-**变体从哪来**: agent 在修复过程中自行**新增**这些测试文件(命名自由,
-`gap_*` 前缀)。脚本不做干预,只负责在守门时**保留**它们、在流程末**提交**它们。
-
-**如何提交**: 变体测试是测试侧的产物,与 src/ 修复分开提交,遵循
-"一层一个提交":
-
-```
-commit_src         →  git commit "fix: <entry_id> — <fail_type>"
-                      (仅 src/ 改动, 提交消息固定)
-commit_gap_variant →  git commit "gap: <entry_id> — discriminating variant"
-                      (仅本次新增的未跟踪 tests/ 文件; 没有则跳过)
-```
-
-**守门交互**: `check_git_guard` 检测到 agent 修改/删除了已有测试时会回滚
-这些改动;但**新增**的未跟踪测试文件会被保留下来,交给 `commit_gap_variant`
-在流程末尾统一提交——既不许 agent 自己提交,也不许把它们丢掉。
+- **临时探针**允许存在(用于调查根因、区分多种解释),但只能放在仓库之外的
+  临时目录,或修复完成前删除;不得留在 `tests/` 下。修复结束后 `tests/` 中
+  不得出现本轮新增的文件。
+- **发现真实合法红例**:任何新的红例都必须走普通 gap 的**提炼 → 参考验证 →
+  复现 → 入库**路径(`error-to-test` 流程),而不是由 fixer 的临时文件代替验证。
+  这样入库的案例同样受"Fortran 参考可构建运行 + 修前 alforce FAIL"的验证约束。
+- **守门**:`check_git_guard` 在 `agent_tdd_task` 记录 `tests/` 快照(已跟踪文件
+  摘要 + 未跟踪/暂存路径),修复后与本轮快照做差集;本轮新增的任何 `tests/`
+  文件(未跟踪或 `git add` 暂存)都会**停止本轮**并**保留文件**供人工处置——
+  不删除、不 stash、不进入任何提交。若条目已被 agent 自己的 `test.py` 增量同步
+  标为 done,会先重新打开,避免留下无人收录的孤儿变体。修复前就已存在的未跟踪
+  文件不属于本轮产物,原样保留、不提交。
+- **need_help 独立分支不变**:测试基建缺陷仍由 `repair-test-case` 修复并提交。
+- 仓库中已有的变体和全部现有回归**保留不动**。
 
 ### 2.5 关键规则
 
@@ -259,11 +246,26 @@ commit_gap_variant →  git commit "gap: <entry_id> — discriminating variant"
 - **提交独立于 done**: 提交失败/跳过不会把条目回滚到 open(外部 harness
   可能接管提交)。
 - **agent 是受限工人**: git 提交与 todo_v2.yml 变更一律由脚本执行,agent
-  不允许提交(`git_guard_check`)。agent 只能添加(未跟踪)测试,不能修改/删除
-  已存在的测试。
+  不允许提交(`git_guard_check`)。普通修复只允许改 `src/`;不得修改、删除
+  或新增 `tests/` 下任何文件(本轮新增的 `tests/` 文件会停机并保留待人工处置)。
 - `--commit` 是人工补录路径: 校验报告契约 + 条目状态 = done 后,只提交 src/。
-- 修复提交消息固定: `fix: <entry_id> — <fail_type>`;gap 变体测试消息固定:
-  `gap: <entry_id> — discriminating variant`。
+- 修复提交消息固定: `fix: <entry_id> — <fail_type>`。
+
+### 2.6 Agent 预检失败或正式调用出错 → 停整轮
+
+每次调用先用同一可执行文件、模型参数、环境和工作目录发一条短提示，只要求返回
+`OK`，不续接正式任务的会话。预检只有退出码为 0 且回复恰为 `OK` 才放行；
+AGY 使用 JSON 回复，其他 profile 检查标准输出的纯文本。这个检查验证的是当前可用性，
+不查余额、不推断 `429` 的含义，也不保证剩余额度足够完成任务。它本身会发一次模型请求。
+
+预检失败、正式调用无法启动、超时、非零退出或 AGY 明确报告结构化错误，均走
+`AGENT_FAILED` 停机信号。CLI 用专用非零退出码 `AGENT_EXIT_CODE = 75` 传播：
+包括内层 TDD→外层 EDD，也包括转换失败修复扫、坏苹果二分和基线全 C++ 扫描。
+原始错误通过 agent 日志或 stderr 保留，不重试、不切 profile、不派发下一条，
+不执行失败清理或把额度/网络故障记成 case 的 giveup。已落盘的工作和检查点保留。
+
+只有 agent 调用正常结束，后续才进入报告和测试验收。正常调用后的报告不符契约、
+修复结论 `not_fixed` 或本地验证失败，仍走原有流程，不与 agent 调用错误混为一类。
 
 ---
 
@@ -406,7 +408,7 @@ et_ctx_prepare        # 失败尝试簿记; 超过 max_fix_attempts → giveup;
                       #   记录 src/ mtime 快照、head_before
 loop[extract_loop, cond=not_et_done, max_iter=max_verify_retries]:
     et_agent          # 调 error-to-test agent 生成最小 gap 测试 (tests/ 下)
-                      #   rc!=0 → 清理无效测试 + RETRY
+                      #   预检或 agent 调用失败 → AGENT_FAILED，不清理现场
     et_verify_a       # agent 不得动保护路径(tracked tests/src/NASTRAN/build_nastran)
                       #   违规 → 清理 + RETRY; 顺带撤销 agent 自己的 git 提交
     et_collect_tests  # 只收集未跟踪的 tests/ 新文件, 按格式梯子分类
@@ -418,8 +420,7 @@ loop[extract_loop, cond=not_et_done, max_iter=max_verify_retries]:
                       #   → et_done = True
 et_check_extracted    # 抽取失败: 清理, stem 保持 WIP, RETRY
 et_tdd               # 调 tdd_loop.py 清空 todo_v2.yml 全部 open 条目
-                     #   (即 §2 的完整 tdd_flow, 含 agent 新增变体测试的
-                     #   commit_gap_variant 步骤)
+                     #   (§2 的 tdd_flow; 只修 src/, 不收录变体测试)
 et_verify_tdd        # tests/ 未被改动 + todo 条目已 done, 否则 RETRY
 edd_reconvert        # src/ 在修复期间变化时: 重跑 f2c 转换全部 PASS+WIP stems
 stem_keep_wip        # stem 保持 WIP 供下轮再验证; fix_outcome = done

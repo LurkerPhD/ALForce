@@ -58,7 +58,8 @@ todo_parse                          校验 todo_v2.yml 格式
 loop[entry_loop, cond=has_open_entry, max_iter=args.max_iterations]:
     todo_next_entry                 取第一个可分发的 open 条目
     agent_tdd_task                  记录 head_before;调 agent 修 src/
-                                       rc!=0 → mark_reopen + RETRY
+                                       预检或 agent 调用失败 → AGENT_FAILED，整轮退出
+    check_new_tests                 本轮新增 tests/ → 停机并保留文件
     check_report_contract           校验 agent 的 report.json
                                        need_help → 自动调 repair-test-case
                                        非 fixed → mark_reopen + RETRY
@@ -68,10 +69,9 @@ loop[entry_loop, cond=has_open_entry, max_iter=args.max_iterations]:
         default → verify_regression 该测试 4 配置全 PASS
     verify_full_regression          全量套件 × 4 配置,增量同步 todo_v2.yml
     commit_src                      提交 src/ 修复
-    commit_gap_variant              提交 agent 新增的未跟踪鉴别性变体测试
 ```
 
-`--entry` 聚焦模式**省略 `commit_gap_variant`**（完整流程才有）。
+聚焦模式(`--entry`)与完整流程使用相同的守门语义;两者都不含变体自动收录步骤。
 
 ### 条目从哪来
 
@@ -118,30 +118,31 @@ TDD 的 gate `verify.run_full_regression` → `sync_todo_v2_from_results`（全�
 
 ## 4. git 守门（TDD 期间）
 
-`edd/tdd.py:43-65` `git_guard_check(root, entry, head_before)` 强制：
+`edd/tdd.py` `git_guard_check(root, entry, head_before)` 强制：
 
 1. `git_head(root) == head_before` —— **agent 不许自己 commit**；
 2. `tests/` 下**没有** modified/deleted 文件（不许**弱化**已有测试）；
-   **新增未跟踪的测试文件是被明确允许的**（fixer 的"鉴别性变体"）；
 3. `src/` 下至少有一个 dirty/untracked 文件（`src_dirty`），否则"no src/ changes found"。
 
-返回错误列表（空 = ok）。`tdd_mods.check_git_guard`（`:343-411`）：
+返回错误列表（空 = ok）。`tdd_mods.check_git_guard`：
 
-- 只恢复 **modified/deleted** 的测试（`git_checkout`）；**untracked 变体保留**；
+- **本轮新增 `tests/` 文件 → 停机**：`agent_tdd_task` 在 agent 运行前记录
+  `tests/` 快照（已跟踪文件摘要 + 未跟踪/暂存路径）；修复后任一本轮新增的
+  `tests/` 文件（未跟踪或 `git add` 暂存）都停止本轮、**保留文件**（不删除、
+  不 stash、不提交），若条目已被增量同步标 done 则先重新打开。本轮之前就存在的
+  未跟踪文件不算本轮产物，原样保留。
+- 只恢复 **modified/deleted** 的测试（`git_checkout`）；
 - **硬失败**（"no src/ changes" / "agent made a git commit"）无法自愈 →
   若条目已因增量同步变 done 就收尾，否则回滚 dirty `src/` 并 EXIT（条目留 open 给下次）；
 - 其它守门失败 → `_retry_reopen`（把条目改回 open 再 RETRY）。
 
-### 鉴别性变体（discriminating variant）
+### 临时探针与 gap 入库（不再自动收录变体）
 
-**为什么需要**：单看原 gap 转绿**不足以**证明修复正确 —— agent 可能用一个
-**代理修复**（硬编码输出、绕开产生 bug 的路径、针对该测试特判）让它通过。
-一个**新增的测试文件**（同一 bug 的另一个场景），代理修复会在它上面失败、
-真修复能通过。所以变体是**防"修假了"的检验手段**。
-
-**从哪来**：agent 在修复过程中**自行新增**；脚本不干预，只负责守门时**保留**、
-流程末**提交**（消息 `gap: <entry_id> — discriminating variant`）。
-**一层一个提交**：`fix:` 只含 `src/`，`gap:` 只含新增 `tests/` 文件。
+普通 TDD 只修复已有条目，**不自动生成或收录变体测试**。fixer 可以用临时探针
+调查根因，但探针只能放在仓库外或修复结束前删除，不得留在 `tests/` 下。任何新
+发现的合法红例都走普通 gap 的**提炼 → 参考验证 → 复现 → 入库**路径（`error-to-test`），
+由该路径的验证（Fortran 参考可构建运行 + 修前 alforce FAIL）把关，而不是用 fixer
+的临时文件代替。仓库中已有的变体与回归保留不动。
 
 ---
 
@@ -157,7 +158,7 @@ TDD 的 gate `verify.run_full_regression` → `sync_todo_v2_from_results`（全�
 ```
 
 校验要点：schema_version、id 匹配、conclusion 合法、
-`files_changed` 非空且限于 `src/`（`need_help` 豁免；新的未跟踪 `tests/` 变体允许）、
+`files_changed` 非空且限于 `src/`（`need_help` 豁免）、
 `verification` 非空且含 pass|fail、`root_cause` 必填。
 
 ---

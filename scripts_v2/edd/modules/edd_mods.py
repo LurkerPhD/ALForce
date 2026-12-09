@@ -25,7 +25,7 @@ from ..gitguard import (
     check_critical_clean, corpus_guard_paths, git_status_all)
 from alcorpora.verify.log import Action
 from alcorpora.verify.log import C
-from ..mod import NEXT, EXIT, ABORT, register
+from ..mod import NEXT, EXIT, ABORT, AGENT_FAILED, register
 from ..stem import _copy_curr_to_latest, _print_result  # shared helpers
 
 
@@ -273,7 +273,14 @@ def edd_fix_f2c_failures(ctx) -> str:
             ctx.stem = Path(key.split('/', 1)[1]).stem
             ctx.fail_status = st.STATE_F2C_FAIL
             ctx.fail_details = errors.get(f2c_mod.failure_key(key), '')
-            _run_fix(ctx)
+            sig = _run_fix(ctx)
+            if sig == AGENT_FAILED:
+                # Agent call failed: stop the whole scan now.  Never
+                # dispatch another stem, never fall through to NEXT (which
+                # would let the flow continue as though the scan finished).
+                log.action(f"agent call failed at {key} — stopping the "
+                           f"conversion repair scan", action=Action.FAIL)
+                return AGENT_FAILED
         still = [k for k in todo if not _translated(ctx, k)]
         if len(still) == len(todo):
             log.action(f"no stem converted in this round — stopping with "
@@ -409,7 +416,7 @@ def edd_fix_build_failures(ctx) -> str:
                    f"{st.color_status(st.STATE_BUILD)} build repair skipped",
                    action=Action.WARN)
         return NEXT
-    from full_cpp_sweep import SWEEP_PASS, sweep_all_cpp_to_build
+    from full_cpp_sweep import SWEEP_AGENT_FAILED, SWEEP_PASS, sweep_all_cpp_to_build
     log.action("phase ② — BUILD_FAIL: building the whole tree as C++ and "
                "repairing compile errors (full_cpp_sweep)", action=Action.AGENT)
     outcome = sweep_all_cpp_to_build(ctx, all_pass=True, restore_state=True)
@@ -419,6 +426,8 @@ def edd_fix_build_failures(ctx) -> str:
     # error-to-test through the baseline template (edd_fix_f2c_failures
     # clears it for the same reason).
     ctx.baseline = False
+    if outcome == SWEEP_AGENT_FAILED:
+        return AGENT_FAILED
     if outcome == SWEEP_PASS:
         log.action("phase ② — the whole tree builds (and benchmarks) as C++",
                    action=Action.OK)
@@ -611,11 +620,16 @@ def bl_apply(ctx) -> str:
 def _run_fix(ctx) -> str:
     """Execute the fix sub-flow for the failing stem; sets ctx.fix_outcome."""
     from ..modules.error_to_test_mods import fix_flow
-    from ..mod import run_flow
+    from ..mod import AGENT_FAILED, run_flow
     log.action(f"Entrying fix sub-process — {ctx.key} ({ctx.fail_status})",
                action=Action.AGENT)
     ctx.fix_outcome = 'retry'
     sig = run_flow(ctx, fix_flow(ctx))
+    if sig == AGENT_FAILED:
+        # Agent call failed: stop the whole flow.  Never record a giveup
+        # and never let the caller advance to the next stem.
+        ctx.fix_outcome = AGENT_FAILED
+        return sig
     if sig in (ABORT,):
         ctx.fix_outcome = 'giveup'
     return sig
@@ -808,6 +822,13 @@ def stem_apply_fail(ctx) -> str:
     if ctx.fix and status in ctx.tuning.fix_trigger_states:
         ctx.fail_status = status
         _run_fix(ctx)
+        if ctx.fix_outcome == AGENT_FAILED:
+            # Agent call failed: stop the whole flow now.  Do not advance
+            # to the next stem, do not save the stem as giveup, do not
+            # re-queue it for retry.
+            log.action(f"agent call failed — stopping the EDD flow at "
+                       f"{ctx.key}", action=Action.FAIL)
+            return AGENT_FAILED
         if ctx.fix_outcome == 'giveup':
             log.raw(f"    {ctx.key} stays {st.color_status(status)}")
             decision.advance_next(

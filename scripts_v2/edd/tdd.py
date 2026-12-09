@@ -7,7 +7,9 @@ agent.
 """
 
 
+import hashlib
 import json
+import subprocess
 from pathlib import Path
 
 from git_utils import git_config_user_name, git_head, git_commit
@@ -46,10 +48,12 @@ def git_guard_check(root: Path, entry: todo_v2.Entry,
 
     Returns error list (empty = ok).
 
-    ``tests/`` policy: MODIFYING or DELETING an existing test is forbidden
-    (weakening).  ADDING a new (untracked) test file is ALLOWED — that is
-    the fixer's discriminating variant (a new test that a proxy fix would
-    fail on, committed separately via commit-gap).
+    ``tests/`` policy: the normal fixer may only change ``src/``.
+    MODIFYING or DELETING an existing test is rejected here (weakening);
+    ADDING a new test file is rejected by the flow's new-test guard
+    (:func:`tests_snapshot` / :func:`new_test_files`), which stops the
+    round and preserves the file for triage.  Neither kind of test change
+    is ever committed by the TDD flow.
     """
     errs: list[str] = []
     if git_head(root) != head_before:
@@ -63,6 +67,66 @@ def git_guard_check(root: Path, entry: todo_v2.Entry,
     if not src_dirty:
         errs.append('no src/ changes found')
     return errs
+
+
+# ── tests/ new-file guard ─────────────────────────────────────
+def tests_snapshot(root: Path) -> dict[str, str]:
+    """Digest every tracked file under ``tests/`` plus every untracked and
+    staged file there, as of now.
+
+    The normal TDD fixer may only change ``src/``.  To tell THIS attempt's
+    new test files from files that were already there (another stem's
+    untracked work, a human's WIP), the flow records this snapshot before
+    the agent runs and diffs against it afterwards — a path absent before
+    and present now is this attempt's product.  Tracked-file digests are
+    recorded too, so an agent that stages a tracked test cannot slip past
+    by making it look "already there".
+
+    A missing/odd path never raises: an unreadable file simply has no
+    digest, and the path still counts as present (its existence is what
+    the guard compares).
+    """
+    from git_utils import git_status
+    result: dict[str, str] = {}
+    tracked = subprocess.run(
+        ['git', '-C', str(root), 'ls-files', '-z', '--', 'tests'],
+        capture_output=True, text=True).stdout
+    for name in tracked.split('\0'):
+        if name:
+            result[name] = _digest(root / name)
+    st = git_status(root, ['tests'])
+    for name in st['untracked'] + st['staged'] + st.get('index_added', []):
+        if name.startswith('tests/'):
+            result[name] = _digest(root / name)
+    return result
+
+
+def _digest(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except (OSError, ValueError):
+        return ''
+
+
+def new_test_files(root: Path, before: dict[str, str]) -> list[str]:
+    """test files created (untracked or index-added) by this attempt.
+
+    ``before`` is the pre-attempt :func:`tests_snapshot`.  A path under
+    ``tests/`` that is untracked or index-added NOW but was neither tracked
+    nor untracked/staged/index-added before is new to this attempt.
+
+    Index-added (porcelain ``A``/``R``/``C`` in the X column, which includes
+    ``AM``: added then edited) is read from the index precisely so a worktree
+    modification cannot hide it.  Modified *tracked* tests are the git
+    guard's domain, not this one — they already existed, so they are not
+    "new".
+    """
+    from git_utils import git_status
+    st = git_status(root, ['tests'])
+    present = set(st['untracked']) | set(st['staged']) | set(
+        st.get('index_added', []))
+    return sorted(p for p in present
+                  if p.startswith('tests/') and p not in before)
 
 
 def commit_src(root: Path, entry: todo_v2.Entry, author: str,

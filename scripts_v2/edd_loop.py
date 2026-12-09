@@ -33,7 +33,8 @@ from edd import config, runner  # noqa: E402
 from alcorpora.verify import log  # noqa: E402
 from alcorpora.verify.log import Action  # noqa: E402
 from edd.context import EddContext  # noqa: E402
-from edd.mod import ABORT, run_flow  # noqa: E402
+from edd.mod import (ABORT, AGENT_FAILED, AGENT_EXIT_CODE,  # noqa: E402
+                     run_flow)
 from edd.modules import edd_mods  # noqa: E402 (registers all modules)
 
 
@@ -106,6 +107,10 @@ def main() -> None:
 
     # ── Run the composed EDD flow ──
     sig = run_flow(ctx, edd_mods.edd_flow(ctx))
+    if sig == AGENT_FAILED:
+        log.action(f"{log.C['red']}EDD loop stopped — agent call "
+                   f"failed{log.C['reset']}", action=Action.INFO)
+        sys.exit(AGENT_EXIT_CODE)
     if sig == ABORT:
         log.action(f"{log.C['red']}EDD loop aborted{log.C['reset']}",
                    action=Action.INFO)

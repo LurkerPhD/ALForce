@@ -16,7 +16,7 @@ from edd import lock as lock_mod  # noqa: E402
 from edd import report as report_mod  # noqa: E402
 from edd import todo_v2  # noqa: E402
 from edd import verify  # noqa: E402
-from edd.mod import ABORT, EXIT, NEXT, FlowCtx, run_flow  # noqa: E402
+from edd.mod import ABORT, AGENT_FAILED, EXIT, NEXT, FlowCtx, run_flow  # noqa: E402
 from edd.modules import tdd_mods  # noqa: E402
 
 
@@ -183,18 +183,25 @@ def test_missing_report_retries_until_success(flow_env, monkeypatch):
     assert entries[0].status == 'done'
 
 
-def test_agent_failure_retries_until_done(flow_env, monkeypatch):
+def test_agent_failure_stops_without_redispatch_and_preserves_work(flow_env, monkeypatch):
     ctx, root = flow_env
-    # agent fails twice, then succeeds — the loop retries the open entry
-    # (no attempt limit, no skip); eventually the fix passes → done
-    monkeypatch.setattr(agent_mod, 'run', _agent_report_sequence(
-        root, 'gap_demo', [1, 1, ('fixed', None)]))
-    f = root / 'src' / 'passes' / 'a.py'
-    f.write_text('fixed')
-    sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
-    assert sig != ABORT
-    entries = todo_v2.parse(root / 'todo_v2.md')
-    assert entries[0].status == 'done'   # retried until fixed, never skipped
+    calls = []
+    candidate = root / 'src' / 'passes' / 'a.py'
+
+    def fail(*a, **k):
+        calls.append(1)
+        candidate.write_text('unfinished fix')
+        todo_v2.mark_done(ctx.todo_path, 'gap_demo')
+        return 1
+
+    monkeypatch.setattr(agent_mod, 'run', fail)
+    assert run_flow(ctx, tdd_mods.tdd_flow(ctx.args)) == AGENT_FAILED
+    assert calls == [1]
+    assert todo_v2.parse(ctx.todo_path)[0].status == 'open'
+    assert candidate.read_text() == 'unfinished fix'
+    assert 'fix: gap_demo' not in subprocess.run(
+        ['git', '-C', str(root), 'log', '--oneline'], check=True,
+        capture_output=True, text=True).stdout
 
 
 def test_bad_report_conclusion_retries_until_fixed(flow_env, monkeypatch):
@@ -278,7 +285,7 @@ def test_need_help_repair_agent_failure_stops(flow_env, monkeypatch):
 
     monkeypatch.setattr(agent_mod, 'run', fake)
     sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
-    assert sig == EXIT
+    assert sig == AGENT_FAILED
     assert calls['n'] == 2
     assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'open'
     assert 'fix: gap_demo' not in subprocess.run(
@@ -438,17 +445,22 @@ def test_no_src_changes_open_entry_stops_loop_stays_open(flow_env, monkeypatch):
         capture_output=True, text=True).stdout
 
 
-def test_agent_never_succeeds_hits_max_iterations(flow_env, monkeypatch):
+def test_unfixed_reports_hit_max_iterations(flow_env, monkeypatch):
     ctx, root = flow_env
-    # agent NEVER succeeds — the loop's max_iterations dead-loop fuse
+    # Successful calls keep reporting not_fixed — the loop's dead-loop fuse
     # stops it (the entry stays open for a future run, never skipped)
     ctx.args.max_iterations = 3
-    monkeypatch.setattr(agent_mod, 'run', _agent_report_sequence(
-        root, 'gap_demo', [1]))
-    f = root / 'src' / 'passes' / 'a.py'
-    f.write_text('fixed')
+    calls = []
+
+    def not_fixed(*a, **k):
+        calls.append(1)
+        _write_report(root, 'gap_demo', conclusion='not_fixed')
+        return 0
+
+    monkeypatch.setattr(agent_mod, 'run', not_fixed)
     sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
-    assert sig != ABORT
+    assert sig == NEXT
+    assert len(calls) == 3
     entries = todo_v2.parse(root / 'todo_v2.md')
     assert entries[0].status == 'open'   # never skipped, still open
 
@@ -507,6 +519,158 @@ def test_a_refused_commit_reports_the_whole_reason(flow_env, monkeypatch,
     out = capsys.readouterr().out
     assert detail in out, out                # what to fix, not just "FAILED"
     assert 'UNCOMMITTED' in out, out
+
+
+def _git_log_names(root) -> str:
+    return subprocess.run(['git', '-C', str(root), 'log', '--name-only'],
+                          capture_output=True, text=True).stdout
+
+
+def _git_status(root) -> str:
+    return subprocess.run(['git', '-C', str(root), 'status', '--porcelain',
+                           '--untracked-files=all'],
+                          capture_output=True, text=True).stdout
+
+
+def _write_report_raw(root, payload):
+    p = report_mod.report_path(root, payload['id'])
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(payload))
+
+
+def test_new_test_file_undeclared_stops_round(flow_env, monkeypatch):
+    """A normal fixer leaves a NEW test file it did not declare (and the
+    report contract no longer accepts test paths).  The round must STOP
+    before any verify/commit branch: the new file is preserved (never
+    deleted), nothing is committed, and the entry stays open."""
+    ctx, root = flow_env
+    new = root / 'tests' / 'e2e_single' / 'gap_generated.f90'
+
+    def fake(prompt, label, root_, agent=None, continue_session=False,
+             log_path=None):
+        (root / 'src' / 'passes' / 'a.py').write_text('fixed')
+        new.parent.mkdir(parents=True, exist_ok=True)
+        new.write_text('program p\nend program\n')
+        _write_report(root, 'gap_demo')      # declares only src/
+        return 0
+
+    monkeypatch.setattr(agent_mod, 'run', fake)
+    sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
+
+    assert sig == EXIT
+    assert new.exists(), 'new test file must be preserved, not deleted'
+    assert new.read_text() == 'program p\nend program\n'
+    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'open'
+    log = _git_log_names(root)
+    assert 'fix: gap_demo' not in log
+    assert 'discriminating variant' not in log
+    status = _git_status(root)
+    assert 'gap_generated.f90' in status           # still untracked
+    assert 'src/passes/a.py' in status             # src fix left uncommitted
+
+
+def test_staged_new_test_stops_round(flow_env, monkeypatch):
+    """The same violation when the agent ``git add``s the new test: a
+    staged-add is still this attempt's new test file and must stop the
+    round with no commit."""
+    ctx, root = flow_env
+    new = root / 'tests' / 'e2e_single' / 'gap_generated.f90'
+
+    def fake(prompt, label, root_, agent=None, continue_session=False,
+             log_path=None):
+        (root / 'src' / 'passes' / 'a.py').write_text('fixed')
+        new.parent.mkdir(parents=True, exist_ok=True)
+        new.write_text('program p\nend program\n')
+        subprocess.run(['git', '-C', str(root), 'add', '--', str(new)],
+                       check=True)
+        _write_report(root, 'gap_demo')
+        return 0
+
+    monkeypatch.setattr(agent_mod, 'run', fake)
+    sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
+
+    assert sig == EXIT
+    assert new.exists()
+    assert 'fix: gap_demo' not in _git_log_names(root)
+    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'open'
+
+
+def test_preexisting_untracked_test_is_preserved_and_not_committed(
+        flow_env, monkeypatch):
+    """A test file that was already untracked BEFORE the attempt is not
+    this attempt's product: the normal src/-only fix must complete, and
+    the pre-existing file must stay byte-identical, untracked, and out of
+    every commit."""
+    ctx, root = flow_env
+    pre = root / 'tests' / 'e2e_single' / 'gap_existing.f90'
+    pre.parent.mkdir(parents=True, exist_ok=True)
+    pre.write_text('* someone else untracked\n')
+
+    def fake(prompt, label, root_, agent=None, continue_session=False,
+             log_path=None):
+        (root / 'src' / 'passes' / 'a.py').write_text('fixed')
+        _write_report(root, 'gap_demo')
+        return 0
+
+    monkeypatch.setattr(agent_mod, 'run', fake)
+    sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
+
+    assert sig != ABORT
+    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'done'
+    assert 'fix: gap_demo' in _git_log_names(root)
+    assert pre.read_text() == '* someone else untracked\n'
+    assert 'gap_existing.f90' not in _git_log_names(root)
+    assert 'gap_existing.f90' in _git_status(root)
+
+
+def test_verify_only_with_new_test_still_stops(flow_env, monkeypatch):
+    """``conclusion=fixed`` with an empty files_changed marks a verify-only
+    run — a shortcut that normally bypasses the src/ guard.  It must NOT
+    bypass the new-test guard: a fresh test file left by the agent still
+    stops the round."""
+    ctx, root = flow_env
+    new = root / 'tests' / 'e2e_single' / 'gap_generated.f90'
+
+    def fake(prompt, label, root_, agent=None, continue_session=False,
+             log_path=None):
+        new.parent.mkdir(parents=True, exist_ok=True)
+        new.write_text('program p\nend program\n')
+        _write_report_raw(root, {
+            'schema_version': 1, 'id': 'gap_demo', 'conclusion': 'fixed',
+            'root_cause': 'r', 'files_changed': [],
+            'verification': [{'command': 'c', 'result': 'pass'}]})
+        return 0
+
+    monkeypatch.setattr(agent_mod, 'run', fake)
+    sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
+
+    assert sig == EXIT
+    assert new.exists()
+    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'open'
+
+
+def test_prematurely_done_with_new_test_reopens(flow_env, monkeypatch):
+    """If the agent's own test.py run moved the entry to done but left a
+    new test file, the round stops AND the entry is reopened — it must not
+    stay ``done`` with an orphaned variant nobody collected."""
+    ctx, root = flow_env
+    new = root / 'tests' / 'e2e_single' / 'gap_generated.f90'
+
+    def fake(prompt, label, root_, agent=None, continue_session=False,
+             log_path=None):
+        (root / 'src' / 'passes' / 'a.py').write_text('fixed')
+        new.parent.mkdir(parents=True, exist_ok=True)
+        new.write_text('program p\nend program\n')
+        todo_v2.mark_done(root / 'todo_v2.md', 'gap_demo')
+        _write_report(root, 'gap_demo')
+        return 0
+
+    monkeypatch.setattr(agent_mod, 'run', fake)
+    sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
+
+    assert sig == EXIT
+    assert new.exists()
+    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'open'
 
 
 def test_unit_kind_dispatch(flow_env):
@@ -619,6 +783,7 @@ def test_full_regression_unrelated_open_failure_does_not_retry(
                    'body': [
                        'todo_focus_entry',
                        'agent_tdd_task',
+                       'check_new_tests',
                        'check_report_contract',
                        'check_git_guard',
                        {'branch': 'verify_kind',
@@ -738,3 +903,111 @@ def test_missing_report_polluted_entry_still_commits(flow_env, monkeypatch):
     status = subprocess.run(['git', '-C', str(root), 'status', '--porcelain'],
                             capture_output=True, text=True).stdout
     assert not any(line.strip().startswith('src/') for line in status.splitlines())
+
+
+def test_need_help_with_staged_new_test_stops_before_commit(flow_env,
+                                                            monkeypatch):
+    """A need_help report with dirty src/ AND a freshly staged new test must
+    NOT reach the need_help src/ commit or dispatch the repair agent: the
+    new-test guard runs right after the agent, ahead of check_report_contract.
+    Before the guard was moved, check_report_contract committed the dirty
+    src/ (and a bare ``git commit`` would take the whole index, sweeping the
+    staged test in) and dispatched repair before the guard ever ran."""
+    ctx, root = flow_env
+    new = root / 'tests' / 'e2e_single' / 'gap_generated.f90'
+    calls = []
+    committed = []
+
+    from edd import tdd as tdd_mod
+    monkeypatch.setattr(tdd_mod, 'git_commit',
+                        lambda *a, **k: committed.append(a) or (0, 'ok'))
+
+    def fake(prompt, label, root_, agent=None, continue_session=False,
+             log_path=None):
+        calls.append(label)
+        (root / 'src' / 'passes' / 'a.py').write_text('real src fix')
+        new.parent.mkdir(parents=True, exist_ok=True)
+        new.write_text('program p\nend program\n')
+        subprocess.run(['git', '-C', str(root), 'add', '--', str(new)],
+                       check=True)
+        _write_report(root, 'gap_demo', conclusion='need_help')
+        return 0
+
+    monkeypatch.setattr(agent_mod, 'run', fake)
+    sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
+
+    assert sig == EXIT
+    # No commit happened (neither the need_help _commit_src nor a src commit)
+    assert committed == []
+    # Only the fixer ran — the repair agent was never dispatched
+    assert calls == ['tdd fix gap_demo']
+    # The staged test is preserved, not committed, entry stays open
+    assert new.exists()
+    assert 'gap_generated.f90' in _git_status(root)
+    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'open'
+
+
+def test_need_help_with_am_new_test_stops_before_commit(flow_env,
+                                                        monkeypatch):
+    """A new test that the agent ``git add``-ed and THEN edited is porcelain
+    ``AM`` (index A, worktree M).  It is still this attempt's new test — the
+    worktree M must not mask the index A — so the round must stop before the
+    need_help src/ commit and repair dispatch, keep the file, and leave the
+    entry open.  Before the fix ``git_status`` filed AM under modified only,
+    the new-test guard missed it, and the need_help path committed + repaired.
+    """
+    ctx, root = flow_env
+    new = root / 'tests' / 'e2e_single' / 'gap_generated.f90'
+    calls = []
+    committed = []
+
+    from edd import tdd as tdd_mod
+    monkeypatch.setattr(tdd_mod, 'git_commit',
+                        lambda *a, **k: committed.append(a) or (0, 'ok'))
+
+    def fake(prompt, label, root_, agent=None, continue_session=False,
+             log_path=None):
+        calls.append(label)
+        (root / 'src' / 'passes' / 'a.py').write_text('real src fix')
+        new.parent.mkdir(parents=True, exist_ok=True)
+        new.write_text('program p\nend program\n')
+        subprocess.run(['git', '-C', str(root), 'add', '--', str(new)],
+                       check=True)
+        new.write_text('program p\n  ! edited after add\nend program\n')
+        _write_report(root, 'gap_demo', conclusion='need_help')
+        return 0
+
+    monkeypatch.setattr(agent_mod, 'run', fake)
+    sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
+
+    # porcelain really is AM for this file
+    assert 'AM ' in _git_status(root) and 'gap_generated.f90' in _git_status(root)
+    assert sig == EXIT
+    assert committed == []                       # no commit (need_help or src)
+    assert calls == ['tdd fix gap_demo']         # repair agent never dispatched
+    assert new.exists()                          # file preserved
+    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'open'
+
+
+def test_new_test_with_non_ascii_name_is_detected(flow_env, monkeypatch):
+    """A new test whose path has non-ASCII bytes must still be caught.  With
+    core.quotePath the porcelain line is quoted (`"tests/...\\346..."`) and a
+    naive parser's startswith('tests/') misses it; reading `-z` (raw) fixes
+    that.  This exercises check_new_tests on the exact shape."""
+    ctx, root = flow_env
+    new = root / 'tests' / 'e2e_single' / 'gap_数组.f90'
+
+    def fake(prompt, label, root_, agent=None, continue_session=False,
+             log_path=None):
+        (root / 'src' / 'passes' / 'a.py').write_text('fixed')
+        new.parent.mkdir(parents=True, exist_ok=True)
+        new.write_text('program p\nend program\n')
+        _write_report(root, 'gap_demo')
+        return 0
+
+    monkeypatch.setattr(agent_mod, 'run', fake)
+    sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
+    assert sig == EXIT
+    assert new.exists()
+    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'open'
+    assert 'fix: gap_demo' not in _git_log_names(root)

@@ -10,6 +10,9 @@ Signals (module return values):
     'exit'   — flow finished normally, stop with zero exit
     'retry'  — restart the current Loop body (used by checks that want a
                bounded retry; Loop enforces the attempt budget)
+    'agent_failed' — an agent preflight or invocation failed; the
+               WHOLE flow must stop without retrying, re-dispatching, or
+               recording a giveup.  Mapped by every CLI to AGENT_EXIT_CODE.
 
 Flow nodes:
     Loop(cond, body, max_iter=None)   — repeat body while cond(ctx) is
@@ -30,6 +33,12 @@ NEXT = 'next'
 ABORT = 'abort'
 EXIT = 'exit'
 RETRY = 'retry'
+# Dedicated, terminal stop for an agent call failure.  Distinct
+# from ABORT (a flow failure) and EXIT (normal early stop) so every wrapper
+# can map it to a recognisable non-zero status that must never be turned into
+# a RETRY, a 'giveup', or a skip.  Process exit code is AGENT_EXIT_CODE.
+AGENT_FAILED = 'agent_failed'
+AGENT_EXIT_CODE = 75  # EX_TEMPFAIL; no other exit code in this repo uses 75
 
 
 @dataclass

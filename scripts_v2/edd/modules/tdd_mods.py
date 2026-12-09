@@ -16,8 +16,9 @@ from ..gitguard import git_status_all
 from alcorpora.verify import log
 from alcorpora.verify.log import Action
 from alcorpora.verify.log import C, ts
-from ..mod import NEXT, RETRY, EXIT, ABORT, register
-from ..tdd import build_task, commit_src as _commit_src, git_guard_check
+from ..mod import NEXT, RETRY, EXIT, ABORT, AGENT_FAILED, register
+from ..tdd import build_task, commit_src as _commit_src, git_guard_check, \
+    tests_snapshot, new_test_files
 
 # ── conditions / selectors (for Loop / Branch nodes) ──────────
 def _dispatchable_open(entries) -> todo_v2.Entry | None:
@@ -162,18 +163,39 @@ def todo_focus_entry(ctx) -> str:
 @register
 def agent_tdd_task(ctx) -> str:
     ctx.head_before = git_head(ctx.root)
+    # Snapshot tests/ BEFORE the agent runs: a test file absent from it and
+    # present afterwards was created by this attempt.  Needed to tell this
+    # attempt's new tests from files that were already untracked (another
+    # stem's work, a human's WIP) — the round must stop on the former and
+    # never touch the latter.
+    ctx.tests_before = tests_snapshot(ctx.root)
     log_path = ctx.root / 'tdd_log' \
         / f"tdd_{log.file_ts()}_{ctx.entry.id}.log"
-    rc = agent_mod.run(build_task(ctx.entry, ctx.root),
-                       f'tdd fix {ctx.entry.id}', ctx.root,
-                       agent=ctx.args.agent,
-                       continue_session=False,
-                       log_path=log_path)
+    try:
+        rc = agent_mod.run(build_task(ctx.entry, ctx.root),
+                           f'tdd fix {ctx.entry.id}', ctx.root,
+                           agent=ctx.args.agent,
+                           continue_session=False,
+                           log_path=log_path)
+    except agent_mod.AgentCallFailed as exc:
+        return _agent_failed(ctx, exc)
     if rc != 0:
-        log.action(f"agent exited rc={rc} — entry stays open, retrying",
-                   action=Action.FAIL)
-        return _retry_reopen(ctx)
+        return _agent_failed(ctx, f'rc={rc}')
     return NEXT
+
+
+def _agent_failed(ctx, reason) -> str:
+    """Preserve the candidate, but don't accept a done flag set before the call failed."""
+    log.action(f"agent call failed for {ctx.entry.id} — stopping the whole flow: "
+               f"{reason}", action=Action.FAIL)
+    try:
+        current = next((e for e in todo_v2.parse(ctx.todo_path)
+                        if e.id == ctx.entry.id), None)
+        if current is not None and current.status == 'done':
+            todo_v2.mark_reopen(ctx.todo_path, ctx.entry.id)
+    except (OSError, todo_v2.TodoFormatError) as exc:
+        log.action(f"could not check incomplete entry {ctx.entry.id}: {exc}", action=Action.WARN)
+    return AGENT_FAILED
 
 
 def _retry_reopen(ctx) -> str:
@@ -308,21 +330,22 @@ def check_report_contract(ctx) -> str:
             f"mark skip, do NOT touch todo_v2.yml.\n\n"
             f"===== repair-test-case SKILL.md =====\n{skill_doc}"
         )
-        rc = agent_mod.run(prompt, f'repair test case {ctx.entry.id}',
-                           ctx.root, agent=ctx.args.agent,
-                           continue_session=False,
-                           log_path=ctx.root / 'tdd_log' / (
-                               f"tdd_{log.file_ts()}_"
-                               f"repair_{ctx.entry.id}.log"))
+        try:
+            rc = agent_mod.run(prompt, f'repair test case {ctx.entry.id}',
+                               ctx.root, agent=ctx.args.agent,
+                               continue_session=False,
+                               log_path=ctx.root / 'tdd_log' / (
+                                   f"tdd_{log.file_ts()}_"
+                                   f"repair_{ctx.entry.id}.log"))
+        except agent_mod.AgentCallFailed as exc:
+            return _agent_failed(ctx, exc)
         if rc != 0:
-            log.action(f"repair agent exited rc={rc} — {ctx.entry.id} "
-                       f"left OPEN for a future run", action=Action.FAIL)
-            return EXIT
+            return _agent_failed(ctx, f'repair rc={rc}')
         if src_fixed:
             # The src/ fix was verified and already committed above; the
             # infra is now repaired.  Verify the entry in THIS round
-            # (return NEXT → verify_regression → commit_src[no-op] →
-            # commit_gap_variant) instead of RETRYing a whole new round —
+            # (return NEXT → verify_regression → commit_src[no-op])
+            # instead of RETRYing a whole new round —
             # a fresh round would re-run agent_tdd_task on an already-fixed
             # src/ (waste) or, before the fix, re-roll it back.
             log.action(f"repair-test-case finished for {ctx.entry.id} — "
@@ -374,7 +397,58 @@ def src_rollback_plan(dirty: list[str],
 
 
 @register
+def check_new_tests(ctx) -> str:
+    """Stop the round if this attempt created any tests/ file.
+
+    Runs straight after ``agent_tdd_task`` and BEFORE ``check_report_contract``
+    — which can commit (need_help with a verified src/ fix) and dispatch the
+    repair agent.  Encoding the tests/-only rule here, ahead of either, is
+    what keeps a newly added test from riding into a commit staged by the
+    agent (``git commit`` would otherwise take the whole index) or being
+    committed by the need_help path.
+
+    The normal fixer only edits ``src/``; it may use temporary probes, but
+    a probe left under ``tests/`` (untracked or staged) is not collected,
+    not committed, and not turned into a later entry's variant.  The round
+    stops here — the new files are PRESERVED for a human to triage (never
+    deleted, never ``git clean``'d), this attempt's src/ edit is left
+    uncommitted, and the entry is reopened if the agent's own run had
+    prematurely marked it done.  A file that was already there before the
+    attempt is untouched.
+
+    Returns NEXT when the attempt created no tests/ file, else EXIT.
+    """
+    path = getattr(ctx, 'tests_before', None)
+    if path is None:
+        return NEXT   # no snapshot (older caller / unit test of one module)
+    created = new_test_files(ctx.root, path)
+    if not created:
+        return NEXT
+    log.action(
+        f"{ctx.entry.id} created {len(created)} tests/ file(s) — a normal "
+        f"fix may only touch src/; stopping this round and leaving them for "
+        f"triage (not deleted): {created[:10]}", action=Action.FAIL)
+    # If the agent's own test.py run flipped the entry to done, undo it:
+    # leaving it done would orphan the variant (nobody collects or commits
+    # it) and skip the src/ work still sitting uncommitted.
+    try:
+        entries = todo_v2.parse(ctx.todo_path)
+    except todo_v2.TodoFormatError:
+        return EXIT
+    cur = next((e for e in entries if e.id == ctx.entry.id), None)
+    if cur is not None and cur.status == 'done':
+        todo_v2.mark_reopen(ctx.todo_path, ctx.entry.id)
+        log.action(f"{ctx.entry.id} reopened — it was {cur.status} before "
+                   f"the new test file was triaged", action=Action.WARN)
+    return EXIT
+
+
+@register
 def check_git_guard(ctx) -> str:
+    # This attempt's new tests/ files are already rejected by check_new_tests,
+    # which runs right after the agent (before check_report_contract's
+    # need_help commit and repair dispatch).  Reaching here means the attempt
+    # created none; the guard below handles the src/ side.
     # A need_help path that PRESERVED a verified src/ fix already committed
     # it (and the repair committed the test infra) before reaching here —
     # git_guard_check would misread the clean workspace as "no src/ changes
@@ -394,8 +468,8 @@ def check_git_guard(ctx) -> str:
             log.action(f"{e}", action=Action.FAIL)
         gs = git_status_all(ctx.root)
         # Restore only MODIFIED/DELETED tests (weakening).  Untracked test
-        # files are the fixer's NEW discriminating variants — preserve them
-        # for the commit_gap_variant step.
+        # files are handled by _new_test_file_guard above (they stop the
+        # round), never collected or committed.
         tests_weakened = (gs['by_type']['modified']['tests']['all']
                           + gs['by_type']['deleted']['tests']['all'])
         if tests_weakened:
@@ -529,34 +603,6 @@ def commit_src(ctx) -> str:
     return NEXT
 
 
-@register
-def commit_gap_variant(ctx) -> str:
-    """Commit the fixer's NEW (untracked) discriminating-variant test files.
-
-    The fixer may ADD test files (a variant a proxy fix would fail on) but
-    never modify/delete existing ones (git_guard_check).  This step commits
-    any untracked tests/ files left by the fix as a ``gap:`` commit — the
-    test-side half of the fix, matching the one-commit-one-layer rule.
-    """
-    gs = git_status_all(ctx.root)
-    untracked_tests = gs['by_type']['untracked']['tests']['all']
-    if not untracked_tests:
-        return NEXT
-    from git_utils import git_commit, git_config_user_name
-    me = git_config_user_name(ctx.root)
-    agent_name = agent_mod.agent_name(ctx.args.agent)
-    msg = f"gap: {ctx.entry.id} — discriminating variant"
-    rc, out = git_commit(ctx.root, untracked_tests, msg,
-                         author=f"{me}/{agent_name}")
-    if rc == 0:
-        log.action(f"git commit gap variant: {msg} "
-                   f"({len(untracked_tests)} file(s))", action=Action.COMMIT)
-    else:
-        log.action(f"git commit gap variant failed: {out[-200:]}",
-                   action=Action.COMMIT)
-    return NEXT
-
-
 # ── flow factory ──────────────────────────────────────────────
 def tdd_flow(args) -> list:
     """TDD flow: fix every open todo_v2 entry, looping until none remain.
@@ -579,6 +625,7 @@ def tdd_flow(args) -> list:
          'body': [
              'todo_next_entry',
              'agent_tdd_task',
+             'check_new_tests',
              'check_report_contract',
              'check_git_guard',
              {'branch': 'verify_kind',
@@ -587,6 +634,5 @@ def tdd_flow(args) -> list:
                         'default': ['verify_regression']}},
               'verify_full_regression',
               'commit_src',
-              'commit_gap_variant',
           ]},
     ]

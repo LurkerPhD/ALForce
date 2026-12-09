@@ -17,10 +17,10 @@ promise, and an unreachable entry is demoted rather than reported.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
-from alcorpora.private_protocol import (CompileEntry, Protocol, ProtocolError,
-                                        canonical_stem)
+from alcorpora.private_protocol import (CompileEntry, Product, Protocol,
+                                        ProtocolError, canonical_stem)
 
 #: The states that mean "this unit has been converted".  ONE definition.
 CONVERTED_STATES = ('PASS', 'WIP')
@@ -182,10 +182,62 @@ class Selection:
     missing: list[str] = field(default_factory=list)
 
     def as_protocol(self, source: Protocol) -> Protocol:
-        """*source* narrowed to the chosen units (products etc. unchanged)."""
+        """*source* narrowed to the chosen units, with products kept true.
+
+        A product records, per member STEM, WHICH object it links
+        (``Product.object_ids``) — that is how a corpus that builds one source
+        twice (static ``lib.a`` non-PIC, shared ``lib.so`` ``-fPIC``) says which
+        build of each stem goes into which product.  This method narrows the
+        compilation to the selected forms, so the recorded object of a stem
+        this build CONVERTED is no longer one the selection produces: its
+        Fortran ``.f90.o`` is gone and its single ``.cpp.o`` replaces it.
+
+        Left alone, `flat_cmake._member_entries` cannot resolve that recorded
+        identity, abandons ``object_ids`` for the WHOLE product, and falls back
+        to EVERY form of every stem — so each still-Fortran dual-built stem
+        contributes BOTH its static and PIC object to each product, and the
+        shared link dies with ``multiple definition`` /
+        ``relocation R_X86_64_PC32 ... can not be used when making a shared
+        object`` (measured on 026-bspline-fortran, a partial flip of
+        ``src/bspline_module``).  The selection is the one place that knows
+        which form each stem took, so it is where the recorded identity is kept
+        true: a converted stem's recorded object is remapped to the single
+        object its chosen form builds.  A stem that kept its Fortran form
+        resolves to the recorded identity unchanged, so a dual-built provider
+        still links the correct static object into ``lib.a`` and the correct
+        PIC object into ``lib.so``.
+        """
+        chosen_objects: dict[str, set[str]] = {}
+        for e in self.entries:
+            ident = e.object_identity()
+            if ident:
+                chosen_objects.setdefault(e.stem, set()).add(ident)
+        source_stem: dict[str, str] = {}
+        for e in source.compilation:
+            ident = e.object_identity()
+            if ident:
+                source_stem.setdefault(ident, e.stem)
+
+        def _remapped(prod: Product) -> Product:
+            if not prod.object_ids:
+                return prod  # a stems-only product names no object to rewrite
+            new_ids: list[str] = []
+            changed = False
+            for ident in prod.object_ids:
+                stem = source_stem.get(ident)
+                chosen = chosen_objects.get(stem, set()) if stem else set()
+                if ident in chosen:
+                    new_ids.append(ident)
+                elif len(chosen) == 1:
+                    new_ids.append(next(iter(chosen)))
+                    changed = True
+                else:
+                    new_ids.append(ident)  # unresolved: keep the recorded id
+            return replace(prod, object_ids=tuple(new_ids)) if changed else prod
+
         return Protocol(
             compilation=list(self.entries),
-            products=list(source.products),
+            products=[_remapped(p) for p in source.products],
             generated_inputs=list(source.generated_inputs),
             own_roots=tuple(source.own_roots),
             tests=list(source.tests),

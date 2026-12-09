@@ -170,15 +170,6 @@
   },
   "agent": [
     {
-      "name": "agy",
-      "args": [
-        "agy",
-        "--dangerously-skip-permissions",
-        "-p",
-        "{prompt}"
-      ]
-    },
-    {
       "name": "claude",
       "args": [
         "claude",
@@ -205,6 +196,15 @@
         "--model",
         "auto",
         "--allow-all-tools"
+      ]
+    },
+    {
+      "name": "agy",
+      "args": [
+        "agy",
+        "--dangerously-skip-permissions",
+        "-p",
+        "{prompt}"
       ]
     },
     {

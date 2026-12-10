@@ -21,7 +21,7 @@ from alforce.hir.semantic_builder import (
     source_scalar_str,
     source_single_field,
 )
-from alforce.hir.semantic_values import ConfigDomainStatus, EntityID, GuardID, InvalidSubdomainRecord, ScopeID
+from alforce.hir.semantic_values import ConfigDomainStatus, EntityID, GuardID, InvalidSubdomainRecord, ScopeID, ScopeKind
 from alforce.hir.source_model import (
     SourceChild,
     SourceChoice,
@@ -57,6 +57,7 @@ def _collect_local_entity_map(
             continue
         g = arena.or_(*(arm.guard for arm in typed_arms))
         local.setdefault(scope_id, {}).setdefault(var_name, []).append((typed_arms[0].entity_id, g))
+    units_by_scope = {u.unit_scope: u for u in builder.units()}
     for unit in builder.units():
         if unit.parent_scope is not None and unit.proc_entity_id is not None:
             g = builder.node_guard(unit.unit_node_id)
@@ -67,6 +68,37 @@ def _collect_local_entity_map(
                 local.setdefault(unit.parent_scope, {}).setdefault(ent.name, []).append(
                     (ent.proc_entity_id, arena.and_(g, ent.guard))
                 )
+            # A separate module procedure (F2018 15.6.2.5) is a module procedure
+            # of its ancestor MODULE even though its body lives in a SUBMODULE
+            # (C.9.4: "accessible by use association even if it is defined in a
+            # submodule").  Its interface body was declared in the module's
+            # specification part, so its NAME must be a local entity of that
+            # module for the module's exports to carry it — exactly as a module
+            # procedure whose body IS in the module does above.  Without this the
+            # ancestor module exported only its interface body (skipped as an
+            # external iface proc), so `USE m, ONLY: name` reported the name as
+            # PRIVATE or missing.  The ancestor is the PARENT submodule's
+            # ancestor when there is one (its own `enclosing_module_name` only
+            # names the immediate module), so a submodule-of-submodule body still
+            # reaches the top module.  Publicity still filters in the module's
+            # export build (a non-public specific stays private); this only adds
+            # the name to the module's own view of its local entities.
+            if (unit.is_module_procedure and unit.parent_scope.kind is ScopeKind.SUBMODULE):
+                parent_u = units_by_scope.get(unit.parent_scope)
+                anc_name = (
+                    parent_u.ancestor_module_name
+                    if parent_u is not None and parent_u.ancestor_module_name
+                    else unit.enclosing_module_name
+                )
+                if anc_name:
+                    for mod_scope in builder.module_scopes_by_name(anc_name):
+                        local.setdefault(mod_scope, {}).setdefault(unit.name, []).append(
+                            (unit.proc_entity_id, g)
+                        )
+                        for ent in unit.entries:
+                            local.setdefault(mod_scope, {}).setdefault(ent.name, []).append(
+                                (ent.proc_entity_id, arena.and_(g, ent.guard))
+                            )
         elif unit.parent_scope is None and unit.proc_entity_id is not None:
             g = builder.node_guard(unit.unit_node_id)
             res_shadow = (

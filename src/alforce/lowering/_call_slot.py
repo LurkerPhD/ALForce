@@ -325,7 +325,8 @@ def _slot_parts(
     from alforce.abi.names import (char_array_elems_fn_name, char_array_pack_type_name, char_value_fn_name,
                                copy_array_value_fn_name,
                                elem_extent_of_fn_name, elem_ptr_of_fn_name,
-                               elem_stride_of_fn_name, proc_address_fn_name, value_of_fn_name)
+                               elem_stride_of_fn_name, proc_address_fn_name,
+                               section_arg_fn_name, value_of_fn_name)
     from alforce.cpp_ir.cpp_types import CppFundamentalType, CppNamedType, CppPointerType, CppReferenceType, CppStringType, CppTemplateType
     from alforce.cpp_ir.emitter import emit_type
     from alforce.cpp_ir.expressions import (CppBinaryOp, CppConditional, CppF2CArg, CppFunctionCall,
@@ -743,6 +744,12 @@ def _slot_parts(
         return before, CppStaticCast(target_type="void*", inner=address), flag, (
             CppStaticCast(target_type=f2c_len_type_name(), inner=size) if arg.hidden_char_len_needed else None), after, None
 
+    # Set when this actual was handed to the runtime's section wrapper
+    # (``arg_section``), which is already a concrete object: the later
+    # ``value_of`` materialization exists for LAZY array expressions and
+    # would try to copy the wrapper, whose copy is deleted by design (the
+    # copy-in/copy-back lifetime is one object).
+    section_adapted = False
     if (binding.parenthesized and arg.actual_rank == 0 and isinstance(arg.actual_type, IntrinsicTypeExpr)
             and arg.actual_type.category is IntrinsicCategory.CHARACTER):
         name = slot + "_value"
@@ -757,98 +764,146 @@ def _slot_parts(
         section = slot + "_section"
         temp = slot + "_copy"
         sub_copyout_args: tuple[str, str, str] | None = None
-        if (arg.actual_is_char_array and arg.actual_is_substring and arg.actual_rank > 0
-                and not binding.parenthesized and AdaptationKind.COPY_OUT in arg.suffix_copyback):
-            from alforce.hir.semantic_builder import source_substring_parts
-            from alforce.intrinsics import runtime_name
-            sub_parts = source_substring_parts(program.node(binding.actual).syntax.source)
-            if sub_parts is not None and sub_parts[1] is not None:
-                _bn, base_tid, lo_nid, hi_nid = sub_parts
-                sub_base_name = slot + "_sub_base"
-                sub_lo_name = slot + "_sub_lo"
-                sub_hi_name = slot + "_sub_hi"
-                assert base_tid is not None
-                before.append(CppVarDecl(
-                    name=sub_base_name,
-                    type=CppNamedType(name="decltype(auto)"),
-                    init_expr=lower_bound_expr(
-                        program, base_tid, int_width, real_width, local_vars,
-                        is_lhs=True, optional_bindings=optional, non_ptr_shadows=non_ptr_shadows,
-                    ),
-                ))
-                before.append(CppVarDecl(
-                    name=sub_lo_name,
-                    type=CppFundamentalType("int", 0),
-                    init_expr=(
-                        CppStaticCast(
-                            target_type="int",
-                            inner=lower_bound_expr(
-                                program, lo_nid, int_width, real_width, local_vars,
-                                optional_bindings=optional, non_ptr_shadows=non_ptr_shadows,
-                            ),
-                        )
-                        if lo_nid is not None else CppLiteral(value="1")
-                    ),
-                ))
-                before.append(CppVarDecl(
-                    name=sub_hi_name,
-                    type=CppFundamentalType("int", 0),
-                    init_expr=(
-                        CppStaticCast(
-                            target_type="int",
-                            inner=lower_bound_expr(
-                                program, hi_nid, int_width, real_width, local_vars,
-                                optional_bindings=optional, non_ptr_shadows=non_ptr_shadows,
-                            ),
-                        )
-                        if hi_nid is not None else CppLiteral(value="-1")
-                    ),
-                ))
-                sub_copyout_args = (sub_base_name, sub_lo_name, sub_hi_name)
-        before.append(CppVarDecl(name=section, type=CppFundamentalType("auto", 0), init_expr=expr))
-        section_ref = CppVariableRef(name=section)
-        if arg.actual_is_char_array:
-            extents = CppInitializerList(elements=[CppStaticCast(target_type="ptrdiff_t", inner=CppFunctionCall(
-                name=elem_extent_of_fn_name(), args=[section_ref, CppLiteral(value=str(dim))]))
-                for dim in range(arg.actual_rank)])
-            before.append(CppVarDecl(name=temp, type=CppFundamentalType("auto", 0),
-                                     init_expr=CppFunctionCall(name=char_array_pack_type_name(),
-                                                               args=[section_ref, extents, _length(section_ref, arg)])))
-            repacked_char_array = True
+        # A plain array SECTION bound to an element-pointer dummy (F2018
+        # 15.5.2.4).  Whether the actual's elements are one simply
+        # contiguous run is a RUN-TIME fact — it depends on the parent's
+        # actual strides and on which subscripts the source wrote — so the
+        # choice between "hand the section's own run to the callee" and
+        # "copy in (and back when the dummy may define it)" belongs to the
+        # runtime's section wrapper, not to this lowering.
+        #
+        # Deciding it here, statically, by "is this a section at all" is
+        # what packed a full slab per call: ``me%bcoef(:,:,:,1)`` is one
+        # contiguous run and gfortran passes its address O(1), while every
+        # call copied 90^3 doubles (>120 s against the reference's 0.13 s on
+        # benchmark 026/bspline_oo_module; the discriminating case is
+        # gap_contiguous_section_packed_per_call, whose strided half pins
+        # that the copy path still works).
+        #
+        # The value-copy shapes keep the explicit temporary: a PARENTHESIZED
+        # actual is an expression, not the designator (F2018 9.4.2), so it
+        # must never alias; a CHARACTER-array actual carries its element
+        # length through a separate pack type.
+        if (
+            arg.actual_is_noncontiguous
+            and arg.actual_is_section
+            and not binding.parenthesized
+            and not arg.actual_is_substring
+            and not arg.actual_is_char_array
+        ):
+            adapt = slot + "_adapt"
+            do_copy_back = AdaptationKind.COPY_OUT in arg.suffix_copyback
+            before.append(CppVarDecl(
+                name=adapt,
+                type=CppFundamentalType("auto", 0),
+                init_expr=CppFunctionCall(
+                    name=section_arg_fn_name(),
+                    args=[expr, CppLiteral(value="true" if do_copy_back else "false")],
+                ),
+            ))
+            expr = CppVariableRef(name=adapt)
+            if do_copy_back:
+                # Explicit, immediately after the call: a guarded call hoists
+                # this wrapper into a named local that outlives the call, and
+                # the destructor-run copy-back would then land after the next
+                # statement read the actual.  (The destructor call is
+                # idempotent, so a straight-line call is unaffected.)
+                after.append(CppExprStmt(expr_obj=CppMethodCall(
+                    target=CppVariableRef(name=adapt), method="copy_back", args=[])))
+            section_adapted = True
         else:
-            rank = arg.actual_rank or arg.dummy_rank
-            if rank <= 0:
-                raise ValueError("array value copy has no sealed rank")
-            extents_array = CppTemplateInstantiation(
-                template_name="std::array", template_args=["int", str(rank)],
-                ctor_args=[CppStaticCast(target_type="int", inner=CppFunctionCall(
-                    name=elem_extent_of_fn_name(), args=[section_ref, CppLiteral(value=str(dim))]))
-                    for dim in range(rank)], is_aggregate=True)
-            before.append(CppVarDecl(name=temp, type=CppFundamentalType("auto", 0),
-                                     init_expr=CppFunctionCall(name=copy_array_value_fn_name(rank),
-                                                               args=[section_ref, extents_array])))
-        expr = CppVariableRef(name=temp)
-        if AdaptationKind.COPY_OUT in arg.suffix_copyback:
-            if sub_copyout_args is not None:
+            if (arg.actual_is_char_array and arg.actual_is_substring and arg.actual_rank > 0
+                and not binding.parenthesized and AdaptationKind.COPY_OUT in arg.suffix_copyback):
+                from alforce.hir.semantic_builder import source_substring_parts
                 from alforce.intrinsics import runtime_name
-                sb_name, slo_name, shi_name = sub_copyout_args
-                copy_expr: CppExpression = CppFunctionCall(
-                    name=runtime_name("ELEM_SUBSTR_WRITE", int_width, real_width),
-                    args=[
-                        CppVariableRef(name=sb_name),
-                        CppVariableRef(name=slo_name),
-                        CppVariableRef(name=shi_name),
-                        expr,
-                    ],
-                    is_intrinsic=True,
-                )
+                sub_parts = source_substring_parts(program.node(binding.actual).syntax.source)
+                if sub_parts is not None and sub_parts[1] is not None:
+                    _bn, base_tid, lo_nid, hi_nid = sub_parts
+                    sub_base_name = slot + "_sub_base"
+                    sub_lo_name = slot + "_sub_lo"
+                    sub_hi_name = slot + "_sub_hi"
+                    assert base_tid is not None
+                    before.append(CppVarDecl(
+                        name=sub_base_name,
+                        type=CppNamedType(name="decltype(auto)"),
+                        init_expr=lower_bound_expr(
+                            program, base_tid, int_width, real_width, local_vars,
+                            is_lhs=True, optional_bindings=optional, non_ptr_shadows=non_ptr_shadows,
+                        ),
+                    ))
+                    before.append(CppVarDecl(
+                        name=sub_lo_name,
+                        type=CppFundamentalType("int", 0),
+                        init_expr=(
+                            CppStaticCast(
+                                target_type="int",
+                                inner=lower_bound_expr(
+                                    program, lo_nid, int_width, real_width, local_vars,
+                                    optional_bindings=optional, non_ptr_shadows=non_ptr_shadows,
+                                ),
+                            )
+                            if lo_nid is not None else CppLiteral(value="1")
+                        ),
+                    ))
+                    before.append(CppVarDecl(
+                        name=sub_hi_name,
+                        type=CppFundamentalType("int", 0),
+                        init_expr=(
+                            CppStaticCast(
+                                target_type="int",
+                                inner=lower_bound_expr(
+                                    program, hi_nid, int_width, real_width, local_vars,
+                                    optional_bindings=optional, non_ptr_shadows=non_ptr_shadows,
+                                ),
+                            )
+                            if hi_nid is not None else CppLiteral(value="-1")
+                        ),
+                    ))
+                    sub_copyout_args = (sub_base_name, sub_lo_name, sub_hi_name)
+            before.append(CppVarDecl(name=section, type=CppFundamentalType("auto", 0), init_expr=expr))
+            section_ref = CppVariableRef(name=section)
+            if arg.actual_is_char_array:
+                extents = CppInitializerList(elements=[CppStaticCast(target_type="ptrdiff_t", inner=CppFunctionCall(
+                    name=elem_extent_of_fn_name(), args=[section_ref, CppLiteral(value=str(dim))]))
+                    for dim in range(arg.actual_rank)])
+                before.append(CppVarDecl(name=temp, type=CppFundamentalType("auto", 0),
+                                         init_expr=CppFunctionCall(name=char_array_pack_type_name(),
+                                                                   args=[section_ref, extents, _length(section_ref, arg)])))
+                repacked_char_array = True
             else:
-                copy_expr = (CppMethodCall(target=expr, method="copy_to", args=[section_ref])
-                             if arg.actual_is_char_array else
-                             CppMethodCall(target=section_ref, method="assign_conforming", args=[expr])
-                             if arg.actual_is_descriptor and not arg.actual_is_section else
-                             CppBinaryOp(left=section_ref, op=" = ", right=expr))
-            after.append(CppExprStmt(expr_obj=copy_expr))
+                rank = arg.actual_rank or arg.dummy_rank
+                if rank <= 0:
+                    raise ValueError("array value copy has no sealed rank")
+                extents_array = CppTemplateInstantiation(
+                    template_name="std::array", template_args=["int", str(rank)],
+                    ctor_args=[CppStaticCast(target_type="int", inner=CppFunctionCall(
+                        name=elem_extent_of_fn_name(), args=[section_ref, CppLiteral(value=str(dim))]))
+                        for dim in range(rank)], is_aggregate=True)
+                before.append(CppVarDecl(name=temp, type=CppFundamentalType("auto", 0),
+                                         init_expr=CppFunctionCall(name=copy_array_value_fn_name(rank),
+                                                                   args=[section_ref, extents_array])))
+            expr = CppVariableRef(name=temp)
+            if AdaptationKind.COPY_OUT in arg.suffix_copyback:
+                if sub_copyout_args is not None:
+                    from alforce.intrinsics import runtime_name
+                    sb_name, slo_name, shi_name = sub_copyout_args
+                    copy_expr: CppExpression = CppFunctionCall(
+                        name=runtime_name("ELEM_SUBSTR_WRITE", int_width, real_width),
+                        args=[
+                            CppVariableRef(name=sb_name),
+                            CppVariableRef(name=slo_name),
+                            CppVariableRef(name=shi_name),
+                            expr,
+                        ],
+                        is_intrinsic=True,
+                    )
+                else:
+                    copy_expr = (CppMethodCall(target=expr, method="copy_to", args=[section_ref])
+                                 if arg.actual_is_char_array else
+                                 CppMethodCall(target=section_ref, method="assign_conforming", args=[expr])
+                                 if arg.actual_is_descriptor and not arg.actual_is_section else
+                                 CppBinaryOp(left=section_ref, op=" = ", right=expr))
+                after.append(CppExprStmt(expr_obj=copy_expr))
     from alforce.hir.semantic_values import ReferenceID as _RID_pa, TypeID as _TID_pa
     from alforce.lowering.bound_guards import guarded_case_value_or_none as _gcv_pa
 
@@ -950,7 +1005,7 @@ def _slot_parts(
             op="*",
             operand=CppMethodCall(target=CppVariableRef(name=_pf_name), method="data"),
         )
-    elif not arg.actual_is_definable and not (
+    elif not section_adapted and not arg.actual_is_definable and not (
         isinstance(expr, CppVariableRef)
         and arg.actual_rank > 0
         and arg.representation is PassingKind.BY_REFERENCE
@@ -1021,7 +1076,12 @@ def _slot_parts(
                 else val_cpp
             )
             init_scalar_val: CppExpression = expr
-            if arg.actual_rank > 0 and not is_hollerith_nonchar and not arg.actual_is_char_array:
+            if (
+                arg.actual_rank > 0
+                and not is_hollerith_nonchar
+                and not arg.actual_is_char_array
+                and not section_adapted
+            ):
                 # An array EXPRESSION actual: the runtime may hold it lazily
                 # (a section expression is a small tree with no storage), but
                 # the callee needs an address, so it is materialized here.

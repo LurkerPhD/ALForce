@@ -8136,20 +8136,36 @@ inline void ptr_array<T>::assign_elements(const arr<U, M>& a) {
 
 // ── A SECTION actual to a dummy bound as a plain element pointer ────────
 // Fortran's argument association binds an array SECTION to an explicit-shape
-// or assumed-size dummy element by element; when the section is not simply
-// contiguous (``a(1:3:2)``) there is no single storage run the callee could
-// address, so the processor COPIES IN before the call and COPIES BACK after
-// it (F2018 15.5.2.4, and what gfortran does).  Passing the section's first
-// element instead made the callee read and write the PARENT's neighbours:
-// measured, ``call sub(i1(1:3:2))`` on ``(/−1,1,−3/)`` delivered
-// (1, −3) instead of (−1, −3) and left the parent unchanged
-// (gap_dg_internal_pack_1).
+// or assumed-size dummy element by element.  F2018 15.5.2.4 associates the
+// actual's own elements DIRECTLY when the section is simply contiguous (one
+// storage run the callee can address); only a section that is NOT — the
+// triplet-with-stride shape (``a(1:3:2)``), a partial row of a column-major
+// array, any section of a strided association — is associated through a
+// copy-in temporary, with the CALLEE's definitions copied back after it
+// (what gfortran does).  Passing a non-contiguous section's first element
+// instead made the callee read and write the PARENT's neighbours: measured,
+// ``call sub(i1(1:3:2))`` on ``(/−1,1,−3/)`` delivered (1, −3) instead of
+// (−1, −3) and left the parent unchanged (gap_dg_internal_pack_1).
 //
-// The copying lives here rather than at the call site because both halves
-// are a RUNTIME lifetime fact: the temporary must outlive the call and its
-// copy-back must run after it.  A prvalue bound to ``f2c_arg``'s forwarding
-// reference lives exactly that long, so the destructor IS the copy-back —
-// one object, and the two halves cannot get out of step.
+// Whether a section IS simply contiguous is a RUNTIME fact — it depends on
+// the parent's actual strides and on which subscripts the source wrote
+// (``h%coef(:,:,:,j)`` is one run; a section of an assumed-shape dummy or a
+// pointer association is only known when the call runs).  So the decision
+// belongs here, in one place, and the lowering states only "this actual is
+// a section, adapt it".  Measured: packing every section made
+// ``stack_size_test_oo`` copy a 90³ slab per call, >120 s against the
+// reference's 0.13 s (benchmark 026, stem bspline_oo_module; the
+// discriminating case is gap_contiguous_section_packed_per_call, whose
+// strided half pins that the pack path keeps working).
+//
+// The wrapper therefore ALIASES the parent's storage when the section
+// answers ``contiguous()`` (data() is the section's first element, no copy,
+// no copy-back) and otherwise copies in — and copies back after the call
+// when the dummy may define the actual.  Both halves are a RUNTIME lifetime
+// fact: the temporary must outlive the call and its copy-back must run after
+// it.  A prvalue bound to ``f2c_arg``'s forwarding reference lives exactly
+// that long, so the destructor IS the copy-back — one object, and the two
+// halves cannot get out of step.
 //
 // ``data()`` is what ``f2c_arg`` hands the callee (a pointer-returning
 // data() is its array-view accept), and ``size()``/``capacity()`` keep the
@@ -8192,6 +8208,46 @@ inline int _section_arg_extent(const P& p, int k) {
     }
 }
 
+// Whether the section can state its OWN contiguity (F2018 16.9.96's
+// question, which every section family answers through ``contiguous()``),
+// expose its elements as lvalues so the first one can be addressed directly,
+// AND is a section-shaped (non-owning) view rather than an owning container.
+//
+// The last requirement matters because the wrapper stores ``P`` BY VALUE: an
+// owning ``arr`` also answers ``contiguous()`` and an lvalue ``flat_elem``,
+// but aliasing it would point into the wrapper's own deep copy and discard
+// the callee's writes.  A section designator states the marker
+// ``_f2c_is_array_section`` (``arrs_section``, ``slice_proxy``,
+// ``slice_view``); a whole owning container does not.
+//
+// A family that states no contiguity (``part_ref_view``: its elements sit
+// ``elem_stride`` apart inside the base's) is never aliased either — it takes
+// the copy path, which is correct for it by construction.
+template<typename P, typename = void>
+struct _section_arg_aliasable : std::false_type {};
+template<typename P>
+struct _section_arg_aliasable<P, std::void_t<
+    decltype(P::_f2c_is_array_section),
+    decltype(std::declval<const P&>().contiguous()),
+    decltype(std::declval<P&>().flat_elem(0))>>
+    : std::integral_constant<bool,
+          std::is_convertible_v<decltype(std::declval<const P&>().contiguous()), bool>
+          && std::is_lvalue_reference_v<decltype(std::declval<P&>().flat_elem(0))>> {};
+
+// A section whose elements may be WIDER than ``sizeof(T)`` (a native
+// descriptor's ``slice_view``: a derived type with a runtime native size, a
+// CHARACTER array whose width is a runtime value) addresses its elements
+// through the parent's recorded span, so a raw ``T*`` walk over ``data()``
+// would step by ``sizeof(T)`` and read the wrong bytes.  Such a family states
+// the span through ``elem_len_bytes()``; aliasing is only sound when that
+// span equals ``sizeof(T)``, which is checked at run time in the constructor.
+template<typename P, typename = void>
+struct _section_arg_has_elem_len : std::false_type {};
+template<typename P>
+struct _section_arg_has_elem_len<
+    P, std::void_t<decltype(std::declval<const P&>().elem_len_bytes())>>
+    : std::true_type {};
+
 
 template<typename P>
 class section_arg {
@@ -8205,12 +8261,42 @@ public:
     // such a section a substitution failure inside the wrapper's own body
     // (measured: gap_dg_class_dummy_11's ``call d1(f(np3:1:-1), np3)``).
     using T = typename _section_arg_elem<P>::type;
-    explicit section_arg(const P& p) : _p(p), _buf() {
+    // ``copy_back`` is the caller's statement of whether the dummy may
+    // define the actual (INTENT(OUT) / INTENT(INOUT) / unspecified, and the
+    // actual is a definable variable).  A read-only actual is copied in but
+    // never written back, so a section of a temporary cannot be scribbled
+    // on after the callee returns.
+    explicit section_arg(const P& p, bool copy_back = true)
+        : _p(p), _buf(), _alias(nullptr), _copy_back(copy_back), _copied_back(false) {
         const int n = _p.size();
-        _buf.resize(n > 0 ? static_cast<std::size_t>(n) : 0);
+        if (n <= 0) return;
+        if constexpr (_section_arg_aliasable<P>::value) {
+            bool span_ok = true;
+            if constexpr (_section_arg_has_elem_len<P>::value) {
+                span_ok = _p.elem_len_bytes()
+                          == static_cast<decltype(_p.elem_len_bytes())>(sizeof(T));
+            }
+            if (span_ok && _p.contiguous()) {
+                // Simply contiguous: the callee's element list IS the
+                // parent's run, so hand that run over (F2018 15.5.2.4).
+                _alias = &_p.flat_elem(0);
+                return;
+            }
+        }
+        _buf.resize(static_cast<std::size_t>(n));
         for (int i = 0; i < n; ++i) _buf[static_cast<std::size_t>(i)] = _p.flat_elem(i);
     }
-    ~section_arg() {
+    ~section_arg() { copy_back(); }
+    // Write the callee's definitions back to the parent's elements.  The
+    // DESTRUCTOR calls it as the automatic copy-back (the legacy ABI path
+    // relies on that); the lowering may also call it EXPLICITLY right after
+    // the call, because in a guarded call this wrapper is hoisted into a
+    // named local whose scope ends later than the call — an explicit call
+    // keeps the copy-back ordered before the next statement reads the
+    // actual.  Idempotent, so both spellings coexist.
+    void copy_back() {
+        if (_copied_back || _alias != nullptr || !_copy_back) return;
+        _copied_back = true;
         const int n = _p.size();
         const int m = static_cast<int>(_buf.size());
         const int k = n < m ? n : m;
@@ -8218,11 +8304,13 @@ public:
     }
     section_arg(const section_arg&) = delete;
     section_arg& operator=(const section_arg&) = delete;
-    T* data() { return _buf.data(); }
-    const T* data() const { return _buf.data(); }
-    int size() const { return static_cast<int>(_buf.size()); }
-    int capacity() const { return static_cast<int>(_buf.size()); }
-    const T& flat_elem(int i) const { return _buf[static_cast<std::size_t>(i)]; }
+    T* data() { return _alias != nullptr ? _alias : _buf.data(); }
+    const T* data() const { return _alias != nullptr ? _alias : _buf.data(); }
+    int size() const { return _alias != nullptr ? _p.size() : static_cast<int>(_buf.size()); }
+    int capacity() const { return size(); }
+    const T& flat_elem(int i) const {
+        return _alias != nullptr ? _alias[i] : _buf[static_cast<std::size_t>(i)];
+    }
     // The k-th (0-based) KEPT dimension's extent — the section's own shape,
     // which is what a descriptor built over this temporary must state.  Read
     // from the section (see ``_section_arg_extent``), never from ``size()``:
@@ -8233,10 +8321,15 @@ public:
 private:
     P _p;
     std::vector<T> _buf;
+    T* _alias;         // non-null: the section's own (contiguous) storage
+    bool _copy_back;
+    bool _copied_back; // explicit/destructor copy-back already ran
 };
 
 template<typename P>
-inline section_arg<P> arg_section(const P& p) { return section_arg<P>(p); }
+inline section_arg<P> arg_section(const P& p, bool copy_back = true) {
+    return section_arg<P>(p, copy_back);
+}
 
 // Materialize an array expression into independent storage while retaining
 // its actual rank.  An arr copy can preserve a non-owning view, so a

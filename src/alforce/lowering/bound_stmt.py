@@ -1493,8 +1493,15 @@ def _lower_bound_stmt_body(
             if isinstance(stop_code, SourceChild)
             else []
         )
+        # ``error stop`` prints "ERROR STOP ..." and ABORTS (SIGABRT); plain
+        # ``stop`` exits with the code (0 for a bare/message stop).  The two
+        # are distinct intrinsics in the runtime, so the lowering must pick
+        # by the statement's own kind — the parser's frame flag now travels
+        # on the AST node.
+        is_error_stop = source_scalar_bool(syntax, "is_error_stop", False)
         stmts = [CppExprStmt(expr_obj=CppFunctionCall(
-            name=runtime_name("stop"), args=args))]
+            name=runtime_name("ERROR_STOP" if is_error_stop else "STOP"),
+            args=args))]
 
     elif tag == "IfBlock":
         stmts = _lower_if_block(

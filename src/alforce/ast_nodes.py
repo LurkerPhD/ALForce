@@ -893,6 +893,12 @@ class Stop(ASTNode):
     #: arithmetic and emitted ``STOP 1`` (measured: gap_dg_finalize_38's
     #: ``stop 1 + off``, whose exit code must distinguish six assertion sites).
     code_expr: Any = None
+    #: ``ERROR STOP`` (F2018 R1163) rather than plain ``STOP``: prints
+    #: ``ERROR STOP ...`` and ABORTS (SIGABRT) instead of exiting with the code.
+    #: The parser records the distinction in the statement frame; it was
+    #: dropped here, so ``error stop 'msg'`` lowered to ``f2c::stop`` — which
+    #: also failed to compile for an ``fstring_view`` message.
+    is_error_stop: bool = False
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.STOP

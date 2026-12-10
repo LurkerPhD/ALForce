@@ -328,7 +328,7 @@ SOURCE_AST_FIELD_REGISTRY = MappingProxyType({
     SourceSyntaxClass.COMPUTEDGOTO: ('node_type', 'line', 'col', 'source_file', 'label', 'labels', 'expression'),
     SourceSyntaxClass.ARITHMETICIF: ('node_type', 'line', 'col', 'source_file', 'label', 'expression', 'neg_label', 'zero_label', 'pos_label'),
     SourceSyntaxClass.RETURN: ('node_type', 'line', 'col', 'source_file', 'label', 'alternate_index', 'alternate_var'),
-    SourceSyntaxClass.STOP: ('node_type', 'line', 'col', 'source_file', 'label', 'message', 'code_expr'),
+    SourceSyntaxClass.STOP: ('node_type', 'line', 'col', 'source_file', 'label', 'message', 'code_expr', 'is_error_stop'),
     SourceSyntaxClass.IOSTATEMENT: ('node_type', 'line', 'col', 'source_file', 'label', 'io_type', 'unit', 'fmt', 'fmt_label', 'fmt_expr', 'io_list', 'internal_file', 'end_label', 'err_label', 'iostat_var', 'iomsg_var', 'eor_label', 'size_out_var', 'rec', 'pos', 'file', 'status', 'access', 'form', 'recl', 'blank', 'position', 'action', 'delim', 'sign', 'decimal', 'pad', 'advance', 'nml_group', 'exist_var', 'opened_var', 'name_var', 'named_var', 'sequential_var', 'direct_var', 'number_var', 'access_var', 'blank_var', 'recl_var', 'nextrec_var', 'formatted_var', 'form_var', 'pos_var', 'size_var', 'action_var', 'position_var', 'delim_var', 'pad_var', 'unformatted_var', 'stream_var', 'iolength_expr'),
     SourceSyntaxClass.FORMAT: ('node_type', 'line', 'col', 'source_file', 'label', 'format_string', 'items', '_string_lits'),
     SourceSyntaxClass.DATASTMT: ('node_type', 'line', 'col', 'source_file', 'label', 'targets', 'values', 'groups', 'target_groups', 'value_groups'),

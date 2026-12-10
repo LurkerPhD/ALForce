@@ -2418,6 +2418,33 @@ inline R c_associated(const void* c, const void* t) {
 
 namespace f2c {
 
+// A CHARACTER stop-code (`stop msg`, `error stop msg`) lowers to a
+// `fstring_view` when the message is a variable or dummy — a view is a
+// (pointer, length) pair, NOT a NUL-terminated C string, so it cannot bind
+// `stop(const char*)`.  Print it by length.  Placed here, after
+// fortran_string.h (which defines fstring_view) and stop.h; stop.h alone
+// predates fstring_view and is included from headers that lack it.
+inline void stop(const fstring_view& msg) {
+    fprintf(stderr,
+#if defined(F2C_COMPILER_GFORTRAN)
+            "STOP %.*s\n",
+#else
+            "%.*s\n",
+#endif
+            static_cast<int>(msg.len()), msg.data() ? msg.data() : "");
+    fflush(stderr);
+    fflush(stdout);
+    std::exit(0);
+}
+
+inline void fortran_error_stop(const fstring_view& msg) {
+    fprintf(stderr, "ERROR STOP %.*s\n",
+            static_cast<int>(msg.len()), msg.data() ? msg.data() : "");
+    fflush(stderr);
+    fflush(stdout);
+    std::abort();
+}
+
 
 // Out-of-line definition of the assignment fstring declares (see
 // fortran_string.h): a CHARACTER member of a COMMON block — bound as

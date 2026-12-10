@@ -321,7 +321,7 @@ _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
     SourceSyntaxClass.RETURN: frozenset({"alternate_index", "alternate_var"}),
     SourceSyntaxClass.SELECTCASE: frozenset({"expression", "cases", "default_body", "end_label"}),
     SourceSyntaxClass.SELECTTYPE: frozenset({"selector", "name", "branches", "default_body", "is_rank"}),
-    SourceSyntaxClass.STOP: frozenset({"message", "code_expr"}),
+    SourceSyntaxClass.STOP: frozenset({"message", "code_expr", "is_error_stop"}),
     SourceSyntaxClass.STRUCTUREDECLARATION: frozenset({"name", "members"}),
     SourceSyntaxClass.SUBMODULE: frozenset(
         SOURCE_AST_FIELD_REGISTRY[SourceSyntaxClass.SUBMODULE]
@@ -1209,6 +1209,7 @@ def _proj_ast_only(
         elif sc is SourceSyntaxClass.STOP:
             msg_v = None
             ce_v = None
+            err_v = False
             lbl_v = 0
             ln_v = 0
             cl_v = 0
@@ -1221,6 +1222,8 @@ def _proj_ast_only(
                     ce_v = f.value
                 elif fk == "message_expr":
                     pass
+                elif fk == "is_error_stop":
+                    err_v = bool(f.value.value) if type(f.value) is SyntaxScalar else False
                 elif fk == "label" and type(f.value) is SyntaxScalar:
                     lbl_v = cast(int, f.value.value)
                 elif fk == "line" and type(f.value) is SyntaxScalar:
@@ -1242,7 +1245,7 @@ def _proj_ast_only(
                 if source_file and not ln_v:
                     ln_v = 1
                 return Stop(
-                    message=msg_p, code_expr=ce_p,
+                    message=msg_p, code_expr=ce_p, is_error_stop=err_v,
                     label=lbl_v, line=ln_v, col=cl_v, source_file=source_file,
                 )
         elif sc is SourceSyntaxClass.VARIABLEINFO:
@@ -3240,6 +3243,7 @@ def _project_value(
                     continue
             if sc is SourceSyntaxClass.STOP and expr_sink is None and 2 <= len(current.fields) <= 6:
                 msg_s = ""
+                err_s = False
                 lbl_v = 0
                 line_v = 0
                 col_v = 0
@@ -3253,6 +3257,8 @@ def _project_value(
                         pass
                     elif fk == "message_expr" and type(fval) is SyntaxNode and fval.syntax_class is SourceSyntaxClass.LITERAL:
                         pass
+                    elif fk == "is_error_stop" and type(fval) is SyntaxScalar:
+                        err_s = bool(fval.value)
                     elif fk == "label" and type(fval) is SyntaxScalar:
                         lbl_v = cast(int, fval.value)
                     elif fk == "line" and type(fval) is SyntaxScalar:
@@ -3272,7 +3278,8 @@ def _project_value(
                     if source_file and not line_v:
                         line_v = 1
                     results.append(Stop(
-                        message=msg_s, label=lbl_v, line=line_v, col=col_v,
+                        message=msg_s, is_error_stop=err_s,
+                        label=lbl_v, line=line_v, col=col_v,
                         source_file=source_file,
                     ))
                     continue

@@ -1529,6 +1529,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "MCLOCK8":     "f2c::mclock8",
     "POW":         "f2c::pow",
     "STOP":        "f2c::stop",
+    "ERROR_STOP":  "f2c::fortran_error_stop",
     "FLUSH":       "f2c::flush",
     "FORTRAN_FLUSH": "f2c::flush",
     # SCAN / VERIFY return the DEFAULT INTEGER (F2018 16.9.163 / 16.9.187),

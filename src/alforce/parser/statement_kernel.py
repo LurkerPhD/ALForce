@@ -2416,6 +2416,7 @@ class StatementKernel:
                                 SyntaxField("message", SyntaxScalar(msg)),
                                 SyntaxField("code_expr", SyntaxAbsent()),
                                 SyntaxField("message_expr", code_val),
+                                SyntaxField("is_error_stop", SyntaxScalar(frame.is_error_stop)),
                             ),
                             label=frame.stmt_label,
                         ))
@@ -2424,6 +2425,7 @@ class StatementKernel:
                 (
                     SyntaxField("message", SyntaxScalar("")),
                     SyntaxField("code_expr", code_val),
+                    SyntaxField("is_error_stop", SyntaxScalar(frame.is_error_stop)),
                 ),
                 label=frame.stmt_label,
             ))
@@ -2433,6 +2435,7 @@ class StatementKernel:
                 (
                     SyntaxField("message", SyntaxScalar("")),
                     SyntaxField("code_expr", SyntaxAbsent()),
+                    SyntaxField("is_error_stop", SyntaxScalar(frame.is_error_stop)),
                 ),
                 label=frame.stmt_label,
             ))

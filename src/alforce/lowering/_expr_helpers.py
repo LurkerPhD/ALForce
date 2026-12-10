@@ -462,21 +462,43 @@ def _guarded_int_widths(
                     ag = arena.and_(active_guard, c.guard) if active_guard is not None else c.guard
                     if arena.satisfiable(ag) is not Proof.NO:
                         ref_live.append((ag, c.value))
-                if len(ref_live) > len(live_cases):
+                # The reference table is the authority for a name's type: the
+                # expression fact for a name is a single representative
+                # snapshot and cannot express one kind per preprocessor arm,
+                # while `BoundReference.value_type` carries every arm.  Use the
+                # reference whenever it has a live arm under the active guard;
+                # counting arms would let a collapsed snapshot outvote a
+                # narrowed (single-arm) reference and type the expression with
+                # the wrong arm's kind.
+                if ref_live:
                     live_cases = ref_live
                 break
     if len(live_cases) <= 1 and depth < 4:
         sn = bnode.syntax.source
         st = sn.node_id.structural_path
         tag = str(st[1]) if len(st) > 1 else ""
-        if tag == "UnaryOp":
+        # An intrinsic arithmetic result's kind is the promoted operand kind
+        # (F2018 10.1.5.2.2) — the operands are the authority for this node's
+        # width too, including under an active guard that has narrowed every
+        # operand to a single arm.  A defined operator's result kind, though,
+        # is its function's result type, not its operands' (and a derived-type
+        # operand carries no integer width at all), so the node's own type
+        # must be an intrinsic INTEGER before the operands are consulted.
+        own_is_int = (
+            len(live_cases) == 1
+            and isinstance(live_cases[0][1], IntrinsicTypeExpr)
+            and live_cases[0][1].category is IntrinsicCategory.INTEGER
+        )
+        if own_is_int and tag == "UnaryOp":
             op = source_scalar_str(sn, "op").strip().upper()
             ch = source_single_field(sn, "operand")
             if op in ("+", "-") and isinstance(ch, SourceChild):
-                return _guarded_int_widths(
+                cw = _guarded_int_widths(
                     program, ch.node_id, int_width, arena, depth + 1, active_guard=active_guard
                 )
-        elif tag == "BinaryOp":
+                if cw and all(w is not None for _g, w in cw):
+                    return cw
+        elif own_is_int and tag == "BinaryOp":
             op = source_scalar_str(sn, "op").strip().upper()
             lc = source_single_field(sn, "left")
             rc = source_single_field(sn, "right")
@@ -487,7 +509,9 @@ def _guarded_int_widths(
                 rw = _guarded_int_widths(
                     program, rc.node_id, int_width, arena, depth + 1, active_guard=active_guard
                 )
-                if len(lw) > 1 or len(rw) > 1:
+                if (lw and rw
+                        and all(w is not None for _g, w in lw)
+                        and all(w is not None for _g, w in rw)):
                     combined: list[tuple[GuardID, int | None]] = []
                     for g1, w1 in lw:
                         for g2, w2 in rw:

@@ -10,7 +10,8 @@ from typing import Dict, List, Optional, Tuple, cast
 from alforce.hir.guards import GuardArena
 from alforce.hir.semantic_values import GuardID
 from alforce.hir.source_model import SourceToken
-from alforce.lexer.lexer import FortranLexer, is_omp_directive
+from alforce.lexer.lexer import (
+    STATEMENT_OPENING_KEYWORDS, FortranLexer, is_omp_directive)
 
 _FIXED_FORM_COL_WIDTH = 72  # F77 fixed-format code field width (columns 1-72)
 # A sentinelled compiler directive (OpenMP `!$omp`, `!dir$`, ...) is a
@@ -47,6 +48,45 @@ def line_has_comment_syntax(text: str, *, fixed_form: bool) -> bool:
     return ("!" in text or "/*" in text
             or (fixed_form and _is_fixed_comment_line(text)))
 
+# A column-1 ``C``/``c``/``*`` line is only EVIDENCE that the file is fixed
+# form when it cannot be a free-form statement.  What may open a statement is
+# defined by the lexer, so both halves of the test read that authority rather
+# than a hand-maintained subset:
+#
+#   * the statement keyword itself — ``contains``, ``class(...)``, ``case
+#     default``, ``close(...)`` all open free-form statements in column 1
+#     (``STATEMENT_OPENING_KEYWORDS``);
+#   * a name continued by an operator — ``ctol_loc = 1``, ``c(1) = ...``,
+#     ``c%x = ...``, ``c => t``, ``c, i = ...`` — the column-1 letter is the
+#     first letter of an ordinary identifier, and the identifier may be any
+#     length (``ctol_loc`` is as much a name as ``c``);
+#   * a named construct — ``check:do``, ``check: do``, ``cloop : do`` — whose
+#     leading C is the construct NAME, followed by a construct keyword.
+_CONSTRUCT_KEYWORDS = frozenset({
+    'DO', 'IF', 'SELECT', 'WHERE', 'FORALL', 'INTERFACE', 'BLOCK',
+    'ASSOCIATE', 'TYPE', 'CRITICAL', 'CHANGE'})
+_NAMED_CONSTRUCT = re.compile(
+    r"\s*[A-Za-z][A-Za-z0-9_]*\s*:\s*([A-Za-z][A-Za-z0-9_]*)")
+_LEADING_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+_STATEMENT_OPERATOR = re.compile(r"\s*(?:=>|::|=|\(|%|,|\[)")
+
+
+def _column1_opens_free_statement(text: str) -> bool:
+    """Can *text* (a column-1 ``C``/``c``/``*`` line) be a free-form statement?
+
+    ``False`` means the line reads as fixed-form comment text.
+    """
+    named = _NAMED_CONSTRUCT.match(text)
+    if named is not None and named.group(1).upper() in _CONSTRUCT_KEYWORDS:
+        return True
+    stem = _LEADING_NAME.match(text)
+    if stem is not None and stem.group(0).upper() in STATEMENT_OPENING_KEYWORDS:
+        return True
+    name = _LEADING_NAME.match(text)
+    return (name is not None
+            and _STATEMENT_OPERATOR.match(text[name.end():]) is not None)
+
+
 def _is_fixed_format(filepath: str, source_text: str | None = None) -> bool:
     """Determine source form from its explicit text and path facts."""
     ext = os.path.splitext(filepath)[1].lower()
@@ -56,21 +96,9 @@ def _is_fixed_format(filepath: str, source_text: str | None = None) -> bool:
         # Heuristic: check if the file uses fixed-format comment lines
         # (c or C in column 1). Some .f90 files (e.g., DEC STRUCTURE
         # examples) use fixed-format layout despite the .f90 extension.
-        # Exclude Fortran keywords that start with c/C to avoid false
-        # positives.  Extract the leading alphabetic stem from the
-        # first token so that e.g. ``complex(kind=8),`` is recognised
-        # as the keyword COMPLEX rather than as a comment marker.
-        #
-        # CLASS is the tenth such keyword: a free-format ``.f90`` may open a
-        # statement with it in column 1 (``class(t), allocatable :: a``),
-        # and reading that line as a fixed-format comment truncated the file
-        # at the construct — the module before it was re-lexed as an implied
-        # program's declarations and the conversion died on a variable of
-        # base ``TYPE`` (gfortran.dg/class_35.f90).
-        _FORT_C_KEYWORDS = {'CONTAINS', 'CALL', 'COMMON', 'COMPLEX', 'CHARACTER',
-                            'CLASS', 'CYCLE', 'CLOSE', 'CONTINUE', 'CASE'}
-        _FORT_C_CONSTRUCTS = {'DO', 'IF', 'SELECT', 'WHERE', 'FORALL',
-                              'INTERFACE', 'BLOCK', 'ASSOCIATE', 'TYPE'}
+        # Such a comment line is recognised as fixed only when its text
+        # cannot open a free-form statement; see
+        # ``_column1_opens_free_statement`` for the statement-shape test.
         try:
             if source_text is None:
                 with open(filepath, 'r', encoding='utf-8', errors='surrogateescape') as f:
@@ -79,44 +107,10 @@ def _is_fixed_format(filepath: str, source_text: str | None = None) -> bool:
                 source_lines = source_text.splitlines()
             for line in source_lines:
                 stripped = line.rstrip('\n\r')
-                if stripped and stripped[0] in 'Cc*':
-                    word = stripped.split()[0].upper() if stripped.split() else ''
-                    # Extract only the leading alphabetic stem so that
-                    # ``COMPLEX(KIND=8),`` is reduced to ``COMPLEX``.
-                    stem = re.match(r'[A-Z_]+', word)
-                    keyword = stem.group(0) if stem else word
-                    # ``name:DO`` / ``name:IF`` with no whitespace is a
-                    # free-form construct label, not a fixed-format
-                    # comment whose leading C happens to be a construct
-                    # name (``check:DO`` → word == 'check:DO').
-                    if ':' in word:
-                        tail = word.split(':', 1)[1]
-                        if tail and tail.split('(', 1)[0] in _FORT_C_CONSTRUCTS:
-                            continue
-                    # ``check: do`` — the construct keyword is the NEXT
-                    # whitespace-separated token.
-                    tokens = stripped.split()
-                    if len(tokens) >= 2 and tokens[0].endswith(':'):
-                        next_tok = tokens[1].split('(', 1)[0].upper()
-                        if next_tok in _FORT_C_CONSTRUCTS:
-                            continue
-                    # The marker is only a COMMENT when what follows it is
-                    # comment TEXT.  A free-form STATEMENT may open with a
-                    # variable named ``c`` in column 1, and then what
-                    # follows the name is the statement's own operator:
-                    # ``c = "BLUBB"`` is an assignment, not a fixed-format
-                    # comment.  Reading it as one dropped the line AND
-                    # switched the whole file to fixed format, which then
-                    # ate six columns off every following line — the
-                    # module's body came out as ``te(c(-1:n-2))cate(c)``
-                    # (measured: gap_dg_pr15324, whose conversion produced
-                    # no HIR units at all).
-                    _after_marker = stripped[1:]
-                    if re.match(r"\s*(=|\(|%|,|::|=>)",
-                                _after_marker):
-                        continue
-                    if keyword not in _FORT_C_KEYWORDS:
-                        return True
+                if not stripped or stripped[0] not in 'Cc*':
+                    continue
+                if not _column1_opens_free_statement(stripped):
+                    return True
         except OSError as e:
             # Unreadable file during format detection: fall back to the
             # extension default.  Surface the anomaly on stderr instead of

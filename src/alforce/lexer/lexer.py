@@ -419,6 +419,18 @@ _FIXED_NONMERGE_WORDS = frozenset({
 })
 
 
+# Every word that may OPEN a statement, wherever it sits in the source line.
+# The three tables above answer different questions (statement keywords,
+# context-dependent keywords, fixed-form non-merge spellings), so a consumer
+# asking "can this word begin a statement?" must read all three — a table
+# missing from the union is a statement opener its caller will not recognise.
+# ``source_normalization._column1_opens_free_statement`` is the consumer: a
+# column-1 ``C``/``c``/``*`` line is fixed-comment evidence only when it is
+# not a statement, and a missing word there misclassifies the whole file.
+STATEMENT_OPENING_KEYWORDS = frozenset(
+    FORTRAN_KEYWORDS | SOFT_KEYWORDS | _FIXED_NONMERGE_WORDS)
+
+
 class FortranLexer:
     """Lexer for Fortran 77/90 source code."""
 

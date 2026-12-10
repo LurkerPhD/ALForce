@@ -348,6 +348,59 @@ _CLIB_MISC: FrozenSet[str] = frozenset({
 "timer_getoverrun", "timer_gettime", "timer_settime", "unshare", "uselocale",
 })
 
+# ── C preprocessor MACRO names ───────────────────────────────────
+# Names the C/POSIX headers define as MACROS in the translation unit that
+# includes ``runtime/common.h`` (``assert`` arrives via ``array_v2.h``'s
+# ``<cassert>``).  A macro is not a global function, so it is absent from
+# ``CLIB_GLOBAL_FUNCTION_NAMES``; but it hijacks an emitted identifier just
+# as hard:
+#
+#   function-like macro → every call form is rewritten.  A Fortran internal
+#     procedure named ``assert`` is lowered to a C++ lambda called as
+#     ``assert(f2c_arg(...), ..., static_cast<f2c_i4>(N))``, and ``<cassert>``
+#     turns that into "macro 'assert' passed 3 arguments, but takes just 1"
+#     (measured: 025-fftpack example_complex_transforms.f90).
+#   object-like macro   → the bare identifier is substituted (``linux``,
+#     ``unix`` from <sys/param.h>-style headers, the ``st_atime``/``si_*``
+#     field aliases, ...).
+#
+# ``#undef`` is not an option: the runtime itself USES the C ``assert`` macro
+# (``f2c_ptr_array.h``), so the name has to move on the Fortran side — the
+# same trailing-``_`` escape as keywords and libc globals, applied by the one
+# name authority (``safe_ident``) that every allocation site routes through
+# (invariant 4 of src/AGENTS.md).
+#
+# Verified by a ``-dM -E`` probe over the exact include chain compiled the
+# way the build compiles it (``-std=gnu++17``): the header macros plus the
+# two names the GNU dialect predefines as macros (``linux``/``unix``, absent
+# under strict ``-std=c++17`` — kept as defensive coverage exactly like the
+# non-pulled-in ``<wchar.h>`` groups above).  These are the macro names that
+# are legal Fortran identifiers (leading letter, no ``__`` prefix).  Fortran
+# names are case-folded before emission and C macros are case-sensitive, so
+# the lowercase spellings are the collision set.
+#
+# Known limit (shared with keyword/libc escaping): the trailing-``_`` escape
+# is not injective — a program declaring both ``assert`` and ``assert_`` as
+# COMPONENTS of one type maps both to ``assert_``.  Scoped and local names go
+# through ``_alloc_unique`` in ``name_export_plan``, which separates them; a
+# component pair needs the same name AND its underscore twin in one type,
+# which no measured corpus has.
+_CLIB_MACRO_NAMES: FrozenSet[str] = frozenset({
+"alloca", "assert", "assert_perror", "be16toh", "be32toh", "be64toh",
+"htobe16", "htobe32", "htobe64", "htole16", "htole32", "htole64",
+"issubnormal", "le16toh", "le32toh", "le64toh", "linux",
+"math_errhandling", "offsetof", "pthread_cleanup_pop",
+"pthread_cleanup_pop_restore_np", "pthread_cleanup_push",
+"pthread_cleanup_push_defer_np", "sa_handler", "sa_sigaction",
+"sched_priority", "si_addr", "si_addr_lsb", "si_arch", "si_band",
+"si_call_addr", "si_fd", "si_int", "si_lower", "si_overrun", "si_pid",
+"si_pkey", "si_ptr", "si_status", "si_stime", "si_syscall", "si_timerid",
+"si_uid", "si_upper", "si_utime", "si_value", "sigev_notify_attributes",
+"sigev_notify_function", "sigmask", "st_atime", "st_ctime", "st_mtime",
+"stderr", "stdin", "stdout", "strdupa", "strndupa", "unix",
+"va_arg", "va_copy", "va_end", "va_start",
+})
+
 # ── C library TAG / TYPEDEF names (the ``struct <name>`` namespace) ─
 # Generated code emits every Fortran derived type as ``struct <name>`` at
 # global scope, and that name is looked up in the C **tag/typedef**
@@ -578,13 +631,23 @@ class AbiTarget:
         return f"F2C_ABI_CHAR_LEN_SYM({module}, {name})"
 
     def safe_ident(self, name: str) -> str:
-        """Escape a C++ identifier if it collides with a reserved keyword
-        or a C standard library global function name.
+        """Escape a C++ identifier if it collides with a reserved keyword,
+        a C standard library global function name, or a C preprocessor macro
+        defined by the runtime's include chain.
+
+        A Fortran name is not reserved by the Fortran standard (F2018 6.3.2),
+        but its C++ translation lives in a translation unit that shares the
+        global identifier space with the runtime headers: a keyword, a libc
+        global and a function-like macro (``assert``) each reject it.  One
+        escape rule — trailing ``_`` — for all three, so a declaration and its
+        uses cannot disagree.
 
         Memoized: called tens of millions of times during lowering with a
         small identifier vocabulary, so cache hits dominate.
         """
-        if name in self.keywords or name in CLIB_GLOBAL_FUNCTION_NAMES:
+        if (name in self.keywords
+                or name in CLIB_GLOBAL_FUNCTION_NAMES
+                or name in _CLIB_MACRO_NAMES):
             return name + "_"
         return name
 

@@ -13,6 +13,39 @@ from alforce.hir.source_model import SourceToken
 from alforce.lexer.lexer import FortranLexer, is_omp_directive
 
 _FIXED_FORM_COL_WIDTH = 72  # F77 fixed-format code field width (columns 1-72)
+# A sentinelled compiler directive (OpenMP `!$omp`, `!dir$`, ...) is a
+# statement, not a comment (F2018 6.2 and the compiler-directive rules), so
+# its text is program text for the preprocessor too — gfortran's cpp expands
+# macros there.  Column-1 `c$`/`*$` spellings are covered by the caller.
+_BANG_DIRECTIVE = re.compile(r"^!\s*(?:\$|dir\$|dec\$|gcc\$|ibm\$|pgi\$|omp\b)", re.I)
+
+
+def _is_sentinel_directive_line(text: str) -> bool:
+    """True for a sentinelled directive line (``!$omp``, ``!dir$``, ...)."""
+    return _BANG_DIRECTIVE.match(text.lstrip()) is not None
+
+
+def _is_fixed_comment_line(text: str) -> bool:
+    """True for a fixed-form column-1 comment line (``C``/``c``/``*``).
+
+    ``$`` sentinels (``c$omp``) are directives, not comments.
+    """
+    return text[:1] in ("C", "c", "*") and text[1:2] != "$"
+
+
+def line_has_comment_syntax(text: str, *, fixed_form: bool) -> bool:
+    """Cheap precondition for ``comment_free_spans``: can a comment hide here?
+
+    A sentinelled directive line is program text (cpp expands macros in it),
+    and a fixed-form column-1 comment line is entirely comment, so neither
+    case reaches the character scan.  Any other line needs scanning only when
+    it carries a comment opener or lies in fixed form (where the whole line
+    may be a comment).
+    """
+    if _is_sentinel_directive_line(text):
+        return False
+    return ("!" in text or "/*" in text
+            or (fixed_form and _is_fixed_comment_line(text)))
 
 def _is_fixed_format(filepath: str, source_text: str | None = None) -> bool:
     """Determine source form from its explicit text and path facts."""
@@ -145,6 +178,127 @@ def _strip_inline_comment(line: str) -> str:
             ci += 1
     return line
 
+
+
+def comment_free_spans(
+    text: str, *, fixed_form: bool = False, in_block_comment: bool = False,
+) -> tuple[tuple[tuple[int, int], ...], bool]:
+    """Return the character ranges of *text* that are program text, not comment.
+
+    Translation phase 3 removes comments before phase 4 performs macro
+    replacement (C11 6.4/3; gfortran's ``-cpp`` runs cpp in traditional mode,
+    see ``gfortran/cpp.cc`` setting ``cpp_option->traditional = 1``).  Fortran
+    ``!`` is the same rule by another route (F2018 6.3.2.2: a comment is not
+    part of the statement).  A macro name inside a comment is therefore not a
+    macro use, and a candidate name appearing there cannot make the source
+    depend on the macro universe.  Macro rescan must never scan it.
+
+    Recognized comment forms, all skipped only outside a character literal or
+    a Hollerith constant:
+
+    * ``/* ... */`` — old-style C comment, possibly spanning physical lines.
+      ``in_block_comment`` carries the state across calls; the returned flag
+      says whether *text* ends inside one.
+    * ``!`` to end of line — the Fortran comment.
+    * ``//`` is deliberately NOT a comment: Fortran has ``OPERATOR(//)``
+      (concatenation) and gfortran's traditional cpp keeps it for the same
+      reason (flang: "// New style C comments are not removed, since Fortran
+      has OPERATOR(//)").  Treating it as a comment would delete a real
+      concatenation.
+
+    A sentinelled directive line (``!$omp``, ``!dir$``, ...) is program text,
+    not comment: it is a statement the compiler acts on, and cpp expands
+    macros in it.  In fixed form a ``C``/``c``/``*`` in column 1 makes the
+    whole line a comment (F77 3.3.1), exactly as the lexer reads it; ``$``
+    sentinels (``c$omp``) are directives and are excluded.
+
+    Returns ``(code_spans, ends_in_block_comment)``.
+    """
+    if not in_block_comment:
+        if _is_sentinel_directive_line(text):
+            # A sentinelled directive is a statement; cpp expands its macros.
+            return ((0, len(text)),), False
+        if fixed_form and _is_fixed_comment_line(text):
+            return (), False
+        if "!" not in text and "/*" not in text:
+            # No comment can open on this line: every character is code.
+            return (((0, len(text)),) if text else ()), False
+    spans: list[tuple[int, int]] = []
+    n = len(text)
+    i = 0
+    run_start = 0
+
+    def close_run(at: int) -> None:
+        if at > run_start:
+            spans.append((run_start, at))
+
+    if in_block_comment:
+        terminator = text.find("*/")
+        if terminator < 0:
+            return (), True
+        i = run_start = terminator + 2
+    while i < n:
+        ch = text[i]
+        if ch in ("'", '"'):
+            # A quoted literal is program text; a comment opener inside it is
+            # data, not a comment.
+            end = i + 1
+            while end < n:
+                if text[end] == ch:
+                    if end + 1 < n and text[end + 1] == ch:
+                        end += 2
+                        continue
+                    end += 1
+                    break
+                end += 1
+            i = end
+            continue
+        if fixed_form and ch.isdigit():
+            # Hollerith constant: <digits>H<chars>.  Its payload is data, so a
+            # ``!`` inside it does not open a comment.  Fixed-form blanks
+            # between the count and ``H`` are insignificant, but a digit that
+            # follows ``*`` is a CHARACTER length suffix, not a Hollerith
+            # marker (mirrors FortranLexer._strip_fixed_inline_comment).
+            j = i
+            while j < n and text[j].isdigit():
+                j += 1
+            count_str = text[i:j]
+            k = j
+            if not (i > 0 and text[i - 1] == "*"):
+                while k < n and text[k] in " \t":
+                    k += 1
+            if k < n and text[k] in ("H", "h"):
+                i = k + 1 + int(count_str)
+                continue
+            i = j
+            continue
+        if ch == "/" and text.startswith("/*", i):
+            close_run(i)
+            terminator = text.find("*/", i + 2)
+            if terminator < 0:
+                return tuple(spans), True
+            i = run_start = terminator + 2
+            continue
+        if ch == "!":
+            # A Fortran comment runs to the end of the physical line.
+            close_run(i)
+            newline = text.find("\n", i)
+            if newline < 0:
+                return tuple(spans), False
+            i = run_start = newline
+            continue
+        i += 1
+    close_run(n)
+    return tuple(spans), False
+
+
+def _in_spans(offset: int, spans: tuple[tuple[int, int], ...]) -> bool:
+    for start, end in spans:
+        if offset < start:
+            return False
+        if offset < end:
+            return True
+    return False
 
 
 def _is_cpp_directive(line: str) -> bool:

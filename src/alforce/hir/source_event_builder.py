@@ -15,8 +15,10 @@ from alforce.hir.guards import GuardArena, Proof
 from alforce.hir.source_epochs import SourceMacroEnvironmentIndex
 from alforce.hir.source_normalization import (
     FixedFormNormalizerState, FreeFormNormalizerState,
-    MappedFixedLogicalLine, MappedFreeLogicalLine, _is_cpp_directive, _is_fixed_format,
-    _expand_fixed_form_tabs, _is_inside_hollerith, _is_inside_string, _strip_inline_comment,
+    MappedFixedLogicalLine, MappedFreeLogicalLine, _BANG_DIRECTIVE,
+    _is_cpp_directive, _is_fixed_format, _expand_fixed_form_tabs,
+    _is_inside_hollerith, _is_inside_string, _strip_inline_comment,
+    _in_spans, comment_free_spans, line_has_comment_syntax,
 )
 from alforce.lexer.lexer import FortranLexer, TokenKind, is_omp_directive
 from alforce.hir.source_model import (
@@ -73,7 +75,6 @@ _LEXEME = re.compile(
     re.DOTALL,
 )
 _IDENT_RE = re.compile(r"[A-Za-z_]\w*")
-_BANG_DIRECTIVE = re.compile(r"^!\s*(?:\$|dir\$|dec\$|gcc\$|ibm\$|pgi\$|omp\b)", re.I)
 _C_CODE_LINE = re.compile(
     r"^[cC][ \t]*(?:=|\(|%|,|::|=>)|^[cC][ \t]+(?:\+|\-|/|\*|\))"
 )
@@ -1285,9 +1286,10 @@ def token_dag_from_source_file(
 ) -> SourceTokenDAG:
     """Turn conditional source events into a shared-suffix token DAG."""
     arena = GuardArena.from_snapshot(source_file.guard_domain)
-    items = _token_dag_from_events(source_file.events, arena=arena)
     effective_fixed = (_source_file_uses_fixed_form(source_file)
                        if fixed_form is None else fixed_form)
+    items = _token_dag_from_events(
+        source_file.events, arena=arena, fixed_form=effective_fixed)
     items = _normalize_expanded_source_items(
         items, arena, fixed_form=effective_fixed, fc=fc, fpp=fpp)
     dag = SourceTokenDAG(
@@ -1367,7 +1369,8 @@ def token_dag_from_source_bundle(
     invocations: list[SourceMacroInvocation] = []
     items = _token_dag_from_events(
         tuple(flattened), snapshots, diagnostics, candidate_names,
-        candidate_universe_complete, arena, invocations)
+        candidate_universe_complete, arena, invocations,
+        fixed_form=effective_fixed)
     items = _normalize_expanded_source_items(
         items, arena, fixed_form=effective_fixed, fc=fc, fpp=fpp)
     dag = SourceTokenDAG(bundle.source_id, items, tuple(diagnostics),
@@ -2407,6 +2410,25 @@ def _normalize_expanded_source_items(
     validate_items((*output, *final_output))
     return (*output, *final_output)
 
+def _code_token_mask(
+    tokens: tuple[SourceToken, ...],
+    code_spans: tuple[tuple[int, int], ...],
+) -> tuple[bool, ...]:
+    """Mark each token that begins in program text rather than a comment.
+
+    A token belongs to program text when its first character lies in a
+    ``comment_free_spans`` range.  Comment tokens still flow into the
+    normalized source (they are retained losslessly), but macro expansion
+    never scans them: translation phase 3 removes them first.
+    """
+    mask: list[bool] = []
+    offset = 0
+    for token in tokens:
+        mask.append(bool(token.spelling) and _in_spans(offset, code_spans))
+        offset += len(token.spelling)
+    return tuple(mask)
+
+
 def _token_dag_from_events(
     events: tuple[SourceEvent | _IncludeBoundary, ...],
     snapshots: SourceMacroEnvironmentIndex | None = None,
@@ -2415,12 +2437,15 @@ def _token_dag_from_events(
     candidate_universe_complete: bool = False,
     arena: GuardArena | None = None,
     invocations: list[SourceMacroInvocation] | None = None,
+    fixed_form: bool = False,
 ) -> tuple[_NormalizationInputItem, ...]:
     if arena is None:
         raise ValueError("token-DAG construction requires an authoritative GuardArena")
     output: list[_NormalizationInputItem] = []
     output_stack: list[list[_NormalizationInputItem]] = [output]
     choice_stack: list[dict[str, object]] = []
+    block_comment_open = False
+    in_fixed = fixed_form
     directive_origins = {
         event.origin for event in events if isinstance(event, SourceEvent)
         if isinstance(event.payload, (SourceMacroDefineEvent,
@@ -2496,12 +2521,32 @@ def _token_dag_from_events(
             continue
         if snapshots is None:
             output_stack[-1].extend(tokens)
-        else:
-            output_stack[-1].extend(_expand_macro_tokens(
-                tokens, event.guard, snapshots,
-                diagnostics, candidate_names,
-                candidate_universe_complete, arena, invocations,
-                SourceMacroInvocationRoot(event.origin)))
+            continue
+        # Translation phase 3 removes comments before phase 4 rescans for
+        # macros (C11 6.4/3; F2018 6.3.2.2).  A macro name inside a `!`
+        # comment or a `/* */` body is therefore not a macro use, and a
+        # candidate name appearing there cannot make the source depend on
+        # the macro universe.  Comment tokens are still retained in the
+        # normalized output; only the expansion scan is restricted.
+        text = "".join(token.spelling for token in tokens)
+        if text.lstrip().startswith("!"):
+            form_directive = _SOURCE_FORM_DIRECTIVE.fullmatch(text.rstrip("\r\n"))
+            if form_directive is not None and not block_comment_open:
+                # `!dir$ fixed|free` governs the following lines; track it in
+                # both directions so column-1 comment masking matches the
+                # source form.  A line inside a multi-line block comment is
+                # comment text, not a directive.
+                in_fixed = form_directive.group(1).lower() == "fixed"
+        code_mask: tuple[bool, ...] | None = None
+        if block_comment_open or line_has_comment_syntax(text, fixed_form=in_fixed):
+            code_spans, block_comment_open = comment_free_spans(
+                text, fixed_form=in_fixed, in_block_comment=block_comment_open)
+            code_mask = _code_token_mask(tokens, code_spans)
+        output_stack[-1].extend(_expand_macro_tokens(
+            tokens, event.guard, snapshots,
+            diagnostics, candidate_names,
+            candidate_universe_complete, arena, invocations,
+            SourceMacroInvocationRoot(event.origin), code_mask))
 
     if choice_stack:
         raise ValueError("unterminated conditional source group")
@@ -2608,6 +2653,7 @@ def _expand_macro_tokens_rec(
     arena: GuardArena,
     invocations: list[SourceMacroInvocation] | None,
     context: SourceMacroInvocationRoot | MacroExpansionArmID,
+    code_mask: tuple[bool, ...] | None = None,
 ) -> tuple[SourceItem, ...]:
     if depth > 128:
         if diagnostics is not None and items:
@@ -2617,6 +2663,8 @@ def _expand_macro_tokens_rec(
                 "macro rescan exceeded the bounded expansion depth"))
         return items
     for index, token in enumerate(items):
+        if code_mask is not None and not code_mask[index]:
+            continue
         sp = token.spelling
         if not sp or not (sp[0].isalpha() or sp[0] == "_") or _IDENT_RE.fullmatch(sp) is None:
             continue
@@ -2700,7 +2748,8 @@ def _expand_macro_tokens_rec(
             active_guard, depth + 1, scan_context,
             offset + continuation_position,
             snapshot, diagnostics, candidate_names,
-            candidate_universe_complete, arena, invocations, context)
+            candidate_universe_complete, arena, invocations, context,
+            None if code_mask is None else code_mask[continuation_position:])
         if (len(completed_alternatives) == 1
                 and completed_alternatives[0].guard == active_guard):
             return (*items[:index], *completed_alternatives[0].items, *suffix)
@@ -2722,6 +2771,7 @@ def _expand_macro_tokens(
     arena: GuardArena | None = None,
     invocations: list[SourceMacroInvocation] | None = None,
     context: SourceMacroInvocationRoot | MacroExpansionArmID | None = None,
+    code_mask: tuple[bool, ...] | None = None,
 ) -> tuple[SourceItem, ...]:
     """Expand guarded macro definitions without selecting a build variant."""
     if snapshot is None:
@@ -2734,6 +2784,7 @@ def _expand_macro_tokens(
         tokens, (), guard, 0, context, 0,
         snapshot, diagnostics, candidate_names or set(),
         candidate_universe_complete, arena, invocations, context,
+        code_mask,
     )
 
 

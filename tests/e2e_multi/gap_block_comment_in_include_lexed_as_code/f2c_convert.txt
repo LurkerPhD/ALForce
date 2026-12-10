@@ -1,0 +1,7 @@
+# gap_block_comment_in_include_lexed_as_code — a C header included by a
+# preprocessed .F90 opens with a ``/* ... */`` block comment; alforce keeps
+# the comment text and re-lexes it in free form, so a merged name+digits
+# token (``July 2020`` -> ``July2020``) has no exact source span and the
+# file produces no .cpp (BUILD_FAIL).  inc/prose.inc is expanded at
+# preprocessing time, not converted.
+main.F90

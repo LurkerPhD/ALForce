@@ -1,0 +1,8 @@
+# All three files are passed to the pipeline so the derived-type layout of
+# NAMED_SUITE_T (deferred-length allocatable character + integer) is resolved
+# from the module source.  Only gap_dt_char_setter.f90 is linked as C++ in
+# the mixed build; the module and the main program stay native Fortran,
+# mirroring the fftpack split (testdrive.F90 / main.f90).
+gap_dt_char_mod.f90
+gap_dt_char_setter.f90
+gap_dt_char_main.f90

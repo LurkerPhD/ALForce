@@ -54,8 +54,16 @@ from scripts_v2.protocol_variant import (  # noqa: E402
 )
 
 
-def _dual_protocol(corpus_dir: Path, tree_dir: Path) -> tuple[Protocol, Path]:
-    """Build a 2-stem dual static+shared Fortran protocol and write protocol.json."""
+def _dual_protocol(
+    corpus_dir: Path, tree_dir: Path, *, dotted_shared: bool = False
+) -> tuple[Protocol, Path]:
+    """Build a 2-stem dual static+shared Fortran protocol and write protocol.json.
+
+    *dotted_shared* records the shared library's facade object with an
+    equivalent-but-un-normalised spelling (``src/./facade_mod.f90.o``), the
+    shape a real compile database can produce.  It must resolve to the same
+    unit the canonical spelling names.
+    """
     base_src = corpus_dir / "src" / "base_mod.f90"
     facade_src = corpus_dir / "src" / "facade_mod.f90"
 
@@ -63,6 +71,9 @@ def _dual_protocol(corpus_dir: Path, tree_dir: Path) -> tuple[Protocol, Path]:
     base_shared = f"{TREE}/build/CMakeFiles/demo.dir/src/base_mod.f90.o"
     facade_static = f"{TREE}/build/CMakeFiles/demo-static.dir/src/facade_mod.f90.o"
     facade_shared = f"{TREE}/build/CMakeFiles/demo.dir/src/facade_mod.f90.o"
+    if dotted_shared:
+        # Same file by a different route: `src/./x.o` normalises to `src/x.o`.
+        facade_shared = f"{TREE}/build/CMakeFiles/demo.dir/src/./facade_mod.f90.o"
 
     inc_flag = f"-I{corpus_dir / 'src'}"
     compilation = [
@@ -176,6 +187,66 @@ def test_partial_flip_dual_static_shared_product_selects_one_object_per_stem(
 
     build_dir = tmp_path / "curr"
     proto, proto_path = _dual_protocol(corpus_dir, tmp_path)
+    cfg = Deployment(
+        tree=build_dir,
+        cpp_root=f"{TREE}/cpp_candidates",
+        runtime_include=str(REPO / "src" / "alforce"),
+        corpus_root=str(corpus_dir),
+    )
+    cpp_proto = to_cpp(proto, "gfortran->g++", cfg).protocol
+    merged = merge_variants(proto, cpp_proto)
+    state = {"src/facade_mod": "WIP", "src/base_mod": "TODO"}
+    rec = reconcile_state(merged, state, default="fortran")
+    sel = select(merged, rec.state, default="fortran")
+
+    cmake_path = Path(
+        flat_cmake(
+            sel.as_protocol(merged),
+            tree=build_dir,
+            corpus=corpus_dir,
+            extra_includes=[str(REPO / "src" / "alforce")],
+            cxx_driver="g++",
+        )
+    )
+    cmake_text = cmake_path.read_text(encoding="utf-8")
+
+    so_deps = _product_depends(cmake_text, "/lib/libdemo.so")
+    assert len(so_deps) == 2, f"expected 1 object per stem in libdemo.so, got: {so_deps}"
+    assert any("demo.dir/src/base_mod.f90.o" in d for d in so_deps), so_deps
+    assert not any("demo-static.dir" in d for d in so_deps), so_deps
+    assert any("obj/src/facade_mod.cpp.o" in d for d in so_deps), so_deps
+
+    a_deps = _product_depends(cmake_text, "/lib/libdemo.a")
+    assert len(a_deps) == 2, f"expected 1 object per stem in libdemo.a, got: {a_deps}"
+    assert any("demo-static.dir/src/base_mod.f90.o" in d for d in a_deps), a_deps
+    assert not any("CMakeFiles/demo.dir/" in d for d in a_deps), a_deps
+    assert any("obj/src/facade_mod.cpp.o" in d for d in a_deps), a_deps
+
+
+def test_partial_flip_resolves_equivalent_object_spellings(
+    tmp_path: Path,
+) -> None:
+    """A `./`-spelled recorded object is the SAME object, not an unresolvable one.
+
+    The flip and the linker generator must share one object-identity rule: the
+    shared product records `.../demo.dir/src/./facade_mod.f90.o`, which is the
+    entry `.../demo.dir/src/facade_mod.f90.o`.  If the flip misses that (raw
+    string compare against a normalised key), it leaves the recorded Fortran
+    object in place for the converted stem, `flat_cmake._member_entries`
+    cannot resolve it, abandons `object_ids` for the whole product, and the
+    shared link pulls in BOTH the static and the PIC build of `base_mod`.
+    """
+    corpus_dir = tmp_path / "corpus"
+    (corpus_dir / "src").mkdir(parents=True)
+    (corpus_dir / "src" / "base_mod.f90").write_text(
+        "module base_mod\nend module base_mod\n", encoding="utf-8"
+    )
+    (corpus_dir / "src" / "facade_mod.f90").write_text(
+        "module facade_mod\n  use base_mod\nend module facade_mod\n", encoding="utf-8"
+    )
+
+    build_dir = tmp_path / "curr"
+    proto, proto_path = _dual_protocol(corpus_dir, tmp_path, dotted_shared=True)
     cfg = Deployment(
         tree=build_dir,
         cpp_root=f"{TREE}/cpp_candidates",

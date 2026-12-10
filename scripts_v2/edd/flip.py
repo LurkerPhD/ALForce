@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 
+from alcorpora.flat_cmake import _object_key
 from alcorpora.private_protocol import (CompileEntry, Product, Protocol,
                                         ProtocolError, canonical_stem)
 
@@ -223,7 +224,13 @@ class Selection:
                 return prod  # a stems-only product names no object to rewrite
             new_ids: list[str] = []
             changed = False
-            for ident in prod.object_ids:
+            for raw in prod.object_ids:
+                # Match the recorded object by IDENTITY, not spelling: the
+                # linker generator resolves it through the SAME rule
+                # (`flat_cmake._object_key`), so a `src/./x.o` spelling must be
+                # the object `src/x.o` here too — else it misses the selected
+                # form and the product is abandoned to its all-forms fallback.
+                ident = _object_key(raw)
                 stem = source_stem.get(ident)
                 chosen = chosen_objects.get(stem, set()) if stem else set()
                 if ident in chosen:
@@ -232,7 +239,7 @@ class Selection:
                     new_ids.append(next(iter(chosen)))
                     changed = True
                 else:
-                    new_ids.append(ident)  # unresolved: keep the recorded id
+                    new_ids.append(raw)  # unresolved: keep the recorded id
             return replace(prod, object_ids=tuple(new_ids)) if changed else prod
 
         return Protocol(

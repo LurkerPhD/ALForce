@@ -658,7 +658,7 @@ def _slot_parts(
 
     from alforce.hir.semantic_values import DerivedTypeExpr as _DTE_c, UnlimitedPolymorphicTypeExpr as _UPTE_c
 
-    repacked_char_array = False or (
+    interface_only_descriptor = (
         not isinstance(binding.dummy_entity, EntityID)
         and not formal_is_alloc_or_ptr
         and arg.representation is PassingKind.DESCRIPTOR
@@ -667,6 +667,7 @@ def _slot_parts(
             or (isinstance(arg.dummy_type, _DTE_c) and arg.dummy_type.polymorphic)
         )
     )
+    repacked_char_array = False
     actual_body_is_descriptor = arg.actual_is_descriptor and (
         not arg.actual_is_char_array or formal_is_alloc_or_ptr
     )
@@ -1263,6 +1264,7 @@ def _slot_parts(
                 not actual_body_is_descriptor
                 or arg.actual_is_section
                 or binding.parenthesized
+                or interface_only_descriptor
                 or repacked_char_array
                 or act_is_ptr_var
                 or (arg.dummy_is_assumed_rank and arg.actual_rank > 0 and not formal_is_alloc_or_ptr)
@@ -1271,9 +1273,13 @@ def _slot_parts(
             )):
         value_name = slot + "_array"
         desc_name = slot + "_descriptor"
-        array_type: CppType = (CppReferenceType(pointee_type=CppFundamentalType("auto", 0))
+        # An interface-only descriptor borrows the actual storage. The local
+        # reference must also keep a temporary section view alive until the
+        # descriptor is no longer needed, including any post-call copy-back.
+        array_type: CppType = (CppReferenceType(pointee_type=CppFundamentalType("auto", 0),
+                                               is_rvalue=interface_only_descriptor)
                                if ((arg.actual_is_definable and not arg.actual_is_noncontiguous and not arg.actual_is_section)
-                                   or repacked_char_array)
+                                   or repacked_char_array or interface_only_descriptor)
                                else CppFundamentalType("auto", 0))
         before.append(CppVarDecl(name=value_name, type=array_type, init_expr=expr))
         array_expr = CppVariableRef(name=value_name)

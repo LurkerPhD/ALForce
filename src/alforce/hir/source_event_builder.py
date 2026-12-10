@@ -91,6 +91,14 @@ class _MacroReplacementError(ValueError):
     pass
 
 
+# A synthesized paste operator, distinct from a literal ``##``: traditional
+# cpp resolves the ``a/**/b`` paste idiom but passes a literal ``##`` through
+# unchanged in an object-like macro (measured with ``gcc -E
+# -traditional-cpp``).  Keeping the sentinel distinct lets object-like
+# expansion resolve only the idiom and leave a literal ``##`` alone.
+_COMMENT_PASTE = "\x00comment-paste"
+
+
 def _file_id(path: str) -> FileID:
     # The source path identifies a file; generated/output paths never enter IDs.
     return FileID((os.path.normcase(os.path.realpath(path)),))
@@ -252,6 +260,84 @@ def _tokens(text: str, file_id: FileID, expansion: ExpansionID,
         SourceToken(spelling, _origin(file_id, expansion, line, start, end), epoch)
         for spelling, start, end in _lexemes(text)
     )
+
+
+def _replacement_tokens(
+    text: str, file_id: FileID, expansion: ExpansionID,
+    line_number: int, epoch: MacroEpochID,
+) -> tuple[SourceToken, ...]:
+    """Lex a ``#define`` replacement list after translation-phase-3 removal.
+
+    C11 6.4/3 removes block comments before directives are processed; flang's
+    ``Preprocessing.md`` states the same for replacement lists ("old style C
+    comments are ignored in directives and removed from the bodies of macro
+    definitions").  Storing the comment text is what leaked PRIMA's
+    ``300 /* 1MB > 10^5*DOUBLE ... */`` into expansion sites, where the prose
+    re-lexed as Fortran.
+
+    gfortran's ``-cpp`` runs cpp in traditional mode, which also keeps the
+    old ``/**/`` token-paste idiom working.  Traditional cpp does NOT fuse at
+    definition time: it tokenizes ``x/**/y`` as ``x``, comment, ``y`` so that
+    ``x`` and ``y`` still bind as macro parameters, and pastes only when the
+    macro is expanded (measured with ``gcc -E -traditional-cpp``:
+    ``#define P1(x,y) x/**/y`` with ``P1(foo,bar)`` yields ``foobar``).
+
+    So this function drops each comment but, where a comment sits directly
+    between two word tokens (no blank on either side, both sides
+    identifier/number characters), emits the ``##`` operator that this layer
+    already resolves after parameter substitution
+    (``_apply_token_pastes``).  A comment with a blank on either side, or
+    between non-word neighbours (``f(/**/x)``), is simply removed — the
+    surviving tokens stay separate, which is what gfortran produces.
+
+    Each code segment is lexed on its own (offsets shifted back to the full
+    replacement text), so an apostrophe inside the comment prose can never
+    be mistaken for the start of a character literal.
+    """
+    spans, _ends_in_block = block_comment_spans(text)
+    if not spans:
+        return _tokens(text, file_id, expansion, line_number, epoch)
+
+    def segment_tokens(start: int, end: int) -> tuple[SourceToken, ...]:
+        return tuple(
+            SourceToken(spelling,
+                        _origin(file_id, expansion, line_number,
+                                start + lexeme_start, start + lexeme_end),
+                        epoch)
+            for spelling, lexeme_start, lexeme_end
+            in _lexemes(text[start:end])
+        )
+
+    segments: list[tuple[int, int]] = []
+    cursor = 0
+    for span_start, span_stop in spans:
+        segments.append((cursor, span_start))
+        cursor = span_stop
+    segments.append((cursor, len(text)))
+
+    result: list[SourceToken] = []
+    previous_last: SourceToken | None = None
+    for segment_start, segment_end in segments:
+        tokens = segment_tokens(segment_start, segment_end)
+        if (previous_last is not None and tokens
+                and _word_pastes(previous_last.spelling, tokens[0].spelling)):
+            result.append(SourceToken(_COMMENT_PASTE, previous_last.origin, epoch))
+        result.extend(tokens)
+        if tokens:
+            previous_last = tokens[-1]
+    return tuple(result)
+
+
+def _word_pastes(left: str, right: str) -> bool:
+    """True when deleting a comment between *left* and *right* fuses them.
+
+    Traditional cpp pastes only a token boundary that can still form one
+    preprocessing token — an identifier or number character on each side.
+    ``wrap_``/``P`` pastes, ``(``/``x`` does not.
+    """
+    return (bool(left) and bool(right)
+            and (left[-1].isalnum() or left[-1] == "_")
+            and (right[0].isalnum() or right[0] == "_"))
 
 
 def _line_tokens(
@@ -433,8 +519,9 @@ def build_source_event_file(
             form = MacroForm.FUNCTION if function_form is not None else MacroForm.OBJECT
             parameters = _tokens(parameter_text or "", file_id, expansion,
                                  line_number, epoch) if function_form else ()
-            repl = _tokens((replacement or "").lstrip(), file_id, expansion,
-                           line_number, epoch)
+            repl = _replacement_tokens(
+                (replacement or "").lstrip(), file_id, expansion, line_number,
+                epoch)
             payload = SourceMacroDefineEvent(name, form, parameters, repl)
             events.append(SourceEvent(origin, active_guard(), epoch, payload))
             append_source_text(line, line_number, active_guard())
@@ -782,8 +869,9 @@ class _RecursiveEventScan:
                     MacroForm.FUNCTION if function_form is not None else MacroForm.OBJECT,
                     _tokens(parameter_text or "", file_id, expansion,
                             line_number, self.epoch) if function_form else (),
-                    _tokens((replacement or "").lstrip(), file_id, expansion,
-                            line_number, self.epoch),
+                    _replacement_tokens(
+                        (replacement or "").lstrip(), file_id, expansion,
+                        line_number, self.epoch),
                 )
                 record.events.append(SourceEvent(
                     origin, active_guard(), self.epoch, payload))
@@ -2679,6 +2767,12 @@ def macro_binding_replacement(
         replacement = (value.replacement if isinstance(value, SourceMacroDefinitionValue)
                        else tuple(SourceToken(part, token.origin, token.macro_epoch)
                                   for part in value.replacement_tokens))
+        try:
+            replacement = _apply_token_pastes(
+                replacement, token, operators=(_COMMENT_PASTE,))
+        except _MacroReplacementError as exc:
+            replacement = (token,)
+            diagnostic = ("SOURCE_MACRO_REPLACEMENT_INVALID", str(exc))
         consumed = index + 1
     expansion_key = (_identity_key(value.origin)
                      if isinstance(value, SourceMacroDefinitionValue)
@@ -2894,21 +2988,26 @@ def _substitute_function_macro(
     invocation: SourceToken,
 ) -> tuple[SourceToken, ...]:
     """Apply # and ## before the ordinary recursive macro rescan."""
-    # Normalize traditional C /**/ token pasting (e.g. gfortran cpp -traditional
-    # `wrap_/**/PROCEDURE` in json_macros.inc) into `##`.
+    # Normalize pastes into `##`: the `_COMMENT_PASTE` sentinel that
+    # `_replacement_tokens` emits for the traditional-cpp `wrap_/**/PROCEDURE`
+    # idiom, and the literal `/**/` sequence still present in an externally
+    # supplied (`-D`) replacement, which this layer does not strip.
     normalized_repl: list[SourceToken] = []
     ri = 0
     while ri < len(replacement):
-        if (
-            ri + 3 < len(replacement)
-            and replacement[ri].spelling == "/"
-            and replacement[ri + 1].spelling == "*"
-            and replacement[ri + 2].spelling == "*"
-            and replacement[ri + 3].spelling == "/"
-        ):
+        if (ri + 3 < len(replacement)
+                and replacement[ri].spelling == "/"
+                and replacement[ri + 1].spelling == "*"
+                and replacement[ri + 2].spelling == "*"
+                and replacement[ri + 3].spelling == "/"):
             normalized_repl.append(SourceToken(
                 "##", replacement[ri].origin, invocation.macro_epoch))
             ri += 4
+            continue
+        if replacement[ri].spelling == _COMMENT_PASTE:
+            normalized_repl.append(SourceToken(
+                "##", replacement[ri].origin, invocation.macro_epoch))
+            ri += 1
             continue
         normalized_repl.append(replacement[ri])
         ri += 1
@@ -2962,8 +3061,28 @@ def _substitute_function_macro(
             substituted.append(token)
         index += 1
 
+    return _apply_token_pastes(substituted, invocation)
+
+
+def _apply_token_pastes(
+    substituted: tuple[SourceToken, ...] | list[SourceToken],
+    invocation: SourceToken,
+    *, operators: tuple[str, ...] = ("##",),
+) -> tuple[SourceToken, ...]:
+    """Resolve every paste operator in a replacement against its neighbours.
+
+    The operators are either the source ``##``, resolved after parameter
+    substitution in a function-like macro, or the ``_COMMENT_PASTE`` sentinel
+    that ``_replacement_tokens`` inserts for the traditional-cpp ``a/**/b``
+    idiom.  Which are resolved is the caller's choice: an object-like macro
+    resolves only the idiom (a literal ``##`` passes through, as gfortran
+    does), while a function-like macro resolves ``##``.  A paste must still
+    form exactly one preprocessing token.
+    """
+    placemarker = "\x00macro-placemarker"
+    substituted = list(substituted)
     paste_positions = [i for i, token in enumerate(substituted)
-                       if token.spelling == "##"]
+                       if token.spelling in operators]
     while paste_positions:
         paste = paste_positions[0]
         left = paste - 1
@@ -2973,7 +3092,7 @@ def _substitute_function_macro(
         while right < len(substituted) and substituted[right].spelling.isspace():
             right += 1
         if left < 0 or right >= len(substituted):
-            raise _MacroReplacementError("## must have a token on both sides")
+            raise _MacroReplacementError("paste operator must have a token on both sides")
         left_spelling = substituted[left].spelling
         right_spelling = substituted[right].spelling
         if left_spelling == placemarker and right_spelling == placemarker:
@@ -2994,5 +3113,5 @@ def _substitute_function_macro(
                              invocation.macro_epoch)
         substituted[left:right + 1] = [pasted]
         paste_positions = [i for i, token in enumerate(substituted)
-                           if token.spelling == "##"]
+                           if token.spelling in operators]
     return tuple(token for token in substituted if token.spelling != placemarker)

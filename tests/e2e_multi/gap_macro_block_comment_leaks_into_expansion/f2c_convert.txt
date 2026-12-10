@@ -1,0 +1,8 @@
+# gap_macro_block_comment_leaks_into_expansion — a C header included by a
+# preprocessed .F90 carries a ``/* ... */`` block comment in the REPLACEMENT
+# LIST of a macro.  Translation phase 3 removes it there too (C11 6.4/3), but
+# alforce keeps it, so the macro expands to ``300  /* prose */`` and the prose
+# re-lexes as Fortran numeric literals — the file produces no .cpp
+# (BUILD_FAIL).  inc/ppf_like.h is expanded at preprocessing time, not
+# converted.
+main.F90

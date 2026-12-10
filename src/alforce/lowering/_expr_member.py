@@ -325,6 +325,8 @@ def _lower_member_expr(
     slice_args: list[CppExpression] = []
     has_slice = False
     is_scalar_char_comp = False
+    _comp_is_storage = False
+    _comp_cpp_type = None
     if comp is not None and comp.type.cases:
         _comp_te = guarded_comp_type_or_none(comp.type, bound_node.source_guard, program.guard_arena())
         _comp_decls = program.entity(comp.entity).declarations
@@ -338,6 +340,25 @@ def _lower_member_expr(
             and isinstance(_comp_te, IntrinsicTypeExpr)
             and _comp_te.category is IntrinsicCategory.CHARACTER
         )
+        # Whether this CHARACTER component is a deferred-length ALLOCATABLE
+        # one — split record storage, whose every access must go through the
+        # ``f2c::char_component_ref`` adapter (see
+        # ``type_mapping.is_char_component_storage_type``).  Asked of the
+        # component's resolved C++ type, the same authority the struct member
+        # was typed from, so the access and the declaration cannot disagree.
+        _comp_role_em = (
+            guarded_case_value_or_none(_comp_decls[0].role, bound_node.source_guard)
+            if _comp_decls else None
+        )
+        if isinstance(_comp_te, IntrinsicTypeExpr) and _comp_te.category is IntrinsicCategory.CHARACTER:
+            from alforce.lowering.bound_array import decl_cpp_type as _dcpt_em
+            from alforce.hir.semantic_plans import NoShape as _NoShape_em
+            from alforce.type_mapping import is_char_component_storage_type as _icst_em
+            _comp_cpp_type = _dcpt_em(
+                _comp_te, _comp_sh if isinstance(_comp_sh, (ShapeSpec, _NoShape_em)) else _NoShape_em(),
+                _comp_role_em, int_width, real_width, program=program,
+            )
+            _comp_is_storage = _icst_em(_comp_cpp_type)
     if tag == "MemberArrayRef":
         from alforce.abi.names import open_section_arg
         arr_parts = source_array_subscripts(syntax)
@@ -355,7 +376,9 @@ def _lower_member_expr(
                 if _sub_ch.lower_node is not None
                 else CppLiteral(value="1", lit_type="INTEGER")
             )
-            _base_ch = CppMemberAccess(target=tgt_expr, member=cpp_member, via_pointer=via_pointer)
+            _base_ch: CppExpression = CppMemberAccess(target=tgt_expr, member=cpp_member, via_pointer=via_pointer)
+            from alforce.lowering._component_access import wrap_char_component_access as _wcca_em
+            _base_ch = _wcca_em(_base_ch, _comp_cpp_type, tgt_expr, cpp_member, via_pointer)
             if _sub_ch.upper_node is None:
                 res_sub_ch: CppExpression = CppMethodCall(target=_base_ch, method="substr_from", args=[_lo_ch])
             else:
@@ -500,6 +523,17 @@ def _lower_member_expr(
         )
     else:
         res_m = CppMemberAccess(target=tgt_expr, member=cpp_member, indices=use_indices, via_pointer=via_pointer)
+        # A deferred-length ALLOCATABLE CHARACTER component's access is the
+        # ``f2c::char_component_ref`` adapter over its split record storage:
+        # the data pointer at the component's position and the length in the
+        # hidden word at the record's end.  Wrapping here — the ONE place a
+        # scalar component MemberAccess expression is built — makes every
+        # consumer of the expression (assignment, LEN, ALLOCATED, TRIM,
+        # substring, DEALLOCATE, argument passing) see the ordinary
+        # ``fortran_char`` surface the adapter derives.
+        if not use_indices:
+            from alforce.lowering._component_access import wrap_char_component_access as _wcca_em2
+            res_m = _wcca_em2(res_m, _comp_cpp_type, tgt_expr, cpp_member, via_pointer)
     if source_scalar_bool(syntax, "parenthesized", False):
         return CppParenExpr(inner=res_m)
     return res_m

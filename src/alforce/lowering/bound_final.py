@@ -764,9 +764,21 @@ def emit_finalize_and_dealloc_subcomponents(
             mname = DEFAULT_TARGET.safe_ident(
                 source_scalar_str(program.node(comp.entity.declaration_node).syntax.source, "name").strip().lower()
             )
-            m_acc = CppMemberAccess(target=sc_expr, member=mname)
+            m_acc: CppExpression = CppMemberAccess(target=sc_expr, member=mname)
             cshape = guarded_case_value_or_none(comp.shape, g)
             crank = len(cshape.dimensions) if isinstance(cshape, ShapeSpec) else 0
+            # A deferred-length ALLOCATABLE CHARACTER component is split
+            # record storage; its DEALLOCATE / ALLOCATED answer through the
+            # ``char_component_ref`` adapter, never the raw storage struct.
+            from alforce.lowering._component_access import wrap_char_component_access as _wcca_bf
+            from alforce.lowering.bound_array import decl_cpp_type as _dcpt_bf
+            if ct is not None:
+                m_acc = _wcca_bf(
+                    m_acc,
+                    _dcpt_bf(ct, cshape if isinstance(cshape, (ShapeSpec, NoShape)) else NoShape(),
+                             crole, int_width, real_width, program=program),
+                    sc_expr, mname, False,
+                )
             if crole is not None and crole.allocatable:
                 sub_fin: list[CppStatement] = []
                 if isinstance(ct, DerivedTypeExpr) or isinstance(ct, UnlimitedPolymorphicTypeExpr):

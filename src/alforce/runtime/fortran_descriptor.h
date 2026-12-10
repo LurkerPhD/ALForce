@@ -122,6 +122,12 @@ class fstring_dyn;
 class fstring_view;
 class fstring_dyn;
 class fortran_char;
+// A derived type's deferred-length ALLOCATABLE CHARACTER COMPONENT access
+// (fortran_string.h).  It DERIVES from ``fortran_char`` and carries the same
+// ``data()``/``capacity()`` pair for the same reason, so it is a CHARACTER
+// SCALAR in every ac-value / array-constructor question — declared here so
+// the trait below can name it (a specialisation needs only the declaration).
+class char_component_ref;
 template <typename S> class substr_proxy;
 // A CHARACTER ARRAY view (``character(len=*) :: a(:)``).  Declared here for
 // the ac-value trait below: it is an ARRAY, yet it carries the container
@@ -148,6 +154,13 @@ template <> struct is_ac_char_scalar<std::string> : std::true_type {};
 template <> struct is_ac_char_scalar<fstring_view> : std::true_type {};
 template <> struct is_ac_char_scalar<fstring_dyn> : std::true_type {};
 template <> struct is_ac_char_scalar<fortran_char> : std::true_type {};
+// A deferred-length CHARACTER COMPONENT's access adapter IS a CHARACTER
+// scalar: it derives from ``fortran_char`` and exposes the same
+// ``data()``/``capacity()`` pair, so without this an array constructor's
+// ``[x%c]`` walked its CHARACTERS as elements — ``size([x%c])`` came back as
+// the string's length (5) instead of 1, and the one element held one
+// character (measured: size=5/len=1 vs the reference's size=1/len=5).
+template <> struct is_ac_char_scalar<char_component_ref> : std::true_type {};
 template <typename S> struct is_ac_char_scalar<substr_proxy<S>> : std::true_type {};
 
 // A native-Fortran DESCRIPTOR is an array too, and it does NOT expose

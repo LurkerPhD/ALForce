@@ -41,6 +41,14 @@ def type_to_string(t: CppType) -> str:
             # the (address, length) pair, never an owning value.
             from alforce.type_mapping import fstring_view_type_name
             return fstring_view_type_name()
+        if getattr(t, 'component_storage', False):
+            # A deferred-length ALLOCATABLE CHARACTER COMPONENT: its record
+            # storage is split between the component's own position and a
+            # hidden length word the emitter places at the end of the struct
+            # (see ``type_mapping.derived_type_member_to_cpp_member``).  The
+            # member is that split storage, never the contiguous descriptor.
+            from alforce.type_mapping import char_component_storage_type_name
+            return char_component_storage_type_name()
         if t.deferred:
             # An ALLOCATABLE/POINTER deferred-length CHARACTER is the owning
             # scalar descriptor (the object the native Fortran module defines

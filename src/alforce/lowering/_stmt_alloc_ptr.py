@@ -53,6 +53,7 @@ from alforce.hir.semantic_builder import (
 )
 from alforce.hir.semantic_plans import (
     NoResult,
+    NoShape,
     ProcedurePlan,
     ResultProtocol,
     ShapeSpec,
@@ -1285,10 +1286,37 @@ def _lower_componentwise_defined_assign(
         comps.sort(key=lambda comp: comp.source_order)
         for comp in comps:
             cname = program.single_name_for(comp.entity).emitted_name
-            c_lhs = CppMemberAccess(target=cur_lhs, member=cname)
-            c_rhs = CppMemberAccess(target=cur_rhs, member=cname)
+            c_lhs: CppExpression = CppMemberAccess(target=cur_lhs, member=cname)
+            c_rhs: CppExpression = CppMemberAccess(target=cur_rhs, member=cname)
             c_type = guarded_comp_type_or_none(comp.type, layout.guard, program.guard_arena())
             c_shape = guarded_case_value_or_none(comp.shape, layout.guard)
+            # A deferred-length ALLOCATABLE CHARACTER component is split
+            # record storage; a raw member ``=`` would copy only the data
+            # pointer and drop the hoisted length.  Route both sides through
+            # the ``char_component_ref`` adapter (the same one every other
+            # access site spells) so the CHARACTER assignment rule runs and
+            # republishes the split {data,len}.  Asked of the component's
+            # resolved C++ type, the same authority the struct member was
+            # typed from.  Only a CHARACTER component can match, so the
+            # adapter construction is skipped for every other type.
+            if (c_type is not None
+                    and isinstance(c_type, IntrinsicTypeExpr)
+                    and c_type.category is IntrinsicCategory.CHARACTER):
+                from alforce.lowering._component_access import wrap_char_component_access as _wcca_da
+                from alforce.lowering.bound_array import decl_cpp_type as _dcpt_da
+                _c_role = (
+                    guarded_case_value_or_none(
+                        program.entity(comp.entity).declarations[0].role, layout.guard
+                    )
+                    if program.entity(comp.entity).declarations else None
+                )
+                _c_cpp = _dcpt_da(
+                    c_type,
+                    c_shape if isinstance(c_shape, (ShapeSpec, NoShape)) else NoShape(),
+                    _c_role, int_width, real_width, program=program,
+                )
+                c_lhs = _wcca_da(c_lhs, _c_cpp, cur_lhs, cname, False)
+                c_rhs = _wcca_da(c_rhs, _c_cpp, cur_rhs, cname, False)
             if isinstance(c_type, DerivedTypeExpr):
                 c_rk = len(c_shape.dimensions) if isinstance(c_shape, ShapeSpec) else 0
                 c_proc = _find_defined_assign_proc(program, c_type.type_id, comp_rank=c_rk)

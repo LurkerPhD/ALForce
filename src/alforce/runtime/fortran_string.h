@@ -3573,6 +3573,317 @@ public:
     operator const char*() const { return data() ? data() : ""; }
 };
 
+// ═══════════════════════════════════════════════════════════════════
+//  A deferred-length ALLOCATABLE CHARACTER COMPONENT — its RECORD STORAGE
+//  and the adapter that binds the split fields back to ``fortran_char``.
+//
+//  A MODULE VARIABLE of this type is a plain {data,len} descriptor
+//  (``fortran_char`` above, split into two linker symbols by gfortran).  A
+//  COMPONENT of a derived type is stored differently by BOTH reference
+//  compilers, and the difference is a record-layout fact, not an alforce
+//  choice: the DATA pointer sits at the component's declared position, and
+//  the LENGTH is hoisted OUT of the component into a hidden word at the end
+//  of the record (gfortran names it ``_<comp>_length``; see
+//  gcc/fortran/resolve.cc ``resolve_fl_derived0``).
+//
+//    type :: t; character(len=:), allocatable :: c; integer :: i; end type
+//    gfortran: { data@0, i@8, len@16 }   sizeof=24
+//    ifx     : { descriptor@0 (48B), i@48 }   sizeof=56
+//
+//  So a component CANNOT be modelled as an inline ``fortran_char``: that
+//  would put the integer at offset 16 in gfortran's record (where the hidden
+//  length lives), and a converted write to ``t%i`` would land in the length
+//  word of a record native Fortran allocated — the defect this adapter
+//  exists to remove (gap_derived_deferred_char_component_layout).
+//
+//  ``char_component_storage`` is that record storage, byte-for-byte:
+//    * gfortran — ONE data pointer; the record carries a sibling length word
+//      the emitter places at the END of the struct (after every declared
+//      component), which is where gfortran puts it.
+//    * ifx      — the same 48-byte rank-0 descriptor the deferred-length
+//      CHARACTER RESULT slot carries (``f2c_call_helpers.h``): base address,
+//      element length, and the flags word whose low bit says "allocated".
+//
+//  ``char_component_ref`` is the adapter every generated access goes through
+//  (``f2c::char_component_ref(t.c, t._c_length)``).  It DERIVES from
+//  ``fortran_char`` so the whole CHARACTER surface — assignment, comparison,
+//  concatenation, LEN/LEN_TRIM, TRIM, substring read/write, ALLOCATED,
+//  RESIZE, DEALLOCATE, ``resize_like``, the free ``len``/``allocated``/
+//  ``target_object`` overload sets — is inherited unchanged, and its
+//  constructor snapshots the split fields in and its destructor commits them
+//  back.  The generated expression is therefore exactly the object it used
+//  to be, with the storage split the compiler demands.
+// ═══════════════════════════════════════════════════════════════════
+#ifdef F2C_ABI_IFORT
+struct char_component_storage {
+    void*      base_addr = nullptr;   // character storage; null = unallocated
+    size_t     elem_len  = 0;         // declared character length
+    ptrdiff_t  reserved0 = 0;
+    ptrdiff_t  flags     = 0x80;      // bit 0 = "allocated", matching ifx
+    ptrdiff_t  rank      = 0;
+    ptrdiff_t  reserved1 = 0;
+};
+static_assert(sizeof(char_component_storage) == 48,
+              "Intel rank-0 allocatable CHARACTER component descriptor must be 48 bytes");
+#else
+// gfortran stores only the DATA pointer inline; the LENGTH is a sibling word
+// the emitter declares at the end of the record, so this storage holds one
+// field and the adapter takes the length by reference.
+struct char_component_storage {
+    void* data = nullptr;
+};
+#endif
+
+class char_component_ref : public fortran_char {
+public:
+    // ONE constructor signature for both ABIs, so a generated access is
+    // spelled ``char_component_ref(rec.member, rec._member_length)`` and the
+    // SAME text compiles either way.  gfortran reads/writes the split
+    // {data, length}; ifx reads its inline descriptor and IGNORES the length
+    // argument — a static word in that ABI (see the emitter) that adds no
+    // bytes to the record, which is why its parameter is by VALUE (a
+    // ``static constexpr`` cannot bind a ``size_t&``).
+#ifdef F2C_ABI_IFORT
+    explicit char_component_ref(char_component_storage& s, size_t l) {
+        (void)l;
+        slot_ = &s; commit_on_destroy_ = true;
+        data_ = s.base_addr;
+        len_  = s.elem_len;
+        sync_snapshot();
+    }
+#else
+    explicit char_component_ref(char_component_storage& s, size_t& l)
+        : d_(&s.data), l_(&l), commit_on_destroy_(true) {
+        data_ = s.data;
+        len_  = l;
+        sync_snapshot();
+    }
+#endif
+    // A const record (a READ of an INTENT(IN) dummy's component) snapshots
+    // the fields and never commits: it holds no slots, so no write can reach
+    // a const object.
+    char_component_ref(const char_component_storage& s, size_t l)
+#ifdef F2C_ABI_IFORT
+        : slot_(nullptr), commit_on_destroy_(false) {
+        (void)l;
+        data_ = s.base_addr;
+        len_  = s.elem_len;
+        sync_snapshot();
+    }
+#else
+        : d_(nullptr), l_(nullptr), commit_on_destroy_(false) {
+        data_ = s.data;
+        len_  = l;
+        sync_snapshot();
+    }
+#endif
+
+    // Copy/move construct a second VIEW of the same record fields: the slots
+    // are carried so a mutation performed through the copy still reaches the
+    // record.  They do NOT commit on destruction — the copy was taken BEFORE
+    // any mutation the original may still make, so publishing it later could
+    // write a stale pair back.  What makes an in-place mutation (a callee
+    // writing through a materialized ``fortran_char&``) reach the record is
+    // the DESTRUCTOR below, which commits only when the value actually
+    // changed since construction (``commit_on_destroy_`` + snapshot).
+    //
+    // Both are SHALLOW: they copy the (data, length) pair and never own
+    // storage.  ``fortran_char``'s own copy constructor would deep-copy the
+    // buffer; a later DEALLOCATE would then free that duplicate while the
+    // record kept the original — a leak plus a wrong free.
+    char_component_ref(const char_component_ref& rhs)
+        : fortran_char(), commit_on_destroy_(false) {
+        data_ = rhs.data_;
+        len_  = rhs.len_;
+#ifdef F2C_ABI_IFORT
+        slot_ = rhs.slot_;
+#else
+        d_ = rhs.d_;
+        l_ = rhs.l_;
+#endif
+        sync_snapshot();
+    }
+    char_component_ref(char_component_ref&& rhs) noexcept
+        : fortran_char(), commit_on_destroy_(false) {
+        data_ = rhs.data_;
+        len_  = rhs.len_;
+#ifdef F2C_ABI_IFORT
+        slot_ = rhs.slot_;
+#else
+        d_ = rhs.d_;
+        l_ = rhs.l_;
+#endif
+        sync_snapshot();
+    }
+
+    // Publish an IN-PLACE mutation back to the record.  A value can change
+    // without going through an adapter member — a callee that receives the
+    // adapter as a ``fortran_char&`` (a deferred-length CHARACTER dummy)
+    // assigns the base sub-object directly.  Committing at destruction is
+    // what carries that write home.  Guarded by a snapshot so an UNTOUCHED
+    // adapter (the common read case, and every by-value helper copy) writes
+    // nothing.
+    ~char_component_ref() {
+        if (commit_on_destroy_ && (data_ != snap_data_ || len_ != snap_len_))
+            commit();
+    }
+
+    // ── Assignment (the Fortran component assignment) ──
+    // Each form routes to ``fortran_char``'s own rule — aliasing, source-
+    // length reallocation and all — then publishes the resulting descriptor
+    // to the record fields.  The base's assignment operators are NOT pulled
+    // in with ``using``: that would leave two identical-parameter overloads
+    // in the set (the base's and the one below), which is ambiguous for an
+    // ``fstring<M>`` actual.  Every form the generated code assigns from is
+    // therefore stated here explicitly.
+    char_component_ref& operator=(const fortran_char& rhs) {
+        fortran_char::operator=(rhs); commit(); return *this;
+    }
+    char_component_ref& operator=(const char_component_ref& rhs) {
+        fortran_char::operator=(static_cast<const fortran_char&>(rhs));
+        commit();
+        return *this;
+    }
+    char_component_ref& operator=(char_component_ref&& rhs) {
+        fortran_char::operator=(static_cast<const fortran_char&>(rhs));
+        commit();
+        return *this;
+    }
+    template<size_t M>
+    char_component_ref& operator=(const fstring<M>& rhs) {
+        fortran_char::operator=(rhs); commit(); return *this;
+    }
+    char_component_ref& operator=(const fstring_view& rhs) {
+        fortran_char::operator=(rhs); commit(); return *this;
+    }
+    char_component_ref& operator=(const char* s) {
+        fortran_char::operator=(s); commit(); return *this;
+    }
+    char_component_ref& operator=(const std::string& s) {
+        fortran_char::operator=(s); commit(); return *this;
+    }
+    char_component_ref& operator=(char c) {
+        fortran_char::operator=(c); commit(); return *this;
+    }
+    char_component_ref& operator=(const fstring_dyn& s) {
+        fortran_char::operator=(s); commit(); return *this;
+    }
+    template<typename S>
+    char_component_ref& operator=(const substr_proxy<S>& s) {
+        fortran_char::operator=(s); commit(); return *this;
+    }
+
+    // ── Mutating descriptor operations ──
+    // Same signatures and return types the ALLOCATE / DEALLOCATE / substring
+    // statements expect; each commits after the inherited operation.
+    int resize(size_t n) {
+        const int r = fortran_char::resize(n); commit(); return r;
+    }
+    int resize_alloc() {
+        const int r = fortran_char::resize_alloc(); commit(); return r;
+    }
+    int deallocate() {
+        const int r = fortran_char::deallocate(); commit(); return r;
+    }
+    template<typename A>
+    int resize_like(const A& a) {
+        const int r = fortran_char::resize_like(a); commit(); return r;
+    }
+    void write_substr(size_t lo, size_t hi, const char* src) {
+        fortran_char::write_substr(lo, hi, src); commit();
+    }
+    void write_substr(size_t lo, size_t hi, char c) {
+        fortran_char::write_substr(lo, hi, c); commit();
+    }
+    void write_substr(size_t lo, size_t hi, const char* src, size_t src_len) {
+        fortran_char::write_substr(lo, hi, src, src_len); commit();
+    }
+    template<size_t M>
+    void write_substr(size_t lo, size_t hi, const fstring<M>& other) {
+        fortran_char::write_substr(lo, hi, other); commit();
+    }
+    void write_substr(size_t lo, size_t hi, const std::string& s) {
+        fortran_char::write_substr(lo, hi, s); commit();
+    }
+    void write_substr(size_t lo, size_t hi, const fstring_view& other) {
+        fortran_char::write_substr(lo, hi, other); commit();
+    }
+    void bind_to(const fstring_view& t) {
+        fortran_char::bind_to(t); commit();
+    }
+    template<size_t M>
+    void bind_to(const fstring<M>& t) {
+        fortran_char::bind_to(t); commit();
+    }
+    void bind_to(const fstring_dyn& t) {
+        fortran_char::bind_to(t); commit();
+    }
+    void bind_to(const fortran_char& t) {
+        fortran_char::bind_to(t); commit();
+    }
+    void bind_to(const std::string& t) {
+        fortran_char::bind_to(t); commit();
+    }
+    template<typename A>
+    void bind_address(const A& t) {
+        fortran_char::bind_address(t); commit();
+    }
+
+    // ── Substring READ of a component ──
+    // ``s(lo:hi)`` of a deferred-length component yields a value of length
+    // ``hi-lo+1`` (F2018 9.4.2); the base's member states that rule, so this
+    // only renames the call.  (A substring WRITE is ``write_substr`` below.)
+    std::string substr(size_t i, size_t j) const {
+        return fortran_char::substr(i, j);
+    }
+    std::string substr_from(size_t i) const {
+        return fortran_char::substr_from(i);
+    }
+
+    // Publish this adapter's descriptor to the record fields it views.
+    void commit() {
+        sync_snapshot();
+#ifdef F2C_ABI_IFORT
+        if (slot_ == nullptr) return;
+        slot_->base_addr = data_;
+        slot_->elem_len  = len_;
+        if (data_ != nullptr) slot_->flags |= 1;
+        else slot_->flags &= ~static_cast<ptrdiff_t>(1);
+#else
+        if (d_ == nullptr) return;
+        *d_ = data_;
+        *l_ = len_;
+#endif
+    }
+
+    // Record the current (data, length) as the value already at the record,
+    // so the destructor can tell an in-place mutation from an untouched view.
+    void sync_snapshot() {
+        snap_data_ = data_;
+        snap_len_  = len_;
+    }
+
+private:
+#ifdef F2C_ABI_IFORT
+    char_component_storage* slot_;
+#else
+    void** d_;
+    size_t* l_;
+#endif
+    bool commit_on_destroy_;
+    const void* snap_data_ = nullptr;
+    size_t snap_len_ = 0;
+};
+
+// ``resize_like`` for a component: the free function the ALLOCATE(f, MOLD=)
+// path spells.  A member forwarder cannot be inherited by value (the adapter
+// is passed by value through the free function), so it is stated here, and
+// it delegates to the member so the length rule stays one statement.
+template<typename A>
+inline int resize_like(char_component_ref dst, const A& a) {
+    return dst.resize_like(a);
+}
+
 // ── fstring_view::bind_to — pointer association of a CHARACTER pointer ──
 // Deferred here because both containers are complete only now.  Each takes
 // the TARGET's own extent: the pointer's LEN parameter becomes the target's
@@ -4755,6 +5066,41 @@ inline R len_trim(const common_ref<T>& s) {
 // f2c::allocated(fortran_array), fortran_descriptor.h).
 inline f2c_l4 allocated(const fortran_char& s) {
     return f2c_l4(s.data() != nullptr ? F2C_LOGICAL_TRUE_4 : 0);
+}
+
+// ── MOVE_ALLOC between two CHARACTER COMPONENT adapters ──
+// The generic ``move_alloc`` takes its operands BY REFERENCE; a by-value
+// adapter is an rvalue and cannot bind that, so the adapter pair states the
+// transfer explicitly — F2018 16.9.137: TO takes FROM's allocation, FROM
+// becomes unallocated.  Through the inherited CHARACTER operations this is
+// the same sequence the generic form performs for a scalar descriptor.
+template<typename D>
+inline void move_alloc(char_component_ref from, D& to) {
+    if (!allocated(from)) {
+        to.deallocate();
+        return;
+    }
+    to = from;
+    from.deallocate();
+}
+
+template<typename F>
+inline void move_alloc(F& from, char_component_ref to) {
+    if (!allocated(from)) {
+        to.deallocate();
+        return;
+    }
+    to = from;
+    from.deallocate();
+}
+
+inline void move_alloc(char_component_ref from, char_component_ref to) {
+    if (!allocated(from)) {
+        to.deallocate();
+        return;
+    }
+    to = from;
+    from.deallocate();
 }
 
 // ── LEN() — Fortran LEN intrinsic ──

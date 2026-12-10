@@ -293,6 +293,14 @@ def _structure_ctor_members(sd: CppStructDef,
             # ``is_scalar_descriptor_type`` is the ONE predicate for that form.
             if isinstance(t, CppStringType) and t.deferred and t.allocatable:
                 array_member = True
+            # A deferred-length ALLOCATABLE CHARACTER COMPONENT is split record
+            # storage (``char_component_storage``); a component VALUE can only
+            # reach it through the ``char_component_ref`` adapter's
+            # assignment, never through aggregate initialization of the
+            # storage struct.  A constructor is what installs that per-value
+            # assignment (see ``_emit_structure_ctor``).
+            if getattr(t, 'component_storage', False):
+                array_member = True
             if m.is_allocatable and isinstance(t, CppTemplateType) and t.kind in (KIND_CLASS_DESC, KIND_POLY):
                 array_member = True
             params.append((m, t))
@@ -427,6 +435,47 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
 
         for m in sd.members:
             _emit_one_member(m)
+        # A deferred-length ALLOCATABLE CHARACTER component stores its LENGTH
+        # in a hidden word at the END of the record, not inside the component
+        # (gcc/fortran resolve.cc ``resolve_fl_derived0``): gfortran puts the
+        # data pointer at the component's declared position and hoists the
+        # length here, after every declared component, in declaration order.
+        # ifx instead stores one 48-byte rank-0 descriptor inline, so for it
+        # this word is STATIC — it changes no layout and exists only so the
+        # adapter's ``(rec.member, rec._member_length)`` argument list spells
+        # the same text under both ABIs.
+        def _emit_len_word(ln: str) -> None:
+            # ifx stores the whole rank-0 descriptor inline, so its length
+            # word is STATIC (no layout change); the argument list of the
+            # adapter spells the same text under both ABIs.
+            lines.append("#ifdef F2C_ABI_IFORT")
+            lines.append(f"    static constexpr size_t {ln} = 0;")
+            lines.append("#else")
+            lines.append(f"    size_t {ln} = 0;")
+            lines.append("#endif")
+
+        def _emit_char_comp_lens(members: List[CppStructMember]) -> None:
+            for m in members:
+                if m.guarded_arms is not None:
+                    # A component under a CPP-conditional arm emits its
+                    # storage member inside the arm; its length word must
+                    # follow it into the SAME arm or the generated access
+                    # names a member that does not exist.  The arms form ONE
+                    # ``#if/#else/...#endif`` chain, closed once — the same
+                    # shape ``_emit_one_member`` uses.
+                    for directive, arm_mems in m.guarded_arms:
+                        lines.append(
+                            directive if directive.lstrip().startswith("#")
+                            else f"#if {directive}")
+                        _emit_char_comp_lens(arm_mems)
+                    lines.append("#endif")
+                    continue
+                if (isinstance(m.type, CppStringType)
+                        and getattr(m.type, 'component_storage', False)):
+                    from alforce.type_mapping import char_component_len_member_name
+                    _emit_len_word(char_component_len_member_name(safe_ident(m.name)))
+
+        _emit_char_comp_lens(sd.members)
         _emit_component_copy_assign(sd, lines)
         _emit_structure_ctor(sd, lines)
         lines.append("};")
@@ -690,7 +739,10 @@ def _emit_component_copy_assign(sd: CppStructDef, lines: List[str]) -> None:
                    and isinstance(m.type, CppTemplateType)
                    and m.type.kind == KIND_SCALAR_PTR
                    and not m.array_extents]
-    if not desc_members and not ptr_members:
+    char_comp_members = [m for m in all_members
+                         if isinstance(m.type, CppStringType)
+                         and getattr(m.type, 'component_storage', False)]
+    if not desc_members and not ptr_members and not char_comp_members:
         return
     parent = safe_ident(sd.extends) if sd.extends else ""
     lines.append(f"    {sd.name}& operator=(const {sd.name}& _f2c_rhs) {{")
@@ -699,6 +751,7 @@ def _emit_component_copy_assign(sd: CppStructDef, lines: List[str]) -> None:
         lines.append(f"        {parent} = _f2c_rhs.{parent};")
     desc_names = {m.name for m in desc_members}
     ptr_names = {m.name for m in ptr_members}
+    char_comp_names = {m.name for m in char_comp_members}
 
     def _emit_assign_member(m: CppStructMember) -> None:
         if m.guarded_arms is not None:
@@ -714,6 +767,19 @@ def _emit_component_copy_assign(sd: CppStructDef, lines: List[str]) -> None:
                 f"        {mname}.assign_component(_f2c_rhs.{mname});")
         elif m.name in ptr_names:
             lines.append(f"        {mname}.bind_ptr(_f2c_rhs.{mname});")
+        elif m.name in char_comp_names:
+            # A deferred-length ALLOCATABLE CHARACTER component copies through
+            # its access adapter, which routes to ``fortran_char``'s own
+            # assignment rule and republishes the split {data,len} record
+            # storage (a raw member ``=`` would copy only the storage struct
+            # and silently drop the hoisted length).
+            from alforce.type_mapping import char_component_ref_type_name
+            from alforce.type_mapping import char_component_len_member_name
+            _ln = char_component_len_member_name(mname)
+            _ref = char_component_ref_type_name()
+            lines.append(
+                f"        {_ref}({mname}, {_ln}) = "
+                f"{_ref}(_f2c_rhs.{mname}, _f2c_rhs.{_ln});")
         elif m.array_extents:
             # An explicit-shape member array is a C array: no assignment
             # operator exists for it, and a Fortran type with one cannot be
@@ -727,6 +793,19 @@ def _emit_component_copy_assign(sd: CppStructDef, lines: List[str]) -> None:
         _emit_assign_member(m)
     lines.append("        return *this;")
     lines.append("    }")
+    if char_comp_members:
+        # A deferred-length CHARACTER component's storage is a POD pointer
+        # (plus the hoisted length), so the COMPILER-generated copy
+        # constructor would SHALLOW-copy it — aliasing the buffer between two
+        # records, unlike the previous ``fortran_char`` member whose own copy
+        # constructor deep-copied.  Fortran copy-initialization
+        # (``type(t) :: b = a``) means the same component copy as
+        # assignment, so state it: default-construct (the in-class ``= {}``
+        # leaves every component unallocated) then assign through the
+        # adapter, exactly as ``operator=`` does.
+        lines.append(f"    {sd.name}(const {sd.name}& _f2c_rhs) {{")
+        lines.append("        *this = _f2c_rhs;")
+        lines.append("    }")
 
 
 def _emit_structure_ctor(sd: CppStructDef, lines: List[str]) -> None:
@@ -819,9 +898,23 @@ def _emit_structure_ctor(sd: CppStructDef, lines: List[str]) -> None:
                    if (isinstance(m.type, CppArrayType)
                        and m.type.owning_descriptor)
                    else f"{safe_ident(m.name)} = _f2c_v{i}")
+        _char_comp = (isinstance(m.type, CppStringType)
+                      and getattr(m.type, 'component_storage', False))
         lines.append(f"        if constexpr (!std::is_same_v<_T{i}, "
                      + _OMITTED_TAG + ">) {")
-        lines.append(f"            {_assign};")
+        if _char_comp:
+            from alforce.type_mapping import char_component_ref_type_name, \
+                char_component_len_member_name
+            _mn = safe_ident(m.name)
+            _ln = char_component_len_member_name(_mn)
+            # The adapter's assignment states the component rule; the length
+            # argument is the static word under ifx, so the text is ABI-
+            # agnostic.
+            lines.append(
+                f"            {char_component_ref_type_name()}"
+                f"({_mn}, {_ln}) = _f2c_v{i};")
+        else:
+            lines.append(f"            {_assign};")
         lines.append("        }")
     lines.append("    }")
 

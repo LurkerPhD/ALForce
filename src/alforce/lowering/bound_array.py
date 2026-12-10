@@ -372,6 +372,20 @@ def decl_cpp_type(
                 deferred=True,
                 allocatable=True,
                 char_kind=elem_cpp.char_kind,
+                # A DEFERRED-length ALLOCATABLE CHARACTER that is a
+                # DERIVED-TYPE COMPONENT is split record storage, not the
+                # contiguous {data,len} descriptor a variable/dummy is (see
+                # type_mapping.char_component_storage_type_name).  This is
+                # the reference compilers' record layout (gcc/fortran
+                # resolve.cc ``resolve_fl_derived0`` hoists the length; ifx
+                # stores one 48-byte descriptor inline).  Only a DEFERRED
+                # length is hoisted: a FIXED-length allocatable component
+                # (``character(5), allocatable``) stores a lone data pointer
+                # and no length word, so it keeps its prior representation
+                # (``elem_cpp.deferred`` is the discriminator — the fixed
+                # form arrives here not-deferred).  ``role.component`` tells a
+                # component from a variable/dummy.
+                component_storage=bool(role and role.component and elem_cpp.deferred),
             )
         return CppTemplateType(
             kind=KIND_SCALAR_PTR,

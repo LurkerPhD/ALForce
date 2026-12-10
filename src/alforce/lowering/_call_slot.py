@@ -21,6 +21,7 @@ from alforce.hir.semantic_plans import ArgumentPlan, NoTypeExpr, StatementFuncti
 from alforce.hir.semantic_values import EntityID, EntityKind, GuardedValue, IntentMode, IntrinsicTypeExpr, NodeID, TypeExpr
 from alforce.lowering.bound_array import type_expr_to_cpp
 from alforce.lowering.bound_context import OptionalBindings
+from alforce.lowering._component_access import is_char_component_access_expr
 
 _retbuf_counter: int = 0
 
@@ -1659,6 +1660,11 @@ def _slot_parts(
                 not arg.actual_is_definable
                 or _act_tag_desc in ("FunctionCall", "MemberArrayRef", "ComponentRef")
                 or act_is_ptr_var
+                # A deferred-length CHARACTER component's access is the
+                # ``char_component_ref`` ADAPTER — a prvalue, so its address
+                # must be materialized into a reference first (an lvalue
+                # MemberAccess never needed it).
+                or is_char_component_access_expr(expr)
             ):
                 _desc_rval_name = slot + "_desc_rval"
                 before.append(

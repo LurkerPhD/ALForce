@@ -305,6 +305,25 @@ class CppStringType(CppType):
                                 # string descriptor could only COPY the
                                 # target, which is the opposite of what a
                                 # pointer assignment means.
+    component_storage: bool = False  # True for a deferred-length ALLOCATABLE
+                                # CHARACTER that is a DERIVED-TYPE COMPONENT,
+                                # not a standalone variable/dummy.  The
+                                # reference compilers do NOT store such a
+                                # component as a contiguous {data,len}
+                                # descriptor: the DATA pointer sits at the
+                                # component's declared position and the
+                                # LENGTH is hoisted to a hidden word at the
+                                # END of the record (gfortran) or the whole
+                                # 48-byte rank-0 descriptor is inline (ifx).
+                                # The C++ member is therefore
+                                # ``f2c::char_component_storage`` and every
+                                # access goes through the
+                                # ``f2c::char_component_ref`` adapter, which
+                                # binds the split fields back to the ordinary
+                                # ``fortran_char`` surface.  The flag is what
+                                # tells the struct emitter to place the
+                                # trailing length word and the lowering to
+                                # spell the adapter.
 
 
 def is_packed_char_array(t: Any) -> bool:

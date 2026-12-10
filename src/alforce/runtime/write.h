@@ -2367,6 +2367,10 @@ template<> struct is_fstring_dyn<fstring_dyn> : std::true_type {};
 // descriptor mirror, fortran_string.h) exposes the same read-only surface
 // (data()/capacity()/len()) and shares the fstring_dyn output paths.
 template<> struct is_fstring_dyn<fortran_char> : std::true_type {};
+// char_component_ref (a derived type's deferred-length CHARACTER component,
+// fortran_string.h) IS a fortran_char with split record storage, so it has
+// the same read-only surface and shares the same output paths.
+template<> struct is_fstring_dyn<char_component_ref> : std::true_type {};
 
 // Whether an operand STATES AN ARRAY SHAPE.  One member answers it —
 // ``extent(d)`` — and no scalar shape in this runtime has one, so this is

@@ -806,6 +806,63 @@ def fortran_char_type_name() -> str:
     return "f2c::fortran_char"
 
 
+def char_component_storage_type_name() -> str:
+    """C++ runtime type name for a deferred-length ALLOCATABLE CHARACTER
+    COMPONENT's RECORD STORAGE.
+
+    A component is not a contiguous ``{data,len}`` descriptor: the reference
+    compilers split it between the component's declared position (gfortran:
+    the data pointer) and a hidden length word at the END of the record, or
+    store one 48-byte rank-0 descriptor inline (ifx).  ``f2c::char_component_
+    storage`` is that record storage, and ``f2c::char_component_ref`` is the
+    adapter every access uses to bind the split fields back to the ordinary
+    ``fortran_char`` surface.  Named here, beside ``fortran_char_type_name``,
+    so the declaration (``abi.types.type_to_string``) and the lowering's
+    adapter spelling read ONE authority.
+    """
+    return "f2c::char_component_storage"
+
+
+def char_component_ref_type_name() -> str:
+    """C++ runtime type name of the adapter a deferred-length ALLOCATABLE
+    CHARACTER COMPONENT's every access is wrapped in.
+
+    ``f2c::char_component_ref`` derives from ``fortran_char``, so an
+    expression of this type behaves exactly like the component's descriptor —
+    assignment, comparison, LEN, substring, ALLOCATED, RESIZE, DEALLOCATE —
+    while its constructor/destructor-free view semantics publish each
+    mutation back to the split record storage.
+    """
+    return "f2c::char_component_ref"
+
+
+def char_component_len_member_name(member_cpp_name: str) -> str:
+    """Name of the hidden LENGTH word a gfortran record keeps at its end for
+    a deferred-length ALLOCATABLE CHARACTER component ``member_cpp_name``.
+
+    gfortran names it ``_<component>_length`` (gcc/fortran/resolve.cc,
+    ``resolve_fl_derived0``); the struct emitter places it after every
+    declared component and the access adapter reads it there.  ONE spelling,
+    so the emitter and every lowering access agree.
+    """
+    return f"_{member_cpp_name}_length"
+
+
+def is_char_component_storage_type(t: Any) -> bool:
+    """True when *t* is a deferred-length ALLOCATABLE CHARACTER **component**'s
+    split record storage (``f2c::char_component_storage``).
+
+    Such a component is never the contiguous ``fortran_char`` descriptor a
+    variable/dummy is, so every access must be wrapped by the
+    ``f2c::char_component_ref`` adapter (see
+    ``char_component_storage_type_name``).  Stated here, on the type, so the
+    struct emitter and every lowering access site ask ONE predicate instead
+    of each re-deriving the flag.
+    """
+    from alforce.cpp_ir.cpp_types import CppStringType as _StrT
+    return isinstance(t, _StrT) and bool(getattr(t, "component_storage", False))
+
+
 def array_result_type_name(elem_name: str, rank: int) -> str:
     """C++ runtime type name for an array-valued function's result slot.
 
@@ -2154,11 +2211,19 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
         # ALLOCATABLE component: measured 16B for {integer, allocatable :: x;
         # integer :: y} against the 8B of the fields alone).
         #
-        # A deferred-length CHARACTER component is the same descriptor in its
-        # character form (``f2c::fortran_char``), which is also the type a
-        # native module defines for the member — one representation for both
-        # sides, exactly as the module-variable path does it.  WHICH
-        # CHARACTER members are deferred is read off the member's own
+        # NOTE: this AST-side helper is NOT the producer of a converted
+        # struct member — the HIR path (``bound_unit`` via
+        # ``lowering.bound_array.decl_cpp_type``) is, and that is where the
+        # reference compilers' SPLIT record storage for a deferred-length
+        # CHARACTER component is modelled (``f2c::char_component_storage``
+        # plus the ``f2c::char_component_ref`` adapter).  No production
+        # caller reaches this helper; it exists beside the unit contract
+        # that pins the standalone-variable descriptor shape, so it keeps
+        # spelling the contiguous ``f2c::fortran_char`` for a deferred
+        # CHARACTER member.  Do not grow a second component-storage rule
+        # here — that would be the parallel route the authority forbids.
+        #
+        # WHICH CHARACTER members are deferred is read off the member's own
         # declaration: a fixed-length one always carries its length
         # (``character(len=8), allocatable :: x`` → char_len 8), so a length
         # that is not a positive compile-time literal on an ALLOCATABLE
@@ -2167,18 +2232,6 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
         # it is an ``fstring<1>`` for a deferred member, which is why the
         # component was typed as a one-character string and its assignment
         # reallocated nothing.
-        #
-        # No ``flags.mixed_build`` gate here, unlike the ALLOCATABLE-ARRAY
-        # branch below — and that is a MEASURED property, not an oversight:
-        # a scalar ALLOCATABLE component is a single pointer in the native
-        # layout, which is exactly what ``f2c::scalar_ptr<T>`` is, and
-        # ``f2c::fortran_char`` is the documented byte-exact mirror of the
-        # compiler's deferred-length CHARACTER.  Verified both ways for
-        # {integer, allocatable :: x; integer :: y} (16B) and
-        # {character(:), allocatable :: c; integer :: y} (24B) — native
-        # gfortran and the generated struct agree.  The ARRAY branch needs
-        # the gate because there the native descriptor (64B gfortran rank-1)
-        # is genuinely LARGER than ``f2c::arr``; the scalar ones are not.
         from alforce.abi.types import type_to_string
         from alforce.cpp_ir.cpp_types import is_poly_cpp_type as _is_poly
         if _is_poly(cpp_elem):

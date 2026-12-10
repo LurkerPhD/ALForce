@@ -257,10 +257,14 @@ class NameExportPlanPass(Pass):
             c_scope = call_scope_by_node.get(call_plan.plan_id.owner.node_id)
             if c_scope is None:
                 continue
+            dep_scope = builder.enclosing_unit_scope_of(c_scope)
+            if dep_scope is None:
+                continue
+            dep_file = dep_scope.file_id
             for case in call_plan.variant.cases:
                 target = case.value.target
-                if isinstance(target, BoundProcedureTarget) and target.entity.scope.file_id != c_scope.file_id:
-                    call_header_deps_by_scope.setdefault(c_scope, set()).add(target.entity.scope.file_id)
+                if isinstance(target, BoundProcedureTarget) and target.entity.scope.file_id != dep_file:
+                    call_header_deps_by_scope.setdefault(dep_scope, set()).add(target.entity.scope.file_id)
             for grp in call_plan.argument_slots:
                 for acase in grp.cases:
                     pa = acase.value.procedure_actual
@@ -270,14 +274,12 @@ class NameExportPlanPass(Pass):
                         and pa.fixed_abi_name
                     ):
                         def_fid = proc_file_by_abi_name.get(pa.fixed_abi_name)
-                        if def_fid is not None and def_fid != c_scope.file_id:
-                            call_header_deps_by_scope.setdefault(c_scope, set()).add(def_fid)
+                        if def_fid is not None and def_fid != dep_file:
+                            call_header_deps_by_scope.setdefault(dep_scope, set()).add(def_fid)
 
         ref_header_deps_by_scope: dict[ScopeID, set[FileID]] = {}
         for ref_id, bref in builder.references():
-            r_scope: ScopeID | None = ref_id.owner
-            while r_scope is not None and r_scope not in units_by_scope:
-                r_scope = builder.parent_scope_of(r_scope)
+            r_scope = builder.enclosing_unit_scope_of(ref_id.owner)
             if r_scope is None:
                 continue
             for tc in bref.targets.cases:

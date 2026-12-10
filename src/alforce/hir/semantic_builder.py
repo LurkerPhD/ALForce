@@ -3015,6 +3015,12 @@ class SemanticBuilder:
             caller = self._units_by_scope.get(walk_scope)
         return caller
 
+    def enclosing_unit_scope_of(self, scope_id: ScopeID) -> ScopeID | None:
+        """Unit scope whose translation unit contains ``scope_id`` (e.g. a BLOCK scope's procedure)."""
+        self._require_open_read()
+        unit = self._enclosing_unit_for_scope(scope_id)
+        return unit.unit_scope if unit is not None else None
+
     def _nearest_unit_order_key(self, caller: CollectedUnitRecord, unit: CollectedUnitRecord) -> tuple[int, int, str]:
         parts_cache = self._file_parent_parts_cache
         caller_parts = parts_cache.get(caller.file_id)

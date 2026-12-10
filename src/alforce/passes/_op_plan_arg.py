@@ -231,6 +231,8 @@ def _actual_is_definable(
     formal_is_ptr: bool,
     actual_is_ptr_func: bool,
     is_passed_object: bool,
+    dummy_intent: IntentMode = IntentMode.UNSPECIFIED,
+    dummy_is_array: bool = False,
 ) -> bool:
     """Whether the actual argument denotes a definable Fortran variable/subobject."""
     bound_ref_is_data_obj = bool(
@@ -245,6 +247,27 @@ def _actual_is_definable(
         (actual_tag == "FunctionCall" and not bound_ref_is_data_obj and not actual_is_ptr_func)
         or (actual_node is not None and builder.call_override(actual_node) is not None)
     )
+    # Whether the argument must be passed by ADDRESS rather than by a value
+    # copy.  Two facts force the address:
+    #   * the CALLEE writes it (`intent(out)/inout` dummy) — a value copy's
+    #     writes vanish;
+    #   * the dummy is an ARRAY (`dummy_rank >= 1`) and the actual is a scalar
+    #     element (`wsave(iw1)`, `a(k)`) — SEQUENCE ASSOCIATION (F2018 C.10.5)
+    #     hands the callee the element's ADDRESS so it can walk `a(k), a(k+1),
+    #     ...`; a one-element value copy cannot serve an array dummy.
+    # Both are measured on 025-fftpack: `dsint` passed `wsave(iw1)` to
+    # `sint1`'s `intent(out)` assumed-size dummy and the suite crashed;
+    # `sum3` read `a(k),a(k+1),a(k+2)` from an `intent(in)` assumed-size dummy
+    # and the value copy gave garbage past element 1.
+    #
+    # A PARAMETER (named constant) or literal is NEVER definable, whatever the
+    # callee needs — `call s(c)` with `integer, parameter :: c` and an
+    # `intent(out)` dummy is illegal Fortran and must still be rejected.  Only
+    # the caller-`intent(in)` suppression is what these two facts relax; a
+    # variable is writable storage even when this unit only reads it.
+    callee_writes = dummy_intent in (IntentMode.OUT, IntentMode.INOUT)
+    needs_address = callee_writes or dummy_is_array
+    is_parameter = role is not None and role.parameter
     return bool(
         (
             substr_base_ref is not None
@@ -253,13 +276,13 @@ def _actual_is_definable(
         )
         and not actual_is_call
         and not parenthesized
+        and not is_parameter
         and not (
             not actual_is_ptr_func
+            and not needs_address
             and role is not None
-            and (
-                role.parameter
-                or (role.intent is IntentMode.IN and (not role.pointer or formal_is_ptr))
-            )
+            and role.intent is IntentMode.IN
+            and (not role.pointer or formal_is_ptr)
         )
     )
 
@@ -404,6 +427,12 @@ def build_argument_plan(
         formal_is_ptr=formal_is_ptr,
         actual_is_ptr_func=actual_is_ptr_func,
         is_passed_object=is_passed_object,
+        dummy_intent=dummy_intent,
+        # Sequence association applies only when the actual is a scalar ELEMENT
+        # (`actual_rank == 0`) passed to an ARRAY dummy.  A whole array actual
+        # (actual_rank >= 1) to an array dummy is normal array passing, handled
+        # by the descriptor/pack paths — NOT an address-required element.
+        dummy_is_array=dummy_rank >= 1 and actual_rank == 0,
     )
     assumed_shape_actual = isinstance(actual_shape, ShapeSpec) and any(
         f.value is ShapeForm.ASSUMED_SHAPE for f in actual_shape.form.cases

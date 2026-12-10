@@ -323,6 +323,7 @@ def _slot_parts(
     full expression of the call, so a scalar rvalue needs no named local.
     """
     from alforce.abi.names import (char_array_elems_fn_name, char_array_pack_type_name, char_value_fn_name,
+                               contiguous_descriptor_arg_type_name,
                                copy_array_value_fn_name,
                                elem_extent_of_fn_name, elem_ptr_of_fn_name,
                                elem_stride_of_fn_name, proc_address_fn_name,
@@ -493,6 +494,26 @@ def _slot_parts(
     )
     poly_ar_target: str | None = None
 
+    def pack_descriptor(actual: CppExpression) -> CppExpression:
+        if not arg.dummy_requires_contiguous_descriptor:
+            return actual
+        elem = (fstring_type_name(0) if arg.actual_is_char_array
+                else emit_type(_cpp_type(arg.actual_type, int_width, real_width, program=program)))
+        descriptor = fortran_descriptor_type_name(elem, arg.actual_rank)
+        packed = CppVariableRef(name=slot + "_packed_descriptor")
+        before.append(CppVarDecl(
+            name=packed.name,
+            type=CppFundamentalType("auto", 0),
+            init_expr=CppTemplateInstantiation(
+                template_name=contiguous_descriptor_arg_type_name(),
+                template_args=[descriptor],
+                ctor_args=[actual, CppLiteral(value="false" if arg.dummy_intent is IntentMode.OUT else "true")],
+            ),
+        ))
+        if arg.actual_is_definable and arg.dummy_intent is not IntentMode.IN:
+            after.insert(0, CppExprStmt(expr_obj=CppMethodCall(target=packed, method="copy_back", args=[])))
+        return CppMethodCall(target=packed, method="argument", args=[])
+
     if arg.presence is PresenceRule.OPTIONAL_FORWARD:
         condition = CppVariableRef(name=ptr_name or value_flag or "")
         if not ptr_name and not value_flag:
@@ -591,6 +612,7 @@ def _slot_parts(
             if needs_intent_out_dealloc and ptr_name
             else None
         )
+        actual_value = pack_descriptor(actual_value)
         return before, actual_value, flag, length, after, opt_dealloc
 
     formal_is_alloc_or_ptr = (
@@ -1928,6 +1950,7 @@ def _slot_parts(
                 rank=eff_dealloc_rank,
                 is_poly=eff_dealloc_poly,
             )
+    out_arg = pack_descriptor(out_arg)
     return before, out_arg, flag, length, after, dealloc_info
 
 

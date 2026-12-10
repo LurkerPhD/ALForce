@@ -527,6 +527,17 @@ def build_argument_plan(
         actual_is_assumed_size=actual_is_assumed_size_val,
         dummy_is_alloc_or_ptr=formal_alloc_or_ptr,
         dummy_is_allocatable=formal_is_allocatable,
+        dummy_requires_contiguous_descriptor=(
+            form is PassingKind.DESCRIPTOR
+            and actual_rank > 0
+            and not is_elem_slot
+            and not formal_alloc_or_ptr
+            and not _is_poly_type(dummy_type)
+            and (
+                "CONTIGUOUS" in iface_attrs
+                or any(rc.value.contiguous for fd in formal_decls for rc in fd.role.cases)
+            )
+        ),
         procedure_actual=proc_actual,
     )
 

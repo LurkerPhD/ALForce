@@ -43,7 +43,9 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <memory>
 #include <new>
 #include <string>
 #include <type_traits>
@@ -3724,6 +3726,68 @@ public:
         offset = -offset_base;
 #endif
         return 0;
+    }
+};
+
+// Borrow a dense descriptor or own a temporary for a strided descriptor.
+// The caller schedules copy-back immediately after the call.
+template <typename Descriptor>
+class contiguous_descriptor_arg {
+    using T = typename Descriptor::value_type;
+    static constexpr int rank = Descriptor::_f2c_rank;
+    static_assert(rank > 0, "packing requires a fixed-rank descriptor");
+
+    const Descriptor* source_ = nullptr;
+    Descriptor packed_{};
+
+    contiguous_descriptor_arg() = default;
+
+    static void copy_elements(Descriptor& dst, const Descriptor& src) {
+        const ptrdiff_t n = src.size();
+        for (ptrdiff_t i = 0; i < n; ++i) {
+            if constexpr (Descriptor::_is_char_marker) {
+                auto from = src.flat_elem(i);
+                auto to = dst.flat_elem(i);
+                if (from.size() > 0) std::memcpy(to.data(), from.data(), from.size());
+            } else if constexpr (std::is_trivially_copyable_v<T>) {
+                // A write-only destination may define just part of the
+                // buffer. Transfer its bytes without reading a T value.
+                std::memcpy(std::addressof(dst.flat_elem(i)),
+                            std::addressof(src.flat_elem(i)), sizeof(T));
+            } else {
+                dst.flat_elem(i) = src.flat_elem(i);
+            }
+        }
+    }
+
+public:
+    contiguous_descriptor_arg(const void* source, bool copy_in)
+        : contiguous_descriptor_arg() {
+        source_ = static_cast<const Descriptor*>(source);
+        if (!source_ || source_->contiguous()) return;
+
+        ptrdiff_t extents[rank];
+        const auto elem_size = Descriptor::_is_char_marker
+            ? static_cast<size_t>(source_->elem_len_bytes()) : sizeof(T);
+        for (int dim = 0; dim < rank; ++dim) extents[dim] = source_->extent(dim);
+        if (packed_.resize_with_elem(extents, rank, elem_size) != 0)
+            throw std::bad_alloc();
+        if (copy_in) copy_elements(packed_, *source_);
+    }
+
+    ~contiguous_descriptor_arg() {
+        if (packed_.base()) packed_.deallocate();
+    }
+    contiguous_descriptor_arg(const contiguous_descriptor_arg&) = delete;
+    contiguous_descriptor_arg& operator=(const contiguous_descriptor_arg&) = delete;
+
+    void* argument() {
+        if (packed_.base()) return &packed_;
+        return const_cast<Descriptor*>(source_);
+    }
+
+    void copy_back() {
+        if (packed_.base()) copy_elements(*const_cast<Descriptor*>(source_), packed_);
     }
 };
 

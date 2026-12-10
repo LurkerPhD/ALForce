@@ -577,6 +577,10 @@ def section_arg_fn_name() -> str:
     return "f2c::arg_section"
 
 
+def contiguous_descriptor_arg_type_name() -> str:
+    return "f2c::contiguous_descriptor_arg"
+
+
 def open_section_arg(lo: Optional[str], hi: Optional[str]) -> str:
     """C++ spelling of ONE dimension of an array section.
 

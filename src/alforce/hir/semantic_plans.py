@@ -416,6 +416,7 @@ class ArgumentPlan:
     actual_is_assumed_size: bool = False
     dummy_is_alloc_or_ptr: bool = False
     dummy_is_allocatable: bool = False
+    dummy_requires_contiguous_descriptor: bool = False
     procedure_actual: ProcedureActualInfo | NoProcedureActual = NoProcedureActual()
 
 

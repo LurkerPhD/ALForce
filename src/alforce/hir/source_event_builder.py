@@ -18,7 +18,8 @@ from alforce.hir.source_normalization import (
     MappedFixedLogicalLine, MappedFreeLogicalLine, _BANG_DIRECTIVE,
     _is_cpp_directive, _is_fixed_format, _expand_fixed_form_tabs,
     _is_inside_hollerith, _is_inside_string, _strip_inline_comment,
-    _in_spans, comment_free_spans, line_has_comment_syntax,
+    _in_spans, block_comment_spans, comment_free_spans,
+    line_has_comment_syntax,
 )
 from alforce.lexer.lexer import FortranLexer, TokenKind, is_omp_directive
 from alforce.hir.source_model import (
@@ -2429,6 +2430,44 @@ def _code_token_mask(
     return tuple(mask)
 
 
+def _blank_span_tokens(
+    tokens: tuple[SourceToken, ...],
+    spans: tuple[tuple[int, int], ...],
+) -> tuple[SourceToken, ...]:
+    """Replace the characters inside *spans* with spaces.
+
+    Translation phase 3 removes C block comments before the Fortran tokenizer
+    runs (C11 6.4/3), so a ``/* ... */`` body must never reach the Fortran
+    prescanner: free-form re-lexing would read its prose as operators and
+    identifiers and the scanner's blank-insensitive name merge (``July 2020``
+    -> ``July2020``) could produce a token with no contiguous source span.
+    Replacing the characters (rather than deleting them) keeps every token's
+    origin span and the run's character offsets intact; whitespace is never
+    program text.
+    """
+    if not spans:
+        return tokens
+    blanked: list[SourceToken] = []
+    offset = 0
+    for token in tokens:
+        spelling = token.spelling
+        end = offset + len(spelling)
+        if not spelling or not any(
+                start < end and stop > offset for start, stop in spans):
+            blanked.append(token)
+            offset = end
+            continue
+        chars = list(spelling)
+        for start, stop in spans:
+            for position in range(max(start, offset), min(stop, end)):
+                chars[position - offset] = " "
+        blanked.append(SourceToken(
+            "".join(chars), token.origin, token.macro_epoch,
+            token.contributing_origins))
+        offset = end
+    return tuple(blanked)
+
+
 def _token_dag_from_events(
     events: tuple[SourceEvent | _IncludeBoundary, ...],
     snapshots: SourceMacroEnvironmentIndex | None = None,
@@ -2519,15 +2558,14 @@ def _token_dag_from_events(
                       if token.spelling.strip()), "")
         if first.startswith("#"):
             continue
-        if snapshots is None:
-            output_stack[-1].extend(tokens)
-            continue
-        # Translation phase 3 removes comments before phase 4 rescans for
-        # macros (C11 6.4/3; F2018 6.3.2.2).  A macro name inside a `!`
-        # comment or a `/* */` body is therefore not a macro use, and a
-        # candidate name appearing there cannot make the source depend on
-        # the macro universe.  Comment tokens are still retained in the
-        # normalized output; only the expansion scan is restricted.
+        # Translation phase 3 removes C block comments before the Fortran
+        # tokenizer sees the text (C11 6.4/3); gfortran's traditional cpp
+        # knows only the C comment forms.  A `/* ... */` body is therefore
+        # not Fortran source at all — in free form its prose would re-lex as
+        # operators and identifiers (``July 2020`` -> ``July2020``), a token
+        # with no contiguous source span.  Blank the comment characters
+        # before both the macro rescan and the normalizer, from the same
+        # authority that already decides where comments live.
         text = "".join(token.spelling for token in tokens)
         if text.lstrip().startswith("!"):
             form_directive = _SOURCE_FORM_DIRECTIVE.fullmatch(text.rstrip("\r\n"))
@@ -2537,10 +2575,22 @@ def _token_dag_from_events(
                 # source form.  A line inside a multi-line block comment is
                 # comment text, not a directive.
                 in_fixed = form_directive.group(1).lower() == "fixed"
+        block_open_before = block_comment_open
+        block_spans, block_comment_open = block_comment_spans(
+            text, fixed_form=in_fixed, in_block_comment=block_open_before)
+        tokens = _blank_span_tokens(tokens, block_spans)
+        if snapshots is None:
+            output_stack[-1].extend(tokens)
+            continue
+        # Translation phase 3 also means a macro name inside a `!` comment or
+        # a `/* */` body is not a macro use, and a candidate name appearing
+        # there cannot make the source depend on the macro universe.  Comment
+        # tokens are still retained in the normalized output (as blanks);
+        # only the expansion scan is restricted.
         code_mask: tuple[bool, ...] | None = None
-        if block_comment_open or line_has_comment_syntax(text, fixed_form=in_fixed):
-            code_spans, block_comment_open = comment_free_spans(
-                text, fixed_form=in_fixed, in_block_comment=block_comment_open)
+        if block_spans or line_has_comment_syntax(text, fixed_form=in_fixed):
+            code_spans, _ends_in_block = comment_free_spans(
+                text, fixed_form=in_fixed, in_block_comment=block_open_before)
             code_mask = _code_token_mask(tokens, code_spans)
         output_stack[-1].extend(_expand_macro_tokens(
             tokens, event.guard, snapshots,

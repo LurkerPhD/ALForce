@@ -180,6 +180,151 @@ def _strip_inline_comment(line: str) -> str:
 
 
 
+def _skip_quoted_literal(text: str, i: int) -> int:
+    """Return the index just past the ``'...'``/``"..."`` literal at *i*.
+
+    The character is data, so a comment opener inside it is not a comment;
+    a doubled delimiter is an escaped delimiter, not the end.
+    """
+    n = len(text)
+    quote = text[i]
+    end = i + 1
+    while end < n:
+        if text[end] == quote:
+            if end + 1 < n and text[end + 1] == quote:
+                end += 2
+                continue
+            return end + 1
+        end += 1
+    return end
+
+
+def _skip_hollerith(text: str, i: int) -> int:
+    """Return the index just past a fixed-form Hollerith constant at *i*.
+
+    ``<digits>H<chars>`` payload is data, so a comment opener inside it is not
+    a comment.  Fixed-form blanks between the count and ``H`` are
+    insignificant, but a digit that follows ``*`` is a CHARACTER length
+    suffix, not a Hollerith marker (mirrors
+    ``FortranLexer._strip_fixed_inline_comment``).  Returns the index past the
+    digit run when no Hollerith marker follows.
+    """
+    n = len(text)
+    j = i
+    while j < n and text[j].isdigit():
+        j += 1
+    count_str = text[i:j]
+    k = j
+    if not (i > 0 and text[i - 1] == "*"):
+        while k < n and text[k] in " \t":
+            k += 1
+    if k < n and text[k] in ("H", "h"):
+        return k + 1 + int(count_str)
+    return j
+
+
+def block_comment_spans(
+    text: str, *, fixed_form: bool = False, in_block_comment: bool = False,
+) -> tuple[tuple[tuple[int, int], ...], bool]:
+    """Return the character ranges of *text* that are ``/* ... */`` comment text.
+
+    This is the translation-phase-3 removal (C11 6.4/3).  gfortran's ``-cpp``
+    runs cpp in traditional mode (``gfortran/cpp.cc`` sets
+    ``cpp_option->traditional = 1``), and cpp knows only the C comment forms —
+    it never learns Fortran's ``!``.  The block comment is therefore removed
+    from the physical text BEFORE the Fortran tokenizer (and before fixed-form
+    column rules) ever see it, which is why this scanner is independent of
+    ``!`` and of the source form's comment syntax.
+
+    ``in_block_comment`` carries the state across physical records; the
+    returned flag says whether *text* ends inside one.  A quoted literal is
+    data, and in fixed form a Hollerith payload is data, so an opener inside
+    them does not start a comment.  ``//`` is deliberately NOT a comment:
+    Fortran has ``OPERATOR(//)`` (concatenation) and traditional cpp keeps it
+    for the same reason.
+
+    Returns ``(comment_spans, ends_in_block_comment)``.
+    """
+    spans: list[tuple[int, int]] = []
+    n = len(text)
+    i = 0
+    if in_block_comment:
+        terminator = text.find("*/")
+        if terminator < 0:
+            return (((0, n),) if n else ()), True
+        spans.append((0, terminator + 2))
+        i = terminator + 2
+    while i < n:
+        ch = text[i]
+        if ch in ("'", '"'):
+            i = _skip_quoted_literal(text, i)
+            continue
+        if fixed_form and ch.isdigit():
+            i = _skip_hollerith(text, i)
+            continue
+        if ch == "/" and text.startswith("/*", i):
+            terminator = text.find("*/", i + 2)
+            if terminator < 0:
+                spans.append((i, n))
+                return tuple(spans), True
+            spans.append((i, terminator + 2))
+            i = terminator + 2
+            continue
+        i += 1
+    return tuple(spans), False
+
+
+def _mask_spans(text: str, spans: tuple[tuple[int, int], ...]) -> str:
+    """Return *text* with every character inside *spans* replaced by a space."""
+    if not spans:
+        return text
+    masked = list(text)
+    for start, end in spans:
+        for position in range(start, end):
+            masked[position] = " "
+    return "".join(masked)
+
+
+def _fortran_comment_spans(
+    text: str, *, fixed_form: bool,
+) -> tuple[tuple[int, int], ...]:
+    """Return the ranges of *text* that are Fortran ``!`` comment text."""
+    spans: list[tuple[int, int]] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch in ("'", '"'):
+            i = _skip_quoted_literal(text, i)
+            continue
+        if fixed_form and ch.isdigit():
+            i = _skip_hollerith(text, i)
+            continue
+        if ch == "!":
+            newline = text.find("\n", i)
+            end = n if newline < 0 else newline
+            spans.append((i, end))
+            i = end
+            continue
+        i += 1
+    return tuple(spans)
+
+
+def _code_spans(
+    length: int, comment_spans: tuple[tuple[int, int], ...],
+) -> tuple[tuple[int, int], ...]:
+    """Complement of the sorted, disjoint comment ranges in ``[0, length)``."""
+    spans: list[tuple[int, int]] = []
+    position = 0
+    for start, end in comment_spans:
+        if start > position:
+            spans.append((position, start))
+        position = max(position, end)
+    if position < length:
+        spans.append((position, length))
+    return tuple(spans)
+
+
 def comment_free_spans(
     text: str, *, fixed_form: bool = False, in_block_comment: bool = False,
 ) -> tuple[tuple[tuple[int, int], ...], bool]:
@@ -192,6 +337,11 @@ def comment_free_spans(
     part of the statement).  A macro name inside a comment is therefore not a
     macro use, and a candidate name appearing there cannot make the source
     depend on the macro universe.  Macro rescan must never scan it.
+
+    C block comments are removed first, by ``block_comment_spans`` — the same
+    authority the DAG producer uses to blank them out of the normalized text.
+    The Fortran ``!`` comment is then scanned in what remains, so a ``/*``
+    that cpp would strip is never mistaken for part of a ``!`` comment.
 
     Recognized comment forms, all skipped only outside a character literal or
     a Hollerith constant:
@@ -223,73 +373,16 @@ def comment_free_spans(
         if "!" not in text and "/*" not in text:
             # No comment can open on this line: every character is code.
             return (((0, len(text)),) if text else ()), False
-    spans: list[tuple[int, int]] = []
-    n = len(text)
-    i = 0
-    run_start = 0
-
-    def close_run(at: int) -> None:
-        if at > run_start:
-            spans.append((run_start, at))
-
-    if in_block_comment:
-        terminator = text.find("*/")
-        if terminator < 0:
-            return (), True
-        i = run_start = terminator + 2
-    while i < n:
-        ch = text[i]
-        if ch in ("'", '"'):
-            # A quoted literal is program text; a comment opener inside it is
-            # data, not a comment.
-            end = i + 1
-            while end < n:
-                if text[end] == ch:
-                    if end + 1 < n and text[end + 1] == ch:
-                        end += 2
-                        continue
-                    end += 1
-                    break
-                end += 1
-            i = end
-            continue
-        if fixed_form and ch.isdigit():
-            # Hollerith constant: <digits>H<chars>.  Its payload is data, so a
-            # ``!`` inside it does not open a comment.  Fixed-form blanks
-            # between the count and ``H`` are insignificant, but a digit that
-            # follows ``*`` is a CHARACTER length suffix, not a Hollerith
-            # marker (mirrors FortranLexer._strip_fixed_inline_comment).
-            j = i
-            while j < n and text[j].isdigit():
-                j += 1
-            count_str = text[i:j]
-            k = j
-            if not (i > 0 and text[i - 1] == "*"):
-                while k < n and text[k] in " \t":
-                    k += 1
-            if k < n and text[k] in ("H", "h"):
-                i = k + 1 + int(count_str)
-                continue
-            i = j
-            continue
-        if ch == "/" and text.startswith("/*", i):
-            close_run(i)
-            terminator = text.find("*/", i + 2)
-            if terminator < 0:
-                return tuple(spans), True
-            i = run_start = terminator + 2
-            continue
-        if ch == "!":
-            # A Fortran comment runs to the end of the physical line.
-            close_run(i)
-            newline = text.find("\n", i)
-            if newline < 0:
-                return tuple(spans), False
-            i = run_start = newline
-            continue
-        i += 1
-    close_run(n)
-    return tuple(spans), False
+    block_spans, ends_in_block_comment = block_comment_spans(
+        text, fixed_form=fixed_form, in_block_comment=in_block_comment)
+    # Scan ``!`` only after the block comments are gone: a quote inside a
+    # block comment is comment text, not the start of a literal.
+    bang_spans = _fortran_comment_spans(
+        _mask_spans(text, block_spans), fixed_form=fixed_form)
+    return (
+        _code_spans(len(text), tuple(sorted((*block_spans, *bang_spans)))),
+        ends_in_block_comment,
+    )
 
 
 def _in_spans(offset: int, spans: tuple[tuple[int, int], ...]) -> bool:

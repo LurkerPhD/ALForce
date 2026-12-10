@@ -28,8 +28,8 @@ from alcorpora.verify import log  # noqa: E402
 from alcorpora.verify.log import Action  # noqa: E402
 from edd import todo_v2  # noqa: E402
 from edd.config import PROJECT_ROOT  # noqa: E402
-from edd.mod import (FlowCtx, ABORT, AGENT_FAILED,  # noqa: E402
-                     AGENT_EXIT_CODE, run_flow)
+from edd.mod import (FlowCtx, ABORT, AGENT_FAILED, PAUSED,  # noqa: E402
+                     AGENT_EXIT_CODE, PAUSE_EXIT_CODE, run_flow)
 from edd.modules import tdd_mods  # noqa: E402 (registers modules)
 from edd.tdd import commit_entry  # noqa: E402
 
@@ -48,6 +48,7 @@ def main() -> int:
                     help='人工补录提交:校验报告契约+条目 done 后提交 src/')
     ap.add_argument('--reopen', metavar='ENTRY_ID', default=None,
                     help='把 skip 条目重新打开为 open(人工决策)')
+    ap.add_argument('--pause-request', type=Path, help=argparse.SUPPRESS)
     args = ap.parse_args()
 
     if args.commit:
@@ -94,6 +95,8 @@ def main() -> int:
     # status so the parent EDD flow can recognise it and stop, not retry.
     if sig == AGENT_FAILED:
         return AGENT_EXIT_CODE
+    if sig == PAUSED:
+        return PAUSE_EXIT_CODE
     return 0 if sig != ABORT else 1
 
 

@@ -7,9 +7,10 @@ baseline/stem iteration loop → summary.  CLI-compatible with v1.
 Usage:
   python3 scripts_v2/edd_loop.py <resume|reset|retry|allcpp> \
       -c f2c_nastran95.json [--fix] [-k] [-s clean|overwrite|rotate]
-                                 [--advance N] [-j N] [-m debug|release]
+                                 [--advance N] [-m debug|release]
+  python3 scripts_v2/edd_loop.py stop -c f2c_nastran95.json
 
-  mode is a REQUIRED positional choosing the initial state:
+  The positional command chooses the initial state or requests a stop:
     resume  continue from the saved f2c_state
     reset   mark every stem TODO and convert from scratch
     retry   reset non-PASS stems to TODO and continue
@@ -33,8 +34,9 @@ from edd import config, runner  # noqa: E402
 from alcorpora.verify import log  # noqa: E402
 from alcorpora.verify.log import Action  # noqa: E402
 from edd.context import EddContext  # noqa: E402
-from edd.mod import (ABORT, AGENT_FAILED, AGENT_EXIT_CODE,  # noqa: E402
-                     run_flow)
+from edd.mod import (ABORT, AGENT_FAILED, AGENT_EXIT_CODE, PAUSED,  # noqa: E402
+                     PAUSE_EXIT_CODE, run_flow)
+from edd.pause import PauseControl  # noqa: E402
 from edd.modules import edd_mods  # noqa: E402 (registers all modules)
 
 
@@ -46,7 +48,7 @@ def main() -> None:
     ap.add_argument('--fresh', action='store_true',
                     help='Wipe target directory clean before starting')
     ap.add_argument(
-        'start', choices=['resume', 'reset', 'retry', 'allcpp'],
+        'start', choices=['resume', 'reset', 'retry', 'allcpp', 'stop'],
         help='Initial state mode (required positional): '
              'resume = continue from the saved f2c_state; '
              'reset = mark every stem TODO and convert from scratch; '
@@ -88,6 +90,17 @@ def main() -> None:
     # in edd_resolve_plan, between that build and the conversion that reads it.
     cfg = config.load_config(config.resolve_corpus_config_path(args.config), resolve_plan_now=False)
     target_dir = cfg['target_dir']
+    pause = PauseControl(target_dir)
+    if args.start == 'stop':
+        try:
+            pause.request()
+        except FileNotFoundError:
+            ap.error(f'EDD target does not exist: {target_dir}')
+        log.action(f'Stop requested at the next EDD checkpoint: {target_dir}',
+                   action=Action.INFO)
+        return
+    if pause.repair_path.exists() and (not args.resume or args.fresh or not args.fix):
+        ap.error('an unfinished repair requires resume --fix without --fresh')
     # All logical cores, always — see the same note in find_bad_apples.py.
     # No --jobs flag, no config override.
     args.jobs = runner._resolve_jobs(None)
@@ -104,9 +117,15 @@ def main() -> None:
             log.action("target directory removed", action=Action.OK)
     # ── Context (config + state + environment) ──
     ctx = EddContext(cfg, args)
+    ctx.pause = pause
 
     # ── Run the composed EDD flow ──
     sig = run_flow(ctx, edd_mods.edd_flow(ctx))
+    if sig == PAUSED:
+        pause.acknowledge()
+        log.action('EDD paused at a checkpoint — use resume to continue',
+                   action=Action.INFO)
+        sys.exit(PAUSE_EXIT_CODE)
     if sig == AGENT_FAILED:
         log.action(f"{log.C['red']}EDD loop stopped — agent call "
                    f"failed{log.C['reset']}", action=Action.INFO)

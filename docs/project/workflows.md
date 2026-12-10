@@ -305,7 +305,15 @@ sig = run_flow(ctx, edd_flow(ctx))
 if sig == ABORT: 退出码 1
 ```
 
-### 3.2 流程定义 (`edd_flow`)
+#### 请求在下一个检查点停止
+
+在另一个终端运行 `python3 scripts_v2/edd_loop.py stop -c <配置>`。这是给该目标目录登记停止请求，不向 EDD 或 agent 发终止信号。当前事务继续走正常门禁；EDD 在下一个可恢复边界退出 **76**，与正常完成（0）、失败（1）及 agent 调用失败（75）区分。请求在退出 76 时消费；若当前流程失败，失败原因优先，停止请求仍待处理。
+
+边界是已落盘的批量转换、已验证并登记的 gap 提交、已验证的 TDD 提交、完成重转译的修复、或已保存的单 stem 迭代。`edd/pause.py` 管理请求和未完成的修复续跑记录；它不替代 `f2c_state.json`、Git 或 `todo_v2.yml` 的判定。全 C++ sweep 暂停时也必须经过原有状态恢复。
+
+用原来的配置和构建模式执行 `resume`，修复场景保留 `--fix`。已登记的 gap 从 TDD 接上，不再做 error-to-test；已完成的 TDD 条目不再发给 agent。产物仍有效的批量转换沿原有 freshness 校验复用。如果暂停后更改了 Git HEAD，不自动续接尚未完成的修复。这个机制不承诺从强杀或断电瞬间恢复尚未落盘的 agent 会话。
+
+### 3.3 流程定义 (`edd_flow`)
 
 ```text
 edd_git_critical        # --fix 时关键路径(如 src/)有未提交改动 → ABORT；无 --fix 仅告警

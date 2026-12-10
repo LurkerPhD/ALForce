@@ -39,6 +39,9 @@ RETRY = 'retry'
 # a RETRY, a 'giveup', or a skip.  Process exit code is AGENT_EXIT_CODE.
 AGENT_FAILED = 'agent_failed'
 AGENT_EXIT_CODE = 75  # EX_TEMPFAIL; no other exit code in this repo uses 75
+# A requested cooperative stop, not success, failure or an agent error.
+PAUSED = 'paused'
+PAUSE_EXIT_CODE = 76
 
 
 @dataclass

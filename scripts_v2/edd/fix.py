@@ -75,6 +75,9 @@ def _run_tdd(ctx) -> int:
                 str(PROJECT_ROOT / 'scripts_v2' / 'tdd_loop.py')]
     if ctx.args.agent:
         loop_cmd += ['--agent', ctx.args.agent]
+    control = getattr(ctx, 'pause', None)
+    if control is not None:
+        loop_cmd += ['--pause-request', str(control.request_path.resolve())]
     # Inherit the parent's elapsed clock so tdd_loop output (banner, agent
     # start/result) aligns with the global timeline instead of restarting
     # at 0; log.py falls back to its own start when the var is absent.

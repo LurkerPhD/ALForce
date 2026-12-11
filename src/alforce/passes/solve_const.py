@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 import math
+from typing import cast
 
 from alforce.hir.guards import GuardArena, Proof
 from alforce.hir.semantic_builder import (
@@ -20,6 +21,7 @@ from alforce.hir.semantic_builder import (
 )
 from alforce.hir.semantic_plans import NoShape, ShapeSpec
 from alforce.hir.semantic_values import (
+    BuildConstantExpression,
     ConstArrayValue,
     EntityID,
     GuardedValue,
@@ -27,9 +29,11 @@ from alforce.hir.semantic_values import (
     IntrinsicTypeExpr,
     NodeID,
     OriginID,
+    ParameterValue,
     ScalarConstValue,
     ScopeID,
 )
+from alforce.lexer.lexer import is_defined_operator
 from alforce.hir.source_model import (
     SourceChild,
     SourceLiteralKindForm,
@@ -316,7 +320,28 @@ class GuardConstEvaluator(
         local_env: Mapping[str, ScalarConstValue] | None = None,
         local_types: Mapping[str, IntrinsicTypeExpr] | None = None,
     ) -> list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]]:
-        """Evaluate *node_id* to guarded compile-time constant cases under *active_guard*."""
+        """Evaluate only cases whose values are known to the transpiler."""
+        # With deferral disabled, the shared evaluator produces concrete values only.
+        return cast("list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]]", self._eval_constant(
+            node_id, scope_id, active_guard, local_env=local_env, local_types=local_types,
+        ))
+
+    def eval_parameter_initializer(
+        self, node_id: NodeID, scope_id: ScopeID, active_guard: GuardID, *,
+        allow_macro_operand: bool,
+    ) -> Sequence[tuple[GuardID, ParameterValue, tuple[OriginID, ...]]]:
+        """Evaluate a PARAMETER initializer, retaining build constants as expressions."""
+        return self._eval_constant(
+            node_id, scope_id, active_guard, defer=True, allow_macro_operand=allow_macro_operand,
+        )
+
+    def _eval_constant(
+        self, node_id: NodeID, scope_id: ScopeID, active_guard: GuardID, *,
+        local_env: Mapping[str, ScalarConstValue] | None = None,
+        local_types: Mapping[str, IntrinsicTypeExpr] | None = None,
+        defer: bool = False,
+        allow_macro_operand: bool = False,
+    ) -> Sequence[tuple[GuardID, ParameterValue, tuple[OriginID, ...]]]:
         if self.arena.satisfiable(active_guard) is Proof.NO:
             return []
         node = self.builder.source_node(node_id)
@@ -451,7 +476,8 @@ class GuardConstEvaluator(
                 if pv is not None:
                     for case in pv.cases:
                         inter = self.arena.and_(active_guard, case.guard)
-                        if self.arena.satisfiable(inter) is not Proof.NO:
+                        if (self.arena.satisfiable(inter) is not Proof.NO
+                                and not isinstance(case.value, BuildConstantExpression)):
                             str_cases.append((inter, case.value, (*case.provenance, node.origin)))
             elif base_target_id is not None:
                 str_cases = self.eval_const_under_guard(
@@ -522,14 +548,21 @@ class GuardConstEvaluator(
             low = raw.strip().lower()
             if local_env is not None and low in local_env:
                 return [(active_guard, local_env[low], (node.origin,))]
-            out: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
+            if self.builder.is_macro_operand(node_id):
+                return [(active_guard, BuildConstantExpression(node_id), (node.origin,))] if allow_macro_operand else []
+            out: list[tuple[GuardID, ParameterValue, tuple[OriginID, ...]]] = []
             for c_guard, dep_eid in self._resolve_param_eids(scope_id, low, active_guard):
                 pv = self.builder.param_value(dep_eid)
                 if pv is not None:
                     for case in pv.cases:
                         inter = self.arena.and_(c_guard, case.guard)
                         if self.arena.satisfiable(inter) is not Proof.NO:
-                            out.append((inter, case.value, (*case.provenance, node.origin)))
+                            value = case.value
+                            if isinstance(value, BuildConstantExpression):
+                                if not defer:
+                                    continue
+                                value = BuildConstantExpression(node_id)
+                            out.append((inter, value, (*case.provenance, node.origin)))
                     continue
                 spec = self.builder.intrinsic_module_entity(dep_eid)
                 if spec is not None and (
@@ -544,16 +577,23 @@ class GuardConstEvaluator(
                     )
                     out.append((c_guard, im_val, (node.origin,)))
             return out
+        def eval_operand(nid: NodeID) -> Sequence[tuple[GuardID, ParameterValue, tuple[OriginID, ...]]]:
+            return self._eval_constant(
+                nid, scope_id, active_guard, local_env=local_env, local_types=local_types,
+                defer=defer, allow_macro_operand=allow_macro_operand,
+            )
+
         if tag == "UnaryOp":
             op = source_scalar_str(node, "op").strip().upper()
             op_child = source_single_field(node, "operand")
             if not isinstance(op_child, SourceChild):
                 return []
-            inner = self.eval_const_under_guard(
-                op_child.node_id, scope_id, active_guard, local_env=local_env, local_types=local_types
-            )
-            out_u: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
-            for g, v, prov in inner:
+            out_u: list[tuple[GuardID, ParameterValue, tuple[OriginID, ...]]] = []
+            for g, v, prov in eval_operand(op_child.node_id):
+                if isinstance(v, BuildConstantExpression):
+                    if not is_defined_operator(op):
+                        out_u.append((g, BuildConstantExpression(node_id), (*prov, node.origin)))
+                    continue
                 res = apply_unary_semantic_const(op, v, apply_unary_const)
                 if res is not None:
                     out_u.append((g, res, (*prov, node.origin)))
@@ -564,19 +604,21 @@ class GuardConstEvaluator(
             rc = source_single_field(node, "right")
             if not (isinstance(lc, SourceChild) and isinstance(rc, SourceChild)):
                 return []
-            lcases = self.eval_const_under_guard(
-                lc.node_id, scope_id, active_guard, local_env=local_env, local_types=local_types
-            )
-            rcases = self.eval_const_under_guard(
-                rc.node_id, scope_id, active_guard, local_env=local_env, local_types=local_types
-            )
-            out_b: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
-            for lg, lv, lprov in lcases:
-                for rg, rv, rprov in rcases:
+            left_cases = eval_operand(lc.node_id)
+            right_cases = eval_operand(rc.node_id)
+            out_b: list[tuple[GuardID, ParameterValue, tuple[OriginID, ...]]] = []
+            for lg, lhs, lprov in left_cases:
+                for rg, rhs, rprov in right_cases:
                     inter = self.arena.and_(lg, rg)
                     if self.arena.satisfiable(inter) is Proof.NO:
                         continue
-                    res = apply_binary_semantic_const(op, lv, rv, apply_binary_const)
+                    if isinstance(lhs, BuildConstantExpression) or isinstance(rhs, BuildConstantExpression):
+                        if not is_defined_operator(op) and not (
+                            isinstance(lhs, ConstArrayValue) or isinstance(rhs, ConstArrayValue)
+                        ):
+                            out_b.append((inter, BuildConstantExpression(node_id), (*lprov, *rprov, node.origin)))
+                        continue
+                    res = apply_binary_semantic_const(op, lhs, rhs, apply_binary_const)
                     if res is not None:
                         out_b.append((inter, res, (*lprov, *rprov, node.origin)))
             return out_b
@@ -600,7 +642,7 @@ class GuardConstEvaluator(
             ):
                 return []
             return self._eval_intrinsic_call(
-                node, scope_id, active_guard, local_env=local_env, local_types=local_types
+                node, scope_id, active_guard, local_env=local_env, local_types=local_types,
             )
         if tag in ("MemberAccess", "MemberArrayRef"):
             return self._eval_member_const_under_guard(

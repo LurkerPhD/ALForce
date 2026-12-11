@@ -42,6 +42,7 @@ from alforce.hir.semantic_builder import (
     source_single_field,
 )
 from alforce.hir.semantic_values import (
+    BuildConstantExpression,
     ConstArrayValue,
     EntityID,
     EntityKind,
@@ -335,96 +336,49 @@ def lower_bound_expr(
                             )
                         return None
 
-                    # Build the guarded value branches: the folded constant
-                    # cases, plus any macro-expansion arm whose domain carries
-                    # a build-supplied initializer with no folded constant.
-                    # That arm's value is its written expression, so the C++
-                    # preprocessor supplies it — the same treatment the source
-                    # `#ifdef` default receives for a module PARAMETER, never a
-                    # silent default to the other arm's constant.
-                    from alforce.hir.semantic_plans import Initializer as _Init
-                    const_covered = _arena_id.or_(
-                        *(_arena_id.and_(target_guard, c.guard) for c in cv.cases)
-                    )
-                    macro_branches: list[tuple[GuardID, CppExpression]] = []
-                    for _m_name, _m_guard, _m_ext in program.macro_arms_for_entity(target_eid):
-                        active = _arena_id.and_(target_guard, _m_guard)
+                    from alforce.cpp_ir.expressions import CppIifeExpr
+                    from alforce.cpp_ir.nodes import CppReturn, CppStatement
+                    from alforce.lowering.bound_guards import guarded_statements
+
+                    param_branches: list[tuple[GuardID, list[CppStatement]]] = []
+                    for ccase in cv.cases:
+                        active = _arena_id.and_(target_guard, ccase.guard)
                         if _arena_id.satisfiable(active) is Proof.NO:
                             continue
-                        if _arena_id.implies(active, const_covered) is Proof.YES:
-                            continue
-                        _init_nid = None
-                        for _d in program.entity(target_eid).declarations:
-                            for _ic in _d.initializer.cases:
-                                if (
-                                    isinstance(_ic.value, _Init)
-                                    and _ic.value.source_nodes
-                                    and _arena_id.satisfiable(
-                                        _arena_id.and_(active, _ic.guard)) is not Proof.NO
-                                ):
-                                    _init_nid = _ic.value.source_nodes[0]
-                                    break
-                            if _init_nid is not None:
-                                break
-                        if _init_nid is None:
-                            continue
-                        macro_branches.append((active, lower_bound_expr(
-                            program, _init_nid, int_width, real_width, local_vars,
-                            optional_bindings=optional_bindings,
-                            non_ptr_shadows=non_ptr_shadows,
-                            arena=arena, active_guard=active,
-                        )))
-                    if macro_branches:
-                        from alforce.cpp_ir.expressions import CppIifeExpr
-                        from alforce.cpp_ir.nodes import CppReturn, CppStatement
-                        from alforce.lowering.bound_guards import guarded_statements
+                        lit: CppExpression | None
+                        if isinstance(ccase.value, BuildConstantExpression):
+                            # An inlined initializer still has the declared type of
+                            # the PARAMETER, not the type of the macro replacement.
+                            from alforce.cpp_ir.emitter import emit_type
 
-                        all_branches: list[tuple[GuardID, CppExpression]] = []
-                        for ccase in cv.cases:
-                            active = _arena_id.and_(target_guard, ccase.guard)
-                            if _arena_id.satisfiable(active) is Proof.NO:
-                                continue
-                            lit = _const_lit(ccase.value, active)
-                            if lit is not None:
-                                all_branches.append((active, lit))
-                        all_branches.extend(macro_branches)
-                        iife_stmts = guarded_statements(
-                            program, _arena_id, target_guard,
-                            [(g, [CppReturn(value_expr=e)]) for g, e in all_branches],
-                        )
-                        return CppIifeExpr(
-                            stmts=iife_stmts,
-                            return_type=CppNamedType(name="decltype(auto)") if is_lhs else None,
-                        )
-                    if len(cv.cases) == 1:
-                        lit = _const_lit(guarded_case_value(cv), target_guard)
-                        if lit is not None:
-                            return lit
-                    else:
-                        from alforce.cpp_ir.expressions import CppIifeExpr
-                        from alforce.cpp_ir.nodes import CppReturn, CppStatement
-                        from alforce.lowering.bound_guards import guarded_statements
-
-                        param_branches: list[tuple[GuardID, list[CppStatement]]] = []
-                        for ccase in cv.cases:
-                            active = _arena_id.and_(target_guard, ccase.guard)
-                            if _arena_id.satisfiable(active) is Proof.NO:
-                                continue
-                            lit = _const_lit(ccase.value, active)
-                            if lit is not None:
-                                param_branches.append((active, [CppReturn(value_expr=lit)]))
-                        if param_branches:
-                            if len(param_branches) == 1 or all(
-                                b[1] == param_branches[0][1] for b in param_branches[1:]
-                            ):
-                                first_p = param_branches[0][1][0]
-                                if isinstance(first_p, CppReturn) and first_p.value_expr is not None:
-                                    return first_p.value_expr
-                            return CppIifeExpr(
-                                stmts=guarded_statements(
-                                    program, _arena_id, target_guard, param_branches
-                                )
+                            val = lower_bound_expr(
+                                program, ccase.value.node_id, int_width, real_width,
+                                arena=_arena_id, active_guard=active,
                             )
+                            declared_type = expr_type_in_domain(program, node_id, active, _arena_id)
+                            if declared_type is None:
+                                raise ValueError(f"build-dependent PARAMETER reference missing type: {node_id}")
+                            target_type = type_expr_to_cpp(
+                                declared_type, int_width, real_width, program=program,
+                            )
+                            lit = CppStaticCast(target_type=emit_type(target_type), inner=val)
+                        else:
+                            lit = _const_lit(ccase.value, active)
+                        if lit is not None:
+                            param_branches.append((active, [CppReturn(value_expr=lit)]))
+                    if param_branches:
+                        if len(param_branches) == 1 or all(
+                            b[1] == param_branches[0][1] for b in param_branches[1:]
+                        ):
+                            first_p = param_branches[0][1][0]
+                            if isinstance(first_p, CppReturn) and first_p.value_expr is not None:
+                                return first_p.value_expr
+                        return CppIifeExpr(
+                            stmts=guarded_statements(
+                                program, _arena_id, target_guard, param_branches
+                            ),
+                            capture="",
+                        )
             safe_name = np.emitted_name
             expr_raw_name = raw_name or safe_name
             is_local_mpa = bool(np.module_name) and target_eid in local_mod_param_array_eids(program)

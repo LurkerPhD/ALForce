@@ -85,6 +85,7 @@ from alforce.hir.semantic_values import (
     ReferenceID,
     Role,
     ScopeID,
+    ParameterValue,
     SemanticConstValue,
     SourceSpan,
     StorageID,
@@ -269,12 +270,11 @@ class BoundProgram:
     arm_directives: tuple[tuple[ArmID, str], ...] = ()
     end_directives: tuple[tuple[OriginID, str], ...] = ()
     conditional_groups: tuple[tuple[OriginID, tuple[tuple[ArmID, GuardID], ...]], ...] = ()
-    macro_parameter_arms: tuple[tuple[EntityID, tuple[tuple[str, GuardID, bool], ...]], ...] = ()
     macro_operand_origins: tuple[OriginID, ...] = ()
     guard_domain: GuardDomainSnapshot = field(
         default_factory=lambda: GuardDomainSnapshot(14, (), (), (), ())
     )
-    constant_values: tuple[tuple[EntityID, GuardedValue[SemanticConstValue]], ...] = ()
+    constant_values: tuple[tuple[EntityID, GuardedValue[ParameterValue]], ...] = ()
     expr_guarded_types: tuple[tuple[NodeID, GuardedValue[TypeExpr]], ...] = ()
     expr_guarded_shapes: tuple[tuple[NodeID, GuardedValue[ShapeState]], ...] = ()
     expr_guarded_constants: tuple[tuple[NodeID, GuardedValue[SemanticConstValue]], ...] = ()
@@ -296,11 +296,8 @@ class BoundProgram:
     _construct_header_map: dict[NodeID, ConstructTokenHeader] = field(init=False, repr=False, compare=False)
     _arm_directive_map: dict[ArmID, str] = field(init=False, repr=False, compare=False)
     _end_directive_map: dict[OriginID, str] = field(init=False, repr=False, compare=False)
-    _macro_parameter_arm_map: dict[EntityID, tuple[tuple[str, GuardID, bool], ...]] = field(
-        init=False, repr=False, compare=False
-    )
     _macro_operand_origin_set: frozenset[OriginID] = field(init=False, repr=False, compare=False)
-    _constant_value_map: dict[EntityID, GuardedValue[SemanticConstValue]] = field(
+    _constant_value_map: dict[EntityID, GuardedValue[ParameterValue]] = field(
         init=False, repr=False, compare=False
     )
     _expr_guarded_type_map: dict[NodeID, GuardedValue[TypeExpr]] = field(init=False, repr=False, compare=False)
@@ -347,7 +344,6 @@ class BoundProgram:
         object.__setattr__(self, "_construct_header_map", dict(self.construct_headers))
         object.__setattr__(self, "_arm_directive_map", arm_dir_map)
         object.__setattr__(self, "_end_directive_map", end_dir_map)
-        object.__setattr__(self, "_macro_parameter_arm_map", dict(self.macro_parameter_arms))
         object.__setattr__(self, "_macro_operand_origin_set", frozenset(self.macro_operand_origins))
         object.__setattr__(self, "_constant_value_map", dict(self.constant_values))
         object.__setattr__(self, "_expr_guarded_type_map", dict(self.expr_guarded_types))
@@ -476,10 +472,6 @@ class BoundProgram:
         """Whether *node_id* spells a preprocessor macro the source layer left symbolic."""
         return node_id.origin in self._macro_operand_origin_set
 
-    def macro_arms_for_entity(self, entity_id: EntityID) -> tuple[tuple[str, GuardID, bool], ...]:
-        """Preprocessor-macro arms that define this PARAMETER's initializer."""
-        return self._macro_parameter_arm_map.get(entity_id, ())
-
     def end_directive(self, conditional_origin: OriginID) -> str:
         found = self._end_directive_map.get(conditional_origin)
         if found is None:
@@ -488,7 +480,7 @@ class BoundProgram:
 
     def constant_value(
         self, entity_id: EntityID
-    ) -> GuardedValue[SemanticConstValue] | None:
+    ) -> GuardedValue[ParameterValue] | None:
         return self._constant_value_map.get(entity_id)
 
     def expr_guarded_type(self, node_id: NodeID) -> GuardedValue[TypeExpr] | None:
@@ -1066,11 +1058,6 @@ def validate_and_seal(builder: Any, *, fortran_compiler: str = "gfortran") -> Bo
         if hasattr(builder, "conditional_groups")
         else ()
     )
-    macro_parameter_arms = (
-        _verify_sealed_immutable(builder.macro_parameter_arms(), verified_ids)
-        if hasattr(builder, "macro_parameter_arms")
-        else ()
-    )
     macro_operand_origins = (
         _verify_sealed_immutable(builder.macro_operand_origins(), verified_ids)
         if hasattr(builder, "macro_operand_origins")
@@ -1133,7 +1120,6 @@ def validate_and_seal(builder: Any, *, fortran_compiler: str = "gfortran") -> Bo
         arm_directives=arm_directives,
         end_directives=end_directives,
         conditional_groups=conditional_groups,
-        macro_parameter_arms=macro_parameter_arms,
         macro_operand_origins=macro_operand_origins,
         guard_domain=guard_domain,
         constant_values=constant_values,

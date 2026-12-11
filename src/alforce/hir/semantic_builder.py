@@ -73,6 +73,7 @@ from alforce.hir.semantic_values import (
     ReferenceID,
     ScopeID,
     ScopeKind,
+    ParameterValue,
     SemanticConstValue,
     TypeExpr,
     TypeID,
@@ -2111,7 +2112,6 @@ class SemanticBuilder:
     _file_source_forms: dict[FileID, SourceForm] = field(default_factory=dict)
     _file_compilers: dict[FileID, str] = field(default_factory=dict)
     _arm_directives: dict[ArmID, str] = field(default_factory=dict)
-    _macro_parameter_arms: dict[EntityID, list[tuple[str, GuardID, bool]]] = field(default_factory=dict)
     _macro_operand_origins: set[OriginID] = field(default_factory=set)
     _end_directives: dict[OriginID, str] = field(default_factory=dict)
     _conditional_groups: dict[OriginID, list[tuple[ArmID, GuardID]]] = field(default_factory=dict)
@@ -2138,7 +2138,7 @@ class SemanticBuilder:
     _expr_guarded_types: dict[NodeID, GuardedValue[TypeExpr]] = field(default_factory=dict)
     _expr_guarded_shapes: dict[NodeID, GuardedValue[ShapeState]] = field(default_factory=dict)
     _expr_guarded_constants: dict[NodeID, GuardedValue[SemanticConstValue]] = field(default_factory=dict)
-    _param_values: dict[EntityID, GuardedValue[SemanticConstValue]] = field(default_factory=dict)
+    _param_values: dict[EntityID, GuardedValue[ParameterValue]] = field(default_factory=dict)
     _write_plans: dict[PlanID, WritePlanRecord] = field(default_factory=dict)
     _bound_declarations: dict[EntityID, list[BoundDeclaration]] = field(default_factory=dict)
     _procedure_plans: dict[ScopeID, ProcedurePlan] = field(default_factory=dict)
@@ -2977,9 +2977,9 @@ class SemanticBuilder:
         self._require_open_read()
         return frozenset(self._macro_operand_origins)
 
-    def macro_parameter_arms(self) -> tuple[tuple[EntityID, tuple[tuple[str, GuardID, bool], ...]], ...]:
+    def is_macro_operand(self, node_id: NodeID) -> bool:
         self._require_open_read()
-        return tuple((eid, tuple(arms)) for eid, arms in self._macro_parameter_arms.items())
+        return node_id.origin in self._macro_operand_origins
 
     def arm_directives(self) -> tuple[tuple[ArmID, str], ...]:
         self._require_open_read()
@@ -4040,11 +4040,6 @@ class SemanticBuilder:
 
     def add_decl_arm(self, arm: CollectedDeclArm) -> None:
         self._require_open_write("entities")
-        if arm.macro_arm_name:
-            rec = (arm.macro_arm_name, arm.guard, arm.macro_arm_external)
-            bucket = self._macro_parameter_arms.setdefault(arm.entity_id, [])
-            if rec not in bucket:
-                bucket.append(rec)
         self._decl_arms.setdefault((arm.scope_id, arm.var_name), []).append(arm)
         self._decl_arms_by_scope.setdefault(arm.scope_id, {}).setdefault(arm.var_name, []).append(arm)
         self._scope_decls_by_key_cache = None
@@ -4171,20 +4166,20 @@ class SemanticBuilder:
         return self._solved_exprs.get(node_id)
 
     def set_param_value(
-        self, entity_id: EntityID, value: GuardedValue[SemanticConstValue]
+        self, entity_id: EntityID, value: GuardedValue[ParameterValue]
     ) -> None:
         self._require_open_write("values")
         self._param_values[entity_id] = value
 
     def param_value(
         self, entity_id: EntityID
-    ) -> GuardedValue[SemanticConstValue] | None:
+    ) -> GuardedValue[ParameterValue] | None:
         self._require_open_read()
         return self._param_values.get(entity_id)
 
     def param_values(
         self,
-    ) -> tuple[tuple[EntityID, GuardedValue[SemanticConstValue]], ...]:
+    ) -> tuple[tuple[EntityID, GuardedValue[ParameterValue]], ...]:
         self._require_open_read()
         return tuple(self._param_values.items())
 

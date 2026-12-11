@@ -39,6 +39,7 @@ from alforce.hir.semantic_values import (
     AssumedTypeExpr,
     BoundReference,
     ConfigDomainStatus,
+    BuildConstantExpression,
     ConstArrayValue,
     CoverageEvidenceKind,
     DefaultKind,
@@ -58,6 +59,7 @@ from alforce.hir.semantic_values import (
     OperationID,
     OperationKind,
     OriginID,
+    ParameterValue,
     PlanFamily,
     PlanID,
     ReferenceID,
@@ -84,7 +86,6 @@ from alforce.passes.scope_collect import iter_unit_body_nodes
 from alforce.passes.solve_array_const import coerce_const_for_decl
 from alforce.passes.solve_const import (
     ALLOWED_KINDS,
-    CONST_VALUE,
     GuardConstEvaluator,
     collect_node_ref_names,
     effective_width,
@@ -935,31 +936,28 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
         shape_gv = _solve_entity_shape(eid, arms[0].var_name, arms)
         evaluator.entity_shapes[eid] = shape_gv
 
-        cases: list[GuardedCase[CONST_VALUE]] = []
+        cases: list[GuardedCase[ParameterValue]] = []
         for arm in arms:
             if not arm.is_parameter or arm.initializer_node is None:
                 continue
             if normalize_derived_type_spelling(arm.var_type).upper().startswith("TYPE("):
                 continue
-            folded = evaluator.eval_const_under_guard(arm.initializer_node, arm.scope_id, arm.guard)
-            covered_arm = arena.or_(*(g for g, _v, _p in folded)) if folded else arena.false()
+            values = evaluator.eval_parameter_initializer(
+                arm.initializer_node, arm.scope_id, arm.guard,
+                allow_macro_operand=arm.macro_arm_external and macro_initializer_supported,
+            )
+            covered_arm = arena.or_(*(g for g, _v, _p in values))
             eff_covered_arm = arena.or_(covered_arm, _scope_invalid_guard(arm.scope_id))
             if arena.implies(arm.guard, eff_covered_arm) is not Proof.YES:
-                if not (arm.macro_arm_external and macro_initializer_supported):
-                    _emit_unsup(
-                        key,
-                        "R2",
-                        f"PARAMETER '{arm.var_name}' initializer is not constant across its guard",
-                        arm.decl_node_id,
-                    )
-                    return
-                # A build-supplied macro side of the initializer has no single
-                # Fortran value: the C++ preprocessor supplies it at compile
-                # time, so this arm publishes no folded constant.  Its sibling
-                # arm (the source #define side) still folds, and lowering emits
-                # both under a synthesized #ifdef/#else.
+                _emit_unsup(
+                    key,
+                    "R2",
+                    f"PARAMETER '{arm.var_name}' initializer is not constant across its guard",
+                    arm.decl_node_id,
+                )
+                return
             arm_tcases = _param_arm_type_cases(arm)
-            for fg, fval, fprov in folded:
+            for fg, fval, fprov in values:
                 matched_shapes = [
                     sc
                     for sc in shape_gv.cases
@@ -999,6 +997,9 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                         ig = arena.and_(sg, tg)
                         if arena.satisfiable(ig) is Proof.NO:
                             continue
+                        if isinstance(fval, BuildConstantExpression):
+                            cases.append(GuardedCase(ig, fval, (*fprov, *sc.provenance, *tp)))
+                            continue
                         coerced = coerce_const_for_decl(fval, tt, shape_tuple, lbs_tuple)
                         if (
                             coerced is None
@@ -1031,8 +1032,8 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                             return
                         cases.append(GuardedCase(guard=ig, value=coerced, provenance=(*fprov, *sc.provenance, *tp)))
         if len(cases) > 1:
-            grouped: dict[tuple[type, Any], list[GuardedCase[CONST_VALUE]]] = {}
-            unhashable: list[GuardedCase[CONST_VALUE]] = []
+            grouped: dict[tuple[type, Any], list[GuardedCase[ParameterValue]]] = {}
+            unhashable: list[GuardedCase[ParameterValue]] = []
             for c in cases:
                 try:
                     vkey = (type(c.value), c.value)
@@ -1042,7 +1043,7 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                     continue
                 grouped.setdefault(vkey, []).append(c)
             if len(grouped) < len(cases) - len(unhashable):
-                merged_cases: list[GuardedCase[CONST_VALUE]] = []
+                merged_cases: list[GuardedCase[ParameterValue]] = []
                 for group in grouped.values():
                     if len(group) == 1:
                         merged_cases.append(group[0])

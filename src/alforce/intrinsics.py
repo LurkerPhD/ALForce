@@ -2570,8 +2570,9 @@ INTRINSIC_MODULE_CONSTANTS = {
 }
 
 # Intrinsic-module named constants whose C++ form is a LITERAL VALUE rather
-# than a runtime reference.  The standard fixes these values, so the literal
-# is the value itself — not a proxy that merely agrees with it:
+# than a runtime reference.  For the entries the standard fixes, the literal
+# is the value itself — not a proxy that merely agrees with it; REAL16 below
+# is the one processor-dependent entry and says why:
 #   * IOSTAT_END / IOSTAT_EOR are the I/O status codes the standard requires
 #     the processor to report for end-of-file / end-of-record (F2018
 #     12.11.5), and the runtime's READ assigns exactly -1 / -2 (io.h
@@ -2597,6 +2598,22 @@ INTRINSIC_MODULE_CONSTANT_VALUES = {
     "ISO_FORTRAN_ENV": {
         "IOSTAT_END": ("INTEGER", "-1"),
         "IOSTAT_EOR": ("INTEGER", "-2"),
+        # REAL16 is the kind of a REAL whose storage size is 16 BITS (F2023
+        # 16.10.2.27 names it beside REAL32/REAL64/REAL128).  This processor's
+        # REAL kinds are the 4/8/16 BYTE ones in
+        # INTRINSIC_MODULE_KIND_ARRAYS["REAL_KINDS"], so no 16-bit REAL exists
+        # here, and F2023 16.10.2.27 (the same −2 / −1 rule F2018 16.10.2.25
+        # states for REAL32/64/128) makes the constant's value −2 when the
+        # processor does have another REAL kind.  Measured: gfortran 15.2 on
+        # x86-64 exports the name and prints ``real16 = -2``.  It is therefore
+        # a VALUE, not a kind selector: an entry in INTRINSIC_MODULE_KINDS
+        # would claim a 2-byte REAL storage the target cannot produce.  The
+        # literal stays consistent with REAL_KINDS: if a 2-byte kind is ever
+        # added there, this entry must become that kind number instead.  The
+        # ifort reference this case was extracted against (2021.4) does not
+        # provide REAL16 at all, so no reference configuration can depend on
+        # the value there.
+        "REAL16": ("INTEGER", "-2"),
         # Standard preconnected I/O units.  INTEGER, like the status codes
         # above — and, like them, a value the standard fixes rather than a
         # named object that could be referenced.

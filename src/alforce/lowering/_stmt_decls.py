@@ -772,6 +772,37 @@ def _lower_declaration(
                     if not matched_const:
                         ie, isf = _get_init_expr()
                         decl_entries.append((ts_guard, cpp_t, ie, isinstance(cpp_t, CppArrayType) and isf, False))
+                    else:
+                        # A guard domain of this PARAMETER may carry a
+                        # build-supplied macro initializer that has no folded
+                        # constant (the external side of a macro expansion
+                        # choice).  Lower that arm's written expression so the
+                        # C++ preprocessor supplies the value at build time;
+                        # without this the macro arm would be silently absent.
+                        const_covered = arena.or_(
+                            *(arena.and_(ts_guard, cc.guard) for cc in active_consts)
+                        ) if active_consts else arena.false()
+                        remainder = arena.and_(ts_guard, arena.not_(const_covered))
+                        if arena.satisfiable(remainder) is not Proof.NO:
+                            macro_init_nid = None
+                            for ic in bdecl.initializer.cases:
+                                if (
+                                    isinstance(ic.value, Initializer)
+                                    and ic.value.source_nodes
+                                    and arena.satisfiable(
+                                        arena.and_(remainder, ic.guard)) is not Proof.NO
+                                ):
+                                    macro_init_nid = ic.value.source_nodes[0]
+                                    break
+                            if macro_init_nid is not None:
+                                macro_expr = lower_bound_expr(
+                                    program, macro_init_nid, int_width, real_width,
+                                    optional_bindings=state.optional_bindings,
+                                )
+                                decl_entries.append(
+                                    (remainder, cpp_t, macro_expr,
+                                     isinstance(cpp_t, CppArrayType), False)
+                                )
         else:
             decl_role = next(
                 (

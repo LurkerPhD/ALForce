@@ -928,13 +928,19 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
             covered_arm = arena.or_(*(g for g, _v, _p in folded)) if folded else arena.false()
             eff_covered_arm = arena.or_(covered_arm, _scope_invalid_guard(arm.scope_id))
             if arena.implies(arm.guard, eff_covered_arm) is not Proof.YES:
-                _emit_unsup(
-                    key,
-                    "R2",
-                    f"PARAMETER '{arm.var_name}' initializer is not constant across its guard",
-                    arm.decl_node_id,
-                )
-                return
+                if not arm.macro_arm_external:
+                    _emit_unsup(
+                        key,
+                        "R2",
+                        f"PARAMETER '{arm.var_name}' initializer is not constant across its guard",
+                        arm.decl_node_id,
+                    )
+                    return
+                # A build-supplied macro side of the initializer has no single
+                # Fortran value: the C++ preprocessor supplies it at compile
+                # time, so this arm publishes no folded constant.  Its sibling
+                # arm (the source #define side) still folds, and lowering emits
+                # both under a synthesized #ifdef/#else.
             arm_tcases = _param_arm_type_cases(arm)
             for fg, fval, fprov in folded:
                 matched_shapes = [

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 import re
-from typing import Any
+from typing import Any, cast
 
 from alforce.hir.associations import (
     CollectedAccessibilityRecord,
@@ -38,12 +38,14 @@ from alforce.hir.semantic_builder import (
     source_scalar_str,
     source_single_field,
 )
-from alforce.hir.semantic_values import EntityID, EntityKind, FileID, NodeID, ScopeID, ScopeKind
+from alforce.hir.semantic_values import EntityID, EntityKind, FileID, GuardID, NodeID, ScopeID, ScopeKind
 from alforce.hir.source_model import (
     NoSourceValue,
     SourceChild,
+    SourceChoice,
     SourceMappingEntry,
     SourceMappingValue,
+    MacroExpansionArmID,
     SourceMacroDefineEvent,
     SourceMacroUndefEvent,
     SourceNode,
@@ -96,6 +98,105 @@ __all__ = [
     "_LINE_TOKENS_CACHE",
     "_event_tokens_for_span",
 ]
+
+
+def _subtree_has_macro_operand(
+    builder: SemanticBuilder, node_id: NodeID,
+) -> bool:
+    """Whether *node_id*'s expression subtree holds a symbolic macro operand.
+
+    A macro the source layer left symbolic keeps its spelling as a token
+    OriginID recorded in the macro-invocation inventory; that origin is the
+    authority for "this identifier is a preprocessor macro, not a Fortran
+    object" (never an all-caps name heuristic).
+    """
+    operands = builder.macro_operand_origins()
+    if not operands:
+        return False
+    stack: list[NodeID] = [node_id]
+    seen: set[NodeID] = set()
+    while stack:
+        cur = stack.pop()
+        if cur in seen or not builder.has_source_node(cur):
+            continue
+        seen.add(cur)
+        node = builder.source_node(cur)
+        if node.origin in operands:
+            return True
+        for fld in node.fields:
+            for item in fld.items:
+                if isinstance(item, SourceChild):
+                    stack.append(item.node_id)
+                elif isinstance(item, SourceChoice):
+                    for alt in item.alternatives:
+                        for sub in alt.items:
+                            if isinstance(sub, SourceChild):
+                                stack.append(sub.node_id)
+                elif isinstance(item, SourceMappingValue):
+                    for entry in item.entries:
+                        if isinstance(entry.value, SourceChild):
+                            stack.append(entry.value.node_id)
+    return False
+
+
+def _macro_initializer_arms(
+    builder: SemanticBuilder, init_val: object,
+) -> list[tuple[GuardID | None, NodeID | None, str, bool, "MacroExpansionArmID | None"]]:
+    """Split a PARAMETER initializer into its guarded source arms.
+
+    A plain ``SourceChild`` initializer is one unconditional arm.  A
+    ``SourceChoice`` initializer (a macro whose expansion differs per guard)
+    yields one arm per alternative, each carrying its *remapped* node guard,
+    the macro name that produced the choice, whether the arm is the
+    externally-supplied side (its subtree still spells the macro name), and
+    the producing ``MacroExpansionArmID`` (or ``None``).
+    """
+    if isinstance(init_val, SourceChild):
+        return [(None, init_val.node_id, "", False, None)]
+    if isinstance(init_val, SourceChoice):
+        arms: list[tuple[GuardID | None, NodeID | None, str, bool, MacroExpansionArmID | None]] = []
+        for alt in init_val.alternatives:
+            child = next((it for it in alt.items if isinstance(it, SourceChild)), None)
+            if child is None:
+                continue
+            macro_name = (
+                alt.arm_id.macro_name
+                if isinstance(alt.arm_id, MacroExpansionArmID) else ""
+            )
+            external = bool(macro_name) and _subtree_has_macro_operand(builder, child.node_id)
+            # The child node already carries the authoritatively remapped arm
+            # guard (registration remapped its source guard).
+            arm_id = alt.arm_id if isinstance(alt.arm_id, MacroExpansionArmID) else None
+            arms.append((builder.node_guard(child.node_id), child.node_id,
+                         macro_name, external, arm_id))
+        return arms
+    return []
+
+
+def _register_macro_parameter_group(
+    builder: SemanticBuilder,
+    arm_ids: list[MacroExpansionArmID],
+    arm_guards: list[GuardID],
+    arm_external: list[bool],
+    macro_name: str,
+) -> None:
+    """Register a single-macro initializer choice as a conditional group.
+
+    The generated C++ tests the macro with ``#ifdef``: the build defines it ->
+    the externally-supplied arm; otherwise the source ``#define`` side.  The
+    same ``conditional_groups`` record the ``#if/#else`` machinery already
+    emits lets a guarded declaration be split by that preprocessor state
+    without a second mechanism.
+    """
+    if not macro_name or not arm_ids:
+        return
+    order = sorted(range(len(arm_ids)), key=lambda i: (not arm_external[i],))
+    for i in order:
+        directive = f"#ifdef {macro_name}" if arm_external[i] else "#else"
+        builder.register_macro_conditional_group(
+            cast(Any, arm_ids[i]), arm_guards[i], directive,
+            arm_ids[i].invocation_origin,
+        )
 
 
 class DeclarationCollectPass(Pass):
@@ -669,11 +770,9 @@ class DeclarationCollectPass(Pass):
                             is_dummy=var_name in dummy_set,
                         ):
                             continue
-                        param_init_node: NodeID | None = None
                         init_val = source_single_field(var_node, "initial_value")
-                        if isinstance(init_val, SourceChild):
-                            param_init_node = init_val.node_id
-                        if param_init_node is None:
+                        init_arms = _macro_initializer_arms(builder, init_val)
+                        if not init_arms:
                             err = builder.mark_unsupported(
                                 CellKey(var_item.node_id, "R2", "param_init"),
                                 "R2",
@@ -694,25 +793,42 @@ class DeclarationCollectPass(Pass):
                             )
                             entity_counter[key] = (entity_id, raw_name)
                             builder.set_entity_name(entity_id, raw_name)
-                        arm = CollectedDeclArm(
-                            entity_id=entity_id,
-                            scope_id=target_scope,
-                            var_name=var_name,
-                            guard=builder.guard_arena().and_(
-                                decl_guard, builder.node_guard(var_item.node_id)
-                            ),
-                            var_type="PARAMETER",
-                            kind_value=0,
-                            kind_name="",
-                            kind_selector_node=None,
-                            kind_selector_token="",
-                            is_parameter=True,
-                            initializer_node=param_init_node,
-                            decl_node_id=child_id,
-                            origin=var_node.origin,
-                            dim_specs=dim_specs,
-                        )
-                        builder.add_decl_arm(arm)
+                        _reg_ids: list[MacroExpansionArmID] = []
+                        _reg_guards: list[GuardID] = []
+                        _reg_external: list[bool] = []
+                        for _arm_guard, _arm_init, _macro_name, _macro_ext, _arm_id in init_arms:
+                            _full_guard = builder.guard_arena().and_(
+                                decl_guard, builder.node_guard(var_item.node_id),
+                                *(() if _arm_guard is None else (_arm_guard,)),
+                            )
+                            arm = CollectedDeclArm(
+                                entity_id=entity_id,
+                                scope_id=target_scope,
+                                var_name=var_name,
+                                guard=_full_guard,
+                                var_type="PARAMETER",
+                                kind_value=0,
+                                kind_name="",
+                                kind_selector_node=None,
+                                kind_selector_token="",
+                                is_parameter=True,
+                                initializer_node=_arm_init,
+                                decl_node_id=child_id,
+                                origin=var_node.origin,
+                                dim_specs=dim_specs,
+                                macro_arm_name=_macro_name,
+                                macro_arm_external=_macro_ext,
+                            )
+                            builder.add_decl_arm(arm)
+                            if _macro_name and isinstance(_arm_id, MacroExpansionArmID):
+                                _reg_ids.append(_arm_id)
+                                _reg_guards.append(_full_guard)
+                                _reg_external.append(_macro_ext)
+                        if _reg_ids and len({a[2] for a in init_arms if a[2]}) == 1:
+                            _register_macro_parameter_group(
+                                builder, _reg_ids, _reg_guards, _reg_external,
+                                next(a[2] for a in init_arms if a[2]),
+                            )
                         builder.associate_node_record(var_item.node_id, entity_id)
                         builder.associate_node_record(child_id, entity_id)
                     return
@@ -1384,19 +1500,21 @@ class DeclarationCollectPass(Pass):
                         dc.error("E_UNSUP", str(err))
                         continue
 
-                    init_node: NodeID | None = None
                     init_val = source_single_field(var_node, "initial_value")
-                    if isinstance(init_val, SourceChild):
-                        init_node = init_val.node_id
-                    if is_parameter and init_node is None:
-                        err = builder.mark_unsupported(
-                            CellKey(var_item.node_id, "R2", "param_init"),
-                            "R2",
-                            f"PARAMETER '{raw_name}' requires an initializer expression",
-                            var_item.node_id,
-                        ).error
-                        dc.error("E_UNSUP", str(err))
-                        continue
+                    init_node = init_val.node_id if isinstance(init_val, SourceChild) else None
+                    if is_parameter:
+                        init_arms = _macro_initializer_arms(builder, init_val)
+                        if not init_arms:
+                            err = builder.mark_unsupported(
+                                CellKey(var_item.node_id, "R2", "param_init"),
+                                "R2",
+                                f"PARAMETER '{raw_name}' requires an initializer expression",
+                                var_item.node_id,
+                            ).error
+                            dc.error("E_UNSUP", str(err))
+                            continue
+                    else:
+                        init_arms = [(None, init_node, "", False, None)]
 
                     key = (target_scope, var_name)
                     is_proc_var = "EXTERNAL" in attrs and "POINTER" in attrs
@@ -1413,42 +1531,60 @@ class DeclarationCollectPass(Pass):
                         entity_counter[key] = (entity_id, preferred)
                         builder.set_entity_name(entity_id, preferred)
 
-                    arm = CollectedDeclArm(
-                        entity_id=entity_id,
-                        scope_id=target_scope,
-                        var_name=var_name,
-                        guard=builder.guard_arena().and_(
-                            decl_guard, builder.node_guard(var_item.node_id)
-                        ),
-                        var_type=var_type,
-                        kind_value=kind_value,
-                        kind_name=kind_name,
-                        kind_selector_node=kind_selector_node,
-                        kind_selector_token=kind_selector_token,
-                        is_parameter=is_parameter,
-                        initializer_node=init_node,
-                        decl_node_id=child_id,
-                        origin=var_node.origin,
-                        char_len_value=v_len_val,
-                        char_len_name=v_len_name,
-                        char_len_inquiry=v_len_inq,
-                        char_len_expr_node=v_len_expr,
-                        char_len_is_assumed=v_is_assumed,
-                        dim_specs=dim_specs,
-                        intent=intent_val,
-                        is_optional=is_opt_attr,
-                        is_value=is_val_attr,
-                        is_from_function_header=from_fn_hdr,
-                        is_external="EXTERNAL" in attrs,
-                        is_procedure=is_proc_var,
-                        is_pointer="POINTER" in attrs,
-                        is_allocatable="ALLOCATABLE" in attrs,
-                        is_target="TARGET" in attrs,
-                        is_contiguous="CONTIGUOUS" in attrs,
-                        char_len_deferred=v_is_deferred,
-                        is_save="SAVE" in attrs,
-                    )
-                    builder.add_decl_arm(arm)
+                    _arm_specs = init_arms
+                    _reg_ids2: list[MacroExpansionArmID] = []
+                    _reg_guards2: list[GuardID] = []
+                    _reg_external2: list[bool] = []
+                    for _arm_guard, _arm_init, _macro_name, _macro_ext, _arm_id in _arm_specs:
+                        _full_guard = builder.guard_arena().and_(
+                            decl_guard, builder.node_guard(var_item.node_id),
+                            *(() if _arm_guard is None else (_arm_guard,)),
+                        )
+                        arm = CollectedDeclArm(
+                            entity_id=entity_id,
+                            scope_id=target_scope,
+                            var_name=var_name,
+                            guard=_full_guard,
+                            var_type=var_type,
+                            kind_value=kind_value,
+                            kind_name=kind_name,
+                            kind_selector_node=kind_selector_node,
+                            kind_selector_token=kind_selector_token,
+                            is_parameter=is_parameter,
+                            initializer_node=_arm_init,
+                            decl_node_id=child_id,
+                            origin=var_node.origin,
+                            char_len_value=v_len_val,
+                            char_len_name=v_len_name,
+                            char_len_inquiry=v_len_inq,
+                            char_len_expr_node=v_len_expr,
+                            char_len_is_assumed=v_is_assumed,
+                            dim_specs=dim_specs,
+                            intent=intent_val,
+                            is_optional=is_opt_attr,
+                            is_value=is_val_attr,
+                            is_from_function_header=from_fn_hdr,
+                            is_external="EXTERNAL" in attrs,
+                            is_procedure=is_proc_var,
+                            is_pointer="POINTER" in attrs,
+                            is_allocatable="ALLOCATABLE" in attrs,
+                            is_target="TARGET" in attrs,
+                            is_contiguous="CONTIGUOUS" in attrs,
+                            char_len_deferred=v_is_deferred,
+                            is_save="SAVE" in attrs,
+                            macro_arm_name=_macro_name,
+                            macro_arm_external=_macro_ext,
+                        )
+                        builder.add_decl_arm(arm)
+                        if _macro_name and isinstance(_arm_id, MacroExpansionArmID):
+                            _reg_ids2.append(_arm_id)
+                            _reg_guards2.append(_full_guard)
+                            _reg_external2.append(_macro_ext)
+                    if _reg_ids2 and len({a[2] for a in _arm_specs if a[2]}) == 1:
+                        _register_macro_parameter_group(
+                            builder, _reg_ids2, _reg_guards2, _reg_external2,
+                            next(a[2] for a in _arm_specs if a[2]),
+                        )
                     if "PUBLIC" in attrs:
                         builder.add_accessibility_record(
                             CollectedAccessibilityRecord(

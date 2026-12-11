@@ -1530,6 +1530,14 @@ class CollectedDeclArm:
     is_contiguous: bool = False
     char_len_deferred: bool = False
     is_save: bool = False
+    #: When this PARAMETER arm's initializer came from a preprocessor macro
+    #: expansion choice, the macro's name and whether this arm is the
+    #: externally-supplied ("defined by the build") side.  Lowering emits the
+    #: arm under a synthesized ``#ifdef <name>`` / ``#else`` so the C++
+    #: preprocessor selects the same arm the Fortran build does.  Empty name
+    #: for an ordinary arm.
+    macro_arm_name: str = ""
+    macro_arm_external: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -2103,6 +2111,8 @@ class SemanticBuilder:
     _file_source_forms: dict[FileID, SourceForm] = field(default_factory=dict)
     _file_compilers: dict[FileID, str] = field(default_factory=dict)
     _arm_directives: dict[ArmID, str] = field(default_factory=dict)
+    _macro_parameter_arms: dict[EntityID, list[tuple[str, GuardID, bool]]] = field(default_factory=dict)
+    _macro_operand_origins: set[OriginID] = field(default_factory=set)
     _end_directives: dict[OriginID, str] = field(default_factory=dict)
     _conditional_groups: dict[OriginID, list[tuple[ArmID, GuardID]]] = field(default_factory=dict)
     _units: list[CollectedUnitRecord] = field(default_factory=list)
@@ -2797,6 +2807,9 @@ class SemanticBuilder:
         self._io_text_events_by_file = None
         self._guard_map = dict(guard_map)
         self._file_paths = dict(file_paths or {})
+        for program in programs:
+            for invocation in getattr(program, "macro_invocations", ()):
+                self._macro_operand_origins.add(invocation.invocation_origin)
         for prog_idx, program in enumerate(programs):
             line_guards: dict[tuple[FileID, int], GuardID] = {}
             for sf in program.files:
@@ -2936,6 +2949,37 @@ class SemanticBuilder:
     def file_paths(self) -> tuple[tuple[FileID, str], ...]:
         self._require_open_read()
         return tuple(self._file_paths.items())
+
+    def register_macro_conditional_group(
+        self,
+        arm_id: ArmID,
+        guard: GuardID,
+        directive: str,
+        end_origin: OriginID,
+        end_directive: str = "#endif",
+    ) -> None:
+        """Register a macro-expansion choice as a source conditional group.
+
+        A PARAMETER initializer taken from a macro has one arm per build
+        possibility (``#ifdef NAME`` vs ``#else``).  Turning that choice into
+        the SAME conditional-group record the existing `#if/#else` machinery
+        already emits lets a guarded declaration be split by that
+        preprocessor state without a second mechanism.
+        """
+        self._require_open_write()
+        self._arm_directives.setdefault(arm_id, directive)
+        self._end_directives.setdefault(end_origin, end_directive)
+        arms = self._conditional_groups.setdefault(end_origin, [])
+        if (arm_id, guard) not in arms:
+            arms.append((arm_id, guard))
+
+    def macro_operand_origins(self) -> frozenset[OriginID]:
+        self._require_open_read()
+        return frozenset(self._macro_operand_origins)
+
+    def macro_parameter_arms(self) -> tuple[tuple[EntityID, tuple[tuple[str, GuardID, bool], ...]], ...]:
+        self._require_open_read()
+        return tuple((eid, tuple(arms)) for eid, arms in self._macro_parameter_arms.items())
 
     def arm_directives(self) -> tuple[tuple[ArmID, str], ...]:
         self._require_open_read()
@@ -3996,6 +4040,11 @@ class SemanticBuilder:
 
     def add_decl_arm(self, arm: CollectedDeclArm) -> None:
         self._require_open_write("entities")
+        if arm.macro_arm_name:
+            rec = (arm.macro_arm_name, arm.guard, arm.macro_arm_external)
+            bucket = self._macro_parameter_arms.setdefault(arm.entity_id, [])
+            if rec not in bucket:
+                bucket.append(rec)
         self._decl_arms.setdefault((arm.scope_id, arm.var_name), []).append(arm)
         self._decl_arms_by_scope.setdefault(arm.scope_id, {}).setdefault(arm.var_name, []).append(arm)
         self._scope_decls_by_key_cache = None

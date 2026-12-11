@@ -82,6 +82,10 @@ def guard_domain_from_data(data: Mapping[str, object]) -> GuardDomainSnapshot:
 
 _TRUE = GuardID(("bool", 1))
 _FALSE = GuardID(("bool", 0))
+#: Namespace prefix separating an ``unknown`` atom's solver variable from an
+#: ordinary atom's. Both are keyed by a digest of the atom's identity, so the
+#: two key spaces must stay apart in an assignment.
+_UNKNOWN_VAR_PREFIX = "unknown:"
 #: Expression tags whose guard is a single opaque literal: ``and_``/``or_``
 #: flattening and the post-flatten complement scan already treat them
 #: correctly, so the pre-flatten complement scan skips them.
@@ -344,13 +348,12 @@ class GuardArena:
         The pairing is checked on the operands as given, BEFORE ``and_``/``or_``
         flatten a compound guard into its parts.  After flattening, ``not_(X)``
         stays one opaque operand while X's parts are separate operands, so an
-        exact complement can no longer be recognised by key — and the
-        propositional solver cannot see the contradiction either when X
-        carries an ``unknown`` atom (``_solve_formula`` reports UNKNOWN for any
-        formula that does).  An arm whose macro value the build supplies is
-        exactly that shape.  At least one side of a complement pair is always
-        non-atomic (its tag is ``not``), so the scan only needs the non-atomic
-        operands and an all-atom call pays no set allocation.
+        exact complement can no longer be recognised by key.  Detecting it here
+        collapses the term at construction time instead of leaving the
+        contradiction for the solver to rediscover on every query.  At least
+        one side of a complement pair is always non-atomic (its tag is
+        ``not``), so the scan only needs the non-atomic operands and an
+        all-atom call pays no set allocation.
         """
         non_atomic = [g for g in guards if g.expression_key[:1] not in _ATOMIC_TAGS]
         if not non_atomic:
@@ -600,6 +603,8 @@ class GuardArena:
             tag = key[0]
             if tag == "atom":
                 out.add(str(key[1]))
+            elif tag == "unknown":
+                out.add(_UNKNOWN_VAR_PREFIX + str(key[1]))
             elif tag in {"and", "or"}:
                 for sub in key[1:]:
                     _walk(sub)
@@ -630,6 +635,8 @@ class GuardArena:
             return False
         if key[0] == "atom":
             return assignment[str(key[1])]
+        if key[0] == "unknown":
+            return assignment[_UNKNOWN_VAR_PREFIX + str(key[1])]
         if key[0] == "not":
             return not self._evaluate(_nested_guard(key[1]), assignment)
         if key[0] == "and":
@@ -655,6 +662,8 @@ class GuardArena:
                 lit = true_lit if key[1] else -true_lit
             elif tag == "atom":
                 lit = atom_var[str(key[1])]
+            elif tag == "unknown":
+                lit = atom_var[_UNKNOWN_VAR_PREFIX + str(key[1])]
             elif tag == "not":
                 lit = -encode(key[1])
             elif tag == "and":
@@ -751,22 +760,66 @@ class GuardArena:
         except _BudgetExceeded:
             return Proof.UNKNOWN
 
-    def _solve_formula(self, formula: GuardID) -> Proof:
+    def _solve_propositional(self, formula: GuardID, *, want_sat: bool = True) -> Proof:
+        """Exact propositional satisfiability of *formula*.
+
+        ``unknown`` atoms are ordinary propositional variables here (their
+        digest is namespaced by :data:`_UNKNOWN_VAR_PREFIX`; see
+        :meth:`_atoms_in`). Solving with them free answers the *unsatisfiable*
+        side soundly: a formula with no model for any value of the unknown atoms
+        has no model for the build-supplied values either. ``want_sat=False``
+        asks the dual question, "is *formula* unsat" — used to recognise a
+        tautology, which holds regardless of the unknown atoms' values.
+
+        A budget-exhausted proof returns UNKNOWN; it never guesses.
+        """
         if formula == _TRUE:
-            return Proof.YES
+            return Proof.YES if want_sat else Proof.NO
         if formula == _FALSE:
-            return Proof.NO
-        if self._contains_unknown(formula):
-            return Proof.UNKNOWN
+            return Proof.NO if want_sat else Proof.YES
         atoms = sorted(self._atoms_in(formula))
         if len(atoms) > self.max_atoms:
             return Proof.UNKNOWN
         if len(atoms) <= 8:
             for values in itertools.product((False, True), repeat=len(atoms)):
                 if self._evaluate(formula, dict(zip(atoms, values))):
-                    return Proof.YES
-            return Proof.NO
-        return self._dpll_satisfiable(formula, atoms)
+                    return Proof.YES if want_sat else Proof.NO
+            return Proof.NO if want_sat else Proof.YES
+        sat = self._dpll_satisfiable(formula, atoms)
+        if sat is Proof.UNKNOWN:
+            return Proof.UNKNOWN
+        return sat if want_sat else {Proof.YES: Proof.NO, Proof.NO: Proof.YES}[sat]
+
+    def _solve_formula(self, formula: GuardID) -> Proof:
+        """Satisfiability with ``unknown`` atoms held to their build value.
+
+        An ``unknown`` atom is one whose macro value the build supplies and the
+        source layer cannot resolve. Two answers are provable from the source
+        alone and neither guesses that value:
+
+        * NO — *formula* has no model even when the unknown atoms range freely,
+          so it cannot hold in any build.
+        * YES — *formula* has no counter-model even when the unknown atoms range
+          freely, i.e. it is a tautology and holds in every build. This is what
+          lets a coverage question such as ``(A & U) | (A & !U) | ...`` close as
+          ``A``: the arms together are a tautology, so the unknown's value is
+          irrelevant to whether they cover the domain.
+
+        Any other formula is satisfiable for some values of the unknown atoms
+        and not others, so the source cannot decide it: UNKNOWN. A standalone
+        ``unknown`` atom is exactly that case, which is why it stays UNKNOWN
+        rather than being guessed true.
+        """
+        sat = self._solve_propositional(formula)
+        if sat is not Proof.YES:
+            return sat
+        if not self._contains_unknown(formula):
+            return Proof.YES
+        # Satisfiable with the unknown atoms free, but only provable true if no
+        # resolution falsifies it: ask whether its negation is unsatisfiable.
+        # YES there → tautology → YES here; anything else → UNKNOWN.
+        negated_unsat = self._solve_propositional(self.not_(formula), want_sat=False)
+        return Proof.YES if negated_unsat is Proof.YES else Proof.UNKNOWN
 
     def satisfiable(self, guard: GuardID) -> Proof:
         if guard is _FALSE or guard == _FALSE:

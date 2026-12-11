@@ -245,6 +245,59 @@ def _lower_literal_node(
         return CppLiteral(value=_format_real_value(raw_value, width), lit_type="REAL")
 
     if kw is not None:
+        if (
+            kw >= 16
+            and isinstance(raw_value, int)
+            and not isinstance(raw_value, bool)
+            and not -(1 << 63) <= raw_value < (1 << 63)
+        ):
+            # A 128-bit INTEGER literal beyond the signed 64-bit range has no
+            # C++ integer-literal spelling of its own: a bare decimal is rejected
+            # ("integer constant is too large for its type"), fatal under
+            # ``-Werror``, and C++ has no ``__int128`` literal.  Rebuild the
+            # value from two 64-bit words, ``high * 2**64 + low``, with ``high``
+            # the signed arithmetic-shift word (always in ``long long`` range)
+            # and ``low`` the unsigned 64-bit word.  ``2**64`` is not itself a
+            # ``long long`` literal, so it is formed as ``f2c_i16(1) << 64``
+            # (a positive shift, no UB); multiplication carries the sign, so no
+            # negative value is shifted.  ``long long``'s minimum magnitude has
+            # no positive literal either, so it is spelled as ``-MAX - 1``.
+            low = raw_value & ((1 << 64) - 1)
+            high = raw_value >> 64
+            if high == -(1 << 63):
+                high_text = "(-9223372036854775807LL - 1LL)"
+            else:
+                high_text = f"{high}LL"
+            int16 = default_int_type_name(kw)
+            return CppParenExpr(
+                inner=CppBinaryOp(
+                    op=" + ",
+                    left=CppBinaryOp(
+                        op=" * ",
+                        left=CppLiteral(
+                            value=f"{int16}({high_text})",
+                            lit_type="INTEGER",
+                            explicit_type=True,
+                        ),
+                        right=CppParenExpr(
+                            inner=CppBinaryOp(
+                                op=" << ",
+                                left=CppLiteral(
+                                    value=f"{int16}(1)",
+                                    lit_type="INTEGER",
+                                    explicit_type=True,
+                                ),
+                                right=CppLiteral(value="64", lit_type="INTEGER"),
+                            )
+                        ),
+                    ),
+                    right=CppLiteral(
+                        value=f"{int16}({low}ULL)",
+                        lit_type="INTEGER",
+                        explicit_type=True,
+                    ),
+                ),
+            )
         return CppLiteral(
             value=f"{default_int_type_name(kw)}({raw_value})",
             lit_type="INTEGER",

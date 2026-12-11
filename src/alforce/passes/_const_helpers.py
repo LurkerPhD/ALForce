@@ -56,7 +56,7 @@ from alforce.kind_defaults import (
 from alforce.type_mapping import character_literal_payload
 
 ALLOWED_KINDS: dict[IntrinsicCategory, frozenset[int]] = {
-    IntrinsicCategory.INTEGER: frozenset({1, 2, 4, 8}),
+    IntrinsicCategory.INTEGER: frozenset({1, 2, 4, 8, 16}),
     IntrinsicCategory.REAL: frozenset({4, 8, 16}),
     IntrinsicCategory.LOGICAL: frozenset({1, 2, 4, 8}),
     IntrinsicCategory.COMPLEX: frozenset({4, 8, 16}),

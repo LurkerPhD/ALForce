@@ -304,7 +304,18 @@ def lower_bound_expr(
                         if isinstance(cval, bool):
                             return CppLiteral(value="true" if cval else "false", lit_type="LOGICAL")
                         if isinstance(cval, int):
-                            return CppLiteral(value=str(cval), lit_type="INTEGER")
+                            # Route through the scalar-literal authority so an
+                            # explicitly kind-ed INTEGER keeps its C++ spelling:
+                            # a kind-16 value beyond 2**63 has no bare decimal
+                            # literal and must be assembled (see ``_lower_literal_node``).
+                            return lower_scalar_const_value(
+                                cval,
+                                expr_type_in_domain(program, node_id, guard_ctx, _arena_id)
+                                if guard_ctx is not None
+                                else expr_type_in_domain(program, node_id),
+                                real_width,
+                                int_width=int_width,
+                            )
                         if isinstance(cval, Decimal):
                             return lower_scalar_const_value(
                                 cval,

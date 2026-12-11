@@ -915,6 +915,22 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
         if not isinstance(eid, EntityID):
             return
         arms = arms_by_entity[eid]
+        # A build-supplied macro literal is representable when exactly one arm
+        # is the externally-supplied side and at least one sibling arm was
+        # spelled by the source and therefore folds.  That covers both the
+        # two-way ``#if !defined M / #define M v / #endif`` choice and the
+        # three-way ppf.h idiom (inner ``#if defined C / #define M 1 / #else /
+        # #define M 0 / #endif`` under an outer ``#if !defined M``); lowering
+        # emits the latter through the source ``#if``/``#else`` group its
+        # guard already belongs to.  An initializer whose every arm spells a
+        # macro (a compound expression over two macros) has no source side to
+        # fold, so it stays unsupported exactly as before the macro-arm
+        # exemption existed.
+        macro_arms = [a for a in arms if a.macro_arm_name]
+        macro_initializer_supported = (
+            sum(1 for a in macro_arms if a.macro_arm_external) == 1
+            and sum(1 for a in macro_arms if not a.macro_arm_external) >= 1
+        )
         shape_gv = _solve_entity_shape(eid, arms[0].var_name, arms)
         evaluator.entity_shapes[eid] = shape_gv
 
@@ -928,7 +944,7 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
             covered_arm = arena.or_(*(g for g, _v, _p in folded)) if folded else arena.false()
             eff_covered_arm = arena.or_(covered_arm, _scope_invalid_guard(arm.scope_id))
             if arena.implies(arm.guard, eff_covered_arm) is not Proof.YES:
-                if not arm.macro_arm_external:
+                if not (arm.macro_arm_external and macro_initializer_supported):
                     _emit_unsup(
                         key,
                         "R2",

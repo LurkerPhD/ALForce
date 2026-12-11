@@ -14,6 +14,7 @@ from alforce.abi.names import (
     char_value_fn_name,
     default_int_type_name,
 )
+from alforce.cpp_ir.cpp_types import CppNamedType
 from alforce.cpp_ir.expressions import (
     CppBinaryOp,
     CppExpression,
@@ -436,7 +437,6 @@ def lower_bound_expr(
             raise ValueError(f"identifier reference has no active target under {effective_guard}: {node_id}")
         if len(active_exprs) == 1 or len({e.render() for _g, e in active_exprs}) == 1:
             return active_exprs[0][1]
-        from alforce.cpp_ir.cpp_types import CppNamedType
         from alforce.cpp_ir.expressions import CppIifeExpr
         from alforce.cpp_ir.nodes import CppReturn
         from alforce.lowering.bound_guards import guarded_statements

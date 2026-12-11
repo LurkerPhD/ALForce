@@ -180,17 +180,27 @@ def _register_macro_parameter_group(
     arm_external: list[bool],
     macro_name: str,
 ) -> None:
-    """Register a single-macro initializer choice as a conditional group.
+    """Register a two-way macro-expansion initializer choice as a conditional group.
 
-    The generated C++ tests the macro with ``#ifdef``: the build defines it ->
-    the externally-supplied arm; otherwise the source ``#define`` side.  The
-    same ``conditional_groups`` record the ``#if/#else`` machinery already
-    emits lets a guarded declaration be split by that preprocessor state
-    without a second mechanism.
+    The generated C++ tests the macro by whether the build supplied it
+    (``#ifdef NAME``), so the synthesized group can represent exactly two
+    arms: one externally-supplied side and one source side.  Any other shape
+    (a three-way choice such as ``#if !defined M`` wrapping an inner
+    ``#if defined C / #define M 1 / #else / #define M 0 / #endif`` -- the
+    ppf.h idiom) has more than one source side, which one ``#else`` arm cannot
+    stand for: emitting it would produce an invalid ``#else`` after ``#else``.
+    Such a choice is left to ``bound_guards``, which emits the source
+    ``#if``/``#elif``/``#else`` group the initializer's guard already belongs
+    to.
     """
-    if not macro_name or not arm_ids:
+    if not macro_name or len(arm_ids) != 2:
         return
-    order = sorted(range(len(arm_ids)), key=lambda i: (not arm_external[i],))
+    if sum(1 for external in arm_external if external) != 1:
+        return
+    # The ``#ifdef`` arm must be registered first: the group's arm list is
+    # emitted in registration order, and an ``#else`` preceding its ``#if``
+    # is not valid C++.  The externally-supplied side is the ``#ifdef`` arm.
+    order = sorted(range(len(arm_ids)), key=lambda i: not arm_external[i])
     for i in order:
         directive = f"#ifdef {macro_name}" if arm_external[i] else "#else"
         builder.register_macro_conditional_group(

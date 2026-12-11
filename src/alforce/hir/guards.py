@@ -82,6 +82,10 @@ def guard_domain_from_data(data: Mapping[str, object]) -> GuardDomainSnapshot:
 
 _TRUE = GuardID(("bool", 1))
 _FALSE = GuardID(("bool", 0))
+#: Expression tags whose guard is a single opaque literal: ``and_``/``or_``
+#: flattening and the post-flatten complement scan already treat them
+#: correctly, so the pre-flatten complement scan skips them.
+_ATOMIC_TAGS = frozenset({("atom",), ("bool",), ("unknown",)})
 
 
 def _nested_guard(value: GuardExpressionPart) -> GuardID:
@@ -334,12 +338,34 @@ class GuardArena:
             group_key, tuple(arms), conditions[-1] is None)
         return tuple(arms)
 
+    def _contains_complement_pair(self, guards: tuple[GuardID, ...]) -> bool:
+        """Whether *guards* holds a guard together with its exact complement.
+
+        The pairing is checked on the operands as given, BEFORE ``and_``/``or_``
+        flatten a compound guard into its parts.  After flattening, ``not_(X)``
+        stays one opaque operand while X's parts are separate operands, so an
+        exact complement can no longer be recognised by key — and the
+        propositional solver cannot see the contradiction either when X
+        carries an ``unknown`` atom (``_solve_formula`` reports UNKNOWN for any
+        formula that does).  An arm whose macro value the build supplies is
+        exactly that shape.  At least one side of a complement pair is always
+        non-atomic (its tag is ``not``), so the scan only needs the non-atomic
+        operands and an all-atom call pays no set allocation.
+        """
+        non_atomic = [g for g in guards if g.expression_key[:1] not in _ATOMIC_TAGS]
+        if not non_atomic:
+            return False
+        present = set(guards)
+        return any(self.not_(g) in present for g in non_atomic)
+
     def and_(self, *guards: GuardID) -> GuardID:
         n = len(guards)
         if n == 0:
             return _TRUE
         if n == 1:
             return guards[0]
+        if self._contains_complement_pair(guards):
+            return _FALSE
         if n == 2:
             a, b = guards
             if a is _FALSE or b is _FALSE:
@@ -432,6 +458,9 @@ class GuardArena:
             return _FALSE
         if n == 1:
             return guards[0]
+        # Dual of the pre-flatten complement test in ``and_``.
+        if self._contains_complement_pair(guards):
+            return _TRUE
         if n == 2:
             a, b = guards
             if a is _TRUE or b is _TRUE:

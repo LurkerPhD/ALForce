@@ -733,6 +733,9 @@ if TYPE_CHECKING:
             scope_id: ScopeID,
             active_guard: GuardID,
         ) -> ScalarConstValue | None: ...
+        def resolve_intrinsic_call_name(
+            self, node: SourceNode, scope_id: ScopeID, active_guard: GuardID
+        ) -> str: ...
         def _eval_intrinsic_call(
             self,
             node: SourceNode,

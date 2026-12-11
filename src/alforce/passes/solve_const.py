@@ -34,10 +34,12 @@ from alforce.hir.semantic_values import (
     ScopeID,
 )
 from alforce.lexer.lexer import is_defined_operator
+from alforce.intrinsics import CONSTANT_ELEMENTAL_INTRINSICS
 from alforce.hir.source_model import (
     SourceChild,
     SourceLiteralKindForm,
     SourceLiteralKindSyntax,
+    SourceNode,
 )
 from alforce.passes.solve_array_const import (
     MAX_CONST_ARRAY_ELEMENTS,
@@ -641,12 +643,72 @@ class GuardConstEvaluator(
                 and self.builder.visible_generics_in_scope(scope_id, low_fn)
             ):
                 return []
-            return self._eval_intrinsic_call(
+            folded = self._eval_intrinsic_call(
                 node, scope_id, active_guard, local_env=local_env, local_types=local_types,
+            )
+            if not defer:
+                return folded
+            return self._retain_build_dependent_call(
+                node, folded, scope_id, active_guard,
+                local_env=local_env, local_types=local_types,
+                allow_macro_operand=allow_macro_operand,
             )
         if tag in ("MemberAccess", "MemberArrayRef"):
             return self._eval_member_const_under_guard(
                 node, tag, scope_id, active_guard, local_env=local_env
             )
         return []
+
+    def _retain_build_dependent_call(
+        self,
+        node: SourceNode,
+        folded: Sequence[tuple[GuardID, ParameterValue, tuple[OriginID, ...]]],
+        scope_id: ScopeID,
+        active_guard: GuardID,
+        *,
+        local_env: Mapping[str, ScalarConstValue] | None,
+        local_types: Mapping[str, IntrinsicTypeExpr] | None,
+        allow_macro_operand: bool,
+    ) -> Sequence[tuple[GuardID, ParameterValue, tuple[OriginID, ...]]]:
+        """Re-attach the build-supplied arm of a deferred elemental constant.
+
+        ``_eval_intrinsic_call`` folds only the cases whose values are known to
+        the transpiler: an operand carrying a :class:`BuildConstantExpression`
+        (a build-supplied macro) yields no case for that guard, so a fold over
+        it silently covers less than the initializer's own guard.  When the
+        intrinsic is elemental over constant expressions (F2018 10.1.12), the
+        whole call is itself a constant expression for the build-supplied arm
+        too; represent that arm as the call's own build constant, guarded by
+        the union of the operands' build-supplied regions — the same rule the
+        BinaryOp/UnaryOp branches apply to one node.  Lowering then emits the
+        call verbatim inside that guard, so the build's macro reaches the C++
+        preprocessor exactly as it reached the Fortran build.
+        """
+        fn_name = self.resolve_intrinsic_call_name(node, scope_id, active_guard)
+        if fn_name not in CONSTANT_ELEMENTAL_INTRINSICS:
+            return folded
+        actuals = extract_call_actuals(node)
+        if not actuals:
+            return folded
+        build_guards: list[GuardID] = []
+        for _kw, aid in actuals:
+            cases = self._eval_constant(
+                aid, scope_id, active_guard, local_env=local_env, local_types=local_types,
+                defer=True, allow_macro_operand=allow_macro_operand,
+            )
+            if not cases:
+                return folded
+            for cg, cval, _cp in cases:
+                if isinstance(cval, ConstArrayValue):
+                    # A whole-array operand makes the call a reduction, whose
+                    # value the BuildConstantExpression path does not model.
+                    return folded
+                if isinstance(cval, BuildConstantExpression):
+                    build_guards.append(cg)
+        if not build_guards:
+            return folded
+        gap = self.arena.and_(active_guard, self.arena.or_(*build_guards))
+        if self.arena.satisfiable(gap) is Proof.NO:
+            return folded
+        return [*folded, (gap, BuildConstantExpression(node.node_id), (node.origin,))]
 

@@ -111,6 +111,7 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
     _narrow_conflict_to_valid_domain = state.narrow_conflict_to_valid_domain
     _emit_unsup = state.emit_unsup
     _emit_conf = state.emit_conf
+    _accept_invalid_guard = state.accept_invalid_guard
     input_missing_by_scope = state.input_missing_by_scope
     for _im_rec in builder.invalid_subdomains():
         if _im_rec.status is ConfigDomainStatus.INPUT_MISSING:
@@ -1308,10 +1309,21 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
             bad_k = False
             for kg, kv, kprov in kvals:
                 if not isinstance(kv, int) or isinstance(kv, bool) or kv not in ALLOWED_KINDS[cat]:
+                    reason = f"unsupported kind selector value {kv!r} for {cat.name}"
+                    if _accept_invalid_guard(
+                        arm.scope_id, arm.entity_id.declaration_node, kg, reason
+                    ):
+                        # Illegal only in this build configuration; the valid
+                        # sibling arms still define the entity there.  The
+                        # record is anchored on the entity's declaration node
+                        # so layout and seal can excuse this arm for *this*
+                        # entity, not merely for the selector expression.
+                        bad_k = True
+                        continue
                     _emit_unsup(
                         CellKey(arm.kind_selector_node, "R2", "kind"),
                         "R2",
-                        f"unsupported kind selector value {kv!r} for {cat.name}",
+                        reason,
                         arm.kind_selector_node,
                     )
                     bad_k = True
@@ -1334,10 +1346,15 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                 return []
             for kg, kv, kprov in nk_cases:
                 if kv not in ALLOWED_KINDS[cat]:
+                    reason = f"unsupported kind value {kv!r} for {cat.name}"
+                    if _accept_invalid_guard(
+                        arm.scope_id, arm.entity_id.declaration_node, kg, reason
+                    ):
+                        continue
                     _emit_unsup(
                         CellKey(arm.decl_node_id, "R2", "kind"),
                         "R2",
-                        f"unsupported kind value {kv!r} for {cat.name}",
+                        reason,
                         arm.decl_node_id,
                     )
                     continue

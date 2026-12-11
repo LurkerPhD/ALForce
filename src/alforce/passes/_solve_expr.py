@@ -520,6 +520,7 @@ def solve_expr_fact(state: SemanticSolveState,
     resolved_refs = state.resolved_refs
     _emit_unsup = state.emit_unsup
     _emit_conf = state.emit_conf
+    _accept_invalid_guard = state.accept_invalid_guard
     _guard_in_input_missing_subdomain = state.guard_in_input_missing_subdomain
     def _solve_call_expr(*args: Any, **kwargs: Any) -> Any:
         return _sce_fn(state, *args, **kwargs)
@@ -598,13 +599,44 @@ def solve_expr_fact(state: SemanticSolveState,
                     )
                     dc.error("E_UNBOUND", msg)
                     return None
-                nk_cases_for_lit = list(nk_cases)
-                kw = nk_cases[0][1]
+                # The named kind is itself a guarded value: a build-supplied
+                # macro can resolve it to a kind this processor cannot
+                # represent in exactly one arm.  That arm is one configuration
+                # in which the literal is illegal, not a defect of the
+                # expression in every configuration, so it becomes an invalid
+                # subdomain on its own guard and the representable cases carry
+                # the literal's type.  Only when no representable case is left
+                # is the literal genuinely unsupported.
+                representable: list[tuple[GuardID, int, tuple[OriginID, ...]]] = []
+                for kg, kv, kp in nk_cases:
+                    if kv in ALLOWED_KINDS[cat]:
+                        representable.append((kg, kv, kp))
+                        continue
+                    reason = f"unsupported kind {kv} for {cat.name} literal"
+                    if not _accept_invalid_guard(scope_id, node_id, kg, reason):
+                        _emit_unsup(
+                            CellKey(node_id, "R2", "literal_kind"),
+                            "R2",
+                            reason,
+                            node_id,
+                        )
+                        return None
+                if not representable:
+                    return None
+                nk_cases_for_lit = representable
+                kw = representable[0][1]
             if kw is not None and kw not in ALLOWED_KINDS[cat]:
+                reason = f"unsupported kind {kw} for {cat.name} literal"
+                if _accept_invalid_guard(scope_id, node_id, guard, reason):
+                    # The literal's kind is illegal only in this configuration
+                    # arm; the enclosing declaration/statement is narrowed out
+                    # of that arm by lowering, so leave the expression untyped
+                    # here instead of failing every other configuration too.
+                    return None
                 _emit_unsup(
                     CellKey(node_id, "R2", "literal_kind"),
                     "R2",
-                    f"unsupported kind {kw} for {cat.name} literal",
+                    reason,
                     node_id,
                 )
                 return None

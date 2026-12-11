@@ -186,6 +186,48 @@ class SemanticSolveState:
         if cell.error is not None:
             self.dc.error("E_UNSUP", str(cell.error))
 
+    def accept_invalid_guard(
+        self,
+        scope_id: ScopeID,
+        node_id: NodeID,
+        guard: GuardID,
+        reason: str,
+        *,
+        candidate_entities: tuple[EntityID, ...] = (),
+    ) -> bool:
+        """Record *guard* as an invalid configuration subdomain if a sibling exists.
+
+        A guarded construct can be illegal in one build configuration and valid
+        in another -- the classic case is a kind selector that resolves through
+        a build-supplied macro to a value this processor cannot represent, in
+        the arm where only that macro's value activates it.  F2018 conditional
+        compilation (and the branch-aware HIR design) keeps every configuration
+        arm; the invalid arm is a real, separate configuration, so it becomes an
+        ``invalid subdomain`` on the branch rather than a fatal error for the
+        whole unit.  The enclosing ``GuardedValue.missing`` then exposes exactly
+        this guard, which validation excuses and lowering narrows out of the
+        code it emits for the valid configurations.
+
+        Returns ``True`` when the guard was recorded.  A guard with no
+        satisfiable complement is the whole configuration domain: there is no
+        valid sibling to fall back to, so the caller must keep its fatal
+        diagnostic and this returns ``False``.
+        """
+        arena = self.arena
+        if arena.satisfiable(arena.not_(guard)) is Proof.NO:
+            return False
+        self.builder.add_invalid_subdomain(
+            InvalidSubdomainRecord(
+                guard=guard,
+                node_id=node_id,
+                scope_id=scope_id,
+                status=ConfigDomainStatus.SOURCE_INVALID,
+                reason=reason,
+                candidate_entities=candidate_entities,
+            )
+        )
+        return True
+
     def emit_conf(
         self,
         key: CellKey,

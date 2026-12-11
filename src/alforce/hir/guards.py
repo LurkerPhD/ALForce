@@ -266,7 +266,19 @@ class GuardArena:
     def unknown(self, source_key: tuple[str | int, ...],
                 epoch_key: tuple[str | int, ...],
                 tokens: tuple[str, ...]) -> GuardID:
-        key = _digest(("unknown", source_key, epoch_key, tokens))
+        """Return the opaque proposition spelled by *tokens* in *epoch_key*.
+
+        A condition's truth is a function of the macro environment it is
+        evaluated in, not of the line that spells it.  Two ``#if`` directives
+        with the same residual tokens in the same environment denote the SAME
+        proposition, so an import guarded by one and a declaration guarded by
+        the other must share one unknown variable; keying by ``source_key``
+        instead makes them independent and every cross-site coverage proof
+        collapses to PROOF_UNKNOWN.  ``source_key`` is therefore not part of
+        the identity — consumers pass the directive site only as provenance.
+        """
+        del source_key
+        key = _digest(("unknown", epoch_key, tokens))
         self._unknowns.add(key)
         return GuardID(("unknown", key))
 

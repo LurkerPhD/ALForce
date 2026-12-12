@@ -1012,6 +1012,17 @@ def _lower_func_call_expr(
                     args=lowered_args,
                     is_intrinsic=True,
                 )
+    elif fn_name == "LOGICAL":
+        # The value is L's truth value at the result kind (F2018 16.9.121).
+        # Constructing the target from ``bool(L)`` gives that kind's
+        # canonical .TRUE. pattern; copying L's bits would carry the
+        # source kind's pattern into a type that may not share it.
+        lw = res_kw if res_kw is not None else int_width
+        res_fn = CppFunctionCall(
+            name=runtime_name(fn_name, lw, real_width),
+            args=[CppFunctionCall(name="bool", args=lowered_args[:1], is_intrinsic=True)],
+            is_intrinsic=True,
+        )
     elif fn_name in ("LEN", "LEN_TRIM", "ICHAR", "IACHAR", "FLOOR", "CEILING", "NINT"):
         iw = res_kw if res_kw is not None else int_width
         res_fn = CppFunctionCall(

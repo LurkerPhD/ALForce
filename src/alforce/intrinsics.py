@@ -880,6 +880,12 @@ FORTRAN_INTRINSIC_TO_C = {
     "DMOD":   "std::fmod",
     # {w} = the file's INTEGER width, resolved by the consumer.
     "INT":    "static_cast<f2c_i{w}>",
+    # LOGICAL(L [, KIND]) — F2018 16.9.121: conversion between logical
+    # kinds; the result keeps L's truth value at the selected kind (default
+    # LOGICAL, i.e. the INTEGER width, with no selector).  It names the
+    # target LOGICAL type, which lowering constructs from L's truth value so
+    # the result carries the target kind's canonical .TRUE. pattern.
+    "LOGICAL": "f2c_l{w}",
     "IFIX":   "static_cast<f2c_i{w}>",
     "IDINT":  "static_cast<f2c_i{w}>",
     # The WIDTH-SPECIFIC conversion spellings gfortran accepts as extensions
@@ -2266,6 +2272,7 @@ INTRINSIC_FUNCTION_NAMES: frozenset[str] = frozenset({
     "LEN", "LEN_TRIM", "TRIM", "REPEAT", "CHAR", "ACHAR", "ICHAR", "IACHAR",
     "INDEX", "SCAN", "VERIFY", "ADJUSTL", "ADJUSTR",
     "INT", "REAL", "DBLE", "SNGL", "FLOAT", "IFIX", "IDINT", "CMPLX", "DCMPLX",
+    "LOGICAL",
     "AIMAG", "DIMAG", "CONJG", "DCONJG",
     "ABS", "IABS", "DABS", "CABS", "CDABS", "MOD", "MODULO",
     "MIN", "MAX", "MIN0", "MAX0", "AMIN1", "AMAX1", "DMIN1", "DMAX1",

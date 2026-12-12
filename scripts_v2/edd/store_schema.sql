@@ -86,3 +86,18 @@ CREATE INDEX IF NOT EXISTS idx_events_workflow
 
 CREATE INDEX IF NOT EXISTS idx_events_kind
     ON events (kind, id);
+
+CREATE TABLE IF NOT EXISTS bisect_state (
+    corpus               TEXT PRIMARY KEY,
+    clean_json           TEXT NOT NULL DEFAULT '[]',
+    suspect_json         TEXT NOT NULL DEFAULT '[]',
+    bad_json             TEXT NOT NULL DEFAULT '[]',
+    pending_json         TEXT NOT NULL DEFAULT '[]',
+    batch_queue_json     TEXT NOT NULL DEFAULT '[]',
+    layer_queue_json     TEXT NOT NULL DEFAULT '[]',
+    timeout_retried_json TEXT NOT NULL DEFAULT '[]',
+    cur_converted_json   TEXT,
+    bisect_log_seq       INTEGER NOT NULL DEFAULT 0,
+    all_cpp_probe_passed INTEGER NOT NULL DEFAULT 0,
+    updated              TEXT NOT NULL DEFAULT ''
+);

@@ -698,6 +698,164 @@ class _EventsRepo:
         return out
 
 
+class _BisectRepo:
+    """Persistent bisect DFS state repository (replaces ``bisect_ckpt.json``)."""
+
+    def __init__(self, store: 'Store'):
+        self._s = store
+
+    def load(self, corpus: str) -> dict[str, Any] | None:
+        """Load persisted bisect state for *corpus*, or ``None`` if absent."""
+        row = self._s.conn.execute(
+            'SELECT corpus, clean_json, suspect_json, bad_json, pending_json, '
+            'batch_queue_json, layer_queue_json, timeout_retried_json, '
+            'cur_converted_json, bisect_log_seq, all_cpp_probe_passed, updated '
+            'FROM bisect_state WHERE corpus = ?',
+            (corpus,),
+        ).fetchone()
+        if row is None:
+            return None
+
+        raw_bq = json.loads(row['batch_queue_json']) if row['batch_queue_json'] else []
+        batch_queue: list[tuple[list[str], int, int | None]] = [
+            (
+                list(item[0]),
+                int(item[1]),
+                (None if item[2] is None else int(item[2])),
+            )
+            for item in raw_bq
+        ]
+
+        raw_lq = json.loads(row['layer_queue_json']) if row['layer_queue_json'] else []
+        layer_queue: list[tuple[int, list[str]]] = [
+            (int(item[0]), list(item[1]))
+            for item in raw_lq
+        ]
+
+        raw_tr = (
+            json.loads(row['timeout_retried_json'])
+            if row['timeout_retried_json']
+            else []
+        )
+        timeout_retried: set[tuple[tuple[str, ...], int]] = {
+            (tuple(str(s) for s in item[0]), int(item[1]))
+            for item in raw_tr
+        }
+
+        cur_conv_raw = row['cur_converted_json']
+        cur_converted: set[str] | None = (
+            None if cur_conv_raw is None else set(json.loads(cur_conv_raw))
+        )
+
+        return {
+            'corpus': row['corpus'],
+            'clean': set(json.loads(row['clean_json']) if row['clean_json'] else []),
+            'suspect': list(json.loads(row['suspect_json']) if row['suspect_json'] else []),
+            'bad': set(json.loads(row['bad_json']) if row['bad_json'] else []),
+            'pending': list(json.loads(row['pending_json']) if row['pending_json'] else []),
+            'batch_queue': batch_queue,
+            'layer_queue': layer_queue,
+            'timeout_retried': timeout_retried,
+            'cur_converted': cur_converted,
+            'bisect_log_seq': int(row['bisect_log_seq']),
+            'all_cpp_probe_passed': bool(row['all_cpp_probe_passed']),
+            'updated': str(row['updated'] or ''),
+        }
+
+    def save(
+        self,
+        corpus: str,
+        state_dict: dict[str, Any],
+        *,
+        ckpt_path: Path | str | None = None,
+        updated: str | None = None,
+    ) -> None:
+        """Persist bisect state atomically and optionally export read-only ``bisect_ckpt.json``."""
+        ts = log.now_str() if updated is None else updated
+        clean_list = sorted(state_dict.get('clean') or ())
+        suspect_list = list(state_dict.get('suspect') or ())
+        bad_list = sorted(state_dict.get('bad') or ())
+        pending_list = list(state_dict.get('pending') or ())
+
+        bq_serial = [
+            [list(b), int(lvl), (None if parent is None else int(parent))]
+            for b, lvl, parent in (state_dict.get('batch_queue') or ())
+        ]
+        lq_serial = [
+            [int(layer_idx), list(keys)]
+            for layer_idx, keys in (state_dict.get('layer_queue') or ())
+        ]
+        tr_serial = sorted(
+            [
+                [list(stems), int(lvl)]
+                for stems, lvl in (state_dict.get('timeout_retried') or ())
+            ],
+            key=lambda x: (x[1], x[0]),
+        )
+
+        cur_conv = state_dict.get('cur_converted', None)
+        cur_conv_json = (
+            None if cur_conv is None else json.dumps(sorted(cur_conv))
+        )
+        log_seq = int(state_dict.get('bisect_log_seq', 0))
+        all_cpp_passed = int(bool(state_dict.get('all_cpp_probe_passed', False)))
+
+        with self._s.tx():
+            self._s.conn.execute(
+                'INSERT INTO bisect_state('
+                'corpus, clean_json, suspect_json, bad_json, pending_json, '
+                'batch_queue_json, layer_queue_json, timeout_retried_json, '
+                'cur_converted_json, bisect_log_seq, all_cpp_probe_passed, updated'
+                ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+                'ON CONFLICT(corpus) DO UPDATE SET '
+                'clean_json = excluded.clean_json, '
+                'suspect_json = excluded.suspect_json, '
+                'bad_json = excluded.bad_json, '
+                'pending_json = excluded.pending_json, '
+                'batch_queue_json = excluded.batch_queue_json, '
+                'layer_queue_json = excluded.layer_queue_json, '
+                'timeout_retried_json = excluded.timeout_retried_json, '
+                'cur_converted_json = excluded.cur_converted_json, '
+                'bisect_log_seq = excluded.bisect_log_seq, '
+                'all_cpp_probe_passed = excluded.all_cpp_probe_passed, '
+                'updated = excluded.updated',
+                (
+                    corpus,
+                    json.dumps(clean_list),
+                    json.dumps(suspect_list),
+                    json.dumps(bad_list),
+                    json.dumps(pending_list),
+                    json.dumps(bq_serial),
+                    json.dumps(lq_serial),
+                    json.dumps(tr_serial),
+                    cur_conv_json,
+                    log_seq,
+                    all_cpp_passed,
+                    ts,
+                ),
+            )
+
+        if ckpt_path is not None:
+            ckpt_obj = {
+                'clean': clean_list,
+                'suspect': sorted(suspect_list),
+                'bad': bad_list,
+                'log_seq': log_seq,
+                'pending': sorted(pending_list),
+                'cur_converted': sorted(cur_conv) if cur_conv is not None else [],
+                'updated': ts,
+            }
+            atomic_write_text(Path(ckpt_path), json.dumps(ckpt_obj, indent=2))
+
+    def delete(self, corpus: str) -> bool:
+        """Delete persisted bisect state for *corpus*."""
+        with self._s.tx():
+            cur = self._s.conn.execute(
+                'DELETE FROM bisect_state WHERE corpus = ?', (corpus,),
+            )
+            return cur.rowcount > 0
+
+
 class Store:
     """SQLite domain store with WAL mode and explicit short transactions."""
 
@@ -714,6 +872,7 @@ class Store:
         self.todo = _TodoRepo(self)
         self.units = _UnitsRepo(self)
         self.events = _EventsRepo(self)
+        self.bisect = _BisectRepo(self)
 
     def _connect_and_init(self) -> sqlite3.Connection:
         conn = sqlite3.connect(
@@ -733,12 +892,16 @@ class Store:
             try:
                 conn.execute('PRAGMA journal_mode = WAL')
                 conn.execute('PRAGMA synchronous = NORMAL')
-                # Fast path: skip DDL when already initialized.
+                # Fast path: skip DDL when all expected tables already exist.
                 row = conn.execute(
                     "SELECT name FROM sqlite_master "
                     "WHERE type = 'table' AND name = 'meta'",
                 ).fetchone()
-                if row is None:
+                bisect_row = conn.execute(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'bisect_state'",
+                ).fetchone()
+                if row is None or bisect_row is None:
                     conn.execute('BEGIN IMMEDIATE')
                     try:
                         for stmt in _split_sql(schema_sql):

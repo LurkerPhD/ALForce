@@ -1,0 +1,1204 @@
+"""Fine-grained 10-unit Temporal activities for ``BisectWorkflow`` (Plan §2.2D).
+
+Splits build vs. bench-classify and splits inline ``_fix_bad_stem`` at the
+``FixWorkflow`` child boundary (solving C6), while persisting all bisect DFS
+state in ``Store.bisect`` (replacing ``bisect_ckpt.json`` as source of truth
+and exporting it read-only):
+
+1. ``u_bisect_ensure_origin`` (key ``bisect:origin:{corpus}:{origin_fingerprint}``)
+2. ``u_bisect_prepare``
+3. ``u_bisect_all_cpp_probe_build`` (key ``bisect:allcpp_build:{corpus}:{src_tree_hash}``)
+4. ``u_bisect_all_cpp_probe_bench`` (key ``bisect:allcpp_bench:{corpus}:{src_tree_hash}``)
+5. ``u_bisect_baseline`` (conditional, ``--resume`` only)
+6. ``u_bisect_batch_build`` (key ``bisect:batch_build:{corpus}:{batch_seq}:{src_tree_hash}``)
+7. ``u_bisect_batch_bench_classify``
+8. ``u_bisect_after_fix``
+9. ``u_bisect_report``
+10. ``u_bisect_final_probe``
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+from temporalio import activity
+
+from alcorpora.verify import counts as count
+from alcorpora.verify import log
+from alcorpora.verify import reference as bench
+from alcorpora.verify.log import Action
+
+from edd import build as build_mod
+from edd import config as edd_config
+from edd import decision
+from edd import reconcile as reconcile_mod
+from edd import state as st
+from edd import store as store_mod
+from edd.mod import ABORT, AGENT_FAILED, NEXT
+from edd.modules import bisect_mods, edd_mods
+
+from .bisect_types import (
+    ACT_BISECT_AFTER_FIX,
+    ACT_BISECT_ALL_CPP_PROBE_BENCH,
+    ACT_BISECT_ALL_CPP_PROBE_BUILD,
+    ACT_BISECT_BASELINE,
+    ACT_BISECT_BATCH_BENCH_CLASSIFY,
+    ACT_BISECT_BATCH_BUILD,
+    ACT_BISECT_ENSURE_ORIGIN,
+    ACT_BISECT_FINAL_PROBE,
+    ACT_BISECT_PREPARE,
+    ACT_BISECT_REPORT,
+    BisectAfterFixInput,
+    BisectAfterFixResult,
+    BisectAllCppProbeBenchInput,
+    BisectAllCppProbeBenchResult,
+    BisectAllCppProbeBuildInput,
+    BisectAllCppProbeBuildResult,
+    BisectBaselineInput,
+    BisectBaselineResult,
+    BisectBatchBenchClassifyInput,
+    BisectBatchBenchClassifyResult,
+    BisectBatchBuildInput,
+    BisectBatchBuildResult,
+    BisectEnsureOriginInput,
+    BisectEnsureOriginResult,
+    BisectFinalProbeInput,
+    BisectFinalProbeResult,
+    BisectPrepareInput,
+    BisectPrepareResult,
+    BisectReportInput,
+    BisectReportResult,
+)
+from .ctx_shim import CtxShim, WorkflowConfig
+from .unit import UnitHandle, run_unit, src_tree_hash
+
+_MAX_DETAIL_LEN = 2000
+
+
+# ── Helpers ──────────────────────────────────────────────────────────────
+
+def _resolve_repo_root(repo_root: str) -> Path:
+    return Path(repo_root).resolve() if repo_root else edd_config.PROJECT_ROOT
+
+
+def _resolve_corpus(corpus: str, config_path: str) -> str:
+    if corpus:
+        return corpus
+    if config_path:
+        p = Path(config_path)
+        try:
+            raw = json.loads(p.read_text(encoding='utf-8'))
+            tdir = raw.get('target_dir')
+            if tdir:
+                return store_mod.corpus_name_for_state_path(
+                    Path(tdir) / 'f2c_state.json'
+                )
+        except (OSError, json.JSONDecodeError, TypeError):
+            pass
+        return p.stem
+    return 'default'
+
+
+def _resolve_db_path(db_path: str, ctx: Any) -> Path:
+    if db_path:
+        return Path(db_path).resolve()
+    return store_mod.db_path_for_artifact(ctx.state_path)
+
+
+def _origin_fingerprint(config_path: str, mode: str) -> str:
+    """Deterministic fingerprint for the pure-Fortran origin (independent of ``src/``)."""
+    h = hashlib.sha256()
+    h.update(f'mode={mode}\0'.encode('utf-8'))
+    if config_path:
+        p = Path(config_path)
+        h.update(f'cfg={p.name}\0'.encode('utf-8'))
+        try:
+            h.update(p.read_bytes())
+        except OSError:
+            pass
+    return h.hexdigest()[:16]
+
+
+def _hydrate_bisect_state(ctx: Any, state: dict[str, Any] | None) -> None:
+    """Attach persisted bisect DFS fields from ``Store.bisect`` onto *ctx*."""
+    if state is None:
+        ctx.clean = set()
+        ctx.suspect = []
+        ctx.bad = set()
+        ctx.pending = []
+        ctx.batch_queue = []
+        ctx.layer_queue = []
+        ctx.timeout_retried = set()
+        ctx.cur_converted = None
+        ctx.bisect_log_seq = 0
+        ctx.all_cpp_probe_passed = False
+        return
+    ctx.clean = set(state.get('clean') or ())
+    ctx.suspect = list(state.get('suspect') or ())
+    ctx.bad = set(state.get('bad') or ())
+    ctx.pending = list(state.get('pending') or ())
+    ctx.batch_queue = list(state.get('batch_queue') or ())
+    ctx.layer_queue = list(state.get('layer_queue') or ())
+    ctx.timeout_retried = set(state.get('timeout_retried') or ())
+    cur_conv = state.get('cur_converted', None)
+    ctx.cur_converted = None if cur_conv is None else set(cur_conv)
+    ctx.bisect_log_seq = int(state.get('bisect_log_seq', 0))
+    ctx.all_cpp_probe_passed = bool(state.get('all_cpp_probe_passed', False))
+
+
+def _extract_bisect_state(ctx: Any) -> dict[str, Any]:
+    """Snapshot bisect DFS fields from *ctx* for ``Store.bisect.save``."""
+    return {
+        'clean': set(getattr(ctx, 'clean', set()) or ()),
+        'suspect': list(getattr(ctx, 'suspect', []) or ()),
+        'bad': set(getattr(ctx, 'bad', set()) or ()),
+        'pending': list(getattr(ctx, 'pending', []) or ()),
+        'batch_queue': list(getattr(ctx, 'batch_queue', []) or ()),
+        'layer_queue': list(getattr(ctx, 'layer_queue', []) or ()),
+        'timeout_retried': set(getattr(ctx, 'timeout_retried', set()) or ()),
+        'cur_converted': getattr(ctx, 'cur_converted', None),
+        'bisect_log_seq': int(getattr(ctx, 'bisect_log_seq', 0)),
+        'all_cpp_probe_passed': bool(getattr(ctx, 'all_cpp_probe_passed', False)),
+    }
+
+
+def _persist_bisect_state(store: store_mod.Store, corpus: str, ctx: Any) -> None:
+    ckpt_path = ctx.target_dir / bisect_mods.CKPT_NAME
+    store.bisect.save(corpus, _extract_bisect_state(ctx), ckpt_path=ckpt_path)
+
+
+def _ensure_deps_and_line_counts(ctx: Any) -> None:
+    """Reconstruct ``ctx.deps`` and ``ctx.stem_line_counts`` from ``parse.json`` (C7)."""
+    if getattr(ctx, 'deps', None) is not None and getattr(ctx, 'stem_line_counts', None):
+        return
+    try:
+        all_sources, stem_to_subdir = edd_mods.build_dependency_index(ctx)
+        ctx.stem_line_counts = bisect_mods._build_line_counts(
+            all_sources, stem_to_subdir
+        )
+    except Exception:
+        # Fallback if parse.json is absent in synthetic fixtures.
+        pass
+
+
+def _build_ctx(
+    *,
+    config_path: str,
+    repo_root: str,
+    db_path: str,
+    corpus: str,
+    mode: str = 'release',
+    strategy: str = 'overwrite',
+    jobs: int = 16,
+    agent: str = '',
+    fix: bool = False,
+    resume: bool = False,
+    all_cpp: bool = False,
+    target: list[str] | None = None,
+    batch_size: int = 3,
+    dry_run: bool = False,
+    resolve_plan: bool = True,
+    load_deps: bool = False,
+    load_bisect_state: bool = True,
+) -> tuple[Any, str, Path]:
+    """Reconstruct an ``EddContext`` via ``CtxShim`` and hydrate ``bisect_state``."""
+    resolved_corpus = _resolve_corpus(corpus, config_path)
+    wf_cfg = WorkflowConfig(
+        config_path=config_path,
+        repo_root=repo_root,
+        db_path=db_path,
+        corpus=resolved_corpus,
+        mode=mode,
+        strategy=strategy,
+        agent=agent,
+        dry_run=dry_run,
+        fix=fix,
+        jobs=jobs,
+        extra_args={
+            'resume': resume,
+            'all_cpp': all_cpp,
+            'target': list(target) if target is not None else ['PASS'],
+            'batches': int(batch_size),
+        },
+    )
+    ctx = CtxShim.from_config(
+        wf_cfg,
+        resolve_plan=resolve_plan,
+        load_deps=False,
+    )
+    ctx.bisect_log_dir = ctx.target_dir / bisect_mods.LOG_DIR
+    db_p = _resolve_db_path(db_path, ctx)
+
+    if load_deps:
+        _ensure_deps_and_line_counts(ctx)
+
+    if load_bisect_state:
+        with store_mod.Store(db_p) as s:
+            _hydrate_bisect_state(ctx, s.bisect.load(resolved_corpus))
+
+    return ctx, resolved_corpus, db_p
+
+
+def _build_mixed_only(
+    ctx: Any,
+    *,
+    clean: bool = False,
+    prev_converted: set[str] | None = None,
+    incremental_override: bool | None = None,
+) -> tuple[bool, str]:
+    """Compile the mixed Fortran/C++ tree without running benchmarks."""
+    reconcile_mod.ensure_current(ctx)
+    builder = ctx.builder
+    state = {'stem_status': ctx.stem_status}
+    build_mod._purge_stale_module_files(ctx)
+    incremental = (not clean) and (
+        incremental_override if incremental_override is not None else ctx.incr
+    )
+    ok, build_output = builder._build_mixed(
+        ctx.build_curr,
+        state,
+        ctx.args.jobs,
+        ctx.fflags,
+        ctx.cxxflags,
+        clean=clean,
+        incremental=incremental,
+        cpp_candidates_dir=ctx.cpp_candidates,
+        prev_converted=prev_converted,
+    )
+    if ok:
+        log.action(f'build OK — {ctx.build_curr.name}', action=Action.OK)
+        exe_path = ctx.build_curr / 'bin' / builder.BINARY_NAME
+        log.action(
+            f'build hash: {build_mod._binary_hash(exe_path)}',
+            action=Action.INFO,
+        )
+    return bool(ok), str(build_output or '')
+
+
+def _run_bench_only(
+    ctx: Any,
+    *,
+    keep_going: bool = False,
+) -> tuple[str, str, float]:
+    """Run the benchmark suite on the already-built ``ctx.build_curr``."""
+    bench_start = time.monotonic()
+    bench_output, bench_ok = bench.run_benchmark_suite(
+        None,
+        cfg=ctx.cfg,
+        origin_dir=ctx.origin_dir,
+        keep_going=keep_going,
+        build_dir=ctx.build_curr,
+    )
+    bench_elapsed = time.monotonic() - bench_start
+    fail_details = bench.extract_fail_details(bench_output, bench_ok)
+    bench_cpu = bench.parse_total_cpu(bench_output, ctx.cfg)
+    time_s = bench_cpu if bench_cpu is not None else bench_elapsed
+    suffix = ' (cpu)' if bench_cpu is not None else ' (wall)'
+    if bench_ok and not fail_details:
+        log.action(f'benchmark OK — {time_s:.3f}s{suffix}', action=Action.OK)
+    else:
+        log.action(
+            f'benchmark FAIL — {time_s:.3f}s{suffix} '
+            f'({fail_details or "DIFF (unknown)"})',
+            action=Action.FAIL,
+        )
+    return str(bench_output or ''), str(fail_details or ''), float(bench_elapsed)
+
+
+# ── Unit 1: u_bisect_ensure_origin ───────────────────────────────────────
+
+@activity.defn(name=ACT_BISECT_ENSURE_ORIGIN)
+def u_bisect_ensure_origin(
+    inp: BisectEnsureOriginInput,
+) -> BisectEnsureOriginResult:
+    """Pure-Fortran reference build (keyed by ``origin_fingerprint``, not ``src/``)."""
+    ctx, corpus, db_p = _build_ctx(
+        config_path=inp.config_path,
+        repo_root=inp.repo_root,
+        db_path=inp.db_path,
+        corpus=inp.corpus,
+        mode=inp.mode,
+        jobs=inp.jobs,
+        dry_run=inp.dry_run,
+        resolve_plan=False,
+        load_deps=False,
+        load_bisect_state=False,
+    )
+    origin_fp = _origin_fingerprint(inp.config_path, inp.mode)
+    unit_key = f'bisect:origin:{corpus}:{origin_fp}'
+
+    def _body(handle: UnitHandle) -> dict[str, Any]:
+        handle.heartbeat({'phase': 'ensure_origin', 'corpus': corpus})
+        if inp.dry_run:
+            return {'ok': True, 'origin_fingerprint': origin_fp, 'reason': 'dry_run'}
+        sig = bisect_mods.bisect_ensure_origin(ctx)
+        ok = sig == NEXT
+        handle.store.corpus.set_origin(corpus, origin_fp, ok)
+        return {
+            'ok': ok,
+            'origin_fingerprint': origin_fp,
+            'reason': '' if ok else 'origin build/benchmark failed',
+        }
+
+    res = run_unit(
+        unit_key,
+        _body,
+        kind=ACT_BISECT_ENSURE_ORIGIN,
+        db_path=db_p,
+        repo_root=_resolve_repo_root(inp.repo_root),
+    )
+    data = res.data
+    return BisectEnsureOriginResult(
+        ok=bool(data.get('ok', False)),
+        origin_fingerprint=str(data.get('origin_fingerprint', origin_fp)),
+        reason=str(data.get('reason', '')),
+        skipped=res.skipped,
+    )
+
+
+# ── Unit 2: u_bisect_prepare ─────────────────────────────────────────────
+
+@activity.defn(name=ACT_BISECT_PREPARE)
+def u_bisect_prepare(inp: BisectPrepareInput) -> BisectPrepareResult:
+    """Initialize or resume ``bisect_state`` in ``Store.bisect``."""
+    ctx, corpus, db_p = _build_ctx(
+        config_path=inp.config_path,
+        repo_root=inp.repo_root,
+        db_path=inp.db_path,
+        corpus=inp.corpus,
+        mode=inp.mode,
+        strategy=inp.strategy,
+        jobs=inp.jobs,
+        agent=inp.agent,
+        fix=inp.fix,
+        resume=inp.resume,
+        all_cpp=inp.all_cpp,
+        target=inp.target,
+        batch_size=inp.batch_size,
+        dry_run=inp.dry_run,
+        resolve_plan=True,
+        load_deps=False,
+        load_bisect_state=False,
+    )
+
+    with store_mod.Store(db_p) as s:
+        existing_bisect = s.bisect.load(corpus) if inp.resume else None
+
+        if inp.resume and existing_bisect is not None:
+            # Validate --target compatibility on resume (mirror bisect_prepare).
+            if inp.target and bisect_mods._normalize_states(inp.target) != {st.STATE_PASS}:
+                return BisectPrepareResult(
+                    ok=False,
+                    has_work=False,
+                    resume_mode=True,
+                    reason='--resume ignores non-default --target',
+                )
+            _hydrate_bisect_state(ctx, existing_bisect)
+            # Force clean first build on resume against potentially partial .o files,
+            # while preserving exact batch_queue / layer_queue so completed batches
+            # are never re-run.
+            ctx.cur_converted = None
+            _ensure_deps_and_line_counts(ctx)
+            if not ctx.batch_queue and not ctx.layer_queue and ctx.suspect:
+                ctx.layer_queue = bisect_mods._build_layer_queue(ctx)
+            _persist_bisect_state(s, corpus, ctx)
+            return BisectPrepareResult(
+                ok=True,
+                has_work=bisect_mods.bisect_has_batch(ctx),
+                resume_mode=True,
+                suspect_count=len(ctx.suspect),
+            )
+
+        # Fresh start (or legacy --resume from bisect_ckpt.json when DB has no row)
+        sig = bisect_mods.bisect_prepare(ctx)
+        if sig == AGENT_FAILED:
+            return BisectPrepareResult(
+                ok=False,
+                has_work=False,
+                resume_mode=False,
+                agent_failed=True,
+                reason='agent failed during bisect_prepare',
+            )
+        if sig == ABORT:
+            return BisectPrepareResult(
+                ok=False,
+                has_work=False,
+                resume_mode=bool(inp.resume),
+                reason='bisect_prepare aborted',
+            )
+
+        _persist_bisect_state(s, corpus, ctx)
+        resumed_from_ckpt = bool(inp.resume and len(ctx.clean) > 0)
+        return BisectPrepareResult(
+            ok=True,
+            has_work=bisect_mods.bisect_has_batch(ctx),
+            resume_mode=resumed_from_ckpt,
+            suspect_count=len(ctx.suspect),
+        )
+
+
+# ── Unit 3: u_bisect_all_cpp_probe_build ─────────────────────────────────
+
+@activity.defn(name=ACT_BISECT_ALL_CPP_PROBE_BUILD)
+def u_bisect_all_cpp_probe_build(
+    inp: BisectAllCppProbeBuildInput,
+) -> BisectAllCppProbeBuildResult:
+    """Build all-C++ probe binary (keyed by ``src_tree_hash``)."""
+    if not inp.all_cpp:
+        return BisectAllCppProbeBuildResult(applicable=False, build_ok=True)
+
+    ctx, corpus, db_p = _build_ctx(
+        config_path=inp.config_path,
+        repo_root=inp.repo_root,
+        db_path=inp.db_path,
+        corpus=inp.corpus,
+        mode=inp.mode,
+        strategy=inp.strategy,
+        jobs=inp.jobs,
+        all_cpp=True,
+        dry_run=inp.dry_run,
+        resolve_plan=True,
+        load_deps=True,
+        load_bisect_state=True,
+    )
+    root = _resolve_repo_root(inp.repo_root)
+    src_hash = src_tree_hash(root, 'src') or 'nosrc'
+    unit_key = f'bisect:allcpp_build:{corpus}:{src_hash}'
+
+    def _body(handle: UnitHandle) -> dict[str, Any]:
+        handle.heartbeat({'phase': 'all_cpp_probe_build', 'corpus': corpus})
+        saved_status = dict(ctx.stem_status)
+        for k in ctx.stem_status:
+            ctx.stem_status[k] = st.STATE_PASS
+        try:
+            ok, build_output = _build_mixed_only(
+                ctx,
+                clean=False,
+                prev_converted=None,
+                incremental_override=False,
+            )
+        finally:
+            ctx.stem_status = saved_status
+
+        ctx.cur_converted = set(saved_status)
+        ctx.bisect_log_seq += 1
+        log_path = ctx.bisect_log_dir / f'{ctx.bisect_log_seq:03d}_all_cpp.log'
+        log.write_log(log_path, build_output)
+        _persist_bisect_state(handle.store, corpus, ctx)
+        return {
+            'applicable': True,
+            'build_ok': ok,
+            'fail_details': '' if ok else 'all-C++ build failed',
+            'log_seq': ctx.bisect_log_seq,
+            'log_path': str(log_path),
+        }
+
+    res = run_unit(
+        unit_key,
+        _body,
+        kind=ACT_BISECT_ALL_CPP_PROBE_BUILD,
+        db_path=db_p,
+        repo_root=root,
+    )
+    d = res.data
+    return BisectAllCppProbeBuildResult(
+        applicable=bool(d.get('applicable', True)),
+        build_ok=bool(d.get('build_ok', False)),
+        fail_details=str(d.get('fail_details', '')),
+        log_seq=int(d.get('log_seq', 0)),
+        log_path=str(d.get('log_path', '')),
+        skipped=res.skipped,
+    )
+
+
+# ── Unit 4: u_bisect_all_cpp_probe_bench ─────────────────────────────────
+
+@activity.defn(name=ACT_BISECT_ALL_CPP_PROBE_BENCH)
+def u_bisect_all_cpp_probe_bench(
+    inp: BisectAllCppProbeBenchInput,
+) -> BisectAllCppProbeBenchResult:
+    """Benchmark all-C++ probe binary and update ``bisect_state``."""
+    if not inp.all_cpp:
+        return BisectAllCppProbeBenchResult(applicable=False)
+
+    ctx, corpus, db_p = _build_ctx(
+        config_path=inp.config_path,
+        repo_root=inp.repo_root,
+        db_path=inp.db_path,
+        corpus=inp.corpus,
+        mode=inp.mode,
+        strategy=inp.strategy,
+        jobs=inp.jobs,
+        all_cpp=True,
+        dry_run=inp.dry_run,
+        resolve_plan=True,
+        load_deps=False,
+        load_bisect_state=True,
+    )
+    root = _resolve_repo_root(inp.repo_root)
+    src_hash = src_tree_hash(root, 'src') or 'nosrc'
+    unit_key = f'bisect:allcpp_bench:{corpus}:{src_hash}'
+
+    def _body(handle: UnitHandle) -> dict[str, Any]:
+        handle.heartbeat({'phase': 'all_cpp_probe_bench', 'corpus': corpus})
+        log_path = Path(inp.log_path) if inp.log_path else None
+        build_output = ''
+        if log_path is not None and log_path.is_file():
+            build_output = log_path.read_text(encoding='utf-8', errors='replace')
+
+        if inp.build_ok:
+            bench_output, fail_details, _elapsed = _run_bench_only(
+                ctx, keep_going=False
+            )
+            full_output = (build_output + '\n' + bench_output) if build_output else bench_output
+            if log_path is not None:
+                log.write_log(log_path, full_output)
+        else:
+            full_output = build_output
+            fail_details = inp.fail_details
+
+        bc = count.BenchCounts.parse(full_output)
+        passed = (
+            inp.build_ok
+            and bc.crash == 0
+            and bc.timeout == 0
+            and bc.diff == 0
+            and not fail_details
+        )
+        if passed:
+            ctx.clean = set(ctx.stem_status)
+            ctx.suspect = []
+            ctx.bad = set()
+            ctx.batch_queue = []
+            ctx.layer_queue = []
+            ctx.all_cpp_probe_passed = True
+            for key in ctx.stem_status:
+                ctx.stem_status[key] = st.STATE_PASS
+            bisect_mods._save_state(ctx)
+            bisect_mods._emit_event(ctx, {'type': 'probe', 'outcome': 'clean'})
+            log.action(
+                f'All {len(ctx.clean)} stems PASS as C++ — nothing to bisect',
+                action=Action.OK,
+            )
+        else:
+            bisect_mods._emit_event(
+                ctx,
+                {
+                    'type': 'probe',
+                    'outcome': 'fail',
+                    'diff': bc.diff,
+                    'crash': bc.crash,
+                    'timeout': bc.timeout,
+                },
+            )
+            log.action(
+                f'Full C++ has failures ({bc.diff} diff, {bc.crash} crash, '
+                f'{bc.timeout} timeout) — bisecting all {len(ctx.suspect)} stems',
+                action=Action.WARN,
+            )
+        _persist_bisect_state(handle.store, corpus, ctx)
+        return {
+            'applicable': True,
+            'passed': passed,
+            'all_cpp_probe_passed': bool(ctx.all_cpp_probe_passed),
+            'clean_count': len(ctx.clean),
+            'suspect_count': len(ctx.suspect),
+        }
+
+    res = run_unit(
+        unit_key,
+        _body,
+        kind=ACT_BISECT_ALL_CPP_PROBE_BENCH,
+        db_path=db_p,
+        repo_root=root,
+    )
+    d = res.data
+    return BisectAllCppProbeBenchResult(
+        applicable=bool(d.get('applicable', True)),
+        passed=bool(d.get('passed', False)),
+        all_cpp_probe_passed=bool(d.get('all_cpp_probe_passed', False)),
+        clean_count=int(d.get('clean_count', 0)),
+        suspect_count=int(d.get('suspect_count', 0)),
+        skipped=res.skipped,
+    )
+
+
+# ── Unit 5: u_bisect_baseline ────────────────────────────────────────────
+
+@activity.defn(name=ACT_BISECT_BASELINE)
+def u_bisect_baseline(inp: BisectBaselineInput) -> BisectBaselineResult:
+    """Validate resumed clean set as one build+benchmark before splitting."""
+    ctx, corpus, db_p = _build_ctx(
+        config_path=inp.config_path,
+        repo_root=inp.repo_root,
+        db_path=inp.db_path,
+        corpus=inp.corpus,
+        mode=inp.mode,
+        strategy=inp.strategy,
+        jobs=inp.jobs,
+        resume=True,
+        dry_run=inp.dry_run,
+        resolve_plan=True,
+        load_deps=True,
+        load_bisect_state=True,
+    )
+    sig = bisect_mods.bisect_baseline(ctx)
+    with store_mod.Store(db_p) as s:
+        _persist_bisect_state(s, corpus, ctx)
+    ok = sig == NEXT
+    return BisectBaselineResult(
+        ok=ok,
+        clean_count=len(ctx.clean),
+        log_path=str(getattr(ctx, 'log_path', '') or ''),
+        reason='' if ok else 'baseline clean-set build/benchmark failed',
+    )
+
+
+# ── Unit 6: u_bisect_batch_build ─────────────────────────────────────────
+
+@activity.defn(name=ACT_BISECT_BATCH_BUILD)
+def u_bisect_batch_build(inp: BisectBatchBuildInput) -> BisectBatchBuildResult:
+    """Pop next batch (advancing ``layer_queue`` if needed) and compile mixed binary."""
+    ctx, corpus, db_p = _build_ctx(
+        config_path=inp.config_path,
+        repo_root=inp.repo_root,
+        db_path=inp.db_path,
+        corpus=inp.corpus,
+        mode=inp.mode,
+        strategy=inp.strategy,
+        jobs=inp.jobs,
+        batch_size=inp.batch_size,
+        dry_run=inp.dry_run,
+        resolve_plan=True,
+        load_deps=True,
+        load_bisect_state=True,
+    )
+
+    if not ctx.batch_queue:
+        bisect_mods.bisect_layer_start(ctx)
+
+    if not ctx.batch_queue:
+        with store_mod.Store(db_p) as s:
+            _persist_bisect_state(s, corpus, ctx)
+        return BisectBatchBuildResult(has_batch=False)
+
+    root = _resolve_repo_root(inp.repo_root)
+    src_hash = src_tree_hash(root, 'src') or 'nosrc'
+    next_seq = ctx.bisect_log_seq + 1
+    unit_key = f'bisect:batch_build:{corpus}:{next_seq}:{src_hash}'
+
+    def _body(handle: UnitHandle) -> dict[str, Any]:
+        # Peek (do not pop) so a crash or request_stop between build and
+        # bench_classify never loses the batch; bench_classify pops it
+        # atomically when persisting the classification.
+        batch, level, parent_seq = ctx.batch_queue[-1]
+        ctx.batch = batch
+        ctx.batch_level = level
+        ctx.cur_parent = parent_seq
+        ctx.bisect_log_seq = next_seq
+        ctx.cur_seq = next_seq
+        batch_log = ctx.bisect_log_dir / f'{next_seq:03d}.log'
+
+        handle.heartbeat({
+            'phase': 'batch_build',
+            'seq': next_seq,
+            'batch_size': len(batch),
+            'level': level,
+        })
+        log.raw(f"  {'─' * 50}")
+        log.action(
+            f'batch ({len(batch)} stems | {level} level): '
+            f'{batch[0]} .. {batch[-1]} — log {batch_log.name}',
+            action=Action.BATCH,
+        )
+
+        ctx.prev_converted = getattr(ctx, 'cur_converted', None)
+        ctx.cur_converted = set(ctx.clean) | set(batch)
+
+        saved_status = dict(ctx.stem_status)
+        for k in ctx.stem_status:
+            ctx.stem_status[k] = st.STATE_TODO
+        for k in ctx.clean | set(batch):
+            if k in ctx.stem_status:
+                ctx.stem_status[k] = st.STATE_PASS
+        try:
+            build_ok, build_output = _build_mixed_only(
+                ctx,
+                clean=False,
+                prev_converted=ctx.prev_converted,
+                incremental_override=False,
+            )
+        finally:
+            ctx.stem_status = saved_status
+
+        log.write_log(batch_log, build_output)
+        _persist_bisect_state(handle.store, corpus, ctx)
+        return {
+            'has_batch': True,
+            'batch': list(batch),
+            'batch_level': int(level),
+            'cur_layer': getattr(ctx, 'cur_layer', None),
+            'cur_seq': int(next_seq),
+            'cur_parent': parent_seq,
+            'build_ok': bool(build_ok),
+            'fail_details': '',
+            'log_path': str(batch_log),
+        }
+
+    res = run_unit(
+        unit_key,
+        _body,
+        kind=ACT_BISECT_BATCH_BUILD,
+        db_path=db_p,
+        repo_root=root,
+    )
+    d = res.data
+    return BisectBatchBuildResult(
+        has_batch=bool(d.get('has_batch', False)),
+        batch=list(d.get('batch') or []),
+        batch_level=int(d.get('batch_level', 0)),
+        cur_layer=d.get('cur_layer', None),
+        cur_seq=int(d.get('cur_seq', 0)),
+        cur_parent=d.get('cur_parent', None),
+        build_ok=bool(d.get('build_ok', False)),
+        fail_details=str(d.get('fail_details', '')),
+        log_path=str(d.get('log_path', '')),
+        skipped=res.skipped,
+    )
+
+
+# ── Unit 7: u_bisect_batch_bench_classify ────────────────────────────────
+
+@activity.defn(name=ACT_BISECT_BATCH_BENCH_CLASSIFY)
+def u_bisect_batch_bench_classify(
+    inp: BisectBatchBenchClassifyInput,
+) -> BisectBatchBenchClassifyResult:
+    """Benchmark built batch, classify outcome, update ``Store.bisect``, or request ``FixWorkflow``."""
+    ctx, corpus, db_p = _build_ctx(
+        config_path=inp.config_path,
+        repo_root=inp.repo_root,
+        db_path=inp.db_path,
+        corpus=inp.corpus,
+        mode=inp.mode,
+        strategy=inp.strategy,
+        jobs=inp.jobs,
+        fix=inp.fix,
+        batch_size=inp.batch_size,
+        dry_run=inp.dry_run,
+        resolve_plan=True,
+        load_deps=True,
+        load_bisect_state=True,
+    )
+
+    batch = list(inp.batch)
+    ctx.batch = batch
+    ctx.batch_level = inp.batch_level
+    ctx.cur_layer = inp.cur_layer
+    ctx.cur_seq = inp.cur_seq
+    ctx.cur_parent = inp.cur_parent
+    ctx.build_ok = inp.build_ok
+    log_path = Path(inp.log_path) if inp.log_path else None
+    ctx.log_path = log_path
+
+    build_output = ''
+    if log_path is not None and log_path.is_file():
+        build_output = log_path.read_text(encoding='utf-8', errors='replace')
+
+    if inp.build_ok:
+        bench_output, fail_details, bench_elapsed = _run_bench_only(
+            ctx, keep_going=False
+        )
+        ctx.output = (build_output + '\n' + bench_output) if build_output else bench_output
+        ctx.fail_details = fail_details
+        ctx.bench_elapsed = bench_elapsed
+        if log_path is not None:
+            log.write_log(log_path, ctx.output)
+    else:
+        ctx.output = build_output
+        ctx.fail_details = inp.fail_details
+        ctx.bench_elapsed = 0.0
+
+    bc = count.BenchCounts.parse(ctx.output)
+    passed = (
+        ctx.build_ok
+        and bc.crash == 0
+        and bc.timeout == 0
+        and bc.diff == 0
+        and not ctx.fail_details
+    )
+
+    def _batch_event(outcome: str, **extra: Any) -> dict[str, Any]:
+        ev: dict[str, Any] = {
+            'type': 'batch',
+            'seq': inp.cur_seq,
+            'layer': inp.cur_layer,
+            'level': inp.batch_level,
+            'parent': inp.cur_parent,
+            'stems': sorted(batch),
+            'outcome': outcome,
+        }
+        ev.update(extra)
+        return ev
+
+    with store_mod.Store(db_p) as s:
+        # Pop the peeked batch now that we are committing its classification.
+        if ctx.batch_queue and list(ctx.batch_queue[-1][0]) == batch:
+            ctx.batch_queue.pop()
+
+        # 1. Pure-TIMEOUT retry guard (retry once before splitting / blaming)
+        timeout_only = (
+            ctx.build_ok
+            and bc.crash == 0
+            and bc.diff == 0
+            and bc.timeout > 0
+            and ctx.fail_details
+            and all(
+                line.startswith(('TIMEOUT', 'SLOW'))
+                for line in ctx.fail_details.split('; ')
+            )
+        )
+        retry_key = (tuple(sorted(batch)), inp.batch_level)
+        if timeout_only and retry_key not in ctx.timeout_retried:
+            ctx.timeout_retried.add(retry_key)
+            ctx.batch_queue.append((batch, inp.batch_level, inp.cur_parent))
+            bisect_mods._emit_event(ctx, _batch_event('timeout_retry'))
+            log.action(
+                f'— {len(batch)} stems failed by TIMEOUT only — retrying once '
+                f'to rule out timing variance',
+                action=Action.WARN,
+            )
+            _persist_bisect_state(s, corpus, ctx)
+            return BisectBatchBenchClassifyResult(
+                outcome='TIMEOUT_RETRY',
+                ok=True,
+                log_path=inp.log_path,
+                has_more=bisect_mods.bisect_has_batch(ctx),
+                clean_count=len(ctx.clean),
+                suspect_count=len(ctx.suspect),
+                bad_count=len(ctx.bad),
+            )
+
+        # 2. Global build failure guard (not bisectable)
+        if not ctx.build_ok:
+            global_error = bisect_mods._global_build_failure(ctx, batch)
+            if global_error:
+                bisect_mods._emit_event(
+                    ctx,
+                    _batch_event('global_failure', detail=global_error[:400]),
+                )
+                log.action(
+                    f'build failed for a reason that names none of this batch\'s '
+                    f'{len(batch)} stem(s) — not bisectable: {global_error[:200]}',
+                    action=Action.ERROR,
+                )
+                _persist_bisect_state(s, corpus, ctx)
+                return BisectBatchBenchClassifyResult(
+                    outcome='GLOBAL_FAIL',
+                    ok=False,
+                    global_fail=True,
+                    fail_details=global_error[:_MAX_DETAIL_LEN],
+                    log_path=inp.log_path,
+                    has_more=bisect_mods.bisect_has_batch(ctx),
+                    clean_count=len(ctx.clean),
+                    suspect_count=len(ctx.suspect),
+                    bad_count=len(ctx.bad),
+                    reason=global_error[:_MAX_DETAIL_LEN],
+                )
+
+        # 3. PASS -> verify C++ compilation (anti-false-clean), promote to clean
+        if passed:
+            if not bisect_mods._batch_stems_verified(ctx, batch):
+                missing = [
+                    k for k in batch
+                    if not bisect_mods._batch_stems_verified(ctx, [k])
+                ]
+                msg = (
+                    f'batch judged clean but {len(missing)} stem(s) have no '
+                    f'.cpp build artifact: {", ".join(missing[:5])}'
+                )
+                log.action(msg, action=Action.ERROR)
+                _persist_bisect_state(s, corpus, ctx)
+                return BisectBatchBenchClassifyResult(
+                    outcome='FALSE_CLEAN',
+                    ok=False,
+                    global_fail=True,
+                    fail_details=msg[:_MAX_DETAIL_LEN],
+                    log_path=inp.log_path,
+                    has_more=bisect_mods.bisect_has_batch(ctx),
+                    clean_count=len(ctx.clean),
+                    suspect_count=len(ctx.suspect),
+                    bad_count=len(ctx.bad),
+                    reason=msg[:_MAX_DETAIL_LEN],
+                )
+
+            batch_set = set(batch)
+            ctx.clean |= batch_set
+            ctx.suspect = [k for k in ctx.suspect if k not in batch_set]
+            for key in batch:
+                ctx.stem_status[key] = st.STATE_PASS
+            bisect_mods._save_state(ctx)
+            bisect_mods._emit_event(ctx, _batch_event('clean'))
+            log.action(
+                log.color(
+                    f'— {len(batch)} stems → clean '
+                    f'(clean={len(ctx.clean)}, suspect={len(ctx.suspect)})',
+                    'green',
+                ),
+                action=Action.OK,
+            )
+            _persist_bisect_state(s, corpus, ctx)
+            return BisectBatchBenchClassifyResult(
+                outcome='PASS',
+                ok=True,
+                log_path=inp.log_path,
+                has_more=bisect_mods.bisect_has_batch(ctx),
+                clean_count=len(ctx.clean),
+                suspect_count=len(ctx.suspect),
+                bad_count=len(ctx.bad),
+            )
+
+        # 4. Single-stem failure -> either request FixWorkflow (C6) or fallback to Fortran
+        if len(batch) == 1:
+            key = batch[0]
+            stem = Path(key.split('/', 1)[1]).stem if '/' in key else Path(key).stem
+            status = decision.classify(ctx.build_ok, ctx.fail_details, bc)
+            if inp.fix and status in ctx.tuning.fix_trigger_states:
+                log.action(
+                    f'{key} confirmed bad ({status}) — handing off to FixWorkflow',
+                    action=Action.AGENT,
+                )
+                _persist_bisect_state(s, corpus, ctx)
+                return BisectBatchBenchClassifyResult(
+                    outcome='NEEDS_FIX',
+                    ok=True,
+                    needs_fix=True,
+                    key=key,
+                    stem=stem,
+                    fail_status=status,
+                    fail_details=(ctx.fail_details or status)[:_MAX_DETAIL_LEN],
+                    log_path=inp.log_path,
+                    has_more=bisect_mods.bisect_has_batch(ctx),
+                    clean_count=len(ctx.clean),
+                    suspect_count=len(ctx.suspect),
+                    bad_count=len(ctx.bad),
+                )
+
+            # Not in fix target -> fallback to Fortran
+            bisect_mods._fallback_to_fortran(ctx, key)
+            ctx.bad |= {key}
+            ctx.suspect = [k for k in ctx.suspect if k != key]
+            ctx.stem_status[key] = st.STATE_F2C_FAIL
+            bisect_mods._save_state(ctx)
+            bisect_mods._emit_event(
+                ctx,
+                _batch_event(
+                    'fallback', detail='not in fix target — fallback to Fortran'
+                ),
+            )
+            log.action(
+                f'{key} not in fix target — fallback to Fortran '
+                f'(bad={len(ctx.bad)}, suspect={len(ctx.suspect)})',
+                action=Action.WARN,
+            )
+            _persist_bisect_state(s, corpus, ctx)
+            return BisectBatchBenchClassifyResult(
+                outcome='FALLBACK',
+                ok=True,
+                key=key,
+                stem=stem,
+                fail_status=status,
+                fail_details=(ctx.fail_details or status)[:_MAX_DETAIL_LEN],
+                log_path=inp.log_path,
+                has_more=bisect_mods.bisect_has_batch(ctx),
+                clean_count=len(ctx.clean),
+                suspect_count=len(ctx.suspect),
+                bad_count=len(ctx.bad),
+            )
+
+        # 5. Multi-stem failure -> depth-first split
+        sub_batches = bisect_mods._split(batch, inp.batch_size)
+        ctx.batch_queue.extend(
+            (sb, inp.batch_level + 1, inp.cur_seq)
+            for sb in reversed(sub_batches)
+        )
+        bisect_mods._emit_event(ctx, _batch_event('split', sub=len(sub_batches)))
+        log.action(
+            f'— {len(batch)} stems → {len(sub_batches)} sub-batches '
+            f'(depth-first, level {inp.batch_level + 1})',
+            action=Action.WARN,
+        )
+        _persist_bisect_state(s, corpus, ctx)
+        return BisectBatchBenchClassifyResult(
+            outcome='SPLIT',
+            ok=True,
+            log_path=inp.log_path,
+            has_more=bisect_mods.bisect_has_batch(ctx),
+            clean_count=len(ctx.clean),
+            suspect_count=len(ctx.suspect),
+            bad_count=len(ctx.bad),
+        )
+
+
+# ── Unit 8: u_bisect_after_fix ───────────────────────────────────────────
+
+@activity.defn(name=ACT_BISECT_AFTER_FIX)
+def u_bisect_after_fix(inp: BisectAfterFixInput) -> BisectAfterFixResult:
+    """Reconcile dependency index, ``layer_queue``, and ``bad``/``suspect`` after ``FixWorkflow``."""
+    ctx, corpus, db_p = _build_ctx(
+        config_path=inp.config_path,
+        repo_root=inp.repo_root,
+        db_path=inp.db_path,
+        corpus=inp.corpus,
+        mode=inp.mode,
+        strategy=inp.strategy,
+        jobs=inp.jobs,
+        resolve_plan=True,
+        load_deps=False,
+        load_bisect_state=True,
+    )
+
+    outcome = inp.fix_outcome
+    key = inp.key
+
+    if outcome in ('done', 'retry'):
+        try:
+            all_sources, stem_to_subdir = edd_mods.build_dependency_index(ctx)
+            ctx.stem_line_counts = bisect_mods._build_line_counts(
+                all_sources, stem_to_subdir
+            )
+        except ValueError as exc:
+            log.action(
+                f'module dependency analysis failed after fix: {exc}',
+                action=Action.ERROR,
+            )
+            outcome = 'giveup'
+
+    bisect_mods._emit_event(ctx, {'type': 'fix', 'stem': key, 'outcome': outcome})
+
+    with store_mod.Store(db_p) as s:
+        if outcome == 'done':
+            if key not in ctx.suspect:
+                ctx.suspect.append(key)
+            ctx.batch_queue.append(([key], inp.batch_level, None))
+            if getattr(ctx, 'deps', None) is not None:
+                ctx.layer_queue = bisect_mods._build_layer_queue(ctx)
+            log.action(
+                f'{key} fix done — re-verifying immediately',
+                action=Action.VERIFY,
+            )
+        elif outcome == 'retry':
+            if key not in ctx.suspect:
+                ctx.suspect.append(key)
+            if getattr(ctx, 'deps', None) is not None:
+                ctx.layer_queue = bisect_mods._build_layer_queue(ctx)
+            log.action(
+                f'{key} fix needs retry — keeping suspect',
+                action=Action.WARN,
+            )
+        else:
+            log.action(f'{key} fix gave up', action=Action.FAIL)
+            ctx.bad |= {key}
+            ctx.suspect = [k for k in ctx.suspect if k != key]
+            ctx.stem_status[key] = st.STATE_F2C_FAIL
+            bisect_mods._save_state(ctx)
+            bisect_mods._emit_event(
+                ctx,
+                {
+                    'type': 'batch',
+                    'seq': inp.cur_seq,
+                    'layer': inp.cur_layer,
+                    'level': inp.batch_level,
+                    'parent': inp.cur_parent,
+                    'stems': [key],
+                    'outcome': 'bad',
+                    'detail': inp.fail_details or 'build/benchmark failed',
+                    'log': f'{bisect_mods.LOG_DIR}/{inp.cur_seq:03d}.log',
+                },
+            )
+
+        _persist_bisect_state(s, corpus, ctx)
+        return BisectAfterFixResult(
+            ok=True,
+            has_more=bisect_mods.bisect_has_batch(ctx),
+            clean_count=len(ctx.clean),
+            suspect_count=len(ctx.suspect),
+            bad_count=len(ctx.bad),
+        )
+
+
+# ── Unit 9: u_bisect_report ──────────────────────────────────────────────
+
+@activity.defn(name=ACT_BISECT_REPORT)
+def u_bisect_report(inp: BisectReportInput) -> BisectReportResult:
+    """Print and return final bisect summary (``bad_stems``, ``clean_count``)."""
+    ctx, corpus, db_p = _build_ctx(
+        config_path=inp.config_path,
+        repo_root=inp.repo_root,
+        db_path=inp.db_path,
+        corpus=inp.corpus,
+        mode=inp.mode,
+        strategy=inp.strategy,
+        jobs=inp.jobs,
+        resolve_plan=False,
+        load_deps=False,
+        load_bisect_state=True,
+    )
+    bisect_mods.bisect_report(ctx)
+    with store_mod.Store(db_p) as s:
+        _persist_bisect_state(s, corpus, ctx)
+    return BisectReportResult(
+        bad_stems=sorted(ctx.bad),
+        clean_count=len(ctx.clean),
+        suspect_count=len(ctx.suspect),
+    )
+
+
+# ── Unit 10: u_bisect_final_probe ────────────────────────────────────────
+
+@activity.defn(name=ACT_BISECT_FINAL_PROBE)
+def u_bisect_final_probe(inp: BisectFinalProbeInput) -> BisectFinalProbeResult:
+    """Run final full-C++ verification probe after ``--all-cpp`` bisection."""
+    ctx, corpus, db_p = _build_ctx(
+        config_path=inp.config_path,
+        repo_root=inp.repo_root,
+        db_path=inp.db_path,
+        corpus=inp.corpus,
+        mode=inp.mode,
+        strategy=inp.strategy,
+        jobs=inp.jobs,
+        all_cpp=inp.all_cpp,
+        dry_run=inp.dry_run,
+        resolve_plan=True,
+        load_deps=True,
+        load_bisect_state=True,
+    )
+    if not inp.all_cpp or getattr(ctx, 'all_cpp_probe_passed', False):
+        return BisectFinalProbeResult(applicable=False, ok=True)
+
+    sig = bisect_mods.bisect_final_probe(ctx)
+    with store_mod.Store(db_p) as s:
+        _persist_bisect_state(s, corpus, ctx)
+    ok = sig == NEXT
+    return BisectFinalProbeResult(
+        applicable=True,
+        ok=ok,
+        reason='' if ok else 'final all-C++ probe failed',
+    )
+
+
+BISECT_ACTIVITIES = [
+    u_bisect_ensure_origin,
+    u_bisect_prepare,
+    u_bisect_all_cpp_probe_build,
+    u_bisect_all_cpp_probe_bench,
+    u_bisect_baseline,
+    u_bisect_batch_build,
+    u_bisect_batch_bench_classify,
+    u_bisect_after_fix,
+    u_bisect_report,
+    u_bisect_final_probe,
+]

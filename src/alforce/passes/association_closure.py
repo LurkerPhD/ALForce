@@ -472,6 +472,23 @@ class AssociationClosurePass(Pass):
                                     node_id=use_rec.node_id,
                                 ).error
                                 dc.error("E_CONFLICT", str(cerr))
+                            elif g_use != arena.true():
+                                # A guarded ONLY list requires the named export
+                                # whenever this provider and the USE are active.
+                                # The two files can have independent macro epochs.
+                                exported = arena.or_(
+                                    *(g for _, g, _ in cands),
+                                    *(g for _, g in prov_generics.get(orig_name, ())),
+                                    *(g for _, g in prov_iface_procs.get(orig_name, ())),
+                                )
+                                missing = arena.and_(g_prov, arena.not_(exported))
+                                if arena.satisfiable(missing) is not Proof.NO:
+                                    builder.add_invalid_subdomain(InvalidSubdomainRecord(
+                                        guard=missing, node_id=use_rec.node_id, scope_id=scope_id,
+                                        status=ConfigDomainStatus.SOURCE_INVALID,
+                                        reason=f"ONLY name '{orig_name}' unavailable in MODULE '{prov.name}'",
+                                        candidate_entities=tuple(eid for eid, _, _ in cands),
+                                    ))
                     else:
                         rename_map = {}
                         for loc_name, orig_name in use_rec.rename_pairs:

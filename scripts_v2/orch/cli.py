@@ -1,0 +1,310 @@
+"""CLI subcommands for Temporal server, worker, and workflow control (Plan §4.1).
+
+Exposes :func:`register_orch_subcommands` so ``scripts_v2/alforce_cli.py`` can
+mount ``server``, ``worker``, ``run``, ``stop``, ``abort``, and ``resume`` in
+two lines without merge conflicts across lanes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from .client import (
+    connect_client,
+    list_running_workflows,
+    server_down,
+    server_status,
+    server_up,
+    signal_abort,
+    signal_stop,
+    start_workflow,
+)
+from .ctx_shim import WorkflowConfig
+from .signals import (
+    DEFAULT_ADDRESS,
+    DEFAULT_NAMESPACE,
+    DEFAULT_TASK_QUEUE,
+    DEFAULT_UI_PORT,
+)
+from .worker import run_worker
+
+
+def _default_workflow_id(workflow: str, config_path: str | None) -> str:
+    stem = Path(config_path).stem if config_path else 'default'
+    ts = time.strftime('%Y%m%d-%H%M%S')
+    return f'alforce-{workflow}-{stem}-{ts}'
+
+
+def _build_wf_config(args: argparse.Namespace) -> WorkflowConfig:
+    return WorkflowConfig(
+        config_path=str(Path(args.config).resolve()) if args.config else '',
+        repo_root=str(Path(args.repo_root).resolve()) if getattr(args, 'repo_root', None) else '',
+        db_path=str(Path(args.db).resolve()) if getattr(args, 'db', None) else '',
+        corpus=getattr(args, 'corpus', '') or '',
+        mode=getattr(args, 'mode', 'debug'),
+        strategy=getattr(args, 'strategy', 'overwrite'),
+        agent=getattr(args, 'agent', '') or '',
+        dry_run=bool(getattr(args, 'dry_run', False)),
+        fix=bool(getattr(args, 'fix', False)),
+        keep_going=bool(getattr(args, 'keep_going', False)),
+        advance=getattr(args, 'advance', None),
+        max_iter=int(getattr(args, 'max_iter', 10)),
+        entry_id=getattr(args, 'entry', None),
+    )
+
+
+def _cmd_server_up(args: argparse.Namespace) -> int:
+    info = server_up(
+        repo_root=args.repo_root,
+        db_path=args.db_filename,
+        address=args.address,
+        ui_port=args.ui_port,
+        temporal_bin=args.temporal_bin,
+        wait_timeout=args.wait_timeout,
+    )
+    if args.json:
+        print(json.dumps(info, indent=2))
+    else:
+        state = 'already running' if info.get('already_running') else 'started'
+        print(
+            f"Temporal dev server {state}: address={info['address']} "
+            f"ui=http://127.0.0.1:{info['ui_port']} db={info['db_path']}"
+        )
+    return 0
+
+
+def _cmd_server_down(args: argparse.Namespace) -> int:
+    stopped = server_down(repo_root=args.repo_root, timeout=args.timeout)
+    if args.json:
+        print(json.dumps({'stopped': stopped}))
+    else:
+        print('Temporal dev server stopped.' if stopped else 'Temporal dev server was not running.')
+    return 0
+
+
+def _cmd_server_status(args: argparse.Namespace) -> int:
+    info = server_status(repo_root=args.repo_root, address=args.address)
+    if args.json:
+        print(json.dumps(info, indent=2))
+    else:
+        state = 'RUNNING' if info['reachable'] else 'STOPPED'
+        print(
+            f"Temporal dev server: {state} (address={info['address']}, "
+            f"pid={info['pid']}, db={info['db_path']})"
+        )
+    return 0 if info['reachable'] else 1
+
+
+def _cmd_worker(args: argparse.Namespace) -> int:
+    asyncio.run(
+        run_worker(
+            address=args.address,
+            namespace=args.namespace,
+            task_queue=args.task_queue,
+            max_workers=args.max_workers,
+            graceful_shutdown_timeout=args.graceful_timeout,
+        )
+    )
+    return 0
+
+
+async def _async_start(args: argparse.Namespace, *, is_resume: bool) -> int:
+    client = await connect_client(args.address, namespace=args.namespace)
+    wf_cfg = _build_wf_config(args)
+    wf_id = args.workflow_id or _default_workflow_id(args.workflow, args.config)
+    handle = await start_workflow(
+        client,
+        args.workflow,
+        wf_cfg,
+        workflow_id=wf_id,
+        task_queue=args.task_queue,
+    )
+    action = 'Resumed' if is_resume else 'Started'
+    print(f'{action} workflow {args.workflow!r}: id={handle.id} run_id={handle.result_run_id}')
+    if args.wait:
+        result = await handle.result()
+        print(json.dumps(result, default=str))
+    return 0
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    return asyncio.run(_async_start(args, is_resume=False))
+
+
+def _cmd_resume(args: argparse.Namespace) -> int:
+    return asyncio.run(_async_start(args, is_resume=True))
+
+
+async def _async_signal(args: argparse.Namespace, *, abort: bool) -> int:
+    client = await connect_client(args.address, namespace=args.namespace)
+    targets: list[str] = []
+    if args.workflow_id:
+        targets.append(args.workflow_id)
+    elif args.all:
+        targets.extend(await list_running_workflows(client, task_queue=args.task_queue))
+    else:
+        targets.extend(await list_running_workflows(client, task_queue=args.task_queue))
+        if not targets:
+            print('No running workflows found.', file=sys.stderr)
+            return 1
+        if len(targets) > 1:
+            print(
+                f'Multiple running workflows found ({", ".join(targets)}); '
+                'specify --workflow-id or --all.',
+                file=sys.stderr,
+            )
+            return 2
+
+    if not targets:
+        print('No running workflows found.', file=sys.stderr)
+        return 1
+
+    for wf_id in targets:
+        if abort:
+            await signal_abort(client, wf_id, reason=args.reason)
+            print(f'Sent abort to {wf_id}')
+        else:
+            await signal_stop(client, wf_id, reason=args.reason)
+            print(f'Sent request_stop to {wf_id}')
+    return 0
+
+
+def _cmd_stop(args: argparse.Namespace) -> int:
+    return asyncio.run(_async_signal(args, abort=False))
+
+
+def _cmd_abort(args: argparse.Namespace) -> int:
+    return asyncio.run(_async_signal(args, abort=True))
+
+
+def _add_conn_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument('--address', default=DEFAULT_ADDRESS,
+                        help=f'Temporal server address (default: {DEFAULT_ADDRESS})')
+    parser.add_argument('--namespace', default=DEFAULT_NAMESPACE,
+                        help=f'Temporal namespace (default: {DEFAULT_NAMESPACE})')
+    parser.add_argument('--task-queue', default=DEFAULT_TASK_QUEUE,
+                        help=f'Temporal task queue (default: {DEFAULT_TASK_QUEUE})')
+
+
+def _add_workflow_run_args(parser: argparse.ArgumentParser) -> None:
+    _add_conn_args(parser)
+    parser.add_argument('--workflow', default='EddWorkflow',
+                        help='Workflow type name (default: EddWorkflow)')
+    parser.add_argument('--workflow-id', default=None,
+                        help='Explicit Temporal workflow ID')
+    parser.add_argument('-c', '--config', default=None,
+                        help='Corpus config JSON path')
+    parser.add_argument('--repo-root', default=None,
+                        help='Repository root path')
+    parser.add_argument('--db', default=None,
+                        help='SQLite state.db path')
+    parser.add_argument('--corpus', default='',
+                        help='Explicit corpus name')
+    parser.add_argument('--mode', default='debug',
+                        help='Build mode (default: debug)')
+    parser.add_argument('--strategy', default='overwrite',
+                        help='Build strategy (default: overwrite)')
+    parser.add_argument('--agent', default='',
+                        help='Agent profile name')
+    parser.add_argument('--dry-run', action='store_true',
+                        help='Dry-run mode')
+    parser.add_argument('--fix', action='store_true',
+                        help='Enable automatic fix loop')
+    parser.add_argument('--keep-going', action='store_true',
+                        help='Continue past failing stems')
+    parser.add_argument('--advance', type=int, default=None,
+                        help='Maximum number of stems to advance')
+    parser.add_argument('--max-iter', type=int, default=10,
+                        help='Maximum loop iterations')
+    parser.add_argument('--entry', default=None,
+                        help='Focus todo entry ID (TDD)')
+    parser.add_argument('--wait', action='store_true',
+                        help='Wait for workflow completion and print result')
+
+
+def register_orch_subcommands(subparsers: Any) -> None:
+    """Register ``server``, ``worker``, ``run``, ``stop``, ``abort``, ``resume``."""
+    # server up|down|status
+    p_srv = subparsers.add_parser('server', help='Manage local Temporal dev server')
+    srv_sub = p_srv.add_subparsers(dest='server_cmd', required=True)
+
+    p_up = srv_sub.add_parser('up', help='Start SQLite-backed Temporal dev server')
+    p_up.add_argument('--address', default=DEFAULT_ADDRESS)
+    p_up.add_argument('--ui-port', type=int, default=DEFAULT_UI_PORT)
+    p_up.add_argument('--db-filename', default=None,
+                      help='Path to temporal.db (default: <repo>/.alforce/temporal.db)')
+    p_up.add_argument('--repo-root', default=None)
+    p_up.add_argument('--temporal-bin', default=None)
+    p_up.add_argument('--wait-timeout', type=float, default=20.0)
+    p_up.add_argument('--json', action='store_true')
+    p_up.set_defaults(func=_cmd_server_up)
+
+    p_down = srv_sub.add_parser('down', help='Stop local Temporal dev server')
+    p_down.add_argument('--repo-root', default=None)
+    p_down.add_argument('--timeout', type=float, default=10.0)
+    p_down.add_argument('--json', action='store_true')
+    p_down.set_defaults(func=_cmd_server_down)
+
+    p_st = srv_sub.add_parser('status', help='Check local Temporal dev server status')
+    p_st.add_argument('--address', default=DEFAULT_ADDRESS)
+    p_st.add_argument('--repo-root', default=None)
+    p_st.add_argument('--json', action='store_true')
+    p_st.set_defaults(func=_cmd_server_status)
+
+    # worker
+    p_wrk = subparsers.add_parser('worker', help='Run ALForce Temporal worker')
+    _add_conn_args(p_wrk)
+    p_wrk.add_argument('--max-workers', type=int, default=8,
+                       help='ThreadPoolExecutor worker count (default: 8)')
+    p_wrk.add_argument('--graceful-timeout', type=float, default=3600.0,
+                       help='Graceful shutdown timeout in seconds')
+    p_wrk.set_defaults(func=_cmd_worker)
+
+    # run
+    p_run = subparsers.add_parser('run', help='Start an ALForce Temporal workflow')
+    _add_workflow_run_args(p_run)
+    p_run.set_defaults(func=_cmd_run)
+
+    # resume
+    p_res = subparsers.add_parser('resume', help='Resume an ALForce Temporal workflow')
+    _add_workflow_run_args(p_res)
+    p_res.set_defaults(func=_cmd_resume)
+
+    # stop
+    p_stop = subparsers.add_parser('stop', help='Cooperatively pause a workflow at unit boundary')
+    _add_conn_args(p_stop)
+    p_stop.add_argument('workflow_id', nargs='?', default=None, help='Workflow ID')
+    p_stop.add_argument('--reason', default='', help='Optional stop reason')
+    p_stop.add_argument('--all', action='store_true', help='Stop all running workflows')
+    p_stop.set_defaults(func=_cmd_stop)
+
+    # abort
+    p_abort = subparsers.add_parser('abort', help='Abort a workflow and cancel its active unit')
+    _add_conn_args(p_abort)
+    p_abort.add_argument('workflow_id', nargs='?', default=None, help='Workflow ID')
+    p_abort.add_argument('--reason', default='', help='Optional abort reason')
+    p_abort.add_argument('--all', action='store_true', help='Abort all running workflows')
+    p_abort.set_defaults(func=_cmd_abort)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog='alforce-orch', description='ALForce Temporal orchestration CLI')
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    register_orch_subcommands(sub)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == '__main__':
+    sys.exit(main())

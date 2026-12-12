@@ -47,7 +47,7 @@ def test_baseline_prompt_keeps_common_contract():
                           baseline=False)
     # 两个模板共享格式阶梯 / 验证 / 约束
     for frag in ('tests/unit/test_gap_<原因描述>.py',
-                 'gfortran 编译 + 运行正确',
+                 'Fortran 参考在全部 4 个配置',
                  '禁止在 tdd_log/ 下写入任何文件'):
         assert frag in bl, frag
         assert frag in stem, frag

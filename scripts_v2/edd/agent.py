@@ -91,20 +91,47 @@ def run(prompt: str, label: str, root, agent: Optional[str] = None,
         _compose_cb(on_heartbeat, events.make_heartbeat_cb(sink))
         if sink is not None else on_heartbeat
     )
-    extra: dict = {}
-    if eff_on_event is not None:
-        extra['on_event'] = eff_on_event
-    if eff_on_heartbeat is not None:
-        extra['on_heartbeat'] = eff_on_heartbeat
-        extra['heartbeat_interval'] = heartbeat_interval
+    otel_cm = None
     try:
-        rc = run_agent(prompt, agent=agent, cwd=root,
-                       continue_session=continue_session, log_path=log_path,
-                       timeout=timeout, **extra)
-    except AgentCallFailed:
-        if log_path and log_path.is_file():
-            log.action(f'{label}: agent output in {log_path}', action=Action.FAIL)
-        raise
+        from orch import telemetry as _telemetry
+        if _telemetry.is_tracing_enabled():
+            unit_key = getattr(sink, 'unit_key', '') if sink is not None else ''
+            otel_cm = _telemetry.OtelAgentTracer(
+                label=label,
+                agent=agent or '',
+                unit_key=unit_key,
+            )
+    except Exception:
+        otel_cm = None
+
+    def _invoke(extra_kwargs: dict) -> int:
+        try:
+            return run_agent(prompt, agent=agent, cwd=root,
+                             continue_session=continue_session, log_path=log_path,
+                             timeout=timeout, **extra_kwargs)
+        except AgentCallFailed:
+            if log_path and log_path.is_file():
+                log.action(f'{label}: agent output in {log_path}', action=Action.FAIL)
+            raise
+
+    if otel_cm is not None:
+        with otel_cm as otel_tracer:
+            eff_on_event = _compose_cb(eff_on_event, otel_tracer.on_event)
+            extra: dict = {}
+            if eff_on_event is not None:
+                extra['on_event'] = eff_on_event
+            if eff_on_heartbeat is not None:
+                extra['on_heartbeat'] = eff_on_heartbeat
+                extra['heartbeat_interval'] = heartbeat_interval
+            rc = _invoke(extra)
+    else:
+        extra = {}
+        if eff_on_event is not None:
+            extra['on_event'] = eff_on_event
+        if eff_on_heartbeat is not None:
+            extra['on_heartbeat'] = eff_on_heartbeat
+            extra['heartbeat_interval'] = heartbeat_interval
+        rc = _invoke(extra)
     if log_path:
         log.action(f"{label} → rc={rc}（完整输出已存 {log_path}）",
                    action=Action.AGENT)

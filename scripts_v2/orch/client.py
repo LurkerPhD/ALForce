@@ -297,9 +297,21 @@ async def connect_client(
     address: str = DEFAULT_ADDRESS,
     *,
     namespace: str = DEFAULT_NAMESPACE,
+    interceptors: list[Any] | None = None,
 ) -> Any:
     """Connect an async Temporal ``Client`` to *address*."""
     from temporalio.client import Client
+    from .telemetry import get_temporal_interceptors
+
+    eff_interceptors = (
+        list(interceptors)
+        if interceptors is not None
+        else get_temporal_interceptors()
+    )
+    if eff_interceptors:
+        return await Client.connect(
+            address, namespace=namespace, interceptors=eff_interceptors
+        )
     return await Client.connect(address, namespace=namespace)
 
 

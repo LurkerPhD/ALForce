@@ -132,10 +132,25 @@ async def run_worker(
     max_workers: int = 8,
     graceful_shutdown_timeout: float = 3600.0,
     install_signals: bool = True,
+    interceptors: Sequence[Any] | None = None,
 ) -> WorkerController:
     """Connect (if needed) and run a Temporal worker until shutdown."""
+    from .telemetry import get_temporal_interceptors
+
+    eff_interceptors = (
+        list(interceptors)
+        if interceptors is not None
+        else get_temporal_interceptors()
+    )
     if client is None:
-        client = await connect_client(address, namespace=namespace)
+        client = await connect_client(
+            address, namespace=namespace, interceptors=eff_interceptors
+        )
+        worker_interceptors: list[Any] = []
+    else:
+        # When caller passes an existing client (already connected via
+        # connect_client with interceptors), only attach explicit overrides.
+        worker_interceptors = list(interceptors) if interceptors is not None else []
 
     wf_list = list(default_workflows())
     for wf in workflows:
@@ -149,14 +164,16 @@ async def run_worker(
                 act_list.append(fn)
 
     executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='alforce-act')
-    worker = Worker(
-        client,
-        task_queue=task_queue,
-        workflows=wf_list,
-        activities=act_list,
-        activity_executor=executor,
-        graceful_shutdown_timeout=timedelta(seconds=graceful_shutdown_timeout),
-    )
+    worker_kwargs: dict[str, Any] = {
+        'task_queue': task_queue,
+        'workflows': wf_list,
+        'activities': act_list,
+        'activity_executor': executor,
+        'graceful_shutdown_timeout': timedelta(seconds=graceful_shutdown_timeout),
+    }
+    if worker_interceptors:
+        worker_kwargs['interceptors'] = worker_interceptors
+    worker = Worker(client, **worker_kwargs)
     controller = WorkerController(client, worker, task_queue=task_queue)
 
     loop = asyncio.get_running_loop()

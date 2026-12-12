@@ -46,7 +46,12 @@ dev = [
     "bandit>=1.9",
     "import-linter>=2.15",
 ]
-orchestration = ["temporalio>=1.38,<2", "rich>=13"]
+orchestration = [
+    "temporalio>=1.38,<2",
+    "rich>=13",
+    "opentelemetry-sdk>=1.25",
+    "opentelemetry-exporter-otlp>=1.25",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]

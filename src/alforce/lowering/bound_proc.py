@@ -335,6 +335,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
     return_name: str | None = None
     return_type: CppType = CppFundamentalType('void', 0)
     guarded_return_type: CppParam | None = None
+    guarded_return_cases: list[tuple[GuardID, CppType]] = []
     if active_plan.alternate_return_count:
         return_type = CppFundamentalType(default_int_type_name(4), 4)
     has_hetero_entry_res = False
@@ -440,6 +441,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                         for case in active_types
                     ]
                     if any(typ != return_type for _, typ in arr_type_cases):
+                        guarded_return_cases = list(arr_type_cases)
                         guarded_return_type = guarded_parameter(program, arena, domain, [
                             (guard, CppParam(type=typ, is_void_ptr=False)) for guard, typ in arr_type_cases])
                         result_bindings.extend(guarded_statements(program, arena, domain, [
@@ -487,6 +489,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                         return CppInitializerList(elements=[])
 
                     if any(typ != return_type for _, typ in type_cases):
+                        guarded_return_cases = list(type_cases)
                         guarded_return_type = guarded_parameter(program, arena, domain, [
                             (guard, CppParam(type=typ, is_void_ptr=False)) for guard, typ in type_cases])
                         result_bindings.extend(guarded_statements(program, arena, domain, [
@@ -1401,7 +1404,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                 params.append(parameter)
 
     if skip_body:
-        return CppFunction(
+        fn = CppFunction(
             name=active_plan.fixed_abi_name if is_bind_c else unit_name,
             module_name=active_plan.module_name,
             return_type=return_type,
@@ -1414,6 +1417,10 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             source_file=source_path,
             source_unit=unit_name,
         )
+        if guarded_return_type is not None and guarded_return_cases:
+            from alforce.lowering.bound_guards import guard_function_if_partial_return
+            fn = guard_function_if_partial_return(program, arena, domain, fn, guarded_return_cases)
+        return fn
 
     state = BoundLoweringState(unit_name=unit_name, is_function=return_name is not None,
                                return_var_name=return_name, optional_bindings=optional,
@@ -1634,7 +1641,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             ),
             *params,
         ]
-        return CppFunction(
+        fn = CppFunction(
             name=entry_impl_name,
             return_type=return_type,
             guarded_return_type=guarded_return_type,
@@ -1648,13 +1655,21 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             source_file=source_path,
             source_unit=unit_name,
         )
-    return CppFunction(name=active_plan.fixed_abi_name if is_bind_c else unit_name,
-                       module_name=active_plan.module_name,
-                       return_type=return_type, guarded_return_type=guarded_return_type, params=params,
-                       body=[*assign_decls, *scalar_bindings, *ordered_array_bindings, *result_bindings,
-                             *static_spec, *result_post_slot_stmts, *non_static_spec, *implicit, *proc_data_stmts, *stmt_funcs, *execution], early_decls=early,
-                       is_program=False, is_bind_c=is_bind_c,
-                       source_file=source_path, source_unit=unit_name)
+        if guarded_return_type is not None and guarded_return_cases:
+            from alforce.lowering.bound_guards import guard_function_if_partial_return
+            fn = guard_function_if_partial_return(program, arena, domain, fn, guarded_return_cases)
+        return fn
+    fn = CppFunction(name=active_plan.fixed_abi_name if is_bind_c else unit_name,
+                     module_name=active_plan.module_name,
+                     return_type=return_type, guarded_return_type=guarded_return_type, params=params,
+                     body=[*assign_decls, *scalar_bindings, *ordered_array_bindings, *result_bindings,
+                           *static_spec, *result_post_slot_stmts, *non_static_spec, *implicit, *proc_data_stmts, *stmt_funcs, *execution], early_decls=early,
+                     is_program=False, is_bind_c=is_bind_c,
+                     source_file=source_path, source_unit=unit_name)
+    if guarded_return_type is not None and guarded_return_cases:
+        from alforce.lowering.bound_guards import guard_function_if_partial_return
+        fn = guard_function_if_partial_return(program, arena, domain, fn, guarded_return_cases)
+    return fn
 
 
 def lower_bound_internal_lambdas(

@@ -1191,7 +1191,7 @@ class _RecursiveEventScan:
                 continue
             if token in expansion_stack:
                 return self.arena.unknown(
-                    _identity_key(origin), self._environment_key(), tokens)
+                    _identity_key(origin), ("compilation-external-env",), tokens)
             branch_guards: list[GuardID] = []
             for binding in bindings:
                 value = binding.value
@@ -1247,7 +1247,7 @@ class _RecursiveEventScan:
                     _identity_key(origin), self._environment_key(), tokens)
             return self.arena.or_(*branch_guards)
         return self.arena.condition(
-            _identity_key(origin), self._environment_key(), tokens, None)
+            _identity_key(origin), ("compilation-external-env",), tokens, None)
 
     def _advance_macro(self, origin: OriginID, name: str, guard: GuardID,
                        value: MacroBindingValue) -> None:

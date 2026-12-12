@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TypeVar
 
-from alforce.cpp_ir.cpp_types import CppFundamentalType
+from alforce.cpp_ir.cpp_types import CppFundamentalType, CppType
 from alforce.cpp_ir.expressions import CppExpression, CppPreprocessorArgArm, CppPreprocessorArgChoice
 from alforce.cpp_ir.nodes import (CppFunction, CppParam, CppPreprocessorArm, CppPreprocessorChoice,
                               CppPreprocessorFunctionArm, CppPreprocessorParamArm, CppStatement, CppStructMember)
@@ -121,6 +121,41 @@ def guarded_parameter(program: BoundProgram, arena: GuardArena, domain: GuardID,
               if arena.satisfiable(branch) is not Proof.NO else None) for directive, branch in arms]
     return CppParam(type=CppFundamentalType("void", 0), is_void_ptr=False,
                     guard_arms=result, guard_end_directive=program.end_directive(origin))
+
+
+def _param_has_missing_arm(param: CppParam | None) -> bool:
+    if param is None:
+        return True
+    if not param.guard_arms:
+        return False
+    return any(_param_has_missing_arm(arm.param) for arm in param.guard_arms)
+
+
+def guard_function_if_partial_return(
+    program: BoundProgram,
+    arena: GuardArena,
+    domain: GuardID,
+    fn: CppFunction,
+    return_cases: Sequence[tuple[GuardID, CppType]],
+) -> CppFunction:
+    """Wrap *fn* in ``guarded_function`` when its guarded return type omits an arm.
+
+    A present C++ function cannot omit its return type under a preprocessor
+    guard (enforced by ``_emit_stmts._render_guarded_return_type``). When an
+    invalid subdomain (e.g. an unsupported imported kind) removes the return
+    type on one arm, the function itself is absent on that arm and emitted
+    only across the valid return-type arms.
+    """
+    if fn.guarded_return_type is None or not _param_has_missing_arm(fn.guarded_return_type):
+        return fn
+    from dataclasses import replace as _dc_replace
+
+    fn_cases: list[tuple[GuardID, CppFunction | None]] = [
+        (g, _dc_replace(fn, return_type=typ, guarded_return_type=None))
+        for g, typ in return_cases
+    ]
+    wrapped = guarded_function(program, arena, domain, fn_cases)
+    return wrapped if wrapped is not None else fn
 
 
 def guarded_function(program: BoundProgram, arena: GuardArena, domain: GuardID,

@@ -341,7 +341,7 @@ def merge_source_guard_domains(
 
     for program_index, program in enumerate(programs):
         touched_macros: set[str] = set()
-        env_epoch_keys: set[tuple[str | int, ...]] = set()
+        env_epoch_keys: set[tuple[str | int, ...]] = {external_epoch_key}
         selector_digests: dict[GuardID, str] = {}
 
         if program.macro_epochs and program.macro_epochs[0].epoch_id.predecessor is None:
@@ -375,7 +375,6 @@ def merge_source_guard_domains(
                 len(atom.source_key) == 2
                 and str(atom.source_key[0]) in _EXTERNAL_MACRO_ATOM_PREFIXES
                 and atom.epoch_key in env_epoch_keys
-                and str(atom.source_key[1]) not in touched_macros
             ):
                 mapped = _map_external_macro_atom(
                     merged_arena,
@@ -3614,6 +3613,7 @@ class SemanticBuilder:
                 d_types_all: dict[str, list[TypeExpr | None]] = {}
                 d_rank: dict[str, int] = {}
                 d_proc: dict[str, bool] = {}
+                d_invalid = False
                 for dn in dnames:
                     arms = decls_by_key.get((u_rec.unit_scope, dn), ())
                     bds = self._bound_declarations.get(arms[0].entity_id, ()) if arms else ()
@@ -3629,7 +3629,10 @@ class SemanticBuilder:
                     )
                     dt: TypeExpr | None = None
                     dt_cands: list[TypeExpr | None] = []
-                    if bds and bds[0].type.cases:
+                    if bds:
+                        if not bds[0].type.cases:
+                            d_invalid = True
+                            break
                         dt_cands = [
                             c.value for c in bds[0].type.cases
                             if self._arena.satisfiable(self._arena.and_(guard, c.guard)) is not Proof.NO
@@ -3637,13 +3640,32 @@ class SemanticBuilder:
                         dt = dt_cands[0] if dt_cands else bds[0].type.cases[0].value
                     elif arms and entity_type_gvs and arms[0].entity_id in entity_type_gvs:
                         gv = entity_type_gvs[arms[0].entity_id]
-                        if gv.cases:
-                            dt_cands = [
-                                c.value  # type: ignore[misc]
-                                for c in gv.cases
-                                if self._arena.satisfiable(self._arena.and_(guard, c.guard)) is not Proof.NO
-                            ]
-                            dt = dt_cands[0] if dt_cands else gv.cases[0].value  # type: ignore[assignment]
+                        if not gv.cases:
+                            d_invalid = True
+                            break
+                        dt_cands = [
+                            c.value  # type: ignore[misc]
+                            for c in gv.cases
+                            if self._arena.satisfiable(self._arena.and_(guard, c.guard)) is not Proof.NO
+                        ]
+                        dt = dt_cands[0] if dt_cands else gv.cases[0].value  # type: ignore[assignment]
+                    elif arms and entity_type_gvs is not None and not d_proc[dn]:
+                        # Dummy was explicitly declared (not a procedure), yet produced
+                        # no valid type in entity_type_gvs (e.g. unsupported kind arm).
+                        inv_g = self.invalid_guard_for_node(arms[0].kind_selector_node) if arms[0].kind_selector_node is not None else self._arena.false()
+                        if inv_g != self._arena.false():
+                            d_invalid = True
+                            break
+                        raw_vt = arms[0].var_type
+                        if arms[0].kind_value > 0 and "(" not in raw_vt:
+                            raw_vt = f"{raw_vt}({arms[0].kind_value})"
+                        elif arms[0].kind_name and "(" not in raw_vt:
+                            raw_vt = f"{raw_vt}({arms[0].kind_name})"
+                        dt = interface_type_str_to_expr(
+                            raw_vt, arms[0].char_len_value,
+                            builder=self, scope_id=u_rec.unit_scope, guard=guard,
+                        )
+                        dt_cands = [dt]
                     elif arms:
                         raw_vt = arms[0].var_type
                         if arms[0].kind_value > 0 and "(" not in raw_vt:
@@ -3669,6 +3691,8 @@ class SemanticBuilder:
                     elif arms:
                         dr = max((len(a.dim_specs) for a in arms if a.dim_specs), default=0)
                     d_rank[dn] = dr
+                if d_invalid:
+                    continue
                 is_elem = u_rec.is_elemental
             elif i_proc is not None:
                 if is_subroutine and bool(i_proc.return_type):

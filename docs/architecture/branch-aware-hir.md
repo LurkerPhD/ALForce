@@ -170,7 +170,7 @@ GuardArena 的 public 操作：`and/or/not/restrict/implies/disjoint/equivalent/
 
 相同拼写的宏条件跨 epoch 不自动等价。selector 来源绑定 SourceEvent/ArmID/epoch。新 selector 用项目私有前缀，经整个输入与外部宏域查重；编码以结构身份确定，碰撞确定性换名。生成物不得使用 C++ 实现保留标识符。
 
-一次编译含多个 `SourceProgram` 时，各源文件的 `GuardDomainSnapshot` 并入同一个编译级 `GuardArena`：未经源内 `#define`/`#undef` 修改的外部宏条件原子（初态环境 epoch 下对同一宏名的 `defined`/真值/符号比较原子）与具有相同操作集合摘要的外部候选配置 selector 按外部宏名或候选配置身份跨文件合一；凡被源内 `#define`/`#undef` 触及过相应宏名的 epoch 原子、文件局部条件组/arm 原子以及 `unknown` 原子均保留各自的 `SourceID`/`MacroEpochID`/`OriginID` 作用域键，不得跨文件或跨 epoch 合一。
+一次编译含多个 `SourceProgram` 时，各源文件的 `GuardDomainSnapshot` 并入同一个编译级 `GuardArena`：初态外部环境 epoch 下对同一外部宏名的 `defined`/真值/符号比较原子（即使源内头文件随后用 `#if !defined M / #define M ...` 提供默认值，初态环境查询本身仍指向同一个外部构建环境）、展开全部源内宏后仅剩外部宏的残余条件、以及具有相同操作集合摘要的外部候选配置 selector 按外部宏名或候选配置身份跨文件合一；文件局部条件组/arm 原子以及源内宏展开错误产生的局部 `unknown` 原子均保留各自的 `SourceID`/`MacroEpochID`/`OriginID` 作用域键，不得跨文件或跨 epoch 合一。
 
 ### 4.1.1 R1-C3d：epoch DAG 与闭合 checkpoint
 

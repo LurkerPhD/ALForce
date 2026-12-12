@@ -121,6 +121,17 @@ class GuardArena:
         self._sat_cache: dict[GuardID, Proof] = {}
         self._sat_cache_n: int = 0
         self._constraints_sat: Proof | None = None
+        self._repr_cache: dict[GuardExpressionPart, str] = {}
+        self._and2_cache: dict[tuple[GuardID, GuardID], GuardID] = {}
+        self._or2_cache: dict[tuple[GuardID, GuardID], GuardID] = {}
+
+    def _expr_sort_key(self, ek: GuardExpressionPart) -> str:
+        cached = self._repr_cache.get(ek)
+        if cached is not None:
+            return cached
+        s = repr(ek)
+        self._repr_cache[ek] = s
+        return s
 
     @classmethod
     def from_snapshot(cls, snapshot: GuardDomainSnapshot) -> GuardArena:
@@ -395,6 +406,10 @@ class GuardArena:
                 return b
             if b == _TRUE or a == b:
                 return a
+            pair = (a, b)
+            cached = self._and2_cache.get(pair)
+            if cached is not None:
+                return cached
         elif all(g is _TRUE or g == _TRUE for g in guards):
             return _TRUE
         items: set[GuardID] = set()
@@ -479,8 +494,12 @@ class GuardArena:
                         return _FALSE
 
         if len(items) == 1:
-            return next(iter(items))
-        return GuardID(("and", *sorted((g.expression_key for g in items), key=repr)))
+            res = next(iter(items))
+        else:
+            res = GuardID(("and", *sorted((g.expression_key for g in items), key=self._expr_sort_key)))
+        if n == 2:
+            self._and2_cache[(guards[0], guards[1])] = res
+        return res
 
     def or_(self, *guards: GuardID) -> GuardID:
         n = len(guards)
@@ -505,6 +524,10 @@ class GuardArena:
                 return b
             if b == _FALSE or a == b:
                 return a
+            pair = (a, b)
+            cached = self._or2_cache.get(pair)
+            if cached is not None:
+                return cached
         elif all(g is _FALSE or g == _FALSE for g in guards):
             return _FALSE
         items: set[GuardID] = set()
@@ -595,9 +618,16 @@ class GuardArena:
                 else:
                     simplified.append(self.and_(*(_nested_guard(k) for k in cl)))
             if len(simplified) == 1:
-                return simplified[0]
-            return GuardID(("or", *sorted((g.expression_key for g in simplified), key=repr)))
-        return GuardID(("or", *sorted((g.expression_key for g in items), key=repr)))
+                res = simplified[0]
+            else:
+                res = GuardID(("or", *sorted((g.expression_key for g in simplified), key=self._expr_sort_key)))
+            if n == 2:
+                self._or2_cache[(guards[0], guards[1])] = res
+            return res
+        res = GuardID(("or", *sorted((g.expression_key for g in items), key=self._expr_sort_key)))
+        if n == 2:
+            self._or2_cache[(guards[0], guards[1])] = res
+        return res
 
     def not_(self, guard: GuardID) -> GuardID:
         if guard is _TRUE or guard == _TRUE:

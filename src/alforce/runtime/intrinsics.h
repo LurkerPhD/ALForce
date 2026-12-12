@@ -442,6 +442,7 @@ inline f2c_i4 abs(f2c_i4 a)    { return abs_int(a); }
 inline f2c_i8 abs(f2c_i8 a)    { return a < 0 ? -a : a; }
 inline f2c_r4    abs(f2c_r4 a)       { return abs_real(a); }
 inline f2c_r8  abs(f2c_r8 a)     { return abs_double(a); }
+inline f2c_r16 abs(f2c_r16 a)    { return std::fabs(a); }
 inline f2c_r4    abs(const f2c_c8& z)  { return abs_complex(z); }
 inline f2c_r8  abs(const f2c_c16& z) { return abs_dcomplex(z); }
 

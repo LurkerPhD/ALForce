@@ -1109,11 +1109,19 @@ def solve_expr_fact(state: SemanticSolveState,
                         (*left_rank_case.provenance, *right_rank_case.provenance, node.origin)))
             guarded_types = make_guarded_value(arena, guard, tuple(output_types), input_ids=(node_id,))
             guarded_ranks = make_guarded_value(arena, guard, tuple(output_ranks), input_ids=(node_id,))
-            if (not output_types or not output_ranks
-                    or arena.satisfiable(guarded_types.missing) is not Proof.NO
-                    or arena.satisfiable(guarded_types.conflict) is not Proof.NO
-                    or arena.satisfiable(guarded_ranks.missing) is not Proof.NO
-                    or arena.satisfiable(guarded_ranks.conflict) is not Proof.NO):
+            if not output_types or not output_ranks:
+                covered = False
+            else:
+                guarded_types, guarded_ranks, covered = state.narrow_missing_to_valid_domain(
+                    guarded_types,
+                    guarded_ranks,
+                    guard,
+                    scope_id,
+                    node_id,
+                    extra_nodes=(lc.node_id, rc.node_id),
+                    reason=f"operator '{op}' invalidated by SOURCE_INVALID subdomain",
+                )
+            if not covered:
                 _emit_conf(CellKey(node_id, "R2", "bin_guard_coverage"), "E_UNBOUND",
                            f"incomplete operand facts for operator '{op}'", node_id=node_id)
                 return None

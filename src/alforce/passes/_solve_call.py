@@ -728,10 +728,22 @@ def _solve_call_expr(
                     res_rank_cases = [GuardedCase(guard, elem_rank, (node.origin,))]
             guarded_type = make_guarded_value(arena, guard, tuple(type_cases), input_ids=(node_id,))
             guarded_rank = make_guarded_value(arena, guard, tuple(res_rank_cases), input_ids=(node_id,))
-            if (arena.satisfiable(guarded_type.missing) is not Proof.NO
-                    or arena.satisfiable(guarded_type.conflict) is not Proof.NO
-                    or arena.satisfiable(guarded_rank.missing) is not Proof.NO
-                    or arena.satisfiable(guarded_rank.conflict) is not Proof.NO):
+            extra_call_scopes = (
+                (result_entity.scope, target.unit_scope)
+                if target is not None
+                else (result_entity.scope,)
+            )
+            guarded_type, guarded_rank, is_covered = state.narrow_missing_to_valid_domain(
+                guarded_type,
+                guarded_rank,
+                guard,
+                scope_id,
+                node_id,
+                extra_scopes=extra_call_scopes,
+                extra_nodes=tuple(aid for _kw, aid in actuals),
+                reason=f"call to '{raw_fn}' invalidated by SOURCE_INVALID subdomain",
+            )
+            if not is_covered:
                 _emit_conf(CellKey(node_id, "R4", "call_result_coverage"), "E_UNBOUND",
                            f"function '{raw_fn}' has incomplete or conflicting result facts", node_id=node_id)
                 return None
@@ -928,9 +940,16 @@ def _solve_call_expr(
                 rank_cases_intrinsic.append(GuardedCase(active, selected_result[1], (node.origin,)))
             types = make_guarded_value(arena, guard, tuple(type_cases_intrinsic), input_ids=(node_id,))
             ranks = make_guarded_value(arena, guard, tuple(rank_cases_intrinsic), input_ids=(node_id,))
-            if (arena.satisfiable(types.missing) is not Proof.NO or arena.satisfiable(types.conflict) is not Proof.NO
-                    or arena.satisfiable(ranks.missing) is not Proof.NO
-                    or arena.satisfiable(ranks.conflict) is not Proof.NO):
+            types, ranks, is_covered = state.narrow_missing_to_valid_domain(
+                types,
+                ranks,
+                guard,
+                scope_id,
+                node_id,
+                extra_nodes=tuple(aid for _kw, aid in actuals),
+                reason=f"intrinsic '{fn_name}' invalidated by SOURCE_INVALID subdomain",
+            )
+            if not is_covered:
                 _emit_conf(CellKey(node_id, "R5", "intrinsic_guard_coverage"), "E_UNBOUND",
                            f"conditional argument facts for '{fn_name}' are incomplete", node_id=node_id)
                 return None
@@ -1518,8 +1537,22 @@ def _solve_call_expr(
             else (GuardedCase(guard, res_t, (node.origin,)),)
         )
         guarded_result = make_guarded_value(arena, guard, result_cases, input_ids=(node_id,))
-        if (arena.satisfiable(guarded_result.missing) is not Proof.NO
-                or arena.satisfiable(guarded_result.conflict) is not Proof.NO):
+        dummy_rank_gv = make_guarded_value(
+            arena,
+            guard,
+            (GuardedCase(guard, res_rank, (node.origin,)),),
+            input_ids=(node_id,),
+        )
+        guarded_result, _dummy_r, is_covered = state.narrow_missing_to_valid_domain(
+            guarded_result,
+            dummy_rank_gv,
+            guard,
+            scope_id,
+            node_id,
+            extra_nodes=tuple(aid for _kw, aid in actuals),
+            reason=f"intrinsic '{fn_name}' result invalidated by SOURCE_INVALID subdomain",
+        )
+        if not is_covered:
             _emit_conf(CellKey(node_id, "R5", "guarded_intrinsic_type"), "E_UNBOUND",
                        f"conditional result type for '{fn_name}' is incomplete", node_id=node_id)
             return None

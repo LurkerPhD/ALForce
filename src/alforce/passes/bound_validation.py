@@ -355,7 +355,9 @@ def validate_bound_program(
         program.node(node_id)
         inv_g = program.invalid_guard_for_node(node_id, arena)
         effective_missing = arena.and_(value.missing, arena.not_(inv_g))
-        if (not value.cases or arena.satisfiable(effective_missing) is not Proof.NO
+        not_file_inv_g, unknown_file_inv = _file_invalid_guards(node_id.origin.file_id)
+        if (not value.cases
+                or escapes_invalid(effective_missing, not_file_inv_g, unknown_file_inv)
                 or arena.satisfiable(value.conflict) is not Proof.NO
                 or arena.satisfiable(value.unknown) is not Proof.NO):
             raise BoundValidationError(f"incomplete or conflicting expression facts {node_id}")
@@ -526,6 +528,12 @@ def validate_bound_program(
         file_unknown_inv_guards: set[GuardID] = set()
         if isinstance(_plan_id.owner, _PlanOpID):
             op_nid = _plan_id.owner.node_id
+            plan_file_ids = {op_nid.origin.file_id}
+            if isinstance(plan, CallPlan):
+                for _cc in plan.variant.cases:
+                    _ct = _cc.value.target
+                    if isinstance(_ct, (BoundProcedureTarget, StatementFunctionTarget)):
+                        plan_file_ids.add(_ct.entity.scope.file_id)
             inv_parts: list[GuardID] = []
             for rec in program.invalid_subdomains:
                 if rec.status not in (
@@ -533,16 +541,10 @@ def validate_bound_program(
                     ConfigDomainStatus.INPUT_MISSING,
                 ):
                     continue
-                if rec.node_id == op_nid:
+                if rec.node_id == op_nid or rec.scope_id.file_id in plan_file_ids:
                     if arena.satisfiable(rec.guard) is Proof.UNKNOWN:
                         file_unknown_inv_guards.add(rec.guard)
-                    else:
-                        inv_parts.append(arena.not_(rec.guard))
-                elif rec.scope_id.file_id == op_nid.origin.file_id:
-                    if arena.satisfiable(rec.guard) is Proof.UNKNOWN:
-                        file_unknown_inv_guards.add(rec.guard)
-                    else:
-                        inv_parts.append(arena.not_(rec.guard))
+                    inv_parts.append(arena.not_(rec.guard))
             if inv_parts:
                 not_plan_inv_g = arena.and_(*inv_parts)
         for value in values:

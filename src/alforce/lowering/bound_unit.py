@@ -823,15 +823,15 @@ def _lower_bound_program_impl(
             if proc is not None:
                 if proc.linkage is LinkageKind.INTERNAL:
                     continue
-                # A procedure can have no ABI in any configuration where it
-                # appears. Only a proven invalid domain in its own scope can
-                # account for a missing result protocol.
-                if not proc.result.cases and proc.guard != arena.true():
+                # A procedure whose entire guard is proven SOURCE_INVALID in its
+                # own scope (e.g. unsupported imported kind on its result or a
+                # dummy parameter) has no valid ABI in this build target.
+                if proc.guard != arena.true():
                     invalid = arena.or_(*(
                         rec.guard for rec in program.invalid_subdomains
                         if rec.scope_id == proc.owner and rec.status is ConfigDomainStatus.SOURCE_INVALID
                     ))
-                    if arena.implies(proc.guard, invalid) is Proof.YES:
+                    if invalid != arena.false() and arena.implies(proc.guard, invalid) is Proof.YES:
                         continue
 
                 def _collect_entry_items() -> list[SourceChild]:

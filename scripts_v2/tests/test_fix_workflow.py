@@ -1,0 +1,1035 @@
+"""Comprehensive tests for P5 fine-grained 10-unit ``FixWorkflow`` + ``TddWorkflow`` child.
+
+Covers:
+1. Happy path end-to-end on real SQLite-backed Temporal dev server:
+   ``u_fix_begin`` -> ``u_et_agent`` -> 3 verifies -> ``u_et_commit_gap``
+   (``ALForce-Unit:`` trailer + atomic ``Store.todo``) -> real ``TddWorkflow``
+   child workflow -> ``u_et_verify_tdd`` -> ``u_reconvert_candidates``
+   (triggered because ``src_tree_hash`` changed) -> ``u_fix_finalize_stem``.
+2. ``extract_loop`` verify retry (C3): ``u_et_verify_fortran_safe`` fails on
+   attempt 1, succeeds on attempt 2 -> ``u_fix_begin`` ran ONLY ONCE
+   (``fix_attempts == 1``) and ``u_et_agent`` received ``verify_attempt=1``
+   then ``verify_attempt=2``.
+3. Budget exhaustion (``fix_attempts >= max_fix_attempts`` -> ``giveup``,
+   0 agent calls) and ``extract_loop`` exhaustion -> ``u_et_check_extracted``
+   (``giveup`` + ``_landing_status``).
+4. Graceful ``request_stop`` right after ``u_et_commit_gap`` -> pauses with
+   ``PAUSED`` BEFORE launching ``TddWorkflow``; resume jumps straight to
+   ``TddWorkflow`` with 0 duplicate extractions/commits.
+5. Signal forwarding: ``request_stop`` sent to ``FixWorkflow`` while child
+   ``TddWorkflow`` is running forwards to child and pauses cleanly.
+6. Crash window "gap committed with ``ALForce-Unit:`` trailer before
+   ``units``/``todo`` recorded": ``u_reconcile_crash`` backfills ``units``
+   from git trailer; resume skips ``u_et_agent`` & ``git commit``, registers
+   ``todo``, and completes via ``TddWorkflow``.
+7. ``src_tree_hash`` unchanged -> ``u_reconvert_candidates`` skips reconversion.
+8. ``agent_failed`` fail-fast propagation (``fix_outcome='agent_failed'``,
+   ``exit_code=75``).
+9. Worker registration, CLI ``run fix``/``resume fix`` wiring, and ``F2C_FAIL``
+   never-lands-WIP invariant.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import pytest
+from temporalio import activity
+from temporalio.exceptions import CancelledError
+from temporalio.worker import Worker
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from edd import agent as agent_mod  # noqa: E402
+from edd import lock as lock_mod  # noqa: E402
+from edd import reconcile as reconcile_mod  # noqa: E402
+from edd import report as report_mod  # noqa: E402
+from edd import state as st  # noqa: E402
+from edd import verify as verify_mod  # noqa: E402
+from edd.store import Store  # noqa: E402
+from git_utils import git_commit  # noqa: E402
+from orch.cli import _build_fix_input, _resolve_workflow_name, build_parser  # noqa: E402
+from orch.client import (  # noqa: E402
+    connect_client,
+    server_down,
+    server_up,
+    signal_abort,
+    signal_stop,
+    start_workflow,
+)
+from orch.fix_activities import (  # noqa: E402
+    FIX_ACTIVITIES,
+    u_et_check_extracted,
+    u_fix_finalize_stem,
+)
+from orch.fix_types import (  # noqa: E402
+    EtCheckExtractedInput,
+    FixFinalizeStemInput,
+    FixWorkflowInput,
+    FixWorkflowResult,
+)
+from orch.fix_workflow import AGENT_EXIT_CODE, PAUSE_EXIT_CODE, FixWorkflow  # noqa: E402
+from orch.signals import UnitStatus, WorkflowStatus  # noqa: E402
+from orch.tdd_activities import TDD_ACTIVITIES  # noqa: E402
+from orch.tdd_workflow import TddWorkflow  # noqa: E402
+from orch.unit import (  # noqa: E402
+    append_unit_trailer,
+    find_commits_with_unit_trailer,
+    reconcile_crash,
+)
+from orch.worker import default_activities, default_workflows  # noqa: E402
+
+
+# ── Helpers & Fixtures ───────────────────────────────────────────────────
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(('127.0.0.1', 0))
+        return int(s.getsockname()[1])
+
+
+def _clean_git_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
+
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ['git', '-C', str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=_clean_git_env(),
+    )
+
+
+def _init_fix_repo(repo: Path) -> tuple[Path, Path]:
+    """Create a minimal git repo with src/, tests/, config.json, and corpus config."""
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, 'init', '-q')
+    _git(repo, 'config', 'user.email', 'test@example.com')
+    _git(repo, 'config', 'user.name', 'Tester')
+
+    src_file = repo / 'src' / 'passes' / 'a.py'
+    src_file.parent.mkdir(parents=True, exist_ok=True)
+    src_file.write_text('x = 1\n', encoding='utf-8')
+
+    tracked_test = repo / 'tests' / 'e2e_single' / 'existing.f'
+    tracked_test.parent.mkdir(parents=True, exist_ok=True)
+    tracked_test.write_text('      PROGRAM EXISTING\n      END\n', encoding='utf-8')
+
+    (repo / 'config.json').write_text(
+        json.dumps({
+            'prompt': {
+                'tdd': ['Fix {first_todo} ({entry_id})'],
+                'error_to_test': ['Extract gap for {stem} ({subdir}): {fail_summary}'],
+                'error_to_test_baseline': ['Extract baseline gap: {fail_summary} ({build_log})'],
+            },
+        }),
+        encoding='utf-8',
+    )
+
+    target_dir = repo / 'build_demo'
+    cpp_cand = target_dir / 'cpp_candidates'
+    cpp_cand.mkdir(parents=True, exist_ok=True)
+    (cpp_cand / '_pipeline_done').write_text('', encoding='utf-8')
+
+    corpus_cfg = repo / 'demo_corpus.json'
+    corpus_cfg.write_text(
+        json.dumps({
+            'name': 'demo',
+            'target_dir': str(target_dir),
+            'sources': [],
+        }),
+        encoding='utf-8',
+    )
+
+    (repo / '.gitignore').write_text(
+        'build_*/\n.alforce/\ntdd_log/\nedd_log/\ndemo_corpus.json\ntodo_v2.yml\n',
+        encoding='utf-8',
+    )
+
+    _git(repo, 'add', '.gitignore', 'src/', 'tests/', 'config.json')
+    _git(repo, 'commit', '-qm', 'base')
+    return repo, corpus_cfg
+
+
+def _write_tdd_report(
+    root: Path,
+    entry_id: str,
+    *,
+    conclusion: str = 'fixed',
+    files: list[str] | None = None,
+) -> Path:
+    p = report_mod.report_path(root, entry_id)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        'schema_version': 1,
+        'id': entry_id,
+        'conclusion': conclusion,
+        'root_cause': 'synthetic fix',
+        'files_changed': ['src/passes/a.py'] if files is None else files,
+        'verification': [{'command': 'pytest x', 'result': 'pass'}],
+    }
+    p.write_text(json.dumps(payload), encoding='utf-8')
+    return p
+
+
+@pytest.fixture(autouse=True)
+def _isolate_build_lock(tmp_path, monkeypatch):
+    monkeypatch.setattr(lock_mod, '_lock_path', lambda: tmp_path / '.test_build.lock')
+
+
+@pytest.fixture(scope='module')
+def temporal_server():
+    """Start one SQLite-backed Temporal dev server under /tmp/lane-h/ for the module."""
+    base = Path('/tmp/lane-h') / f'fix-wf-srv-{os.getpid()}'
+    base.mkdir(parents=True, exist_ok=True)
+    port = _free_port()
+    ui_port = _free_port()
+    address = f'127.0.0.1:{port}'
+    pid_path = base / 'temporal.pid.json'
+    db_path = base / 'temporal.db'
+    log_path = base / 'temporal.log'
+
+    server_up(
+        repo_root=base,
+        db_path=db_path,
+        address=address,
+        ui_port=ui_port,
+        pid_path=pid_path,
+        log_path=log_path,
+        wait_timeout=25.0,
+    )
+    try:
+        yield address
+    finally:
+        server_down(repo_root=base, pid_path=pid_path, timeout=10.0)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+async def _run_fix_wf(
+    address: str,
+    wf_input: FixWorkflowInput,
+    *,
+    wf_id: str,
+    task_queue: str,
+    activities: list[Any] | None = None,
+    on_started: Any = None,
+) -> FixWorkflowResult:
+    client = await connect_client(address)
+    executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix='fix-test')
+    act_list = activities if activities is not None else [*FIX_ACTIVITIES, *TDD_ACTIVITIES]
+    worker = Worker(
+        client,
+        task_queue=task_queue,
+        workflows=[FixWorkflow, TddWorkflow],
+        activities=act_list,
+        activity_executor=executor,
+    )
+    async with worker:
+        handle = await start_workflow(
+            client,
+            FixWorkflow.run,
+            wf_input,
+            workflow_id=wf_id,
+            task_queue=task_queue,
+        )
+        if on_started is not None:
+            await on_started(client, handle)
+        result = await handle.result()
+    executor.shutdown(wait=False)
+    return result
+
+
+# ── 1. Happy path end-to-end ─────────────────────────────────────────────
+
+def test_fix_workflow_happy_path_end_to_end(temporal_server, tmp_path, monkeypatch):
+    """Full E2E: u_fix_begin -> u_et_agent -> 3 verifies -> u_et_commit_gap
+    (ALForce-Unit trailer + Store.todo) -> real TddWorkflow child ->
+    u_et_verify_tdd -> u_reconvert_candidates (triggered by src_tree_hash
+    change) -> u_fix_finalize_stem."""
+    repo, corpus_cfg = _init_fix_repo(tmp_path / 'repo')
+    db_path = repo / '.alforce' / 'state.db'
+    todo_path = repo / 'todo_v2.yml'
+    corpus = 'demo'
+    key = 'mis/foo.f'
+
+    with Store(db_path) as s:
+        s.stems.set_status(corpus, key, st.STATE_DIFF)
+
+    agent_calls: list[str] = []
+    reconvert_calls: list[str] = []
+
+    def fake_agent_run(prompt, desc, cwd, **kw):
+        agent_calls.append(desc)
+        if desc.startswith('error-to-test'):
+            gap = Path(cwd) / 'tests' / 'e2e_single' / 'gap_demo_bug.f'
+            gap.parent.mkdir(parents=True, exist_ok=True)
+            gap.write_text('      PROGRAM GAP\n      PRINT *, 42\n      END\n', encoding='utf-8')
+            return 0
+        # TDD fixer modifies src/ and writes report
+        src_f = Path(cwd) / 'src' / 'passes' / 'a.py'
+        src_f.write_text('x = 2  # fixed\n', encoding='utf-8')
+        _write_tdd_report(Path(cwd), 'gap_demo_bug', conclusion='fixed', files=['src/passes/a.py'])
+        return 0
+
+    def fake_reconvert(ctx, *args, **kwargs):
+        reconvert_calls.append('reconvert')
+        ctx.cpp_candidates.mkdir(parents=True, exist_ok=True)
+        (ctx.cpp_candidates / '_pipeline_done').write_text('', encoding='utf-8')
+        return True
+
+    monkeypatch.setattr(agent_mod, 'run', fake_agent_run)
+    monkeypatch.setattr(agent_mod, 'agent_name', lambda a=None: a or 'claude')
+    monkeypatch.setattr(verify_mod, 'verify_test_fails', lambda tn: True)
+    monkeypatch.setattr(verify_mod, 'verify_test_passes_fortran', lambda tn: True)
+    monkeypatch.setattr(verify_mod, 'verify_regression', lambda entry, jobs=16: True)
+    monkeypatch.setattr(verify_mod, 'run_full_regression', lambda jobs=16, todo_path=None: True)
+    monkeypatch.setattr(reconcile_mod, 'ensure_current', fake_reconvert)
+
+    inp = FixWorkflowInput(
+        config_path=str(corpus_cfg),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        todo_path=str(todo_path),
+        corpus=corpus,
+        key=key,
+        stem='foo.f',
+        fail_status=st.STATE_DIFF,
+        fail_details='output mismatch in foo',
+        agent='claude',
+        fix_round=1,
+    )
+    res = asyncio.run(
+        _run_fix_wf(
+            temporal_server,
+            inp,
+            wf_id=f'fix-happy-{os.getpid()}',
+            task_queue=f'tq-fix-happy-{os.getpid()}',
+        )
+    )
+
+    assert res.status == WorkflowStatus.COMPLETED.value
+    assert res.fix_outcome == 'done'
+    assert res.et_entry_id == 'gap_demo_bug'
+    assert res.reconverted is True
+    assert reconvert_calls == ['reconvert']
+    assert len(agent_calls) == 2  # 1 et_agent + 1 tdd_agent_fix
+
+    # Verify ALForce-Unit trailers in git log (both gap commit and tdd commit)
+    trailers = dict((ukey, sha) for sha, ukey in find_commits_with_unit_trailer(repo))
+    assert f'fix:et_commit:{corpus}:{key}:1' in trailers
+    assert 'tdd:commit:gap_demo_bug:1' in trailers
+
+    # Verify Store state
+    with Store(db_path) as s:
+        assert s.stems.get_fix_attempt(corpus, key) == 1
+        assert s.stems.get(corpus, key)['status'] == st.STATE_WIP
+        entry = s.todo.get('gap_demo_bug')
+        assert entry is not None and entry.status == 'done'
+
+
+# ── 2. extract_loop verify retry (C3) ────────────────────────────────────
+
+def test_fix_workflow_extract_loop_verify_retry_c3(temporal_server, tmp_path, monkeypatch):
+    """u_et_verify_fortran_safe fails on attempt 1 ('/*'), succeeds on attempt 2:
+    u_fix_begin ran ONLY ONCE (fix_attempts == 1) and u_et_agent saw
+    verify_attempt=1 then verify_attempt=2 (with retry prompt note)."""
+    repo, corpus_cfg = _init_fix_repo(tmp_path / 'repo')
+    db_path = repo / '.alforce' / 'state.db'
+    todo_path = repo / 'todo_v2.yml'
+    corpus = 'demo'
+    key = 'mis/bar.f'
+
+    with Store(db_path) as s:
+        s.stems.set_status(corpus, key, st.STATE_DIFF)
+
+    et_prompts: list[str] = []
+
+    def fake_agent_run(prompt, desc, cwd, **kw):
+        if desc.startswith('error-to-test'):
+            et_prompts.append(prompt)
+            gap = Path(cwd) / 'tests' / 'e2e_single' / 'gap_retry_case.f'
+            gap.parent.mkdir(parents=True, exist_ok=True)
+            if len(et_prompts) == 1:
+                # Attempt 1: contains unsafe '/*' -> fails u_et_verify_fortran_safe
+                gap.write_text('C Source: dir/*.f\n      PROGRAM BAD\n      END\n', encoding='utf-8')
+            else:
+                # Attempt 2: clean Fortran
+                gap.write_text('      PROGRAM GOOD\n      END\n', encoding='utf-8')
+            return 0
+        src_f = Path(cwd) / 'src' / 'passes' / 'a.py'
+        src_f.write_text('x = 99\n', encoding='utf-8')
+        _write_tdd_report(Path(cwd), 'gap_retry_case', conclusion='fixed', files=['src/passes/a.py'])
+        return 0
+
+    def fake_reconvert(ctx, *args, **kwargs):
+        ctx.cpp_candidates.mkdir(parents=True, exist_ok=True)
+        (ctx.cpp_candidates / '_pipeline_done').write_text('', encoding='utf-8')
+        return True
+
+    monkeypatch.setattr(agent_mod, 'run', fake_agent_run)
+    monkeypatch.setattr(agent_mod, 'agent_name', lambda a=None: a or 'claude')
+    monkeypatch.setattr(verify_mod, 'verify_test_fails', lambda tn: True)
+    monkeypatch.setattr(verify_mod, 'verify_test_passes_fortran', lambda tn: True)
+    monkeypatch.setattr(verify_mod, 'verify_regression', lambda entry, jobs=16: True)
+    monkeypatch.setattr(verify_mod, 'run_full_regression', lambda jobs=16, todo_path=None: True)
+    monkeypatch.setattr(reconcile_mod, 'ensure_current', fake_reconvert)
+
+    inp = FixWorkflowInput(
+        config_path=str(corpus_cfg),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        todo_path=str(todo_path),
+        corpus=corpus,
+        key=key,
+        stem='bar.f',
+        fail_status=st.STATE_DIFF,
+        max_verify_retries=3,
+        max_fix_attempts=3,
+        fix_round=1,
+    )
+    res = asyncio.run(
+        _run_fix_wf(
+            temporal_server,
+            inp,
+            wf_id=f'fix-retry-c3-{os.getpid()}',
+            task_queue=f'tq-fix-retry-c3-{os.getpid()}',
+        )
+    )
+
+    assert res.status == WorkflowStatus.COMPLETED.value
+    assert res.fix_outcome == 'done'
+    assert res.et_entry_id == 'gap_retry_case'
+    # C3: u_et_agent ran twice (verify_attempt 1 then 2), retry prompt appeared on attempt 2
+    assert len(et_prompts) == 2
+    assert '第2次尝试' not in et_prompts[0]
+    assert '第2次尝试' in et_prompts[1]
+    # C3: u_fix_begin ran ONLY ONCE -> fix_attempts == 1 (NOT 2!)
+    with Store(db_path) as s:
+        assert s.stems.get_fix_attempt(corpus, key) == 1
+
+
+# ── 3. Budget exhaustion & extract_loop exhaustion ───────────────────────
+
+def test_fix_workflow_budget_exhausted_gives_up_with_zero_agent_calls(
+    temporal_server, tmp_path, monkeypatch
+):
+    repo, corpus_cfg = _init_fix_repo(tmp_path / 'repo')
+    db_path = repo / '.alforce' / 'state.db'
+    corpus = 'demo'
+    key = 'mis/budget.f'
+
+    with Store(db_path) as s:
+        s.stems.set_status(corpus, key, st.STATE_DIFF)
+        s.stems.set_fix_attempt(corpus, key, 3)
+
+    agent_calls: list[str] = []
+    monkeypatch.setattr(agent_mod, 'run', lambda *a, **kw: agent_calls.append('called') or 0)
+
+    inp = FixWorkflowInput(
+        config_path=str(corpus_cfg),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        corpus=corpus,
+        key=key,
+        stem='budget.f',
+        fail_status=st.STATE_DIFF,
+        max_fix_attempts=3,
+        fix_round=4,
+    )
+    res = asyncio.run(
+        _run_fix_wf(
+            temporal_server,
+            inp,
+            wf_id=f'fix-budget-{os.getpid()}',
+            task_queue=f'tq-fix-budget-{os.getpid()}',
+        )
+    )
+
+    assert res.status == WorkflowStatus.COMPLETED.value
+    assert res.fix_outcome == 'giveup'
+    assert agent_calls == []
+
+
+def test_fix_workflow_extract_loop_exhaustion_runs_check_extracted(
+    temporal_server, tmp_path, monkeypatch
+):
+    repo, corpus_cfg = _init_fix_repo(tmp_path / 'repo')
+    db_path = repo / '.alforce' / 'state.db'
+    corpus = 'demo'
+    key = 'mis/exhaust.f'
+
+    with Store(db_path) as s:
+        s.stems.set_status(corpus, key, st.STATE_DIFF)
+
+    attempts = {'n': 0}
+
+    def fake_agent_run(prompt, desc, cwd, **kw):
+        attempts['n'] += 1
+        # Writes a gap test that never fails on alforce
+        gap = Path(cwd) / 'tests' / 'e2e_single' / 'gap_never_fails.f'
+        gap.parent.mkdir(parents=True, exist_ok=True)
+        gap.write_text('      PROGRAM OK\n      END\n', encoding='utf-8')
+        return 0
+
+    monkeypatch.setattr(agent_mod, 'run', fake_agent_run)
+    monkeypatch.setattr(verify_mod, 'verify_test_fails', lambda tn: False)
+
+    inp = FixWorkflowInput(
+        config_path=str(corpus_cfg),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        corpus=corpus,
+        key=key,
+        stem='exhaust.f',
+        fail_status=st.STATE_DIFF,
+        max_verify_retries=2,
+        max_fix_attempts=3,
+        fix_round=1,
+    )
+    res = asyncio.run(
+        _run_fix_wf(
+            temporal_server,
+            inp,
+            wf_id=f'fix-exhaust-{os.getpid()}',
+            task_queue=f'tq-fix-exhaust-{os.getpid()}',
+        )
+    )
+
+    assert res.status == WorkflowStatus.COMPLETED.value
+    assert res.fix_outcome == 'giveup'
+    assert attempts['n'] == 2
+    assert not (repo / 'tests' / 'e2e_single' / 'gap_never_fails.f').exists()
+    with Store(db_path) as s:
+        assert s.stems.get(corpus, key)['status'] == st.STATE_WIP
+
+
+# ── 4. Graceful request_stop right after u_et_commit_gap & resume ────────
+
+def test_fix_workflow_stop_after_commit_gap_and_resume_skips_extraction(
+    temporal_server, tmp_path, monkeypatch
+):
+    """request_stop right after u_et_commit_gap pauses BEFORE TddWorkflow;
+    resuming launches TddWorkflow with 0 duplicate et_agent or git commits."""
+    repo, corpus_cfg = _init_fix_repo(tmp_path / 'repo')
+    db_path = repo / '.alforce' / 'state.db'
+    todo_path = repo / 'todo_v2.yml'
+    corpus = 'demo'
+    key = 'mis/pause_gap.f'
+
+    with Store(db_path) as s:
+        s.stems.set_status(corpus, key, st.STATE_DIFF)
+
+    et_calls = {'n': 0}
+    tdd_calls = {'n': 0}
+    commit_entered = threading.Event()
+    commit_release = threading.Event()
+
+    real_git_commit = git_commit
+
+    def slow_gap_commit(cwd, paths, message, author=None):
+        if 'fix:et_commit:' in message:
+            commit_entered.set()
+            commit_release.wait(timeout=10.0)
+        return real_git_commit(cwd, paths, message, author=author)
+
+    def fake_agent_run(prompt, desc, cwd, **kw):
+        if desc.startswith('error-to-test'):
+            et_calls['n'] += 1
+            gap = Path(cwd) / 'tests' / 'e2e_single' / 'gap_pause_me.f'
+            gap.parent.mkdir(parents=True, exist_ok=True)
+            gap.write_text('      PROGRAM P\n      END\n', encoding='utf-8')
+            return 0
+        tdd_calls['n'] += 1
+        src_f = Path(cwd) / 'src' / 'passes' / 'a.py'
+        src_f.write_text('x = 7\n', encoding='utf-8')
+        _write_tdd_report(Path(cwd), 'gap_pause_me', conclusion='fixed', files=['src/passes/a.py'])
+        return 0
+
+    def fake_reconvert(ctx, *args, **kwargs):
+        ctx.cpp_candidates.mkdir(parents=True, exist_ok=True)
+        (ctx.cpp_candidates / '_pipeline_done').write_text('', encoding='utf-8')
+        return True
+
+    import orch.fix_activities as fix_act_mod
+    monkeypatch.setattr(fix_act_mod, 'git_commit', slow_gap_commit)
+    monkeypatch.setattr(agent_mod, 'run', fake_agent_run)
+    monkeypatch.setattr(agent_mod, 'agent_name', lambda a=None: a or 'claude')
+    monkeypatch.setattr(verify_mod, 'verify_test_fails', lambda tn: True)
+    monkeypatch.setattr(verify_mod, 'verify_test_passes_fortran', lambda tn: True)
+    monkeypatch.setattr(verify_mod, 'verify_regression', lambda entry, jobs=16: True)
+    monkeypatch.setattr(verify_mod, 'run_full_regression', lambda jobs=16, todo_path=None: True)
+    monkeypatch.setattr(reconcile_mod, 'ensure_current', fake_reconvert)
+
+    inp = FixWorkflowInput(
+        config_path=str(corpus_cfg),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        todo_path=str(todo_path),
+        corpus=corpus,
+        key=key,
+        stem='pause_gap.f',
+        fail_status=st.STATE_DIFF,
+        fix_round=1,
+    )
+
+    async def stop_during_commit(client, handle):
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, lambda: commit_entered.wait(timeout=15.0))
+        await signal_stop(client, handle.id, reason='pause after gap commit')
+        commit_release.set()
+
+    # Run 1: pauses immediately after u_et_commit_gap, BEFORE TddWorkflow
+    res1 = asyncio.run(
+        _run_fix_wf(
+            temporal_server,
+            inp,
+            wf_id=f'fix-pause-1-{os.getpid()}',
+            task_queue=f'tq-fix-pause-1-{os.getpid()}',
+            on_started=stop_during_commit,
+        )
+    )
+    assert res1.status == WorkflowStatus.PAUSED.value
+    assert res1.exit_code == PAUSE_EXIT_CODE
+    assert res1.et_entry_id == 'gap_pause_me'
+    assert et_calls['n'] == 1
+    assert tdd_calls['n'] == 0  # TddWorkflow was NOT launched
+
+    # Run 2 (resume): skips extraction & gap commit, runs TddWorkflow and completes
+    commit_release.set()
+    res2 = asyncio.run(
+        _run_fix_wf(
+            temporal_server,
+            inp,
+            wf_id=f'fix-pause-2-{os.getpid()}',
+            task_queue=f'tq-fix-pause-2-{os.getpid()}',
+        )
+    )
+    assert res2.status == WorkflowStatus.COMPLETED.value
+    assert res2.fix_outcome == 'done'
+    assert res2.et_entry_id == 'gap_pause_me'
+    assert et_calls['n'] == 1   # 0 duplicate extractions!
+    assert tdd_calls['n'] == 1  # TddWorkflow ran once
+
+
+# ── 5. Signal forwarding to running TddWorkflow child ────────────────────
+
+def test_fix_workflow_forwards_request_stop_to_running_tdd_child(
+    temporal_server, tmp_path, monkeypatch
+):
+    """request_stop sent to FixWorkflow while TddWorkflow child is in u_tdd_agent_fix
+    is forwarded to the child so both pause cleanly."""
+    repo, corpus_cfg = _init_fix_repo(tmp_path / 'repo')
+    db_path = repo / '.alforce' / 'state.db'
+    todo_path = repo / 'todo_v2.yml'
+    corpus = 'demo'
+    key = 'mis/fwd_stop.f'
+
+    with Store(db_path) as s:
+        s.stems.set_status(corpus, key, st.STATE_DIFF)
+
+    tdd_entered = threading.Event()
+    tdd_release = threading.Event()
+
+    def fake_agent_run(prompt, desc, cwd, **kw):
+        if desc.startswith('error-to-test'):
+            gap = Path(cwd) / 'tests' / 'e2e_single' / 'gap_fwd_stop.f'
+            gap.parent.mkdir(parents=True, exist_ok=True)
+            gap.write_text('      PROGRAM F\n      END\n', encoding='utf-8')
+            return 0
+        # Inside TddWorkflow's u_tdd_agent_fix
+        tdd_entered.set()
+        tdd_release.wait(timeout=15.0)
+        # Write a retryable conclusion='not_fixed' so TddWorkflow hits its
+        # clean-stop boundary right after u_tdd_agent_fix without committing.
+        _write_tdd_report(Path(cwd), 'gap_fwd_stop', conclusion='not_fixed', files=[])
+        return 0
+
+    monkeypatch.setattr(agent_mod, 'run', fake_agent_run)
+    monkeypatch.setattr(agent_mod, 'agent_name', lambda a=None: a or 'claude')
+    monkeypatch.setattr(verify_mod, 'verify_test_fails', lambda tn: True)
+    monkeypatch.setattr(verify_mod, 'verify_test_passes_fortran', lambda tn: True)
+
+    inp = FixWorkflowInput(
+        config_path=str(corpus_cfg),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        todo_path=str(todo_path),
+        corpus=corpus,
+        key=key,
+        stem='fwd_stop.f',
+        fail_status=st.STATE_DIFF,
+        fix_round=1,
+    )
+
+    async def stop_during_tdd_child(client, handle):
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, lambda: tdd_entered.wait(timeout=15.0))
+        await signal_stop(client, handle.id, reason='stop during child tdd')
+        tdd_release.set()
+
+    res = asyncio.run(
+        _run_fix_wf(
+            temporal_server,
+            inp,
+            wf_id=f'fix-fwd-stop-{os.getpid()}',
+            task_queue=f'tq-fix-fwd-stop-{os.getpid()}',
+            on_started=stop_during_tdd_child,
+        )
+    )
+
+    assert res.status == WorkflowStatus.PAUSED.value
+    assert res.fix_outcome == 'paused'
+    assert res.exit_code == PAUSE_EXIT_CODE
+
+
+# ── 6. Crash window: gap committed with ALForce-Unit trailer before Store ─
+
+def test_fix_workflow_crash_window_backfill_skips_gap_commit(
+    temporal_server, tmp_path, monkeypatch
+):
+    """Simulate crash AFTER git commit (with ALForce-Unit trailer) and BEFORE
+    Store.tx(): u_reconcile_crash backfills units, then resume skips et_agent
+    and git commit, registers todo, and completes via TddWorkflow."""
+    repo, corpus_cfg = _init_fix_repo(tmp_path / 'repo')
+    db_path = repo / '.alforce' / 'state.db'
+    todo_path = repo / 'todo_v2.yml'
+    corpus = 'demo'
+    key = 'mis/crash_gap.f'
+    fix_round = 1
+    commit_unit_key = f'fix:et_commit:{corpus}:{key}:{fix_round}'
+
+    with Store(db_path) as s:
+        s.stems.set_status(corpus, key, st.STATE_DIFF)
+
+    # Simulate the crash: gap test was committed to git with ALForce-Unit trailer,
+    # but Store has NO units row and NO todo row.
+    gap = repo / 'tests' / 'e2e_single' / 'gap_crashed_commit.f'
+    gap.parent.mkdir(parents=True, exist_ok=True)
+    gap.write_text('      PROGRAM CRASH\n      END\n', encoding='utf-8')
+    msg = append_unit_trailer('gap: crashed commit', commit_unit_key)
+    rc, _out = git_commit(repo, ['tests/e2e_single/gap_crashed_commit.f'], msg, author='Tester/claude')
+    assert rc == 0
+
+    commits_before = _git(repo, 'rev-list', '--count', 'HEAD').stdout.strip()
+
+    # Run crash reconciliation -> backfills units[commit_unit_key] from git trailer
+    rec = reconcile_crash(repo, db_path)
+    assert commit_unit_key in rec['backfilled_units']
+    with Store(db_path) as s:
+        assert s.units.get(commit_unit_key)['status'] == UnitStatus.COMPLETED.value
+        assert s.todo.get('gap_crashed_commit') is None  # not registered yet
+
+    et_calls = {'n': 0}
+    tdd_calls = {'n': 0}
+
+    def fake_agent_run(prompt, desc, cwd, **kw):
+        if desc.startswith('error-to-test'):
+            et_calls['n'] += 1
+            return 0
+        tdd_calls['n'] += 1
+        src_f = Path(cwd) / 'src' / 'passes' / 'a.py'
+        src_f.write_text('x = 42\n', encoding='utf-8')
+        _write_tdd_report(Path(cwd), 'gap_crashed_commit', conclusion='fixed', files=['src/passes/a.py'])
+        return 0
+
+    def fake_reconvert(ctx, *args, **kwargs):
+        ctx.cpp_candidates.mkdir(parents=True, exist_ok=True)
+        (ctx.cpp_candidates / '_pipeline_done').write_text('', encoding='utf-8')
+        return True
+
+    monkeypatch.setattr(agent_mod, 'run', fake_agent_run)
+    monkeypatch.setattr(agent_mod, 'agent_name', lambda a=None: a or 'claude')
+    monkeypatch.setattr(verify_mod, 'verify_regression', lambda entry, jobs=16: True)
+    monkeypatch.setattr(verify_mod, 'run_full_regression', lambda jobs=16, todo_path=None: True)
+    monkeypatch.setattr(reconcile_mod, 'ensure_current', fake_reconvert)
+
+    inp = FixWorkflowInput(
+        config_path=str(corpus_cfg),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        todo_path=str(todo_path),
+        corpus=corpus,
+        key=key,
+        stem='crash_gap.f',
+        fail_status=st.STATE_DIFF,
+        fix_round=fix_round,
+    )
+    res = asyncio.run(
+        _run_fix_wf(
+            temporal_server,
+            inp,
+            wf_id=f'fix-crash-resume-{os.getpid()}',
+            task_queue=f'tq-fix-crash-resume-{os.getpid()}',
+        )
+    )
+
+    assert res.status == WorkflowStatus.COMPLETED.value
+    assert res.fix_outcome == 'done'
+    assert res.et_entry_id == 'gap_crashed_commit'
+    assert et_calls['n'] == 0   # Extraction was NOT re-run!
+    assert tdd_calls['n'] == 1  # TddWorkflow ran and fixed src/
+    # Exactly 1 new commit (from TDD), NOT a duplicate gap commit
+    commits_after = _git(repo, 'rev-list', '--count', 'HEAD').stdout.strip()
+    assert int(commits_after) == int(commits_before) + 1
+
+
+# ── 7. src_tree_hash unchanged -> u_reconvert_candidates skips ───────────
+
+def test_fix_workflow_skips_reconvert_when_src_tree_hash_unchanged(
+    temporal_server, tmp_path, monkeypatch
+):
+    """When TDD finishes with verify_only (no src/ change), src_tree_hash is
+    unchanged and u_reconvert_candidates skips reconversion."""
+    repo, corpus_cfg = _init_fix_repo(tmp_path / 'repo')
+    db_path = repo / '.alforce' / 'state.db'
+    todo_path = repo / 'todo_v2.yml'
+    corpus = 'demo'
+    key = 'mis/noop_src.f'
+
+    with Store(db_path) as s:
+        s.stems.set_status(corpus, key, st.STATE_DIFF)
+
+    reconvert_calls: list[str] = []
+
+    def fake_agent_run(prompt, desc, cwd, **kw):
+        if desc.startswith('error-to-test'):
+            gap = Path(cwd) / 'tests' / 'e2e_single' / 'gap_verify_only.f'
+            gap.parent.mkdir(parents=True, exist_ok=True)
+            gap.write_text('      PROGRAM VO\n      END\n', encoding='utf-8')
+            return 0
+        # verify_only report: empty files_changed, src/ untouched
+        _write_tdd_report(Path(cwd), 'gap_verify_only', conclusion='fixed', files=[])
+        return 0
+
+    monkeypatch.setattr(agent_mod, 'run', fake_agent_run)
+    monkeypatch.setattr(agent_mod, 'agent_name', lambda a=None: a or 'claude')
+    monkeypatch.setattr(verify_mod, 'verify_test_fails', lambda tn: True)
+    monkeypatch.setattr(verify_mod, 'verify_test_passes_fortran', lambda tn: True)
+    monkeypatch.setattr(verify_mod, 'verify_regression', lambda entry, jobs=16: True)
+    monkeypatch.setattr(verify_mod, 'run_full_regression', lambda jobs=16, todo_path=None: True)
+    monkeypatch.setattr(reconcile_mod, 'ensure_current', lambda *a, **kw: reconvert_calls.append('x') or True)
+
+    inp = FixWorkflowInput(
+        config_path=str(corpus_cfg),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        todo_path=str(todo_path),
+        corpus=corpus,
+        key=key,
+        stem='noop_src.f',
+        fail_status=st.STATE_DIFF,
+        fix_round=1,
+    )
+    res = asyncio.run(
+        _run_fix_wf(
+            temporal_server,
+            inp,
+            wf_id=f'fix-no-reconv-{os.getpid()}',
+            task_queue=f'tq-fix-no-reconv-{os.getpid()}',
+        )
+    )
+
+    assert res.status == WorkflowStatus.COMPLETED.value
+    assert res.fix_outcome == 'done'
+    assert res.reconverted is False
+    assert reconvert_calls == []
+
+
+# ── 8. agent_failed fail-fast propagation ────────────────────────────────
+
+def test_fix_workflow_agent_failed_propagates_fail_fast(
+    temporal_server, tmp_path, monkeypatch
+):
+    repo, corpus_cfg = _init_fix_repo(tmp_path / 'repo')
+    db_path = repo / '.alforce' / 'state.db'
+    corpus = 'demo'
+    key = 'mis/agent_err.f'
+
+    with Store(db_path) as s:
+        s.stems.set_status(corpus, key, st.STATE_DIFF)
+
+    def boom(*a, **kw):
+        raise agent_mod.AgentCallFailed('rate limited')
+
+    monkeypatch.setattr(agent_mod, 'run', boom)
+
+    inp = FixWorkflowInput(
+        config_path=str(corpus_cfg),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        corpus=corpus,
+        key=key,
+        stem='agent_err.f',
+        fail_status=st.STATE_DIFF,
+        fix_round=1,
+    )
+    res = asyncio.run(
+        _run_fix_wf(
+            temporal_server,
+            inp,
+            wf_id=f'fix-agent-fail-{os.getpid()}',
+            task_queue=f'tq-fix-agent-fail-{os.getpid()}',
+        )
+    )
+
+    assert res.status == WorkflowStatus.FAILED.value
+    assert res.fix_outcome == 'agent_failed'
+    assert res.exit_code == AGENT_EXIT_CODE
+
+
+# ── 9. Worker registration, CLI wiring, and F2C_FAIL invariant ───────────
+
+def test_fix_worker_and_cli_wiring(tmp_path):
+    assert FixWorkflow in default_workflows()
+    acts = default_activities()
+    for fn in FIX_ACTIVITIES:
+        assert fn in acts
+
+    parser = build_parser()
+    args = parser.parse_args([
+        'run', 'fix',
+        '-c', str(tmp_path / 'cfg.json'),
+        '--repo-root', str(tmp_path),
+        '--corpus', 'demo',
+        '--key', 'mis/foo.f',
+        '--fail-status', 'DIFF',
+        '--fix-round', '2',
+        '--max-verify-retries', '4',
+        '--max-fix-attempts', '5',
+    ])
+    assert _resolve_workflow_name(args) == 'FixWorkflow'
+    finp = _build_fix_input(args)
+    assert finp.corpus == 'demo'
+    assert finp.key == 'mis/foo.f'
+    assert finp.stem == 'foo.f'
+    assert finp.fail_status == 'DIFF'
+    assert finp.fix_round == 2
+    assert finp.max_verify_retries == 4
+    assert finp.max_fix_attempts == 5
+
+
+def test_f2c_fail_phase_never_lands_wip(tmp_path):
+    """F2C_FAIL stems must NEVER be promoted to WIP by finalize or check_extracted."""
+    repo, corpus_cfg = _init_fix_repo(tmp_path / 'repo')
+    db_path = repo / '.alforce' / 'state.db'
+    corpus = 'demo'
+    key = 'src/json_file_module.F90'
+
+    with Store(db_path) as s:
+        s.stems.set_status(corpus, key, st.STATE_F2C_FAIL)
+
+    fin = u_fix_finalize_stem(FixFinalizeStemInput(
+        config_path=str(corpus_cfg),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        corpus=corpus,
+        key=key,
+        fail_status=st.STATE_F2C_FAIL,
+        fix_round=1,
+    ))
+    assert fin.fix_outcome == 'done'
+    assert fin.landed_status == ''
+
+    chk = u_et_check_extracted(EtCheckExtractedInput(
+        config_path=str(corpus_cfg),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        corpus=corpus,
+        key=key,
+        fail_status=st.STATE_F2C_FAIL,
+        fix_round=1,
+    ))
+    assert chk.fix_outcome == 'giveup'
+    assert chk.landed_status == ''
+
+    with Store(db_path) as s:
+        assert s.stems.get(corpus, key)['status'] == st.STATE_F2C_FAIL
+
+
+def test_fix_workflow_abort_cancels_running_tdd_child(
+    temporal_server, tmp_path, monkeypatch
+):
+    """abort sent to FixWorkflow while TddWorkflow child is active cancels
+    the child and exits with WorkflowStatus.ABORTED."""
+    repo, corpus_cfg = _init_fix_repo(tmp_path / 'repo')
+    db_path = repo / '.alforce' / 'state.db'
+    todo_path = repo / 'todo_v2.yml'
+    corpus = 'demo'
+    key = 'mis/abort_child.f'
+
+    with Store(db_path) as s:
+        s.stems.set_status(corpus, key, st.STATE_DIFF)
+
+    tdd_entered = threading.Event()
+    tdd_release = threading.Event()
+
+    def fake_agent_run(prompt, desc, cwd, **kw):
+        if desc.startswith('error-to-test'):
+            gap = Path(cwd) / 'tests' / 'e2e_single' / 'gap_abort_child.f'
+            gap.parent.mkdir(parents=True, exist_ok=True)
+            gap.write_text('      PROGRAM A\n      END\n', encoding='utf-8')
+            return 0
+        tdd_entered.set()
+        on_hb = kw.get('on_heartbeat')
+        deadline = 15.0
+        elapsed = 0.0
+        while elapsed < deadline and not tdd_release.is_set():
+            if on_hb is not None:
+                on_hb(type('HB', (), {'elapsed_s': elapsed, 'last_tool_call': None,
+                                      'output_lines': 0, 'output_bytes': 0})())
+            if activity.is_cancelled():
+                raise CancelledError('activity cancelled by parent abort')
+            tdd_release.wait(timeout=0.1)
+            elapsed += 0.1
+        return 0
+
+    monkeypatch.setattr(agent_mod, 'run', fake_agent_run)
+    monkeypatch.setattr(agent_mod, 'agent_name', lambda a=None: a or 'claude')
+    monkeypatch.setattr(verify_mod, 'verify_test_fails', lambda tn: True)
+    monkeypatch.setattr(verify_mod, 'verify_test_passes_fortran', lambda tn: True)
+
+    inp = FixWorkflowInput(
+        config_path=str(corpus_cfg),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        todo_path=str(todo_path),
+        corpus=corpus,
+        key=key,
+        stem='abort_child.f',
+        fail_status=st.STATE_DIFF,
+        fix_round=1,
+        heartbeat_interval=0.2,
+    )
+
+    async def abort_during_child(client, handle):
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, lambda: tdd_entered.wait(timeout=15.0))
+        await signal_abort(client, handle.id, reason='user abort during child')
+
+    res = asyncio.run(
+        _run_fix_wf(
+            temporal_server,
+            inp,
+            wf_id=f'fix-abort-child-{os.getpid()}',
+            task_queue=f'tq-fix-abort-child-{os.getpid()}',
+            on_started=abort_during_child,
+        )
+    )
+    tdd_release.set()
+
+    assert res.status == WorkflowStatus.ABORTED.value
+    assert res.fix_outcome == 'aborted'
+    assert res.exit_code == 1
+

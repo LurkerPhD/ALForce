@@ -31,11 +31,11 @@ Relative paths are resolved against the config JSON's directory.
 
 ```bash
 # Fresh scan + convert
-pypy3 convert/scripts/convert_project.py \
+python3 convert/scripts/convert_project.py \
     --project build_nastran/nastran_cpp/f2c_nastran95.json --init
 
 # Merge + re-convert
-pypy3 convert/scripts/convert_project.py \
+python3 convert/scripts/convert_project.py \
     --project build_nastran/nastran_cpp/f2c_nastran95.json --resume --force
 ```
 

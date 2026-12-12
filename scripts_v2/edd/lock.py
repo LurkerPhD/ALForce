@@ -26,9 +26,11 @@ Re-entrant within a process: the second acquire is a no-op, so an outer entry
 point and an inner one can both ask for it without self-blocking.
 """
 import fcntl
+import hashlib
 import os
 import time
 from contextlib import contextmanager
+from pathlib import Path
 
 from .config import PROJECT_ROOT
 
@@ -92,3 +94,85 @@ def build_lock():
         yield
     finally:
         release()
+
+
+# ── Per-target single-instance lock for edd_loop.py ───────────
+def target_lock_path(target_dir: Path | str) -> Path:
+    """Resolve the lockfile path for an EDD *target_dir*.
+
+    The lockfile lives OUTSIDE *target_dir* so ``edd_loop.py --fresh``
+    (which runs ``shutil.rmtree(target_dir)``) never unlinks the locked
+    inode while the lock is held.
+    """
+    resolved = Path(target_dir).expanduser().resolve()
+    root = PROJECT_ROOT.resolve()
+    try:
+        rel = resolved.relative_to(root)
+        slug = str(rel).replace(os.sep, '_')
+        digest = hashlib.sha256(str(resolved).encode('utf-8')).hexdigest()[:8]
+        return root / '.alforce' / 'locks' / f'{slug}_{digest}.lock'
+    except ValueError:
+        return resolved.parent / f'.{resolved.name}.edd_loop.lock'
+
+
+class TargetLock:
+    """Non-blocking ``flock`` lock ensuring one ``edd_loop`` per target."""
+
+    def __init__(self, target_dir: Path | str):
+        self.target_dir = Path(target_dir).expanduser().resolve()
+        self.path = target_lock_path(self.target_dir)
+        self._fd: int | None = None
+
+    def _holder(self) -> str:
+        try:
+            return self.path.read_text(encoding='utf-8').strip() or 'unknown'
+        except OSError:
+            return 'unknown'
+
+    def acquire(self) -> None:
+        if self._fd is not None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            holder = self._holder()
+            os.close(fd)
+            raise Busy(
+                f'another edd_loop is already running on {self.target_dir} '
+                f'({holder}) — refusing to run two instances on the same target',
+            )
+        os.ftruncate(fd, 0)
+        os.write(
+            fd,
+            f'pid {os.getpid()} since {time.strftime("%H:%M:%S")}'.encode(),
+        )
+        self._fd = fd
+
+    def release(self) -> None:
+        if self._fd is None:
+            return
+        try:
+            fcntl.flock(self._fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self._fd)
+            self._fd = None
+
+    def __enter__(self) -> 'TargetLock':
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.release()
+
+
+@contextmanager
+def target_lock(target_dir: Path | str):
+    """Context manager acquiring the single-instance lock for *target_dir*."""
+    tl = TargetLock(target_dir)
+    tl.acquire()
+    try:
+        yield tl
+    finally:
+        tl.release()

@@ -19,15 +19,30 @@ python3 scripts_v2/test.py run -i 8               # 8-byte integers only
 python3 scripts_v2/test.py update                 # run + regenerate todo_v2.yml
 python3 scripts_v2/test.py report                 # summarize saved results
 
-pypy3 scripts_v2/run_pipeline.py <path>           # convert Fortran → C++
-pypy3 scripts_v2/edd_loop.py resume -c <config>.json -a edd
+python3 scripts_v2/run_pipeline.py <path>         # convert Fortran → C++
+python3 scripts_v2/edd_loop.py resume -c <config>.json
+python3 scripts_v2/edd_loop.py stop -c <config>.json
 python3 scripts_v2/tdd_loop.py                    # backend from config.json["agent"]
+python3 scripts_v2/find_bad_apples.py -c <config>.json
 python3 -m scripts_v2.edd.bench_cli <corpus>      # a corpus's acceptance plan
                                                   #   --case ID | --list | -x <exe>
+
+# Temporal orchestration & domain-store CLI (scripts_v2/alforce_cli.py)
+python3 scripts_v2/alforce_cli.py server up|down|status
+python3 scripts_v2/alforce_cli.py worker
+python3 scripts_v2/alforce_cli.py run <edd|tdd|fix|bisect> -c <config>.json
+python3 scripts_v2/alforce_cli.py resume <edd|tdd|fix|bisect> -c <config>.json
+python3 scripts_v2/alforce_cli.py stop            # graceful stop at next unit boundary (exit 76)
+python3 scripts_v2/alforce_cli.py abort           # cancel active unit, salvage patch, revert
+python3 scripts_v2/alforce_cli.py status [--json] # one-shot snapshot from state.db
+python3 scripts_v2/alforce_cli.py watch           # live read-only Rich dashboard
+python3 scripts_v2/alforce_cli.py db import|export|check
 ```
 
-`-i 4` selects the 4-byte integer config only. Parallelism has no switch —
-`test.py` always uses every logical core.
+`edd_loop.py`, `tdd_loop.py`, and `find_bad_apples.py` are thin Temporal clients
+driving `EddWorkflow`, `TddWorkflow`, and `BisectWorkflow` by default (CPython
+3.12 `python3`; `pypy3` is not used). `-i 4` selects the 4-byte integer config
+only. Parallelism has no switch — `test.py` always uses every logical core.
 
 Full flag reference for every script:
 [`../docs/reference/scripts.md`](../docs/reference/scripts.md).
@@ -74,10 +89,14 @@ If `edd_loop.py` triggered a rebuild (you'll see "alforce .py modified → purgi
 cpp_candidates"), it already handled the update. When investigating a BUILD_FAIL
 or a DIFF, check timestamps before speculating about version mismatches.
 
-**`f2c_state.json` is the system state — do not touch it.** Only `edd_loop.py`
-may write it. Manual edits cause stale/missing states, wrong PASS markers, and
-lost progress. If it is corrupted, delete it and let `edd_loop.py` regenerate
-with `--reset`.
+**`<repo>/.alforce/state.db` (SQLite, WAL) is the single source of truth for
+all non-git harness state** (stem statuses, todo entries, fix attempts,
+unit checkpoints, and event stream). `todo_v2.yml` and `<target>/f2c_state.json`
+are **read-only atomic exports** generated from `state.db` for human, agent,
+and external-tool consumption — never edit them directly and never assume edits
+to them are read back. Use `python3 scripts_v2/alforce_cli.py db check` to
+verify consistency, `db export` to regenerate exports, or `edd_loop.py reset`
+to reset a corpus.
 
 ## Efficiency
 

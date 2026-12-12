@@ -130,13 +130,15 @@ def new_test_files(root: Path, before: dict[str, str]) -> list[str]:
 
 
 def commit_src(root: Path, entry: todo_v2.Entry, author: str,
-               files_changed: list[str] | None = None) -> bool:
+               files_changed: list[str] | None = None,
+               unit_key: str | None = None) -> bool:
     """Commit the src/ changes for this entry.
 
     When *files_changed* (from the report contract) is given, only those
     files are committed — anything else dirty in src/ is left alone (the
     agent declared exactly what it changed; undeclared changes are not
-    smuggled into the fix commit).
+    smuggled into the fix commit).  When *unit_key* is given, appends an
+    ``ALForce-Unit: <unit_key>`` trailer to the commit message.
     """
     gs = git_status_all(root)
     src_dirty = (gs['by_type']['modified']['src']['all']
@@ -154,6 +156,8 @@ def commit_src(root: Path, entry: todo_v2.Entry, author: str,
             return False
         src_dirty = files_changed
     msg = f"fix: {entry.id} — {entry.fail_type}"
+    if unit_key:
+        msg = f"{msg}\n\nALForce-Unit: {unit_key.strip()}\n"
     rc, out = git_commit(root, src_dirty, msg, author=author)
     if rc == 0:
         log.action(f"git commit fix: {msg} "

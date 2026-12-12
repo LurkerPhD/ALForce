@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / 'util'))
 
 import scripts_v2  # noqa: E402,F401  (bootstraps the ALCorpora submodule path)
 from alcorpora.verify import reference as bench, log  # noqa: E402
-from edd import config, state as st  # noqa: E402
+from edd import config, events, state as st  # noqa: E402
 from alcorpora.verify.log import Action  # noqa: E402
 from edd.context import EddContext  # noqa: E402
 from full_cpp_sweep import _build_all_cpp  # noqa: E402
@@ -42,7 +42,9 @@ def main() -> int:
     from edd import runner
     args.jobs = runner._resolve_jobs(None)
 
-    log.install_tee(Path(cfg['target_dir']) / 'manual_sweep.log')
+    log_path = Path(cfg['target_dir']) / 'manual_sweep.log'
+    events.rotate_log(log_path)
+    log.install_tee(log_path)
     log.reset_ts()
     ctx = EddContext(cfg, args)
 

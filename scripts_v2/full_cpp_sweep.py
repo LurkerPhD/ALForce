@@ -57,7 +57,7 @@ from agent_runner import list_agent_names  # noqa: E402
 
 import scripts_v2  # noqa: E402,F401  (bootstraps the ALCorpora submodule path)
 from alcorpora.verify import reference as bench, counts as count, log  # noqa: E402
-from edd import config, reconcile, state as st  # noqa: E402
+from edd import config, events, reconcile, state as st  # noqa: E402
 from alcorpora.verify.log import Action  # noqa: E402
 from edd.context import EddContext  # noqa: E402
 from edd.mod import (ABORT, AGENT_FAILED, AGENT_EXIT_CODE, PAUSED,  # noqa: E402
@@ -441,7 +441,9 @@ def main() -> int:
     from edd import runner
     args.jobs = runner._resolve_jobs(None)
 
-    log.install_tee(Path(cfg['target_dir']) / 'full_cpp_sweep.log')
+    log_path = Path(cfg['target_dir']) / 'full_cpp_sweep.log'
+    events.rotate_log(log_path)
+    log.install_tee(log_path)
     log.reset_ts()
     log.action(f"Config: {Path(args.config).name}", action=Action.INFO)
     log.action(f"Target: {cfg['target_dir']}", action=Action.INFO)

@@ -28,10 +28,16 @@ they must be plain and relative, and they must stay where they are.
 
 from __future__ import annotations
 
+from contextlib import suppress
 import json
+from pathlib import Path
+import sqlite3
 from typing import Any, Dict, Iterable, Optional
 
 from alcorpora.verify import log
+from . import events as events_mod
+from . import state as st
+from . import store
 
 # Artifact names.  Deliberately neutral: both flows write the same files into
 # the same target directory, and the page fetches them by these names.
@@ -57,6 +63,17 @@ def emit_event(ctx, event: Dict[str, Any]) -> None:
     event['ts'] = log.now_str()
     with (ctx.target_dir / EVENTS_NAME).open('a', encoding='utf-8') as fh:
         fh.write(json.dumps(event) + '\n')
+    sink = events_mod.get_active_sink()
+    if sink is not None and event.get('type') == 'batch':
+        with suppress(sqlite3.Error, OSError):
+            corpus = ''
+            state_path = getattr(ctx, 'state_path', None)
+            if state_path is not None:
+                corpus = store.corpus_name_for_state_path(Path(state_path))
+            payload = dict(event)
+            if corpus:
+                payload.setdefault('corpus', corpus)
+            sink.emit('webprogress.batch', payload, span='webprogress', ts=event['ts'])
 
 
 def init_events(ctx, suspect: Iterable[str] = (),
@@ -183,3 +200,182 @@ def publish_web(ctx, suspect: Iterable[str] = (),
     """
     write_graph(ctx)
     init_events(ctx, suspect=suspect, clean=clean, bad=bad)
+
+
+# ── Store-derived progress views (P2b) ────────────────────────
+_FAIL_STATUSES = frozenset(getattr(s, 'value', str(s)) for s in st.ALL_FAILS)
+
+
+def partition_stems(
+    stem_status: Dict[str, str],
+) -> tuple[list[str], list[str], list[str]]:
+    """Partition ``{stem: status}`` into sorted ``(clean, bad, suspect)`` lists."""
+    clean: list[str] = []
+    bad: list[str] = []
+    suspect: list[str] = []
+    for key, raw_status in stem_status.items():
+        val = getattr(raw_status, 'value', str(raw_status))
+        if val == st.STATE_PASS.value:
+            clean.append(key)
+        elif val in _FAIL_STATUSES:
+            bad.append(key)
+        else:
+            suspect.append(key)
+    return sorted(clean), sorted(bad), sorted(suspect)
+
+
+def derive_ckpt_from_store(
+    store_obj: store.Store,
+    corpus: str,
+    *,
+    include_runtime: bool = True,
+) -> Dict[str, Any]:
+    """Derive a ``progress_ckpt.json`` payload from ``Store`` (stems + units/events).
+
+    Preserves the exact ``clean`` / ``suspect`` / ``bad`` contract consumed by
+    the external progress page while optionally attaching live unit/event
+    metadata as non-breaking extra fields.
+    """
+    stem_status = store_obj.stems.get_all(corpus)
+    clean, bad, suspect = partition_stems(stem_status)
+    ckpt: Dict[str, Any] = {
+        'clean': clean,
+        'suspect': suspect,
+        'bad': bad,
+    }
+    if not include_runtime:
+        return ckpt
+
+    active_rows = store_obj.conn.execute(
+        'SELECT unit_key, workflow_id, kind, attempt, started '
+        'FROM units WHERE status = "running" ORDER BY started ASC, unit_key ASC',
+    ).fetchall()
+    ckpt['active_units'] = [dict(r) for r in active_rows]
+
+    hb_rows = store_obj.conn.execute(
+        'SELECT ts, unit_key, data_json FROM events '
+        'WHERE kind = "unit.heartbeat" ORDER BY id DESC LIMIT 1',
+    ).fetchall()
+    if hb_rows:
+        hb_data = json.loads(hb_rows[0]['data_json']) if hb_rows[0]['data_json'] else {}
+        ckpt['latest_heartbeat'] = {
+            'ts': hb_rows[0]['ts'],
+            'unit_key': hb_rows[0]['unit_key'],
+            **hb_data,
+        }
+    else:
+        ckpt['latest_heartbeat'] = None
+
+    bp_rows = store_obj.conn.execute(
+        'SELECT ts, unit_key, data_json FROM events '
+        'WHERE kind = "build.progress" ORDER BY id DESC LIMIT 1',
+    ).fetchall()
+    if bp_rows:
+        bp_data = json.loads(bp_rows[0]['data_json']) if bp_rows[0]['data_json'] else {}
+        ckpt['latest_build'] = {
+            'ts': bp_rows[0]['ts'],
+            'unit_key': bp_rows[0]['unit_key'],
+            **bp_data,
+        }
+    else:
+        ckpt['latest_build'] = None
+
+    tc_rows = store_obj.conn.execute(
+        'SELECT ts, unit_key, data_json FROM events '
+        'WHERE kind = "agent.tool_call" ORDER BY id DESC LIMIT 5',
+    ).fetchall()
+    recent_tools: list[Dict[str, Any]] = []
+    for row in reversed(tc_rows):
+        tdata = json.loads(row['data_json']) if row['data_json'] else {}
+        recent_tools.append({
+            'ts': row['ts'],
+            'unit_key': row['unit_key'],
+            'tool_name': str(tdata.get('tool_name', '')),
+        })
+    ckpt['recent_tools'] = recent_tools
+    return ckpt
+
+
+def derive_events_from_store(
+    store_obj: store.Store,
+    corpus: str,
+    *,
+    mode: str = 'target',
+    since_id: int = 0,
+) -> list[Dict[str, Any]]:
+    """Derive ``progress_events.jsonl`` records from ``Store`` stems + events."""
+    stem_status = store_obj.stems.get_all(corpus)
+    clean, bad, suspect = partition_stems(stem_status)
+    c_row = store_obj.corpus.get(corpus)
+    init_ts = (c_row['updated'] if c_row and c_row['updated'] else log.now_str())
+
+    out: list[Dict[str, Any]] = [{
+        'type': 'init',
+        'total': len(stem_status),
+        'mode': mode,
+        'suspect': suspect,
+        'clean': clean,
+        'bad': bad,
+        'ts': init_ts,
+    }]
+
+    rows = store_obj.conn.execute(
+        'SELECT id, ts, kind, data_json FROM events '
+        'WHERE id > ? AND kind IN ("webprogress.batch", "stem.landed") '
+        'ORDER BY id ASC',
+        (int(since_id),),
+    ).fetchall()
+    seq = 0
+    for row in rows:
+        data = json.loads(row['data_json']) if row['data_json'] else {}
+        row_corpus = data.get('corpus')
+        if row_corpus and row_corpus != corpus:
+            continue
+        raw_stems = data.get('stems')
+        if raw_stems is None and data.get('stem'):
+            raw_stems = [data['stem']]
+        if not raw_stems:
+            continue
+        seq += 1
+        outcome = str(data.get('outcome') or '')
+        if not outcome:
+            st_val = str(data.get('status') or '')
+            outcome = (
+                'clean' if st_val == st.STATE_PASS.value
+                else 'bad' if st_val in _FAIL_STATUSES
+                else 'pending'
+            )
+        out.append({
+            'type': 'batch',
+            'seq': seq,
+            'layer': data.get('layer'),
+            'level': int(data.get('level', 0)),
+            'parent': data.get('parent'),
+            'stems': sorted(str(s) for s in raw_stems),
+            'outcome': outcome,
+            'ts': row['ts'],
+        })
+    return out
+
+
+def export_from_store(
+    store_obj: store.Store,
+    corpus: str,
+    target_dir: Path | str,
+    *,
+    mode: str = 'target',
+    include_runtime: bool = True,
+) -> Dict[str, Path]:
+    """Atomically export ``progress_ckpt.json`` and ``progress_events.jsonl`` from ``Store``."""
+    tdir = Path(target_dir)
+    ckpt = derive_ckpt_from_store(store_obj, corpus, include_runtime=include_runtime)
+    ev_list = derive_events_from_store(store_obj, corpus, mode=mode)
+
+    ckpt_path = tdir / CKPT_NAME
+    events_path = tdir / EVENTS_NAME
+    store.atomic_write_text(ckpt_path, json.dumps(ckpt))
+    store.atomic_write_text(
+        events_path,
+        ''.join(json.dumps(ev) + '\n' for ev in ev_list),
+    )
+    return {'ckpt': ckpt_path, 'events': events_path}

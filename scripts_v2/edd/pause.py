@@ -1,4 +1,11 @@
-"""Cooperative stop requests and a durable cursor for an unfinished repair."""
+"""Legacy file-based cooperative stop requests and repair cursor (TEST-ONLY).
+
+Under Temporal orchestration (P8), production stop/resume uses Temporal
+``request_stop`` signals (``alforce_cli.py stop`` / ``edd_loop.py stop``) and
+durable unit checkpoints in ``.alforce/state.db``.  ``PauseControl`` and
+``RepairCursor`` have zero production CLI callers and are retained only for
+direct unit tests of the underlying business modules.
+"""
 
 import json
 from dataclasses import asdict, dataclass

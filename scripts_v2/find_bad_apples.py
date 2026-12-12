@@ -16,7 +16,9 @@ Usage:
 
 
 import argparse
+import asyncio
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -24,13 +26,62 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts_v2' / 'util'))
 
 from edd import config, runner  # noqa: E402
-from alcorpora.verify import log  # noqa: E402
-from alcorpora.verify.log import Action  # noqa: E402
-from edd.context import EddContext  # noqa: E402
-from edd.mod import (ABORT, AGENT_FAILED, AGENT_EXIT_CODE,  # noqa: E402
-                     run_flow)
-from edd.modules import bisect_mods  # noqa: E402 (registers all modules)
+from edd.mod import PAUSE_EXIT_CODE  # noqa: E402
 from agent_runner import list_agent_names  # noqa: E402
+
+
+def run_bisect_workflow(args: argparse.Namespace) -> int:
+    """Thin-client entry point that drives ``BisectWorkflow`` on Temporal."""
+    from orch.bisect_workflow import BisectWorkflow, build_bisect_input
+    from orch.client import connect_client, start_workflow
+    from orch.signals import (
+        DEFAULT_ADDRESS,
+        DEFAULT_NAMESPACE,
+        DEFAULT_TASK_QUEUE,
+        WorkflowStatus,
+    )
+
+    if not getattr(args, 'repo_root', None):
+        args.repo_root = str(config.PROJECT_ROOT)
+    wf_input = build_bisect_input(args)
+    cfg_stem = Path(args.config).stem if getattr(args, 'config', None) else 'default'
+    wf_id = (
+        getattr(args, 'workflow_id', None)
+        or f"alforce-bisect-{cfg_stem}-{time.strftime('%Y%m%d-%H%M%S')}"
+    )
+    address = getattr(args, 'address', DEFAULT_ADDRESS)
+    namespace = getattr(args, 'namespace', DEFAULT_NAMESPACE)
+    task_queue = getattr(args, 'task_queue', DEFAULT_TASK_QUEUE)
+
+    async def _exec() -> int:
+        client = await connect_client(address, namespace=namespace)
+        handle = await start_workflow(
+            client,
+            BisectWorkflow.run,
+            wf_input,
+            workflow_id=wf_id,
+            task_queue=task_queue,
+        )
+        res = await handle.result()
+        status = (
+            res.get('status')
+            if isinstance(res, dict)
+            else getattr(res, 'status', '')
+        )
+        exit_code = (
+            res.get('exit_code')
+            if isinstance(res, dict)
+            else getattr(res, 'exit_code', None)
+        )
+        if exit_code is not None:
+            return int(exit_code)
+        if status == WorkflowStatus.PAUSED.value:
+            return PAUSE_EXIT_CODE
+        if status == WorkflowStatus.COMPLETED.value:
+            return 0
+        return 1
+
+    return asyncio.run(_exec())
 
 
 def main() -> None:
@@ -58,9 +109,17 @@ def main() -> None:
                     help='Agent profile name (default: config.json first profile)')
     ap.add_argument('--mode', '-m', choices=['debug', 'release'],
                     default='release')
+    ap.add_argument('--temporal', action='store_true', default=True,
+                    help=argparse.SUPPRESS)
+    ap.add_argument('--max-batches', type=int, default=0, help=argparse.SUPPRESS)
+    ap.add_argument('--address', default='127.0.0.1:7233', help=argparse.SUPPRESS)
+    ap.add_argument('--namespace', default='default', help=argparse.SUPPRESS)
+    ap.add_argument('--task-queue', default='alforce', help=argparse.SUPPRESS)
+    ap.add_argument('--workflow-id', default=None, help=argparse.SUPPRESS)
+    ap.add_argument('--db', default=None, help=argparse.SUPPRESS)
+    ap.add_argument('--dry-run', action='store_true', help=argparse.SUPPRESS)
     args = ap.parse_args()
 
-    cfg = config.load_config(Path(args.config))
     # Parallelism is a policy, not a knob: every build task takes all
     # logical cores.  There is no --jobs flag and no config override, so no
     # caller can quietly pin this to 1 (which `cfg['jobs'] or 1` did for
@@ -68,17 +127,8 @@ def main() -> None:
     # the LAPACK origin build run one f951 at a time on a 24-core box).
     # Parallelism across tests is the flow's build (ninja -j), not a knob.
     args.jobs = runner._resolve_jobs(None)
-    log.install_tee(Path(cfg['target_dir']) / 'find_bad_apples.log')
-    log.reset_ts()
-    log.action(f"Config: {Path(args.config).name}", action=Action.INFO)
 
-    ctx = EddContext(cfg, args)
-    sig = run_flow(ctx, bisect_mods.bisect_flow(ctx))
-    if sig == AGENT_FAILED:
-        log.action(f"{log.C['red']}bisect stopped — agent call "
-                   f"failed{log.C['reset']}", action=Action.INFO)
-        sys.exit(AGENT_EXIT_CODE)
-    sys.exit(1 if sig == ABORT else 0)
+    sys.exit(run_bisect_workflow(args))
 
 
 if __name__ == '__main__':

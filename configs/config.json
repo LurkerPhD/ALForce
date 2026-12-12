@@ -175,7 +175,10 @@
         "claude",
         "-p",
         "{prompt}",
-        "--dangerously-skip-permissions"
+        "--dangerously-skip-permissions",
+        "--output-format",
+        "stream-json",
+        "--verbose"
       ]
     },
     {
@@ -204,7 +207,9 @@
         "agy",
         "--dangerously-skip-permissions",
         "-p",
-        "{prompt}"
+        "{prompt}",
+        "--output-format",
+        "stream-json"
       ]
     },
     {
@@ -213,6 +218,7 @@
         "codex",
         "exec",
         "{prompt}",
+        "--json",
         "--sandbox",
         "workspace-write"
       ]

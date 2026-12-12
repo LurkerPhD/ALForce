@@ -242,8 +242,8 @@ For each input file, determine **where** alforce fails:
 
 | Failure Mode | Detection | Example |
 |---|---|---|
-| **Parse error** | `pypy3 run_pipeline.py <file> --to-step parse 2>&1` | `ParseError: Expected DELIMITER` |
-| **Generate error** | `pypy3 run_pipeline.py <file> --to-step generate 2>&1` | Generator crashes |
+| **Parse error** | `python3 scripts_v2/run_pipeline.py <file> --to-step parse 2>&1` | `ParseError: Expected DELIMITER` |
+| **Generate error** | `python3 scripts_v2/run_pipeline.py <file> --to-step generate 2>&1` | Generator crashes |
 | **Build error** | Compile generated `.cpp` with g++ | Template instantiation failure |
 | **Runtime diff** | Compare Fortran vs C++ stdout | Numerical mismatch, missing output |
 

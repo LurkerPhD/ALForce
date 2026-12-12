@@ -23,7 +23,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
+from typing import Callable
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent
@@ -75,7 +77,73 @@ def _foreign_source(bd: Path) -> str | None:
     return None
 
 
+_NINJA_PROGRESS_RE = re.compile(r'^\[(\d+)/(\d+)\]\s*(.*)$')
+
+
+def _run_ninja(
+    cmd: list[str],
+    env=None,
+    on_progress: Callable[[int, int, str], None] | None = None,
+    timeout: float | None = None,
+) -> subprocess.CompletedProcess:
+    """Run Ninja via Popen, streaming lines and emitting ``[n/N]`` progress.
+
+    Preserves return code, captured output (combined into ``stdout`` with
+    ``stderr=""`` so ``stdout + stderr`` holds the full log without pipe
+    deadlocks), and raises ``subprocess.TimeoutExpired`` if *timeout* expires.
+    """
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors='replace',
+        bufsize=1,
+        env=env,
+    )
+    assert proc.stdout is not None
+    lines: list[str] = []
+    deadline = None if timeout is None else time.monotonic() + timeout
+    try:
+        while True:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    proc.kill()
+                    proc.wait()
+                    raise subprocess.TimeoutExpired(
+                        cmd, timeout, output=''.join(lines), stderr='',
+                    )
+                ready, _, _ = select.select([proc.stdout], [], [], min(remaining, 0.5))
+                if not ready:
+                    continue
+            line = proc.stdout.readline()
+            if not line:
+                break
+            lines.append(line)
+            if on_progress is not None:
+                stripped = line.rstrip('\r\n')
+                m = _NINJA_PROGRESS_RE.match(stripped.strip())
+                if m:
+                    try:
+                        on_progress(int(m.group(1)), int(m.group(2)), stripped)
+                    except Exception:
+                        pass
+        rem = None if deadline is None else max(0.0, deadline - time.monotonic())
+        rc = proc.wait(timeout=rem)
+    except subprocess.TimeoutExpired:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        raise
+    finally:
+        proc.stdout.close()
+    return subprocess.CompletedProcess(cmd, rc, stdout=''.join(lines), stderr='')
+
+
 def _run(cmd: list[str], env=None) -> subprocess.CompletedProcess:
+    if cmd and cmd[0] == 'ninja' and '-t' not in cmd:
+        return _run_ninja(cmd, env=env)
     return subprocess.run(cmd, capture_output=True, text=True, env=env)
 
 
@@ -383,7 +451,8 @@ def _blacklist() -> dict:
 
 def run_config(fc: str, int8: bool, selected: list[str] | None,
                on_result=None, cc: str = 'g++',
-               tests_root: Path | None = None) -> list[runner.RunResult]:
+               tests_root: Path | None = None,
+               on_progress: Callable[[int, int, str], None] | None = None) -> list[runner.RunResult]:
     # Every configuration brackets its work with a start and an end line, so a
     # long 4-config run reports WHICH config is in flight and how each ended.
     # These go through the unified logger, so the screen and the tee'd log both
@@ -516,7 +585,9 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
         targets = (_targets_for_tests(bd, tests) if selected is not None else [])
         nlog_path = bd / '.ninja_log'
         nlog_offset = nlog_path.stat().st_size if nlog_path.is_file() else 0
-        nj = _run(['ninja', '-C', str(bd), '-k', '0', *targets], env=ninja_env)
+        ninja_cmd = ['ninja', '-C', str(bd), '-k', '0', *targets]
+        nj = (_run_ninja(ninja_cmd, env=ninja_env, on_progress=on_progress)
+              if on_progress is not None else _run(ninja_cmd, env=ninja_env))
         failed = _failed_stages(nj.stdout + nj.stderr, tests, fc)
         # A NON-ZERO ninja exit that no test accounts for is the BUILD being
         # broken, not the tests failing, and the two must not be reported the same
@@ -568,7 +639,9 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
             targets = (_targets_for_tests(bd, tests)
                        if selected is not None else [])
             nlog_offset = 0
-            nj = _run(['ninja', '-C', str(bd), '-k', '0', *targets], env=ninja_env)
+            ninja_cmd = ['ninja', '-C', str(bd), '-k', '0', *targets]
+            nj = (_run_ninja(ninja_cmd, env=ninja_env, on_progress=on_progress)
+                  if on_progress is not None else _run(ninja_cmd, env=ninja_env))
             failed = _failed_stages(nj.stdout + nj.stderr, tests, fc)
             if nj.returncode != 0 and not failed:
                 # Still broken after a clean regeneration: that is an
@@ -634,7 +707,8 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
             int8: int | None = None, jobs: int | None = None,
             mode: str = 'release', cc: str = 'g++',
             on_result=None,
-            tests_root: Path | None = None) -> list[runner.RunResult]:
+            tests_root: Path | None = None,
+            on_progress: Callable[[int, int, str], None] | None = None) -> list[runner.RunResult]:
     """Drive the CMake-native flow for the BUILD tests, per (fc, int8).
 
     Unit tests are NOT here: ``edd.runner.run_all`` judges them by running
@@ -675,7 +749,11 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
     results: list[runner.RunResult] = []
     for i8 in int8_modes:
         for f in fc_list:
-            res = run_config(f, i8, partial, cc=cc, tests_root=root)
+            if on_progress is not None:
+                res = run_config(f, i8, partial, cc=cc, tests_root=root,
+                                 on_progress=on_progress)
+            else:
+                res = run_config(f, i8, partial, cc=cc, tests_root=root)
             for r in res:
                 if on_result:
                     on_result(r)

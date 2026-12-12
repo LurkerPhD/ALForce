@@ -23,6 +23,7 @@ def test_batch_pause_and_resume_reuses_conversion(tmp_path, monkeypatch):
         control.request()
         candidates.mkdir()
         (candidates / 'a.cpp').write_text('// translated\n')
+        (candidates / '_pipeline_done').touch()
         st.save_state(ctx.state_path, {'src/a.f90': st.STATE_TODO})
         calls.append('finish conversion')
 
@@ -116,31 +117,57 @@ def test_nested_tdd_pause_preserves_repair_context(tmp_path, monkeypatch):
     assert control.read_repair().head == 'fix-commit'
 
 
-@pytest.mark.parametrize('signal,code,request_left', [
-    (mod.PAUSED, mod.PAUSE_EXIT_CODE, False),
-    (mod.AGENT_FAILED, mod.AGENT_EXIT_CODE, True),
+@pytest.mark.parametrize('status,code', [
+    ('PAUSED', mod.PAUSE_EXIT_CODE),
+    ('FAILED', mod.AGENT_EXIT_CODE),
 ])
-def test_stop_cli_only_requests_and_edd_consumes_on_pause(
-        tmp_path, monkeypatch, signal, code, request_left):
+def test_stop_cli_signals_temporal_and_resume_maps_exit_code(
+        tmp_path, monkeypatch, status, code):
     import edd_loop
+    import orch.client as client_mod
+    from orch.edd_types import EddWorkflowResult
 
-    log = tmp_path / 'edd_loop.log'
-    log.write_text('existing log\n')
-    monkeypatch.setattr(edd_loop.config, 'resolve_corpus_config_path', Path)
+    log_file = tmp_path / 'edd_loop.log'
+    log_file.write_text('existing log\n')
+    cfg_file = tmp_path / 'demo.json'
+    cfg_file.write_text('{}', encoding='utf-8')
+    signaled: list[tuple[str, str]] = []
+
+    async def _fake_connect(*a, **k):
+        return object()
+
+    async def _fake_list_running(*a, **k):
+        return ['alforce-edd-demo-1']
+
+    async def _fake_signal_stop(client, wf_id, *, reason=''):
+        signaled.append((wf_id, reason))
+
+    class _FakeHandle:
+        async def result(self):
+            return EddWorkflowResult(status=status, exit_code=code)
+
+    async def _fake_start(*a, **k):
+        return _FakeHandle()
+
+    monkeypatch.setattr(edd_loop.config, 'resolve_corpus_config_path', lambda p: cfg_file)
     monkeypatch.setattr(edd_loop.config, 'load_config',
                         lambda *a, **k: {'target_dir': tmp_path})
     monkeypatch.setattr(edd_loop, 'list_agent_names', lambda: ['claude'])
-    monkeypatch.setattr(sys, 'argv', ['edd_loop.py', 'stop'])
-    assert edd_loop.main() is None
-    assert log.read_text() == 'existing log\n'
-    control = pause.PauseControl(tmp_path)
-    assert control.requested()
+    monkeypatch.setattr(client_mod, 'connect_client', _fake_connect)
+    monkeypatch.setattr(client_mod, 'list_running_workflows', _fake_list_running)
+    monkeypatch.setattr(client_mod, 'signal_stop', _fake_signal_stop)
+    monkeypatch.setattr(client_mod, 'start_workflow', _fake_start)
 
-    monkeypatch.setattr(edd_loop.log, 'install_tee', lambda p: None)
-    monkeypatch.setattr(edd_loop, 'EddContext', lambda c, a: SimpleNamespace(args=a))
-    monkeypatch.setattr(edd_loop, 'run_flow', lambda c, f: signal)
+    monkeypatch.setattr(sys, 'argv', ['edd_loop.py', 'stop'])
+    with pytest.raises(SystemExit) as stop_exc:
+        edd_loop.main()
+    assert stop_exc.value.code == 0
+    assert log_file.read_text() == 'existing log\n'
+    assert signaled == [('alforce-edd-demo-1', 'edd_loop stop')]
+    # Production CLI no longer writes file-based stop flags.
+    assert not pause.PauseControl(tmp_path).requested()
+
     monkeypatch.setattr(sys, 'argv', ['edd_loop.py', 'resume'])
     with pytest.raises(SystemExit) as exc:
         edd_loop.main()
     assert exc.value.code == code
-    assert control.requested() is request_left

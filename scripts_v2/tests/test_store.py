@@ -1,0 +1,474 @@
+"""Tests for the SQLite domain store (edd/store.py), CLI (alforce_cli.py),
+fix_attempts persistence (edd/context.py), and edd_loop target lock (edd/lock.py).
+"""
+
+import json
+import multiprocessing as mp
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import alforce_cli  # noqa: E402
+from edd import lock, state as st, store, todo_v2  # noqa: E402
+from edd.context import _PersistentFixAttempts  # noqa: E402
+
+
+# ── Multi-process stress worker (module-level for spawn/fork pickling) ──
+def _stress_worker(db_path_str: str, worker_id: int, count: int) -> None:
+    s = store.Store(Path(db_path_str))
+    try:
+        for i in range(count):
+            s.events.emit(
+                'stress.tick',
+                {'worker': worker_id, 'seq': i},
+                run_id='stress-run',
+                workflow_id='wf-stress',
+                unit_key=f'u-{worker_id}-{i}',
+                ts='2026-12-12 00:00:00',
+            )
+    finally:
+        s.close()
+
+
+# ── Schema, pragmas, transactions ─────────────────────────────
+def test_store_pragmas_and_schema_version(tmp_path):
+    db_path = tmp_path / 'state.db'
+    with store.Store(db_path) as s:
+        jm = s.conn.execute('PRAGMA journal_mode').fetchone()[0]
+        fk = s.conn.execute('PRAGMA foreign_keys').fetchone()[0]
+        bt = s.conn.execute('PRAGMA busy_timeout').fetchone()[0]
+        assert jm.lower() == 'wal'
+        assert fk == 1
+        assert bt == 30000
+        assert s.meta.schema_version() == store.SCHEMA_VERSION
+        assert s.check() == []
+
+
+def test_env_var_overrides_default_db_path(tmp_path, monkeypatch):
+    custom = tmp_path / 'custom' / 'my_state.db'
+    monkeypatch.setenv(store.DB_ENV_VAR, str(custom))
+    assert store.default_db_path() == custom.resolve()
+    assert store.db_path_for_artifact(tmp_path / 'todo_v2.yml') == custom.resolve()
+
+
+def test_tx_rollback_and_nested_savepoint(tmp_path):
+    with store.Store(tmp_path / 'state.db') as s:
+        s.corpus.ensure('c1', updated='2026-12-12 10:00:00')
+        with pytest.raises(RuntimeError):
+            with s.tx():
+                s.stems.set_status('c1', 'a.f90', 'PASS')
+                raise RuntimeError('abort outer')
+        assert s.stems.get_all('c1') == {}
+
+        # Nested savepoint rolls back inner work while keeping outer work.
+        with s.tx():
+            s.stems.set_status('c1', 'outer.f90', 'PASS')
+            with pytest.raises(RuntimeError):
+                with s.tx():
+                    s.stems.set_status('c1', 'inner.f90', 'DIFF')
+                    raise RuntimeError('abort inner')
+        assert s.stems.get_all('c1') == {'outer.f90': 'PASS'}
+
+
+# ── Domain repositories: corpus, stems, todo, units, events ───
+def test_corpus_and_stems_crud_and_cascade(tmp_path):
+    with store.Store(tmp_path / 'state.db') as s:
+        s.corpus.set_origin('arpack', 'fp-123', True, updated='2026-12-12 10:00:00')
+        c = s.corpus.get('arpack')
+        assert c is not None
+        assert c['origin_fingerprint'] == 'fp-123'
+        assert c['origin_ok'] is True
+
+        # Order preservation across replace_all and fix_attempts preservation.
+        ordered = {'z/last.f': 'PASS', 'a/first.f': 'DIFF', 'm/mid.f': 'TODO'}
+        s.stems.replace_all('arpack', ordered, updated='2026-12-12 10:01:00')
+        assert list(s.stems.get_all('arpack').items()) == list(ordered.items())
+
+        assert s.stems.bump_fix_attempt('arpack', 'a/first.f') == 1
+        assert s.stems.bump_fix_attempt('arpack', 'a/first.f') == 2
+        assert s.stems.get_fix_attempt('arpack', 'a/first.f') == 2
+
+        # Replacing stem statuses preserves fix_attempts.
+        s.stems.replace_all('arpack', {'z/last.f': 'PASS', 'a/first.f': 'WIP'})
+        assert s.stems.get_fix_attempt('arpack', 'a/first.f') == 2
+
+        # Virtual baseline key never leaks into get_all().
+        s.stems.set_fix_attempt('arpack', st.BASELINE_KEY, 3)
+        assert st.BASELINE_KEY not in s.stems.get_all('arpack')
+        assert s.stems.get_fix_attempt('arpack', st.BASELINE_KEY) == 3
+
+        # Deleting corpus cascades to stems.
+        s.corpus.delete('arpack')
+        assert s.corpus.get('arpack') is None
+        assert s.stems.get_all('arpack') == {}
+
+
+def test_todo_repo_operations(tmp_path):
+    with store.Store(tmp_path / 'state.db') as s:
+        e1 = todo_v2.Entry(
+            id='gap_b', status='open', kind='e2e_single', stem='src/b.f90',
+            test='gap_b_test', fail_type='DIFF', configs=['i4_gfortran'],
+            log_path='f2c_log/b.log', created='2026-12-12 09:00:00',
+            retries=0, body='line1\nline2',
+        )
+        e2 = todo_v2.Entry(
+            id='gap_a', status='open', kind='e2e_single',
+            created='2026-12-12 09:00:00',
+        )
+        assert s.todo.add(e1) is True
+        assert s.todo.add(e1) is False  # duplicate id ignored
+        assert s.todo.add(e2) is True
+        assert s.todo.next_open().id == 'gap_a'
+
+        assert s.todo.bump_retries('gap_b') == 1
+        s.todo.mark_skip('gap_a')
+        assert s.todo.next_open().id == 'gap_b'
+        s.todo.mark_reopen('gap_a')
+        assert s.todo.next_open().id == 'gap_a'
+        s.todo.mark_done('gap_a')
+        assert s.todo.get('gap_a').status == 'done'
+
+        with pytest.raises(todo_v2.TodoFormatError):
+            s.todo.mark_done('nonexistent_id')
+
+        assert s.todo.delete('gap_a') is True
+        assert s.todo.delete('gap_a') is False
+
+
+def test_units_and_events_repos(tmp_path):
+    with store.Store(tmp_path / 'state.db') as s:
+        s.units.start(
+            'edd:arpack:src/a.f:1',
+            workflow_id='wf-1',
+            run_id='run-1',
+            kind='u_et_extract',
+            attempt=1,
+            agent_pgid=4242,
+            agent_started='2026-12-12 10:00:00',
+        )
+        u = s.units.get('edd:arpack:src/a.f:1')
+        assert u is not None
+        assert u['status'] == 'running'
+        assert u['agent_pgid'] == 4242
+        assert len(s.units.running_with_pgid()) == 1
+
+        s.units.finish(
+            'edd:arpack:src/a.f:1',
+            status='completed',
+            result={'entry_id': 'gap_a'},
+            git_commit='deadbeef',
+        )
+        u2 = s.units.get('edd:arpack:src/a.f:1')
+        assert u2['status'] == 'completed'
+        assert u2['result'] == {'entry_id': 'gap_a'}
+        assert u2['git_commit'] == 'deadbeef'
+        assert u2['agent_pgid'] is None
+        assert s.units.running_with_pgid() == []
+        assert len(s.units.list_by_workflow('wf-1', 'run-1')) == 1
+
+        id1 = s.events.emit('tool_call', {'tool': 'Read'}, run_id='run-1',
+                            workflow_id='wf-1', unit_key='u1', span='agent')
+        id2 = s.events.emit('tool_result', {'ok': True}, run_id='run-1',
+                            workflow_id='wf-1', unit_key='u1', span='agent')
+        assert id2 > id1
+        evts = s.events.query(run_id='run-1', since_id=id1)
+        assert len(evts) == 1
+        assert evts[0]['kind'] == 'tool_result'
+        assert evts[0]['data'] == {'ok': True}
+
+
+# ── Byte-for-byte import -> export round-trips ────────────────
+def test_byte_for_byte_roundtrip_todo_fixture(tmp_path):
+    src_todo = tmp_path / 'src_todo_v2.yml'
+    out_todo = tmp_path / 'out_todo_v2.yml'
+    entries = [
+        todo_v2.Entry(
+            id='gap_alpha', status='open', kind='e2e_single',
+            stem='SRC/alpha.f', test='gap_alpha_case', fail_type='BUILD_FAIL',
+            configs=['i4_gfortran', 'i8_ifort'], log_path='f2c_log/alpha.log',
+            created='2026-12-01 08:15:30', retries=2,
+        ),
+        todo_v2.Entry(
+            id='req_manual', status='open', kind='requirement',
+            created='2026-12-02 09:00:00',
+            body='- [ ] 人工检查 COMMON 对齐\n- 第二行说明',
+        ),
+        todo_v2.Entry(
+            id='add_reals', status='done', kind='e2e_single',
+            created='2026-11-24 16:33:16',
+        ),
+        todo_v2.Entry(
+            id='bl_case', status='skip', kind='custom',
+            created='2026-11-25 11:00:00',
+        ),
+    ]
+    raw_bytes = todo_v2.format_entries(
+        entries,
+        updated='2026-12-12 14:39:22',
+        generator='scripts_v2/test.py run',
+    ).encode('utf-8')
+    src_todo.write_bytes(raw_bytes)
+
+    with store.Store(tmp_path / 'state.db') as s:
+        assert s.import_todo(src_todo) == 4
+        s.export_todo(out_todo)
+        assert out_todo.read_bytes() == raw_bytes
+        assert s.check(todo_path=out_todo) == []
+
+
+def test_byte_for_byte_roundtrip_f2c_state_fixture(tmp_path):
+    corpus_dir = tmp_path / 'build_sample'
+    corpus_dir.mkdir()
+    src_state = corpus_dir / 'f2c_state.json'
+    out_state = tmp_path / 'exported_f2c_state.json'
+
+    # Deliberately non-alphabetical dependency order.
+    payload = {
+        'stem_status': {
+            'test/z_driver.f90': 'PASS',
+            'src/a_kinds.F90': 'PASS',
+            'src/m_solver.f90': 'DIFF',
+            'src/b_util.f': 'BUILD_FAIL',
+            'src/c_bad.f': 'F2C_FAIL',
+            'src/d_wip.f': 'WIP',
+            'src/e_todo.f': 'TODO',
+        },
+        'updated': '2026-12-10 02:21:09',
+    }
+    raw_bytes = (json.dumps(payload, indent=2) + '\n').encode('utf-8')
+    src_state.write_bytes(raw_bytes)
+
+    with store.Store(tmp_path / 'state.db') as s:
+        s.import_f2c_state(src_state, corpus='build_sample')
+        s.export_f2c_state('build_sample', out_state)
+        assert out_state.read_bytes() == raw_bytes
+        assert s.check(state_paths={'build_sample': out_state}) == []
+
+
+# ── CLI: alforce_cli.py db import | export | check ────────────
+def test_cli_db_import_export_check(tmp_path, capsys):
+    db_path = tmp_path / 'state.db'
+    todo_in = tmp_path / 'todo_in.yml'
+    todo_out = tmp_path / 'todo_out.yml'
+    corpus_dir = tmp_path / 'build_demo'
+    corpus_dir.mkdir()
+    state_in = corpus_dir / 'f2c_state.json'
+    state_out = tmp_path / 'state_out.json'
+
+    todo_raw = todo_v2.format_entries(
+        [todo_v2.Entry(id='t1', status='open', kind='e2e_single',
+                       created='2026-12-12 01:02:03')],
+        updated='2026-12-12 01:02:03',
+    )
+    todo_in.write_text(todo_raw, encoding='utf-8')
+    state_raw = json.dumps({
+        'stem_status': {'src/b.f': 'PASS', 'src/a.f': 'TODO'},
+        'updated': '2026-12-12 01:02:03',
+    }, indent=2) + '\n'
+    state_in.write_text(state_raw, encoding='utf-8')
+
+    rc = alforce_cli.main([
+        'db', 'import', '--db', str(db_path),
+        '--todo', str(todo_in),
+        '--state', str(state_in),
+        '--corpus', 'demo',
+    ])
+    assert rc == 0
+
+    rc = alforce_cli.main([
+        'db', 'export', '--db', str(db_path),
+        '--todo', str(todo_out),
+        '--corpus', 'demo',
+        '--state', str(state_out),
+    ])
+    assert rc == 0
+    assert todo_out.read_text(encoding='utf-8') == todo_raw
+    assert state_out.read_text(encoding='utf-8') == state_raw
+
+    rc = alforce_cli.main([
+        'db', 'check', '--db', str(db_path),
+        '--todo', str(todo_out),
+    ])
+    assert rc == 0
+
+    # Introduce drift on disk -> check must fail with exit code 1.
+    todo_out.write_text(
+        todo_v2.format_entries(
+            [todo_v2.Entry(id='t1', status='done', kind='e2e_single',
+                           created='2026-12-12 01:02:03')],
+            updated='2026-12-12 01:02:03',
+        ),
+        encoding='utf-8',
+    )
+    rc = alforce_cli.main([
+        'db', 'check', '--db', str(db_path),
+        '--todo', str(todo_out),
+    ])
+    assert rc == 1
+
+
+# ── fix_attempts persistence across restarts ──────────────────
+def test_fix_attempts_survives_restart_and_save_state(tmp_path):
+    target_dir = tmp_path / 'build_persist'
+    target_dir.mkdir()
+    state_path = target_dir / st.STATE_FILE
+
+    st.save_state(state_path, {'src/a.f90': st.STATE_DIFF})
+    fa1 = _PersistentFixAttempts(state_path)
+    assert fa1.get('src/a.f90', 0) == 0
+    fa1['src/a.f90'] = 1
+    fa1['src/a.f90'] = 2
+    fa1[st.BASELINE_KEY] = 1
+
+    # Saving f2c_state.json must NOT wipe persisted fix_attempts or leak baseline.
+    st.save_state(state_path, {'src/a.f90': st.STATE_DIFF, 'src/b.f90': st.STATE_TODO})
+    exported = json.loads(state_path.read_text(encoding='utf-8'))
+    assert st.BASELINE_KEY not in exported['stem_status']
+
+    # Simulate process restart by closing all cached connections.
+    store.close_cached_stores()
+
+    fa2 = _PersistentFixAttempts(state_path)
+    assert fa2['src/a.f90'] == 2
+    assert fa2[st.BASELINE_KEY] == 1
+
+    # Clearing resets persisted counts.
+    fa2.clear()
+    store.close_cached_stores()
+    fa3 = _PersistentFixAttempts(state_path)
+    assert fa3 == {}
+
+
+# ── Multi-process concurrency stress test (10,000 writes) ─────
+def test_multiprocess_10000_concurrent_writes(tmp_path):
+    db_path = tmp_path / 'stress.db'
+    # Pre-initialize DB cleanly, then spawn 8 concurrent writer processes.
+    with store.Store(db_path):
+        pass
+
+    n_workers = 8
+    per_worker = 1250  # 8 * 1250 = 10,000 writes
+    ctx = mp.get_context('spawn')
+    procs = [
+        ctx.Process(target=_stress_worker, args=(str(db_path), w, per_worker))
+        for w in range(n_workers)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=120)
+        assert p.exitcode == 0, f'worker exited with {p.exitcode}'
+
+    with store.Store(db_path) as s:
+        total = s.conn.execute(
+            'SELECT COUNT(*) FROM events WHERE kind = "stress.tick"',
+        ).fetchone()[0]
+        assert total == n_workers * per_worker == 10000
+        assert s.check() == []
+
+
+# ── edd_loop.py single-instance target lock ───────────────────
+def test_target_lock_blocks_second_process_and_releases_on_sigkill(tmp_path):
+    target_a = tmp_path / 'build_a'
+    target_b = tmp_path / 'build_b'
+    target_a.mkdir()
+    target_b.mkdir()
+    ready = tmp_path / 'ready'
+
+    scripts_dir = str(Path(__file__).resolve().parents[1])
+    holder = subprocess.Popen([
+        sys.executable, '-c',
+        f'import sys, time; sys.path.insert(0, {scripts_dir!r}); '
+        f'from pathlib import Path; from edd import lock; '
+        f'tl = lock.TargetLock(Path({str(target_a)!r})); '
+        f'tl.acquire(); '
+        f'Path({str(ready)!r}).write_text("ok"); '
+        f'time.sleep(60)',
+    ])
+    try:
+        deadline = time.monotonic() + 10.0
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready.exists(), 'holder process never acquired target lock'
+
+        # Same target is refused immediately.
+        with pytest.raises(lock.Busy):
+            lock.TargetLock(target_a).acquire()
+
+        # Different target is NOT blocked.
+        with lock.target_lock(target_b):
+            pass
+
+        # Even if target_a is wiped (--fresh), the lock still holds!
+        target_a.rmdir()
+        with pytest.raises(lock.Busy):
+            lock.TargetLock(target_a).acquire()
+    finally:
+        os.kill(holder.pid, signal.SIGKILL)
+        holder.wait(timeout=10)
+
+    # After SIGKILL, kernel released the flock — re-acquire succeeds.
+    with lock.target_lock(target_a):
+        pass
+
+
+def test_edd_loop_main_refuses_second_instance_but_allows_stop(tmp_path, monkeypatch):
+    import edd_loop
+
+    target_dir = tmp_path / 'build_demo'
+    target_dir.mkdir()
+    ready = tmp_path / 'ready'
+    scripts_dir = str(Path(__file__).resolve().parents[1])
+
+    holder = subprocess.Popen([
+        sys.executable, '-c',
+        f'import sys, time; sys.path.insert(0, {scripts_dir!r}); '
+        f'from pathlib import Path; from edd import lock; '
+        f'tl = lock.TargetLock(Path({str(target_dir)!r})); '
+        f'tl.acquire(); '
+        f'Path({str(ready)!r}).write_text("ok"); '
+        f'time.sleep(60)',
+    ])
+    try:
+        deadline = time.monotonic() + 10.0
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready.exists()
+
+        monkeypatch.setattr(edd_loop.config, 'resolve_corpus_config_path', Path)
+        monkeypatch.setattr(edd_loop.config, 'load_config',
+                            lambda p, **kw: {'target_dir': target_dir})
+        monkeypatch.setattr(edd_loop, 'list_agent_names', lambda: ['claude'])
+
+        # `edd_loop.py resume` must exit 1 because the target lock is held.
+        monkeypatch.setattr(sys, 'argv', ['edd_loop.py', 'resume'])
+        with pytest.raises(SystemExit) as exc:
+            edd_loop.main()
+        assert exc.value.code == 1
+
+        # `edd_loop.py stop` must still succeed while the target lock is held.
+        monkeypatch.setattr(edd_loop, 'run_edd_workflow', lambda a: 0)
+        monkeypatch.setattr(sys, 'argv', ['edd_loop.py', 'stop'])
+        with pytest.raises(SystemExit) as stop_exc:
+            edd_loop.main()
+        assert stop_exc.value.code == 0
+    finally:
+        os.kill(holder.pid, signal.SIGKILL)
+        holder.wait(timeout=10)
+
+    # Once released, a normal resume run proceeds and releases the lock on exit.
+    monkeypatch.setattr(edd_loop, 'run_edd_workflow', lambda a: 0)
+    monkeypatch.setattr(sys, 'argv', ['edd_loop.py', 'resume'])
+    with pytest.raises(SystemExit) as exc:
+        edd_loop.main()
+    assert exc.value.code == 0
+    # Lock was released in finally.
+    with lock.target_lock(target_dir):
+        pass

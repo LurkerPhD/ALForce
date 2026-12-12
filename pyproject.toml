@@ -46,6 +46,7 @@ dev = [
     "bandit>=1.9",
     "import-linter>=2.15",
 ]
+orchestration = ["temporalio>=1.38,<2", "rich>=13"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

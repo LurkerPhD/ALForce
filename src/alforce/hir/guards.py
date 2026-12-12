@@ -413,6 +413,21 @@ class GuardArena:
             if self.not_(item) in items:
                 return _FALSE
 
+        # A selected arm already implies a union containing that arm.
+        # Conjunctions were flattened above, so match all factors of an arm:
+        # A & B & ((A & B) | C) -> A & B.
+        unions = [g for g in items if g.expression_key[0] == "or"]
+        if unions and len(items) > 1:
+            factors = {g.expression_key for g in items}
+            for union in unions:
+                for arm in union.expression_key[1:]:
+                    if arm in factors or (
+                        isinstance(arm, tuple) and arm[0] == "and"
+                        and all(part in factors for part in arm[1:])
+                    ):
+                        items.remove(union)
+                        break
+
         # Simplify negated conjunctions: A & !(A & B) -> A & !B, !A & !(A & B) -> !A.
         if any(
             g.expression_key[:1] == ("not",)
@@ -722,7 +737,7 @@ class GuardArena:
                 while True:
                     propagated = False
                     all_sat = True
-                    best_clause: list[int] | None = None
+                    occurrences = [0] * (n_vars + 1)
                     for cl in clauses:
                         sat = False
                         unassigned: list[int] = []
@@ -743,16 +758,17 @@ class GuardArena:
                             assign[abs(ulit)] = 1 if ulit > 0 else 0
                             trail.append(abs(ulit))
                             propagated = True
-                            break
-                        if best_clause is None or len(unassigned) < len(best_clause):
-                            best_clause = unassigned
+                            continue
+                        for pending in unassigned:
+                            occurrences[abs(pending)] += 1
                     if all_sat:
                         return True
                     if not propagated:
                         break
-                # Branch on an unassigned variable from the shortest unsatisfied clause
-                assert best_clause is not None
-                var = abs(best_clause[0])
+                # Split on the variable shared by the most unresolved clauses.
+                # Independent macro tests otherwise consume the branch budget
+                # before the common precision selector is considered.
+                var = max(range(1, n_vars + 1), key=occurrences.__getitem__)
                 if budget[0] <= 0:
                     raise _BudgetExceeded()
                 budget[0] -= 1

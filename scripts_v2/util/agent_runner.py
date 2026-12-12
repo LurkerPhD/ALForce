@@ -53,10 +53,6 @@ class AgentCallFailed(RuntimeError):
     """A failed probe or task; a workflow must stop rather than retry it."""
 
 
-# ── Per-agent environment loaded from .vscode/agent.json ──────────
-_AGENT_CONFIG_PATH = Path(__file__).resolve().parents[1] / '.vscode' / 'agent.json'
-
-
 @dataclass(frozen=True)
 class HeartbeatInfo:
     """Periodic liveness snapshot emitted while an agent subprocess runs."""
@@ -65,6 +61,8 @@ class HeartbeatInfo:
     last_tool_call: Optional[str] = None
     output_lines: int = 0
     output_bytes: int = 0
+
+
 _ROOT = Path(__file__).resolve().parents[2]
 _CONFIG_PATH = _ROOT / 'config.json' if (_ROOT / 'config.json').is_file() else _ROOT / 'configs' / 'config.json'
 
@@ -122,23 +120,6 @@ def list_agent_names(config_path: Optional[str] = None) -> list[str]:
         agents = [agents]
     names = [a.get('name') for a in agents if isinstance(a, dict) and a.get('name')]
     return names or ['agy']
-
-
-def _load_agent_env(agent: str) -> Optional[dict]:
-    """Load environment overrides for `agent` profile from .vscode/agent.json.
-
-    Keys in the config: {profile_name}_env (e.g. opencode1_env).
-    Returns None if the config file is missing or the key is absent.
-    """
-    if not _AGENT_CONFIG_PATH.is_file():
-        return None
-    try:
-        cfg = json.loads(_AGENT_CONFIG_PATH.read_text(encoding='utf-8'))
-    except json.JSONDecodeError:
-        return None
-    key = f'{agent}_env'
-    env = cfg.get(key)
-    return dict(env) if env else None
 
 
 def _stream_process(
@@ -510,7 +491,6 @@ def run_agent(
     if args is None:
         args = profile['args']
     effective_env = dict(os.environ)
-    effective_env.update(_load_agent_env(profile['name']) or {})
     effective_env.update(env or {})
     probe = _probe_command(args)
     cmd = _build_command(args, prompt, continue_session)

@@ -207,26 +207,6 @@
       ]
     },
     {
-      "name": "opencode",
-      "args": [
-        "opencode",
-        "run",
-        "{prompt}",
-        "--auto"
-      ]
-    },
-    {
-      "name": "copilot",
-      "args": [
-        "copilot",
-        "-p",
-        "{prompt}",
-        "--model",
-        "auto",
-        "--allow-all-tools"
-      ]
-    },
-    {
       "name": "agy",
       "args": [
         "agy",

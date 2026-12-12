@@ -1093,7 +1093,6 @@ Fortran 分支，产出一个「看着合理」的纯 Fortran 二进制而不报
 |---|---|---|
 | `load_agent_config(name, config_path=None)` | 从根 `config.json` 的 `agent[]` 取 profile；找不到名字回退第一个；配置非法回退 `{'name':'default','args':['opencode','run','{prompt}']}` | `39-68` |
 | `list_agent_names` | 所有具名 profile；兜底 `['opencode']` | `71-91` |
-| `_load_agent_env(agent)` | 从 `scripts_v2/.vscode/agent.json` 读 `<profile>_env` | `94-108` |
 | `_build_command(args, prompt, continue_session)` | 替换 `{prompt}`；`{continue}` → `--continue` 或丢弃（丢弃时删掉整个空 arg） | `203-213` |
 | `_stream_process(proc, out, timeout)` | select 轮询逐行落地；超时 → `killpg` + 返回 **124** | `111-151` |
 | `_kill_group(proc)` | SIGTERM 到进程组，10s 后 SIGKILL | `154-176` |

@@ -78,6 +78,23 @@ def test_successful_probe_uses_same_route_before_task(fake_cli):
     assert '--continue' not in probe[0] and '--continue' in task[0]
 
 
+def test_agent_env_ignores_legacy_editor_file(fake_cli, tmp_path, monkeypatch):
+    build, calls = fake_cli
+    legacy = tmp_path / '.vscode' / 'agent.json'
+    legacy.parent.mkdir()
+    legacy.write_text(json.dumps({'agy_env': {'RUNNER_INHERITED_MARKER': 'legacy'}}))
+    monkeypatch.setattr(ar, '_AGENT_CONFIG_PATH', legacy, raising=False)
+    monkeypatch.setattr(ar, 'load_agent_config', lambda name: {'name': 'agy'})
+    options = build(name='agy')
+
+    assert ar.run_agent('formal prompt', **options) == 0
+    assert [call[2] for call in calls()] == ['present', 'present']
+
+    options['env']['RUNNER_INHERITED_MARKER'] = 'explicit'
+    assert ar.run_agent('formal prompt', **options) == 0
+    assert [call[2] for call in calls()][2:] == ['explicit', 'explicit']
+
+
 @pytest.mark.parametrize('probe_rc,reply', [(3, 'OK'), (0, 'not OK')])
 def test_failed_probe_never_launches_task(fake_cli, probe_rc, reply):
     build, calls = fake_cli

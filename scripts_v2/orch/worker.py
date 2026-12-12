@@ -26,6 +26,8 @@ from .client import (
     signal_stop,
 )
 from .signals import DEFAULT_ADDRESS, DEFAULT_NAMESPACE, DEFAULT_TASK_QUEUE
+from .tdd_activities import TDD_ACTIVITIES
+from .tdd_workflow import TddWorkflow
 from .unit import u_reconcile_crash
 
 
@@ -97,9 +99,14 @@ class WorkerController:
         return signalled
 
 
+def default_workflows() -> list[type]:
+    """Return built-in orchestration workflows registered on every worker."""
+    return [TddWorkflow]
+
+
 def default_activities() -> list[Callable[..., Any]]:
     """Return built-in orchestration activities registered on every worker."""
-    return [u_reconcile_crash]
+    return [u_reconcile_crash, *TDD_ACTIVITIES]
 
 
 async def run_worker(
@@ -118,6 +125,11 @@ async def run_worker(
     if client is None:
         client = await connect_client(address, namespace=namespace)
 
+    wf_list = list(default_workflows())
+    for wf in workflows:
+        if wf not in wf_list:
+            wf_list.append(wf)
+
     act_list = list(default_activities())
     if activities is not None:
         for fn in activities:
@@ -128,7 +140,7 @@ async def run_worker(
     worker = Worker(
         client,
         task_queue=task_queue,
-        workflows=list(workflows),
+        workflows=wf_list,
         activities=act_list,
         activity_executor=executor,
         graceful_shutdown_timeout=timedelta(seconds=graceful_shutdown_timeout),

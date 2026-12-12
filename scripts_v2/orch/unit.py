@@ -13,6 +13,7 @@ Implements Plan §1.2, §2, and §4.3:
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import select
@@ -54,6 +55,86 @@ def _activity_meta() -> tuple[str, str, int]:
         return '', '', 1
     info = activity.info()
     return str(info.workflow_id), str(info.workflow_run_id), int(info.attempt)
+
+
+# ── Content & worktree hash helpers (Plan §2.1) ──────────────────────────
+
+def src_tree_hash(repo_root: str | Path, subdir: str = 'src') -> str:
+    """Return ``git rev-parse HEAD:<subdir>`` (fast <5ms post-commit content hash).
+
+    Returns ``''`` if the repository has no commits yet or *subdir* is absent
+    from ``HEAD``.  Commits touching unrelated paths (e.g. ``docs/``) do not
+    change this hash.
+    """
+    root = Path(repo_root)
+    rel = subdir.strip().strip('/')
+    spec = f'HEAD:{rel}' if rel else 'HEAD^{tree}'
+    proc = subprocess.run(
+        ['git', '-C', str(root), 'rev-parse', '--verify', '-q', spec],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return ''
+    return proc.stdout.strip()
+
+
+def worktree_hash(repo_root: str | Path, subdir: str = 'src') -> str:
+    """Return deterministic sha256 over ``HEAD:<subdir>`` + diff + untracked files.
+
+    Used by pre-commit verification units (``u_tdd_targeted_verify``,
+    ``u_tdd_full_regression``) so edits inside *subdir* invalidate the cache
+    while unrelated edits outside *subdir* (e.g. ``docs/``) do not.
+    """
+    root = Path(repo_root)
+    rel = subdir.strip().strip('/')
+    h = hashlib.sha256()
+
+    tree = src_tree_hash(root, rel)
+    h.update(b'tree\0')
+    h.update(tree.encode('utf-8'))
+    h.update(b'\0')
+
+    # Staged + unstaged tracked diff against HEAD (fallback to index diff if unborn HEAD).
+    diff_cmd = ['git', '-C', str(root), 'diff', 'HEAD', '--']
+    if rel:
+        diff_cmd.append(rel)
+    diff_proc = subprocess.run(diff_cmd, capture_output=True, check=False)
+    if diff_proc.returncode != 0:
+        fb_cmd = ['git', '-C', str(root), 'diff', '--']
+        if rel:
+            fb_cmd.append(rel)
+        diff_proc = subprocess.run(fb_cmd, capture_output=True, check=False)
+    h.update(b'diff\0')
+    h.update(diff_proc.stdout or b'')
+    h.update(b'\0')
+
+    # Untracked (non-ignored) files under subdir, sorted deterministically.
+    ls_cmd = ['git', '-C', str(root), 'ls-files', '--others', '--exclude-standard', '-z']
+    if rel:
+        ls_cmd.extend(['--', rel])
+    ls_proc = subprocess.run(ls_cmd, capture_output=True, check=False)
+    untracked_raw = ls_proc.stdout if ls_proc.returncode == 0 else b''
+    untracked = sorted(p.decode('utf-8', errors='surrogateescape')
+                       for p in untracked_raw.split(b'\0') if p)
+    for rel_path in untracked:
+        h.update(b'untracked\0')
+        h.update(rel_path.encode('utf-8', errors='surrogateescape'))
+        h.update(b'\0')
+        fpath = root / rel_path
+        try:
+            if fpath.is_symlink():
+                h.update(b'link\0')
+                h.update(os.readlink(fpath).encode('utf-8', errors='surrogateescape'))
+            elif fpath.is_file():
+                h.update(b'file\0')
+                h.update(fpath.read_bytes())
+        except OSError:
+            h.update(b'missing\0')
+        h.update(b'\0')
+
+    return h.hexdigest()
 
 
 # ── Git trailer helpers ──────────────────────────────────────────────────

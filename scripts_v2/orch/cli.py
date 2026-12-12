@@ -32,7 +32,49 @@ from .signals import (
     DEFAULT_TASK_QUEUE,
     DEFAULT_UI_PORT,
 )
+from .tdd_types import TddWorkflowInput
 from .worker import run_worker
+
+_WORKFLOW_ALIASES: dict[str, str] = {
+    'tdd': 'TddWorkflow',
+    'fix': 'FixWorkflow',
+    'edd': 'EddWorkflow',
+    'bisect': 'BisectWorkflow',
+}
+
+
+def _resolve_workflow_name(args: argparse.Namespace) -> str:
+    target = getattr(args, 'target', None)
+    if target:
+        return _WORKFLOW_ALIASES.get(target.lower(), target)
+    return str(args.workflow)
+
+
+def _build_tdd_input(args: argparse.Namespace) -> TddWorkflowInput:
+    repo_root = (
+        str(Path(args.repo_root).resolve())
+        if getattr(args, 'repo_root', None)
+        else ''
+    )
+    db_path = (
+        str(Path(args.db).resolve())
+        if getattr(args, 'db', None)
+        else ''
+    )
+    max_iter = getattr(args, 'max_iterations', None)
+    if max_iter is None:
+        max_iter = getattr(args, 'max_iter', 100)
+    return TddWorkflowInput(
+        repo_root=repo_root,
+        db_path=db_path,
+        agent=getattr(args, 'agent', '') or '',
+        max_iterations=int(max_iter),
+        focus_entry_id=getattr(args, 'entry', None),
+        dry_run=bool(getattr(args, 'dry_run', False)),
+        jobs=int(getattr(args, 'jobs', 16)),
+        verify_timeout=float(getattr(args, 'verify_timeout', 3600.0)),
+        agent_timeout=float(getattr(args, 'agent_timeout', 7200.0)),
+    )
 
 
 def _default_workflow_id(workflow: str, config_path: str | None) -> str:
@@ -116,20 +158,30 @@ def _cmd_worker(args: argparse.Namespace) -> int:
 
 async def _async_start(args: argparse.Namespace, *, is_resume: bool) -> int:
     client = await connect_client(args.address, namespace=args.namespace)
-    wf_cfg = _build_wf_config(args)
-    wf_id = args.workflow_id or _default_workflow_id(args.workflow, args.config)
+    wf_name = _resolve_workflow_name(args)
+    wf_arg: Any = (
+        _build_tdd_input(args)
+        if wf_name == 'TddWorkflow'
+        else _build_wf_config(args)
+    )
+    wf_id = args.workflow_id or _default_workflow_id(wf_name, args.config)
     handle = await start_workflow(
         client,
-        args.workflow,
-        wf_cfg,
+        wf_name,
+        wf_arg,
         workflow_id=wf_id,
         task_queue=args.task_queue,
     )
     action = 'Resumed' if is_resume else 'Started'
-    print(f'{action} workflow {args.workflow!r}: id={handle.id} run_id={handle.result_run_id}')
+    print(f'{action} workflow {wf_name!r}: id={handle.id} run_id={handle.result_run_id}')
     if args.wait:
         result = await handle.result()
         print(json.dumps(result, default=str))
+        if isinstance(result, dict) and 'exit_code' in result:
+            return int(result['exit_code'])
+        exit_code = getattr(result, 'exit_code', None)
+        if exit_code is not None:
+            return int(exit_code)
     return 0
 
 
@@ -194,6 +246,8 @@ def _add_conn_args(parser: argparse.ArgumentParser) -> None:
 
 def _add_workflow_run_args(parser: argparse.ArgumentParser) -> None:
     _add_conn_args(parser)
+    parser.add_argument('target', nargs='?', default=None,
+                        help='Workflow shorthand: tdd | fix | edd | bisect')
     parser.add_argument('--workflow', default='EddWorkflow',
                         help='Workflow type name (default: EddWorkflow)')
     parser.add_argument('--workflow-id', default=None,
@@ -222,6 +276,14 @@ def _add_workflow_run_args(parser: argparse.ArgumentParser) -> None:
                         help='Maximum number of stems to advance')
     parser.add_argument('--max-iter', type=int, default=10,
                         help='Maximum loop iterations')
+    parser.add_argument('--max-iterations', type=int, default=None,
+                        help='Maximum loop iterations (alias for --max-iter, TDD)')
+    parser.add_argument('-j', '--jobs', type=int, default=16,
+                        help='Parallel jobs for verification (default: 16)')
+    parser.add_argument('--verify-timeout', type=float, default=3600.0,
+                        help='Verification activity timeout in seconds')
+    parser.add_argument('--agent-timeout', type=float, default=7200.0,
+                        help='Agent activity timeout in seconds')
     parser.add_argument('--entry', default=None,
                         help='Focus todo entry ID (TDD)')
     parser.add_argument('--wait', action='store_true',

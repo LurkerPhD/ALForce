@@ -1,0 +1,843 @@
+"""Fine-grained 7-unit Temporal activities for ``TddWorkflow`` (Plan §2.2A).
+
+Resolves conflicts C1 and C4 from ``docs/ignore/ctx-migration-table.md``:
+- ``u_tdd_select_entry``: selects next dispatchable open todo entry (or checks
+  ``focus_entry_id``) via ``Store``, records ``head_before``.
+- ``u_tdd_agent_fix``: runs ``agent_tdd_task`` + ``check_new_tests`` + report
+  contract parsing with NO hidden git commit and NO second agent call on
+  ``need_help``; emits ``EventSink`` events and bridges ``on_heartbeat`` to
+  ``activity.heartbeat``.
+- ``u_tdd_repair_test``: conditional unit invoked only on ``need_help``; if
+  ``need_help_src_fixed`` is True, commits ``src/`` with ``ALForce-Unit``
+  trailer first, then runs the ``repair-test-case`` agent.
+- ``u_tdd_git_guard``: runs ``tdd_mods.check_git_guard`` with explicit
+  ``head_before``, ``verify_only``, ``need_help_src_fixed``, and ``report``.
+- ``u_tdd_targeted_verify``: runs ``unit_pytest`` or single-case
+  ``verify_regression`` (fast fail before full regression).
+- ``u_tdd_full_regression``: runs ``verify.run_full_regression`` (all 4
+  configs), keyed by ``(entry_id, src_worktree_hash, tests_worktree_hash)``.
+- ``u_tdd_commit_src``: commits ``src/`` with ``ALForce-Unit: <unit_key>``
+  trailer, then marks ``todo=done`` and ``units=completed`` in a SINGLE
+  ``Store.tx()``, exports ``todo_v2.yml``, and deletes the report file.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+from temporalio import activity
+
+from alcorpora.verify import log
+from alcorpora.verify.log import Action
+from git_utils import git_checkout, git_config_user_name, git_head
+
+from edd import agent as agent_mod
+from edd import config as edd_config
+from edd import events
+from edd import report as report_mod
+from edd import store as store_mod
+from edd import tdd as tdd_mod
+from edd import todo_v2
+from edd import verify
+from edd.gitguard import git_status_all
+from edd.mod import ABORT, EXIT, NEXT, RETRY
+from edd.modules import tdd_mods
+
+from .ctx_shim import CtxShim, WorkflowConfig
+from .signals import UnitStatus
+from .tdd_types import (
+    ACT_TDD_AGENT_FIX,
+    ACT_TDD_COMMIT_SRC,
+    ACT_TDD_FULL_REGRESSION,
+    ACT_TDD_GIT_GUARD,
+    ACT_TDD_REPAIR_TEST,
+    ACT_TDD_SELECT_ENTRY,
+    ACT_TDD_TARGETED_VERIFY,
+    TddCommitInput,
+    TddCommitResult,
+    TddFixInput,
+    TddFixResult,
+    TddFullRegInput,
+    TddGitGuardInput,
+    TddGitGuardResult,
+    TddRepairInput,
+    TddRepairResult,
+    TddSelectInput,
+    TddSelectResult,
+    TddTargetedVerifyInput,
+    TddVerifyResult,
+)
+from .unit import (
+    UnitHandle,
+    _activity_meta,
+    run_unit,
+    worktree_hash,
+)
+
+
+# ── Helpers ──────────────────────────────────────────────────────────────
+
+def _resolve_paths(
+    repo_root: str,
+    db_path: str = '',
+    todo_path: str = '',
+) -> tuple[Path, Path, Path]:
+    root = Path(repo_root).resolve() if repo_root else edd_config.PROJECT_ROOT
+    tpath = Path(todo_path).resolve() if todo_path else (root / 'todo_v2.yml')
+    dpath = Path(db_path).resolve() if db_path else store_mod.db_path_for_artifact(tpath)
+    return root, dpath, tpath
+
+
+def _safe_git_head(root: Path) -> str:
+    if not (root / '.git').exists():
+        return ''
+    try:
+        return git_head(root)
+    except Exception:
+        return ''
+
+
+def _load_entries(s: store_mod.Store, todo_path: Path) -> list[todo_v2.Entry]:
+    """Load todo entries from *s*, bootstrapping from *todo_path* if empty."""
+    entries = s.todo.list_all()
+    if entries:
+        return entries
+    if todo_path.exists():
+        parsed = todo_v2.parse_file(todo_path)
+        if parsed:
+            updated, generator = store_mod._parse_todo_header(todo_path)
+            s.todo.replace_all(
+                parsed,
+                updated=updated or log.now_str(),
+                generator=generator or store_mod.DEFAULT_TODO_GENERATOR,
+            )
+        return s.todo.list_all()
+    return []
+
+
+def _get_entry(s: store_mod.Store, entry_id: str, todo_path: Path) -> todo_v2.Entry:
+    entry = s.todo.get(entry_id)
+    if entry is not None:
+        return entry
+    entries = _load_entries(s, todo_path)
+    for e in entries:
+        if e.id == entry_id:
+            return e
+    return todo_v2.Entry(id=entry_id)
+
+
+def _reopen_entry(s: store_mod.Store, entry_id: str, todo_path: Path) -> None:
+    """Force *entry_id* back to ``open`` in *s* and export *todo_path*."""
+    cur = s.todo.get(entry_id)
+    if cur is not None and cur.status != 'open':
+        s.todo.mark_reopen(entry_id)
+        if todo_path.parent.exists():
+            s.export_todo(todo_path)
+    # Keep default artifact store in sync if a custom db_path was used.
+    if todo_path.exists():
+        art_db = store_mod.db_path_for_artifact(todo_path)
+        if art_db.resolve() != s.db_path.resolve():
+            try:
+                todo_v2.mark_reopen(todo_path, entry_id)
+            except todo_v2.TodoFormatError:
+                pass
+
+
+def _make_sink(s: store_mod.Store, unit_key: str) -> events.EventSink:
+    wf_id, run_id, _attempt = _activity_meta()
+    return events.EventSink(
+        store=s,
+        run_id=run_id,
+        workflow_id=wf_id,
+        unit_key=unit_key,
+    )
+
+
+def _make_hb_bridge(handle: UnitHandle):
+    """Bridge ``agent_runner.HeartbeatInfo`` to ``activity.heartbeat``."""
+    def _on_hb(hb: Any) -> None:
+        handle.heartbeat({
+            'elapsed_s': round(float(getattr(hb, 'elapsed_s', 0.0)), 3),
+            'last_tool_call': getattr(hb, 'last_tool_call', None),
+            'output_lines': int(getattr(hb, 'output_lines', 0)),
+            'output_bytes': int(getattr(hb, 'output_bytes', 0)),
+        })
+    return _on_hb
+
+
+def _safe_agent_name(agent: str) -> str:
+    try:
+        return agent_mod.agent_name(agent or None)
+    except Exception:
+        return agent or 'agent'
+
+
+# ── Activity 1: u_tdd_select_entry ───────────────────────────────────────
+
+@activity.defn(name=ACT_TDD_SELECT_ENTRY)
+def u_tdd_select_entry(inp: TddSelectInput) -> TddSelectResult:
+    """Select next open dispatchable todo entry (or focus entry) via Store."""
+    root, dpath, tpath = _resolve_paths(inp.repo_root, inp.db_path, inp.todo_path)
+    wf_id, run_id, _ = _activity_meta()
+    run_key = inp.run_key or run_id or wf_id or 'local'
+    unit_key = f'tdd:select:{run_key}:{inp.iteration}'
+
+    with store_mod.Store(dpath) as s:
+        sink = _make_sink(s, unit_key)
+        events.emit_unit_start(sink, unit_key, kind='tdd_select_entry', attempt=1)
+        try:
+            entries = _load_entries(s, tpath)
+        except todo_v2.TodoFormatError as exc:
+            log.action(f'todo format error: {exc}', action=Action.ERROR)
+            res = TddSelectResult(has_entry=False, outcome='abort', reason=str(exc))
+            events.emit_unit_finish(sink, unit_key, status='failed', result=asdict(res))
+            return res
+
+        entry: todo_v2.Entry | None
+        if inp.focus_entry_id:
+            entry = next((e for e in entries if e.id == inp.focus_entry_id), None)
+            if entry is None:
+                log.action(f'focus entry not found: {inp.focus_entry_id}', action=Action.ERROR)
+                res = TddSelectResult(
+                    has_entry=False,
+                    outcome='abort',
+                    reason=f'focus entry not found: {inp.focus_entry_id}',
+                )
+                events.emit_unit_finish(sink, unit_key, status='failed', result=asdict(res))
+                return res
+            if entry.status != 'open':
+                res = TddSelectResult(
+                    has_entry=False,
+                    outcome='exit',
+                    entry_id=entry.id,
+                    reason=f'entry {entry.id} status={entry.status}',
+                )
+                events.emit_unit_finish(sink, unit_key, status='completed', result=asdict(res))
+                return res
+        else:
+            entry = tdd_mods._dispatchable_open(entries)
+            if entry is None:
+                res = TddSelectResult(
+                    has_entry=False,
+                    outcome='exit',
+                    reason='no open dispatchable entries',
+                )
+                events.emit_unit_finish(sink, unit_key, status='completed', result=asdict(res))
+                return res
+            if entry.kind == 'requirement':
+                res = TddSelectResult(
+                    has_entry=False,
+                    outcome='exit',
+                    entry_id=entry.id,
+                    reason=f'{entry.id} is requirement (manual confirmation required)',
+                )
+                events.emit_unit_finish(sink, unit_key, status='completed', result=asdict(res))
+                return res
+
+        head_before = _safe_git_head(root)
+        ekind = 'unit' if entry.kind in ('unit', 'unit_test') else 'default'
+        ftype = getattr(entry.fail_type, 'value', str(entry.fail_type))
+        res = TddSelectResult(
+            has_entry=True,
+            outcome='next',
+            entry_id=entry.id,
+            entry_kind=ekind,
+            test_name=entry.test or entry.id,
+            fail_type=ftype,
+            configs=list(entry.configs),
+            head_before=head_before,
+        )
+        events.emit_unit_finish(sink, unit_key, status='completed', result=asdict(res))
+        return res
+
+
+# ── Activity 2: u_tdd_agent_fix ──────────────────────────────────────────
+
+@activity.defn(name=ACT_TDD_AGENT_FIX)
+def u_tdd_agent_fix(inp: TddFixInput) -> TddFixResult:
+    """Run fixer agent + ``check_new_tests`` + report contract parsing (C1/C4).
+
+    Never commits ``src/`` and never launches ``repair-test-case``; on
+    ``conclusion == 'need_help'``, returns ``outcome='need_help'`` so
+    ``TddWorkflow`` dispatches :func:`u_tdd_repair_test`.
+    """
+    root, dpath, tpath = _resolve_paths(inp.repo_root, inp.db_path, inp.todo_path)
+    unit_key = f'tdd:fix:{inp.entry_id}:{inp.attempt}'
+
+    def _body(handle: UnitHandle) -> dict[str, Any]:
+        s = handle.store
+        sink = _make_sink(s, unit_key)
+        events.emit_unit_start(sink, unit_key, kind='tdd_agent_fix', attempt=inp.attempt)
+        entry = _get_entry(s, inp.entry_id, tpath)
+        head_before = inp.head_before or _safe_git_head(root)
+        tests_before = tdd_mod.tests_snapshot(root) if (root / '.git').exists() else {}
+
+        log_path = root / 'tdd_log' / f'tdd_{log.file_ts()}_{entry.id}.log'
+        hb_bridge = _make_hb_bridge(handle)
+        handle.heartbeat({'phase': 'agent_start', 'entry_id': entry.id})
+
+        if inp.dry_run:
+            rc = 0
+        else:
+            with events.use_sink(sink):
+                try:
+                    rc = agent_mod.run(
+                        tdd_mod.build_task(entry, root),
+                        f'tdd fix {entry.id}',
+                        root,
+                        agent=inp.agent or None,
+                        continue_session=False,
+                        log_path=log_path,
+                        timeout=inp.agent_timeout if inp.agent_timeout > 0 else None,
+                        on_heartbeat=hb_bridge,
+                        heartbeat_interval=inp.heartbeat_interval,
+                        event_sink=sink,
+                    )
+                except agent_mod.AgentCallFailed as exc:
+                    _reopen_entry(s, entry.id, tpath)
+                    out = asdict(TddFixResult(
+                        outcome='agent_failed',
+                        head_before=head_before,
+                        reason=str(exc),
+                    ))
+                    events.emit_unit_finish(sink, unit_key, status='failed', result=out)
+                    return out
+
+        if rc != 0:
+            _reopen_entry(s, entry.id, tpath)
+            out = asdict(TddFixResult(
+                outcome='agent_failed',
+                head_before=head_before,
+                reason=f'rc={rc}',
+            ))
+            events.emit_unit_finish(sink, unit_key, status='failed', result=out)
+            return out
+
+        # check_new_tests (must stay inside u_tdd_agent_fix so tests_before stays LOCAL)
+        if (root / '.git').exists():
+            created = tdd_mod.new_test_files(root, tests_before)
+            if created:
+                log.action(
+                    f'{entry.id} created {len(created)} tests/ file(s) — '
+                    f'stopping round and preserving them: {created[:10]}',
+                    action=Action.FAIL,
+                )
+                _reopen_entry(s, entry.id, tpath)
+                out = asdict(TddFixResult(
+                    outcome='exit',
+                    head_before=head_before,
+                    reason=f'created {len(created)} tests/ file(s): {created[:10]}',
+                ))
+                events.emit_unit_finish(sink, unit_key, status='completed', result=out)
+                return out
+
+        # Report contract validation (NO hidden git commit, NO second agent!)
+        rpath = report_mod.report_path(root, entry.id)
+        rep, errs = report_mod.validate_report_file(rpath, entry.id, root=root)
+        verify_only = False
+        if errs:
+            if (rep and rep.get('conclusion') == 'fixed'
+                    and 'files_changed must be a non-empty list' in errs):
+                verify_only = True
+            else:
+                for e in errs:
+                    log.action(f'{e}', action=Action.FAIL)
+                _reopen_entry(s, entry.id, tpath)
+                out = asdict(TddFixResult(
+                    outcome='retry',
+                    conclusion=str((rep or {}).get('conclusion', '')),
+                    head_before=head_before,
+                    report=rep,
+                    reason='; '.join(errs),
+                ))
+                events.emit_unit_finish(sink, unit_key, status='completed', result=out)
+                return out
+
+        conclusion = str(rep['conclusion'])
+        src_wh = worktree_hash(root, 'src') if (root / '.git').exists() else ''
+        tests_wh = worktree_hash(root, 'tests') if (root / '.git').exists() else ''
+
+        if conclusion == 'need_help':
+            gs = git_status_all(root) if (root / '.git').exists() else {}
+            by_type = gs.get('by_type', {})
+            src_dirty = (
+                by_type.get('modified', {}).get('src', {}).get('all', [])
+                + by_type.get('deleted', {}).get('src', {}).get('all', [])
+            )
+            out = asdict(TddFixResult(
+                outcome='need_help',
+                conclusion='need_help',
+                head_before=head_before,
+                report=rep,
+                verify_only=False,
+                need_help_src_fixed=bool(src_dirty),
+                src_worktree_hash=src_wh,
+                tests_worktree_hash=tests_wh,
+                reason='need_help',
+            ))
+            events.emit_unit_finish(sink, unit_key, status='completed', result=out)
+            return out
+
+        if conclusion != 'fixed':
+            _reopen_entry(s, entry.id, tpath)
+            out = asdict(TddFixResult(
+                outcome='retry',
+                conclusion=conclusion,
+                head_before=head_before,
+                report=rep,
+                src_worktree_hash=src_wh,
+                tests_worktree_hash=tests_wh,
+                reason=f'conclusion={conclusion}',
+            ))
+            events.emit_unit_finish(sink, unit_key, status='completed', result=out)
+            return out
+
+        out = asdict(TddFixResult(
+            outcome='next',
+            conclusion='fixed',
+            head_before=head_before,
+            report=rep,
+            verify_only=verify_only,
+            need_help_src_fixed=False,
+            src_worktree_hash=src_wh,
+            tests_worktree_hash=tests_wh,
+        ))
+        events.emit_unit_finish(sink, unit_key, status='completed', result=out)
+        return out
+
+    unit_res = run_unit(
+        unit_key,
+        _body,
+        kind='tdd_agent_fix',
+        db_path=dpath,
+        repo_root=root,
+    )
+    data = dict(unit_res.data)
+    data['skipped'] = unit_res.skipped
+    return TddFixResult(**{k: v for k, v in data.items() if k in TddFixResult.__dataclass_fields__})
+
+
+# ── Activity 3: u_tdd_repair_test ────────────────────────────────────────
+
+@activity.defn(name=ACT_TDD_REPAIR_TEST)
+def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
+    """Conditional repair-test-case agent on ``need_help`` (C4).
+
+    If ``need_help_src_fixed`` is True, commits ``src/`` with
+    ``ALForce-Unit: <unit_key>`` trailer first, restores any dirty ``tests/``,
+    then dispatches ``repair-test-case``.
+    """
+    root, dpath, tpath = _resolve_paths(inp.repo_root, inp.db_path, inp.todo_path)
+    unit_key = f'tdd:repair:{inp.entry_id}:{inp.attempt}'
+
+    def _body(handle: UnitHandle) -> dict[str, Any]:
+        s = handle.store
+        sink = _make_sink(s, unit_key)
+        events.emit_unit_start(sink, unit_key, kind='tdd_repair_test', attempt=inp.attempt)
+        entry = _get_entry(s, inp.entry_id, tpath)
+
+        src_committed = False
+        commit_sha = ''
+        if inp.need_help_src_fixed and not inp.dry_run:
+            me = git_config_user_name(root)
+            aname = _safe_agent_name(inp.agent)
+            files_changed = (inp.report or {}).get('files_changed')
+            src_committed = tdd_mod.commit_src(
+                root,
+                entry,
+                f'{me}/{aname}',
+                files_changed=files_changed,
+                unit_key=unit_key,
+            )
+            if src_committed:
+                commit_sha = _safe_git_head(root)
+                report_mod.remove_report(root, entry.id)
+
+        # Roll back any uncommitted tests/ edits left by the fixer
+        if (root / '.git').exists():
+            gs = git_status_all(root)
+            dirty_tests = (
+                gs['by_type']['modified']['tests']['all']
+                + gs['by_type']['deleted']['tests']['all']
+            )
+            if dirty_tests:
+                git_checkout(root, dirty_tests)
+
+        skill_path = root / '.github' / 'skills' / 'repair-test-case' / 'SKILL.md'
+        try:
+            skill_doc = skill_path.read_text(encoding='utf-8')
+        except OSError:
+            out = asdict(TddRepairResult(
+                outcome='exit',
+                src_committed=src_committed,
+                git_commit=commit_sha,
+                reason='repair-test-case SKILL.md missing',
+            ))
+            events.emit_unit_finish(sink, unit_key, status='completed', git_commit=commit_sha, result=out)
+            return out
+
+        prompt = (
+            f"Repair the test case for entry {entry.id} following the "
+            f"repair-test-case skill below. The fixer reported "
+            f"conclusion=need_help; read tdd_log/{entry.id}_report.json "
+            f"and the newest tdd_log/tdd_*_{entry.id}.log for the "
+            f"root cause. Repair ONLY the test infra (never src/, never "
+            f"weaken the test), verify the test still FAILs for the "
+            f"intended reason, then commit ONLY the repaired test file(s) "
+            f"as: git commit -m \"test: {entry.id} — test-infra fix\" "
+            f"(English message, no src/ files, no .mod artifacts). Do NOT "
+            f"mark skip, do NOT touch todo_v2.yml.\n\n"
+            f"===== repair-test-case SKILL.md =====\n{skill_doc}"
+        )
+
+        hb_bridge = _make_hb_bridge(handle)
+        handle.heartbeat({'phase': 'repair_start', 'entry_id': entry.id})
+
+        if inp.dry_run:
+            rc = 0
+        else:
+            with events.use_sink(sink):
+                try:
+                    rc = agent_mod.run(
+                        prompt,
+                        f'repair test case {entry.id}',
+                        root,
+                        agent=inp.agent or None,
+                        continue_session=False,
+                        log_path=root / 'tdd_log' / f'tdd_{log.file_ts()}_repair_{entry.id}.log',
+                        timeout=inp.agent_timeout if inp.agent_timeout > 0 else None,
+                        on_heartbeat=hb_bridge,
+                        heartbeat_interval=inp.heartbeat_interval,
+                        event_sink=sink,
+                    )
+                except agent_mod.AgentCallFailed as exc:
+                    _reopen_entry(s, entry.id, tpath)
+                    out = asdict(TddRepairResult(
+                        outcome='agent_failed',
+                        src_committed=src_committed,
+                        git_commit=commit_sha,
+                        reason=str(exc),
+                    ))
+                    events.emit_unit_finish(sink, unit_key, status='failed', git_commit=commit_sha, result=out)
+                    return out
+
+        if rc != 0:
+            _reopen_entry(s, entry.id, tpath)
+            out = asdict(TddRepairResult(
+                outcome='agent_failed',
+                src_committed=src_committed,
+                git_commit=commit_sha,
+                reason=f'repair rc={rc}',
+            ))
+            events.emit_unit_finish(sink, unit_key, status='failed', git_commit=commit_sha, result=out)
+            return out
+
+        src_wh = worktree_hash(root, 'src') if (root / '.git').exists() else ''
+        tests_wh = worktree_hash(root, 'tests') if (root / '.git').exists() else ''
+        outcome = 'next' if inp.need_help_src_fixed else 'retry'
+        out = asdict(TddRepairResult(
+            outcome=outcome,
+            src_committed=src_committed,
+            git_commit=commit_sha,
+            src_worktree_hash=src_wh,
+            tests_worktree_hash=tests_wh,
+        ))
+        events.emit_unit_finish(sink, unit_key, status='completed', git_commit=commit_sha, result=out)
+        return out
+
+    unit_res = run_unit(
+        unit_key,
+        _body,
+        kind='tdd_repair_test',
+        db_path=dpath,
+        repo_root=root,
+    )
+    data = dict(unit_res.data)
+    data['skipped'] = unit_res.skipped
+    return TddRepairResult(**{k: v for k, v in data.items() if k in TddRepairResult.__dataclass_fields__})
+
+
+# ── Activity 4: u_tdd_git_guard ──────────────────────────────────────────
+
+@activity.defn(name=ACT_TDD_GIT_GUARD)
+def u_tdd_git_guard(inp: TddGitGuardInput) -> TddGitGuardResult:
+    """Run ``tdd_mods.check_git_guard`` with explicit ``head_before`` & flags."""
+    root, dpath, tpath = _resolve_paths(inp.repo_root, inp.db_path, inp.todo_path)
+    unit_key = f'tdd:gitguard:{inp.entry_id}:{inp.attempt}:{inp.src_worktree_hash}'
+
+    def _body(handle: UnitHandle) -> dict[str, Any]:
+        s = handle.store
+        sink = _make_sink(s, unit_key)
+        events.emit_unit_start(sink, unit_key, kind='tdd_git_guard', attempt=inp.attempt)
+
+        wf_cfg = WorkflowConfig(
+            repo_root=str(root),
+            db_path=str(dpath),
+            entry_id=inp.entry_id,
+        )
+        ctx = CtxShim.from_config(wf_cfg, store_inst=s)
+        ctx.todo_path = tpath
+        if ctx.entry is None:
+            ctx.entry = _get_entry(s, inp.entry_id, tpath)
+        ctx.head_before = inp.head_before
+        ctx.verify_only = bool(inp.verify_only)
+        ctx.need_help_src_fixed = bool(inp.need_help_src_fixed)
+        ctx.report = inp.report
+
+        sig = tdd_mods.check_git_guard(ctx)
+        if sig == NEXT:
+            res = TddGitGuardResult(passed=True, outcome='next')
+        elif sig == RETRY:
+            _reopen_entry(s, inp.entry_id, tpath)
+            res = TddGitGuardResult(passed=False, outcome='retry', reason='git guard failed')
+        elif sig == EXIT:
+            res = TddGitGuardResult(passed=False, outcome='exit', reason='hard git guard stop')
+        elif sig == ABORT:
+            res = TddGitGuardResult(passed=False, outcome='abort', reason='git guard abort')
+        else:
+            _reopen_entry(s, inp.entry_id, tpath)
+            res = TddGitGuardResult(passed=False, outcome='retry', reason=f'unexpected signal {sig}')
+
+        out = asdict(res)
+        events.emit_unit_finish(sink, unit_key, status='completed', result=out)
+        return out
+
+    unit_res = run_unit(
+        unit_key,
+        _body,
+        kind='tdd_git_guard',
+        db_path=dpath,
+        repo_root=root,
+    )
+    data = dict(unit_res.data)
+    data['skipped'] = unit_res.skipped
+    return TddGitGuardResult(**{k: v for k, v in data.items() if k in TddGitGuardResult.__dataclass_fields__})
+
+
+# ── Activity 5: u_tdd_targeted_verify ────────────────────────────────────
+
+@activity.defn(name=ACT_TDD_TARGETED_VERIFY)
+def u_tdd_targeted_verify(inp: TddTargetedVerifyInput) -> TddVerifyResult:
+    """Fast targeted verification: ``unit_pytest`` or single-case ``verify_regression``."""
+    root, dpath, tpath = _resolve_paths(inp.repo_root, inp.db_path, inp.todo_path)
+    unit_key = f'tdd:targeted:{inp.entry_id}:{inp.src_worktree_hash}:{inp.tests_worktree_hash}'
+
+    def _body(handle: UnitHandle) -> dict[str, Any]:
+        s = handle.store
+        sink = _make_sink(s, unit_key)
+        events.emit_unit_start(sink, unit_key, kind='tdd_targeted_verify', attempt=1)
+        handle.heartbeat({'phase': 'targeted_verify', 'entry_id': inp.entry_id})
+
+        entry = _get_entry(s, inp.entry_id, tpath)
+        if inp.entry_kind == 'unit':
+            test_file = root / 'tests' / 'unit' / f'{inp.test_name or entry.id}.py'
+            ok = bool(verify.verify_unit_test_passes(test_file))
+        else:
+            ok = bool(verify.verify_regression(entry, jobs=inp.jobs))
+
+        if not ok:
+            _reopen_entry(s, inp.entry_id, tpath)
+            res = TddVerifyResult(passed=False, outcome='retry', reason='targeted verify failed')
+        else:
+            res = TddVerifyResult(passed=True, outcome='next')
+
+        out = asdict(res)
+        events.emit_unit_finish(sink, unit_key, status='completed', result=out)
+        return out
+
+    unit_res = run_unit(
+        unit_key,
+        _body,
+        kind='tdd_targeted_verify',
+        db_path=dpath,
+        repo_root=root,
+    )
+    data = dict(unit_res.data)
+    data['skipped'] = unit_res.skipped
+    return TddVerifyResult(**{k: v for k, v in data.items() if k in TddVerifyResult.__dataclass_fields__})
+
+
+# ── Activity 6: u_tdd_full_regression ────────────────────────────────────
+
+@activity.defn(name=ACT_TDD_FULL_REGRESSION)
+def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
+    """Full 4-config regression gate, cached by worktree hashes.
+
+    Does NOT leave ``entry_id`` marked ``done`` in ``Store`` prematurely —
+    ``u_tdd_commit_src`` owns the atomic ``git commit`` + ``todo=done`` +
+    ``units=completed`` transaction so a crash before commit never strands
+    a ``done`` entry with an uncommitted ``src/`` fix.
+    """
+    root, dpath, tpath = _resolve_paths(inp.repo_root, inp.db_path, inp.todo_path)
+    unit_key = f'tdd:fullreg:{inp.entry_id}:{inp.src_worktree_hash}:{inp.tests_worktree_hash}'
+
+    def _body(handle: UnitHandle) -> dict[str, Any]:
+        s = handle.store
+        sink = _make_sink(s, unit_key)
+        events.emit_unit_start(sink, unit_key, kind='tdd_full_regression', attempt=1)
+        handle.heartbeat({'phase': 'full_regression', 'entry_id': inp.entry_id})
+
+        before_bytes = tpath.read_bytes() if tpath.is_file() else None
+        ret = verify.run_full_regression(jobs=inp.jobs, todo_path=tpath)
+
+        passed = True
+        reason = ''
+        if ret is False:
+            passed = False
+            reason = 'full regression returned False'
+        elif tpath.is_file():
+            after_bytes = tpath.read_bytes()
+            if after_bytes != before_bytes:
+                try:
+                    synced = todo_v2.parse_file(tpath)
+                except todo_v2.TodoFormatError:
+                    synced = []
+                cur = next((e for e in synced if e.id == inp.entry_id), None)
+                if cur is not None:
+                    if cur.status == 'done':
+                        # Entry passed full regression! Keep it open in Store until
+                        # u_tdd_commit_src commits src/ and marks done atomically.
+                        _reopen_entry(s, inp.entry_id, tpath)
+                        passed = True
+                    elif cur.status == 'open' and inp.entry_kind != 'unit':
+                        passed = False
+                        reason = 'entry still open after full regression'
+
+        res = (
+            TddVerifyResult(passed=True, outcome='next')
+            if passed
+            else TddVerifyResult(passed=False, outcome='retry', reason=reason)
+        )
+        out = asdict(res)
+        events.emit_unit_finish(sink, unit_key, status='completed', result=out)
+        return out
+
+    unit_res = run_unit(
+        unit_key,
+        _body,
+        kind='tdd_full_regression',
+        db_path=dpath,
+        repo_root=root,
+    )
+    data = dict(unit_res.data)
+    data['skipped'] = unit_res.skipped
+    return TddVerifyResult(**{k: v for k, v in data.items() if k in TddVerifyResult.__dataclass_fields__})
+
+
+# ── Activity 7: u_tdd_commit_src ─────────────────────────────────────────
+
+@activity.defn(name=ACT_TDD_COMMIT_SRC)
+def u_tdd_commit_src(inp: TddCommitInput) -> TddCommitResult:
+    """Commit ``src/`` with ``ALForce-Unit`` trailer + atomic Store.tx().
+
+    In a SINGLE ``Store.tx()``, marks ``todo`` ``done`` and ``units``
+    ``completed``, then exports ``todo_v2.yml`` and removes the report file.
+    """
+    root, dpath, tpath = _resolve_paths(inp.repo_root, inp.db_path, inp.todo_path)
+    unit_key = f'tdd:commit:{inp.entry_id}:{inp.attempt}'
+
+    with store_mod.Store(dpath) as s:
+        existing = s.units.get(unit_key)
+        if existing is not None and existing.get('status') == UnitStatus.COMPLETED.value:
+            data = dict(existing.get('result') or {})
+            data['skipped'] = True
+            return TddCommitResult(
+                **{k: v for k, v in data.items() if k in TddCommitResult.__dataclass_fields__}
+            )
+
+        wf_id, run_id, attempt_no = _activity_meta()
+        s.units.start(
+            unit_key,
+            workflow_id=wf_id,
+            run_id=run_id,
+            kind='tdd_commit_src',
+            attempt=attempt_no,
+        )
+        sink = _make_sink(s, unit_key)
+        events.emit_unit_start(sink, unit_key, kind='tdd_commit_src', attempt=inp.attempt)
+
+        try:
+            entry = _get_entry(s, inp.entry_id, tpath)
+            committed = False
+            commit_sha = ''
+            if not inp.dry_run and not inp.verify_only and not inp.need_help_src_fixed:
+                me = git_config_user_name(root)
+                aname = _safe_agent_name(inp.agent)
+                files_changed = (inp.report or {}).get('files_changed')
+                committed = tdd_mod.commit_src(
+                    root,
+                    entry,
+                    f'{me}/{aname}',
+                    files_changed=files_changed,
+                    unit_key=unit_key,
+                )
+                if committed:
+                    commit_sha = _safe_git_head(root)
+                else:
+                    log.action(
+                        'commit skipped/failed — src/ left uncommitted',
+                        action=Action.WARN,
+                    )
+
+            res = TddCommitResult(
+                committed=committed,
+                marked_done=True,
+                git_commit=commit_sha,
+                report_removed=False,
+                skipped=False,
+            )
+
+            # Single atomic transaction: todo=done + units=completed
+            with s.tx():
+                if s.todo.get(inp.entry_id) is not None:
+                    s.todo.mark_done(inp.entry_id)
+                s.units.finish(
+                    unit_key,
+                    status=UnitStatus.COMPLETED.value,
+                    result=asdict(res),
+                    git_commit=commit_sha,
+                )
+
+            if tpath.parent.exists():
+                s.export_todo(tpath)
+
+            # Delete consumed report file (durable record lives in tdd_log/)
+            rpath = report_mod.report_path(root, inp.entry_id)
+            if rpath.exists() and not inp.dry_run:
+                report_mod.remove_report(root, inp.entry_id)
+                res.report_removed = True
+
+            events.emit_unit_finish(
+                sink,
+                unit_key,
+                status='completed',
+                git_commit=commit_sha,
+                result=asdict(res),
+            )
+            return res
+        except Exception as exc:
+            s.units.finish(
+                unit_key,
+                status=UnitStatus.FAILED.value,
+                result={'error': str(exc)},
+            )
+            events.emit_unit_finish(
+                sink,
+                unit_key,
+                status='failed',
+                result={'error': str(exc)},
+            )
+            raise
+
+
+TDD_ACTIVITIES = [
+    u_tdd_select_entry,
+    u_tdd_agent_fix,
+    u_tdd_repair_test,
+    u_tdd_git_guard,
+    u_tdd_targeted_verify,
+    u_tdd_full_regression,
+    u_tdd_commit_src,
+]

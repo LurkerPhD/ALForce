@@ -16,7 +16,9 @@ Usage:
 
 
 import argparse
+import asyncio
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -34,6 +36,58 @@ from edd.modules import tdd_mods  # noqa: E402 (registers modules)
 from edd.tdd import commit_entry  # noqa: E402
 
 
+def run_tdd_workflow(args: argparse.Namespace) -> int:
+    """Thin-client entry point that drives ``TddWorkflow`` on Temporal."""
+    from orch.client import connect_client, start_workflow
+    from orch.signals import (
+        DEFAULT_ADDRESS,
+        DEFAULT_NAMESPACE,
+        DEFAULT_TASK_QUEUE,
+        WorkflowStatus,
+    )
+    from orch.tdd_types import TddWorkflowInput
+    from orch.tdd_workflow import TddWorkflow
+
+    wf_input = TddWorkflowInput(
+        repo_root=str(Path(getattr(args, 'repo_root', None) or PROJECT_ROOT).resolve()),
+        db_path=str(Path(args.db).resolve()) if getattr(args, 'db', None) else '',
+        agent=args.agent or '',
+        max_iterations=int(args.max_iterations),
+        focus_entry_id=getattr(args, 'entry', None),
+        dry_run=bool(getattr(args, 'dry_run', False)),
+        jobs=int(getattr(args, 'jobs', 16)),
+    )
+    wf_id = (
+        getattr(args, 'workflow_id', None)
+        or f"alforce-tdd-{args.entry or 'all'}-{time.strftime('%Y%m%d-%H%M%S')}"
+    )
+    address = getattr(args, 'address', DEFAULT_ADDRESS)
+    namespace = getattr(args, 'namespace', DEFAULT_NAMESPACE)
+    task_queue = getattr(args, 'task_queue', DEFAULT_TASK_QUEUE)
+
+    async def _exec() -> int:
+        client = await connect_client(address, namespace=namespace)
+        handle = await start_workflow(
+            client,
+            TddWorkflow.run,
+            wf_input,
+            workflow_id=wf_id,
+            task_queue=task_queue,
+        )
+        res = await handle.result()
+        status = res.get('status') if isinstance(res, dict) else getattr(res, 'status', '')
+        exit_code = res.get('exit_code') if isinstance(res, dict) else getattr(res, 'exit_code', None)
+        if exit_code is not None:
+            return int(exit_code)
+        if status == WorkflowStatus.PAUSED.value:
+            return PAUSE_EXIT_CODE
+        if status == WorkflowStatus.COMPLETED.value:
+            return 0
+        return 1
+
+    return asyncio.run(_exec())
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description='ALForce TDD 修复循环 (v2)')
     ap.add_argument('--agent', default=None,
@@ -41,6 +95,8 @@ def main() -> int:
     ap.add_argument('--max-iterations', type=int, default=100,
                     help='全局循环上限(防死循环, 默认 100; 只限制处理的条目数,'
                          '不限制单条目尝试次数)')
+    ap.add_argument('-j', '--jobs', type=int, default=16,
+                    help='并行测试任务数(默认 16)')
     ap.add_argument('--entry', default=None,
                     help='只处理指定条目 id(独立调试用;edd fix 流程已改为'
                          '全量清空 todo_v2.md,不再传 --entry)')
@@ -49,6 +105,14 @@ def main() -> int:
     ap.add_argument('--reopen', metavar='ENTRY_ID', default=None,
                     help='把 skip 条目重新打开为 open(人工决策)')
     ap.add_argument('--pause-request', type=Path, help=argparse.SUPPRESS)
+    ap.add_argument('--temporal', action='store_true',
+                    help='通过 Temporal TddWorkflow 运行(需要运行中的 server 与 worker)')
+    ap.add_argument('--address', default='127.0.0.1:7233', help=argparse.SUPPRESS)
+    ap.add_argument('--namespace', default='default', help=argparse.SUPPRESS)
+    ap.add_argument('--task-queue', default='alforce', help=argparse.SUPPRESS)
+    ap.add_argument('--workflow-id', default=None, help=argparse.SUPPRESS)
+    ap.add_argument('--db', default=None, help=argparse.SUPPRESS)
+    ap.add_argument('--dry-run', action='store_true', help=argparse.SUPPRESS)
     args = ap.parse_args()
 
     if args.commit:
@@ -62,6 +126,9 @@ def main() -> int:
         except todo_v2.TodoFormatError as e:
             log.action(f"ERROR: {e}", indent=0, action=Action.ERROR)
             return 2
+
+    if args.temporal:
+        return run_tdd_workflow(args)
 
     ctx = FlowCtx(args=args, root=PROJECT_ROOT,
                   todo_path=PROJECT_ROOT / 'todo_v2.yml')

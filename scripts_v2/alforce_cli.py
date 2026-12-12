@@ -186,6 +186,9 @@ def build_parser() -> argparse.ArgumentParser:
                       help='Render a single frame and exit')
     p_wt.set_defaults(func=_cmd_watch)
 
+    from orch.cli import register_orch_subcommands
+    register_orch_subcommands(sub)
+
     return ap
 
 

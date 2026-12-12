@@ -26,6 +26,7 @@ from .client import (
     start_workflow,
 )
 from .ctx_shim import WorkflowConfig
+from .fix_types import FixWorkflowInput
 from .signals import (
     DEFAULT_ADDRESS,
     DEFAULT_NAMESPACE,
@@ -70,6 +71,52 @@ def _build_tdd_input(args: argparse.Namespace) -> TddWorkflowInput:
         agent=getattr(args, 'agent', '') or '',
         max_iterations=int(max_iter),
         focus_entry_id=getattr(args, 'entry', None),
+        dry_run=bool(getattr(args, 'dry_run', False)),
+        jobs=int(getattr(args, 'jobs', 16)),
+        verify_timeout=float(getattr(args, 'verify_timeout', 3600.0)),
+        agent_timeout=float(getattr(args, 'agent_timeout', 7200.0)),
+    )
+
+
+def _build_fix_input(args: argparse.Namespace) -> FixWorkflowInput:
+    config_path = (
+        str(Path(args.config).resolve())
+        if getattr(args, 'config', None)
+        else ''
+    )
+    repo_root = (
+        str(Path(args.repo_root).resolve())
+        if getattr(args, 'repo_root', None)
+        else ''
+    )
+    db_path = (
+        str(Path(args.db).resolve())
+        if getattr(args, 'db', None)
+        else ''
+    )
+    key = getattr(args, 'key', '') or ''
+    stem = getattr(args, 'stem', '') or (key.rsplit('/', 1)[-1] if key else '')
+    max_tdd = getattr(args, 'max_iterations', None)
+    if max_tdd is None:
+        max_tdd = getattr(args, 'max_iter', 100)
+    return FixWorkflowInput(
+        config_path=config_path,
+        repo_root=repo_root,
+        db_path=db_path,
+        corpus=getattr(args, 'corpus', '') or '',
+        key=key,
+        stem=stem,
+        baseline=bool(getattr(args, 'baseline', False)),
+        fail_status=getattr(args, 'fail_status', '') or '',
+        fail_details=getattr(args, 'fail_details', '') or '',
+        log_path=getattr(args, 'log_path', '') or '',
+        agent=getattr(args, 'agent', '') or '',
+        mode=getattr(args, 'mode', 'debug'),
+        strategy=getattr(args, 'strategy', 'overwrite'),
+        max_verify_retries=int(getattr(args, 'max_verify_retries', 3)),
+        max_fix_attempts=int(getattr(args, 'max_fix_attempts', 3)),
+        max_tdd_iterations=int(max_tdd),
+        fix_round=int(getattr(args, 'fix_round', 1)),
         dry_run=bool(getattr(args, 'dry_run', False)),
         jobs=int(getattr(args, 'jobs', 16)),
         verify_timeout=float(getattr(args, 'verify_timeout', 3600.0)),
@@ -159,11 +206,12 @@ def _cmd_worker(args: argparse.Namespace) -> int:
 async def _async_start(args: argparse.Namespace, *, is_resume: bool) -> int:
     client = await connect_client(args.address, namespace=args.namespace)
     wf_name = _resolve_workflow_name(args)
-    wf_arg: Any = (
-        _build_tdd_input(args)
-        if wf_name == 'TddWorkflow'
-        else _build_wf_config(args)
-    )
+    if wf_name == 'TddWorkflow':
+        wf_arg: Any = _build_tdd_input(args)
+    elif wf_name == 'FixWorkflow':
+        wf_arg = _build_fix_input(args)
+    else:
+        wf_arg = _build_wf_config(args)
     wf_id = args.workflow_id or _default_workflow_id(wf_name, args.config)
     handle = await start_workflow(
         client,
@@ -286,6 +334,24 @@ def _add_workflow_run_args(parser: argparse.ArgumentParser) -> None:
                         help='Agent activity timeout in seconds')
     parser.add_argument('--entry', default=None,
                         help='Focus todo entry ID (TDD)')
+    parser.add_argument('--key', default='',
+                        help='Failing stem key, e.g. sub/foo.f90 (Fix)')
+    parser.add_argument('--stem', default='',
+                        help='Failing stem name (Fix)')
+    parser.add_argument('--baseline', action='store_true',
+                        help='Baseline build failure mode (Fix)')
+    parser.add_argument('--fail-status', default='',
+                        help='Failure status, e.g. DIFF / BUILD_FAIL / F2C_FAIL (Fix)')
+    parser.add_argument('--fail-details', default='',
+                        help='Failure summary details (Fix)')
+    parser.add_argument('--log-path', default='',
+                        help='Path to failing build/bench log (Fix)')
+    parser.add_argument('--fix-round', type=int, default=1,
+                        help='Fix round index for idempotency keys (Fix)')
+    parser.add_argument('--max-verify-retries', type=int, default=3,
+                        help='Maximum extract_loop verify retries (Fix)')
+    parser.add_argument('--max-fix-attempts', type=int, default=3,
+                        help='Maximum outer fix attempts per stem (Fix)')
     parser.add_argument('--wait', action='store_true',
                         help='Wait for workflow completion and print result')
 

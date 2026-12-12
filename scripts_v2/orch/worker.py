@@ -25,6 +25,8 @@ from .client import (
     signal_abort,
     signal_stop,
 )
+from .fix_activities import FIX_ACTIVITIES
+from .fix_workflow import FixWorkflow
 from .signals import DEFAULT_ADDRESS, DEFAULT_NAMESPACE, DEFAULT_TASK_QUEUE
 from .tdd_activities import TDD_ACTIVITIES
 from .tdd_workflow import TddWorkflow
@@ -101,12 +103,12 @@ class WorkerController:
 
 def default_workflows() -> list[type]:
     """Return built-in orchestration workflows registered on every worker."""
-    return [TddWorkflow]
+    return [TddWorkflow, FixWorkflow]
 
 
 def default_activities() -> list[Callable[..., Any]]:
     """Return built-in orchestration activities registered on every worker."""
-    return [u_reconcile_crash, *TDD_ACTIVITIES]
+    return [u_reconcile_crash, *TDD_ACTIVITIES, *FIX_ACTIVITIES]
 
 
 async def run_worker(

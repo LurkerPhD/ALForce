@@ -80,7 +80,8 @@ EDD 循环（`scripts_v2/edd_loop.py`）逐个将 Fortran `.f` 文件替换为 C
 排查交互问题时，常需要把某个 stem 在 `.cpp` 与 `.f` 之间来回切换。
 **不要手动运行编译器，不要编写临时构建脚本。**
 
-标准方法：**`f2c_state.json` 保持不动，建立它的副本并修改副本的 `stem_status`，
+标准方法：**`f2c_state.json` 是 `<repo>/.alforce/state.db` 的只读导出视图（绝不原地编辑，
+也不会被读回）；排查时复制一份导出副本到 `/tmp` 并修改该副本的 `stem_status`，
 然后用通用的 `scripts_v2/edd/generic_builder.py` 直接构建、按语料的验收计划直接测试
 (`python3 -m scripts_v2.edd.bench_cli`)。**（构建不再有 per-corpus 脚本：corpus 由协议描述，builder 是同一个。）
 
@@ -104,7 +105,7 @@ print('副本中 akapm 切回 .f')
 
 # 3. 标准构建入口：一个 corpus 的构建只有一条路——协议驱动的通用 builder。
 #    它接受任意的状态文件，所以副本的 stem_status 直接喂给它。
-pypy3 scripts_v2/edd/generic_builder.py \
+python3 scripts_v2/edd/generic_builder.py \
     --config f2c_nastran95.json \
     --f2c-state /tmp/f2c_state.debug.json \
     -b build_nastran/debug_cpp
@@ -120,7 +121,7 @@ python3 -m scripts_v2.edd.bench_cli build_nastran \
 
 **切换纪律（每次修改都必须）：**
 
-1. **只改副本，绝不修改真实 `f2c_state.json`。** 真实状态只由 `edd_loop.py` 维护，排查过程不触碰。
+1. **只改副本，绝不修改真实 `f2c_state.json`。** 真实状态保存在 `<repo>/.alforce/state.db` 中，`f2c_state.json` 只是只读导出视图，排查过程不触碰。
 2. **逐一切换、逐一复制。** 每改一个 stem（或改一次状态）就重新从原文件复制一份新副本，
    不把多个切换混在一起，保证可以精确回滚到任意一步。
 3. **排查结束清理副本。** 删除 `/tmp/f2c_state.debug.json` 与调试构建目录即可，真实系统状态未被触碰，无需恢复：
@@ -268,7 +269,7 @@ print(json.dumps(fails, indent=2))
      # 复制配置并将 target_dir 修改为临时目录
      cp f2c_nastran95.json /tmp/debug_cfg.json
      # 编辑 /tmp/debug_cfg.json → 将 "target_dir" 改为 "/tmp/debug_nastran"
- python3 scripts_v2/edd_loop.py resume -c /tmp/debug_cfg.json -a edd 
+     python3 scripts_v2/edd_loop.py resume -c /tmp/debug_cfg.json
      ```
    - 当 edd_loop 为失败的 stem 调用 alforce 时，流水线将命中断点
    - 使用 `p`（打印）、`u`（上移栈帧）、`l`（列出源代码）来检查代码生成点的变量和 AST 节点
@@ -619,7 +620,10 @@ codegen_check 用 `C CODEGEN_CHECK` + `C CHECK:` 断言，单元测试用 pytest
    " '$stem'
 
    # 2. 构建纯 Fortran 基线，确认不转换任何文件时 benchmark 全 PASS
- python3 scripts_v2/edd_loop.py resume -c /tmp/f2c_state_isolated.json -a edd -k
+   python3 scripts_v2/edd/generic_builder.py \
+       --config f2c_nastran95.json \
+       --f2c-state /tmp/f2c_state_isolated.json \
+       -b /tmp/isolated_build
 
    # 3. 将 f2c_state 改回只对目标 stem 标记 PASS
    python3 -c "
@@ -647,9 +651,11 @@ codegen_check 用 `C CODEGEN_CHECK` + `C CHECK:` 断言，单元测试用 pytest
    json.dump(cfg, open('/tmp/isolated_cfg.json', 'w'))
    "
 
-   # 5. 运行：转换目标 stem + 构建 + benchmark
-   # （注意：只转换目标 stem，其他 PASS stem 作为 .f 编译）
- python3 scripts_v2/edd_loop.py resume -c /tmp/isolated_cfg.json -a edd -k
+   # 5. 运行：构建 + benchmark（只用临时导出副本，不触碰 state.db）
+   python3 scripts_v2/edd/generic_builder.py \
+       --config /tmp/isolated_cfg.json \
+       --f2c-state /tmp/f2c_state_isolated.json \
+       -b /tmp/isolated_build
    ```
    如果隔离构建中 crash 消失，说明是跨文件累积交互；如果 crash 仍然出现，说明问题出在目标 stem 自身的 COMMON 声明与其他 PASS stem 生成的 `.cpp` 文件之间的符号冲突。
 

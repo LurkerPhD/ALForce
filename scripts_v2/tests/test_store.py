@@ -10,7 +10,6 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -455,16 +454,17 @@ def test_edd_loop_main_refuses_second_instance_but_allows_stop(tmp_path, monkeyp
         assert exc.value.code == 1
 
         # `edd_loop.py stop` must still succeed while the target lock is held.
+        monkeypatch.setattr(edd_loop, 'run_edd_workflow', lambda a: 0)
         monkeypatch.setattr(sys, 'argv', ['edd_loop.py', 'stop'])
-        assert edd_loop.main() is None
+        with pytest.raises(SystemExit) as stop_exc:
+            edd_loop.main()
+        assert stop_exc.value.code == 0
     finally:
         os.kill(holder.pid, signal.SIGKILL)
         holder.wait(timeout=10)
 
     # Once released, a normal resume run proceeds and releases the lock on exit.
-    monkeypatch.setattr(edd_loop.log, 'install_tee', lambda p: None)
-    monkeypatch.setattr(edd_loop, 'EddContext', lambda c, a: SimpleNamespace(args=a))
-    monkeypatch.setattr(edd_loop, 'run_flow', lambda c, f: 'NEXT')
+    monkeypatch.setattr(edd_loop, 'run_edd_workflow', lambda a: 0)
     monkeypatch.setattr(sys, 'argv', ['edd_loop.py', 'resume'])
     with pytest.raises(SystemExit) as exc:
         edd_loop.main()

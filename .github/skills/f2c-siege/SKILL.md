@@ -14,7 +14,7 @@ user-invocable: true
 > Allowed write operations:
 > - `tests/` — adding isolated test cases
 > - Project config (JSON) — edd loop setup
-> - `f2c_state.json` — edd loop state (managed by edd_loop.py only)
+> - `f2c_state.json` — **read-only exported view** from `<repo>/.alforce/state.db` (managed by `edd_loop.py` / `alforce_cli.py` only; never edit directly)
 
 > One-by-one incremental Fortran→C++ replacement on a real production project
 > (e.g. NASTRAN-95). Each stem is converted, built, and benchmarked
@@ -31,7 +31,7 @@ user-invocable: true
 The target project must have been through initial conversion via `convert`:
 
 ```bash
-pypy3 .github/skills/convert/scripts/convert_project.py \
+python3 .github/skills/convert/scripts/convert_project.py \
     --project <target>/f2c_nastran95.json --init
 ```
 
@@ -50,23 +50,24 @@ pypy3 .github/skills/convert/scripts/convert_project.py \
 ## Usage
 
 ```bash
-# Start or resume edd loop
-pypy3 scripts_v2/edd_loop.py resume -c f2c_nastran95.json -a edd --incremental
+# Start or resume edd loop (drives Temporal EddWorkflow by default)
+python3 scripts_v2/edd_loop.py resume -c f2c_nastran95.json --incremental
 
 # With auto-fix
-pypy3 scripts_v2/edd_loop.py resume -c f2c_nastran95.json -a edd --fix -k
+python3 scripts_v2/edd_loop.py resume -c f2c_nastran95.json --fix -k
+
+# Graceful stop at next unit boundary (Temporal signal, exit 76)
+python3 scripts_v2/edd_loop.py stop -c f2c_nastran95.json
 ```
 
 | Flag | Description |
 |------|-------------|
+| `resume\|reset\|retry\|allcpp\|stop` | Positional command (required): resume from `state.db`, reset all stems to TODO, retry non-PASS stems, run all-C++ baseline check, or send Temporal stop signal |
 | `-c`, `--config PATH` | Project JSON config (required) |
-| `-r`, `--resume` | Resume from saved `f2c_state.json` |
-| `--retry` | Resume + reset non-PASS stems to TODO |
 | `-i`, `--incremental` | Preserve `.o` files for unchanged stems |
 | `--fix` | Auto-fix failures via agent (profile from `config.json["agent"]`) |
 | `--agent` | Agent profile name from `config.json["agent"]` (default: first) |
 | `-k`, `--keep-going` | Continue after build/benchmark failures |
-| `-j`, `--jobs N` | Parallel build jobs |
 | `-m`, `--mode` | Build mode: `debug` or `release` |
 
 ## Prod Loop Layout

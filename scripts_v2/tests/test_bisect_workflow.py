@@ -945,3 +945,22 @@ def test_register_bisect_cli_and_build_bisect_input(tmp_path):
     assert inp.fix is True
     assert BISECT_WORKFLOW is BisectWorkflow
     assert len(BISECT_ACTIVITIES) == 10
+
+
+@pytest.mark.parametrize('rc', [0, 1, 75, 76])
+def test_find_bad_apples_main_defaults_to_temporal(tmp_path, monkeypatch, rc):
+    cfg = tmp_path / 'demo.json'
+    cfg.write_text('{}', encoding='utf-8')
+    seen = []
+
+    def _fake_run(args):
+        seen.append(args.config)
+        return rc
+
+    monkeypatch.setattr(find_bad_apples, 'list_agent_names', lambda: ['claude'])
+    monkeypatch.setattr(find_bad_apples, 'run_bisect_workflow', _fake_run)
+    monkeypatch.setattr(sys, 'argv', ['find_bad_apples.py', '-c', str(cfg)])
+    with pytest.raises(SystemExit) as exc:
+        find_bad_apples.main()
+    assert exc.value.code == rc
+    assert seen == [str(cfg)]

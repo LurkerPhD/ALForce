@@ -3,72 +3,59 @@
 > **作用**: 梳理深 f2c 的三条自动化开发/修复流水线的完整流程。每条流水线都以
 > 伪代码 + 流程图形式呈现，并说明其共享的流程引擎。
 >
-> **代码**: `scripts_v2/tdd_loop.py`, `scripts_v2/edd_loop.py`,
-> `scripts_v2/find_bad_apples.py`, 以及它们共同依赖的 `scripts_v2/edd/` 包。
+> **代码**: `scripts_v2/alforce_cli.py`, `scripts_v2/tdd_loop.py`,
+> `scripts_v2/edd_loop.py`, `scripts_v2/find_bad_apples.py`,
+> `scripts_v2/orch/` (Temporal 编排层), 以及 `scripts_v2/edd/` (领域库与业务模块)。
 >
 > **总览**: [`../architecture/README.md`](../architecture/README.md) · EDD 状态机与 CLI 见
 > [`../engine/edd-loop.md`](../engine/edd-loop.md)。
 
 ---
 
-## 1. 共享底座：模块化流程引擎 (`edd/mod.py`)
+## 1. 共享底座：Temporal 编排 + SQLite 领域库 (`orch/` + `edd/store.py`)
 
-三条流水线都不是硬编码的 while 循环,而是由一个 **流程引擎** 执行的
-**模块编排 (flow composition)**。理解引擎是理解一切的前提。
+三条生产流水线（`tdd_loop.py`、`edd_loop.py`、`find_bad_apples.py`）均为薄客户端，
+默认通过 **Temporal**（`scripts_v2/orch/`，运行于 CPython 3.12 `python3`）编排执行；
+原有 `edd/modules/` 业务模块由细粒度 unit activity 通过 `CtxShim` 调用，
+`edd/mod.py::run_flow` 仅保留作业务模块单测的遗留辅助函数。
 
-### 1.1 概念
+### 1.1 状态真源与只读导出
 
-- **模块 (module)**: 一个原子动作或检查,形如 `def name(ctx) -> signal`,
-  通过 `@register` 注册进 `edd.mod.MODULES`。
-- **流程 (flow)**: 一个模块名列表,外加两个控制节点:
-  - `Loop(cond, body, max_iter=None)` — 当 `cond(ctx)` 为真时反复执行 `body`。
-  - `Branch(selector, cases)` — 按 `selector(ctx)` 的结果选择一段子流程。
-- **信号 (signal)**: 模块的返回值,驱动控制流。
+| 存储 | 唯一职责 | 说明 |
+|---|---|---|
+| git (`src/`, `tests/`) | 源码与测试内容；每次提交带 `ALForce-Unit: <unit_key>` trailer | 启动崩溃对账时用于补写未落库的完成记录 |
+| `<repo>/.alforce/state.db` | **全部非 git 领域状态的唯一真源**（SQLite WAL）：`corpus`、`stems`、`todo`、`units`、`events`、`bisect_state` | 事务内同时更新领域状态与 `units` 完成记录 |
+| Temporal history (`temporal.db`) | 进程崩溃恢复窗口内的执行位置与重试计数 | workflow 薄、不存领域状态；EDD 每 stem 后 `continue_as_new` |
+| `todo_v2.yml` / `<target>/f2c_state.json` | 事务提交后原子导出的**只读视图**（供人工、agent 与外部工具读取） | **禁止手工编辑，永远不读回**；可用 `alforce_cli.py db check\|export` 校验或重导出 |
 
-```
-NEXT  → 继续执行下一个模块
-ABORT → 流程失败,非零退出
-EXIT  → 流程正常结束,零退出
-RETRY → 重启当前 Loop 的 body(不重新检查 cond)
-```
+### 1.2 统一 CLI (`scripts_v2/alforce_cli.py`) 与实时观测
 
-### 1.2 流程引擎伪代码
-
-```text
-function run_flow(ctx, flow):
-    for item in flow:
-        sig = run_item(ctx, item)
-        if sig == NEXT: continue
-        return sig
-    return NEXT
-
-function run_item(ctx, item):
-    if item 是 Loop:    return run_loop(ctx, item)
-    if item 是 Branch:  return run_branch(ctx, item)
-    return MODULES[item].run(ctx)          # 查表执行模块
-
-function run_loop(ctx, loop):
-    attempts = 0
-    loop:
-        if not loop.cond(ctx): return NEXT          # 条件不再成立 → 正常结束
-        attempts += 1
-        if loop.max_iter 且 attempts > max_iter:     # 防死循环保险丝
-            ctx.loop_limit = (loop.name, attempts)
-            return NEXT                              # 放行给外层,外层决定如何收尾
-        sig = run_flow(ctx, loop.body)
-        if sig == RETRY: continue                    # 重启 body,不查 cond
-        if sig == NEXT: continue                     # body 完成,重新查 cond
-        return sig                                   # ABORT / EXIT 向上传递
-
-function run_branch(ctx, branch):
-    case  = branch.selector(ctx)
-    body  = branch.cases[case] 或 branch.cases[branch.default]
-    return run_flow(ctx, body)
+```bash
+python3 scripts_v2/alforce_cli.py server up|down|status   # 管理本地 SQLite 持久化 Temporal dev server
+python3 scripts_v2/alforce_cli.py worker                  # 启动 ALForce Temporal worker
+python3 scripts_v2/alforce_cli.py run <edd|tdd|fix|bisect> -c <cfg> [--wait]
+python3 scripts_v2/alforce_cli.py resume <edd|tdd|fix|bisect> -c <cfg> [--wait]
+python3 scripts_v2/alforce_cli.py stop                    # 优雅停止：发 request_stop 信号，当前单元跑完后以退出码 76 结束
+python3 scripts_v2/alforce_cli.py abort                   # 强制中止：取消当前 activity，清理进程组，存补丁并回滚工作区
+python3 scripts_v2/alforce_cli.py status [--json]         # 从 state.db 输出一次性快照
+python3 scripts_v2/alforce_cli.py watch                   # 只读 Rich Live 实时看板（单元栈、agent 工具流、构建/测试进度）
+python3 scripts_v2/alforce_cli.py db import|export|check  # 领域库导入、原子导出与一致性校验
 ```
 
-### 1.3 状态机 (stem 状态)
+### 1.3 细粒度单元检查点与崩溃对账
 
-三条流水线共享同一套 stem 状态(`edd/state.py`),记录在 `f2c_state.json`:
+四条 Workflow（`TddWorkflow` 7 单元、`FixWorkflow` 10 单元 + `TddWorkflow` 子流、
+`EddWorkflow` 16 单元 + `FixWorkflow` 子流、`BisectWorkflow` 按 batch 拆分）将
+agent 调用、构建、基准、单测、全量回归、重转与提交拆分为独立 unit activity：
+
+- **幂等跳过**：每个单元进入前查 `state.db` 的 `units` 表，命中已完成记录直接返回缓存结果，崩溃重启后已完成单元重复执行次数为 0。
+- **落盘顺序**：写产物 → `git commit`（带 `ALForce-Unit` trailer）→ `Store.tx()` 同事务写领域状态 + `units` 完成记录 + 原子导出只读视图。
+- **启动对账 (`u_reconcile_crash`)**：清理遗留孤儿 agent 进程组（按 `units.agent_pgid`）→ 将脏工作区存为 `.alforce/salvage/<unit_key>-<ts>.patch` 并回滚 → 扫描 `git log` 中带 `ALForce-Unit` trailer 但未入库的提交补写 `units` 记录 → 校验 `cpp_candidates/_pipeline_done` 哨兵。
+- **模块信号（业务模块内部约定）**：`NEXT`（继续）、`ABORT`（失败，退出码 1）、`EXIT`（正常提前结束，退出码 0）、`RETRY`（重试当前循环体）、`AGENT_FAILED`（agent 调用失败，退出码 75）、`PAUSED`（响应停止信号，退出码 76）。
+
+### 1.4 状态机 (stem 状态)
+
+三条流水线共享同一套 stem 状态(`edd/state.py`),持久化在 `state.db` 的 `stems` 表并原子导出为 `<target>/f2c_state.json`:
 
 ```
 PASS  — 该 stem 的 .cpp 已通过构建+基准
@@ -305,13 +292,23 @@ sig = run_flow(ctx, edd_flow(ctx))
 if sig == ABORT: 退出码 1
 ```
 
-#### 请求在下一个检查点停止
+#### 停止、中止与恢复（Temporal Signal + `units` 表）
 
-在另一个终端运行 `python3 scripts_v2/edd_loop.py stop -c <配置>`。这是给该目标目录登记停止请求，不向 EDD 或 agent 发终止信号。当前事务继续走正常门禁；EDD 在下一个可恢复边界退出 **76**，与正常完成（0）、失败（1）及 agent 调用失败（75）区分。请求在退出 76 时消费；若当前流程失败，失败原因优先，停止请求仍待处理。
-
-边界是已落盘的批量转换、已验证并登记的 gap 提交、已验证的 TDD 提交、完成重转译的修复、或已保存的单 stem 迭代。`edd/pause.py` 管理请求和未完成的修复续跑记录；它不替代 `f2c_state.json`、Git 或 `todo_v2.yml` 的判定。全 C++ sweep 暂停时也必须经过原有状态恢复。
-
-用原来的配置和构建模式执行 `resume`，修复场景保留 `--fix`。已登记的 gap 从 TDD 接上，不再做 error-to-test；已完成的 TDD 条目不再发给 agent。产物仍有效的批量转换沿原有 freshness 校验复用。如果暂停后更改了 Git HEAD，不自动续接尚未完成的修复。这个机制不承诺从强杀或断电瞬间恢复尚未落盘的 agent 会话。
+- **优雅停止**：在另一个终端运行 `python3 scripts_v2/alforce_cli.py stop` 或兼容命令
+  `python3 scripts_v2/edd_loop.py stop -c <配置>`。命令向正在运行的 Temporal workflow
+  发送 `request_stop` 信号，**不终止任何正在运行的子进程**；当前 unit activity 照常跑完并提交，
+  workflow 在下一个单元边界以 `PAUSED` 结束（CLI 退出码 **76**，与正常完成 0、失败 1 及
+  agent 调用失败 75 区分）。每个单元 activity 结束后都会检查停止信号（包括 TDD 失败后、
+  stem 重试链之间以及 bisect 的每个 batch 之后）。
+- **强制中止**：运行 `python3 scripts_v2/alforce_cli.py abort` 发送 `abort` 信号并取消当前
+  activity：通过心跳送达取消 → 对 agent 进程组先发 SIGTERM、10 s 后 SIGKILL →
+  把未提交改动存为 `.alforce/salvage/*.patch` 并回滚工作区 → workflow 以 `ABORTED` 结束。
+- **恢复续跑**：运行 `python3 scripts_v2/alforce_cli.py resume edd -c <配置>` 或
+  `python3 scripts_v2/edd_loop.py resume -c <配置> [--fix]` 启动新的 workflow run。
+  启动先执行 `u_reconcile_crash` 对账，随后按 `state.db` 的 `units` 表跳过已完成的单元
+  （已登记的 gap 直接从 `TddWorkflow` 接上，已完成的 TDD 条目与已转换的 `cpp_candidates`
+  均不重复执行）。旧的基于文件的 `edd.stop-request` / `edd.paused-repair.json` 机制已从生产
+  CLI 移除。
 
 ### 3.3 流程定义 (`edd_flow`)
 

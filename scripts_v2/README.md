@@ -3,16 +3,37 @@
 从零重构的 EDD/TDD 流程脚本。**不动 `_scripts.bak/`**,行为与 v1 兼容
 (CLI 参数、`config.json`、`f2c_state.json` 格式均不变)。
 
-## 核心架构:模块表 + 流程=模块列表
+## 核心架构:Temporal 编排 + SQLite 领域库 + 流式观测 + 原子模块
 
-**每个动作、每个检查都是注册的原子模块**(`edd/mod.py` 的 `MODULES` 表);
-**流程 = 模块的有序组合**(Loop/Branch 节点表达循环与分支)。换流程 =
-增删/重排模块,不写新逻辑。
+所有生产流程由 **Temporal** 编排(`scripts_v2/orch/`),领域状态与事件流统一持久化到
+**SQLite**(`<repo>/.alforce/state.db`,通过 `edd/store.py` 访问),`todo_v2.yml` 与
+`f2c_state.json` 均为事务提交后的只读原子导出视图。业务判定逻辑保持在
+`edd/modules/` 的原子模块中,由细粒度 unit activity 通过 `CtxShim` 调用;
+`edd/mod.py::run_flow` 仅保留作既有业务模块单测的遗留辅助函数。
 
 ```
-edd/mod.py            模块框架:Mod/信号(NEXT/ABORT/EXIT/RETRY)/FlowCtx/
-                      register/run_flow 执行器(Loop 循环 + Branch 分派)
-edd/modules/          原子模块集(49 个,按域分文件)
+alforce_cli.py        统一编排与运维 CLI:server up|down|status / worker /
+                      run / resume / stop / abort / status / watch /
+                      db import|export|check
+orch/                 Temporal 编排层(CPython 3.12):
+  ├── worker.py       注册全部 Workflow 与 Activity,优雅停机处理
+  ├── client.py       Temporal dev server 启停与 workflow start/signal/query
+  ├── cli.py          alforce_cli.py 的编排子命令注册
+  ├── unit.py         unit activity 包装器(幂等键/units 表/ALForce-Unit
+  │                   trailer/心跳/取消/pgid 登记/崩溃对账)
+  ├── ctx_shim.py     按需从输入与 state.db 重建业务模块上下文
+  ├── signals.py      request_stop / abort 信号与状态常量
+  ├── tdd_workflow.py TddWorkflow(7 细粒度单元)
+  ├── fix_workflow.py FixWorkflow(10 单元 + TddWorkflow 子流)
+  ├── edd_workflow.py EddWorkflow(16 单元 + FixWorkflow 子流,每 stem
+  │                   continue_as_new)
+  └── bisect_workflow.py BisectWorkflow(二分定位 + 断点持久化到 state.db)
+util/stream_parsers.py 三种 agent CLI(claude/agy/codex)流式 JSON 归一化解析器
+edd/store.py          SQLite 领域库(corpus/stems/todo/units/events/bisect_state)
+edd/events.py         只追加事件流与日志轮转
+edd/watch.py          alforce status(文本/JSON)与 alforce watch(Rich Live 看板)
+edd/mod.py            模块注册表(MODULES)与遗留测试辅助 run_flow(零生产调用)
+edd/modules/          原子模块集(按域分文件)
   ├── tdd_mods.py     tdd 步骤:todo_parse/next_entry/focus_entry/
   │                   agent_task/check_report_contract/check_git_guard/
   │                   unit_pytest/verify_regression/verify_full_regression/
@@ -24,18 +45,18 @@ edd/modules/          原子模块集(49 个,按域分文件)
   │                   load_state/ensure_origin + baseline(4)+ stem(9)+ summary
   └── bisect_mods.py  二分定位:prepare/split/batch_build/batch_classify/
                       checkpoint/report
-edd/*.py              库层(非模块):config/state/log/gitguard/agent/
+edd/*.py              库层(非模块):config/state/lock/gitguard/agent/
                       runner/bench/build/decision/gap/report/todo_v2/context
 ```
 
-### 三个流程 = 同一批模块的不同组合
+### 四个入口 = Temporal Workflow 薄客户端
 
-| 流程 | 入口 | 组合 |
-|------|------|------|
-| **tdd**(修已有 tests) | `scripts_v2/tdd_loop.py` | entry_loop → [focus/next_entry → attempt_loop → [agent_task → check_report → check_git_guard → verify_by_kind → verify_full → commit → mark_done → bump] → skip_if_exhausted] |
-| **edd**(外部取 gap → 调 tdd) | `scripts_v2/edd_loop.py` | setup 5 模块 → main_loop → [baseline | stem] 分支 → stem fix 子流程(extract_loop → tdd → reconvert) |
-| **full-cpp sweep**(全 cpp 构建排查) | `scripts_v2/full_cpp_sweep.py` | 全 PASS → 全 cpp 构建 → baseline fix 子流程(extract_loop → tdd → reconvert) → 重构建循环 |
-| **find_bad_apples**(二分定位) | `find_bad_apples.py` | prepare → bisect_loop → [split → batch_loop → [batch_build → batch_classify → checkpoint]] → report |
+| 流程 | 入口 | Temporal Workflow |
+|------|------|-------------------|
+| **tdd**(修已有 tests) | `scripts_v2/tdd_loop.py` / `alforce_cli.py run tdd` | `TddWorkflow`(7 单元:选条目/agent 修复/need_help 补修/git guard/定向验证/全量回归/提交) |
+| **edd**(外部取 gap → 调 tdd) | `scripts_v2/edd_loop.py` / `alforce_cli.py run edd` | `EddWorkflow`(16 单元 + `FixWorkflow` 子流;每 stem 后 `continue_as_new`;`edd_loop.py stop` 发 Temporal `request_stop` 信号) |
+| **full-cpp sweep**(全 cpp 构建排查) | `scripts_v2/full_cpp_sweep.py` | 独立工具脚本(EDD 阶段 ② 亦内置于 `EddWorkflow`) |
+| **find_bad_apples**(二分定位) | `scripts_v2/find_bad_apples.py` / `alforce_cli.py run bisect` | `BisectWorkflow`(每 batch 拆 build / bench-classify / `FixWorkflow`,支持 stop/resume) |
 
 共享:四个流程复用 runner/verify/build/bench/gap/report/todo_v2 等全部库层;
 tdd 流程被 edd 与 full-cpp sweep 的 fix 子流程复用(et_tdd 模块调

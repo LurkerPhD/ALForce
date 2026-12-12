@@ -95,8 +95,26 @@ def test_tdd_loop_cli_exits_75_on_agent_failure(monkeypatch):
     which is what the parent's subprocess boundary reads."""
     import tdd_loop
     import edd.mod as m
+    import orch.client as client_mod
+    from orch.signals import WorkflowStatus
+    from orch.tdd_types import TddWorkflowResult
+
+    class _FakeHandle:
+        async def result(self):
+            return TddWorkflowResult(
+                status=WorkflowStatus.FAILED.value,
+                exit_code=m.AGENT_EXIT_CODE,
+            )
+
+    async def _fake_connect(*a, **k):
+        return object()
+
+    async def _fake_start(*a, **k):
+        return _FakeHandle()
+
     monkeypatch.setattr(sys, 'argv', ['tdd_loop.py'])
-    monkeypatch.setattr(tdd_loop, 'run_flow', lambda ctx, flow: m.AGENT_FAILED)
+    monkeypatch.setattr(client_mod, 'connect_client', _fake_connect)
+    monkeypatch.setattr(client_mod, 'start_workflow', _fake_start)
     assert tdd_loop.main() == m.AGENT_EXIT_CODE
 
 

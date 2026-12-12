@@ -25,13 +25,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts_v2' / 'util'))
 
-from edd import config, events, runner  # noqa: E402
-from alcorpora.verify import log  # noqa: E402
-from alcorpora.verify.log import Action  # noqa: E402
-from edd.context import EddContext  # noqa: E402
-from edd.mod import (ABORT, AGENT_FAILED, AGENT_EXIT_CODE,  # noqa: E402
-                     PAUSE_EXIT_CODE, run_flow)
-from edd.modules import bisect_mods  # noqa: E402 (registers all modules)
+from edd import config, runner  # noqa: E402
+from edd.mod import PAUSE_EXIT_CODE  # noqa: E402
 from agent_runner import list_agent_names  # noqa: E402
 
 
@@ -114,8 +109,8 @@ def main() -> None:
                     help='Agent profile name (default: config.json first profile)')
     ap.add_argument('--mode', '-m', choices=['debug', 'release'],
                     default='release')
-    ap.add_argument('--temporal', action='store_true',
-                    help='Run via Temporal BisectWorkflow (requires running server & worker)')
+    ap.add_argument('--temporal', action='store_true', default=True,
+                    help=argparse.SUPPRESS)
     ap.add_argument('--max-batches', type=int, default=0, help=argparse.SUPPRESS)
     ap.add_argument('--address', default='127.0.0.1:7233', help=argparse.SUPPRESS)
     ap.add_argument('--namespace', default='default', help=argparse.SUPPRESS)
@@ -133,23 +128,7 @@ def main() -> None:
     # Parallelism across tests is the flow's build (ninja -j), not a knob.
     args.jobs = runner._resolve_jobs(None)
 
-    if args.temporal:
-        sys.exit(run_bisect_workflow(args))
-
-    cfg = config.load_config(Path(args.config))
-    log_path = Path(cfg['target_dir']) / 'find_bad_apples.log'
-    events.rotate_log(log_path)
-    log.install_tee(log_path)
-    log.reset_ts()
-    log.action(f"Config: {Path(args.config).name}", action=Action.INFO)
-
-    ctx = EddContext(cfg, args)
-    sig = run_flow(ctx, bisect_mods.bisect_flow(ctx))
-    if sig == AGENT_FAILED:
-        log.action(f"{log.C['red']}bisect stopped — agent call "
-                   f"failed{log.C['reset']}", action=Action.INFO)
-        sys.exit(AGENT_EXIT_CODE)
-    sys.exit(1 if sig == ABORT else 0)
+    sys.exit(run_bisect_workflow(args))
 
 
 if __name__ == '__main__':

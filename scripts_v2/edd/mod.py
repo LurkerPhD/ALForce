@@ -123,6 +123,11 @@ def flow_desc(flow: list) -> str:
 def run_flow(ctx, flow: list) -> str:
     """Execute a flow; returns the final signal ('exit'/'abort').
 
+    LEGACY TEST-ONLY HELPER (P8): all production CLIs (``edd_loop.py``,
+    ``tdd_loop.py``, ``find_bad_apples.py``, ``alforce_cli.py``) drive
+    Temporal workflows under ``scripts_v2/orch/``.  Retained so existing
+    business-module tests can exercise composed module lists directly.
+
     Flow items may be module names (str), Loop/Branch instances, or dicts
     {'loop': name, 'cond': fn, 'max_iter': n, 'body': [...]} /
     {'branch': name, 'selector': fn, 'cases': {...}}.

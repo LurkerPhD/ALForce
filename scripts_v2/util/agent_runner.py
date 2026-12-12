@@ -29,8 +29,24 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Union
+from typing import Callable, Optional, Union
+
+try:
+    from .stream_parsers import (
+        StreamEvent,
+        StreamParser,
+        extract_final_text,
+        get_parser,
+    )
+except ImportError:
+    from stream_parsers import (  # type: ignore[no-redef]
+        StreamEvent,
+        StreamParser,
+        extract_final_text,
+        get_parser,
+    )
 
 
 class AgentCallFailed(RuntimeError):
@@ -39,6 +55,16 @@ class AgentCallFailed(RuntimeError):
 
 # ── Per-agent environment loaded from .vscode/agent.json ──────────
 _AGENT_CONFIG_PATH = Path(__file__).resolve().parents[1] / '.vscode' / 'agent.json'
+
+
+@dataclass(frozen=True)
+class HeartbeatInfo:
+    """Periodic liveness snapshot emitted while an agent subprocess runs."""
+
+    elapsed_s: float
+    last_tool_call: Optional[str] = None
+    output_lines: int = 0
+    output_bytes: int = 0
 _ROOT = Path(__file__).resolve().parents[2]
 _CONFIG_PATH = _ROOT / 'config.json' if (_ROOT / 'config.json').is_file() else _ROOT / 'configs' / 'config.json'
 
@@ -115,10 +141,18 @@ def _load_agent_env(agent: str) -> Optional[dict]:
     return dict(env) if env else None
 
 
-def _stream_process(process: subprocess.Popen, out,
-                    timeout: Optional[float] = None,
-                    tail: Optional[list] = None) -> int:
-    """逐行读取子进程输出写入 *out*，返回退出码。
+def _stream_process(
+    process: subprocess.Popen,
+    out,
+    timeout: Optional[float] = None,
+    tail: Optional[list] = None,
+    *,
+    parser: Optional[StreamParser] = None,
+    on_event: Optional[Callable[[StreamEvent], None]] = None,
+    on_heartbeat: Optional[Callable[[HeartbeatInfo], None]] = None,
+    heartbeat_interval: float = 15.0,
+) -> int:
+    """Read subprocess output line-by-line into *out* and return the exit code.
 
     *timeout* (seconds) bounds the whole run: on expiry the process group
     is killed and a non-zero rc is returned so the flow stops
@@ -127,17 +161,38 @@ def _stream_process(process: subprocess.Popen, out,
     ``None`` (default) → no timeout (old behavior).
 
     The read loop is select-based so a SILENT process (no output lines to
-    trigger a plain readline) still hits the deadline — a blocking
-    ``for line in stdout`` would never notice a quiet hang.
+    trigger a plain readline) still hits the deadline and still fires
+    *on_heartbeat* every *heartbeat_interval* seconds.
     """
     import select
     assert process.stdout is not None
-    deadline = None if timeout is None else time.monotonic() + timeout
+    start_time = time.monotonic()
+    last_heartbeat = start_time
+    last_tool_call: Optional[str] = None
+    output_lines = 0
+    output_bytes = 0
+    deadline = None if timeout is None else start_time + timeout
     kept: list[str] = []
+
+    def _maybe_heartbeat() -> None:
+        nonlocal last_heartbeat
+        if on_heartbeat is None or heartbeat_interval <= 0:
+            return
+        now = time.monotonic()
+        if now - last_heartbeat >= heartbeat_interval:
+            last_heartbeat = now
+            on_heartbeat(HeartbeatInfo(
+                elapsed_s=now - start_time,
+                last_tool_call=last_tool_call,
+                output_lines=output_lines,
+                output_bytes=output_bytes,
+            ))
+
     try:
         while True:
+            now = time.monotonic()
             if deadline is not None:
-                remaining = deadline - time.monotonic()
+                remaining = deadline - now
                 if remaining <= 0:
                     out.write(f"\n[agent_runner] TIMEOUT after {timeout}s "
                               f"— killing process group\n")
@@ -149,17 +204,33 @@ def _stream_process(process: subprocess.Popen, out,
                 wait = min(remaining, 1.0)
             else:
                 wait = 1.0
+            if on_heartbeat is not None and heartbeat_interval > 0:
+                until_hb = heartbeat_interval - (now - last_heartbeat)
+                wait = min(wait, max(0.01, until_hb))
             ready, _, _ = select.select([process.stdout], [], [], wait)
             if not ready:
+                _maybe_heartbeat()
                 continue  # no data yet; re-check deadline
             line = process.stdout.readline()
             if not line:
                 break  # EOF: child closed stdout
             out.write(line)
             out.flush()
+            output_lines += 1
+            output_bytes += len(line.encode('utf-8', errors='replace'))
             kept.append(line)
             if len(kept) > 200:
                 del kept[:-100]
+            if parser is not None:
+                for ev in parser.parse_line(line):
+                    if ev.kind == 'tool_call' and ev.tool_name:
+                        last_tool_call = ev.tool_name
+                    if on_event is not None:
+                        try:
+                            on_event(ev)
+                        except Exception:
+                            pass
+            _maybe_heartbeat()
     except (BrokenPipeError, ValueError, OSError):
         pass
     if tail is not None:
@@ -276,6 +347,12 @@ def _output_format(cmd: list[str]) -> str:
     return ''
 
 
+def _is_stream_json_cmd(cmd: list[str]) -> bool:
+    if _output_format(cmd) == 'stream-json':
+        return True
+    return bool(cmd) and Path(cmd[0]).name == 'codex' and '--json' in cmd
+
+
 def _probe_command(args: list[str]) -> list[str]:
     if sum(arg.count('{prompt}') for arg in args) != 1:
         raise AgentCallFailed('preflight: expected exactly one {prompt} placeholder')
@@ -317,14 +394,31 @@ def _run_probe(cmd: list[str], env: dict, cwd: Optional[str], out) -> None:
         result = _agy_result(stdout)
         confirmed = (result.get('status') == 'SUCCESS' and
                      isinstance(result.get('response'), str) and result['response'].strip() == 'OK')
+    elif _is_stream_json_cmd(cmd):
+        parser = get_parser(Path(cmd[0]).name)
+        events = [ev for ln in stdout.splitlines() for ev in parser.parse_line(ln)]
+        has_error = any(ev.kind == 'final' and ev.is_error for ev in events)
+        confirmed = (not has_error) and extract_final_text(events).strip() == 'OK'
     else:
         confirmed = stdout.strip() == 'OK'
     if not confirmed:
         raise AgentCallFailed('preflight: agent did not return OK')
 
 
-def _run_task(cmd: list[str], env: dict, cwd: Optional[str], timeout: Optional[float], out) -> None:
+def _run_task(
+    cmd: list[str],
+    env: dict,
+    cwd: Optional[str],
+    timeout: Optional[float],
+    out,
+    *,
+    on_event: Optional[Callable[[StreamEvent], None]] = None,
+    on_heartbeat: Optional[Callable[[HeartbeatInfo], None]] = None,
+    heartbeat_interval: float = 15.0,
+) -> None:
     is_agy = Path(cmd[0]).name == 'agy'
+    parser = (get_parser(Path(cmd[0]).name)
+              if (on_event is not None or on_heartbeat is not None) else None)
     # The CLI error record belongs to stderr. Do not mistake model text on
     # stdout for a backend error. A file lets stderr drain without a pipe.
     with tempfile.TemporaryFile(mode='w+t', encoding='utf-8', errors='replace') as agy_stderr:
@@ -334,7 +428,16 @@ def _run_task(cmd: list[str], env: dict, cwd: Optional[str], timeout: Optional[f
         except (OSError, ValueError) as exc:
             raise AgentCallFailed(f'task: could not start agent: {exc}') from exc
         tail: list = ['']
-        rc = _stream_process(proc, out, timeout=timeout, tail=tail)
+        rc = _stream_process(
+            proc,
+            out,
+            timeout=timeout,
+            tail=tail,
+            parser=parser,
+            on_event=on_event,
+            on_heartbeat=on_heartbeat,
+            heartbeat_interval=heartbeat_interval,
+        )
         agy_stderr.seek(0)
         stderr = agy_stderr.read()
     if stderr:
@@ -350,11 +453,21 @@ def _run_task(cmd: list[str], env: dict, cwd: Optional[str], timeout: Optional[f
         raise AgentCallFailed(f'task: agent failed rc={rc}{detail}')
 
 
-def run_agent(prompt: str, *, agent: Optional[str] = None,
-              args: Optional[list] = None, env: Optional[dict] = None,
-              cwd: Optional[str] = None, continue_session: bool = False,
-              log_path: Optional[Union[str, Path]] = None,
-              timeout: Optional[float] = None, **kwargs) -> int:
+def run_agent(
+    prompt: str,
+    *,
+    agent: Optional[str] = None,
+    args: Optional[list] = None,
+    env: Optional[dict] = None,
+    cwd: Optional[str] = None,
+    continue_session: bool = False,
+    log_path: Optional[Union[str, Path]] = None,
+    timeout: Optional[float] = None,
+    on_event: Optional[Callable[[StreamEvent], None]] = None,
+    on_heartbeat: Optional[Callable[[HeartbeatInfo], None]] = None,
+    heartbeat_interval: float = 15.0,
+    **kwargs,
+) -> int:
     """Run a one-turn OK probe and then the task, or raise AgentCallFailed.
 
     Both calls use the selected profile/environment/route. A successful
@@ -374,14 +487,33 @@ def run_agent(prompt: str, *, agent: Optional[str] = None,
         path = Path(log_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open('w', encoding='utf-8', buffering=1) as out:
+            print(f'[agent_runner] log: {path}', file=sys.stderr, flush=True)
             out.write(f'# profile: {profile["name"]}\n')
             _run_probe(probe, effective_env, cwd, out)
             out.write(f'# task start: {time.strftime("%Y-%m-%d %H:%M:%S")}\n')
             out.flush()
-            _run_task(cmd, effective_env, cwd, timeout, out)
+            _run_task(
+                cmd,
+                effective_env,
+                cwd,
+                timeout,
+                out,
+                on_event=on_event,
+                on_heartbeat=on_heartbeat,
+                heartbeat_interval=heartbeat_interval,
+            )
     else:
         _run_probe(probe, effective_env, cwd, sys.stderr)
-        _run_task(cmd, effective_env, cwd, timeout, sys.stdout)
+        _run_task(
+            cmd,
+            effective_env,
+            cwd,
+            timeout,
+            sys.stdout,
+            on_event=on_event,
+            on_heartbeat=on_heartbeat,
+            heartbeat_interval=heartbeat_interval,
+        )
     return 0
 
 

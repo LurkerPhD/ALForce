@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts_v2' / '
 
 from agent_runner import list_agent_names  # noqa: E402
 
-from edd import config, lock, runner, state as st, store  # noqa: E402
+from edd import config, events, lock, runner, state as st, store  # noqa: E402
 from alcorpora.verify import log  # noqa: E402
 from alcorpora.verify.log import Action  # noqa: E402
 from edd.context import EddContext  # noqa: E402
@@ -113,7 +113,9 @@ def main() -> None:
         sys.exit(1)
 
     try:
-        log.install_tee(Path(target_dir) / 'edd_loop.log')
+        log_path = Path(target_dir) / 'edd_loop.log'
+        events.rotate_log(log_path)
+        log.install_tee(log_path)
         log.reset_ts()
         log.action(f"Config: {Path(args.config).name}", action=Action.INFO)
         log.action(f"Target: {target_dir}", action=Action.INFO)

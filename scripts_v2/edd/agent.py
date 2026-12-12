@@ -19,8 +19,22 @@ from agent_runner import (  # noqa: F401
 )
 
 from alcorpora.verify import log
+from . import events
 from .config import PROJECT_ROOT, root_config_path
 from alcorpora.verify.log import Action
+
+
+def _compose_cb(primary, secondary):
+    if primary is None:
+        return secondary
+    if secondary is None:
+        return primary
+
+    def _both(arg):
+        primary(arg)
+        secondary(arg)
+
+    return _both
 
 
 def _agent_timeout_min() -> int:
@@ -41,7 +55,8 @@ def run(prompt: str, label: str, root, agent: Optional[str] = None,
         timeout: Optional[float] = None,
         on_event: Optional[Callable[[StreamEvent], None]] = None,
         on_heartbeat: Optional[Callable[[HeartbeatInfo], None]] = None,
-        heartbeat_interval: float = 15.0) -> int:
+        heartbeat_interval: float = 15.0,
+        event_sink: Optional[events.EventSink] = None) -> int:
     """Run the configured agent with *prompt*. Returns the exit code.
 
     Screen shows a start marker (including *log_path* when given) and a
@@ -51,22 +66,36 @@ def run(prompt: str, label: str, root, agent: Optional[str] = None,
     *timeout* (seconds) bounds the run; default from
     ``config.json edd.agent_timeout_min`` (0 = unbounded).
 
+    When *event_sink* (or an active thread-local sink via
+    :func:`edd.events.use_sink`) is present, normalized agent events and
+    heartbeats are automatically persisted to ``Store.events``.
+
     A preflight or invocation failure propagates as
     :class:`agent_runner.AgentCallFailed` — callers must catch it and
     stop the whole flow (not retry), never fold it into an ordinary rc.
     """
     if log_path:
+        events.rotate_log(Path(log_path))
         log.action(f"{label} ... (log: {log_path})", action=Action.AGENT)
     else:
         log.action(f"{label} ...", action=Action.AGENT)
     if timeout is None:
         tm = _agent_timeout_min()
         timeout = tm * 60 if tm > 0 else None
+    sink = event_sink if event_sink is not None else events.get_active_sink()
+    eff_on_event = (
+        _compose_cb(on_event, events.make_agent_event_cb(sink))
+        if sink is not None else on_event
+    )
+    eff_on_heartbeat = (
+        _compose_cb(on_heartbeat, events.make_heartbeat_cb(sink))
+        if sink is not None else on_heartbeat
+    )
     extra: dict = {}
-    if on_event is not None:
-        extra['on_event'] = on_event
-    if on_heartbeat is not None:
-        extra['on_heartbeat'] = on_heartbeat
+    if eff_on_event is not None:
+        extra['on_event'] = eff_on_event
+    if eff_on_heartbeat is not None:
+        extra['on_heartbeat'] = eff_on_heartbeat
         extra['heartbeat_interval'] = heartbeat_interval
     try:
         rc = run_agent(prompt, agent=agent, cwd=root,

@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts_v2' / 'util'))
 
-from edd import config, runner  # noqa: E402
+from edd import config, events, runner  # noqa: E402
 from alcorpora.verify import log  # noqa: E402
 from alcorpora.verify.log import Action  # noqa: E402
 from edd.context import EddContext  # noqa: E402
@@ -68,7 +68,9 @@ def main() -> None:
     # the LAPACK origin build run one f951 at a time on a 24-core box).
     # Parallelism across tests is the flow's build (ninja -j), not a knob.
     args.jobs = runner._resolve_jobs(None)
-    log.install_tee(Path(cfg['target_dir']) / 'find_bad_apples.log')
+    log_path = Path(cfg['target_dir']) / 'find_bad_apples.log'
+    events.rotate_log(log_path)
+    log.install_tee(log_path)
     log.reset_ts()
     log.action(f"Config: {Path(args.config).name}", action=Action.INFO)
 

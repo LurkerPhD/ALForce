@@ -259,6 +259,11 @@ async def _async_start(args: argparse.Namespace, *, is_resume: bool) -> int:
         wf_arg = _build_fix_input(args)
     elif wf_name == 'EddWorkflow':
         wf_arg = _build_edd_input(args, is_resume=is_resume)
+    elif wf_name == 'BisectWorkflow':
+        from .bisect_workflow import build_bisect_input
+        if is_resume:
+            args.resume = True
+        wf_arg = build_bisect_input(args)
     else:
         wf_arg = _build_wf_config(args)
     wf_id = args.workflow_id or _default_workflow_id(wf_name, args.config)
@@ -408,6 +413,8 @@ def _add_workflow_run_args(parser: argparse.ArgumentParser) -> None:
                         help='Maximum extract_loop verify retries (Fix)')
     parser.add_argument('--max-fix-attempts', type=int, default=3,
                         help='Maximum outer fix attempts per stem (Fix)')
+    from .bisect_workflow import register_bisect_cli
+    register_bisect_cli(parser)
     parser.add_argument('--wait', action='store_true',
                         help='Wait for workflow completion and print result')
 

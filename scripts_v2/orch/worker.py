@@ -19,6 +19,8 @@ from typing import Any, Callable, Sequence
 
 from temporalio.worker import Worker
 
+from .bisect_activities import BISECT_ACTIVITIES
+from .bisect_workflow import BisectWorkflow
 from .client import (
     connect_client,
     list_running_workflows,
@@ -105,12 +107,18 @@ class WorkerController:
 
 def default_workflows() -> list[type]:
     """Return built-in orchestration workflows registered on every worker."""
-    return [TddWorkflow, FixWorkflow, EddWorkflow]
+    return [TddWorkflow, FixWorkflow, EddWorkflow, BisectWorkflow]
 
 
 def default_activities() -> list[Callable[..., Any]]:
     """Return built-in orchestration activities registered on every worker."""
-    return [u_reconcile_crash, *TDD_ACTIVITIES, *FIX_ACTIVITIES, *EDD_ACTIVITIES]
+    return [
+        u_reconcile_crash,
+        *TDD_ACTIVITIES,
+        *FIX_ACTIVITIES,
+        *EDD_ACTIVITIES,
+        *BISECT_ACTIVITIES,
+    ]
 
 
 async def run_worker(

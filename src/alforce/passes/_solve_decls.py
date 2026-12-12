@@ -1307,6 +1307,17 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                 )
                 dc.error("E_UNBOUND", msg)
                 return []
+            # A single selector value applies throughout the declaration
+            # when the only remaining builds already invalidate the selector.
+            # Check this before kind validation: an unsupported value then
+            # invalidates the whole arm, including its storage and ABI plans.
+            if len(kvals) == 1:
+                kg, uniform_kind, provenance = kvals[0]
+                invalid = builder.invalid_guard_for_node(arm.kind_selector_node)
+                if invalid != arena.false() and arena.implies(
+                    arm.guard, arena.or_(kg, invalid)
+                ) is Proof.YES:
+                    kvals = [(arm.guard, uniform_kind, provenance)]
             bad_k = False
             for kg, kv, kprov in kvals:
                 if not isinstance(kv, int) or isinstance(kv, bool) or kv not in ALLOWED_KINDS[cat]:
@@ -1332,16 +1343,6 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                 kind_cases.append((kg, kv, (*kprov, arm.origin)))
             if bad_k and not kind_cases:
                 return []
-            # A selector with one proven kind on every valid build gives
-            # the declaration a uniform type. Keep the invalid import on the
-            # selector itself; it is not a second procedure signature.
-            if not bad_k and len(kind_cases) == 1:
-                kg, uniform_kind, provenance = kind_cases[0]
-                invalid = builder.invalid_guard_for_node(arm.kind_selector_node)
-                if invalid != arena.false() and arena.implies(
-                    arm.guard, arena.or_(kg, invalid)
-                ) is Proof.YES:
-                    kind_cases = [(arm.guard, uniform_kind, provenance)]
         elif arm.kind_name:
             nk_cases = evaluator.named_kind_cases(arm.kind_name, scope_id, arm.guard)
             covered_k = arena.or_(*(kg for kg, _kv, _kp in nk_cases)) if nk_cases else arena.false()

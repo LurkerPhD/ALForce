@@ -31,7 +31,7 @@ from alforce.cpp_ir.validation import validate_translation_unit
 from alforce.hir.bound_program import BoundProgram
 from alforce.hir.guards import GuardArena, GuardID, Proof
 from alforce.hir.semantic_builder import is_assignment_shaped_data_stmt, source_scalar_str, source_single_field
-from alforce.hir.semantic_values import DerivedTypeExpr, EntityID, EntityKind, FileID, IntrinsicCategory, IntrinsicTypeExpr, NodeID, OperationID, ReferenceID, ScalarConstValue, ScopeID, ScopeKind, StorageKind, TypeExpr
+from alforce.hir.semantic_values import ConfigDomainStatus, DerivedTypeExpr, EntityID, EntityKind, FileID, IntrinsicCategory, IntrinsicTypeExpr, NodeID, OperationID, ReferenceID, ScalarConstValue, ScopeID, ScopeKind, StorageKind, TypeExpr
 from alforce.hir.semantic_plans import CallPlan, Initializer, LinkageKind, NoShape, ProcedurePlan, ShapeSpec, StaticByteExtent, StorageLifetime, StoragePlan, TypeLayout
 from alforce.hir.source_model import (
     SourceChild,
@@ -823,6 +823,17 @@ def _lower_bound_program_impl(
             if proc is not None:
                 if proc.linkage is LinkageKind.INTERNAL:
                     continue
+                # A procedure can have no ABI in any configuration where it
+                # appears. Only a proven invalid domain in its own scope can
+                # account for a missing result protocol.
+                if not proc.result.cases and proc.guard != arena.true():
+                    invalid = arena.or_(*(
+                        rec.guard for rec in program.invalid_subdomains
+                        if rec.scope_id == proc.owner and rec.status is ConfigDomainStatus.SOURCE_INVALID
+                    ))
+                    if arena.implies(proc.guard, invalid) is Proof.YES:
+                        continue
+
                 def _collect_entry_items() -> list[SourceChild]:
                     from alforce.hir.semantic_builder import (
                         source_field as _sf,

@@ -61,6 +61,36 @@ For multi-step tasks, state a brief plan:
 3. [Step] → verify: [check]
 ```
 
+### Subagent delegation
+
+When subagents are available and delegation is authorized, classify the work at
+the start of each goal and assign both a role and a model. Use supported model
+IDs below when the current Codex environment offers them; if one is unavailable,
+choose the closest supported model and report that substitution.
+
+- `explorer` — use `gpt-6-luna` for broad code search, relevant-file discovery,
+  and call-chain or data-flow tracing.
+- `architect` — use `gpt-6-astra` for architecture, interfaces, invariants, and
+  tradeoff decisions.
+- `debugger` — use `gpt-6-astra` for complex bug investigation and
+  evidence-backed root-cause analysis. Use `gpt-6-luna` only for bounded
+  reproduction or log/code collection.
+- `reviewer` — use `gpt-6-astra` for substantive code review, especially changes
+  to compiler architecture, semantics, or shared infrastructure.
+
+Implementation stays with the primary agent's selected model by default. For a
+delegated, narrowly scoped implementation, use `gpt-6.1-sol`; use `gpt-6-astra`
+when the change requires architectural judgment or resolves a complex bug. Keep
+search and call-chain reports evidence-oriented, with file and symbol references;
+the primary agent owns design decisions, integration, and final verification.
+
+The primary agent coordinates the work, implements changes, integrates results,
+and verifies the outcome. Run independent tasks in parallel when useful; use
+only roles relevant to the task. All agents must follow the applicable repository
+instructions, including the KB gate and reproduction and verification rules.
+When named custom agents are unavailable, do not assume their model settings were
+applied; use supported delegation options and report any material limitation.
+
 ## 3. Evidence-Based Reasoning Only
 
 **Do not speculate. Every claim must be backed by a test.**

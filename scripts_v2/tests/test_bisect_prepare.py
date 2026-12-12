@@ -56,6 +56,7 @@ def _ctx(tmp_path, monkeypatch):
     cpp = tmp_path / 'cpp_candidates'
     cpp.mkdir(exist_ok=True)
     (cpp / 'placeholder.cpp').write_text('int x;')
+    (cpp / '_pipeline_done').touch()
     return Ctx()
 
 

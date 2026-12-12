@@ -23,6 +23,7 @@ def test_batch_pause_and_resume_reuses_conversion(tmp_path, monkeypatch):
         control.request()
         candidates.mkdir()
         (candidates / 'a.cpp').write_text('// translated\n')
+        (candidates / '_pipeline_done').touch()
         st.save_state(ctx.state_path, {'src/a.f90': st.STATE_TODO})
         calls.append('finish conversion')
 

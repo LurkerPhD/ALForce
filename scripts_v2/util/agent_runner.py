@@ -228,11 +228,15 @@ def _stream_process(
                     if on_event is not None:
                         try:
                             on_event(ev)
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            if type(exc).__name__ == 'CancelledError':
+                                raise
             _maybe_heartbeat()
     except (BrokenPipeError, ValueError, OSError):
         pass
+    except BaseException:
+        _kill_group(process)
+        raise
     if tail is not None:
         tail[0] = ''.join(kept[-40:])
     try:
@@ -243,6 +247,9 @@ def _stream_process(
         out.flush()
         _kill_group(process)
         return 124
+    except BaseException:
+        _kill_group(process)
+        raise
 
 
 def _kill_group(process: subprocess.Popen) -> None:
@@ -258,15 +265,23 @@ def _kill_group(process: subprocess.Popen) -> None:
     except Exception:
         return
     try:
-        os.killpg(os.getpgid(pid), signal.SIGTERM)
+        pgid = os.getpgid(pid)
+    except (ProcessLookupError, PermissionError, OSError):
+        pgid = pid
+    try:
+        os.killpg(pgid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError, OSError):
         pass
     try:
         process.wait(timeout=10)
     except subprocess.TimeoutExpired:
         try:
-            os.killpg(os.getpgid(pid), signal.SIGKILL)
+            os.killpg(pgid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError, OSError):
+            pass
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
             pass
 
 
@@ -383,6 +398,9 @@ def _run_probe(cmd: list[str], env: dict, cwd: Optional[str], out) -> None:
         out.write(f'# preflight timed out\n{stdout}{stderr}\n')
         out.flush()
         raise AgentCallFailed('preflight: timed out') from None
+    except BaseException:
+        _kill_group(proc)
+        raise
     out.write(f'# preflight rc={proc.returncode}\n{stdout}{stderr}\n')
     out.flush()
     is_agy = Path(cmd[0]).name == 'agy'
@@ -415,6 +433,7 @@ def _run_task(
     on_event: Optional[Callable[[StreamEvent], None]] = None,
     on_heartbeat: Optional[Callable[[HeartbeatInfo], None]] = None,
     heartbeat_interval: float = 15.0,
+    on_spawn: Optional[Callable[[int], None]] = None,
 ) -> None:
     is_agy = Path(cmd[0]).name == 'agy'
     parser = (get_parser(Path(cmd[0]).name)
@@ -427,17 +446,28 @@ def _run_task(
                           stderr=agy_stderr if is_agy else subprocess.STDOUT)
         except (OSError, ValueError) as exc:
             raise AgentCallFailed(f'task: could not start agent: {exc}') from exc
-        tail: list = ['']
-        rc = _stream_process(
-            proc,
-            out,
-            timeout=timeout,
-            tail=tail,
-            parser=parser,
-            on_event=on_event,
-            on_heartbeat=on_heartbeat,
-            heartbeat_interval=heartbeat_interval,
-        )
+        try:
+            if on_spawn is not None:
+                try:
+                    pgid = os.getpgid(proc.pid)
+                except OSError:
+                    pgid = proc.pid
+                on_spawn(pgid)
+            tail: list = ['']
+            rc = _stream_process(
+                proc,
+                out,
+                timeout=timeout,
+                tail=tail,
+                parser=parser,
+                on_event=on_event,
+                on_heartbeat=on_heartbeat,
+                heartbeat_interval=heartbeat_interval,
+            )
+        except BaseException:
+            if proc.poll() is None:
+                _kill_group(proc)
+            raise
         agy_stderr.seek(0)
         stderr = agy_stderr.read()
     if stderr:
@@ -466,6 +496,7 @@ def run_agent(
     on_event: Optional[Callable[[StreamEvent], None]] = None,
     on_heartbeat: Optional[Callable[[HeartbeatInfo], None]] = None,
     heartbeat_interval: float = 15.0,
+    on_spawn: Optional[Callable[[int], None]] = None,
     **kwargs,
 ) -> int:
     """Run a one-turn OK probe and then the task, or raise AgentCallFailed.
@@ -501,6 +532,7 @@ def run_agent(
                 on_event=on_event,
                 on_heartbeat=on_heartbeat,
                 heartbeat_interval=heartbeat_interval,
+                on_spawn=on_spawn,
             )
     else:
         _run_probe(probe, effective_env, cwd, sys.stderr)
@@ -513,6 +545,7 @@ def run_agent(
             on_event=on_event,
             on_heartbeat=on_heartbeat,
             heartbeat_interval=heartbeat_interval,
+            on_spawn=on_spawn,
         )
     return 0
 

@@ -47,9 +47,7 @@ def ensure_current(ctx, *, reset: bool = False) -> bool:
 
 def _cpp_candidates_missing(ctx) -> bool:
     cpp_candidates = ctx.cpp_candidates
-    return not (cpp_candidates.exists() and (
-        any(cpp_candidates.rglob('*.cpp'))
-        or (cpp_candidates / '_pipeline_done').exists()))
+    return not (cpp_candidates.exists() and (cpp_candidates / '_pipeline_done').exists())
 
 
 def _reconcile_stale(ctx, *, reset: bool) -> bool:

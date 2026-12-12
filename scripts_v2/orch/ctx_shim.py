@@ -138,6 +138,8 @@ class CtxShim:
             'resume': False,
             'retry': False,
             'reset': False,
+            'all_cpp': False,
+            'benchmark': False,
             'batches': 4,
             'pause_request': None,
         }
@@ -230,7 +232,21 @@ class CtxShim:
         if not parse_json.is_file():
             return
         try:
-            from edd import edd_mods
+            from edd import dependency
+            from edd.modules import edd_mods
         except ImportError:
-            from scripts_v2.edd import edd_mods  # type: ignore[no-redef]
-        edd_mods.build_dependency_index(ctx)
+            from scripts_v2.edd import dependency  # type: ignore[no-redef]
+            from scripts_v2.edd.modules import edd_mods  # type: ignore[no-redef]
+        all_sources, stem_to_subdir = edd_mods.build_dependency_index(ctx)
+        if all_sources:
+            ctx.stem_line_counts = dependency.build_line_counts(
+                all_sources, stem_to_subdir
+            )
+            if ctx.deps is not None:
+                ctx.dep_order = [
+                    k
+                    for _layer, keys in dependency.layered_groups(
+                        ctx.deps, None, ctx.stem_line_counts
+                    )
+                    for k in keys
+                ]

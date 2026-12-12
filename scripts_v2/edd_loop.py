@@ -20,8 +20,10 @@ Usage:
 
 
 import argparse
+import asyncio
 import shutil
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -38,6 +40,104 @@ from edd.mod import (ABORT, AGENT_FAILED, AGENT_EXIT_CODE, PAUSED,  # noqa: E402
                      PAUSE_EXIT_CODE, run_flow)
 from edd.pause import PauseControl  # noqa: E402
 from edd.modules import edd_mods  # noqa: E402 (registers all modules)
+
+
+def run_edd_workflow(args: argparse.Namespace) -> int:
+    """Thin-client entry point that drives ``EddWorkflow`` on Temporal."""
+    from orch.client import (
+        connect_client,
+        list_running_workflows,
+        signal_stop,
+        start_workflow,
+    )
+    from orch.edd_types import EddWorkflowInput
+    from orch.edd_workflow import EddWorkflow
+    from orch.signals import (
+        DEFAULT_ADDRESS,
+        DEFAULT_NAMESPACE,
+        DEFAULT_TASK_QUEUE,
+        WorkflowStatus,
+    )
+
+    address = getattr(args, 'address', DEFAULT_ADDRESS)
+    namespace = getattr(args, 'namespace', DEFAULT_NAMESPACE)
+    task_queue = getattr(args, 'task_queue', DEFAULT_TASK_QUEUE)
+
+    if args.start == 'stop':
+        async def _stop() -> int:
+            client = await connect_client(address, namespace=namespace)
+            wf_id = getattr(args, 'workflow_id', None)
+            targets = [wf_id] if wf_id else await list_running_workflows(
+                client, task_queue=task_queue
+            )
+            if not targets:
+                log.action('No running EDD workflows found', action=Action.ERROR)
+                return 1
+            for tid in targets:
+                await signal_stop(client, tid, reason='edd_loop stop')
+                log.action(f'Sent request_stop to {tid}', action=Action.INFO)
+            return 0
+
+        return asyncio.run(_stop())
+
+    cfg_path = config.resolve_corpus_config_path(args.config)
+    repo_root = str(
+        Path(getattr(args, 'repo_root', None) or config.PROJECT_ROOT).resolve()
+    )
+    db_path = (
+        str(Path(args.db).resolve()) if getattr(args, 'db', None) else ''
+    )
+    jobs = getattr(args, 'jobs', None) or runner._resolve_jobs(None)
+    wf_input = EddWorkflowInput(
+        config_path=str(Path(cfg_path).resolve()),
+        repo_root=repo_root,
+        db_path=db_path,
+        corpus=getattr(args, 'corpus', '') or '',
+        action=args.start,
+        mode=args.mode,
+        agent=args.agent or '',
+        strategy=args.strategy,
+        fix=bool(args.fix),
+        keep_going=bool(args.keep_going),
+        advance=args.advance,
+        fresh=bool(args.fresh),
+        dry_run=bool(getattr(args, 'dry_run', False)),
+        jobs=int(jobs),
+    )
+    wf_id = (
+        getattr(args, 'workflow_id', None)
+        or f"alforce-edd-{Path(cfg_path).stem}-{time.strftime('%Y%m%d-%H%M%S')}"
+    )
+
+    async def _exec() -> int:
+        client = await connect_client(address, namespace=namespace)
+        handle = await start_workflow(
+            client,
+            EddWorkflow.run,
+            wf_input,
+            workflow_id=wf_id,
+            task_queue=task_queue,
+        )
+        res = await handle.result()
+        status = (
+            res.get('status')
+            if isinstance(res, dict)
+            else getattr(res, 'status', '')
+        )
+        exit_code = (
+            res.get('exit_code')
+            if isinstance(res, dict)
+            else getattr(res, 'exit_code', None)
+        )
+        if exit_code is not None:
+            return int(exit_code)
+        if status == WorkflowStatus.PAUSED.value:
+            return PAUSE_EXIT_CODE
+        if status == WorkflowStatus.COMPLETED.value:
+            return 0
+        return 1
+
+    return asyncio.run(_exec())
 
 
 def main() -> None:
@@ -75,7 +175,20 @@ def main() -> None:
                     help='Build mode')
     ap.add_argument('--advance', type=int, default=None,
                     help='Number of stems to process (-1 = unlimited)')
+    ap.add_argument('--temporal', action='store_true',
+                    help='Run through Temporal EddWorkflow (requires server & worker)')
+    ap.add_argument('--address', default='127.0.0.1:7233', help=argparse.SUPPRESS)
+    ap.add_argument('--namespace', default='default', help=argparse.SUPPRESS)
+    ap.add_argument('--task-queue', default='alforce', help=argparse.SUPPRESS)
+    ap.add_argument('--workflow-id', default=None, help=argparse.SUPPRESS)
+    ap.add_argument('--db', default=None, help=argparse.SUPPRESS)
+    ap.add_argument('--repo-root', default=None, help=argparse.SUPPRESS)
+    ap.add_argument('--corpus', default='', help=argparse.SUPPRESS)
+    ap.add_argument('--dry-run', action='store_true', help=argparse.SUPPRESS)
     args = ap.parse_args()
+
+    if args.temporal:
+        sys.exit(run_edd_workflow(args))
 
     # Positional ``start`` is the single source of truth for the initial
     # state; derive the boolean flags the EDD modules consume.

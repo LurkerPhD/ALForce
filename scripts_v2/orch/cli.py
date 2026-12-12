@@ -26,6 +26,7 @@ from .client import (
     start_workflow,
 )
 from .ctx_shim import WorkflowConfig
+from .edd_types import EddWorkflowInput
 from .fix_types import FixWorkflowInput
 from .signals import (
     DEFAULT_ADDRESS,
@@ -124,6 +125,52 @@ def _build_fix_input(args: argparse.Namespace) -> FixWorkflowInput:
     )
 
 
+def _build_edd_input(
+    args: argparse.Namespace, *, is_resume: bool = False
+) -> EddWorkflowInput:
+    config_path = (
+        str(Path(args.config).resolve())
+        if getattr(args, 'config', None)
+        else ''
+    )
+    repo_root = (
+        str(Path(args.repo_root).resolve())
+        if getattr(args, 'repo_root', None)
+        else ''
+    )
+    db_path = (
+        str(Path(args.db).resolve())
+        if getattr(args, 'db', None)
+        else ''
+    )
+    action = getattr(args, 'action', '') or ('resume' if is_resume else 'resume')
+    max_tdd = getattr(args, 'max_iterations', None)
+    if max_tdd is None:
+        max_tdd = getattr(args, 'max_iter', 100)
+    return EddWorkflowInput(
+        config_path=config_path,
+        repo_root=repo_root,
+        db_path=db_path,
+        corpus=getattr(args, 'corpus', '') or '',
+        action=action,
+        mode=getattr(args, 'mode', 'debug'),
+        agent=getattr(args, 'agent', '') or '',
+        strategy=getattr(args, 'strategy', 'overwrite'),
+        fix=bool(getattr(args, 'fix', False)),
+        keep_going=bool(getattr(args, 'keep_going', False)),
+        advance=getattr(args, 'advance', None),
+        fresh=bool(getattr(args, 'fresh', False)) and not is_resume,
+        dry_run=bool(getattr(args, 'dry_run', False)),
+        sweep_benchmark=bool(getattr(args, 'sweep_benchmark', False)),
+        jobs=int(getattr(args, 'jobs', 16)),
+        max_verify_retries=int(getattr(args, 'max_verify_retries', 3)),
+        max_fix_attempts=int(getattr(args, 'max_fix_attempts', 3)),
+        max_tdd_iterations=int(max_tdd),
+        verify_timeout=float(getattr(args, 'verify_timeout', 3600.0)),
+        agent_timeout=float(getattr(args, 'agent_timeout', 7200.0)),
+    )
+
+
 def _default_workflow_id(workflow: str, config_path: str | None) -> str:
     stem = Path(config_path).stem if config_path else 'default'
     ts = time.strftime('%Y%m%d-%H%M%S')
@@ -210,6 +257,8 @@ async def _async_start(args: argparse.Namespace, *, is_resume: bool) -> int:
         wf_arg: Any = _build_tdd_input(args)
     elif wf_name == 'FixWorkflow':
         wf_arg = _build_fix_input(args)
+    elif wf_name == 'EddWorkflow':
+        wf_arg = _build_edd_input(args, is_resume=is_resume)
     else:
         wf_arg = _build_wf_config(args)
     wf_id = args.workflow_id or _default_workflow_id(wf_name, args.config)
@@ -322,6 +371,13 @@ def _add_workflow_run_args(parser: argparse.ArgumentParser) -> None:
                         help='Continue past failing stems')
     parser.add_argument('--advance', type=int, default=None,
                         help='Maximum number of stems to advance')
+    parser.add_argument('--action', choices=['resume', 'reset', 'retry', 'allcpp'],
+                        default='resume',
+                        help='Initial EDD state action (default: resume)')
+    parser.add_argument('--fresh', action='store_true',
+                        help='Wipe target directory before starting (EDD)')
+    parser.add_argument('--sweep-benchmark', action='store_true',
+                        help='Also run benchmark during Phase 2 all-C++ sweep (EDD)')
     parser.add_argument('--max-iter', type=int, default=10,
                         help='Maximum loop iterations')
     parser.add_argument('--max-iterations', type=int, default=None,

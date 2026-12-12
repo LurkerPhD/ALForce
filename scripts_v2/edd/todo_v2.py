@@ -37,6 +37,11 @@ import yaml
 
 from alcorpora.verify import log
 from . import runner
+from . import store
+
+# Track which todo path was last exported from a given DB so tests writing
+# multiple distinct YAML files in one tmp_path never cross-read.
+_LAST_TODO_PATH: dict[Path, Path] = {}
 
 
 class TodoStatus(str, Enum):
@@ -154,13 +159,14 @@ def _from_dict(d: dict, section: str) -> Entry:
     )
 
 
-def parse(path: Path) -> list[Entry]:
-    """Parse the sectioned YAML table.  Any structural problem is fatal.
+def parse_file(path: Path) -> list[Entry]:
+    """Parse the sectioned YAML table from disk.  Any structural problem is fatal.
 
     Two layouts are accepted — sectioned list (``- open: [...]``, the
     writer's output) and sectioned dict (``open: [...]``).  The section
     name IS the status; an entry must NOT carry its own ``status`` field.
     """
+    path = Path(path)
     if not path.exists():
         return []
     try:
@@ -226,14 +232,10 @@ def parse(path: Path) -> list[Entry]:
     return entries
 
 
-def write(path: Path, entries: list[Entry]) -> None:
-    """Serialize the table as three editor-collapsible list sections.
-
-    Top level is a LIST of single-key mappings (``- open: [...]``, etc.)
-    because editors only show fold arrows on list items — a plain
-    ``open:`` mapping key does not fold.  Metadata lives in header
-    comments; the stats line shows the state at a glance.
-    """
+def format_entries(entries: list[Entry], *,
+                   updated: str | None = None,
+                   generator: str = 'scripts_v2/test.py run') -> str:
+    """Serialize *entries* into the exact sectioned YAML format."""
     rank = {'open': 0, 'done': 1, 'skip': 2}
     ordered = sorted(entries, key=lambda e: (rank.get(e.status, 9), e.id))
     sections: list[dict] = []
@@ -244,14 +246,67 @@ def write(path: Path, entries: list[Entry]) -> None:
     n_open = sum(len(s.get('open', [])) for s in sections if 'open' in s)
     n_done = sum(len(s.get('done', [])) for s in sections if 'done' in s)
     n_skip = sum(len(s.get('skip', [])) for s in sections if 'skip' in s)
+    ts = log.now_str() if updated is None else updated
     header = (f"# ALForce 待办列表 (v2) — open: {n_open}  "
               f"done: {n_done}  skip: {n_skip}\n"
-              f"# updated: {log.now_str()}\n"
-              f"# generator: scripts_v2/test.py run\n")
-    path.write_text(header + yaml.safe_dump(sections, allow_unicode=True,
-                                            sort_keys=False,
-                                            default_flow_style=False),
-                    encoding='utf-8')
+              f"# updated: {ts}\n"
+              f"# generator: {generator}\n")
+    return header + yaml.safe_dump(sections, allow_unicode=True,
+                                   sort_keys=False,
+                                   default_flow_style=False)
+
+
+def _ensure_synced(path: Path) -> store.Store:
+    """Ensure the domain store reflects *path* before a read or mutation."""
+    path = Path(path)
+    db_path = store.db_path_for_artifact(path)
+    s = store.get_store(db_path)
+    resolved = path.resolve()
+    if not path.exists():
+        s.todo.replace_all([], updated=log.now_str())
+        _LAST_TODO_PATH[db_path] = resolved
+        return s
+    if (store.file_matches_last_export(path)
+            and _LAST_TODO_PATH.get(db_path) == resolved):
+        return s
+    entries = parse_file(path)
+    updated, generator = store._parse_todo_header(path)
+    s.todo.replace_all(
+        entries,
+        updated=updated or log.now_str(),
+        generator=generator or store.DEFAULT_TODO_GENERATOR,
+    )
+    _LAST_TODO_PATH[db_path] = resolved
+    return s
+
+
+def parse(path: Path) -> list[Entry]:
+    """Read the todo table from the domain store (synced with *path*).
+
+    Missing file → empty list.  Any structural error on disk raises
+    :class:`TodoFormatError`.
+    """
+    path = Path(path)
+    if not path.exists():
+        return []
+    s = _ensure_synced(path)
+    return s.todo.list_all()
+
+
+def write(path: Path, entries: list[Entry]) -> None:
+    """Persist *entries* into the domain store and atomically export *path*.
+
+    Top level is a LIST of single-key mappings (``- open: [...]``, etc.)
+    because editors only show fold arrows on list items — a plain
+    ``open:`` mapping key does not fold.  Metadata lives in header
+    comments; the stats line shows the state at a glance.
+    """
+    path = Path(path)
+    db_path = store.db_path_for_artifact(path)
+    s = store.get_store(db_path)
+    s.todo.replace_all(entries, updated=log.now_str())
+    s.export_todo(path)
+    _LAST_TODO_PATH[db_path] = path.resolve()
 
 
 def next_open(entries: list[Entry]) -> Entry | None:
@@ -261,42 +316,43 @@ def next_open(entries: list[Entry]) -> Entry | None:
     return None
 
 
-def _update(path: Path, entry_id: str, fn) -> None:
-    entries = parse(path)
-    for e in entries:
-        if e.id == entry_id:
-            fn(e)
-            break
-    else:
-        raise TodoFormatError(f"entry not found: {entry_id}")
-    write(path, entries)
-
-
 def mark_done(path: Path, entry_id: str) -> None:
-    _update(path, entry_id, lambda e: setattr(e, 'status', 'done'))
+    path = Path(path)
+    s = _ensure_synced(path)
+    s.todo.mark_done(entry_id)
+    s.export_todo(path)
 
 
 def mark_skip(path: Path, entry_id: str) -> None:
-    _update(path, entry_id, lambda e: setattr(e, 'status', 'skip'))
+    path = Path(path)
+    s = _ensure_synced(path)
+    s.todo.mark_skip(entry_id)
+    s.export_todo(path)
 
 
 def mark_reopen(path: Path, entry_id: str) -> None:
     """Reopen a skipped entry (human decision) back to open."""
-    _update(path, entry_id, lambda e: setattr(e, 'status', 'open'))
+    path = Path(path)
+    s = _ensure_synced(path)
+    s.todo.mark_reopen(entry_id)
+    s.export_todo(path)
 
 
 def bump_retries(path: Path, entry_id: str) -> None:
-    _update(path, entry_id, lambda e: setattr(e, 'retries', e.retries + 1))
+    path = Path(path)
+    s = _ensure_synced(path)
+    s.todo.bump_retries(entry_id)
+    s.export_todo(path)
 
 
 def add_entry(path: Path, entry: Entry) -> bool:
     """Append *entry* if its id is not already present. Returns True if added."""
-    entries = parse(path)
-    if any(e.id == entry.id for e in entries):
-        return False
-    entries.append(entry)
-    write(path, entries)
-    return True
+    path = Path(path)
+    s = _ensure_synced(path)
+    added = s.todo.add(entry)
+    if added:
+        s.export_todo(path)
+    return added
 
 
 def upsert_entry(path: Path, entry: Entry) -> None:
@@ -311,15 +367,10 @@ def upsert_entry(path: Path, entry: Entry) -> None:
     incremental sync (apply_incremental_results filters by id) drops it
     and et_verify_tdd (which looks up ctx.et_entry_id) finds nothing.
     """
-    entries = parse(path)
-    for e in entries:
-        if e.id == entry.id:
-            for f in entry.__dataclass_fields__:
-                setattr(e, f, getattr(entry, f))
-            break
-    else:
-        entries.append(entry)
-    write(path, entries)
+    path = Path(path)
+    s = _ensure_synced(path)
+    s.todo.upsert(entry)
+    s.export_todo(path)
 
 
 # ── Generation from run results ───────────────────────────────

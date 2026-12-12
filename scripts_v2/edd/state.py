@@ -10,6 +10,7 @@ from enum import Enum
 from pathlib import Path
 
 from alcorpora.verify import log
+from . import store
 
 # ── Canonical state names ─────────────────────────────────────
 class StemState(str, Enum):
@@ -107,13 +108,23 @@ def _coerce(value: str) -> StemState:
 
 
 def load_state(state_path: Path) -> dict[str, str]:
-    """Read stem_status from f2c_state.json (missing file → empty dict).
+    """Read stem_status from the domain store (synced with f2c_state.json).
 
-    Filters the virtual baseline key and normalizes legacy 'FAIL'.
+    Missing file → empty dict.  Filters the virtual baseline key and
+    normalizes legacy 'FAIL'.
     """
+    state_path = Path(state_path)
     if not state_path.exists():
         return {}
-    raw = json.loads(state_path.read_text()).get('stem_status', {})
+    if state_path.name == STATE_FILE:
+        s = store.get_store(store.db_path_for_artifact(state_path))
+        corpus = store.corpus_name_for_state_path(state_path)
+        if store.file_matches_last_export(state_path) and s.corpus.get(corpus) is not None:
+            raw = s.stems.get_all(corpus)
+        else:
+            raw = s.import_f2c_state(state_path, corpus=corpus)
+    else:
+        raw = json.loads(state_path.read_text(encoding='utf-8')).get('stem_status', {})
     return {k: _coerce(v) for k, v in raw.items()
             if k != BASELINE_KEY}
 
@@ -123,9 +134,22 @@ def save_state(state_path: Path, stem_status: dict[str, str]) -> None:
     # — a stray plain-string write would diverge identity-based predicates.
     assert all(v in StemState._value2member_map_ for v in stem_status.values()), \
         f"non-StemState value in stem_status: {stem_status}"
-    state = {'stem_status': stem_status,
-             'updated': log.now_str()}
-    state_path.write_text(json.dumps(state, indent=2) + '\n')
+    state_path = Path(state_path)
+    if state_path.name == STATE_FILE:
+        s = store.get_store(store.db_path_for_artifact(state_path))
+        corpus = store.corpus_name_for_state_path(state_path)
+        s.stems.replace_all(
+            corpus,
+            stem_status,
+            updated=log.now_str(),
+            target_dir=str(state_path.resolve().parent),
+            preserve_fix_attempts=True,
+        )
+        s.export_f2c_state(corpus, state_path)
+    else:
+        state = {'stem_status': stem_status,
+                 'updated': log.now_str()}
+        store.atomic_write_text(state_path, json.dumps(state, indent=2) + '\n')
 
 
 def reset_all(stem_status: dict[str, str]) -> int:

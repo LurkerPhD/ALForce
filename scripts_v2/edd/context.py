@@ -13,8 +13,69 @@ from scripts_v2.build_plan import instance_tree
 from . import builder_seam
 from . import config as cfg_mod
 from . import state as st
+from . import store
 from alcorpora.verify import log
 from alcorpora.verify.log import Action
+
+
+class _PersistentFixAttempts(dict[str, int]):
+    """``dict[str, int]`` backed by ``stems.fix_attempts`` in the domain store.
+
+    Preloads existing attempt counts from the database when it exists and
+    persists every mutation immediately so retry budgets survive restarts.
+    """
+
+    def __init__(self, state_path: Path):
+        self._state_path = Path(state_path)
+        db_path = store.db_path_for_artifact(self._state_path)
+        initial: dict[str, int] = {}
+        if db_path.exists():
+            s = store.get_store(db_path)
+            corpus = store.corpus_name_for_state_path(self._state_path)
+            initial = s.stems.get_fix_attempts(corpus)
+        super().__init__(initial)
+
+    def _store_and_corpus(self) -> tuple[store.Store, str]:
+        return (
+            store.get_store(store.db_path_for_artifact(self._state_path)),
+            store.corpus_name_for_state_path(self._state_path),
+        )
+
+    def __setitem__(self, key: str, value: int) -> None:
+        val = int(value)
+        super().__setitem__(key, val)
+        s, corpus = self._store_and_corpus()
+        s.stems.set_fix_attempt(corpus, key, val)
+
+    def __delitem__(self, key: str) -> None:
+        super().__delitem__(key)
+        s, corpus = self._store_and_corpus()
+        s.stems.set_fix_attempt(corpus, key, 0)
+
+    def pop(self, key: str, *args):
+        existed = key in self
+        res = super().pop(key, *args)
+        if existed:
+            s, corpus = self._store_and_corpus()
+            s.stems.set_fix_attempt(corpus, key, 0)
+        return res
+
+    def clear(self) -> None:
+        super().clear()
+        db_path = store.db_path_for_artifact(self._state_path)
+        if db_path.exists():
+            s, corpus = self._store_and_corpus()
+            s.stems.reset_fix_attempts(corpus)
+
+    def update(self, *args, **kwargs) -> None:
+        items = dict(*args, **kwargs)
+        for k, v in items.items():
+            self[k] = v
+
+    def setdefault(self, key: str, default: int = 0) -> int:
+        if key not in self:
+            self[key] = default
+        return self[key]
 
 
 class EddContext:
@@ -71,7 +132,7 @@ class EddContext:
 
         # Mutable run state
         self.stem_status: dict[str, str] = {}
-        self.fix_attempts: dict[str, int] = {}
+        self.fix_attempts: dict[str, int] = _PersistentFixAttempts(self.state_path)
         self.n_processed = 0
         # MODULE/USE dependency index, built after f2c_state is loaded.
         self.deps = None

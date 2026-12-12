@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts_v2' / '
 
 from agent_runner import list_agent_names  # noqa: E402
 
-from edd import config, runner  # noqa: E402
+from edd import config, lock, runner, state as st, store  # noqa: E402
 from alcorpora.verify import log  # noqa: E402
 from alcorpora.verify.log import Action  # noqa: E402
 from edd.context import EddContext  # noqa: E402
@@ -105,36 +105,51 @@ def main() -> None:
     # No --jobs flag, no config override.
     args.jobs = runner._resolve_jobs(None)
 
-    log.install_tee(Path(target_dir) / 'edd_loop.log')
-    log.reset_ts()
-    log.action(f"Config: {Path(args.config).name}", action=Action.INFO)
-    log.action(f"Target: {target_dir}", action=Action.INFO)
-
-    if args.fresh:
-        if target_dir.exists():
-            log.action(f"purging {target_dir} ...", action=Action.PURGE)
-            shutil.rmtree(target_dir)
-            log.action("target directory removed", action=Action.OK)
-    # ── Context (config + state + environment) ──
-    ctx = EddContext(cfg, args)
-    ctx.pause = pause
-
-    # ── Run the composed EDD flow ──
-    sig = run_flow(ctx, edd_mods.edd_flow(ctx))
-    if sig == PAUSED:
-        pause.acknowledge()
-        log.action('EDD paused at a checkpoint — use resume to continue',
-                   action=Action.INFO)
-        sys.exit(PAUSE_EXIT_CODE)
-    if sig == AGENT_FAILED:
-        log.action(f"{log.C['red']}EDD loop stopped — agent call "
-                   f"failed{log.C['reset']}", action=Action.INFO)
-        sys.exit(AGENT_EXIT_CODE)
-    if sig == ABORT:
-        log.action(f"{log.C['red']}EDD loop aborted{log.C['reset']}",
-                   action=Action.INFO)
+    target_lock = lock.TargetLock(target_dir)
+    try:
+        target_lock.acquire()
+    except lock.Busy as exc:
+        log.action(str(exc), action=Action.ERROR)
         sys.exit(1)
-    sys.exit(0)
+
+    try:
+        log.install_tee(Path(target_dir) / 'edd_loop.log')
+        log.reset_ts()
+        log.action(f"Config: {Path(args.config).name}", action=Action.INFO)
+        log.action(f"Target: {target_dir}", action=Action.INFO)
+
+        if args.fresh:
+            if target_dir.exists():
+                log.action(f"purging {target_dir} ...", action=Action.PURGE)
+                shutil.rmtree(target_dir)
+                log.action("target directory removed", action=Action.OK)
+            state_path = Path(target_dir) / st.STATE_FILE
+            db_path = store.db_path_for_artifact(state_path)
+            if db_path.exists():
+                s = store.get_store(db_path)
+                s.corpus.delete(store.corpus_name_for_state_path(state_path))
+        # ── Context (config + state + environment) ──
+        ctx = EddContext(cfg, args)
+        ctx.pause = pause
+
+        # ── Run the composed EDD flow ──
+        sig = run_flow(ctx, edd_mods.edd_flow(ctx))
+        if sig == PAUSED:
+            pause.acknowledge()
+            log.action('EDD paused at a checkpoint — use resume to continue',
+                       action=Action.INFO)
+            sys.exit(PAUSE_EXIT_CODE)
+        if sig == AGENT_FAILED:
+            log.action(f"{log.C['red']}EDD loop stopped — agent call "
+                       f"failed{log.C['reset']}", action=Action.INFO)
+            sys.exit(AGENT_EXIT_CODE)
+        if sig == ABORT:
+            log.action(f"{log.C['red']}EDD loop aborted{log.C['reset']}",
+                       action=Action.INFO)
+            sys.exit(1)
+        sys.exit(0)
+    finally:
+        target_lock.release()
 
 
 if __name__ == '__main__':

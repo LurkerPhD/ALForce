@@ -1,0 +1,88 @@
+-- ALForce SQLite domain store schema (v1).
+-- Single global database at <repo>/.alforce/state.db (WAL mode, foreign_keys=ON).
+
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS corpus (
+    name               TEXT PRIMARY KEY,
+    target_dir         TEXT NOT NULL DEFAULT '',
+    origin_fingerprint TEXT NOT NULL DEFAULT '',
+    origin_ok          INTEGER NOT NULL DEFAULT 0,
+    updated            TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS stems (
+    corpus       TEXT NOT NULL,
+    stem         TEXT NOT NULL,
+    status       TEXT NOT NULL,
+    fix_attempts INTEGER NOT NULL DEFAULT 0,
+    sort_order   INTEGER NOT NULL DEFAULT 0,
+    updated      TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (corpus, stem),
+    FOREIGN KEY (corpus) REFERENCES corpus(name) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_stems_corpus_order
+    ON stems (corpus, sort_order, stem);
+
+CREATE TABLE IF NOT EXISTS todo (
+    id           TEXT PRIMARY KEY,
+    status       TEXT NOT NULL,
+    kind         TEXT NOT NULL,
+    stem         TEXT NOT NULL DEFAULT '',
+    test         TEXT NOT NULL DEFAULT '',
+    fail_type    TEXT NOT NULL DEFAULT 'OTHER',
+    configs_json TEXT NOT NULL DEFAULT '[]',
+    log_path     TEXT NOT NULL DEFAULT '',
+    created      TEXT NOT NULL DEFAULT '',
+    retries      INTEGER NOT NULL DEFAULT 0,
+    body         TEXT NOT NULL DEFAULT '',
+    updated      TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_todo_status
+    ON todo (status, id);
+
+CREATE TABLE IF NOT EXISTS units (
+    unit_key      TEXT PRIMARY KEY,
+    workflow_id   TEXT NOT NULL DEFAULT '',
+    run_id        TEXT NOT NULL DEFAULT '',
+    kind          TEXT NOT NULL DEFAULT '',
+    status        TEXT NOT NULL DEFAULT '',
+    attempt       INTEGER NOT NULL DEFAULT 0,
+    result_json   TEXT NOT NULL DEFAULT '{}',
+    git_commit    TEXT NOT NULL DEFAULT '',
+    agent_pgid    INTEGER,
+    agent_started TEXT NOT NULL DEFAULT '',
+    started       TEXT NOT NULL DEFAULT '',
+    finished      TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_units_workflow
+    ON units (workflow_id, run_id);
+
+CREATE INDEX IF NOT EXISTS idx_units_status
+    ON units (status);
+
+CREATE TABLE IF NOT EXISTS events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts          TEXT NOT NULL,
+    run_id      TEXT NOT NULL DEFAULT '',
+    workflow_id TEXT NOT NULL DEFAULT '',
+    unit_key    TEXT NOT NULL DEFAULT '',
+    span        TEXT NOT NULL DEFAULT '',
+    kind        TEXT NOT NULL,
+    data_json   TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_run
+    ON events (run_id, id);
+
+CREATE INDEX IF NOT EXISTS idx_events_workflow
+    ON events (workflow_id, id);
+
+CREATE INDEX IF NOT EXISTS idx_events_kind
+    ON events (kind, id);

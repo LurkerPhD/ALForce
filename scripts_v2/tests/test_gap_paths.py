@@ -42,9 +42,9 @@ def test_classify_unit():
 
 def test_classify_codegen_check():
     fmt, tname, cpath = gap.classify_gap_test_path(
-        'tests/e2e_codegen_check/gap_abc.f', 'gap_abc')
+        'tests/codegen_check/gap_abc.f', 'gap_abc')
     assert (fmt, tname) == ('codegen_check', 'gap_abc')
-    assert cpath == 'tests/e2e_codegen_check/gap_abc.f'
+    assert cpath == 'tests/codegen_check/gap_abc.f'
 
 
 def test_classify_e2e_single():

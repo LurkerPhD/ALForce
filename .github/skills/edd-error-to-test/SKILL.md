@@ -466,7 +466,7 @@ C alforce:   失败 (<failure_mode>)
 同一原因已有同名案例时依次递增 `_2`、`_3`。
 
 直接放在 `tests/e2e_single/gap_<原因描述>.f` 中（或按格式阶梯放入
-`tests/unit/test_gap_<原因描述>.py` / `tests/e2e_codegen_check/gap_<原因描述>.f` /
+`tests/unit/test_gap_<原因描述>.py` / `tests/codegen_check/gap_<原因描述>.f` /
 `tests/e2e_multi/gap_<原因描述>/`）。
 
 **对于多文件案例**（跨文件交互、COMMON 块副作用）：

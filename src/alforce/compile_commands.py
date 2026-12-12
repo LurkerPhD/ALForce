@@ -48,6 +48,7 @@ class FileCompileFlags:
     #: none.  ``-U`` is kept beside ``-D`` rather than folded into a set
     #: because order is meaning (``-DX -UX`` is not ``-UX -DX``).
     defines: list[str] = field(default_factory=list)
+    module_dir: str | None = None
 
     def as_dict(self) -> dict:
         return {
@@ -59,6 +60,7 @@ class FileCompileFlags:
             "fixed_format": self.fixed_format,
             "include_dirs": list(self.include_dirs),
             "defines": list(self.defines),
+            "module_dir": self.module_dir,
         }
 
     @classmethod
@@ -72,6 +74,7 @@ class FileCompileFlags:
             fixed_format=data.get('fixed_format'),
             include_dirs=list(data.get('include_dirs', [])),
             defines=list(data.get('defines', [])),
+            module_dir=data.get('module_dir'),
         )
 
 
@@ -261,6 +264,14 @@ def parse_compile_commands(path: Path, *,
                 flags.fixed_format = True
             elif arg in ('-ffree-form', '-free'):
                 flags.fixed_format = False
+            elif arg.startswith('-J') and (len(arg) > 2 or i + 1 < len(args)):
+                if arg == '-J':
+                    i += 1
+                    target = args[i]
+                else:
+                    target = arg[2:]
+                mod = Path(_tree_expand(target, tree_root, path, corpus_root))
+                flags.module_dir = str((directory / mod).resolve())
             elif arg.startswith('-I') and len(arg) > 2:
                 inc = Path(_tree_expand(arg[2:], tree_root, path, corpus_root))
                 flags.include_dirs.append(

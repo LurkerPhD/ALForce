@@ -154,6 +154,7 @@ def flags_for_file(ctx: PassContext, file_id: str, source_path: str = "") -> Fil
                           else ctx.finit_local_zero),
         fixed_format=f.fixed_format,
         include_dirs=list(f.include_dirs),
+        module_dir=f.module_dir,
     )
 
 

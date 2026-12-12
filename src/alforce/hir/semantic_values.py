@@ -774,3 +774,4 @@ class FileCompileOptions:
     real_width: int = 4
     fno_automatic: bool = False
     finit_local_zero: bool = False
+    module_dir: str | None = None

@@ -281,12 +281,16 @@ struct abi_fn_params;
 
 template <typename Ret, typename... Params>
 struct abi_fn_params<Ret(Params...)> {
+    using return_type = Ret;
     using tuple_type = std::tuple<Params...>;
+    using sret_fn_ptr = void (*)(Ret*, Params...);
 };
 
 template <typename Ret, typename... Params>
 struct abi_fn_params<Ret(Params...) noexcept> {
+    using return_type = Ret;
     using tuple_type = std::tuple<Params...>;
+    using sret_fn_ptr = void (*)(Ret*, Params...);
 };
 
 template <typename Param, typename Arg>
@@ -302,12 +306,44 @@ inline decltype(auto) to_abi_param(Arg&& arg) {
 
 template <typename Fn, std::size_t... Is, typename... Args>
 inline decltype(auto) abi_call_impl(Fn&& fn, std::index_sequence<Is...>, Args&&... args) {
-    if constexpr (sizeof...(Args) == 0) {
+    using FnSig = std::remove_pointer_t<std::decay_t<Fn>>;
+    using FnInfo = abi_fn_params<FnSig>;
+    using Ret = typename FnInfo::return_type;
+    if constexpr (is_abi_descriptor<Ret>::value) {
+        // gfortran's ABI for allocatable-array function results passes a
+        // hidden first descriptor pointer (sret) and requires ret.data == NULL
+        // on entry (otherwise gfortran calls free() on uninitialized stack
+        // garbage). Zero-initializing Ret here satisfies both gfortran and
+        // C++ callees.
+        (prepare_intent_out(args), ...);
+        Ret ret{};
+        using SretFn = typename FnInfo::sret_fn_ptr;
+        auto raw_fn = reinterpret_cast<void (*)()>(+fn);
+        auto sret_fn = reinterpret_cast<SretFn>(raw_fn);
+        if constexpr (sizeof...(Args) == 0) {
+            sret_fn(&ret);
+        } else if constexpr (!(is_abi_char_arg_v<Args> || ...)) {
+            using Params = typename FnInfo::tuple_type;
+            sret_fn(&ret, to_abi_param<std::tuple_element_t<Is, Params>>(
+                              std::forward<Args>(args))...);
+        } else {
+            using Params = typename FnInfo::tuple_type;
+            auto lens = std::tuple_cat(abi_char_lens(args)...);
+            std::apply(
+                sret_fn,
+                std::tuple_cat(
+                    std::forward_as_tuple(
+                        &ret,
+                        to_abi_param<std::tuple_element_t<Is, Params>>(
+                            std::forward<Args>(args))...),
+                    std::move(lens)));
+        }
+        return ret;
+    } else if constexpr (sizeof...(Args) == 0) {
         return std::forward<Fn>(fn)();
     } else {
         (prepare_intent_out(args), ...);
-        using FnSig = std::remove_pointer_t<std::decay_t<Fn>>;
-        using Params = typename abi_fn_params<FnSig>::tuple_type;
+        using Params = typename FnInfo::tuple_type;
         if constexpr (!(is_abi_char_arg_v<Args> || ...)) {
             return std::forward<Fn>(fn)(
                 to_abi_param<std::tuple_element_t<Is, Params>>(

@@ -650,7 +650,7 @@ def _lower_func_call_expr(
             try:
                 return expr_type_in_domain(program, nid, active_guard, _eff_arena)
             except ValueError:
-                pass
+                return expr_type_in_domain(program, nid)
         return expr_type_in_domain(program, nid)
 
     arg_types = [(_argument_type_overrides or {}).get(nid, _active_expr_type(nid)) for nid in value_nodes]

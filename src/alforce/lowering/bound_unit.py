@@ -441,6 +441,7 @@ def _lower_bound_program_impl(
                 _cond_macro_names.update(_re_md.findall(r"\b[A-Za-z_]\w*\b", _dtext_m))
             _emitted_macro_lines: list[str] = []
             _seen_md: set[tuple[tuple[str, ...], str]] = set()
+            _open_conds: list[str] = []
             for fid_u in tu_file_ids:
                 for md_conds, md_name, md_text in program.macro_directives_for_file(fid_u):
                     if md_name not in _cond_macro_names:
@@ -455,17 +456,31 @@ def _lower_bound_program_impl(
                     if (md_conds, md_text) in _seen_md:
                         continue
                     _seen_md.add((md_conds, md_text))
-                    for c in md_conds:
-                        _emitted_macro_lines.append(c)
-                    _emitted_macro_lines.append(md_text)
-                    for _c in md_conds:
+                    # Keep shared enclosing #if/#ifndef prefix open (critical for
+                    # header include guards like #if !defined PRIMA_PPF_H / #define PRIMA_PPF_H).
+                    shared = 0
+                    while (
+                        shared < len(_open_conds)
+                        and shared < len(md_conds)
+                        and _open_conds[shared] == md_conds[shared]
+                    ):
+                        shared += 1
+                    while len(_open_conds) > shared:
                         _emitted_macro_lines.append("#endif")
+                        _open_conds.pop()
+                    for c in md_conds[shared:]:
+                        _emitted_macro_lines.append(c)
+                        _open_conds.append(c)
+                    _emitted_macro_lines.append(md_text)
+            while _open_conds:
+                _emitted_macro_lines.append("#endif")
+                _open_conds.pop()
             if _emitted_macro_lines:
                 global_vars.append(
                     CppGlobalVar(
                         preproc_directive="\n".join(_emitted_macro_lines),
                         is_extern=False,
-                        is_static=True,
+                        is_static=False,
                     )
                 )
 

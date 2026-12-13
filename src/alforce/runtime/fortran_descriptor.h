@@ -398,7 +398,9 @@ struct fortran_array {
 #ifdef F2C_ABI_IFORT
         return _dims()[k].extent;
 #else
-        if (data == nullptr) return 0;
+        if (data == nullptr && _dims()[k].stride == 0
+            && _dims()[k].lbound == 0 && _dims()[k].ubound == 0)
+            return 0;
         ptrdiff_t ext = _dims()[k].ubound - _dims()[k].lbound + 1;
         return ext > 0 ? ext : 0;
 #endif
@@ -1412,7 +1414,7 @@ public:
         // SIGSEGV in gap_dg_zero_sized_3's ``mm = 0`` on an ``ALLOCATE(mm(-2))``.
         ptrdiff_t ntot = 1;
         for (int k = 0; k < Rank; ++k) ntot *= dims[k];
-        if (ntot <= 0) return r;
+        if (ntot <= 0 || _data_ptr() == nullptr) return r;
         _Out* dst = r.data();
         ptrdiff_t n = 0;
         ptrdiff_t idx[Rank];

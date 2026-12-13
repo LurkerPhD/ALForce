@@ -292,6 +292,7 @@ def _plan_calls(state: OperationPlanState) -> None:
             from alforce.hir.semantic_builder import ProcedureActualType
 
             actual_facts_op: list[tuple[str | None, Any, int]] = []
+            per_arg_options: list[list[tuple[GuardID, tuple[str | None, Any, int]]]] = []
             for act_item in actuals:
                 kw_s = act_item.keyword.spelling.lower() if isinstance(act_item.keyword, ActualKeywordToken) else None
                 anodes = source_actual_nodes(act_item)
@@ -317,18 +318,94 @@ def _plan_calls(state: OperationPlanState) -> None:
                                 for tc in abref_op.targets.cases
                             )
                 if is_pa_op:
-                    actual_facts_op.append((kw_s, ProcedureActualType(), 0))
+                    per_arg_options.append([(call.guard, (kw_s, ProcedureActualType(), 0))])
                 else:
                     f_op = builder.solved_expr(act_nid_op) if act_nid_op is not None else None
-                    actual_facts_op.append((
-                        kw_s,
-                        f_op.type_expr if f_op is not None else None,
-                        f_op.rank if f_op is not None else 0,
-                    ))
-            gen_match = builder.resolve_generic_specific(
-                call.scope_id, call.callee_name, actual_facts_op, call.is_subroutine_call, call.guard
-            )
-            if gen_match is not None:
+                    rk_op = f_op.rank if f_op is not None else 0
+                    if (
+                        f_op is not None
+                        and f_op.guarded_type is not None
+                        and len(f_op.guarded_type.cases) > 1
+                    ):
+                        opts = [
+                            (tc.guard, (kw_s, tc.value, rk_op))
+                            for tc in f_op.guarded_type.cases
+                            if arena.satisfiable(arena.and_(call.guard, tc.guard)) is not Proof.NO
+                        ]
+                        per_arg_options.append(
+                            opts if opts else [(call.guard, (kw_s, f_op.type_expr, rk_op))]
+                        )
+                    else:
+                        per_arg_options.append([
+                            (call.guard, (kw_s, f_op.type_expr if f_op is not None else None, rk_op))
+                        ])
+
+            has_guarded_gen_args = any(len(opts) > 1 for opts in per_arg_options)
+            gen_states: list[tuple[GuardID, list[tuple[str | None, Any, int]]]] = [(call.guard, [])]
+            for opts in per_arg_options:
+                if len(opts) == 1:
+                    _, fact_item = opts[0]
+                    for _sg, sfacts in gen_states:
+                        sfacts.append(fact_item)
+                else:
+                    next_gen_states: list[tuple[GuardID, list[tuple[str | None, Any, int]]]] = []
+                    for sg, sfacts in gen_states:
+                        for og, fact_item in opts:
+                            comb = arena.and_(sg, og)
+                            if arena.satisfiable(comb) is not Proof.NO:
+                                next_gen_states.append((comb, [*sfacts, fact_item]))
+                    gen_states = next_gen_states if next_gen_states else gen_states
+
+            gen_any_matched = False
+            gen_match: Any = None
+            if has_guarded_gen_args and len(gen_states) > 1 and builder.visible_generics_in_scope(call.scope_id, call.callee_name):
+                proc_guards_by_pid: dict[PlanID, tuple[GuardID, ProcedurePlan]] = {}
+                for st_g, st_facts in gen_states:
+                    gm = builder.resolve_generic_specific(
+                        call.scope_id, call.callee_name, st_facts, call.is_subroutine_call, st_g
+                    )
+                    if gm is None:
+                        continue
+                    gen_any_matched = True
+                    r_callee, t_unit, i_proc, t_entry = gm
+                    resolved_callee = r_callee
+                    p_plan: ProcedurePlan | None = None
+                    if t_entry is not None:
+                        p_plan = proc_plans_by_eid.get(t_entry.proc_entity_id)
+                    elif t_unit is not None:
+                        p_plan = builder.procedure_plan_for_scope(t_unit.unit_scope)
+                    st_covered = arena.false()
+                    if p_plan is not None:
+                        pg_st = arena.and_(st_g, p_plan.guard)
+                        if arena.satisfiable(pg_st) is not Proof.NO:
+                            if p_plan.plan_id in proc_guards_by_pid:
+                                prev_g, prev_p = proc_guards_by_pid[p_plan.plan_id]
+                                proc_guards_by_pid[p_plan.plan_id] = (arena.or_(prev_g, pg_st), prev_p)
+                            else:
+                                proc_guards_by_pid[p_plan.plan_id] = (pg_st, p_plan)
+                            st_covered = arena.or_(st_covered, pg_st)
+                    rem_st = arena.and_(st_g, arena.not_(st_covered))
+                    if arena.satisfiable(rem_st) is not Proof.NO:
+                        for ig_h, ip_h in builder.find_interface_procs_with_guards(
+                            call.scope_id, r_callee, rem_st
+                        ):
+                            iface_candidates.append((ig_h, ip_h))
+                            rem_st = arena.and_(rem_st, arena.not_(ig_h))
+                        if i_proc is not None and arena.satisfiable(rem_st) is not Proof.NO:
+                            ig_st = arena.and_(rem_st, i_proc.guard)
+                            if arena.satisfiable(ig_st) is not Proof.NO:
+                                iface_candidates.append((ig_st, i_proc))
+                for pg_merged, pp_merged in proc_guards_by_pid.values():
+                    proc_candidates.append((pg_merged, pp_merged))
+                procedure = proc_candidates[0][1] if proc_candidates else None
+                iface_proc = iface_candidates[0][1] if iface_candidates else None
+                gen_match = (resolved_callee, None, iface_proc, None) if gen_any_matched else None
+            else:
+                actual_facts_op = gen_states[0][1] if gen_states else []
+                gen_match = builder.resolve_generic_specific(
+                    call.scope_id, call.callee_name, actual_facts_op, call.is_subroutine_call, call.guard
+                )
+            if gen_match is not None and not gen_any_matched:
                 resolved_callee, target_unit, iface_proc, target_entry = gen_match
                 if target_entry is not None:
                     procedure = proc_plans_by_eid.get(target_entry.proc_entity_id)

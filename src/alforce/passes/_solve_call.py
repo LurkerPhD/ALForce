@@ -1528,7 +1528,7 @@ def _solve_call_expr(
                 len(const_val),
             )
     guarded_result: GuardedValue[TypeExpr] | None = None
-    if actuals_override is not None or any(
+    if len(tcases) > 1 or actuals_override is not None or any(
             (fact := builder.solved_expr(aid)) is not None and fact.guarded_type is not None
             for _keyword, aid in actuals):
         result_cases: tuple[GuardedCase[TypeExpr], ...] = (

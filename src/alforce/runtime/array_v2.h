@@ -4236,19 +4236,31 @@ constexpr int _cmp_common_rank() {
 template<typename A, typename B,
          std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value
                           && !_ew_pair_ok<A, B>::value, int> = 0>
-inline auto operator+(const A& a, const B& b) { return _arr_ew_add(a.to_arr(), b.to_arr()); }
+inline auto operator+(const A& a, const B& b) {
+    constexpr int R = _cmp_common_rank<A, B>();
+    return _arr_ew_add(_cmp_operand<R>(a), _cmp_operand<R>(b));
+}
 template<typename A, typename B,
          std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value
                           && !_ew_pair_ok<A, B>::value, int> = 0>
-inline auto operator-(const A& a, const B& b) { return _arr_ew_sub(a.to_arr(), b.to_arr()); }
+inline auto operator-(const A& a, const B& b) {
+    constexpr int R = _cmp_common_rank<A, B>();
+    return _arr_ew_sub(_cmp_operand<R>(a), _cmp_operand<R>(b));
+}
 template<typename A, typename B,
          std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value
                           && !_ew_pair_ok<A, B>::value, int> = 0>
-inline auto operator*(const A& a, const B& b) { return _arr_ew_mul(a.to_arr(), b.to_arr()); }
+inline auto operator*(const A& a, const B& b) {
+    constexpr int R = _cmp_common_rank<A, B>();
+    return _arr_ew_mul(_cmp_operand<R>(a), _cmp_operand<R>(b));
+}
 template<typename A, typename B,
          std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value
                           && !_ew_pair_ok<A, B>::value, int> = 0>
-inline auto operator/(const A& a, const B& b) { return _arr_ew_div(a.to_arr(), b.to_arr()); }
+inline auto operator/(const A& a, const B& b) {
+    constexpr int R = _cmp_common_rank<A, B>();
+    return _arr_ew_div(_cmp_operand<R>(a), _cmp_operand<R>(b));
+}
 
 // Element-wise COMPARISON over any array operand — the same to_arr() rule.
 //
@@ -4494,8 +4506,14 @@ F2C_ARR_EW_EQ_CMP_SCALAR(!=)
 #define F2C_ARR_EW_BINOP(NAME, OP)                                            \
     template<typename T, int N, int M,                                       \
              std::enable_if_t<_is_array_elem_v<T>, int> = 0>                  \
-    inline arr<T,N> NAME(const arr<T,N>& a, const arr<T,M>& b) {              \
-        arr<T,N> r(typename arr<T,N>::_uninit_tag{}, a.dims());               \
+    inline auto NAME(const arr<T,N>& a, const arr<T,M>& b) {                  \
+        constexpr int OutR = (N == 1 && M > 1) ? M : N;                       \
+        arr<T,OutR> r = [&]() {                                               \
+            if constexpr (N == 1 && M > 1)                                    \
+                return arr<T,OutR>(typename arr<T,OutR>::_uninit_tag{}, b.dims()); \
+            else                                                              \
+                return arr<T,OutR>(typename arr<T,OutR>::_uninit_tag{}, a.dims()); \
+        }();                                                                  \
         const int n = a.capacity();                                           \
         const T* __restrict ap = a.data();                                    \
         const T* __restrict bp = b.data();                                    \
@@ -4522,10 +4540,16 @@ F2C_ARR_EW_BINOP(_arr_ew_div, /)
              std::enable_if_t<_is_array_elem_v<T>                             \
                               && _is_array_elem_v<U>                          \
                               && !std::is_same_v<T, U>, int> = 0>             \
-    inline arr<std::common_type_t<T, U>, N> NAME(const arr<T,N>& a,           \
-                                                 const arr<U,M>& b) {         \
+    inline auto NAME(const arr<T,N>& a,                                       \
+                     const arr<U,M>& b) {                                     \
         using R = std::common_type_t<T, U>;                                   \
-        arr<R,N> r(typename arr<R,N>::_uninit_tag{}, a.dims());               \
+        constexpr int OutR = (N == 1 && M > 1) ? M : N;                       \
+        arr<R,OutR> r = [&]() {                                               \
+            if constexpr (N == 1 && M > 1)                                    \
+                return arr<R,OutR>(typename arr<R,OutR>::_uninit_tag{}, b.dims()); \
+            else                                                              \
+                return arr<R,OutR>(typename arr<R,OutR>::_uninit_tag{}, a.dims()); \
+        }();                                                                  \
         const int n = a.capacity();                                           \
         const T* __restrict ap = a.data();                                    \
         const U* __restrict bp = b.data();                                    \

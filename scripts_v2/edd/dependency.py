@@ -355,16 +355,31 @@ def build_index(
         if uses:
             module_uses[key] = uses
 
-    module_to_stem: dict[str, str] = {}
+    producers_by_module: dict[str, list[str]] = {}
     for stem, defined_modules in module_defs.items():
         for module_name in defined_modules:
-            existing = module_to_stem.get(module_name)
-            if existing is not None and existing != stem:
-                raise ValueError(
-                    f"module {module_name!r} is defined by both "
-                    f"{existing!r} and {stem!r}"
-                )
-            module_to_stem[module_name] = stem
+            producers_by_module.setdefault(module_name, []).append(stem)
+
+    module_to_stem: dict[str, str] = {}
+    for module_name, stems in producers_by_module.items():
+        if len(stems) == 1:
+            module_to_stem[module_name] = stems[0]
+            continue
+        # Independent executables (e.g. corpus example programs) can each define
+        # a private helper module with the same name (like PRIMA's calfun_mod)
+        # in separate compiler module directories.  Allow that when no external
+        # stem USEs the ambiguous module name; reject genuine cross-file clashes.
+        producer_set = set(stems)
+        external_users = [
+            consumer for consumer, used in module_uses.items()
+            if module_name in used and consumer not in producer_set
+        ]
+        if external_users:
+            raise ValueError(
+                f"module {module_name!r} is defined by both "
+                f"{stems[0]!r} and {stems[1]!r} and used externally by "
+                f"{external_users[0]!r}"
+            )
 
     module_consumers: dict[str, set[str]] = {}
     for consumer, used_modules in module_uses.items():

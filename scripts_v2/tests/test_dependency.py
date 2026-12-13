@@ -88,6 +88,32 @@ def test_conversion_layers_orders_consumers_first(tmp_path):
     }
 
 
+def test_same_named_private_modules_in_separate_examples_allowed(tmp_path):
+    cpp = _write_parse(tmp_path, [
+        _file(str(tmp_path / 'ex' / 'ex1.f90'), module_name='calfun_mod', uses=['calfun_mod']),
+        _file(str(tmp_path / 'ex' / 'ex2.f90'), module_name='calfun_mod', uses=['calfun_mod']),
+    ])
+    status = {'ex/ex1.f90': 'TODO', 'ex/ex2.f90': 'TODO'}
+    deps = dependency.build_index(cpp, status, [], {})
+    assert 'calfun_mod' not in deps.module_to_stem
+    assert set(deps.order) == {'ex/ex1.f90', 'ex/ex2.f90'}
+
+
+def test_duplicate_module_with_external_consumer_still_rejected(tmp_path):
+    cpp = _write_parse(tmp_path, [
+        _file(str(tmp_path / 'ex' / 'ex1.f90'), module_name='dup_mod'),
+        _file(str(tmp_path / 'ex' / 'ex2.f90'), module_name='dup_mod'),
+        _file(str(tmp_path / 'app' / 'main.f90'), uses=['dup_mod']),
+    ])
+    status = {'ex/ex1.f90': 'TODO', 'ex/ex2.f90': 'TODO', 'app/main.f90': 'TODO'}
+    try:
+        dependency.build_index(cpp, status, [], {})
+    except ValueError as exc:
+        assert 'dup_mod' in str(exc)
+    else:
+        raise AssertionError('ambiguous duplicate module with external consumer was not rejected')
+
+
 def test_module_cycle_is_rejected(tmp_path):
     cpp = _write_parse(tmp_path, [
         _file(str(tmp_path / 'ma' / 'a.f90'), module_name='A', uses=['B']),

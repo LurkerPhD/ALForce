@@ -1136,6 +1136,10 @@ public:
         size_t lo, hi; substr_bounds(il, len_, lo, hi);
         return substr_proxy<fstring_view>(*this, lo, hi);
     }
+    substr_proxy<const fstring_view> operator()(std::initializer_list<int> il) const {
+        size_t lo, hi; substr_bounds(il, len_, lo, hi);
+        return substr_proxy<const fstring_view>(*this, lo, hi);
+    }
 
     // ── Bracket indexing (0-based, for assumed-size character arrays) ──
     // In CHARACTER*(*) arr(*), each element is len_ chars long.

@@ -4479,6 +4479,45 @@ inline auto operator!(const fortran_array<T, Rank>& a) {
     return !a.to_arr();
 }
 
+#define F2C_DESC_LOGICAL_OP(OP)                                                \
+template<typename T, typename U, int Rank,                                     \
+         std::enable_if_t<_is_array_elem_v<T> && _is_array_elem_v<U>, int> = 0>\
+inline auto operator OP(const fortran_array<T, Rank>& a,                       \
+                        const fortran_array<U, Rank>& b) {                     \
+    return a.to_arr() OP b.to_arr();                                           \
+}                                                                              \
+template<typename T, typename U, int Rank,                                     \
+         std::enable_if_t<_is_array_elem_v<T> && _is_array_elem_v<U>, int> = 0>\
+inline auto operator OP(const fortran_array<T, Rank>& a,                       \
+                        const arr<U, Rank>& b) {                               \
+    return a.to_arr() OP b;                                                    \
+}                                                                              \
+template<typename T, typename U, int Rank,                                     \
+         std::enable_if_t<_is_array_elem_v<T> && _is_array_elem_v<U>, int> = 0>\
+inline auto operator OP(const arr<T, Rank>& a,                                 \
+                        const fortran_array<U, Rank>& b) {                     \
+    return a OP b.to_arr();                                                    \
+}                                                                              \
+template<typename T, int Rank, typename S,                                     \
+         std::enable_if_t<_is_array_elem_v<T>                                  \
+                          && (std::is_same_v<std::decay_t<S>, bool>            \
+                              || std::is_same_v<std::decay_t<S>, f2c_l4>       \
+                              || std::is_same_v<std::decay_t<S>, f2c_l8>), int> = 0> \
+inline auto operator OP(const fortran_array<T, Rank>& a, S s) {                \
+    return a.to_arr() OP s;                                                    \
+}                                                                              \
+template<typename T, int Rank, typename S,                                     \
+         std::enable_if_t<_is_array_elem_v<T>                                  \
+                          && (std::is_same_v<std::decay_t<S>, bool>            \
+                              || std::is_same_v<std::decay_t<S>, f2c_l4>       \
+                              || std::is_same_v<std::decay_t<S>, f2c_l8>), int> = 0> \
+inline auto operator OP(S s, const fortran_array<T, Rank>& a) {                \
+    return s OP a.to_arr();                                                    \
+}
+F2C_DESC_LOGICAL_OP(&&)
+F2C_DESC_LOGICAL_OP(||)
+#undef F2C_DESC_LOGICAL_OP
+
 // ── ABS over a native-Fortran array descriptor ──
 // Element-wise absolute value, the mirror of
 // ``f2c::abs(const arr<T, N>&)`` in array_intrinsics_v2.h (audit

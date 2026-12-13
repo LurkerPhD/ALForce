@@ -936,8 +936,23 @@ def _solve_call_expr(
                     actuals_override=tuple(actuals), fact_overrides=selected_facts)
                 if selected_result is None:
                     return None
-                type_cases_intrinsic.append(GuardedCase(active, selected_result[0], (node.origin,)))
-                rank_cases_intrinsic.append(GuardedCase(active, selected_result[1], (node.origin,)))
+                branch_fact = builder.solved_expr(node_id)
+                if branch_fact is not None and branch_fact.guarded_type is not None:
+                    type_cases_intrinsic.extend(
+                        GuardedCase(arena.and_(active, case.guard), case.value, case.provenance)
+                        for case in branch_fact.guarded_type.cases
+                        if arena.satisfiable(arena.and_(active, case.guard)) is not Proof.NO
+                    )
+                else:
+                    type_cases_intrinsic.append(GuardedCase(active, selected_result[0], (node.origin,)))
+                if branch_fact is not None and branch_fact.guarded_rank is not None:
+                    rank_cases_intrinsic.extend(
+                        GuardedCase(arena.and_(active, case.guard), case.value, case.provenance)
+                        for case in branch_fact.guarded_rank.cases
+                        if arena.satisfiable(arena.and_(active, case.guard)) is not Proof.NO
+                    )
+                else:
+                    rank_cases_intrinsic.append(GuardedCase(active, selected_result[1], (node.origin,)))
             types = make_guarded_value(arena, guard, tuple(type_cases_intrinsic), input_ids=(node_id,))
             ranks = make_guarded_value(arena, guard, tuple(rank_cases_intrinsic), input_ids=(node_id,))
             types, ranks, is_covered = state.narrow_missing_to_valid_domain(

@@ -466,8 +466,8 @@ inline T _min_variadic(T r, T v, Args... rest) {
     return result;
 }
 
-inline f2c_i4 max_int(f2c_i4 a, f2c_i4 b)     { return a > b ? a : b; }
-inline f2c_i8 max_int(f2c_i8 a, f2c_i8 b)     { return a > b ? a : b; }
+inline constexpr f2c_i4 max_int(f2c_i4 a, f2c_i4 b)     { return a > b ? a : b; }
+inline constexpr f2c_i8 max_int(f2c_i8 a, f2c_i8 b)     { return a > b ? a : b; }
 // Mixed INT widths: an INTEGER expression combined with an integer LITERAL
 // (``MAX(2*2+6, 25)``) is f2c_i8 vs int under -i8, and with only the two
 // same-width overloads above that call is AMBIGUOUS — the literal converts
@@ -480,10 +480,10 @@ inline f2c_i8 max_int(f2c_i8 a, int b)        { return a > b ? a : b; }
 inline f2c_i8 max_int(int a, f2c_i8 b)        { return a > b ? a : b; }
 inline f2c_r4    max_real(f2c_r4 a, f2c_r4 b)          { return a > b ? a : b; }
 inline f2c_r8  max_double(f2c_r8 a, f2c_r8 b)    { return a > b ? a : b; }
-inline f2c_i4 min_int(f2c_i4 a, f2c_i4 b)     { return a < b ? a : b; }
-inline f2c_i8 min_int(f2c_i8 a, f2c_i8 b)     { return a < b ? a : b; }
-inline f2c_i8 min_int(f2c_i8 a, int b)        { return a < b ? a : b; }
-inline f2c_i8 min_int(int a, f2c_i8 b)        { return a < b ? a : b; }
+inline constexpr f2c_i4 min_int(f2c_i4 a, f2c_i4 b)     { return a < b ? a : b; }
+inline constexpr f2c_i8 min_int(f2c_i8 a, f2c_i8 b)     { return a < b ? a : b; }
+inline constexpr f2c_i8 min_int(f2c_i8 a, int b)        { return a < b ? a : b; }
+inline constexpr f2c_i8 min_int(int a, f2c_i8 b)        { return a < b ? a : b; }
 inline f2c_r4    min_real(f2c_r4 a, f2c_r4 b)          { return a < b ? a : b; }
 inline f2c_r8  min_double(f2c_r8 a, f2c_r8 b)    { return a < b ? a : b; }
 
@@ -1334,16 +1334,16 @@ inline f2c_c16 pow_int(f2c_c16 x, f2c_i4 m) {
 // These overloads handle cases where both operands are integer (literal or variable),
 // e.g. 2**IPROC where IPROC is f2c_i4. Without these, f2c::pow() would only
 // match complex-type overloads and fail to compile.
-inline f2c_i4 pow(f2c_i4 x, f2c_i4 m) {
+inline constexpr f2c_i4 pow(f2c_i4 x, f2c_i4 m) {
     return pow_int(x, m);
 }
 // KIND-suffixed integer literals (``2_8**40``) carry an explicit 8-byte
 // kind, so the exponentiation is performed at 64-bit.  f2c_i8 is always a
 // distinct type from f2c_i4 (int64_t vs int32_t), so these always apply.
-inline f2c_i8 pow(f2c_i8 x, f2c_i8 m) {
+inline constexpr f2c_i8 pow(f2c_i8 x, f2c_i8 m) {
     return pow_int(x, m);
 }
-inline f2c_i8 pow(f2c_i8 x, int m) {
+inline constexpr f2c_i8 pow(f2c_i8 x, int m) {
     return pow_int(x, static_cast<f2c_i8>(m));
 }
 

@@ -341,31 +341,38 @@ def lower_bound_expr(
                     from alforce.lowering.bound_guards import guarded_statements
 
                     param_branches: list[tuple[GuardID, list[CppStatement]]] = []
+                    _id_tgv = program.expr_guarded_type(node_id)
+                    _id_type_guards = (
+                        tuple(tc.guard for tc in _id_tgv.cases)
+                        if _id_tgv is not None and len(_id_tgv.cases) > 1
+                        else (target_guard,)
+                    )
                     for ccase in cv.cases:
-                        active = _arena_id.and_(target_guard, ccase.guard)
-                        if _arena_id.satisfiable(active) is Proof.NO:
-                            continue
-                        lit: CppExpression | None
-                        if isinstance(ccase.value, BuildConstantExpression):
-                            # An inlined initializer still has the declared type of
-                            # the PARAMETER, not the type of the macro replacement.
-                            from alforce.cpp_ir.emitter import emit_type
+                        for _tg in _id_type_guards:
+                            active = _arena_id.and_(target_guard, ccase.guard, _tg)
+                            if _arena_id.satisfiable(active) is Proof.NO:
+                                continue
+                            lit: CppExpression | None
+                            if isinstance(ccase.value, BuildConstantExpression):
+                                # An inlined initializer still has the declared type of
+                                # the PARAMETER, not the type of the macro replacement.
+                                from alforce.cpp_ir.emitter import emit_type
 
-                            val = lower_bound_expr(
-                                program, ccase.value.node_id, int_width, real_width,
-                                arena=_arena_id, active_guard=active,
-                            )
-                            declared_type = expr_type_in_domain(program, node_id, active, _arena_id)
-                            if declared_type is None:
-                                raise ValueError(f"build-dependent PARAMETER reference missing type: {node_id}")
-                            target_type = type_expr_to_cpp(
-                                declared_type, int_width, real_width, program=program,
-                            )
-                            lit = CppStaticCast(target_type=emit_type(target_type), inner=val)
-                        else:
-                            lit = _const_lit(ccase.value, active)
-                        if lit is not None:
-                            param_branches.append((active, [CppReturn(value_expr=lit)]))
+                                val = lower_bound_expr(
+                                    program, ccase.value.node_id, int_width, real_width,
+                                    arena=_arena_id, active_guard=active,
+                                )
+                                declared_type = expr_type_in_domain(program, node_id, active, _arena_id)
+                                if declared_type is None:
+                                    raise ValueError(f"build-dependent PARAMETER reference missing type: {node_id}")
+                                target_type = type_expr_to_cpp(
+                                    declared_type, int_width, real_width, program=program,
+                                )
+                                lit = CppStaticCast(target_type=emit_type(target_type), inner=val)
+                            else:
+                                lit = _const_lit(ccase.value, active)
+                            if lit is not None:
+                                param_branches.append((active, [CppReturn(value_expr=lit)]))
                     if param_branches:
                         if len(param_branches) == 1 or all(
                             b[1] == param_branches[0][1] for b in param_branches[1:]

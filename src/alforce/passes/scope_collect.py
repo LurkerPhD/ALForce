@@ -1191,7 +1191,7 @@ class ScopeCollectPass(Pass):
                 real_width=int(ff.real_width),
                 fno_automatic=bool(ff.fno_automatic),
                 finit_local_zero=bool(ff.finit_local_zero),
-                module_dir=ff.module_dir,
+                module_dir=ff.module_dir or "",
             )
         builder.set_file_compile_options(fopts)
         ctx.semantic_builder = builder

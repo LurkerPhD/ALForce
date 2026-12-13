@@ -99,6 +99,7 @@ from alforce.hir.source_model import (
     SourceField,
     SourceFieldName,
     SourceFieldValueChoice,
+    MacroForm,
     SourceForm,
     SourceMacroDefineEvent,
     SourceMacroEnvironmentEvent,
@@ -2114,6 +2115,7 @@ class SemanticBuilder:
     _macro_operand_origins: set[OriginID] = field(default_factory=set)
     _end_directives: dict[OriginID, str] = field(default_factory=dict)
     _conditional_groups: dict[OriginID, list[tuple[ArmID, GuardID]]] = field(default_factory=dict)
+    _file_macro_directives: dict[FileID, list[tuple[tuple[str, ...], str, str]]] = field(default_factory=dict)
     _units: list[CollectedUnitRecord] = field(default_factory=list)
     _units_by_scope: dict[ScopeID, CollectedUnitRecord] = field(default_factory=dict)
     _module_scopes_cache: dict[str, tuple[ScopeID, ...]] = field(default_factory=dict)
@@ -2820,6 +2822,7 @@ class SemanticBuilder:
                     )
                 pending_arm: ArmID | None = None
                 pending_end: OriginID | None = None
+                active_cond_stack: list[tuple[OriginID, ArmID, str]] = []
                 for ev in sf.events:
                     payload = ev.payload
                     if isinstance(payload, SourceConditionalArmEvent):
@@ -2833,24 +2836,53 @@ class SemanticBuilder:
                             tok.spelling for tok in payload.condition_tokens
                         ).strip()
                         if payload.kind is ConditionalArmKind.ELSE:
-                            self._arm_directives.setdefault(payload.arm_id, "#else")
+                            arm_dir = "#else"
                         elif payload.kind is ConditionalArmKind.ELIF:
-                            self._arm_directives.setdefault(
-                                payload.arm_id, f"#elif {cond_text}"
-                            )
+                            arm_dir = f"#elif {cond_text}"
                         else:
-                            self._arm_directives.setdefault(
-                                payload.arm_id, f"#if {cond_text}"
-                            )
+                            arm_dir = f"#if {cond_text}"
+                        self._arm_directives.setdefault(payload.arm_id, arm_dir)
+                        co = payload.arm_id.conditional_origin
+                        if active_cond_stack and active_cond_stack[-1][0] == co:
+                            active_cond_stack[-1] = (co, payload.arm_id, arm_dir)
+                        else:
+                            active_cond_stack.append((co, payload.arm_id, arm_dir))
                     elif isinstance(payload, SourceConditionalEndEvent):
                         pending_end = payload.conditional_origin
                         pending_arm = None
                         self._end_directives.setdefault(payload.conditional_origin, "#endif")
+                        if active_cond_stack and active_cond_stack[-1][0] == payload.conditional_origin:
+                            active_cond_stack.pop()
+                    elif isinstance(payload, SourceMacroDefineEvent):
+                        if ev.origin.source_span.start_line > 0 and payload.form is MacroForm.OBJECT:
+                            repl_text = "".join(tok.spelling for tok in payload.replacement).strip()
+                            dtext = f"#define {payload.name} {repl_text}" if repl_text else f"#define {payload.name}"
+                            tu_fid = program.files[0].file_id if program.files else sf.file_id
+                            enclosing = tuple(
+                                self._arm_directives.get(aid, adir)
+                                for _co, aid, adir in active_cond_stack
+                            )
+                            self._file_macro_directives.setdefault(tu_fid, []).append(
+                                (enclosing, payload.name, dtext)
+                            )
+                    elif isinstance(payload, SourceMacroUndefEvent):
+                        if ev.origin.source_span.start_line > 0:
+                            tu_fid = program.files[0].file_id if program.files else sf.file_id
+                            enclosing = tuple(
+                                self._arm_directives.get(aid, adir)
+                                for _co, aid, adir in active_cond_stack
+                            )
+                            self._file_macro_directives.setdefault(tu_fid, []).append(
+                                (enclosing, payload.name, f"#undef {payload.name}")
+                            )
                     elif isinstance(payload, SourceTextEvent):
                         text = "".join(tok.spelling for tok in payload.tokens).strip()
                         if text.startswith("#"):
                             if pending_arm is not None:
                                 self._arm_directives[pending_arm] = text
+                                if active_cond_stack and active_cond_stack[-1][1] == pending_arm:
+                                    co_a, aid_a, _ = active_cond_stack[-1]
+                                    active_cond_stack[-1] = (co_a, aid_a, text)
                                 pending_arm = None
                             elif pending_end is not None:
                                 self._end_directives[pending_end] = text
@@ -2983,6 +3015,10 @@ class SemanticBuilder:
     def arm_directives(self) -> tuple[tuple[ArmID, str], ...]:
         self._require_open_read()
         return tuple(self._arm_directives.items())
+
+    def file_macro_directives(self) -> tuple[tuple[FileID, tuple[tuple[tuple[str, ...], str, str], ...]], ...]:
+        self._require_open_read()
+        return tuple((fid, tuple(items)) for fid, items in self._file_macro_directives.items())
 
     def end_directives(self) -> tuple[tuple[OriginID, str], ...]:
         self._require_open_read()

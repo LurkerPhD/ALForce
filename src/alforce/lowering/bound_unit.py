@@ -435,6 +435,40 @@ def _lower_bound_program_impl(
         has_module_unit = False
 
         if not is_ext_file:
+            import re as _re_md
+            _cond_macro_names: set[str] = set()
+            for _aid_m, _dtext_m in program.arm_directives:
+                _cond_macro_names.update(_re_md.findall(r"\b[A-Za-z_]\w*\b", _dtext_m))
+            _emitted_macro_lines: list[str] = []
+            _seen_md: set[tuple[tuple[str, ...], str]] = set()
+            for fid_u in tu_file_ids:
+                for md_conds, md_name, md_text in program.macro_directives_for_file(fid_u):
+                    if md_name not in _cond_macro_names:
+                        continue
+                    # Only emit when all enclosing conditions are standalone #if/#ifdef/#ifndef
+                    # (skip #elif/#else arms whose preceding arm isn't reconstructed here).
+                    if any(
+                        c.lstrip().startswith(("#elif", "#else"))
+                        for c in md_conds
+                    ):
+                        continue
+                    if (md_conds, md_text) in _seen_md:
+                        continue
+                    _seen_md.add((md_conds, md_text))
+                    for c in md_conds:
+                        _emitted_macro_lines.append(c)
+                    _emitted_macro_lines.append(md_text)
+                    for _c in md_conds:
+                        _emitted_macro_lines.append("#endif")
+            if _emitted_macro_lines:
+                global_vars.append(
+                    CppGlobalVar(
+                        preproc_directive="\n".join(_emitted_macro_lines),
+                        is_extern=False,
+                        is_static=True,
+                    )
+                )
+
             omp_guards = [
                 g
                 for fid_u in tu_file_ids

@@ -885,7 +885,7 @@ FORTRAN_INTRINSIC_TO_C = {
     # LOGICAL, i.e. the INTEGER width, with no selector).  It names the
     # target LOGICAL type, which lowering constructs from L's truth value so
     # the result carries the target kind's canonical .TRUE. pattern.
-    "LOGICAL": "f2c_l{w}",
+    "LOGICAL": "static_cast<f2c_l{w}>",
     "IFIX":   "static_cast<f2c_i{w}>",
     "IDINT":  "static_cast<f2c_i{w}>",
     # The WIDTH-SPECIFIC conversion spellings gfortran accepts as extensions

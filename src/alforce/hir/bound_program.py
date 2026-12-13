@@ -270,6 +270,7 @@ class BoundProgram:
     arm_directives: tuple[tuple[ArmID, str], ...] = ()
     end_directives: tuple[tuple[OriginID, str], ...] = ()
     conditional_groups: tuple[tuple[OriginID, tuple[tuple[ArmID, GuardID], ...]], ...] = ()
+    file_macro_directives: tuple[tuple[FileID, tuple[tuple[tuple[str, ...], str, str], ...]], ...] = ()
     macro_operand_origins: tuple[OriginID, ...] = ()
     guard_domain: GuardDomainSnapshot = field(
         default_factory=lambda: GuardDomainSnapshot(14, (), (), (), ())
@@ -296,6 +297,9 @@ class BoundProgram:
     _construct_header_map: dict[NodeID, ConstructTokenHeader] = field(init=False, repr=False, compare=False)
     _arm_directive_map: dict[ArmID, str] = field(init=False, repr=False, compare=False)
     _end_directive_map: dict[OriginID, str] = field(init=False, repr=False, compare=False)
+    _file_macro_directive_map: dict[FileID, tuple[tuple[tuple[str, ...], str, str], ...]] = field(
+        init=False, repr=False, compare=False
+    )
     _macro_operand_origin_set: frozenset[OriginID] = field(init=False, repr=False, compare=False)
     _constant_value_map: dict[EntityID, GuardedValue[ParameterValue]] = field(
         init=False, repr=False, compare=False
@@ -344,6 +348,7 @@ class BoundProgram:
         object.__setattr__(self, "_construct_header_map", dict(self.construct_headers))
         object.__setattr__(self, "_arm_directive_map", arm_dir_map)
         object.__setattr__(self, "_end_directive_map", end_dir_map)
+        object.__setattr__(self, "_file_macro_directive_map", dict(self.file_macro_directives))
         object.__setattr__(self, "_macro_operand_origin_set", frozenset(self.macro_operand_origins))
         object.__setattr__(self, "_constant_value_map", dict(self.constant_values))
         object.__setattr__(self, "_expr_guarded_type_map", dict(self.expr_guarded_types))
@@ -471,6 +476,9 @@ class BoundProgram:
     def is_macro_operand(self, node_id: NodeID) -> bool:
         """Whether *node_id* spells a preprocessor macro the source layer left symbolic."""
         return node_id.origin in self._macro_operand_origin_set
+
+    def macro_directives_for_file(self, file_id: FileID) -> tuple[tuple[tuple[str, ...], str, str], ...]:
+        return self._file_macro_directive_map.get(file_id, ())
 
     def end_directive(self, conditional_origin: OriginID) -> str:
         found = self._end_directive_map.get(conditional_origin)
@@ -1058,6 +1066,11 @@ def validate_and_seal(builder: Any, *, fortran_compiler: str = "gfortran") -> Bo
         if hasattr(builder, "conditional_groups")
         else ()
     )
+    file_macro_directives = (
+        _verify_sealed_immutable(builder.file_macro_directives(), verified_ids)
+        if hasattr(builder, "file_macro_directives")
+        else ()
+    )
     macro_operand_origins = (
         _verify_sealed_immutable(builder.macro_operand_origins(), verified_ids)
         if hasattr(builder, "macro_operand_origins")
@@ -1120,6 +1133,7 @@ def validate_and_seal(builder: Any, *, fortran_compiler: str = "gfortran") -> Bo
         arm_directives=arm_directives,
         end_directives=end_directives,
         conditional_groups=conditional_groups,
+        file_macro_directives=file_macro_directives,
         macro_operand_origins=macro_operand_origins,
         guard_domain=guard_domain,
         constant_values=constant_values,

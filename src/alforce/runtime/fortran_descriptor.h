@@ -4474,6 +4474,11 @@ inline arr<T, Rank> operator-(const fortran_array<T, Rank>& a) {
     return -a.to_arr();
 }
 
+template<typename T, int Rank, std::enable_if_t<_is_array_elem_v<T>, int> = 0>
+inline auto operator!(const fortran_array<T, Rank>& a) {
+    return !a.to_arr();
+}
+
 // ── ABS over a native-Fortran array descriptor ──
 // Element-wise absolute value, the mirror of
 // ``f2c::abs(const arr<T, N>&)`` in array_intrinsics_v2.h (audit

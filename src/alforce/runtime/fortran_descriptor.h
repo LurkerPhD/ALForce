@@ -398,7 +398,9 @@ struct fortran_array {
 #ifdef F2C_ABI_IFORT
         return _dims()[k].extent;
 #else
-        return _dims()[k].ubound - _dims()[k].lbound + 1;
+        if (data == nullptr) return 0;
+        ptrdiff_t ext = _dims()[k].ubound - _dims()[k].lbound + 1;
+        return ext > 0 ? ext : 0;
 #endif
     }
     ptrdiff_t _stride_elems(int k) const {

@@ -5452,7 +5452,7 @@ vector_subscript(const arr<T, N>& a, Sel... sel) {
             // descriptor), and it is the one that honours a STEPPED section's
             // stride — ``data()[i]`` would read the gaps between the
             // selected elements.
-            for (int i = 0; i < static_cast<int>(s.capacity()); ++i)
+            for (int i = 0; i < static_cast<int>(_vs_elem_count(s)); ++i)
                 lists[k].push_back(static_cast<int>(s.flat_elem(i)));
         }
         ++k;
@@ -7172,6 +7172,8 @@ struct _ew_bin {
     Rt _r;
     __attribute__((always_inline)) bool _lin() const { return _l._lin() && _r._lin(); }
     __attribute__((always_inline)) int _n() const { return _l._n() < _r._n() ? _l._n() : _r._n(); }
+    __attribute__((always_inline)) int size() const { return _n(); }
+    __attribute__((always_inline)) value_type flat_elem(int i) const { return _lin() ? _at(i) : _atg(i); }
     __attribute__((always_inline)) value_type _at(int i) const { return _ew_apply<Op>(_l._at(i), _r._at(i)); }
     value_type _atg(int i) const { return _ew_apply<Op>(_l._atg(i), _r._atg(i)); }
     __attribute__((always_inline)) bool _clash(std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
@@ -7196,6 +7198,8 @@ struct _ew_neg {
     E _e;
     __attribute__((always_inline)) bool _lin() const { return _e._lin(); }
     __attribute__((always_inline)) int _n() const { return _e._n(); }
+    __attribute__((always_inline)) int size() const { return _n(); }
+    __attribute__((always_inline)) value_type flat_elem(int i) const { return _lin() ? _at(i) : _atg(i); }
     __attribute__((always_inline)) value_type _at(int i) const { return -_e._at(i); }
     value_type _atg(int i) const { return -_e._atg(i); }
     __attribute__((always_inline)) bool _clash(std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,

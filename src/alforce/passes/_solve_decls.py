@@ -2138,7 +2138,13 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                         ent_r = len(sc.value.dimensions)
                         break
             builder.set_solved_expr(
-                SolvedExprFact(ref.node_id, ref.guard, first_type, rank=ent_r)
+                SolvedExprFact(
+                    ref.node_id,
+                    ref.guard,
+                    first_type,
+                    rank=ent_r,
+                    guarded_type=(val_type_gv if len(ref_type_cases) > 1 else None),
+                )
             )
 
     state.raw_decls_by_key = raw_decls_by_key

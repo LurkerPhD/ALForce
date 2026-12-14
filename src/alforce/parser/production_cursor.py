@@ -134,6 +134,8 @@ class SourceArmPathEntry:
     # The exact source choice, kept only when every sibling arm was proven
     # unsatisfiable so the single live arm can still be closed as a choice.
     sole_live_choice: SourceChoice | None = field(default=None, compare=False)
+    # Position in the parent fragment, independent of logical arm identity.
+    choice_index: int | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if type(self.arm_id) not in SourceAlternativeID.__args__:
@@ -163,6 +165,7 @@ class CanonicalTokenChoice:
 
     source_choice: SourceChoice
     alternatives: tuple[CanonicalTokenAlternative, ...]
+    source_index: int | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if type(self.source_choice) is not SourceChoice:
@@ -247,7 +250,7 @@ class CanonicalSourceInput:
                 if any(part.token not in source_tokens for part in item.source_slices):
                     raise ValueError("canonical token slice is not owned by this source DAG")
             elif type(item) is CanonicalTokenChoice:
-                if not _contains_choice(self.source_items, item.source_choice):
+                if not _contains_choice(self.source_items, item):
                     raise ValueError("canonical choice is not present in this source fragment")
                 for source_arm, alternative in zip(
                         item.source_choice.alternatives, item.alternatives, strict=True):
@@ -485,7 +488,11 @@ def _source_tokens(items: tuple[SourceItem, ...]) -> tuple[SourceToken, ...]:
     return tuple(found)
 
 
-def _contains_choice(items: tuple[SourceItem, ...], expected: SourceChoice) -> bool:
+def _contains_choice(items: tuple[SourceItem, ...], choice: CanonicalTokenChoice) -> bool:
+    expected = choice.source_choice
+    index = choice.source_index
+    if index is not None:
+        return 0 <= index < len(items) and items[index] is expected
     pending = list(reversed(items))
     while pending:
         item = pending.pop()
@@ -502,25 +509,6 @@ def _same_source_items(
 ) -> bool:
     return len(left) == len(right) and all(
         first is second for first, second in zip(left, right, strict=True))
-
-
-def _source_fragment_paths(
-    root: tuple[SourceItem, ...], fragment: tuple[SourceItem, ...],
-) -> tuple[tuple[SourceArmPathEntry, ...], ...]:
-    """Find source-provenance paths for an exact contiguous DAG fragment."""
-    paths: list[tuple[SourceArmPathEntry, ...]] = []
-    pending: list[tuple[tuple[SourceItem, ...], tuple[SourceArmPathEntry, ...]]] = [
-        (root, ())]
-    while pending:
-        items, path = pending.pop()
-        if _is_identity_subsequence(items, fragment):
-            paths.append(path)
-        for item in reversed(items):
-            if type(item) is SourceChoice:
-                for alternative in reversed(item.alternatives):
-                    pending.append((alternative.items, path + (
-                        SourceArmPathEntry(alternative.arm_id, alternative.guard),)))
-    return tuple(paths)
 
 
 def _has_source_fragment_at_path(
@@ -542,7 +530,12 @@ def _has_source_fragment_at_path(
         expected = target_path[depth]
         exp_arm = expected.arm_id
         exp_guard = expected.guard
-        for item in reversed(items):
+        # Adapter paths carry the exact occurrence. Independently constructed
+        # paths can omit positions and require searching matching siblings.
+        index = expected.choice_index
+        if index is not None and not 0 <= index < len(items):
+            continue
+        for item in reversed(items) if index is None else (items[index],):
             if type(item) is SourceChoice:
                 for alternative in reversed(item.alternatives):
                     if alternative.arm_id == exp_arm and alternative.guard == exp_guard:

@@ -71,6 +71,7 @@ from .tdd_types import (
 )
 from .unit import (
     UnitHandle,
+    UnitResult,
     _activity_meta,
     run_unit,
     worktree_hash,
@@ -303,7 +304,11 @@ def u_tdd_agent_fix(inp: TddFixInput) -> TddFixResult:
                         reason=str(exc),
                     ))
                     events.emit_unit_finish(sink, unit_key, status='failed', result=out)
-                    return out
+                    return UnitResult(
+                        unit_key=unit_key,
+                        status=UnitStatus.FAILED.value,
+                        data=out,
+                    )
 
         if rc != 0:
             _reopen_entry(s, entry.id, tpath)
@@ -313,7 +318,11 @@ def u_tdd_agent_fix(inp: TddFixInput) -> TddFixResult:
                 reason=f'rc={rc}',
             ))
             events.emit_unit_finish(sink, unit_key, status='failed', result=out)
-            return out
+            return UnitResult(
+                unit_key=unit_key,
+                status=UnitStatus.FAILED.value,
+                data=out,
+            )
 
         # check_new_tests (must stay inside u_tdd_agent_fix so tests_before stays LOCAL)
         if (root / '.git').exists():
@@ -521,7 +530,12 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
                         reason=str(exc),
                     ))
                     events.emit_unit_finish(sink, unit_key, status='failed', git_commit=commit_sha, result=out)
-                    return out
+                    return UnitResult(
+                        unit_key=unit_key,
+                        status=UnitStatus.FAILED.value,
+                        data=out,
+                        git_commit=commit_sha,
+                    )
 
         if rc != 0:
             _reopen_entry(s, entry.id, tpath)
@@ -532,7 +546,12 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
                 reason=f'repair rc={rc}',
             ))
             events.emit_unit_finish(sink, unit_key, status='failed', git_commit=commit_sha, result=out)
-            return out
+            return UnitResult(
+                unit_key=unit_key,
+                status=UnitStatus.FAILED.value,
+                data=out,
+                git_commit=commit_sha,
+            )
 
         src_wh = worktree_hash(root, 'src') if (root / '.git').exists() else ''
         tests_wh = worktree_hash(root, 'tests') if (root / '.git').exists() else ''

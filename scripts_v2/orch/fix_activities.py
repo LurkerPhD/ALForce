@@ -102,6 +102,7 @@ from .fix_types import (
 from .signals import UnitStatus
 from .unit import (
     UnitHandle,
+    UnitResult,
     _activity_meta,
     append_unit_trailer,
     run_unit,
@@ -466,7 +467,11 @@ def u_et_agent(inp: EtAgentInput) -> EtAgentResult:
                         reason=str(exc),
                     ))
                     events.emit_unit_finish(sink, unit_key, status='failed', result=out)
-                    return out
+                    return UnitResult(
+                        unit_key=unit_key,
+                        status=UnitStatus.FAILED.value,
+                        data=out,
+                    )
 
         if rc != 0:
             log.action(f'agent call failed for {inp.key}: rc={rc}', action=Action.FAIL)
@@ -477,7 +482,11 @@ def u_et_agent(inp: EtAgentInput) -> EtAgentResult:
                 reason=f'rc={rc}',
             ))
             events.emit_unit_finish(sink, unit_key, status='failed', result=out)
-            return out
+            return UnitResult(
+                unit_key=unit_key,
+                status=UnitStatus.FAILED.value,
+                data=out,
+            )
 
         out = asdict(EtAgentResult(
             ok=True,

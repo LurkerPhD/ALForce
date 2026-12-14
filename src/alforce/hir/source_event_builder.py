@@ -1916,7 +1916,7 @@ def _normalize_expanded_source_items(
                 if len(prefix) != len(item.spelling):
                     width = 0
                 # This suffix bound is consumed only after a proven code
-                # comma (column >= 7). Tabs there occupy one column under
+                # list delimiter (column >= 7). Tabs there occupy one column under
                 # both existing compiler modes; the initial field is handled
                 # by _expand_fixed_form_tabs on the complete physical prefix.
                 width += len(prefix)
@@ -1933,7 +1933,7 @@ def _normalize_expanded_source_items(
         return result
 
     def partial_boundary_lines(
-        cursor: _NormalizationCursor, remaining_width: int,
+        cursor: _NormalizationCursor, remaining_width: int, choice: SourceChoice,
     ) -> tuple[MappedFixedLogicalLine | MappedFreeLogicalLine, ...]:
         if not cursor.physical_line or cursor.pending_prefix is not None:
             return ()
@@ -1971,12 +1971,21 @@ def _normalize_expanded_source_items(
         significant = [token for token in tokens
                        if token.kind not in (TokenKind.EOL, TokenKind.EOF)]
         if (not significant or significant[-1].kind is not TokenKind.DELIMITER
-                or significant[-1].value != ","):
+                or significant[-1].value not in (",", "(")):
+            return ()
+        # The first list item needs the same independent choice as later
+        # items. Keep the prefix pending if an arm could complete "(/" or
+        # its leading token is not yet known.
+        if significant[-1].value == "(" and any(
+                not arm.items or not isinstance(arm.items[0], SourceToken)
+                or not arm.items[0].spelling.strip()
+                or arm.items[0].spelling.lstrip().startswith("/")
+                for arm in choice.alternatives):
             return ()
         return lines
 
     def factor_partial_boundary(
-        state: _NormalizationState, remaining_width: int,
+        state: _NormalizationState, remaining_width: int, choice: SourceChoice,
     ) -> tuple[_NormalizationState, tuple[SourceItem, ...]]:
         if isinstance(state, _ForkedNormalizationCursor):
             # Every arm must establish the same safe lexical/physical state.
@@ -1984,18 +1993,18 @@ def _normalize_expanded_source_items(
                 if isinstance(value, _ForkedNormalizationCursor):
                     return bool(value.alternatives) and all(safe(branch.state)
                                                             for branch in value.alternatives)
-                return bool(partial_boundary_lines(value, remaining_width))
+                return bool(partial_boundary_lines(value, remaining_width, choice))
             if not safe(state):
                 return state, ()
             branches: list[_NormalizationBranch] = []
             outputs: list[tuple[SourceItem, ...]] = []
             for branch in state.alternatives:
-                child, emitted = factor_partial_boundary(branch.state, remaining_width)
+                child, emitted = factor_partial_boundary(branch.state, remaining_width, choice)
                 branches.append(_NormalizationBranch(branch.arm_id, branch.guard, child))
                 outputs.append(emitted)
             return collapse(state.continuation_key, tuple(branches)), factor_branch_outputs(
                 tuple(branches), tuple(outputs), state.continuation_key)
-        lines = partial_boundary_lines(state, remaining_width)
+        lines = partial_boundary_lines(state, remaining_width, choice)
         if not lines:
             return state, ()
         last = lines[-1]
@@ -2387,7 +2396,7 @@ def _normalize_expanded_source_items(
                 state, pre_flushed = _pre_flush_state(state)
                 output.extend(pre_flushed)
             remaining_width = widths[position]
-            state, partial_output = factor_partial_boundary(state, remaining_width)
+            state, partial_output = factor_partial_boundary(state, remaining_width, item)
             output.extend(partial_output)
             if not fixed_form or _first_fixed_line_continues_at(
                 sequence, position, fc, following_continues,

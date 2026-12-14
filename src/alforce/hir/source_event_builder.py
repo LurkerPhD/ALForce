@@ -1954,7 +1954,8 @@ def _normalize_expanded_source_items(
             physical = (SourceToken("      ", anchor.origin, anchor.macro_epoch), *physical)
         lines: tuple[MappedFixedLogicalLine | MappedFreeLogicalLine, ...]
         if isinstance(normalizer, FixedFormNormalizerState):
-            lines = normalizer.feed(physical)._flush_pending()
+            # Feeding the partial line may complete a batch of earlier statements.
+            lines = normalizer.feed(physical).finish().lines
         else:
             # This is not a physical EOL. A synthetic continuation suffix
             # uses the existing feeder without misreading a leading '&' as

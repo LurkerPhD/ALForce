@@ -8,6 +8,7 @@ hash keys and can be walked without Python recursion.
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass, fields as dataclass_fields
 from enum import Enum
 from typing import Any, Callable, TypeAlias, cast
@@ -5728,15 +5729,11 @@ class ProductionMachine:
                 owner = group[0].cursor.current.input
                 if not isinstance(owner, CanonicalSourceInput):
                     continue
-                choices = _join_candidate_choices(cursors[key].current.input, owner)
                 if len(indices) < 2:
                     lr = group[0].last_return
                     if lr is None or not (
                             isinstance(lr.value, StatementProductionResult)
                             and lr.value.kind is StatementResultKind.STATEMENT_SEGMENT):
-                        continue
-                    choices = tuple(c for c in choices if len(c.alternatives) == 1)
-                    if not choices:
                         continue
                 cur_inp = cursors[key].current.input
                 in_flight_arm_ids = (
@@ -5744,7 +5741,10 @@ class ProductionMachine:
                     if isinstance(cur_inp, CanonicalSourceInput)
                     else set()
                 )
-                for source_choice in choices:
+                for source_choice in _join_candidate_choices(
+                        group[0].cursor, cursors[key], owner):
+                    if len(indices) == 1 and len(source_choice.alternatives) != 1:
+                        continue
                     arm_ids = {arm.arm_id for arm in source_choice.alternatives}
                     if arm_ids & in_flight_arm_ids:
                         continue
@@ -6312,18 +6312,30 @@ def _canonical_token_source_choices(source_input: object) -> tuple[SourceChoice,
 
 
 def _join_candidate_choices(
-    parent_input: object, owner: CanonicalSourceInput,
-) -> tuple[SourceChoice, ...]:
-    """Source choices a typed return join may close, exact input first."""
-    found: list[SourceChoice] = []
+    branch: BranchCursor, normalized: BranchCursor, owner: CanonicalSourceInput,
+) -> Iterator[SourceChoice]:
+    """Try choices closed by this return before searching shared suffixes."""
     seen: set[int] = set()
-    for candidate in (*_canonical_token_source_choices(parent_input),
+    # BranchCursor.select saves the position just past the selected choice.
+    # Normalization can pop several nested arms, innermost first.
+    edge = branch.returns
+    while edge is not None and edge is not normalized.returns:
+        parent = edge.cursor
+        if isinstance(parent.input, CanonicalSourceInput) and parent.position:
+            entry = parent.input.items[parent.position - 1]
+            if isinstance(entry, CanonicalTokenChoice):
+                seen.add(id(entry.source_choice))
+                yield entry.source_choice
+        edge = edge.parent
+
+    # A production can consume a common suffix before returning, after the
+    # selecting edge has already been popped. Preserve input precedence then.
+    for candidate in (*_canonical_token_source_choices(normalized.current.input),
                       *_canonical_token_source_choices(owner),
                       *_source_choices(owner.owner.items)):
         if id(candidate) not in seen:
             seen.add(id(candidate))
-            found.append(candidate)
-    return tuple(found)
+            yield candidate
 
 
 def _source_choices(items: tuple[object, ...]) -> tuple[SourceChoice, ...]:

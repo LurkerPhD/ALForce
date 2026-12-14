@@ -463,3 +463,97 @@ class TestLogRotation:
         rotated = sorted(tmp_path.glob('agent.*.log'))
         assert len(rotated) == 1
         assert rotated[0].read_text(encoding='utf-8') == 'previous agent run\n'
+
+
+class TestWatchTreeScrollingAndBilingual:
+    def test_collect_snapshot_paginates_full_history(self, tmp_path: Path):
+        db_path = tmp_path / 'state.db'
+        with store.Store(db_path) as s:
+            for i in range(1, 16):
+                uk = f'u_step_{i:02d}'
+                s.units.start(
+                    uk,
+                    workflow_id='EDD主流程-demo-续跑-1214_154500',
+                    kind='tdd_fix',
+                    attempt=1,
+                    started=f'2026-12-14 15:00:{i:02d}',
+                )
+                s.units.finish(uk, status='completed', finished=f'2026-12-14 15:01:{i:02d}')
+                s.events.emit(
+                    'agent.tool_call',
+                    {'backend': 'codex', 'tool_name': f'Tool_{i:02d}', 'tool_input': {'path': f'f{i}'}},
+                    unit_key=uk,
+                    ts=f'2026-12-14 15:00:{i:02d}',
+                )
+
+        page0 = watch.collect_snapshot(db_path, recent_units=5, recent_tools=5, unit_offset=0, tool_offset=0)
+        assert page0['units_total'] == 15
+        assert page0['tool_calls_total'] == 15
+        assert len(page0['recent_units']) == 5
+        assert len(page0['recent_tool_calls']) == 5
+
+        page2 = watch.collect_snapshot(db_path, recent_units=5, recent_tools=5, unit_offset=10, tool_offset=10)
+        assert len(page2['recent_units']) == 5
+        assert page2['recent_units'][0]['unit_key'] == 'u_step_05'
+        assert page2['recent_tool_calls'][0]['tool_name'] == 'Tool_01'
+
+    def test_workflow_tree_hierarchy_and_live_language_toggle(self, tmp_path: Path):
+        db_path = tmp_path / 'state.db'
+        with store.Store(db_path) as s:
+            s.units.start(
+                'edd:convert:demo',
+                workflow_id='EDD主流程-demo-续跑-1214_154500',
+                kind='convert',
+                started='2026-12-14 15:45:01',
+            )
+            s.units.finish('edd:convert:demo', status='completed', finished='2026-12-14 15:45:10')
+            s.units.start(
+                'fix:et_agent:demo:a.f90:1:1',
+                workflow_id='EDD↳提取-demo-转换失败-a-第1轮-154500',
+                kind='et_agent',
+                started='2026-12-14 15:45:11',
+            )
+            s.units.start(
+                'tdd:fix:gap_a:1',
+                workflow_id='EDD↳提取↳TDD-demo-gap_a-第1轮-154500',
+                kind='tdd_fix',
+                started='2026-12-14 15:45:12',
+            )
+
+        snap = watch.collect_snapshot(db_path, recent_units=20)
+        st = watch.WatchState(lang='zh', unit_limit=20, tool_limit=10)
+
+        buf_zh = io.StringIO()
+        Console(file=buf_zh, width=140, force_terminal=False).print(watch.build_dashboard(snap, state=st))
+        out_zh = buf_zh.getvalue()
+        assert '工作流执行树' in out_zh
+        assert 'EDD主流程-demo-续跑-1214_154500' in out_zh
+        assert 'EDD↳提取-demo-转换失败-a-第1轮-154500' in out_zh
+        assert 'EDD↳提取↳TDD-demo-gap_a-第1轮-154500' in out_zh
+
+        # Toggle language live with 'l'
+        assert watch.apply_watch_key(st, 'l', units_total=3, tools_total=0) is False
+        assert st.lang == 'en'
+        buf_en = io.StringIO()
+        Console(file=buf_en, width=140, force_terminal=False).print(watch.build_dashboard(snap, state=st))
+        out_en = buf_en.getvalue()
+        assert 'Workflow Tree' in out_en
+        assert 'EDD-demo-resume-1214_154500' in out_en
+        assert 'EDD-Fix-demo-convert-a-第1轮-154500' in out_en
+        assert 'EDD-Fix-TDD-demo-gap_a-第1轮-154500' in out_en
+
+    def test_apply_watch_key_scrolling_and_quit(self):
+        st = watch.WatchState(lang='zh', focus='units', unit_limit=5, tool_limit=5)
+        assert watch.apply_watch_key(st, 'j', units_total=20, tools_total=12) is False
+        assert st.unit_offset == 1
+        watch.apply_watch_key(st, 'd', units_total=20, tools_total=12)
+        assert st.unit_offset == 3
+        watch.apply_watch_key(st, 'G', units_total=20, tools_total=12)
+        assert st.unit_offset == 15
+        watch.apply_watch_key(st, 'g', units_total=20, tools_total=12)
+        assert st.unit_offset == 0
+        watch.apply_watch_key(st, '\t', units_total=20, tools_total=12)
+        assert st.focus == 'tools'
+        watch.apply_watch_key(st, '\x1b[B', units_total=20, tools_total=12)
+        assert st.tool_offset == 1
+        assert watch.apply_watch_key(st, 'q', units_total=20, tools_total=12) is True

@@ -11,8 +11,10 @@ import json
 import sqlite3
 import sys
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+import select
 from typing import Any, TextIO
 
 from rich.console import Console, Group
@@ -20,6 +22,7 @@ from rich.live import Live
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
+from rich.tree import Tree
 
 from alcorpora.verify import log
 from . import store
@@ -100,6 +103,8 @@ def collect_snapshot(
     corpus: str | None = None,
     recent_tools: int = 10,
     recent_units: int = 10,
+    unit_offset: int = 0,
+    tool_offset: int = 0,
 ) -> dict[str, Any]:
     """Collect a read-only observability snapshot from ``state.db``."""
     resolved = (
@@ -115,9 +120,11 @@ def collect_snapshot(
         'collected_at': collected_at,
         'active_units': [],
         'recent_units': [],
+        'units_total': 0,
         'stop_requested': None,
         'latest_heartbeat': None,
         'recent_tool_calls': [],
+        'tool_calls_total': 0,
         'build_progress': None,
         'test_progress': {'total': 0, 'counts': {}, 'latest': None},
         'bench_progress': {'total': 0, 'counts': {}, 'latest': None},
@@ -147,13 +154,16 @@ def collect_snapshot(
             active_units.append(d)
         snap['active_units'] = active_units
 
+        u_cnt = _safe_rows(conn, 'SELECT COUNT(*) AS n FROM units')
+        snap['units_total'] = int(u_cnt[0]['n']) if u_cnt else 0
+
         recent_unit_rows = _safe_rows(
             conn,
             'SELECT unit_key, workflow_id, run_id, kind, status, attempt, '
             'git_commit, started, finished '
             'FROM units ORDER BY COALESCE(NULLIF(finished, ""), started) DESC, '
-            'rowid DESC LIMIT ?',
-            (int(recent_units),),
+            'rowid DESC LIMIT ? OFFSET ?',
+            (int(recent_units), max(0, int(unit_offset))),
         )
         snap['recent_units'] = [dict(r) for r in recent_unit_rows]
 
@@ -208,12 +218,18 @@ def collect_snapshot(
                 'output_bytes': hdata.get('output_bytes', 0),
             }
 
-        # 4. Last N agent tool calls (chronological order)
+        # 4. Paginated agent tool calls (chronological order within page)
+        tc_cnt = _safe_rows(
+            conn,
+            'SELECT COUNT(*) AS n FROM events WHERE kind = "agent.tool_call"',
+        )
+        snap['tool_calls_total'] = int(tc_cnt[0]['n']) if tc_cnt else 0
+
         tc_rows = _safe_rows(
             conn,
             'SELECT id, ts, run_id, workflow_id, unit_key, data_json '
-            'FROM events WHERE kind = "agent.tool_call" ORDER BY id DESC LIMIT ?',
-            (int(recent_tools),),
+            'FROM events WHERE kind = "agent.tool_call" ORDER BY id DESC LIMIT ? OFFSET ?',
+            (int(recent_tools), max(0, int(tool_offset))),
         )
         tool_calls: list[dict[str, Any]] = []
         for tr in reversed(tc_rows):
@@ -495,8 +511,202 @@ def render_status_text(snapshot: dict[str, Any]) -> str:
     return '\n'.join(lines) + '\n'
 
 
-def build_dashboard(snapshot: dict[str, Any]) -> Group:
+@dataclass
+class WatchState:
+    """Interactive state for the Rich Live watch dashboard."""
+
+    lang: str = 'zh'
+    focus: str = 'units'  # 'units' | 'tools'
+    unit_offset: int = 0
+    unit_limit: int = 12
+    tool_offset: int = 0
+    tool_limit: int = 12
+
+
+def _clamp_offset(offset: int, total: int, limit: int) -> int:
+    if total <= limit:
+        return 0
+    return max(0, min(offset, total - limit))
+
+
+def apply_watch_key(
+    state: WatchState,
+    key: str,
+    *,
+    units_total: int,
+    tools_total: int,
+) -> bool:
+    """Apply one keystroke to *state*. Returns True if the user requested quit."""
+    if key in ('q', 'Q'):
+        return True
+    if key in ('l', 'L'):
+        state.lang = 'en' if state.lang == 'zh' else 'zh'
+        return False
+    if key == '\t':
+        state.focus = 'tools' if state.focus == 'units' else 'units'
+        return False
+
+    total = units_total if state.focus == 'units' else tools_total
+    limit = state.unit_limit if state.focus == 'units' else state.tool_limit
+    offset = state.unit_offset if state.focus == 'units' else state.tool_offset
+
+    if key in ('j', '\x1b[B'):
+        offset += 1
+    elif key in ('k', '\x1b[A'):
+        offset -= 1
+    elif key in ('d', ' ', '\x1b[6~'):
+        offset += max(1, limit // 2)
+    elif key in ('u', 'b', '\x1b[5~'):
+        offset -= max(1, limit // 2)
+    elif key in ('g', '\x1b[H'):
+        offset = 0
+    elif key in ('G', '\x1b[F'):
+        offset = max(0, total - limit)
+
+    clamped = _clamp_offset(offset, total, limit)
+    if state.focus == 'units':
+        state.unit_offset = clamped
+    else:
+        state.tool_offset = clamped
+    return False
+
+
+_WF_TOKENS_ZH_TO_EN = (
+    ('EDD↳提取↳TDD-', 'EDD-Fix-TDD-'),
+    ('EDD↳提取-', 'EDD-Fix-'),
+    ('EDD验证并修复-', 'EDD-verify-fix-'),
+    ('EDD验证-', 'EDD-verify-'),
+    ('EDD主流程-', 'EDD-'),
+    ('EDD推进-', 'EDD-advance-'),
+    ('EDD二分修复-', 'EDD-bisect-fix-'),
+    ('EDD二分-', 'EDD-bisect-'),
+    ('TDD主流程-清空待修队列-', 'TDD-drain-queue-'),
+    ('TDD单测-', 'TDD-fix-'),
+    ('-续跑-', '-resume-'),
+    ('-重跑-', '-reset-'),
+    ('-重试-', '-retry-'),
+    ('-全C++-', '-allcpp-'),
+    ('-转换失败-', '-convert-'),
+    ('-编译失败-', '-build-'),
+    ('-基线失败-', '-baseline-'),
+    ('-运行失败-', '-runtime-'),
+    ('-二分定位-', '-bisect-'),
+)
+
+_WF_TOKENS_EN_TO_ZH = tuple((en, zh) for zh, en in _WF_TOKENS_ZH_TO_EN)
+
+
+def _translate_wf_label(wf_id: str, lang: str) -> str:
+    if not wf_id:
+        return '-'
+    out = wf_id
+    pairs = _WF_TOKENS_ZH_TO_EN if lang == 'en' else _WF_TOKENS_EN_TO_ZH
+    for src, dst in pairs:
+        out = out.replace(src, dst)
+    return out
+
+
+def _wf_layer_and_anchor(wf_id: str) -> tuple[int, str]:
+    """Classify workflow ID into (level 1/2/3/0, trailing anchor)."""
+    if not wf_id:
+        return 0, ''
+    anchor = wf_id.rsplit('-', 1)[-1]
+    if '_' in anchor:
+        anchor = anchor.rsplit('_', 1)[-1]
+    if wf_id.startswith(('EDD↳提取↳TDD-', 'EDD-Fix-TDD-')) or '-tdd-' in wf_id:
+        return 3, anchor
+    if wf_id.startswith(('EDD↳提取-', 'EDD-Fix-')) or '-fix-' in wf_id:
+        return 2, anchor
+    if wf_id.startswith(('EDD主流程-', 'EDD验证', 'EDD推进-', 'EDD二分', 'EDD-', 'alforce-EddWorkflow', 'alforce-BisectWorkflow')):
+        return 1, anchor
+    return 0, anchor
+
+
+def _format_unit_leaf(u: dict[str, Any], *, is_active: bool) -> str:
+    st = u.get('status') or ('running' if is_active else '-')
+    if is_active:
+        st_s = '[bold green]running[/bold green]'
+        dur = _fmt_duration(u.get('elapsed_s'))
+    else:
+        st_s = '[green]completed[/green]' if st == 'completed' else f'[yellow]{st}[/yellow]'
+        dur = u.get('finished') or u.get('started') or '-'
+    commit = f" [dim]{u['git_commit'][:8]}[/dim]" if u.get('git_commit') else ''
+    kind = u.get('kind') or 'unit'
+    return f"[bold]{u['unit_key']}[/bold] [{kind}] {st_s} [dim]{dur}[/dim]{commit}"
+
+
+def _build_workflow_tree(
+    units: list[dict[str, Any]],
+    *,
+    active_keys: set[str],
+    lang: str,
+) -> Tree:
+    """Render units grouped into an explicit EDD -> Fix -> TDD -> Unit tree."""
+    root_label = '工作流执行树 (Workflow Tree)' if lang == 'zh' else 'Workflow Tree'
+    tree = Tree(f'[bold cyan]{root_label}[/bold cyan]')
+    if not units:
+        tree.add('[dim](no units recorded)[/dim]')
+        return tree
+
+    # Collect unique workflow IDs in display order
+    wf_units: dict[str, list[dict[str, Any]]] = {}
+    for u in units:
+        wid = str(u.get('workflow_id') or '-')
+        wf_units.setdefault(wid, []).append(u)
+
+    # Index level-1 and level-2 nodes by anchor so child workflows attach underneath
+    l1_by_anchor: dict[str, str] = {}
+    l2_by_anchor: dict[str, str] = {}
+    for wid in wf_units:
+        lvl, anchor = _wf_layer_and_anchor(wid)
+        if lvl == 1 and anchor not in l1_by_anchor:
+            l1_by_anchor[anchor] = wid
+        elif lvl == 2 and anchor not in l2_by_anchor:
+            l2_by_anchor[anchor] = wid
+
+    nodes: dict[str, Tree] = {}
+
+    def _ensure_wf_node(wid: str) -> Tree:
+        if wid in nodes:
+            return nodes[wid]
+        lvl, anchor = _wf_layer_and_anchor(wid)
+        label = f'[cyan]{_translate_wf_label(wid, lang)}[/cyan]'
+        if lvl == 3:
+            parent_wid = l2_by_anchor.get(anchor) or l1_by_anchor.get(anchor)
+            parent = _ensure_wf_node(parent_wid) if parent_wid and parent_wid != wid else tree
+            nodes[wid] = parent.add(label)
+        elif lvl == 2:
+            parent_wid = l1_by_anchor.get(anchor)
+            parent = _ensure_wf_node(parent_wid) if parent_wid and parent_wid != wid else tree
+            nodes[wid] = parent.add(label)
+        else:
+            nodes[wid] = tree.add(label)
+        return nodes[wid]
+
+    for wid, items in wf_units.items():
+        branch = _ensure_wf_node(wid)
+        for u in items:
+            branch.add(_format_unit_leaf(u, is_active=(u['unit_key'] in active_keys)))
+
+    return tree
+
+
+def _page_range_label(offset: int, shown: int, total: int, lang: str) -> str:
+    if total == 0 or shown == 0:
+        return '0/0' if lang == 'en' else '0/0 条'
+    start = offset + 1
+    end = offset + shown
+    return f'{start}-{end}/{total}'
+
+
+def build_dashboard(
+    snapshot: dict[str, Any],
+    *,
+    state: WatchState | None = None,
+) -> Group:
     """Build a Rich renderable dashboard from *snapshot*."""
+    st = state or WatchState()
+    lang = st.lang
     renderables: list[Any] = []
 
     # Header + stop-requested banner
@@ -525,38 +735,33 @@ def build_dashboard(snapshot: dict[str, Any]) -> Group:
         )
     renderables.append(Panel(header, border_style='red' if stop else 'cyan'))
 
-    # Active workflow / unit stack
-    units_table = Table(title='Units', expand=True)
-    units_table.add_column('Workflow', style='cyan', no_wrap=True)
-    units_table.add_column('Unit', style='bold')
-    units_table.add_column('Kind', no_wrap=True)
-    units_table.add_column('Status', no_wrap=True)
-    units_table.add_column('Elapsed / Finished', justify='right', no_wrap=True)
-
+    # Hierarchical workflow tree + paginated unit history
     active = snapshot.get('active_units') or []
-    if active:
-        for u in active:
-            units_table.add_row(
-                u.get('workflow_id') or '-',
-                u['unit_key'],
-                u.get('kind') or '-',
-                '[bold green]running[/bold green]',
-                _fmt_duration(u.get('elapsed_s')),
-            )
+    recent = snapshot.get('recent_units') or []
+    active_keys = {u['unit_key'] for u in active}
+    if st.unit_offset == 0:
+        seen_keys: set[str] = set()
+        merged_units: list[dict[str, Any]] = []
+        for u in active + recent:
+            k = (u['unit_key'], u.get('attempt', 1))
+            if k not in seen_keys:
+                seen_keys.add(k)
+                merged_units.append(u)
     else:
-        recent = snapshot.get('recent_units') or []
-        if recent:
-            for u in recent[:5]:
-                units_table.add_row(
-                    u.get('workflow_id') or '-',
-                    u['unit_key'],
-                    u.get('kind') or '-',
-                    u.get('status') or '-',
-                    u.get('finished') or u.get('started') or '-',
-                )
-        else:
-            units_table.add_row('-', '(no units recorded)', '-', '-', '-')
-    renderables.append(units_table)
+        merged_units = recent
+
+    units_total = int(snapshot.get('units_total', len(merged_units)))
+    u_rng = _page_range_label(st.unit_offset, len(recent), units_total, lang)
+    tree_title = (
+        f'工作流与执行历史 [{u_rng}]' if lang == 'zh'
+        else f'Workflow Tree & Units [{u_rng}]'
+    )
+    wf_tree = _build_workflow_tree(merged_units, active_keys=active_keys, lang=lang)
+    renderables.append(Panel(
+        wf_tree,
+        title=tree_title,
+        border_style='yellow' if st.focus == 'units' else 'cyan',
+    ))
 
     # Heartbeat + Build / Test / Bench progress
     prog_lines = Text()
@@ -601,15 +806,26 @@ def build_dashboard(snapshot: dict[str, Any]) -> Group:
             f"  latest={lat.get('case_id', '-')} [{lat.get('status', '-')}]\n"
         )
 
-    renderables.append(Panel(prog_lines, title='Live Progress', border_style='blue'))
+    prog_title = '实时进度 (Live Progress)' if lang == 'zh' else 'Live Progress'
+    renderables.append(Panel(prog_lines, title=prog_title, border_style='blue'))
 
-    # Recent agent tool calls
-    tools_table = Table(title='Recent Agent Tool Calls', expand=True)
+    # Paginated agent tool calls
+    tool_calls = snapshot.get('recent_tool_calls') or []
+    tools_total = int(snapshot.get('tool_calls_total', len(tool_calls)))
+    t_rng = _page_range_label(st.tool_offset, len(tool_calls), tools_total, lang)
+    tools_title = (
+        f'Agent 工具调用历史 [{t_rng}]' if lang == 'zh'
+        else f'Agent Tool Calls [{t_rng}]'
+    )
+    tools_table = Table(
+        title=tools_title,
+        expand=True,
+        border_style='yellow' if st.focus == 'tools' else None,
+    )
     tools_table.add_column('Time', style='dim', no_wrap=True)
     tools_table.add_column('Unit', style='cyan', no_wrap=True)
     tools_table.add_column('Tool', style='bold yellow', no_wrap=True)
     tools_table.add_column('Detail')
-    tool_calls = snapshot.get('recent_tool_calls') or []
     if tool_calls:
         for tc in tool_calls:
             tools_table.add_row(
@@ -623,7 +839,8 @@ def build_dashboard(snapshot: dict[str, Any]) -> Group:
     renderables.append(tools_table)
 
     # Corpus stem summary + Todo counts
-    corpus_table = Table(title='Corpus & Todo Summary', expand=True)
+    corpus_title = '语料与 Todo 汇总' if lang == 'zh' else 'Corpus & Todo Summary'
+    corpus_table = Table(title=corpus_title, expand=True)
     corpus_table.add_column('Scope', style='bold')
     corpus_table.add_column('Total', justify='right', no_wrap=True)
     corpus_table.add_column('Breakdown')
@@ -638,6 +855,19 @@ def build_dashboard(snapshot: dict[str, Any]) -> Group:
         f"open={todo.get('open', 0)}, done={todo.get('done', 0)}, skip={todo.get('skip', 0)}",
     )
     renderables.append(corpus_table)
+
+    # Interactive keybinding footer
+    if lang == 'zh':
+        help_txt = (
+            f"[dim]焦点:{'工作流树' if st.focus == 'units' else '工具历史'} | "
+            f"j/k/↑↓:滚动  u/d/PgUp/PgDn:翻页  g/G:首尾  Tab:切焦点  l:中/英({lang})  q:退出[/dim]"
+        )
+    else:
+        help_txt = (
+            f"[dim]Focus:{st.focus} | "
+            f"j/k/Arrows:Scroll  u/d/PgUp/PgDn:Page  g/G:Top/End  Tab:Switch  l:Lang({lang})  q:Quit[/dim]"
+        )
+    renderables.append(Text.from_markup(help_txt))
 
     return Group(*renderables)
 
@@ -660,6 +890,27 @@ def run_status(
     return 0
 
 
+def _read_key_nonblocking(fd: int, timeout_s: float) -> str | None:
+    """Read one key or ANSI escape sequence from *fd* within *timeout_s*."""
+    import os
+    ready, _, _ = select.select([fd], [], [], timeout_s)
+    if not ready:
+        return None
+    ch = os.read(fd, 1).decode('utf-8', errors='ignore')
+    if ch != '\x1b':
+        return ch
+    seq = ch
+    for _ in range(4):
+        r2, _, _ = select.select([fd], [], [], 0.01)
+        if not r2:
+            break
+        nxt = os.read(fd, 1).decode('utf-8', errors='ignore')
+        seq += nxt
+        if nxt.isalpha() or nxt == '~':
+            break
+    return seq
+
+
 def run_watch(
     db_path: Path | str | None = None,
     *,
@@ -667,26 +918,74 @@ def run_watch(
     interval: float = 1.0,
     once: bool = False,
     console: Console | None = None,
+    lang: str = 'zh',
+    unit_limit: int = 12,
+    tool_limit: int = 12,
 ) -> int:
     """Run the Rich Live watch dashboard (or render one frame with ``once=True``)."""
     refresh_s = max(0.1, float(interval))
     cons = Console() if console is None else console
+    state = WatchState(
+        lang='en' if lang == 'en' else 'zh',
+        unit_limit=max(1, int(unit_limit)),
+        tool_limit=max(1, int(tool_limit)),
+    )
+
+    def _fetch() -> dict[str, Any]:
+        return collect_snapshot(
+            db_path,
+            corpus=corpus,
+            recent_units=state.unit_limit,
+            recent_tools=state.tool_limit,
+            unit_offset=state.unit_offset,
+            tool_offset=state.tool_offset,
+        )
+
     if once:
-        snap = collect_snapshot(db_path, corpus=corpus)
-        cons.print(build_dashboard(snap))
+        snap = _fetch()
+        cons.print(build_dashboard(snap, state=state))
         return 0
 
+    use_tty = False
+    fd = -1
+    old_termios = None
     try:
-        snap = collect_snapshot(db_path, corpus=corpus)
+        if sys.stdin is not None and sys.stdin.isatty():
+            import termios
+            import tty
+            fd = sys.stdin.fileno()
+            old_termios = termios.tcgetattr(fd)
+            tty.setcbreak(fd)
+            use_tty = True
+    except Exception:
+        use_tty = False
+
+    try:
+        snap = _fetch()
         with Live(
-            build_dashboard(snap),
+            build_dashboard(snap, state=state),
             console=cons,
             refresh_per_second=max(1.0, min(10.0, 1.0 / refresh_s)),
         ) as live:
             while True:
-                time.sleep(refresh_s)
-                snap = collect_snapshot(db_path, corpus=corpus)
-                live.update(build_dashboard(snap))
+                if use_tty:
+                    key = _read_key_nonblocking(fd, refresh_s)
+                    if key is not None:
+                        if apply_watch_key(
+                            state,
+                            key,
+                            units_total=int(snap.get('units_total', 0)),
+                            tools_total=int(snap.get('tool_calls_total', 0)),
+                        ):
+                            break
+                else:
+                    time.sleep(refresh_s)
+                snap = _fetch()
+                live.update(build_dashboard(snap, state=state))
     except KeyboardInterrupt:
         log.raw('')
+    finally:
+        if use_tty and old_termios is not None:
+            import termios
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_termios)
     return 0

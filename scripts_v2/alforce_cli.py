@@ -132,6 +132,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
         corpus=args.corpus,
         interval=float(args.interval),
         once=bool(args.once),
+        lang=str(getattr(args, 'lang', 'zh')),
     )
 
 
@@ -184,6 +185,8 @@ def build_parser() -> argparse.ArgumentParser:
                       help='Refresh interval in seconds (default: 1.0)')
     p_wt.add_argument('--once', action='store_true',
                       help='Render a single frame and exit')
+    p_wt.add_argument('--lang', choices=('zh', 'en'), default='zh',
+                      help='Initial dashboard language (toggle live with l key)')
     p_wt.set_defaults(func=_cmd_watch)
 
     from orch.cli import register_orch_subcommands

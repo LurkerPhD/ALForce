@@ -118,37 +118,37 @@ def top_workflow_id(
     if wf_name == 'EddWorkflow':
         if lng == 'zh':
             if act == 'allcpp':
-                head = '全C++验证并修复' if fix else '全C++验证'
-                return _join_parts([head, corp, stamp])
-            head = '自动修复' if fix else '转译推进'
+                head = 'EDD验证并修复' if fix else 'EDD验证'
+                return _join_parts([head, corp, '全C++', stamp])
+            head = 'EDD主流程' if fix else 'EDD推进'
             act_zh = _ACTION_ZH.get(act, _sanitize(act))
             return _join_parts([head, corp, act_zh, stamp])
         if act == 'allcpp':
-            head = 'verify-and-fix-allcpp' if fix else 'verify-allcpp'
-            return _join_parts([head, corp, stamp])
-        head = 'auto-fix' if fix else 'advance'
+            head = 'EDD-verify-fix' if fix else 'EDD-verify'
+            return _join_parts([head, corp, 'allcpp', stamp])
+        head = 'EDD' if fix else 'EDD-advance'
         return _join_parts([head, corp, _sanitize(act), stamp])
 
     if wf_name == 'BisectWorkflow':
         if lng == 'zh':
-            head = '二分修复' if fix else '二分定位'
+            head = 'EDD二分修复' if fix else 'EDD二分'
         else:
-            head = 'bisect-and-fix' if fix else 'bisect-failures'
+            head = 'EDD-bisect-fix' if fix else 'EDD-bisect'
         return _join_parts([head, corp, stamp])
 
     if wf_name == 'TddWorkflow':
         eid = _sanitize(entry_id)
         if lng == 'zh':
-            return _join_parts(['修复用例', eid, stamp]) if eid else _join_parts(['清空待修队列', stamp])
-        return _join_parts(['fix-test', eid, stamp]) if eid else _join_parts(['drain-todo-queue', stamp])
+            return _join_parts(['TDD单测', eid, stamp]) if eid else _join_parts(['TDD主流程-清空待修队列', stamp])
+        return _join_parts(['TDD-fix', eid, stamp]) if eid else _join_parts(['TDD-drain-queue', stamp])
 
     if wf_name == 'FixWorkflow':
         st = _clean_stem(stem) if stem else ''
         if lng == 'zh':
             ph = _PHASE_ZH.get(phase, _sanitize(phase))
-            return _join_parts(['提取并修复', corp, ph, st, stamp])
+            return _join_parts(['EDD↳提取', corp, ph, st, stamp])
         ph = _PHASE_EN.get(phase, _sanitize(phase))
-        return _join_parts(['extract-and-fix', corp, ph, st, stamp])
+        return _join_parts(['EDD-Fix', corp, ph, st, stamp])
 
     return _join_parts([_sanitize(wf_name), corp, stamp])
 
@@ -173,12 +173,12 @@ def child_fix_workflow_id(
         ph = _PHASE_ZH.get(phase, _sanitize(phase))
         rnd = f'第{fix_round}轮'
         cyc = f'第{continue_count}次' if continue_count > 0 else ''
-        return _join_parts(['提取并修复', corp, ph, st, rnd, cyc, anchor])
+        return _join_parts(['EDD↳提取', corp, ph, st, rnd, cyc, anchor])
 
     ph = _PHASE_EN.get(phase, _sanitize(phase))
     rnd = f'try{fix_round}'
     cyc = f'c{continue_count}' if continue_count > 0 else ''
-    return _join_parts(['extract-and-fix', corp, ph, st, rnd, cyc, anchor])
+    return _join_parts(['EDD-Fix', corp, ph, st, rnd, cyc, anchor])
 
 
 def child_tdd_workflow_id(
@@ -196,5 +196,5 @@ def child_tdd_workflow_id(
     anchor = extract_time_anchor(parent_wf_id)
 
     if lng == 'zh':
-        return _join_parts(['修复转译器', corp, eid, f'第{fix_round}轮', anchor])
-    return _join_parts(['repair-transpiler', corp, eid, f'try{fix_round}', anchor])
+        return _join_parts(['EDD↳提取↳TDD', corp, eid, f'第{fix_round}轮', anchor])
+    return _join_parts(['EDD-Fix-TDD', corp, eid, f'try{fix_round}', anchor])

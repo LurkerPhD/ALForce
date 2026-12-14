@@ -578,6 +578,17 @@ _AMBIGUOUS_SPEC_KEYWORDS = frozenset({
 })
 
 
+def _is_stmt_terminator(tok: Any) -> bool:
+    """True when *tok* terminates a Fortran statement (EOL, EOF, ';', or None)."""
+    return tok is None or (
+        type(tok) is not CanonicalTokenChoice
+        and (
+            tok.kind in (TokenKind.EOL, TokenKind.EOF)
+            or (tok.kind is TokenKind.DELIMITER and tok.value == ";")
+        )
+    )
+
+
 def _consume_trailing_eols_pos(inp: Any, pos: int) -> int:
     while True:
         tok = _peek_raw_at(inp, pos)
@@ -2481,10 +2492,14 @@ class StatementKernel:
                                 nxt = _peek_raw_at(inp0, after_close_p)
                                 if nxt is not None and type(nxt) is not CanonicalTokenChoice:
                                     if nxt.kind is TokenKind.KEYWORD and nxt.value.upper() == "THEN":
-                                        end_p = _consume_trailing_eols_pos(inp0, after_close_p + 1)
-                                        return ContinueProductionEffect(
-                                            frame.evolve(phase=IfConstructPhase.BODY_LOOP, condition=cond_e),
-                                            cursor=cur0.at_position(end_p))
+                                        after_then = _peek_raw_at(inp0, after_close_p + 1)
+                                        if type(after_then) is CanonicalTokenChoice:
+                                            return ReadTokenEffect(consume=True)
+                                        if _is_stmt_terminator(after_then):
+                                            end_p = _consume_trailing_eols_pos(inp0, after_close_p + 1)
+                                            return ContinueProductionEffect(
+                                                frame.evolve(phase=IfConstructPhase.BODY_LOOP, condition=cond_e),
+                                                cursor=cur0.at_position(end_p))
                                     if nxt.kind is TokenKind.INTEGER_LIT:
                                         return ContinueProductionEffect(
                                             frame.evolve(phase=IfConstructPhase.WAIT_ARITH_IF, condition=cond_e),
@@ -2546,7 +2561,12 @@ class StatementKernel:
                     and item.last_token.value == ")"):
                 raise ValueError(f"Expected DELIMITER ')' after IF condition, got {obs}")
             if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == "THEN":
-                return ContinueProductionEffect(frame.evolve(phase=IfConstructPhase.BODY_LOOP))
+                _, after_then_cur = item.cursor.advance()
+                after_then = after_then_cur.peek()
+                if _is_stmt_terminator(after_then):
+                    return ContinueProductionEffect(
+                        frame.evolve(phase=IfConstructPhase.BODY_LOOP),
+                        cursor=_consume_trailing_eols(after_then_cur))
             if obs is not None and obs.kind is TokenKind.INTEGER_LIT:
                 return ContinueProductionEffect(frame.evolve(phase=IfConstructPhase.WAIT_ARITH_IF))
             if obs is None:
@@ -2604,8 +2624,6 @@ class StatementKernel:
                     machine, item, CallSiteID.IF_BODY_STMT,
                     frame.evolve(phase=IfConstructPhase.AFTER_BODY_CHILD),
                 )
-            if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == "THEN":
-                return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind is TokenKind.EOL:
                 cur = item.cursor
                 if cur.returns is None:

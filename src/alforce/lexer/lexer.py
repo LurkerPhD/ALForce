@@ -418,6 +418,15 @@ _FIXED_NONMERGE_WORDS = frozenset({
     "ERROR", "NON_RECURSIVE", "RESULT", "CRITICAL", "SYNC", "CHANGE", "TEAM",
 })
 
+# Type-specifier keywords that may still open a legacy colon-less initialized
+# declaration in fixed form (e.g. ``integer lbmsct = 1`` in RealFem.f /
+# overload.f), so they must not merge with a following identifier at statement
+# start (or after ``DOUBLE`` for ``DOUBLE PRECISION``).
+_FIXED_TYPE_DECL_KEYWORDS = frozenset({
+    "INTEGER", "REAL", "DOUBLE", "PRECISION", "COMPLEX", "LOGICAL",
+    "CHARACTER", "BYTE", "DOUBLEPRECISION", "DOUBLECOMPLEX",
+})
+
 
 # Every word that may OPEN a statement, wherever it sits in the source line.
 # The three tables above answer different questions (statement keywords,
@@ -443,6 +452,7 @@ class FortranLexer:
         self.col = 1
         self.tokens: List[Token] = []
         self._continuation = False
+        self._has_fixed_continuation: bool = False
 
     def tokenize(self) -> List[Token]:
         """Tokenize the entire source and return token list."""
@@ -605,10 +615,13 @@ class FortranLexer:
                 stmt_text = ""
 
             if stmt_text:
+                has_cont = self._next_is_fixed_continuation(lines, idx, n)
+                self._has_fixed_continuation = has_cont
                 self._tokenize_line(stmt_text, start_col=7)
+                self._has_fixed_continuation = False
                 # Emit EOL at the end of a logical statement (i.e. the final
                 # physical continuation line).
-                if not self._next_is_fixed_continuation(lines, idx, n):
+                if not has_cont:
                     self.tokens.append(Token(TokenKind.EOL, "\n", self.line, 72, self.source_file))
 
             self.line += 1
@@ -994,6 +1007,14 @@ class FortranLexer:
         raw_word = text[i:j]
         raw_up = raw_word.upper()
         if raw_up in FORTRAN_KEYWORDS:
+            if not self.free_format and j < len(text) and text[j] in (" ", "\t"):
+                merged_end = self._fixed_keyword_lhs_end(text, j, raw_up)
+                if merged_end > j:
+                    word = text[i:merged_end].replace(" ", "").replace("\t", "")
+                    self.tokens.append(Token(
+                        TokenKind.IDENTIFIER, word, line, col,
+                        self.source_file))
+                    return merged_end
             self.tokens.append(Token(
                 TokenKind.KEYWORD, raw_up, line, col,
                 self.source_file))
@@ -1037,6 +1058,133 @@ class FortranLexer:
 
         self.tokens.append(Token(TokenKind.IDENTIFIER, word, line, col, self.source_file))
         return j
+
+    def _fixed_keyword_lhs_end(self, text: str, j: int, raw_up: str) -> int:
+        """Return merged identifier end when a fixed-form keyword opens an assignment LHS.
+
+        In fixed-form Fortran, blanks are insignificant outside character
+        contexts (F2018 6.3.3.1), so ``then nfails = ...`` or ``in dex = ...``
+        is one variable identifier when followed by ``=`` / ``=>`` (optionally
+        after subscript/component selectors).  Returns ``j`` if not an LHS.
+        """
+        if raw_up in _FIXED_TYPE_DECL_KEYWORDS and (
+                _at_statement_start(self.tokens, len(self.tokens))
+                or (self.tokens and self.tokens[-1].kind is TokenKind.KEYWORD
+                    and self.tokens[-1].value == "DOUBLE")):
+            return j
+        n = len(text)
+        name_end = j
+        q = j
+        while q < n:
+            while q < n and text[q] in (" ", "\t"):
+                q += 1
+            if q >= n:
+                break
+            m2 = _IDENT_RE.match(text, q)
+            if m2 is None:
+                break
+            name_end = m2.end()
+            q = name_end
+        if name_end == j:
+            return j
+        eq_end = self._find_lhs_assign_eq_end(text, name_end)
+        if eq_end < 0:
+            return j
+        if raw_up == "DO" and (
+                self._has_fixed_continuation or self._has_top_level_comma(text, eq_end)):
+            return j
+        return name_end
+
+    @staticmethod
+    def _find_lhs_assign_eq_end(text: str, pos: int) -> int:
+        """Return index after ``=`` / ``=>`` if *text[pos:]* is an assignment LHS tail, else -1."""
+        n = len(text)
+        q = pos
+        while q < n:
+            while q < n and text[q] in (" ", "\t"):
+                q += 1
+            if q >= n:
+                return -1
+            ch = text[q]
+            if ch == "(":
+                depth = 1
+                q += 1
+                quote = ""
+                while q < n and depth > 0:
+                    c = text[q]
+                    if quote:
+                        if c == quote:
+                            if q + 1 < n and text[q + 1] == quote:
+                                q += 2
+                                continue
+                            quote = ""
+                    elif c in ("'", '"'):
+                        quote = c
+                    elif c == "(":
+                        depth += 1
+                    elif c == ")":
+                        depth -= 1
+                    q += 1
+                if depth != 0:
+                    return -1
+                continue
+            if ch in ("%", "."):
+                is_dot = ch == "."
+                q += 1
+                has_seg = False
+                while q < n:
+                    while q < n and text[q] in (" ", "\t"):
+                        q += 1
+                    if q >= n:
+                        break
+                    m = _IDENT_RE.match(text, q)
+                    if m is None:
+                        break
+                    has_seg = True
+                    q = m.end()
+                if not has_seg:
+                    return -1
+                if is_dot and q < n and text[q] == ".":
+                    return -1
+                continue
+            if ch == "=":
+                if q + 1 < n and text[q + 1] == "=":
+                    return -1
+                if q + 1 < n and text[q + 1] == ">":
+                    return q + 2
+                return q + 1
+            return -1
+        return -1
+
+    @staticmethod
+    def _has_top_level_comma(text: str, pos: int) -> bool:
+        """True if *text[pos:]* has a comma at paren depth 0 before ``;`` or EOL."""
+        n = len(text)
+        q = pos
+        depth = 0
+        quote = ""
+        while q < n:
+            c = text[q]
+            if quote:
+                if c == quote:
+                    if q + 1 < n and text[q + 1] == quote:
+                        q += 2
+                        continue
+                    quote = ""
+            elif c in ("'", '"'):
+                quote = c
+            elif c == "(":
+                depth += 1
+            elif c == ")":
+                if depth > 0:
+                    depth -= 1
+            elif depth == 0:
+                if c == ",":
+                    return True
+                if c == ";":
+                    return False
+            q += 1
+        return False
 
     def _extend_identifier_merge(self, text: str, i: int, j: int) -> Tuple[int, int]:
         """Extend *j* across internal spaces when the next segment is a

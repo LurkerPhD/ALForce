@@ -218,7 +218,7 @@ def _resolve_and_build_models(
     fc = flags.compiler if finfo.get("flags") else default_fc
     return _build_source_models(
         filepath, resolved_include_dirs, fc=fc,
-        fixed_format=flags.fixed_format,
+        fixed_format=flags.fixed_format, active_operations=tuple(flags.defines),
         candidate_records=finfo.get("external_macro_candidate_sets", []))
 
 
@@ -263,6 +263,7 @@ def _build_source_models(
     fc: str,
     fixed_format: Optional[bool],
     candidate_records: object,
+    active_operations: Tuple[str, ...] = (),
 ) -> Tuple[Any, Any, bool]:
     """Build the live SourceEventBundle, SourceTokenDAG, and is_free flag from raw source."""
     with open(filepath, "r", encoding="utf-8", errors="surrogateescape") as stream:
@@ -327,6 +328,9 @@ def _build_source_models(
         external_macro_candidate_universe_complete=complete,
         fixed_form=is_fixed,
         compiler_predefines=compiler_predefines,
+        # With several commands the per-file flags are only a compatibility
+        # projection. Do not let the last command select a source variant.
+        active_operations=active_operations if len(operation_sets) <= 1 else (),
     )
     dag = token_dag_from_source_bundle(
         bundle, fixed_form=fixed_format, fc=fc, fpp=_detect_fpp(raw_text))

@@ -113,6 +113,32 @@ def _origin(file_id: FileID, expansion: ExpansionID, line: int,
     return OriginID(file_id, SourceSpan(line, start, line, end), expansion)
 
 
+def _command_macros(
+    operations: tuple[str, ...],
+) -> dict[str, tuple[bool, MacroForm, tuple[str, ...], tuple[str, ...]]]:
+    """Resolve ordered -D/-U operations before the first source token."""
+    operation_re = re.compile(
+        r"^-([DU])([A-Za-z_]\w*)(?:\(([^)]*)\))?(?:=(.*))?$", re.DOTALL)
+    final: dict[str, tuple[bool, MacroForm, tuple[str, ...], tuple[str, ...]]] = {}
+    for operation in operations:
+        match = operation_re.fullmatch(operation)
+        if match is None:
+            continue
+        kind, name, parameter_text, replacement_text = match.groups()
+        if kind == "U":
+            final[name] = (False, MacroForm.OBJECT, (), ())
+            continue
+        form = MacroForm.FUNCTION if parameter_text is not None else MacroForm.OBJECT
+        parameters = tuple(
+            part.strip() for part in (parameter_text or "").split(",")
+            if part.strip()) if form is MacroForm.FUNCTION else ()
+        replacement = replacement_text if replacement_text is not None else "1"
+        replacement_tokens = tuple(spelling for spelling, _start, _end
+                                   in _lexemes(replacement))
+        final[name] = (True, form, parameters, replacement_tokens)
+    return final
+
+
 def external_macro_candidates_from_operation_sets(
     source_id: SourceID,
     operation_sets: tuple[tuple[str, ...], ...],
@@ -134,28 +160,10 @@ def external_macro_candidates_from_operation_sets(
         source_path=source_path, source_digest=source_digest,
         candidate_universe_complete=candidate_universe_complete)
     candidates: list[ExternalMacroCandidate] = []
-    operation_re = re.compile(
-        r"^-([DU])([A-Za-z_]\w*)(?:\(([^)]*)\))?(?:=(.*))?$", re.DOTALL)
     for set_index, candidate_set in enumerate(candidate_sets):
         operations = candidate_set.operations
         selector = candidate_set.selector_guard
-        final: dict[str, tuple[bool, MacroForm, tuple[str, ...], tuple[str, ...]]] = {}
-        for operation in operations:
-            match = operation_re.fullmatch(operation)
-            if match is None:
-                continue
-            kind, name, parameter_text, replacement_text = match.groups()
-            if kind == "U":
-                final[name] = (False, MacroForm.OBJECT, (), ())
-                continue
-            form = MacroForm.FUNCTION if parameter_text is not None else MacroForm.OBJECT
-            parameters = tuple(
-                part.strip() for part in (parameter_text or "").split(",")
-                if part.strip()) if form is MacroForm.FUNCTION else ()
-            replacement = replacement_text if replacement_text is not None else "1"
-            replacement_tokens = tuple(spelling for spelling, _start, _end
-                                       in _lexemes(replacement))
-            final[name] = (True, form, parameters, replacement_tokens)
+        final = _command_macros(operations)
         for name in sorted(final):
             defined, form, parameters, replacement_tokens = final[name]
             candidates.append(ExternalMacroCandidate(
@@ -669,6 +677,7 @@ class _RecursiveEventScan:
         arena: GuardArena,
         fixed_form: bool | None = None,
         compiler_predefines: tuple[str, ...] = (),
+        active_operations: tuple[str, ...] = (),
     ) -> None:
         self.include_resolver = include_resolver
         self.source_loader = source_loader
@@ -678,6 +687,7 @@ class _RecursiveEventScan:
         self.arena = arena
         self.fixed_form = fixed_form
         self.compiler_predefines = compiler_predefines
+        self.active_operations = active_operations
         self.epoch: MacroEpochID | None = None
         self.environment_origin: OriginID | None = None
         self.macro_slots: dict[str, tuple[GuardedMacroBinding, ...]] = {}
@@ -727,24 +737,29 @@ class _RecursiveEventScan:
 
         record.expansion_entries.append(SourceExpansionEntry(expansion, self.epoch))
         if root:
-            for idx, predef in enumerate(self.compiler_predefines):
-                if predef in self.macro_slots:
-                    continue
-                predef_origin = _origin(file_id, expansion, 0, idx + 1, idx + 1)
-                record.origins.append(predef_origin)
-                repl_tok = (SourceToken("1", predef_origin, self.epoch),)
+            # Record build flags as ordinary epoch updates. The external
+            # candidate inventory and its uncovered domain remain intact.
+            macros = _command_macros(self.active_operations)
+            for predef in self.compiler_predefines:
+                if predef not in self.macro_slots:
+                    macros.setdefault(predef, (True, MacroForm.OBJECT, (), ("1",)))
+            for idx, (name, (defined, form, params, spellings)) in enumerate(macros.items()):
+                origin = _origin(file_id, expansion, 0, idx + 1, idx + 1)
+                record.origins.append(origin)
+                update: SourceMacroDefineEvent | SourceMacroUndefEvent
+                binding: MacroBindingValue
+                if defined:
+                    parameters = tuple(SourceToken(p, origin, self.epoch) for p in params)
+                    tokens = tuple(SourceToken(t, origin, self.epoch) for t in spellings)
+                    update = SourceMacroDefineEvent(name, form, parameters, tokens)
+                    binding = SourceMacroDefinitionValue(origin, form, parameters, tokens)
+                else:
+                    update = SourceMacroUndefEvent(name)
+                    binding = UndefinedMacroValue(origin)
+                record.events.append(SourceEvent(origin, self.arena.true(), self.epoch, update))
                 record.events.append(SourceEvent(
-                    predef_origin, self.arena.true(), self.epoch,
-                    SourceMacroDefineEvent(predef, MacroForm.OBJECT, (), repl_tok),
-                ))
-                record.events.append(SourceEvent(
-                    predef_origin, self.arena.true(), self.epoch,
-                    SourceTextEvent(()),
-                ))
-                self._advance_macro(
-                    predef_origin, predef, self.arena.true(),
-                    SourceMacroDefinitionValue(
-                        predef_origin, MacroForm.OBJECT, (), repl_tok))
+                    origin, self.arena.true(), self.epoch, SourceTextEvent(())))
+                self._advance_macro(origin, name, self.arena.true(), binding)
 
         # An included file has its own directive-stack boundary. It may be
         # expanded while the including file is inside a conditional, but its
@@ -1273,6 +1288,7 @@ def build_source_event_bundle(
     external_macro_candidate_sets: tuple[ExternalMacroCandidateSet, ...] = (),
     fixed_form: bool | None = None,
     compiler_predefines: tuple[str, ...] = (),
+    active_operations: tuple[str, ...] = (),
 ) -> SourceEventBundle:
     arena = guard_arena or GuardArena()
     root_file_id = _file_id(source_path)
@@ -1283,7 +1299,7 @@ def build_source_event_bundle(
         include_resolver, source_loader, external_macro_candidates,
         external_macro_candidate_universe_complete,
         candidate_sets, arena, fixed_form=fixed_form,
-        compiler_predefines=compiler_predefines)
+        compiler_predefines=compiler_predefines, active_operations=active_operations)
     root_expansion = ExpansionID(None, ("root", *root_file_id.key), 0)
     state.scan(source_text, source_path, root_expansion, root=True)
     if state.frames:
@@ -1981,8 +1997,17 @@ def _normalize_expanded_source_items(
         tokens = FortranLexer(lines[-1].text, free_format=not fixed).tokenize()
         significant = [token for token in tokens
                        if token.kind not in (TokenKind.EOL, TokenKind.EOF)]
-        if (not significant or significant[-1].kind is not TokenKind.DELIMITER
-                or significant[-1].value not in (",", "(")):
+        if not significant:
+            return ()
+        last = significant[-1]
+        if last.kind is TokenKind.OPERATOR and last.value in ("+", "-"):
+            # An exponent sign can become part of a literal when the next
+            # macro expands to digits. Only split a standalone operator.
+            preview_tokens = FortranLexer(
+                lines[-1].text[:-1] + "0\n", free_format=not fixed).tokenize()
+            if preview_tokens[:len(significant)] != significant:
+                return ()
+        elif last.kind is not TokenKind.DELIMITER or last.value not in (",", "("):
             return ()
         # The first list item needs the same independent choice as later
         # items. Keep the prefix pending if an arm could complete "(/" or

@@ -220,6 +220,16 @@ class SemanticSolveState:
             ng = self.builder.invalid_guard_for_node(nid)
             if ng != arena.false():
                 inv_parts.append(ng)
+            ref_id = self.builder.ref_id_for_node(nid)
+            bref = self.resolved_refs.get(ref_id) if ref_id is not None else None
+            if bref is not None:
+                for tc in bref.targets.cases:
+                    t_sc = tc.value.scope
+                    if t_sc not in seen_scopes:
+                        seen_scopes.add(t_sc)
+                        tsg = self.scope_invalid_guard(t_sc)
+                        if tsg != arena.false():
+                            inv_parts.append(tsg)
         if not inv_parts:
             return gv_type, gv_rank, False
 

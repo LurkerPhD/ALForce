@@ -930,13 +930,18 @@ def u_baseline_bench_apply(inp: BaselineBenchApplyInput) -> BaselineBenchApplyRe
     build_out = log_path.read_text(encoding='utf-8', errors='replace') if log_path.exists() else ''
 
     if inp.build_ok and not inp.dry_run:
+        import contextvars as _contextvars
         import threading as _threading
         _hb_stop = _threading.Event()
+        _act_ctx = _contextvars.copy_context()
 
         def _hb_loop() -> None:
             while not _hb_stop.wait(15.0):
                 try:
-                    activity.heartbeat({'stage': 'baseline_bench', 'corpus': corpus})
+                    _act_ctx.run(
+                        activity.heartbeat,
+                        {'stage': 'baseline_bench', 'corpus': corpus},
+                    )
                 except Exception:
                     break
 

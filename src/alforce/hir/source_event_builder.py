@@ -1932,6 +1932,17 @@ def _normalize_expanded_source_items(
         width_cache[key] = result
         return result
 
+    def safe_after_open_paren(item: SourceItem) -> bool:
+        """Every nested arm must prove that '(' cannot start '(/'."""
+        if isinstance(item, SourceChoice):
+            return bool(item.alternatives) and all(
+                arm.items and safe_after_open_paren(arm.items[0])
+                for arm in item.alternatives)
+        if not isinstance(item, SourceToken):
+            return False
+        leading = item.spelling.lstrip()
+        return bool(leading) and not leading.startswith("/")
+
     def partial_boundary_lines(
         cursor: _NormalizationCursor, remaining_width: int, choice: SourceChoice,
     ) -> tuple[MappedFixedLogicalLine | MappedFreeLogicalLine, ...]:
@@ -1976,11 +1987,7 @@ def _normalize_expanded_source_items(
         # The first list item needs the same independent choice as later
         # items. Keep the prefix pending if an arm could complete "(/" or
         # its leading token is not yet known.
-        if significant[-1].value == "(" and any(
-                not arm.items or not isinstance(arm.items[0], SourceToken)
-                or not arm.items[0].spelling.strip()
-                or arm.items[0].spelling.lstrip().startswith("/")
-                for arm in choice.alternatives):
+        if significant[-1].value == "(" and not safe_after_open_paren(choice):
             return ()
         return lines
 

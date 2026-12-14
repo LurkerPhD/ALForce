@@ -930,13 +930,29 @@ def u_baseline_bench_apply(inp: BaselineBenchApplyInput) -> BaselineBenchApplyRe
     build_out = log_path.read_text(encoding='utf-8', errors='replace') if log_path.exists() else ''
 
     if inp.build_ok and not inp.dry_run:
-        bench_out, bench_ok = bench.run_benchmark_suite(
-            None,
-            timeout=int(inp.bench_timeout),
-            cfg=ctx.cfg,
-            origin_dir=ctx.origin_dir,
-            build_dir=ctx.build_curr,
-        )
+        import threading as _threading
+        _hb_stop = _threading.Event()
+
+        def _hb_loop() -> None:
+            while not _hb_stop.wait(15.0):
+                try:
+                    activity.heartbeat({'stage': 'baseline_bench', 'corpus': corpus})
+                except Exception:
+                    break
+
+        _hb_t = _threading.Thread(target=_hb_loop, daemon=True)
+        _hb_t.start()
+        try:
+            bench_out, bench_ok = bench.run_benchmark_suite(
+                None,
+                timeout=int(inp.bench_timeout),
+                cfg=ctx.cfg,
+                origin_dir=ctx.origin_dir,
+                build_dir=ctx.build_curr,
+            )
+        finally:
+            _hb_stop.set()
+            _hb_t.join(timeout=2.0)
         ctx.bl_output = (build_out + '\n' + bench_out) if build_out else bench_out
         ctx.bl_fail_details = bench.extract_fail_details(bench_out, bench_ok)
         log.write_log(log_path, ctx.bl_output)

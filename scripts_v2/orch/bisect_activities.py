@@ -32,6 +32,7 @@ from alcorpora.verify import log
 from alcorpora.verify import reference as bench
 from alcorpora.verify.log import Action
 
+from edd import bench_metrics
 from edd import build as build_mod
 from edd import config as edd_config
 from edd import decision
@@ -306,6 +307,29 @@ def _run_bench_only(
             f'({fail_details or "DIFF (unknown)"})',
             action=Action.FAIL,
         )
+    db_p = getattr(ctx, 'db_path', None)
+    if db_p is not None:
+        stem_map = getattr(ctx, 'stem_status', {}) or {}
+        n_total = len(stem_map)
+        n_cpp = sum(
+            1 for v in stem_map.values()
+            if v in (st.STATE_PASS, st.STATE_WIP)
+        )
+        side = 'cpp' if (n_total > 0 and n_cpp == n_total) else 'mixed'
+        corpus_name = getattr(ctx, 'corpus_name', '') or Path(ctx.target_dir).name
+        bench_metrics.record_bench_run(
+            db_p,
+            corpus=corpus_name,
+            stage='bisect',
+            side=side,
+            ok=bool(bench_ok and not fail_details),
+            bench_out=str(bench_output or ''),
+            build_dir=ctx.build_curr,
+            wall_seconds=float(bench_elapsed),
+            repo_root=getattr(ctx, 'root', None),
+            n_cpp_stems=n_cpp,
+            n_total_stems=n_total,
+        )
     return str(bench_output or ''), str(fail_details or ''), float(bench_elapsed)
 
 
@@ -335,9 +359,22 @@ def u_bisect_ensure_origin(
         handle.heartbeat({'phase': 'ensure_origin', 'corpus': corpus})
         if inp.dry_run:
             return {'ok': True, 'origin_fingerprint': origin_fp, 'reason': 'dry_run'}
+        t0 = time.monotonic()
         sig = bisect_mods.bisect_ensure_origin(ctx)
+        wall_s = time.monotonic() - t0
         ok = sig == NEXT
         handle.store.corpus.set_origin(corpus, origin_fp, ok)
+        bench_metrics.record_bench_run(
+            db_p,
+            corpus=corpus,
+            stage='origin',
+            side='fortran',
+            ok=ok,
+            build_dir=ctx.origin_dir,
+            wall_seconds=wall_s,
+            repo_root=_resolve_repo_root(inp.repo_root),
+            unit_key=unit_key,
+        )
         return {
             'ok': ok,
             'origin_fingerprint': origin_fp,

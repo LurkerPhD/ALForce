@@ -101,3 +101,33 @@ CREATE TABLE IF NOT EXISTS bisect_state (
     all_cpp_probe_passed INTEGER NOT NULL DEFAULT 0,
     updated              TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS bench_runs (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts                 TEXT NOT NULL,
+    corpus             TEXT NOT NULL,
+    stage              TEXT NOT NULL,
+    side               TEXT NOT NULL,
+    git_commit         TEXT NOT NULL DEFAULT '',
+    workflow_id        TEXT NOT NULL DEFAULT '',
+    run_id             TEXT NOT NULL DEFAULT '',
+    unit_key           TEXT NOT NULL DEFAULT '',
+    n_cpp_stems        INTEGER NOT NULL DEFAULT 0,
+    n_total_stems      INTEGER NOT NULL DEFAULT 0,
+    passed             INTEGER NOT NULL DEFAULT 0,
+    failed             INTEGER NOT NULL DEFAULT 0,
+    total              INTEGER NOT NULL DEFAULT 0,
+    ok                 INTEGER NOT NULL DEFAULT 0,
+    cpu_seconds        REAL,
+    wall_seconds       REAL,
+    case_sum_seconds   REAL,
+    origin_cpu_seconds REAL,
+    ratio              REAL,
+    cases_json         TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_bench_runs_corpus_id
+    ON bench_runs (corpus, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_bench_runs_commit
+    ON bench_runs (git_commit, corpus);

@@ -338,11 +338,22 @@ def collect_snapshot(
                 (cname, store.BASELINE_KEY),
             )
             scounts = {str(r['status']): int(r['n']) for r in s_rows}
+            br_rows = _safe_rows(
+                conn,
+                'SELECT stage, side, ok, passed, total, cpu_seconds, '
+                'case_sum_seconds, wall_seconds, origin_cpu_seconds, ratio, '
+                'git_commit, ts '
+                'FROM bench_runs WHERE corpus = ? AND side != "fortran" '
+                'ORDER BY id DESC LIMIT 1',
+                (cname,),
+            )
+            latest_bench = dict(br_rows[0]) if br_rows else None
             corpora[cname] = {
                 'total': sum(scounts.values()),
                 'counts': scounts,
                 'origin_ok': bool(cr['origin_ok']),
                 'updated': cr['updated'],
+                'latest_bench': latest_bench,
             }
         snap['corpora'] = corpora
 
@@ -456,7 +467,19 @@ def render_status_text(snapshot: dict[str, Any]) -> str:
             parts = ', '.join(
                 f"{k}={v}" for k, v in sorted(info['counts'].items())
             )
-            lines.append(f"  - {cname}: total={info['total']} ({parts or 'empty'})")
+            lb = info.get('latest_bench')
+            bench_txt = ''
+            if lb:
+                sec = lb.get('case_sum_seconds') or lb.get('cpu_seconds') or lb.get('wall_seconds')
+                sec_s = f'{float(sec):.1f}s' if sec is not None else '-'
+                ratio_s = f' ({float(lb["ratio"]):.2f}x)' if lb.get('ratio') is not None else ''
+                verdict = 'PASS' if lb.get('ok') else 'FAIL'
+                bench_txt = (
+                    f" | bench[{lb.get('stage', '')}]="
+                    f"{lb.get('passed', 0)}/{lb.get('total', 0)} {verdict} "
+                    f"{sec_s}{ratio_s}"
+                )
+            lines.append(f"  - {cname}: total={info['total']} ({parts or 'empty'}){bench_txt}")
 
     todo = snapshot.get('todo') or {}
     lines.append(

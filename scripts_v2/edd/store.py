@@ -858,6 +858,158 @@ class _BisectRepo:
             return cur.rowcount > 0
 
 
+class _BenchRunsRepo:
+    """Append-only corpus benchmark & performance history."""
+
+    def __init__(self, store: 'Store'):
+        self._s = store
+
+    def _effective_seconds(self, row: dict[str, Any] | None) -> float | None:
+        if not row:
+            return None
+        for key in ('case_sum_seconds', 'cpu_seconds', 'wall_seconds'):
+            val = row.get(key)
+            if val is not None and float(val) > 0.0:
+                return float(val)
+        return None
+
+    def latest(
+        self,
+        corpus: str,
+        *,
+        stage: str | None = None,
+        side: str | None = None,
+    ) -> dict[str, Any] | None:
+        row = self._s.conn.execute(
+            'SELECT id, ts, corpus, stage, side, git_commit, workflow_id, '
+            'run_id, unit_key, n_cpp_stems, n_total_stems, passed, failed, '
+            'total, ok, cpu_seconds, wall_seconds, case_sum_seconds, '
+            'origin_cpu_seconds, ratio, cases_json '
+            'FROM bench_runs '
+            'WHERE corpus = ? '
+            '  AND (? IS NULL OR stage = ?) '
+            '  AND (? IS NULL OR side = ?) '
+            'ORDER BY id DESC LIMIT 1',
+            (corpus, stage, stage, side, side),
+        ).fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        d['ok'] = bool(d['ok'])
+        d['cases'] = json.loads(d['cases_json']) if d['cases_json'] else {}
+        return d
+
+    def record(
+        self,
+        corpus: str,
+        stage: str,
+        side: str,
+        *,
+        ok: bool,
+        git_commit: str = '',
+        workflow_id: str = '',
+        run_id: str = '',
+        unit_key: str = '',
+        n_cpp_stems: int = 0,
+        n_total_stems: int = 0,
+        passed: int = 0,
+        failed: int = 0,
+        total: int = 0,
+        cpu_seconds: float | None = None,
+        wall_seconds: float | None = None,
+        case_sum_seconds: float | None = None,
+        origin_cpu_seconds: float | None = None,
+        ratio: float | None = None,
+        cases: dict[str, float] | None = None,
+        ts: str | None = None,
+    ) -> int:
+        stamp = ts or log.now_str()
+        if origin_cpu_seconds is None and side != 'fortran':
+            orig = self.latest(corpus, stage='origin', side='fortran')
+            origin_cpu_seconds = self._effective_seconds(orig)
+        if ratio is None and origin_cpu_seconds and origin_cpu_seconds > 0.0:
+            cur_s = (
+                case_sum_seconds
+                if (case_sum_seconds is not None and case_sum_seconds > 0.0)
+                else (
+                    cpu_seconds
+                    if (cpu_seconds is not None and cpu_seconds > 0.0)
+                    else wall_seconds
+                )
+            )
+            if cur_s is not None and cur_s > 0.0:
+                ratio = round(float(cur_s) / float(origin_cpu_seconds), 4)
+        cases_str = json.dumps(cases or {}, sort_keys=True)
+        with self._s.tx():
+            cur = self._s.conn.execute(
+                'INSERT INTO bench_runs '
+                '(ts, corpus, stage, side, git_commit, workflow_id, run_id, '
+                ' unit_key, n_cpp_stems, n_total_stems, passed, failed, '
+                ' total, ok, cpu_seconds, wall_seconds, case_sum_seconds, '
+                ' origin_cpu_seconds, ratio, cases_json) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (
+                    stamp,
+                    corpus,
+                    stage,
+                    side,
+                    git_commit,
+                    workflow_id,
+                    run_id,
+                    unit_key,
+                    int(n_cpp_stems),
+                    int(n_total_stems),
+                    int(passed),
+                    int(failed),
+                    int(total),
+                    1 if ok else 0,
+                    cpu_seconds,
+                    wall_seconds,
+                    case_sum_seconds,
+                    origin_cpu_seconds,
+                    ratio,
+                    cases_str,
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def query(
+        self,
+        *,
+        corpus: str | None = None,
+        stage: str | None = None,
+        side: str | None = None,
+        git_commit: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        rows = self._s.conn.execute(
+            'SELECT id, ts, corpus, stage, side, git_commit, workflow_id, '
+            'run_id, unit_key, n_cpp_stems, n_total_stems, passed, failed, '
+            'total, ok, cpu_seconds, wall_seconds, case_sum_seconds, '
+            'origin_cpu_seconds, ratio, cases_json '
+            'FROM bench_runs '
+            'WHERE (? IS NULL OR corpus = ?) '
+            '  AND (? IS NULL OR stage = ?) '
+            '  AND (? IS NULL OR side = ?) '
+            '  AND (? IS NULL OR git_commit = ?) '
+            'ORDER BY id DESC LIMIT ?',
+            (
+                corpus, corpus,
+                stage, stage,
+                side, side,
+                git_commit, git_commit,
+                int(limit),
+            ),
+        ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d['ok'] = bool(d['ok'])
+            d['cases'] = json.loads(d['cases_json']) if d['cases_json'] else {}
+            out.append(d)
+        return out
+
+
 class Store:
     """SQLite domain store with WAL mode and explicit short transactions."""
 
@@ -875,6 +1027,7 @@ class Store:
         self.units = _UnitsRepo(self)
         self.events = _EventsRepo(self)
         self.bisect = _BisectRepo(self)
+        self.bench_runs = _BenchRunsRepo(self)
 
     def _connect_and_init(self) -> sqlite3.Connection:
         conn = sqlite3.connect(
@@ -903,7 +1056,11 @@ class Store:
                     "SELECT name FROM sqlite_master "
                     "WHERE type = 'table' AND name = 'bisect_state'",
                 ).fetchone()
-                if row is None or bisect_row is None:
+                bench_row = conn.execute(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'bench_runs'",
+                ).fetchone()
+                if row is None or bisect_row is None or bench_row is None:
                     conn.execute('BEGIN IMMEDIATE')
                     try:
                         for stmt in _split_sql(schema_sql):

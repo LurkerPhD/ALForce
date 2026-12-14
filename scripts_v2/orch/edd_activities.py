@@ -33,6 +33,7 @@ from alcorpora.verify import log
 from alcorpora.verify import reference as bench
 from alcorpora.verify.log import Action
 
+from edd import bench_metrics
 from edd import build as build_mod
 from edd import config as edd_config
 from edd import decision
@@ -399,10 +400,27 @@ def u_edd_ensure_origin(inp: EddEnsureOriginInput) -> EddEnsureOriginResult:
 
     def _body(handle: UnitHandle) -> dict[str, Any]:
         handle.heartbeat({'phase': 'ensure_origin', 'corpus': corpus})
+        t0 = time.monotonic()
         if inp.dry_run:
             ok = True
         else:
             ok = bool(bench.ensure_origin(ctx, mode=inp.mode, timeout=int(inp.bench_timeout)))
+        wall_s = time.monotonic() - t0
+        if not inp.dry_run:
+            wf_id, r_id, _ = _activity_meta()
+            bench_metrics.record_bench_run(
+                db_path,
+                corpus=corpus,
+                stage='origin',
+                side='fortran',
+                ok=ok,
+                build_dir=ctx.origin_dir,
+                wall_seconds=wall_s,
+                repo_root=root,
+                workflow_id=wf_id,
+                run_id=r_id,
+                unit_key=unit_key,
+            )
         with store_mod.Store(db_path) as s:
             s.corpus.ensure(corpus, target_dir=str(ctx.target_dir))
             s.corpus.set_origin(corpus, fp, ok)
@@ -758,6 +776,7 @@ def u_sweep_bench_all_cpp(inp: SweepBenchInput) -> SweepBenchResult:
             bench_out = ''
             fail_status = ''
         else:
+            t0 = time.monotonic()
             bench_out, suite_ok = bench.run_benchmark_suite(
                 None,
                 timeout=int(inp.bench_timeout),
@@ -765,6 +784,7 @@ def u_sweep_bench_all_cpp(inp: SweepBenchInput) -> SweepBenchResult:
                 origin_dir=ctx.origin_dir,
                 build_dir=ctx.build_curr,
             )
+            wall_s = time.monotonic() - t0
             combined = (prev_out + '\n' + bench_out) if prev_out else bench_out
             log.write_log(log_path, combined)
             bc = count.BenchCounts.parse(bench_out)
@@ -778,6 +798,24 @@ def u_sweep_bench_all_cpp(inp: SweepBenchInput) -> SweepBenchResult:
                 bench_ok, fail_status = True, ''
             else:
                 bench_ok, fail_status = False, _state_str(st.STATE_DIFF)
+            wf_id, r_id, _ = _activity_meta()
+            n_stems = len(ctx.stem_status)
+            bench_metrics.record_bench_run(
+                db_path,
+                corpus=corpus,
+                stage='sweep',
+                side='cpp',
+                ok=bench_ok,
+                bench_out=bench_out,
+                build_dir=ctx.build_curr,
+                wall_seconds=wall_s,
+                repo_root=root,
+                workflow_id=wf_id,
+                run_id=r_id,
+                unit_key=unit_key,
+                n_cpp_stems=n_stems,
+                n_total_stems=n_stems,
+            )
 
         fail_details = '' if bench_ok else _extract_error_summary(bench_out, fail_status)
         sig = '' if bench_ok else _failure_signature(bench_out, fail_status)
@@ -947,6 +985,7 @@ def u_baseline_bench_apply(inp: BaselineBenchApplyInput) -> BaselineBenchApplyRe
 
         _hb_t = _threading.Thread(target=_hb_loop, daemon=True)
         _hb_t.start()
+        t0 = time.monotonic()
         try:
             bench_out, bench_ok = bench.run_benchmark_suite(
                 None,
@@ -958,9 +997,33 @@ def u_baseline_bench_apply(inp: BaselineBenchApplyInput) -> BaselineBenchApplyRe
         finally:
             _hb_stop.set()
             _hb_t.join(timeout=2.0)
+        wall_s = time.monotonic() - t0
         ctx.bl_output = (build_out + '\n' + bench_out) if build_out else bench_out
         ctx.bl_fail_details = bench.extract_fail_details(bench_out, bench_ok)
         log.write_log(log_path, ctx.bl_output)
+        n_total = len(ctx.stem_status)
+        n_cpp = sum(
+            1 for v in ctx.stem_status.values()
+            if v in (st.STATE_PASS, st.STATE_WIP)
+        )
+        side = 'cpp' if (n_total > 0 and n_cpp == n_total) else 'mixed'
+        wf_id, r_id, _ = _activity_meta()
+        bench_metrics.record_bench_run(
+            db_path,
+            corpus=corpus,
+            stage='baseline',
+            side=side,
+            ok=bool(bench_ok),
+            bench_out=bench_out,
+            build_dir=ctx.build_curr,
+            wall_seconds=wall_s,
+            repo_root=_root,
+            workflow_id=wf_id,
+            run_id=r_id,
+            unit_key=f'edd:baseline_apply:{corpus}',
+            n_cpp_stems=n_cpp,
+            n_total_stems=n_total,
+        )
     else:
         ctx.bl_output = build_out
         ctx.bl_fail_details = ''
@@ -1145,6 +1208,29 @@ def u_stem_bench_classify(inp: StemBenchClassifyInput) -> StemBenchClassifyResul
             combined = (build_output + '\n' + bench_out) if build_output else bench_out
             log_path = build_mod.write_stem_log(ctx, inp.key, combined)
             fail_details = bench.extract_fail_details(bench_out, bench_ok)
+            n_total = len(ctx.stem_status)
+            n_cpp = sum(
+                1 for v in ctx.stem_status.values()
+                if v in (st.STATE_PASS, st.STATE_WIP)
+            )
+            side = 'cpp' if (n_total > 0 and n_cpp == n_total) else 'mixed'
+            wf_id, r_id, _ = _activity_meta()
+            bench_metrics.record_bench_run(
+                db_path,
+                corpus=corpus,
+                stage='stem',
+                side=side,
+                ok=bool(bench_ok),
+                bench_out=bench_out,
+                build_dir=ctx.build_curr,
+                wall_seconds=bench_elapsed,
+                repo_root=root,
+                workflow_id=wf_id,
+                run_id=r_id,
+                unit_key=unit_key,
+                n_cpp_stems=n_cpp,
+                n_total_stems=n_total,
+            )
         else:
             bench_elapsed = 0.0
             combined = build_output

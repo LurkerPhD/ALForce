@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -28,6 +29,7 @@ from .client import (
 from .ctx_shim import WorkflowConfig
 from .edd_types import EddWorkflowInput
 from .fix_types import FixWorkflowInput
+from .wf_ids import normalize_lang, top_workflow_id
 from .signals import (
     DEFAULT_ADDRESS,
     DEFAULT_NAMESPACE,
@@ -171,10 +173,28 @@ def _build_edd_input(
     )
 
 
-def _default_workflow_id(workflow: str, config_path: str | None) -> str:
-    stem = Path(config_path).stem if config_path else 'default'
-    ts = time.strftime('%Y%m%d-%H%M%S')
-    return f'alforce-{workflow}-{stem}-{ts}'
+def _default_workflow_id(
+    workflow: str,
+    config_path: str | None,
+    args: argparse.Namespace | None = None,
+) -> str:
+    ts = time.strftime('%m%d_%H%M%S')
+    raw_lang = getattr(args, 'wf_lang', None) if args is not None else None
+    lang = normalize_lang(raw_lang or os.environ.get('ALFORCE_WF_ID_LANG'))
+    corpus = (getattr(args, 'corpus', '') or '') if args is not None else ''
+    if not corpus and config_path:
+        corpus = config_path
+    return top_workflow_id(
+        workflow,
+        corpus=corpus,
+        action=getattr(args, 'action', 'resume') if args is not None else 'resume',
+        fix=bool(getattr(args, 'fix', False)) if args is not None else False,
+        entry_id=(getattr(args, 'entry', None) or '') if args is not None else '',
+        stem=(getattr(args, 'stem', '') or getattr(args, 'key', '') or '') if args is not None else '',
+        phase='baseline' if (args is not None and getattr(args, 'baseline', False)) else '',
+        ts=ts,
+        lang=lang,
+    )
 
 
 def _build_wf_config(args: argparse.Namespace) -> WorkflowConfig:
@@ -266,7 +286,7 @@ async def _async_start(args: argparse.Namespace, *, is_resume: bool) -> int:
         wf_arg = build_bisect_input(args)
     else:
         wf_arg = _build_wf_config(args)
-    wf_id = args.workflow_id or _default_workflow_id(wf_name, args.config)
+    wf_id = args.workflow_id or _default_workflow_id(wf_name, args.config, args)
     handle = await start_workflow(
         client,
         wf_name,
@@ -415,6 +435,8 @@ def _add_workflow_run_args(parser: argparse.ArgumentParser) -> None:
                         help='Maximum outer fix attempts per stem (Fix)')
     from .bisect_workflow import register_bisect_cli
     register_bisect_cli(parser)
+    parser.add_argument('--wf-lang', choices=('zh', 'en'), default=None,
+                        help='Workflow ID language: zh (default) or en (env: ALFORCE_WF_ID_LANG)')
     parser.add_argument('--wait', action='store_true',
                         help='Wait for workflow completion and print result')
 

@@ -66,6 +66,7 @@ from .signals import (
     StopPayload,
     WorkflowStatus,
 )
+from .wf_ids import child_fix_workflow_id
 
 T = TypeVar('T')
 
@@ -531,7 +532,13 @@ class BisectWorkflow:
                         return ctrl
 
                     self._fix_round += 1
-                    child_wf_id = f'{info.workflow_id}-fix-{self._fix_round}'
+                    child_wf_id = child_fix_workflow_id(
+                        info.workflow_id,
+                        corpus=inp.corpus or inp.config_path,
+                        phase='bisect',
+                        stem_or_key=cls_res.stem or cls_res.key,
+                        fix_round=self._fix_round,
+                    )
                     self._child_workflow_id = child_wf_id
                     self._current_unit = 'FixWorkflow'
                     fix_input = FixWorkflowInput(

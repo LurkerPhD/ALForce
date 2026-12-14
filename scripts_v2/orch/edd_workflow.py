@@ -88,22 +88,13 @@ from .signals import (
     StopPayload,
     WorkflowStatus,
 )
+from .wf_ids import child_fix_workflow_id
 
 T = TypeVar('T')
 
 AGENT_EXIT_CODE = 75
 PAUSE_EXIT_CODE = 76
 BASELINE_KEY = 'baseline/baseline'
-
-
-def _safe_id_part(text: str) -> str:
-    out = []
-    for ch in text:
-        if ch.isalnum() or ch in ('-', '_', '.'):
-            out.append(ch)
-        else:
-            out.append('_')
-    return ''.join(out).strip('_') or 'stem'
 
 
 @workflow.defn(name='EddWorkflow')
@@ -233,10 +224,13 @@ class EddWorkflow:
         max_fix_attempts: int,
     ) -> FixWorkflowResult:
         info = workflow.info()
-        safe_k = _safe_id_part(key)
-        child_wf_id = (
-            f'{info.workflow_id}-fix-{phase}-{safe_k}'
-            f'-r{fix_round}-c{inp.continue_count}'
+        child_wf_id = child_fix_workflow_id(
+            info.workflow_id,
+            corpus=corpus,
+            phase=phase,
+            stem_or_key=stem or key,
+            fix_round=fix_round,
+            continue_count=inp.continue_count,
         )
         self._child_workflow_id = child_wf_id
         self._current_unit = 'FixWorkflow'

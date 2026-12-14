@@ -57,6 +57,7 @@ from .signals import (
     StopPayload,
     WorkflowStatus,
 )
+from .wf_ids import child_tdd_workflow_id
 from .tdd_types import TddWorkflowInput, TddWorkflowResult
 
 T = TypeVar('T')
@@ -489,7 +490,12 @@ class FixWorkflow:
                 )
 
             # Child Workflow: TddWorkflow (focus_entry_id=et_entry_id)
-            child_wf_id = f'{info.workflow_id}-tdd-{et_entry_id}'
+            child_wf_id = child_tdd_workflow_id(
+                info.workflow_id,
+                corpus=inp.corpus,
+                entry_id=et_entry_id,
+                fix_round=inp.fix_round,
+            )
             self._child_workflow_id = child_wf_id
             self._current_unit = 'TddWorkflow'
             tdd_input = TddWorkflowInput(

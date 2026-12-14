@@ -35,6 +35,7 @@ from alforce.parser.production_cursor import (
     BranchCursor,
     CanonicalLexicalToken,
     CanonicalSourceInput,
+    CanonicalTokenAlternative,
     CanonicalTokenChoice,
     ProductionCursor,
     ReadToken,
@@ -5268,6 +5269,25 @@ class ProductionMachine:
             raise ValueError("control answer has no compatible source provenance")
         return tuple(result)
 
+    def _live_alternatives(
+        self,
+        choice: CanonicalTokenChoice,
+        guard: GuardID,
+        paths: tuple[tuple[SourceArmPathEntry, ...], ...],
+    ) -> Iterator[tuple[CanonicalTokenAlternative, GuardID,
+                        tuple[tuple[SourceArmPathEntry, ...], ...]]]:
+        """A joined guard is a union. Each arm must also admit its own incoming paths."""
+        for alternative in choice.alternatives:
+            domain = self.guards.and_(guard, choice.source_choice.source_guard, alternative.guard)
+            if self.guards.satisfiable(domain) is Proof.NO:
+                continue
+            compatible = tuple(
+                path for path in paths
+                if not path or self.guards.satisfiable(self.guards.and_(
+                    domain, *(entry.guard for entry in path))) is not Proof.NO)
+            if compatible:
+                yield alternative, domain, compatible
+
     def _scan_lookahead(
         self,
         item: MachineWorkItem,
@@ -5310,15 +5330,12 @@ class ProductionMachine:
                 finished.append((guard, paths, tokens + (None,)))
                 continue
             if isinstance(observation, CanonicalTokenChoice):
-                for alternative in reversed(observation.alternatives):
-                    domain = self.guards.and_(
-                        guard, observation.source_choice.source_guard, alternative.guard)
-                    if self.guards.satisfiable(domain) is Proof.NO:
-                        continue
+                for alternative, domain, compatible in reversed(tuple(
+                        self._live_alternatives(observation, guard, paths))):
                     entry = SourceArmPathEntry(alternative.arm_id, alternative.guard)
                     pending.append((
                         cursor.select(alternative), domain,
-                        tuple(path + (entry,) for path in paths), tokens))
+                        tuple(path + (entry,) for path in compatible), tokens))
                 continue
             if type(observation) is not ReadToken:
                 raise TypeError("lookahead cursor returned an unregistered token")
@@ -5376,11 +5393,8 @@ class ProductionMachine:
                     child_sink = len(sinks)
                     sinks.append([])
                     suffix: BranchCursor | None = None
-                    for alternative in token.alternatives:
-                        domain = self.guards.and_(
-                            guard, token.source_choice.source_guard, alternative.guard)
-                        if self.guards.satisfiable(domain) is Proof.NO:
-                            continue
+                    for alternative, domain, compatible in self._live_alternatives(
+                            token, guard, paths):
                         selected = cursor.select(alternative)
                         if selected.returns is None:
                             raise ValueError("array lookahead choice has no continuation edge")
@@ -5392,7 +5406,7 @@ class ProductionMachine:
                             raise ValueError("array lookahead alternatives have different continuations")
                         entry = SourceArmPathEntry(alternative.arm_id, alternative.guard)
                         branches.append(_ArrayScanStep(
-                            selected, domain, tuple(path + (entry,) for path in paths),
+                            selected, domain, tuple(path + (entry,) for path in compatible),
                             depth, _branch_cursor_key(branch_suffix), child_sink))
                     if suffix is None:
                         raise ValueError("array lookahead choice has no reachable arm")
@@ -5540,30 +5554,20 @@ class ProductionMachine:
                 continue
             if isinstance(observation, CanonicalTokenChoice):
                 self._has_branched = True
-                domains = tuple(
-                    self.guards.and_(
-                        current.active_guard,
-                        observation.source_choice.source_guard,
-                        alternative.guard)
-                    for alternative in observation.alternatives)
-                live_count = sum(
-                    1 for domain in domains
-                    if self.guards.satisfiable(domain) is not Proof.NO)
+                live = tuple(self._live_alternatives(
+                    observation, current.active_guard, current.source_paths))
                 sole_live = (observation.source_choice
-                             if live_count == 1 and len(domains) > 1 else None)
-                for alternative, domain in zip(
-                        reversed(observation.alternatives), reversed(domains)):
-                    if self.guards.satisfiable(domain) is Proof.NO:
-                        continue
+                             if len(live) == 1 and len(observation.alternatives) > 1 else None)
+                for alternative, domain, compatible in reversed(live):
                     branch = current.cursor.select(alternative)
                     entry = SourceArmPathEntry(
                         alternative.arm_id, alternative.guard, sole_live)
                     matching_paths = tuple(
-                        path for path in current.source_paths
+                        path for path in compatible
                         if any(existing.arm_id == entry.arm_id for existing in path))
                     selected_paths = (
                         matching_paths if matching_paths else tuple(
-                            path + (entry,) for path in current.source_paths))
+                            path + (entry,) for path in compatible))
                     selected = current._clone(
                         cursor=branch, active_guard=domain,
                         source_paths=selected_paths,
@@ -5608,19 +5612,14 @@ class ProductionMachine:
                 continue
             if isinstance(observation, CanonicalTokenChoice):
                 self._has_branched = True
-                for alternative in reversed(observation.alternatives):
-                    domain = self.guards.and_(
-                        current.active_guard,
-                        observation.source_choice.source_guard,
-                        alternative.guard)
-                    if self.guards.satisfiable(domain) is Proof.NO:
-                        continue
+                for alternative, domain, compatible in reversed(tuple(
+                        self._live_alternatives(observation, current.active_guard, current.source_paths))):
                     entry = SourceArmPathEntry(alternative.arm_id, alternative.guard)
                     pending.append(current._clone(
                         cursor=current.cursor.select(alternative),
                         active_guard=domain,
                         source_paths=tuple(path + (entry,)
-                                           for path in current.source_paths),
+                                           for path in compatible),
                         last_token=None, last_return=None, control_answer=None))
                 continue
             if not isinstance(observation, ReadToken):

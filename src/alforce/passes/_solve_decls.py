@@ -636,6 +636,8 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
         bsc: int | str | None,
         arm: CollectedDeclArm,
         active_g: GuardID,
+        *,
+        requires_static_shape: bool = False,
     ) -> list[tuple[GuardID, int | None, tuple[OriginID, ...]]]:
         unit = units_by_scope.get(arm.scope_id)
         is_dummy = unit is not None and arm.var_name in unit.dummy_names
@@ -662,8 +664,9 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                 if isinstance(vv, int) and not isinstance(vv, bool)
             ]
             cov = arena.or_(*(vg for vg, _vv, _vp in int_vals)) if int_vals else arena.false()
-            if arena.implies(active_g, cov) is not Proof.YES:
-                remaining = arena.and_(active_g, arena.not_(cov))
+            eff_cov = arena.or_(cov, _scope_invalid_guard(arm.scope_id))
+            if arena.implies(active_g, eff_cov) is not Proof.YES:
+                remaining = arena.and_(active_g, arena.not_(eff_cov))
                 macro_vals = [
                     (vg, vp)
                     for vg, vv, vp in evaluator.eval_parameter_initializer(
@@ -672,8 +675,17 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                     if isinstance(vv, BuildConstantExpression)
                 ]
                 if macro_vals:
-                    macro_cov = arena.or_(cov, *(vg for vg, _vp in macro_vals))
-                    if arena.implies(active_g, macro_cov) is Proof.YES:
+                    macro_cov = arena.or_(eff_cov, *(vg for vg, _vp in macro_vals))
+                    if requires_static_shape:
+                        macro_g = arena.or_(*(vg for vg, _vp in macro_vals))
+                        if arena.implies(active_g, macro_cov) is Proof.YES and _accept_invalid_guard(
+                            arm.scope_id,
+                            arm.entity_id.declaration_node,
+                            macro_g,
+                            f"array dimension bound for '{arm.var_name}' has unexpanded macro operand in static-storage declaration",
+                        ):
+                            return int_vals
+                    elif arena.implies(active_g, macro_cov) is Proof.YES:
                         return [*int_vals, *((vg, None, vp) for vg, vp in macro_vals)]
                     remaining = arena.and_(active_g, arena.not_(macro_cov))
                 if (is_dummy or arm.scope_id.kind in (ScopeKind.PROCEDURE, ScopeKind.BLOCK)) and tcases:
@@ -726,6 +738,8 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
         eid: EntityID,
         var_name: str,
         arms: list[CollectedDeclArm],
+        *,
+        requires_static_shape: bool = False,
     ) -> GuardedValue[ShapeState]:
         domain = arena.or_(*(arm.guard for arm in arms))
         if not any(arm.dim_specs for arm in arms):
@@ -783,7 +797,11 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                 lower_scalar = dspec.lower_scalar
                 if dspec.form_hint in ("assumed_shape", "deferred", "assumed_size", "assumed_rank") and dspec.lower_node is None and lower_scalar is None:
                     lower_scalar = 1
-                lbs = _eval_dim_bound_cases(dspec.lower_node, lower_scalar, arm, arm.guard)
+                arm_static_shape = requires_static_shape and not (arm.is_allocatable or arm.is_pointer)
+                lbs = _eval_dim_bound_cases(
+                    dspec.lower_node, lower_scalar, arm, arm.guard,
+                    requires_static_shape=arm_static_shape,
+                )
                 ubs: list[tuple[GuardID, int | None, tuple[OriginID, ...]]]
                 if (
                     arm.is_parameter
@@ -799,7 +817,10 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                 elif dspec.form_hint in ("assumed_shape", "deferred", "assumed_size", "assumed_rank"):
                     ubs = [(arm.guard, None, (arm.origin,))]
                 else:
-                    ubs = _eval_dim_bound_cases(dspec.upper_node, dspec.upper_scalar, arm, arm.guard)
+                    ubs = _eval_dim_bound_cases(
+                        dspec.upper_node, dspec.upper_scalar, arm, arm.guard,
+                        requires_static_shape=arm_static_shape,
+                    )
                 if not lbs or not ubs:
                     failed_arm = True
                     break
@@ -943,7 +964,7 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
             sum(1 for a in macro_arms if a.macro_arm_external) == 1
             and sum(1 for a in macro_arms if not a.macro_arm_external) >= 1
         )
-        shape_gv = _solve_entity_shape(eid, arms[0].var_name, arms)
+        shape_gv = _solve_entity_shape(eid, arms[0].var_name, arms, requires_static_shape=True)
         evaluator.entity_shapes[eid] = shape_gv
 
         cases: list[GuardedCase[ParameterValue]] = []
@@ -1419,7 +1440,8 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                 arm, scope_id, arm.guard, local_types=block_assoc_types.get(scope_id)
             )
             covered_l = arena.or_(*(lg for lg, _lv, _lp in len_cases)) if len_cases else arena.false()
-            if arena.implies(arm.guard, covered_l) is not Proof.YES:
+            eff_covered_l = arena.or_(covered_l, _scope_invalid_guard(scope_id))
+            if arena.implies(arm.guard, eff_covered_l) is not Proof.YES:
                 if (
                     arm.char_len_expr_node is not None
                     and not arm.is_parameter
@@ -1433,15 +1455,34 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                         )
                         out_cases.append(GuardedCase(kg, typ, kp))
                     return out_cases
-                msg = f"CHARACTER length for '{var_name}' is unbound or non-constant"
-                builder.record_unbound_reference(
-                    ReferenceID(scope_id, arm.char_len_expr_node or arm.decl_node_id, ("char_len",)),
-                    arm.guard,
-                    msg,
-                    node_id=arm.char_len_expr_node or arm.decl_node_id,
-                )
-                dc.error("E_UNBOUND", msg)
-                return []
+                excused_macro_len = False
+                if arm.char_len_expr_node is not None:
+                    rem_l = arena.and_(arm.guard, arena.not_(eff_covered_l))
+                    macro_len_vals = [
+                        (vg, vp)
+                        for vg, vv, vp in evaluator.eval_parameter_initializer(
+                            arm.char_len_expr_node, scope_id, rem_l, allow_macro_operand=True
+                        )
+                        if isinstance(vv, BuildConstantExpression)
+                    ]
+                    if macro_len_vals:
+                        macro_cov_l = arena.or_(eff_covered_l, *(vg for vg, _vp in macro_len_vals))
+                        macro_g_l = arena.or_(*(vg for vg, _vp in macro_len_vals))
+                        reason_l = f"CHARACTER length for '{var_name}' has unexpanded macro operand"
+                        if arena.implies(arm.guard, macro_cov_l) is Proof.YES and _accept_invalid_guard(
+                            arm.scope_id, arm.entity_id.declaration_node, macro_g_l, reason_l
+                        ):
+                            excused_macro_len = True
+                if not excused_macro_len:
+                    msg = f"CHARACTER length for '{var_name}' is unbound or non-constant"
+                    builder.record_unbound_reference(
+                        ReferenceID(scope_id, arm.char_len_expr_node or arm.decl_node_id, ("char_len",)),
+                        arm.guard,
+                        msg,
+                        node_id=arm.char_len_expr_node or arm.decl_node_id,
+                    )
+                    dc.error("E_UNBOUND", msg)
+                    return []
             for kg, k_val, kp in kind_cases:
                 for lg, clen, lp in len_cases:
                     ig = arena.and_(kg, lg)
@@ -1549,7 +1590,12 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                 arena, mem.guard, tuple(m_type_cases),
                 kind=CoverageEvidenceKind.SCOPE_RESOLUTION, input_ids=(mem.entity_id,),
             )
-            m_shape_gv = _solve_entity_shape(mem.entity_id, mem.name, [mem_arm])
+            m_shape_gv = _solve_entity_shape(
+                mem.entity_id,
+                mem.name,
+                [mem_arm],
+                requires_static_shape=not (mem.is_allocatable or mem.is_pointer),
+            )
             evaluator.entity_shapes[mem.entity_id] = m_shape_gv
             m_role = Role(
                 entity_kind=EntityKind.PROCEDURE if mem.is_procedure else EntityKind.DATA,
@@ -1722,7 +1768,28 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
 
         shape_gv = evaluator.entity_shapes.get(eid)
         if shape_gv is None:
-            shape_gv = _solve_entity_shape(eid, var_name, list(arms))
+            eq_root_s = _eq_find((scope_id, var_name))
+            is_common_or_equiv = eq_root_s in comp_common or var_name in equiv_members_by_scope.get(scope_id, ())
+            is_cray_ptee_s = (scope_id, var_name) in cray_pointee_by_key
+            is_mod_or_sub_s = scope_id.kind in (ScopeKind.MODULE, ScopeKind.SUBMODULE)
+            has_explicit_save_s = (
+                any(a.is_save or a.initializer_node is not None for a in arms)
+                or bool(save_stmt_var_guards.get((scope_id, var_name)))
+                or bool(data_target_var_guards.get((scope_id, var_name)))
+            )
+            requires_static_shape = (
+                not is_dummy
+                and not is_cray_ptee_s
+                and (
+                    is_common_or_equiv
+                    or is_mod_or_sub_s
+                    or has_explicit_save_s
+                    or any(a.is_parameter for a in arms)
+                )
+            )
+            shape_gv = _solve_entity_shape(
+                eid, var_name, list(arms), requires_static_shape=requires_static_shape
+            )
             evaluator.entity_shapes[eid] = shape_gv
 
         has_auto_shape = any(

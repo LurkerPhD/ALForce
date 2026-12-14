@@ -33,6 +33,7 @@ from alforce.hir.semantic_values import (
 )
 from alforce.hir.source_model import (
     SourceChild,
+    SourceChoice,
     SourceLiteralKindForm,
     SourceLiteralKindSite,
     SourceLiteralKindSyntax,
@@ -552,6 +553,31 @@ class _ConstTypesMixin(_ConstEvaluatorBase):
                     body_ids[0], scope_id, active_guard, local_types=merged_locals
                 )
             return []
+        def _infer_operand_field(
+            val: object,
+        ) -> list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]]:
+            if isinstance(val, SourceChild):
+                return self.infer_expr_type_under_guard(
+                    val.node_id, scope_id, active_guard, local_types=local_types
+                )
+            if isinstance(val, SourceChoice):
+                out_c: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
+                for alt in val.alternatives:
+                    for it in alt.items:
+                        if isinstance(it, SourceChild):
+                            alt_g = self.arena.and_(active_guard, self.builder.node_guard(it.node_id))
+                            if self.arena.satisfiable(alt_g) is Proof.NO:
+                                continue
+                            out_c.extend(
+                                self.infer_expr_type_under_guard(
+                                    it.node_id, scope_id, alt_g, local_types=local_types
+                                )
+                            )
+                        elif isinstance(it, SourceChoice):
+                            out_c.extend(_infer_operand_field(it))
+                return out_c
+            return []
+
         if tag == "UnaryOp":
             solved_u = self.builder.solved_expr(node_id)
             if solved_u is not None and solved_u.guarded_type is not None:
@@ -563,12 +589,7 @@ class _ConstTypesMixin(_ConstEvaluatorBase):
                 ]
             if solved_u is not None and isinstance(solved_u.type_expr, IntrinsicTypeExpr):
                 return [(active_guard, solved_u.type_expr, (node.origin,))]
-            op_child = source_single_field(node, "operand")
-            if isinstance(op_child, SourceChild):
-                return self.infer_expr_type_under_guard(
-                    op_child.node_id, scope_id, active_guard, local_types=local_types
-                )
-            return []
+            return _infer_operand_field(source_single_field(node, "operand"))
         if tag in ("MemberAccess", "MemberArrayRef"):
             solved_m = self.builder.solved_expr(node_id)
             if solved_m is not None and isinstance(solved_m.type_expr, IntrinsicTypeExpr):
@@ -598,12 +619,10 @@ class _ConstTypesMixin(_ConstEvaluatorBase):
             if solved_b is not None and isinstance(solved_b.type_expr, IntrinsicTypeExpr):
                 return [(active_guard, solved_b.type_expr, (node.origin,))]
             op = source_scalar_str(node, "op").strip().upper()
-            lc = source_single_field(node, "left")
-            rc = source_single_field(node, "right")
-            if not (isinstance(lc, SourceChild) and isinstance(rc, SourceChild)):
+            lts = _infer_operand_field(source_single_field(node, "left"))
+            rts = _infer_operand_field(source_single_field(node, "right"))
+            if not lts or not rts:
                 return []
-            lts = self.infer_expr_type_under_guard(lc.node_id, scope_id, active_guard, local_types=local_types)
-            rts = self.infer_expr_type_under_guard(rc.node_id, scope_id, active_guard, local_types=local_types)
             out_bt: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
             for lg, lt, lp in lts:
                 for rg, rt, rp in rts:

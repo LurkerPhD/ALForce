@@ -318,6 +318,11 @@ def result_slot_name(elem_name: str, rank: int) -> str:
     return f"f2c::result_slot<{elem_name}, {rank}>"
 
 
+def read_tuple_fn_name() -> str:
+    """Pack READ targets and nested implied-DOs without exposing a Fortran intrinsic."""
+    return "f2c::read_tuple"
+
+
 def hollerith_format_text_fn_name() -> str:
     """C++ name of the helper that reads a FORMAT held in non-CHARACTER
     storage (the legacy Hollerith extension).

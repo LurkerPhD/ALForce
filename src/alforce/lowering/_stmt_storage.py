@@ -501,8 +501,9 @@ _CPP_GLOBAL_CONFLICT_NAMES: frozenset[str] = frozenset({
     "longjmp", "malloc", "open", "pause", "perror", "pow", "printf", "qsort",
     "raise", "rand", "read", "realloc", "remove", "rename", "rewind", "rindex",
     "scanf", "setjmp", "signal", "sin", "sleep", "sprintf", "sqrt", "srand",
-    "sscanf", "stat", "strtod", "strtol", "system", "tan", "time", "tmpfile",
-    "tmpnam", "unlink", "wait", "write", "y0", "y1", "yn",
+    "sscanf", "stat", "strtod", "strtol", "system", "tan", "time", "timespec",
+    "timeval", "tm", "tmpfile", "tmpnam", "unlink", "wait", "write", "y0",
+    "y1", "yn",
 })
 
 

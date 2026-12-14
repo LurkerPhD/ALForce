@@ -63,10 +63,13 @@ namespace f2c {
 // header (common.h) because it needs ``arr``; a template here that assigns a
 // CHARACTER value to a deferred-length element therefore called it with no
 // declaration in scope, and argument-dependent lookup cannot find it for a
-// string LITERAL (``char[N]`` — no associated namespace).  Only the two
+// string LITERAL (``char[N]`` — no associated namespace).  Only the
 // overloads that need no f2c type are stated here; the definitions are the
 // ones in fortran_string.h, so there is still one implementation.
-inline size_t _slen(const char* s);
+template<size_t N> inline size_t _slen(const char (&)[N]);
+template<typename P>
+inline std::enable_if_t<std::is_same_v<P, const char*> || std::is_same_v<P, char*>, size_t>
+_slen(const P& s);
 inline size_t _slen(const std::string& s);
 // The address half of the same pair, for the same reason: a scalar broadcast
 // to deferred-length CHARACTER elements copies the value's CHARACTERS at the

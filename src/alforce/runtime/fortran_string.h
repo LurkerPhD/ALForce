@@ -4482,9 +4482,14 @@ inline R index(const fstring_dyn& s, const std::string& sub, bool back = false) 
 // LENGTH rule, shared by both operands: a CHARACTER object's extent — N for
 // ``fstring<N>``, ``capacity()`` for ``fstring_view`` / ``fstring_dyn`` (a
 // view's extent IS its length; a dyn's is its current size), ``size()`` for a
-// substring or intrinsic result (``std::string``).  A NUL-terminated
-// literal/C string passes its own ``strlen``.
-inline size_t _slen(const char* s) { return s ? std::strlen(s) : 0; }
+// substring or intrinsic result (``std::string``).  A literal's bound includes
+// one C++ terminator. All preceding bytes, including NULs, are data.
+// As in fstring's constructors, constrain the pointer overload so that
+// an array cannot decay to a pointer and lose its bound.
+template<size_t N> inline size_t _slen(const char (&)[N]) { return N - 1; }
+template<typename P>
+inline std::enable_if_t<std::is_same_v<P, const char*> || std::is_same_v<P, char*>, size_t>
+_slen(const P& s) { return s ? std::strlen(s) : 0; }
 inline size_t _slen(const std::string& s) { return s.size(); }
 template<size_t N> inline size_t _slen(const fstring<N>&) { return N; }
 inline size_t _slen(const fstring_view& s) { return s.capacity(); }
@@ -4618,8 +4623,7 @@ inline f2c_i4 _scan_n(const char* src, size_t len, const char* set,
     return 0;
 }
 
-// Two CHARACTER operands.  The set is taken TRIMMED; the string keeps its own
-// extent, so a set is never given the string's length and vice versa.
+// Both CHARACTER operands keep their full, independent extents.
 //
 // ``R`` is the RESULT kind, and it is the DEFAULT INTEGER — F2018 16.9.163 /
 // 16.9.187 make SCAN and VERIFY return it, the same rule LEN / INDEX / ICHAR

@@ -46,6 +46,7 @@ from alforce.lowering.bound_guards import (
     expr_const_in_domain,
     guarded_case_value,
     guarded_case_value_or_none,
+    guarded_function,
     guarded_struct_members,
 )
 from alforce.lowering.bound_proc import lower_bound_internal_lambdas, lower_bound_procedure
@@ -130,7 +131,7 @@ def _try_lower_entry_impl_and_stubs(
     hoisted_equiv_map: Mapping[object, str],
     hoisted_assign_map: Mapping[str, str],
     finit_local_zero: bool,
-) -> list[CppFunction] | None:
+) -> list[tuple[GuardID, CppFunction]] | None:
     """Lower an eligible ENTRY subroutine to one static ``_impl`` plus 1-line stubs."""
 
     from alforce.abi.calling import param_void_ptr_name
@@ -165,7 +166,7 @@ def _try_lower_entry_impl_and_stubs(
         return None
     prim_ret_s = emit_type(prim_sig.return_type)
 
-    entry_sigs: list[tuple[int, CppFunction]] = []
+    all_sigs: list[tuple[int, GuardID, CppFunction]] = [(-1, proc.guard, prim_sig)]
     for ei, ename, ep in entry_plans:
         esig = lower_bound_procedure(
             program,
@@ -187,15 +188,14 @@ def _try_lower_entry_impl_and_stubs(
             or emit_type(esig.return_type) != prim_ret_s
         ):
             return None
-        entry_sigs.append((ei, esig))
+        all_sigs.append((ei, ep.guard, esig))
 
-    all_sigs: list[tuple[int, CppFunction]] = [(-1, prim_sig), *entry_sigs]
     union_keys: list[tuple[bool, str]] = []
     union_by_key: dict[tuple[bool, str], CppParam] = {}
     key_counts: dict[tuple[bool, str], int] = {}
     sig_key_sets: list[set[tuple[bool, str]]] = []
 
-    for _, sig in all_sigs:
+    for _, _, sig in all_sigs:
         skeys: set[tuple[bool, str]] = set()
         for p in sig.params:
             if (
@@ -280,8 +280,8 @@ def _try_lower_entry_impl_and_stubs(
         entry_dispatch_indices=[ei for ei, _, _ in entry_plans],
     )
 
-    out_fns: list[CppFunction] = [impl_fn]
-    for (ei, sig), skeys in zip(all_sigs, sig_key_sets):
+    out_fns: list[tuple[GuardID, CppFunction]] = [(proc.guard, impl_fn)]
+    for (ei, guard, sig), skeys in zip(all_sigs, sig_key_sets):
         call_args: list[CppExpression] = [CppLiteral(value=str(ei), lit_type="INTEGER")]
         for up in impl_fn.params[1:]:
             k = (up.is_void_ptr, param_void_ptr_name(up) if up.is_void_ptr else (up.cpp_name or up.name))
@@ -297,21 +297,19 @@ def _try_lower_entry_impl_and_stubs(
             if is_void_cpp_type(sig.return_type)
             else CppReturn(value_expr=call_expr)
         )
-        out_fns.append(
-            CppFunction(
-                name=sig.name,
-                module_name=sig.module_name,
-                return_type=sig.return_type,
-                params=sig.params,
-                body=[stub_stmt],
-                early_decls=[],
-                is_program=False,
-                is_bind_c=False,
-                skip_void_deref=True,
-                source_file=source_path,
-                source_unit=sig.source_unit,
-            )
-        )
+        out_fns.append((guard, CppFunction(
+            name=sig.name,
+            module_name=sig.module_name,
+            return_type=sig.return_type,
+            params=sig.params,
+            body=[stub_stmt],
+            early_decls=[],
+            is_program=False,
+            is_bind_c=False,
+            skip_void_deref=True,
+            source_file=source_path,
+            source_unit=sig.source_unit,
+        )))
     return out_fns
 
 
@@ -431,6 +429,19 @@ def _lower_bound_program_impl(
             finit_local_zero = False
         source_path = program.source_path(file_id)
         functions: list[CppFunction] = []
+
+        def append_procedure(guard: GuardID, fn: CppFunction) -> None:
+            # Signatures and bodies are lowered within the procedure domain.
+            # At file scope the entire function is absent outside that domain.
+            if guard != arena.true():
+                wrapped = guarded_function(program, arena, arena.true(), (
+                    (guard, fn), (arena.not_(guard), None),
+                ))
+                if wrapped is None:
+                    return
+                fn = wrapped
+            functions.append(fn)
+
         global_vars: list[CppGlobalVar] = []
         has_module_unit = False
 
@@ -910,7 +921,8 @@ def _lower_bound_program_impl(
                     return items
 
                 if is_ext_file:
-                    functions.append(
+                    append_procedure(
+                        proc.guard,
                         lower_bound_procedure(
                             program,
                             arena,
@@ -929,7 +941,8 @@ def _lower_bound_program_impl(
                                 continue
                             enode = program.node(e_item.node_id).syntax.source
                             ename = source_scalar_str(enode, "name").strip().lower()
-                            functions.append(
+                            append_procedure(
+                                ep.guard,
                                 lower_bound_procedure(
                                     program,
                                     arena,
@@ -1121,9 +1134,11 @@ def _lower_bound_program_impl(
                         finit_local_zero,
                     )
                     if grouped is not None:
-                        functions.extend(grouped)
+                        for fn_guard, grouped_fn in grouped:
+                            append_procedure(fn_guard, grouped_fn)
                         continue
-                functions.append(
+                append_procedure(
+                    proc.guard,
                     lower_bound_procedure(
                         program,
                         arena,
@@ -1145,7 +1160,8 @@ def _lower_bound_program_impl(
                             continue
                         enode = program.node(e_item.node_id).syntax.source
                         ename = source_scalar_str(enode, "name").strip().lower()
-                        functions.append(
+                        append_procedure(
+                            ep.guard,
                             lower_bound_procedure(
                                 program, arena, root_id, proc,
                                 int_width, real_width, source_path,

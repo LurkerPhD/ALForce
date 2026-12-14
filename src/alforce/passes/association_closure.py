@@ -21,10 +21,11 @@ from alforce.hir.semantic_builder import (
     source_scalar_str,
     source_single_field,
 )
-from alforce.hir.semantic_values import ConfigDomainStatus, EntityID, GuardID, InvalidSubdomainRecord, ScopeID, ScopeKind
+from alforce.hir.semantic_values import ConfigDomainStatus, EntityID, EntityKind, GuardID, InvalidSubdomainRecord, ScopeID, ScopeKind
 from alforce.hir.source_model import (
     SourceChild,
     SourceChoice,
+    SourceMacroEnvironmentEvent,
     SourceSequenceValue,
     SourceUnitBodySyntax,
 )
@@ -125,6 +126,18 @@ def _collect_local_entity_map(
                     (cp_arms[0].entity_id, cp.guard)
                 )
     return local
+
+
+def _observed_build_guard(builder: SemanticBuilder, unit: CollectedUnitRecord) -> GuardID:
+    """Return the union of the provider's observed configurations, not the full domain."""
+    program = builder.source_programs()[unit.program_index]
+    return builder.guard_arena().or_(*(
+        builder.remap_guard(candidate.selector_guard, unit.program_index)
+        for source in program.files
+        for event in source.events
+        if isinstance(event.payload, SourceMacroEnvironmentEvent)
+        for candidate in event.payload.candidate_sets
+    ))
 
 
 def _collect_called_names(builder: SemanticBuilder, unit: CollectedUnitRecord) -> set[str]:
@@ -580,6 +593,34 @@ class AssociationClosurePass(Pass):
             if u.unit_kind != "Module":
                 continue
             _close_scope_uses(mod_scope)
+            # A declaration conflicting with a USE name is invalid in the
+            # overlap, not a second export for clients of this module. Keep
+            # the conflict visible if any observed build can reach it.
+            observed = None
+            for name, entries in local_entities.get(mod_scope, {}).items():
+                imports = use_visible.get(mod_scope, {}).get(name, ())
+                if not imports:
+                    continue
+                for index, (eid, guard) in enumerate(entries):
+                    if eid.kind is not EntityKind.DATA:
+                        continue
+                    for imported, use_guard, _ in imports:
+                        if imported == eid or arena.disjoint(guard, use_guard) is Proof.YES:
+                            continue
+                        if observed is None:
+                            observed = _observed_build_guard(builder, u)
+                        overlap = arena.and_(guard, use_guard)
+                        if (arena.satisfiable(observed) is not Proof.YES
+                                or arena.disjoint(observed, overlap) is not Proof.YES):
+                            continue
+                        builder.add_invalid_subdomain(InvalidSubdomainRecord(
+                            guard=overlap, node_id=eid.declaration_node, scope_id=mod_scope,
+                            status=ConfigDomainStatus.SOURCE_INVALID,
+                            reason=f"local declaration of '{name}' conflicts with USE association",
+                            candidate_entities=(eid, imported),
+                        ))
+                        guard = arena.and_(guard, arena.not_(use_guard))
+                        entries[index] = (eid, guard)
             mod_guard = builder.node_guard(u.unit_node_id)
             acc_recs = builder.accessibility_records(mod_scope)
             def_priv_list = [r.guard for r in acc_recs if not r.names and r.access == "PRIVATE"]

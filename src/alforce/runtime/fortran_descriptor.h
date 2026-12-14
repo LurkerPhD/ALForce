@@ -398,11 +398,7 @@ struct fortran_array {
 #ifdef F2C_ABI_IFORT
         return _dims()[k].extent;
 #else
-        if (data == nullptr && _dims()[k].stride == 0
-            && _dims()[k].lbound == 0 && _dims()[k].ubound == 0)
-            return 0;
-        ptrdiff_t ext = _dims()[k].ubound - _dims()[k].lbound + 1;
-        return ext > 0 ? ext : 0;
+        return _dims()[k].ubound - _dims()[k].lbound + 1;
 #endif
     }
     ptrdiff_t _stride_elems(int k) const {
@@ -1405,6 +1401,7 @@ public:
         // states for an assumed-length view.  Every other element type
         // materializes as itself.
         using _Out = _value_elem_t;
+        if (_data_ptr() == nullptr) return arr<_Out, Rank>{};
         std::array<int, Rank> dims;
         for (int k = 0; k < Rank; ++k) dims[k] = static_cast<int>(_extent(k));
         arr<_Out, Rank> r(dims);
@@ -1414,7 +1411,7 @@ public:
         // SIGSEGV in gap_dg_zero_sized_3's ``mm = 0`` on an ``ALLOCATE(mm(-2))``.
         ptrdiff_t ntot = 1;
         for (int k = 0; k < Rank; ++k) ntot *= dims[k];
-        if (ntot <= 0 || _data_ptr() == nullptr) return r;
+        if (ntot <= 0) return r;
         _Out* dst = r.data();
         ptrdiff_t n = 0;
         ptrdiff_t idx[Rank];

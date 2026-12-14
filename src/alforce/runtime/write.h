@@ -3893,8 +3893,12 @@ struct write_builder {
             // Very wide field: the padded output cannot fit the stack buffer.
             // Format the digits only (%.*f is bounded by the digit count) and
             // emit the leading-space padding separately — no width bound.
-            int n = std::snprintf(buf, sizeof(buf),
-                                  plus ? "%+.*f" : "%.*f", d, val);
+            // Fw.0 keeps the decimal point (F2018 13.7.2.3.2): `#` forces it.
+            int n = std::snprintf(
+                buf, sizeof(buf),
+                plus ? (d == 0 ? "%+#.*f" : "%+.*f")
+                     : (d == 0 ? "%#.*f" : "%.*f"),
+                d, val);
             if (n < 0) return;
             if (n > w) {
                 for (int i = 0; i < w; i++) fputc('*', fp);
@@ -3906,9 +3910,10 @@ struct write_builder {
             // Common case: "%*.*f" right-justifies with leading spaces in one
             // call (the Fortran Fw.d rule), producing the whole field, so the
             // pad-then-digits two-step collapses into one snprintf + one
-            // fwrite.  snprintf returns the would-be length; overflow (n > w)
-            // means Fortran's w-asterisk field.
+            // fwrite.  Fw.0 keeps the decimal point (F2018 13.7.2.3.2), which
+            // printf's `#` flag guarantees.
             std::string _ff = "%";
+            if (d == 0) _ff += '#';
             _ff += _sign;
             _ff += "*.*f";
             int n = std::snprintf(buf, sizeof(buf), _ff.c_str(), w, d, val);

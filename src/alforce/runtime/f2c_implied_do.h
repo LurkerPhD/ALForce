@@ -430,6 +430,15 @@ template<typename T> inline constexpr bool is_implied_do_v = is_implied_do<T>::v
 // The element type is the generator's LEAF type, not its ``value_type``:
 // a nested expansion's value type is the inner generator, while the walk
 // flattens to that generator's own elements (see ``implied_leaf``).
+// Tuple builder for READ implied-DO bodies: lvalue targets (array elements,
+// scalars, substring proxies) stay as T& so READ writes into them, while
+// prvalue nested implied-DO generators (f2c::ido(...)) are moved BY VALUE
+// instead of binding dangling rvalue references (unlike std::forward_as_tuple).
+template<typename... Ts>
+inline std::tuple<Ts...> read_tuple(Ts&&... xs) {
+    return std::tuple<Ts...>(std::forward<Ts>(xs)...);
+}
+
 template<typename Func, typename T>
 inline arr<implied_leaf_t<typename implied_do<Func, T>::value_type>, 1>
 to_array(const implied_do<Func, T>& ido);

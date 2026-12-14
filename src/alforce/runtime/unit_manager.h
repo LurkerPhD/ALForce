@@ -1987,6 +1987,45 @@ private:
     static long rewind_target(FILE* fp, long pos, const UnitInfo& info, bool raw_fd) {
         if (strcasecmp(info.form.c_str(), "UNFORMATTED") == 0 &&
             strcasecmp(info.access.c_str(), "SEQUENTIAL") == 0) {
+            // O(1) fast path: Fortran unformatted sequential records carry a
+            // symmetric 4-byte trailing length marker right before `pos`
+            // (`[int32 len][len payload bytes][int32 len]`).  Read that trailing
+            // marker at `pos - 4` and verify the matching leading marker at
+            // `pos - len - 8`; only fall back to the O(N) forward walk when
+            // `pos` is mid-record or the markers do not match (fixes O(N^2)
+            // BACKSPACE in NJOY2016 util::skiprz on Test65/Test76/Test87).
+            if (pos >= 8) {
+                int32_t end_len = -1;
+                int32_t start_len = -2;
+                int fd_fast = raw_fd ? fileno(fp) : -1;
+                bool read_end = false;
+                if (raw_fd) {
+                    read_end = (pread(fd_fast, &end_len, sizeof(int32_t),
+                                      static_cast<off_t>(pos - 4))
+                                == (ssize_t)sizeof(int32_t));
+                } else {
+                    if (fseeko(fp, static_cast<off_t>(pos - 4), SEEK_SET) == 0) {
+                        read_end = (fread(&end_len, sizeof(int32_t), 1, fp) == 1);
+                    }
+                }
+                if (read_end && end_len >= 0
+                    && static_cast<long>(end_len) <= pos - 8) {
+                    long cand = pos - static_cast<long>(end_len) - 8;
+                    bool read_start = false;
+                    if (raw_fd) {
+                        read_start = (pread(fd_fast, &start_len, sizeof(int32_t),
+                                            static_cast<off_t>(cand))
+                                      == (ssize_t)sizeof(int32_t));
+                    } else {
+                        if (fseeko(fp, static_cast<off_t>(cand), SEEK_SET) == 0) {
+                            read_start = (fread(&start_len, sizeof(int32_t), 1, fp) == 1);
+                        }
+                    }
+                    if (read_start && start_len == end_len) {
+                        return cand;
+                    }
+                }
+            }
             long target = 0;
             long rec_start = 0;   // start of the record being walked
             long prev_start = 0;  // start of the preceding record

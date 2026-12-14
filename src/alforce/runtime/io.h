@@ -1358,6 +1358,15 @@ inline bool read_list_token(FILE* fp, char* tok, size_t cap) {
         tok[0] = '\0';
         return true;
     }
+    // A SLASH in the value position terminates the list-directed input list
+    // (F2018 13.10.3.2); everything remaining on the record is ignored.
+    if (c == '/') {
+        while ((c = std::getc(fp)) != EOF && c != '\n') {}
+        if (c == '\n') std::ungetc(c, fp);
+        tok[0] = '/';
+        tok[1] = '\0';
+        return true;
+    }
     // An EXCLAMATION MARK in the value position starts a comment that runs
     // to the end of the record (F2018 13.10.2 / the `!` extension), so the
     // record carries no further value: answer an EMPTY token (a null value,
@@ -1422,6 +1431,14 @@ inline bool read_list_token(FILE* fp, char* tok, size_t cap) {
         // The separator itself is consumed, not data.
         if ((c == ',' && !list_decimal_comma())
                 || (c == ';' && list_decimal_comma())) break;
+        // A `/` directly attached to an unquoted value (e.g. `20 9437/` in
+        // NJOY2016) terminates THIS value and stays in the stream so the
+        // next item (or ~read_builder) observes the list-directed terminator
+        // (F2018 13.10.3.2).
+        if (c == '/') {
+            std::ungetc(c, fp);
+            break;
+        }
         if (c == '!') {
             // A `!` ATTACHED to a token makes that token malformed (it is
             // not a separator here): measured `"10  1!2"` gives 5010 with

@@ -1005,6 +1005,26 @@ class ImplicitEntityPass(Pass):
                     tag == "Call"
                     and isinstance(source_single_field(source, "called_via"), SourceChild)
                 )
+                has_visible_user_func = (
+                    tag == "FunctionCall"
+                    and not explicit_intrinsic
+                    and (
+                        builder.resolve_procedure_unit(call_scope, name) is not None
+                        or any(
+                            tc.entity_id.kind is EntityKind.PROCEDURE
+                            and not any(
+                                arm.entity_id == tc.entity_id
+                                and arm.is_intrinsic
+                                and not arm.is_external
+                                for arms_v in builder.decl_arms_for_scope(tc.entity_id.scope).values()
+                                for arm in arms_v
+                            )
+                            for tc in builder.resolve_name_in_scope(
+                                call_scope, name.lower(), builder.node_guard(nid)
+                            ).cases
+                        )
+                    )
+                )
                 is_user = (
                     not is_derived_type_ctor
                     and not is_via_call
@@ -1018,6 +1038,7 @@ class ImplicitEntityPass(Pass):
                             and not explicit_intrinsic
                             and (
                                 is_dummy_arg
+                                or has_visible_user_func
                                 or name.upper() not in INTRINSIC_FUNCTION_NAMES
                                 or bool(builder.visible_generics_in_scope(call_scope, name))
                             )

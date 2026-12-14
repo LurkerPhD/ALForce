@@ -4933,7 +4933,17 @@ inline char char_to_char(f2c_i4 i) {
 
 // ── LGE / LGT / LLE / LLT (ASCII lexical comparison, F2018 16.9.115–118) ──
 
-inline int _ascii_cmp(fstring_view a, fstring_view b) {
+inline std::string_view _to_ascii_sv(const char* s) {
+    return std::string_view(s);
+}
+template<typename S,
+         typename = decltype(std::declval<const S&>().data(),
+                             std::declval<const S&>().size())>
+inline std::string_view _to_ascii_sv(const S& s) {
+    return std::string_view(s.data(), s.size());
+}
+
+inline int _ascii_cmp(std::string_view a, std::string_view b) {
     const size_t n1 = a.size();
     const size_t n2 = b.size();
     const size_t n = n1 > n2 ? n1 : n2;
@@ -4949,10 +4959,22 @@ inline int _ascii_cmp(fstring_view a, fstring_view b) {
     return 0;
 }
 
-inline bool lge(fstring_view a, fstring_view b) { return _ascii_cmp(a, b) >= 0; }
-inline bool lgt(fstring_view a, fstring_view b) { return _ascii_cmp(a, b) > 0; }
-inline bool lle(fstring_view a, fstring_view b) { return _ascii_cmp(a, b) <= 0; }
-inline bool llt(fstring_view a, fstring_view b) { return _ascii_cmp(a, b) < 0; }
+template<typename A, typename B>
+inline bool lge(const A& a, const B& b) {
+    return _ascii_cmp(_to_ascii_sv(a), _to_ascii_sv(b)) >= 0;
+}
+template<typename A, typename B>
+inline bool lgt(const A& a, const B& b) {
+    return _ascii_cmp(_to_ascii_sv(a), _to_ascii_sv(b)) > 0;
+}
+template<typename A, typename B>
+inline bool lle(const A& a, const B& b) {
+    return _ascii_cmp(_to_ascii_sv(a), _to_ascii_sv(b)) <= 0;
+}
+template<typename A, typename B>
+inline bool llt(const A& a, const B& b) {
+    return _ascii_cmp(_to_ascii_sv(a), _to_ascii_sv(b)) < 0;
+}
 
 // ── LNBLNK(s) — last non-blank character position (1-based) ──
 // Works with both fstring<N> and raw char*

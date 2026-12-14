@@ -658,7 +658,7 @@ def emit_use_module_var_aliases(
         raw_alias = (
             source_scalar_str(syn, "name")
             or source_scalar_str(syn, "base_name")
-            or source_scalar_str(syn, "var")
+            or source_scalar_str(syn, "var_name")
         ).strip().lower()
         if not raw_alias or raw_alias in seen_aliases or raw_alias in local_declared:
             continue

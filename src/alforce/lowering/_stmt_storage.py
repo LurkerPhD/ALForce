@@ -655,7 +655,11 @@ def emit_use_module_var_aliases(
             continue
         np = names[0]
         syn = program.node(nid).syntax.source
-        raw_alias = (source_scalar_str(syn, "name") or source_scalar_str(syn, "base_name")).strip().lower()
+        raw_alias = (
+            source_scalar_str(syn, "name")
+            or source_scalar_str(syn, "base_name")
+            or source_scalar_str(syn, "var")
+        ).strip().lower()
         if not raw_alias or raw_alias in seen_aliases or raw_alias in local_declared:
             continue
         seen_aliases.add(raw_alias)

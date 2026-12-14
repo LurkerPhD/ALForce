@@ -4931,33 +4931,28 @@ inline char char_to_char(f2c_i4 i) {
     return static_cast<char>(i);
 }
 
-// ── LGE / LGT / LLE / LLT (ASCII lexical comparison) ──
+// ── LGE / LGT / LLE / LLT (ASCII lexical comparison, F2018 16.9.115–118) ──
 
-template<size_t N, size_t M>
-bool lge(const fstring<N>& a, const fstring<M>& b) {
-    size_t min_n = N < M ? N : M;
-    int cmp = std::strncmp(a.data(), b.data(), min_n);
-    if (cmp != 0) return cmp > 0;
-    return N >= M;
+inline int _ascii_cmp(fstring_view a, fstring_view b) {
+    const size_t n1 = a.size();
+    const size_t n2 = b.size();
+    const size_t n = n1 > n2 ? n1 : n2;
+    const char* p1 = a.data();
+    const char* p2 = b.data();
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char c1 = (i < n1) ? static_cast<unsigned char>(p1[i])
+                                          : static_cast<unsigned char>(' ');
+        const unsigned char c2 = (i < n2) ? static_cast<unsigned char>(p2[i])
+                                          : static_cast<unsigned char>(' ');
+        if (c1 != c2) return (c1 < c2) ? -1 : 1;
+    }
+    return 0;
 }
 
-template<size_t N, size_t M>
-bool lgt(const fstring<N>& a, const fstring<M>& b) {
-    size_t min_n = N < M ? N : M;
-    int cmp = std::strncmp(a.data(), b.data(), min_n);
-    if (cmp != 0) return cmp > 0;
-    return N > M;
-}
-
-template<size_t N, size_t M>
-bool lle(const fstring<N>& a, const fstring<M>& b) {
-    return !lgt(a, b);
-}
-
-template<size_t N, size_t M>
-bool llt(const fstring<N>& a, const fstring<M>& b) {
-    return !lge(a, b);
-}
+inline bool lge(fstring_view a, fstring_view b) { return _ascii_cmp(a, b) >= 0; }
+inline bool lgt(fstring_view a, fstring_view b) { return _ascii_cmp(a, b) > 0; }
+inline bool lle(fstring_view a, fstring_view b) { return _ascii_cmp(a, b) <= 0; }
+inline bool llt(fstring_view a, fstring_view b) { return _ascii_cmp(a, b) < 0; }
 
 // ── LNBLNK(s) — last non-blank character position (1-based) ──
 // Works with both fstring<N> and raw char*

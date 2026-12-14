@@ -1123,6 +1123,9 @@ def lower_array_ref_or_call(
     return CppSliceRef(name=slice_raw_base, module_name=slice_mod_name, safe_name=slice_safe_name, slices=slices)
 
 
+_ACTIVE_IDO_VARS: list[str] = []
+
+
 def lower_implied_do(
     program: BoundProgram,
     node_id: NodeID,
@@ -1218,7 +1221,7 @@ def lower_implied_do(
     raw_var = safe_ident(var_name.lower())
     used_ido_names = set((local_vars or {}).values())
     param_name = raw_var if raw_var not in used_ido_names else f"_ido_{var_name.lower()}_{len(local_vars or {})}"
-    outer_ido = [v for v in (local_vars or {}).values() if v.isidentifier() and v != param_name]
+    outer_ido = [v for v in _ACTIVE_IDO_VARS if v.isidentifier() and v != param_name]
     is_nonlocal_ido = False
     sp_ido = node_id.structural_path
     if "contains" not in sp_ido:
@@ -1243,19 +1246,23 @@ def lower_implied_do(
     next_locals = dict(local_vars) if local_vars else {}
     next_locals[var_name.lower()] = param_name
     body_exprs: list[CppExpression] = []
-    for bid in body_ids:
-        b_expr = lower_expr(program, bid, int_width, real_width, next_locals)
-        if logical_io_tag:
-            b_st = program.node(bid).syntax.source.node_id.structural_path
-            b_tag = str(b_st[1]) if len(b_st) > 1 else ""
-            if b_tag != "ImpliedDo":
-                bt = expr_type_in_domain(program, bid)
-                if isinstance(bt, IntrinsicTypeExpr) and bt.category is IntrinsicCategory.LOGICAL and (
-                    logical_io_tag == "all"
-                    or is_aliased_logical_cpp_type(type_expr_to_cpp(bt, int_width, real_width, program=program))
-                ):
-                    b_expr = CppAsLogical(inner=b_expr)
-        body_exprs.append(b_expr)
+    _ACTIVE_IDO_VARS.append(param_name)
+    try:
+        for bid in body_ids:
+            b_expr = lower_expr(program, bid, int_width, real_width, next_locals)
+            if logical_io_tag:
+                b_st = program.node(bid).syntax.source.node_id.structural_path
+                b_tag = str(b_st[1]) if len(b_st) > 1 else ""
+                if b_tag != "ImpliedDo":
+                    bt = expr_type_in_domain(program, bid)
+                    if isinstance(bt, IntrinsicTypeExpr) and bt.category is IntrinsicCategory.LOGICAL and (
+                        logical_io_tag == "all"
+                        or is_aliased_logical_cpp_type(type_expr_to_cpp(bt, int_width, real_width, program=program))
+                    ):
+                        b_expr = CppAsLogical(inner=b_expr)
+            body_exprs.append(b_expr)
+    finally:
+        _ACTIVE_IDO_VARS.pop()
     if len(body_exprs) == 1:
         body_expr: CppExpression = body_exprs[0]
     else:

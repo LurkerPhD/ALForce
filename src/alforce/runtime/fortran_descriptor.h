@@ -1297,6 +1297,23 @@ public:
     fortran_array& operator=(const fortran_array& other) {
         if (this == &other) return *this;
         if (!other._data_ptr()) {
+            // A valid zero-sized descriptor (e.g. from_strides(nullptr, {0}, {1}, {1}))
+            // has data == nullptr yet valid zero-extent bounds: keep the target
+            // allocated with the same zero-sized shape instead of deallocating it
+            // (which would reset gfortran lbound/ubound to 0/0, making size() == 1).
+            bool zero_sized = false;
+            const int _r = Rank > 0 ? Rank : other.rank();
+            for (int k = 0; k < _r; ++k) {
+                if (other._extent(k) == 0
+                    && (other._lbound(k) != 0 || other._stride_elems(k) != 0)) {
+                    zero_sized = true;
+                    break;
+                }
+            }
+            if (zero_sized) {
+                _realloc_like(other);
+                return *this;
+            }
             // An unallocated source leaves the target unallocated.
             deallocate();
             return *this;

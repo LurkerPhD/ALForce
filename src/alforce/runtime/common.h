@@ -2418,6 +2418,12 @@ inline R c_associated(const void* c, const void* t) {
 
 namespace f2c {
 
+// Scalar CHARACTER C_F_POINTER needs the complete view type. CPTR supplies
+// only the address, so keep the pointer's declared length even for a null CPTR.
+inline void c_f_pointer(void* cptr, fstring_view& fptr) {
+    fptr.bind_address(fstring_view(static_cast<char*>(cptr), fptr.len()));
+}
+
 // A CHARACTER stop-code (`stop msg`, `error stop msg`) lowers to a
 // `fstring_view` when the message is a variable or dummy — a view is a
 // (pointer, length) pair, NOT a NUL-terminated C string, so it cannot bind

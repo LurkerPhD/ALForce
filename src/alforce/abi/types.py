@@ -20,13 +20,21 @@ from alforce.cpp_ir.cpp_types import (
 from alforce.pipeline_utils import PipelineError
 
 
-def type_to_string(t: CppType) -> str:
+def type_to_string(t: CppType, *, is_const: bool = False) -> str:
     """Convert a ``CppType`` to its C++ source name.
 
     This is the single, authoritative type-printing function used by
     both the emitter and the IR expression layer.  Never duplicate
     this logic elsewhere.
     """
+    if isinstance(t, CppReferenceType):
+        ref_op = "&&" if t.is_rvalue else "&"
+        return f"{type_to_string(t.pointee_type, is_const=is_const)}{ref_op}"
+    if is_const:
+        # A reference binds to the qualified object. For a pointer object,
+        # const belongs after the star, leaving the pointed-to data alone.
+        base = type_to_string(t)
+        return f"{base} const" if isinstance(t, CppPointerType) else f"const {base}"
     # Lazy import: abi is imported by cpp_ir.emitter during package init,
     # while type_mapping imports cpp_ir — a module-level import would cycle.
     from alforce.type_mapping import (
@@ -129,9 +137,6 @@ def type_to_string(t: CppType) -> str:
         if t.is_function:
             return t.signature
         return f"{type_to_string(t.pointee_type)}*"
-    if isinstance(t, CppReferenceType):
-        ref_op = "&&" if t.is_rvalue else "&"
-        return f"{type_to_string(t.pointee_type)}{ref_op}"
     if isinstance(t, CppTemplateType):
         return t.name
     if isinstance(t, CppNamedType):

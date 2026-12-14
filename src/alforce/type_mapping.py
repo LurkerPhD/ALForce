@@ -1202,6 +1202,15 @@ def fortran_to_cpp_type(ft: FortranType,
     return _map_type(ft, flags)
 
 
+def bind_c_const_pointee(t: CppType | None, *, scalar: bool, intent_in: bool) -> bool:
+    """Qualify direct scalar objects, not descriptors or CHARACTER/array views.
+
+    The C pointer refers to the dummy itself (F2018 18.3.6). A nonpointer
+    INTENT(IN) dummy cannot be defined through that association (8.5.10).
+    """
+    return intent_in and scalar and t is not None and not isinstance(t, CppStringType)
+
+
 def bind_c_interop_element_type(t: CppType) -> Optional[CppType]:
     """The C type of an interoperable ``BIND(C)`` dummy, or ``None``.
 

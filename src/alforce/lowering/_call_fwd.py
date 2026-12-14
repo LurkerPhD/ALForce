@@ -44,9 +44,9 @@ def _external_contract_fwd_function(
     from alforce.hir.semantic_plans import (AlternateReturnContinuation, CallPlan, CallVariant, ExternalContract,
                                         FallbackSlotBudget, LinkageKind, NoKnownProcedure, NoTypeExpr, PassingKind,
                                         ResultKind, ResultProtocol)
-    from alforce.hir.semantic_values import GuardID, OperationID
+    from alforce.hir.semantic_values import GuardID, IntentMode, OperationID
     from alforce.lowering.bound_guards import guarded_case_value, guarded_case_value_or_none, guarded_parameter
-    from alforce.type_mapping import f2c_len_type_name
+    from alforce.type_mapping import bind_c_const_pointee, f2c_len_type_name
 
     assert (isinstance(plan, CallPlan) and isinstance(plan.plan_id.owner, OperationID)
             and isinstance(variant, CallVariant) and isinstance(domain, GuardID))
@@ -147,6 +147,9 @@ def _external_contract_fwd_function(
                 type=arg_cpp_fc if arg.representation is PassingKind.BY_VALUE else CppFundamentalType("void", 0),
                 is_void_ptr=arg.representation is not PassingKind.BY_VALUE,
                 is_bind_c_byaddr=is_bindc_fc and arg.representation is not PassingKind.BY_VALUE,
+                is_const=bind_c_const_pointee(
+                    arg_cpp_fc if c_abi_fc is not None else None,
+                    scalar=arg.dummy_rank == 0, intent_in=arg.dummy_intent is IntentMode.IN),
                 bind_c_abi_type=c_abi_fc)))
             presence_cases.append((case.guard, CppParam(
                 name=hidden_present_param_name(pname), type=CppFundamentalType("bool", 1), is_void_ptr=False)

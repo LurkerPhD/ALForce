@@ -45,7 +45,7 @@ from alforce.lowering.bound_stmt import (
     lower_scope_storage_bindings,
 )
 from alforce.type_mapping import (ARR_TEMPLATE, array_result_data_name, arr_type_name,
-                              bind_c_interop_element_type, f2c_len_type_name,
+                              bind_c_const_pointee, bind_c_interop_element_type, f2c_len_type_name,
                               fortran_char_type_name, fortran_descriptor_type_name,
                               fstring_type_name, fstring_view_type_name, fstrs_view_type_name)
 
@@ -743,6 +743,10 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                 is_void_ptr=True,
                 is_bind_c_byaddr=is_bind_c,
                 bind_c_abi_type=c_abi,
+                is_const=bind_c_const_pointee(
+                    first_type if c_abi is not None else None,
+                    scalar=not any(isinstance(sc.value, ShapeSpec) for sc in declaration.shape.cases),
+                    intent_in=slot.intent is IntentMode.IN),
             )
             ptr = param_void_ptr_name(param)
             entries: list[tuple[GuardID, CppType, CppExpression | None, bool]] = []
@@ -1122,22 +1126,20 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                 )
                             entries.append((guard, CppFundamentalType('auto', 0), init, False))
                         else:
-                            deref = CppPtrDeref(ptr_name=ptr, target_type=emit_type(cpp_type))
+                            # A typed C parameter already points at the scalar.
+                            # Only the opaque ABI slot needs its type restored.
+                            scalar_addr: CppExpression = CppVariableRef(name=ptr)
+                            if c_abi is None:
+                                scalar_addr = CppStaticCast(
+                                    target_type=f"{emit_type(cpp_type)}*", inner=scalar_addr)
+                            init = CppUnaryOp(op="*", operand=scalar_addr)
                             loc_entities, target_entities = _formal_op_entity_sets(program)
                             guard_loc_dummy = (not slot.optional) and (slot.dummy_entity in loc_entities)
                             if slot.optional or guard_loc_dummy or is_entry_null:
                                 absent = f'_f2c_absent_{name}'
                                 absent_entries.append((guard, cpp_type, CppInitializerList(elements=[]), False))
-                                init = CppConditional(condition=CppVariableRef(name=ptr), when_true=deref,
+                                init = CppConditional(condition=CppVariableRef(name=ptr), when_true=init,
                                                       when_false=CppVariableRef(name=absent))
-                            else:
-                                init = CppUnaryOp(
-                                    op="*",
-                                    operand=CppStaticCast(
-                                        target_type=f"{emit_type(cpp_type)}*",
-                                        inner=CppVariableRef(name=ptr),
-                                    ),
-                                )
                             is_target_passed_dummy = (
                                 slot.intent is IntentMode.IN
                                 and not slot.optional
@@ -1178,7 +1180,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                 slot_bindings.extend(guarded_statements(program, arena, formal_guard, [
                     (guard, [CppVarDecl(name=f'_f2c_absent_{name}', type=typ, init_expr=init)])
                     for guard, typ, init, _ in absent_entries]))
-            is_const = (slot.intent is IntentMode.IN and not slot.optional
+            is_const = param.is_const or (slot.intent is IntentMode.IN and not slot.optional
                         and not is_dyn_dummy
                         and not is_proc_ptr_dummy
                         and not any(isinstance(c.value, ShapeSpec) for c in declaration.shape.cases)

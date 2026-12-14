@@ -1266,7 +1266,7 @@ def lower_implied_do(
     if len(body_exprs) == 1:
         body_expr: CppExpression = body_exprs[0]
     else:
-        tuple_fn = "f2c::read_tuple" if is_read_io else "std::make_tuple"
+        tuple_fn = runtime_name("READ_TUPLE") if is_read_io else "std::make_tuple"
         body_expr = CppFunctionCall(name=tuple_fn, args=body_exprs, is_intrinsic=True)
     lam = CppLambdaExpr(
         capture=capture_spec,

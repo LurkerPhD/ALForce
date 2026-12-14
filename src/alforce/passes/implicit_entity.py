@@ -1012,6 +1012,13 @@ class ImplicitEntityPass(Pass):
                         builder.resolve_procedure_unit(call_scope, name) is not None
                         or any(
                             tc.entity_id.kind is EntityKind.PROCEDURE
+                            and not any(
+                                arm.entity_id == tc.entity_id
+                                and arm.is_intrinsic
+                                and not arm.is_external
+                                for arms_v in builder.decl_arms_for_scope(tc.entity_id.scope).values()
+                                for arm in arms_v
+                            )
                             for tc in builder.resolve_name_in_scope(
                                 call_scope, name.lower(), builder.node_guard(nid)
                             ).cases

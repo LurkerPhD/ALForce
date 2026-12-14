@@ -30,7 +30,7 @@ from alforce.hir.semantic_builder import (
     StageToken,
     is_assignment_shaped_data_stmt,
     normalize_derived_type_spelling,
-    source_decl_dimensions,
+    source_decl_dimension_arms,
     source_array_subscripts,
     source_field,
     source_scalar_bool,
@@ -86,7 +86,7 @@ from alforce.passes._decl_collect_helpers import (
     _is_supported_decl_type,
     _iter_block_body_node_ids,
     _recover_generic_specs_from_tokens,
-    _resolve_decl_dimensions,
+    _resolve_decl_dimension_arms,
     _unsupported_family_for_attr,
     _unsupported_family_for_type,
     _validate_decl_dims,
@@ -770,14 +770,17 @@ class DeclarationCollectPass(Pass):
                         var_name = raw_name.lower()
                         if not var_name:
                             continue
-                        dim_specs = _resolve_decl_dimensions(builder, var_node, child)
-                        if not _validate_decl_dims(
-                            builder,
-                            dim_specs,
-                            var_item.node_id,
-                            raw_name,
-                            dc,
-                            is_dummy=var_name in dummy_set,
+                        dim_arms = _resolve_decl_dimension_arms(builder, var_node, child)
+                        if any(
+                            not _validate_decl_dims(
+                                builder,
+                                dspecs,
+                                var_item.node_id,
+                                raw_name,
+                                dc,
+                                is_dummy=var_name in dummy_set,
+                            )
+                            for _dg, dspecs in dim_arms
                         ):
                             continue
                         init_val = source_single_field(var_node, "initial_value")
@@ -803,37 +806,42 @@ class DeclarationCollectPass(Pass):
                             )
                             entity_counter[key] = (entity_id, raw_name)
                             builder.set_entity_name(entity_id, raw_name)
+                        arena_p = builder.guard_arena()
+                        eff_dim_arms = dim_arms if dim_arms else ((arena_p.true(), ()),)
                         _reg_ids: list[MacroExpansionArmID] = []
                         _reg_guards: list[GuardID] = []
                         _reg_external: list[bool] = []
-                        for _arm_guard, _arm_init, _macro_name, _macro_ext, _arm_id in init_arms:
-                            _full_guard = builder.guard_arena().and_(
-                                decl_guard, builder.node_guard(var_item.node_id),
-                                *(() if _arm_guard is None else (_arm_guard,)),
-                            )
-                            arm = CollectedDeclArm(
-                                entity_id=entity_id,
-                                scope_id=target_scope,
-                                var_name=var_name,
-                                guard=_full_guard,
-                                var_type="PARAMETER",
-                                kind_value=0,
-                                kind_name="",
-                                kind_selector_node=None,
-                                kind_selector_token="",
-                                is_parameter=True,
-                                initializer_node=_arm_init,
-                                decl_node_id=child_id,
-                                origin=var_node.origin,
-                                dim_specs=dim_specs,
-                                macro_arm_name=_macro_name,
-                                macro_arm_external=_macro_ext,
-                            )
-                            builder.add_decl_arm(arm)
-                            if _macro_name and isinstance(_arm_id, MacroExpansionArmID):
-                                _reg_ids.append(_arm_id)
-                                _reg_guards.append(_full_guard)
-                                _reg_external.append(_macro_ext)
+                        for _dim_guard, dim_specs in eff_dim_arms:
+                            for _arm_guard, _arm_init, _macro_name, _macro_ext, _arm_id in init_arms:
+                                _full_guard = arena_p.and_(
+                                    decl_guard, builder.node_guard(var_item.node_id), _dim_guard,
+                                    *(() if _arm_guard is None else (_arm_guard,)),
+                                )
+                                if arena_p.satisfiable(_full_guard) is Proof.NO:
+                                    continue
+                                arm = CollectedDeclArm(
+                                    entity_id=entity_id,
+                                    scope_id=target_scope,
+                                    var_name=var_name,
+                                    guard=_full_guard,
+                                    var_type="PARAMETER",
+                                    kind_value=0,
+                                    kind_name="",
+                                    kind_selector_node=None,
+                                    kind_selector_token="",
+                                    is_parameter=True,
+                                    initializer_node=_arm_init,
+                                    decl_node_id=child_id,
+                                    origin=var_node.origin,
+                                    dim_specs=dim_specs,
+                                    macro_arm_name=_macro_name,
+                                    macro_arm_external=_macro_ext,
+                                )
+                                builder.add_decl_arm(arm)
+                                if _macro_name and isinstance(_arm_id, MacroExpansionArmID):
+                                    _reg_ids.append(_arm_id)
+                                    _reg_guards.append(_full_guard)
+                                    _reg_external.append(_macro_ext)
                         if _reg_ids and len({a[2] for a in init_arms if a[2]}) == 1:
                             _register_macro_parameter_group(
                                 builder, _reg_ids, _reg_guards, _reg_external,
@@ -1011,7 +1019,7 @@ class DeclarationCollectPass(Pass):
                     and not attrs
                     and any(
                         isinstance(vi, SourceChild)
-                        and bool(source_decl_dimensions(builder.source_node(vi.node_id), child))
+                        and bool(source_decl_dimension_arms(builder, builder.source_node(vi.node_id), child))
                         for vi in source_field(child, "variables")
                     )
                 )
@@ -1042,8 +1050,8 @@ class DeclarationCollectPass(Pass):
                         var_name = raw_name.lower()
                         if not var_name:
                             continue
-                        dim_specs = _resolve_decl_dimensions(builder, var_node, child)
-                        if not dim_specs:
+                        dim_arms = _resolve_decl_dimension_arms(builder, var_node, child)
+                        if not dim_arms:
                             err = builder.mark_unsupported(
                                 CellKey(var_item.node_id, "R3", "shape"),
                                 "R3",
@@ -1052,9 +1060,18 @@ class DeclarationCollectPass(Pass):
                             ).error
                             dc.error("E_UNSUP", str(err))
                             continue
-                        if not _validate_decl_dims(builder, dim_specs, var_item.node_id, raw_name, dc,
-                                                   is_dummy=var_name in dummy_set,
-                                                   is_cray_pointee=var_name in cray_pointee_set):
+                        if any(
+                            not _validate_decl_dims(
+                                builder,
+                                dspecs,
+                                var_item.node_id,
+                                raw_name,
+                                dc,
+                                is_dummy=var_name in dummy_set,
+                                is_cray_pointee=var_name in cray_pointee_set,
+                            )
+                            for _dg, dspecs in dim_arms
+                        ):
                             continue
                         key = (target_scope, var_name)
                         if key in entity_counter:
@@ -1068,25 +1085,30 @@ class DeclarationCollectPass(Pass):
                             )
                             entity_counter[key] = (entity_id, raw_name)
                             builder.set_entity_name(entity_id, raw_name)
-                        arm = CollectedDeclArm(
-                            entity_id=entity_id,
-                            scope_id=target_scope,
-                            var_name=var_name,
-                            guard=builder.guard_arena().and_(
-                                decl_guard, builder.node_guard(var_item.node_id)
-                            ),
-                            var_type="DIMENSION",
-                            kind_value=0,
-                            kind_name="",
-                            kind_selector_node=None,
-                            kind_selector_token="",
-                            is_parameter=False,
-                            initializer_node=None,
-                            decl_node_id=child_id,
-                            origin=var_node.origin,
-                            dim_specs=dim_specs,
-                        )
-                        builder.add_decl_arm(arm)
+                        arena_d = builder.guard_arena()
+                        for _dim_guard, dim_specs in dim_arms:
+                            _full_dim_guard = arena_d.and_(
+                                decl_guard, builder.node_guard(var_item.node_id), _dim_guard
+                            )
+                            if arena_d.satisfiable(_full_dim_guard) is Proof.NO:
+                                continue
+                            arm = CollectedDeclArm(
+                                entity_id=entity_id,
+                                scope_id=target_scope,
+                                var_name=var_name,
+                                guard=_full_dim_guard,
+                                var_type="DIMENSION",
+                                kind_value=0,
+                                kind_name="",
+                                kind_selector_node=None,
+                                kind_selector_token="",
+                                is_parameter=False,
+                                initializer_node=None,
+                                decl_node_id=child_id,
+                                origin=var_node.origin,
+                                dim_specs=dim_specs,
+                            )
+                            builder.add_decl_arm(arm)
                         builder.associate_node_record(var_item.node_id, entity_id)
                         builder.associate_node_record(child_id, entity_id)
                     return
@@ -1181,15 +1203,18 @@ class DeclarationCollectPass(Pass):
                             continue
                         cb_names.append(var_name)
                         cb_nodes.append(var_item.node_id)
-                        dim_specs = _resolve_decl_dimensions(builder, var_node, child)
-                        if dim_specs:
-                            if not _validate_decl_dims(
-                                builder,
-                                dim_specs,
-                                var_item.node_id,
-                                raw_name,
-                                dc,
-                                is_dummy=var_name in dummy_set,
+                        dim_arms = _resolve_decl_dimension_arms(builder, var_node, child)
+                        if dim_arms:
+                            if any(
+                                not _validate_decl_dims(
+                                    builder,
+                                    dspecs,
+                                    var_item.node_id,
+                                    raw_name,
+                                    dc,
+                                    is_dummy=var_name in dummy_set,
+                                )
+                                for _dg, dspecs in dim_arms
                             ):
                                 continue
                             key = (target_scope, var_name)
@@ -1204,25 +1229,29 @@ class DeclarationCollectPass(Pass):
                                 )
                                 entity_counter[key] = (entity_id, raw_name)
                                 builder.set_entity_name(entity_id, raw_name)
-                            arm = CollectedDeclArm(
-                                entity_id=entity_id,
-                                scope_id=target_scope,
-                                var_name=var_name,
-                                guard=arena_cb.and_(
-                                    effective_cb_guard, builder.node_guard(var_item.node_id)
-                                ),
-                                var_type="DIMENSION",
-                                kind_value=0,
-                                kind_name="",
-                                kind_selector_node=None,
-                                kind_selector_token="",
-                                is_parameter=False,
-                                initializer_node=None,
-                                decl_node_id=child_id,
-                                origin=var_node.origin,
-                                dim_specs=dim_specs,
-                            )
-                            builder.add_decl_arm(arm)
+                            for _dim_guard, dim_specs in dim_arms:
+                                _full_cb_guard = arena_cb.and_(
+                                    effective_cb_guard, builder.node_guard(var_item.node_id), _dim_guard
+                                )
+                                if arena_cb.satisfiable(_full_cb_guard) is Proof.NO:
+                                    continue
+                                arm = CollectedDeclArm(
+                                    entity_id=entity_id,
+                                    scope_id=target_scope,
+                                    var_name=var_name,
+                                    guard=_full_cb_guard,
+                                    var_type="DIMENSION",
+                                    kind_value=0,
+                                    kind_name="",
+                                    kind_selector_node=None,
+                                    kind_selector_token="",
+                                    is_parameter=False,
+                                    initializer_node=None,
+                                    decl_node_id=child_id,
+                                    origin=var_node.origin,
+                                    dim_specs=dim_specs,
+                                )
+                                builder.add_decl_arm(arm)
                             builder.associate_node_record(var_item.node_id, entity_id)
                     if cb_names:
                         builder.add_common_block(
@@ -1332,7 +1361,7 @@ class DeclarationCollectPass(Pass):
                     and all(isinstance(vi, SourceChild) and builder.has_source_node(vi.node_id) for vi in var_items)
                 ):
                     def _is_bare_decl(vn: SourceNode) -> bool:
-                        if source_decl_dimensions(vn, child):
+                        if source_decl_dimension_arms(builder, vn, child):
                             return False
                         if source_scalar_bool(vn, "length_specified", False):
                             return False
@@ -1420,16 +1449,19 @@ class DeclarationCollectPass(Pass):
                         ).error
                         dc.error("E_CONFLICT", str(cerr))
                         continue
-                    dim_specs = _resolve_decl_dimensions(builder, var_node, child)
-                    if not _validate_decl_dims(
-                        builder,
-                        dim_specs,
-                        var_item.node_id,
-                        raw_name,
-                        dc,
-                        is_dummy=var_name in dummy_set,
-                        is_parameter=is_parameter,
-                        is_cray_pointee=var_name in cray_pointee_set,
+                    dim_arms = _resolve_decl_dimension_arms(builder, var_node, child)
+                    if any(
+                        not _validate_decl_dims(
+                            builder,
+                            dspecs,
+                            var_item.node_id,
+                            raw_name,
+                            dc,
+                            is_dummy=var_name in dummy_set,
+                            is_parameter=is_parameter,
+                            is_cray_pointee=var_name in cray_pointee_set,
+                        )
+                        for _dg, dspecs in dim_arms
                     ):
                         continue
                     from_fn_hdr = False
@@ -1541,60 +1573,66 @@ class DeclarationCollectPass(Pass):
                         entity_counter[key] = (entity_id, preferred)
                         builder.set_entity_name(entity_id, preferred)
 
+                    arena_v = builder.guard_arena()
+                    eff_dim_arms2 = dim_arms if dim_arms else ((arena_v.true(), ()),)
                     _arm_specs = init_arms
                     _reg_ids2: list[MacroExpansionArmID] = []
                     _reg_guards2: list[GuardID] = []
                     _reg_external2: list[bool] = []
-                    for _arm_guard, _arm_init, _macro_name, _macro_ext, _arm_id in _arm_specs:
-                        _full_guard = builder.guard_arena().and_(
-                            decl_guard, builder.node_guard(var_item.node_id),
-                            *(() if _arm_guard is None else (_arm_guard,)),
-                        )
-                        arm = CollectedDeclArm(
-                            entity_id=entity_id,
-                            scope_id=target_scope,
-                            var_name=var_name,
-                            guard=_full_guard,
-                            var_type=var_type,
-                            kind_value=kind_value,
-                            kind_name=kind_name,
-                            kind_selector_node=kind_selector_node,
-                            kind_selector_token=kind_selector_token,
-                            is_parameter=is_parameter,
-                            initializer_node=_arm_init,
-                            decl_node_id=child_id,
-                            origin=var_node.origin,
-                            char_len_value=v_len_val,
-                            char_len_name=v_len_name,
-                            char_len_inquiry=v_len_inq,
-                            char_len_expr_node=v_len_expr,
-                            char_len_is_assumed=v_is_assumed,
-                            dim_specs=dim_specs,
-                            intent=intent_val,
-                            is_optional=is_opt_attr,
-                            is_value=is_val_attr,
-                            is_from_function_header=from_fn_hdr,
-                            is_external="EXTERNAL" in attrs,
-                            is_procedure=is_proc_var,
-                            is_pointer="POINTER" in attrs,
-                            is_allocatable="ALLOCATABLE" in attrs,
-                            is_target="TARGET" in attrs,
-                            is_contiguous="CONTIGUOUS" in attrs,
-                            char_len_deferred=v_is_deferred,
-                            is_save="SAVE" in attrs,
-                            macro_arm_name=_macro_name,
-                            macro_arm_external=_macro_ext,
-                        )
-                        builder.add_decl_arm(arm)
-                        if _macro_name and isinstance(_arm_id, MacroExpansionArmID):
-                            _reg_ids2.append(_arm_id)
-                            _reg_guards2.append(_full_guard)
-                            _reg_external2.append(_macro_ext)
+                    for _dim_guard, dim_specs in eff_dim_arms2:
+                        for _arm_guard, _arm_init, _macro_name, _macro_ext, _arm_id in _arm_specs:
+                            _full_guard = arena_v.and_(
+                                decl_guard, builder.node_guard(var_item.node_id), _dim_guard,
+                                *(() if _arm_guard is None else (_arm_guard,)),
+                            )
+                            if arena_v.satisfiable(_full_guard) is Proof.NO:
+                                continue
+                            arm = CollectedDeclArm(
+                                entity_id=entity_id,
+                                scope_id=target_scope,
+                                var_name=var_name,
+                                guard=_full_guard,
+                                var_type=var_type,
+                                kind_value=kind_value,
+                                kind_name=kind_name,
+                                kind_selector_node=kind_selector_node,
+                                kind_selector_token=kind_selector_token,
+                                is_parameter=is_parameter,
+                                initializer_node=_arm_init,
+                                decl_node_id=child_id,
+                                origin=var_node.origin,
+                                char_len_value=v_len_val,
+                                char_len_name=v_len_name,
+                                char_len_inquiry=v_len_inq,
+                                char_len_expr_node=v_len_expr,
+                                char_len_is_assumed=v_is_assumed,
+                                dim_specs=dim_specs,
+                                intent=intent_val,
+                                is_optional=is_opt_attr,
+                                is_value=is_val_attr,
+                                is_from_function_header=from_fn_hdr,
+                                is_external="EXTERNAL" in attrs,
+                                is_procedure=is_proc_var,
+                                is_pointer="POINTER" in attrs,
+                                is_allocatable="ALLOCATABLE" in attrs,
+                                is_target="TARGET" in attrs,
+                                is_contiguous="CONTIGUOUS" in attrs,
+                                char_len_deferred=v_is_deferred,
+                                is_save="SAVE" in attrs,
+                                macro_arm_name=_macro_name,
+                                macro_arm_external=_macro_ext,
+                            )
+                            builder.add_decl_arm(arm)
+                            if _macro_name and isinstance(_arm_id, MacroExpansionArmID):
+                                _reg_ids2.append(_arm_id)
+                                _reg_guards2.append(_full_guard)
+                                _reg_external2.append(_macro_ext)
                     if _reg_ids2 and len({a[2] for a in _arm_specs if a[2]}) == 1:
                         _register_macro_parameter_group(
                             builder, _reg_ids2, _reg_guards2, _reg_external2,
                             next(a[2] for a in _arm_specs if a[2]),
                         )
+                    var_full_guard = arena_v.and_(decl_guard, builder.node_guard(var_item.node_id))
                     if "PUBLIC" in attrs:
                         builder.add_accessibility_record(
                             CollectedAccessibilityRecord(
@@ -1602,7 +1640,7 @@ class DeclarationCollectPass(Pass):
                                 node_id=var_item.node_id,
                                 access="PUBLIC",
                                 names=(var_name,),
-                                guard=arm.guard,
+                                guard=var_full_guard,
                             )
                         )
                     if "PRIVATE" in attrs:
@@ -1612,7 +1650,7 @@ class DeclarationCollectPass(Pass):
                                 node_id=var_item.node_id,
                                 access="PRIVATE",
                                 names=(var_name,),
-                                guard=arm.guard,
+                                guard=var_full_guard,
                             )
                         )
                     builder.associate_node_record(var_item.node_id, entity_id)

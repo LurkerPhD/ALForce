@@ -663,9 +663,25 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
             ]
             cov = arena.or_(*(vg for vg, _vv, _vp in int_vals)) if int_vals else arena.false()
             if arena.implies(active_g, cov) is not Proof.YES:
+                remaining = arena.and_(active_g, arena.not_(cov))
+                macro_vals = [
+                    (vg, vp)
+                    for vg, vv, vp in evaluator.eval_parameter_initializer(
+                        bnode, arm.scope_id, remaining, allow_macro_operand=True
+                    )
+                    if isinstance(vv, BuildConstantExpression)
+                ]
+                if macro_vals:
+                    macro_cov = arena.or_(cov, *(vg for vg, _vp in macro_vals))
+                    if arena.implies(active_g, macro_cov) is Proof.YES:
+                        return [*int_vals, *((vg, None, vp) for vg, vp in macro_vals)]
+                    remaining = arena.and_(active_g, arena.not_(macro_cov))
                 if (is_dummy or arm.scope_id.kind in (ScopeKind.PROCEDURE, ScopeKind.BLOCK)) and tcases:
-                    remaining = arena.and_(active_g, arena.not_(cov))
-                    return [*int_vals, (remaining, None, (arm.origin,))]
+                    return [
+                        *int_vals,
+                        *((vg, None, vp) for vg, vp in macro_vals),
+                        (remaining, None, (arm.origin,)),
+                    ]
                 if _guard_in_input_missing_subdomain(arm.scope_id, active_g):
                     return []
                 _emit_unsup(

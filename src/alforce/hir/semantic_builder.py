@@ -849,100 +849,181 @@ def _decode_dim_bound_slot(
     return None, None, "unsupported"
 
 
-def source_decl_dimensions(
+def _decode_dim_parts(
+    parts: tuple[object, ...],
+    fb_parts: tuple[object, ...],
+) -> SourceDimSpec:
+    """Decode one concrete dimension slot's parts into a SourceDimSpec."""
+    if not parts:
+        return SourceDimSpec(form_hint="unsupported")
+    if len(parts) == 1:
+        fb0 = fb_parts[0] if len(fb_parts) == 1 else None
+        u_node, u_scalar, hint = _decode_dim_bound_slot(parts[0], fb0)
+        if hint == "assumed_size":
+            return SourceDimSpec(lower_scalar=1, form_hint="assumed_size")
+        if hint != "explicit":
+            return SourceDimSpec(form_hint=hint)
+        return SourceDimSpec(
+            lower_scalar=1,
+            upper_node=u_node,
+            upper_scalar=u_scalar,
+            form_hint="explicit",
+        )
+    if len(parts) == 2:
+        p0, p1 = parts[0], parts[1]
+        fb0 = fb_parts[0] if len(fb_parts) == 2 else None
+        fb1 = fb_parts[1] if len(fb_parts) == 2 else None
+        if isinstance(p1, NoSourceValue) or (
+            isinstance(p1, SourceScalarValue) and p1.value == ":"
+        ):
+            l_node, l_scalar, l_hint = _decode_dim_bound_slot(p0, fb0)
+            if l_hint == "explicit":
+                return SourceDimSpec(
+                    lower_node=l_node,
+                    lower_scalar=l_scalar,
+                    form_hint="assumed_shape",
+                )
+            return SourceDimSpec(form_hint=l_hint)
+        if isinstance(p1, SourceScalarValue) and p1.value == "*":
+            l_node, l_scalar, l_hint = _decode_dim_bound_slot(p0, fb0)
+            if l_hint == "explicit":
+                return SourceDimSpec(
+                    lower_node=l_node,
+                    lower_scalar=l_scalar,
+                    form_hint="assumed_size",
+                )
+            return SourceDimSpec(form_hint=l_hint)
+        l_node, l_scalar, l_hint = _decode_dim_bound_slot(p0, fb0)
+        u_node, u_scalar, u_hint = _decode_dim_bound_slot(p1, fb1)
+        if l_hint != "explicit":
+            return SourceDimSpec(form_hint=l_hint)
+        if u_hint != "explicit":
+            return SourceDimSpec(form_hint=u_hint)
+        return SourceDimSpec(
+            lower_node=l_node,
+            upper_node=u_node,
+            lower_scalar=l_scalar,
+            upper_scalar=u_scalar,
+            form_hint="explicit",
+        )
+    return SourceDimSpec(form_hint="unsupported")
+
+
+def source_decl_dimension_arms(
+    builder: SemanticBuilder,
     var_node: SourceNode,
     decl_node: SourceNode | None = None,
-) -> tuple[SourceDimSpec, ...]:
-    """Decode declared array dimensions from VariableInfo and/or Declaration."""
+) -> tuple[tuple[GuardID, tuple[SourceDimSpec, ...]], ...]:
+    """Decode declared array dimensions per guard arm from VariableInfo and/or Declaration."""
     var_dims = source_field(var_node, "dimension")
     decl_dims = source_field(decl_node, "dimension") if decl_node is not None else ()
     raw_dims = var_dims if var_dims else decl_dims
-    if not raw_dims:
+    owner_node = var_node if var_dims else decl_node
+    if not raw_dims or owner_node is None:
         return ()
     use_decl_fallback = (
         bool(var_dims)
         and len(var_dims) == len(decl_dims)
     )
-    specs: list[SourceDimSpec] = []
+    arena = builder.guard_arena()
+    prog_idx = builder.node_program_index(owner_node.node_id)
+    decl_prog_idx = builder.node_program_index(decl_node.node_id) if decl_node is not None else prog_idx
+    owner_guard = builder.node_guard(owner_node.node_id)
+    prune_owner = arena.satisfiable(owner_guard) is not Proof.NO
+
+    def _is_live(g: GuardID) -> bool:
+        return arena.satisfiable(arena.and_(owner_guard, g) if prune_owner else g) is not Proof.NO
+
+    def _expand_choice_value(
+        val: object,
+        p_idx: int,
+        active_g: GuardID,
+    ) -> list[tuple[GuardID, object]]:
+        if isinstance(val, SourceChoice):
+            out: list[tuple[GuardID, object]] = []
+            for alt in val.alternatives:
+                inter = arena.and_(active_g, builder.remap_guard(alt.guard, p_idx))
+                if not _is_live(inter):
+                    continue
+                if len(alt.items) == 1:
+                    out.extend(_expand_choice_value(alt.items[0], p_idx, inter))
+                else:
+                    out.append((inter, alt.items))
+            return out
+        return [(active_g, val)]
+
+    def _expand_dim_item(
+        item: object,
+        fb_raw: object | None,
+        active_g: GuardID,
+    ) -> list[tuple[GuardID, tuple[SourceDimSpec, ...]]]:
+        out: list[tuple[GuardID, tuple[SourceDimSpec, ...]]] = []
+        for item_g, concrete_item in _expand_choice_value(item, prog_idx, active_g):
+            if isinstance(concrete_item, tuple):
+                if not concrete_item:
+                    out.append((item_g, (SourceDimSpec(form_hint="unsupported"),)))
+                    continue
+                sub_combos: list[tuple[GuardID, tuple[SourceDimSpec, ...]]] = [(item_g, ())]
+                for sub in concrete_item:
+                    sub_arms = _expand_dim_item(sub, None, item_g)
+                    next_sub: list[tuple[GuardID, tuple[SourceDimSpec, ...]]] = []
+                    for cg, cur_specs in sub_combos:
+                        for sg, s_specs in sub_arms:
+                            ig = arena.and_(cg, sg)
+                            if _is_live(ig):
+                                next_sub.append((ig, (*cur_specs, *s_specs)))
+                    sub_combos = next_sub
+                    if not sub_combos:
+                        break
+                out.extend(sub_combos)
+                continue
+            parts = concrete_item.items if isinstance(concrete_item, SourceSequenceValue) else (concrete_item,)
+            fb_parts = (
+                fb_raw.items
+                if isinstance(fb_raw, SourceSequenceValue)
+                else ((fb_raw,) if fb_raw is not None else ())
+            )
+            if not parts:
+                out.append((item_g, (SourceDimSpec(form_hint="unsupported"),)))
+                continue
+            part_combos: list[tuple[GuardID, tuple[object, ...], tuple[object, ...]]] = [
+                (item_g, (), ())
+            ]
+            for p_idx_slot, part in enumerate(parts):
+                fb_p = fb_parts[p_idx_slot] if len(fb_parts) == len(parts) else None
+                expanded_parts = _expand_choice_value(part, prog_idx, item_g)
+                if isinstance(fb_p, SourceChoice):
+                    expanded_fbs = _expand_choice_value(fb_p, decl_prog_idx, item_g)
+                else:
+                    expanded_fbs = [(item_g, fb_p)]
+                next_parts: list[tuple[GuardID, tuple[object, ...], tuple[object, ...]]] = []
+                for pg, acc_p, acc_fb in part_combos:
+                    for ep_g, ep_val in expanded_parts:
+                        for ef_g, ef_val in expanded_fbs:
+                            ig = arena.and_(pg, ep_g, ef_g)
+                            if _is_live(ig):
+                                next_parts.append((ig, (*acc_p, ep_val), (*acc_fb, ef_val)))
+                part_combos = next_parts
+                if not part_combos:
+                    break
+            for pg, c_parts, c_fb_parts in part_combos:
+                out.append((pg, (_decode_dim_parts(c_parts, c_fb_parts),)))
+        return out
+
+    combos: list[tuple[GuardID, tuple[SourceDimSpec, ...]]] = [(arena.true(), ())]
     for idx, item in enumerate(raw_dims):
-        parts = item.items if isinstance(item, SourceSequenceValue) else (item,)
         fb_raw = decl_dims[idx] if (use_decl_fallback and idx < len(decl_dims)) else None
-        fb_parts = (
-            fb_raw.items
-            if isinstance(fb_raw, SourceSequenceValue)
-            else ((fb_raw,) if fb_raw is not None else ())
-        )
-        if not parts:
-            specs.append(SourceDimSpec(form_hint="unsupported"))
-            continue
-        if len(parts) == 1:
-            fb0 = fb_parts[0] if len(fb_parts) == 1 else None
-            u_node, u_scalar, hint = _decode_dim_bound_slot(parts[0], fb0)
-            if hint == "assumed_size":
-                specs.append(SourceDimSpec(lower_scalar=1, form_hint="assumed_size"))
-            elif hint != "explicit":
-                specs.append(SourceDimSpec(form_hint=hint))
-            else:
-                specs.append(
-                    SourceDimSpec(
-                        lower_scalar=1,
-                        upper_node=u_node,
-                        upper_scalar=u_scalar,
-                        form_hint="explicit",
-                    )
-                )
-            continue
-        if len(parts) == 2:
-            p0, p1 = parts[0], parts[1]
-            fb0 = fb_parts[0] if len(fb_parts) == 2 else None
-            fb1 = fb_parts[1] if len(fb_parts) == 2 else None
-            if isinstance(p1, NoSourceValue) or (
-                isinstance(p1, SourceScalarValue) and p1.value == ":"
-            ):
-                l_node, l_scalar, l_hint = _decode_dim_bound_slot(p0, fb0)
-                if l_hint == "explicit":
-                    specs.append(
-                        SourceDimSpec(
-                            lower_node=l_node,
-                            lower_scalar=l_scalar,
-                            form_hint="assumed_shape",
-                        )
-                    )
-                else:
-                    specs.append(SourceDimSpec(form_hint=l_hint))
-                continue
-            if isinstance(p1, SourceScalarValue) and p1.value == "*":
-                l_node, l_scalar, l_hint = _decode_dim_bound_slot(p0, fb0)
-                if l_hint == "explicit":
-                    specs.append(
-                        SourceDimSpec(
-                            lower_node=l_node,
-                            lower_scalar=l_scalar,
-                            form_hint="assumed_size",
-                        )
-                    )
-                else:
-                    specs.append(SourceDimSpec(form_hint=l_hint))
-                continue
-            l_node, l_scalar, l_hint = _decode_dim_bound_slot(p0, fb0)
-            u_node, u_scalar, u_hint = _decode_dim_bound_slot(p1, fb1)
-            if l_hint != "explicit":
-                specs.append(SourceDimSpec(form_hint=l_hint))
-            elif u_hint != "explicit":
-                specs.append(SourceDimSpec(form_hint=u_hint))
-            else:
-                specs.append(
-                    SourceDimSpec(
-                        lower_node=l_node,
-                        upper_node=u_node,
-                        lower_scalar=l_scalar,
-                        upper_scalar=u_scalar,
-                        form_hint="explicit",
-                    )
-                )
-            continue
-        specs.append(SourceDimSpec(form_hint="unsupported"))
-    return tuple(specs)
+        dim_arms = _expand_dim_item(item, fb_raw, arena.true())
+        next_combos: list[tuple[GuardID, tuple[SourceDimSpec, ...]]] = []
+        for cg, cur_specs in combos:
+            for dg, d_specs in dim_arms:
+                ig = arena.and_(cg, dg)
+                if _is_live(ig):
+                    next_combos.append((ig, (*cur_specs, *d_specs)))
+        combos = next_combos
+        if not combos:
+            break
+    return tuple(combos)
 
 
 def _decode_triplet_items(

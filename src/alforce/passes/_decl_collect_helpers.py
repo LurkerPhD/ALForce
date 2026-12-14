@@ -8,6 +8,7 @@ from typing import Any
 from alforce.hir.associations import (
     CollectedAccessibilityRecord,
 )
+from alforce.hir.guards import Proof
 from alforce.hir.semantic_builder import (
     CellKey,
     CollectedDerivedTypeRecord,
@@ -18,7 +19,7 @@ from alforce.hir.semantic_builder import (
     SemanticBuilder,
     SourceDimSpec,
     normalize_derived_type_spelling,
-    source_decl_dimensions,
+    source_decl_dimension_arms,
     source_field,
     source_scalar_bool,
     source_scalar_int,
@@ -256,51 +257,62 @@ def _collect_derived_type(
             cl_expr_fld = source_single_field(mnode, "length_expr")
             if m_clen_expr_node is None and isinstance(cl_expr_fld, SourceChild):
                 m_clen_expr_node = cl_expr_fld.node_id
-            m_dims = source_decl_dimensions(mnode, mnode)
-            if not _validate_decl_dims(
-                builder, m_dims, mnode.node_id, raw_mname, dc, is_dummy=False
-            ):
-                return
+            m_dim_arms = source_decl_dimension_arms(builder, mnode, mnode)
+            for _dg, m_dims in m_dim_arms:
+                if not _validate_decl_dims(
+                    builder, m_dims, mnode.node_id, raw_mname, dc, is_dummy=False
+                ):
+                    return
             init_fld = source_single_field(mnode, "initial_value")
             init_nid = init_fld.node_id if isinstance(init_fld, SourceChild) else None
-            comp_eid = EntityID(
-                kind=EntityKind.PROCEDURE if m_is_proc else EntityKind.DATA,
-                scope=scope_id,
-                declaration_node=mnode.node_id,
-                item_position=len(members),
-            )
-            builder.set_entity_name(comp_eid, raw_mname)
-            builder.associate_node_record(mnode.node_id, comp_eid)
-            members.append(
-                CollectedTypeMemberRecord(
-                    entity_id=comp_eid,
-                    name=mname,
-                    raw_name=raw_mname,
-                    node_id=mnode.node_id,
-                    guard=builder.node_guard(mnode.node_id),
-                    var_type=m_vtype,
-                    kind_value=m_kind,
-                    kind_name=m_kname,
-                    kind_selector_node=m_ks_node,
-                    kind_selector_token=m_ks_tok,
-                    char_len_value=m_clen,
-                    char_len_name=m_clen_name,
-                    char_len_inquiry=m_clen_inq,
-                    char_len_expr_node=m_clen_expr_node,
-                    char_len_assumed=m_clen_assumed,
-                    dim_specs=m_dims,
-                    initializer_node=init_nid,
-                    is_pointer=source_scalar_bool(mnode, "is_pointer", False),
-                    is_allocatable=source_scalar_bool(mnode, "is_allocatable", False),
-                    is_polymorphic=source_scalar_bool(mnode, "is_polymorphic", False),
-                    nopass=source_scalar_bool(mnode, "nopass", False),
-                    pass_arg=m_pass_arg,
-                    char_len_deferred=m_clen_deferred,
-                    is_procedure=m_is_proc,
-                    procedure_interface=m_proc_iface,
-                    origin=mnode.origin,
+            arena_m = builder.guard_arena()
+            mem_base_guard = builder.node_guard(mnode.node_id)
+            effective_dim_arms = m_dim_arms if m_dim_arms else ((arena_m.true(), ()),)
+            associated_mnode = False
+            for _dg, m_dims in effective_dim_arms:
+                mem_g = arena_m.and_(mem_base_guard, _dg)
+                if arena_m.satisfiable(mem_g) is Proof.NO:
+                    continue
+                comp_eid = EntityID(
+                    kind=EntityKind.PROCEDURE if m_is_proc else EntityKind.DATA,
+                    scope=scope_id,
+                    declaration_node=mnode.node_id,
+                    item_position=len(members),
                 )
-            )
+                builder.set_entity_name(comp_eid, raw_mname)
+                if not associated_mnode:
+                    builder.associate_node_record(mnode.node_id, comp_eid)
+                    associated_mnode = True
+                members.append(
+                    CollectedTypeMemberRecord(
+                        entity_id=comp_eid,
+                        name=mname,
+                        raw_name=raw_mname,
+                        node_id=mnode.node_id,
+                        guard=mem_g,
+                        var_type=m_vtype,
+                        kind_value=m_kind,
+                        kind_name=m_kname,
+                        kind_selector_node=m_ks_node,
+                        kind_selector_token=m_ks_tok,
+                        char_len_value=m_clen,
+                        char_len_name=m_clen_name,
+                        char_len_inquiry=m_clen_inq,
+                        char_len_expr_node=m_clen_expr_node,
+                        char_len_assumed=m_clen_assumed,
+                        dim_specs=m_dims,
+                        initializer_node=init_nid,
+                        is_pointer=source_scalar_bool(mnode, "is_pointer", False),
+                        is_allocatable=source_scalar_bool(mnode, "is_allocatable", False),
+                        is_polymorphic=source_scalar_bool(mnode, "is_polymorphic", False),
+                        nopass=source_scalar_bool(mnode, "nopass", False),
+                        pass_arg=m_pass_arg,
+                        char_len_deferred=m_clen_deferred,
+                        is_procedure=m_is_proc,
+                        procedure_interface=m_proc_iface,
+                        origin=mnode.origin,
+                    )
+                )
         elif isinstance(item, SourceSequenceValue):
             for sub in item.items:
                 _visit_members(sub)
@@ -577,13 +589,13 @@ def _validate_decl_dims(
     return True
 
 
-def _resolve_decl_dimensions(
+def _recover_assumed_rank_dims(
     builder: SemanticBuilder,
     var_node: SourceNode,
     decl_node: SourceNode | None,
+    dim_specs: tuple[SourceDimSpec, ...],
 ) -> tuple[SourceDimSpec, ...]:
-    """Decode array dimensions and recover assumed-rank `a(..)` from SourceTextEvents."""
-    dim_specs = source_decl_dimensions(var_node, decl_node)
+    """Recover assumed-rank `a(..)` from SourceTextEvents when encoded as two deferred dims."""
     if (
         len(dim_specs) == 2
         and all(
@@ -636,6 +648,18 @@ def _resolve_decl_dimensions(
                         if not raw_name:
                             return (SourceDimSpec(form_hint="assumed_rank"),)
     return dim_specs
+
+
+def _resolve_decl_dimension_arms(
+    builder: SemanticBuilder,
+    var_node: SourceNode,
+    decl_node: SourceNode | None,
+) -> tuple[tuple[GuardID, tuple[SourceDimSpec, ...]], ...]:
+    """Decode guarded array dimension arms and recover assumed-rank `a(..)` from SourceTextEvents."""
+    return tuple(
+        (arm_guard, _recover_assumed_rank_dims(builder, var_node, decl_node, dim_specs))
+        for arm_guard, dim_specs in source_decl_dimension_arms(builder, var_node, decl_node)
+    )
 
 
 _LINE_TOKENS_CACHE: dict[

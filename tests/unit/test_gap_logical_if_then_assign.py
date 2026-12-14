@@ -15,6 +15,8 @@ conflicting PARAMETER definitions`` across overlapping guards and aborting
 whole-program emission for all files in the batch (including ``module_netcdf4_f03``).
 """
 
+import re
+
 from alforce.passes.infrastructure import PassContext
 from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_source_file
@@ -72,7 +74,7 @@ end module mod_f03
         assert ctx._emitted[str(path)]["cpp"].strip()
     cpp = ctx._emitted[str(ftest)]["cpp"]
     assert "thennfails = nfails + 1;" in cpp
-    assert "nfails = nfails + 1;" not in cpp
+    assert not re.search(r"\bnfails\s*=\s*nfails\s*\+\s*1;", cpp)
 
 
 def test_fixed_logical_if_then_keyword_as_variable(tmp_path):

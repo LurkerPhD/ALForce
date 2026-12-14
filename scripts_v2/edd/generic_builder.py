@@ -481,7 +481,21 @@ class GenericBuilder:
                    corpus=(self.layout.corpus_root or None),
                    extra_includes=[self.layout.runtime_include],
                    cxx_driver=cpp_driver(self.layout.driver_pair))
-        return build_dir / 'CMakeLists.txt', selection
+        # Use ``-iquote`` for cpp_candidates so generated module headers whose
+        # basename collides with a C/POSIX standard header (e.g. NJOY2016's
+        # ``locale.h`` vs ``<locale.h>`` included by ``<clocale>``) only match
+        # quoted ``#include "locale.h"`` and never shadow system ``<...>``.
+        cmake_path = build_dir / 'CMakeLists.txt'
+        if cmake_path.is_file():
+            cpp_inc_dir = str((build_dir / 'cpp_candidates').resolve())
+            cpp_inc_link = str(build_dir / 'cpp_candidates')
+            txt = cmake_path.read_text(encoding='utf-8')
+            new_txt = txt
+            for d in (cpp_inc_link, cpp_inc_dir):
+                new_txt = new_txt.replace(f'"-I{d}"', f'"-iquote" "{d}"')
+            if new_txt != txt:
+                cmake_path.write_text(new_txt, encoding='utf-8')
+        return cmake_path, selection
 
     def _regenerate_makefiles(self, build_dir: Path, converted,
                               fflags: str = '', cxxflags: str = '') -> None:

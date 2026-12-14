@@ -18,8 +18,7 @@ from ..gitguard import (
 from alcorpora.verify import log
 from alcorpora.verify.log import Action
 
-from ..mod import ABORT, NEXT, PAUSED, PAUSE_EXIT_CODE, RETRY, register, run_flow
-from ..pause import RepairCursor, checkpoint, requested
+from ..mod import NEXT, RETRY, register
 from .. import state as st
 
 
@@ -395,8 +394,6 @@ def et_commit(ctx) -> str:
     # must not shadow the tdd contract's exact-name lookup in tdd_log/ —
     # archive it before the tdd phase runs (see gap.archive_et_reports).
     gap_mod.archive_et_reports(root, entry_id)
-    if rc == 0 and requested(ctx):
-        return pause_repair(ctx, 'gap committed and registered')
     return NEXT
 
 
@@ -432,13 +429,9 @@ def et_tdd(ctx) -> str:
     """Run the tdd flow over the whole todo_v2.yml (clears every open
     entry, including the one just extracted — never scoped to a single
     entry name)."""
-    if getattr(ctx, 'et_gap_committed', False) and requested(ctx):
-        return pause_repair(ctx, 'before TDD dispatch')
     log.action("Trigger tdd-loop to fix all open stem in todo_v2.yml ...",
                action=Action.AGENT)
     rc = _run_tdd(ctx)
-    if rc == PAUSE_EXIT_CODE:
-        return pause_repair(ctx, 'TDD commit saved')
     from ..mod import AGENT_FAILED, AGENT_EXIT_CODE
     if rc == AGENT_EXIT_CODE:
         # The nested TDD run stopped on an agent call failure.
@@ -533,64 +526,9 @@ def stem_keep_wip(ctx) -> str:
 from pathlib import Path  # noqa: E402
 
 
-def pause_repair(ctx, boundary: str) -> str:
-    """Preserve the already-extracted gap before returning to the top level."""
-    ctx.pause.save_repair(RepairCursor(
-        head=git_head(PROJECT_ROOT), mode=ctx.args.mode, key=ctx.key,
-        stem=ctx.stem, baseline=bool(ctx.baseline), fail_status=ctx.fail_status,
-        entry_id=ctx.et_entry_id,
-    ))
-    log.action(f'EDD pause checkpoint: {boundary} ({ctx.et_entry_id})',
-               action=Action.INFO)
-    return PAUSED
-
-
-def _repair_tail() -> list[str]:
-    return ['et_tdd', 'et_verify_tdd', 'edd_reconvert', 'stem_keep_wip']
-
-
-@register
-def edd_resume_repair(ctx) -> str:
-    """Resume the tail of a committed repair without sending a new extraction."""
-    control = getattr(ctx, 'pause', None)
-    if control is None:
-        return NEXT
-    try:
-        cursor = control.read_repair()
-    except (ValueError, TypeError) as exc:
-        log.action(f'Cannot read paused repair: {exc}', action=Action.ERROR)
-        return ABORT
-    if cursor is None:
-        return NEXT
-    if cursor.head != git_head(PROJECT_ROOT) or cursor.mode != ctx.args.mode:
-        log.action('Paused repair requires the original HEAD and build mode',
-                   action=Action.ERROR)
-        return ABORT
-    ctx.key = cursor.key
-    ctx.stem = cursor.stem
-    ctx.baseline = cursor.baseline
-    ctx.fail_status = cursor.fail_status
-    ctx.et_entry_id = cursor.entry_id
-    ctx.et_gap_committed = True
-    # A resumed repair may already have committed its source changes. Let the
-    # candidate freshness authority decide whether anything needs rebuilding.
-    ctx.src_before = None
-    ctx.stem_status = st.load_state(ctx.state_path)
-    sig = run_flow(ctx, _repair_tail())
-    ctx.baseline = False
-    if sig == RETRY:
-        log.action(f'Paused repair {cursor.entry_id} did not finish; '
-                   'the checkpoint was retained', action=Action.ERROR)
-        return ABORT
-    if sig != NEXT:
-        return sig
-    control.finish_repair()
-    return checkpoint(ctx, 'repair reconverted and state saved')
-
-
 @register
 def edd_after_repair(ctx) -> str:
-    return checkpoint(ctx, 'repair reconverted and state saved')
+    return NEXT
 
 
 # ── flow factory ──────────────────────────────────────────────
@@ -616,6 +554,6 @@ def fix_flow(ctx) -> list:
              'et_commit',
          ]},
         'et_check_extracted',
-        *_repair_tail(),
+        'et_tdd', 'et_verify_tdd', 'edd_reconvert', 'stem_keep_wip',
         'edd_after_repair',
     ]

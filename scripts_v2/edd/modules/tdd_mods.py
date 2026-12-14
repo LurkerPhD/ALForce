@@ -16,7 +16,7 @@ from ..gitguard import git_status_all
 from alcorpora.verify import log
 from alcorpora.verify.log import Action
 from alcorpora.verify.log import C, ts
-from ..mod import NEXT, RETRY, EXIT, ABORT, AGENT_FAILED, PAUSED, register
+from ..mod import NEXT, RETRY, EXIT, ABORT, AGENT_FAILED, register
 from ..tdd import build_task, commit_src as _commit_src, git_guard_check, \
     tests_snapshot, new_test_files
 
@@ -585,9 +585,6 @@ def commit_src(ctx) -> str:
     if committed:
         # 契约 JSON 已消费完毕,用后即删(durable record = 完整输出 log)
         report_mod.remove_report(ctx.root, ctx.entry.id)
-        request = getattr(ctx.args, 'pause_request', None)
-        if request is not None and request.is_file():
-            return PAUSED
     else:
         # Non-fatal BY CONTRACT: the external harness may own the commit, so
         # a failed or skipped commit must never roll the entry back or stop

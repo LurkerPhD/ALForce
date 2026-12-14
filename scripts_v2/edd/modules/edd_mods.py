@@ -26,7 +26,6 @@ from ..gitguard import (
 from alcorpora.verify.log import Action
 from alcorpora.verify.log import C
 from ..mod import NEXT, EXIT, ABORT, AGENT_FAILED, PAUSED, register
-from ..pause import checkpoint
 from ..stem import _copy_curr_to_latest, _print_result  # shared helpers
 
 
@@ -198,7 +197,7 @@ def edd_resolve_plan(ctx) -> str:
 @register
 def edd_ensure_candidates(ctx) -> str:
     reconcile.ensure_current(ctx, reset=(not ctx.args.resume))
-    return checkpoint(ctx, 'candidate conversion and state saved')
+    return NEXT
 
 
 def _translated(ctx, key: str) -> bool:
@@ -867,9 +866,6 @@ def stem_exit_check(ctx) -> str:
     continues (bounded by fix_attempts); otherwise stop after this stem."""
     if getattr(ctx, 'stem_retry', False):
         return NEXT
-    sig = checkpoint(ctx, 'stem iteration saved')
-    if sig == PAUSED:
-        return sig
     return NEXT if ctx.keep_going else EXIT
 
 
@@ -915,7 +911,6 @@ def edd_flow(ctx) -> list:
         # corpus declares one), so it is resolved HERE — after that build
         # produced it, before anything reads it.
         'edd_resolve_plan',
-        'edd_resume_repair',
         'edd_ensure_candidates',
         # The fix flow's first two phases, in order, BEFORE the state load:
         # in reset mode that load rewrites every stem to TODO, so a repair

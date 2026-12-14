@@ -594,7 +594,7 @@ def run_unit(
                     },
                 )
             raise
-        except Exception as exc:
+        except BaseException as exc:
             if handle._active_pgid is not None:
                 kill_process_group(handle._active_pgid, grace_s=grace_s)
                 handle.record_pgid(None)

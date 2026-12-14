@@ -2134,9 +2134,6 @@ def _normalize_expanded_source_items(
         res: bool | None = None
         while idx < n_seq:
             cur_item = seq[idx]
-            if isinstance(cur_item, _IncludeBoundary):
-                res = True
-                break
             if isinstance(cur_item, SourceChoice):
                 arm_results = [
                     _scan_first_fixed_continues(
@@ -2153,6 +2150,9 @@ def _normalize_expanded_source_items(
                 idx += 1
                 continue
             if not isinstance(cur_item, SourceToken):
+                # Textual include boundaries carry no column 6. Look through
+                # them for the next physical line, which may continue the
+                # pending statement on either side of the include.
                 idx += 1
                 continue
             # Scan physical lines within this contiguous SourceToken run.

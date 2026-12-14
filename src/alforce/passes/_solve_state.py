@@ -178,6 +178,108 @@ class SemanticSolveState:
         )
         return narrowed_gv, True
 
+    def narrow_missing_to_valid_domain(
+        self,
+        gv_type: Any,
+        gv_rank: Any,
+        guard: GuardID,
+        scope_id: ScopeID,
+        node_id: NodeID,
+        *,
+        extra_scopes: tuple[ScopeID, ...] = (),
+        extra_nodes: tuple[NodeID, ...] = (),
+        reason: str = "expression domain narrowed by SOURCE_INVALID subdomain",
+    ) -> tuple[Any, Any, bool]:
+        """Narrow missing coverage out of proven invalid subdomains when possible.
+
+        Returns ``(gv_type, gv_rank, covered)``. Never silences conflicts or
+        missing coverage outside proven ``SOURCE_INVALID``/``INPUT_MISSING``
+        subdomains.
+        """
+        arena = self.arena
+        if (
+            arena.satisfiable(gv_type.conflict) is not Proof.NO
+            or arena.satisfiable(gv_rank.conflict) is not Proof.NO
+        ):
+            return gv_type, gv_rank, False
+        type_missing = arena.satisfiable(gv_type.missing) is not Proof.NO
+        rank_missing = arena.satisfiable(gv_rank.missing) is not Proof.NO
+        if not type_missing and not rank_missing:
+            return gv_type, gv_rank, True
+
+        inv_parts: list[GuardID] = []
+        seen_scopes: set[ScopeID] = set()
+        for sc in (scope_id, *extra_scopes):
+            if sc in seen_scopes:
+                continue
+            seen_scopes.add(sc)
+            sg = self.scope_invalid_guard(sc)
+            if sg != arena.false():
+                inv_parts.append(sg)
+        for nid in extra_nodes:
+            ng = self.builder.invalid_guard_for_node(nid)
+            if ng != arena.false():
+                inv_parts.append(ng)
+            ref_id = self.builder.ref_id_for_node(nid)
+            bref = self.resolved_refs.get(ref_id) if ref_id is not None else None
+            if bref is not None:
+                for tc in bref.targets.cases:
+                    t_sc = tc.value.scope
+                    if t_sc not in seen_scopes:
+                        seen_scopes.add(t_sc)
+                        tsg = self.scope_invalid_guard(t_sc)
+                        if tsg != arena.false():
+                            inv_parts.append(tsg)
+        if not inv_parts:
+            return gv_type, gv_rank, False
+
+        invalid_g = arena.or_(*inv_parts)
+        if type_missing and arena.implies(gv_type.missing, invalid_g) is not Proof.YES:
+            return gv_type, gv_rank, False
+        if rank_missing and arena.implies(gv_rank.missing, invalid_g) is not Proof.YES:
+            return gv_type, gv_rank, False
+
+        valid_domain = arena.and_(guard, arena.not_(invalid_g))
+        if arena.satisfiable(valid_domain) is Proof.NO:
+            return gv_type, gv_rank, False
+
+        narrowed_t_cases = tuple(
+            GuardedCase(arena.and_(c.guard, valid_domain), c.value, c.provenance)
+            for c in gv_type.cases
+            if arena.satisfiable(arena.and_(c.guard, valid_domain)) is not Proof.NO
+        )
+        narrowed_r_cases = tuple(
+            GuardedCase(arena.and_(c.guard, valid_domain), c.value, c.provenance)
+            for c in gv_rank.cases
+            if arena.satisfiable(arena.and_(c.guard, valid_domain)) is not Proof.NO
+        )
+        if not narrowed_t_cases or not narrowed_r_cases:
+            return gv_type, gv_rank, False
+
+        narrowed_t = make_guarded_value(arena, valid_domain, narrowed_t_cases, input_ids=(node_id,))
+        narrowed_r = make_guarded_value(arena, valid_domain, narrowed_r_cases, input_ids=(node_id,))
+        if (
+            arena.satisfiable(narrowed_t.missing) is not Proof.NO
+            or arena.satisfiable(narrowed_t.conflict) is not Proof.NO
+            or arena.satisfiable(narrowed_r.missing) is not Proof.NO
+            or arena.satisfiable(narrowed_r.conflict) is not Proof.NO
+        ):
+            return gv_type, gv_rank, False
+
+        node_invalid = arena.and_(guard, invalid_g)
+        if arena.satisfiable(node_invalid) is not Proof.NO:
+            self.builder.add_invalid_subdomain(
+                InvalidSubdomainRecord(
+                    guard=node_invalid,
+                    node_id=node_id,
+                    scope_id=scope_id,
+                    status=ConfigDomainStatus.SOURCE_INVALID,
+                    reason=reason,
+                    candidate_entities=(),
+                )
+            )
+        return narrowed_t, narrowed_r, True
+
     def emit_unsup(
         self, key: CellKey, family: str, message: str, node_id: NodeID | None = None
     ) -> None:
@@ -185,6 +287,48 @@ class SemanticSolveState:
         cell = self.builder.mark_unsupported(key, family, message, node_id)
         if cell.error is not None:
             self.dc.error("E_UNSUP", str(cell.error))
+
+    def accept_invalid_guard(
+        self,
+        scope_id: ScopeID,
+        node_id: NodeID,
+        guard: GuardID,
+        reason: str,
+        *,
+        candidate_entities: tuple[EntityID, ...] = (),
+    ) -> bool:
+        """Record *guard* as an invalid configuration subdomain if a sibling exists.
+
+        A guarded construct can be illegal in one build configuration and valid
+        in another -- the classic case is a kind selector that resolves through
+        a build-supplied macro to a value this processor cannot represent, in
+        the arm where only that macro's value activates it.  F2018 conditional
+        compilation (and the branch-aware HIR design) keeps every configuration
+        arm; the invalid arm is a real, separate configuration, so it becomes an
+        ``invalid subdomain`` on the branch rather than a fatal error for the
+        whole unit.  The enclosing ``GuardedValue.missing`` then exposes exactly
+        this guard, which validation excuses and lowering narrows out of the
+        code it emits for the valid configurations.
+
+        Returns ``True`` when the guard was recorded.  A guard with no
+        satisfiable complement is the whole configuration domain: there is no
+        valid sibling to fall back to, so the caller must keep its fatal
+        diagnostic and this returns ``False``.
+        """
+        arena = self.arena
+        if arena.satisfiable(arena.not_(guard)) is Proof.NO:
+            return False
+        self.builder.add_invalid_subdomain(
+            InvalidSubdomainRecord(
+                guard=guard,
+                node_id=node_id,
+                scope_id=scope_id,
+                status=ConfigDomainStatus.SOURCE_INVALID,
+                reason=reason,
+                candidate_entities=candidate_entities,
+            )
+        )
+        return True
 
     def emit_conf(
         self,

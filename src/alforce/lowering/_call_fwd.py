@@ -175,6 +175,10 @@ def _external_contract_fwd_function(
             while len(lengths) < budget.max_hidden_char_len_slots:
                 lengths.append(CppParam(name=hidden_len_param_name(f"_f2c_pad_{len(lengths)}"),
                                         type=CppNamedType(f2c_len_type_name()), is_void_ptr=False))
-    return CppFunction(name=name, return_type=return_type, guarded_return_type=guarded_return_type,
-                       params=[*params, *flags, *lengths],
-                       is_bind_c=(variant.target.linkage is LinkageKind.BIND_C))
+    fn = CppFunction(name=name, return_type=return_type, guarded_return_type=guarded_return_type,
+                     params=[*params, *flags, *lengths],
+                     is_bind_c=(variant.target.linkage is LinkageKind.BIND_C))
+    if guarded_return_type is not None:
+        from alforce.lowering.bound_guards import guard_function_if_partial_return
+        fn = guard_function_if_partial_return(program, arena, domain, fn, return_cases)
+    return fn

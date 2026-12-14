@@ -31,7 +31,7 @@ from alforce.cpp_ir.validation import validate_translation_unit
 from alforce.hir.bound_program import BoundProgram
 from alforce.hir.guards import GuardArena, GuardID, Proof
 from alforce.hir.semantic_builder import is_assignment_shaped_data_stmt, source_scalar_str, source_single_field
-from alforce.hir.semantic_values import DerivedTypeExpr, EntityID, EntityKind, FileID, IntrinsicCategory, IntrinsicTypeExpr, NodeID, OperationID, ReferenceID, ScalarConstValue, ScopeID, ScopeKind, StorageKind, TypeExpr
+from alforce.hir.semantic_values import ConfigDomainStatus, DerivedTypeExpr, EntityID, EntityKind, FileID, IntrinsicCategory, IntrinsicTypeExpr, NodeID, OperationID, ReferenceID, ScalarConstValue, ScopeID, ScopeKind, StorageKind, TypeExpr
 from alforce.hir.semantic_plans import CallPlan, Initializer, LinkageKind, NoShape, ProcedurePlan, ShapeSpec, StaticByteExtent, StorageLifetime, StoragePlan, TypeLayout
 from alforce.hir.source_model import (
     SourceChild,
@@ -435,6 +435,55 @@ def _lower_bound_program_impl(
         has_module_unit = False
 
         if not is_ext_file:
+            import re as _re_md
+            _cond_macro_names: set[str] = set()
+            for _aid_m, _dtext_m in program.arm_directives:
+                _cond_macro_names.update(_re_md.findall(r"\b[A-Za-z_]\w*\b", _dtext_m))
+            _emitted_macro_lines: list[str] = []
+            _seen_md: set[tuple[tuple[str, ...], str]] = set()
+            _open_conds: list[str] = []
+            for fid_u in tu_file_ids:
+                for md_conds, md_name, md_text in program.macro_directives_for_file(fid_u):
+                    if md_name not in _cond_macro_names:
+                        continue
+                    # Only emit when all enclosing conditions are standalone #if/#ifdef/#ifndef
+                    # (skip #elif/#else arms whose preceding arm isn't reconstructed here).
+                    if any(
+                        c.lstrip().startswith(("#elif", "#else"))
+                        for c in md_conds
+                    ):
+                        continue
+                    if (md_conds, md_text) in _seen_md:
+                        continue
+                    _seen_md.add((md_conds, md_text))
+                    # Keep shared enclosing #if/#ifndef prefix open (critical for
+                    # header include guards like #if !defined PRIMA_PPF_H / #define PRIMA_PPF_H).
+                    shared = 0
+                    while (
+                        shared < len(_open_conds)
+                        and shared < len(md_conds)
+                        and _open_conds[shared] == md_conds[shared]
+                    ):
+                        shared += 1
+                    while len(_open_conds) > shared:
+                        _emitted_macro_lines.append("#endif")
+                        _open_conds.pop()
+                    for c in md_conds[shared:]:
+                        _emitted_macro_lines.append(c)
+                        _open_conds.append(c)
+                    _emitted_macro_lines.append(md_text)
+            while _open_conds:
+                _emitted_macro_lines.append("#endif")
+                _open_conds.pop()
+            if _emitted_macro_lines:
+                global_vars.append(
+                    CppGlobalVar(
+                        preproc_directive="\n".join(_emitted_macro_lines),
+                        is_extern=False,
+                        is_static=False,
+                    )
+                )
+
             omp_guards = [
                 g
                 for fid_u in tu_file_ids
@@ -823,6 +872,17 @@ def _lower_bound_program_impl(
             if proc is not None:
                 if proc.linkage is LinkageKind.INTERNAL:
                     continue
+                # A procedure whose entire guard is proven SOURCE_INVALID in its
+                # own scope (e.g. unsupported imported kind on its result or a
+                # dummy parameter) has no valid ABI in this build target.
+                if proc.guard != arena.true():
+                    invalid = arena.or_(*(
+                        rec.guard for rec in program.invalid_subdomains
+                        if rec.scope_id == proc.owner and rec.status is ConfigDomainStatus.SOURCE_INVALID
+                    ))
+                    if invalid != arena.false() and arena.implies(proc.guard, invalid) is Proof.YES:
+                        continue
+
                 def _collect_entry_items() -> list[SourceChild]:
                     from alforce.hir.semantic_builder import (
                         source_field as _sf,

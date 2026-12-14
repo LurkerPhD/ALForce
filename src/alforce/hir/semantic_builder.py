@@ -73,6 +73,7 @@ from alforce.hir.semantic_values import (
     ReferenceID,
     ScopeID,
     ScopeKind,
+    ParameterValue,
     SemanticConstValue,
     TypeExpr,
     TypeID,
@@ -98,6 +99,7 @@ from alforce.hir.source_model import (
     SourceField,
     SourceFieldName,
     SourceFieldValueChoice,
+    MacroForm,
     SourceForm,
     SourceMacroDefineEvent,
     SourceMacroEnvironmentEvent,
@@ -340,7 +342,7 @@ def merge_source_guard_domains(
 
     for program_index, program in enumerate(programs):
         touched_macros: set[str] = set()
-        env_epoch_keys: set[tuple[str | int, ...]] = set()
+        env_epoch_keys: set[tuple[str | int, ...]] = {external_epoch_key}
         selector_digests: dict[GuardID, str] = {}
 
         if program.macro_epochs and program.macro_epochs[0].epoch_id.predecessor is None:
@@ -374,7 +376,6 @@ def merge_source_guard_domains(
                 len(atom.source_key) == 2
                 and str(atom.source_key[0]) in _EXTERNAL_MACRO_ATOM_PREFIXES
                 and atom.epoch_key in env_epoch_keys
-                and str(atom.source_key[1]) not in touched_macros
             ):
                 mapped = _map_external_macro_atom(
                     merged_arena,
@@ -1530,6 +1531,14 @@ class CollectedDeclArm:
     is_contiguous: bool = False
     char_len_deferred: bool = False
     is_save: bool = False
+    #: When this PARAMETER arm's initializer came from a preprocessor macro
+    #: expansion choice, the macro's name and whether this arm is the
+    #: externally-supplied ("defined by the build") side.  Lowering emits the
+    #: arm under a synthesized ``#ifdef <name>`` / ``#else`` so the C++
+    #: preprocessor selects the same arm the Fortran build does.  Empty name
+    #: for an ordinary arm.
+    macro_arm_name: str = ""
+    macro_arm_external: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -2103,8 +2112,10 @@ class SemanticBuilder:
     _file_source_forms: dict[FileID, SourceForm] = field(default_factory=dict)
     _file_compilers: dict[FileID, str] = field(default_factory=dict)
     _arm_directives: dict[ArmID, str] = field(default_factory=dict)
+    _macro_operand_origins: set[OriginID] = field(default_factory=set)
     _end_directives: dict[OriginID, str] = field(default_factory=dict)
     _conditional_groups: dict[OriginID, list[tuple[ArmID, GuardID]]] = field(default_factory=dict)
+    _file_macro_directives: dict[FileID, list[tuple[tuple[str, ...], str, str]]] = field(default_factory=dict)
     _units: list[CollectedUnitRecord] = field(default_factory=list)
     _units_by_scope: dict[ScopeID, CollectedUnitRecord] = field(default_factory=dict)
     _module_scopes_cache: dict[str, tuple[ScopeID, ...]] = field(default_factory=dict)
@@ -2128,7 +2139,7 @@ class SemanticBuilder:
     _expr_guarded_types: dict[NodeID, GuardedValue[TypeExpr]] = field(default_factory=dict)
     _expr_guarded_shapes: dict[NodeID, GuardedValue[ShapeState]] = field(default_factory=dict)
     _expr_guarded_constants: dict[NodeID, GuardedValue[SemanticConstValue]] = field(default_factory=dict)
-    _param_values: dict[EntityID, GuardedValue[SemanticConstValue]] = field(default_factory=dict)
+    _param_values: dict[EntityID, GuardedValue[ParameterValue]] = field(default_factory=dict)
     _write_plans: dict[PlanID, WritePlanRecord] = field(default_factory=dict)
     _bound_declarations: dict[EntityID, list[BoundDeclaration]] = field(default_factory=dict)
     _procedure_plans: dict[ScopeID, ProcedurePlan] = field(default_factory=dict)
@@ -2797,6 +2808,9 @@ class SemanticBuilder:
         self._io_text_events_by_file = None
         self._guard_map = dict(guard_map)
         self._file_paths = dict(file_paths or {})
+        for program in programs:
+            for invocation in getattr(program, "macro_invocations", ()):
+                self._macro_operand_origins.add(invocation.invocation_origin)
         for prog_idx, program in enumerate(programs):
             line_guards: dict[tuple[FileID, int], GuardID] = {}
             for sf in program.files:
@@ -2808,6 +2822,7 @@ class SemanticBuilder:
                     )
                 pending_arm: ArmID | None = None
                 pending_end: OriginID | None = None
+                active_cond_stack: list[tuple[OriginID, ArmID, str]] = []
                 for ev in sf.events:
                     payload = ev.payload
                     if isinstance(payload, SourceConditionalArmEvent):
@@ -2821,24 +2836,53 @@ class SemanticBuilder:
                             tok.spelling for tok in payload.condition_tokens
                         ).strip()
                         if payload.kind is ConditionalArmKind.ELSE:
-                            self._arm_directives.setdefault(payload.arm_id, "#else")
+                            arm_dir = "#else"
                         elif payload.kind is ConditionalArmKind.ELIF:
-                            self._arm_directives.setdefault(
-                                payload.arm_id, f"#elif {cond_text}"
-                            )
+                            arm_dir = f"#elif {cond_text}"
                         else:
-                            self._arm_directives.setdefault(
-                                payload.arm_id, f"#if {cond_text}"
-                            )
+                            arm_dir = f"#if {cond_text}"
+                        self._arm_directives.setdefault(payload.arm_id, arm_dir)
+                        co = payload.arm_id.conditional_origin
+                        if active_cond_stack and active_cond_stack[-1][0] == co:
+                            active_cond_stack[-1] = (co, payload.arm_id, arm_dir)
+                        else:
+                            active_cond_stack.append((co, payload.arm_id, arm_dir))
                     elif isinstance(payload, SourceConditionalEndEvent):
                         pending_end = payload.conditional_origin
                         pending_arm = None
                         self._end_directives.setdefault(payload.conditional_origin, "#endif")
+                        if active_cond_stack and active_cond_stack[-1][0] == payload.conditional_origin:
+                            active_cond_stack.pop()
+                    elif isinstance(payload, SourceMacroDefineEvent):
+                        if ev.origin.source_span.start_line > 0 and payload.form is MacroForm.OBJECT:
+                            repl_text = "".join(tok.spelling for tok in payload.replacement).strip()
+                            dtext = f"#define {payload.name} {repl_text}" if repl_text else f"#define {payload.name}"
+                            tu_fid = program.files[0].file_id if program.files else sf.file_id
+                            enclosing = tuple(
+                                self._arm_directives.get(aid, adir)
+                                for _co, aid, adir in active_cond_stack
+                            )
+                            self._file_macro_directives.setdefault(tu_fid, []).append(
+                                (enclosing, payload.name, dtext)
+                            )
+                    elif isinstance(payload, SourceMacroUndefEvent):
+                        if ev.origin.source_span.start_line > 0:
+                            tu_fid = program.files[0].file_id if program.files else sf.file_id
+                            enclosing = tuple(
+                                self._arm_directives.get(aid, adir)
+                                for _co, aid, adir in active_cond_stack
+                            )
+                            self._file_macro_directives.setdefault(tu_fid, []).append(
+                                (enclosing, payload.name, f"#undef {payload.name}")
+                            )
                     elif isinstance(payload, SourceTextEvent):
                         text = "".join(tok.spelling for tok in payload.tokens).strip()
                         if text.startswith("#"):
                             if pending_arm is not None:
                                 self._arm_directives[pending_arm] = text
+                                if active_cond_stack and active_cond_stack[-1][1] == pending_arm:
+                                    co_a, aid_a, _ = active_cond_stack[-1]
+                                    active_cond_stack[-1] = (co_a, aid_a, text)
                                 pending_arm = None
                             elif pending_end is not None:
                                 self._end_directives[pending_end] = text
@@ -2937,9 +2981,44 @@ class SemanticBuilder:
         self._require_open_read()
         return tuple(self._file_paths.items())
 
+    def register_macro_conditional_group(
+        self,
+        arm_id: ArmID,
+        guard: GuardID,
+        directive: str,
+        end_origin: OriginID,
+        end_directive: str = "#endif",
+    ) -> None:
+        """Register a macro-expansion choice as a source conditional group.
+
+        A PARAMETER initializer taken from a macro has one arm per build
+        possibility (``#ifdef NAME`` vs ``#else``).  Turning that choice into
+        the SAME conditional-group record the existing `#if/#else` machinery
+        already emits lets a guarded declaration be split by that
+        preprocessor state without a second mechanism.
+        """
+        self._require_open_write()
+        self._arm_directives.setdefault(arm_id, directive)
+        self._end_directives.setdefault(end_origin, end_directive)
+        arms = self._conditional_groups.setdefault(end_origin, [])
+        if (arm_id, guard) not in arms:
+            arms.append((arm_id, guard))
+
+    def macro_operand_origins(self) -> frozenset[OriginID]:
+        self._require_open_read()
+        return frozenset(self._macro_operand_origins)
+
+    def is_macro_operand(self, node_id: NodeID) -> bool:
+        self._require_open_read()
+        return node_id.origin in self._macro_operand_origins
+
     def arm_directives(self) -> tuple[tuple[ArmID, str], ...]:
         self._require_open_read()
         return tuple(self._arm_directives.items())
+
+    def file_macro_directives(self) -> tuple[tuple[FileID, tuple[tuple[tuple[str, ...], str, str], ...]], ...]:
+        self._require_open_read()
+        return tuple((fid, tuple(items)) for fid, items in self._file_macro_directives.items())
 
     def end_directives(self) -> tuple[tuple[OriginID, str], ...]:
         self._require_open_read()
@@ -3570,6 +3649,7 @@ class SemanticBuilder:
                 d_types_all: dict[str, list[TypeExpr | None]] = {}
                 d_rank: dict[str, int] = {}
                 d_proc: dict[str, bool] = {}
+                d_invalid = False
                 for dn in dnames:
                     arms = decls_by_key.get((u_rec.unit_scope, dn), ())
                     bds = self._bound_declarations.get(arms[0].entity_id, ()) if arms else ()
@@ -3585,7 +3665,10 @@ class SemanticBuilder:
                     )
                     dt: TypeExpr | None = None
                     dt_cands: list[TypeExpr | None] = []
-                    if bds and bds[0].type.cases:
+                    if bds:
+                        if not bds[0].type.cases:
+                            d_invalid = True
+                            break
                         dt_cands = [
                             c.value for c in bds[0].type.cases
                             if self._arena.satisfiable(self._arena.and_(guard, c.guard)) is not Proof.NO
@@ -3593,13 +3676,32 @@ class SemanticBuilder:
                         dt = dt_cands[0] if dt_cands else bds[0].type.cases[0].value
                     elif arms and entity_type_gvs and arms[0].entity_id in entity_type_gvs:
                         gv = entity_type_gvs[arms[0].entity_id]
-                        if gv.cases:
-                            dt_cands = [
-                                c.value  # type: ignore[misc]
-                                for c in gv.cases
-                                if self._arena.satisfiable(self._arena.and_(guard, c.guard)) is not Proof.NO
-                            ]
-                            dt = dt_cands[0] if dt_cands else gv.cases[0].value  # type: ignore[assignment]
+                        if not gv.cases:
+                            d_invalid = True
+                            break
+                        dt_cands = [
+                            c.value  # type: ignore[misc]
+                            for c in gv.cases
+                            if self._arena.satisfiable(self._arena.and_(guard, c.guard)) is not Proof.NO
+                        ]
+                        dt = dt_cands[0] if dt_cands else gv.cases[0].value  # type: ignore[assignment]
+                    elif arms and entity_type_gvs is not None and not d_proc[dn]:
+                        # Dummy was explicitly declared (not a procedure), yet produced
+                        # no valid type in entity_type_gvs (e.g. unsupported kind arm).
+                        inv_g = self.invalid_guard_for_node(arms[0].kind_selector_node) if arms[0].kind_selector_node is not None else self._arena.false()
+                        if inv_g != self._arena.false():
+                            d_invalid = True
+                            break
+                        raw_vt = arms[0].var_type
+                        if arms[0].kind_value > 0 and "(" not in raw_vt:
+                            raw_vt = f"{raw_vt}({arms[0].kind_value})"
+                        elif arms[0].kind_name and "(" not in raw_vt:
+                            raw_vt = f"{raw_vt}({arms[0].kind_name})"
+                        dt = interface_type_str_to_expr(
+                            raw_vt, arms[0].char_len_value,
+                            builder=self, scope_id=u_rec.unit_scope, guard=guard,
+                        )
+                        dt_cands = [dt]
                     elif arms:
                         raw_vt = arms[0].var_type
                         if arms[0].kind_value > 0 and "(" not in raw_vt:
@@ -3625,6 +3727,8 @@ class SemanticBuilder:
                     elif arms:
                         dr = max((len(a.dim_specs) for a in arms if a.dim_specs), default=0)
                     d_rank[dn] = dr
+                if d_invalid:
+                    continue
                 is_elem = u_rec.is_elemental
             elif i_proc is not None:
                 if is_subroutine and bool(i_proc.return_type):
@@ -4122,20 +4226,20 @@ class SemanticBuilder:
         return self._solved_exprs.get(node_id)
 
     def set_param_value(
-        self, entity_id: EntityID, value: GuardedValue[SemanticConstValue]
+        self, entity_id: EntityID, value: GuardedValue[ParameterValue]
     ) -> None:
         self._require_open_write("values")
         self._param_values[entity_id] = value
 
     def param_value(
         self, entity_id: EntityID
-    ) -> GuardedValue[SemanticConstValue] | None:
+    ) -> GuardedValue[ParameterValue] | None:
         self._require_open_read()
         return self._param_values.get(entity_id)
 
     def param_values(
         self,
-    ) -> tuple[tuple[EntityID, GuardedValue[SemanticConstValue]], ...]:
+    ) -> tuple[tuple[EntityID, GuardedValue[ParameterValue]], ...]:
         self._require_open_read()
         return tuple(self._param_values.items())
 

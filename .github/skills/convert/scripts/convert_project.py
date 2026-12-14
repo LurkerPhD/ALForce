@@ -251,18 +251,29 @@ def _stream_subprocess(cmd: list[str], logf, timeout: int | None) -> int:
 
     t = threading.Thread(target=_drain, daemon=True)
     t.start()
-    if timeout is None:
-        proc.wait()
-    else:
-        try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            t.join()
-            logf.write(f"# TIMEOUT after {timeout}s — killed\n")
-            logf.flush()
-            print(f"    {_ts()} {_C['red']}Pipeline TIMEOUT after {timeout}s — killed{_C['reset']}")
-            return -1
+    try:
+        if timeout is None:
+            proc.wait()
+        else:
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                t.join(timeout=5)
+                logf.write(f"# TIMEOUT after {timeout}s — killed\n")
+                logf.flush()
+                print(f"    {_ts()} {_C['red']}Pipeline TIMEOUT after {timeout}s — killed{_C['reset']}")
+                return -1
+    except BaseException:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        t.join(timeout=2)
+        raise
     t.join()
     return proc.returncode
 

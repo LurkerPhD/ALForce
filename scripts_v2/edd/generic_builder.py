@@ -450,8 +450,34 @@ class GenericBuilder:
         # pure replay, whose members are still Fortran — and a converted
         # member puts the C++ runtime on the line, which only the target
         # driver resolves.  Only the pair table knows that name.
+        from dataclasses import replace as _dc_replace
         from scripts_v2.protocol_variant import cpp_driver
-        flat_cmake(selection.as_protocol(merged), tree=build_dir,
+        import shlex as _shlex
+        proto_out = selection.as_protocol(merged)
+        known_outputs = {p.output for p in proto_out.products}
+        patched_products = []
+        changed_products = False
+        for p in proto_out.products:
+            if not p.command:
+                patched_products.append(p)
+                continue
+            try:
+                toks = _shlex.split(p.command)
+            except ValueError:
+                toks = p.command.split()
+            existing_libs = list(p.libs) if p.libs else []
+            extra = [
+                t for t in toks
+                if t in known_outputs and t != p.output and t not in existing_libs
+            ]
+            if extra:
+                patched_products.append(_dc_replace(p, libs=tuple(existing_libs + extra)))
+                changed_products = True
+            else:
+                patched_products.append(p)
+        if changed_products:
+            proto_out = _dc_replace(proto_out, products=tuple(patched_products))
+        flat_cmake(proto_out, tree=build_dir,
                    corpus=(self.layout.corpus_root or None),
                    extra_includes=[self.layout.runtime_include],
                    cxx_driver=cpp_driver(self.layout.driver_pair))

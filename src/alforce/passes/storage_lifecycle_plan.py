@@ -550,11 +550,18 @@ class StorageLifecyclePlanPass(Pass):
             else arena.true()
         )
         source_invalid_by_scope: dict[ScopeID, list[GuardID]] = {}
+        # A guard that is SOURCE_INVALID *for one entity* (anchored on that
+        # entity's declaration node) is a configuration arm where the entity
+        # does not exist -- e.g. a kind selector that resolves to an
+        # unrepresentable value only in that build.  Indexed once here so the
+        # per-entity layout loop can narrow its own domain without rescanning.
+        source_invalid_by_decl_node: dict[NodeID, list[GuardID]] = {}
         for rec in builder.invalid_subdomains():
-            if (
-                rec.status is ConfigDomainStatus.SOURCE_INVALID
-                and arena.satisfiable(rec.guard) is not Proof.UNKNOWN
-            ):
+            if rec.status is not ConfigDomainStatus.SOURCE_INVALID:
+                continue
+            if arena.satisfiable(rec.guard) is not Proof.NO:
+                source_invalid_by_decl_node.setdefault(rec.node_id, []).append(rec.guard)
+            if arena.satisfiable(rec.guard) is not Proof.UNKNOWN:
                 source_invalid_by_scope.setdefault(rec.scope_id, []).append(rec.guard)
 
         def _not_invalid_guard_for_scope(scope_id: ScopeID) -> GuardID:
@@ -887,11 +894,21 @@ class StorageLifecyclePlanPass(Pass):
 
             ent_opts = builder.file_compile_options(eid.scope.file_id)
             scope_not_inv = _not_invalid_guard_for_scope(eid.scope)
+            # Remove exactly the arms in which *this* entity is invalid (a
+            # kind selector that an unrepresentable macro value activates only
+            # in that build) so its layout is planned only where it is valid;
+            # a scope-wide invalid guard (a genuinely broken sibling construct)
+            # must still invalidate the whole entity, as before.
+            own_inv_guards = source_invalid_by_decl_node.get(eid.declaration_node, ())
             ent_eff_guard = (
                 arena.and_(bdecl.guard, scope_not_inv)
                 if scope_not_inv != arena.true()
                 else bdecl.guard
             )
+            if own_inv_guards:
+                ent_eff_guard = arena.and_(
+                    ent_eff_guard, arena.and_(*(arena.not_(g) for g in own_inv_guards))
+                )
             if arena.satisfiable(ent_eff_guard) is Proof.NO:
                 continue
             resolved_ent = _resolve_decl_size_align_cases(

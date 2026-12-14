@@ -643,8 +643,18 @@ def _lower_func_call_expr(
                 kind_idx = 1
 
         value_nodes = [nid for idx, (_kw, nid) in enumerate(actuals) if idx != kind_idx]
-    arg_types = [(_argument_type_overrides or {}).get(nid, expr_type_in_domain(program, nid)) for nid in value_nodes]
-    res_type = _result_type_override or expr_type_in_domain(program, node_id)
+    _eff_arena = get_arena() if active_guard is not None else None
+
+    def _active_expr_type(nid: NodeID) -> TypeExpr | None:
+        if active_guard is not None and _eff_arena is not None:
+            try:
+                return expr_type_in_domain(program, nid, active_guard, _eff_arena)
+            except ValueError:
+                return expr_type_in_domain(program, nid)
+        return expr_type_in_domain(program, nid)
+
+    arg_types = [(_argument_type_overrides or {}).get(nid, _active_expr_type(nid)) for nid in value_nodes]
+    res_type = _result_type_override or _active_expr_type(node_id)
     res_kw = _explicit_kind_width(res_type)
 
     def _is_boz_lit_node(nid: NodeID) -> bool:
@@ -1012,6 +1022,17 @@ def _lower_func_call_expr(
                     args=lowered_args,
                     is_intrinsic=True,
                 )
+    elif fn_name == "LOGICAL":
+        # The value is L's truth value at the result kind (F2018 16.9.121).
+        # Constructing the target from ``bool(L)`` gives that kind's
+        # canonical .TRUE. pattern; copying L's bits would carry the
+        # source kind's pattern into a type that may not share it.
+        lw = res_kw if res_kw is not None else int_width
+        res_fn = CppFunctionCall(
+            name=runtime_name(fn_name, lw, real_width),
+            args=[CppFunctionCall(name="bool", args=lowered_args[:1], is_intrinsic=True)],
+            is_intrinsic=True,
+        )
     elif fn_name in ("LEN", "LEN_TRIM", "ICHAR", "IACHAR", "FLOOR", "CEILING", "NINT"):
         iw = res_kw if res_kw is not None else int_width
         res_fn = CppFunctionCall(

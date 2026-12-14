@@ -46,6 +46,7 @@ from alforce.hir.semantic_values import (
     NodeID,
     ScopeID,
     SemanticConstValue,
+    ParameterValue,
     TypeExpr,
     TypeID,
 )
@@ -170,7 +171,7 @@ def _char_len_of_type(t_expr: TypeExpr) -> int:
     return 1
 
 
-def _const_to_int(val: SemanticConstValue) -> int | None:
+def _const_to_int(val: ParameterValue) -> int | None:
     if isinstance(val, bool):
         return int(val)
     if isinstance(val, int):

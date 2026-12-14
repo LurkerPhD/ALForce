@@ -4893,6 +4893,19 @@ inline arr<T, R> pow(const fortran_array<T, R>& a, f2c_r8 y) {
     return r;
 }
 
+template<typename T, int R, typename S>
+inline auto pow(const arrs_section<T, R>& a, S y) {
+    // arrs_section::to_arr() flattens to rank 1 for 1-D fused writes, so
+    // reshape to the section's true rank R before elementwise pow so outer
+    // reductions like sum(pow(sim(:, 1:n), 2), 1) preserve rank R.
+    arr<T, R> shaped;
+    for (int d = 0; d < R; ++d) shaped._dims[d] = a.extent(d);
+    arr<T, 1> flat = a.to_arr();
+    shaped._data = std::move(flat._data);
+    shaped._p = shaped._data.data();
+    return f2c::pow(shaped, y);
+}
+
 template<typename A, typename S,
          std::enable_if_t<_has_to_arr<A>::value
                           && !_is_arr_type<std::decay_t<A>>::value

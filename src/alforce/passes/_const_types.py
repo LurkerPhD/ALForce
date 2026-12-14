@@ -829,6 +829,18 @@ class _ConstTypesMixin(_ConstEvaluatorBase):
                     if isinstance(kv, int) and not isinstance(kv, bool)
                 ]
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, None), (origin,))]
+        if fn_name == "LOGICAL":
+            # F2018 16.9.121: LOGICAL(L [, KIND]) is logical of the KIND
+            # selector's kind, else of DEFAULT logical kind — never L's kind.
+            bound_lg, _ = bind_intrinsic_args(actuals, ("l", "kind"))
+            if "kind" in bound_lg:
+                kvals_lg = self.eval_const_under_guard(bound_lg["kind"], scope_id, active_guard)
+                return [
+                    (kg, make_intrinsic_type(IntrinsicCategory.LOGICAL, kv), (*kp, origin))
+                    for kg, kv, kp in kvals_lg
+                    if isinstance(kv, int) and not isinstance(kv, bool)
+                ]
+            return [(active_guard, make_intrinsic_type(IntrinsicCategory.LOGICAL, None), (origin,))]
         if fn_name in (
             "HYPOT",
             "ERFC_SCALED",

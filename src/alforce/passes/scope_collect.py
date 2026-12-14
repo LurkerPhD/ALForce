@@ -1191,6 +1191,7 @@ class ScopeCollectPass(Pass):
                 real_width=int(ff.real_width),
                 fno_automatic=bool(ff.fno_automatic),
                 finit_local_zero=bool(ff.finit_local_zero),
+                module_dir=ff.module_dir or "",
             )
         builder.set_file_compile_options(fopts)
         ctx.semantic_builder = builder
@@ -1235,6 +1236,10 @@ class ScopeCollectPass(Pass):
                         if rec is not None and rec.unit_kind == "Module":
                             g_new = builder.node_guard(rec.unit_node_id)
                             for prev in seen_modules.get(rec.name, ()):
+                                prev_dir = builder.file_compile_options(prev.unit_scope.file_id).module_dir
+                                curr_dir = builder.file_compile_options(rec.unit_scope.file_id).module_dir
+                                if prev_dir and curr_dir and prev_dir != curr_dir:
+                                    continue
                                 g_prev = builder.node_guard(prev.unit_node_id)
                                 if arena.satisfiable(arena.and_(g_prev, g_new)) is not Proof.NO:
                                     cerr = builder.mark_conflict(

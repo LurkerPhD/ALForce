@@ -16,9 +16,11 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import contextvars
 import select
 import signal
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -504,6 +506,7 @@ def run_unit(
     salvage_dir: str | Path | None = None,
     rollback_on_cancel: bool = True,
     grace_s: float = 10.0,
+    heartbeat_interval_s: float = 15.0,
 ) -> UnitResult:
     """Execute *fn* as an idempotent, crash-safe checkpointed unit.
 
@@ -544,6 +547,28 @@ def run_unit(
             repo_root=rroot,
             salvage_dir=sdir,
         )
+        hb_stop = threading.Event()
+        hb_thread: threading.Thread | None = None
+        if _in_activity() and heartbeat_interval_s > 0:
+            act_ctx = contextvars.copy_context()
+            started_m = time.monotonic()
+
+            def _hb_loop() -> None:
+                while not hb_stop.wait(heartbeat_interval_s):
+                    try:
+                        act_ctx.run(
+                            handle.heartbeat,
+                            {'elapsed_s': round(time.monotonic() - started_m, 2)},
+                        )
+                    except Exception:
+                        break
+
+            hb_thread = threading.Thread(
+                target=_hb_loop,
+                name=f'alforce-hb-{unit_key[:24]}',
+                daemon=True,
+            )
+            hb_thread.start()
         try:
             raw = fn(handle)
         except (CancelledError, KeyboardInterrupt):
@@ -579,6 +604,10 @@ def run_unit(
                 result={'error': str(exc)},
             )
             raise
+        finally:
+            hb_stop.set()
+            if hb_thread is not None:
+                hb_thread.join(timeout=2.0)
 
         if isinstance(raw, UnitResult):
             res = raw

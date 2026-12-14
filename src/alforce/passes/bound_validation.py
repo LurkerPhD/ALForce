@@ -319,11 +319,45 @@ def validate_bound_program(
         _file_inv_cache[file_id] = result
         return result
 
+    def escapes_invalid(
+        missing: GuardID,
+        not_inv_g: GuardID,
+        unknown_inv: set[GuardID],
+    ) -> bool:
+        """Whether any point of *missing* lies outside every invalid configuration.
+
+        An invalid subdomain is a build configuration in which the construct is
+        illegal -- a kind selector whose arm value this target does not
+        represent, an input the build never supplies -- not a coverage defect of
+        the declaration.  A declaration is fully covered in every *valid*
+        configuration when its uncovered domain is contained in the union of
+        those subdomains.
+
+        ``unknown_inv`` holds the records whose guard the arena cannot prove
+        false or true; a record's guard and the uncovered domain it explains are
+        often complements built through different intersections of the same
+        atoms (the coverage gap is ``domain & !covered``, the record is the
+        arm guard itself), so their ``GuardID``s are not equal even when they
+        denote one configuration.  Ask the arena -- the guard algebra is the
+        authority on containment -- instead of comparing IDs, exactly as
+        ``validate_expr_facts`` does for expression facts.
+        """
+        unexplained = arena.and_(missing, not_inv_g)
+        if arena.satisfiable(unexplained) is Proof.NO:
+            return False
+        if not unknown_inv:
+            return True
+        return arena.satisfiable(
+            arena.and_(unexplained, *(arena.not_(g) for g in unknown_inv))
+        ) is not Proof.NO
+
     def validate_expr_facts(node_id: NodeID, value: GuardedValue[Any]) -> None:
         program.node(node_id)
         inv_g = program.invalid_guard_for_node(node_id, arena)
         effective_missing = arena.and_(value.missing, arena.not_(inv_g))
-        if (not value.cases or arena.satisfiable(effective_missing) is not Proof.NO
+        not_file_inv_g, unknown_file_inv = _file_invalid_guards(node_id.origin.file_id)
+        if (not value.cases
+                or escapes_invalid(effective_missing, not_file_inv_g, unknown_file_inv)
                 or arena.satisfiable(value.conflict) is not Proof.NO
                 or arena.satisfiable(value.unknown) is not Proof.NO):
             raise BoundValidationError(f"incomplete or conflicting expression facts {node_id}")
@@ -494,6 +528,12 @@ def validate_bound_program(
         file_unknown_inv_guards: set[GuardID] = set()
         if isinstance(_plan_id.owner, _PlanOpID):
             op_nid = _plan_id.owner.node_id
+            plan_file_ids = {op_nid.origin.file_id}
+            if isinstance(plan, CallPlan):
+                for _cc in plan.variant.cases:
+                    _ct = _cc.value.target
+                    if isinstance(_ct, (BoundProcedureTarget, StatementFunctionTarget)):
+                        plan_file_ids.add(_ct.entity.scope.file_id)
             inv_parts: list[GuardID] = []
             for rec in program.invalid_subdomains:
                 if rec.status not in (
@@ -501,16 +541,10 @@ def validate_bound_program(
                     ConfigDomainStatus.INPUT_MISSING,
                 ):
                     continue
-                if rec.node_id == op_nid:
+                if rec.node_id == op_nid or rec.scope_id.file_id in plan_file_ids:
                     if arena.satisfiable(rec.guard) is Proof.UNKNOWN:
                         file_unknown_inv_guards.add(rec.guard)
-                    else:
-                        inv_parts.append(arena.not_(rec.guard))
-                elif rec.scope_id.file_id == op_nid.origin.file_id:
-                    if arena.satisfiable(rec.guard) is Proof.UNKNOWN:
-                        file_unknown_inv_guards.add(rec.guard)
-                    else:
-                        inv_parts.append(arena.not_(rec.guard))
+                    inv_parts.append(arena.not_(rec.guard))
             if inv_parts:
                 not_plan_inv_g = arena.and_(*inv_parts)
         for value in values:
@@ -531,28 +565,19 @@ def validate_bound_program(
         program.names_for(entity.entity_id)
         not_ent_inv_g, unknown_ent_inv = _file_invalid_guards(entity.entity_id.scope.file_id)
         for decl in entity.declarations:
-            if (
-                decl.guard in unknown_ent_inv
-                or arena.satisfiable(arena.and_(decl.guard, not_ent_inv_g)) is Proof.NO
-            ):
+            if not escapes_invalid(decl.guard, not_ent_inv_g, unknown_ent_inv):
                 continue
             if not decl.type.cases:
                 raise BoundValidationError(f"entity {entity.entity_id} has empty type cases")
             if arena.satisfiable(decl.type.conflict) is not Proof.NO:
                 raise BoundValidationError(f"entity {entity.entity_id} has conflicting types")
-            if (
-                decl.type.missing not in unknown_ent_inv
-                and arena.satisfiable(arena.and_(decl.type.missing, not_ent_inv_g)) is not Proof.NO
-            ):
+            if escapes_invalid(decl.type.missing, not_ent_inv_g, unknown_ent_inv):
                 raise BoundValidationError(f"entity {entity.entity_id} has uncovered type domain")
             if not decl.shape.cases:
                 raise BoundValidationError(f"entity {entity.entity_id} has empty shape cases")
             if arena.satisfiable(decl.shape.conflict) is not Proof.NO:
                 raise BoundValidationError(f"entity {entity.entity_id} has conflicting shapes")
-            if (
-                decl.shape.missing not in unknown_ent_inv
-                and arena.satisfiable(arena.and_(decl.shape.missing, not_ent_inv_g)) is not Proof.NO
-            ):
+            if escapes_invalid(decl.shape.missing, not_ent_inv_g, unknown_ent_inv):
                 raise BoundValidationError(f"entity {entity.entity_id} has uncovered shape domain")
 
     for _ref_id, bref in program.references:
@@ -574,12 +599,11 @@ def validate_bound_program(
             not_ref_file_inv_g, unknown_ref_file_inv = _file_invalid_guards(
                 bref.reference_id.owner.file_id
             )
-            if bref.targets.missing not in unknown_ref_file_inv:
-                uncovered = arena.and_(bref.targets.missing, arena.not_(inv_g), not_ref_file_inv_g)
-                if arena.satisfiable(uncovered) is not Proof.NO:
-                    raise BoundValidationError(
-                        f"unbound reference {bref.reference_id}: missing target coverage"
-                    )
+            uncovered = arena.and_(bref.targets.missing, arena.not_(inv_g))
+            if escapes_invalid(uncovered, not_ref_file_inv_g, unknown_ref_file_inv):
+                raise BoundValidationError(
+                    f"unbound reference {bref.reference_id}: missing target coverage"
+                )
         for case in bref.targets.cases:
             program.entity(case.value)
 
@@ -679,10 +703,7 @@ def validate_bound_program(
     for entity in program.entities:
         not_ent_inv_g, unknown_ent_inv = _file_invalid_guards(entity.entity_id.scope.file_id)
         for decl in entity.declarations:
-            if (
-                decl.guard in unknown_ent_inv
-                or arena.satisfiable(arena.and_(decl.guard, not_ent_inv_g)) is Proof.NO
-            ):
+            if not escapes_invalid(decl.guard, not_ent_inv_g, unknown_ent_inv):
                 continue
             for sc in decl.storage.cases:
                 if isinstance(sc.value, _ValStorageID):

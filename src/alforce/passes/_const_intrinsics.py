@@ -734,16 +734,19 @@ class _ConstIntrinsicsMixin(_ConstEvaluatorBase):
         _ = (node, actuals, scope_id, active_guard)
         return None
 
-    def _eval_intrinsic_call(
+    def resolve_intrinsic_call_name(
         self,
         node: SourceNode,
         scope_id: ScopeID,
         active_guard: GuardID,
-        *,
-        local_env: Mapping[str, ScalarConstValue] | None = None,
-        local_types: Mapping[str, IntrinsicTypeExpr] | None = None,
-    ) -> list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]]:
-        eff_iw, eff_rw = self._scope_widths(scope_id)
+    ) -> str:
+        """The uppercase intrinsic name a call node invokes.
+
+        A source name that resolves to a declared INTRINSIC entity takes that
+        entity's name (so an ``INTRINSIC :: max`` declaration is honored);
+        anything else keeps its own spelling.  Shared by the folder and the
+        deferred evaluator so both agree on which intrinsic is being called.
+        """
         fn_name = (
             source_scalar_str(node, "name") or source_scalar_str(node, "base_name")
         ).strip().upper()
@@ -760,6 +763,19 @@ class _ConstIntrinsicsMixin(_ConstEvaluatorBase):
                 ):
                     fn_name = ename_sc.upper()
                     break
+        return fn_name
+
+    def _eval_intrinsic_call(
+        self,
+        node: SourceNode,
+        scope_id: ScopeID,
+        active_guard: GuardID,
+        *,
+        local_env: Mapping[str, ScalarConstValue] | None = None,
+        local_types: Mapping[str, IntrinsicTypeExpr] | None = None,
+    ) -> list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]]:
+        eff_iw, eff_rw = self._scope_widths(scope_id)
+        fn_name = self.resolve_intrinsic_call_name(node, scope_id, active_guard)
         actuals = extract_call_actuals(node)
         if fn_name in ("STORAGE_SIZE", "SIZEOF", "C_SIZEOF"):
             bname_sz = "a" if fn_name == "STORAGE_SIZE" else "x"

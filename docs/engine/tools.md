@@ -830,9 +830,8 @@ loop[entry_loop: cond=has_open_entry, max_iter=args.max_iterations]
 
 ### 12.3 `util/agent_runner.py` — 通用 Agent 接口
 
-**配置来源**：`config.json` 的 `agent` 数组（`_CONFIG_PATH` `:36`）；per-agent 环境来自
-`.vscode/agent.json`（`_AGENT_CONFIG_PATH` `:35`，`_load_agent_env` `:94-108`，key 形如
-`<profile>_env`）。
+**配置来源**：`config.json` 的 `agent` 数组（`_CONFIG_PATH`）指定命令。`run_agent`
+继承当前进程的环境，仅由调用者显式传入的 `env` 覆盖；不读取编辑器设置。
 
 **API**：`load_agent_config(name, config_path)`（`:39-68`）返回 `{"name","args"}`，配置缺失/无效
 回落到默认 profile；`list_agent_names`（`:71-91`）；`run_agent(prompt, *, agent, args, env, cwd,

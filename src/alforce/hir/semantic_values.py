@@ -515,6 +515,16 @@ SemanticConstValue: TypeAlias = ScalarConstValue | ConstArrayValue
 
 
 @dataclass(frozen=True, slots=True)
+class BuildConstantExpression:
+    """Constant expression whose value needs a build-supplied macro."""
+
+    node_id: NodeID
+
+
+ParameterValue: TypeAlias = SemanticConstValue | BuildConstantExpression
+
+
+@dataclass(frozen=True, slots=True)
 class DefaultCharacterLength:
     """Selects the default character length (one character)."""
 
@@ -764,3 +774,4 @@ class FileCompileOptions:
     real_width: int = 4
     fno_automatic: bool = False
     finit_local_zero: bool = False
+    module_dir: str = ""

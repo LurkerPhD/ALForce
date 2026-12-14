@@ -14,6 +14,7 @@ from alforce.abi.names import (
     char_value_fn_name,
     default_int_type_name,
 )
+from alforce.cpp_ir.cpp_types import CppNamedType
 from alforce.cpp_ir.expressions import (
     CppBinaryOp,
     CppExpression,
@@ -41,6 +42,7 @@ from alforce.hir.semantic_builder import (
     source_single_field,
 )
 from alforce.hir.semantic_values import (
+    BuildConstantExpression,
     ConstArrayValue,
     EntityID,
     EntityKind,
@@ -264,6 +266,10 @@ def lower_bound_expr(
         low_ident = raw_name.strip().lower()
         if local_vars is not None and low_ident in local_vars:
             return CppVariableRef(name=raw_name, safe_name=local_vars[low_ident])
+        if program.is_macro_operand(node_id):
+            # A macro operand keeps its source spelling: the C++ preprocessor
+            # substitutes the build's value, exactly as the Fortran build did.
+            return CppVariableRef(name=raw_name)
         ref_id = next(
             (rec for rec in bound_node.records if isinstance(rec, ReferenceID)),
             None,
@@ -299,7 +305,18 @@ def lower_bound_expr(
                         if isinstance(cval, bool):
                             return CppLiteral(value="true" if cval else "false", lit_type="LOGICAL")
                         if isinstance(cval, int):
-                            return CppLiteral(value=str(cval), lit_type="INTEGER")
+                            # Route through the scalar-literal authority so an
+                            # explicitly kind-ed INTEGER keeps its C++ spelling:
+                            # a kind-16 value beyond 2**63 has no bare decimal
+                            # literal and must be assembled (see ``_lower_literal_node``).
+                            return lower_scalar_const_value(
+                                cval,
+                                expr_type_in_domain(program, node_id, guard_ctx, _arena_id)
+                                if guard_ctx is not None
+                                else expr_type_in_domain(program, node_id),
+                                real_width,
+                                int_width=int_width,
+                            )
                         if isinstance(cval, Decimal):
                             return lower_scalar_const_value(
                                 cval,
@@ -319,35 +336,56 @@ def lower_bound_expr(
                             )
                         return None
 
-                    if len(cv.cases) == 1:
-                        lit = _const_lit(guarded_case_value(cv), target_guard)
-                        if lit is not None:
-                            return lit
-                    else:
-                        from alforce.cpp_ir.expressions import CppIifeExpr
-                        from alforce.cpp_ir.nodes import CppReturn, CppStatement
-                        from alforce.lowering.bound_guards import guarded_statements
+                    from alforce.cpp_ir.expressions import CppIifeExpr
+                    from alforce.cpp_ir.nodes import CppReturn, CppStatement
+                    from alforce.lowering.bound_guards import guarded_statements
 
-                        param_branches: list[tuple[GuardID, list[CppStatement]]] = []
-                        for ccase in cv.cases:
-                            active = _arena_id.and_(target_guard, ccase.guard)
+                    param_branches: list[tuple[GuardID, list[CppStatement]]] = []
+                    _id_tgv = program.expr_guarded_type(node_id)
+                    _id_type_guards = (
+                        tuple(tc.guard for tc in _id_tgv.cases)
+                        if _id_tgv is not None and len(_id_tgv.cases) > 1
+                        else (target_guard,)
+                    )
+                    for ccase in cv.cases:
+                        for _tg in _id_type_guards:
+                            active = _arena_id.and_(target_guard, ccase.guard, _tg)
                             if _arena_id.satisfiable(active) is Proof.NO:
                                 continue
-                            lit = _const_lit(ccase.value, active)
+                            lit: CppExpression | None
+                            if isinstance(ccase.value, BuildConstantExpression):
+                                # An inlined initializer still has the declared type of
+                                # the PARAMETER, not the type of the macro replacement.
+                                from alforce.cpp_ir.emitter import emit_type
+
+                                val = lower_bound_expr(
+                                    program, ccase.value.node_id, int_width, real_width,
+                                    arena=_arena_id, active_guard=active,
+                                )
+                                declared_type = expr_type_in_domain(program, node_id, active, _arena_id)
+                                if declared_type is None:
+                                    raise ValueError(f"build-dependent PARAMETER reference missing type: {node_id}")
+                                target_type = type_expr_to_cpp(
+                                    declared_type, int_width, real_width, program=program,
+                                )
+                                lit = CppStaticCast(target_type=emit_type(target_type), inner=val)
+                            else:
+                                lit = _const_lit(ccase.value, active)
                             if lit is not None:
                                 param_branches.append((active, [CppReturn(value_expr=lit)]))
-                        if param_branches:
-                            if len(param_branches) == 1 or all(
-                                b[1] == param_branches[0][1] for b in param_branches[1:]
-                            ):
-                                first_p = param_branches[0][1][0]
-                                if isinstance(first_p, CppReturn) and first_p.value_expr is not None:
-                                    return first_p.value_expr
-                            return CppIifeExpr(
-                                stmts=guarded_statements(
-                                    program, _arena_id, target_guard, param_branches
-                                )
-                            )
+                    if param_branches:
+                        if len(param_branches) == 1 or all(
+                            b[1] == param_branches[0][1] for b in param_branches[1:]
+                        ):
+                            first_p = param_branches[0][1][0]
+                            if isinstance(first_p, CppReturn) and first_p.value_expr is not None:
+                                return first_p.value_expr
+                        return CppIifeExpr(
+                            stmts=guarded_statements(
+                                program, _arena_id, target_guard, param_branches
+                            ),
+                            capture="",
+                        )
             safe_name = np.emitted_name
             expr_raw_name = raw_name or safe_name
             is_local_mpa = bool(np.module_name) and target_eid in local_mod_param_array_eids(program)
@@ -371,7 +409,6 @@ def lower_bound_expr(
             raise ValueError(f"identifier reference has no active target under {effective_guard}: {node_id}")
         if len(active_exprs) == 1 or len({e.render() for _g, e in active_exprs}) == 1:
             return active_exprs[0][1]
-        from alforce.cpp_ir.cpp_types import CppNamedType
         from alforce.cpp_ir.expressions import CppIifeExpr
         from alforce.cpp_ir.nodes import CppReturn
         from alforce.lowering.bound_guards import guarded_statements

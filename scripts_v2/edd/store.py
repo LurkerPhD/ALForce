@@ -17,6 +17,7 @@ import os
 import re
 import sqlite3
 import tempfile
+import threading
 import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -36,7 +37,8 @@ _TODO_GENERATOR_RE = re.compile(r'^#\s*generator:\s*(.+?)\s*$')
 _LEGACY_STATE_ALIAS = {'FAIL': 'BUILD_FAIL'}
 
 # Process-local store cache keyed by (pid, resolved_db_path).
-_STORE_CACHE: dict[tuple[int, Path], 'Store'] = {}
+_STORE_CACHE: dict[tuple[int, int, Path], 'Store'] = {}
+_STORE_CACHE_LOCK = threading.Lock()
 # Last atomic export signature keyed by resolved artifact path: (mtime_ns, size).
 _EXPORT_SIGS: dict[Path, tuple[int, int]] = {}
 
@@ -1134,28 +1136,35 @@ def _sort_entries(entries: list[Any]) -> list[Any]:
 
 
 def get_store(db_path: Path | str | None = None) -> Store:
-    """Return a process-cached :class:`Store` for *db_path*."""
+    """Return a per-thread cached :class:`Store` for *db_path*.
+
+    SQLite connections are thread-affine by default; keying by
+    ``(pid, thread_id, path)`` allows multi-threaded Temporal workers
+    (``ThreadPoolExecutor``) to share one process safely under WAL mode.
+    """
     resolved = (Path(db_path).expanduser().resolve()
                 if db_path is not None else default_db_path())
-    key = (os.getpid(), resolved)
-    cached = _STORE_CACHE.get(key)
-    if cached is not None and cached.conn is not None:
-        if resolved.exists():
-            return cached
-        # DB file was deleted out from under us (e.g., --fresh or test cleanup).
-        cached.close()
-        _STORE_CACHE.pop(key, None)
-    store = Store(resolved)
-    _STORE_CACHE[key] = store
-    return store
+    key = (os.getpid(), threading.get_ident(), resolved)
+    with _STORE_CACHE_LOCK:
+        cached = _STORE_CACHE.get(key)
+        if cached is not None and cached.conn is not None:
+            if resolved.exists():
+                return cached
+            # DB file was deleted out from under us (e.g., --fresh or test cleanup).
+            cached.close()
+            _STORE_CACHE.pop(key, None)
+        store = Store(resolved)
+        _STORE_CACHE[key] = store
+        return store
 
 
 def close_cached_stores() -> None:
-    """Close all process-cached Store connections."""
-    for s in list(_STORE_CACHE.values()):
-        with suppress(sqlite3.Error, OSError):
-            s.close()
-    _STORE_CACHE.clear()
+    """Close all cached Store connections."""
+    with _STORE_CACHE_LOCK:
+        for s in list(_STORE_CACHE.values()):
+            with suppress(sqlite3.Error, OSError):
+                s.close()
+        _STORE_CACHE.clear()
 
 
 atexit.register(close_cached_stores)

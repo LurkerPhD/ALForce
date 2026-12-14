@@ -282,9 +282,11 @@ def _actual_is_alloc_or_ptr(program: BoundProgram, binding: object, arg: object)
                 return _find_alloc_or_ptr(rec_t.type_id)
     cp = program.call_plan_for_node(binding.actual)
     if cp is not None and cp.variant.cases:
-        cv = guarded_case_value_or_none(cp.variant)
-        if cv is not None and isinstance(cv.result, ResultProtocol):
-            return cv.result.is_pointer or cv.result.is_allocatable
+        return any(
+            isinstance(c.value.result, ResultProtocol)
+            and (c.value.result.is_pointer or c.value.result.is_allocatable)
+            for c in cp.variant.cases
+        )
     return False
 
 
@@ -980,8 +982,16 @@ def _slot_parts(
         from alforce.hir.semantic_plans import ResultProtocol as _RP_pa
         _act_cp_pa = program.call_plan_for_node(binding.actual)
         if _act_cp_pa is not None and _act_cp_pa.variant.cases:
-            _act_cv_pa = _gcv_pa(_act_cp_pa.variant)
-            if _act_cv_pa is not None and isinstance(_act_cv_pa.result, _RP_pa) and _act_cv_pa.result.is_pointer:
+            if any(
+                isinstance(c.value.result, _RP_pa)
+                and c.value.result.is_pointer
+                and (
+                    active_guard is None
+                    or arena is None
+                    or arena.satisfiable(arena.and_(active_guard, c.guard)) is not Proof.NO
+                )
+                for c in _act_cp_pa.variant.cases
+            ):
                 act_is_ptr_var = True
 
     formal_is_ptr_arr = False

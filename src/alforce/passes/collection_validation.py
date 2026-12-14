@@ -82,7 +82,23 @@ class CollectionValidationPass(Pass):
                     )
                     is Proof.NO
                 )
-                if (
+                # A partial ONLY import leaves a reference unresolved exactly
+                # where its USE is already invalid. Keep that domain on the
+                # reference for downstream validation, without masking any
+                # uncovered part of a valid build.
+                invalid_import = arena.or_(*(
+                    builder.invalid_guard_for_node(use.node_id)
+                    for use in builder.use_records(ref.scope_id)
+                    if use.only_flag and any(local == ref.name for local, _ in use.rename_pairs)
+                ))
+                if res.cases and arena.implies(res.unresolved_guard, invalid_import) is Proof.YES:
+                    builder.add_invalid_subdomain(InvalidSubdomainRecord(
+                        guard=res.unresolved_guard, node_id=ref.node_id, scope_id=ref.scope_id,
+                        status=ConfigDomainStatus.SOURCE_INVALID,
+                        reason=f"reference '{ref.name}' requires an unavailable ONLY import",
+                        candidate_entities=tuple(c.entity_id for c in res.cases),
+                    ))
+                elif (
                     ref.guard != arena.true()
                     and _scope_has_guarded_missing_use(ref.scope_id)
                     and arena.satisfiable(arena.not_(res.unresolved_guard)) is not Proof.NO

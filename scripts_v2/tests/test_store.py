@@ -472,3 +472,20 @@ def test_edd_loop_main_refuses_second_instance_but_allows_stop(tmp_path, monkeyp
     # Lock was released in finally.
     with lock.target_lock(target_dir):
         pass
+
+
+def test_get_store_is_thread_safe_across_worker_threads(tmp_path):
+    """Multi-threaded Temporal workers must get thread-local Store connections."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    db = tmp_path / 'threaded.db'
+
+    def _work(idx: int) -> int:
+        s = store.get_store(db)
+        s.events.emit(kind='thread.ping', data={'idx': idx})
+        return idx
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_work, range(12)))
+    assert sorted(results) == list(range(12))
+    store.close_cached_stores()

@@ -82,6 +82,14 @@ def guard_domain_from_data(data: Mapping[str, object]) -> GuardDomainSnapshot:
 
 _TRUE = GuardID(("bool", 1))
 _FALSE = GuardID(("bool", 0))
+#: Namespace prefix separating an ``unknown`` atom's solver variable from an
+#: ordinary atom's. Both are keyed by a digest of the atom's identity, so the
+#: two key spaces must stay apart in an assignment.
+_UNKNOWN_VAR_PREFIX = "unknown:"
+#: Expression tags whose guard is a single opaque literal: ``and_``/``or_``
+#: flattening and the post-flatten complement scan already treat them
+#: correctly, so the pre-flatten complement scan skips them.
+_ATOMIC_TAGS = frozenset({("atom",), ("bool",), ("unknown",)})
 
 
 def _nested_guard(value: GuardExpressionPart) -> GuardID:
@@ -113,6 +121,17 @@ class GuardArena:
         self._sat_cache: dict[GuardID, Proof] = {}
         self._sat_cache_n: int = 0
         self._constraints_sat: Proof | None = None
+        self._repr_cache: dict[GuardExpressionPart, str] = {}
+        self._and2_cache: dict[tuple[GuardID, GuardID], GuardID] = {}
+        self._or2_cache: dict[tuple[GuardID, GuardID], GuardID] = {}
+
+    def _expr_sort_key(self, ek: GuardExpressionPart) -> str:
+        cached = self._repr_cache.get(ek)
+        if cached is not None:
+            return cached
+        s = repr(ek)
+        self._repr_cache[ek] = s
+        return s
 
     @classmethod
     def from_snapshot(cls, snapshot: GuardDomainSnapshot) -> GuardArena:
@@ -258,7 +277,19 @@ class GuardArena:
     def unknown(self, source_key: tuple[str | int, ...],
                 epoch_key: tuple[str | int, ...],
                 tokens: tuple[str, ...]) -> GuardID:
-        key = _digest(("unknown", source_key, epoch_key, tokens))
+        """Return the opaque proposition spelled by *tokens* in *epoch_key*.
+
+        A condition's truth is a function of the macro environment it is
+        evaluated in, not of the line that spells it.  Two ``#if`` directives
+        with the same residual tokens in the same environment denote the SAME
+        proposition, so an import guarded by one and a declaration guarded by
+        the other must share one unknown variable; keying by ``source_key``
+        instead makes them independent and every cross-site coverage proof
+        collapses to PROOF_UNKNOWN.  ``source_key`` is therefore not part of
+        the identity — consumers pass the directive site only as provenance.
+        """
+        del source_key
+        key = _digest(("unknown", epoch_key, tokens))
         self._unknowns.add(key)
         return GuardID(("unknown", key))
 
@@ -334,12 +365,33 @@ class GuardArena:
             group_key, tuple(arms), conditions[-1] is None)
         return tuple(arms)
 
+    def _contains_complement_pair(self, guards: tuple[GuardID, ...]) -> bool:
+        """Whether *guards* holds a guard together with its exact complement.
+
+        The pairing is checked on the operands as given, BEFORE ``and_``/``or_``
+        flatten a compound guard into its parts.  After flattening, ``not_(X)``
+        stays one opaque operand while X's parts are separate operands, so an
+        exact complement can no longer be recognised by key.  Detecting it here
+        collapses the term at construction time instead of leaving the
+        contradiction for the solver to rediscover on every query.  At least
+        one side of a complement pair is always non-atomic (its tag is
+        ``not``), so the scan only needs the non-atomic operands and an
+        all-atom call pays no set allocation.
+        """
+        non_atomic = [g for g in guards if g.expression_key[:1] not in _ATOMIC_TAGS]
+        if not non_atomic:
+            return False
+        present = set(guards)
+        return any(self.not_(g) in present for g in non_atomic)
+
     def and_(self, *guards: GuardID) -> GuardID:
         n = len(guards)
         if n == 0:
             return _TRUE
         if n == 1:
             return guards[0]
+        if self._contains_complement_pair(guards):
+            return _FALSE
         if n == 2:
             a, b = guards
             if a is _FALSE or b is _FALSE:
@@ -354,6 +406,10 @@ class GuardArena:
                 return b
             if b == _TRUE or a == b:
                 return a
+            pair = (a, b)
+            cached = self._and2_cache.get(pair)
+            if cached is not None:
+                return cached
         elif all(g is _TRUE or g == _TRUE for g in guards):
             return _TRUE
         items: set[GuardID] = set()
@@ -371,6 +427,21 @@ class GuardArena:
         for item in items:
             if self.not_(item) in items:
                 return _FALSE
+
+        # A selected arm already implies a union containing that arm.
+        # Conjunctions were flattened above, so match all factors of an arm:
+        # A & B & ((A & B) | C) -> A & B.
+        unions = [g for g in items if g.expression_key[0] == "or"]
+        if unions and len(items) > 1:
+            factors = {g.expression_key for g in items}
+            for union in unions:
+                for arm in union.expression_key[1:]:
+                    if arm in factors or (
+                        isinstance(arm, tuple) and arm[0] == "and"
+                        and all(part in factors for part in arm[1:])
+                    ):
+                        items.remove(union)
+                        break
 
         # Simplify negated conjunctions: A & !(A & B) -> A & !B, !A & !(A & B) -> !A.
         if any(
@@ -423,8 +494,12 @@ class GuardArena:
                         return _FALSE
 
         if len(items) == 1:
-            return next(iter(items))
-        return GuardID(("and", *sorted((g.expression_key for g in items), key=repr)))
+            res = next(iter(items))
+        else:
+            res = GuardID(("and", *sorted((g.expression_key for g in items), key=self._expr_sort_key)))
+        if n == 2:
+            self._and2_cache[(guards[0], guards[1])] = res
+        return res
 
     def or_(self, *guards: GuardID) -> GuardID:
         n = len(guards)
@@ -432,6 +507,9 @@ class GuardArena:
             return _FALSE
         if n == 1:
             return guards[0]
+        # Dual of the pre-flatten complement test in ``and_``.
+        if self._contains_complement_pair(guards):
+            return _TRUE
         if n == 2:
             a, b = guards
             if a is _TRUE or b is _TRUE:
@@ -446,6 +524,10 @@ class GuardArena:
                 return b
             if b == _FALSE or a == b:
                 return a
+            pair = (a, b)
+            cached = self._or2_cache.get(pair)
+            if cached is not None:
+                return cached
         elif all(g is _FALSE or g == _FALSE for g in guards):
             return _FALSE
         items: set[GuardID] = set()
@@ -536,9 +618,16 @@ class GuardArena:
                 else:
                     simplified.append(self.and_(*(_nested_guard(k) for k in cl)))
             if len(simplified) == 1:
-                return simplified[0]
-            return GuardID(("or", *sorted((g.expression_key for g in simplified), key=repr)))
-        return GuardID(("or", *sorted((g.expression_key for g in items), key=repr)))
+                res = simplified[0]
+            else:
+                res = GuardID(("or", *sorted((g.expression_key for g in simplified), key=self._expr_sort_key)))
+            if n == 2:
+                self._or2_cache[(guards[0], guards[1])] = res
+            return res
+        res = GuardID(("or", *sorted((g.expression_key for g in items), key=self._expr_sort_key)))
+        if n == 2:
+            self._or2_cache[(guards[0], guards[1])] = res
+        return res
 
     def not_(self, guard: GuardID) -> GuardID:
         if guard is _TRUE or guard == _TRUE:
@@ -571,6 +660,8 @@ class GuardArena:
             tag = key[0]
             if tag == "atom":
                 out.add(str(key[1]))
+            elif tag == "unknown":
+                out.add(_UNKNOWN_VAR_PREFIX + str(key[1]))
             elif tag in {"and", "or"}:
                 for sub in key[1:]:
                     _walk(sub)
@@ -601,6 +692,8 @@ class GuardArena:
             return False
         if key[0] == "atom":
             return assignment[str(key[1])]
+        if key[0] == "unknown":
+            return assignment[_UNKNOWN_VAR_PREFIX + str(key[1])]
         if key[0] == "not":
             return not self._evaluate(_nested_guard(key[1]), assignment)
         if key[0] == "and":
@@ -626,6 +719,8 @@ class GuardArena:
                 lit = true_lit if key[1] else -true_lit
             elif tag == "atom":
                 lit = atom_var[str(key[1])]
+            elif tag == "unknown":
+                lit = atom_var[_UNKNOWN_VAR_PREFIX + str(key[1])]
             elif tag == "not":
                 lit = -encode(key[1])
             elif tag == "and":
@@ -672,7 +767,7 @@ class GuardArena:
                 while True:
                     propagated = False
                     all_sat = True
-                    best_clause: list[int] | None = None
+                    occurrences = [0] * (n_vars + 1)
                     for cl in clauses:
                         sat = False
                         unassigned: list[int] = []
@@ -693,16 +788,17 @@ class GuardArena:
                             assign[abs(ulit)] = 1 if ulit > 0 else 0
                             trail.append(abs(ulit))
                             propagated = True
-                            break
-                        if best_clause is None or len(unassigned) < len(best_clause):
-                            best_clause = unassigned
+                            continue
+                        for pending in unassigned:
+                            occurrences[abs(pending)] += 1
                     if all_sat:
                         return True
                     if not propagated:
                         break
-                # Branch on an unassigned variable from the shortest unsatisfied clause
-                assert best_clause is not None
-                var = abs(best_clause[0])
+                # Split on the variable shared by the most unresolved clauses.
+                # Independent macro tests otherwise consume the branch budget
+                # before the common precision selector is considered.
+                var = max(range(1, n_vars + 1), key=occurrences.__getitem__)
                 if budget[0] <= 0:
                     raise _BudgetExceeded()
                 budget[0] -= 1
@@ -722,22 +818,66 @@ class GuardArena:
         except _BudgetExceeded:
             return Proof.UNKNOWN
 
-    def _solve_formula(self, formula: GuardID) -> Proof:
+    def _solve_propositional(self, formula: GuardID, *, want_sat: bool = True) -> Proof:
+        """Exact propositional satisfiability of *formula*.
+
+        ``unknown`` atoms are ordinary propositional variables here (their
+        digest is namespaced by :data:`_UNKNOWN_VAR_PREFIX`; see
+        :meth:`_atoms_in`). Solving with them free answers the *unsatisfiable*
+        side soundly: a formula with no model for any value of the unknown atoms
+        has no model for the build-supplied values either. ``want_sat=False``
+        asks the dual question, "is *formula* unsat" — used to recognise a
+        tautology, which holds regardless of the unknown atoms' values.
+
+        A budget-exhausted proof returns UNKNOWN; it never guesses.
+        """
         if formula == _TRUE:
-            return Proof.YES
+            return Proof.YES if want_sat else Proof.NO
         if formula == _FALSE:
-            return Proof.NO
-        if self._contains_unknown(formula):
-            return Proof.UNKNOWN
+            return Proof.NO if want_sat else Proof.YES
         atoms = sorted(self._atoms_in(formula))
         if len(atoms) > self.max_atoms:
             return Proof.UNKNOWN
         if len(atoms) <= 8:
             for values in itertools.product((False, True), repeat=len(atoms)):
                 if self._evaluate(formula, dict(zip(atoms, values))):
-                    return Proof.YES
-            return Proof.NO
-        return self._dpll_satisfiable(formula, atoms)
+                    return Proof.YES if want_sat else Proof.NO
+            return Proof.NO if want_sat else Proof.YES
+        sat = self._dpll_satisfiable(formula, atoms)
+        if sat is Proof.UNKNOWN:
+            return Proof.UNKNOWN
+        return sat if want_sat else {Proof.YES: Proof.NO, Proof.NO: Proof.YES}[sat]
+
+    def _solve_formula(self, formula: GuardID) -> Proof:
+        """Satisfiability with ``unknown`` atoms held to their build value.
+
+        An ``unknown`` atom is one whose macro value the build supplies and the
+        source layer cannot resolve. Two answers are provable from the source
+        alone and neither guesses that value:
+
+        * NO — *formula* has no model even when the unknown atoms range freely,
+          so it cannot hold in any build.
+        * YES — *formula* has no counter-model even when the unknown atoms range
+          freely, i.e. it is a tautology and holds in every build. This is what
+          lets a coverage question such as ``(A & U) | (A & !U) | ...`` close as
+          ``A``: the arms together are a tautology, so the unknown's value is
+          irrelevant to whether they cover the domain.
+
+        Any other formula is satisfiable for some values of the unknown atoms
+        and not others, so the source cannot decide it: UNKNOWN. A standalone
+        ``unknown`` atom is exactly that case, which is why it stays UNKNOWN
+        rather than being guessed true.
+        """
+        sat = self._solve_propositional(formula)
+        if sat is not Proof.YES:
+            return sat
+        if not self._contains_unknown(formula):
+            return Proof.YES
+        # Satisfiable with the unknown atoms free, but only provable true if no
+        # resolution falsifies it: ask whether its negation is unsatisfiable.
+        # YES there → tautology → YES here; anything else → UNKNOWN.
+        negated_unsat = self._solve_propositional(self.not_(formula), want_sat=False)
+        return Proof.YES if negated_unsat is Proof.YES else Proof.UNKNOWN
 
     def satisfiable(self, guard: GuardID) -> Proof:
         if guard is _FALSE or guard == _FALSE:

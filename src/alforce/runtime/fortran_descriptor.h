@@ -1297,6 +1297,23 @@ public:
     fortran_array& operator=(const fortran_array& other) {
         if (this == &other) return *this;
         if (!other._data_ptr()) {
+            // A valid zero-sized descriptor (e.g. from_strides(nullptr, {0}, {1}, {1}))
+            // has data == nullptr yet valid zero-extent bounds: keep the target
+            // allocated with the same zero-sized shape instead of deallocating it
+            // (which would reset gfortran lbound/ubound to 0/0, making size() == 1).
+            bool zero_sized = false;
+            const int _r = Rank > 0 ? Rank : other.rank();
+            for (int k = 0; k < _r; ++k) {
+                if (other._extent(k) == 0
+                    && (other._lbound(k) != 0 || other._stride_elems(k) != 0)) {
+                    zero_sized = true;
+                    break;
+                }
+            }
+            if (zero_sized) {
+                _realloc_like(other);
+                return *this;
+            }
             // An unallocated source leaves the target unallocated.
             deallocate();
             return *this;
@@ -1401,6 +1418,7 @@ public:
         // states for an assumed-length view.  Every other element type
         // materializes as itself.
         using _Out = _value_elem_t;
+        if (_data_ptr() == nullptr) return arr<_Out, Rank>{};
         std::array<int, Rank> dims;
         for (int k = 0; k < Rank; ++k) dims[k] = static_cast<int>(_extent(k));
         arr<_Out, Rank> r(dims);
@@ -4473,6 +4491,50 @@ template<typename T, int Rank, std::enable_if_t<_is_array_elem_v<T>, int> = 0>
 inline arr<T, Rank> operator-(const fortran_array<T, Rank>& a) {
     return -a.to_arr();
 }
+
+template<typename T, int Rank, std::enable_if_t<_is_array_elem_v<T>, int> = 0>
+inline auto operator!(const fortran_array<T, Rank>& a) {
+    return !a.to_arr();
+}
+
+#define F2C_DESC_LOGICAL_OP(OP)                                                \
+template<typename T, typename U, int Rank,                                     \
+         std::enable_if_t<_is_array_elem_v<T> && _is_array_elem_v<U>, int> = 0>\
+inline auto operator OP(const fortran_array<T, Rank>& a,                       \
+                        const fortran_array<U, Rank>& b) {                     \
+    return a.to_arr() OP b.to_arr();                                           \
+}                                                                              \
+template<typename T, typename U, int Rank,                                     \
+         std::enable_if_t<_is_array_elem_v<T> && _is_array_elem_v<U>, int> = 0>\
+inline auto operator OP(const fortran_array<T, Rank>& a,                       \
+                        const arr<U, Rank>& b) {                               \
+    return a.to_arr() OP b;                                                    \
+}                                                                              \
+template<typename T, typename U, int Rank,                                     \
+         std::enable_if_t<_is_array_elem_v<T> && _is_array_elem_v<U>, int> = 0>\
+inline auto operator OP(const arr<T, Rank>& a,                                 \
+                        const fortran_array<U, Rank>& b) {                     \
+    return a OP b.to_arr();                                                    \
+}                                                                              \
+template<typename T, int Rank, typename S,                                     \
+         std::enable_if_t<_is_array_elem_v<T>                                  \
+                          && (std::is_same_v<std::decay_t<S>, bool>            \
+                              || std::is_same_v<std::decay_t<S>, f2c_l4>       \
+                              || std::is_same_v<std::decay_t<S>, f2c_l8>), int> = 0> \
+inline auto operator OP(const fortran_array<T, Rank>& a, S s) {                \
+    return a.to_arr() OP s;                                                    \
+}                                                                              \
+template<typename T, int Rank, typename S,                                     \
+         std::enable_if_t<_is_array_elem_v<T>                                  \
+                          && (std::is_same_v<std::decay_t<S>, bool>            \
+                              || std::is_same_v<std::decay_t<S>, f2c_l4>       \
+                              || std::is_same_v<std::decay_t<S>, f2c_l8>), int> = 0> \
+inline auto operator OP(S s, const fortran_array<T, Rank>& a) {                \
+    return s OP a.to_arr();                                                    \
+}
+F2C_DESC_LOGICAL_OP(&&)
+F2C_DESC_LOGICAL_OP(||)
+#undef F2C_DESC_LOGICAL_OP
 
 // ── ABS over a native-Fortran array descriptor ──
 // Element-wise absolute value, the mirror of

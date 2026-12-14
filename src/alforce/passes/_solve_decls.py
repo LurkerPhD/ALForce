@@ -39,6 +39,7 @@ from alforce.hir.semantic_values import (
     AssumedTypeExpr,
     BoundReference,
     ConfigDomainStatus,
+    BuildConstantExpression,
     ConstArrayValue,
     CoverageEvidenceKind,
     DefaultKind,
@@ -58,6 +59,7 @@ from alforce.hir.semantic_values import (
     OperationID,
     OperationKind,
     OriginID,
+    ParameterValue,
     PlanFamily,
     PlanID,
     ReferenceID,
@@ -84,7 +86,6 @@ from alforce.passes.scope_collect import iter_unit_body_nodes
 from alforce.passes.solve_array_const import coerce_const_for_decl
 from alforce.passes.solve_const import (
     ALLOWED_KINDS,
-    CONST_VALUE,
     GuardConstEvaluator,
     collect_node_ref_names,
     effective_width,
@@ -111,6 +112,7 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
     _narrow_conflict_to_valid_domain = state.narrow_conflict_to_valid_domain
     _emit_unsup = state.emit_unsup
     _emit_conf = state.emit_conf
+    _accept_invalid_guard = state.accept_invalid_guard
     input_missing_by_scope = state.input_missing_by_scope
     for _im_rec in builder.invalid_subdomains():
         if _im_rec.status is ConfigDomainStatus.INPUT_MISSING:
@@ -915,17 +917,36 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
         if not isinstance(eid, EntityID):
             return
         arms = arms_by_entity[eid]
+        # A build-supplied macro literal is representable when exactly one arm
+        # is the externally-supplied side and at least one sibling arm was
+        # spelled by the source and therefore folds.  That covers both the
+        # two-way ``#if !defined M / #define M v / #endif`` choice and the
+        # three-way ppf.h idiom (inner ``#if defined C / #define M 1 / #else /
+        # #define M 0 / #endif`` under an outer ``#if !defined M``); lowering
+        # emits the latter through the source ``#if``/``#else`` group its
+        # guard already belongs to.  An initializer whose every arm spells a
+        # macro (a compound expression over two macros) has no source side to
+        # fold, so it stays unsupported exactly as before the macro-arm
+        # exemption existed.
+        macro_arms = [a for a in arms if a.macro_arm_name]
+        macro_initializer_supported = (
+            sum(1 for a in macro_arms if a.macro_arm_external) == 1
+            and sum(1 for a in macro_arms if not a.macro_arm_external) >= 1
+        )
         shape_gv = _solve_entity_shape(eid, arms[0].var_name, arms)
         evaluator.entity_shapes[eid] = shape_gv
 
-        cases: list[GuardedCase[CONST_VALUE]] = []
+        cases: list[GuardedCase[ParameterValue]] = []
         for arm in arms:
             if not arm.is_parameter or arm.initializer_node is None:
                 continue
             if normalize_derived_type_spelling(arm.var_type).upper().startswith("TYPE("):
                 continue
-            folded = evaluator.eval_const_under_guard(arm.initializer_node, arm.scope_id, arm.guard)
-            covered_arm = arena.or_(*(g for g, _v, _p in folded)) if folded else arena.false()
+            values = evaluator.eval_parameter_initializer(
+                arm.initializer_node, arm.scope_id, arm.guard,
+                allow_macro_operand=arm.macro_arm_external and macro_initializer_supported,
+            )
+            covered_arm = arena.or_(*(g for g, _v, _p in values))
             eff_covered_arm = arena.or_(covered_arm, _scope_invalid_guard(arm.scope_id))
             if arena.implies(arm.guard, eff_covered_arm) is not Proof.YES:
                 _emit_unsup(
@@ -936,7 +957,7 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                 )
                 return
             arm_tcases = _param_arm_type_cases(arm)
-            for fg, fval, fprov in folded:
+            for fg, fval, fprov in values:
                 matched_shapes = [
                     sc
                     for sc in shape_gv.cases
@@ -976,6 +997,9 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                         ig = arena.and_(sg, tg)
                         if arena.satisfiable(ig) is Proof.NO:
                             continue
+                        if isinstance(fval, BuildConstantExpression):
+                            cases.append(GuardedCase(ig, fval, (*fprov, *sc.provenance, *tp)))
+                            continue
                         coerced = coerce_const_for_decl(fval, tt, shape_tuple, lbs_tuple)
                         if (
                             coerced is None
@@ -1008,8 +1032,8 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                             return
                         cases.append(GuardedCase(guard=ig, value=coerced, provenance=(*fprov, *sc.provenance, *tp)))
         if len(cases) > 1:
-            grouped: dict[tuple[type, Any], list[GuardedCase[CONST_VALUE]]] = {}
-            unhashable: list[GuardedCase[CONST_VALUE]] = []
+            grouped: dict[tuple[type, Any], list[GuardedCase[ParameterValue]]] = {}
+            unhashable: list[GuardedCase[ParameterValue]] = []
             for c in cases:
                 try:
                     vkey = (type(c.value), c.value)
@@ -1019,7 +1043,7 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                     continue
                 grouped.setdefault(vkey, []).append(c)
             if len(grouped) < len(cases) - len(unhashable):
-                merged_cases: list[GuardedCase[CONST_VALUE]] = []
+                merged_cases: list[GuardedCase[ParameterValue]] = []
                 for group in grouped.values():
                     if len(group) == 1:
                         merged_cases.append(group[0])
@@ -1283,13 +1307,35 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                 )
                 dc.error("E_UNBOUND", msg)
                 return []
+            # A single selector value applies throughout the declaration
+            # when the only remaining builds already invalidate the selector.
+            # Check this before kind validation: an unsupported value then
+            # invalidates the whole arm, including its storage and ABI plans.
+            if len(kvals) == 1:
+                kg, uniform_kind, provenance = kvals[0]
+                invalid = builder.invalid_guard_for_node(arm.kind_selector_node)
+                if invalid != arena.false() and arena.implies(
+                    arm.guard, arena.or_(kg, invalid)
+                ) is Proof.YES:
+                    kvals = [(arm.guard, uniform_kind, provenance)]
             bad_k = False
             for kg, kv, kprov in kvals:
                 if not isinstance(kv, int) or isinstance(kv, bool) or kv not in ALLOWED_KINDS[cat]:
+                    reason = f"unsupported kind selector value {kv!r} for {cat.name}"
+                    if _accept_invalid_guard(
+                        arm.scope_id, arm.entity_id.declaration_node, kg, reason
+                    ):
+                        # Illegal only in this build configuration; the valid
+                        # sibling arms still define the entity there.  The
+                        # record is anchored on the entity's declaration node
+                        # so layout and seal can excuse this arm for *this*
+                        # entity, not merely for the selector expression.
+                        bad_k = True
+                        continue
                     _emit_unsup(
                         CellKey(arm.kind_selector_node, "R2", "kind"),
                         "R2",
-                        f"unsupported kind selector value {kv!r} for {cat.name}",
+                        reason,
                         arm.kind_selector_node,
                     )
                     bad_k = True
@@ -1312,10 +1358,15 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                 return []
             for kg, kv, kprov in nk_cases:
                 if kv not in ALLOWED_KINDS[cat]:
+                    reason = f"unsupported kind value {kv!r} for {cat.name}"
+                    if _accept_invalid_guard(
+                        arm.scope_id, arm.entity_id.declaration_node, kg, reason
+                    ):
+                        continue
                     _emit_unsup(
                         CellKey(arm.decl_node_id, "R2", "kind"),
                         "R2",
-                        f"unsupported kind value {kv!r} for {cat.name}",
+                        reason,
                         arm.decl_node_id,
                     )
                     continue
@@ -2087,7 +2138,13 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                         ent_r = len(sc.value.dimensions)
                         break
             builder.set_solved_expr(
-                SolvedExprFact(ref.node_id, ref.guard, first_type, rank=ent_r)
+                SolvedExprFact(
+                    ref.node_id,
+                    ref.guard,
+                    first_type,
+                    rank=ent_r,
+                    guarded_type=(val_type_gv if len(ref_type_cases) > 1 else None),
+                )
             )
 
     state.raw_decls_by_key = raw_decls_by_key

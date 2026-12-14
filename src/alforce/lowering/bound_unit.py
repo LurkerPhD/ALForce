@@ -1882,7 +1882,14 @@ def _lower_bound_program_impl(
             return head.rsplit(None, 1)[-1] if head else decl_str
 
         seen_cpp_fwd_syms = {_c_decl_symbol(d) for d in tu.cpp_forward_decls}
-        for operation in call_ops_by_file.get(file_id, ()):
+        # Included procedures keep their origin FileID but share the
+        # translation unit's declarations with the enclosing source.
+        tu_calls = [
+            call
+            for fid in sorted(tu_file_ids, key=lambda item: repr(item.key))
+            for call in call_ops_by_file.get(fid, ())
+        ]
+        for operation in tu_calls:
             op_guard = operation.guard
             if op_guard in unknown_file_im or (
                 not_file_im_g != arena.true()
@@ -1904,7 +1911,7 @@ def _lower_bound_program_impl(
 
         from alforce.hir.semantic_plans import ProcedureActualInfo
 
-        for operation in call_ops_by_file.get(file_id, ()):
+        for operation in tu_calls:
             op_guard = operation.guard
             if op_guard in unknown_file_im or (
                 not_file_im_g != arena.true()

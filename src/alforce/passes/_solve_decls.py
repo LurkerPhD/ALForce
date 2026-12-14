@@ -546,21 +546,15 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                 collect_node_ref_names(builder, arm.char_len_expr_node, raw_deps)
             for ds in arm.dim_specs:
                 _collect_dim_spec_refs(ds, raw_deps)
+        eid_guard = arena.or_(*(a.guard for a in arms_by_entity[eid]))
         for dep_name in _expand_dep_names(scope_id, raw_deps):
-            dep_eid = param_entities_by_key.get((scope_id, dep_name))
-            if dep_eid is not None and dep_eid != eid:
-                builder.add_dependency(
-                    CellKey(eid, "R2", "param_value"),
-                    CellKey(dep_eid, "R2", "param_value"),
-                )
-            elif dep_eid is None:
-                res = builder.resolve_name_in_scope(scope_id, dep_name, builder.node_guard(eid.declaration_node))
-                for rc in res.cases:
-                    if rc.entity_id != eid and CellKey(rc.entity_id, "R2", "param_value") in builder._cells:
-                        builder.add_dependency(
-                            CellKey(eid, "R2", "param_value"),
-                            CellKey(rc.entity_id, "R2", "param_value"),
-                        )
+            res = builder.resolve_name_in_scope(scope_id, dep_name, eid_guard)
+            for rc in res.cases:
+                if rc.entity_id != eid and CellKey(rc.entity_id, "R2", "param_value") in builder._cells:
+                    builder.add_dependency(
+                        CellKey(eid, "R2", "param_value"),
+                        CellKey(rc.entity_id, "R2", "param_value"),
+                    )
 
     block_assoc_types: dict[ScopeID, dict[str, IntrinsicTypeExpr]] = {}
     dynamic_rank_locals: set[str] = set()

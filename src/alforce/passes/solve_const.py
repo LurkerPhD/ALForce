@@ -473,11 +473,12 @@ class GuardConstEvaluator(
             base_name, base_target_id, lo_id, hi_id = sub_parts
             str_cases: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
             if base_name is not None:
-                dep_eid = self.param_entities_by_key.get((scope_id, base_name.lower()))
-                pv = self.builder.param_value(dep_eid) if dep_eid is not None else None
-                if pv is not None:
+                for c_guard, dep_eid in self._resolve_param_eids(scope_id, base_name.lower(), active_guard):
+                    pv = self.builder.param_value(dep_eid)
+                    if pv is None:
+                        continue
                     for case in pv.cases:
-                        inter = self.arena.and_(active_guard, case.guard)
+                        inter = self.arena.and_(c_guard, case.guard)
                         if (self.arena.satisfiable(inter) is not Proof.NO
                                 and not isinstance(case.value, BuildConstantExpression)):
                             str_cases.append((inter, case.value, (*case.provenance, node.origin)))

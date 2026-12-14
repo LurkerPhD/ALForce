@@ -72,9 +72,6 @@ class _ConstTypesMixin(_ConstEvaluatorBase):
     def _resolve_param_eids(
         self, scope_id: ScopeID, low: str, active_guard: GuardID
     ) -> list[tuple[GuardID, EntityID]]:
-        dep_eid = self.param_entities_by_key.get((scope_id, low))
-        if dep_eid is not None:
-            return [(active_guard, dep_eid)]
         resolved = self.builder.resolve_name_in_scope(scope_id, low, active_guard)
         return [(c.guard, c.entity_id) for c in resolved.cases]
 
@@ -248,21 +245,20 @@ class _ConstTypesMixin(_ConstEvaluatorBase):
                     ):
                         out_il.append((tg, tl, (*tprov, arm.origin)))
                 return out_il
-            dep_eid = self.param_entities_by_key.get((scope_id, arm.char_len_name))
-            if dep_eid is not None:
+            out_nl: list[tuple[GuardID, int, tuple[OriginID, ...]]] = []
+            for c_guard, dep_eid in self._resolve_param_eids(scope_id, arm.char_len_name, inter):
                 pv = self.builder.param_value(dep_eid)
-                if pv is not None:
-                    out_nl: list[tuple[GuardID, int, tuple[OriginID, ...]]] = []
-                    for pc in pv.cases:
-                        ig = self.arena.and_(inter, pc.guard)
-                        if (
-                            self.arena.satisfiable(ig) is not Proof.NO
-                            and isinstance(pc.value, int)
-                            and not isinstance(pc.value, bool)
-                        ):
-                            out_nl.append((ig, max(0, pc.value), (*pc.provenance, arm.origin)))
-                    return out_nl
-            return []
+                if pv is None:
+                    continue
+                for pc in pv.cases:
+                    ig = self.arena.and_(c_guard, pc.guard)
+                    if (
+                        self.arena.satisfiable(ig) is not Proof.NO
+                        and isinstance(pc.value, int)
+                        and not isinstance(pc.value, bool)
+                    ):
+                        out_nl.append((ig, max(0, pc.value), (*pc.provenance, arm.origin)))
+            return out_nl
         if arm.char_len_value > 0:
             return [(inter, arm.char_len_value, (arm.origin,))]
         return [(inter, 1, (arm.origin,))]

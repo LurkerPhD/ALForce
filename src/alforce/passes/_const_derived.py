@@ -213,13 +213,22 @@ class _ConstDerivedMixin(_ConstEvaluatorBase):
                         clen = max(0, lv)
                         break
             elif comp.char_len_name:
-                dep_eid = self.param_entities_by_key.get((dt_scope, comp.char_len_name))
-                if dep_eid is not None:
+                for c_guard, dep_eid in self._resolve_param_eids(dt_scope, comp.char_len_name, active_guard):
                     pv = self.builder.param_value(dep_eid)
-                    if pv is not None and pv.cases:
-                        first_pv = next(iter(pv.cases)).value
-                        if isinstance(first_pv, int):
-                            clen = max(0, first_pv)
+                    if pv is None:
+                        continue
+                    first_pv = next(
+                        (
+                            pc.value for pc in pv.cases
+                            if self.arena.satisfiable(self.arena.and_(c_guard, pc.guard)) is not Proof.NO
+                            and isinstance(pc.value, int)
+                            and not isinstance(pc.value, bool)
+                        ),
+                        None,
+                    )
+                    if first_pv is not None:
+                        clen = max(0, first_pv)
+                        break
             if clen is None:
                 clen = max(0, comp.char_len_value) if comp.char_len_value > 0 else 1
             return make_intrinsic_type(ccat, ckw, clen)

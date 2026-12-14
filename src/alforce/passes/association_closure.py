@@ -55,7 +55,12 @@ def _collect_local_entity_map(
                     (param_only_arms[0].entity_id, g_p)
                 )
             continue
-        g = arena.or_(*(arm.guard for arm in typed_arms))
+        # A PARAMETER arm without a type spec (e.g. attribute-only) still binds
+        # the name locally under its own guard.
+        g = arena.or_(
+            *(arm.guard for arm in typed_arms),
+            *(arm.guard for arm in arms if arm.is_parameter),
+        )
         local.setdefault(scope_id, {}).setdefault(var_name, []).append((typed_arms[0].entity_id, g))
     units_by_scope = {u.unit_scope: u for u in builder.units()}
     for unit in builder.units():

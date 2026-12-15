@@ -91,7 +91,7 @@ def test_guarded_elseif_followed_by_ifdef_in_do_loop(tmp_path):
         out = _preprocess_cpp(cpp, defs)
         assert '"CLASSIC"' in out and "101" in out
         assert ('"CDF5"' in out) is enable_cdf5
-        assert ("202" in out) is enable_cdf5
+        assert ("cmode(i) == 202" in out) is enable_cdf5
         assert '"NETCDF4"' in out and "303" in out
         assert ('"INT1"' in out) is nf_int1
 
@@ -117,7 +117,7 @@ def test_two_symbolic_guarded_elseifs_followed_by_ifdef(tmp_path):
         out = _preprocess_cpp(cpp, defs)
         assert '"CLASSIC"' in out and "101" in out
         assert ('"CDF5"' in out) is enable_cdf5
-        assert ("202" in out) is enable_cdf5
+        assert ("cmode(i) == 202" in out) is enable_cdf5
         assert ('"NETCDF4"' in out) is use_netcdf4
         assert ("303" in out) is use_netcdf4
         assert ('"INT1"' in out) is nf_int1

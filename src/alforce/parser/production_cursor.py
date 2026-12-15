@@ -136,12 +136,16 @@ class SourceArmPathEntry:
     sole_live_choice: SourceChoice | None = field(default=None, compare=False)
     # Position in the parent fragment, independent of logical arm identity.
     choice_index: int | None = field(default=None, compare=False, repr=False)
+    # The exact SourceChoice that introduced this path entry when branched on.
+    source_choice: SourceChoice | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if type(self.arm_id) not in SourceAlternativeID.__args__:
             raise TypeError("source path requires a registered alternative identity")
         if type(self.guard) is not GuardID:
             raise TypeError("source path requires a GuardID")
+        if self.source_choice is not None and type(self.source_choice) is not SourceChoice:
+            raise TypeError("source path requires a SourceChoice")
 
 
 @dataclass(frozen=True, slots=True)

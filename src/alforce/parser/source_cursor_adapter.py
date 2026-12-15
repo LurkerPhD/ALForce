@@ -112,7 +112,7 @@ def _adapt_fragment(
         alternatives: list[CanonicalTokenAlternative] = []
         for source_arm in item.alternatives:
             arm_path_next = arm_path + (SourceArmPathEntry(
-                source_arm.arm_id, source_arm.guard, choice_index=index),)
+                source_arm.arm_id, source_arm.guard, choice_index=index, source_choice=item),)
             arm_input = _adapt_fragment(
                 dag, source_arm.items, arm_path_next, source_path, normalization,
                 include_eof=False)

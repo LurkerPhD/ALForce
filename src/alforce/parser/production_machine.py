@@ -27,6 +27,7 @@ from alforce.hir.source_model import (
     SourceSyntaxClass,
     SourceSyntaxDiagnostic,
     SourceToken,
+    SourceTokenDAG,
     SOURCE_AST_FIELD_REGISTRY,
 )
 from alforce.lexer.lexer import TokenKind
@@ -3983,6 +3984,8 @@ class ProductionMachine:
         self.initial_source_paths = initial_source_paths
         self.control_resolver = ControlDemandResolver(guards)
         self._has_branched = False
+        self._indexed_dag: SourceTokenDAG | None = None
+        self._dag_arm_choices: dict[SourceAlternativeID, tuple[SourceChoice, ...]] = {}
 
     @staticmethod
     def project_completed_result(item: MachineWorkItem) -> Any:
@@ -5372,12 +5375,15 @@ class ProductionMachine:
                     continue
                 if fallthrough is not None:
                     ft_arm_id, ft_guard, ft_domain, ft_compatible = fallthrough
-                    ft_entry = SourceArmPathEntry(ft_arm_id, ft_guard)
+                    ft_entry = SourceArmPathEntry(
+                        ft_arm_id, ft_guard, source_choice=observation.source_choice)
                     pending.append((
                         cursor.skip_choice(), ft_domain,
                         tuple(path + (ft_entry,) for path in ft_compatible), tokens))
                 for alternative, domain, compatible in reversed(live):
-                    entry = SourceArmPathEntry(alternative.arm_id, alternative.guard)
+                    entry = SourceArmPathEntry(
+                        alternative.arm_id, alternative.guard,
+                        source_choice=observation.source_choice)
                     pending.append((
                         cursor.select(alternative), domain,
                         tuple(path + (entry,) for path in compatible), tokens))
@@ -5453,7 +5459,9 @@ class ProductionMachine:
                             suffix = branch_suffix
                         elif _branch_cursor_key(suffix) != _branch_cursor_key(branch_suffix):
                             raise ValueError("array lookahead alternatives have different continuations")
-                        entry = SourceArmPathEntry(alternative.arm_id, alternative.guard)
+                        entry = SourceArmPathEntry(
+                            alternative.arm_id, alternative.guard,
+                            source_choice=token.source_choice)
                         branches.append(_ArrayScanStep(
                             selected, domain, tuple(path + (entry,) for path in compatible),
                             depth, _branch_cursor_key(branch_suffix), child_sink))
@@ -5464,7 +5472,8 @@ class ProductionMachine:
                             suffix = skip_suffix
                         elif _branch_cursor_key(suffix) != _branch_cursor_key(skip_suffix):
                             raise ValueError("array lookahead alternatives have different continuations")
-                        ft_entry = SourceArmPathEntry(ft_arm_id, ft_guard)
+                        ft_entry = SourceArmPathEntry(
+                            ft_arm_id, ft_guard, source_choice=token.source_choice)
                         ft_paths = tuple(path + (ft_entry,) for path in ft_compatible)
                         sinks[child_sink].append(_ArrayScanOutcome(
                             skip_suffix, ft_domain, ft_paths, depth, None))
@@ -5650,7 +5659,9 @@ class ProductionMachine:
                 if fallthrough is not None:
                     ft_arm_id, ft_guard, ft_domain, ft_compatible = fallthrough
                     branch = current.cursor.skip_choice()
-                    ft_entry = SourceArmPathEntry(ft_arm_id, ft_guard, sole_live)
+                    ft_entry = SourceArmPathEntry(
+                        ft_arm_id, ft_guard, sole_live,
+                        source_choice=observation.source_choice)
                     ft_matching = tuple(
                         path for path in ft_compatible
                         if any(existing.arm_id == ft_entry.arm_id for existing in path))
@@ -5665,7 +5676,8 @@ class ProductionMachine:
                 for alternative, domain, compatible in reversed(live):
                     branch = current.cursor.select(alternative)
                     entry = SourceArmPathEntry(
-                        alternative.arm_id, alternative.guard, sole_live)
+                        alternative.arm_id, alternative.guard, sole_live,
+                        source_choice=observation.source_choice)
                     matching_paths = tuple(
                         path for path in compatible
                         if any(existing.arm_id == entry.arm_id for existing in path))
@@ -5717,7 +5729,8 @@ class ProductionMachine:
                     continue
                 if fallthrough is not None:
                     ft_arm_id, ft_guard, ft_domain, ft_compatible = fallthrough
-                    ft_entry = SourceArmPathEntry(ft_arm_id, ft_guard)
+                    ft_entry = SourceArmPathEntry(
+                        ft_arm_id, ft_guard, source_choice=observation.source_choice)
                     pending.append(current._clone(
                         cursor=current.cursor.skip_choice(),
                         active_guard=ft_domain,
@@ -5725,7 +5738,9 @@ class ProductionMachine:
                                            for path in ft_compatible),
                         last_token=None, last_return=None, control_answer=None))
                 for alternative, domain, compatible in reversed(live):
-                    entry = SourceArmPathEntry(alternative.arm_id, alternative.guard)
+                    entry = SourceArmPathEntry(
+                        alternative.arm_id, alternative.guard,
+                        source_choice=observation.source_choice)
                     pending.append(current._clone(
                         cursor=current.cursor.select(alternative),
                         active_guard=domain,
@@ -5796,6 +5811,70 @@ class ProductionMachine:
         return self.guards.and_(
             *sorted(common, key=repr), self.guards.or_(*alternatives))
 
+    def _dag_choices_for_arm(
+        self,
+        dag: SourceTokenDAG,
+        arm_id: SourceAlternativeID,
+    ) -> tuple[SourceChoice, ...]:
+        """Lazily index every SourceChoice in *dag* by the arm IDs it introduces."""
+        if self._indexed_dag is not dag:
+            by_arm: dict[SourceAlternativeID, list[SourceChoice]] = {}
+            for choice in _source_choices(dag.items):
+                for alt in choice.alternatives:
+                    by_arm.setdefault(alt.arm_id, []).append(choice)
+                if choice.alternatives:
+                    first_arm = choice.alternatives[0].arm_id
+                    if isinstance(first_arm, ArmID):
+                        by_arm.setdefault(
+                            ArmID.implicit_else(first_arm.conditional_origin), []
+                        ).append(choice)
+            self._dag_arm_choices = {
+                key: tuple(choices) for key, choices in by_arm.items()
+            }
+            self._indexed_dag = dag
+        return self._dag_arm_choices.get(arm_id, ())
+
+    def _join_candidate_choices(
+        self,
+        group: tuple[MachineWorkItem, ...],
+        group_normalized: tuple[BranchCursor, ...],
+        owner: CanonicalSourceInput,
+    ) -> Iterator[SourceChoice]:
+        """Yield only the SourceChoices referenced by this join group's closed edges or tail paths."""
+        seen: set[int] = set()
+        for item, norm_cursor in zip(group, group_normalized, strict=True):
+            edge = item.cursor.returns
+            while edge is not None and edge is not norm_cursor.returns:
+                parent = edge.cursor
+                if isinstance(parent.input, CanonicalSourceInput) and parent.position:
+                    entry = parent.input.items[parent.position - 1]
+                    if isinstance(entry, CanonicalTokenChoice):
+                        if id(entry.source_choice) not in seen:
+                            seen.add(id(entry.source_choice))
+                            yield entry.source_choice
+                edge = edge.parent
+
+        unresolved_arm_ids: list[SourceAlternativeID] = []
+        seen_unresolved: set[SourceAlternativeID] = set()
+        for item in group:
+            for path in item.source_paths:
+                if not path:
+                    continue
+                tail = path[-1]
+                if tail.source_choice is not None:
+                    if id(tail.source_choice) not in seen:
+                        seen.add(id(tail.source_choice))
+                        yield tail.source_choice
+                elif tail.arm_id not in seen_unresolved:
+                    seen_unresolved.add(tail.arm_id)
+                    unresolved_arm_ids.append(tail.arm_id)
+
+        for arm_id in unresolved_arm_ids:
+            for candidate in self._dag_choices_for_arm(owner.owner, arm_id):
+                if id(candidate) not in seen:
+                    seen.add(id(candidate))
+                    yield candidate
+
     def _join_return_port_choices(
         self,
         items: tuple[MachineWorkItem, ...],
@@ -5805,6 +5884,7 @@ class ProductionMachine:
         while True:
             groups: dict[tuple[object, ...], list[int]] = {}
             cursors: dict[tuple[object, ...], BranchCursor] = {}
+            norm_cursors: dict[int, BranchCursor] = {}
             for index, item in enumerate(current):
                 resume = item.last_return
                 if resume is None or resume.caller is None:
@@ -5815,6 +5895,7 @@ class ProductionMachine:
                         and val_t is not SelectorProductionResult):
                     continue
                 cursor = _normalize_choice_return_cursor(item.cursor)
+                norm_cursors[index] = cursor
                 key: tuple[object, ...] = (
                     resume.caller,
                     resume.return_port,
@@ -5851,8 +5932,11 @@ class ProductionMachine:
                     if isinstance(cur_inp, CanonicalSourceInput)
                     else set()
                 )
-                for source_choice in _join_candidate_choices(
-                        group[0].cursor, cursors[key], owner):
+                group_normalized = tuple(norm_cursors[index] for index in indices)
+                for source_choice in self._join_candidate_choices(
+                        group, group_normalized, owner):
+                    if len(indices) == 1 and len(source_choice.alternatives) != 1:
+                        continue
                     explicit_arms: tuple[tuple[SourceAlternativeID, GuardID, GuardID], ...] = tuple(
                         (arm.arm_id, arm.guard, self.guards.and_(source_choice.source_guard, arm.guard))
                         for arm in source_choice.alternatives)
@@ -6458,47 +6542,6 @@ def _syntax_converges(left: SyntaxBuildValue, right: SyntaxBuildValue) -> bool:
     if type(left) is SyntaxNode and type(right) is SyntaxNode:
         return bool(left.source_tokens) and left == right
     return type(left) is type(right) and left == right and type(left) is SyntaxScalar
-
-
-def _canonical_token_source_choices(source_input: object) -> tuple[SourceChoice, ...]:
-    if not isinstance(source_input, CanonicalSourceInput):
-        return ()
-    found: list[SourceChoice] = []
-    pending = list(reversed(source_input.items))
-    while pending:
-        entry = pending.pop()
-        if isinstance(entry, CanonicalTokenChoice):
-            found.append(entry.source_choice)
-            for alternative in reversed(entry.alternatives):
-                pending.extend(reversed(alternative.input.items))
-    return tuple(found)
-
-
-def _join_candidate_choices(
-    branch: BranchCursor, normalized: BranchCursor, owner: CanonicalSourceInput,
-) -> Iterator[SourceChoice]:
-    """Try choices closed by this return before searching shared suffixes."""
-    seen: set[int] = set()
-    # BranchCursor.select saves the position just past the selected choice.
-    # Normalization can pop several nested arms, innermost first.
-    edge = branch.returns
-    while edge is not None and edge is not normalized.returns:
-        parent = edge.cursor
-        if isinstance(parent.input, CanonicalSourceInput) and parent.position:
-            entry = parent.input.items[parent.position - 1]
-            if isinstance(entry, CanonicalTokenChoice):
-                seen.add(id(entry.source_choice))
-                yield entry.source_choice
-        edge = edge.parent
-
-    # A production can consume a common suffix before returning, after the
-    # selecting edge has already been popped. Preserve input precedence then.
-    for candidate in (*_canonical_token_source_choices(normalized.current.input),
-                      *_canonical_token_source_choices(owner),
-                      *_source_choices(owner.owner.items)):
-        if id(candidate) not in seen:
-            seen.add(id(candidate))
-            yield candidate
 
 
 def _source_choices(items: tuple[object, ...]) -> tuple[SourceChoice, ...]:

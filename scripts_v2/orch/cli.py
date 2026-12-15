@@ -91,6 +91,7 @@ def _build_tdd_input(args: argparse.Namespace) -> TddWorkflowInput:
         agent_timeout=float(getattr(args, 'agent_timeout', 7200.0)),
         corpus=_resolve_cli_corpus(getattr(args, 'corpus', '') or '', ''),
         stage=getattr(args, 'stage', '') or '',
+        supervisor_hint=getattr(args, 'supervisor_hint', '') or '',
     )
 
 
@@ -138,6 +139,7 @@ def _build_fix_input(args: argparse.Namespace) -> FixWorkflowInput:
         jobs=int(getattr(args, 'jobs', 16)),
         verify_timeout=float(getattr(args, 'verify_timeout', 3600.0)),
         agent_timeout=float(getattr(args, 'agent_timeout', 7200.0)),
+        supervisor_hint=getattr(args, 'supervisor_hint', '') or '',
     )
 
 
@@ -867,6 +869,8 @@ def _add_workflow_run_args(parser: argparse.ArgumentParser) -> None:
                         help='Maximum extract_loop verify retries (Fix)')
     parser.add_argument('--max-fix-attempts', type=int, default=None,
                         help='Maximum outer fix attempts per stem (default from edd.max_fix_attempts)')
+    parser.add_argument('--supervisor-hint', default='',
+                        help='Optional Supervisor localization guidance prepended to Fix/TDD agent prompts')
     from .bisect_workflow import register_bisect_cli
     register_bisect_cli(parser)
     parser.add_argument('--wf-lang', choices=('zh', 'en'), default=None,

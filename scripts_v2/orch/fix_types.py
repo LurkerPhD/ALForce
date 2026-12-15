@@ -55,6 +55,7 @@ class FixWorkflowInput:
     parent_workflow_id: str = ''
     parent_unit_key: str = ''
     stage: str = ''
+    supervisor_hint: str = ''
 
 
 @dataclass
@@ -131,6 +132,7 @@ class EtAgentInput:
     parent_workflow_id: str = ''
     parent_unit_key: str = ''
     stage: str = ''
+    supervisor_hint: str = ''
 
 
 @dataclass

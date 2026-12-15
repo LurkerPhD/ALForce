@@ -617,12 +617,17 @@ def u_f2c_scan_pending(inp: F2cScanPendingInput) -> F2cScanPendingResult:
     log_path = f2c_mod.pipeline_log_path(ctx.cpp_candidates)
     errors = f2c_mod.parse_pipeline_errors(log_path)
 
+    eligible = [k for k in f2c_failed if attempts.get(k, 0) < max_att]
+    ordered_keys, triaged_details = f2c_mod.triage_f2c_failures(
+        ctx.cpp_candidates,
+        eligible,
+        log_path=log_path,
+    )
+
     pending: list[F2cPendingStem] = []
-    for key in f2c_failed:
-        if attempts.get(key, 0) >= max_att:
-            continue
+    for key in ordered_keys:
         stem = Path(key.split('/', 1)[1]).stem if '/' in key else Path(key).stem
-        detail = errors.get(f2c_mod.failure_key(key), '')[:2000]
+        detail = (triaged_details.get(key) or errors.get(f2c_mod.failure_key(key), ''))[:2000]
         pending.append(
             F2cPendingStem(
                 key=key,

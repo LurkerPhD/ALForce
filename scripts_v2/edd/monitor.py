@@ -22,6 +22,8 @@ DEFAULT_PRODUCTIVITY_INTERVAL_S = 300.0
 STALL_NO_COMMIT_S = 2700.0
 HEARTBEAT_STALE_MODEL_S = 300.0
 HEARTBEAT_STALE_TOOL_S = 900.0
+AGENT_LONG_NO_ARTIFACT_ELAPSED_S = 1200.0
+AGENT_LONG_NO_ARTIFACT_TOOL_CALLS = 80
 
 RUNNING = 'WORKFLOW_EXECUTION_STATUS_RUNNING'
 COMPLETED = 'WORKFLOW_EXECUTION_STATUS_COMPLETED'
@@ -34,6 +36,7 @@ AUTO_RESOLVE_KINDS = frozenset({
     'daemon_unhealthy',
     'heartbeat_stale',
     'no_effective_output',
+    'agent_long_no_artifact',
 })
 
 
@@ -53,6 +56,23 @@ def _parse_ts(ts_str: str | None) -> float | None:
         return dt.timestamp()
     except ValueError:
         return None
+
+
+def _has_uncommitted_changes(root: Path, subdir: str) -> bool | None:
+    """Return True/False for dirty files under *subdir*, or None if not a git repo."""
+    try:
+        proc = subprocess.run(
+            ['git', 'status', '--porcelain', '--', subdir],
+            cwd=root,
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return bool(proc.stdout.strip())
 
 
 def _list_running_workflows(
@@ -174,6 +194,7 @@ def inspect_once(
                 'AND unit_key = ? ORDER BY id DESC LIMIT 1',
                 (ukey,),
             ).fetchone()
+            hdata: dict[str, Any] = {}
             if hb_row is not None:
                 try:
                     hdata = json.loads(hb_row['data_json']) if hb_row['data_json'] else {}
@@ -229,6 +250,54 @@ def inspect_once(
                             'kind': kind,
                         },
                     })
+
+            if kind in ('et_agent', 'tdd_agent_fix'):
+                started_ts = _parse_ts(u.get('started'))
+                wall_elapsed = (now - started_ts) if started_ts is not None else 0.0
+                hb_elapsed = hdata.get('elapsed_s')
+                elapsed_s = float(
+                    hb_elapsed if hb_elapsed is not None else (wall_elapsed or u.get('elapsed_s') or 0.0)
+                )
+                hb_calls = hdata.get('tool_calls')
+                if hb_calls is not None:
+                    tool_calls = int(hb_calls)
+                else:
+                    tc_row = s.conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM events WHERE kind = 'agent.tool_call' AND unit_key = ?",
+                        (ukey,),
+                    ).fetchone()
+                    tool_calls = int(tc_row['cnt']) if tc_row is not None else 0
+
+                if (
+                    elapsed_s >= AGENT_LONG_NO_ARTIFACT_ELAPSED_S
+                    or tool_calls >= AGENT_LONG_NO_ARTIFACT_TOOL_CALLS
+                ):
+                    target_dir = 'tests' if kind == 'et_agent' else 'src'
+                    if _has_uncommitted_changes(eff_root, target_dir) is False:
+                        candidates.append({
+                            'dedupe_key': f'agent_no_artifact:{ukey}',
+                            'severity': 'warning',
+                            'kind': 'agent_long_no_artifact',
+                            'corpus': corpus,
+                            'workflow_id': wid,
+                            'run_id': rid,
+                            'unit_key': ukey,
+                            'summary': (
+                                f'Active {kind} {ukey} running {int(elapsed_s // 60)}m '
+                                f'({tool_calls} tool calls) with no changes in {target_dir}/ '
+                                'yet — supervisor review advised'
+                            ),
+                            'evidence': {
+                                'kind': kind,
+                                'target_dir': target_dir,
+                                'elapsed_s': round(elapsed_s, 1),
+                                'tool_calls': tool_calls,
+                                'elapsed_threshold_s': AGENT_LONG_NO_ARTIFACT_ELAPSED_S,
+                                'tool_calls_threshold': AGENT_LONG_NO_ARTIFACT_TOOL_CALLS,
+                                'advisory_only': True,
+                                'recommended_action': 'inspect_trace_and_decide',
+                            },
+                        })
 
         # 3. Recently finished top-level workflows (exit status / todo gate)
         cutoff = (datetime.fromtimestamp(now) - timedelta(hours=24)).strftime('%Y-%m-%d %H:%M:%S')
@@ -419,7 +488,7 @@ def inspect_once(
             if item['kind'] in AUTO_RESOLVE_KINDS:
                 active_auto_keys.add(item['dedupe_key'])
 
-        eval_auto_kinds: set[str] = {'heartbeat_stale'}
+        eval_auto_kinds: set[str] = {'heartbeat_stale', 'agent_long_no_artifact'}
         if daemon_eval_ok:
             eval_auto_kinds.add('daemon_unhealthy')
         if prod_eval_ok:

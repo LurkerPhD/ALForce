@@ -267,10 +267,14 @@ def u_tdd_agent_fix(inp: TddFixInput) -> TddFixResult:
         if inp.dry_run:
             rc = 0
         else:
+            prompt = tdd_mod.build_task(entry, root)
+            hint = inp.supervisor_hint.strip()
+            if hint:
+                prompt = f'## Supervisor 干预与定位提示\n{hint}\n\n{prompt}'
             with events.use_sink(sink):
                 try:
                     rc = agent_mod.run(
-                        tdd_mod.build_task(entry, root),
+                        prompt,
                         f'tdd fix {entry.id}',
                         root,
                         agent=inp.agent or None,

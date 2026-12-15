@@ -3,9 +3,14 @@ organize output → mark F2C_FAIL.  Same behavior as v1's action_f2c.
 """
 
 
+from collections.abc import Callable
 import json
 import hashlib
+import shlex
 import shutil
+import subprocess
+import tempfile
+import time
 
 from pathlib import Path
 from typing import Optional
@@ -260,6 +265,409 @@ def _warn_reason(line: str) -> str:
         return ''
     # Split once: the source path carries no ': ', the message may.
     return line[len('[WARN]'):].strip().split(': ', 1)[-1]
+
+
+_PIPELINE_VALUE_FLAGS = frozenset({
+    '--output-dir', '-o', '--work-dir', '-w', '--config', '-c',
+    '--project', '--manifest', '--single', '--fc', '--include-dir',
+    '--compile-commands', '--compile-commands-tree-root',
+    '--compile-commands-corpus-root', '--tree-root', '--mod-dir',
+    '--mod-out-dir', '--batch-size', '--batch-jobs', '--from-step',
+    '--to-step', '--step', '--stop-after', '--pass-filter', '--bisect-limit',
+})
+_PIPELINE_DROP_VALUE_FLAGS = frozenset({'--output-dir', '-o', '--work-dir', '-w'})
+_FORTRAN_SUFFIXES = frozenset({'.f', '.f77', '.for', '.f90', '.f95', '.f03', '.f08'})
+
+
+def _match_source_to_key(
+    source_path: str,
+    candidate_keys: list[str],
+) -> str | None:
+    """Match a pipeline *source_path* string to a stem key in *candidate_keys*."""
+    if not source_path:
+        return None
+    norm = Path(source_path).as_posix().replace('\\', '/')
+    # 1) Exact match
+    for k in candidate_keys:
+        if k == norm:
+            return k
+    # 2) Longest '/<key>' suffix match (handles repo-relative / tree-root paths)
+    suffix_matches = [k for k in candidate_keys if norm.endswith('/' + k)]
+    if suffix_matches:
+        return max(suffix_matches, key=len)
+    # 3) Exact stem without suffix if unambiguous
+    src_fk = failure_key(norm)
+    fk_matches = [k for k in candidate_keys if failure_key(k) == src_fk]
+    if len(fk_matches) == 1:
+        return fk_matches[0]
+    # 4) Basename match only when unique
+    src_name = Path(norm).name
+    name_matches = [k for k in candidate_keys if Path(k).name == src_name]
+    if len(name_matches) == 1:
+        return name_matches[0]
+    return None
+
+
+def _fmt_diag(d: dict) -> str:
+    code = str(d.get('code') or '').strip()
+    msg = str(d.get('message') or d.get('error') or '').strip()
+    if code and msg:
+        return f'error[{code}]: {msg}'
+    return msg or code
+
+
+def _read_json_file(path: Path) -> dict | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding='utf-8', errors='replace'))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _parse_work_parse_errors(
+    work_dir: Path,
+    candidate_keys: list[str],
+) -> tuple[list[str], dict[str, str], dict[str, str]]:
+    """Return ``(tier1_keys, tier1_details, ok_key_to_source)`` from ``parse.json``."""
+    data = _read_json_file(work_dir / 'parse.json')
+    if not data:
+        return [], {}, {}
+
+    tier1_keys: list[str] = []
+    tier1_details: dict[str, str] = {}
+    ok_key_to_source: dict[str, str] = {}
+    seen_t1: set[str] = set()
+
+    for entry in data.get('files') or ():
+        if not isinstance(entry, dict):
+            continue
+        src = str(entry.get('source_path') or entry.get('file') or entry.get('path') or '').strip()
+        key = _match_source_to_key(src, candidate_keys)
+        if key is None:
+            continue
+        status = str(entry.get('status') or '')
+        if status != 'ok':
+            errs = entry.get('errors') or entry.get('diagnostics') or ()
+            parts: list[str] = []
+            for e in errs[:3]:
+                if isinstance(e, dict):
+                    txt = _fmt_diag(e)
+                else:
+                    txt = str(e).strip()
+                if txt:
+                    parts.append(txt)
+            detail = '[parse] ' + ('; '.join(parts) if parts else f'parse status={status or "error"}')
+            if key not in seen_t1:
+                seen_t1.add(key)
+                tier1_keys.append(key)
+            tier1_details[key] = detail
+        elif src:
+            ok_key_to_source[key] = src
+
+    return tier1_keys, tier1_details, ok_key_to_source
+
+
+def _parse_work_generate_errors(
+    work_dir: Path,
+    candidate_keys: list[str],
+) -> tuple[list[str], dict[str, str], bool, str]:
+    """Return ``(tier2_keys, tier2_details, batch_poisoned, unattributed_summary)``."""
+    data = _read_json_file(work_dir / 'generate.json')
+    if not data:
+        return [], {}, False, ''
+
+    diags = data.get('diagnostics') or ()
+    err_diags = [
+        d for d in diags
+        if isinstance(d, dict) and str(d.get('severity') or '').lower() in ('error', 'fatal')
+    ]
+    tier2_keys: list[str] = []
+    per_key_msgs: dict[str, list[str]] = {}
+    unattributed_msgs: list[str] = []
+    seen_unattr: set[str] = set()
+
+    for d in err_diags:
+        formatted = _fmt_diag(d)
+        fstr = str(d.get('file') or '').strip()
+        key = _match_source_to_key(fstr, candidate_keys) if fstr else None
+        if key is not None:
+            if key not in per_key_msgs:
+                tier2_keys.append(key)
+                per_key_msgs[key] = []
+            if formatted and formatted not in per_key_msgs[key] and len(per_key_msgs[key]) < 4:
+                per_key_msgs[key].append(formatted)
+        elif formatted and formatted not in seen_unattr and len(unattributed_msgs) < 5:
+            seen_unattr.add(formatted)
+            unattributed_msgs.append(formatted)
+
+    tier2_details = {
+        k: '[transpile] ' + ' | '.join(msgs)
+        for k, msgs in per_key_msgs.items() if msgs
+    }
+    files_emitted = data.get('files') or []
+    batch_poisoned = bool(len(files_emitted) == 0 and unattributed_msgs)
+    summary = '; '.join(unattributed_msgs)
+    return tier2_keys, tier2_details, batch_poisoned, summary
+
+
+def _extract_pipeline_cmd_prefix(log_path: Path) -> list[str] | None:
+    """Parse ``# command: ...`` from *log_path*, dropping output-dir & source paths."""
+    if not log_path.is_file():
+        return None
+    cmd_line = ''
+    try:
+        for raw in log_path.read_text(encoding='utf-8', errors='replace').splitlines()[:12]:
+            s = raw.strip()
+            if s.startswith('# command:'):
+                cmd_line = s[len('# command:'):].strip()
+                break
+    except OSError:
+        return None
+    if not cmd_line:
+        return None
+    try:
+        argv = shlex.split(cmd_line)
+    except ValueError:
+        return None
+    if not argv:
+        return None
+
+    prefix: list[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        # Keep interpreter and runner script / entrypoint module
+        if i < 2 and not tok.startswith('-'):
+            prefix.append(tok)
+            i += 1
+            continue
+        if any(tok.startswith(f + '=') for f in _PIPELINE_DROP_VALUE_FLAGS):
+            i += 1
+            continue
+        if tok in _PIPELINE_DROP_VALUE_FLAGS:
+            i += 2
+            continue
+        if any(tok.startswith(f + '=') for f in _PIPELINE_VALUE_FLAGS):
+            prefix.append(tok)
+            i += 1
+            continue
+        if tok in _PIPELINE_VALUE_FLAGS:
+            prefix.append(tok)
+            if i + 1 < len(argv):
+                prefix.append(argv[i + 1])
+            i += 2
+            continue
+        if tok.startswith('-'):
+            prefix.append(tok)
+            i += 1
+            continue
+        # Positional Fortran source paths are replaced per probe
+        if Path(tok).suffix.lower() in _FORTRAN_SUFFIXES:
+            i += 1
+            continue
+        prefix.append(tok)
+        i += 1
+
+    return prefix or None
+
+
+def _probe_transpile_subset(
+    cmd_prefix: list[str],
+    sources: list[str],
+    *,
+    timeout_s: float,
+) -> tuple[bool, str]:
+    """Run an isolated transpile probe on *sources*; return ``(failed, summary)``."""
+    with tempfile.TemporaryDirectory(prefix='alforce_triage_') as tmpdir:
+        out_dir = Path(tmpdir) / 'out'
+        cmd = [*cmd_prefix, '--output-dir', str(out_dir), '--force', *sources]
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=PROJECT_ROOT,
+                capture_output=True,
+                text=True,
+                timeout=max(5.0, float(timeout_s)),
+            )
+        except subprocess.TimeoutExpired:
+            return False, ''
+        except OSError:
+            return False, ''
+
+        work_dir = out_dir / '.f2c_work'
+        gen_data = _read_json_file(work_dir / 'generate.json')
+        if gen_data:
+            err_msgs: list[str] = []
+            seen: set[str] = set()
+            for d in gen_data.get('diagnostics') or ():
+                if isinstance(d, dict) and str(d.get('severity') or '').lower() in ('error', 'fatal'):
+                    txt = _fmt_diag(d)
+                    if txt and txt not in seen and len(err_msgs) < 4:
+                        seen.add(txt)
+                        err_msgs.append(txt)
+            if err_msgs:
+                return True, '; '.join(err_msgs)
+            if len(gen_data.get('files') or []) == 0 and sources:
+                return True, f'transpile produced 0 files for {len(sources)} input(s)'
+            return False, ''
+
+        if proc.returncode != 0:
+            tail = ((proc.stdout or '') + '\n' + (proc.stderr or '')).splitlines()[-3:]
+            return True, ' | '.join(ln.strip() for ln in tail if ln.strip())
+        return False, ''
+
+
+def _bisect_transpile_culprit(
+    log_path: Path,
+    ok_key_to_source: dict[str, str],
+    eligible_keys: list[str],
+    *,
+    per_probe_timeout_s: float = 25.0,
+    total_timeout_s: float = 75.0,
+    max_steps: int = 8,
+) -> tuple[list[str], dict[str, str]]:
+    """Binary-search *eligible_keys* when a batch failure has unattributed diagnostics."""
+    cmd_prefix = _extract_pipeline_cmd_prefix(log_path)
+    if not cmd_prefix:
+        return [], {}
+    pool = [k for k in eligible_keys if k in ok_key_to_source]
+    if len(pool) < 2:
+        return [], {}
+
+    deadline = time.monotonic() + float(total_timeout_s)
+    last_summary = ''
+    steps = 0
+    found_failing = False
+
+    while len(pool) > 1 and steps < max_steps:
+        rem = deadline - time.monotonic()
+        if rem < 5.0:
+            break
+        mid = len(pool) // 2
+        left, right = pool[:mid], pool[mid:]
+
+        steps += 1
+        left_fail, left_msg = _probe_transpile_subset(
+            cmd_prefix,
+            [ok_key_to_source[k] for k in left],
+            timeout_s=min(per_probe_timeout_s, rem),
+        )
+        if left_fail:
+            pool = left
+            found_failing = True
+            if left_msg:
+                last_summary = left_msg
+            continue
+
+        rem = deadline - time.monotonic()
+        if rem < 5.0 or steps >= max_steps:
+            break
+        steps += 1
+        right_fail, right_msg = _probe_transpile_subset(
+            cmd_prefix,
+            [ok_key_to_source[k] for k in right],
+            timeout_s=min(per_probe_timeout_s, rem),
+        )
+        if right_fail:
+            pool = right
+            found_failing = True
+            if right_msg:
+                last_summary = right_msg
+            continue
+
+        # Cross-file interaction: neither half failed alone, stop at minimal pair/slice.
+        found_failing = True
+        break
+
+    if not found_failing:
+        return [], {}
+
+    if len(pool) == 1 and not last_summary:
+        rem = deadline - time.monotonic()
+        if rem >= 5.0:
+            ok_fail, msg = _probe_transpile_subset(
+                cmd_prefix,
+                [ok_key_to_source[pool[0]]],
+                timeout_s=min(per_probe_timeout_s, rem),
+            )
+            if ok_fail and msg:
+                last_summary = msg
+
+    details: dict[str, str] = {}
+    if last_summary:
+        for k in pool:
+            details[k] = f'[transpile-bisect] {last_summary}'
+    else:
+        for k in pool:
+            details[k] = '[transpile-bisect] isolated failing transpile subset'
+    return pool, details
+
+
+def triage_f2c_failures(
+    cpp_candidates: Path,
+    eligible_keys: list[str],
+    *,
+    log_path: Path | None = None,
+    bisect_fn: Callable[..., tuple[list[str], dict[str, str]]] | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Order *eligible_keys* so true culprit files run before batch-poisoned victims.
+
+    Three deterministic tiers:
+      1. ``parse.json`` per-file failures (never poisoned by sibling files).
+      2. ``generate.json`` file-attributed ``error`` diagnostics.
+      3. Bounded file-level bisect when ``generate.json`` emitted 0 files and
+         its error diagnostics carry empty ``file`` fields.
+    """
+    if not eligible_keys:
+        return [], {}
+
+    work_dir = cpp_candidates / '.f2c_work'
+    eligible_set = set(eligible_keys)
+    eff_log = log_path if log_path is not None else pipeline_log_path(cpp_candidates)
+
+    t1_keys, t1_details, ok_key_to_source = _parse_work_parse_errors(work_dir, eligible_keys)
+    t2_keys, t2_details, batch_poisoned, unattr_summary = _parse_work_generate_errors(
+        work_dir, eligible_keys,
+    )
+
+    ordered: list[str] = []
+    seen: set[str] = set()
+    details: dict[str, str] = {}
+
+    for k in t1_keys:
+        if k in eligible_set and k not in seen:
+            seen.add(k)
+            ordered.append(k)
+            if k in t1_details:
+                details[k] = t1_details[k]
+
+    for k in t2_keys:
+        if k in eligible_set and k not in seen:
+            seen.add(k)
+            ordered.append(k)
+            if k in t2_details:
+                details[k] = t2_details[k]
+
+    if not ordered and batch_poisoned and len(eligible_keys) >= 2:
+        bisector = bisect_fn if bisect_fn is not None else _bisect_transpile_culprit
+        b_keys, b_details = bisector(eff_log, ok_key_to_source, eligible_keys)
+        for k in b_keys:
+            if k in eligible_set and k not in seen:
+                seen.add(k)
+                ordered.append(k)
+                if k in b_details:
+                    details[k] = b_details[k]
+
+    for k in eligible_keys:
+        if k not in seen:
+            seen.add(k)
+            ordered.append(k)
+            if unattr_summary and k not in details:
+                details[k] = f'[transpile-batch] {unattr_summary}'
+
+    return ordered, details
 
 
 def run(ctx, reset: bool = False, force: bool = False,

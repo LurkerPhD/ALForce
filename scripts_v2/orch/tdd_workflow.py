@@ -325,6 +325,7 @@ class TddWorkflow:
                         parent_workflow_id=inp.parent_workflow_id,
                         corpus=inp.corpus,
                         stage=inp.stage,
+                        supervisor_hint=inp.supervisor_hint,
                     ),
                     TddFixResult,
                     start_to_close_s=agent_timeout + 60.0,

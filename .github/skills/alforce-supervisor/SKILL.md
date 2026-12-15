@@ -54,8 +54,8 @@ user-invocable: true
   - `python3 scripts_v2/alforce_cli.py db check` — 校验 SQLite 完整性、外键与 schema 版本
   - `python3 scripts_v2/alforce_cli.py supervise --discover` — 从 `state.db`（历史语料兜底 `progress_graph.json`）输出监工页数据源
   - `python3 scripts_v2/alforce_cli.py run edd --config configs/f2c_<name>.json --action allcpp|resume|reset --fix --agent claude --keep-going`
-  - `python3 scripts_v2/alforce_cli.py run fix --config configs/f2c_<name>.json --corpus <name> --key <key> --stem <stem> --fail-status <STATUS> --fail-details "<证据>" --log-path <log> --agent claude`
-  - `python3 scripts_v2/alforce_cli.py run tdd --entry <entry_id> --agent claude`
+  - `python3 scripts_v2/alforce_cli.py run fix --config configs/f2c_<name>.json --corpus <name> --key <key> --stem <stem> --fail-status <STATUS> --fail-details "<证据>" --log-path <log> [--supervisor-hint "<定向定位提示>"] --agent claude`
+  - `python3 scripts_v2/alforce_cli.py run tdd --entry <entry_id> [--supervisor-hint "<定向定位提示>"] --agent claude`
   - 说明：标准派发不带 `--wait`（拿到输出的 `workflow_id` / `run_id` 即返回），避免将 CLI 客户端长连接挂在某个 LLM 宿主进程树下；后台由 `monitor --daemon` 自动巡检所有运行中工作流
   - `python3 scripts_v2/alforce_cli.py stop [<wf_id>|--all]` / `abort [<wf_id>|--all]`
 
@@ -94,6 +94,14 @@ user-invocable: true
   - 连续 ≥ 2 个 `FixWorkflow` 未产出有效 `gap:` 提交，或连续 ≥ 3 次 `outcome='not_passed'`（如 `no gap test files found under tests/`）；
   - 或除全量回归/大型构建外，连续超过 45 分钟没有任何有效 `gap:` / `fix:` 提交；
 - **命中阈值时的强制动作**：必须读取最近一轮 `edd_log/*.log` 的结论，并对照当前 `pipeline.log` 与 `state.db` 核实真实状态；若 agent 已报告“前提失效 / 文件已转译 / 已无错误”，立即按 **C 类 Harness Bug** 中止空转、修复编排缺陷，禁止继续放任空转。
+
+### E. `agent_long_no_artifact` 顾问告警审计与定向重启协议（不自动停机）
+
+- `monitor` 会在活跃 `et_agent` / `tdd_agent_fix` 超过 20 分钟或 80 次工具调用且目标目录（`tests/` 或 `src/`）尚无未提交改动时，发出仅提示不阻断的 `warning` 告警（`kind='agent_long_no_artifact'`、`advisory_only=True`）。Monitor **不会**自动中止运行中的 agent；是否干预完全由 Supervisor 审计后裁决。
+- **收到告警后的必做审计流程**：
+  1. **调用 `get_agent_trace` 审计完整工具轨迹**：重点检查它是否先阅读抛出报错的源码/日志并做小步白盒探针，还是在未读源码前反复拉起大文件黑盒 `ddmin`、报错死循环、或查错了无辜文件。
+  2. **若定位思路合理且正在收敛**（例如已转向核实非确定性 `PYTHONHASHSEED` / 边界条件、正做针对性验证）：通过 `ack_alert` 记录审计结论并继续观察，不打断当前执行。
+  3. **若确认方法明显不合理或低效空转**：先整理审计到的明确线索（真凶文件、精确诊断、对应 `src/alforce/` 抛出位置、需避开的误区），调用 `abort_workflow` / `stop_workflow` 安全停掉当前跑偏子流程，再携带 `--supervisor-hint "<定向定位提示>"` 重新拉起（如 `run fix ... --fix-round <N+1> --supervisor-hint "..."` 或 `run tdd --entry <id> --supervisor-hint "..."`）。仍必须严守第 1 节红线：绝不亲自改 `src/`、绝不手写 `tests/gap_*`、保持默认 `--agent claude`。
 
 ---
 

@@ -409,3 +409,67 @@ def test_monitor_ignores_intentional_pause_and_old_completed_runs_for_open_todo(
     with store.Store(db_path) as s:
         active = s.alerts.list(status='active')
     assert len(active) == 1 and active[0]['dedupe_key'] == f'wf_exit:{done_rid}:open_todo'
+
+
+def test_monitor_emits_advisory_agent_long_no_artifact_and_auto_resolves(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / '.alforce' / 'state.db'
+    now_ts = datetime(2026, 12, 16, 3, 40, 0).timestamp()
+    run_id = 'dddddddd-dddd-dddd-dddd-dddddddddddd'
+    wf_id = 'EDD↳提取-demo-转换失败-x-第1轮-030000'
+
+    with store.Store(db_path) as s:
+        s.corpus.ensure('demo', target_dir=str(tmp_path))
+        s.units.start(
+            'u_fast', workflow_id=wf_id, run_id=run_id, corpus='demo',
+            kind='et_agent', started='2026-12-16 03:35:00',
+        )
+        s.events.emit(
+            'unit.heartbeat', run_id=run_id, workflow_id=wf_id, unit_key='u_fast',
+            data={'state': 'running_tool', 'elapsed_s': 300.0, 'tool_calls': 12},
+            ts='2026-12-16 03:39:50',
+        )
+        s.units.start(
+            'u_long', workflow_id=wf_id, run_id=run_id, corpus='demo',
+            kind='et_agent', started='2026-12-16 03:15:00',
+        )
+        s.events.emit(
+            'unit.heartbeat', run_id=run_id, workflow_id=wf_id, unit_key='u_long',
+            data={'state': 'running_tool', 'elapsed_s': 1350.0, 'tool_calls': 85},
+            ts='2026-12-16 03:39:55',
+        )
+
+    monkeypatch.setattr(monitor, '_list_running_workflows', lambda _r, _a: ([], None))
+    monkeypatch.setattr(
+        monitor.daemon,
+        'inspect_daemons',
+        lambda **_kw: {'temporal': [{}], 'worker': [{}], 'monitor': [{}], 'mcp': [{}], 'run_wait': [], 'warnings': []},
+    )
+    dirty_state = {'tests': False}
+    monkeypatch.setattr(
+        monitor,
+        '_has_uncommitted_changes',
+        lambda _root, subdir: dirty_state.get(subdir, False),
+    )
+
+    sweep1 = monitor.inspect_once(tmp_path, db_path=db_path, check_productivity=False, now_ts=now_ts)
+    assert len(sweep1['upserted']) == 1
+    alert = sweep1['upserted'][0]
+    assert alert['kind'] == 'agent_long_no_artifact'
+    assert alert['severity'] == 'warning'
+    assert 'u_long' in alert['summary']
+    with store.Store(db_path) as s:
+        row = s.alerts.get(alert['id'])
+        assert row['evidence']['advisory_only'] is True
+        assert row['evidence']['target_dir'] == 'tests'
+        assert row['evidence']['tool_calls'] == 85
+
+    # Agent writes a candidate test file under tests/ -> alert auto-resolves without manual ack/kill.
+    dirty_state['tests'] = True
+    sweep2 = monitor.inspect_once(tmp_path, db_path=db_path, check_productivity=False, now_ts=now_ts + 30)
+    assert sweep2['auto_resolved'] >= 1
+    with store.Store(db_path) as s:
+        assert s.alerts.list(status='active') == []
+        assert s.alerts.get(alert['id'])['status'] == 'resolved'

@@ -1118,7 +1118,80 @@ def test_cli_build_inputs_resolve_corpus_and_stage(tmp_path):
 
     tdd_args = ap.parse_args([
         'run', 'tdd', '--entry', 'gap_x', '--corpus', 'sample', '--stage', 'build',
+        '--supervisor-hint', 'check guards.py first',
     ])
     tdd_inp = _build_tdd_input(tdd_args)
     assert tdd_inp.corpus == 'sample'
     assert tdd_inp.stage == 'build'
+    assert tdd_inp.supervisor_hint == 'check guards.py first'
+
+    fix_hint_args = ap.parse_args([
+        'run', 'fix', '--config', str(cfg), '--key', 'a.f90',
+        '--supervisor-hint', 'inspect test_read.F directly',
+    ])
+    assert _build_fix_input(fix_hint_args).supervisor_hint == 'inspect test_read.F directly'
+
+
+def test_supervisor_hint_injected_into_et_and_tdd_prompts(tmp_path, monkeypatch):
+    from orch import fix_activities, tdd_activities
+    from orch.tdd_types import TddFixInput
+    from edd import agent as agent_mod, todo_v2
+
+    long_summary = 'E' * 500
+    et_prompt = fix_activities._build_et_prompt(
+        tmp_path,
+        stem='test_read',
+        subdir='nf_test',
+        fail_summary=long_summary,
+        src_file='nf_test/test_read.F',
+        build_log='build/pipeline.log',
+        baseline=False,
+        verify_attempt=1,
+        supervisor_hint='Read source_program_builder.py first; do not ddmin',
+    )
+    assert et_prompt.startswith('## Supervisor 干预与定位提示\nRead source_program_builder.py first; do not ddmin\n\n')
+    assert long_summary in et_prompt
+
+    # Also verify baseline template formats cleanly against configs/config.json.
+    et_base = fix_activities._build_et_prompt(
+        tmp_path,
+        stem='baseline',
+        subdir='baseline',
+        fail_summary='link error',
+        src_file='',
+        build_log='build/baseline.log',
+        baseline=True,
+        verify_attempt=1,
+        supervisor_hint='Check linker logs first',
+    )
+    assert 'Check linker logs first' in et_base
+
+    # TddFixInput.supervisor_hint is prepended to tdd prompt before calling agent_mod.run
+    repo = tmp_path / 'tdd_hint_repo'
+    repo.mkdir()
+    db = tmp_path / 'tdd_hint.db'
+    with Store(db) as s:
+        s.todo.replace_all([todo_v2.Entry(id='gap_h', status='open', kind='unit')], updated='t0')
+    seen_prompts: list[str] = []
+    monkeypatch.setattr(tdd_activities.tdd_mod, 'build_task', lambda entry, r: f'TASK:{entry.id}')
+    monkeypatch.setattr(agent_mod, 'run', lambda prompt, *a, **kw: (seen_prompts.append(prompt) or 0))
+    monkeypatch.setattr(
+        tdd_activities.report_mod,
+        'validate_report_file',
+        lambda *a, **kw: (
+            {
+                'schema_version': 1, 'id': 'gap_h', 'conclusion': 'fixed',
+                'root_cause': 'ok', 'files_changed': ['src/x.py'], 'verification': [],
+            },
+            [],
+        ),
+    )
+    res = tdd_activities.u_tdd_agent_fix(TddFixInput(
+        repo_root=str(repo),
+        db_path=str(db),
+        entry_id='gap_h',
+        attempt=1,
+        supervisor_hint='Focus on guards.py line 300',
+    ))
+    assert res.outcome == 'next'
+    assert seen_prompts == ['## Supervisor 干预与定位提示\nFocus on guards.py line 300\n\nTASK:gap_h']

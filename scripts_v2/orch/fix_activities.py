@@ -244,13 +244,14 @@ def _build_et_prompt(
     build_log: str,
     baseline: bool,
     verify_attempt: int,
+    supervisor_hint: str = '',
 ) -> str:
     """Assemble error-to-test prompt using *root*/config.json or PROJECT_ROOT."""
     key = 'error_to_test_baseline' if baseline else 'error_to_test'
     kwargs = dict(
         stem=stem,
         subdir=subdir,
-        fail_summary=fail_summary[:200],
+        fail_summary=fail_summary[:1200],
         src_file=src_file,
         build_log=build_log,
     )
@@ -271,7 +272,7 @@ def _build_et_prompt(
         prompt_text = fix_mod.et_task_prompt(
             stem=stem,
             subdir=subdir,
-            fail_summary=fail_summary[:200],
+            fail_summary=fail_summary[:1200],
             src_file=src_file,
             build_log=build_log,
             baseline=baseline,
@@ -281,6 +282,9 @@ def _build_et_prompt(
             f'**注意:这是你第{verify_attempt}次尝试,前面的案例已被弃用,'
             f'请换一种思路重新生成。**\n\n' + prompt_text
         )
+    hint = supervisor_hint.strip()
+    if hint:
+        prompt_text = f'## Supervisor 干预与定位提示\n{hint}\n\n{prompt_text}'
     return prompt_text
 
 
@@ -458,6 +462,7 @@ def u_et_agent(inp: EtAgentInput) -> EtAgentResult:
             build_log=inp.log_path,
             baseline=bool(inp.baseline),
             verify_attempt=int(inp.verify_attempt),
+            supervisor_hint=inp.supervisor_hint,
         )
 
         hb_bridge = _make_hb_bridge(handle)

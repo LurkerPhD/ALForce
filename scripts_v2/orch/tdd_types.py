@@ -42,6 +42,7 @@ class TddWorkflowInput:
     parent_workflow_id: str = ''
     corpus: str = ''
     stage: str = ''
+    supervisor_hint: str = ''
 
 
 @dataclass
@@ -97,6 +98,7 @@ class TddFixInput:
     parent_workflow_id: str = ''
     corpus: str = ''
     stage: str = ''
+    supervisor_hint: str = ''
 
 
 @dataclass

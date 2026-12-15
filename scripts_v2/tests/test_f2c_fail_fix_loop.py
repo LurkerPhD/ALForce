@@ -350,3 +350,117 @@ def test_conversion_failed_matches_absolute_log_paths_and_rejects_fallback_stubs
     assert f2c_mod.converted(cand, 'nf_test/util.F') is False
     assert f2c_mod.converted(cand, 'nf_test/ok.F') is True
     assert f2c_mod.converted(cand, 'other_dir/util.F') is True
+
+
+def test_triage_f2c_failures_three_tiers_and_scan_priority(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from edd import config, store
+    from orch import edd_activities
+    from orch.edd_types import F2cScanPendingInput
+
+    # ── Tier 1: parse.json failures prioritized without invoking bisect ──
+    cand1 = tmp_path / 't1' / 'cpp_candidates'
+    work1 = cand1 / '.f2c_work'
+    work1.mkdir(parents=True)
+    (work1 / 'parse.json').write_text(json.dumps({
+        'step': 'parse',
+        'files': [
+            {'source_path': '/repo/examples/pres.F', 'status': 'ok', 'errors': []},
+            {'source_path': '/repo/nf_test/bad_parse.F', 'status': 'error', 'errors': ['bad token-DAG arm']},
+        ],
+    }))
+    (work1 / 'generate.json').write_text(json.dumps({
+        'files': [],
+        'diagnostics': [{'severity': 'error', 'code': 'E_UNBOUND', 'message': 'unbound x', 'file': ''}],
+    }))
+    bisect_calls = []
+    keys1 = ['examples/pres.F', 'nf_test/bad_parse.F']
+    ord1, det1 = f2c_mod.triage_f2c_failures(
+        cand1, keys1, bisect_fn=lambda *a, **kw: bisect_calls.append(1) or ([], {}),
+    )
+    assert ord1[0] == 'nf_test/bad_parse.F'
+    assert ord1 == ['nf_test/bad_parse.F', 'examples/pres.F']
+    assert '[parse] bad token-DAG arm' in det1['nf_test/bad_parse.F']
+    assert bisect_calls == []
+
+    # ── Tier 2: generate.json attributed error diagnostics prioritized ──
+    cand2 = tmp_path / 't2' / 'cpp_candidates'
+    work2 = cand2 / '.f2c_work'
+    work2.mkdir(parents=True)
+    (work2 / 'parse.json').write_text(json.dumps({
+        'step': 'parse',
+        'files': [
+            {'source_path': '/repo/examples/pres.F', 'status': 'ok'},
+            {'source_path': '/repo/nf_test/poison.F', 'status': 'ok'},
+        ],
+    }))
+    (work2 / 'generate.json').write_text(json.dumps({
+        'files': [],
+        'diagnostics': [
+            {'severity': 'error', 'code': 'E_UNBOUND', 'message': 'unbound y', 'file': '/repo/nf_test/poison.F'},
+        ],
+    }))
+    ord2, det2 = f2c_mod.triage_f2c_failures(
+        cand2, ['examples/pres.F', 'nf_test/poison.F'],
+        bisect_fn=lambda *a, **kw: bisect_calls.append(2) or ([], {}),
+    )
+    assert ord2 == ['nf_test/poison.F', 'examples/pres.F']
+    assert '[transpile] error[E_UNBOUND]: unbound y' in det2['nf_test/poison.F']
+    assert bisect_calls == []
+
+    # ── Tier 3: batch poisoning with file='' invokes bounded bisect and isolates culprit ──
+    cand3 = tmp_path / 't3' / 'cpp_candidates'
+    work3 = cand3 / '.f2c_work'
+    work3.mkdir(parents=True)
+    (work3 / 'parse.json').write_text(json.dumps({
+        'step': 'parse',
+        'files': [
+            {'source_path': '/repo/examples/a.F', 'status': 'ok'},
+            {'source_path': '/repo/examples/b.F', 'status': 'ok'},
+            {'source_path': '/repo/nf_test/test_read.F', 'status': 'ok'},
+            {'source_path': '/repo/nf_test/test_write.F', 'status': 'ok'},
+        ],
+    }))
+    (work3 / 'generate.json').write_text(json.dumps({
+        'files': [],
+        'diagnostics': [
+            {'severity': 'error', 'code': 'E_UNBOUND', 'message': "unbound reference 'ndims'", 'file': ''},
+        ],
+    }))
+    log3 = tmp_path / 't3' / 'pipeline.log'
+    log3.write_text(
+        '# alforce pipeline log\n'
+        '# command: python3 scripts_v2/run_pipeline.py --to-step transpile --fc gfortran '
+        '--output-dir /old/out --force /repo/examples/a.F /repo/examples/b.F\n'
+        '  [WARN] /repo/examples/a.F: no output from pipeline\n'
+        '  [FAIL] examples/a.cpp — generator error, no .cpp produced\n'
+    )
+    monkeypatch.setattr(
+        f2c_mod,
+        '_probe_transpile_subset',
+        lambda _cmd, srcs, **kw: (
+            ('/repo/nf_test/test_read.F' in srcs, "error[E_UNBOUND]: unbound reference 'ndims'")
+            if '/repo/nf_test/test_read.F' in srcs
+            else (False, '')
+        ),
+    )
+    db3 = tmp_path / 't3' / 'state.db'
+    keys3 = ['examples/a.F', 'examples/b.F', 'nf_test/test_read.F', 'nf_test/test_write.F']
+    with store.Store(db3) as s:
+        for k in keys3:
+            s.stems.set_status('demo', k, 'F2C_FAIL')
+        # Give innocent file more attempts? Wait: verify max_fix_attempts filtering keeps only eligible.
+        s.stems.set_fix_attempt('demo', 'examples/b.F', 5)
+    ctx3 = SimpleNamespace(
+        cpp_candidates=cand3,
+        tuning=config.Tuning(max_fix_attempts=3),
+    )
+    monkeypatch.setattr(edd_activities, '_build_ctx', lambda **kw: (ctx3, tmp_path / 't3', db3, 'demo'))
+    scan = edd_activities.u_f2c_scan_pending(F2cScanPendingInput())
+    assert [p.key for p in scan.pending] == [
+        'nf_test/test_read.F',
+        'examples/a.F',
+        'nf_test/test_write.F',
+    ]
+    assert "[transpile-bisect] error[E_UNBOUND]: unbound reference 'ndims'" in scan.pending[0].fail_details

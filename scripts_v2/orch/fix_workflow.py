@@ -421,6 +421,7 @@ class FixWorkflow:
                             parent_workflow_id=inp.parent_workflow_id,
                             parent_unit_key=inp.parent_unit_key,
                             stage=eff_stage,
+                            supervisor_hint=inp.supervisor_hint,
                         ),
                         EtAgentResult,
                         start_to_close_s=agent_timeout + 60.0,

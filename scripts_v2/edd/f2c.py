@@ -473,6 +473,73 @@ def _extract_pipeline_cmd_prefix(log_path: Path) -> list[str] | None:
     return prefix or None
 
 
+_TRACEBACK_STOP_PREFIXES = (
+    '[F2C_ERROR]', '[ERROR]', '[DONE]', '[RUN ]', '[OK]', '[FAIL]', '# return code:',
+)
+
+
+def _extract_crash_summary(text: str) -> str:
+    """Extract a concise traceback/crash summary from pipeline output text."""
+    lines = text.splitlines()
+    last_tb_idx = -1
+    for idx, raw in enumerate(lines):
+        if 'Traceback (most recent call last):' in raw:
+            last_tb_idx = idx
+
+    if last_tb_idx >= 0:
+        last_file = ''
+        src_line = ''
+        exc_line = ''
+        expect_src = False
+        for raw in lines[last_tb_idx + 1:]:
+            s = raw.strip()
+            if not s:
+                if exc_line:
+                    break
+                continue
+            if s.startswith(_TRACEBACK_STOP_PREFIXES):
+                break
+            if raw.startswith('  File ') or s.startswith('File "'):
+                last_file = s
+                src_line = ''
+                expect_src = True
+                continue
+            if expect_src:
+                if set(s) <= set('^~ '):
+                    continue
+                src_line = s
+                expect_src = False
+                continue
+            if not raw[0].isspace():
+                exc_line = s
+        parts = [p for p in (last_file, src_line, exc_line) if p]
+        if parts:
+            return ' | '.join(parts)[:400]
+
+    for raw in reversed(lines):
+        s = raw.strip()
+        if '[F2C_ERROR]' in s:
+            msg = s.split('[F2C_ERROR]', 1)[-1].strip().lstrip(':').strip()
+            if msg:
+                return msg[:400]
+            return '[F2C_ERROR]'
+
+    for raw in reversed(lines):
+        s = raw.strip()
+        if s.startswith('# return code:'):
+            rc_str = s.split(':', 1)[-1].strip()
+            if rc_str and rc_str != '0':
+                return f'pipeline exited with rc={rc_str}'[:400]
+    return ''
+
+
+def _parse_pipeline_crash(log_path: Path) -> str:
+    """Return a concise crash summary when *log_path* records a pipeline crash."""
+    if not log_path.is_file():
+        return ''
+    return _extract_crash_summary(log_path.read_text(encoding='utf-8', errors='replace'))
+
+
 def _probe_transpile_subset(
     cmd_prefix: list[str],
     sources: list[str],
@@ -514,8 +581,12 @@ def _probe_transpile_subset(
             return False, ''
 
         if proc.returncode != 0:
-            tail = ((proc.stdout or '') + '\n' + (proc.stderr or '')).splitlines()[-3:]
-            return True, ' | '.join(ln.strip() for ln in tail if ln.strip())
+            combined = (proc.stdout or '') + '\n' + (proc.stderr or '')
+            summary = _extract_crash_summary(combined)
+            if not summary:
+                tail = combined.splitlines()[-3:]
+                summary = ' | '.join(ln.strip() for ln in tail if ln.strip())
+            return True, summary
         return False, ''
 
 
@@ -631,6 +702,11 @@ def triage_f2c_failures(
     t2_keys, t2_details, batch_poisoned, unattr_summary = _parse_work_generate_errors(
         work_dir, eligible_keys,
     )
+    if not t2_keys and not batch_poisoned:
+        crash_summary = _parse_pipeline_crash(eff_log)
+        if crash_summary:
+            batch_poisoned = True
+            unattr_summary = crash_summary
 
     ordered: list[str] = []
     seen: set[str] = set()
@@ -741,7 +817,8 @@ def run(ctx, reset: bool = False, force: bool = False,
 
     # Run pipeline
     pipeline_log = convert_project.run_pipeline(sources, cpp_candidates, cfg,
-                                                timeout=timeout)
+                                                timeout=timeout,
+                                                exit_on_error=False)
     # ``placement_dirs`` (assign_dirs), not ``stem_to_subdir`` (final_dirs):
     # the two differ for a source at its tree's root, where the emitter writes
     # flat and ``final_dirs`` would name the root's own directory — i.e. the

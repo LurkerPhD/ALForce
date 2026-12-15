@@ -378,7 +378,8 @@ def conversion_include_dirs(sources: list[Path], cfg: dict) -> list[str]:
 
 
 def run_pipeline(sources: list[Path], output_dir: Path, cfg: dict,
-                 timeout: int | None = None) -> Path:
+                 timeout: int | None = None,
+                 *, exit_on_error: bool = True) -> Path:
     """Convert ALL source files via run_pipeline.py. Streams output to
     pipeline.log in real time (tee). Returns log path."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -428,7 +429,23 @@ def run_pipeline(sources: list[Path], output_dir: Path, cfg: dict,
         logf.write(f"# return code: {returncode}\n")
     if returncode != 0:
         print(f"    {_ts()} {_C['red']}Pipeline failed!{_C['reset']} Full output written to {log_path}")
-        sys.exit(1)
+        if exit_on_error:
+            sys.exit(1)
+        if returncode < 0:
+            raise RuntimeError(
+                f'alforce pipeline killed/timed out (rc={returncode}); see {log_path}'
+            )
+        log_text = log_path.read_text(encoding='utf-8', errors='replace')
+        has_work_state = (
+            ('[F2C_ERROR]' in log_text)
+            or ('Traceback (most recent call last):' in log_text)
+            or (output_dir / '.f2c_work').is_dir()
+        )
+        if not has_work_state:
+            raise RuntimeError(
+                f'alforce pipeline failed before transpilation (rc={returncode}); see {log_path}'
+            )
+        return log_path
     print(f"    {_ts()} Pipeline complete — log: {log_path}")
     return log_path
 

@@ -142,6 +142,7 @@ def _stream_process(
     stall_timeout: Optional[float] = None,
     tool_stall_timeout: Optional[float] = None,
     stall_reason: Optional[list[str]] = None,
+    final_eof_grace_s: float = 5.0,
 ) -> int:
     """Read subprocess output line-by-line into *out* and return the exit code.
 
@@ -167,6 +168,8 @@ def _stream_process(
     tool_calls = 0
     output_lines = 0
     output_bytes = 0
+    final_seen_at: Optional[float] = None
+    final_is_error = False
     deadline = None if timeout is None else start_time + timeout
     kept: list[str] = []
 
@@ -211,8 +214,28 @@ def _stream_process(
             else:
                 wait = 1.0
             cur_state, active_tool, idle_s = _state_snapshot(now)
+            if final_seen_at is not None:
+                post_final_s = now - final_seen_at
+                rc_polled = process.poll()
+                if rc_polled is not None or post_final_s >= final_eof_grace_s:
+                    out.write(
+                        f"\n[agent_runner] terminal result received; reaping lingering "
+                        f"process group after {post_final_s:.1f}s\n"
+                    )
+                    out.flush()
+                    _kill_group(process)
+                    if tail is not None:
+                        tail[0] = ''.join(kept[-40:])
+                    if rc_polled is not None:
+                        return rc_polled
+                    return 1 if final_is_error else 0
+                wait = min(wait, max(0.01, final_eof_grace_s - post_final_s))
             active_stall_limit = tool_stall_timeout if active_tool else stall_timeout
-            if active_stall_limit is not None and active_stall_limit > 0:
+            if (
+                final_seen_at is None
+                and active_stall_limit is not None
+                and active_stall_limit > 0
+            ):
                 if idle_s >= active_stall_limit:
                     reason = (
                         f'stalled: {cur_state}({active_tool}) idle={idle_s:.1f}s > {active_stall_limit:.0f}s'
@@ -263,6 +286,9 @@ def _stream_process(
                             in_flight_tools.pop(next(iter(in_flight_tools)), None)
                     elif ev.kind == 'final':
                         in_flight_tools.clear()
+                        if final_seen_at is None:
+                            final_seen_at = time.monotonic()
+                        final_is_error = bool(ev.is_error)
                     if on_event is not None:
                         try:
                             on_event(ev)
@@ -323,6 +349,18 @@ def _kill_group(process: subprocess.Popen) -> None:
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             pass
+    # Wait briefly for lingering group members after parent exit; escalate if needed.
+    pg_deadline = time.monotonic() + 1.0
+    while time.monotonic() < pg_deadline:
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError, OSError):
+            return
+        time.sleep(0.02)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
 
 
 def _spawn(cmd: list, env: Optional[dict] = None,

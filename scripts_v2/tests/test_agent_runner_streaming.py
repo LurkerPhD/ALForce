@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import io
+import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -318,3 +320,77 @@ time.sleep(5.0)
             stall_timeout=0.3,
             tool_stall_timeout=2.0,
         )
+
+
+def test_post_final_lingering_grandchild_reaped_success(tmp_path: Path) -> None:
+    """After a non-error final result, lingering children holding stdout are reaped as rc=0."""
+    pid_file = tmp_path / "child.pid"
+    script = (
+        "import json, subprocess, sys\n"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        f"open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
+        "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'done'}), flush=True)\n"
+    )
+    proc = ar._spawn([sys.executable, "-c", script])
+    out = io.StringIO()
+    t0 = time.monotonic()
+    rc = ar._stream_process(
+        proc,
+        out,
+        timeout=10.0,
+        parser=get_parser("claude"),
+        stall_timeout=5.0,
+        tool_stall_timeout=5.0,
+        final_eof_grace_s=0.2,
+    )
+    elapsed = time.monotonic() - t0
+    assert rc == 0
+    assert elapsed < 2.0
+    assert "reaping lingering process group" in out.getvalue()
+    child_pid = int(pid_file.read_text())
+    try:
+        os.waitpid(child_pid, os.WNOHANG)
+    except ChildProcessError:
+        pass
+    try:
+        os.kill(child_pid, 0)
+        alive = True
+    except OSError:
+        alive = False
+    assert not alive
+
+
+def test_post_final_lingering_parent_reaped_error(tmp_path: Path) -> None:
+    """After an error final result with parent alive holding stdout, reap returns rc=1."""
+    pid_file = tmp_path / "child_err.pid"
+    script = (
+        "import json, subprocess, sys, time\n"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        f"open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
+        "print(json.dumps({'type': 'result', 'subtype': 'error', 'is_error': True, 'result': 'boom'}), flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    proc = ar._spawn([sys.executable, "-c", script])
+    out = io.StringIO()
+    t0 = time.monotonic()
+    rc = ar._stream_process(
+        proc,
+        out,
+        timeout=10.0,
+        parser=get_parser("claude"),
+        stall_timeout=5.0,
+        tool_stall_timeout=5.0,
+        final_eof_grace_s=0.2,
+    )
+    elapsed = time.monotonic() - t0
+    assert rc == 1
+    assert elapsed < 2.0
+    assert "reaping lingering process group" in out.getvalue()
+    child_pid = int(pid_file.read_text())
+    try:
+        os.kill(child_pid, 0)
+        alive = True
+    except OSError:
+        alive = False
+    assert not alive
+

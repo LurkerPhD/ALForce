@@ -970,7 +970,10 @@ class FixedFormNormalizerState:
             guard, self.fc, self.fpp, self.pending_lines, self.completed_lines,
             self.continuation_prefix_emitted)
 
-    def feed(self, tokens: Tuple[SourceToken, ...]) -> FixedFormNormalizerState:
+    def feed(
+        self, tokens: Tuple[SourceToken, ...], *,
+        allow_statement_flush: bool = True,
+    ) -> FixedFormNormalizerState:
         text = "".join(token.spelling for token in tokens)
         raw = text.rstrip("\r\n")
         if _is_cpp_directive(raw):
@@ -981,7 +984,7 @@ class FixedFormNormalizerState:
             return FixedFormNormalizerState(
                 self.guard, self.fc, self.fpp, (),
                 (*self.completed_lines, *flushed, directive))
-        if len(self.pending_lines) >= 8 and raw.strip():
+        if allow_statement_flush and len(self.pending_lines) >= 8 and raw.strip():
             is_omp = is_omp_directive(raw)
             is_comment = (raw[0] in "Cc*!" or raw.lstrip().startswith("!")) and not is_omp
             if not is_comment:

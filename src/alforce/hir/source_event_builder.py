@@ -1505,6 +1505,10 @@ class _NormalizationCursor:
     include_stack: tuple[_IncludeNormalizationFrame, ...] = ()
     pending_prefix: MappedFreeLogicalLine | None = None
     physical_fragment: bool = False
+    # Pending fixed-form lines are branch-specific while normalization is
+    # guard-split; flushing them before the fork rejoins would emit a second
+    # SourceChoice under the fork's already-materialized continuation key.
+    defer_statement_flush: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1638,7 +1642,7 @@ def _normalize_expanded_source_items(
             return _NormalizationCursor(
                 branch_guard, state.normalizer.fork(branch_guard),
                 state.physical_line, state.include_stack,
-                state.pending_prefix, state.physical_fragment)
+                state.pending_prefix, state.physical_fragment, True)
         return _ForkedNormalizationCursor(
             state.continuation_key,
             tuple(_NormalizationBranch(
@@ -1674,7 +1678,8 @@ def _normalize_expanded_source_items(
             return _NormalizationCursor(
                 guard, replace(cursor.normalizer, guard=guard),
                 cursor.physical_line, cursor.include_stack,
-                cursor.pending_prefix, cursor.physical_fragment)
+                cursor.pending_prefix, cursor.physical_fragment,
+                cursor.defer_statement_flush)
         return _ForkedNormalizationCursor(key, branches)
 
     def factor_branch_outputs(
@@ -1770,7 +1775,13 @@ def _normalize_expanded_source_items(
                     directive.group(1).lower(), cursor.guard))
             return next_state, tuple(
                 item for completed in flushed.lines for item in line_items(completed))
-        cursor = replace(cursor, normalizer=cursor.normalizer.feed(line))
+        normalizer = cursor.normalizer
+        if isinstance(normalizer, FixedFormNormalizerState):
+            fixed_fed = normalizer.feed(
+                line, allow_statement_flush=not cursor.defer_statement_flush)
+            cursor = replace(cursor, normalizer=fixed_fed)
+        else:
+            cursor = replace(cursor, normalizer=normalizer.feed(line))
         return drain(cursor)
 
     def apply_include_boundary(
@@ -1982,7 +1993,10 @@ def _normalize_expanded_source_items(
         lines: tuple[MappedFixedLogicalLine | MappedFreeLogicalLine, ...]
         if isinstance(normalizer, FixedFormNormalizerState):
             # Feeding the partial line may complete a batch of earlier statements.
-            lines = normalizer.feed(physical).finish().lines
+            lines = normalizer.feed(
+                physical,
+                allow_statement_flush=not cursor.defer_statement_flush,
+            ).finish().lines
         else:
             # This is not a physical EOL. A synthetic continuation suffix
             # uses the existing feeder without misreading a leading '&' as
@@ -2307,9 +2321,16 @@ def _normalize_expanded_source_items(
         output: list[SourceItem] = []
         has_choice = any(isinstance(it, SourceChoice) for it in sequence)
         widths = remaining_physical_widths(sequence, following_width) if has_choice else ()
+        entry_defer = (state.defer_statement_flush
+                       if isinstance(state, _NormalizationCursor) else False)
         position = 0
         seq_len = len(sequence)
         while position < seq_len:
+            # A nested fork returns a concrete cursor carrying its own defer
+            # flag; the flush policy of this sequence is the one that entered.
+            if (isinstance(state, _NormalizationCursor)
+                    and state.defer_statement_flush != entry_defer):
+                state = replace(state, defer_statement_flush=entry_defer)
             item = sequence[position]
             if isinstance(item, SourceToken):
                 if isinstance(state, _NormalizationCursor):

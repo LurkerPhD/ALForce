@@ -600,7 +600,15 @@ def _native_syntax_values(
         value: SyntaxChoice,
         source_choice: SourceChoice,
         converted: list[SourceSyntaxValue],
+        inherited_guard: GuardID,
     ) -> SourceSyntaxValue:
+        # A projected choice keeps every source arm, with each effective arm
+        # guard narrowed by the enclosing syntax context so the choice domain
+        # equals its live manifestation under that context.
+        arm_guards = tuple(
+            arena.and_(inherited_guard, source_arm.guard)
+            for source_arm in source_choice.alternatives)
+        choice_guard = arena.or_(*arm_guards)
         child_alternatives: list[tuple[SourceRootItem, ...]] = []
         all_child_values = True
         for arm_value in converted:
@@ -612,17 +620,19 @@ def _native_syntax_values(
         if all_child_values:
             alternatives = tuple(
                 SourceAlternative(
-                    source_arm.arm_id, source_arm.guard, child_items,
+                    source_arm.arm_id, arm_guard, child_items,
                     source_arm.diagnostic)
-                for source_arm, child_items in zip(
-                    source_choice.alternatives, child_alternatives))
+                for source_arm, arm_guard, child_items in zip(
+                    source_choice.alternatives, arm_guards,
+                    child_alternatives))
             return SourceChoice(
                 alternatives, source_choice.continuation_key,
-                source_choice.source_guard)
+                choice_guard)
 
         arm_values: list[SourceFieldValueAlternative] = []
-        for source_arm, syntax_arm, converted_value in zip(
-                source_choice.alternatives, value.alternatives, converted):
+        for source_arm, arm_guard, syntax_arm, converted_value in zip(
+                source_choice.alternatives, arm_guards,
+                value.alternatives, converted):
             exact_tokens = syntax_value_tokens(syntax_arm.value)
             owner = (exact_tokens[0].origin if exact_tokens else
                      source_arm.arm_id.conditional_origin
@@ -643,7 +653,7 @@ def _native_syntax_values(
                 diagnostic = converted_value.diagnostic
                 converted_value = NoSourceValue()
             arm_values.append(SourceFieldValueAlternative(
-                source_arm.arm_id, source_arm.guard, owner, exact_tokens,
+                source_arm.arm_id, arm_guard, owner, exact_tokens,
                 converted_value, diagnostic))
         origin = (source_choice.alternatives[0].arm_id.conditional_origin
                   if isinstance(source_choice.alternatives[0].arm_id, ArmID) else
@@ -654,9 +664,9 @@ def _native_syntax_values(
             raise ValueError("native SyntaxChoice has no source origin owner")
         identity = NodeID(
             origin, source_field_value_choice_path(
-                value.continuation_key, value.source_guard))
+                value.continuation_key, choice_guard))
         return SourceFieldValueChoice(
-            identity, origin, value.continuation_key, value.source_guard,
+            identity, origin, value.continuation_key, choice_guard,
             tuple(arm_values))
 
     def convert(root_value: ProductionPortValue, root_guard: GuardID,
@@ -737,13 +747,15 @@ def _native_syntax_values(
                         work.append(("eval", val, guard, (*path, k)))
                 elif vt is SyntaxChoice:
                     source_choice = source_choice_for(value)
-                    work.append(("finish_choice", value, source_choice))
+                    work.append(("finish_choice", value, source_choice, guard))
                     for index in range(len(value.alternatives) - 1, -1, -1):
                         arm = value.alternatives[index]
                         if isinstance(arm.value, SyntaxMissingTypeParameterValue):
                             work.append(("const", NoSourceValue()))
                         else:
-                            work.append(("eval", arm.value, arm.guard, (*path, "choice", index)))
+                            work.append(("eval", arm.value,
+                                         arena.and_(guard, arm.guard),
+                                         (*path, "choice", index)))
                 elif vt in (NoKindSuffix, NumericKindSuffix, NamedKindSuffix,
                             NumericCharacterKindPrefix, NamedCharacterKindPrefix):
                     results.append(kind_value(value, guard))
@@ -789,13 +801,15 @@ def _native_syntax_values(
                         work.append(("eval", value.items[index], guard, (*path, index)))
                 elif isinstance(value, SyntaxChoice):
                     source_choice = source_choice_for(value)
-                    work.append(("finish_choice", value, source_choice))
+                    work.append(("finish_choice", value, source_choice, guard))
                     for index in range(len(value.alternatives) - 1, -1, -1):
                         arm = value.alternatives[index]
                         if isinstance(arm.value, SyntaxMissingTypeParameterValue):
                             work.append(("const", NoSourceValue()))
                         else:
-                            work.append(("eval", arm.value, arm.guard, (*path, "choice", index)))
+                            work.append(("eval", arm.value,
+                                         arena.and_(guard, arm.guard),
+                                         (*path, "choice", index)))
                 elif isinstance(value, SyntaxTokenValue):
                     parts = slices(value)
                     if "type_parameters" in path:
@@ -1014,12 +1028,13 @@ def _native_syntax_values(
                     del results[-count:]
                 results.append(SourceSequenceValue(tuple(items)))
             elif step_kind == "finish_choice":
-                _, syntax_choice, source_choice = entry
+                _, syntax_choice, source_choice, inherited_guard = entry
                 count = len(syntax_choice.alternatives)
                 converted = results[-count:] if count else []
                 if count:
                     del results[-count:]
-                results.append(finish_choice(syntax_choice, source_choice, converted))
+                results.append(finish_choice(
+                    syntax_choice, source_choice, converted, inherited_guard))
             elif step_kind == "finish_node":
                 _, node_id, node_kind, origin, guard, syntax_class, field_plan = entry
                 needed = sum(2 if fkind == "selector" else 0 if fkind == "static" else 1

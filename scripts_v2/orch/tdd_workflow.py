@@ -221,6 +221,7 @@ class TddWorkflow:
         info = workflow.info()
         run_key = f'{info.workflow_id}:{info.run_id}'
         attempts_by_entry: dict[str, int] = {}
+        retry_reasons_by_entry: dict[str, str] = {}
         det_attempts = max(1, int(inp.deterministic_max_attempts))
         agent_timeout = float(inp.agent_timeout) if inp.agent_timeout > 0 else 7200.0
         verify_timeout = float(inp.verify_timeout) if inp.verify_timeout > 0 else 3600.0
@@ -310,6 +311,15 @@ class TddWorkflow:
                     return ctrl
 
                 # Unit 2: u_tdd_agent_fix (non-deterministic agent, maximum_attempts=1)
+                if attempt == int(inp.attempt_offset) + 1:
+                    eff_hint = inp.supervisor_hint
+                else:
+                    prev_reason = retry_reasons_by_entry.get(entry_id, '').strip()
+                    eff_hint = (
+                        f'上一轮验证失败原因：{prev_reason}。'
+                        '请一并修复该问题/回归并确保目标测试与回归测试同时通过。'
+                        if prev_reason else ''
+                    )
                 fix_res = await self._run_act(
                     ACT_TDD_AGENT_FIX,
                     TddFixInput(
@@ -325,7 +335,7 @@ class TddWorkflow:
                         parent_workflow_id=inp.parent_workflow_id,
                         corpus=inp.corpus,
                         stage=inp.stage,
-                        supervisor_hint=inp.supervisor_hint,
+                        supervisor_hint=eff_hint,
                     ),
                     TddFixResult,
                     start_to_close_s=agent_timeout + 60.0,
@@ -434,6 +444,7 @@ class TddWorkflow:
                         reason=guard_res.reason or 'git guard exit',
                     )
                 if not guard_res.passed or guard_res.outcome == 'retry':
+                    retry_reasons_by_entry[entry_id] = str(guard_res.reason or '').strip()
                     # Clean-stop boundary #3: after failed/reopened attempt
                     ctrl = self._check_control()
                     if ctrl is not None:
@@ -462,6 +473,7 @@ class TddWorkflow:
                     max_attempts=det_attempts,
                 )
                 if not tgt_res.passed or tgt_res.outcome == 'retry':
+                    retry_reasons_by_entry[entry_id] = str(tgt_res.reason or '').strip()
                     # Clean-stop boundary #3: after failed/reopened attempt
                     ctrl = self._check_control()
                     if ctrl is not None:
@@ -489,6 +501,7 @@ class TddWorkflow:
                     max_attempts=det_attempts,
                 )
                 if not full_res.passed or full_res.outcome == 'retry':
+                    retry_reasons_by_entry[entry_id] = str(full_res.reason or '').strip()
                     # Clean-stop boundary #3: after failed/reopened attempt
                     ctrl = self._check_control()
                     if ctrl is not None:
@@ -517,6 +530,7 @@ class TddWorkflow:
                     max_attempts=det_attempts,
                 )
                 if commit_res.marked_done:
+                    retry_reasons_by_entry.pop(entry_id, None)
                     self._completed_entries.append(entry_id)
 
                 # Clean-stop boundary #5: after u_tdd_commit_src

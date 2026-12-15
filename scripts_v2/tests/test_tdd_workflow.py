@@ -1335,3 +1335,134 @@ def test_tdd_verify_activities_record_test_counts(tmp_path, monkeypatch):
     ))
     assert res_leg.passed is True
     assert res_leg.n_total is None and res_leg.n_pass is None
+
+
+def test_full_regression_cached_failure_reopens_done_entry(tmp_path, monkeypatch):
+    """Replaying a cached failed u_tdd_full_regression reopens an entry marked done."""
+    repo = _init_tdd_repo(tmp_path / 'cached_fail_repo')
+    db = tmp_path / 'cached_fail.db'
+    with Store(db) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id='gap_target', status='open', kind='unit'),
+            todo_v2.Entry(id='other_case', status='done', kind='e2e_single'),
+        ], updated='t0')
+
+    def _broken_other(**_kw):
+        with Store(db) as s:
+            s.todo.replace_all([
+                todo_v2.Entry(id='gap_target', status='done', kind='unit'),
+                todo_v2.Entry(id='other_case', status='open', kind='e2e_single',
+                              fail_type='OTHER', configs=['i4_gfortran']),
+            ], updated='t1')
+        return True
+
+    monkeypatch.setattr(verify, 'run_full_regression', _broken_other)
+    inp = TddFullRegInput(
+        entry_id='gap_target',
+        entry_kind='unit',
+        repo_root=str(repo),
+        db_path=str(db),
+        src_worktree_hash='same_src_hash',
+        tests_worktree_hash='same_tests_hash',
+    )
+    res1 = u_tdd_full_regression(inp)
+    assert res1.skipped is False
+    assert res1.passed is False
+    assert 'other_case' in res1.reason
+
+    # Simulate an intervening test run marking gap_target done before a cached retry replay.
+    with Store(db) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id='gap_target', status='done', kind='unit'),
+            todo_v2.Entry(id='other_case', status='open', kind='e2e_single',
+                          fail_type='OTHER', configs=['i4_gfortran']),
+        ], updated='t2')
+
+    res2 = u_tdd_full_regression(inp)
+    assert res2.skipped is True
+    assert res2.passed is False
+    with Store(db) as s:
+        assert s.todo.get('gap_target').status == 'open'
+
+
+def test_tdd_workflow_drops_stale_supervisor_hint_on_retry_and_passes_regression_reason(
+    tmp_path, monkeypatch, temporal_server,
+):
+    """Retry attempts drop initial supervisor_hint and receive the prior verification failure reason."""
+    repo = _init_tdd_repo(tmp_path / 'hint_retry_repo')
+    db_path = tmp_path / 'hint_retry.db'
+    with Store(db_path) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id='gap_demo', status='open', kind='e2e_single',
+                          fail_type='BUILD_FAIL', configs=['i4_gfortran']),
+        ])
+
+    seen_prompts: list[str] = []
+    call_idx = {'n': 0}
+
+    monkeypatch.setattr(runner_mod, 'discover_tests', lambda: ['gap_demo'])
+    monkeypatch.setattr(runner_mod, 'load_blacklist', lambda: {})
+    monkeypatch.setattr(agent_mod, 'agent_name', lambda a=None: 'test-agent')
+
+    def fake_agent(prompt, label, root_, **kw):
+        seen_prompts.append(prompt)
+        call_idx['n'] += 1
+        (Path(root_) / 'src' / 'passes' / 'a.py').write_text(f'fix_v{call_idx["n"]}\n', encoding='utf-8')
+        _write_report(Path(root_), 'gap_demo')
+        return 0
+
+    fullreg_calls = {'n': 0}
+
+    def fake_fullreg(**kw):
+        fullreg_calls['n'] += 1
+        with Store(db_path) as s:
+            if fullreg_calls['n'] == 1:
+                s.todo.replace_all([
+                    todo_v2.Entry(id='gap_demo', status='done', kind='e2e_single'),
+                    todo_v2.Entry(id='other_case', status='open', kind='e2e_single',
+                                  fail_type='OTHER', configs=['i4_gfortran']),
+                ], updated='r1')
+            else:
+                s.todo.replace_all([
+                    todo_v2.Entry(id='gap_demo', status='done', kind='e2e_single'),
+                    todo_v2.Entry(id='other_case', status='done', kind='e2e_single'),
+                ], updated='r2')
+        return True
+
+    monkeypatch.setattr(agent_mod, 'run', fake_agent)
+    monkeypatch.setattr(verify, 'verify_regression', lambda entry, **kw: True)
+    monkeypatch.setattr(verify, 'run_full_regression', fake_fullreg)
+
+    acts = [
+        u_tdd_select_entry,
+        u_tdd_agent_fix,
+        u_tdd_repair_test,
+        u_tdd_git_guard,
+        u_tdd_targeted_verify,
+        u_tdd_full_regression,
+        u_tdd_commit_src,
+    ]
+    tq = f'tq-hint-retry-{os.getpid()}'
+    wf_input = TddWorkflowInput(
+        repo_root=str(repo),
+        db_path=str(db_path),
+        max_iterations=5,
+        deterministic_max_attempts=1,
+        supervisor_hint='initial hint only for round 1',
+    )
+    res = asyncio.run(
+        _run_wf(
+            temporal_server,
+            wf_input,
+            acts,
+            wf_id=f'test-hint-retry-{int(time.time() * 1000)}',
+            task_queue=tq,
+        )
+    )
+    assert res.status == WorkflowStatus.COMPLETED.value
+    assert res.completed_entries == ['gap_demo']
+    assert len(seen_prompts) == 2
+    assert 'initial hint only for round 1' in seen_prompts[0]
+    assert 'initial hint only for round 1' not in seen_prompts[1]
+    assert 'other_case' in seen_prompts[1]
+

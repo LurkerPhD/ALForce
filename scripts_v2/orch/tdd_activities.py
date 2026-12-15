@@ -694,6 +694,9 @@ def u_tdd_targeted_verify(inp: TddTargetedVerifyInput) -> TddVerifyResult:
     )
     data = dict(unit_res.data)
     data['skipped'] = unit_res.skipped
+    if unit_res.skipped and not data.get('passed'):
+        with store_mod.Store(dpath) as s:
+            _reopen_entry(s, inp.entry_id)
     return TddVerifyResult(**{k: v for k, v in data.items() if k in TddVerifyResult.__dataclass_fields__})
 
 
@@ -787,6 +790,9 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
     )
     data = dict(unit_res.data)
     data['skipped'] = unit_res.skipped
+    if unit_res.skipped and not data.get('passed'):
+        with store_mod.Store(dpath) as s:
+            _reopen_entry(s, inp.entry_id)
     return TddVerifyResult(**{k: v for k, v in data.items() if k in TddVerifyResult.__dataclass_fields__})
 
 

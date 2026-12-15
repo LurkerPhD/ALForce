@@ -639,6 +639,9 @@ def u_tdd_git_guard(inp: TddGitGuardInput) -> TddGitGuardResult:
     return TddGitGuardResult(**{k: v for k, v in data.items() if k in TddGitGuardResult.__dataclass_fields__})
 
 
+_VERIFY_COUNT_KEYS = ('n_total', 'n_pass', 'n_fail', 'n_skip', 'n_cases')
+
+
 # ── Activity 5: u_tdd_targeted_verify ────────────────────────────────────
 
 @activity.defn(name=ACT_TDD_TARGETED_VERIFY)
@@ -654,17 +657,19 @@ def u_tdd_targeted_verify(inp: TddTargetedVerifyInput) -> TddVerifyResult:
         handle.heartbeat({'phase': 'targeted_verify', 'entry_id': inp.entry_id})
 
         entry = _get_entry(s, inp.entry_id)
-        if inp.entry_kind == 'unit':
-            test_file = root / 'tests' / 'unit' / f'{inp.test_name or entry.id}.py'
-            ok = bool(verify.verify_unit_test_passes(test_file))
-        else:
-            ok = bool(verify.verify_regression(entry, jobs=inp.jobs))
+        with verify.capture_stats() as stats:
+            if inp.entry_kind == 'unit':
+                test_file = root / 'tests' / 'unit' / f'{inp.test_name or entry.id}.py'
+                ok = bool(verify.verify_unit_test_passes(test_file))
+            else:
+                ok = bool(verify.verify_regression(entry, jobs=inp.jobs))
 
+        count_kw = {k: stats[k] for k in _VERIFY_COUNT_KEYS if k in stats}
         if not ok:
             _reopen_entry(s, inp.entry_id)
-            res = TddVerifyResult(passed=False, outcome='retry', reason='targeted verify failed')
+            res = TddVerifyResult(passed=False, outcome='retry', reason='targeted verify failed', **count_kw)
         else:
-            res = TddVerifyResult(passed=True, outcome='next')
+            res = TddVerifyResult(passed=True, outcome='next', **count_kw)
 
         out = asdict(res)
         events.emit_unit_finish(sink, unit_key, status='completed', result=out)
@@ -718,7 +723,8 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
             for e in s.todo.list_all()
             if e.status == 'open'
         }
-        ret = verify.run_full_regression(jobs=inp.jobs, todo_path=dpath)
+        with verify.capture_stats() as stats:
+            ret = verify.run_full_regression(jobs=inp.jobs, todo_path=dpath)
 
         newly_broken: list[str] = []
         pending: list[str] = []
@@ -752,10 +758,11 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
             reason = 'entry not verified by full regression'
         passed = not reason
 
+        count_kw = {k: stats[k] for k in _VERIFY_COUNT_KEYS if k in stats}
         res = (
-            TddVerifyResult(passed=True, outcome='next')
+            TddVerifyResult(passed=True, outcome='next', **count_kw)
             if passed
-            else TddVerifyResult(passed=False, outcome='retry', reason=reason)
+            else TddVerifyResult(passed=False, outcome='retry', reason=reason, **count_kw)
         )
         out = asdict(res)
         events.emit_unit_finish(sink, unit_key, status='completed', result=out)

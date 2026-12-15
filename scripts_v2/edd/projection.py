@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import store
+from . import pricing, store
 
 _TS_FMT = '%Y-%m-%d %H:%M:%S'
 STAGE_ORDER = ('setup', 'convert', 'build', 'runtime')
@@ -58,9 +58,8 @@ def _duration_between(started: str | None, finished: str | None, now_dt: Any = N
     if not finished:
         return _elapsed_since(started, now_dt) if now_dt is not None else None
     try:
-        from datetime import datetime as _dt
-        s_dt = _dt.fromisoformat(str(started).replace('Z', '+00:00'))
-        f_dt = _dt.fromisoformat(str(finished).replace('Z', '+00:00'))
+        s_dt = datetime.fromisoformat(str(started).replace('Z', '+00:00'))
+        f_dt = datetime.fromisoformat(str(finished).replace('Z', '+00:00'))
         if (s_dt.tzinfo is None) == (f_dt.tzinfo is None):
             return max(0.0, (f_dt - s_dt).total_seconds())
     except (TypeError, ValueError):
@@ -115,6 +114,37 @@ def _parse_usage_record(row: Any) -> dict[str, Any] | None:
     for key in ('input_tokens', 'output_tokens', 'cache_read_input_tokens',
                 'cache_creation_input_tokens', 'total_cost_usd'):
         report[key] = number(key)
+
+    # Support OpenAI/DeepSeek native usage field names when Anthropic keys are absent.
+    if report['input_tokens'] is None:
+        report['input_tokens'] = number('prompt_cache_miss_tokens')
+    if report['cache_read_input_tokens'] is None:
+        report['cache_read_input_tokens'] = number('prompt_cache_hit_tokens')
+    if report['output_tokens'] is None:
+        report['output_tokens'] = number('completion_tokens')
+
+    reported_cost = report['total_cost_usd']
+    report['reported_cost_usd'] = reported_cost
+    est = pricing.calculate_token_cost(
+        input_tokens=report['input_tokens'],
+        output_tokens=report['output_tokens'],
+        cache_read_input_tokens=report['cache_read_input_tokens'],
+        cache_creation_input_tokens=report['cache_creation_input_tokens'],
+        ts=report.get('ts'),
+        model=data.get('pricing_model') or data.get('model'),
+    )
+    if est.cost_cny is not None or est.cost_usd is not None:
+        report['total_cost_cny'] = est.cost_cny
+        report['total_cost_usd'] = est.cost_usd
+        report['pricing_model'] = est.model_id
+        report['pricing_label'] = est.display_name
+        report['pricing_tier'] = est.tier
+    else:
+        report['total_cost_cny'] = None
+        report['pricing_model'] = None
+        report['pricing_label'] = None
+        report['pricing_tier'] = None
+
     ms = number('duration_ms')
     report['duration_s'] = ms / 1000 if ms is not None else number('duration_seconds')
     return report
@@ -151,9 +181,14 @@ def _summarize_units(units: list[dict[str, Any]]) -> dict[str, Any]:
     unit_durations: list[float] = []
     total_tool_calls = 0
     total_cost_usd = 0.0
+    total_cost_cny = 0.0
     has_cost = False
+    has_cost_cny = False
+    seen_models: set[str] = set()
+    seen_labels: set[str] = set()
     input_tokens = 0
     output_tokens = 0
+    cache_read_tokens = 0
     has_tokens = False
 
     for unit in units:
@@ -182,13 +217,27 @@ def _summarize_units(units: list[dict[str, Any]]) -> dict[str, Any]:
             if isinstance(cost, (int, float)):
                 total_cost_usd += float(cost)
                 has_cost = True
+            cost_cny = usage.get('total_cost_cny')
+            if isinstance(cost_cny, (int, float)):
+                total_cost_cny += float(cost_cny)
+                has_cost_cny = True
+            pm = usage.get('pricing_model')
+            pl = usage.get('pricing_label')
+            if isinstance(pm, str) and pm:
+                seen_models.add(pm)
+            if isinstance(pl, str) and pl:
+                seen_labels.add(pl)
             in_tok = usage.get('input_tokens')
             out_tok = usage.get('output_tokens')
+            cache_tok = usage.get('cache_read_input_tokens')
             if isinstance(in_tok, (int, float)):
                 input_tokens += int(in_tok)
                 has_tokens = True
             if isinstance(out_tok, (int, float)):
                 output_tokens += int(out_tok)
+                has_tokens = True
+            if isinstance(cache_tok, (int, float)):
+                cache_read_tokens += int(cache_tok)
                 has_tokens = True
 
     earliest_started = min(started_vals) if started_vals else ''
@@ -226,8 +275,18 @@ def _summarize_units(units: list[dict[str, Any]]) -> dict[str, Any]:
         'unit_duration_s': unit_duration_s,
         'tool_calls_count': total_tool_calls,
         'total_cost_usd': round(total_cost_usd, 6) if has_cost else None,
+        'total_cost_cny': round(total_cost_cny, 6) if has_cost_cny else None,
+        'pricing_model': (
+            next(iter(seen_models)) if len(seen_models) == 1
+            else ('mixed' if len(seen_models) > 1 else None)
+        ),
+        'pricing_label': (
+            next(iter(seen_labels)) if len(seen_labels) == 1
+            else ('Mixed' if len(seen_labels) > 1 else None)
+        ),
         'input_tokens': input_tokens if has_tokens else None,
         'output_tokens': output_tokens if has_tokens else None,
+        'cache_read_input_tokens': cache_read_tokens if has_tokens else None,
     }
 
 

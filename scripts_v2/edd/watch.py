@@ -33,13 +33,34 @@ def _fmt_duration(seconds: float | None) -> str:
     return f'{seconds:.1f}s'
 
 
+def _fmt_usage_cost(record: dict[str, Any], lang: str) -> str:
+    """Format CNY/USD estimate with model and tier label for zh/en display."""
+    tier = record.get('pricing_tier')
+    model_lbl = str(record.get('pricing_label') or '')
+    if lang == 'zh':
+        cost_cny = record.get('total_cost_cny')
+        if isinstance(cost_cny, (int, float)):
+            tier_lbl = '峰时' if tier == 'peak' else ('谷时' if tier == 'off_peak' else '')
+            parts = [p for p in (model_lbl, tier_lbl) if p]
+            sfx = f" ({' '.join(parts)})" if parts else ''
+            return f'¥{cost_cny:.4f}{sfx}'
+        cost_usd = record.get('total_cost_usd')
+        return f'${cost_usd:.4f}' if isinstance(cost_usd, (int, float)) else '—'
+    cost_usd = record.get('total_cost_usd')
+    if not isinstance(cost_usd, (int, float)):
+        return '—'
+    tier_lbl = 'peak' if tier == 'peak' else ('off-peak' if tier == 'off_peak' else '')
+    parts = [p for p in (model_lbl, tier_lbl) if p]
+    sfx = f" ({' '.join(parts)})" if parts else ''
+    return f'${cost_usd:.4f}{sfx}'
+
+
 def _usage_text(report: dict[str, Any], lang: str) -> str:
     def tokens(key: str) -> str:
         value = report.get(key)
         return f'{value:,}' if value is not None else '—'
 
-    cost = report.get('total_cost_usd')
-    amount = f'${cost:.2f}' if cost is not None else '—'
+    amount = _fmt_usage_cost(report, lang)
     elapsed = _fmt_duration(report.get('duration_s'))
     source = f"{report['ts']}  {report.get('backend') or '—'}  {elapsed}"
     inputs, outputs = tokens('input_tokens'), tokens('output_tokens')
@@ -784,13 +805,20 @@ def _build_hover_text(item: dict[str, Any] | None, *, lang: str) -> Text:
         if sc:
             sc_txt = ', '.join(f'{_STATUS_ZH.get(k, k) if zh else k}:{v}' for k, v in sc.items())
             _add_pair('状态分布', 'Statuses', sc_txt, style='white')
-        cost = stats.get('total_cost_usd')
+        cost_usd = stats.get('total_cost_usd')
+        cost_cny = stats.get('total_cost_cny')
         in_tok = stats.get('input_tokens')
         out_tok = stats.get('output_tokens')
-        if cost is not None:
-            _add_pair('费用', 'Cost', f'${cost:.4f}', style='bright_magenta')
-        if in_tok is not None or out_tok is not None:
-            _add_pair('Tokens', 'Tokens', f'in={in_tok or 0} / out={out_tok or 0}', style='bright_blue')
+        cache_tok = stats.get('cache_read_input_tokens')
+        if cost_cny is not None or cost_usd is not None:
+            _add_pair('费用', 'Cost', _fmt_usage_cost(stats, lang), style='bright_magenta')
+        if in_tok is not None or out_tok is not None or cache_tok is not None:
+            _add_pair(
+                'Tokens',
+                'Tokens',
+                f'in={in_tok or 0} / out={out_tok or 0} / cache={cache_tok or 0}',
+                style='bright_blue',
+            )
 
     kind = str(item['kind'])
     data = item.get('data') or {}
@@ -892,8 +920,7 @@ def _build_hover_text(item: dict[str, Any] | None, *, lang: str) -> Text:
             _add_pair('Agent', 'Agent', backend or '-', style='bright_magenta')
             _add_pair('工具调用', 'Tools', data.get('tool_calls_count', 0), style='yellow')
             if usage:
-                cost = usage.get('total_cost_usd')
-                cost_s = f'${cost:.4f}' if isinstance(cost, (int, float)) else '-'
+                cost_s = _fmt_usage_cost(usage, lang)
                 tok_s = (
                     f"in={usage.get('input_tokens') or 0} "
                     f"out={usage.get('output_tokens') or 0} "
@@ -935,14 +962,37 @@ def _build_hover_text(item: dict[str, Any] | None, *, lang: str) -> Text:
             if res_data.get('failed') or res_data.get('bad_stems'):
                 _add_pair('异常项', 'Failed', _fmt_kv_value(res_data.get('failed') or res_data.get('bad_stems')), style='red')
             shown_keys.update({'n_pass', 'n_total', 'config', 'configs', 'latest_key', 'stem', 'failed', 'bad_stems'})
-        elif 'regression' in kl or 'tdd_' in kl or raw_ukey.startswith(('fix:regression:', 'tdd:regression:')):
-            if res_data.get('n_total') is not None:
-                _add_pair('回归通过', 'Regression', f"{res_data.get('n_pass', 0)}/{res_data.get('n_total')}", style='bright_green')
+        elif 'regression' in kl or 'tdd_' in kl or raw_ukey.startswith(('fix:regression:', 'tdd:regression:', 'tdd:fullreg:', 'tdd:targeted:')):
+            is_reg_test = (
+                'regression' in kl
+                or kl == 'tdd_targeted_verify'
+                or raw_ukey.startswith(('fix:regression:', 'tdd:regression:', 'tdd:fullreg:', 'tdd:targeted:'))
+            )
+            n_total = res_data.get('n_total')
+            if n_total is not None:
+                n_pass = res_data.get('n_pass', 0)
+                n_fail = res_data.get('n_fail')
+                n_skip = res_data.get('n_skip')
+                n_cases = res_data.get('n_cases')
+                detail_parts: list[str] = []
+                if isinstance(n_cases, int) and n_cases > 0 and n_cases != n_total:
+                    detail_parts.append(
+                        f'{n_cases} 用例' if zh else f"{n_cases} {'case' if n_cases == 1 else 'cases'}"
+                    )
+                if isinstance(n_fail, int) and n_fail > 0:
+                    detail_parts.append(f'失败 {n_fail}' if zh else f'{n_fail} failed')
+                if isinstance(n_skip, int) and n_skip > 0:
+                    detail_parts.append(f'跳过 {n_skip}' if zh else f'{n_skip} skipped')
+                suffix = f" ({', '.join(detail_parts)})" if detail_parts else ''
+                reg_style = 'bright_red' if isinstance(n_fail, int) and n_fail > 0 else 'bright_green'
+                _add_pair('测试数量', 'Tests run', f'{n_pass}/{n_total}{suffix}', style=reg_style)
+            elif is_reg_test:
+                _add_pair('测试数量', 'Tests run', '未知' if zh else 'Unknown', style='dim')
             if res_data.get('test') or res_data.get('tests'):
                 _add_pair('用例', 'Test', _fmt_kv_value(res_data.get('test') or res_data.get('tests')), style='white')
             if res_data.get('failed_tests') or res_data.get('reason'):
                 _add_pair('详情', 'Detail', _fmt_kv_value(res_data.get('failed_tests') or res_data.get('reason')), style='yellow')
-            shown_keys.update({'n_pass', 'n_total', 'test', 'tests', 'failed_tests', 'reason'})
+            shown_keys.update({'n_pass', 'n_total', 'n_fail', 'n_skip', 'n_cases', 'test', 'tests', 'failed_tests', 'reason'})
         elif kl == 'stage_gate' or raw_ukey.startswith('edd:stage_pass:'):
             _add_pair('门禁阶段', 'Gate stage', res_data.get('stage') or data.get('stage'), style='bright_green')
             if res_data.get('n_total') is not None:
@@ -1007,11 +1057,26 @@ def _populate_workflow_tree(
     corpora = snapshot.get('corpora')
     groups = build_workflow_tree_data(merged_units, active_keys=active_keys, corpora=corpora)
 
+    had_nodes = bool(tree.root.children)
     prev_key = (
         tree.cursor_node.data.get('_node_key')
         if tree.cursor_node is not None and isinstance(tree.cursor_node.data, dict)
         else None
     )
+    prev_last = _last_expanded_node(tree.root.children[-1]) if had_nodes else None
+    prev_last_key = (
+        prev_last.data.get('_node_key')
+        if prev_last is not None and isinstance(prev_last.data, dict)
+        else None
+    )
+    prev_scroll_y = float(tree.scroll_y) if tree.is_mounted else 0.0
+    max_scroll_y = float(tree.max_scroll_y) if tree.is_mounted else 0.0
+    was_near_bottom = (
+        (not tree.is_mounted)
+        or (max_scroll_y <= 0.0)
+        or (prev_scroll_y >= max_scroll_y - 1.5)
+    )
+    follow_latest = (not had_nodes) or (prev_key == prev_last_key and was_near_bottom)
     collapsed: set[str] = set()
     _collect_collapsed_keys(tree.root, collapsed)
 
@@ -1175,11 +1240,25 @@ def _populate_workflow_tree(
         for wf_node in grp['workflows']:
             _add_wf(c_node, wf_node, depth=1, key_prefix=g_key)
 
-    target = _find_node_by_key(tree.root, prev_key) if prev_key else None
-    if target is None and tree.root.children:
-        target = tree.root.children[0]
-    if target is not None:
-        tree.move_cursor(target, animate=False)
+    # Rebuild cached line indices synchronously so ``target._line`` is resolved
+    # before ``move_cursor`` assigns ``cursor_line``.
+    tree._build()
+    if follow_latest and tree.root.children:
+        target = _last_expanded_node(tree.root.children[-1])
+        if target is not None:
+            tree.move_cursor(target, animate=False)
+        if tree.is_mounted:
+            tree.call_after_refresh(tree.scroll_end, animate=False)
+    else:
+        target = _find_node_by_key(tree.root, prev_key) if prev_key else None
+        restored = target is not None
+        if target is None and tree.root.children:
+            target = _last_expanded_node(tree.root.children[-1])
+        if target is not None:
+            tree.move_cursor(target, animate=False)
+        if restored and tree.is_mounted:
+            tree.scroll_to(y=prev_scroll_y, animate=False)
+            tree.call_after_refresh(tree.scroll_to, y=prev_scroll_y, animate=False)
 
 
 class AlforceWatchApp(App[None]):
@@ -1283,7 +1362,10 @@ class AlforceWatchApp(App[None]):
         self.snapshot: dict[str, Any] = {}
         self._tool_items: dict[str, dict[str, Any]] = {}
         self._tool_order: list[str] = []
+        self._tools_signature: list[tuple[str, str, str, str, str]] = []
         self._tools_lang: str | None = None
+        self._units_first_open: bool = True
+        self._tools_first_open: bool = True
 
     def compose(self) -> ComposeResult:
         yield Static(id='header-bar')
@@ -1373,9 +1455,43 @@ class AlforceWatchApp(App[None]):
 
     def _populate_tools_table(self) -> None:
         table = self.query_one('#tools-table', DataTable)
-        prev_key: str | None = None
-        if self._tool_order and 0 <= table.cursor_row < len(self._tool_order):
-            prev_key = self._tool_order[table.cursor_row]
+        tool_calls = self.snapshot.get('recent_tool_calls') or []
+        sig = [
+            (
+                f"tc:{tc.get('id', idx)}",
+                str(tc.get('ts') or '-'),
+                str(tc.get('unit_key') or '-'),
+                str(tc.get('tool_name') or '-'),
+                str(tc.get('summary') or ''),
+            )
+            for idx, tc in enumerate(tool_calls)
+        ]
+        if (
+            self._tools_lang == self.lang
+            and sig == self._tools_signature
+            and bool(tool_calls) == bool(self._tool_order)
+        ):
+            for idx, tc in enumerate(tool_calls):
+                row_key = sig[idx][0]
+                self._tool_items[row_key] = tc
+            return
+
+        had_rows = bool(self._tool_order)
+        prev_row = table.cursor_row
+        prev_key: str | None = (
+            self._tool_order[prev_row]
+            if (had_rows and 0 <= prev_row < len(self._tool_order))
+            else None
+        )
+        prev_last_key: str | None = self._tool_order[-1] if had_rows else None
+        prev_scroll_y = float(table.scroll_y) if table.is_mounted else 0.0
+        max_scroll_y = float(table.max_scroll_y) if table.is_mounted else 0.0
+        was_near_bottom = (
+            (not table.is_mounted)
+            or (max_scroll_y <= 0.0)
+            or (prev_scroll_y >= max_scroll_y - 1.5)
+        )
+        follow_latest = (not had_rows) or (prev_key == prev_last_key and was_near_bottom)
 
         if self._tools_lang != self.lang:
             table.clear(columns=True)
@@ -1387,24 +1503,35 @@ class AlforceWatchApp(App[None]):
 
         self._tool_items = {}
         self._tool_order = []
-        tool_calls = self.snapshot.get('recent_tool_calls') or []
+        self._tools_signature = sig
         if tool_calls:
-            for idx, tc in enumerate(tool_calls):
-                row_key = f"tc:{tc.get('id', idx)}"
-                ukey = str(tc.get('unit_key') or '-')
-                tname = str(tc.get('tool_name') or '-')
+            for row_key, ts_s, ukey, tname, summary_s in sig:
+                tc = tool_calls[len(self._tool_order)]
                 table.add_row(
-                    Text(str(tc.get('ts') or '-'), style='dim'),
+                    Text(ts_s, style='dim'),
                     Text(_format_unit_key_display(ukey), style=_unit_category_style(ukey, '')),
                     Text(tname, style=_tool_name_style(tname)),
-                    str(tc.get('summary') or ''),
+                    summary_s,
                     key=row_key,
                 )
                 self._tool_items[row_key] = tc
                 self._tool_order.append(row_key)
-            target_row = self._tool_order.index(prev_key) if prev_key in self._tool_items else 0
-            table.move_cursor(row=target_row, animate=False)
+            if follow_latest:
+                target_row = len(self._tool_order) - 1
+                table.move_cursor(row=target_row, animate=False, scroll=True)
+            elif prev_key in self._tool_items:
+                target_row = self._tool_order.index(prev_key)
+                adjusted_scroll_y = max(0.0, prev_scroll_y + (target_row - prev_row))
+                table.move_cursor(row=target_row, animate=False, scroll=False)
+                if table.is_mounted:
+                    table.call_after_refresh(table.scroll_to, y=adjusted_scroll_y, animate=False)
+            else:
+                adjusted_scroll_y = max(0.0, prev_scroll_y - 1.0)
+                table.move_cursor(row=0, animate=False, scroll=False)
+                if table.is_mounted:
+                    table.call_after_refresh(table.scroll_to, y=adjusted_scroll_y, animate=False)
         else:
+            self._tools_signature = []
             empty_msg = '(暂无工具调用)' if self.lang == 'zh' else '(no tool calls yet)'
             table.add_row('-', '-', empty_msg, '')
 
@@ -1454,9 +1581,28 @@ class AlforceWatchApp(App[None]):
         tc = self._tool_items.get(rkey)
         self._update_hover({'kind': 'tool_call', 'data': tc} if tc else None)
 
+    def _on_tab_entered(self, tab_id: str) -> None:
+        if tab_id == 'tab-units' and self._units_first_open:
+            utree = self.query_one('#units-tree', Tree)
+            if utree.root.children:
+                self._units_first_open = False
+                last = _last_expanded_node(utree.root.children[-1])
+                utree._build()
+                if last is not None:
+                    utree.move_cursor(last, animate=False)
+                if utree.is_mounted:
+                    utree.call_after_refresh(utree.scroll_end, animate=False)
+        elif tab_id == 'tab-tools' and self._tools_first_open and self._tool_order:
+            self._tools_first_open = False
+            tbl = self.query_one('#tools-table', DataTable)
+            tbl.move_cursor(row=len(self._tool_order) - 1, animate=False, scroll=True)
+            if tbl.is_mounted:
+                tbl.call_after_refresh(tbl.scroll_end, animate=False)
+
     def on_tabbed_content_tab_activated(self, event: TabbedContent.TabActivated) -> None:
         if event.tabbed_content.id != 'tabs':
             return
+        self._on_tab_entered(str(event.tabbed_content.active or ''))
         self._render_tab_labels_and_footer()
         self._active_widget().focus()
         self._sync_hover_from_active()
@@ -1472,6 +1618,7 @@ class AlforceWatchApp(App[None]):
     def action_show_tab(self, tab_id: str) -> None:
         tabs = self.query_one('#tabs', TabbedContent)
         tabs.active = tab_id
+        self._on_tab_entered(tab_id)
         self._render_tab_labels_and_footer()
         self._active_widget().focus()
         self._sync_hover_from_active()

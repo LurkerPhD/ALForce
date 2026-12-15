@@ -6,14 +6,90 @@ FAIL/DIFF/TIMEOUT → non-zero exit), never through ad-hoc scripts.
 """
 
 
+import re
 import subprocess
 import sys
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from . import count, runner, store
 from .config import PROJECT_ROOT
 from alcorpora.verify import log
 from alcorpora.verify.log import Action
+
+_STATS_SINK: ContextVar[dict[str, int] | None] = ContextVar(
+    'alforce_verify_stats', default=None,
+)
+_PYTEST_STAT_RE = re.compile(
+    r'\b(\d+)\s+(passed|failed|errors?|skipped|xfailed|xpassed)\b',
+)
+_ANSI_RE = re.compile(r'\x1b\[[0-9;]*m')
+
+
+@contextmanager
+def capture_stats():
+    """Capture structured verification counts from verify helpers in this context."""
+    bucket: dict[str, int] = {}
+    token = _STATS_SINK.set(bucket)
+    try:
+        yield bucket
+    finally:
+        _STATS_SINK.reset(token)
+
+
+def _record_stats(stats: dict[str, int]) -> None:
+    sink = _STATS_SINK.get()
+    if sink is not None:
+        sink.clear()
+        sink.update(stats)
+
+
+def summarize_results(results) -> dict[str, int]:
+    """Compute structured pass/fail/skip/case totals from runner RunResults."""
+    n_total = len(results)
+    n_pass = sum(1 for r in results if getattr(r, 'status', None) == runner.PASS)
+    n_skip = sum(1 for r in results if getattr(r, 'status', None) == runner.SKIP)
+    n_fail = n_total - n_pass - n_skip
+    n_cases = len({getattr(r, 'test', '') for r in results if getattr(r, 'test', '')})
+    return {
+        'n_total': n_total,
+        'n_pass': n_pass,
+        'n_fail': n_fail,
+        'n_skip': n_skip,
+        'n_cases': n_cases,
+    }
+
+
+def _parse_pytest_counts(output: str, ok: bool) -> dict[str, int]:
+    """Extract test counts from pytest's summary line, with 1-case fallback."""
+    clean = _ANSI_RE.sub('', output or '')
+    for line in reversed(clean.splitlines()):
+        matches = _PYTEST_STAT_RE.findall(line)
+        if not matches:
+            continue
+        counts: dict[str, int] = {}
+        for num_s, kind in matches:
+            counts[kind] = counts.get(kind, 0) + int(num_s)
+        n_pass = counts.get('passed', 0) + counts.get('xpassed', 0)
+        n_fail = counts.get('failed', 0) + counts.get('error', 0) + counts.get('errors', 0)
+        n_skip = counts.get('skipped', 0) + counts.get('xfailed', 0)
+        n_total = n_pass + n_fail + n_skip
+        if n_total > 0:
+            return {
+                'n_total': n_total,
+                'n_pass': n_pass,
+                'n_fail': n_fail,
+                'n_skip': n_skip,
+                'n_cases': n_total,
+            }
+    return {
+        'n_total': 1,
+        'n_pass': 1 if ok else 0,
+        'n_fail': 0 if ok else 1,
+        'n_skip': 0,
+        'n_cases': 1,
+    }
 
 
 def _run_all(*args, **kwargs):
@@ -108,6 +184,7 @@ def verify_unit_test_fails(test_file: Path) -> bool:
                         capture_output=True, text=True, cwd=PROJECT_ROOT,
                         timeout=180)
     vout = (vr.stdout or '') + (vr.stderr or '')
+    _record_stats(_parse_pytest_counts(vout, vr.returncode == 0))
     for line in vout.splitlines()[-12:]:
         log.raw(f"      | {line}")
     if vr.returncode != 0:
@@ -127,6 +204,7 @@ def verify_unit_test_passes(test_file: Path) -> bool:
                         capture_output=True, text=True, cwd=PROJECT_ROOT,
                         timeout=180)
     vout = (vr.stdout or '') + (vr.stderr or '')
+    _record_stats(_parse_pytest_counts(vout, vr.returncode == 0))
     for line in vout.splitlines()[-12:]:
         log.raw(f"      | {line}")
     if vr.returncode == 0:
@@ -194,6 +272,7 @@ def verify_regression(entry, jobs: int | None = None) -> bool:
                 and not (not r.int8 and test in bl_i4)
                 and not (r.int8 and test in bl_i8)]
     ok = all(r.status == runner.PASS for r in relevant)
+    _record_stats(summarize_results(results))
     log.raw(f"    {count.test_summary(results)}")
     if ok:
         log.action(f"{test} PASSES on all relevant configs", action=Action.OK)
@@ -215,6 +294,7 @@ def run_full_regression(jobs: int | None = None, todo_path: Path | None = None) 
     """
     log.action("full suite (all tests × 4 configs) ...", action=Action.INFO)
     results = _run_all(None, jobs=jobs)
+    _record_stats(summarize_results(results))
     sync_todo_v2_from_results(results, todo_path=todo_path)
     log.raw(f"    {count.test_summary(results)}")
 

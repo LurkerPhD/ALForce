@@ -208,6 +208,11 @@ class TddVerifyResult:
     outcome: str = 'retry'  # 'next' | 'retry'
     reason: str = ''
     skipped: bool = False
+    n_total: int | None = None
+    n_pass: int | None = None
+    n_fail: int | None = None
+    n_skip: int | None = None
+    n_cases: int | None = None
 
 
 # ── Activity 7: u_tdd_commit_src ─────────────────────────────────────────

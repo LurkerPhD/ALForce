@@ -1236,3 +1236,102 @@ def test_full_regression_rejects_pending(tmp_path, monkeypatch):
         src_worktree_hash='src', tests_worktree_hash='tests',
     ))
     assert not result.passed and 'untested' in result.reason
+
+
+def test_tdd_verify_activities_record_test_counts(tmp_path, monkeypatch):
+    from orch import tdd_activities
+
+    # 1) Full regression records n_total/n_pass/n_fail/n_skip/n_cases via verify._run_all
+    repo1 = _init_tdd_repo(tmp_path / 'cnt_full')
+    db1 = tmp_path / 'cnt_full.db'
+    with Store(db1) as s:
+        s.todo.replace_all([todo_v2.Entry(id='gap_a', status='open', kind='unit')], updated='t0')
+
+    def _fake_run_all_full(tests=None, **kwargs):
+        with Store(db1) as s:
+            s.todo.replace_all([todo_v2.Entry(id='gap_a', status='done', kind='unit')], updated='t1')
+        return [
+            runner_mod.RunResult('gap_a', 'pytest', False, runner_mod.PASS),
+            runner_mod.RunResult('case_b', 'gfortran', False, runner_mod.PASS),
+            runner_mod.RunResult('case_b', 'ifort', False, runner_mod.SKIP),
+        ]
+
+    monkeypatch.setattr(verify, '_run_all', _fake_run_all_full)
+    monkeypatch.setattr(verify, 'sync_todo_v2_from_results', lambda results, todo_path=None: None)
+    res_full = tdd_activities.u_tdd_full_regression(TddFullRegInput(
+        entry_id='gap_a', entry_kind='unit',
+        repo_root=str(repo1), db_path=str(db1),
+        src_worktree_hash='s1', tests_worktree_hash='t1',
+    ))
+    assert res_full.passed is True
+    assert res_full.n_total == 3
+    assert res_full.n_pass == 2
+    assert res_full.n_fail == 0
+    assert res_full.n_skip == 1
+    assert res_full.n_cases == 2
+    with Store(db1) as s:
+        stored = json.loads(s.units.get('tdd:fullreg:gap_a:s1:t1')['result_json'])
+    assert stored['n_total'] == 3 and stored['n_pass'] == 2 and stored['n_cases'] == 2
+
+    # 2) Targeted unit pytest parses summary line into counts
+    repo2 = _init_tdd_repo(tmp_path / 'cnt_unit')
+    db2 = tmp_path / 'cnt_unit.db'
+    with Store(db2) as s:
+        s.todo.replace_all([todo_v2.Entry(id='gap_u', status='open', kind='unit')], updated='t0')
+    monkeypatch.setattr(
+        verify.subprocess,
+        'run',
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout='5 passed, 1 skipped in 0.12s\n', stderr=''),
+    )
+    res_unit = tdd_activities.u_tdd_targeted_verify(TddTargetedVerifyInput(
+        entry_id='gap_u', entry_kind='unit', test_name='gap_u',
+        repo_root=str(repo2), db_path=str(db2),
+        src_worktree_hash='s2', tests_worktree_hash='t2',
+    ))
+    assert res_unit.passed is True
+    assert res_unit.n_total == 6
+    assert res_unit.n_pass == 5
+    assert res_unit.n_skip == 1
+    assert res_unit.n_fail == 0
+    assert res_unit.n_cases == 6
+
+    # 3) Targeted e2e verify_regression summarizes runner RunResults
+    repo3 = _init_tdd_repo(tmp_path / 'cnt_e2e')
+    db3 = tmp_path / 'cnt_e2e.db'
+    with Store(db3) as s:
+        s.todo.replace_all([todo_v2.Entry(id='gap_e', status='open', kind='e2e_single')], updated='t0')
+    monkeypatch.setattr(
+        verify,
+        '_run_all',
+        lambda tests, **kw: [
+            runner_mod.RunResult('gap_e', 'gfortran', False, runner_mod.PASS),
+            runner_mod.RunResult('gap_e', 'gfortran', True, runner_mod.PASS),
+            runner_mod.RunResult('gap_e', 'ifort', False, runner_mod.PASS),
+            runner_mod.RunResult('gap_e', 'ifort', True, runner_mod.PASS),
+        ],
+    )
+    res_e2e = tdd_activities.u_tdd_targeted_verify(TddTargetedVerifyInput(
+        entry_id='gap_e', entry_kind='default', test_name='gap_e',
+        repo_root=str(repo3), db_path=str(db3),
+        src_worktree_hash='s3', tests_worktree_hash='t3',
+    ))
+    assert res_e2e.passed is True
+    assert res_e2e.n_total == 4
+    assert res_e2e.n_pass == 4
+    assert res_e2e.n_cases == 1
+
+    # 4) Backwards compatibility: monkeypatch returning None leaves count fields None
+    repo4 = _init_tdd_repo(tmp_path / 'cnt_legacy')
+    db4 = tmp_path / 'cnt_legacy.db'
+    with Store(db4) as s:
+        s.todo.replace_all([todo_v2.Entry(id='gap_l', status='open', kind='unit')], updated='t0')
+    monkeypatch.setattr(verify, 'run_full_regression', lambda **kw: (
+        Store(db4).__enter__().todo.replace_all([todo_v2.Entry(id='gap_l', status='done', kind='unit')], updated='t1')
+    ))
+    res_leg = tdd_activities.u_tdd_full_regression(TddFullRegInput(
+        entry_id='gap_l', entry_kind='unit',
+        repo_root=str(repo4), db_path=str(db4),
+        src_worktree_hash='s4', tests_worktree_hash='t4',
+    ))
+    assert res_leg.passed is True
+    assert res_leg.n_total is None and res_leg.n_pass is None

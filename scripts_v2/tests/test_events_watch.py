@@ -656,14 +656,15 @@ class TestWatchTreeScrollingAndBilingual:
                 await pilot.pause()
                 assert app._active_tab_id() == 'tab-page'
                 ov = app.query_one('#overview-tree', Tree)
-                first_node = ov.cursor_node
-                await pilot.press('j')
-                await pilot.pause()
-                assert ov.cursor_node is not first_node
-
+                last_node = ov.cursor_node
+                assert last_node is watch._last_expanded_node(ov.root.children[-1])
                 await pilot.press('k')
                 await pilot.pause()
-                assert ov.cursor_node is first_node
+                assert ov.cursor_node is not last_node
+
+                await pilot.press('j')
+                await pilot.pause()
+                assert ov.cursor_node is last_node
 
                 # Tab cycles tab-page -> tab-units -> tab-tools -> tab-page
                 await pilot.press('tab')
@@ -674,13 +675,13 @@ class TestWatchTreeScrollingAndBilingual:
                 await pilot.pause()
                 assert app._active_tab_id() == 'tab-tools'
                 tbl = app.query_one('#tools-table', DataTable)
+                assert tbl.cursor_row == tbl.row_count - 1 == 1
+                await pilot.press('k')
+                await pilot.pause()
                 assert tbl.cursor_row == 0
                 await pilot.press('j')
                 await pilot.pause()
                 assert tbl.cursor_row == 1
-                await pilot.press('k')
-                await pilot.pause()
-                assert tbl.cursor_row == 0
 
                 # Toggle hover sidebar with 'i'
                 hp = app.query_one('#hover-pane')
@@ -1571,11 +1572,107 @@ def test_usage_latest_report_is_scoped_by_run_and_corpus(tmp_path):
     assert usage['input_tokens'] == 1234 and usage['duration_s'] == 62
     assert usage['cache_creation_input_tokens'] is None
     assert usage['cache_read_input_tokens'] == 0
+    assert usage['pricing_model'] == 'deepseek-flash'
+    assert usage['pricing_tier'] == 'off_peak'
+    assert usage['reported_cost_usd'] == 1.237
+    assert usage['total_cost_cny'] == pytest.approx(0.001294, abs=1e-6)
+    assert usage['total_cost_usd'] == pytest.approx(0.000194, abs=1e-6)
     assert '1,234' in watch.render_status_text(snap)
-    for lang, label in [('zh', '最近上报'), ('en', 'Latest usage')]:
+    for lang, expected in [
+        ('zh', ('最近上报', '¥0.0013', 'DeepSeek-Flash 谷时')),
+        ('en', ('Latest usage', '$0.0002', 'DeepSeek-Flash off-peak')),
+    ]:
         text = watch._build_progress_text(snap, lang).plain
-        for field in (label, '1,234', 'reused', 'claude', '$1.24', '—'):
+        for field in (*expected, '1,234', 'reused', 'claude', '—'):
             assert field in text
+
+
+def test_deepseek_flash_cost_calculation_cache_hit_and_peak_offpeak(tmp_path):
+    from edd import pricing, projection
+
+    path = tmp_path / 'state.db'
+    with _make_store(tmp_path) as db:
+        db.units.start('u_offpeak', workflow_id='wf', run_id='r1', kind='tdd_agent_fix')
+        db.events.emit(
+            'agent.usage',
+            {
+                'backend': 'claude',
+                'usage': {
+                    'input_tokens': 343690,
+                    'cache_read_input_tokens': 19168128,
+                    'output_tokens': 197427,
+                    'total_cost_usd': 9.1569256,
+                },
+            },
+            workflow_id='wf', run_id='r1', unit_key='u_offpeak', ts='2026-12-16 02:00:54',
+        )
+        snap_off = projection.collect_snapshot(path)['latest_agent_usage']
+        assert snap_off['pricing_model'] == 'deepseek-flash'
+        assert snap_off['pricing_label'] == 'DeepSeek-Flash'
+        assert snap_off['pricing_tier'] == 'off_peak'
+        assert snap_off['reported_cost_usd'] == pytest.approx(9.1569256, rel=1e-6)
+        # (343690*1.00 + 19168128*0.02 + 197427*4.00) / 1e6 = 1.51676056 CNY
+        assert snap_off['total_cost_cny'] == pytest.approx(1.516761, abs=1e-6)
+        assert snap_off['total_cost_usd'] == pytest.approx(0.227514, abs=1e-6)
+
+        # Wednesday peak window (10:30 UTC+8) -> 2x rates
+        db.events.emit(
+            'agent.usage',
+            {
+                'backend': 'deepseek',
+                'usage': {
+                    'prompt_cache_miss_tokens': 343690,
+                    'prompt_cache_hit_tokens': 19168128,
+                    'completion_tokens': 197427,
+                },
+            },
+            workflow_id='wf', run_id='r1', unit_key='u_offpeak', ts='2026-12-16 10:30:00',
+        )
+        snap_peak = projection.collect_snapshot(path)['latest_agent_usage']
+        assert snap_peak['pricing_tier'] == 'peak'
+        assert snap_peak['total_cost_cny'] == pytest.approx(3.033521, abs=1e-6)
+        assert snap_peak['total_cost_usd'] == pytest.approx(0.455028, abs=1e-6)
+
+        # Saturday daytime (10:30 UTC+8) -> off-peak
+        sat_est = pricing.calculate_token_cost(
+            input_tokens=100, output_tokens=10, ts='2026-12-19 10:30:00',
+        )
+        assert sat_est.tier == 'off_peak'
+        assert sat_est.model_id == 'deepseek-flash'
+
+        # Extensibility: load a custom JSON price table with flat rate + cache_write pricing
+        custom_table = tmp_path / 'custom_pricing.json'
+        custom_table.write_text(
+            json.dumps({
+                'default_model': 'custom-demo',
+                'models': {
+                    'custom-demo': {
+                        'display_name': 'Custom-Demo',
+                        'cny_per_1m': {
+                            'standard': {'cache_hit': 1.0, 'cache_miss': 10.0, 'cache_write': 12.0, 'output': 20.0},
+                        },
+                        'usd_per_1m': {
+                            'standard': {'cache_hit': 0.14, 'cache_miss': 1.4, 'cache_write': 1.68, 'output': 2.8},
+                        },
+                    },
+                },
+            }),
+            encoding='utf-8',
+        )
+        custom_est = pricing.calculate_token_cost(
+            input_tokens=100_000,
+            cache_read_input_tokens=500_000,
+            cache_creation_input_tokens=50_000,
+            output_tokens=50_000,
+            ts='2026-12-16 10:30:00',
+            model='custom-demo',
+            table_path=custom_table,
+        )
+        assert custom_est.display_name == 'Custom-Demo'
+        assert custom_est.tier is None
+        # (100k*10 + 500k*1 + 50k*12 + 50k*20) / 1e6 = 3.1 CNY
+        assert custom_est.cost_cny == pytest.approx(3.1, abs=1e-6)
+        assert custom_est.cost_usd == pytest.approx(0.434, abs=1e-6)
 
 
 def test_watch_jk_selection_and_event_specific_hover_details(tmp_path: Path):
@@ -1678,6 +1775,8 @@ def test_watch_jk_selection_and_event_specific_hover_details(tmp_path: Path):
             hover_pane = app.query_one('#hover-pane')
             assert hover_pane.region.x >= main_pane.region.right
 
+            await pilot.press('g')
+            await pilot.pause()
             for _ in range(12):
                 seen_zh.append(_static_text(app, '#hover-content'))
                 await pilot.press('j')
@@ -1705,7 +1804,7 @@ def test_watch_jk_selection_and_event_specific_hover_details(tmp_path: Path):
     assert '4m 00s' in joined
     assert 'b.f90' in joined
     assert '35.0s' in joined
-    assert '$0.4500' in joined and '工具调用: 2' in joined
+    assert '¥0.0025' in joined and 'DeepSeek-Flash' in joined and '工具调用: 2' in joined
     assert '2m 05s' in joined
     assert 'tests/gap_demo_case.f90' in joined and 'deadbeef1234' in joined
     assert '95/95' in joined and '45.0s' in joined
@@ -1737,20 +1836,21 @@ def test_watch_tools_tab_jk_selection_and_hover_full_detail(tmp_path: Path):
             await pilot.press('2')
             await pilot.pause()
             tbl = app.query_one('#tools-table', DataTable)
+            assert tbl.cursor_row == 2
             assert app.query_one('#hover-pane').region.x >= app.query_one('#main-pane').region.right
             h0 = _static_text(app, '#hover-content')
             assert '详细信息 (Hover)' in h0
-            assert 'src/alforce/lowering.py' in h0
+            assert 'src/lowering/expr.py' in h0
 
-            await pilot.press('j')
+            await pilot.press('k')
             await pilot.pause()
             assert tbl.cursor_row == 1
             assert 'scripts_v2/test.py run gap_demo_1' in _static_text(app, '#hover-content')
 
-            await pilot.press('j')
+            await pilot.press('k')
             await pilot.pause()
-            assert tbl.cursor_row == 2
-            assert 'src/lowering/expr.py' in _static_text(app, '#hover-content')
+            assert tbl.cursor_row == 0
+            assert 'src/alforce/lowering.py' in _static_text(app, '#hover-content')
             await pilot.press('q')
 
     asyncio.run(_run())
@@ -1773,13 +1873,301 @@ def test_watch_overview_tab_jk_highlights_and_toggles_detail(tmp_path: Path):
 
             ov = app.query_one('#overview-tree', Tree)
             n0 = ov.cursor_node
-            await pilot.press('j')
+            await pilot.press('k')
             await pilot.pause()
             assert ov.cursor_node is not n0
 
             await pilot.press('i')
             await pilot.pause()
             assert hover_pane.has_class('hidden')
+            await pilot.press('q')
+
+    asyncio.run(_run())
+
+
+def test_textual_watch_refresh_preserves_selected_tree_node_and_tool_row(tmp_path: Path):
+    db_path = tmp_path / 'state.db'
+    with _make_store(tmp_path) as s:
+        wf_id = 'EDD主流程-demo-1216_021500'
+        for idx in range(5):
+            uk = f'edd:stem_build:demo:f_{idx}.f90:1'
+            s.units.start(
+                uk,
+                workflow_id=wf_id,
+                run_id='r1',
+                corpus='demo',
+                stage='build',
+                kind='u_stem_build',
+                started=f'2026-12-16 02:15:{idx:02d}',
+            )
+            s.units.finish(uk, status='completed', finished=f'2026-12-16 02:15:{idx:02d}')
+            s.events.emit(
+                'agent.tool_call',
+                {'backend': 'claude', 'tool_name': 'Bash', 'tool_call_id': f'tc_{idx}', 'tool_input': {'command': f'echo step_{idx}'}},
+                workflow_id=wf_id,
+                run_id='r1',
+                unit_key=uk,
+                ts=f'2026-12-16 02:15:{idx:02d}',
+            )
+
+    async def _run() -> None:
+        app = watch.AlforceWatchApp(db_path, interval=60.0)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            for tab_key, tree_sel in (('0', '#overview-tree'), ('1', '#units-tree')):
+                await pilot.press(tab_key)
+                await pilot.pause()
+                tree = app.query_one(tree_sel, Tree)
+                last_line = tree.cursor_line
+                assert last_line >= 5
+                for _ in range(4):
+                    await pilot.press('k')
+                await pilot.pause()
+                expected_line = tree.cursor_line
+                expected_key = tree.cursor_node.data['_node_key']
+                expected_hover = _static_text(app, '#hover-content')
+                assert 0 < expected_line < last_line
+
+                app.refresh_snapshot()
+                await pilot.pause()
+                app.refresh_snapshot()
+                await pilot.pause()
+
+                assert tree.cursor_line == expected_line
+                assert tree.cursor_node is not None
+                assert tree.cursor_node.data['_node_key'] == expected_key
+                assert _static_text(app, '#hover-content') == expected_hover
+
+            await pilot.press('2')
+            await pilot.pause()
+            tbl = app.query_one('#tools-table', DataTable)
+            assert tbl.cursor_row == 4
+            for _ in range(2):
+                await pilot.press('k')
+            await pilot.pause()
+            assert tbl.cursor_row == 2
+            expected_tool_hover = _static_text(app, '#hover-content')
+            app.refresh_snapshot()
+            await pilot.pause()
+            assert tbl.cursor_row == 2
+            assert _static_text(app, '#hover-content') == expected_tool_hover
+            await pilot.press('q')
+
+    asyncio.run(_run())
+
+
+def test_watch_hover_regression_counts_and_unknown_fallback():
+    import re
+
+    full_with_counts = {
+        'unit_key': 'tdd:fullreg:test_gap_x:aaa:bbb',
+        'kind': 'tdd_full_regression',
+        'status': 'completed',
+        'outcome': 'completed',
+        'attempt': 1,
+        'started': '2026-12-16 02:46:49',
+        'finished': '2026-12-16 02:51:12',
+        'duration_s': 263.0,
+        'result': {
+            'passed': True,
+            'outcome': 'next',
+            'reason': '',
+            'skipped': False,
+            'n_pass': 3580,
+            'n_total': 3592,
+            'n_fail': 0,
+            'n_skip': 12,
+            'n_cases': 980,
+        },
+    }
+    zh_full = watch._build_hover_text({'kind': 'unit', 'data': full_with_counts}, lang='zh').plain
+    en_full = watch._build_hover_text({'kind': 'unit', 'data': full_with_counts}, lang='en').plain
+    assert '测试数量: 3580/3592 (980 用例, 跳过 12)' in zh_full
+    assert 'Tests run: 3580/3592 (980 cases, 12 skipped)' in en_full
+    assert not re.search(r'[\u4e00-\u9fff]', en_full), en_full
+
+    for ukey, ukind in (
+        ('tdd:fullreg:test_gap_legacy:aaa:bbb', 'tdd_full_regression'),
+        ('tdd:targeted:test_gap_legacy:aaa:bbb', 'tdd_targeted_verify'),
+    ):
+        legacy_row = {
+            'unit_key': ukey,
+            'kind': ukind,
+            'status': 'completed',
+            'outcome': 'completed',
+            'attempt': 1,
+            'started': '2026-12-16 02:18:00',
+            'finished': '2026-12-16 02:20:00',
+            'duration_s': 120.0,
+            'result': {'passed': True, 'outcome': 'next', 'reason': '', 'skipped': False},
+        }
+        zh_leg = watch._build_hover_text({'kind': 'unit', 'data': legacy_row}, lang='zh').plain
+        en_leg = watch._build_hover_text({'kind': 'unit', 'data': legacy_row}, lang='en').plain
+        assert '测试数量: 未知' in zh_leg
+        assert 'Tests run: Unknown' in en_leg
+        assert not re.search(r'[\u4e00-\u9fff]', en_leg), en_leg
+
+    guard_row = {
+        'unit_key': 'tdd:gitguard:test_gap_legacy:1',
+        'kind': 'tdd_git_guard',
+        'status': 'completed',
+        'outcome': 'completed',
+        'attempt': 1,
+        'result': {'passed': True, 'outcome': 'next', 'reason': '', 'skipped': False},
+    }
+    assert '未知' not in watch._build_hover_text({'kind': 'unit', 'data': guard_row}, lang='zh').plain
+    assert 'Unknown' not in watch._build_hover_text({'kind': 'unit', 'data': guard_row}, lang='en').plain
+
+
+def test_watch_tools_defaults_to_latest_preserves_scroll_and_auto_follows(tmp_path: Path):
+    db_path = tmp_path / 'state.db'
+    with _make_store(tmp_path) as s:
+        wf_id = 'EDD主流程-demo-1216_032000'
+        s.units.start(
+            'tdd:fix:demo_gap:1',
+            workflow_id=wf_id,
+            run_id='r1',
+            corpus='demo',
+            stage='build',
+            kind='tdd_agent_fix',
+            started='2026-12-16 03:20:00',
+        )
+        for idx in range(60):
+            s.events.emit(
+                'agent.tool_call',
+                {'backend': 'claude', 'tool_name': 'Bash', 'tool_call_id': f'tc_{idx:03d}', 'tool_input': {'command': f'cmd_{idx:03d}'}},
+                workflow_id=wf_id,
+                run_id='r1',
+                unit_key='tdd:fix:demo_gap:1',
+                ts=f'2026-12-16 03:20:{idx:02d}',
+            )
+
+    def _append_call(idx: int) -> None:
+        with store.Store(db_path) as s:
+            s.events.emit(
+                'agent.tool_call',
+                {'backend': 'claude', 'tool_name': 'Read', 'tool_call_id': f'tc_{idx:03d}', 'tool_input': {'file_path': f'f_{idx:03d}.f90'}},
+                workflow_id=wf_id,
+                run_id='r1',
+                unit_key='tdd:fix:demo_gap:1',
+                ts=f'2026-12-16 03:21:{idx - 60:02d}',
+            )
+
+    async def _run() -> None:
+        app = watch.AlforceWatchApp(db_path, interval=60.0, tool_limit=60)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await pilot.pause()
+            # 1) Entering tab 2 defaults to the newest row at the bottom
+            await pilot.press('2')
+            await pilot.pause()
+            tbl = app.query_one('#tools-table', DataTable)
+            assert tbl.cursor_row == 59
+            assert 'cmd_059' in _static_text(app, '#hover-content')
+            assert tbl.scroll_y > 0
+
+            # 2) At latest row at bottom -> new incoming tool call auto-follows (sliding window=60)
+            _append_call(60)
+            app.refresh_snapshot()
+            await pilot.pause()
+            assert tbl.cursor_row == 59
+            assert 'f_060.f90' in _static_text(app, '#hover-content')
+
+            # 3) Move away from bottom (cursor up + manual scroll) -> stays pinned, never snaps to 0
+            for _ in range(10):
+                await pilot.press('k')
+            await pilot.pause()
+            pinned_row = tbl.cursor_row
+            pinned_hover = _static_text(app, '#hover-content')
+            # Simulate mouse wheel scrolling away while cursor stays on pinned_row
+            tbl.scroll_to(y=5.0, animate=False)
+            await pilot.pause()
+            app.refresh_snapshot()
+            await pilot.pause()
+            assert tbl.cursor_row == pinned_row
+            assert tbl.scroll_y == pytest.approx(5.0, abs=1.0)
+
+            # Even when a new item arrives and shifts window, pinned key + viewport remain stable
+            _append_call(61)
+            app.refresh_snapshot()
+            await pilot.pause()
+            assert tbl.cursor_row == pinned_row - 1
+            assert _static_text(app, '#hover-content') == pinned_hover
+            assert tbl.scroll_y == pytest.approx(4.0, abs=1.0)
+            await pilot.press('q')
+
+    asyncio.run(_run())
+
+
+def test_watch_workflow_trees_default_to_latest_and_auto_follow(tmp_path: Path):
+    db_path = tmp_path / 'state.db'
+    wf_id = 'EDD主流程-demo-1216_033000'
+    with _make_store(tmp_path) as s:
+        for idx in range(30):
+            uk = f'edd:stem_build:demo:f_{idx:02d}.f90:1'
+            s.units.start(
+                uk,
+                workflow_id=wf_id,
+                run_id='r1',
+                corpus='demo',
+                stage='build',
+                kind='u_stem_build',
+                started=f'2026-12-16 03:30:{idx:02d}',
+            )
+            s.units.finish(uk, status='completed', finished=f'2026-12-16 03:30:{idx:02d}')
+
+    def _add_unit(idx: int) -> None:
+        with store.Store(db_path) as s:
+            uk = f'edd:stem_build:demo:f_{idx:02d}.f90:1'
+            s.units.start(
+                uk,
+                workflow_id=wf_id,
+                run_id='r1',
+                corpus='demo',
+                stage='build',
+                kind='u_stem_build',
+                started=f'2026-12-16 03:31:{idx - 30:02d}',
+            )
+            s.units.finish(uk, status='completed', finished=f'2026-12-16 03:31:{idx - 30:02d}')
+
+    async def _run() -> None:
+        app = watch.AlforceWatchApp(db_path, interval=60.0)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await pilot.pause()
+            # 1) Initial mount on tab 0 defaults to latest unit at bottom
+            ov = app.query_one('#overview-tree', Tree)
+            assert ov.cursor_node is watch._last_expanded_node(ov.root.children[-1])
+            assert 'f_29.f90' in _static_text(app, '#hover-content')
+            assert ov.scroll_y > 0
+
+            # 2) Switching to tab 1 also opens at the latest unit at bottom
+            await pilot.press('1')
+            await pilot.pause()
+            utree = app.query_one('#units-tree', Tree)
+            assert utree.cursor_node is watch._last_expanded_node(utree.root.children[-1])
+            assert 'f_29.f90' in _static_text(app, '#hover-content')
+            assert utree.scroll_y > 0
+
+            # 3) While pinned at latest + bottom, new incoming unit auto-follows
+            _add_unit(30)
+            app.refresh_snapshot()
+            await pilot.pause()
+            assert utree.cursor_node is watch._last_expanded_node(utree.root.children[-1])
+            assert 'f_30.f90' in _static_text(app, '#hover-content')
+
+            # 4) Moving away from bottom locks selection + viewport even when another unit arrives
+            for _ in range(10):
+                await pilot.press('k')
+            await pilot.pause()
+            pinned_key = utree.cursor_node.data['_node_key']
+            pinned_hover = _static_text(app, '#hover-content')
+            utree.scroll_to(y=2.0, animate=False)
+            await pilot.pause()
+            _add_unit(31)
+            app.refresh_snapshot()
+            await pilot.pause()
+            assert utree.cursor_node.data['_node_key'] == pinned_key
+            assert _static_text(app, '#hover-content') == pinned_hover
+            assert utree.scroll_y == pytest.approx(2.0, abs=1.0)
             await pilot.press('q')
 
     asyncio.run(_run())

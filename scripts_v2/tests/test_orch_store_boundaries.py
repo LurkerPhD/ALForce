@@ -75,3 +75,17 @@ def test_scan_reconciles_only_verified_conversion(tmp_path, monkeypatch, failed_
     with store.Store(db) as s:
         assert s.stems.get_fix_attempt('demo', key) == 1
         assert s.stems.get_all('demo')[key] == ('F2C_FAIL' if failed_log else 'TODO')
+
+
+@pytest.mark.parametrize('command', ['run', 'resume'])
+@pytest.mark.parametrize('target', ['edd', 'fix', 'tdd', 'bisect'])
+def test_cli_supplies_lifecycle_root(command, target, tmp_path, monkeypatch):
+    from orch.bisect_workflow import build_bisect_input
+    monkeypatch.chdir(tmp_path)
+    build = {'edd': cli._build_edd_input, 'fix': cli._build_fix_input,
+             'tdd': cli._build_tdd_input, 'bisect': build_bisect_input}[target]
+    parser = cli.build_parser()
+    assert build(parser.parse_args([command, target])).repo_root == str(config.PROJECT_ROOT)
+    inp = build(parser.parse_args([command, target, '--repo-root', '.', '--db', 'custom.db']))
+    assert inp.repo_root == str(tmp_path)
+    assert inp.db_path == str(tmp_path / 'custom.db')

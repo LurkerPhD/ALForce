@@ -101,7 +101,9 @@ CLI help and update the relevant tests and operating instructions.
   Never repair production rows with ad hoc SQL. Use `status`, `watch` and
   `db check` for inspection. After archiving an inactive database, use `db init`
   to bound crash backfill to commits after the new run’s starting HEAD. A normal `test.py run` syncs the todo table.
-- Carry the same explicit database path through child workflows, verification
+- Resolve the owning checkout on the CLI for run and resume so top-level
+  workflow entry and exit records are always enabled. Carry the same explicit
+  database path through child workflows, verification
   and recovery. Derive the default from the owning checkout. Temporary repos
   and test servers must have isolated stores and process lifetimes, including
   cleanup after abrupt test termination.

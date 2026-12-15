@@ -42,6 +42,8 @@ python3 scripts_v2/alforce_cli.py db init                 # 已备份并移走�
 python3 scripts_v2/alforce_cli.py db check                # 领域库一致性校验
 ```
 
+`run` 和 `resume` 默认传递 CLI 所属仓库的绝对路径，以便顶层工作流记录进入和退出事件。显式指定的 `--repo-root` 和 `--db` 优先。
+
 后台运行时，另开终端执行 `python3 scripts_v2/alforce_cli.py schedule <workflow_id> <run_id>`。
 从启动输出复制两个标识。命令立即采样，此后每 300 秒复查，直到指定运行结束或按 Ctrl-C。
 同一运行只允许一个巡检进程。用 `--once` 单次检查。输出同步追加到

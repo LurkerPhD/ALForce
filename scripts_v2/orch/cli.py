@@ -521,8 +521,8 @@ def _add_workflow_run_args(parser: argparse.ArgumentParser) -> None:
                         help='Explicit Temporal workflow ID')
     parser.add_argument('-c', '--config', default=None,
                         help='Corpus config JSON path')
-    parser.add_argument('--repo-root', default=None,
-                        help='Repository root path')
+    parser.add_argument('--repo-root', default=str(Path(__file__).resolve().parents[2]),
+                        help='Repository root (default: checkout containing this CLI)')
     parser.add_argument('--db', default=None,
                         help='SQLite state.db path')
     parser.add_argument('--corpus', default='',

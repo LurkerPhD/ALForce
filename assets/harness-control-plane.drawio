@@ -1,0 +1,153 @@
+<mxfile host="Electron" agent="ALForce" version="29.0.0">
+    <diagram id="harness-control-plane" name="Harness Control Plane">
+        <mxGraphModel dx="1800" dy="1100" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1600" pageHeight="960" background="#FFFFFF" math="0" shadow="0">
+            <root>
+                <mxCell id="0"/>
+                <mxCell id="1" parent="0"/>
+
+                <mxCell id="title" parent="1" style="text;html=1;align=center;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontFamily=Microsoft YaHei,Arial,sans-serif;fontSize=24;fontStyle=1;fontColor=#17324D;" value="ALForce Harness 控制面与自治监督架构（Control Plane &amp; Autonomous Supervision）" vertex="1">
+                    <mxGeometry x="40" y="16" width="1440" height="44" as="geometry"/>
+                </mxCell>
+
+                <mxCell id="lane-top" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#F3F7FF;strokeColor=#7AA4E8;strokeWidth=2;opacity=70;verticalAlign=top;align=left;spacingTop=10;spacingLeft=16;fontFamily=Microsoft YaHei,Arial,sans-serif;fontSize=15;fontStyle=1;fontColor=#274C77;" value="交互控制与顶层决策层（Control &amp; Supervision Layer）" vertex="1">
+                    <mxGeometry x="40" y="76" width="1440" height="220" as="geometry"/>
+                </mxCell>
+
+                <mxCell id="card-cli" parent="1" style="shape=rectangle;whiteSpace=wrap;html=1;rounded=1;arcSize=14;fillColor=#FFFFFF;strokeColor=#2B6CB0;strokeWidth=2;fontColor=#17324D;fontFamily=Microsoft YaHei,Arial,sans-serif;align=center;verticalAlign=middle;spacing=10;shadow=1;" value="&lt;div style=&quot;font-size:17px;font-weight:700;color:#1D4ED8;margin-bottom:6px;&quot;&gt;CLI 统一控制入口（alforce_cli.py）&lt;/div&gt;&lt;div style=&quot;font-size:13.5px;line-height:1.45;color:#2D3748;&quot;&gt;• server up / down · worker · monitor · mcp&lt;br&gt;• run edd / tdd / fix / bisect（触发工作流）&lt;br&gt;• stop / abort · status [--json]&lt;/div&gt;" vertex="1">
+                    <mxGeometry x="80" y="122" width="410" height="148" as="geometry"/>
+                </mxCell>
+
+                <mxCell id="card-watch" parent="1" style="shape=rectangle;whiteSpace=wrap;html=1;rounded=1;arcSize=14;fillColor=#FFFFFF;strokeColor=#0D9488;strokeWidth=2;fontColor=#17324D;fontFamily=Microsoft YaHei,Arial,sans-serif;align=center;verticalAlign=middle;spacing=10;shadow=1;" value="&lt;div style=&quot;font-size:17px;font-weight:700;color:#0F766E;margin-bottom:6px;&quot;&gt;Textual 交互看板（watch.py）&lt;/div&gt;&lt;div style=&quot;font-size:13.5px;line-height:1.45;color:#2D3748;&quot;&gt;• 0:整页 / 1:工作流树 / 2:工具历史 + 右侧 Hover&lt;br&gt;• 只读投影 projection.py + model_pricing.json&lt;br&gt;• j/k · 鼠标点击 · 中英切换 · 零写 DB&lt;/div&gt;" vertex="1">
+                    <mxGeometry x="555" y="122" width="410" height="148" as="geometry"/>
+                </mxCell>
+
+                <mxCell id="card-supervisor" parent="1" style="shape=rectangle;whiteSpace=wrap;html=1;rounded=1;arcSize=14;fillColor=#FFFFFF;strokeColor=#7C3AED;strokeWidth=2;fontColor=#17324D;fontFamily=Microsoft YaHei,Arial,sans-serif;align=center;verticalAlign=middle;spacing=10;shadow=1;" value="&lt;div style=&quot;font-size:17px;font-weight:700;color:#6D28D9;margin-bottom:6px;&quot;&gt;Supervisor Agent（可替换决策者）&lt;/div&gt;&lt;div style=&quot;font-size:13.5px;line-height:1.45;color:#2D3748;&quot;&gt;• Claude / Codex / AGY / 人工（引擎无关）&lt;br&gt;• 根因分析 · 修复质量审计 · 队列自愈调度&lt;br&gt;• 正常运转期零常驻 LLM Token 消耗&lt;/div&gt;" vertex="1">
+                    <mxGeometry x="1030" y="122" width="410" height="148" as="geometry"/>
+                </mxCell>
+
+                <mxCell id="lane-mid" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#FFF8EE;strokeColor=#E6A23C;strokeWidth=2;opacity=75;verticalAlign=top;align=left;spacingTop=10;spacingLeft=16;fontFamily=Microsoft YaHei,Arial,sans-serif;fontSize=15;fontStyle=1;fontColor=#8C5200;" value="确定性监控与统一 MCP 接口层（Deterministic Monitor &amp; MCP）" vertex="1">
+                    <mxGeometry x="40" y="340" width="1440" height="210" as="geometry"/>
+                </mxCell>
+
+                <mxCell id="card-monitor" parent="1" style="shape=rectangle;whiteSpace=wrap;html=1;rounded=1;arcSize=14;fillColor=#FFFFFF;strokeColor=#D97706;strokeWidth=2;fontColor=#17324D;fontFamily=Microsoft YaHei,Arial,sans-serif;align=center;verticalAlign=middle;spacing=10;shadow=1;" value="&lt;div style=&quot;font-size:17px;font-weight:700;color:#B45309;margin-bottom:6px;&quot;&gt;ALForce Monitor（确定性常驻守护进程）&lt;/div&gt;&lt;div style=&quot;font-size:13.5px;line-height:1.45;color:#2D3748;&quot;&gt;• 定时健康巡检（Temporal / Worker / MCP 存活）&lt;br&gt;• Agent 心跳 · 卡死 · 静默超时检测与产出审计&lt;br&gt;• 确定性异常处置并持久化告警（写 alerts 表）&lt;/div&gt;" vertex="1">
+                    <mxGeometry x="150" y="388" width="520" height="138" as="geometry"/>
+                </mxCell>
+
+                <mxCell id="card-mcp" parent="1" style="shape=rectangle;whiteSpace=wrap;html=1;rounded=1;arcSize=14;fillColor=#FFFFFF;strokeColor=#9333EA;strokeWidth=2;fontColor=#17324D;fontFamily=Microsoft YaHei,Arial,sans-serif;align=center;verticalAlign=middle;spacing=10;shadow=1;" value="&lt;div style=&quot;font-size:17px;font-weight:700;color:#7E22CE;margin-bottom:6px;&quot;&gt;Supervisor MCP Server（127.0.0.1:7234/mcp）&lt;/div&gt;&lt;div style=&quot;font-size:13.5px;line-height:1.45;color:#2D3748;&quot;&gt;• 只读证据：get_health / get_alerts / get_workflow_status&lt;br&gt;  get_agent_trace / get_agent_usage / get_productivity / get_incident_evidence&lt;br&gt;• 控制与确认：ack_alert / resolve_alert / stop_workflow / abort_workflow&lt;/div&gt;" vertex="1">
+                    <mxGeometry x="850" y="388" width="560" height="138" as="geometry"/>
+                </mxCell>
+
+                <mxCell id="lane-bot" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#F2FBF5;strokeColor=#57BB8A;strokeWidth=2;opacity=75;verticalAlign=top;align=left;spacingTop=10;spacingLeft=16;fontFamily=Microsoft YaHei,Arial,sans-serif;fontSize=15;fontStyle=1;fontColor=#1E6B47;" value="持久化编排与共享状态底座（Execution &amp; Persistence Core）" vertex="1">
+                    <mxGeometry x="40" y="600" width="1440" height="225" as="geometry"/>
+                </mxCell>
+
+                <mxCell id="card-temporal" parent="1" style="shape=rectangle;whiteSpace=wrap;html=1;rounded=1;arcSize=14;fillColor=#FFFFFF;strokeColor=#16A34A;strokeWidth=2;fontColor=#17324D;fontFamily=Microsoft YaHei,Arial,sans-serif;align=center;verticalAlign=middle;spacing=10;shadow=1;" value="&lt;div style=&quot;font-size:17px;font-weight:700;color:#15803D;margin-bottom:6px;&quot;&gt;Temporal Server + ALForce Worker&lt;/div&gt;&lt;div style=&quot;font-size:13.5px;line-height:1.45;color:#2D3748;&quot;&gt;• 持久化编排 EddWorkflow / FixWorkflow / TddWorkflow / BisectWorkflow&lt;br&gt;• 调度 PDD/EDD/TDD 活动，驱动 Agent CLI（Claude / Codex / AGY）&lt;br&gt;• 支持断点恢复、Continue-As-New 与停止/中止信号&lt;/div&gt;" vertex="1">
+                    <mxGeometry x="150" y="648" width="520" height="148" as="geometry"/>
+                </mxCell>
+
+                <mxCell id="card-db" parent="1" style="shape=rectangle;whiteSpace=wrap;html=1;rounded=1;arcSize=14;fillColor=#FFFFFF;strokeColor=#DB2777;strokeWidth=2;fontColor=#17324D;fontFamily=Microsoft YaHei,Arial,sans-serif;align=center;verticalAlign=middle;spacing=10;shadow=1;" value="&lt;div style=&quot;font-size:17px;font-weight:700;color:#BE185D;margin-bottom:6px;&quot;&gt;SQLite 统一状态库（.alforce/state.db, WAL）&lt;/div&gt;&lt;div style=&quot;font-size:13.5px;line-height:1.45;color:#2D3748;&quot;&gt;• 唯一数据源：corpus / stems / todo / units / events / alerts&lt;br&gt;• 读写隔离：Worker / Monitor 写库，projection.py 只读向上投影&lt;br&gt;• 含心跳、工具轨迹、Token 消耗与 DeepSeek-Flash 计价&lt;/div&gt;" vertex="1">
+                    <mxGeometry x="850" y="648" width="560" height="148" as="geometry"/>
+                </mxCell>
+
+                <mxCell id="e-cli-temporal" edge="1" parent="1" source="card-cli" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.08;exitY=1;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;strokeColor=#2B6CB0;strokeWidth=2.2;" target="card-temporal">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="113" y="722"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="lbl-cli-temporal" connectable="0" parent="e-cli-temporal" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];labelBackgroundColor=#FFFFFF;fontFamily=Microsoft YaHei,Arial,sans-serif;fontSize=12;fontColor=#1D4ED8;" value="run / stop / abort" vertex="1">
+                    <mxGeometry relative="1" x="-0.15" as="geometry">
+                        <mxPoint x="1" y="10" as="offset"/>
+                    </mxGeometry>
+                </mxCell>
+
+                <mxCell id="e-cli-db" edge="1" parent="1" source="card-cli" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.88;exitY=1;exitDx=0;exitDy=0;entryX=0.06;entryY=0;entryDx=0;entryDy=0;strokeColor=#2B6CB0;strokeWidth=1.8;dashed=1;" target="card-db">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="441" y="316"/>
+                            <mxPoint x="720" y="316"/>
+                            <mxPoint x="720" y="582"/>
+                            <mxPoint x="884" y="582"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="lbl-cli-db" connectable="0" parent="e-cli-db" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];labelBackgroundColor=#FFFFFF;fontFamily=Microsoft YaHei,Arial,sans-serif;fontSize=11.5;fontColor=#1D4ED8;" value="status [--json] 只读" vertex="1">
+                    <mxGeometry relative="1" x="-0.52" as="geometry">
+                        <mxPoint x="16" y="-1" as="offset"/>
+                    </mxGeometry>
+                </mxCell>
+
+                <mxCell id="e-db-watch" edge="1" parent="1" source="card-db" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.18;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;strokeColor=#0D9488;strokeWidth=2.2;" target="card-watch">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="951" y="570"/>
+                            <mxPoint x="760" y="570"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="lbl-db-watch" connectable="0" parent="e-db-watch" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];labelBackgroundColor=#FFFFFF;fontFamily=Microsoft YaHei,Arial,sans-serif;fontSize=12;fontColor=#0F766E;" value="projection.py 只读投影" vertex="1">
+                    <mxGeometry relative="1" x="0.62" as="geometry">
+                        <mxPoint x="0" y="0" as="offset"/>
+                    </mxGeometry>
+                </mxCell>
+
+                <mxCell id="e-temporal-db" edge="1" parent="1" source="card-temporal" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;strokeColor=#16A34A;strokeWidth=2.2;" target="card-db">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="lbl-temporal-db" connectable="0" parent="e-temporal-db" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];labelBackgroundColor=#FFFFFF;fontFamily=Microsoft YaHei,Arial,sans-serif;fontSize=12;fontColor=#15803D;" value="写 units / events&lt;br&gt;stems / todo" vertex="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+
+                <mxCell id="e-monitor-temporal" edge="1" parent="1" source="card-monitor" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.35;exitY=1;exitDx=0;exitDy=0;entryX=0.35;entryY=0;entryDx=0;entryDy=0;strokeColor=#D97706;strokeWidth=2;startArrow=classic;endArrow=none;" target="card-temporal">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="lbl-monitor-temporal" connectable="0" parent="e-monitor-temporal" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];labelBackgroundColor=#FFFFFF;fontFamily=Microsoft YaHei,Arial,sans-serif;fontSize=12;fontColor=#B45309;" value="定时巡检存活与进度" vertex="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+
+                <mxCell id="e-monitor-db" edge="1" parent="1" source="card-monitor" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.75;exitY=1;exitDx=0;exitDy=0;entryX=0.32;entryY=0;entryDx=0;entryDy=0;strokeColor=#D97706;strokeWidth=2;startArrow=classic;endArrow=classic;" target="card-db">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="540" y="590"/>
+                            <mxPoint x="1029" y="590"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="lbl-monitor-db" connectable="0" parent="e-monitor-db" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];labelBackgroundColor=#FFFFFF;fontFamily=Microsoft YaHei,Arial,sans-serif;fontSize=12;fontColor=#B45309;" value="查心跳 · 写 alerts" vertex="1">
+                    <mxGeometry relative="1" x="0.2" as="geometry">
+                        <mxPoint x="40" y="0" as="offset"/>
+                    </mxGeometry>
+                </mxCell>
+
+                <mxCell id="e-mcp-db" edge="1" parent="1" source="card-mcp" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.68;exitY=1;exitDx=0;exitDy=0;entryX=0.68;entryY=0;entryDx=0;entryDy=0;strokeColor=#9333EA;strokeWidth=2.2;startArrow=classic;endArrow=classic;" target="card-db">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="lbl-mcp-db" connectable="0" parent="e-mcp-db" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];labelBackgroundColor=#FFFFFF;fontFamily=Microsoft YaHei,Arial,sans-serif;fontSize=12;fontColor=#7E22CE;" value="查证据 / ack·resolve alerts" vertex="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+
+                <mxCell id="e-mcp-temporal" edge="1" parent="1" source="card-mcp" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.14;exitY=1;exitDx=0;exitDy=0;entryX=0.82;entryY=0;entryDx=0;entryDy=0;strokeColor=#9333EA;strokeWidth=2;startArrow=classic;endArrow=classic;" target="card-temporal">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="928" y="558"/>
+                            <mxPoint x="576" y="558"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="lbl-mcp-temporal" connectable="0" parent="e-mcp-temporal" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];labelBackgroundColor=#FFFFFF;fontFamily=Microsoft YaHei,Arial,sans-serif;fontSize=11.5;fontColor=#7E22CE;" value="查状态 / stop·abort" vertex="1">
+                    <mxGeometry relative="1" x="0.15" as="geometry">
+                        <mxPoint x="-68" y="0" as="offset"/>
+                    </mxGeometry>
+                </mxCell>
+
+                <mxCell id="e-sup-mcp" edge="1" parent="1" source="card-supervisor" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.68;entryY=0;entryDx=0;entryDy=0;strokeColor=#7C3AED;strokeWidth=2.5;startArrow=classic;endArrow=classic;" target="card-mcp">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="lbl-sup-mcp" connectable="0" parent="e-sup-mcp" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];labelBackgroundColor=#FFFFFF;fontFamily=Microsoft YaHei,Arial,sans-serif;fontSize=12;fontStyle=1;fontColor=#6D28D9;" value="MCP 监督工具调用（127.0.0.1:7234/mcp）" vertex="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+            </root>
+        </mxGraphModel>
+    </diagram>
+</mxfile>

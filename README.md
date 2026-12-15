@@ -22,19 +22,30 @@ ALForce starts from a practical premise: **a risk-controlled, incremental approa
 
 ---
 
-## ✨ Highlights
+## 📦 Core Transpiler (`alf2c`) vs. Full Repository (Development Harness)
 
-- **Bidirectional ABI compatibility**: Generated C++ object files link and interoperate directly with Fortran code compiled by `gfortran` or `ifort` via a self-contained header-only C++17 runtime ([`src/runtime/`](src/runtime/))—supporting cross-language calls, module globals, `COMMON` blocks, hidden `CHARACTER` lengths, and alternate returns.
-- **Branch-aware (`#ifdef`-preserving) transpilation**: Preserves preprocessor `#if` / `#ifdef` / `#elif` / `#else` branches through parsing, semantic analysis, and C++ emission via `GuardArena` and branch-aware IR (`SourceProgram` -> `BoundProgram`), so a single generated C++ codebase stays valid across build configurations (e.g., MPI, OpenMP, precision/platform macros) instead of locking into one preprocessed snapshot.
-- **Incremental migration with safe fallback**: Convert one file, module, or directory at a time. Unsupported units remain Fortran and participate seamlessly in mixed Fortran/C++ builds.
-- **Broad standard and legacy coverage**: Handles fixed-form F77 and free-form F90/F95/F2003/F2008 alongside real-world legacy extensions (argument count/type mismatches, `IMPLICIT` typing, `EQUIVALENCE`, multi-`ENTRY` procedures, Cray pointers).
-- **Verified on 8 real-world Fortran corpora**: 100% full-C++ conversion and reference-output parity across industrial CAE, linear algebra, scientific, and modern OOP Fortran projects.
+**This repository is both the `alf2c` core transpiler and the development harness used to build, verify, and continuously evolve it.** Packaging in [`pyproject.toml`](pyproject.toml) keeps the end-user transpiler strictly separated from the repo-side engineering harness:
+
+| Layer / Scope | Contents & Install | Python Dependencies | Who Needs It |
+|---|---|---|---|
+| **Core Transpiler (`alf2c`)** | Packaged onto PyPI from [`src/alforce/`](src/alforce/) + the 24 header-only C++17 runtime headers ([`src/alforce/runtime/`](src/alforce/runtime/)); exposes the `alforce` / `alf2c` CLI (`pip install alf2c`). | Only `PyYAML>=6.0` (does **not** pull Temporal, Textual, MCP, or any LLM/agent runtime). | End users migrating Fortran codebases to C++17. |
+| **Development Harness (Full Repo)** | Lives alongside [`src/alforce/`](src/alforce/) in [`tests/`](tests/), [`scripts_v2/`](scripts_v2/), [`configs/`](configs/), and `ALCorpora/` (`pip install -e ".[dev,orchestration]"`). Includes dual-compilation suites, PDD/EDD/TDD Temporal workflows, Textual `watch`, deterministic `monitor`, and `alforce-supervisor` MCP. | Isolated in optional extras `[dev]` and `[orchestration]` in [`pyproject.toml`](pyproject.toml). | Transpiler contributors, benchmark maintainers, and autonomous EDD/TDD loops. |
 
 ---
 
-## 🚀 Quick Start
+## ✨ Highlights
 
-Install from PyPI (`alforce` and `alf2c` are equivalent CLI aliases):
+- **Bidirectional ABI compatibility**: Generated C++ object files link and interoperate directly with Fortran code compiled by `gfortran` or `ifort` via a self-contained header-only C++17 runtime ([`src/alforce/runtime/`](src/alforce/runtime/))—supporting cross-language calls, module globals, `COMMON` blocks, hidden `CHARACTER` lengths, and alternate returns.
+- **Branch-aware (`#ifdef`-preserving) transpilation**: Preserves preprocessor `#if` / `#ifdef` / `#elif` / `#else` branches through parsing, semantic analysis, and C++ emission via `GuardArena` and branch-aware IR (`SourceProgram` -> `BoundProgram`), so a single generated C++ codebase stays valid across build configurations (e.g., MPI, OpenMP, precision/platform macros) instead of locking into one preprocessed snapshot.
+- **Incremental migration with safe fallback**: Convert one file, module, or directory at a time. Unsupported units remain Fortran and participate seamlessly in mixed Fortran/C++ builds.
+- **Broad standard and legacy coverage**: Handles fixed-form F77 and free-form F90/F95/F2003/F2008 alongside real-world legacy extensions (argument count/type mismatches, `IMPLICIT` typing, `EQUIVALENCE`, multi-`ENTRY` procedures, Cray pointers).
+- **Verified on 12 real-world Fortran corpora**: 100% full-C++ conversion and reference-output parity across industrial CAE, nuclear physics, numerical optimization, linear algebra, scientific, and modern OOP Fortran projects.
+
+---
+
+## 🚀 Quick Start (Using `alf2c`)
+
+Install only the core transpiler + runtime headers from PyPI (`alforce` and `alf2c` are equivalent CLI aliases, requiring only `PyYAML>=6.0`):
 
 ```bash
 pip install alf2c
@@ -54,6 +65,16 @@ Multi-file project with generated `CMakeLists.txt`:
 alforce src/ -o out --emit-cmake
 cmake -S out -B out/build && cmake --build out/build
 ```
+
+Real build with `compile_commands.json` (recommended for multi-file projects):
+
+```bash
+# Generate compile_commands.json from your existing build (e.g. CMake or bear)
+cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+alforce --compile-commands build/compile_commands.json -o out --emit-cmake
+```
+
+[`src/alforce/compile_commands.py`](src/alforce/compile_commands.py) automatically reads per-file source paths, compiler identity (`gfortran`/`ifort`/`ifx`), `-I` include directories, `-D`/`-U` macro definitions, `-i8`/`-r8` default widths, `-fno-automatic`/`-finit-local-zero`, fixed/free format, and module directories—without duplicating a custom manifest.
 
 ---
 
@@ -101,24 +122,38 @@ The compiled C++ object links directly against Fortran callers or callees built 
 
 ## 🏆 Verified Real-World Corpora
 
-ALForce has completed 100% full-C++ conversion and reference-output parity verification across 8 real-world Fortran projects:
+ALForce has completed 100% full-C++ conversion and reference-output parity verification across 12 real-world Fortran projects:
 
 | Project | Standard | Files / Compile Units | Lines (Fortran) | Verification | Source |
 |:---|:---|---:|---:|:---|:---|
 | **Reference-LAPACK (incl. BLAS)** | F77 / F90 / F95 | 3,305 files (6,794 units) | 1,449,084 | 215/215 PASS (5.44M+ self-check items) | [Reference-LAPACK](https://github.com/Reference-LAPACK/lapack) |
 | **NASTRAN-95** | F77 | 1,831 files | 415,254 | 132/132 PASS | [nasa/NASTRAN-95](https://github.com/nasa/NASTRAN-95) |
 | **MYSTRAN** | F90 / F95 | 1,964 files | 273,427 | 488/488 PASS | [MYSTRAN/MYSTRAN](https://github.com/MYSTRAN/MYSTRAN) |
+| **NJOY2016** | F77 / F90 / F95 | 39 units | 119,798 | 87/87 PASS | [njoy/NJOY2016](https://github.com/njoy/NJOY2016) |
 | **Wannier90** | F90 / F95 / F2003 | 39 units | 59,131 | 101/101 PASS | [wannier-developers/wannier90](https://github.com/wannier-developers/wannier90) |
 | **ARPACK-NG** | F77 / F90 | 99 units | 37,859 | 10/10 PASS | [opencollab/arpack-ng](https://github.com/opencollab/arpack-ng) |
+| **PRIMA** | F2008 / C bindings | 71 units | 30,581 | 20/20 PASS | [libprima/prima](https://github.com/libprima/prima) |
 | **json-fortran** | F2008 / OOP | 59 files | 26,076 | 55/55 PASS | [jacobwilliams/json-fortran](https://github.com/jacobwilliams/json-fortran) |
 | **toml-f** | F2008 / OOP | 53 files | 23,442 | 6/6 PASS | [toml-f/toml-f](https://github.com/toml-f/toml-f) |
+| **bspline-fortran** | F2008 / OOP | 15 units | 21,006 | 9/9 PASS | [jacobwilliams/bspline-fortran](https://github.com/jacobwilliams/bspline-fortran) |
+| **fftpack** | F77 / F90 | 74 units | 8,094 | 14/14 PASS | [fortran-lang/fftpack](https://github.com/fortran-lang/fftpack) |
 | **test-drive** | F2008 / OOP | 5 files | 5,168 | 3/3 PASS | [fortran-lang/test-drive](https://github.com/fortran-lang/test-drive) |
 
-Performance evaluation methodology is documented in [docs/performance.md](docs/performance.md).
+Additional PDD-admitted corpora in the active EDD expansion queue are tracked in [docs/project/corpus-expansion-plan.md](docs/project/corpus-expansion-plan.md). Performance evaluation methodology is documented in [docs/performance.md](docs/performance.md).
 
 ---
 
-## 🚀 Quick Start
+## 🛠️ Working in This Repository (Development Harness)
+
+To contribute to `alf2c`, run the dual-compilation regression suite, or operate the PDD/EDD/TDD development harness from a clone of this repository:
+
+```bash
+# 1. Core transpiler + test & static gates (pytest, ruff, mypy, vulture, bandit, import-linter)
+pip install -e ".[dev]"
+
+# 2. Full harness with Temporal orchestration, Textual watch TUI, monitor, and telemetry
+pip install -e ".[dev,orchestration]"
+```
 
 ### Prerequisites
 
@@ -135,6 +170,9 @@ python3 scripts_v2/run_pipeline.py path/to/source.f
 
 # Convert an entire directory
 python3 scripts_v2/run_pipeline.py src/fortran/
+
+# Convert from a standard compile_commands.json build database
+python3 scripts_v2/run_pipeline.py --compile-commands build/compile_commands.json -o out
 
 # Parse only without generating C++
 python3 scripts_v2/run_pipeline.py src/ --to-step parse
@@ -167,13 +205,13 @@ pytest tests/unit/
 
 ### Pipeline Overview
 
-The CLI ([`src/pipeline.py`](src/pipeline.py)) executes a 7-step conversion pipeline:
+The CLI ([`src/alforce/pipeline.py`](src/alforce/pipeline.py)) executes a 7-step conversion pipeline:
 
 ```text
 discover -> survey -> preproc -> parse -> fallback -> transpile -> package
 ```
 
-`preproc -> parse -> transpile` hands off `SourceEventBundle`, `SourceTokenDAG`, and `SourceProgram` in memory. Inside `transpile`, a unified `ProductionMachine(UnitKernel)` parser feeds a **16-pass branch-aware pipeline** ([`src/passes/pipeline_def.py`](src/passes/pipeline_def.py)) with `.f2cmod` module metadata serialization for dependency-layered parallel transpilation:
+`preproc -> parse -> transpile` hands off `SourceEventBundle`, `SourceTokenDAG`, and `SourceProgram` in memory. Inside `transpile`, a unified `ProductionMachine(UnitKernel)` parser feeds a **16-pass branch-aware pipeline** ([`src/alforce/passes/pipeline_def.py`](src/alforce/passes/pipeline_def.py)) with `.f2cmod` module metadata serialization for dependency-layered parallel transpilation:
 
 ```text
 Fortran (.f/.f90) -> ProductionMachine(UnitKernel) -> SourceProgram -> [16-pass branch-aware pipeline] -> BoundProgram -> CppIR -> C++17
@@ -182,25 +220,27 @@ Fortran (.f/.f90) -> ProductionMachine(UnitKernel) -> SourceProgram -> [16-pass 
 ### Key Mechanisms
 
 - **Branch-aware IR & codegen**: All `#if` / `#ifdef` / `#elif` / `#else` preprocessor branches are retained as first-class guard conditions in `GuardArena` (`SourceProgram` -> `BoundProgram`), enabling per-configuration symbol/type resolution and conditional C++ emission without dropping inactive branches.
-- **Name mangling**: `F2C_ABI_PROC(name)` and `F2C_ABI_MODULE(mod, name)` in [`src/runtime/abi_mangle.h`](src/runtime/abi_mangle.h) emit matching symbols for `-DF2C_ABI_GFORTRAN` (`foo_`, `__bar_MOD_foo`) and `-DF2C_ABI_IFORT` (`foo_`, `bar_mp_foo_`).
+- **Name mangling**: `F2C_ABI_PROC(name)` and `F2C_ABI_MODULE(mod, name)` in [`src/alforce/runtime/abi_mangle.h`](src/alforce/runtime/abi_mangle.h) emit matching symbols for `-DF2C_ABI_GFORTRAN` (`foo_`, `__bar_MOD_foo`) and `-DF2C_ABI_IFORT` (`foo_`, `bar_mp_foo_`).
 - **Type-erased boundary & clean call lowering**: `extern "C"` boundaries accept `void*` arguments and recover typed references at procedure entry; eligible call sites lower via `f2c::abi_call(...)` without call-site `f2c_arg(...)` casts or explicit trailing hidden lengths.
 - **Module layering**: Module definitions follow "whoever defines it emits it" to prevent duplicate linker symbols in mixed builds.
 - **`COMMON` / `EQUIVALENCE` & multi-`ENTRY`**: Shared `COMMON` storage maps via `f2c::common_ref<T>`, `f2c::alias`, and `f2c::alias_arr` with exact byte offsets; multi-`ENTRY` procedures consolidate into a single `static _f2c_impl_<proc>` with thin `extern "C"` forwarding stubs.
 
 ### Repository Layout
 
-| Directory | Role |
-|---|---|
-| [`src/lexer/`](src/lexer/), [`src/parser/`](src/parser/) | Fixed-form (`.f`) and free-form (`.f90`) lexing and unified `ProductionMachine(UnitKernel)` parsing |
-| [`src/hir/`](src/hir/) | Branch-aware `SourceProgram` / `BoundProgram`, `GuardArena`, and semantic seal structures |
-| [`src/passes/`](src/passes/) | 16-pass analysis, resolution, and lowering pipeline (`pipeline_def.py`) |
-| [`src/lowering/`](src/lowering/) | `BoundProgram` -> `CppIR` lowering (expressions, statements, calls, I/O, `COMMON`/`EQUIVALENCE`, `ENTRY`) |
-| [`src/cpp_ir/`](src/cpp_ir/) | `CppIR` nodes, types, transforms, and C++17 emitter |
-| [`src/abi/`](src/abi/) | Calling conventions, `.f2cmod` serialization, name mangling, and type mapping |
-| [`src/runtime/`](src/runtime/) | 24 header-only C++17 runtime headers |
-| [`tests/`](tests/) | Dual-compilation e2e suites, `codegen_check`, `runtime`, and unit tests |
-| [`scripts_v2/`](scripts_v2/) | CLI wrappers, test runner, and PDD/EDD/TDD automation workflows |
-| `ALCorpora/` | Submodule normalizing real-world Fortran corpora into build and verification protocols |
+| Directory | Layer | Role |
+|---|---|---|
+| [`src/alforce/lexer/`](src/alforce/lexer/), [`src/alforce/parser/`](src/alforce/parser/) | Core transpiler (`alf2c`) | Fixed-form (`.f`) and free-form (`.f90`) lexing and unified `ProductionMachine(UnitKernel)` parsing |
+| [`src/alforce/hir/`](src/alforce/hir/) | Core transpiler (`alf2c`) | Branch-aware `SourceProgram` / `BoundProgram`, `GuardArena`, and semantic seal structures |
+| [`src/alforce/passes/`](src/alforce/passes/) | Core transpiler (`alf2c`) | 16-pass analysis, resolution, and lowering pipeline (`pipeline_def.py`) |
+| [`src/alforce/lowering/`](src/alforce/lowering/) | Core transpiler (`alf2c`) | `BoundProgram` -> `CppIR` lowering (expressions, statements, calls, I/O, `COMMON`/`EQUIVALENCE`, `ENTRY`) |
+| [`src/alforce/cpp_ir/`](src/alforce/cpp_ir/) | Core transpiler (`alf2c`) | `CppIR` nodes, types, transforms, and C++17 emitter |
+| [`src/alforce/abi/`](src/alforce/abi/) | Core transpiler (`alf2c`) | Calling conventions, `.f2cmod` serialization, name mangling, and type mapping |
+| [`src/alforce/pipeline.py`](src/alforce/pipeline.py), [`compile_commands.py`](src/alforce/compile_commands.py) | Core transpiler (`alf2c`) | CLI entrypoint, 7-step batch driver, and `compile_commands.json` flag extraction |
+| [`src/alforce/runtime/`](src/alforce/runtime/) | Core transpiler (`alf2c`) | 24 header-only C++17 runtime headers shipped inside `alf2c` |
+| [`tests/`](tests/) | Development harness | Dual-compilation e2e suites, `codegen_check`, `runtime`, and unit tests |
+| [`scripts_v2/`](scripts_v2/) | Development harness | Test runner, CLI, Temporal PDD/EDD/TDD workflows, Textual watch TUI, Monitor, and MCP server |
+| [`configs/`](configs/) | Development harness | Harness configuration tables such as [`configs/model_pricing.json`](configs/model_pricing.json) |
+| `ALCorpora/` | Development harness | Submodule normalizing real-world Fortran corpora into PDD build and verification protocols |
 
 ---
 
@@ -221,19 +261,29 @@ Fortran (.f/.f90) -> ProductionMachine(UnitKernel) -> SourceProgram -> [16-pass 
 ALForce is developed through a closed three-layer verification loop:
 
 - **PDD (`ALCorpora`)**: Normalizes external Fortran projects into deterministic build and verification protocols.
-- **EDD (`scripts_v2/edd_loop.py`)**: Runs incremental mixed builds and full-C++ sweeps on corpora, isolating failures with `find_bad_apples.py` into minimal reproduction cases.
+- **EDD (`scripts_v2/alforce_cli.py` + Temporal)**: Runs incremental mixed builds and full-C++ sweeps on corpora backed by `.alforce/state.db` (SQLite WAL), isolating failures via `FixWorkflow` into minimal reproduction cases.
 - **TDD (`tests/` + `scripts_v2/test.py`)**: Verifies every transpiler change against dual-compilation parity (original Fortran stdout vs. transpiled C++ stdout, character-for-character) alongside static/type gates (`ruff`, `vulture`, `bandit`, `lint-imports`, `mypy src/`).
 
-![ALForce three-layer closed loop: PDD builds protocols -> EDD mixed build -> TDD fixes the transpiler -> full regression -> back to EDD](https://raw.githubusercontent.com/LurkerPhD/ALForce/master/assets/corpus-pipeline.svg)
+![ALForce three-layer closed loop: PDD builds protocols -> EDD mixed build -> TDD fixes the transpiler -> full regression -> back to EDD](assets/corpus-pipeline.svg)
+
+### Harness Control Plane & Autonomous Supervision
+
+On top of the PDD/EDD/TDD execution loop, the `scripts_v2/` development harness separates persistent execution from observability and LLM supervision:
+
+- **CLI & Workflows (`scripts_v2/alforce_cli.py`)**: Unified entrypoint (`server up/down`, `run edd/tdd/fix/bisect`, `stop`/`abort`, `status [--json]`) orchestrating durable Temporal workflows (`EddWorkflow`, `FixWorkflow`, `TddWorkflow`, `BisectWorkflow`).
+- **Textual Watch Dashboard (`alforce_cli.py watch`)**: Read-only Textual TUI reading `.alforce/state.db` through `projection.py` and `configs/model_pricing.json` (`0:Overview`, `1:Workflow Tree`, `2:Tool Calls`, right-side Hover inspector, bilingual `zh`/`en`).
+- **Deterministic Monitor + MCP + Replaceable Supervisor**: `monitor` watches heartbeats, stalls, and effective output and persists `alerts` into `state.db` with zero LLM tokens during normal operation; `alforce-supervisor` MCP (`127.0.0.1:7234/mcp`) exposes 11 supervision tools for any compatible Supervisor Agent (Claude, Codex, AGY, or human operators).
+
+![ALForce Harness Control Plane & Autonomous Supervision](assets/harness-control-plane.svg)
 
 Details: [`docs/flows.md`](docs/flows.md), [`docs/testing.md`](docs/testing.md), [`docs/kernel/`](docs/kernel/), [`docs/engine/`](docs/engine/), [`docs/pdd/`](docs/pdd/).
 
 ### Test Suite Coverage
 
-- `tests/e2e_single/`: **3,009** single-file cases (including `gap_*` regression guards)
-- `tests/e2e_multi/`: **319** multi-file project cases (`CMakeLists.txt` + `f2c_convert.txt`)
-- `tests/codegen_check/` (**64** cases) and `tests/runtime/` (**49** cases)
-- `tests/unit/` (**3,591** unit tests) and `scripts_v2/tests/` (**922** harness tests)
+- `tests/e2e_single/`: **3,050** single-file cases (including `gap_*` regression guards)
+- `tests/e2e_multi/`: **335** multi-file project cases (`CMakeLists.txt` + `f2c_convert.txt`)
+- `tests/codegen_check/` (**64** cases), `tests/codegen_check_multi/` (**12** cases), and `tests/runtime/` (**51** cases)
+- `tests/unit/` (**3,680** unit tests) and `scripts_v2/tests/` (**1,334** harness tests)
 - `scripts_v2/test_perf.py`: **18** ABAB CPU-cycle / wall-clock parity benchmarks
 
 Known exclusions are recorded in [`tests/blacklist.json`](tests/blacklist.json) under `gfortran`, `ifort`, `i8`, `i4`, and `common`.

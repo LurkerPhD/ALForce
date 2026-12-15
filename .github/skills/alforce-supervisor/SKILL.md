@@ -22,10 +22,11 @@ user-invocable: true
 3. **绝对禁止直接用 SQL 修改 `.alforce/state.db`**：
    - `.alforce/state.db` 是唯一权威状态库（`corpus`、`stems`、`todo`、`bisect_state`、`units`、`events`、`bench_runs`）；
    - 禁止手工 `UPDATE`/`DELETE`/`INSERT` 伪造状态或绕过流程；只读排查用 `alforce_cli.py status` / `watch` / `db check` / `sqlite3 SELECT`。
-4. **验收铁律（不可妥协）**：
+4. **验收与调度铁律（不可妥协）**：
    - 严禁放宽 `--timeout`、容差或 `PASS` 判定标准；
    - 严禁跳过/屏蔽失败用例；
    - 同一时间**只运行一个语料的主流程**，避免并发写 `src/`、`tests/` 或竞争 git 工作区；
+   - **默认代理引擎铁律**：所有 `alforce_cli.py run edd` / `run fix` / `run tdd` / `run bisect` **必须使用默认 `--agent claude`**；除非用户当场明确要求，否则**绝对不允许自动传 `--agent agy`**；
    - 严禁触碰 `.pi/` 或回退不属于本任务的既有改动。
 5. **汇报规范**：
    - 所有结论必须有实测日志、调用栈、单测或命令输出支撑；未验证项明确标出。
@@ -40,9 +41,9 @@ user-invocable: true
   - `python3 scripts_v2/alforce_cli.py status` — 查看活跃 unit、最近工具调用、语料进度与 `todo` 队列
   - `python3 scripts_v2/alforce_cli.py db check` — 校验 SQLite 完整性、外键与 schema 版本
   - `python3 scripts_v2/alforce_cli.py supervise --discover` — 从 `state.db`（历史语料兜底 `progress_graph.json`）输出监工页数据源
-  - `python3 scripts_v2/alforce_cli.py run edd --config configs/f2c_<name>.json --action allcpp|resume|reset --fix --agent codex --keep-going --wait`
-  - `python3 scripts_v2/alforce_cli.py run fix --config configs/f2c_<name>.json --corpus <name> --key <key> --stem <stem> --fail-status <STATUS> --fail-details "<证据>" --log-path <log> --agent codex --wait`
-  - `python3 scripts_v2/alforce_cli.py run tdd --entry <entry_id> --agent codex --wait`
+  - `python3 scripts_v2/alforce_cli.py run edd --config configs/f2c_<name>.json --action allcpp|resume|reset --fix --agent claude --keep-going --wait`
+  - `python3 scripts_v2/alforce_cli.py run fix --config configs/f2c_<name>.json --corpus <name> --key <key> --stem <stem> --fail-status <STATUS> --fail-details "<证据>" --log-path <log> --agent claude --wait`
+  - `python3 scripts_v2/alforce_cli.py run tdd --entry <entry_id> --agent claude --wait`
   - `python3 scripts_v2/alforce_cli.py stop [<wf_id>|--all]` / `abort [<wf_id>|--all]`
 
 ---
@@ -63,7 +64,7 @@ user-invocable: true
 
 ### B. `todo` 队列遗留 `open > 0` 或既有测试被新提交打坏
 1. 若 `status` 显示 `Todo: open > 0`（例如上轮提交引入了回归）：
-   - 先暂停/等待当前语料周期，使用 `alforce_cli.py run tdd --entry <id> --agent codex --wait` 清空 `open` 条目，确认 `open == 0` 后再续跑语料。
+   - 先暂停/等待当前语料周期，使用 `alforce_cli.py run tdd --entry <id> --agent claude --wait` 清空 `open` 条目，确认 `open == 0` 后再续跑语料。
 
 ### C. 编排 / 守门 / 可观测性缺陷（Harness Bug）
 - 若发现如下基础设施漏洞：

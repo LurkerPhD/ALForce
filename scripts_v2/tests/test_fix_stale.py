@@ -169,3 +169,95 @@ def test_replayed_begin_rechecks_conversion(fix_case):
     assert replayed.skipped and replayed.failure_stale
     with Store(db) as s:
         assert s.stems.get_fix_attempt('demo', key) == 1
+
+
+def test_append_only_units_preserve_failed_attempt_history_on_resume(fix_case, monkeypatch):
+    from edd import agent as agent_mod
+    from orch import unit as unit_mod
+    from orch.fix_types import EtAgentInput
+
+    root, cfg, db, key, _cpp = fix_case
+    with Store(db) as s:
+        s.stems.set_status('demo', key, st.STATE_F2C_FAIL)
+
+    meta = [('fix-old', 'r-old', 1)]
+    monkeypatch.setattr(acts, '_activity_meta', lambda: meta[0])
+    monkeypatch.setattr(unit_mod, '_activity_meta', lambda: meta[0])
+
+    first = begin(
+        fix_case,
+        fail_status=st.STATE_F2C_FAIL,
+        parent_workflow_id='edd-old',
+        parent_unit_key='edd:convert:old',
+        stage='convert',
+    )
+    assert not first.skipped and first.fix_attempt == 1
+
+    monkeypatch.setattr(agent_mod, 'run', lambda *a, **kw: 1)
+    acts.u_et_agent(EtAgentInput(
+        repo_root=str(root), config_path=str(cfg), db_path=str(db),
+        corpus='demo', key=key, stem='foo.F90', verify_attempt=1,
+        parent_workflow_id='edd-old', parent_unit_key='edd:convert:old', stage='convert',
+    ))
+
+    meta[0] = ('fix-new', 'r-new', 1)
+    resumed = begin(
+        fix_case,
+        fail_status=st.STATE_F2C_FAIL,
+        parent_workflow_id='edd-new',
+        parent_unit_key='edd:convert:new',
+        stage='convert',
+    )
+    assert resumed.skipped and resumed.fix_attempt == 1
+
+    monkeypatch.setattr(agent_mod, 'run', lambda *a, **kw: 0)
+    acts.u_et_agent(EtAgentInput(
+        repo_root=str(root), config_path=str(cfg), db_path=str(db),
+        corpus='demo', key=key, stem='foo.F90', verify_attempt=1,
+        parent_workflow_id='edd-new', parent_unit_key='edd:convert:new', stage='convert',
+    ))
+
+    with Store(db) as s:
+        assert s.stems.get_fix_attempt('demo', key) == 1
+        rows = s.conn.execute(
+            'SELECT workflow_id, status FROM units WHERE unit_key = ? ORDER BY id ASC',
+            (f'fix:et_agent:demo:{key}:1:1',),
+        ).fetchall()
+        assert [(r['workflow_id'], r['status']) for r in rows] == [
+            ('fix-old', 'failed'),
+            ('fix-new', 'completed'),
+        ]
+
+
+def test_agent_activities_disable_blind_run_unit_heartbeat_loop(fix_case, monkeypatch):
+    from orch import tdd_activities as tdd_acts
+    from orch.fix_types import EtAgentInput
+    from orch.tdd_types import TddFixInput, TddRepairInput
+    from orch.unit import UnitResult
+
+    root, cfg, db, key, _ = fix_case
+    seen: list[tuple[str, float]] = []
+
+    def fake_run_unit(uk, fn, *, kind='', heartbeat_interval_s=15.0, **kw):
+        seen.append((kind, heartbeat_interval_s))
+        return UnitResult(unit_key=uk, status='completed', data={})
+
+    monkeypatch.setattr(acts, 'run_unit', fake_run_unit)
+    monkeypatch.setattr(tdd_acts, 'run_unit', fake_run_unit)
+
+    acts.u_et_agent(EtAgentInput(
+        repo_root=str(root), config_path=str(cfg), db_path=str(db),
+        corpus='demo', key=key, stem='foo.F90',
+    ))
+    tdd_acts.u_tdd_agent_fix(TddFixInput(
+        repo_root=str(root), db_path=str(db), entry_id='gap_demo', attempt=1, corpus='demo',
+    ))
+    tdd_acts.u_tdd_repair_test(TddRepairInput(
+        repo_root=str(root), db_path=str(db), entry_id='gap_demo', attempt=1, corpus='demo',
+    ))
+
+    assert seen == [
+        ('et_agent', 0),
+        ('tdd_agent_fix', 0),
+        ('tdd_repair_test', 0),
+    ]

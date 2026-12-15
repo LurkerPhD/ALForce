@@ -50,12 +50,30 @@ def _agent_timeout_min() -> int:
         return 120
 
 
+def _agent_stall_timeouts() -> tuple[Optional[float], Optional[float]]:
+    """Return (waiting_model_s, running_tool_s) stall limits from config.json."""
+    default_wait = 300.0
+    default_tool = 900.0
+    try:
+        cfg = json.loads(root_config_path(PROJECT_ROOT).read_text('utf-8'))
+        edd_cfg = cfg.get('edd') or {}
+        raw_wait = edd_cfg.get('agent_stall_timeout_s', default_wait)
+        raw_tool = edd_cfg.get('agent_tool_stall_timeout_s', default_tool)
+        wait_v = float(raw_wait)
+        tool_v = float(raw_tool)
+        return (wait_v if wait_v > 0 else None), (tool_v if tool_v > 0 else None)
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return default_wait, default_tool
+
+
 def run(prompt: str, label: str, root, agent: Optional[str] = None,
         continue_session: bool = False, log_path: Optional[Path] = None,
         timeout: Optional[float] = None,
         on_event: Optional[Callable[[StreamEvent], None]] = None,
         on_heartbeat: Optional[Callable[[HeartbeatInfo], None]] = None,
         heartbeat_interval: float = 15.0,
+        stall_timeout: Optional[float] = None,
+        tool_stall_timeout: Optional[float] = None,
         event_sink: Optional[events.EventSink] = None) -> int:
     """Run the configured agent with *prompt*. Returns the exit code.
 
@@ -82,6 +100,11 @@ def run(prompt: str, label: str, root, agent: Optional[str] = None,
     if timeout is None:
         tm = _agent_timeout_min()
         timeout = tm * 60 if tm > 0 else None
+    cfg_stall, cfg_tool_stall = _agent_stall_timeouts()
+    eff_stall_timeout = stall_timeout if stall_timeout is not None else cfg_stall
+    eff_tool_stall_timeout = (
+        tool_stall_timeout if tool_stall_timeout is not None else cfg_tool_stall
+    )
     sink = event_sink if event_sink is not None else events.get_active_sink()
     eff_on_event = (
         _compose_cb(on_event, events.make_agent_event_cb(sink))
@@ -114,24 +137,25 @@ def run(prompt: str, label: str, root, agent: Optional[str] = None,
                 log.action(f'{label}: agent output in {log_path}', action=Action.FAIL)
             raise
 
-    if otel_cm is not None:
-        with otel_cm as otel_tracer:
-            eff_on_event = _compose_cb(eff_on_event, otel_tracer.on_event)
-            extra: dict = {}
-            if eff_on_event is not None:
-                extra['on_event'] = eff_on_event
-            if eff_on_heartbeat is not None:
-                extra['on_heartbeat'] = eff_on_heartbeat
-                extra['heartbeat_interval'] = heartbeat_interval
-            rc = _invoke(extra)
-    else:
-        extra = {}
-        if eff_on_event is not None:
-            extra['on_event'] = eff_on_event
+    def _build_extra(event_cb) -> dict:
+        extra: dict = {}
+        if event_cb is not None:
+            extra['on_event'] = event_cb
         if eff_on_heartbeat is not None:
             extra['on_heartbeat'] = eff_on_heartbeat
             extra['heartbeat_interval'] = heartbeat_interval
-        rc = _invoke(extra)
+        if eff_stall_timeout is not None:
+            extra['stall_timeout'] = eff_stall_timeout
+        if eff_tool_stall_timeout is not None:
+            extra['tool_stall_timeout'] = eff_tool_stall_timeout
+        return extra
+
+    if otel_cm is not None:
+        with otel_cm as otel_tracer:
+            eff_on_event = _compose_cb(eff_on_event, otel_tracer.on_event)
+            rc = _invoke(_build_extra(eff_on_event))
+    else:
+        rc = _invoke(_build_extra(eff_on_event))
     if log_path:
         log.action(f"{label} → rc={rc}（完整输出已存 {log_path}）",
                    action=Action.AGENT)

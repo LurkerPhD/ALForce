@@ -15,11 +15,13 @@ from temporalio.common import RetryPolicy
 from temporalio.exceptions import ActivityError, CancelledError
 
 from .signals import (
+    ACT_WF_LIFECYCLE,
     AbortPayload,
     QUERY_STATUS,
     SIGNAL_ABORT,
     SIGNAL_REQUEST_STOP,
     StopPayload,
+    WorkflowLifecycleInput,
     WorkflowStatus,
 )
 from .tdd_types import (
@@ -170,6 +172,53 @@ class TddWorkflow:
     @workflow.run
     async def run(self, inp: TddWorkflowInput) -> TddWorkflowResult:
         info = workflow.info()
+        det_attempts = max(1, int(inp.deterministic_max_attempts))
+        track_lifecycle = getattr(info, 'parent', None) is None and bool(inp.repo_root or inp.db_path)
+        res: TddWorkflowResult | None = None
+        err_reason = ''
+        try:
+            res = await self._run_inner(inp)
+            return res
+        except CancelledError as exc:
+            err_reason = str(exc) or self._abort_reason or 'cancelled'
+            raise
+        except Exception as exc:
+            err_reason = str(exc) or type(exc).__name__
+            raise
+        finally:
+            if track_lifecycle:
+                try:
+                    st_val = (
+                        res.status.lower()
+                        if res is not None
+                        else ('aborted' if self._abort_requested else 'failed')
+                    )
+                    reason = res.reason if res is not None else err_reason
+                    code = int(res.exit_code) if res is not None else 1
+                    await self._run_act(
+                        ACT_WF_LIFECYCLE,
+                        WorkflowLifecycleInput(
+                            repo_root=inp.repo_root,
+                            db_path=inp.db_path,
+                            phase='exit',
+                            workflow_type='tdd',
+                            corpus=inp.corpus,
+                            stage=inp.stage,
+                            agent=inp.agent,
+                            status=st_val,
+                            reason=reason,
+                            exit_code=code,
+                            parent_workflow_id=inp.parent_workflow_id,
+                        ),
+                        dict,
+                        start_to_close_s=60.0,
+                        max_attempts=det_attempts,
+                    )
+                except BaseException:
+                    pass
+
+    async def _run_inner(self, inp: TddWorkflowInput) -> TddWorkflowResult:
+        info = workflow.info()
         run_key = f'{info.workflow_id}:{info.run_id}'
         attempts_by_entry: dict[str, int] = {}
         det_attempts = max(1, int(inp.deterministic_max_attempts))
@@ -182,7 +231,7 @@ class TddWorkflow:
             if ctrl is not None:
                 return ctrl
 
-            if info.parent is None and inp.repo_root:
+            if getattr(info, 'parent', None) is None and inp.repo_root:
                 await self._run_act(
                     ACT_RECONCILE_CRASH,
                     {
@@ -194,9 +243,26 @@ class TddWorkflow:
                     start_to_close_s=120.0,
                     max_attempts=det_attempts,
                 )
-                ctrl = self._check_control()
-                if ctrl is not None:
-                    return ctrl
+            if getattr(info, 'parent', None) is None and (inp.repo_root or inp.db_path):
+                await self._run_act(
+                    ACT_WF_LIFECYCLE,
+                    WorkflowLifecycleInput(
+                        repo_root=inp.repo_root,
+                        db_path=inp.db_path,
+                        phase='enter',
+                        workflow_type='tdd',
+                        corpus=inp.corpus,
+                        stage=inp.stage,
+                        agent=inp.agent,
+                        parent_workflow_id=inp.parent_workflow_id,
+                    ),
+                    dict,
+                    start_to_close_s=60.0,
+                    max_attempts=det_attempts,
+                )
+            ctrl = self._check_control()
+            if ctrl is not None:
+                return ctrl
 
             for iteration in range(1, max(1, int(inp.max_iterations)) + 1):
                 # Clean-stop boundary #1: before u_tdd_select_entry

@@ -264,6 +264,10 @@ def make_heartbeat_cb(
             'last_tool_call': getattr(hb, 'last_tool_call', None),
             'output_lines': int(getattr(hb, 'output_lines', 0)),
             'output_bytes': int(getattr(hb, 'output_bytes', 0)),
+            'idle_s': round(float(getattr(hb, 'idle_s', 0.0)), 3),
+            'in_flight_tool': getattr(hb, 'in_flight_tool', None),
+            'tool_calls': int(getattr(hb, 'tool_calls', 0)),
+            'state': str(getattr(hb, 'state', 'waiting_model') or 'waiting_model'),
         })
 
     return _on_heartbeat

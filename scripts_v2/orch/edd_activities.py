@@ -457,7 +457,7 @@ def u_edd_ensure_origin(inp: EddEnsureOriginInput) -> EddEnsureOriginResult:
         db_path=db_path,
         repo_root=root,
         corpus=corpus,
-        stage='build',
+        stage='setup',
     )
     payload = dict(res.data or {})
     return EddEnsureOriginResult(
@@ -541,6 +541,7 @@ def u_convert_candidates(inp: ConvertCandidatesInput) -> ConvertCandidatesResult
                 src_tree_hash=src_hash,
                 converted=converted,
                 reason=reason,
+                unit_key=unit_key,
             )
         )
 
@@ -565,7 +566,7 @@ def u_convert_candidates(inp: ConvertCandidatesInput) -> ConvertCandidatesResult
         converted=bool(payload.get('converted', False)),
         reason=str(payload.get('reason', '')),
         skipped=bool(res.skipped),
-        unit_key=str(payload.get('unit_key', unit_key)),
+        unit_key=str(payload.get('unit_key') or unit_key),
     )
 
 
@@ -753,6 +754,7 @@ def u_sweep_build_all_cpp(inp: SweepBuildInput) -> SweepBuildResult:
                 failure_sig=sig,
                 log_path=str(log_path),
                 n_stems=len(all_pass_overlay),
+                unit_key=unit_key,
             )
         )
 
@@ -777,7 +779,7 @@ def u_sweep_build_all_cpp(inp: SweepBuildInput) -> SweepBuildResult:
         n_stems=int(payload.get('n_stems', len(all_pass_overlay))),
         reason=str(payload.get('reason', '')),
         skipped=bool(res.skipped),
-        unit_key=str(payload.get('unit_key', unit_key)),
+        unit_key=str(payload.get('unit_key') or unit_key),
     )
 
 
@@ -863,6 +865,7 @@ def u_sweep_bench_all_cpp(inp: SweepBenchInput) -> SweepBenchResult:
                 fail_details=fail_details,
                 failure_sig=sig,
                 log_path=str(log_path),
+                unit_key=unit_key,
             )
         )
 
@@ -884,7 +887,7 @@ def u_sweep_bench_all_cpp(inp: SweepBenchInput) -> SweepBenchResult:
         log_path=str(payload.get('log_path', '')),
         reason=str(payload.get('reason', '')),
         skipped=bool(res.skipped),
-        unit_key=str(payload.get('unit_key', unit_key)),
+        unit_key=str(payload.get('unit_key') or unit_key),
     )
 
 
@@ -1214,6 +1217,7 @@ def u_stem_build(inp: StemBuildInput) -> StemBuildResult:
                 build_ok=bool(ok),
                 fail_details=fail_details,
                 log_path=str(log_path),
+                unit_key=unit_key,
             )
         )
         out.update({'latest_key': inp.key, 'n_pass': n_pass, 'n_total': n_total})
@@ -1236,7 +1240,7 @@ def u_stem_build(inp: StemBuildInput) -> StemBuildResult:
         log_path=str(payload.get('log_path', '')),
         reason=str(payload.get('reason', '')),
         skipped=bool(res.skipped),
-        unit_key=str(payload.get('unit_key', unit_key)),
+        unit_key=str(payload.get('unit_key') or unit_key),
     )
 
 
@@ -1331,6 +1335,7 @@ def u_stem_bench_classify(inp: StemBenchClassifyInput) -> StemBenchClassifyResul
                 fail_details=fail_details[:2000],
                 log_path=str(log_path),
                 bench_elapsed=round(bench_elapsed, 3),
+                unit_key=unit_key,
             )
         )
         out.update({'latest_key': inp.key, 'n_pass': n_pass, 'n_total': n_total})
@@ -1354,7 +1359,7 @@ def u_stem_bench_classify(inp: StemBenchClassifyInput) -> StemBenchClassifyResul
         bench_elapsed=float(payload.get('bench_elapsed', 0.0)),
         reason=str(payload.get('reason', '')),
         skipped=bool(res.skipped),
-        unit_key=str(payload.get('unit_key', unit_key)),
+        unit_key=str(payload.get('unit_key') or unit_key),
     )
 
 

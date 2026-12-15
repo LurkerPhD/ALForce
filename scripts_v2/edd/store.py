@@ -21,7 +21,7 @@ from typing import Any
 from alcorpora.verify import log
 from . import config
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DB_ENV_VAR = 'ALFORCE_DB_PATH'
 DEFAULT_TODO_GENERATOR = 'scripts_v2/test.py run'
 BASELINE_KEY = 'baseline/baseline'
@@ -565,7 +565,7 @@ def derive_unit_outcome(status: str, result: dict[str, Any] | None) -> str:
         if stem_res in ('BUILD_FAIL', 'DIFF', 'CRASHED', 'TIMEOUT', 'F2C_FAIL'):
             return 'not_passed'
         return 'ok'
-    if status in ('failed', 'aborted'):
+    if status in ('failed', 'aborted', 'crashed', 'paused'):
         return status
     return ''
 
@@ -582,10 +582,21 @@ class _UnitsRepo:
 
     def get(self, unit_key: str) -> dict[str, Any] | None:
         row = self._s.conn.execute(
-            'SELECT unit_key, workflow_id, run_id, parent_workflow_id, '
+            'SELECT id, unit_key, workflow_id, run_id, parent_workflow_id, '
             'parent_unit_key, corpus, stage, kind, status, outcome, attempt, '
             'result_json, git_commit, agent_pgid, agent_started, started, '
-            'finished FROM units WHERE unit_key = ?',
+            'finished FROM units WHERE unit_key = ? ORDER BY id DESC LIMIT 1',
+            (unit_key,),
+        ).fetchone()
+        return self._row_to_dict(row) if row is not None else None
+
+    def get_completed(self, unit_key: str) -> dict[str, Any] | None:
+        row = self._s.conn.execute(
+            'SELECT id, unit_key, workflow_id, run_id, parent_workflow_id, '
+            'parent_unit_key, corpus, stage, kind, status, outcome, attempt, '
+            'result_json, git_commit, agent_pgid, agent_started, started, '
+            'finished FROM units WHERE unit_key = ? AND status = "completed" '
+            'ORDER BY id DESC LIMIT 1',
             (unit_key,),
         ).fetchone()
         return self._row_to_dict(row) if row is not None else None
@@ -594,19 +605,19 @@ class _UnitsRepo:
                          run_id: str | None = None) -> list[dict[str, Any]]:
         if run_id is None:
             rows = self._s.conn.execute(
-                'SELECT unit_key, workflow_id, run_id, parent_workflow_id, '
+                'SELECT id, unit_key, workflow_id, run_id, parent_workflow_id, '
                 'parent_unit_key, corpus, stage, kind, status, outcome, attempt, '
                 'result_json, git_commit, agent_pgid, agent_started, started, '
-                'finished FROM units WHERE workflow_id = ? ORDER BY started',
+                'finished FROM units WHERE workflow_id = ? ORDER BY id ASC',
                 (workflow_id,),
             ).fetchall()
         else:
             rows = self._s.conn.execute(
-                'SELECT unit_key, workflow_id, run_id, parent_workflow_id, '
+                'SELECT id, unit_key, workflow_id, run_id, parent_workflow_id, '
                 'parent_unit_key, corpus, stage, kind, status, outcome, attempt, '
                 'result_json, git_commit, agent_pgid, agent_started, started, '
                 'finished FROM units WHERE workflow_id = ? AND run_id = ? '
-                'ORDER BY started',
+                'ORDER BY id ASC',
                 (workflow_id, run_id),
             ).fetchall()
         return [self._row_to_dict(r) for r in rows]
@@ -616,145 +627,106 @@ class _UnitsRepo:
               corpus: str = '', stage: str = '',
               kind: str = '', attempt: int = 1,
               agent_pgid: int | None = None, agent_started: str = '',
-              started: str | None = None) -> None:
+              started: str | None = None) -> int:
         ts = log.now_str() if started is None else started
         norm_corpus = canonical_corpus_name(corpus)
         with self._s.tx():
-            self._s.conn.execute(
+            cur = self._s.conn.execute(
                 'INSERT INTO units(unit_key, workflow_id, run_id, '
                 'parent_workflow_id, parent_unit_key, corpus, stage, kind, '
                 'status, outcome, attempt, result_json, git_commit, agent_pgid, '
                 'agent_started, started, finished) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, "running", "", ?, "{}", "", ?, ?, ?, "") '
-                'ON CONFLICT(unit_key) DO UPDATE SET '
-                'workflow_id = excluded.workflow_id, '
-                'run_id = excluded.run_id, '
-                'parent_workflow_id = CASE WHEN excluded.parent_workflow_id != "" '
-                'THEN excluded.parent_workflow_id ELSE units.parent_workflow_id END, '
-                'parent_unit_key = CASE WHEN excluded.parent_unit_key != "" '
-                'THEN excluded.parent_unit_key ELSE units.parent_unit_key END, '
-                'corpus = CASE WHEN excluded.corpus != "" '
-                'THEN excluded.corpus ELSE units.corpus END, '
-                'stage = CASE WHEN excluded.stage != "" '
-                'THEN excluded.stage ELSE units.stage END, '
-                'kind = excluded.kind, '
-                'status = "running", '
-                'outcome = "", '
-                'attempt = excluded.attempt, '
-                'agent_pgid = excluded.agent_pgid, '
-                'agent_started = excluded.agent_started, '
-                'started = excluded.started, '
-                'finished = ""',
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, "running", "", ?, "{}", "", ?, ?, ?, "")',
                 (unit_key, workflow_id, run_id, parent_workflow_id,
                  parent_unit_key, norm_corpus, stage, kind, int(attempt),
                  agent_pgid, agent_started, ts),
             )
+            return int(cur.lastrowid or 0)
 
     def finish(self, unit_key: str, *, status: str = 'completed',
                outcome: str = '',
                result: dict[str, Any] | None = None,
                git_commit: str = '', finished: str | None = None,
                parent_workflow_id: str = '', parent_unit_key: str = '',
-               corpus: str = '', stage: str = '') -> None:
+               corpus: str = '', stage: str = '',
+               workflow_id: str = '', run_id: str = '',
+               exec_id: int | None = None) -> None:
         ts = log.now_str() if finished is None else finished
         res_json = json.dumps(result if result is not None else {})
         norm_corpus = canonical_corpus_name(corpus)
         eff_outcome = outcome or derive_unit_outcome(status, result)
         with self._s.tx():
-            self._s.conn.execute(
-                'INSERT INTO units(unit_key, parent_workflow_id, parent_unit_key, '
-                'corpus, stage, status, outcome, result_json, git_commit, agent_pgid, finished) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?) '
-                'ON CONFLICT(unit_key) DO UPDATE SET '
-                'parent_workflow_id = CASE WHEN excluded.parent_workflow_id != "" '
-                'THEN excluded.parent_workflow_id ELSE units.parent_workflow_id END, '
-                'parent_unit_key = CASE WHEN excluded.parent_unit_key != "" '
-                'THEN excluded.parent_unit_key ELSE units.parent_unit_key END, '
-                'corpus = CASE WHEN excluded.corpus != "" '
-                'THEN excluded.corpus ELSE units.corpus END, '
-                'stage = CASE WHEN excluded.stage != "" '
-                'THEN excluded.stage ELSE units.stage END, '
-                'status = excluded.status, '
-                'outcome = excluded.outcome, '
-                'result_json = excluded.result_json, '
-                'git_commit = CASE WHEN excluded.git_commit != "" '
-                'THEN excluded.git_commit ELSE units.git_commit END, '
-                'agent_pgid = NULL, '
-                'finished = excluded.finished',
-                (unit_key, parent_workflow_id, parent_unit_key, norm_corpus, stage,
-                 status, eff_outcome, res_json, git_commit, ts),
-            )
+            target_id = exec_id
+            if target_id is None:
+                row = self._s.conn.execute(
+                    'SELECT id FROM units WHERE unit_key = ? ORDER BY id DESC LIMIT 1',
+                    (unit_key,),
+                ).fetchone()
+                if row is not None:
+                    target_id = int(row['id'])
+            if target_id is not None:
+                self._s.conn.execute(
+                    'UPDATE units SET '
+                    'parent_workflow_id = CASE WHEN ? != "" THEN ? ELSE parent_workflow_id END, '
+                    'parent_unit_key = CASE WHEN ? != "" THEN ? ELSE parent_unit_key END, '
+                    'corpus = CASE WHEN ? != "" THEN ? ELSE corpus END, '
+                    'stage = CASE WHEN ? != "" THEN ? ELSE stage END, '
+                    'status = ?, '
+                    'outcome = ?, '
+                    'result_json = ?, '
+                    'git_commit = CASE WHEN ? != "" THEN ? ELSE git_commit END, '
+                    'agent_pgid = NULL, '
+                    'finished = ? '
+                    'WHERE id = ?',
+                    (
+                        parent_workflow_id, parent_workflow_id,
+                        parent_unit_key, parent_unit_key,
+                        norm_corpus, norm_corpus,
+                        stage, stage,
+                        status, eff_outcome, res_json,
+                        git_commit, git_commit,
+                        ts, target_id,
+                    ),
+                )
+            else:
+                self._s.conn.execute(
+                    'INSERT INTO units(unit_key, workflow_id, run_id, '
+                    'parent_workflow_id, parent_unit_key, corpus, stage, status, '
+                    'outcome, result_json, git_commit, agent_pgid, finished) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)',
+                    (unit_key, workflow_id, run_id, parent_workflow_id,
+                     parent_unit_key, norm_corpus, stage, status, eff_outcome,
+                     res_json, git_commit, ts),
+                )
 
     def set_agent_pgid(self, unit_key: str, pgid: int | None,
-                       agent_started: str | None = None) -> None:
+                       agent_started: str | None = None,
+                       *, exec_id: int | None = None) -> None:
         started = log.now_str() if (agent_started is None and pgid is not None) else (agent_started or '')
         with self._s.tx():
+            target_id = exec_id
+            if target_id is None:
+                row = self._s.conn.execute(
+                    'SELECT id FROM units WHERE unit_key = ? ORDER BY id DESC LIMIT 1',
+                    (unit_key,),
+                ).fetchone()
+                if row is None:
+                    return
+                target_id = int(row['id'])
             self._s.conn.execute(
                 'UPDATE units SET agent_pgid = ?, agent_started = ? '
-                'WHERE unit_key = ?',
-                (pgid, started, unit_key),
+                'WHERE id = ?',
+                (pgid, started, target_id),
             )
 
     def running_with_pgid(self) -> list[dict[str, Any]]:
         rows = self._s.conn.execute(
-            'SELECT unit_key, workflow_id, run_id, parent_workflow_id, '
+            'SELECT id, unit_key, workflow_id, run_id, parent_workflow_id, '
             'parent_unit_key, corpus, stage, kind, status, outcome, attempt, '
             'result_json, git_commit, agent_pgid, agent_started, started, '
             'finished FROM units WHERE agent_pgid IS NOT NULL',
         ).fetchall()
         return [self._row_to_dict(r) for r in rows]
-
-    def _is_corpus_finished(self, corpus: str) -> bool:
-        gate = self._s.conn.execute(
-            'SELECT 1 FROM units WHERE unit_key = ? AND status = "completed" LIMIT 1',
-            (f'edd:stage_pass:{corpus}:runtime',),
-        ).fetchone()
-        if gate is not None:
-            return True
-        row = self._s.conn.execute(
-            'SELECT COUNT(*) AS total, '
-            'SUM(CASE WHEN status != "PASS" THEN 1 ELSE 0 END) AS non_pass '
-            'FROM stems WHERE corpus = ? AND status != "" AND stem != ?',
-            (corpus, BASELINE_KEY),
-        ).fetchone()
-        if row is not None and int(row['total'] or 0) > 0 and int(row['non_pass'] or 0) == 0:
-            return True
-        return False
-
-    def latest_unfinished_corpus(self) -> tuple[str, str]:
-        """Return ``(corpus, stage)`` of the most recent unfinished corpus, or ``('', '')``."""
-        rows = self._s.conn.execute(
-            'SELECT corpus, stage FROM units WHERE corpus != "" '
-            'ORDER BY COALESCE(NULLIF(finished, ""), started) DESC, rowid DESC',
-        ).fetchall()
-        seen: dict[str, str] = {}
-        order: list[str] = []
-        for r in rows:
-            cname = canonical_corpus_name(str(r['corpus']))
-            if not cname:
-                continue
-            if cname not in seen:
-                seen[cname] = str(r['stage'] or '')
-                order.append(cname)
-            elif not seen[cname] and r['stage']:
-                seen[cname] = str(r['stage'])
-        for cname in order:
-            if not self._is_corpus_finished(cname):
-                return cname, seen[cname]
-
-        corpus_rows = self._s.conn.execute(
-            'SELECT name FROM corpus ORDER BY updated DESC, name',
-        ).fetchall()
-        for cr in corpus_rows:
-            cname = canonical_corpus_name(str(cr['name']))
-            if cname and not self._is_corpus_finished(cname):
-                has_stems = self._s.conn.execute(
-                    'SELECT 1 FROM stems WHERE corpus = ? AND status != "" AND stem != ? LIMIT 1',
-                    (cname, BASELINE_KEY),
-                ).fetchone()
-                if has_stems is not None:
-                    return cname, ''
-        return '', ''
 
 
 class _EventsRepo:
@@ -1189,6 +1161,54 @@ def _migrate_canonical_corpus(conn: sqlite3.Connection) -> None:
     )
 
 
+def _rebuild_units_v4(conn: sqlite3.Connection) -> None:
+    """Rebuild legacy ``units(unit_key PK)`` into append-only ``units(id PK, ...)``."""
+    cols = {r[1] for r in conn.execute('PRAGMA table_info(units)')}
+    if 'id' in cols:
+        return
+    conn.execute('DROP INDEX IF EXISTS idx_units_workflow')
+    conn.execute('DROP INDEX IF EXISTS idx_units_corpus_stage')
+    conn.execute('DROP INDEX IF EXISTS idx_units_status')
+    conn.execute(
+        'CREATE TABLE units_v4 ('
+        'id INTEGER PRIMARY KEY AUTOINCREMENT, '
+        'unit_key TEXT NOT NULL, '
+        "workflow_id TEXT NOT NULL DEFAULT '', "
+        "run_id TEXT NOT NULL DEFAULT '', "
+        "parent_workflow_id TEXT NOT NULL DEFAULT '', "
+        "parent_unit_key TEXT NOT NULL DEFAULT '', "
+        "corpus TEXT NOT NULL DEFAULT '', "
+        "stage TEXT NOT NULL DEFAULT '', "
+        "kind TEXT NOT NULL DEFAULT '', "
+        "status TEXT NOT NULL DEFAULT '', "
+        "outcome TEXT NOT NULL DEFAULT '', "
+        'attempt INTEGER NOT NULL DEFAULT 0, '
+        "result_json TEXT NOT NULL DEFAULT '{}', "
+        "git_commit TEXT NOT NULL DEFAULT '', "
+        'agent_pgid INTEGER, '
+        "agent_started TEXT NOT NULL DEFAULT '', "
+        "started TEXT NOT NULL DEFAULT '', "
+        "finished TEXT NOT NULL DEFAULT ''"
+        ')'
+    )
+    conn.execute(
+        'INSERT INTO units_v4 ('
+        'unit_key, workflow_id, run_id, parent_workflow_id, parent_unit_key, '
+        'corpus, stage, kind, status, outcome, attempt, result_json, '
+        'git_commit, agent_pgid, agent_started, started, finished'
+        ') SELECT '
+        "unit_key, COALESCE(workflow_id, ''), COALESCE(run_id, ''), "
+        "COALESCE(parent_workflow_id, ''), COALESCE(parent_unit_key, ''), "
+        "COALESCE(corpus, ''), COALESCE(stage, ''), COALESCE(kind, ''), "
+        "COALESCE(status, ''), COALESCE(outcome, ''), COALESCE(attempt, 0), "
+        "COALESCE(result_json, '{}'), COALESCE(git_commit, ''), agent_pgid, "
+        "COALESCE(agent_started, ''), COALESCE(started, ''), COALESCE(finished, '') "
+        'FROM units ORDER BY rowid ASC'
+    )
+    conn.execute('DROP TABLE units')
+    conn.execute('ALTER TABLE units_v4 RENAME TO units')
+
+
 class Store:
     """SQLite domain store with WAL mode and explicit short transactions."""
 
@@ -1257,6 +1277,7 @@ class Store:
                                             f'ALTER TABLE {table} ADD COLUMN {col} '
                                             "TEXT NOT NULL DEFAULT ''"
                                         )
+                            _rebuild_units_v4(conn)
                             for stmt in statements:
                                 if not stmt.startswith('CREATE TABLE'):
                                     conn.execute(stmt)

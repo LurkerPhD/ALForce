@@ -81,11 +81,13 @@ from .edd_types import (
 )
 from .fix_types import FixWorkflowInput, FixWorkflowResult
 from .signals import (
+    ACT_WF_LIFECYCLE,
     AbortPayload,
     QUERY_STATUS,
     SIGNAL_ABORT,
     SIGNAL_REQUEST_STOP,
     StopPayload,
+    WorkflowLifecycleInput,
     WorkflowStatus,
     stage_for_fail_status,
 )
@@ -117,6 +119,8 @@ class EddWorkflow:
         self._abort_reason: str = ''
         self._active_handle: workflow.ActivityHandle[Any] | None = None
         self._active_child: workflow.ChildWorkflowHandle[Any, Any] | None = None
+        self._current_stage: str = 'setup'
+        self._continued: bool = False
 
     async def _forward_child_signal(
         self,
@@ -420,6 +424,60 @@ class EddWorkflow:
 
     @workflow.run
     async def run(self, inp: EddWorkflowInput) -> EddWorkflowResult:
+        info = workflow.info()
+        det_attempts = max(1, int(inp.deterministic_max_attempts))
+        track_lifecycle = getattr(info, 'parent', None) is None and bool(inp.repo_root or inp.db_path)
+        self._current_stage = (
+            'runtime' if (inp.setup_done and not inp.is_baseline) else (
+                'build' if inp.setup_done else 'setup'
+            )
+        )
+        self._continued = False
+        res: EddWorkflowResult | None = None
+        err_reason = ''
+        try:
+            res = await self._run_inner(inp)
+            return res
+        except CancelledError as exc:
+            err_reason = str(exc) or self._abort_reason or 'cancelled'
+            raise
+        except Exception as exc:
+            err_reason = str(exc) or type(exc).__name__
+            raise
+        finally:
+            if track_lifecycle and not self._continued:
+                try:
+                    st_val = (
+                        res.status.lower()
+                        if res is not None
+                        else ('aborted' if self._abort_requested else 'failed')
+                    )
+                    reason = res.reason if res is not None else err_reason
+                    code = int(res.exit_code) if res is not None else 1
+                    await self._run_act(
+                        ACT_WF_LIFECYCLE,
+                        WorkflowLifecycleInput(
+                            repo_root=inp.repo_root,
+                            db_path=inp.db_path,
+                            config_path=inp.config_path,
+                            phase='exit',
+                            workflow_type='edd',
+                            corpus=inp.corpus,
+                            stage=self._current_stage,
+                            action=inp.action,
+                            agent=inp.agent,
+                            status=st_val,
+                            reason=reason,
+                            exit_code=code,
+                        ),
+                        dict,
+                        start_to_close_s=60.0,
+                        max_attempts=det_attempts,
+                    )
+                except BaseException:
+                    pass
+
+    async def _run_inner(self, inp: EddWorkflowInput) -> EddWorkflowResult:
         det_attempts = max(1, int(inp.deterministic_max_attempts))
         build_timeout = float(inp.build_timeout) if inp.build_timeout > 0 else 3600.0
         bench_timeout = float(inp.bench_timeout) if inp.bench_timeout > 0 else 1800.0
@@ -451,9 +509,27 @@ class EddWorkflow:
                         start_to_close_s=120.0,
                         max_attempts=det_attempts,
                     )
-                    ctrl = self._check_control()
-                    if ctrl is not None:
-                        return ctrl
+                if getattr(workflow.info(), 'parent', None) is None and (inp.repo_root or inp.db_path):
+                    await self._run_act(
+                        ACT_WF_LIFECYCLE,
+                        WorkflowLifecycleInput(
+                            repo_root=inp.repo_root,
+                            db_path=inp.db_path,
+                            config_path=inp.config_path,
+                            phase='enter',
+                            workflow_type='edd',
+                            corpus=corpus,
+                            stage='setup',
+                            action=inp.action,
+                            agent=inp.agent,
+                        ),
+                        dict,
+                        start_to_close_s=60.0,
+                        max_attempts=det_attempts,
+                    )
+                ctrl = self._check_control()
+                if ctrl is not None:
+                    return ctrl
 
                 # Unit 1: u_edd_preflight
                 pre_res = await self._run_act(
@@ -540,6 +616,7 @@ class EddWorkflow:
                     return ctrl
 
                 # Unit 4: u_convert_candidates
+                self._current_stage = 'convert'
                 conv_res = await self._run_act(
                     ACT_CONVERT_CANDIDATES,
                     ConvertCandidatesInput(
@@ -667,6 +744,7 @@ class EddWorkflow:
                     return ctrl
 
                 # ── Phase ②: BUILD_FAIL sweep (when --fix, C8 in-memory) ─
+                self._current_stage = 'build'
                 if inp.fix:
                     prev_sweep_sig = ''
                     sweep_round = 0
@@ -705,6 +783,7 @@ class EddWorkflow:
                             if ctrl is not None:
                                 return ctrl
                             # Unit 8: u_sweep_bench_all_cpp
+                            self._current_stage = 'runtime'
                             sbench_res = await self._run_act(
                                 ACT_SWEEP_BENCH_ALL_CPP,
                                 SweepBenchInput(
@@ -801,6 +880,7 @@ class EddWorkflow:
 
             if self._is_baseline:
                 # Unit 10: u_baseline_build
+                self._current_stage = 'build'
                 bl_build = await self._run_act(
                     ACT_BASELINE_BUILD,
                     BaselineBuildInput(
@@ -823,6 +903,7 @@ class EddWorkflow:
                     return ctrl
 
                 # Unit 11: u_baseline_bench_apply
+                self._current_stage = 'runtime'
                 bl_apply = await self._run_act(
                     ACT_BASELINE_BENCH_APPLY,
                     BaselineBenchApplyInput(
@@ -861,6 +942,7 @@ class EddWorkflow:
                 if ctrl is not None:
                     return ctrl
 
+                self._continued = True
                 workflow.continue_as_new(
                     self._next_continue_input(
                         inp,
@@ -903,6 +985,7 @@ class EddWorkflow:
                 return ctrl
 
             # Unit 13: u_stem_build (separated from benchmark)
+            self._current_stage = 'build'
             stem_fix_round = fix_round_by_key.get(sel_res.key, 0)
             build_res = await self._run_act(
                 ACT_STEM_BUILD,
@@ -932,6 +1015,7 @@ class EddWorkflow:
                 return ctrl
 
             # Unit 14: u_stem_bench_classify (only run runtime verification if build succeeded)
+            self._current_stage = 'runtime'
             if build_res.build_ok:
                 bench_res = await self._run_act(
                     ACT_STEM_BENCH_CLASSIFY,
@@ -1087,6 +1171,7 @@ class EddWorkflow:
                     )
 
             # Bounded history: continue_as_new after every completed stem
+            self._continued = True
             workflow.continue_as_new(
                 self._next_continue_input(
                     inp,

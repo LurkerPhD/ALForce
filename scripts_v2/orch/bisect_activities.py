@@ -370,7 +370,7 @@ def u_bisect_ensure_origin(
         db_path=db_p,
         repo_root=_resolve_repo_root(inp.repo_root),
         corpus=corpus,
-        stage='build',
+        stage='setup',
     )
     data = res.data
     return BisectEnsureOriginResult(

@@ -544,7 +544,8 @@ class TestWatchTreeScrollingAndBilingual:
         assert '工作流执行树' in out_zh
         assert 'demo' in out_zh
         assert '① 转译阶段' in out_zh
-        assert '全局待修队列' in out_zh
+        assert '全局' in out_zh
+        assert '全局待修队列' not in out_zh
         assert 'EDD主流程-demo-续跑-1214_154500' in out_zh
         assert 'EDD↳提取-demo-转换失败-a-第1轮-154500' in out_zh
         assert 'EDD↳提取↳TDD-demo-gap_a-第1轮-154500' in out_zh
@@ -568,7 +569,8 @@ class TestWatchTreeScrollingAndBilingual:
         assert 'Workflow Tree' in out_en
         assert 'demo' in out_en
         assert '1. F2C Convert' in out_en
-        assert 'Global TDD Queue' in out_en
+        assert 'Global' in out_en
+        assert 'Global TDD Queue' not in out_en
         assert 'EDD-demo-resume-1214_154500' in out_en
         assert 'EDD-Fix-demo-convert-a-try1-154500' in out_en
         assert 'EDD-Fix-TDD-demo-gap_a-try1-154500' in out_en
@@ -745,6 +747,7 @@ class TestWatchTreeScrollingAndBilingual:
         max_offset = st.tree_total_lines - st.viewport_height
 
         seen_global = False
+        seen_reentry = False
         for _ in range(st.tree_total_lines):
             if st.unit_offset >= max_offset:
                 break
@@ -757,15 +760,16 @@ class TestWatchTreeScrollingAndBilingual:
             )
             out = _render_frame()
             frames.append(out)
-            if 'netcdf_fortran' in out and '全局待修队列' in out:
-                assert out.index('netcdf_fortran') < out.index('全局待修队列')
-            if '全局待修队列' in out:
+            if '全局' in out:
                 seen_global = True
-            elif seen_global:
-                assert 'netcdf_fortran' not in out
+            if 'netcdf_fortran（重入）' in out:
+                seen_reentry = True
 
         assert st.unit_offset == max_offset
         assert seen_global
+        assert seen_reentry
+        full_tree_txt = '\n'.join(frames)
+        assert full_tree_txt.index('netcdf_fortran') < full_tree_txt.index('全局') < full_tree_txt.index('netcdf_fortran（重入）')
         assert len(frames) > 1
 
     def test_interactive_layout_renders_scrollbar_moving_with_scroll(self, tmp_path: Path):
@@ -1459,3 +1463,188 @@ def test_stop_banner_ignores_unrelated_finish(tmp_path):
         for n in range(6):
             events.emit_unit_finish(events.EventSink(store=s, workflow_id='other'), str(n))
         assert watch.collect_snapshot(db)['stop_requested'] is None
+
+
+def test_setup_stage_precedes_convert_and_rowid_breaks_same_second_ties(tmp_path: Path):
+    """Setup/origin units render under 'setup' before 'convert' (never premature 'build'),
+    and same-second units keep insertion (rowid) order instead of unit_key alphabetical order."""
+    from edd import projection
+
+    db = tmp_path / 'state.db'
+    with store.Store(db) as s:
+        s.stems.set_status('demo', 'a.F', 'TODO')
+        for uk, kind, stage, st_time, fin_time in (
+            ('edd:origin:demo:1:abc', 'u_edd_ensure_origin', 'setup', '2026-12-15 15:52:06', '2026-12-15 15:52:07'),
+            ('edd:convert:demo:1:xyz', 'u_convert_candidates', 'convert', '2026-12-15 15:52:08', '2026-12-15 15:52:10'),
+        ):
+            s.units.start(uk, workflow_id='EDD主流程-demo-1215_155206', corpus='demo', stage=stage, kind=kind, started=st_time)
+            s.units.finish(uk, status='completed', outcome='ok', finished=fin_time)
+
+        # Insert 4 verify/commit units within the exact same second; alphabetically 'et_commit' < 'et_struct'.
+        for uk, kind in (
+            ('fix:et_struct:demo:a.F:1:1', 'u_et_verify_structure'),
+            ('fix:et_fsafe:demo:a.F:1:1:sig', 'u_et_verify_fortran_safe'),
+            ('fix:et_fails:demo:a.F:1:1:sig', 'u_et_verify_fails'),
+            ('fix:et_commit:demo:a.F:1', 'u_et_commit_gap'),
+        ):
+            s.units.start(
+                uk,
+                workflow_id='EDD↳提取-demo-转换失败-a-第1轮-155206',
+                parent_workflow_id='EDD主流程-demo-1215_155206',
+                parent_unit_key='edd:convert:demo:1:xyz',
+                corpus='demo',
+                stage='convert',
+                kind=kind,
+                started='2026-12-15 15:56:08',
+            )
+            s.units.finish(uk, status='completed', outcome='ok', finished='2026-12-15 15:56:08')
+
+    snap = watch.collect_snapshot(db, recent_units=50)
+    tree = projection.build_workflow_tree_data(
+        snap['recent_units'], active_keys=set(), corpora=snap['corpora'],
+    )
+    assert [st_blk['stage'] for st_blk in tree[0]['stages']] == ['setup', 'convert']
+
+    fix_wf = tree[0]['stages'][1]['workflows'][0]['entries'][0]['children'][0]
+    kinds = [entry['unit']['kind'] for entry in fix_wf['entries']]
+    assert kinds == [
+        'u_et_verify_structure',
+        'u_et_verify_fortran_safe',
+        'u_et_verify_fails',
+        'u_et_commit_gap',
+    ]
+
+    buf = io.StringIO()
+    Console(file=buf, width=140, force_terminal=False).print(
+        watch._build_workflow_tree(snap['recent_units'], active_keys=set(), corpora=snap['corpora'], lang='zh')
+    )
+    rendered = buf.getvalue()
+    assert '⓪ 前置准备' in rendered
+    assert '② 编译阶段' not in rendered
+    assert rendered.index('用例结构校验') < rendered.index('Fortran 安全校验') < rendered.index('确认可复现失败') < rendered.index('提交 gap 用例')
+
+
+def test_state_aware_heartbeat_projection_and_render(tmp_path: Path):
+    """make_heartbeat_cb -> projection.collect_snapshot -> render_status_text & _render_progress_panel."""
+    db = tmp_path / 'state.db'
+    with store.Store(db) as s:
+        sink = events.EventSink(store=s, run_id='r-hb', unit_key='tdd:fix:demo:1')
+        cb = events.make_heartbeat_cb(sink)
+        cb(HeartbeatInfo(
+            elapsed_s=22.5,
+            last_tool_call='Bash',
+            output_lines=10,
+            output_bytes=512,
+            idle_s=7.5,
+            in_flight_tool='Bash',
+            tool_calls=3,
+            state='running_tool',
+        ))
+
+    snap = watch.collect_snapshot(db)
+    hb = snap['latest_heartbeat']
+    assert hb is not None
+    assert hb['state'] == 'running_tool'
+    assert hb['in_flight_tool'] == 'Bash'
+    assert hb['idle_s'] == 7.5
+    assert hb['tool_calls'] == 3
+
+    status_txt = watch.render_status_text(snap)
+    assert 'state=running_tool(Bash)' in status_txt
+    assert 'idle=7.5s' in status_txt
+    assert 'tools=3' in status_txt
+
+    for lang, expected in (
+        ('zh', ('状态=工具中(Bash)', '静默=7.5s', '工具数=3')),
+        ('en', ('state=running_tool(Bash)', 'idle=7.5s', 'tools=3')),
+    ):
+        buf = io.StringIO()
+        Console(file=buf, width=160, force_terminal=False).print(
+            watch._render_progress_panel(snap, lang)
+        )
+        panel_out = buf.getvalue()
+        for token in expected:
+            assert token in panel_out
+
+
+def test_chronological_segments_lifecycle_and_crashed_render(tmp_path: Path):
+    """a -> Global -> a (re-entry) order, wf_enter/wf_exit, crashed label, and retried unit rows."""
+    db = tmp_path / 'state.db'
+    with store.Store(db) as s:
+        s.units.start(
+            'wf:enter:edd-a-1:r1', workflow_id='EDD主流程-proj_a-1215_100000',
+            corpus='proj_a', stage='setup', kind='wf_enter', started='2026-12-15 10:00:00',
+        )
+        s.units.finish(
+            'wf:enter:edd-a-1:r1', status='completed', outcome='ok',
+            result={'phase': 'enter', 'workflow_type': 'edd', 'reentry': False, 'action': 'allcpp', 'agent': 'claude'},
+            finished='2026-12-15 10:00:00',
+        )
+        id1 = s.units.start(
+            'fix:et_agent:proj_a:a.F:1:1', workflow_id='EDD主流程-proj_a-1215_100000',
+            corpus='proj_a', stage='convert', kind='et_agent', started='2026-12-15 10:01:00',
+        )
+        s.units.finish(
+            'fix:et_agent:proj_a:a.F:1:1', exec_id=id1, status='crashed',
+            finished='2026-12-15 10:02:00',
+        )
+
+        # Standalone global TDD in between
+        s.units.start(
+            'wf:enter:tdd-1:r2', workflow_id='TDD主流程-清空待修队列-1215_110000',
+            corpus='', stage='', kind='wf_enter', started='2026-12-15 11:00:00',
+        )
+        s.units.finish(
+            'wf:enter:tdd-1:r2', status='completed', outcome='ok',
+            result={'phase': 'enter', 'workflow_type': 'tdd', 'reentry': False},
+            finished='2026-12-15 11:00:00',
+        )
+
+        # Corpus re-entry with same retried unit_key
+        s.units.start(
+            'wf:enter:edd-a-2:r3', workflow_id='EDD主流程-proj_a-续跑-1215_120000',
+            corpus='proj_a', stage='setup', kind='wf_enter', started='2026-12-15 12:00:00',
+        )
+        s.units.finish(
+            'wf:enter:edd-a-2:r3', status='completed', outcome='ok',
+            result={'phase': 'enter', 'workflow_type': 'edd', 'reentry': True, 'action': 'resume', 'agent': 'claude'},
+            finished='2026-12-15 12:00:00',
+        )
+        id2 = s.units.start(
+            'fix:et_agent:proj_a:a.F:1:1', workflow_id='EDD主流程-proj_a-续跑-1215_120000',
+            corpus='proj_a', stage='convert', kind='et_agent', started='2026-12-15 12:01:00',
+        )
+        s.units.finish(
+            'fix:et_agent:proj_a:a.F:1:1', exec_id=id2, status='completed',
+            finished='2026-12-15 12:03:00',
+        )
+        s.units.start(
+            'wf:exit:edd-a-2:r3', workflow_id='EDD主流程-proj_a-续跑-1215_120000',
+            corpus='proj_a', stage='convert', kind='wf_exit', started='2026-12-15 12:04:00',
+        )
+        s.units.finish(
+            'wf:exit:edd-a-2:r3', status='paused', outcome='paused',
+            result={'phase': 'exit', 'workflow_type': 'edd', 'status': 'paused', 'reason': 'manual stop'},
+            finished='2026-12-15 12:04:00',
+        )
+
+    snap = watch.collect_snapshot(db, recent_units=50)
+    buf_zh = io.StringIO()
+    Console(file=buf_zh, width=160, force_terminal=False).print(
+        watch._build_workflow_tree(snap['recent_units'], active_keys=set(), lang='zh')
+    )
+    zh_txt = buf_zh.getvalue()
+    assert zh_txt.index('proj_a') < zh_txt.index('全局') < zh_txt.index('proj_a（重入）')
+    assert '异常退出' in zh_txt
+    assert '启动 (EDD, allcpp, claude)' in zh_txt
+    assert '重入 (EDD, resume, claude)' in zh_txt
+    assert '退出 (EDD: manual stop)' in zh_txt
+    assert zh_txt.count('提炼最小复现 (第1次)') == 2
+
+    buf_en = io.StringIO()
+    Console(file=buf_en, width=160, force_terminal=False).print(
+        watch._build_workflow_tree(snap['recent_units'], active_keys=set(), lang='en')
+    )
+    en_txt = buf_en.getvalue()
+    assert 'Global' in en_txt and 'proj_a (re-entry)' in en_txt
+    assert 'crashed' in en_txt

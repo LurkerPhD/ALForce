@@ -72,7 +72,7 @@ from orch.client import (  # noqa: E402
 )
 from orch.fix_types import FixWorkflowInput, FixWorkflowResult  # noqa: E402
 from orch.signals import WorkflowStatus  # noqa: E402
-from orch.unit import u_reconcile_crash  # noqa: E402
+from orch.unit import u_reconcile_crash, u_wf_lifecycle  # noqa: E402
 
 
 # ── Helpers & Fixtures ───────────────────────────────────────────────────
@@ -464,7 +464,7 @@ def test_bisect_workflow_happy_path_isolates_bad_stem(
                 client,
                 task_queue=tq,
                 workflows=[BISECT_WORKFLOW],
-                activities=[u_reconcile_crash, *BISECT_ACTIVITIES],
+                activities=[u_reconcile_crash, u_wf_lifecycle, *BISECT_ACTIVITIES],
                 activity_executor=executor,
             ):
                 handle = await start_workflow(
@@ -573,7 +573,7 @@ def test_bisect_workflow_fix_child_workflow_repairs_bad_stem(
                 client,
                 task_queue=tq,
                 workflows=[BISECT_WORKFLOW, _StubFixWorkflow],
-                activities=[u_reconcile_crash, _u_stub_apply_fix, *BISECT_ACTIVITIES],
+                activities=[u_reconcile_crash, u_wf_lifecycle, _u_stub_apply_fix, *BISECT_ACTIVITIES],
                 activity_executor=executor,
             ):
                 handle = await start_workflow(
@@ -638,7 +638,7 @@ def test_bisect_workflow_graceful_stop_and_resume(
                 client,
                 task_queue=tq,
                 workflows=[BISECT_WORKFLOW],
-                activities=[u_reconcile_crash, *BISECT_ACTIVITIES],
+                activities=[u_reconcile_crash, u_wf_lifecycle, *BISECT_ACTIVITIES],
                 activity_executor=executor,
             ):
                 # Run 1: stop mid-batch-1 -> finishes batch 1 and pauses cleanly
@@ -725,7 +725,7 @@ def test_bisect_workflow_global_fail_aborts_cleanly(
                 client,
                 task_queue=tq,
                 workflows=[BISECT_WORKFLOW],
-                activities=[u_reconcile_crash, *BISECT_ACTIVITIES],
+                activities=[u_reconcile_crash, u_wf_lifecycle, *BISECT_ACTIVITIES],
                 activity_executor=executor,
             ):
                 handle = await start_workflow(
@@ -771,7 +771,7 @@ def test_bisect_workflow_agent_failed_exits_75(
                 client,
                 task_queue=tq,
                 workflows=[BISECT_WORKFLOW, _FailingAgentFixWorkflow],
-                activities=[u_reconcile_crash, *BISECT_ACTIVITIES],
+                activities=[u_reconcile_crash, u_wf_lifecycle, *BISECT_ACTIVITIES],
                 activity_executor=executor,
             ):
                 handle = await start_workflow(
@@ -821,7 +821,7 @@ def test_bisect_workflow_continue_as_new_preserves_progress(
                 client,
                 task_queue=tq,
                 workflows=[BISECT_WORKFLOW],
-                activities=[u_reconcile_crash, *BISECT_ACTIVITIES],
+                activities=[u_reconcile_crash, u_wf_lifecycle, *BISECT_ACTIVITIES],
                 activity_executor=executor,
             ):
                 handle = await start_workflow(

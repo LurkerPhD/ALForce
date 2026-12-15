@@ -74,7 +74,7 @@ from orch.signals import (  # noqa: E402
     StopPayload,
     WorkflowStatus,
 )
-from orch.unit import u_reconcile_crash  # noqa: E402
+from orch.unit import u_reconcile_crash, u_wf_lifecycle  # noqa: E402
 from orch.worker import default_activities, default_workflows  # noqa: E402
 
 
@@ -309,7 +309,7 @@ async def _run_edd_wf(
     act_list = (
         activities
         if activities is not None
-        else [u_reconcile_crash, *EDD_ACTIVITIES, _u_test_fix_hook]
+        else [u_reconcile_crash, u_wf_lifecycle, *EDD_ACTIVITIES, _u_test_fix_hook]
     )
     worker = Worker(
         client,
@@ -388,6 +388,10 @@ def test_edd_workflow_happy_path_two_stems_and_continue_as_new(
         assert corpus_row['origin_fingerprint'] != ''
         final_stems = s.stems.get_all('demo')
         assert final_stems == {'sub/a.f': st.STATE_PASS, 'sub/b.f': st.STATE_PASS}
+        origin_rows = s.conn.execute(
+            "SELECT stage FROM units WHERE kind = 'u_edd_ensure_origin' AND corpus = 'demo'"
+        ).fetchall()
+        assert origin_rows and all(r['stage'] == 'setup' for r in origin_rows)
 
     # Verify origin_fingerprint does NOT change when src/ changes (Plan §2.1)
     (repo / 'src' / 'passes' / 'a.py').write_text('x = 2\n', encoding='utf-8')
@@ -1088,3 +1092,28 @@ with temporal_test_server(Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])):
             owner.stdout.close()
         # Bound cleanup even when the regression assertion fails.
         server_down(repo_root=base, pid_path=base / 'temporal.pid.json', timeout=10)
+
+
+def test_convert_candidates_returns_unit_key_on_run_and_skip(tmp_path, monkeypatch):
+    from edd import reconcile as reconcile_mod
+    from orch.edd_activities import u_convert_candidates
+    from orch.edd_types import ConvertCandidatesInput
+
+    repo, cfg_path, db_path = _init_edd_repo(tmp_path / 'repo', stems=['sub/a.f'])
+
+    def _fake_ensure_current(ctx, **k):
+        ctx.cpp_candidates.mkdir(parents=True, exist_ok=True)
+        (ctx.cpp_candidates / '_pipeline_done').write_text('ok', encoding='utf-8')
+        return True
+
+    monkeypatch.setattr(reconcile_mod, 'ensure_current', _fake_ensure_current)
+    inp = ConvertCandidatesInput(
+        config_path=str(cfg_path),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        corpus='demo',
+    )
+    first = u_convert_candidates(inp)
+    second = u_convert_candidates(inp)
+    assert first.ok is True and first.unit_key.startswith('edd:convert:demo:')
+    assert second.skipped is True and second.unit_key == first.unit_key

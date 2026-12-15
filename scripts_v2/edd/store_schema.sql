@@ -49,7 +49,8 @@ CREATE INDEX IF NOT EXISTS idx_todo_status
     ON todo (status, id);
 
 CREATE TABLE IF NOT EXISTS units (
-    unit_key           TEXT PRIMARY KEY,
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    unit_key           TEXT NOT NULL,
     workflow_id        TEXT NOT NULL DEFAULT '',
     run_id             TEXT NOT NULL DEFAULT '',
     parent_workflow_id TEXT NOT NULL DEFAULT '',
@@ -68,11 +69,14 @@ CREATE TABLE IF NOT EXISTS units (
     finished           TEXT NOT NULL DEFAULT ''
 );
 
+CREATE INDEX IF NOT EXISTS idx_units_key
+    ON units (unit_key, id DESC);
+
 CREATE INDEX IF NOT EXISTS idx_units_workflow
-    ON units (workflow_id, run_id);
+    ON units (workflow_id, run_id, id);
 
 CREATE INDEX IF NOT EXISTS idx_units_corpus_stage
-    ON units (corpus, stage, started);
+    ON units (corpus, stage, id);
 
 CREATE INDEX IF NOT EXISTS idx_units_status
     ON units (status);

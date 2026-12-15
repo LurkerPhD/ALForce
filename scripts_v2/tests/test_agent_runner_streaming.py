@@ -203,3 +203,118 @@ def test_config_json_enables_streaming_json_for_all_three_backends() -> None:
 
     codex = ar.load_agent_config("codex")
     assert "--json" in codex["args"]
+
+
+def test_heartbeat_tracks_in_flight_tool_state_and_idle_reset() -> None:
+    """Heartbeat reports running_tool while tool_call awaits tool_result, then resets to waiting_model."""
+    script = (
+        "import json, sys, time\n"
+        "print(json.dumps({'type': 'assistant', 'message': {'content': ["
+        "{'type': 'tool_use', 'id': 't1', 'name': 'Bash', 'input': {'command': 'sleep'}}]}}), flush=True)\n"
+        "time.sleep(0.28)\n"
+        "print(json.dumps({'type': 'user', 'message': {'content': ["
+        "{'type': 'tool_result', 'tool_use_id': 't1', 'content': 'ok'}]}}), flush=True)\n"
+        "time.sleep(0.28)\n"
+        "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'done'}), flush=True)\n"
+    )
+    proc = ar._spawn([sys.executable, "-c", script])
+    out = io.StringIO()
+    beats: list[ar.HeartbeatInfo] = []
+    rc = ar._stream_process(
+        proc,
+        out,
+        timeout=5.0,
+        parser=get_parser("claude"),
+        on_heartbeat=beats.append,
+        heartbeat_interval=0.1,
+    )
+    assert rc == 0
+    tool_beats = [b for b in beats if b.state == "running_tool"]
+    wait_after_tool = [b for b in beats if b.state == "waiting_model" and b.tool_calls >= 1]
+    assert tool_beats and all(b.in_flight_tool == "Bash" and b.tool_calls == 1 for b in tool_beats)
+    assert wait_after_tool and all(b.in_flight_tool is None for b in wait_after_tool)
+    assert any(b.idle_s < b.elapsed_s for b in wait_after_tool)
+
+
+def test_stall_timeout_kills_silent_waiting_model() -> None:
+    """Silent model wait beyond stall_timeout terminates with STALL_EXIT_CODE."""
+    proc = ar._spawn([sys.executable, "-c", "import time; time.sleep(5.0)"])
+    out = io.StringIO()
+    reason = [""]
+    rc = ar._stream_process(
+        proc,
+        out,
+        timeout=5.0,
+        parser=get_parser("claude"),
+        stall_timeout=0.35,
+        tool_stall_timeout=2.0,
+        stall_reason=reason,
+    )
+    assert rc == ar.STALL_EXIT_CODE
+    assert "waiting_model" in reason[0]
+    assert "stalled:" in out.getvalue()
+
+
+def test_tool_stall_timeout_protects_in_flight_tool_then_kills_hung_tool() -> None:
+    """An active tool call uses tool_stall_timeout instead of the shorter waiting_model timeout."""
+    ok_script = (
+        "import json, sys, time\n"
+        "print(json.dumps({'type': 'assistant', 'message': {'content': ["
+        "{'type': 'tool_use', 'id': 't1', 'name': 'Bash', 'input': {'command': 'pytest'}}]}}), flush=True)\n"
+        "time.sleep(0.4)\n"
+        "print(json.dumps({'type': 'user', 'message': {'content': ["
+        "{'type': 'tool_result', 'tool_use_id': 't1', 'content': 'pass'}]}}), flush=True)\n"
+        "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'OK'}), flush=True)\n"
+    )
+    rc_ok = ar._stream_process(
+        ar._spawn([sys.executable, "-c", ok_script]),
+        io.StringIO(),
+        timeout=5.0,
+        parser=get_parser("claude"),
+        stall_timeout=0.25,
+        tool_stall_timeout=0.85,
+    )
+    assert rc_ok == 0
+
+    hung_script = (
+        "import json, sys, time\n"
+        "print(json.dumps({'type': 'assistant', 'message': {'content': ["
+        "{'type': 'tool_use', 'id': 't1', 'name': 'Bash', 'input': {'command': 'hang'}}]}}), flush=True)\n"
+        "time.sleep(5.0)\n"
+    )
+    reason = [""]
+    rc_hung = ar._stream_process(
+        ar._spawn([sys.executable, "-c", hung_script]),
+        io.StringIO(),
+        timeout=5.0,
+        parser=get_parser("claude"),
+        stall_timeout=0.25,
+        tool_stall_timeout=0.6,
+        stall_reason=reason,
+    )
+    assert rc_hung == ar.STALL_EXIT_CODE
+    assert "running_tool(Bash)" in reason[0]
+
+
+def test_run_task_raises_agent_call_failed_with_stall_reason(tmp_path: Path) -> None:
+    """run_agent surfaces STALL_EXIT_CODE and stalled detail inside AgentCallFailed."""
+    exe = _make_fake_stream_cli(
+        tmp_path,
+        "claude",
+        """
+import json, sys, time
+if "-p" in sys.argv and sys.argv[sys.argv.index("-p") + 1].startswith("Reply with exactly OK"):
+    print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "OK"}))
+    sys.exit(0)
+time.sleep(5.0)
+""",
+    )
+    with pytest.raises(ar.AgentCallFailed, match=r"rc=125.*stalled: waiting_model"):
+        ar.run_agent(
+            "task",
+            args=[str(exe), "-p", "{prompt}", "--output-format", "stream-json"],
+            cwd=str(tmp_path),
+            timeout=5.0,
+            stall_timeout=0.3,
+            tool_stall_timeout=2.0,
+        )

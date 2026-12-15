@@ -103,20 +103,21 @@ def _get_entry(s: store_mod.Store, entry_id: str) -> todo_v2.Entry:
 
 
 def _resolve_tdd_corpus_stage(
-    dpath: Path, entry_id: str, corpus: str, stage: str,
+    dpath: Path,
+    entry_id: str,
+    corpus: str,
+    stage: str,
+    parent_workflow_id: str = '',
 ) -> tuple[str, str]:
-    """Inherit corpus/stage from todo, or fall back to latest unfinished EDD corpus."""
+    """Resolve corpus/stage: explicit first, else todo when child of Fix/EDD, else global."""
     if corpus:
         return store_mod.canonical_corpus_name(corpus), stage
-    if dpath.exists():
+    if parent_workflow_id and dpath.exists():
         with store_mod.Store(dpath) as s:
             entry = s.todo.get(entry_id) if entry_id else None
             if entry is not None and entry.corpus:
-                return entry.corpus, entry.stage or stage
-            inf_corpus, inf_stage = s.units.latest_unfinished_corpus()
-            if inf_corpus:
-                return inf_corpus, stage or (entry.stage if entry else '') or inf_stage
-    return corpus, stage
+                return entry.corpus, stage or entry.stage
+    return '', ''
 
 
 def _reopen_entry(s: store_mod.Store, entry_id: str) -> None:
@@ -144,6 +145,10 @@ def _make_hb_bridge(handle: UnitHandle):
             'last_tool_call': getattr(hb, 'last_tool_call', None),
             'output_lines': int(getattr(hb, 'output_lines', 0)),
             'output_bytes': int(getattr(hb, 'output_bytes', 0)),
+            'idle_s': round(float(getattr(hb, 'idle_s', 0.0)), 3),
+            'in_flight_tool': getattr(hb, 'in_flight_tool', None),
+            'tool_calls': int(getattr(hb, 'tool_calls', 0)),
+            'state': str(getattr(hb, 'state', 'waiting_model') or 'waiting_model'),
         })
     return _on_hb
 
@@ -396,13 +401,16 @@ def u_tdd_agent_fix(inp: TddFixInput) -> TddFixResult:
         events.emit_unit_finish(sink, unit_key, status='completed', result=out)
         return out
 
-    eff_corpus, eff_stage = _resolve_tdd_corpus_stage(dpath, inp.entry_id, inp.corpus, inp.stage)
+    eff_corpus, eff_stage = _resolve_tdd_corpus_stage(
+        dpath, inp.entry_id, inp.corpus, inp.stage, inp.parent_workflow_id,
+    )
     unit_res = run_unit(
         unit_key,
         _body,
         kind='tdd_agent_fix',
         db_path=dpath,
         repo_root=root,
+        heartbeat_interval_s=0,
         corpus=eff_corpus,
         stage=eff_stage,
         parent_workflow_id=inp.parent_workflow_id,
@@ -550,13 +558,16 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
         events.emit_unit_finish(sink, unit_key, status='completed', git_commit=commit_sha, result=out)
         return out
 
-    eff_corpus, eff_stage = _resolve_tdd_corpus_stage(dpath, inp.entry_id, inp.corpus, inp.stage)
+    eff_corpus, eff_stage = _resolve_tdd_corpus_stage(
+        dpath, inp.entry_id, inp.corpus, inp.stage, inp.parent_workflow_id,
+    )
     unit_res = run_unit(
         unit_key,
         _body,
         kind='tdd_repair_test',
         db_path=dpath,
         repo_root=root,
+        heartbeat_interval_s=0,
         corpus=eff_corpus,
         stage=eff_stage,
         parent_workflow_id=inp.parent_workflow_id,
@@ -610,7 +621,9 @@ def u_tdd_git_guard(inp: TddGitGuardInput) -> TddGitGuardResult:
         events.emit_unit_finish(sink, unit_key, status='completed', result=out)
         return out
 
-    eff_corpus, eff_stage = _resolve_tdd_corpus_stage(dpath, inp.entry_id, inp.corpus, inp.stage)
+    eff_corpus, eff_stage = _resolve_tdd_corpus_stage(
+        dpath, inp.entry_id, inp.corpus, inp.stage, inp.parent_workflow_id,
+    )
     unit_res = run_unit(
         unit_key,
         _body,
@@ -657,7 +670,9 @@ def u_tdd_targeted_verify(inp: TddTargetedVerifyInput) -> TddVerifyResult:
         events.emit_unit_finish(sink, unit_key, status='completed', result=out)
         return out
 
-    eff_corpus, eff_stage = _resolve_tdd_corpus_stage(dpath, inp.entry_id, inp.corpus, inp.stage)
+    eff_corpus, eff_stage = _resolve_tdd_corpus_stage(
+        dpath, inp.entry_id, inp.corpus, inp.stage, inp.parent_workflow_id,
+    )
     unit_res = run_unit(
         unit_key,
         _body,
@@ -741,7 +756,9 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
         events.emit_unit_finish(sink, unit_key, status='completed', result=out)
         return out
 
-    eff_corpus, eff_stage = _resolve_tdd_corpus_stage(dpath, inp.entry_id, inp.corpus, inp.stage)
+    eff_corpus, eff_stage = _resolve_tdd_corpus_stage(
+        dpath, inp.entry_id, inp.corpus, inp.stage, inp.parent_workflow_id,
+    )
     unit_res = run_unit(
         unit_key,
         _body,
@@ -770,8 +787,8 @@ def u_tdd_commit_src(inp: TddCommitInput) -> TddCommitResult:
     unit_key = f'tdd:commit:{inp.entry_id}:{inp.attempt}'
 
     with store_mod.Store(dpath) as s:
-        existing = s.units.get(unit_key)
-        if existing is not None and existing.get('status') == UnitStatus.COMPLETED.value:
+        existing = s.units.get_completed(unit_key)
+        if existing is not None:
             data = dict(existing.get('result') or {})
             data['skipped'] = True
             return TddCommitResult(
@@ -780,9 +797,9 @@ def u_tdd_commit_src(inp: TddCommitInput) -> TddCommitResult:
 
         wf_id, run_id, attempt_no = _activity_meta()
         eff_corpus, eff_stage = _resolve_tdd_corpus_stage(
-            dpath, inp.entry_id, inp.corpus, inp.stage
+            dpath, inp.entry_id, inp.corpus, inp.stage, inp.parent_workflow_id,
         )
-        s.units.start(
+        exec_id = s.units.start(
             unit_key,
             workflow_id=wf_id,
             run_id=run_id,
@@ -832,6 +849,7 @@ def u_tdd_commit_src(inp: TddCommitInput) -> TddCommitResult:
                     s.todo.mark_done(inp.entry_id)
                 s.units.finish(
                     unit_key,
+                    exec_id=exec_id,
                     status=UnitStatus.COMPLETED.value,
                     result=asdict(res),
                     git_commit=commit_sha,
@@ -857,6 +875,7 @@ def u_tdd_commit_src(inp: TddCommitInput) -> TddCommitResult:
         except Exception as exc:
             s.units.finish(
                 unit_key,
+                exec_id=exec_id,
                 status=UnitStatus.FAILED.value,
                 result={'error': str(exc)},
                 corpus=eff_corpus,

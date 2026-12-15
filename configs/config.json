@@ -191,7 +191,9 @@
     ],
     "max_fix_attempts": 100,
     "max_verify_retries": 3,
-    "agent_timeout_min": 120
+    "agent_timeout_min": 120,
+    "agent_stall_timeout_s": 300,
+    "agent_tool_stall_timeout_s": 900
   },
   "agent": [
     {

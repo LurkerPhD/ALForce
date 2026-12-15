@@ -451,7 +451,7 @@ def test_canonical_corpus_and_v1_to_v3_migration(tmp_path):
     conn.close()
 
     with store.Store(db_path) as s:
-        assert s.meta.schema_version() == 3
+        assert s.meta.schema_version() == 4
         corpora = [r['name'] for r in s.corpus.list_all()]
         assert corpora == ['demo']
         c = s.corpus.get('build_demo')
@@ -504,3 +504,20 @@ def test_corpus_prefix_is_literal(tmp_path):
         db.units.start('example', corpus='builder')
     with store.Store(path) as db:
         assert db.units.get('example')['corpus'] == 'builder'
+
+
+def test_units_append_only_preserves_history_and_tracks_completed(tmp_path):
+    path = tmp_path / 'append.db'
+    with store.Store(path) as db:
+        id1 = db.units.start('fix:et_agent:demo:a.F:1:1', workflow_id='wf-1', kind='et_agent', started='2026-12-15 10:00:00')
+        db.units.finish('fix:et_agent:demo:a.F:1:1', exec_id=id1, status='failed', result={'ok': False}, finished='2026-12-15 10:01:00')
+
+        id2 = db.units.start('fix:et_agent:demo:a.F:1:1', workflow_id='wf-2', kind='et_agent', started='2026-12-15 11:00:00')
+        db.units.finish('fix:et_agent:demo:a.F:1:1', exec_id=id2, status='completed', result={'ok': True}, finished='2026-12-15 11:02:00')
+
+        rows = db.conn.execute('SELECT id, workflow_id, status FROM units ORDER BY id ASC').fetchall()
+        assert [(r['id'], r['workflow_id'], r['status']) for r in rows] == [
+            (id1, 'wf-1', 'failed'),
+            (id2, 'wf-2', 'completed'),
+        ]
+        assert db.units.get_completed('fix:et_agent:demo:a.F:1:1')['id'] == id2

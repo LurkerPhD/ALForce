@@ -344,6 +344,9 @@ def _cmd_worker(args: argparse.Namespace) -> int:
             task_queue=args.task_queue,
             max_workers=args.max_workers,
             graceful_shutdown_timeout=args.graceful_timeout,
+            reconcile_on_start=True,
+            repo_root=Path(getattr(args, 'repo_root', None) or Path(__file__).resolve().parents[2]).resolve(),
+            db_path=Path(args.db).resolve() if getattr(args, 'db', None) else None,
         )
     )
     return 0
@@ -417,18 +420,13 @@ def _record_control_signal(
             row = s.conn.execute(
                 'SELECT corpus, stage, parent_workflow_id, parent_unit_key '
                 'FROM units WHERE workflow_id = ? '
-                'ORDER BY COALESCE(NULLIF(finished, ""), started) DESC, rowid DESC LIMIT 1',
+                'ORDER BY COALESCE(NULLIF(finished, ""), started) DESC, id DESC LIMIT 1',
                 (wf_id,),
             ).fetchone()
             corpus = str(row['corpus'] or '') if row is not None else ''
             stage = str(row['stage'] or '') if row is not None else ''
             pwid = str(row['parent_workflow_id'] or '') if row is not None else ''
             puk = str(row['parent_unit_key'] or '') if row is not None else ''
-            if not corpus:
-                inf_corpus, inf_stage = s.units.latest_unfinished_corpus()
-                corpus = inf_corpus
-                if not stage:
-                    stage = inf_stage
             sink = events.EventSink(store=s, workflow_id=wf_id, unit_key=unit_key)
             events.emit_stop_requested(
                 sink, reason=reason, target=wf_id, extra={'action': action},

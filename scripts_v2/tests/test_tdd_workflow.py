@@ -95,6 +95,7 @@ from orch.unit import (  # noqa: E402
     run_unit,
     src_tree_hash,
     u_reconcile_crash,
+    u_wf_lifecycle,
     worktree_hash,
 )
 from orch.worker import default_activities, default_workflows  # noqa: E402
@@ -240,6 +241,12 @@ async def _run_wf(
     )
     if not has_reconcile:
         acts.append(u_reconcile_crash)
+    has_lifecycle = any(
+        getattr(getattr(fn, '__temporal_activity_definition', None), 'name', None) == 'u_wf_lifecycle'
+        for fn in acts
+    )
+    if not has_lifecycle:
+        acts.append(u_wf_lifecycle)
     worker = Worker(
         client,
         task_queue=task_queue,
@@ -1017,7 +1024,7 @@ def test_standalone_tdd_workflow_reconciles_crashed_unit_idempotently(
     with Store(db_path) as s:
         row1 = s.units.get('tdd:fix:crashed_gap:1')
     assert row1 is not None
-    assert row1['status'] == UnitStatus.ABORTED.value
+    assert row1['status'] == UnitStatus.CRASHED.value
     assert json.loads(row1['result_json'] or '{}').get('reconciled_crash') is True
 
     # Re-running standalone TddWorkflow is idempotent on already-reconciled rows
@@ -1035,10 +1042,10 @@ def test_standalone_tdd_workflow_reconciles_crashed_unit_idempotently(
     with Store(db_path) as s:
         row2 = s.units.get('tdd:fix:crashed_gap:1')
     assert row2 is not None
-    assert row2['status'] == UnitStatus.ABORTED.value
+    assert row2['status'] == UnitStatus.CRASHED.value
 
 
-def test_resolve_tdd_corpus_stage_inherits_from_todo(tmp_path):
+def test_resolve_tdd_corpus_stage_inherits_from_todo_when_parented(tmp_path):
     from orch.tdd_activities import _resolve_tdd_corpus_stage
     db_path = tmp_path / 'state.db'
     with Store(db_path) as s:
@@ -1049,15 +1056,18 @@ def test_resolve_tdd_corpus_stage_inherits_from_todo(tmp_path):
             corpus='build_netcdf_fortran',
             stage='build',
         ))
-    assert _resolve_tdd_corpus_stage(db_path, 'gap_inherited', '', '') == (
-        'netcdf_fortran', 'build',
-    )
+    # Child of Fix/EDD inherits from todo when explicit corpus is empty.
+    assert _resolve_tdd_corpus_stage(
+        db_path, 'gap_inherited', '', '', parent_workflow_id='fix-parent',
+    ) == ('netcdf_fortran', 'build')
+    # Standalone TDD without explicit corpus stays Global even if todo has corpus.
+    assert _resolve_tdd_corpus_stage(db_path, 'gap_inherited', '', '') == ('', '')
     assert _resolve_tdd_corpus_stage(db_path, 'gap_inherited', 'explicit_c', 'runtime') == (
         'explicit_c', 'runtime',
     )
 
 
-def test_resolve_tdd_corpus_stage_falls_back_to_latest_unfinished_edd(tmp_path):
+def test_resolve_tdd_corpus_stage_standalone_does_not_attach_to_unfinished_edd(tmp_path):
     from orch.tdd_activities import _resolve_tdd_corpus_stage
     db_path = tmp_path / 'state.db'
     with Store(db_path) as s:
@@ -1068,7 +1078,6 @@ def test_resolve_tdd_corpus_stage_falls_back_to_latest_unfinished_edd(tmp_path):
             corpus='',
             stage='',
         ))
-        # Older unfinished corpus
         s.stems.set_status('wip_c', 'a.f90', 'TODO')
         s.units.start(
             'edd:convert:wip_c', workflow_id='wf1', corpus='wip_c', stage='convert',
@@ -1078,24 +1087,7 @@ def test_resolve_tdd_corpus_stage_falls_back_to_latest_unfinished_edd(tmp_path):
             'edd:convert:wip_c', status='completed', corpus='wip_c', stage='convert',
             finished='2026-12-15 01:05:00',
         )
-        # Newer finished corpus (must be skipped)
-        s.stems.set_status('done_c', 'b.f90', 'PASS')
-        s.units.start(
-            'edd:stage_pass:done_c:runtime', workflow_id='wf2', corpus='done_c', stage='runtime',
-            started='2026-12-15 02:00:00',
-        )
-        s.units.finish(
-            'edd:stage_pass:done_c:runtime', status='completed', corpus='done_c', stage='runtime',
-            finished='2026-12-15 02:05:00',
-        )
 
-    assert _resolve_tdd_corpus_stage(db_path, 'test_existing_unit', '', '') == (
-        'wip_c', 'convert',
-    )
-
-    # Once wip_c also finishes, fallback returns ('', '')
-    with Store(db_path) as s:
-        s.stems.set_status('wip_c', 'a.f90', 'PASS')
     assert _resolve_tdd_corpus_stage(db_path, 'test_existing_unit', '', '') == ('', '')
 
 

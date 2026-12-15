@@ -154,6 +154,10 @@ def _make_hb_bridge(handle: UnitHandle):
             'last_tool_call': getattr(hb, 'last_tool_call', None),
             'output_lines': int(getattr(hb, 'output_lines', 0)),
             'output_bytes': int(getattr(hb, 'output_bytes', 0)),
+            'idle_s': round(float(getattr(hb, 'idle_s', 0.0)), 3),
+            'in_flight_tool': getattr(hb, 'in_flight_tool', None),
+            'tool_calls': int(getattr(hb, 'tool_calls', 0)),
+            'state': str(getattr(hb, 'state', 'waiting_model') or 'waiting_model'),
         })
     return _on_hb
 
@@ -419,8 +423,8 @@ def u_fix_begin(inp: FixBeginInput) -> FixBeginResult:
             )
             if reason:
                 data.update(failure_stale=True, reason=reason)
-        commit_row = s.units.get(commit_unit_key)
-        if commit_row is not None and commit_row.get('status') == UnitStatus.COMPLETED.value:
+        commit_row = s.units.get_completed(commit_unit_key)
+        if commit_row is not None:
             data['et_already_committed'] = True
             commit_data = dict(commit_row.get('result') or {})
             data['et_entry_id'] = str(commit_data.get('et_entry_id') or '')
@@ -521,6 +525,7 @@ def u_et_agent(inp: EtAgentInput) -> EtAgentResult:
         kind='et_agent',
         db_path=dpath,
         repo_root=root,
+        heartbeat_interval_s=0,
         corpus=corpus,
         stage=inp.stage,
         parent_workflow_id=inp.parent_workflow_id,

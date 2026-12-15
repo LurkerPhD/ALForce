@@ -16,7 +16,7 @@ from typing import Any
 from . import store
 
 _TS_FMT = '%Y-%m-%d %H:%M:%S'
-STAGE_ORDER = ('convert', 'build', 'runtime')
+STAGE_ORDER = ('setup', 'convert', 'build', 'runtime')
 
 
 def _open_readonly(db_path: Path) -> sqlite3.Connection | None:
@@ -127,11 +127,11 @@ def collect_snapshot(
         # 1. Active & recent units
         active_rows = _safe_rows(
             conn,
-            'SELECT unit_key, workflow_id, run_id, parent_workflow_id, '
+            'SELECT rowid AS id, unit_key, workflow_id, run_id, parent_workflow_id, '
             f'parent_unit_key, corpus, stage, kind, status, {outcome_col}, '
             'attempt, result_json, git_commit, agent_pgid, agent_started, '
             'started, finished '
-            'FROM units WHERE status = "running" ORDER BY started ASC, unit_key ASC',
+            'FROM units WHERE status = "running" ORDER BY started ASC, rowid ASC',
         )
         active_units: list[dict[str, Any]] = []
         for r in active_rows:
@@ -146,7 +146,7 @@ def collect_snapshot(
 
         recent_unit_rows = _safe_rows(
             conn,
-            'SELECT unit_key, workflow_id, run_id, parent_workflow_id, '
+            'SELECT rowid AS id, unit_key, workflow_id, run_id, parent_workflow_id, '
             f'parent_unit_key, corpus, stage, kind, status, {outcome_col}, '
             'attempt, result_json, git_commit, started, finished '
             'FROM units ORDER BY COALESCE(NULLIF(finished, ""), started) DESC, '
@@ -222,6 +222,10 @@ def collect_snapshot(
                 'last_tool_call': hdata.get('last_tool_call'),
                 'output_lines': hdata.get('output_lines', 0),
                 'output_bytes': hdata.get('output_bytes', 0),
+                'idle_s': hdata.get('idle_s'),
+                'in_flight_tool': hdata.get('in_flight_tool'),
+                'tool_calls': hdata.get('tool_calls', 0),
+                'state': hdata.get('state'),
             }
 
         # 4. Paginated agent tool calls
@@ -409,10 +413,13 @@ def format_snapshot_json(snapshot: dict[str, Any]) -> str:
     return json.dumps(snapshot, indent=2) + '\n'
 
 
-def _unit_ts_key(u: dict[str, Any]) -> tuple[str, str, str]:
+def _unit_ts_key(u: dict[str, Any]) -> tuple[str, int, str]:
+    uid = u.get('id')
+    if uid is None:
+        uid = u.get('rowid')
     return (
         str(u.get('started') or u.get('finished') or ''),
-        str(u.get('finished') or ''),
+        int(uid) if uid is not None else 0,
         str(u.get('unit_key') or ''),
     )
 
@@ -512,41 +519,90 @@ def build_workflow_tree_data(
     active_keys: set[str],
     corpora: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Group *units* strictly by DB ``corpus`` -> ``stage`` -> workflow tree."""
+    """Group *units* chronologically into contiguous corpus/global segments."""
     if not units:
         return []
 
-    corpus_buckets: dict[str, list[dict[str, Any]]] = {}
+    wf_buckets: dict[str, list[dict[str, Any]]] = {}
+    parent_by_wid: dict[str, str] = {}
+    parent_unit_by_wid: dict[str, str] = {}
+    unit_to_wf: dict[str, str] = {}
+
     for u in units:
-        cname = str(u.get('corpus') or '').strip()
-        corpus_buckets.setdefault(cname, []).append(u)
+        wid = str(u.get('workflow_id') or '-')
+        ukey = str(u.get('unit_key') or '')
+        wf_buckets.setdefault(wid, []).append(u)
+        if ukey and ukey not in unit_to_wf:
+            unit_to_wf[ukey] = wid
+        pwid = str(u.get('parent_workflow_id') or '').strip()
+        if pwid and pwid != wid and wid not in parent_by_wid:
+            parent_by_wid[wid] = pwid
+        puk = str(u.get('parent_unit_key') or '').strip()
+        if puk and wid not in parent_unit_by_wid:
+            parent_unit_by_wid[wid] = puk
 
-    def _bucket_latest_ts(items: list[dict[str, Any]]) -> str:
-        return max(
-            (str(u.get('finished') or u.get('started') or '') for u in items),
-            default='',
-        )
+    root_cache: dict[str, str] = {}
 
-    ordered_buckets = sorted(corpus_buckets.items(), key=lambda kv: kv[0])
-    ordered_buckets.sort(key=lambda kv: _bucket_latest_ts(kv[1]), reverse=True)
-    ordered_buckets.sort(
-        key=lambda kv: (
-            0 if any(u.get('unit_key') in active_keys for u in kv[1]) else 1,
-            0 if kv[0] != '' else 1,
-        )
+    def _resolve_root(wid: str) -> str:
+        if wid in root_cache:
+            return root_cache[wid]
+        cur = wid
+        seen = {cur}
+        while True:
+            puk = parent_unit_by_wid.get(cur)
+            nxt = unit_to_wf.get(puk) if puk else None
+            if not (nxt and nxt in wf_buckets and nxt not in seen):
+                pwid = parent_by_wid.get(cur)
+                nxt = pwid if (pwid and pwid in wf_buckets and pwid not in seen) else None
+            if nxt is None:
+                root_cache[wid] = cur
+                return cur
+            seen.add(nxt)
+            cur = nxt
+
+    root_groups: dict[str, list[dict[str, Any]]] = {}
+    for wid, items in wf_buckets.items():
+        root_groups.setdefault(_resolve_root(wid), []).extend(items)
+
+    def _group_corpus(root_wid: str, g_units: list[dict[str, Any]]) -> str:
+        ordered = sorted(g_units, key=_unit_ts_key)
+        for u in ordered:
+            if str(u.get('workflow_id') or '-') == root_wid:
+                cn = str(u.get('corpus') or '').strip()
+                if cn:
+                    return cn
+        for u in ordered:
+            cn = str(u.get('corpus') or '').strip()
+            if cn:
+                return cn
+        return ''
+
+    sorted_roots = sorted(
+        root_groups.items(),
+        key=lambda kv: min((_unit_ts_key(u) for u in kv[1]), default=('', 0, '')),
     )
 
+    segments: list[tuple[str, list[dict[str, Any]]]] = []
+    for root_wid, g_units in sorted_roots:
+        cname = _group_corpus(root_wid, g_units)
+        if segments and segments[-1][0] == cname:
+            segments[-1][1].extend(g_units)
+        else:
+            segments.append((cname, list(g_units)))
+
     corpora_map = corpora or {}
+    seen_corpora: set[str] = set()
     result: list[dict[str, Any]] = []
 
-    for cname, c_units in ordered_buckets:
+    for cname, seg_units in segments:
         if not cname:
             result.append({
                 'corpus': '',
                 'is_global': True,
+                'is_reentry': False,
                 'total': None,
                 'stages': [],
-                'workflows': _build_wf_nodes(c_units),
+                'workflows': _build_wf_nodes(seg_units),
             })
             continue
 
@@ -555,7 +611,7 @@ def build_workflow_tree_data(
 
         stage_buckets: dict[str, list[dict[str, Any]]] = {}
         other_units: list[dict[str, Any]] = []
-        for u in c_units:
+        for u in seg_units:
             stage = str(u.get('stage') or '').strip()
             if stage in STAGE_ORDER:
                 stage_buckets.setdefault(stage, []).append(u)
@@ -571,9 +627,12 @@ def build_workflow_tree_data(
                     'workflows': _build_wf_nodes(s_units),
                 })
 
+        is_reentry = cname in seen_corpora
+        seen_corpora.add(cname)
         result.append({
             'corpus': cname,
             'is_global': False,
+            'is_reentry': is_reentry,
             'total': total,
             'stages': stages,
             'workflows': _build_wf_nodes(other_units) if other_units else [],

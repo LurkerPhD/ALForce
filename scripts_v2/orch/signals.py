@@ -23,6 +23,7 @@ QUERY_STATUS = 'status'
 
 # Shared Temporal activity names
 ACT_RECONCILE_CRASH = 'u_reconcile_crash'
+ACT_WF_LIFECYCLE = 'u_wf_lifecycle'
 
 
 def stage_for_fail_status(fail_status: str = '', *, phase: str = '') -> str:
@@ -66,7 +67,27 @@ class UnitStatus(str, Enum):
     RUNNING = 'running'
     COMPLETED = 'completed'
     ABORTED = 'aborted'
+    CRASHED = 'crashed'
     FAILED = 'failed'
+
+
+@dataclass
+class WorkflowLifecycleInput:
+    """Payload for ``u_wf_lifecycle`` (top-level enter/exit recording)."""
+
+    repo_root: str = ''
+    db_path: str = ''
+    config_path: str = ''
+    phase: str = 'enter'
+    workflow_type: str = ''
+    corpus: str = ''
+    stage: str = ''
+    action: str = ''
+    agent: str = ''
+    status: str = 'completed'
+    reason: str = ''
+    exit_code: int = 0
+    parent_workflow_id: str = ''
 
 
 @dataclass

@@ -86,6 +86,7 @@ from orch.unit import (  # noqa: E402
     append_unit_trailer,
     find_commits_with_unit_trailer,
     reconcile_crash,
+    u_wf_lifecycle,
 )
 from orch.worker import default_activities, default_workflows  # noqa: E402
 
@@ -228,7 +229,7 @@ async def _run_fix_wf(
 ) -> FixWorkflowResult:
     client = await connect_client(address)
     executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix='fix-test')
-    act_list = activities if activities is not None else [*FIX_ACTIVITIES, *TDD_ACTIVITIES]
+    act_list = activities if activities is not None else [u_wf_lifecycle, *FIX_ACTIVITIES, *TDD_ACTIVITIES]
     worker = Worker(
         client,
         task_queue=task_queue,

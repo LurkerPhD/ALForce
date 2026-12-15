@@ -893,6 +893,15 @@ def test_temporal_check5_u_reconcile_crash_activity(temporal_server, tmp_path):
                 run_id='run-crashed',
                 kind='tdd_fix',
                 agent_pgid=orphan_pgid,
+                started='2026-12-14 09:50:00',
+            )
+            s.events.emit(
+                'unit.heartbeat',
+                {'elapsed_s': 540.0},
+                run_id='run-crashed',
+                workflow_id='wf-crashed',
+                unit_key='u_tdd_fix:gap_99:1',
+                ts='2026-12-14 09:59:00',
             )
 
         async def _run():
@@ -940,11 +949,12 @@ def test_temporal_check5_u_reconcile_crash_activity(temporal_server, tmp_path):
         assert 'dirty-after-crash' in patch_p.read_text(encoding='utf-8')
         assert (repo / 'tracked.txt').read_text(encoding='utf-8') == 'dirty-after-crash\n'
 
-        # DB reflects both the aborted orphan unit and backfilled committed unit.
+        # DB reflects both the crashed orphan unit (at last event ts) and backfilled unit.
         with Store(db_path) as s:
-            aborted = s.units.get('u_tdd_fix:gap_99:1')
-            assert aborted['status'] == UnitStatus.ABORTED.value
-            assert aborted['agent_pgid'] is None
+            crashed = s.units.get('u_tdd_fix:gap_99:1')
+            assert crashed['status'] == UnitStatus.CRASHED.value
+            assert crashed['finished'] == '2026-12-14 09:59:00'
+            assert crashed['agent_pgid'] is None
 
             backfilled = s.units.get('u_tdd_verify:gap_42:1')
             assert backfilled['status'] == UnitStatus.COMPLETED.value

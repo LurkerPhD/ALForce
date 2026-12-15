@@ -50,11 +50,13 @@ from .fix_types import (
     ReconvertCandidatesResult,
 )
 from .signals import (
+    ACT_WF_LIFECYCLE,
     AbortPayload,
     QUERY_STATUS,
     SIGNAL_ABORT,
     SIGNAL_REQUEST_STOP,
     StopPayload,
+    WorkflowLifecycleInput,
     WorkflowStatus,
     stage_for_fail_status,
 )
@@ -221,9 +223,77 @@ class FixWorkflow:
         info = workflow.info()
         eff_stage = inp.stage or stage_for_fail_status(inp.fail_status)
         det_attempts = max(1, int(inp.deterministic_max_attempts))
+        track_lifecycle = getattr(info, 'parent', None) is None and bool(inp.repo_root or inp.db_path)
+        res: FixWorkflowResult | None = None
+        err_reason = ''
+        try:
+            res = await self._run_inner(inp)
+            return res
+        except CancelledError as exc:
+            err_reason = str(exc) or self._abort_reason or 'cancelled'
+            raise
+        except Exception as exc:
+            err_reason = str(exc) or type(exc).__name__
+            raise
+        finally:
+            if track_lifecycle:
+                try:
+                    st_val = (
+                        res.status.lower()
+                        if res is not None
+                        else ('aborted' if self._abort_requested else 'failed')
+                    )
+                    reason = res.reason if res is not None else err_reason
+                    code = int(res.exit_code) if res is not None else 1
+                    await self._run_act(
+                        ACT_WF_LIFECYCLE,
+                        WorkflowLifecycleInput(
+                            repo_root=inp.repo_root,
+                            db_path=inp.db_path,
+                            config_path=inp.config_path,
+                            phase='exit',
+                            workflow_type='fix',
+                            corpus=inp.corpus,
+                            stage=eff_stage,
+                            agent=inp.agent,
+                            status=st_val,
+                            reason=reason,
+                            exit_code=code,
+                            parent_workflow_id=inp.parent_workflow_id,
+                        ),
+                        dict,
+                        start_to_close_s=60.0,
+                        max_attempts=det_attempts,
+                    )
+                except BaseException:
+                    pass
+
+    async def _run_inner(self, inp: FixWorkflowInput) -> FixWorkflowResult:
+        info = workflow.info()
+        eff_stage = inp.stage or stage_for_fail_status(inp.fail_status)
+        det_attempts = max(1, int(inp.deterministic_max_attempts))
         agent_timeout = float(inp.agent_timeout) if inp.agent_timeout > 0 else 7200.0
         verify_timeout = float(inp.verify_timeout) if inp.verify_timeout > 0 else 3600.0
         hb_timeout = float(inp.heartbeat_timeout) if inp.heartbeat_timeout > 0 else 300.0
+
+        if getattr(info, 'parent', None) is None and (inp.repo_root or inp.db_path):
+            await self._run_act(
+                ACT_WF_LIFECYCLE,
+                WorkflowLifecycleInput(
+                    repo_root=inp.repo_root,
+                    db_path=inp.db_path,
+                    config_path=inp.config_path,
+                    phase='enter',
+                    workflow_type='fix',
+                    corpus=inp.corpus,
+                    stage=eff_stage,
+                    agent=inp.agent,
+                    parent_workflow_id=inp.parent_workflow_id,
+                ),
+                dict,
+                start_to_close_s=60.0,
+                max_attempts=det_attempts,
+            )
 
         try:
             # Clean-stop boundary #1: before u_fix_begin

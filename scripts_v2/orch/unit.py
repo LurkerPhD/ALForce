@@ -30,7 +30,12 @@ from typing import Any, Callable
 from temporalio import activity
 from temporalio.exceptions import CancelledError
 
-from .signals import UnitResult, UnitStatus
+from .signals import (
+    ACT_WF_LIFECYCLE,
+    UnitResult,
+    UnitStatus,
+    WorkflowLifecycleInput,
+)
 
 UNIT_TRAILER_KEY = 'ALForce-Unit'
 _TRAILER_RE = re.compile(r'^ALForce-Unit:\s*(\S+)\s*$', re.MULTILINE)
@@ -365,11 +370,13 @@ class UnitHandle:
         unit_key: str,
         store: Any,
         *,
+        exec_id: int | None = None,
         repo_root: Path | None = None,
         salvage_dir: Path | None = None,
     ):
         self.unit_key = unit_key
         self.store = store
+        self.exec_id = exec_id
         self.repo_root = repo_root
         self.salvage_dir = salvage_dir
         self._active_pgid: int | None = None
@@ -377,7 +384,7 @@ class UnitHandle:
 
     def record_pgid(self, pgid: int | None) -> None:
         self._active_pgid = pgid
-        self.store.units.set_agent_pgid(self.unit_key, pgid)
+        self.store.units.set_agent_pgid(self.unit_key, pgid, exec_id=self.exec_id)
 
     def heartbeat(self, details: dict[str, Any] | None = None) -> None:
         payload = {'unit_key': self.unit_key}
@@ -548,8 +555,8 @@ def run_unit(
 
     with _open_store(db_path) as store:
         if skip_if_completed:
-            existing = store.units.get(unit_key)
-            if existing is not None and existing.get('status') == UnitStatus.COMPLETED.value:
+            existing = store.units.get_completed(unit_key)
+            if existing is not None:
                 return UnitResult(
                     unit_key=unit_key,
                     status=UnitStatus.COMPLETED.value,
@@ -561,7 +568,7 @@ def run_unit(
         wf_id, run_id, attempt = _activity_meta()
         if rroot is not None:
             _capture_rollback_baseline(rroot, unit_key, kind if rollback_on_cancel else '')
-        store.units.start(
+        exec_id = store.units.start(
             unit_key,
             workflow_id=wf_id,
             run_id=run_id,
@@ -575,6 +582,7 @@ def run_unit(
         handle = UnitHandle(
             unit_key,
             store,
+            exec_id=exec_id,
             repo_root=rroot,
             salvage_dir=sdir,
         )
@@ -606,8 +614,10 @@ def run_unit(
             if handle._active_pgid is not None:
                 kill_process_group(handle._active_pgid, grace_s=grace_s)
                 handle.record_pgid(None)
-            cur = store.units.get(unit_key)
-            if cur is None or cur.get('status') != UnitStatus.ABORTED.value:
+            cur = store.conn.execute(
+                'SELECT status FROM units WHERE id = ?', (exec_id,),
+            ).fetchone()
+            if cur is None or str(cur['status']) != UnitStatus.ABORTED.value:
                 patch = None
                 if rroot is not None:
                     patch = salvage_and_rollback(
@@ -618,6 +628,7 @@ def run_unit(
                     )
                 store.units.finish(
                     unit_key,
+                    exec_id=exec_id,
                     status=UnitStatus.ABORTED.value,
                     result={
                         'aborted': True,
@@ -631,6 +642,7 @@ def run_unit(
                 handle.record_pgid(None)
             store.units.finish(
                 unit_key,
+                exec_id=exec_id,
                 status=UnitStatus.FAILED.value,
                 result={'error': str(exc)},
             )
@@ -661,6 +673,7 @@ def run_unit(
 
         store.units.finish(
             unit_key,
+            exec_id=exec_id,
             status=res.status,
             result=res.data,
             git_commit=res.git_commit,
@@ -677,6 +690,7 @@ class ReconcileCrashInput:
     repo_root: str
     db_path: str = ''
     active_unit_keys: list[str] = field(default_factory=list)
+    active_workflow_ids: list[str] = field(default_factory=list)
     salvage_dir: str = ''
     dry_run: bool = False
     grace_s: float = 10.0
@@ -688,6 +702,7 @@ def reconcile_crash(
     db_path: str | Path | None = None,
     *,
     active_unit_keys: list[str] | tuple[str, ...] = (),
+    active_workflow_ids: list[str] | tuple[str, ...] = (),
     salvage_dir: str | Path | None = None,
     dry_run: bool = False,
     grace_s: float = 10.0,
@@ -698,16 +713,21 @@ def reconcile_crash(
     Steps:
       1. Kill any still-alive orphan process groups recorded in ``units``
          (``status='running'`` or ``agent_pgid IS NOT NULL``) whose ``unit_key``
-         is not in *active_unit_keys*, and mark those rows ``aborted``.
+         is not in *active_unit_keys* and ``workflow_id`` not in
+         *active_workflow_ids*, and mark those rows ``crashed`` using the
+         unit's last recorded event timestamp (``MAX(events.ts)``).
       2. Only for orphan units, salvage dirty changes. Restore initially clean
          tracked paths from a persisted ownership baseline when HEAD matches
          and no active units share the worktree. Otherwise preserve all edits
          (no writes when *dry_run* is True).
       3. Scan ``git log`` for ``ALForce-Unit: <unit_key>`` trailers; backfill
-         any unit missing from ``state.db`` or not yet marked ``completed``.
+         any unit not yet marked ``completed``.
     """
+    from alcorpora.verify import log
+
     root = Path(repo_root).resolve()
     active = set(active_unit_keys)
+    active_wfs = {str(w) for w in active_workflow_ids if w}
     sdir = Path(salvage_dir) if salvage_dir else (root / '.alforce' / 'salvage')
     if not db_path:
         try:
@@ -720,16 +740,23 @@ def reconcile_crash(
     aborted_units: list[str] = []
     backfilled_units: list[str] = []
     salvage_patch: str = ''
+    now_ts = log.now_str()
 
     with _open_store(db_path) as store:
         # 1. Orphan process groups & stale RUNNING rows
         rows = store.conn.execute(
-            'SELECT unit_key, status, agent_pgid FROM units '
-            'WHERE status = "running" OR agent_pgid IS NOT NULL'
+            'SELECT id, unit_key, workflow_id, run_id, corpus, stage, status, '
+            'agent_pgid, started FROM units '
+            'WHERE status = "running" OR agent_pgid IS NOT NULL '
+            'ORDER BY id ASC'
         ).fetchall()
         for row in rows:
+            exec_id = int(row['id'])
             ukey = str(row['unit_key'])
-            if ukey in active:
+            wf_id = str(row['workflow_id'] or '')
+            run_id = str(row['run_id'] or '')
+            started = str(row['started'] or '')
+            if ukey in active or (wf_id and wf_id in active_wfs):
                 continue
             pgid = row['agent_pgid']
             if pgid is not None and int(pgid) > 0:
@@ -737,11 +764,43 @@ def reconcile_crash(
                     if not dry_run:
                         kill_process_group(int(pgid), grace_s=grace_s)
                     killed_pgids.append(int(pgid))
+            ev_row = store.conn.execute(
+                'SELECT MAX(ts) FROM events '
+                'WHERE unit_key = ? AND (? = "" OR workflow_id = ?) '
+                'AND (? = "" OR ts >= ?)',
+                (ukey, wf_id, wf_id, started, started),
+            ).fetchone()
+            last_ts = (
+                str(ev_row[0])
+                if (ev_row is not None and ev_row[0])
+                else (started or now_ts)
+            )
             if not dry_run:
                 store.units.finish(
                     ukey,
-                    status=UnitStatus.ABORTED.value,
-                    result={'reconciled_crash': True},
+                    exec_id=exec_id,
+                    status=UnitStatus.CRASHED.value,
+                    outcome=UnitStatus.CRASHED.value,
+                    finished=last_ts,
+                    result={
+                        'reconciled_crash': True,
+                        'last_event_ts': last_ts,
+                        'detected_at': now_ts,
+                    },
+                )
+                store.events.emit(
+                    'unit.crashed',
+                    {
+                        'unit_key': ukey,
+                        'last_event_ts': last_ts,
+                        'detected_at': now_ts,
+                        'exec_id': exec_id,
+                    },
+                    run_id=run_id,
+                    workflow_id=wf_id,
+                    unit_key=ukey,
+                    span='unit',
+                    ts=last_ts,
                 )
             aborted_units.append(ukey)
 
@@ -759,8 +818,8 @@ def reconcile_crash(
         for commit_hash, ukey in find_commits_with_unit_trailer(
             root, max_count=max_git_commits, history_base=store.meta.get('history_base')
         ):
-            existing = store.units.get(ukey)
-            if existing is not None and existing.get('status') == UnitStatus.COMPLETED.value:
+            existing = store.units.get_completed(ukey)
+            if existing is not None:
                 continue
             if not dry_run:
                 store.units.finish(
@@ -774,6 +833,7 @@ def reconcile_crash(
     return {
         'killed_pgids': killed_pgids,
         'aborted_units': aborted_units,
+        'crashed_units': list(aborted_units),
         'salvage_patch': salvage_patch,
         'backfilled_units': backfilled_units,
         'dry_run': bool(dry_run),
@@ -787,8 +847,164 @@ def u_reconcile_crash(inp: ReconcileCrashInput) -> dict[str, Any]:
         inp.repo_root,
         inp.db_path or None,
         active_unit_keys=inp.active_unit_keys,
+        active_workflow_ids=inp.active_workflow_ids,
         salvage_dir=inp.salvage_dir or None,
         dry_run=inp.dry_run,
         grace_s=inp.grace_s,
         max_git_commits=inp.max_git_commits,
     )
+
+
+def record_workflow_lifecycle(
+    inp: WorkflowLifecycleInput,
+    *,
+    workflow_id: str = '',
+    run_id: str = '',
+) -> dict[str, Any]:
+    """Persist top-level workflow enter/exit lifecycle node and event."""
+    from alcorpora.verify import log
+
+    try:
+        from edd import store as store_mod
+    except ImportError:
+        from scripts_v2.edd import store as store_mod  # type: ignore[no-redef]
+
+    root = Path(inp.repo_root).resolve() if inp.repo_root else None
+    dpath = (
+        Path(inp.db_path).resolve()
+        if inp.db_path
+        else (store_mod.db_path_for_repo(root) if root is not None else store_mod.default_db_path())
+    )
+    wf_id, r_id, _attempt = _activity_meta()
+    if workflow_id:
+        wf_id = workflow_id
+    if run_id:
+        r_id = run_id
+
+    raw_corpus = store_mod.canonical_corpus_name(inp.corpus)
+    if raw_corpus:
+        corpus = raw_corpus
+    elif inp.config_path:
+        corpus = store_mod.resolve_corpus('', inp.config_path, fallback='')
+    else:
+        corpus = ''
+
+    phase = 'exit' if inp.phase == 'exit' else 'enter'
+    ts = log.now_str()
+
+    with _open_store(dpath) as s:
+        if phase == 'enter':
+            ukey = f'wf:enter:{wf_id}:{r_id}'
+            dup = s.conn.execute(
+                'SELECT 1 FROM units WHERE unit_key = ? LIMIT 1', (ukey,),
+            ).fetchone()
+            reentry = bool(
+                corpus
+                and s.conn.execute(
+                    'SELECT 1 FROM units WHERE corpus = ? AND workflow_id != ? LIMIT 1',
+                    (corpus, wf_id),
+                ).fetchone()
+            )
+            res: dict[str, Any] = {
+                'phase': 'enter',
+                'workflow_type': inp.workflow_type,
+                'reentry': reentry,
+                'action': inp.action,
+                'agent': inp.agent,
+            }
+            if dup is None:
+                eid = s.units.start(
+                    ukey,
+                    workflow_id=wf_id,
+                    run_id=r_id,
+                    parent_workflow_id=inp.parent_workflow_id,
+                    corpus=corpus,
+                    stage=inp.stage,
+                    kind='wf_enter',
+                    started=ts,
+                )
+                s.units.finish(
+                    ukey,
+                    exec_id=eid,
+                    status=UnitStatus.COMPLETED.value,
+                    outcome='ok',
+                    result=res,
+                    finished=ts,
+                )
+                s.events.emit(
+                    'workflow.enter',
+                    {
+                        'workflow_type': inp.workflow_type,
+                        'corpus': corpus,
+                        'stage': inp.stage,
+                        'reentry': reentry,
+                        'action': inp.action,
+                        'agent': inp.agent,
+                    },
+                    run_id=r_id,
+                    workflow_id=wf_id,
+                    unit_key=ukey,
+                    span='workflow',
+                    ts=ts,
+                )
+            return {'unit_key': ukey, 'corpus': corpus, 'reentry': reentry}
+
+        ukey = f'wf:exit:{wf_id}:{r_id}'
+        dup = s.conn.execute(
+            'SELECT 1 FROM units WHERE unit_key = ? LIMIT 1', (ukey,),
+        ).fetchone()
+        raw_status = (inp.status or 'completed').lower()
+        st_val = (
+            raw_status
+            if raw_status in ('completed', 'paused', 'aborted', 'failed')
+            else 'completed'
+        )
+        res = {
+            'phase': 'exit',
+            'workflow_type': inp.workflow_type,
+            'status': st_val,
+            'reason': inp.reason,
+            'exit_code': int(inp.exit_code),
+        }
+        if dup is None:
+            eid = s.units.start(
+                ukey,
+                workflow_id=wf_id,
+                run_id=r_id,
+                parent_workflow_id=inp.parent_workflow_id,
+                corpus=corpus,
+                stage=inp.stage,
+                kind='wf_exit',
+                started=ts,
+            )
+            s.units.finish(
+                ukey,
+                exec_id=eid,
+                status=st_val,
+                outcome=store_mod.derive_unit_outcome(st_val, res),
+                result=res,
+                finished=ts,
+            )
+            s.events.emit(
+                'workflow.exit',
+                {
+                    'workflow_type': inp.workflow_type,
+                    'corpus': corpus,
+                    'stage': inp.stage,
+                    'status': st_val,
+                    'reason': inp.reason,
+                    'exit_code': int(inp.exit_code),
+                },
+                run_id=r_id,
+                workflow_id=wf_id,
+                unit_key=ukey,
+                span='workflow',
+                ts=ts,
+            )
+        return {'unit_key': ukey, 'corpus': corpus, 'status': st_val}
+
+
+@activity.defn(name=ACT_WF_LIFECYCLE)
+def u_wf_lifecycle(inp: WorkflowLifecycleInput) -> dict[str, Any]:
+    """Temporal activity wrapper for :func:`record_workflow_lifecycle`."""
+    return record_workflow_lifecycle(inp)

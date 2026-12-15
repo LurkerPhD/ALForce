@@ -84,9 +84,17 @@ def render_status_text(snapshot: dict[str, Any]) -> str:
     hb = snapshot.get('latest_heartbeat')
     if hb:
         tool = hb.get('last_tool_call') or '-'
+        state_str = ''
+        if hb.get('state'):
+            in_flight = hb.get('in_flight_tool')
+            st_lbl = f"{hb['state']}({in_flight})" if in_flight else str(hb['state'])
+            state_str = (
+                f" state={st_lbl} idle={_fmt_duration(hb.get('idle_s'))}"
+                f" tools={hb.get('tool_calls', 0)}"
+            )
         lines.append(
             f"\nLatest heartbeat: {hb['ts']} unit={hb['unit_key'] or '-'}"
-            f" elapsed={_fmt_duration(hb.get('elapsed_s'))}"
+            f" elapsed={_fmt_duration(hb.get('elapsed_s'))}{state_str}"
             f" last_tool={tool} lines={hb.get('output_lines', 0)}"
             f" bytes={hb.get('output_bytes', 0)}"
         )
@@ -325,6 +333,8 @@ _STATUS_ZH = {
     'completed': '已完成',
     'failed': '失败',
     'aborted': '已中止',
+    'crashed': '异常退出',
+    'paused': '已暂停',
 }
 
 
@@ -398,6 +408,8 @@ def _unit_category_meta(unit_key: str, kind: str, lang: str = 'zh') -> tuple[str
         )
     ):
         return ('守门检查' if lang == 'zh' else 'Guard', 'grey62')
+    if k in ('wf_enter', 'wf_exit') or uk.startswith(('wf:enter:', 'wf:exit:')):
+        return ('流程' if lang == 'zh' else 'Flow', 'bold white')
     if k == 'control_signal' or uk.startswith('control:'):
         style = 'bold bright_red' if ':abort:' in uk else 'bold bright_yellow'
         return ('控制指令' if lang == 'zh' else 'Control', style)
@@ -415,7 +427,7 @@ def _status_style(status: str, *, is_active: bool) -> str:
         return 'bold bright_green'
     if status == 'completed':
         return 'green'
-    if status == 'failed':
+    if status in ('failed', 'crashed'):
         return 'bold red'
     if status == 'aborted':
         return 'magenta'
@@ -462,6 +474,22 @@ def _format_unit_action(
 
     def _stem_short(raw: str) -> str:
         return raw.rsplit('/', 1)[-1] if '/' in raw else raw
+
+    if k == 'wf_enter' or unit_key.startswith('wf:enter:'):
+        wf_type = str(res_data.get('workflow_type') or '').upper()
+        act = str(res_data.get('action') or '').strip()
+        ag = str(res_data.get('agent') or '').strip()
+        extras = [x for x in (wf_type, act, ag) if x]
+        sfx = f" ({', '.join(extras)})" if extras else ''
+        verb = ('重入' if zh else 'Re-enter') if res_data.get('reentry') else ('启动' if zh else 'Start')
+        return f'{verb}{sfx}'
+
+    if k == 'wf_exit' or unit_key.startswith('wf:exit:'):
+        wf_type = str(res_data.get('workflow_type') or '').upper()
+        reason = str(res_data.get('reason') or '').strip()
+        parts_txt = [x for x in (wf_type, reason) if x]
+        sfx = f" ({': '.join(parts_txt)})" if parts_txt else ''
+        return ('退出' if zh else 'Exit') + sfx
 
     if k == 'control_signal' or unit_key.startswith('control:'):
         action = str(res_data.get('action') or (parts[1] if len(parts) > 1 else 'stop')).lower()
@@ -600,6 +628,7 @@ def _format_unit_leaf(u: dict[str, Any], *, is_active: bool, lang: str = 'zh') -
 
 
 _STAGE_META = {
+    'setup': ('⓪ 前置准备', '0. Origin Setup', 'bold bright_magenta'),
     'convert': ('① 转译阶段', '1. F2C Convert', 'bold bright_cyan'),
     'build': ('② 编译阶段', '2. C++ Build', 'bold bright_blue'),
     'runtime': ('③ 运行验证阶段', '3. Runtime Test', 'bold bright_yellow'),
@@ -622,8 +651,9 @@ def _attach_wf_node(
     for entry in wf_node.get('entries') or ():
         if entry.get('type') == 'unit':
             u = entry['unit']
+            is_act = u.get('status') in ('running', '', None) and u['unit_key'] in active_keys
             leaf = node.add(
-                _format_unit_leaf(u, is_active=(u['unit_key'] in active_keys), lang=lang)
+                _format_unit_leaf(u, is_active=is_act, lang=lang)
             )
             for child_wf in entry.get('children') or ():
                 _attach_wf_node(leaf, child_wf, active_keys=active_keys, lang=lang, depth=child_depth)
@@ -655,14 +685,21 @@ def _build_workflow_tree(
 
     for grp in groups:
         if grp['is_global']:
-            global_label = '全局待修队列' if lang == 'zh' else 'Global TDD Queue'
+            global_label = '全局' if lang == 'zh' else 'Global'
             c_branch = tree.add(f'[bold bright_blue]{global_label}[/bold bright_blue]')
             for wf_node in grp['workflows']:
                 _attach_wf_node(c_branch, wf_node, active_keys=active_keys, lang=lang, depth=0)
             continue
 
+        reentry_sfx = (
+            ('（重入）' if lang == 'zh' else ' (re-entry)')
+            if grp.get('is_reentry')
+            else ''
+        )
         suffix = f" [dim](total={grp['total']})[/dim]" if grp['total'] is not None else ''
-        c_branch = tree.add(f"[bold bright_magenta]{grp['corpus']}[/bold bright_magenta]{suffix}")
+        c_branch = tree.add(
+            f"[bold bright_magenta]{grp['corpus']}{reentry_sfx}[/bold bright_magenta]{suffix}"
+        )
         for st_grp in grp['stages']:
             zh_lbl, en_lbl, st_style = _STAGE_META[st_grp['stage']]
             s_lbl = zh_lbl if lang == 'zh' else en_lbl
@@ -721,10 +758,15 @@ def _merge_tree_units(
     recent = snapshot.get('recent_units') or []
     active_keys = {u['unit_key'] for u in active}
     if include_active:
-        seen_keys: set[tuple[str, int]] = set()
+        seen_keys: set[tuple[Any, ...]] = set()
         merged_units: list[dict[str, Any]] = []
         for u in active + recent:
-            k = (u['unit_key'], int(u.get('attempt', 1)))
+            uid = u.get('id')
+            k: tuple[Any, ...] = (
+                ('id', int(uid))
+                if uid is not None
+                else ('key', u['unit_key'], int(u.get('attempt', 1)), str(u.get('started') or ''))
+            )
             if k not in seen_keys:
                 seen_keys.add(k)
                 merged_units.append(u)
@@ -763,18 +805,38 @@ def _render_progress_panel(snapshot: dict[str, Any], lang: str) -> Panel:
     prog_lines = Text()
     hb = snapshot.get('latest_heartbeat')
     if hb:
+        hb_state = hb.get('state')
+        in_flight = hb.get('in_flight_tool')
         if lang == 'zh':
+            st_extra = ''
+            if hb_state:
+                st_lbl = f"工具中({in_flight})" if hb_state == 'running_tool' and in_flight else (
+                    '等待模型' if hb_state == 'waiting_model' else str(hb_state)
+                )
+                st_extra = (
+                    f"  状态={st_lbl}"
+                    f"  静默={_fmt_duration(hb.get('idle_s'))}"
+                    f"  工具数={hb.get('tool_calls', 0)}"
+                )
             prog_lines.append('心跳: ', style='bold')
             prog_lines.append(
-                f"{hb['ts']}  耗时={_fmt_duration(hb.get('elapsed_s'))}"
+                f"{hb['ts']}  耗时={_fmt_duration(hb.get('elapsed_s'))}{st_extra}"
                 f"  最近工具={hb.get('last_tool_call') or '-'}"
                 f"  行数={hb.get('output_lines', 0)}"
                 f"  字节={hb.get('output_bytes', 0)}\n"
             )
         else:
+            st_extra = ''
+            if hb_state:
+                st_lbl = f"{hb_state}({in_flight})" if in_flight else str(hb_state)
+                st_extra = (
+                    f"  state={st_lbl}"
+                    f"  idle={_fmt_duration(hb.get('idle_s'))}"
+                    f"  tools={hb.get('tool_calls', 0)}"
+                )
             prog_lines.append('Heartbeat: ', style='bold')
             prog_lines.append(
-                f"{hb['ts']}  elapsed={_fmt_duration(hb.get('elapsed_s'))}"
+                f"{hb['ts']}  elapsed={_fmt_duration(hb.get('elapsed_s'))}{st_extra}"
                 f"  last_tool={hb.get('last_tool_call') or '-'}"
                 f"  lines={hb.get('output_lines', 0)}"
                 f"  bytes={hb.get('output_bytes', 0)}\n"
